@@ -91,12 +91,17 @@ On a symlog axis the density is estimated in the axis's coordinates,
 $\hat f(t) = \frac{1}{nh}\sum_i \phi\big((t - T(a_i))/h\big)$ with $T$ the
 axis's transform and $a_i$ row $i$'s attribution, so its shape is true to
 the axis. A beeswarm draws one dot per row, spread across the feature's row
-without overlap, and squeezed together when the dots would spill out of
-it. `color_by="value"` with `X=` the explained rows colours each dot by the
+without overlap at the figure's final size, and squeezed together when the
+dots would spill out of it; the rows whose attribution is exactly zero are a
+short tick at zero, labelled with their count. With `scale="auto"`, a panel
+of violins or dots is on a symlog axis when one feature's largest absolute
+attribution over the rows is over ten times the next feature's, and is
+linear up to that next one. `color_by="value"` with `X=` the explained rows colours each dot by the
 rank of its row's value of the feature among the explained rows, ties
 sharing a rank, so a binary or a skewed column spans the colour map;
 columns of items, groups and mixed columns are grey. `highlight=12` marks
-explained row 12 in every kind, as a hollow bar, a ring or a ringed dot.
+explained row 12 in every kind, as a hollow bar, or as a dark diamond over
+the violins or the dots.
 Error bars and `example=` apply to bars only:
 
 ```python
