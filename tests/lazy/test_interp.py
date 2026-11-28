@@ -367,12 +367,9 @@ def test_plot_draws_a_panel_a_metric_in_one_order(names, signed, uncertainty):
     pd.testing.assert_frame_equal(
         drawn.importance, importance.loc[["c", "b", "a"]]
     )
-    sign = "signed" if signed else "absolute"
     for ax, metric in zip(drawn.axes, explanation.metrics, strict=True):
         np.testing.assert_allclose(_widths(ax), drawn.importance[metric.name])
-        assert metric.label in ax.get_title()
-        assert metric.units in ax.get_title()
-        assert sign in ax.get_title()
+        assert ax.get_title(loc="left") == metric.label
         assert metric.units in ax.get_xlabel()
         error_bars = [
             one
@@ -381,7 +378,10 @@ def test_plot_draws_a_panel_a_metric_in_one_order(names, signed, uncertainty):
         ]
         assert len(error_bars) == bool(uncertainty)
     assert _labels(drawn.axes[0]) == ["c", "b", "a"]
-    assert drawn.figure.get_suptitle() == "Shapley values at the input"
+    kind = "attribution" if signed else "absolute attribution"
+    assert drawn.figure.get_suptitle() == (
+        f"Shapley values at the input: mean {kind}"
+    )
     assert ("bootstrap interval" in drawn.caption) is bool(uncertainty)
 
 
@@ -1165,9 +1165,7 @@ def test_the_cde_loss_is_attributed_by_default(data, model):
     assert context.metrics == (cde_loss,)
     drawn = explanation.plot()
     plt.close(drawn.figure)
-    assert drawn.axes[0].get_title() == (
-        "minus CDE loss (inverse target units), signed"
-    )
+    assert drawn.axes[0].get_title(loc="left") == "minus CDE loss"
 
 
 @pytest.mark.parametrize("method", ["shapley", "loco", "permutation"])
@@ -1368,3 +1366,25 @@ def test_the_caption_says_whether_the_steps_were_refitted(exact):
     plt.close(drawn.figure)
     assert ("final model alone" in drawn.caption) is (exact is False)
     assert ("whole model" in drawn.caption) is (exact is True)
+
+
+def test_plot_leaves_out_features_with_no_effect_and_counts_them():
+    explanation = _explanation()
+    explanation.values[..., 0] = 0.0
+    drawn = explanation.plot(max_features=1)
+    plt.close(drawn.figure)
+    assert "a" not in _labels(drawn.axes[0])
+    assert len(_labels(drawn.axes[0])) == 1
+    assert "Not shown: 1 with no effect and 1 smaller ones." in drawn.caption
+
+
+def test_plot_puts_a_dominated_panel_on_a_symlog_scale():
+    explanation = _explanation()
+    explanation.values[..., 2] *= 1e3
+    drawn = explanation.plot()
+    plt.close(drawn.figure)
+    assert drawn.axes[0].get_xscale() == "symlog"
+    assert "symlog" in drawn.caption
+    linear = explanation.plot(scale="linear")
+    plt.close(linear.figure)
+    assert linear.axes[0].get_xscale() == "linear"

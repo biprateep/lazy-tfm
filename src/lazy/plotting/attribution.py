@@ -30,6 +30,7 @@ import typing
 
 from matplotlib import axes as mpl_axes
 from matplotlib import figure as mpl_figure
+from matplotlib import ticker
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -50,8 +51,10 @@ _METHOD_LABELS = {
     "integrated_gradients": "Integrated gradients",
 }
 
-# The most panels in a row of a figure that plot_importance makes.
-_MAX_COLUMNS = 3
+# The ratio of the largest bar to the next above which "auto" draws a
+# panel on a symmetric log scale.
+_DOMINANCE = 10.0
+_SCALES = ("auto", "linear", "symlog")
 # The thickness of a bar, as a fraction of a row: the rest is air between
 # the bars.
 _BAR_HEIGHT = 0.62
@@ -87,7 +90,9 @@ def plot_importance(
     seed: int = 0,
     interval: tuple[float, float] = (0.16, 0.84),
     order: Sequence[str] | None = None,
-    max_features: int | None = None,
+    max_features: int | None = 15,
+    hide_zeros: bool = True,
+    scale: str = "auto",
     ax: mpl_axes.Axes | Sequence[mpl_axes.Axes] | None = None,
     fig: mpl_figure.Figure | None = None,
 ) -> ImportancePlot:
@@ -96,11 +101,10 @@ def plot_importance(
     The numbers are those of :meth:`lazy.interp.Explanation.importance`,
     with the same ``metric``, ``signed`` and ``uncertainty``. Error bars
     show its interval when ``uncertainty`` is set. A new figure has a title
-    that names the method, the stage and the features' levels, such as
-    "Shapley values at the input, by column and patch", panels laid out in
-    rows of at most three, and features labelled on the left of each row. Each
-    panel's title names the metric, its units and whether the importance is
-    signed or absolute.
+    that names the method, the stage, the features' levels and the sign,
+    such as "Shapley values at the input, by column: mean attribution", its
+    panels in one row, and the features labelled on the left of the row.
+    Each panel's title names the metric, and its axis the units.
 
     Args:
         explanation: The attributions to draw.
@@ -117,7 +121,16 @@ def plot_importance(
         order: The features to draw, from the top bar down, each once; by
             default every feature, by the absolute importance of the first
             metric, the largest on top.
-        max_features: The most features to draw, the first of ``order``.
+        max_features: The most features to draw, the first of ``order``;
+            ``None`` for all. The caption counts those left out.
+        hide_zeros: Whether to leave out the features whose importance,
+            and interval, is exactly zero in every metric drawn, such as a
+            constant column; the caption counts them.
+        scale: The scale of each panel's values: ``"linear"``,
+            ``"symlog"`` (linear up to the second-largest bar, logarithmic
+            beyond), or ``"auto"``, which is ``"symlog"`` in a panel whose
+            largest bar is over ten times the next and ``"linear"``
+            otherwise. The axis label and the caption state a log scale.
         ax: The axes to draw into: one axes for one metric, or one per
             metric; new axes if ``None``.
         fig: The figure to lay the panels out in, if ``ax`` is ``None``; a
@@ -127,10 +140,13 @@ def plot_importance(
         The figure, its axes, the numbers drawn and a caption.
 
     Raises:
-        ValueError: If ``metric`` names no metric of the explanation, or
-            with ``uncertainty="method"`` for a method that keeps no error
-            of its own.
+        ValueError: If ``metric`` names no metric of the explanation, if
+            ``scale`` is not one of the scales, or with
+            ``uncertainty="method"`` for a method that keeps no error of
+            its own.
     """
+    if scale not in _SCALES:
+        raise ValueError(f"scale must be one of {_SCALES}: {scale=}")
     if ax is not None and fig is not None:
         raise ValueError("pass ax or fig, not both")
     if max_features is not None and (
@@ -156,18 +172,36 @@ def plot_importance(
         first = frame[chosen[0].name].abs()
         order = first.sort_values(ascending=False, kind="stable").index
     level = _level(frame.attrs["levels"])
-    frame = frame.loc[list(order)[:max_features]]
+    order = list(order)
+    drawn = frame.select_dtypes("number").to_numpy()
+    zero = set(frame.index[(drawn == 0).all(axis=1)]) if hide_zeros else set()
+    kept = [name for name in order if name not in zero]
+    shown = kept[:max_features]
+    hidden = (len(order) - len(kept), len(kept) - len(shown))
+    frame = frame.loc[shown]
     if not axes:
         figure = fig if fig is not None else _figure(len(chosen), len(frame))
-        axes = _grid(figure, len(chosen))
+        axes = list(
+            figure.subplots(1, len(chosen), sharey=True, squeeze=False)[0]
+        )
         stage = frame.attrs["stage"] or "the input"
         label = _METHOD_LABELS.get(frame.attrs["method"], frame.attrs["method"])
-        figure.suptitle(f"{label} at {stage}{level}", color=_interp_style.INK)
-    for one, axis in zip(chosen, axes, strict=True):
-        _bars(axis, frame, one, signed=signed)
-    return ImportancePlot(
-        axes[0].figure, tuple(axes), frame, _caption(frame.attrs)
-    )
+        kind = "attribution" if signed else "absolute attribution"
+        figure.suptitle(
+            f"{label} at {stage}{level}: mean {kind}",
+            color=_interp_style.INK,
+            x=0.0,
+            ha="left",
+            fontweight="bold",
+        )
+    logs = [
+        _bars(axis, frame, one, scale=scale)
+        for one, axis in zip(chosen, axes, strict=True)
+    ]
+    for axis in axes[1:]:
+        axis.tick_params(axis="y", labelleft=False)
+    caption = _caption(frame.attrs, hidden, any(logs))
+    return ImportancePlot(axes[0].figure, tuple(axes), frame, caption)
 
 
 def _level(levels: Sequence[str]) -> str:
@@ -241,8 +275,8 @@ def _axes(
 def _figure(n_panels: int, n_features: int) -> mpl_figure.Figure:
     """A new figure sized for the panels.
 
-    One panel spans a column, and more span the text. Each row of panels
-    is tall enough for one bar a feature.
+    One panel spans a column, and more span the text, in one row tall
+    enough for one bar a feature.
 
     Args:
         n_panels: The number of panels.
@@ -252,35 +286,10 @@ def _figure(n_panels: int, n_features: int) -> mpl_figure.Figure:
         The figure, with a constrained layout.
     """
     width, _ = style.figsize("column" if n_panels == 1 else "text")
-    n_rows = math.ceil(n_panels / _MAX_COLUMNS)
-    row_height = max(
-        style.GOLDEN * width / _MAX_COLUMNS, 0.8 + 0.18 * n_features
+    height = max(
+        style.GOLDEN * width / max(n_panels, 2), 0.9 + 0.2 * n_features
     )
-    return plt.figure(
-        figsize=(width, 0.3 + n_rows * row_height), layout="constrained"
-    )
-
-
-def _grid(figure: mpl_figure.Figure, n_panels: int) -> list[mpl_axes.Axes]:
-    """Lays out one axes per panel, in rows of at most three.
-
-    The axes share the features' axis, so the features are labelled on the
-    left of each row only.
-
-    Args:
-        figure: The figure to lay them out in.
-        n_panels: The number of panels.
-
-    Returns:
-        The axes, by rows.
-    """
-    n_columns = min(n_panels, _MAX_COLUMNS)
-    grid = figure.subplots(
-        math.ceil(n_panels / n_columns), n_columns, sharey=True, squeeze=False
-    )
-    for spare in grid.flat[n_panels:]:
-        spare.remove()
-    return list(grid.flat[:n_panels])
+    return plt.figure(figsize=(width, height), layout="constrained")
 
 
 def _bars(
@@ -288,15 +297,18 @@ def _bars(
     frame: pd.DataFrame,
     metric: interp.Metric,
     *,
-    signed: bool,
-) -> None:
+    scale: str,
+) -> bool:
     """Draws one metric's importances as bars, the first feature on top.
 
     Args:
         ax: The axes to draw into.
         frame: The importances drawn, as :func:`plot_importance` holds them.
         metric: The metric of this panel.
-        signed: Whether the importances are signed.
+        scale: ``scale`` of :func:`plot_importance`.
+
+    Returns:
+        Whether the panel is on a symmetric log scale.
     """
     positions = np.arange(len(frame))[::-1]
     values = frame[metric.name].to_numpy()
@@ -331,16 +343,47 @@ def _bars(
     ax.axvline(0.0, color=_interp_style.BASELINE, lw=0.8, zorder=2.5)
     ax.set_yticks(positions, frame.index)
     _quiet_axes(ax)
-    attribution = "attribution" if signed else "|attribution|"
+    sizes = np.sort(np.abs(values))[::-1]
+    log = scale == "symlog" or (
+        scale == "auto"
+        and len(sizes) > 1
+        and sizes[1] > 0
+        and sizes[0] > _DOMINANCE * sizes[1]
+    )
+    if log:
+        second = sizes[1] if len(sizes) > 1 and sizes[1] > 0 else sizes[0]
+        ax.set_xscale("symlog", linthresh=second or 1.0, linscale=1.0)
+        _decade_ticks(ax, second or 1.0)
     ax.set_xlabel(
-        f"mean {attribution} ({metric.units})",
+        metric.units + ("\n(symlog)" if log else ""),
         color=_interp_style.INK_SECONDARY,
     )
-    sign = "signed" if signed else "absolute"
     ax.set_title(
-        f"{metric.label} ({metric.units}), {sign}",
-        color=_interp_style.INK,
+        metric.label, color=_interp_style.INK, loc="left", fontsize="medium"
     )
+    return bool(log)
+
+
+def _decade_ticks(ax: mpl_axes.Axes, linthresh: float) -> None:
+    """Ticks a symlog axis at zero and at the decades past its linear range.
+
+    Matplotlib's default ticks of a symlog axis crowd its linear range,
+    where their labels overlap.
+
+    Args:
+        ax: The axes of a panel on a symmetric log scale.
+        linthresh: The half-width of its linear range.
+    """
+    low, high = ax.get_xlim()
+    top = max(abs(low), abs(high))
+    first = math.ceil(math.log10(linthresh))
+    decades = 10.0 ** np.arange(first, math.floor(math.log10(top)) + 1)
+    if not decades.size:
+        decades = np.array([10.0**first])
+    ticks = [-d for d in decades[::-1] if -d >= low] + [0.0]
+    ticks += [d for d in decades if d <= high]
+    ax.set_xticks(ticks)
+    ax.xaxis.set_minor_locator(ticker.NullLocator())
 
 
 def _quiet_axes(ax: mpl_axes.Axes) -> None:
@@ -378,11 +421,18 @@ def _quiet_axes(ax: mpl_axes.Axes) -> None:
     )
 
 
-def _caption(attrs: Mapping[typing.Any, typing.Any]) -> str:
-    """What the bars and their error bars are.
+def _caption(
+    attrs: Mapping[typing.Any, typing.Any],
+    hidden: tuple[int, int],
+    log: bool,
+) -> str:
+    """What the bars and their error bars are, and what is not drawn.
 
     Args:
         attrs: The ``attrs`` of the table of importances.
+        hidden: The features left out: with no effect, and beyond
+            ``max_features``.
+        log: Whether a panel is on a symmetric log scale.
 
     Returns:
         A caption of one or two sentences.
@@ -403,5 +453,15 @@ def _caption(attrs: Mapping[typing.Any, typing.Any]) -> str:
             if exact
             else " Each coalition refit the final model alone; the"
             " pipeline's steps, any reducer included, stayed as fitted."
+        )
+    zero, beyond = hidden
+    if zero or beyond:
+        parts = [f"{zero:,} with no effect"] if zero else []
+        parts += [f"{beyond:,} smaller ones"] if beyond else []
+        caption += f" Not shown: {' and '.join(parts)}."
+    if log:
+        caption += (
+            " A symlog axis is linear up to the panel's second-largest bar"
+            " and logarithmic beyond."
         )
     return caption
