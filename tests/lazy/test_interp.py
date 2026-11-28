@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from scipy import special
+from scipy import stats
 from sklearn import base as sklearn_base
 from sklearn import decomposition
 from sklearn import dummy
@@ -27,6 +28,7 @@ from lazy import _paths
 from lazy import interp
 from lazy import plotting
 from lazy.plotting import _interp_style
+from lazy.plotting import attribution
 
 
 def _game(n_features, seed, pairwise_only):
@@ -610,7 +612,7 @@ def test_plot_draws_its_own_fonts_whatever_the_style():
 @pytest.mark.parametrize(
     "options",
     [
-        {"kind": "violin"},
+        {"kind": "pie"},
         {"order": ["a", "z"]},
         {"order": "abc"},
         {"order": ["a", "a"]},
@@ -1587,3 +1589,187 @@ def test_the_default_method_is_loco_with_a_context_and_else_permutation(
     assert given.method == "loco"
     fitted = sklearn_base.clone(model).fit(X_context, y_context)
     assert interp.explain(fitted, X, y).method == "permutation"
+
+
+def _opened_explanation(n_rows=30):
+    """An explanation of a column, an image's pixels and an embedding's dims.
+
+    Column x, an image of 3 by 3 pixels opened into its elements, and an
+    embedding of four dimensions opened into them.
+    """
+    rng = np.random.default_rng(1)
+    pixels = [f"img[{i}, {j}]" for i, j in np.ndindex(3, 3)]
+    dims = [f"emb__{k}" for k in range(4)]
+    values = rng.normal(size=(2, n_rows, 14)) * np.r_[3.0, [0.2] * 9, [1] * 4]
+    sources = ("x",) + ("img",) * 9 + ("emb",) * 4
+    sums = np.stack(
+        [values[..., 0], values[..., 1:10].sum(-1), values[..., 10:].sum(-1)],
+        axis=-1,
+    )
+    columns = interp.Explanation(
+        "gradient",
+        interp._check_metric(["crps", "nll"]),
+        ("x", "img", "emb"),
+        sums,
+        np.zeros((2, n_rows)),
+        None,
+        levels=("column",) * 3,
+        sources=("x", "img", "emb"),
+    )
+    return dataclasses.replace(
+        columns,
+        feature_names=("x", *pixels, *dims),
+        values=values,
+        levels=("column",) + ("element",) * 9 + ("embedding",) * 4,
+        sources=sources,
+        columns=columns,
+    )
+
+
+def _gid(ax, gid):
+    """The collections of an axes with a gid."""
+    return [one for one in ax.collections if one.get_gid() == gid]
+
+
+@pytest.mark.parametrize("kind", ["violin", "beeswarm"])
+def test_every_row_of_every_feature_is_drawn_and_images_stay_maps(kind):
+    explanation = _opened_explanation()
+    drawn = explanation.plot(kind=kind)
+    plt.close(drawn.figure)
+    n_rows = explanation.values.shape[1]
+    rows = [*((ax, 3) for ax in drawn.axes)]
+    rows += [(ax, 4) for ax in drawn.rows["emb"]]
+    for ax, n_features in rows:
+        if kind == "violin":
+            assert len(_gid(ax, "violin")) == n_features
+        else:
+            (swarm,) = _gid(ax, "swarm")
+            assert len(swarm.get_offsets()) == n_rows * n_features
+    for ax in drawn.rows["img"]:
+        assert len(ax.images) == 1
+        assert not _gid(ax, "violin") and not _gid(ax, "swarm")
+    assert ("Violins" if kind == "violin" else "Dots") in drawn.caption
+
+
+def test_a_violin_on_a_symlog_panel_is_the_density_on_that_axis():
+    explanation = _explanation()
+    explanation.values[0, :, 2] = np.exp(
+        np.random.default_rng(2).normal(3.0, 1.5, size=40)
+    )
+    drawn = explanation.plot("crps", kind="violin", scale="symlog")
+    plt.close(drawn.figure)
+    ax = drawn.axes[0]
+    values = explanation.values[0, :, 2]
+    # Feature c, drawn first, is the top row, at height 2 of the three.
+    body = _gid(ax, "violin")[0]
+    x, y = body.get_paths()[0].vertices.T
+    np.testing.assert_allclose([x.min(), x.max()], [values.min(), values.max()])
+    upper = y > 2.0
+    forward = ax.xaxis.get_transform().transform
+    placed = forward(values)
+    expected = stats.gaussian_kde(placed)(forward(x[upper]))
+    grid = np.linspace(placed.min(), placed.max(), 128)
+    expected *= 0.4 / stats.gaussian_kde(placed)(grid).max()
+    np.testing.assert_allclose(y[upper] - 2.0, expected, rtol=1e-6)
+
+
+def test_value_colours_dots_by_rank_and_greys_features_with_no_value():
+    explanation = _explanation(n_rows=6)
+    X = pd.DataFrame(
+        {
+            "a": [0, 1, 1, 0, 0, 1],
+            "b": [5.0, 1e3, 2.0, 2.0, 7.0, 1.0],
+            "c": [np.zeros(2)] * 6,
+        }
+    )
+    drawn = explanation.plot(
+        "crps", kind="beeswarm", color_by="value", X=X, order=["a", "b", "c"]
+    )
+    plt.close(drawn.figure)
+    (swarm,) = _gid(drawn.axes[0], "swarm")
+    faces = swarm.get_facecolors().reshape(6, 3, 4)
+    rank = _interp_style.RANK
+    np.testing.assert_allclose(faces[:, 0], rank(X["a"].to_numpy(float)))
+    # Dense ranks: 1, 2, 2, 5, 7, 1000 -> 0, 1/4, ..., 1, ties together.
+    places = np.array([2, 4, 1, 1, 3, 0]) / 4
+    np.testing.assert_allclose(faces[:, 1], rank(places))
+    neutral = colors.to_rgba(_interp_style.NEUTRAL)
+    np.testing.assert_allclose(faces[:, 2], np.tile(neutral, (6, 1)))
+    assert "ranked within the explained rows" in drawn.caption
+    array = explanation.plot(
+        "crps", kind="beeswarm", color_by="value", X=X.to_numpy()
+    )
+    plt.close(array.figure)
+    assert "ranked within" in array.caption
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"color_by": "value", "kind": "beeswarm"}, "needs X"),
+        (
+            {"color_by": "value", "X": np.zeros((40, 3)), "kind": "violin"},
+            "kind",
+        ),
+        ({"color_by": "value", "X": np.zeros((40, 3))}, "kind"),
+        (
+            {"color_by": "value", "X": np.zeros((39, 3)), "kind": "beeswarm"},
+            "40",
+        ),
+        ({"color_by": "rank", "kind": "beeswarm"}, "color_by must"),
+        ({"X": np.zeros((40, 3))}, "color_by='value'"),
+        ({"kind": "violin", "uncertainty": "bootstrap"}, "kind='violin'"),
+        ({"kind": "beeswarm", "example": 3}, "highlight=3"),
+        ({"highlight": 40}, "highlight must be a row of the 40"),
+        ({"highlight": -1}, "highlight must"),
+        ({"highlight": True}, "highlight must"),
+        ({"highlight": 1, "example": 1}, "not both"),
+    ],
+)
+def test_plot_refuses_what_its_kind_cannot_draw(options, match):
+    with pytest.raises(ValueError, match=match):
+        _explanation().plot(**options)
+
+
+@pytest.mark.parametrize("kind", ["bar", "violin", "beeswarm"])
+@pytest.mark.parametrize("signed", [True, False])
+def test_highlight_marks_one_rows_own_attribution_in_every_panel(kind, signed):
+    explanation = _opened_explanation()
+    drawn = explanation.plot(kind=kind, highlight=7, signed=signed)
+    plt.close(drawn.figure)
+    top = [
+        explanation.columns.feature_names.index(name)
+        for name in drawn.importance.index
+    ]
+    rows = [(ax, explanation.columns, top) for ax in drawn.axes]
+    rows += [(ax, explanation, None) for ax in drawn.rows["emb"]]
+    for k, (ax, source, index) in enumerate(rows):
+        own = source.values[k % 2, 7]
+        if index is None:
+            # The embedding's dimensions, by the first metric's importance.
+            mean = explanation.importance(signed=signed)["crps"].to_numpy()
+            index = 10 + np.argsort(-np.abs(mean[10:]), kind="stable")
+        own = own[index] if signed else np.abs(own[index])
+        if kind == "bar":
+            outlined = [
+                one for one in ax.patches if one.get_gid() == "highlight"
+            ]
+            bars = sorted(outlined, key=lambda bar: -bar.get_y())
+            np.testing.assert_allclose([bar.get_width() for bar in bars], own)
+        else:
+            (ring,) = _gid(ax, "highlight")
+            np.testing.assert_allclose(ring.get_offsets()[:, 0], own)
+    for ax in drawn.rows["img"]:
+        assert not _gid(ax, "highlight")
+    assert "explained row 7's own" in drawn.caption
+
+
+def test_a_swarms_dots_do_not_overlap_until_they_fill_their_band():
+    x = np.random.default_rng(3).normal(scale=5.0, size=200)
+    x[:50] = 0.0
+    offsets = attribution._swarm(x, 1.0, band=np.inf)
+    gaps = np.hypot(x[:, None] - x, offsets[:, None] - offsets)
+    np.fill_diagonal(gaps, np.inf)
+    assert gaps.min() >= 1.0 - 1e-9
+    squeezed = attribution._swarm(x, 1.0, band=3.0)
+    assert np.abs(squeezed).max() == pytest.approx(3.0)

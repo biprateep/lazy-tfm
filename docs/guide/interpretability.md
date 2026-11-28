@@ -84,6 +84,27 @@ drawn.importance   # the numbers drawn, as importance() gives them
 drawn.caption      # "... the 16–84% bootstrap interval over the 40 ..."
 ```
 
+`kind="violin"` and `kind="beeswarm"` draw the explained rows themselves,
+in the same panels and the same order, ranked by the same mean. A violin is
+a Gaussian kernel density of a feature's attributions over the rows, with
+Scott's bandwidth $h = \hat\sigma n^{-1/5}$, drawn over their range, with a
+thick bar from their 25th to 75th percentile and the mean as a white dot.
+On a symlog axis the density is estimated in the axis's coordinates,
+$\hat f(t) = \frac{1}{nh}\sum_i \phi\big((t - T(a_i))/h\big)$ with $T$ the
+axis's transform and $a_i$ row $i$'s attribution, so its shape is true to
+the axis. A beeswarm draws one dot per row, spread across the feature's row
+without overlap, and squeezed together when the dots would spill out of
+it. `color_by="value"` with `X=` the explained rows colours each dot by the
+rank of its row's value of the feature among the explained rows, ties
+sharing a rank, so a binary or a skewed column spans the colour map;
+columns of items, groups and mixed columns are grey. `highlight=12` marks
+explained row 12 in every kind, as a hollow bar, a ring or a ringed dot.
+Error bars and `example=` apply to bars only:
+
+```python
+drawn = explanation.plot("crps", kind="beeswarm", color_by="value", X=X_test)
+```
+
 `table` takes a metric's name, and the first metric by default.
 
 ## Removing a feature
