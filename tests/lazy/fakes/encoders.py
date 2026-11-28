@@ -157,13 +157,20 @@ class ImageModel(Network):
 
     It reads the pixels that lazy prepares, shape (n, 3, height, width),
     and weighs each by a ramp down the rows and across the columns, so
-    that a turned image gives another embedding.
+    that a turned image gives another embedding. It records the shape and
+    the settings of each pass in ``calls``.
     """
 
-    def __call__(self, pixel_values):
+    def __init__(self, width):
+        super().__init__(width)
+        self.calls = []
+
+    def __call__(self, pixel_values, **settings):
         import torch  # noqa: PLC0415
 
         assert pixel_values.dtype == torch.float32
+        assert settings in ({}, {"interpolate_pos_encoding": True})
+        self.calls.append((tuple(pixel_values.shape), settings))
         height, width = pixel_values.shape[2:]
         ramp = (
             torch.linspace(1, 2, height)[:, None]

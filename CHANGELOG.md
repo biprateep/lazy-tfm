@@ -9,6 +9,13 @@ change the API.
 
 ### Added
 
+- `framing=` on `lazy.image.Pretrained`: how an image fills the network's
+  square input. `"crop"`, the default, is the network's own preprocessing,
+  with unchanged embeddings and cache. `"pad"` resizes the longer side to
+  the square and pads the rest with the mean colour; `"native"` keeps the
+  aspect ratio and runs the network at the image's own shape, with its
+  position embeddings interpolated. Both keep every pixel, and a gradient
+  reaches each of them.
 - `lazy.interp.stages(model)`: the stages at which `explain` can attribute,
   which `at=` now names for every method of `explain`, and for
   `explain_context(method="gradient")`. They are `"input"`, the name of
