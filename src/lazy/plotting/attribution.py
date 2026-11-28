@@ -66,9 +66,8 @@ _ROW_HEIGHT = 1.7
 # The bounds, in inches, of the height of a row of image heat maps, which
 # otherwise follows the image's aspect ratio.
 _IMAGE_HEIGHT = (1.7, 3.6)
-# The share of an embedding's dimensions whose share of the total the
-# caption of its curve quotes.
-_TOP_SHARE = 0.1
+# The embedding dimensions that a row draws, those of largest importance.
+_TOP_DIMENSIONS = 10
 # The levels of features drawn in their native form, and what a row of each
 # is "by".
 _UNITS = {
@@ -424,6 +423,11 @@ def _draw_rows(
         shape = _shape(level, mine.index, source)
         shapes.append(shape)
         unit = "pixel" if shape == "image" and level == "element" else None
+        # One order of an embedding's dimensions for every panel, by the
+        # first metric, as the top row orders its features.
+        ranked = np.argsort(
+            -np.abs(mine[chosen[0].name].to_numpy()), kind="stable"
+        )
         for k, (one, axis) in enumerate(zip(chosen, rows[source], strict=True)):
             values = mine[one.name].to_numpy()
             if shape == "image":
@@ -439,7 +443,7 @@ def _draw_rows(
             elif shape == "series":
                 _series(axis, mine.index, values, source, one)
             elif shape == "embedding":
-                _embedding(axis, values, one)
+                _embedding(axis, values, ranked, one, labelled=k == 0)
             else:
                 _components(axis, values, one)
             # The row's label stands on the left of its first panel, as the
@@ -619,46 +623,52 @@ def _components(
 
 
 def _embedding(
-    ax: mpl_axes.Axes, values: npt.NDArray[np.float64], metric: interp.Metric
+    ax: mpl_axes.Axes,
+    values: npt.NDArray[np.float64],
+    ranked: npt.NDArray[np.intp],
+    metric: interp.Metric,
+    *,
+    labelled: bool,
 ) -> None:
-    """Draws every dimension of an embedding as a bar, sorted by value.
+    """Draws an embedding's dimensions of largest importance as bars.
 
-    Bars run from the largest importance to the smallest, so a signed
-    panel shows the dimensions that help on the left and those that hurt
-    on the right, and the curve of the bars shows how concentrated the
-    importance is. A label gives the share of the total absolute importance
-    that the top :data:`_TOP_SHARE` of the dimensions carry.
+    Like the top row: horizontal bars of the first :data:`_TOP_DIMENSIONS`
+    of ``ranked``, the first on top, each labelled by its index in the
+    embedding. A note gives the share of the total absolute importance
+    that they carry.
 
     Args:
         ax: The axes to draw into.
-        values: The importances of the embedding's columns, shape
+        values: The importances of the embedding's columns, in order, shape
+            (n_dimensions,).
+        ranked: The dimensions in the order to draw them, shape
             (n_dimensions,).
         metric: The metric of this panel.
+        labelled: Whether to label the dimensions, on the first panel.
     """
-    ordered = np.sort(values)[::-1]
-    ax.bar(
-        np.arange(len(ordered)),
-        ordered,
-        width=1.0,
+    top = ranked[:_TOP_DIMENSIONS]
+    positions = np.arange(len(top))[::-1]
+    ax.barh(
+        positions,
+        values[top],
+        height=_BAR_HEIGHT,
         color=_interp_style.METRIC_COLORS[metric.name],
         linewidth=0,
     )
-    ax.set_xlim(-0.5, len(ordered) - 0.5)
-    sizes = np.sort(np.abs(values))[::-1]
-    total = sizes.sum()
-    n_top = max(1, round(_TOP_SHARE * len(sizes)))
-    share = sizes[:n_top].sum() / total if total > 0 else 0.0
-    ax.text(
-        0.98,
-        0.95,
-        f"top {_TOP_SHARE:.0%} of dimensions: {share:.0%} of the total",
-        transform=ax.transAxes,
-        ha="right",
-        va="top",
-        fontsize="x-small",
+    ax.axvline(0.0, color=_interp_style.BASELINE, lw=0.8, zorder=2.5)
+    ax.set_yticks(positions, [f"dim {k}" for k in top] if labelled else [])
+    _quiet_axes(ax)
+    ax.tick_params(axis="y", labelsize="small")
+    ax.tick_params(axis="x", labelsize="small")
+    ax.xaxis.set_major_locator(ticker.MaxNLocator(nbins=4))
+    total = np.abs(values).sum()
+    share = np.abs(values[top]).sum() / total if total > 0 else 0.0
+    ax.set_xlabel(
+        f"{metric.units}; top {len(top)} of {len(values)}:"
+        f" {share:.0%} of total",
         color=_interp_style.INK_SECONDARY,
+        fontsize="small",
     )
-    _quiet_columns(ax, f"the {len(ordered)} dimensions, sorted by value")
 
 
 def _quiet_columns(ax: mpl_axes.Axes, label: str) -> None:
@@ -802,7 +812,10 @@ def _row_height(
         )
         if one == source
     ]
-    if _shape(level, names, source) != "image":
+    shape = _shape(level, names, source)
+    if shape == "embedding":
+        return 0.7 + 0.2 * min(len(names), _TOP_DIMENSIONS)
+    if shape != "image":
         return _ROW_HEIGHT
     bounds = [_bounds(name, source) for name in names]
     rows, columns = (max(one[axis][1] for one in bounds) for axis in (0, 1))
@@ -1032,8 +1045,9 @@ def _rows_caption(
             " reduced columns, in the Tabularizer's order."
         ),
         "embedding": (
-            f" Sorted bars: every embedding dimension's {kind}, from the"
-            " largest to the smallest."
+            f" Bars by dimension: an embedding's {_TOP_DIMENSIONS} dimensions"
+            f" of largest {kind} in size by the first metric, in one order;"
+            " each axis gives the share of the total they carry."
         ),
     }
     caption = " Lower rows: one expanded column each, over the same rows."
