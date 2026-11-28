@@ -453,8 +453,6 @@ def _draw_rows(
                 )
                 by = unit or _UNITS.get(level, level)
                 label = f"{source}{row}\nby {by}"
-                if shape == "embedding":
-                    label += "\n(share of total)"
             axis.set_ylabel(label, color=_interp_style.INK, fontsize="small")
     return shapes
 
@@ -623,12 +621,13 @@ def _components(
 def _embedding(
     ax: mpl_axes.Axes, values: npt.NDArray[np.float64], metric: interp.Metric
 ) -> None:
-    """Draws how an embedding's importance spreads over its dimensions.
+    """Draws every dimension of an embedding as a bar, sorted by value.
 
-    The curve is the share of the total absolute importance that the
-    largest dimensions carry, against the share of the dimensions; the
-    diagonal is an even spread. A label gives the share of the top
-    :data:`_TOP_SHARE` of the dimensions.
+    Bars run from the largest importance to the smallest, so a signed
+    panel shows the dimensions that help on the left and those that hurt
+    on the right, and the curve of the bars shows how concentrated the
+    importance is. A label gives the share of the total absolute importance
+    that the top :data:`_TOP_SHARE` of the dimensions carry.
 
     Args:
         ax: The axes to draw into.
@@ -636,31 +635,30 @@ def _embedding(
             (n_dimensions,).
         metric: The metric of this panel.
     """
+    ordered = np.sort(values)[::-1]
+    ax.bar(
+        np.arange(len(ordered)),
+        ordered,
+        width=1.0,
+        color=_interp_style.METRIC_COLORS[metric.name],
+        linewidth=0,
+    )
+    ax.set_xlim(-0.5, len(ordered) - 0.5)
     sizes = np.sort(np.abs(values))[::-1]
     total = sizes.sum()
-    share = np.cumsum(sizes) / total if total > 0 else np.zeros(len(sizes))
-    fraction = np.arange(len(sizes) + 1) / max(len(sizes), 1)
-    curve = np.concatenate([[0.0], share])
-    ax.plot(
-        [0, 1], [0, 1], color=_interp_style.BASELINE, lw=0.8, ls=(0, (3, 2))
-    )
-    ax.plot(
-        fraction, curve, color=_interp_style.METRIC_COLORS[metric.name], lw=1.6
-    )
-    top = float(np.interp(_TOP_SHARE, fraction, curve))
-    ax.annotate(
-        f"top {_TOP_SHARE:.0%}: {top:.0%}",
-        (_TOP_SHARE, top),
-        xytext=(6, -2),
-        textcoords="offset points",
+    n_top = max(1, round(_TOP_SHARE * len(sizes)))
+    share = sizes[:n_top].sum() / total if total > 0 else 0.0
+    ax.text(
+        0.98,
+        0.95,
+        f"top {_TOP_SHARE:.0%} of dimensions: {share:.0%} of the total",
+        transform=ax.transAxes,
+        ha="right",
         va="top",
         fontsize="x-small",
         color=_interp_style.INK_SECONDARY,
     )
-    ax.set(xlim=(0, 1), ylim=(0, 1.02))
-    ax.xaxis.set_major_formatter(ticker.PercentFormatter(1.0, decimals=0))
-    ax.yaxis.set_major_formatter(ticker.PercentFormatter(1.0, decimals=0))
-    _quiet_columns(ax, f"share of the {len(sizes)} dimensions, largest first")
+    _quiet_columns(ax, f"the {len(ordered)} dimensions, sorted by value")
 
 
 def _quiet_columns(ax: mpl_axes.Axes, label: str) -> None:
@@ -1033,10 +1031,8 @@ def _rows_caption(
             " reduced columns, in the Tabularizer's order."
         ),
         "embedding": (
-            " Curves by dimension: the share of an embedding's total"
-            f" {kind} in size that its largest dimensions carry, against"
-            " the share of its dimensions; the dashed diagonal is an even"
-            " spread."
+            f" Sorted bars: every embedding dimension's {kind}, from the"
+            " largest to the smallest."
         ),
     }
     caption = " Lower rows: one expanded column each, over the same rows."
