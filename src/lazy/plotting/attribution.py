@@ -324,8 +324,13 @@ def plot_importance(
         label = _METHOD_LABELS.get(frame.attrs["method"], frame.attrs["method"])
         kind = "attribution" if signed else "absolute attribution"
         levels = [*frame.attrs["levels"], *(level for _, level in opened)]
+        pooled = (
+            ""
+            if explanation.n_members is None
+            else f" (ensemble of {explanation.n_members})"
+        )
         figure.suptitle(
-            f"{label} at {stage}{_level(levels)}: "
+            f"{label} at {stage}{_level(levels)}{pooled}: "
             + (f"mean {kind}" if example is None else f"{kind}, row {example}"),
             color=_interp_style.INK,
             x=0.0,
@@ -343,7 +348,7 @@ def plot_importance(
     ]
     for axis in axes[1:]:
         axis.tick_params(axis="y", labelleft=False)
-    shapes = _draw_rows(
+    shapes, cropped = _draw_rows(
         explanation,
         opened,
         rows,
@@ -355,7 +360,9 @@ def plot_importance(
         patches=patches,
     )
     caption = _caption(frame.attrs, hidden, any(logs))
-    caption += _rows_caption(shapes, signed, uncertainty is not None, example)
+    caption += _rows_caption(
+        shapes, signed, uncertainty is not None, example, cropped
+    )
     return ImportancePlot(axes[0].figure, tuple(axes), frame, caption, rows)
 
 
@@ -553,7 +560,7 @@ def _draw_rows(
     example: int | None,
     most: Mapping[str, int | None],
     patches: Mapping[str, pd.DataFrame],
-) -> list[str]:
+) -> tuple[list[str], bool]:
     """Draws each opened column's features, a row a column.
 
     Args:
@@ -570,18 +577,21 @@ def _draw_rows(
             ``patch`` sums, which their rows draw.
 
     Returns:
-        What each row draws: ``"image"``, ``"series"``, ``"embedding"`` or
-        ``"component"``, from the top.
+        A tuple (shapes, cropped): what each row draws, ``"image"``,
+        ``"series"``, ``"embedding"`` or ``"component"``, from the top;
+        and whether a heat map has a border of no attribution, as
+        :func:`_heat` returns it.
 
     Raises:
         ValueError: If ``example`` is not a row of ``items``, or its item
             does not fit the pixels.
     """
     if not opened:
-        return []
+        return [], False
     frame = explanation.importance([one.name for one in chosen], signed=signed)
     sources = np.array(_sources(explanation))
     shapes = []
+    cropped = False
     for source, level in opened:
         mine = (
             patches[source]
@@ -611,7 +621,7 @@ def _draw_rows(
                             f" of {len(items[source])}: {example=}"
                         )
                     item = np.asarray(items[source][example])
-                _heat(axis, names, values, source, signed, item)
+                cropped |= _heat(axis, names, values, source, signed, item)
             elif shape == "series":
                 _series(axis, names, values, source, one)
             else:
@@ -636,7 +646,7 @@ def _draw_rows(
                 by = unit or _UNITS.get(level, level)
                 label = f"{source}{row}\nby {by}"
             axis.set_ylabel(label, color=_interp_style.INK, fontsize="small")
-    return shapes
+    return shapes, cropped
 
 
 def _shape(level: str, names: Sequence[str], source: str) -> str:
@@ -682,7 +692,7 @@ def _heat(
     source: str,
     signed: bool,
     item: npt.NDArray[typing.Any] | None,
-) -> None:
+) -> bool:
     """Draws the importances of an image's elements, or patches, as a map.
 
     The axes after the first two are summed, such as an image's channels.
@@ -695,6 +705,11 @@ def _heat(
         source: Their source column.
         signed: Whether the importances are signed.
         item: The item to draw under the map, or ``None``.
+
+    Returns:
+        Whether the map, not all zero, has a first or last row or column
+        of exactly zero: pixels that, as outside a pretrained encoder's
+        crop, never reach the network.
 
     Raises:
         ValueError: If ``item`` does not fit the pixels.
@@ -747,6 +762,8 @@ def _heat(
     bar.ax.tick_params(
         labelsize="x-small", length=2, labelcolor=_interp_style.INK_SECONDARY
     )
+    edges = (pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1])
+    return bool(pixels.any()) and any(not edge.any() for edge in edges)
 
 
 def _series(
@@ -1205,6 +1222,7 @@ def _rows_caption(
     signed: bool,
     uncertain: bool,
     example: int | None,
+    cropped: bool,
 ) -> str:
     """What the rows below the top row draw, a sentence a kind of row.
 
@@ -1213,6 +1231,7 @@ def _rows_caption(
         signed: Whether the importances are signed.
         uncertain: Whether the top row has error bars.
         example: ``example`` of :func:`plot_importance`.
+        cropped: Whether a heat map has a border of no attribution.
 
     Returns:
         The sentences, each after a space; empty with no rows.
@@ -1252,6 +1271,8 @@ def _rows_caption(
     }
     caption = " Lower rows: one expanded column each, over the same rows."
     caption += "".join(sentences[one] for one in dict.fromkeys(shapes))
+    if cropped:
+        caption += " Pixels outside the network's crop get no attribution."
     if uncertain:
         caption += " Error bars apply to the top row only."
     return caption

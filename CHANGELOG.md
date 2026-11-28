@@ -49,6 +49,12 @@ change the API.
   series, bars by reduced column, or an embedding's 20 largest dimensions
   with the cumulative share of the top `k`. `items=` lays the mean image
   under its heat map. `ImportancePlot.rows` holds the rows' axes.
+- `Explanation.n_members`: the number of members of a `LazyEnsembleModel`
+  that `explain` explained, `None` for any other model. The title of
+  `plot_importance` then names the ensemble, as `(ensemble of 2)`. When a
+  heat map has a first or last row or column of exactly zero attribution,
+  as the pixels outside a pretrained encoder's crop have, its caption says
+  that they get none.
 - `lazy.interp.groups_by_modality(model, X)`: the source columns of each
   modality, `"tabular"` and each encoder's, such as `"image"`, as
   `explain`'s `groups`.
@@ -396,9 +402,14 @@ change the API.
   the same ranking as the embeddings' and keep at least one column if
   there is room. A list of `weights` takes one more entry, last, for the
   table. A column of the table that is not numeric is refused at `fit`;
-  a transformer given as `remainder` encodes it. Sources with no more than
+  a transformer given as `remainder` encodes it. A column of items named
+  `"table"` is refused at `fit` beside a table, whose names it would
+  take. Sources with no more than
   `n_columns` columns between them, or `n_columns=None`, still pass
   unchanged. This changes the Tabularizer's output for both reducers.
+  `explain` with `exact=True` refits a Tabularizer that a coalition
+  leaves with no column of items as it would fit one with items: the
+  table is reduced to `n_columns`, not passed on whole.
 - `plot_importance` draws its text in matplotlib's sans-serif font at its
   default sizes, whether or not `plotting.use_style()` set the serif paper
   fonts, so its figures look the same either way.

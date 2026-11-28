@@ -160,9 +160,9 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     on the columns of items that it gets, each of ``embedded`` read by an
     encoder that passes the embedding's columns on as they are, and keeps
     the weights of those columns and of the table if ``weights`` is a
-    list. With no column of items, the other columns go on as
-    ``remainder`` leaves them, and a column of standard normal noise
-    stands in if none is left.
+    list. With no column of items, the table is reduced as the
+    Tabularizer reduces it, and a column of standard normal noise stands
+    in if there is no table.
 
     A trained reducer is trained through the model as the Tabularizer's
     is (``trains_through_model``).
@@ -172,8 +172,7 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         embedded: Each column of items given as its embedding -> the
             embedding's columns, ``<column>__<name>``, in order.
         tabularizer_: The fitted Tabularizer, or ``None`` with no column of
-            items.
-        remainder_: With no column of items, the fitted ``remainder``.
+            items and no table.
     """
 
     def __init__(
@@ -214,6 +213,7 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Returns:
             The fitted Tabularizer's table of ``X``.
         """
+        del y  # Unused: a Tabularizer is fitted without the target.
         frame, present = self._packed(X)
         if self.trains_through_model:
             # For _fit_through, whose Tabularizer then encodes nothing.
@@ -227,15 +227,13 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             if name in frame.columns
         }
         self._rng = np.random.default_rng(0)
-        if not columns:
+        remainder = self.tabularizer.remainder
+        if not columns and (
+            frame.shape[1] == 0
+            or (isinstance(remainder, str) and remainder == "drop")
+        ):
             self.tabularizer_ = None
-            remainder = self.tabularizer.remainder
-            self.remainder_ = (
-                remainder
-                if isinstance(remainder, str)
-                else sklearn_base.clone(remainder).fit(frame)
-            )
-            return self._kept(frame)
+            return self._noise(frame)
         weights = self.tabularizer.weights
         if not (weights is None or isinstance(weights, str)):
             # The columns' weights that are given, then the table's.
@@ -250,7 +248,8 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self.tabularizer_ = sklearn_base.clone(self.tabularizer).set_params(
             columns=columns, weights=weights
         )
-        return self.tabularizer_.fit_transform(frame, y)
+        # The Tabularizer's own fit, which takes no column of items too.
+        return self.tabularizer_._fit_table(frame)  # noqa: SLF001 - its fit.
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
         """The fitted Tabularizer's table of some rows.
@@ -264,7 +263,7 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         validation.check_is_fitted(self, "tabularizer_")
         frame, _ = self._packed(X)
         if self.tabularizer_ is None:
-            return self._kept(frame)
+            return self._noise(frame)
         return self.tabularizer_.transform(frame)
 
     def _fit_through(  # noqa: GS030 - scikit-learn's X, y.
@@ -319,18 +318,8 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             )
         return frame, present
 
-    def _kept(self, frame: pd.DataFrame) -> pd.DataFrame:
-        """The columns as ``remainder_`` leaves them, or a column of noise."""
-        if isinstance(self.remainder_, str):
-            kept = (
-                frame if self.remainder_ == "passthrough" else frame.iloc[:, :0]
-            )
-        else:
-            kept = pd.DataFrame(
-                np.asarray(self.remainder_.transform(frame)), index=frame.index
-            )
-        if kept.shape[1]:
-            return kept
+    def _noise(self, frame: pd.DataFrame) -> pd.DataFrame:
+        """A column of standard normal noise, for a table of no column."""
         return pd.DataFrame(
             {"noise": self._rng.standard_normal(len(frame))}, index=frame.index
         )

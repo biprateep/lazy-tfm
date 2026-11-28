@@ -374,6 +374,14 @@ def test_any_column_name_works_and_names_its_output(table, name):
     assert names[-1] == "remainder__number"
 
 
+def test_a_column_of_items_named_table_beside_a_table_is_refused(table):
+    renamed = table[["number", "curve"]].rename(columns={"curve": "table"})
+    tab = lazy.Tabularizer({"table": "time_statistics"}, n_columns=2)
+    with pytest.raises(ValueError, match="'table'"):
+        tab.fit(renamed)
+    tab.set_params(remainder="drop").fit(renamed)
+
+
 def test_an_integer_label_of_a_dataframe_is_a_label_not_a_position(table):
     labelled = table[["notes", "curve"]].set_axis([1, 0], axis=1)
     tab = lazy.Tabularizer(

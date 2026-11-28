@@ -84,11 +84,24 @@ text too. `list_datasets()` lists them with the others: MulTaBench's tier
 the paths of the extracted image files, which {mod}`lazy.image` reads, and
 {attr}`Dataset.modalities <lazy.datasets.Dataset.modalities>` names each
 column of text or images, as MulTaBench types them. That map goes straight
-to {class}`lazy.Tabularizer`:
+to {class}`lazy.Tabularizer`. Its other columns must be numeric, so its
+`remainder` codes the categories and booleans as integers:
 
 ```python
+import numpy as np
+from sklearn import compose, preprocessing
+
 train, test = datasets.load_dataset("multabench_khaadi_clothes", split=True)
-model = lazy.make_pipeline(lazy.Tabularizer(train.modalities), lazy.LazyModel())
+codes = preprocessing.OrdinalEncoder(
+    handle_unknown="use_encoded_value", unknown_value=np.nan
+)
+remainder = compose.make_column_transformer(
+    (codes, compose.make_column_selector(dtype_exclude="number")),
+    remainder="passthrough",
+)
+model = lazy.make_pipeline(
+    lazy.Tabularizer(train.modalities, remainder=remainder), lazy.LazyModel()
+)
 model.fit(train.X, train.y)
 model.score(test.X, test.y)
 ```

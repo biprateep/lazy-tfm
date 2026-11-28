@@ -8,7 +8,8 @@ scores it on the fold's test rows:
 * ``tabular``: the columns of numbers, categories and dates; the columns of
   text, images and time series are dropped;
 * ``classical``: those columns too, each item column encoded by the
-  classical encoder of its modality and reduced by :class:`lazy.Tabularizer`;
+  classical encoder of its modality and reduced by :class:`lazy.Tabularizer`,
+  with the categories and booleans coded as integers by its ``remainder``;
 * ``pretrained``: the same with each modality's pretrained encoder.
 
 The datasets are MulTaBench's 40 regression tables and PLAsTiCC's Deep
@@ -40,6 +41,8 @@ from typing import Any
 import _common
 import numpy as np
 import pandas as pd
+from sklearn import compose
+from sklearn import preprocessing
 
 import lazy
 from lazy import _multabench
@@ -123,7 +126,18 @@ def _model(
         if arm == "classical"
         else modalities
     )
-    tabularizer = lazy.Tabularizer(columns, n_columns=args.n_columns)
+    # The Tabularizer's table must be numeric: categories and booleans
+    # become integer codes, and a category unseen in training is missing.
+    codes = preprocessing.OrdinalEncoder(
+        handle_unknown="use_encoded_value", unknown_value=np.nan
+    )
+    remainder = compose.make_column_transformer(
+        (codes, compose.make_column_selector(dtype_exclude="number")),
+        remainder="passthrough",
+    )
+    tabularizer = lazy.Tabularizer(
+        columns, n_columns=args.n_columns, remainder=remainder
+    )
     return lazy.make_pipeline(tabularizer, model)
 
 
