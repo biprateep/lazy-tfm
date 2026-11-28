@@ -593,15 +593,16 @@ class TestGradients:
         explanation = _explain(
             model, films, method, at="tabularizer", **options
         )
+        # The network reads the tabular columns too, so they are mixed.
         assert explanation.feature_names == (
             "poster__z0",
             "tagline__z0",
             "views__z0",
-            "year",
-            "runtime",
+            "remainder__year",
+            "remainder__runtime",
         )
-        assert explanation.levels == ("component",) * 3 + ("column",) * 2
-        with pytest.raises(ValueError, match="mix every column of items"):
+        assert explanation.levels == ("mixed",) * 5
+        with pytest.raises(ValueError, match="mix every input column"):
             _explain(
                 model,
                 films,

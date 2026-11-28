@@ -38,34 +38,40 @@ it starts, which is PCA.
 
 Let $z$ be the standardized embeddings of a row, side by side, and $h = W z -
 c$ the components that the Tabularizer keeps ({doc}`encoders` defines them).
-Let $m$ be the row's mask: one entry per column of items, 1 if the row has
-that item and 0 if it is missing. The network gives $k$ new columns
-(`n_columns`):
+Let $t$ be the row's tabular columns, those that `remainder` gives,
+standardized with the mean and standard deviation of the context's finite
+values (`remainder_mean_` and `remainder_scale_`), and $\tilde t$ the same
+with a missing value set to 0, the mean. Let $m$ be the row's mask: one entry
+per column of items, 1 if the row has that item and 0 if it is missing. The
+network reads $x = [z, \tilde t, m]$ and gives every column the model reads,
+$k$ components (`n_columns`) and then the $r$ tabular columns:
 
 $$
-f(z, m) = h + B \tanh\bigl(A\,[h, m] + a\bigr) + b,
+f(z, t, m) = [h, t] + B \tanh\bigl(A\,x + a\bigr) + b,
 $$
 
 where $A$, $a$, $B$ and $b$ are the weights of a multilayer perceptron (MLP)
-with one hidden layer of `hidden` units, added to $h$ as a residual. The
-model reads $f$, then the columns that pass through the Tabularizer,
-unchanged.
+with one hidden layer of `hidden` units, added to $[h, t]$ as a residual. The
+tabular columns keep their names, `remainder__<column>`, and must be
+numeric.
 
 Each row of $W$ is zero outside one embedding, at step 0 and through
-training. So each new column still belongs to one column of items. Where a
-row's item is missing, its entries of $h$ are 0 inside the network, the mask
-says so, and its own new columns are `NaN` for the model, as without a
-network.
+training. Where a row's item is missing, its entries of $z$ and $h$ are 0
+inside the network, the mask says so, and its own components are `NaN` for
+the model, as without a network. A missing tabular value stays `NaN` in its
+own output column.
 
 At step 0, $W$ holds the principal components kept, and $B$ and $b$ are zero,
-so that $f = h$. $A$ and $a$ are drawn uniformly within $1 / \sqrt{k + K}$ of
-zero, for $K$ columns of items. The standardization stays as fitted.
+so that $f = [h, t]$: PCA beside the standardized tabular columns, a rescaling
+of each tabular column. $A$ and $a$ are drawn uniformly within
+$1 / \sqrt{d + r + K}$ of zero, for $d$ embedding columns and $K$ columns of
+items. The standardizations stay as fitted.
 
 `AdaptiveReducer(network=module)`, or a `torch.nn.Module` given as `reducer`,
-trains that module in place of the network above. It maps $[z, m]$, of shape
-(rows, $p + K$), to the columns the model reads, and it starts as it is given.
-A copy of the module is trained, and the one given is left as it is. Its
-columns mix the embeddings, so they are `NaN` only in a row with no item.
+trains that module in place of the network above. It maps $x$, of shape
+(rows, $d + r + K$), to every column the model reads, named `embedding__z0`
+onwards, and it starts as it is given. A copy of the module is trained, and
+the one given is left as it is.
 
 ## Training
 
@@ -113,8 +119,8 @@ each step, and `best_step_` the step kept.
   as `"quantile"`: its fitted parameters would not follow the columns that the
   network changes at each step. `transforms=("none",)` and
   `outlier_threshold=None` qualify.
-- The columns that pass through the Tabularizer must be numeric, and no value
-  of them may be missing. An item may be missing.
+- The tabular columns must be numeric, and for training no value of them may
+  be missing. An item may be missing.
 - A query whose target falls outside the model's buckets has an infinite NLL.
   A step whose validation NLL is infinite is never kept.
 - The model's own limits hold for the new columns too. TabPFN, for example,

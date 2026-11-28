@@ -231,16 +231,27 @@ def mixed_sources(steps: Sequence[Any], columns: Sequence[str]) -> set[str]:
         columns: The names of the input's columns.
 
     Returns:
-        The sources of the columns of items of each ``Tabularizer`` whose
-        reduced columns mix them (``mixes_columns``).
+        The sources of the input columns of each ``Tabularizer`` whose
+        reduced columns mix them (``mixes_columns``): its columns of
+        items, and the tabular columns, unless ``remainder`` drops them.
     """
     mixed = set()
     for index, step in enumerate(steps):
         if isinstance(step, tabularizer_lib.Tabularizer) and step.mixes_columns:
             by_name = _sources(describe(steps[:index], columns))
-            for column in step.encoders_:
-                known = by_name.get(str(column))
-                mixed.add(known.source if known else str(column))
+            read = [str(column) for column in step.encoders_]
+            if not (
+                isinstance(step.remainder_, str) and step.remainder_ == "drop"
+            ):
+                names = getattr(
+                    step, "feature_names_in_", range(step.n_features_in_)
+                )
+                read.extend(
+                    str(name) for name in names if str(name) not in read
+                )
+            for column in read:
+                known = by_name.get(column)
+                mixed.add(known.source if known else column)
     return mixed
 
 
@@ -309,10 +320,11 @@ def _through_tabularizer(
 
     A column named ``<column>__<name>`` comes from the column of items
     ``column``: a reduced column of it, ``"components"``, or, from an
-    adaptive reducer, whose network reads every embedding, ``"mixed"``. A
-    module's ``embedding__z<i>`` mixes every column, under the source
+    adaptive reducer, whose network reads every input column, ``"mixed"``.
+    A module's ``embedding__z<i>`` mixes every column, under the source
     ``"embedding"``. ``remainder__<name>`` is the input column ``name``
-    that it keeps, or a column of its own.
+    that it keeps, or a column of its own; ``"mixed"`` too from an
+    adaptive reducer.
 
     Args:
         tab: The fitted Tabularizer.
@@ -330,7 +342,11 @@ def _through_tabularizer(
             kept = name.removeprefix("remainder__")
             known = by_name.get(kept)
             found.append(
-                Described(name, known.source if known else kept, "column")
+                Described(
+                    name,
+                    known.source if known else kept,
+                    "mixed" if tab.mixes_columns else "column",
+                )
             )
             continue
         owner = _owner(tab, name)
@@ -553,7 +569,7 @@ def _feature(
             raise ValueError(
                 f"expand[{one.source!r}]='column' cannot be given {where}:"
                 f" its reduced columns, such as {one.name!r}, mix every"
-                " column of items, as an adaptive reducer's do, so no"
+                " input column, as an adaptive reducer's do, so no"
                 " column is the source column's alone; attribute to them"
                 " (the default here), or at an earlier stage"
             )
