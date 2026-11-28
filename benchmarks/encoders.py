@@ -9,7 +9,9 @@ scores it on the fold's test rows:
   text, images and time series are dropped;
 * ``classical``: those columns too, each item column encoded by the
   classical encoder of its modality and reduced by :class:`lazy.Tabularizer`;
-* ``pretrained``: the same with each modality's pretrained encoder.
+* ``pretrained``: the same with each modality's pretrained encoder; for
+  images, the network of ``--image-model``, framing each image as
+  ``--image-framing`` says (``image.Pretrained``'s ``framing``).
 
 The datasets are MulTaBench's 40 regression tables and PLAsTiCC's Deep
 Drilling Field objects (``"plasticc_ddf"``), each split by MulTaBench's
@@ -44,6 +46,7 @@ import pandas as pd
 import lazy
 from lazy import _multabench
 from lazy import datasets
+from lazy import image
 
 DATASETS = (
     *(f"multabench_{name}" for name in sorted(_multabench.DATASETS)),
@@ -67,6 +70,8 @@ COLUMNS = (
     "arm",
     "backend",
     "version",
+    "image_model",
+    "image_framing",
     "n_train",
     "n_test",
     "crps",
@@ -118,11 +123,17 @@ def _model(
     model = lazy.LazyModel(args.backend, **params)
     if arm == "tabular":
         return model
-    columns = (
+    columns: dict[str, Any] = (
         {column: CLASSICAL[kind] for column, kind in modalities.items()}
         if arm == "classical"
-        else modalities
+        else dict(modalities)
     )
+    if arm == "pretrained":
+        for column, kind in modalities.items():
+            if kind == "image":
+                columns[column] = image.Pretrained(
+                    model=args.image_model, framing=args.image_framing
+                )
     tabularizer = lazy.Tabularizer(columns, n_columns=args.n_columns)
     return lazy.make_pipeline(tabularizer, model)
 
@@ -175,6 +186,17 @@ def main() -> None:
     parser.add_argument("--n-train", type=int, default=None)
     parser.add_argument("--n-test", type=int, default=None)
     parser.add_argument("--no-images", action="store_true")
+    parser.add_argument(
+        "--image-model",
+        default=image.Pretrained().model,
+        help="the pretrained image network of the pretrained arm",
+    )
+    parser.add_argument(
+        "--image-framing",
+        default="crop",
+        choices=("crop", "pad", "native"),
+        help="how the pretrained image network frames an image",
+    )
     parser.add_argument("--data-home", default=None)
     parser.add_argument("datasets", nargs="*", default=DATASETS)
     args = parser.parse_args()
@@ -182,6 +204,8 @@ def main() -> None:
     for name in args.datasets:
         base = {"dataset": name, "backend": args.backend}
         base["version"] = args.version
+        base["image_model"] = args.image_model
+        base["image_framing"] = args.image_framing
         try:
             X, y, modalities = _load(name, args.data_home, not args.no_images)
         except Exception as error:  # noqa: BLE001 - a benchmark records a failure and goes on.
