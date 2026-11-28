@@ -349,21 +349,40 @@ still predicts as before.
 
 ### Stages
 
-A *stage* is the output of one step of a pipeline. `at` names the step, and
-the features are then that step's output columns, named as the table it
-returns names them (`x0` onwards for a step that returns an array):
+A *stage* is a table whose columns can be the features. `at` names one, and
+`interp.stages(model)` lists those of a model, fitted or not:
+
+| Stage | Its columns |
+|---|---|
+| `"input"` | The raw input, `X` itself. Every model has it. |
+| a step's name, as `"scale"` | The output of that step of a {class}`~lazy.LazyPipeline`, the user's own steps included, named as the table it returns names them (`x0` onwards for a step that returns an array). A step of a pipeline at the end of a pipeline is `<pipeline>__<step>`. |
+| `"<step>['<column>']"`, as `"tabularizer['poster']"` | The input of a {class}`~lazy.Tabularizer`, with the embedding of that column of items, before any reduction, in place of the items: its columns are `<column>__<name>`, as `poster__image_pixels_y0x0c0`. The other columns stay as the Tabularizer takes them. |
+| the Tabularizer's own name, as `"tabularizer"` | The Tabularizer's output: the reduced embeddings, by the fixed or the trained reducer, and the columns it keeps. |
 
 ```python
-interp.explain(model, X_test, y_test, X_train, y_train, at="tabularizer")
+interp.stages(model)
+# ('input', "tabularizer['poster']", "tabularizer['tagline']", 'tabularizer')
+interp.explain(model, X_test, y_test, X_train, y_train, at="tabularizer['poster']")
 ```
 
-Every method takes `at`. A removal method runs the pipeline to the stage,
-removes or permutes the stage's columns, and runs the rest: Shapley values and
-`"loco"` refit the later steps and the model on the stage's columns, and
-`"permutation"` keeps them fitted. A gradient method takes the gradient in the
-stage's columns, so every later step needs a forward. Without `at`, a removal
+Every method takes every stage, and a name that is not a stage raises an
+error that lists the stages. A removal method runs the model to the stage,
+removes or permutes the stage's columns, and runs the rest: Shapley values
+and `"loco"` refit the later steps and the model on the stage's columns, and
+`"permutation"` keeps them fitted. At an embedding, the rest starts with the
+Tabularizer, which reduces the embedding's columns that are present, refitted
+for a removal method, or trained again through the model for a trained
+reducer. A Tabularizer that a coalition leaves without a column of items
+refits without it; with no column of items at all, the other columns go on as
+its `remainder` leaves them, and a column of noise stands in if none is left.
+
+A gradient method takes the gradient in the stage's columns, so every later
+step needs a forward; at an embedding, the Tabularizer's other columns of
+items are entered as far as the gradient reaches. `explain_context` takes the
+same stages for `"gradient"`. Without `at`, or with `at="input"`, a removal
 method works on the raw columns, and a gradient method goes as far back as the
-gradient reaches. `explanation.stage` records the stage.
+gradient reaches. `explanation.stage` records the stage, or `None` for the
+input.
 
 ### Ensembles
 
@@ -377,6 +396,12 @@ named `<member>__<column>`. So does a column of items whose members' encoders
 read the items differently, such as two networks of text with other
 tokenizers, whose `item_values` would not line up; seeded copies of one
 pipeline share the column. `pooling="quantile"` has no differentiable pass.
+
+The stages of an ensemble are those that all its members have. At a stage
+other than the input, each member's columns are features of their own,
+`<member>__<column>`, for every method: a removal method removes or permutes
+a column for its member alone, and a member left without a column gets a
+column of noise.
 
 ## Groups of columns
 

@@ -16,6 +16,13 @@ from lazy import interp
 torch = pytest.importorskip("torch")
 
 N_CONTEXT, N_ROWS = 40, 9
+CUTOUT = (
+    "cutout__image_pixels_y0x0c0",
+    "cutout__image_pixels_y0x1c0",
+    "cutout__image_pixels_y1x0c0",
+    "cutout__image_pixels_y1x1c0",
+)
+"""The columns of the embedding of a 4 by 4 image by Pixels(size=2)."""
 
 
 @pytest.fixture(name="backend")
@@ -83,13 +90,13 @@ def _explain(model, data, **options):
     return interp.explain(model, X, y, X_context, y_context, **options)
 
 
-def _integrated(model, data):
+def _integrated(model, data, **options):
     """Integrated gradients, checked to sum to what the features add.
 
     A right Riemann sum of 256 steps is within 2% of the largest gain.
     """
     explanation = _explain(
-        model, data, method="integrated_gradients", n_steps=256
+        model, data, method="integrated_gradients", n_steps=256, **options
     )
     gained = explanation.full_values - explanation.base_values
     np.testing.assert_allclose(
@@ -151,7 +158,10 @@ def test_a_barrier_ends_the_attribution_and_is_reported(backend, numbers):
 @pytest.mark.parametrize(
     ("options", "message"),
     [
-        ({"at": "scaler"}, r"one of \['standardscaler'\]: at='scaler'"),
+        (
+            {"at": "scaler"},
+            r"one of interp.stages\(model\), \['input', 'standardscaler'\]",
+        ),
         ({"at": "standardscaler", "baseline": [0.0]}, "of shape .3,."),
     ],
 )
@@ -162,7 +172,7 @@ def test_a_bad_stage_or_baseline_is_refused_by_name(
     model.fit(*numbers[:2])
     with pytest.raises(ValueError, match=message):
         _explain(model, numbers, method="gradient", **options)
-    with pytest.raises(ValueError, match="at names a step of a LazyPipeline"):
+    with pytest.raises(ValueError, match=r"stages\(model\), \['input'\]"):
         _explain(model[-1], numbers, method="gradient", at="standardscaler")
 
 
@@ -510,3 +520,121 @@ def test_a_wrong_groups_is_refused_before_any_pass(
     monkeypatch.setattr(interp._paths.differentiable, "density", no_pass)
     with pytest.raises(ValueError, match="zz"):
         _explain(model, numbers, method="gradient", groups={"g": ["zz"]})
+
+
+def _three_items(backend, **options):
+    """The image, the text and a series of ``items``, and a fake model."""
+    columns = {
+        "cutout": lazy.image.Pixels(size=2, n_channels=1),
+        "notes": lazy.text.Hashing(n_features=4),
+        "curve": lazy.time.Statistics(),
+    }
+    return lazy.make_pipeline(lazy.Tabularizer(columns, **options), backend())
+
+
+@pytest.fixture(name="series")
+def _series(items):
+    """``items`` with a series of eight values per row."""
+    rng = np.random.default_rng(6)
+    return tuple(
+        part.assign(curve=[rng.normal(size=8) for _ in range(len(part))])
+        if isinstance(part, pd.DataFrame)
+        else part
+        for part in items
+    )
+
+
+@pytest.mark.filterwarnings("ignore:.*a barrier to gradients:lazy.LazyWarning")
+@pytest.mark.parametrize("n_columns", [None, 3])
+def test_integrated_gradients_start_at_every_stage_and_sum_to_the_gain(
+    backend, series, n_columns
+):
+    model = _three_items(backend, n_columns=n_columns).fit(*series[:2])
+    for at in interp.stages(model):
+        explanation = _integrated(model, series, at=at)
+        if at == "tabularizer['cutout']":
+            # The image at its embedding, the series at its values, and
+            # the text, a barrier, at its embedding.
+            assert explanation.stage == at
+            assert explanation.feature_names == (
+                *CUTOUT,
+                *(f"notes__text_hashing_{i}" for i in range(4)),
+                "curve",
+                "number",
+            )
+            assert list(explanation.item_values) == ["curve"]
+            assert explanation.barriers[0].step == "tabularizer['notes']"
+        if at == "tabularizer['notes']":
+            assert explanation.barriers == ()
+
+
+def test_a_linear_encoders_embedding_gets_what_its_pixels_get(backend, images):
+    # Pixels averages areas, a linear map, and the baselines are means, so
+    # gradient times input is the same in the pixels and in the embedding.
+    X_context, y_context, X, y = images
+    model = _tabularized(backend, n_columns=3).fit(X_context, y_context)
+    args = (model, X, y, X_context, y_context)
+    pixels = interp.explain(*args, method="gradient")
+    embedded = interp.explain(
+        *args, method="gradient", at="tabularizer['cutout']"
+    )
+    np.testing.assert_allclose(
+        embedded.values[..., :4].sum(axis=-1),
+        pixels.values[..., 0],
+        atol=1e-9,
+    )
+    np.testing.assert_allclose(embedded.values[..., 4], pixels.values[..., 1])
+    context = interp.explain_context(
+        *args, at="tabularizer['cutout']", through_encoders=True
+    )
+    np.testing.assert_allclose(
+        context.values, interp.explain_context(*args).values, atol=1e-9
+    )
+
+
+@pytest.mark.filterwarnings("ignore::lazy.EnsembleSizeWarning")
+def test_an_ensemble_attributes_at_its_members_embedding(backend, images):
+    members = [
+        _tabularized(backend, n_columns=3),
+        _tabularized(backend, n_columns=None),
+    ]
+    model = lazy.LazyEnsembleModel(members).fit(*images[:2])
+    explanation = _explain(
+        model, images, method="gradient", at="tabularizer['cutout']"
+    )
+    assert explanation.stage == "tabularizer['cutout']"
+    assert explanation.feature_names[0] == (
+        "tabpfn__cutout__image_pixels_y0x0c0"
+    )
+    assert explanation.feature_names[-1] == "tabpfn_2__number"
+
+
+@pytest.mark.parametrize("method", ["loco", "permutation"])
+def test_the_trained_reducers_embedding_taken_as_one_feature_is_the_column(
+    backend, images, method
+):
+    X_context, y_context, X, y = images
+    tab = lazy.Tabularizer(
+        {"cutout": lazy.image.Pixels(size=2, n_channels=1)},
+        n_columns=2,
+        reducer=lazy.encoders.AdaptiveReducer(n_steps=2),
+    )
+    model = lazy.make_pipeline(tab, backend()).fit(X_context, y_context)
+    assert "tabularizer['cutout']" in interp.stages(model)
+    grid = lazy.base.default_grid(
+        min(y.min(), y_context.min()), max(y.max(), y_context.max())
+    )
+    options = {"method": method, "y_grid": grid}
+    if method == "loco":
+        options |= {"X_context": X_context, "y_context": y_context}
+    raw = interp.explain(model, X, y, **options)
+    embedded = interp.explain(
+        model,
+        X,
+        y,
+        at="tabularizer['cutout']",
+        groups={"cutout": list(CUTOUT)},
+        **options,
+    )
+    np.testing.assert_allclose(embedded.values, raw.values, atol=1e-9)
+    np.testing.assert_allclose(embedded.full_values, raw.full_values)
