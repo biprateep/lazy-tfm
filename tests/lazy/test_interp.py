@@ -1683,7 +1683,7 @@ def test_a_beeswarm_counts_exact_zeros_with_one_tick_not_dots():
     np.testing.assert_allclose(segment[:, 0], 0.0)
     assert segment[:, 1].min() < 1.0 < segment[:, 1].max()
     (count,) = [one for one in ax.texts if one.get_gid() == "zero_count"]
-    assert count.get_text() == "\N{MULTIPLICATION SIGN}30"
+    assert count.get_text() == "0\N{MULTIPLICATION SIGN}30"
     (swarm,) = _gid(ax, "swarm")
     assert len(swarm.get_offsets()) == 40 * 3 - 30
     assert not (swarm.get_offsets()[:, 0] == 0.0).any()
