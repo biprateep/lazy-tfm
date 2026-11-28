@@ -692,7 +692,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     * ``"column"``: the source column as one feature, the default.
 
     The reduced columns of an adaptive reducer (``reducer="mlp"`` or a
-    module) mix every column of items, so at that Tabularizer's output each
+    module) mix every input column, so at that Tabularizer's output each
     is a feature of its own by default, and ``"column"`` raises an error.
     The fixed reduction (``"pca"``) keeps each reduced column within one
     column's embedding. ``Explanation.levels`` records each feature's
@@ -706,12 +706,13 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     :class:`~lazy.pipeline.LazyPipeline` at the input, by default
     (``exact=False``), the fitted steps stay as they are, and only the
     model at the end is fitted, on the steps' output: an absent feature's
-    columns there are dropped, or, for a column of items that a reduction
-    which mixes columns of items reads (``reducer="mlp"`` or a module), its
-    items go in as missing, in the context and the rows, and every reduced
-    column stays. No reducer trains, and the model is the one the caller
-    fitted, so ``model`` must be fitted on ``X_context``. ``exact=True``
-    fits a clone of the whole pipeline on the columns present.
+    columns there are dropped, or, for a column that a reduction which
+    mixes columns reads (``reducer="mlp"`` or a module), it goes in as
+    missing, in the context and the rows: a column of items as missing
+    items, a tabular column as ``NaN``; every reduced column stays. No
+    reducer trains, and the model is the one the caller fitted, so
+    ``model`` must be fitted on ``X_context``. ``exact=True`` fits a clone
+    of the whole pipeline on the columns present.
 
     ``"shapley"`` fits the model once per coalition, ``2**p`` times when it
     is exact and at most ``n_permutations * (p - 1) + 2`` times when it is
@@ -1914,10 +1915,11 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
     The pipeline's steps stay as fitted. For a coalition, a clone of its
     model is fitted on the context's table after them, and predicts the
     rows' table. The columns of that table that come from one absent
-    source column are dropped. A column of items that a reduction which
-    mixes sources reads (``Tabularizer.mixes_columns``) goes in as missing
-    items instead, in the context and the rows, and every reduced column
-    stays. A left-out element takes its fill, as in :func:`_refit_values`.
+    source column are dropped. A column that a reduction which mixes
+    sources reads (``Tabularizer.mixes_columns``) goes in as missing
+    instead, in the context and the rows, and every reduced column stays:
+    a column of items as missing items, a tabular column as ``NaN``. A
+    left-out element takes its fill, as in :func:`_refit_values`.
     A coalition that leaves the model no column gets one column of
     standard normal noise, and a clone's ``categorical_features`` is the
     mask of the columns kept. The steps run once per set of columns of
@@ -1965,6 +1967,10 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
         step for step in head if not isinstance(step, _granularity.Assembled)
     ]
     elements = np.array([one.kind == "elements" for one in described])
+    kind_of = {
+        column: one.kind
+        for column, one in zip(X.columns, described, strict=True)
+    }
     as_frame = named or len(fitted) < len(head)
 
     def through(dropped: tuple[int, ...], missing: frozenset[Any]) -> Any:
@@ -1973,8 +1979,12 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
         for frame in (X_context, X):
             frame = frame.drop(columns=frame.columns[list(dropped)])
             for column in missing:
-                frame[column] = pd.Series(
-                    [None] * len(frame), index=frame.index, dtype=object
+                frame[column] = (
+                    pd.Series(np.nan, index=frame.index)
+                    if kind_of[column] == "column"
+                    else pd.Series(
+                        [None] * len(frame), index=frame.index, dtype=object
+                    )
                 )
             table: Any = _table(frame, as_frame)
             for step in head:

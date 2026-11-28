@@ -469,15 +469,32 @@ def test_a_bad_setting_of_the_adaptive_reducer_is_refused_by_name(
         _reducing(**params).fit(_curves())
 
 
-def test_outside_a_pipeline_the_mlp_stays_pca_and_pickles():
+def test_outside_a_pipeline_the_mlp_is_pca_and_standard_numbers_and_pickles():
     X = _curves()
     tab = _reducing(n_steps=3).fit(X)
     assert tab.trains_through_model and not hasattr(tab, "history_")
+    out, pca = tab.transform(X), _reducing().fit(X).transform(X)
+    np.testing.assert_allclose(out.iloc[:, :3], pca.iloc[:, :3])
+    number = X["number"]
     np.testing.assert_allclose(
-        tab.transform(X), _reducing().fit(X).transform(X)
+        out["remainder__number"], (number - number.mean()) / number.std(ddof=0)
     )
     again = pickle.loads(pickle.dumps(tab))
     pd.testing.assert_frame_equal(again.transform(X), tab.transform(X))
+
+
+def test_the_mlp_reads_the_tabular_columns_into_every_column():
+    X = _curves()
+    tab = _reducing().set_params(reducer="mlp").fit(X)
+    rng = np.random.default_rng(1)
+    tab.network_["output_weight"] = rng.normal(
+        size=tab.network_["output_weight"].shape
+    )
+    moved = X.assign(number=X["number"] + 1.0)
+    # A component of the curve changes with the number alone.
+    assert not np.allclose(
+        tab.transform(X)["curve__z0"], tab.transform(moved)["curve__z0"]
+    )
 
 
 class _LeftPaddedStatistics(lazy.time.Statistics):

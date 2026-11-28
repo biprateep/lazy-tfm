@@ -100,9 +100,10 @@ trains through the model. By default (`exact=False`), Shapley values and
 `"loco"` keep the pipeline's fitted steps and refit only the model at its
 end, on the steps' output, so nothing trains per feature set. A feature's
 columns there are dropped where each comes from one source column, as a
-scaler's or a principal component of one embedding does. A column of items
-that an adaptive reducer reads goes in as missing items instead, in the
-context and the queries, since each reduced column mixes every embedding.
+scaler's or a principal component of one embedding does. A column that an
+adaptive reducer reads goes in as missing instead, in the context and the
+queries, since each of its columns mixes every input column: a column of
+items as missing items, a tabular column as `NaN`.
 The pipeline must then be fitted on `X_context`. `exact=True` fits a clone of
 the whole pipeline on the columns that remain, which retrains every step for
 every feature set; `explanation.exact` records the mode.
@@ -494,9 +495,10 @@ so does the cost of Shapley values and leave one out. `explain` warns when
 they would fit the model more than 2,048 times, the fits of exact values of 11
 features. A gradient method sums each element's attribution into its patch.
 
-The reduced columns of an adaptive reducer (`reducer="mlp"`, or a module) mix
-every column of items: the network reads all the embeddings at once. At that
-Tabularizer's output each reduced column is a feature of its own by default,
+The columns of an adaptive reducer (`reducer="mlp"`, or a module) mix every
+input column: the network reads all the embeddings and the tabular columns at
+once. At that Tabularizer's output each column is a feature of its own by
+default, the tabular ones included,
 and `expand={column: "column"}` raises an error; attribute at
 `"tabularizer[*]"` for a feature per source column. The fixed reduction
 (`"pca"`) keeps each reduced column within one column's embedding, so the
