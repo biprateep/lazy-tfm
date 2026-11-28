@@ -7,7 +7,8 @@ returns them with the matplotlib objects, so that the table, the figure and
 the user see the same values. A figure draws one panel per metric, with one
 order of the features shared across the panels, and its titles and caption
 state the method, the stage, the level of the features, the metric, the sign
-and the source of any error bars::
+and the source of any error bars. Each metric keeps one colour in every
+figure, and the axes recede behind the bars::
 
     from lazy import plotting
 
@@ -33,6 +34,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from lazy.plotting import _interp_style
 from lazy.plotting import style
 
 if typing.TYPE_CHECKING:
@@ -50,6 +52,9 @@ _METHOD_LABELS = {
 
 # The most panels in a row of a figure that plot_importance makes.
 _MAX_COLUMNS = 3
+# The thickness of a bar, as a fraction of a row: the rest is air between
+# the bars.
+_BAR_HEIGHT = 0.62
 
 
 @dataclasses.dataclass
@@ -157,7 +162,7 @@ def plot_importance(
         axes = _grid(figure, len(chosen))
         stage = frame.attrs["stage"] or "the input"
         label = _METHOD_LABELS.get(frame.attrs["method"], frame.attrs["method"])
-        figure.suptitle(f"{label} at {stage}{level}")
+        figure.suptitle(f"{label} at {stage}{level}", color=_interp_style.INK)
     for one, axis in zip(chosen, axes, strict=True):
         _bars(axis, frame, one, signed=signed)
     return ImportancePlot(
@@ -300,13 +305,76 @@ def _bars(
         # A percentile interval need not hold its point; draw it from the
         # point outwards then, rather than fail on a negative length.
         error = np.abs(bounds.to_numpy().T - values)
-    ax.barh(positions, values, xerr=error, color="C0", capsize=2)
+    ax.barh(
+        positions,
+        values,
+        height=_BAR_HEIGHT,
+        color=_interp_style.METRIC_COLORS[metric.name],
+        linewidth=0,
+        xerr=error,
+        error_kw={
+            "ecolor": _interp_style.ERROR,
+            "elinewidth": 0.9,
+            "capsize": 0,
+        },
+    )
+    low, high = values.min(), values.max()
+    if error is not None:
+        low, high = (values - error[0]).min(), (values + error[1]).max()
+    # Bars of one sign grow from the edge of the panel, with no margin
+    # before zero.
+    if low >= 0:
+        ax.set_xlim(left=0.0)
+    elif high <= 0:
+        ax.set_xlim(right=0.0)
+    ax.axvline(0.0, color=_interp_style.BASELINE, lw=0.8, zorder=2.5)
     ax.set_yticks(positions, frame.index)
-    ax.axvline(0.0, color="k", lw=0.8)
+    _quiet_axes(ax)
     attribution = "attribution" if signed else "|attribution|"
-    ax.set_xlabel(f"mean {attribution} ({metric.units})")
+    ax.set_xlabel(
+        f"mean {attribution} ({metric.units})",
+        color=_interp_style.INK_SECONDARY,
+    )
     sign = "signed" if signed else "absolute"
-    ax.set_title(f"{metric.label} ({metric.units}), {sign}")
+    ax.set_title(
+        f"{metric.label} ({metric.units}), {sign}",
+        color=_interp_style.INK,
+    )
+
+
+def _quiet_axes(ax: mpl_axes.Axes) -> None:
+    """Makes the axes recede behind the bars.
+
+    A hairline grid marks the values, the features' axis has no line and no
+    ticks, and the values' axis keeps a thin line and short ticks.
+
+    Args:
+        ax: The axes of a panel.
+    """
+    for side in ("top", "right", "left"):
+        ax.spines[side].set_visible(False)
+    ax.spines["bottom"].set(color=_interp_style.BASELINE, linewidth=0.6)
+    ax.grid(axis="x", color=_interp_style.GRID, linewidth=0.6)
+    ax.grid(axis="y", visible=False)
+    ax.set_axisbelow(True)
+    ax.tick_params(
+        axis="x",
+        which="both",
+        top=False,
+        direction="out",
+        length=3,
+        width=0.6,
+        color=_interp_style.BASELINE,
+        labelcolor=_interp_style.INK_SECONDARY,
+    )
+    ax.tick_params(
+        axis="y",
+        which="both",
+        left=False,
+        right=False,
+        pad=3,
+        labelcolor=_interp_style.INK,
+    )
 
 
 def _caption(attrs: Mapping[typing.Any, typing.Any]) -> str:
