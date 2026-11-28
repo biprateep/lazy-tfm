@@ -186,15 +186,12 @@ change the API.
 - An adaptive reducer for `lazy.Tabularizer`, opt-in since it trains
   weights: `reducer="mlp"`, a `torch.nn.Module`, or a
   `lazy.encoders.AdaptiveReducer`, which holds the settings. The network
-  reads the whole standardized embeddings, the tabular columns that
-  `remainder` gives (numeric, standardized with the context's mean and
-  standard deviation, `remainder_mean_` and `remainder_scale_`, a missing
-  value read as 0) and a mask of the items a row has. It gives every
-  column the model reads: the `"mlp"` network gives the principal
-  components kept and the standardized tabular columns, under their
-  `remainder__<column>` names, each plus a residual MLP whose output layer
-  starts at zero, so that step 0 is PCA beside the standardized tabular
-  columns; a module gives `embedding__z0` onwards. Training drops items at
+  reads the whole standardized embeddings, the standardized columns of
+  the table and a mask of the items a row has. It gives every column the
+  model reads, `n_columns` at most: the `"mlp"` network gives the
+  principal components kept, of the embeddings and of the table, each
+  plus a residual MLP whose output layer starts at zero, so that step 0
+  is PCA; a module gives `embedding__z0` onwards. Training drops items at
   random (`block_dropout`), so that it maps a row that lacks an item.
   `LazyPipeline.fit` trains it through the model that follows: Adam lowers
   the NLL of training queries given support rows, both mapped, through the
@@ -362,9 +359,9 @@ change the API.
   (the default) counts every embedding the same, `None` counts every
   standardized column the same, and a list gives each embedding its total
   variance. Each reduced column belongs to one column of items, so a missing
-  item is `NaN` in its own columns alone. The other columns pass through
-  unreduced. It returns a DataFrame whose columns carry their names, such as
-  `notes__pc0`, and a column that passes through keeps its type.
+  item is `NaN` in its own columns alone. The other columns form one more
+  source, the table, which shares the budget. It returns a DataFrame whose
+  columns carry their names, such as `notes__pc0` and `table__pc0`.
   `lazy.encoders.get_encoder` also takes a modality, `"image"`, `"text"` or
   `"time"`, for its default encoder.
 - Categorical columns. Every model takes `categorical_features`, as
@@ -387,6 +384,18 @@ change the API.
 
 ### Changed
 
+- `lazy.Tabularizer`: `n_columns` is now the width of the whole output,
+  for `reducer="pca"` and for an adaptive reducer. The other columns, as
+  `remainder` gives them, no longer pass through: they form one more
+  source, the table, standardized with the mean and standard deviation of
+  their finite values, a missing or infinite value read as the mean. The table gets
+  principal components of its own, `table__pc0` onwards, which compete in
+  the same ranking as the embeddings' and keep at least one column if
+  there is room. A list of `weights` takes one more entry, last, for the
+  table. A column of the table that is not numeric is refused at `fit`;
+  a transformer given as `remainder` encodes it. Sources with no more than
+  `n_columns` columns between them, or `n_columns=None`, still pass
+  unchanged. This changes the Tabularizer's output for both reducers.
 - `plot_importance` draws its text in matplotlib's sans-serif font at its
   default sizes, whether or not `plotting.use_style()` set the serif paper
   fonts, so its figures look the same either way.

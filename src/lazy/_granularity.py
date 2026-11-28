@@ -69,7 +69,7 @@ EXPANSIONS: tuple[str, ...] = ("column", "elements", "embedding", "components")
 """The accepted values of ``expand``'s entries."""
 
 # The kinds of a stage's columns. "mixed" is a reduced column that mixes
-# sources, as an adaptive reducer's do.
+# sources, as an adaptive reducer's and the table's components do.
 _REDUCED = ("components", "mixed")
 
 # Parameters that change how an estimator runs, not what it computes, or
@@ -160,8 +160,9 @@ def describe(
 
     A column of the input is its own source. A ``Tabularizer`` maps each
     of its output columns to the column of items it comes from, by its
-    name (:func:`_through_tabularizer`), and a remainder column to the
-    input column it keeps. A step of scikit-learn's ``OneToOneFeatureMixin``
+    name (:func:`_through_tabularizer`), a reduced column of its table to
+    no single source, and a column of the table that passes unchanged to
+    the input column it keeps. A step of scikit-learn's ``OneToOneFeatureMixin``
     keeps each column's description; any other step's output columns are
     their own sources.
 
@@ -182,35 +183,51 @@ def describe(
 
 
 def mixed_sources(steps: Sequence[Any], columns: Sequence[str]) -> set[str]:
-    """The source columns that a reduction which mixes sources reads.
+    """The source columns that a reduction which mixes columns reads.
 
     Args:
         steps: The fitted steps of a pipeline, in order.
         columns: The names of the input's columns.
 
     Returns:
-        The sources of the input columns of each ``Tabularizer`` whose
-        reduced columns mix them (``mixes_columns``): its columns of
-        items, and the tabular columns, unless ``remainder`` drops them.
+        The sources of the input columns that each ``Tabularizer`` mixes:
+        its columns of items, if its reduced columns mix them
+        (``mixes_columns``); and the columns of its table, if that mixes
+        them too or a reduced column of the table is kept.
     """
     mixed = set()
     for index, step in enumerate(steps):
-        if isinstance(step, tabularizer_lib.Tabularizer) and step.mixes_columns:
-            by_name = _sources(describe(steps[:index], columns))
-            read = [str(column) for column in step.encoders_]
-            if not (
-                isinstance(step.remainder_, str) and step.remainder_ == "drop"
-            ):
-                names = getattr(
-                    step, "feature_names_in_", range(step.n_features_in_)
-                )
-                read.extend(
-                    str(name) for name in names if str(name) not in read
-                )
-            for column in read:
-                known = by_name.get(column)
-                mixed.add(known.source if known else column)
+        if not isinstance(step, tabularizer_lib.Tabularizer):
+            continue
+        table = bool(_of_table(step).any())
+        if not (step.mixes_columns or table):
+            continue
+        by_name = _sources(describe(steps[:index], columns))
+        items = [str(column) for column in step.encoders_]
+        read = items if step.mixes_columns else []
+        if not (isinstance(step.remainder_, str) and step.remainder_ == "drop"):
+            names = getattr(
+                step, "feature_names_in_", range(step.n_features_in_)
+            )
+            read = read + [
+                str(name) for name in names if str(name) not in items
+            ]
+        for column in read:
+            known = by_name.get(column)
+            mixed.add(known.source if known else column)
     return mixed
+
+
+def _of_table(tab: tabularizer_lib.Tabularizer) -> npt.NDArray[np.bool_]:
+    """Whether each reduced column of a fitted Tabularizer is the table's.
+
+    Returns:
+        One entry per kept component, true for a component of the table;
+        empty when its sources pass unchanged or a module reduces them.
+    """
+    if tab.blocks_ is None:
+        return np.zeros(0, dtype=bool)
+    return np.asarray(tab.blocks_ == len(tab.encoders_))
 
 
 def described_as(
@@ -268,10 +285,11 @@ def _through_tabularizer(
     A column named ``<column>__<name>`` comes from the column of items
     ``column``: a reduced column of it, ``"components"``, or, from an
     adaptive reducer, whose network reads every input column, ``"mixed"``.
-    A module's ``embedding__z<i>`` mixes every column, under the source
-    ``"embedding"``. ``remainder__<name>`` is the input column ``name``
-    that it keeps, or a column of its own; ``"mixed"`` too from an
-    adaptive reducer.
+    A reduced column of the table mixes its columns, ``"mixed"`` under the
+    source ``"table"``. A module's ``embedding__z<i>`` mixes every column,
+    under the source ``"embedding"``. ``remainder__<name>``, a column of
+    the table that passes unchanged, is the input column ``name``, or a
+    column of its own.
 
     Args:
         tab: The fitted Tabularizer.
@@ -284,17 +302,17 @@ def _through_tabularizer(
     by_name = _sources(described)
     kind = "mixed" if tab.mixes_columns else "components"
     items = sorted((str(column) for column in tab.encoders_), key=len)
+    table = _of_table(tab)
     found = []
-    for name in names:
-        if name.startswith("remainder__"):
+    for position, name in enumerate(names):
+        if position < len(table) and table[position]:
+            found.append(Described(name, "table", "mixed"))
+            continue
+        if tab.blocks_ is None and name.startswith("remainder__"):
             kept = name.removeprefix("remainder__")
             known = by_name.get(kept)
             found.append(
-                Described(
-                    name,
-                    known.source if known else kept,
-                    "mixed" if tab.mixes_columns else "column",
-                )
+                Described(name, known.source if known else kept, "column")
             )
             continue
         owner = next(

@@ -567,19 +567,21 @@ def _series(items):
 
 
 @pytest.mark.filterwarnings("ignore:.*a barrier to gradients:lazy.LazyWarning")
-@pytest.mark.parametrize("n_columns", [None, 3])
+@pytest.mark.parametrize("n_columns", [None, 4])
 def test_integrated_gradients_start_at_every_stage_and_sum_to_the_gain(
     backend, series, n_columns
 ):
     model = _three_items(backend, n_columns=n_columns).fit(*series[:2])
     for at in interp.stages(model):
         explanation = _integrated(model, series, at=at)
-        # Each source column is one feature at every stage.
+        # Each source column is one feature at every stage, but the
+        # number, which the table's reduced column mixes at the output.
+        reduced = at == "tabularizer" and n_columns is not None
         assert explanation.feature_names == (
             "cutout",
             "notes",
             "curve",
-            "number",
+            "table__pc0" if reduced else "number",
         )
         if at == "tabularizer['cutout']":
             # The image at its embedding, the series at its values, and

@@ -77,6 +77,17 @@ def _pipeline(model=None, size=2, **options):
     return lazy.make_pipeline(tab, model)
 
 
+def _features_at(at):
+    """Each feature of the films at a stage of ``_pipeline``, its level.
+
+    At the Tabularizer's output, the table's reduced column, which mixes
+    the tabular columns, takes their place.
+    """
+    if at == "tabularizer":
+        return dict.fromkeys(SOURCES[2:], "column") | {"table__pc0": "mixed"}
+    return dict.fromkeys(SOURCES, "column")
+
+
 def _explain(model, films, method, **options):
     """``method`` on ``films``; permutation fits ``model`` first.
 
@@ -112,10 +123,9 @@ def test_each_source_column_is_one_feature_at_every_stage(films, method):
     )
     for at in interp.stages(model):
         explanation = _explain(model, films, method, at=at, n_permutations=2)
-        # In the order of the stage's columns: the Tabularizer's output
-        # puts the columns of items first.
-        assert sorted(explanation.feature_names) == sorted(SOURCES)
-        assert explanation.levels == ("column",) * len(SOURCES)
+        assert dict(
+            zip(explanation.feature_names, explanation.levels)
+        ) == _features_at(at)
 
 
 @pytest.mark.parametrize("method", ["shapley", "loco", "permutation"])
@@ -138,7 +148,7 @@ def test_expand_opens_a_column_at_a_stage_that_holds_it(films, method):
         names = list(explanation.feature_names)
         start = names.index(opened[0])
         assert tuple(names[start : start + len(opened)]) == opened
-        assert set(names) - set(opened) == set(SOURCES) - {"poster"}
+        assert set(names) - set(opened) == set(_features_at(at)) - {"poster"}
         levels = explanation.levels[start : start + len(opened)]
         assert levels == (level,) * len(opened)
         if method == "shapley":
@@ -232,10 +242,13 @@ def test_modalities_are_groups_of_source_columns_at_any_stage(films):
     }
     ensembled = lazy.LazyEnsembleModel([model, model])
     assert interp.groups_by_modality(ensembled, films[2]) == groups
-    for at in ("input", "tabularizer[*]", "tabularizer"):
+    for at in ("input", "tabularizer[*]"):
         explanation = _explain(model, films, "loco", at=at, groups=groups)
         assert set(explanation.feature_names) == set(groups)
         assert explanation.levels == ("group",) * 4
+    # At the output, the table's reduced column replaces the tabular ones.
+    with pytest.raises(ValueError, match="names 'year', which is not a"):
+        _explain(model, films, "loco", at="tabularizer", groups=groups)
 
 
 def test_encoders_group_the_columns_they_read_alike(films):
@@ -464,8 +477,9 @@ class TestGradients:
         model = _pipeline(backend()).fit(*films[:2])
         for at in interp.stages(model):
             explanation = _explain(model, films, method, at=at)
-            assert set(explanation.feature_names) == set(SOURCES)
-            assert set(explanation.levels) == {"column"}
+            assert dict(
+                zip(explanation.feature_names, explanation.levels)
+            ) == _features_at(at)
 
     @pytest.mark.filterwarnings(
         "ignore:.*barrier to gradients:lazy.LazyWarning"
@@ -564,21 +578,20 @@ class TestGradients:
         self, backend, films, method
     ):
         reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
-        model = _pipeline(backend(), n_columns=3, reducer=reducer)
+        model = _pipeline(backend(), n_columns=4, reducer=reducer)
         model.fit(*films[:2])
         options = {"n_permutations": 2} if method == "shapley" else {}
         explanation = _explain(
             model, films, method, at="tabularizer", **options
         )
-        # The network reads the tabular columns too, so they are mixed.
+        # The network reads every column, so each output column mixes.
         assert explanation.feature_names == (
             "poster__z0",
             "tagline__z0",
             "views__z0",
-            "remainder__year",
-            "remainder__runtime",
+            "table__z0",
         )
-        assert explanation.levels == ("mixed",) * 5
+        assert explanation.levels == ("mixed",) * 4
         with pytest.raises(ValueError, match="mix every input column"):
             _explain(
                 model,
@@ -589,7 +602,8 @@ class TestGradients:
                 **options,
             )
         groups = interp.groups_by_modality(model, films[2])
-        with pytest.raises(ValueError, match="no column belongs to one"):
+        # The tabular group names columns that the table mixes.
+        with pytest.raises(ValueError, match="'year', which is not a feat"):
             _explain(
                 model,
                 films,
