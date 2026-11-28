@@ -316,20 +316,26 @@ def test_the_plot_adds_a_row_per_expanded_column_under_the_columns(films):
         )
 
 
-def test_the_mean_item_lies_under_the_heat_map_of_its_pixels(films):
+def test_an_example_row_draws_its_own_attributions_over_its_own_item(films):
     explanation = _explain(
         _pipeline(), films, "permutation", expand={"poster": ("elements", 2)}
     )
     posters = list(films[2]["poster"])
-    drawn = explanation.plot(items={"poster": posters})
+    mean = explanation.plot(items={"poster": posters})
+    plt.close(mean.figure)
+    assert len(mean.rows["poster"][0].images) == 1
+    drawn = explanation.plot(items={"poster": posters}, example=1)
     plt.close(drawn.figure)
     grey, heat = drawn.rows["poster"][0].images
-    np.testing.assert_allclose(grey.get_array(), np.mean(posters, 0)[..., 0])
-    patches = explanation.importance().loc[list(PATCHES), "cde_loss"]
-    expected = np.kron(patches.to_numpy().reshape(2, 2), np.ones((2, 2)))
+    np.testing.assert_allclose(grey.get_array(), posters[1][..., 0])
+    columns = [explanation.feature_names.index(name) for name in PATCHES]
+    own = explanation.values[0, 1, columns]
+    expected = np.kron(own.reshape(2, 2), np.ones((2, 2)))
     np.testing.assert_allclose(heat.get_array(), expected)
-    with pytest.raises(ValueError, match="items of .4, 4. pixels"):
-        explanation.plot(items={"poster": [np.ones((3, 3, 1))]})
+    with pytest.raises(ValueError, match="must have .4, 4. pixels"):
+        explanation.plot(items={"poster": [np.ones((3, 3, 1))]}, example=0)
+    with pytest.raises(ValueError, match="example must be a row"):
+        explanation.plot(items={"poster": posters}, example=len(posters))
 
 
 def test_shapley_over_many_features_warns_of_its_fits():
