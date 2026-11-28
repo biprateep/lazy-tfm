@@ -770,8 +770,10 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     module) mix every input column, so at that Tabularizer's output each
     is a feature of its own by default, and ``"column"`` raises an error.
     The fixed reduction (``"pca"``) keeps each reduced column within one
-    column's embedding. ``Explanation.levels`` records each feature's
-    granularity, and ``Explanation.sources`` its source column. When
+    column's embedding, or within the table, whose reduced columns each
+    mix every tabular column and are likewise features of their own.
+    ``Explanation.levels`` records each feature's granularity, and
+    ``Explanation.sources`` its source column. When
     ``expand`` opens a column, ``Explanation.columns`` holds the column
     level too, each source column one feature: for a gradient method, the
     sums of the values over each source column's features; for a removal
@@ -782,9 +784,11 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     (``exact=False``), the fitted steps stay as they are, and only the
     model at the end is fitted, on the steps' output: an absent feature's
     columns there are dropped, or, for a column that a reduction which
-    mixes columns reads (``reducer="mlp"`` or a module), it goes in as
-    missing, in the context and the rows: a column of items as missing
-    items, a tabular column as ``NaN``; every reduced column stays. No
+    mixes columns reads (the table of a Tabularizer, and every column
+    under ``reducer="mlp"`` or a module), it goes in as missing, in the
+    context and the rows: a column of items as missing items, a tabular
+    column as ``NaN``, which the table reads as its mean; every reduced
+    column stays. No
     reducer trains, and the model is the one the caller fitted, so
     ``model`` must be fitted on ``X_context``. ``exact=True`` fits a clone
     of the whole pipeline on the columns present.
@@ -2146,10 +2150,11 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
     model is fitted on the context's table after them, and predicts the
     rows' table. The columns of that table that come from one absent
     source column are dropped. A column that a reduction which mixes
-    sources reads (``Tabularizer.mixes_columns``) goes in as missing
-    instead, in the context and the rows, and every reduced column stays:
-    a column of items as missing items, a tabular column as ``NaN``. A
-    left-out element takes its fill, as in :func:`_refit_values`.
+    sources reads (:func:`lazy._granularity.mixed_sources`) goes in as
+    missing instead, in the context and the rows, and every reduced
+    column stays: a column of items as missing items, a tabular column
+    as ``NaN``. A left-out element takes its fill, as in
+    :func:`_refit_values`.
     A coalition that leaves the model no column gets one column of
     standard normal noise, and a clone's ``categorical_features`` is the
     mask of the columns kept. The steps run once per set of columns of

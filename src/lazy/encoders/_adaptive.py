@@ -4,8 +4,8 @@
 
 :class:`AdaptiveReducer` configures the reducer of a
 :class:`~lazy.encoders.Tabularizer` that trains weights: a small network
-that maps the standardized embeddings and tabular columns to the columns
-the model reads, by the negative log-likelihood of the frozen model given
+that maps the standardized embeddings and table to the columns the model
+reads, by the negative log-likelihood of the frozen model given
 the mapped context. Unlike the rest of lazy, it trains weights (the
 network's, never the model's), so it is opt-in::
 
@@ -63,15 +63,16 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
     gradient is zero: the network learns through the values alone.
 
     Attributes:
-        network: ``"mlp"``, the principal components and the
-            standardized tabular columns plus a residual multilayer
+        network: ``"mlp"``, the principal components kept, of the
+            embeddings and the table, plus a residual multilayer
             perceptron (MLP) whose output layer starts at zero, so that
             the untrained network is principal component analysis (PCA);
             or a ``torch.nn.Module``. Either reads the standardized
-            embeddings, side by side, then the standardized tabular
-            columns, ``NaN`` as 0, then the mask of the items a row has,
+            embeddings, side by side, then the standardized columns of
+            the table, ``NaN`` as 0, then the mask of the items a row has,
             shape (n_rows, n_embedding_columns + n_tabular_columns +
-            n_item_columns), and gives every column the model reads.
+            n_item_columns), and gives every column the model reads, at
+            most ``n_columns`` of the Tabularizer.
         hidden: For ``"mlp"``, the units of the one hidden layer, which
             applies ``tanh``.
         n_steps: The steps of Adam; 0 keeps the network as it starts.
@@ -202,7 +203,6 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         self,
         components: _typing.FloatArray,
         n_inputs: int,
-        n_tabular: int,
         rng: np.random.Generator,
     ) -> dict[str, _typing.FloatArray]:
         """The ``"mlp"`` network at step 0: the components, and an MLP.
@@ -210,22 +210,21 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         The hidden layer reads the network's inputs. Its weights and
         biases are drawn uniformly within ``1 / sqrt(n_inputs)`` of zero,
         as ``torch.nn.Linear`` draws them; the output layer is zero, so
-        that the network is PCA beside the standardized tabular columns.
+        that the network is PCA.
 
         Args:
-            components: The principal components, shape (n_columns,
-                n_embedding_columns).
+            components: The principal components kept, shape (n_columns,
+                n_embedding_columns + n_tabular).
             n_inputs: The width of the network's inputs, n_embedding_columns
                 + n_tabular + n_item_columns.
-            n_tabular: The number of tabular columns.
             rng: The generator that draws the hidden layer.
 
         Returns:
             The network as float64 arrays by name, which are
             ``components``, the hidden layer and the output layer, of
-            n_columns + n_tabular outputs.
+            n_columns outputs.
         """
-        n_outputs = len(components) + n_tabular
+        n_outputs = len(components)
         bound = 1.0 / math.sqrt(n_inputs)
         return {
             "components": components.copy(),
@@ -254,9 +253,8 @@ def residual(
     Args:
         network: The network's arrays, of the kind of ``base``.
         base: ``h``: the projection of some rows, 0 where an item is
-            missing, then their standardized tabular columns, a numpy
-            array or a torch tensor of shape (n_rows, n_columns +
-            n_tabular).
+            missing, a numpy array or a torch tensor of shape (n_rows,
+            n_columns).
         inputs: ``x``: what the hidden layer reads, of that kind, shape
             (n_rows, n_inputs).
         xp: The array namespace of ``base``.

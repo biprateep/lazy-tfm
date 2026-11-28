@@ -52,9 +52,9 @@ def test_the_columns_are_encoded_reduced_and_named_by_their_column(table):
         n_columns=5,
     ).fit(table)
     names = list(tab.get_feature_names_out())
-    assert len(names) == 6 and names[-1] == "remainder__number"
-    # Every embedding keeps its first component, and all share the rest.
-    assert {name.split("__")[0] for name in names[:5]} == {
+    assert len(names) == 5 and names[-1] == "table__pc0"
+    # Every source keeps its first component, and all share the rest.
+    assert {name.split("__")[0] for name in names[:4]} == {
         "curve",
         "notes",
         "cutout",
@@ -64,17 +64,59 @@ def test_the_columns_are_encoded_reduced_and_named_by_their_column(table):
     out = tab.transform(table.set_axis(range(100, 100 + N_ROWS)))
     assert list(out.columns) == names
     assert out.index.tolist() == list(range(100, 100 + N_ROWS))
-    np.testing.assert_array_equal(out["remainder__number"], table["number"])
+    # The table of one column is that column, standardized, up to sign.
+    number = table["number"]
+    np.testing.assert_allclose(
+        np.abs(out["table__pc0"]),
+        np.abs((number - number.mean()) / number.std(ddof=0)),
+    )
 
 
-def test_a_column_passed_through_keeps_its_type(table):
+def test_the_output_is_n_columns_wide_with_the_table_reduced_too(table):
+    wide = table.assign(
+        **{f"x{i}": np.arange(N_ROWS) % (i + 2) for i in range(6)}
+    )
+    for reducer in ("pca", "mlp"):
+        tab = lazy.Tabularizer(
+            {"curve": "time_statistics"}, n_columns=4, reducer=reducer
+        )
+        out = tab.fit_transform(wide.drop(columns=["notes", "cutout"]))
+        assert out.shape == (N_ROWS, 4)
+        assert {name.split("__")[0] for name in out.columns} == {
+            "curve",
+            "table",
+        }
+
+
+@pytest.mark.parametrize(
+    ("weights", "n_table"), [([1.0, 1e-6], 1), ([1e-6, 1.0], 5)]
+)
+def test_the_table_competes_for_the_budget_and_keeps_its_first(
+    table, weights, n_table
+):
+    rng = np.random.default_rng(3)
+    wide = table[["curve"]].assign(
+        **{f"x{i}": rng.normal(size=N_ROWS) for i in range(8)}
+    )
+    wide.loc[3, "x0"] = np.nan
+    tab = lazy.Tabularizer(
+        {"curve": "time_statistics"}, n_columns=6, weights=weights
+    )
+    out = tab.fit_transform(wide)
+    names = list(out.columns)
+    assert sum(name.startswith("table__") for name in names) == n_table
+    assert names[0] == "curve__pc0"
+    # A missing value of the table is read as its column's mean.
+    assert not out.isna().any(axis=None)
+
+
+def test_a_column_of_the_table_that_is_not_numeric_is_refused(table):
     kinds = pd.Categorical(["a", "b"] * (N_ROWS // 2))
-    typed = table.assign(kind=kinds, count=np.arange(N_ROWS))
-    out = lazy.Tabularizer({"notes": "text_hashing"}, n_columns=2).fit(typed)
-    out = out.transform(typed)
-    assert out["notes__pc0"].dtype == np.float64
-    assert out["remainder__kind"].dtype == kinds.dtype
-    assert out["remainder__count"].dtype == np.int64
+    typed = table[["number", "notes"]].assign(kind=kinds)
+    for n_columns in (2, None):
+        tab = lazy.Tabularizer({"notes": "text_hashing"}, n_columns=n_columns)
+        with pytest.raises(ValueError, match=r"\['kind'\]. Encode them"):
+            tab.fit(typed)
 
 
 def _components(table, column, encoder):
@@ -89,7 +131,7 @@ def _components(table, column, encoder):
 
 @pytest.mark.parametrize(
     ("weights", "totals"),
-    [("equal", (1.0, 1.0)), (None, None), ([4.0, 0.25], (4.0, 0.25))],
+    [("equal", (1.0, 1.0)), (None, None), ([4.0, 0.25, 1.0], (4.0, 0.25))],
 )
 def test_the_best_weighted_components_of_each_embedding_are_kept(
     table, weights, totals
@@ -145,8 +187,12 @@ def test_narrow_embeddings_keep_their_columns_and_names(table):
     )
     assert tab.get_feature_names_out()[0] == "curve__time_statistics_mean"
     assert tab.components_ is None
-    wide = lazy.Tabularizer({"curve": "time_statistics"}, n_columns=13)
-    assert wide.fit_transform(table[["number", "curve"]]).shape == (N_ROWS, 14)
+    # The 13 statistics and the 2 columns of the table pass unchanged.
+    wide = lazy.Tabularizer({"curve": "time_statistics"}, n_columns=15)
+    typed = table[["number", "curve"]].assign(count=np.arange(N_ROWS))
+    out = wide.fit_transform(typed)
+    assert out.shape == (N_ROWS, 15)
+    assert out["remainder__count"].dtype == np.int64
 
 
 def test_a_missing_item_is_nan_in_its_own_columns_alone(table):
@@ -186,7 +232,9 @@ def test_the_reduction_is_fitted_on_the_context_only(table):
 def test_an_encoder_given_is_cloned_and_a_name_builds_one(table):
     given = lazy.time.Spectrum(n_octaves=3)
     tab = lazy.Tabularizer(
-        {"curve": given, "notes": "text_statistics"}, n_columns=None
+        {"curve": given, "notes": "text_statistics"},
+        n_columns=None,
+        remainder="drop",
     ).fit(table)
     encoders_used = list(tab.encoders_.values())
     assert encoders_used[0].get_params() == given.get_params()
@@ -200,7 +248,7 @@ def test_a_model_behind_it_predicts_and_a_search_tunes_it(table):
     model = lazy.make_pipeline(
         lazy.Tabularizer(
             {"curve": "time_statistics", "notes": "text_hashing"},
-            n_columns=2,
+            n_columns=3,
         ),
         standins.HistogramStandIn(n_estimators=2, progress=False),
     )
@@ -208,9 +256,9 @@ def test_a_model_behind_it_predicts_and_a_search_tunes_it(table):
     assert model[-1].feature_names_in_[0] == "curve__pc0"
     assert model.predict_quantiles(table, [0.5]).shape == (N_ROWS, 1)
     search = model_selection.GridSearchCV(
-        model, {"tabularizer__n_columns": [1, 2]}, cv=2
+        model, {"tabularizer__n_columns": [3, 4]}, cv=2
     ).fit(table, y)
-    assert search.best_params_["tabularizer__n_columns"] in (1, 2)
+    assert search.best_params_["tabularizer__n_columns"] in (3, 4)
 
 
 class _Recording(lazy.text.Statistics):
@@ -249,9 +297,12 @@ def test_fitting_in_a_pipeline_encodes_each_item_once(table):
             "weights must be 'equal', None or a list",
         ),
         (
-            {"columns": {"curve": "time_statistics"}, "weights": [1.0, 2.0]},
+            {
+                "columns": {"curve": "time_statistics"},
+                "weights": [1.0, 2.0, 3.0],
+            },
             ValueError,
-            "one positive number per column of items, 1 here",
+            "then one for the table, last: 2 numbers here",
         ),
         (
             {"columns": {"curve": "time_statistics"}, "weights": [0.0]},
@@ -269,7 +320,7 @@ def test_bad_arguments_are_refused_at_fit_by_name(
     table, params, error, message
 ):
     with pytest.raises(error, match=message):
-        lazy.Tabularizer(**params).fit(table)
+        lazy.Tabularizer(**params).fit(table[["number", "curve"]])
 
 
 def test_a_short_context_keeps_fewer_components_and_says_so(table):
@@ -316,15 +367,11 @@ def test_a_failed_svd_driver_falls_back_to_gesvd_and_reduces_the_same(
 
 @pytest.mark.parametrize("name", ["flux__g", "remainder", "verbose"])
 def test_any_column_name_works_and_names_its_output(table, name):
-    renamed = table.rename(columns={"curve": name})
+    renamed = table[["number", "curve"]].rename(columns={"curve": name})
     tab = lazy.Tabularizer({name: "time_statistics"}, n_columns=None)
     names = tab.fit(renamed).get_feature_names_out()
     assert names[0] == f"{name}__time_statistics_mean"
-    assert list(names[-3:]) == [
-        "remainder__number",
-        "remainder__notes",
-        "remainder__cutout",
-    ]
+    assert names[-1] == "remainder__number"
 
 
 def test_an_integer_label_of_a_dataframe_is_a_label_not_a_position(table):
@@ -341,7 +388,8 @@ def test_an_integer_label_of_a_dataframe_is_a_label_not_a_position(table):
 
 
 def test_a_failed_fit_leaves_the_tabularizer_unfitted(table):
-    tab = lazy.Tabularizer({"curve": "time_statistics"}).fit(table)
+    tab = lazy.Tabularizer({"curve": "time_statistics"})
+    tab.fit(table[["number", "curve"]])
     with pytest.raises(ValueError, match="remainder"):
         tab.set_params(remainder="keep").fit(table)
     with pytest.raises(exceptions.NotFittedError):
@@ -359,6 +407,7 @@ def test_each_modality_names_a_registered_encoder_of_its_own():
 
 def test_a_fitted_tabularizer_pickles(table):
     tab = lazy.Tabularizer({"curve": "time_statistics"}, n_columns=2)
+    table = table[["number", "curve"]]
     tab.fit(table)
     again = pickle.loads(pickle.dumps(tab))
     pd.testing.assert_frame_equal(again.transform(table), tab.transform(table))
@@ -368,7 +417,7 @@ def test_a_transformer_of_the_remainder_is_cloned_fitted_and_named(table):
     scaler = preprocessing.StandardScaler()
     tab = lazy.Tabularizer(
         {"curve": "time_statistics", "notes": "text", "cutout": "image_pixels"},
-        n_columns=2,
+        n_columns=None,
         remainder=scaler,
     )
     tab.set_params(columns={"curve": "time_statistics"})
@@ -379,6 +428,7 @@ def test_a_transformer_of_the_remainder_is_cloned_fitted_and_named(table):
 
 
 def test_a_table_with_other_columns_is_refused_at_transform(table):
+    table = table[["number", "curve"]]
     tab = lazy.Tabularizer({"curve": "time_statistics"}).fit(table)
     with pytest.raises(ValueError, match="feature names"):
         tab.transform(table.rename(columns={"number": "count"}))
@@ -390,7 +440,7 @@ def test_a_remainder_transformer_without_names_keeps_the_columns_names():
     )
     out = lazy.Tabularizer(
         {"notes": "text_hashing"},
-        n_columns=2,
+        n_columns=None,
         remainder=preprocessing.FunctionTransformer(np.log1p),
     ).fit_transform(frame)
     assert list(out.columns)[-1] == "remainder__num"
@@ -411,10 +461,10 @@ def test_a_remainder_transformer_is_skipped_when_no_column_is_left():
 
 def test_columns_that_pass_through_are_named_by_their_integer_labels():
     frame = pd.DataFrame({10: ["a b", "c d", "e f", "g h"], 20: [1.0, 2, 3, 4]})
-    out = lazy.Tabularizer({10: "text_hashing"}, n_columns=2).fit_transform(
+    out = lazy.Tabularizer({10: "text_hashing"}, n_columns=None).fit_transform(
         frame
     )
-    assert list(out.columns) == ["10__pc0", "10__pc1", "remainder__20"]
+    assert list(out.columns)[-1] == "remainder__20"
 
 
 @pytest.mark.parametrize("seed", ["a", 1.5, -1])
@@ -474,11 +524,8 @@ def test_outside_a_pipeline_the_mlp_is_pca_and_standard_numbers_and_pickles():
     tab = _reducing(n_steps=3).fit(X)
     assert tab.trains_through_model and not hasattr(tab, "history_")
     out, pca = tab.transform(X), _reducing().fit(X).transform(X)
-    np.testing.assert_allclose(out.iloc[:, :3], pca.iloc[:, :3])
-    number = X["number"]
-    np.testing.assert_allclose(
-        out["remainder__number"], (number - number.mean()) / number.std(ddof=0)
-    )
+    assert out.shape == (len(X), 3)
+    np.testing.assert_allclose(out, pca)
     again = pickle.loads(pickle.dumps(tab))
     pd.testing.assert_frame_equal(again.transform(X), tab.transform(X))
 
