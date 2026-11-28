@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from sklearn import base as sklearn_base
+from sklearn import decomposition
 from sklearn import preprocessing
 import standins
 
@@ -190,10 +191,21 @@ def test_a_columns_embedding_taken_as_one_feature_is_the_column(
         np.testing.assert_allclose(embedded.values, raw.values, atol=1e-9)
 
 
-def test_an_embedding_with_no_items_left_keeps_the_others_or_noise():
+def test_an_embedding_with_no_items_left_reduces_the_table_or_is_noise():
     X = pd.DataFrame({"number": np.arange(5.0)})
     kept = _stages.Embedded(_tab(), {"cutout": CUTOUT}).fit_transform(X)
-    pd.testing.assert_frame_equal(kept, X)
+    pd.testing.assert_frame_equal(kept, X.add_prefix("remainder__"))
+    # A table wider than n_columns is reduced as the Tabularizer reduces
+    # it: its principal components, of the standardized columns.
+    wide = pd.DataFrame(
+        np.random.default_rng(0).normal(size=(20, 3)), columns=["a", "b", "c"]
+    )
+    reduced = _stages.Embedded(_tab(n_columns=2)).fit_transform(wide)
+    assert list(reduced.columns) == ["table__pc0", "table__pc1"]
+    expected = decomposition.PCA(2, svd_solver="full").fit_transform(
+        preprocessing.StandardScaler().fit_transform(wide)
+    )
+    np.testing.assert_allclose(reduced, expected, atol=1e-12)
     dropped = _stages.Embedded(_tab(remainder="drop"), {"cutout": CUTOUT})
     noise = dropped.fit_transform(X)
     assert list(noise.columns) == ["noise"]
@@ -226,5 +238,6 @@ def test_an_ensemble_explains_at_the_stages_up_to_which_its_members_agree(
             expand={"cutout": "embedding"},
         )
         assert opened.feature_names[1:5] == CUTOUT
+        assert opened.n_members == opened.columns.n_members == 2
     with pytest.raises(ValueError, match="tab.n_columns is 4 and 2"):
         _explain(model, items, method, at="tab", y_grid=grid)

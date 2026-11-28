@@ -332,6 +332,8 @@ class Explanation:
             or ``n_permutations / 2`` times the memory of ``values``.
             ``None`` for the methods with no randomness of their own:
             exact Shapley values, ``"loco"`` and the gradient methods.
+        n_members: For a :class:`~lazy.models.ensemble.LazyEnsembleModel`,
+            its number of members; ``None`` for any other model.
     """
 
     method: str
@@ -349,6 +351,7 @@ class Explanation:
     sources: tuple[str, ...] = ()
     columns: Explanation | None = None
     draws: _typing.FloatArray | None = None
+    n_members: int | None = None
 
     @property
     def sum_error(self) -> _typing.FloatArray | None:
@@ -993,14 +996,24 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     explanation, rerun, column_groups = _explain(
         model, X, y, X_context, y_context, groups, expand, **options
     )
-    if not rerun:
+    if rerun:
+        # Removing a whole column is another game than removing its parts,
+        # so the column level is a run of its own.
+        columns, _, _ = _explain(
+            model, X, y, X_context, y_context, column_groups, None, **options
+        )
+        explanation = dataclasses.replace(explanation, columns=columns)
+    if not isinstance(model, ensemble.LazyEnsembleModel):
         return explanation
-    # Removing a whole column is another game than removing its parts, so
-    # the column level is a run of its own.
-    columns, _, _ = _explain(
-        model, X, y, X_context, y_context, column_groups, None, **options
+    n_members = len(model.models)
+    level = explanation.columns
+    return dataclasses.replace(
+        explanation,
+        n_members=n_members,
+        columns=None
+        if level is None
+        else dataclasses.replace(level, n_members=n_members),
     )
-    return dataclasses.replace(explanation, columns=columns)
 
 
 def _explain(  # noqa: GS030 - scikit-learn's X, y.

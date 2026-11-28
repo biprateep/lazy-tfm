@@ -421,8 +421,9 @@ and `"loco"` refit the later steps and the model on the stage's columns, and
 Tabularizer, which reduces the embedding's columns that are present, refitted
 for a removal method, or trained again through the model for a trained
 reducer. A Tabularizer that a coalition leaves without a column of items
-refits without it; with no column of items at all, the other columns go on as
-its `remainder` leaves them, and a column of noise stands in if none is left.
+refits without it; with no column of items at all, it reduces the table as
+it would beside embeddings, and a column of noise stands in if there is no
+table.
 
 A gradient method takes the gradient in the stage's columns, so every later
 step needs a forward; at an embedding, the Tabularizer's other columns of
