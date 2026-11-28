@@ -141,15 +141,16 @@ permutation.importance().round(3)
 # `importance()` averages each feature's attributions over the test rows. The
 # scores are negated, so a positive value means that the feature improves the
 # prediction: it lowers the CRPS (in MPa) or the NLL (in nats). For the mean,
-# the importance is the absolute change of the predicted mean, averaged over
-# the shuffles and then over the rows, in MPa.
-# `Explanation.plot` draws one metric's importance as bars, with the most
-# important feature at the top.
+# the importance is the change of the predicted mean, averaged over the
+# shuffles and then over the rows, in MPa; `signed=False` averages its
+# absolute value instead.
+# `Explanation.plot` draws the importances as bars, one panel per metric, with
+# the most important feature for the first metric at the top.
+# `uncertainty="bootstrap"` adds error bars from resamples of the test rows.
 
 # %%
-fig, axes = plt.subplots(1, 2, figsize=(8.0, 3.6), layout="constrained")
-for ax, metric in zip(axes, ["crps", "nll"], strict=True):
-    permutation.plot(metric, ax=ax)
+drawn = permutation.plot(["crps", "nll"], uncertainty="bootstrap")
+print(drawn.caption)
 
 # %% [markdown]
 # Age and cement should dominate, followed by blast furnace slag and water.
@@ -198,12 +199,11 @@ shapley = interp.explain(
 # %% [markdown]
 # The figure shows the Shapley importance of each feature for the three
 # metrics. Averaged over rows, the Shapley values of a score measure how
-# much each feature lowers the average loss.
+# much each feature lowers the average loss. The contributions to the mean
+# cancel over rows, so its signed importances stay near zero.
 
 # %% tags=["thumbnail"]
-fig, axes = plt.subplots(1, 3, figsize=(10.0, 3.6), layout="constrained")
-for ax, metric in zip(axes, METRICS, strict=True):
-    shapley.plot(metric, ax=ax)
+drawn = shapley.plot(METRICS)
 
 # %% [markdown]
 # The Shapley values should agree with permutation importance on the features
@@ -213,10 +213,10 @@ for ax, metric in zip(axes, METRICS, strict=True):
 # target, and the NLL, which reads the density at the target, weighs this
 # most. So a feature that ranks higher for the NLL than for the mean shapes
 # the uncertainty more than the predicted value. The table puts the three
-# importances side by side, ranked by the NLL.
+# absolute importances side by side, ranked by the NLL.
 
 # %%
-shapley.importance().sort_values("nll", ascending=False).round(3)
+shapley.importance(signed=False).sort_values("nll", ascending=False).round(3)
 
 # %% [markdown]
 # The values of each row also give the direction of an effect.
@@ -324,8 +324,8 @@ smooth_shapley = interp.explain(
 )
 pd.DataFrame(
     {
-        "Shapley (refit)": smooth_shapley.importance()["mean"],
-        "Integrated gradients": gradients.importance()["mean"],
+        "Shapley (refit)": smooth_shapley.importance(signed=False)["mean"],
+        "Integrated gradients": gradients.importance(signed=False)["mean"],
     }
 ).sort_values("Shapley (refit)", ascending=False).round(2)
 
@@ -338,7 +338,7 @@ pd.DataFrame(
 # `n_steps`, which is exact only for a metric linear in the features.
 
 # %%
-gradients.plot("mean")
+gradients.plot("mean", signed=False)
 plt.show()
 
 # %% [markdown]

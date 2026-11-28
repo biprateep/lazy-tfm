@@ -63,7 +63,7 @@ from lazy import metrics
 from lazy.models import _differentiable as differentiable
 
 if typing.TYPE_CHECKING:
-    from matplotlib import axes as mpl_axes
+    from lazy import plotting
 
 __all__ = [
     "CONTEXT_METHODS",
@@ -117,6 +117,9 @@ DEFAULT_STEPS = 32
 """The steps of ``"integrated_gradients"``'s Riemann sum by default."""
 
 _GRADIENT_METHODS = ("gradient", "integrated_gradients")
+
+# The accepted values of Explanation.importance's uncertainty, besides None.
+_UNCERTAINTIES = ("bootstrap", "method")
 
 Barrier = _steps.Barrier
 """A step that a gradient cannot cross, with the reason; see
@@ -319,57 +322,196 @@ class Explanation:
             columns=list(self.feature_names),
         )
 
-    def importance(self) -> pd.DataFrame:
+    def importance(
+        self,
+        metric: str | Sequence[str] | None = None,
+        *,
+        signed: bool = True,
+        uncertainty: str | None = None,
+        n_resamples: int = 2000,
+        seed: int = 0,
+        interval: tuple[float, float] = (0.16, 0.84),
+    ) -> pd.DataFrame:
         """Each feature's importance over the explained rows.
 
-        For a metric with a direction, a score, it is the mean attribution:
-        how much the feature lowers the average score (for ``"shapley"``,
-        the SAGE value of Covert et al. 2020). For a prediction, such as
-        the mean, it is the mean absolute attribution, since contributions
-        to a prediction cancel over rows.
+        A signed importance is the mean attribution over the rows. For a
+        score, it is how much the feature lowers the average score (for
+        ``"shapley"``, the SAGE value of Covert et al. 2020). An absolute
+        importance is the mean absolute attribution, which suits a
+        prediction such as the mean, whose contributions cancel over rows.
+        ``signed`` applies to every metric.
+
+        ``uncertainty="bootstrap"`` resamples the explained rows with
+        replacement, the same resamples for every metric, and gives the
+        quantiles ``interval`` of the importances of the resamples.
+        ``uncertainty="method"`` asks for the error that the method itself
+        estimates, which no method keeps yet. Costs about ``n_resamples *
+        n_rows * n_features`` operations per metric.
+
+        Args:
+            metric: The name of one of ``metrics``, or a list of them;
+                ``None`` for every metric.
+            signed: Whether to average the attributions (``True``) or their
+                absolute values (``False``).
+            uncertainty: ``None``, ``"bootstrap"`` or ``"method"``.
+            n_resamples: The bootstrap's resamples, a positive integer.
+            seed: The seed of the bootstrap's resamples.
+            interval: The lower and upper quantiles of the bootstrap's
+                interval, with ``0 <= lower < upper <= 1``.
 
         Returns:
-            A table of shape (n_features, n_metrics), with the features as
-            rows and the names of ``metrics`` as columns.
+            A table with the features as rows and, per metric, a column of
+            its importances, named as the metric, in its units. With
+            ``uncertainty``, the columns ``<name>_lower`` and
+            ``<name>_upper`` follow each metric's. Its ``attrs`` record
+            ``"metrics"`` (the :class:`Metric` of each), ``"signed"``,
+            ``"uncertainty"``, ``"interval"``, ``"n_resamples"``,
+            ``"n_rows"``, ``"method"`` and ``"stage"``.
+
+        Raises:
+            ValueError: If ``metric`` names no metric of ``metrics``, or
+                with ``uncertainty="method"``, which this explanation's
+                method cannot give.
         """
-        columns = {
-            metric.name: (values if metric.directed else np.abs(values)).mean(
-                axis=0
+        chosen = self._chosen(metric)
+        _check_importance(signed, uncertainty, n_resamples, seed, interval)
+        if uncertainty == "method":
+            raise ValueError(
+                f"uncertainty='method' needs an error that the method "
+                f"estimates itself, and an Explanation of {self.method!r} "
+                f"keeps none: use uncertainty='bootstrap'"
             )
-            for metric, values in zip(self.metrics, self.values, strict=True)
+        values = self.values[chosen]
+        if not signed:
+            values = np.abs(values)
+        n_rows = values.shape[1]
+        importances = values.mean(axis=1)
+        if uncertainty == "bootstrap":
+            rng = np.random.default_rng(seed)
+            counts = rng.multinomial(
+                n_rows, np.full(n_rows, 1 / n_rows), size=n_resamples
+            )
+            resampled = np.einsum("bn,knp->kbp", counts, values) / n_rows
+            lower, upper = np.quantile(resampled, interval, axis=1)
+        columns = {}
+        for k, index in enumerate(chosen):
+            name = self.metrics[index].name
+            columns[name] = importances[k]
+            if uncertainty == "bootstrap":
+                columns[f"{name}_lower"] = lower[k]
+                columns[f"{name}_upper"] = upper[k]
+        frame = pd.DataFrame(columns, index=list(self.feature_names))
+        frame.attrs = {
+            "metrics": tuple(self.metrics[index] for index in chosen),
+            "signed": signed,
+            "uncertainty": uncertainty,
+            "interval": tuple(interval),
+            "n_resamples": n_resamples,
+            "n_rows": n_rows,
+            "method": self.method,
+            "stage": self.stage,
         }
-        return pd.DataFrame(columns, index=list(self.feature_names))
+        return frame
 
     def plot(
-        self, metric: str | None = None, *, ax: mpl_axes.Axes | None = None
-    ) -> mpl_axes.Axes:
-        """Draws one metric's :meth:`importance` as horizontal bars.
+        self,
+        metric: str | Sequence[str] | None = None,
+        *,
+        kind: str = "bar",
+        **options: Any,
+    ) -> plotting.ImportancePlot:
+        """Draws the importances of :meth:`importance`.
 
-        The most important feature is at the top, and the axis label gives
-        the metric and its units. The plot changes no global state: call
+        The plot changes no global state: call
         :func:`lazy.plotting.use_style` first for the house rcParams.
 
         Args:
-            metric: The name of one of ``metrics``; ``None`` for the first.
-            ax: The axes to draw into; a new column-width figure, taller
-                with more features, if None.
+            metric: The name of one of ``metrics``, or a list of them, one
+                panel each; ``None`` for every metric.
+            kind: The kind of plot: ``"bar"``, the bars of
+                :func:`lazy.plotting.plot_importance`.
+            **options: The other arguments of that function.
 
         Returns:
-            The axes drawn into.
-
-        Raises:
-            ValueError: If ``metric`` is not the name of one of
-                ``metrics``.
+            The figure, its axes, the numbers drawn and a caption.
         """
-        chosen = self.metrics[_metric_index(self.metrics, metric)]
+        if kind != "bar":
+            raise ValueError(f"kind must be 'bar': {kind=}")
         # Matplotlib is slow to import, and ``import lazy`` leaves it out.
         from lazy import plotting  # noqa: PLC0415 - see above.
 
-        label = chosen.label if chosen.directed else f"|{chosen.label}|"
-        return plotting.plot_importance(
-            self.importance()[chosen.name],
-            f"{label} ({chosen.units})",
-            ax=ax,
+        return plotting.plot_importance(self, metric, **options)
+
+    def _chosen(self, metric: str | Sequence[str] | None) -> list[int]:
+        """The positions among ``metrics`` of the metrics ``metric`` names.
+
+        Args:
+            metric: A name, a sequence of distinct names, or ``None`` for
+                every metric.
+
+        Returns:
+            Their positions, in the order given.
+
+        Raises:
+            ValueError: If a name is not one of ``metrics``, a name repeats,
+                or there is none.
+        """
+        if metric is None:
+            return list(range(len(self.metrics)))
+        names = [metric] if isinstance(metric, str) else list(metric)
+        if not names or len(set(names)) < len(names):
+            raise ValueError(
+                f"metric must name distinct metrics, at least one: {metric=}"
+            )
+        return [_metric_index(self.metrics, name) for name in names]
+
+
+def _check_importance(
+    signed: bool,
+    uncertainty: str | None,
+    n_resamples: int,
+    seed: int,
+    interval: tuple[float, float],
+) -> None:
+    """Checks the arguments of :meth:`Explanation.importance`.
+
+    Args:
+        signed: Whether to average the attributions or their magnitudes.
+        uncertainty: ``None``, ``"bootstrap"`` or ``"method"``.
+        n_resamples: The bootstrap's resamples.
+        seed: The seed of the bootstrap.
+        interval: The quantiles of the bootstrap's interval.
+
+    Raises:
+        ValueError: If an argument is not as
+            :meth:`Explanation.importance` states.
+    """
+    if not isinstance(signed, bool):
+        raise ValueError(f"signed must be True or False: {signed=}")
+    if uncertainty not in (None, *_UNCERTAINTIES):
+        raise ValueError(
+            f"uncertainty must be None or one of {_UNCERTAINTIES}: "
+            f"{uncertainty=}"
+        )
+    if (
+        not isinstance(n_resamples, numbers.Integral)
+        or isinstance(n_resamples, bool)
+        or n_resamples < 1
+    ):
+        raise ValueError(
+            f"n_resamples must be a positive integer: {n_resamples=}"
+        )
+    if not isinstance(seed, numbers.Integral) or isinstance(seed, bool):
+        raise ValueError(f"seed must be an integer: {seed=}")
+    lower, upper = (
+        np.asarray(interval, dtype=float)
+        if np.shape(interval) == (2,)
+        else (np.nan, np.nan)
+    )
+    if not 0 <= lower < upper <= 1:
+        raise ValueError(
+            f"interval must be two quantiles, 0 <= lower < upper <= 1: "
+            f"{interval=}"
         )
 
 
