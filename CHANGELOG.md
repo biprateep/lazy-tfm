@@ -188,7 +188,10 @@ change the API.
   name the method, the stage, each metric with its units, and whether the
   importances are signed or absolute. It returns an
   `lazy.plotting.ImportancePlot`: the figure, its axes, the numbers drawn and
-  a caption that states what the bars and the error bars are.
+  a caption that states what the bars and the error bars are. Each metric
+  has its own colour in every figure, from a colour-blind-safe palette
+  anchored on the logo's blue, and the axes recede: a hairline grid on the
+  values, no frame, and thin error bars without caps.
 - `lazy.text.Pretrained(max_batch_tokens=32768)`: the most tokens, padding
   included, in one forward pass. A batch that would exceed it is split into
   passes, so that a few long texts do not exhaust a GPU's memory. Embeddings

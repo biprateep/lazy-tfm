@@ -6,6 +6,7 @@ import itertools
 import warnings
 
 import fakes
+from matplotlib import colors
 from matplotlib import container
 import matplotlib.pyplot as plt
 import numpy as np
@@ -20,6 +21,7 @@ import standins
 import lazy
 from lazy import _paths
 from lazy import interp
+from lazy.plotting import _interp_style
 
 
 def _game(n_features, seed, pairwise_only):
@@ -385,6 +387,18 @@ def test_plot_takes_the_order_and_the_most_features_to_draw():
     assert _labels(drawn.axes[0]) == ["a", "c"]
     expected = drawn.importance.loc[["a", "c"], "mean"]
     np.testing.assert_allclose(_widths(drawn.axes[1]), expected)
+
+
+def test_each_metric_keeps_one_colour_whatever_else_is_drawn():
+    colours = _interp_style.METRIC_COLORS
+    assert set(colours) == set(interp.METRICS)
+    assert len(set(colours.values())) == len(colours)
+    for names in [("nll",), ("crps", "nll", "mean", "cde_loss")]:
+        drawn = _explanation(names).plot()
+        plt.close(drawn.figure)
+        for ax, name in zip(drawn.axes, names, strict=True):
+            for bar in ax.patches:
+                assert bar.get_facecolor() == colors.to_rgba(colours[name])
 
 
 def test_plot_draws_into_given_axes():
