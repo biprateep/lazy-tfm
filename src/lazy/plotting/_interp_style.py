@@ -19,8 +19,16 @@ Each colour does one job:
   (negative attribution), a blue arm for one that helps, and a neutral grey
   at zero, for signed attributions of pixels, tokens or time steps.
 - Sequential: :data:`SEQUENTIAL`, one blue from light to the logo's
-  navy, for a feature's value; its light end clears 2:1 on white, so a dot
-  of the lowest value stays visible.
+  navy, for a magnitude, such as an unsigned heat map; its light end
+  clears 2:1 on white, so a cell of the lowest value stays visible.
+- Rank: :data:`RANK`, dark violet through rose to light ochre, for the
+  rank of a feature's value within the explained rows, and :data:`NEUTRAL`
+  for a mark with no such value. Its dark end clears 14:1 on white and its
+  light end 1.6:1, so a dot at either end stays visible. Its ends stay
+  apart under deuteranopia and protanopia (OKLab ΔE ≥ 57), every fifth of
+  the map from the next (ΔE ≥ 9), the map from :data:`NEUTRAL` (ΔE ≥ 10)
+  and its ends from the metrics' colours (ΔE ≥ 17) and from the ends of
+  :data:`DIVERGING` (ΔE ≥ 10).
 """
 
 from __future__ import annotations
@@ -41,6 +49,8 @@ __all__ = [
     "INK_SECONDARY",
     "METRIC_COLORS",
     "MODALITY_COLORS",
+    "NEUTRAL",
+    "RANK",
     "RC_PARAMS",
     "SEQUENTIAL",
 ]
@@ -103,6 +113,8 @@ GRID = "#e7e7e7"
 """Gridlines, a hairline one step off the white surface."""
 BASELINE = "#8c8c8c"
 """The zero line that bars grow from, and the axis."""
+NEUTRAL = "#b0b0b0"
+"""A mark that :data:`RANK` cannot colour, having no single value."""
 
 DIVERGING = colors.LinearSegmentedColormap.from_list(
     "lazy_attribution",
@@ -133,4 +145,13 @@ SEQUENTIAL = colors.LinearSegmentedColormap.from_list(
     "lazy_value",
     ["#97b5eb", "#7499de", "#537ecd", "#3b64b0", "#2a4c8d", "#1f3765"],
 )
-"""A feature's value, low (light blue) to high (the logo's navy)."""
+"""A magnitude, low (light blue) to high (the logo's navy)."""
+
+RANK = colors.LinearSegmentedColormap.from_list(
+    "lazy_rank", ["#3a1452", "#74307e", "#b0587a", "#d98f55", "#e6c473"]
+)
+"""The rank of a feature's value, low (dark violet) to high (light ochre).
+
+Its OKLCH lightness rises evenly, 0.29 to 0.83, at a chroma of 0.10 or
+more throughout, so no part of it reads as the grey of :data:`NEUTRAL`.
+"""
