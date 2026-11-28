@@ -1663,7 +1663,7 @@ def test_auto_scale_of_rows_follows_their_spread_not_their_means():
         drawn = explanation.plot("crps", kind=kind)
         plt.close(drawn.figure)
         assert drawn.axes[0].get_xscale() == "symlog"
-        assert "largest absolute attributions over the rows" in drawn.caption
+        assert "median feature's largest absolute attribution" in drawn.caption
     bars = explanation.plot("crps")
     plt.close(bars.figure)
     assert bars.axes[0].get_xscale() == "linear"
