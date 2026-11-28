@@ -427,8 +427,9 @@ def features(
     Raises:
         ValueError: If ``expand`` names no source of the stage, or asks for
             what the stage does not hold, or ``groups`` names an unknown
-            feature, two groups share a feature, or a group has the name of
-            a feature outside it.
+            feature, such as a source column whose columns mix sources at
+            the stage, two groups share a feature, or a group has the name
+            of a feature outside it.
     """
     where = _AT_INPUT if stage is None else f"at={stage!r}"
     sources = {one.source for one in described}
@@ -445,12 +446,22 @@ def features(
         base.append(name)
         level_of.setdefault(name, level)
     owner: dict[str, str] = {}
+    mixed = {one.source for one in described if one.kind == "mixed"}
     for group, members in (groups or {}).items():
         if group in level_of and group not in members:
             raise ValueError(
                 f"groups[{group!r}] has the name of a feature that is not in it"
             )
         for member in members:
+            if member not in level_of and member in mixed:
+                raise ValueError(
+                    f"groups[{group!r}] names the source column {member!r},"
+                    f" but {where} its columns mix sources, as an adaptive"
+                    " reducer's do, so no column belongs to one"
+                    " source or modality; group source columns at the"
+                    " input or at the encodings ('<tabularizer>[*]'), or"
+                    f" group this stage's own features: {list(level_of)}"
+                )
             if member not in level_of:
                 raise ValueError(
                     f"groups[{group!r}] names {member!r}, which is not a"

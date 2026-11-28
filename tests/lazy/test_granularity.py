@@ -268,6 +268,36 @@ def test_modalities_are_groups_of_source_columns_at_any_stage(films):
         assert explanation.levels == ("group",) * 4
 
 
+def test_encoders_group_the_columns_they_read_alike(films):
+    X = films[2].assign(still=films[2]["poster"], blurb=films[2]["tagline"])
+    encoders = _encoders() | {
+        "still": lazy.image.Pixels(size=2, n_channels=1, batch_size=7),
+        "blurb": lazy.text.Hashing(n_features=8),
+    }
+    model = lazy.make_pipeline(
+        lazy.Tabularizer(encoders, n_columns=4),
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+    )
+    groups = interp.groups_by_encoder(model, X)
+    # A batch size does not change what an encoder computes.
+    assert groups == {
+        "tabular": ["year", "runtime"],
+        "image: Pixels(n_channels=1, size=2)": ["poster", "still"],
+        "text: Hashing(n_features=4)": ["tagline"],
+        "time: Statistics": ["views"],
+        "text: Hashing(n_features=8)": ["blurb"],
+    }
+    assert (
+        interp.groups_by_encoder(
+            lazy.LazyEnsembleModel([model, sklearn_base.clone(model)]), X
+        )
+        == groups
+    )
+    other = _pipeline(size=4)
+    with pytest.raises(ValueError, match="column 'poster' with different"):
+        interp.groups_by_encoder(lazy.LazyEnsembleModel([model, other]), X)
+
+
 def test_the_plot_title_names_the_levels(films):
     explanation = _explain(
         _pipeline(), films, "loco", expand={"poster": ("elements", 2)}
@@ -609,6 +639,16 @@ class TestGradients:
                 method,
                 at="tabularizer",
                 expand={"poster": "column"},
+                **options,
+            )
+        groups = interp.groups_by_modality(model, films[2])
+        with pytest.raises(ValueError, match="no column belongs to one"):
+            _explain(
+                model,
+                films,
+                method,
+                at="tabularizer",
+                groups=groups,
                 **options,
             )
         # Before the reducer, each source column is one feature.
