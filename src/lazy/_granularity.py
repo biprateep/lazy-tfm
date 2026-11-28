@@ -347,10 +347,11 @@ def features(
     Returns:
         A tuple (names, levels, feature_of, sources): each feature's name,
         in the order its first column appears; its level (``"column"``,
-        ``"element"``, ``"patch"``, ``"embedding"``, ``"component"`` or
-        ``"group"``); the index of each column's feature, shape
+        ``"element"``, ``"patch"``, ``"embedding"``, ``"component"``,
+        ``"mixed"`` or ``"group"``); the index of each column's feature, shape
         (n_columns,); and each feature's source column, a group's own
-        name for a group.
+        name for a group, and empty for a reduced column that mixes
+        sources.
 
     Raises:
         ValueError: If ``expand`` names no source of the stage, or asks for
@@ -399,7 +400,14 @@ def features(
         if feature not in index:
             index[feature] = len(index)
             levels.append(level_of[name] if grouped is None else "group")
-            origins.append(one.source if grouped is None else grouped)
+            # A reduced column that mixes sources has no source of its own.
+            origins.append(
+                grouped
+                if grouped is not None
+                else ""
+                if one.kind == "mixed"
+                else one.source
+            )
         feature_of.append(index[feature])
     return (
         tuple(index),
@@ -463,7 +471,7 @@ def _feature(
         level = "element" if expansion and expansion.patch is None else "patch"
         return one.name, level
     if how is None and one.kind == "mixed":
-        return one.name, "component"
+        return one.name, "mixed"
     if how in (None, "column"):
         if one.kind == "mixed":
             raise ValueError(
@@ -489,7 +497,7 @@ def _feature(
                 f" the Tabularizer that reduces it; {where} it is"
                 f" {_what(one.kind)}"
             )
-        return one.name, "component"
+        return one.name, "mixed" if one.kind == "mixed" else "component"
     # "elements" of a tabular column: it is its own one element.
     if one.kind == "embedding":
         raise ValueError(

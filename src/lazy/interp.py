@@ -293,7 +293,9 @@ class Explanation:
         levels: The granularity of each feature, in the order of
             ``feature_names``: ``"column"`` (a source column), ``"element"``,
             ``"patch"``, ``"embedding"`` (a column of an embedding),
-            ``"component"`` (a reduced column) or ``"group"``; empty for
+            ``"component"`` (a reduced column), ``"mixed"`` (a reduced
+            column that mixes sources, as an adaptive reducer's do) or
+            ``"group"``; empty for
             an explanation made by hand.
         exact: For ``"shapley"`` and ``"loco"``, whether each coalition
             refitted the whole model (``True``, always for a model with no
