@@ -6,6 +6,7 @@ import itertools
 import warnings
 
 import fakes
+from matplotlib import container
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -122,7 +123,12 @@ def test_the_feature_that_sets_the_target_is_the_most_important(
     importance = explanation.importance()
     assert list(importance.index) == ["signal", "noise", "zero"]
     assert list(importance.columns) == list(interp.METRICS)
-    assert (importance.idxmax() == "signal").all()
+    scores = [name for name in interp.METRICS if name not in interp.PREDICTIONS]
+    assert (importance[scores].idxmax() == "signal").all()
+    # Contributions to the mean cancel over rows, so it is ranked by their
+    # magnitudes.
+    absolute = explanation.importance("mean", signed=False)
+    assert absolute["mean"].idxmax() == "signal"
     # The stand-in's CRPS without the signal is the spread of the target,
     # about 3, so the signal gains more than 1 by any method.
     assert importance.loc["signal", "crps"] > 1.0
@@ -256,43 +262,163 @@ def test_a_metric_that_was_not_attributed_is_refused():
             show("nll")
 
 
-def _bars(ax):
-    """The tick labels and bar lengths of a bar chart, from bottom to top."""
-    labels = [label.get_text() for label in ax.get_yticklabels()]
-    return labels, [bar.get_width() for bar in ax.patches]
-
-
-def test_plot_draws_the_importance_with_the_most_important_on_top():
-    # Rows (1, -3) and (-2, 0) and (0.5, 0.5): mean |values| 2, 1, 0.5.
-    values = np.array([[[1.0, -2.0, 0.5], [-3.0, 0.0, 0.5]]])
-    explanation = interp.Explanation(
-        "loco",
-        interp._check_metric("mean"),
+def _explanation(names=("crps", "mean"), n_rows=40, seed=0):
+    """An explanation of random values of three features, a to c."""
+    values = np.random.default_rng(seed).normal(size=(len(names), n_rows, 3))
+    # Feature c matters most to the first metric, and a least.
+    values[0] += [[0.0, -1.0, 2.0]]
+    return interp.Explanation(
+        "shapley",
+        interp._check_metric(names),
         ("a", "b", "c"),
         values,
-        np.zeros((1, 2)),
+        np.zeros((len(names), n_rows)),
         None,
     )
-    ax = explanation.plot("mean")
-    plt.close(ax.figure)
-    assert _bars(ax) == (["c", "b", "a"], [0.5, 1.0, 2.0])
-    assert ax.get_xlabel() == "|mean| (target units)"
 
 
-def test_plot_draws_into_a_given_axes():
-    explanation = interp.Explanation(
-        "loco",
-        interp._check_metric("crps"),
-        ("a",),
-        np.ones((1, 2, 1)),
-        np.zeros((1, 2)),
-        None,
+def _labels(ax):
+    """The features labelled on a bar chart, from top to bottom."""
+    ticks = zip(ax.get_yticks(), ax.get_yticklabels(), strict=True)
+    return [label.get_text() for _, label in sorted(ticks, reverse=True)]
+
+
+def _widths(ax):
+    """The lengths of the bars of a bar chart, from top to bottom."""
+    bars = sorted(ax.patches, key=lambda bar: -bar.get_y())
+    return [bar.get_width() for bar in bars]
+
+
+@pytest.mark.parametrize("signed", [True, False])
+def test_importance_is_the_mean_of_the_values_or_of_their_magnitudes(signed):
+    explanation = _explanation()
+    importance = explanation.importance(signed=signed)
+    transform = (lambda values: values) if signed else np.abs
+    expected = transform(explanation.values).mean(axis=1).T
+    np.testing.assert_allclose(importance.to_numpy(), expected)
+    assert list(importance.columns) == ["crps", "mean"]
+    assert importance.attrs["signed"] is signed
+
+
+def test_the_bootstrap_interval_is_seeded_and_holds_the_importance():
+    explanation = _explanation()
+    first, again, other = (
+        explanation.importance("mean", uncertainty="bootstrap", seed=seed)
+        for seed in (0, 0, 1)
     )
+    pd.testing.assert_frame_equal(first, again)
+    assert not first.equals(other)
+    assert list(first.columns) == ["mean", "mean_lower", "mean_upper"]
+    assert (first["mean_lower"] < first["mean"]).all()
+    assert (first["mean"] < first["mean_upper"]).all()
+
+
+def test_the_bootstrap_interval_has_the_width_of_the_standard_error():
+    # The 16-84% interval of a mean spans about two standard errors.
+    explanation = _explanation(n_rows=400)
+    importance = explanation.importance("crps", uncertainty="bootstrap")
+    width = importance["crps_upper"] - importance["crps_lower"]
+    error = explanation.values[0].std(axis=0) / np.sqrt(400)
+    # With 2,000 resamples, the quantiles of the width scatter by about 3%.
+    np.testing.assert_allclose(width, 2 * error, rtol=0.1)
+
+
+def test_no_method_keeps_an_error_of_its_own():
+    with pytest.raises(ValueError, match="'shapley' keeps none"):
+        _explanation().importance(uncertainty="method")
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"metric": []},
+        {"metric": ["crps", "crps"]},
+        {"signed": "yes"},
+        {"uncertainty": "jackknife"},
+        {"n_resamples": 0},
+        {"seed": 0.5},
+        {"interval": (0.84, 0.16)},
+        {"interval": (0.16,)},
+    ],
+)
+def test_importance_refuses_bad_arguments(options):
+    with pytest.raises(ValueError, match="must"):
+        _explanation().importance(**options)
+
+
+@pytest.mark.parametrize("signed", [True, False])
+@pytest.mark.parametrize("uncertainty", [None, "bootstrap"])
+@pytest.mark.parametrize(
+    "names", [("nll",), ("crps", "nll", "mean", "cde_loss")]
+)
+def test_plot_draws_a_panel_a_metric_in_one_order(names, signed, uncertainty):
+    explanation = _explanation(names)
+    drawn = explanation.plot(signed=signed, uncertainty=uncertainty)
+    plt.close(drawn.figure)
+    importance = explanation.importance(signed=signed, uncertainty=uncertainty)
+    assert len(drawn.axes) == len(names) == len(drawn.figure.axes)
+    assert list(drawn.importance.index) == ["c", "b", "a"]
+    pd.testing.assert_frame_equal(
+        drawn.importance, importance.loc[["c", "b", "a"]]
+    )
+    sign = "signed" if signed else "absolute"
+    for ax, metric in zip(drawn.axes, explanation.metrics, strict=True):
+        np.testing.assert_allclose(_widths(ax), drawn.importance[metric.name])
+        assert metric.label in ax.get_title()
+        assert metric.units in ax.get_title()
+        assert sign in ax.get_title()
+        assert metric.units in ax.get_xlabel()
+        error_bars = [
+            one
+            for one in ax.containers
+            if isinstance(one, container.ErrorbarContainer)
+        ]
+        assert len(error_bars) == bool(uncertainty)
+    assert _labels(drawn.axes[0]) == ["c", "b", "a"]
+    assert drawn.figure.get_suptitle() == "Shapley values at the input"
+    assert ("bootstrap interval" in drawn.caption) is bool(uncertainty)
+
+
+def test_plot_takes_the_order_and_the_most_features_to_draw():
+    drawn = _explanation().plot(order=["a", "c", "b"], max_features=2)
+    plt.close(drawn.figure)
+    assert _labels(drawn.axes[0]) == ["a", "c"]
+    expected = drawn.importance.loc[["a", "c"], "mean"]
+    np.testing.assert_allclose(_widths(drawn.axes[1]), expected)
+
+
+def test_plot_draws_into_given_axes():
+    figure, axes = plt.subplots(1, 2)
+    plt.close(figure)
+    drawn = _explanation().plot(ax=axes)
+    assert drawn.axes == tuple(axes)
+    assert drawn.figure is figure
+    figure = plt.figure()
+    plt.close(figure)
+    assert _explanation().plot("crps", fig=figure).figure is figure
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"kind": "violin"},
+        {"order": ["a", "z"]},
+        {"order": "abc"},
+        {"order": ["a", "a"]},
+        {"max_features": 0},
+        {"ax": "single"},
+        {"ax": "single", "fig": "new"},
+    ],
+)
+def test_plot_refuses_bad_arguments(options):
     figure, ax = plt.subplots()
     plt.close(figure)
-    assert explanation.plot(ax=ax) is ax
-    assert _bars(ax) == (["a"], [1.0])
-    assert ax.get_xlabel() == "minus CRPS (target units)"
+    if options.get("ax") == "single":
+        options["ax"] = ax
+    if options.get("fig") == "new":
+        options["fig"] = figure
+    with pytest.raises(ValueError, match="must|not both"):
+        _explanation().plot(**options)
 
 
 def test_unnamed_rows_reach_a_model_fitted_on_unnamed_rows(data, model):
@@ -680,7 +806,7 @@ def test_integrated_gradients_find_tabpfns_signal():
         method="integrated_gradients",
         n_steps=8,
     )
-    importance = explanation.importance()
+    importance = explanation.importance(signed=False)
     assert np.isfinite(explanation.values).all()
     assert importance["mean"].idxmax() == "x0"
     # y = 2 x0 + noise of 0.1, so the mean moves with x0 alone: x0's
@@ -1005,9 +1131,11 @@ def test_the_cde_loss_is_attributed_by_default(data, model):
         model, X, y, X_context, y_context, method="loo", rows=1
     )
     assert context.metrics == (cde_loss,)
-    ax = explanation.plot()
-    plt.close(ax.figure)
-    assert ax.get_xlabel() == "minus CDE loss (inverse target units)"
+    drawn = explanation.plot()
+    plt.close(drawn.figure)
+    assert drawn.axes[0].get_title() == (
+        "minus CDE loss (inverse target units), signed"
+    )
 
 
 @pytest.mark.parametrize("method", ["shapley", "loco", "permutation"])

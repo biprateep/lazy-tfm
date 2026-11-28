@@ -151,12 +151,23 @@ change the API.
   integrated gradients are from summing to `full_values - base_values`.
   `ContextExplanation.top` takes `X_context`, and then shows each context
   row's features beside its attribution.
-- `lazy.interp.Explanation.plot(metric=None, ax=None)`: draws one
-  metric's `importance()` as a horizontal bar chart, with the most
-  important feature at the top and the metric and its units on the axis,
-  and returns the matplotlib axes.
-  `lazy.plotting.plot_importance` draws such bars from any series of
-  importances.
+- `lazy.interp.Explanation.importance(metric=None, signed=True,
+  uncertainty=None, n_resamples=2000, seed=0, interval=(0.16, 0.84))`: each
+  feature's mean attribution over the explained rows, or with `signed=False`
+  its mean absolute attribution, for every metric alike.
+  `uncertainty="bootstrap"` adds a percentile interval over resamples of the
+  explained rows, in the columns `<metric>_lower` and `<metric>_upper`; the
+  table's `attrs` record the metrics, the sign and the interval's source.
+  `uncertainty="method"` raises an error, since no method keeps an error of
+  its own yet.
+- `lazy.plotting.plot_importance(explanation, metric=None, ...)`, and
+  `Explanation.plot(metric=None, kind="bar", ...)`, which calls it: the
+  numbers of `importance()` as horizontal bars, one panel per metric, in one
+  order of the features, with error bars when `uncertainty` is set. Titles
+  name the method, the stage, each metric with its units, and whether the
+  importances are signed or absolute. It returns an
+  `lazy.plotting.ImportancePlot`: the figure, its axes, the numbers drawn and
+  a caption that states what the bars and the error bars are.
 - `lazy.text.Pretrained(max_batch_tokens=32768)`: the most tokens, padding
   included, in one forward pass. A batch that would exceed it is split into
   passes, so that a few long texts do not exhaust a GPU's memory. Embeddings

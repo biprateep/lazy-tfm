@@ -5,16 +5,18 @@
 ``lazy.plotting.style`` holds journal geometry, house rcParams and figure
 helpers for any figure. ``lazy.plotting.diagnostics`` holds the accuracy,
 calibration and sample-distribution figures a conditional density estimate is
-judged by. Both are re-exported here.
+judged by, and ``lazy.plotting.attribution`` the figures of the attributions
+of :func:`lazy.interp.explain`. All are re-exported here.
 """
 
 # The re-exports below define the package's public API, so they name members.
 # ruff: noqa: GS001
 
+from lazy.plotting.attribution import ImportancePlot
+from lazy.plotting.attribution import plot_importance
 from lazy.plotting.diagnostics import diagnostic_panel
 from lazy.plotting.diagnostics import plot_actual_vs_predicted
 from lazy.plotting.diagnostics import plot_coverage
-from lazy.plotting.diagnostics import plot_importance
 from lazy.plotting.diagnostics import plot_pdfs
 from lazy.plotting.diagnostics import plot_pit
 from lazy.plotting.diagnostics import plot_pit_qq
@@ -42,6 +44,7 @@ __all__ = [
     "JOURNALS",
     "RC_PARAMS",
     "TEXT_WIDTH",
+    "ImportancePlot",
     "Journal",
     "diagnostic_panel",
     "figsize",

@@ -48,19 +48,33 @@ scores). The mean has no direction: a positive attribution raises the
 prediction. `explanation.metrics` records each metric's name, units and whether
 it has a direction.
 
-`explanation.importance()` averages the attributions over the explained rows.
-For the mean it averages their absolute values, since contributions to a
-prediction cancel over rows.
+`explanation.importance()` averages the attributions over the explained rows,
+one column per metric. `signed=False` averages their absolute values instead,
+for every metric: contributions to a prediction such as the mean cancel over
+rows, so its signed importance can be near zero for a feature that moves each
+row's prediction a lot. `uncertainty="bootstrap"` adds the columns
+`<metric>_lower` and `<metric>_upper`, the 16% and 84% quantiles (`interval`)
+of the importance over `n_resamples` resamples of the explained rows, drawn
+with `seed`. `uncertainty="method"` asks for the error that the method itself
+estimates; no method keeps one yet, so it raises an error. The table's
+`attrs` record the metrics, the sign and the source of the interval.
 
-`explanation.plot()` draws one metric's importance as horizontal bars, with
-the most important feature at the top, and returns the matplotlib axes. The
-axis label gives the metric and its units. `table`, `importance` columns and
-`plot` take a metric's name, and `table` and `plot` take the first metric by
-default:
+`explanation.plot()` draws the same numbers as horizontal bars, one panel per
+metric, with the features in one order across the panels: by default the
+first metric's, the largest absolute importance at the top. It takes the
+arguments of `importance`, and `order`, `max_features`, and `ax` or `fig` to
+draw into. Its title names the method and the stage, and each panel's title
+the metric, its units, and whether the importance is signed or absolute. It
+returns the figure, its axes, the numbers drawn and a caption that states
+what the bars and the error bars are:
 
 ```python
-ax = explanation.plot("nll")   # a new figure, or plot("nll", ax=ax)
+drawn = explanation.plot(["cde_loss", "nll"], uncertainty="bootstrap")
+drawn.importance   # the numbers drawn, as importance() gives them
+drawn.caption      # "... the 16–84% bootstrap interval over the 40 ..."
 ```
+
+`table` takes a metric's name, and the first metric by default.
 
 ## Removing a feature
 
