@@ -245,7 +245,7 @@ def test_the_plot_title_names_the_levels(films):
     assert frame.attrs["levels"] == explanation.levels
     drawn = explanation.plot()
     title = drawn.figure._suptitle.get_text()
-    assert title.endswith("at the input, by column and patch")
+    assert title.endswith("at the input, by column and patch: mean attribution")
 
 
 def test_shapley_over_many_features_warns_of_its_fits():
