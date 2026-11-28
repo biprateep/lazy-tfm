@@ -101,6 +101,12 @@ class Leaf:
         source: What sets the elements of an item, such as its encoder's
             class and parameters; leaves of one name add up element by
             element only if their sources and shapes agree.
+        sources: The source column of the model's input that each name
+            comes from (:mod:`lazy._granularity`); ``None`` when each
+            name is its own.
+        kinds: The kind of each name, as
+            :class:`lazy._granularity.Described` names them; ``None`` for
+            ``"column"`` in a table and ``"items"`` otherwise.
     """
 
     names: tuple[str, ...]
@@ -111,6 +117,8 @@ class Leaf:
     baselines: Any = None
     element_ndim: int = 0
     source: Any = None
+    sources: tuple[str, ...] | None = None
+    kinds: tuple[str, ...] | None = None
 
 
 class BarrierError(ValueError):

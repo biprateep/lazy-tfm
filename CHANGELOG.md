@@ -16,9 +16,30 @@ change the API.
   included, and, for each column of items of a `Tabularizer`,
   `"<step>['<column>']"`: the Tabularizer's input with that column's
   embedding, before the reduction, in place of its items, its columns
-  named `<column>__<name>`. An ensemble has the stages that all its
-  members have, each member's columns features of their own,
-  `<member>__<column>`, for the removal methods too. No output changes.
+  named `<column>__<name>`; and `"<step>[*]"`, the encodings: every
+  column of items at its embedding, right after the encoders, and the
+  tabular columns raw. An ensemble has the input, and the stages that all
+  its members have and up to which they are alike: the same classes and
+  parameters, seeds aside. At another stage that every member has,
+  `explain` raises an error that names the two members and the parameter
+  that differ. No output changes.
+- `expand=` on `lazy.interp.explain`, for every method: opens chosen source
+  columns into finer features where the stage holds them: `"elements"`, the
+  elements of items that are arrays of numbers of one shape, such as the
+  pixels of images of one size, or `("elements", patch)`, their patches;
+  `"embedding"`, the columns of an embedding; `"components"`, the reduced
+  columns of a `Tabularizer`; and `"column"`, the default. A request that
+  the stage cannot satisfy, such as the elements of texts, raises an error
+  that says why. A removal method sets a left-out element to its mean over
+  the context's items. `explain` warns when Shapley values or leave one out
+  would fit the model more than 2,048 times.
+- `Explanation.levels`: the granularity of each feature (`"column"`,
+  `"element"`, `"patch"`, `"embedding"`, `"component"` or `"group"`),
+  which `importance()` records in its `attrs` and the title of
+  `plot_importance` names.
+- `lazy.interp.groups_by_modality(model, X)`: the source columns of each
+  modality, `"tabular"` and each encoder's, such as `"image"`, as
+  `explain`'s `groups`.
 - `Explanation.smoothing_gap`: for a gradient method on a model that ranks
   each query value among the context's values (TabPFN v3.5), each
   statistic of the smoothed model that the values attribute minus the
@@ -327,6 +348,22 @@ change the API.
 
 ### Changed
 
+- `lazy.interp.explain` makes each source column, a column of the raw
+  input, one feature at every stage, whatever its type. At an embedding's
+  stage, a column's embedding columns are one feature, named after the
+  column; at a `Tabularizer`'s output, so are the reduced columns of each
+  column, and a kept column is named after itself, not
+  `remainder__<column>`; after a step of scikit-learn's one-to-one kind,
+  such as a scaler, each column keeps its source's name, not `x0` onwards.
+  A gradient method sums an encoder's embedding into its column when the
+  gradient stops there. The reduced columns of an adaptive reducer mix
+  every column of items, so each stays a feature of its own. At an
+  ensemble's stage, a column of every member is one feature, no longer one
+  per member. `expand` gives the former features back, and `groups` now
+  names features, not a stage's columns. The values per column are
+  unchanged; the features and their number change at a stage other than
+  the input, and at the input for a gradient method whose gradient stops
+  at an encoder's embedding.
 - `explain` and `explain_context` refuse an `at` that is not a stage with a
   `ValueError` that lists `interp.stages(model)`; it named a pipeline's
   steps before. A removal method also takes a step of a pipeline at the

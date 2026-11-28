@@ -40,6 +40,7 @@ import pandas as pd
 from sklearn.utils import validation
 
 from lazy import _arrays
+from lazy import _granularity
 from lazy import _inputs
 from lazy import _steps
 from lazy import _typing
@@ -52,6 +53,9 @@ __all__ = ["INPUT", "Path", "build", "check_stage", "stages", "tensor"]
 
 INPUT = "input"
 """The name of the stage that is the raw input of every model."""
+
+EVERY = "*"
+"""What ``<step>[*]`` holds in place of a column: every column of items."""
 
 # From one tensor per leaf to the table a model reads, on the graph.
 _Table = Callable[[Sequence[Any]], Any]
@@ -177,19 +181,16 @@ def stages(model: Any) -> tuple[str, ...]:
         :data:`INPUT`, then for a pipeline each step before its model in
         order, as :func:`_flattened` names them; a ``Tabularizer``'s step
         ``<step>`` is preceded by ``<step>[<column>]``, the embedding of
-        each of its columns of items, as ``tabularizer['poster']``. An
-        ensemble has the stages that all its members have, in the order
-        of its first member's.
+        each of its columns of items, as ``tabularizer['poster']``, and
+        then by ``<step>[*]``, the embeddings of all of them. An ensemble
+        has the stages up to which its members are alike
+        (:func:`_unlike`), in the order of its first member's.
     """
     if isinstance(model, ensemble.LazyEnsembleModel):
-        found = [
-            stages(ensemble._as_estimator(item))  # noqa: SLF001 - the members as fit makes them.
-            for _, item in ensemble._named_items(model.models)  # noqa: SLF001 - as above.
-        ]
         return tuple(
             stage
-            for stage in (found[0] if found else (INPUT,))
-            if all(stage in other for other in found[1:])
+            for stage in _shared(model)
+            if stage == INPUT or _unlike(model, stage) is None
         )
     named = [INPUT]
     if isinstance(model, pipeline.LazyPipeline):
@@ -215,6 +216,17 @@ def check_stage(model: Any, at: str | None) -> str | None:
     if at is None or at == INPUT:
         return None
     named = stages(model)
+    if (
+        at not in named
+        and isinstance(model, ensemble.LazyEnsembleModel)
+        and at in _shared(model)
+    ):
+        raise ValueError(
+            f"{at=} is a stage of every member of the ensemble, but the"
+            " members differ up to it, so its columns mean different"
+            f" things in each: {_unlike(model, at)}. Attribute at one of"
+            f" {list(named)}, or explain each member on its own"
+        )
     if at not in named:
         raise ValueError(
             f"at must be one of interp.stages(model), {list(named)}: {at=}"
@@ -222,9 +234,72 @@ def check_stage(model: Any, at: str | None) -> str | None:
     return at
 
 
+def _shared(model: ensemble.LazyEnsembleModel) -> tuple[str, ...]:
+    """The stages that every member of an ensemble names, in order."""
+    found = [stages(member) for _, member in _members(model)]
+    return tuple(
+        stage
+        for stage in (found[0] if found else (INPUT,))
+        if all(stage in other for other in found[1:])
+    )
+
+
+def _members(model: ensemble.LazyEnsembleModel) -> list[tuple[str, Any]]:
+    """An ensemble's members, named, as its fit makes them."""
+    return [
+        (name, ensemble._as_estimator(item))  # noqa: SLF001 - the members as fit makes them.
+        for name, item in ensemble._named_items(model.models)  # noqa: SLF001 - as above.
+    ]
+
+
+def _unlike(model: ensemble.LazyEnsembleModel, at: str) -> str | None:
+    """How an ensemble's members differ up to a stage that they all have.
+
+    Members are alike up to a stage if each step before it has the class
+    and the parameters (:func:`lazy._granularity.structure`) of the first
+    member's, and so does the stage's own step, or, at an embedding, the
+    encoder and the augmentations of each column of items that it holds.
+    Seeds, batch sizes, caches and devices are not compared, so seeded
+    copies of one pipeline are alike.
+
+    Args:
+        model: The ensemble.
+        at: A stage that every member has, but the input.
+
+    Returns:
+        ``None`` if the members are alike up to it, else which members
+        differ, and where.
+    """
+    members = _members(model)
+    first_name, first = members[0]
+    reference = _upto(first, at)
+    for name, member in members[1:]:
+        found = _granularity.difference(reference, _upto(member, at))
+        if found is not None:
+            return f"members {first_name!r} and {name!r} differ: {found}"
+    return None
+
+
+def _upto(member: Any, at: str) -> dict[str, Any]:
+    """A member's structure up to a stage, by step; see :func:`_unlike`."""
+    steps = _flattened(member)[0]
+    index, columns = locate(steps, at)
+    shown = {name: _granularity.structure(step) for name, step in steps[:index]}
+    name, step = steps[index]
+    shown[name] = (
+        _granularity.structure(step)
+        if columns is None
+        else {
+            str(column): _granularity.structure(step.columns[column])
+            for column in columns
+        }
+    )
+    return shown
+
+
 def locate(
     steps: Sequence[tuple[str, Any]], at: str
-) -> tuple[int, Hashable | None]:
+) -> tuple[int, tuple[Hashable, ...] | None]:
     """Where a stage of a pipeline is, among its steps.
 
     Args:
@@ -232,9 +307,9 @@ def locate(
         at: One of the pipeline's stages, but the input.
 
     Returns:
-        A tuple (index, column): the position of the step whose output
-        the stage is, or inside which it is; and the column of items whose
-        embedding it is, or ``None`` for the step's output.
+        A tuple (index, columns): the position of the step whose output
+        the stage is, or inside which it is; and the columns of items
+        whose embeddings it holds, or ``None`` for the step's output.
     """
     for index, (name, step) in enumerate(steps):
         if at == name:
@@ -245,7 +320,7 @@ def locate(
     raise AssertionError(f"check_stage lets no such stage through: {at=}")
 
 
-def _embeddings(name: str, step: Any) -> dict[str, Hashable]:
+def _embeddings(name: str, step: Any) -> dict[str, tuple[Hashable, ...]]:
     """The stages inside a step, by name: a ``Tabularizer``'s embeddings.
 
     Args:
@@ -253,13 +328,18 @@ def _embeddings(name: str, step: Any) -> dict[str, Hashable]:
         step: The step, fitted or not.
 
     Returns:
-        ``{"<name>[<column>]": column}`` for each column of items of a step
-        that a path can open (:func:`_opens`), in the order of its
-        ``columns``; empty for any other step.
+        ``{"<name>[<column>]": (column,)}`` for each column of items of a
+        step that a path can open (:func:`_opens`), in the order of its
+        ``columns``, then ``{"<name>[*]": every column}``; empty for any
+        other step.
     """
     if not _opens(step):
         return {}
-    return {f"{name}[{column!r}]": column for column in step.columns}
+    found: dict[str, tuple[Hashable, ...]] = {
+        f"{name}[{column!r}]": (column,) for column in step.columns
+    }
+    found[f"{name}[{EVERY}]"] = tuple(step.columns)
+    return found
 
 
 def _pass(
@@ -406,8 +486,8 @@ def _flattened(
 
 def _start(
     steps: list[tuple[str, Any]], at: str | None, label: str
-) -> tuple[int, Hashable | None]:
-    """The number of steps that run before the leaves, and the column.
+) -> tuple[int, tuple[Hashable, ...] | None]:
+    """The number of steps that run before the leaves, and the columns.
 
     Args:
         steps: A pipeline's named steps before its model.
@@ -415,9 +495,9 @@ def _start(
         label: What takes the gradient, for the errors.
 
     Returns:
-        A tuple (start, column): the position of the first step that the
+        A tuple (start, columns): the position of the first step that the
         gradient passes; and, for a stage inside a ``Tabularizer``, the
-        column of items whose embedding it is, else ``None``.
+        columns of items whose embeddings it holds, else ``None``.
 
     Raises:
         ValueError: If a later step is a barrier.
@@ -442,6 +522,21 @@ def _start(
                 f" the later step {found.step!r} ({found.reason})"
             )
     return start, column
+
+
+def _columns(table: Any) -> list[str]:
+    """A table's column names as the leaves name them, ``x0`` onwards."""
+    frame, named = _inputs.to_frame(table)
+    if not named:
+        return [f"x{i}" for i in range(frame.shape[1])]
+    return [str(column) for column in frame.columns]
+
+
+def _described(
+    leaf: _steps.Leaf, sources: tuple[str, ...], kinds: tuple[str, ...]
+) -> _steps.Leaf:
+    """A leaf with the source and the kind of each of its names."""
+    return dataclasses.replace(leaf, sources=sources, kinds=kinds)
 
 
 def _fills(step: Any) -> bool:
@@ -506,12 +601,28 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
     queries, context = X, X_context
     for _, step in steps[:start]:
         queries, context = step.transform(queries), step.transform(context)
+    head = [step for _, step in steps[:start]]
     tail = [step for _, step in steps[start:]]
     if tail and _opens(tail[0]):
         first = tail.pop(0)
         leaves, through, closed = first._leaves(  # noqa: SLF001 - lazy's own step.
-            queries, context, items, steps[start][0], context_rows, embedded
+            queries,
+            context,
+            items,
+            steps[start][0],
+            context_rows,
+            embedded or (),
         )
+        described = _granularity.describe(head, _columns(X))
+        leaves = [
+            _described(
+                leaf,
+                *_granularity.inside_tabularizer(
+                    first, described, leaf.names, not leaf.per_column
+                ),
+            )
+            for leaf in leaves
+        ]
         barriers.extend(closed)
         for leaf in leaves:
             if not leaf.padded:
@@ -536,6 +647,16 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
             else ""
         )
         leaves = [_leaf(queries, context, named, label, hint)]
+        described = _granularity.described_as(
+            _granularity.describe(head, _columns(X)), leaves[0].names
+        )
+        leaves = [
+            _described(
+                leaves[0],
+                tuple(one.source for one in described),
+                tuple(one.kind for one in described),
+            )
+        ]
         order = _order(queries.columns, named, tail[0] if tail else model)
 
         def enter(tensors: Sequence[Any]) -> Any:
@@ -611,17 +732,23 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
         )
         for member, queries, context in zip(members, *tables, strict=True)
     ]
-    # A member that starts at a stage has features of its own, which
-    # share only their placeholder names with another member's.
+    # A member that stops at a barrier of its own has features of its
+    # own, which share only their placeholder names with another member's.
+    # At a stage named, the members are alike up to it, and a column of
+    # one is the same column of every other.
     paths = [
         path
-        if path.stage is None
+        if path.stage is None or at is not None
         else dataclasses.replace(
             path,
             leaves=tuple(
                 dataclasses.replace(
                     leaf,
                     names=tuple(f"{name}__{feature}" for feature in leaf.names),
+                    sources=tuple(
+                        f"{name}__{source}"
+                        for source in (leaf.sources or leaf.names)
+                    ),
                 )
                 for leaf in path.leaves
             ),

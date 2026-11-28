@@ -819,12 +819,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         items: bool,
         name: str,
         context_rows: bool = True,
-        embedded: Hashable | None = None,
+        embedded: Sequence[Hashable] = (),
     ) -> tuple[list[_steps.Leaf], list[bool], list[_steps.Barrier]]:
         """What a gradient method differentiates of two tables.
 
         A column of items is a leaf of its own: the items themselves if
-        ``items`` is set, the column is not ``embedded``, its encoder has a
+        ``items`` is set, the column is not in ``embedded``, its encoder has a
         forward and the items have one shape, and its embedding otherwise.
         The other columns, which must be numeric, are one last leaf, unless
         ``remainder`` drops them.
@@ -837,8 +837,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             context_rows: Whether the context rows are differentiated too.
                 If not, a leaf of items holds no context, and its baselines
                 are those of the rows to explain.
-            embedded: The column of items whose leaf is its embedding,
-                which is then no barrier; ``None`` for none.
+            embedded: The columns of items whose leaves are their
+                embeddings, which are then no barriers.
 
         Returns:
             A tuple (leaves, through, barriers): the leaves; whether each
@@ -861,7 +861,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             found = _steps.barrier(label, encoder)
             for step in self.augmentations_[column]:
                 found = found or _steps.barrier(label, step)
-            reaches = items and column != embedded
+            reaches = items and column not in embedded
             if reaches and found is None:
                 leaf = self._item_leaf(column, given, context_rows)
                 if isinstance(leaf, str):

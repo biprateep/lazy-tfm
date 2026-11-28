@@ -6,8 +6,8 @@ Each figure draws numbers that :class:`lazy.interp.Explanation` computes, and
 returns them with the matplotlib objects, so that the table, the figure and
 the user see the same values. A figure draws one panel per metric, with one
 order of the features shared across the panels, and its titles and caption
-state the method, the stage, the metric, the sign and the source of any error
-bars::
+state the method, the stage, the level of the features, the metric, the sign
+and the source of any error bars::
 
     from lazy import plotting
 
@@ -91,10 +91,11 @@ def plot_importance(
     The numbers are those of :meth:`lazy.interp.Explanation.importance`,
     with the same ``metric``, ``signed`` and ``uncertainty``. Error bars
     show its interval when ``uncertainty`` is set. A new figure has a title
-    that names the method and the stage, panels laid out in rows of at most
-    three, and features labelled on the left of each row. Each panel's title
-    names the metric, its units and whether the importance is signed or
-    absolute.
+    that names the method, the stage and the features' levels, such as
+    "Shapley at the input, by column and patch", panels laid out in rows
+    of at most three, and features labelled on the left of each row. Each
+    panel's title names the metric, its units and whether the importance is
+    signed or absolute.
 
     Args:
         explanation: The attributions to draw.
@@ -149,18 +150,37 @@ def plot_importance(
     if order is None:
         first = frame[chosen[0].name].abs()
         order = first.sort_values(ascending=False, kind="stable").index
+    level = _level(frame.attrs["levels"])
     frame = frame.loc[list(order)[:max_features]]
     if not axes:
         figure = fig if fig is not None else _figure(len(chosen), len(frame))
         axes = _grid(figure, len(chosen))
         stage = frame.attrs["stage"] or "the input"
         label = _METHOD_LABELS.get(frame.attrs["method"], frame.attrs["method"])
-        figure.suptitle(f"{label} at {stage}")
+        figure.suptitle(f"{label} at {stage}{level}")
     for one, axis in zip(chosen, axes, strict=True):
         _bars(axis, frame, one, signed=signed)
     return ImportancePlot(
         axes[0].figure, tuple(axes), frame, _caption(frame.attrs)
     )
+
+
+def _level(levels: Sequence[str]) -> str:
+    """The granularity of an explanation's features, for a title.
+
+    Args:
+        levels: Each feature's level, as ``Explanation.levels`` gives it.
+
+    Returns:
+        ``", by column"``, or ``", by column and patch"`` for several
+        levels, in the order they first appear; empty with no levels.
+    """
+    distinct = list(dict.fromkeys(levels))
+    if not distinct:
+        return ""
+    if len(distinct) == 1:
+        return f", by {distinct[0]}"
+    return f", by {', '.join(distinct[:-1])} and {distinct[-1]}"
 
 
 def _check_order(order: Sequence[str] | None, features: Sequence[str]) -> None:

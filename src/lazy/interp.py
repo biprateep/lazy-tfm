@@ -21,6 +21,16 @@ gradients of the metrics through a fitted model's differentiable forward
 pass. The "Interpretability" page of the documentation
 (``docs/guide/interpretability.md``) defines each one.
 
+By default each source column, a column of the raw input, is one feature
+at every stage, a column of items such as images included; ``expand``
+opens chosen columns into their elements, such as patches of pixels, their
+embedding's columns or their reduced columns::
+
+    interp.explain(
+        model, X_test, y_test, X_train, y_train,
+        expand={"poster": ("elements", 16)},
+    )
+
 :func:`explain_context` attributes the same metrics to the rows of the
 context, by gradient times input in each context row's features or by
 leaving each context row out::
@@ -51,6 +61,7 @@ import pandas as pd
 from sklearn import base as sklearn_base
 from sklearn.utils import validation
 
+from lazy import _granularity
 from lazy import _inputs
 from lazy import _paths
 from lazy import _stages
@@ -60,7 +71,10 @@ from lazy import _warnings
 from lazy import base
 from lazy import grid as grid_lib
 from lazy import metrics
+from lazy import pipeline
+from lazy.encoders import tabularizer as tabularizer_lib
 from lazy.models import _differentiable as differentiable
+from lazy.models import ensemble
 
 if typing.TYPE_CHECKING:
     from lazy import plotting
@@ -80,6 +94,7 @@ __all__ = [
     "Metric",
     "explain",
     "explain_context",
+    "groups_by_modality",
     "stages",
 ]
 
@@ -115,6 +130,11 @@ DEFAULT_REPEATS = 5
 
 DEFAULT_STEPS = 32
 """The steps of ``"integrated_gradients"``'s Riemann sum by default."""
+
+MANY_FITS = 2048
+"""The fits of ``"shapley"`` or ``"loco"`` above which :func:`explain`
+warns, as features opened into elements can need: twice the fits of exact
+values of :data:`EXACT_MAX_FEATURES` features."""
 
 _GRADIENT_METHODS = ("gradient", "integrated_gradients")
 
@@ -225,7 +245,8 @@ class Explanation:
             ``values``, each with its units and whether it has a
             direction.
         feature_names: The features, in the order of the last axis of
-            ``values``: column names, or group names.
+            ``values``: source columns, or what ``expand`` opens them into,
+            or group names.
         values: Each feature's attribution, shape
             (n_metrics, n_rows, n_features), in each metric's units.
         full_values: Each metric with every feature present, shape
@@ -269,6 +290,11 @@ class Explanation:
             from ``predict_distribution``: on TabPFN v3.5-fast, up to
             2e-6 of the target's units for the CRPS and the mean and 1e-5
             nats for the NLL. ``None`` when nothing is smoothed.
+        levels: The granularity of each feature, in the order of
+            ``feature_names``: ``"column"`` (a source column), ``"element"``,
+            ``"patch"``, ``"embedding"`` (a column of an embedding),
+            ``"component"`` (a reduced column) or ``"group"``; empty for
+            an explanation made by hand.
     """
 
     method: str
@@ -281,6 +307,7 @@ class Explanation:
     barriers: tuple[Barrier, ...] = ()
     item_values: Mapping[str, _typing.FloatArray] | None = None
     smoothing_gap: _typing.FloatArray | None = None
+    levels: tuple[str, ...] = ()
 
     @property
     def sum_error(self) -> _typing.FloatArray | None:
@@ -366,7 +393,8 @@ class Explanation:
             ``<name>_upper`` follow each metric's. Its ``attrs`` record
             ``"metrics"`` (the :class:`Metric` of each), ``"signed"``,
             ``"uncertainty"``, ``"interval"``, ``"n_resamples"``,
-            ``"n_rows"``, ``"method"`` and ``"stage"``.
+            ``"n_rows"``, ``"method"``, ``"stage"`` and ``"levels"``, the
+            explanation's ``levels``.
 
         Raises:
             ValueError: If ``metric`` names no metric of ``metrics``, or
@@ -410,6 +438,7 @@ class Explanation:
             "n_rows": n_rows,
             "method": self.method,
             "stage": self.stage,
+            "levels": self.levels,
         }
         return frame
 
@@ -605,6 +634,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     metric: str | Sequence[str] = "cde_loss",
     method: str = "auto",
     groups: Mapping[str, Sequence[str]] | None = None,
+    expand: Mapping[str, Any] | None = None,
     y_grid: grid_lib.Grid | npt.ArrayLike | None = None,
     n_permutations: int | None = None,
     n_repeats: int | None = None,
@@ -615,9 +645,35 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
 ) -> Explanation:
     """Attributes each row's predicted distribution to the features.
 
-    The features are the columns of ``X``, unless ``at`` names another
-    *stage* (:func:`stages`): they are then the stage's columns, such as a
-    pipeline step's output columns.
+    The features are the *source columns*, the columns of ``X``, at the
+    raw input or at another *stage* (:func:`stages`) that ``at`` names,
+    such as a pipeline step's output or an encoder's embedding. Each
+    source column is one feature at every stage: all the columns that the
+    stage holds of it, such as its embedding's columns or the reduced
+    columns that come from it, are removed, shuffled or summed together.
+    ``expand`` opens a source column into finer features, where the stage
+    holds them:
+
+    * ``"elements"``: the elements of its items, where they are arrays of
+      numbers of one shape, such as the pixels of images of one size, at
+      the input or at an embedding of another column;
+      ``("elements", patch)`` sums them into patches of ``patch``
+      elements along each leading axis (an integer: along every axis but
+      the last, the channels of an image, or along a series). A removal
+      method sets a left-out element to its mean over the context's
+      items, or over the rows for ``"permutation"``, and refits.
+    * ``"embedding"``: its embedding's columns, at a stage that holds
+      them, ``"<tabularizer>['<column>']"`` or ``"<tabularizer>[*]"``.
+    * ``"components"``: the columns that a ``Tabularizer`` reduces it to,
+      at its output.
+    * ``"column"``: the source column as one feature, the default.
+
+    The reduced columns of an adaptive reducer (``reducer="mlp"`` or a
+    module) mix every column of items, so at that Tabularizer's output each
+    is a feature of its own by default, and ``"column"`` raises an error.
+    The fixed reduction (``"pca"``) keeps each reduced column within one
+    column's embedding. ``Explanation.levels`` records each feature's
+    granularity.
 
     ``"shapley"`` fits the model once per coalition, ``2**p`` times when it
     is exact and at most ``n_permutations * (p - 1) + 2`` times when it is
@@ -651,9 +707,11 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     Through a :class:`~lazy.models.ensemble.LazyEnsembleModel` that pools
     densities, one backward pass from the pooled density gives each
     member's path its share, and a feature's attribution is the sum over
-    the members. A column of items whose members' encoders read the items
-    differently, such as two networks of text, is a feature per member,
-    named ``<member>__<column>``.
+    the members. A member that stops at a barrier of its own, without
+    ``at``, gives that stage's columns as features of its own,
+    ``<member>__<column>``. A column of items whose members' encoders read
+    the items differently, such as two networks of text, keeps an entry
+    of ``item_values`` per member, ``<member>__<column>``.
 
     The context takes no gradient: its columns come from each step's
     ``transform``, and those of a ``Tabularizer`` from its encoders', with
@@ -711,10 +769,15 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             on numeric columns, with no transform or clip that the
             backend's own package applies (``transforms=("none",)`` and
             ``outlier_threshold=None`` always qualify).
-        groups: Columns to treat as one feature each, as
-            ``{feature name: column names}``: the columns of an embedding,
-            say. A column in no group is a feature of its own. ``None`` for
-            no groups.
+        groups: Features to treat as one feature each, as
+            ``{feature name: feature names}``, at the granularity that
+            ``expand`` gives: all the tabular columns, say, or the source
+            columns of one modality (:func:`groups_by_modality`). A feature
+            in no group stays a feature of its own. ``None`` for no groups.
+        expand: ``None``, for a feature per source column, or
+            ``{source column: how}``, with ``how`` ``"elements"``,
+            ``("elements", patch)``, ``"embedding"``, ``"components"`` or
+            ``"column"``, as described above.
         y_grid: The grid on which the scores are computed, the same for
             every coalition. ``None`` means the fitted model's
             default grid for ``"permutation"``, and
@@ -735,15 +798,16 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             the item of no content that an encoder gives, such as a text of
             padding tokens. A row can be given only when the features are
             the columns of one table.
-        at: One of the model's stages (:func:`stages`): the features are
-            its columns. At a step of a pipeline, they are the step's
-            output columns, named as the table it returns names them, or
-            ``x0`` onwards for a step that returns an array. At
+        at: One of the model's stages (:func:`stages`), whose columns the
+            features are made of. At a step of a pipeline, they are the
+            step's output columns, named as the table it returns names
+            them, or ``x0`` onwards for a step that returns an array. At
             ``<step>[<column>]``, the embedding of a column of items of a
             ``Tabularizer``, they are the Tabularizer's input columns,
             the embedding's columns, ``<column>__<name>``, in place of the
-            items. At a stage of an ensemble, each member's columns are
-            features of their own, ``<member>__<column>``. A removal method
+            items; at ``<step>[*]``, every column of items is at its
+            embedding. At a stage of an ensemble, whose members are alike
+            up to it, a column of every member is one column. A removal method
             runs the model to the stage, removes or permutes the stage's
             columns, then runs the rest, which ``"shapley"`` and
             ``"loco"`` refit; a gradient method takes the gradient in
@@ -760,8 +824,10 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         ValueError: If an argument is not as described above, an option
             is given to a method that does not use it, a gradient
             method's model has no differentiable forward pass, ``at`` is
-            not one of the model's stages, or ``at`` leaves a barrier
-            between the stage and a gradient method's model.
+            not one of the model's stages, the members of an ensemble
+            differ up to it, ``at`` leaves a barrier between the stage
+            and a gradient method's model, or ``expand`` asks for what the
+            stage does not hold, such as the elements of texts.
         TypeError: If ``n_permutations``, ``n_repeats`` or ``n_steps`` is
             not an integer.
         sklearn.exceptions.NotFittedError: If ``method`` is
@@ -777,9 +843,10 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         n_steps=n_steps,
         baseline=baseline,
     )
+    expansions = _granularity.check_expand(expand)
     at = _paths.check_stage(model, at)
     if method not in _GRADIENT_METHODS:
-        model, X, X_context = _stages.cut(
+        model, X, X_context, described = _stages.cut(
             model, at, X, X_context, y_context, refit=method != "permutation"
         )
     X, named = _frame(X)
@@ -811,9 +878,9 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             n_steps,
             at,
             groups,
+            expansions,
             attributed,
         )
-    names, feature_of = _features(X.columns, groups)
     if method == "permutation":
         validation.check_is_fitted(model)
         if y_grid is None and not hasattr(model, "grid_"):
@@ -822,14 +889,29 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             )
         grid = model.grid_ if y_grid is None else grid_lib.as_grid(y_grid)
         n_repeats = _count(n_repeats, "n_repeats", DEFAULT_REPEATS)
+        model, X, _, described = _open_elements(
+            model, X, None, described, expansions, at
+        )
+        names, levels, feature_of = _granularity.features(
+            described, expansions, groups, at
+        )
         values, full = _permutation(
             model, X, y, named, feature_of, grid, attributed, n_repeats, rng
         )
-        return Explanation(method, attributed, names, values, full, None, at)
+        return Explanation(
+            method, attributed, names, values, full, None, at, levels=levels
+        )
 
     context, context_targets, grid = _context(
         X_context, y_context, X, y, y_grid
     )
+    model, X, context, described = _open_elements(
+        model, X, context, described, expansions, at
+    )
+    names, levels, feature_of = _granularity.features(
+        described, expansions, groups, at
+    )
+    _warn_of_fits(method, len(names), n_permutations)
     value_function = _refit_values(
         model,
         context,
@@ -850,7 +932,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         table = value_function(coalitions)
         values = np.moveaxis(table[0] - table[1:], 0, -1)
         return Explanation(
-            method, attributed, names, values, table[0], None, at
+            method, attributed, names, values, table[0], None, at, levels=levels
         )
     if n_permutations is None and n_features <= EXACT_MAX_FEATURES:
         values, full, empty = _exact_shapley(value_function, n_features)
@@ -861,7 +943,9 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         values, full, empty = _sampled_shapley(
             value_function, n_features, n_permutations, rng
         )
-    return Explanation(method, attributed, names, values, full, empty, at)
+    return Explanation(
+        method, attributed, names, values, full, empty, at, levels=levels
+    )
 
 
 def explain_context(  # noqa: GS030 - scikit-learn's X, y.
@@ -1019,12 +1103,19 @@ def stages(model: Any) -> tuple[str, ...]:
     * ``<step>[<column>]``, as ``"tabularizer['poster']"``, for each
       column of items of a :class:`~lazy.encoders.Tabularizer`: the
       Tabularizer's input with the column's embedding, before any
-      reduction, in place of its items. The Tabularizer's own step,
+      reduction, in place of its items;
+    * ``<step>[*]``, as ``"tabularizer[*]"``: the Tabularizer's input with
+      every column of items at its embedding, right after the encoders,
+      and the tabular columns raw. The Tabularizer's own step,
       ``"tabularizer"``, is its output, reduced by its fixed or its
       trained reducer.
 
-    A :class:`~lazy.models.ensemble.LazyEnsembleModel` has the stages that
-    all its members have.
+    A :class:`~lazy.models.ensemble.LazyEnsembleModel` has the input, and
+    the stages that all its members have and up to which they are alike:
+    each step before the stage has the same class and parameters, and so
+    does the stage's own step, or, at an embedding, the encoder and the
+    augmentations of each column it holds. Seeds, batch sizes, caches and
+    devices are not compared, so seeded copies of one pipeline are alike.
 
     Args:
         model: A backend, ``LazyModel``, ``LazyPipeline`` or
@@ -1035,6 +1126,184 @@ def stages(model: Any) -> tuple[str, ...]:
         Tabularizer's embeddings before its output.
     """
     return _paths.stages(model)
+
+
+def groups_by_modality(model: Any, X: Any) -> dict[str, list[str]]:  # noqa: GS030 - scikit-learn's X.
+    """The source columns of each modality, as :func:`explain`'s ``groups``.
+
+    A column of items of a :class:`~lazy.encoders.Tabularizer` of the
+    model has its encoder's modality, such as ``"image"``, ``"text"`` or
+    ``"time"``; every other column is ``"tabular"``. Each modality is then
+    one feature, at any stage whose features are the source columns.
+
+    Args:
+        model: A backend, ``LazyModel``, ``LazyPipeline`` or
+            ``LazyEnsembleModel``, fitted or not; an ensemble's first
+            member names the modalities.
+        X: A table with the model's input columns, such as the rows to
+            explain.
+
+    Returns:
+        ``{modality: source columns}``, the modalities in the order of
+        their first column, each holding at least one column.
+    """
+    while isinstance(model, ensemble.LazyEnsembleModel):
+        model = ensemble._as_estimator(  # noqa: SLF001 - the members as fit makes them.
+            ensemble._named_items(model.models)[0][1]  # noqa: SLF001 - as above.
+        )
+    modality_of = {}
+    if isinstance(model, pipeline.LazyPipeline):
+        for _, step in _paths._flattened(model)[0]:  # noqa: SLF001 - one reading of a pipeline's steps.
+            if isinstance(step, tabularizer_lib.Tabularizer):
+                for column, spec in step.columns.items():
+                    _, encoder = tabularizer_lib._steps_of(  # noqa: SLF001 - the Tabularizer's own reading.
+                        column, spec, None, 0
+                    )
+                    modality_of[str(column)] = encoder.modality
+    groups: dict[str, list[str]] = {}
+    for column in _frame(X)[0].columns:
+        groups.setdefault(modality_of.get(column, "tabular"), []).append(column)
+    return groups
+
+
+def _open_elements(  # noqa: GS030 - scikit-learn's X.
+    model: Any,
+    X: pd.DataFrame,
+    X_context: pd.DataFrame | None,
+    described: list[_granularity.Described],
+    expansions: Mapping[str, Any],
+    at: str | None,
+) -> tuple[Any, pd.DataFrame, Any, list[Any]]:
+    """Opens the columns of items that ``expand`` asks into their elements.
+
+    Each such column of the stage's table gives way to a column per
+    element of its items, and the model gets a first step that puts the
+    items back together (:class:`lazy._granularity.Assembled`), filling a
+    left-out element with its mean over the context's items, or over the
+    rows' without a context.
+
+    Args:
+        model: What predicts from the stage.
+        X: The rows at the stage, shape (n, n_columns).
+        X_context: The context at the stage, or ``None``.
+        described: The stage's columns, described.
+        expansions: The checked ``expand``.
+        at: The stage, or ``None`` for the input.
+
+    Returns:
+        A tuple (model, X, X_context, described): the model behind its
+        steps, the tables with the elements' columns, and their
+        descriptions.
+
+    Raises:
+        ValueError: If a column's items have no fixed elements.
+    """
+    where = "at the input" if at is None else f"at={at!r}"
+    steps = []
+    described = list(described)
+    for position in reversed(range(len(described))):
+        one = described[position]
+        expansion = expansions.get(one.source)
+        column = X.columns[position]
+        if (
+            expansion is None
+            or expansion.how != "elements"
+            or pd.api.types.is_numeric_dtype(X[column])
+        ):
+            continue
+        tables = [X] if X_context is None else [X, X_context]
+        shape = _granularity.item_shape(
+            [table[column] for table in tables], one.source, where
+        )
+        features, feature_of = _granularity.element_features(
+            one.source, shape, expansion.patch
+        )
+        names = [
+            f"{column}[{', '.join(map(str, index))}]"
+            for index in np.ndindex(*shape)
+        ]
+        flat = [
+            np.stack([np.asarray(item, np.float64).ravel() for item in table])
+            for table in (X[column], tables[-1][column])
+        ]
+        steps.append(
+            _granularity.Assembled(
+                column,
+                names,
+                shape,
+                flat[1].mean(axis=0),
+                list(X.columns[:position]),
+            )
+        )
+        X = _spread(X, position, names, flat[0])
+        if X_context is not None:
+            X_context = _spread(X_context, position, names, flat[1])
+        described[position : position + 1] = [
+            _granularity.Described(features[k], one.source, "elements")
+            for k in feature_of
+        ]
+    if not steps:
+        return model, X, X_context, described
+    assembled = [
+        (f"elements{index}", step if X_context is not None else step.fit())
+        for index, step in enumerate(reversed(steps))
+    ]
+    return (
+        pipeline.LazyPipeline([*assembled, ("model", model)]),
+        X,
+        X_context,
+        described,
+    )
+
+
+def _spread(
+    table: pd.DataFrame,
+    position: int,
+    names: Sequence[str],
+    flat: _typing.FloatArray,
+) -> pd.DataFrame:
+    """A table with one column replaced by its elements' columns.
+
+    Args:
+        table: The table.
+        position: The column's position.
+        names: The elements' columns' names.
+        flat: The elements of each row, shape (n_rows, len(names)).
+
+    Returns:
+        The table, the elements' columns where the column was.
+    """
+    elements = pd.DataFrame(flat, index=table.index, columns=list(names))
+    return pd.concat(
+        [table.iloc[:, :position], elements, table.iloc[:, position + 1 :]],
+        axis=1,
+    )
+
+
+def _warn_of_fits(
+    method: str, n_features: int, n_permutations: int | None
+) -> None:
+    """Warns when ``"shapley"`` or ``"loco"`` fits more than MANY_FITS times.
+
+    Args:
+        method: The removal method that refits.
+        n_features: The features.
+        n_permutations: ``n_permutations`` as given.
+    """
+    if method == "loco":
+        fits = n_features + 1
+    elif n_permutations is None and n_features <= EXACT_MAX_FEATURES:
+        fits = 2**n_features
+    else:
+        sampled = n_permutations or DEFAULT_PERMUTATIONS
+        fits = sampled * (n_features - 1) + 2
+    if fits > MANY_FITS:
+        _warnings.warn(
+            f"method={method!r} fits the model up to {fits} times, for"
+            f" {n_features} features; open fewer columns, or open them into"
+            " larger patches, to fit it fewer times",
+            _warnings.LazyWarning,
+        )
 
 
 def _context(  # noqa: GS030 - scikit-learn's X, y.
@@ -1192,50 +1461,6 @@ def _count(
             f" antithetic pairs: {value=}"
         )
     return int(value)
-
-
-def _features(
-    columns: pd.Index, groups: Mapping[str, Sequence[str]] | None
-) -> tuple[tuple[str, ...], _typing.IntArray]:
-    """The features to attribute to, and the feature of each column.
-
-    Args:
-        columns: The column names of ``X``.
-        groups: ``{feature name: column names}``, or ``None``.
-
-    Returns:
-        A tuple (names, feature_of): each feature's name, in the order its
-        first column appears, and the index of each column's feature, shape
-        (n_columns,).
-
-    Raises:
-        ValueError: If a group names an unknown column, two groups share a
-            column, or a group has the name of a column outside it.
-    """
-    owner: dict[Any, str] = {}
-    for name, members in (groups or {}).items():
-        if name in columns and name not in members:
-            raise ValueError(
-                f"groups[{name!r}] has the name of a column of X that is not"
-                " in it"
-            )
-        for column in members:
-            if column not in columns:
-                raise ValueError(
-                    f"groups[{name!r}] names {column!r}, which is not a"
-                    f" column of X: {list(columns)}"
-                )
-            if owner.setdefault(column, name) != name:
-                raise ValueError(
-                    f"Column {column!r} is in two groups: {owner[column]!r}"
-                    f" and {name!r}"
-                )
-    index: dict[str, int] = {}
-    feature_of = [
-        index.setdefault(owner.get(column, str(column)), len(index))
-        for column in columns
-    ]
-    return tuple(index), np.array(feature_of)
 
 
 def _frame(features: Any) -> tuple[pd.DataFrame, bool]:
@@ -1626,6 +1851,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     n_steps: int,
     at: str | None,
     groups: Mapping[str, Sequence[str]] | None,
+    expansions: Mapping[str, Any],
     attributed: tuple[Metric, ...],
 ) -> Explanation:
     """Gradient times input, or integrated gradients, of every metric.
@@ -1657,6 +1883,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         n_steps: The steps ``m``; 1 for ``"gradient"``.
         at: The stage to start at, or ``None``; see :func:`explain`.
         groups: Features to treat as one each, or ``None``.
+        expansions: The checked ``expand``.
         attributed: The metrics.
 
     Returns:
@@ -1688,11 +1915,17 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     ranked = path.ranked(context)
     _warn_of_ties(ranked, label)
     origins = _origins(path.leaves, baseline)
-    columns: dict[str, None] = {}
-    for leaf in path.leaves:
-        columns.update(dict.fromkeys(leaf.names))
-    # Before any pass: a wrong groups is refused at once.
-    names, feature_of = _features(pd.Index(list(columns)), groups)
+    # Before any pass: a wrong groups or expand is refused at once.
+    layouts = [
+        _layout(leaf, expansions, path.stage or at) for leaf in path.leaves
+    ]
+    described: dict[str, _granularity.Described] = {}
+    for layout in layouts:
+        for key, one in zip(layout[0], layout[1], strict=True):
+            described.setdefault(key, one)
+    names, levels, feature_of = _granularity.features(
+        list(described.values()), expansions, groups, path.stage or at
+    )
     deltas = [
         leaf.queries - origin
         for leaf, origin in zip(path.leaves, origins, strict=True)
@@ -1785,7 +2018,9 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                         )
     for held in gradients:
         held /= n_steps
-    _, by_column, item_values = _by_feature(path.leaves, gradients)
+    by_column, item_values = _by_feature(
+        path.leaves, layouts, list(described), gradients
+    )
     # A feature's attribution is the sum of its columns'.
     one_hot = feature_of[:, None] == np.arange(len(names))
     return Explanation(
@@ -1799,6 +2034,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         path.barriers,
         item_values or None,
         None if exact is None else full - exact,
+        levels,
     )
 
 
@@ -1971,44 +2207,122 @@ def _observed_mean(context: _typing.FloatArray) -> _typing.FloatArray:
     return np.where(count > 0, total / np.maximum(count, 1), fallback)
 
 
-def _by_feature(
-    leaves: Sequence[_steps.Leaf], values: Sequence[_typing.FloatArray]
-) -> tuple[list[str], _typing.FloatArray, dict[str, _typing.FloatArray]]:
-    """Each leaf's attributions, as one column per feature.
+# A leaf's columns: their keys, descriptions, and the column of each
+# element of an item, or None for a leaf of a table or a whole item.
+_Layout = tuple[
+    list[str], list[_granularity.Described], _typing.IntArray | None
+]
+
+
+def _layout(
+    leaf: _steps.Leaf, expansions: Mapping[str, Any], stage: str | None
+) -> _Layout:
+    """The columns that a leaf's attributions are summed into.
 
     A leaf of a table gives a column per column. A leaf of items gives one
-    column, the sum over each item's elements. Leaves that share a name, as
-    the members of an ensemble do, add up.
+    column, the sum over each item's elements, or, if ``expand`` opens its
+    source into elements, a column per element or patch.
+
+    Args:
+        leaf: A leaf of a path.
+        expansions: The checked ``expand``.
+        stage: The stage, for the errors.
+
+    Returns:
+        A tuple (keys, described, element_of): each column's key, which
+        the same column of other leaves shares, and its description; and,
+        for elements, the column of each element of an item, in C order.
+
+    Raises:
+        ValueError: If ``expand`` opens a column of items that has no
+            fixed elements.
+    """
+    sources = leaf.sources or leaf.names
+    if leaf.per_column:
+        kinds = leaf.kinds or ("column",) * len(leaf.names)
+        described = [
+            _granularity.Described(name, source, kind)
+            for name, source, kind in zip(
+                leaf.names, sources, kinds, strict=True
+            )
+        ]
+        return list(leaf.names), described, None
+    (source,) = sources
+    expansion = expansions.get(source)
+    if expansion is None or expansion.how != "elements":
+        return (
+            list(leaf.names),
+            [_granularity.Described(leaf.names[0], source, "items")],
+            None,
+        )
+    where = "at the input" if stage is None else f"at={stage!r}"
+    reason = None
+    if leaf.element_ndim:
+        reason = "its encoder reads each element as a vector, a token of a text"
+    elif leaf.padded and any(
+        part is not None and np.isnan(part).any()
+        for part in (leaf.queries, leaf.context)
+    ):
+        reason = "its items have different lengths, so no fixed elements"
+    if reason is not None:
+        raise ValueError(
+            f"expand[{source!r}]='elements' cannot be given {where}: {reason};"
+            " expand it to 'embedding' at its embedding's stage instead"
+        )
+    names, element_of = _granularity.element_features(
+        source, leaf.queries.shape[1:], expansion.patch
+    )
+    described = [
+        _granularity.Described(name, source, "elements") for name in names
+    ]
+    return names, described, element_of
+
+
+def _by_feature(
+    leaves: Sequence[_steps.Leaf],
+    layouts: Sequence[_Layout],
+    keys: Sequence[str],
+    values: Sequence[_typing.FloatArray],
+) -> tuple[_typing.FloatArray, dict[str, _typing.FloatArray]]:
+    """Each leaf's attributions, summed into its columns (:func:`_layout`).
+
+    Leaves whose columns share a key, as the members of an ensemble do,
+    add up.
 
     Args:
         leaves: The leaves of a path.
+        layouts: Each leaf's layout.
+        keys: Every column's key, in order.
         values: Each leaf's attributions, shape (n_metrics, n_rows, ...)
             with the leaf's trailing shape, an element's axes summed.
 
     Returns:
-        A tuple (names, values, item_values): the distinct feature names,
-        in the order they first appear; their attributions, shape
-        (n_metrics, n_rows, n_names); and the attributions of each
+        A tuple (values, item_values): the columns' attributions, shape
+        (n_metrics, n_rows, n_columns); and the attributions of each
         column of items, by name, with the items' shape.
     """
-    index: dict[str, int] = {}
-    columns: list[_typing.FloatArray] = []
+    index = {key: position for position, key in enumerate(keys)}
+    columns = np.zeros((*values[0].shape[:2], len(keys)))
     item_values: dict[str, _typing.FloatArray] = {}
-    for leaf, held in zip(leaves, values, strict=True):
+    for leaf, (names, _, element_of), held in zip(
+        leaves, layouts, values, strict=True
+    ):
         if leaf.per_column:
-            parts = list(np.moveaxis(held, -1, 0))
+            parts = held
         else:
-            parts = [held.reshape(*held.shape[:2], -1).sum(axis=-1)]
+            flat = held.reshape(*held.shape[:2], -1)
+            parts = (
+                flat.sum(axis=-1, keepdims=True)
+                if element_of is None
+                else flat @ (element_of[:, None] == np.arange(len(names)))
+            )
             name = leaf.names[0]
             item_values[name] = (
                 item_values[name] + held if name in item_values else held
             )
-        for name, part in zip(leaf.names, parts, strict=True):
-            position = index.setdefault(name, len(index))
-            if position == len(columns):
-                columns.append(np.zeros_like(part))
-            columns[position] = columns[position] + part
-    return list(index), np.stack(columns, axis=-1), item_values
+        for k, key in enumerate(names):
+            columns[..., index[key]] += parts[..., k]
+    return columns, item_values
 
 
 def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
