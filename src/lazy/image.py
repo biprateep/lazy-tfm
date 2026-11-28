@@ -462,31 +462,33 @@ def _resampling(
 
 
 @functools.lru_cache(maxsize=64)
-def _sparse_resampling(recipe: _Recipe, n: int, short: int, dtype: Any) -> Any:
-    """The resampling of an axis by a recipe, a sparse torch tensor.
+def _sparse_resampling(
+    n_in: int, start: float, stop: float, n_out: int, resample: str, dtype: Any
+) -> Any:
+    """The weights of :func:`_resampling`, as a sparse torch tensor.
 
     Args:
-        recipe: The recipe, which sets the span and the filter.
-        n: The number of pixels along the axis.
-        short: The number along the image's shorter axis.
+        n_in: The number of pixels along the axis.
+        start: Where the span starts, in pixels.
+        stop: Where it stops, in pixels.
+        n_out: The number of output pixels.
+        resample: A key of :data:`_FILTERS`.
         dtype: The torch type of the weights.
 
     Returns:
-        The weights of :func:`_resampling`, a COO tensor of shape
-        (recipe.side, n) on the CPU, which no caller changes.
+        A COO tensor of shape (n_out, n_in) on the CPU, which no caller
+        changes.
     """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
 
-    indices, values = _resampling(
-        n, *recipe.span(n, short), recipe.side, recipe.resample
-    )
+    indices, values = _resampling(n_in, start, stop, n_out, resample)
     # Not an inference tensor, even when first built by a transform: a
     # forward on the autograd graph reuses it.
     with torch.inference_mode(False):
         return torch.sparse_coo_tensor(
             torch.from_numpy(indices),
             torch.from_numpy(values).to(dtype),
-            size=(recipe.side, n),
+            size=(n_out, n_in),
             # Built in row-major order, with no repeated index.
             check_invariants=False,
             is_coalesced=True,
@@ -500,7 +502,8 @@ class _Recipe:
     The preprocessing is the processor's saved with the weights
     (``preprocessor_config.json``), pinned here: the image is resampled
     to ``side`` by ``side`` pixels, its 8-bit values scaled to [0, 1],
-    then normalized by ``mean`` and ``std``.
+    then normalized by ``mean`` and ``std``. That is the framing ``"crop"``;
+    :data:`_FRAMINGS` lists the others, which keep the whole image.
 
     Attributes:
         width: The width of the embedding.
@@ -516,6 +519,17 @@ class _Recipe:
         mean: The mean of each channel, subtracted after scaling.
         std: The standard deviation of each channel, divided by last.
         requires: The packages the network runs on besides transformers.
+        fill: The colour that pads an image to the square, on [0, 1],
+            for the framing ``"pad"``; ``mean`` if not set, which normalizes
+            to 0.
+        patch: The size of the network's patch, or its total stride, in
+            pixels: both sides of an image read at the framing ``"native"``
+            are multiples of it. If not set, the network reads only its
+            own square, and has no framing ``"native"``.
+        interpolate: Whether the network is told to interpolate its
+            position embeddings to an input that is not its square, as
+            CLIP and SigLIP are; DINOv2 always does, and a convolutional
+            network has none.
     """
 
     width: int
@@ -528,6 +542,9 @@ class _Recipe:
     mean: tuple[float, float, float] = (0.0, 0.0, 0.0)
     std: tuple[float, float, float] = (1.0, 1.0, 1.0)
     requires: tuple[str, ...] = ()
+    fill: tuple[float, float, float] | None = None
+    patch: int | None = None
+    interpolate: bool = False
 
     def span(self, n: int, short: int) -> tuple[float, float]:
         """The span of an axis that becomes the ``side`` pixels read.
@@ -553,7 +570,37 @@ class _Recipe:
             return n / 2 - half, n / 2 + half
         return 0.0, float(n)
 
-    def pixels(self, images: Any) -> Any:
+    def axis(
+        self, n: int, short: int, long: int, framing: str
+    ) -> tuple[float, float, int]:
+        """How one axis of an image is resampled, at a framing.
+
+        Args:
+            n: The number of pixels along the axis.
+            short: The number along the image's shorter axis.
+            long: The number along its longer axis.
+            framing: One of :data:`_FRAMINGS`.
+
+        Returns:
+            A tuple (start, stop, n_out): the span of the axis that is
+            read, in pixels, and the number of pixels it becomes.
+        """
+        if framing == "crop":
+            return *self.span(n, short), self.side
+        if framing == "pad":
+            # The longer side becomes the square's; the shorter keeps the
+            # aspect ratio, rounded to the nearest pixel.
+            return 0.0, float(n), max(1, round(self.side * n / long))
+        # "native": the shorter side becomes the square's, and each side
+        # the nearest multiple of the patch.
+        patch = self.patch or 1  # Fit checks that the network has one.
+        return (
+            0.0,
+            float(n),
+            max(1, round(self.side * n / short / patch)) * patch,
+        )
+
+    def pixels(self, images: Any, framing: str = "crop") -> Any:
         """What the network reads of images, on torch's autograd graph.
 
         ``torch.sparse.mm`` may not run on every device, such as Apple's
@@ -564,10 +611,13 @@ class _Recipe:
             images: Images of one size, a float torch tensor of shape (n,
                 height, width) or (n, height, width, 3), with 8-bit values
                 (0 to 255).
+            framing: One of :data:`_FRAMINGS`.
 
         Returns:
-            The pixels, a tensor of shape (n, 3, side, side), of the type
-            of ``images``, on the CPU.
+            The pixels, a tensor of shape (n, 3, side, side), or (n, 3,
+            rows, columns) at the framing ``"native"``, of the type of
+            ``images``, on the CPU. A pixel of the padding is a constant,
+            which no gradient reaches.
         """
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
@@ -576,26 +626,39 @@ class _Recipe:
         if grey:
             images = images[..., None]
         n, height, width, channels = images.shape
+        short, long = sorted((height, width))
+        spans = [
+            self.axis(axis, short, long, framing) for axis in (height, width)
+        ]
         rows, columns = (
-            _sparse_resampling(self, axis, min(height, width), images.dtype)
-            for axis in (height, width)
+            _sparse_resampling(axis, *span, self.resample, images.dtype)
+            for axis, span in zip((height, width), spans, strict=True)
         )
+        n_rows, n_columns = (span[2] for span in spans)
         # Pillow resamples each row, then each column, and clips each pass
         # to the 8-bit range, which the overshoot of the bicubic kernel
-        # leaves. Each pass is (side, axis) @ (axis, the rest).
+        # leaves. Each pass is (n_out, axis) @ (axis, the rest).
         across = torch.sparse.mm(columns, images.permute(2, 0, 1, 3).flatten(1))
         across = across.clamp(0, 255).unflatten(1, (n, height, channels))
-        square = torch.sparse.mm(rows, across.permute(2, 1, 0, 3).flatten(1))
-        square = square.clamp(0, 255).unflatten(1, (n, self.side, channels))
-        # (side, n, side, channels) -> (n, channels, side, side).
-        square = square.permute(1, 3, 0, 2)
+        resized = torch.sparse.mm(rows, across.permute(2, 1, 0, 3).flatten(1))
+        resized = resized.clamp(0, 255).unflatten(1, (n, n_columns, channels))
+        # (rows, n, columns, channels) -> (n, channels, rows, columns).
+        resized = resized.permute(1, 3, 0, 2)
         if grey:
-            square = square.expand(-1, 3, -1, -1)
+            resized = resized.expand(-1, 3, -1, -1)
         mean, std = (
-            _arrays.constant(np.array(values)[:, None, None], square)
+            _arrays.constant(np.array(values)[:, None, None], resized)
             for values in (self.mean, self.std)
         )
-        return (square / 255 - mean) / std
+        pixels = (resized / 255 - mean) / std
+        if framing != "pad":
+            return pixels
+        fill = np.subtract(self.fill or self.mean, self.mean) / self.std
+        fill = _arrays.constant(fill[:, None, None], pixels)
+        wide, tall = self.side - n_columns, self.side - n_rows
+        # Symmetric, the odd pixel at the end: (left, right, top, bottom).
+        margins = (wide // 2, wide - wide // 2, tall // 2, tall - tall // 2)
+        return torch.nn.functional.pad(pixels - fill, margins) + fill
 
 
 # The normalization of DINOv2's and of CLIP's processors.
@@ -609,6 +672,9 @@ _OPENAI = (
 # that a cache filed before a change to it is not read: bump it with
 # every change to what the networks read of an image.
 _PREPROCESSING = 2
+
+# The ways Pretrained frames an image in its network's input.
+_FRAMINGS = ("crop", "pad", "native")
 
 # The stretch of an image that is not 8-bit: the percentiles of each band
 # that map to 0 and 1, and the softening of the asinh that follows.
@@ -635,6 +701,20 @@ class Pretrained(_pretrained.PretrainedEncoder):
     with the filter of the network's processor, with Pillow's weights,
     without rounding to 8 bits in between.
 
+    ``framing`` sets how an image fills the network's input, a square of
+    224 by 224 pixels. ``"crop"``, the default, is the network's own
+    preprocessing above, which cuts the edges of an image that is not
+    square. ``"pad"`` keeps the whole image: its longer side is resized to
+    224 pixels, its shorter side keeps the aspect ratio, and the square is
+    padded evenly on both sides of the shorter one with the network's mean
+    colour (mid-grey for Zoobot, which has no mean), which normalizes to 0.
+    ``"native"`` keeps the aspect ratio and every pixel without padding:
+    the shorter side is resized to 224 pixels, and each side to the
+    nearest multiple of the network's patch (14 pixels for DINOv2, 16 for
+    SigLIP 2 and CLIP, the total stride of 32 for Zoobot). The network
+    then reads that size, with its position embeddings interpolated, so
+    that an image of one shape is a pass of its own.
+
     The networks read 8-bit RGB. A file, a Pillow image or a ``uint8``
     array of one, three or four (RGBA, whose alpha is dropped) channels is
     read as such. An array of another type, or
@@ -649,9 +729,14 @@ class Pretrained(_pretrained.PretrainedEncoder):
     images of one size on torch's autograd graph, without the cache, so
     that an attribution reaches each pixel. It reaches the values of an
     8-bit image, and the stretched values of an image that is stretched.
+    Under ``"crop"``, the pixels cut away get no gradient; the padding of
+    ``"pad"`` is not of the image, and gets none.
 
     Attributes:
         model: The network; ``"dinov2-with-registers-small"`` by default.
+        framing: How an image fills the network's input: ``"crop"`` (the
+            default), ``"pad"`` or ``"native"``; it changes the
+            embeddings, and is part of the cache's key.
         device: ``"auto"``, or a torch device such as ``"cpu"``.
         batch_size: The most images in one forward pass.
         cache: Whether, or where, to file the embeddings on disk; see
@@ -661,14 +746,24 @@ class Pretrained(_pretrained.PretrainedEncoder):
     modality = "image"
     package = "transformers"
     gradient_kind = "differentiable"
+    # The framing is keyed in _identity_head, which leaves "crop" out.
+    _UNKEYED = (*_pretrained.PretrainedEncoder._UNKEYED, "framing")  # noqa: SLF001 - its base's.
     # Each processor's settings, from its preprocessor_config.json at the
     # pinned commit. CLIP's omits the scale, whose default is 1 / 255.
     recipes = {
         "dinov2-with-registers-small": _Recipe(
-            384, shortest_edge=256, mean=_IMAGENET[0], std=_IMAGENET[1]
+            384,
+            shortest_edge=256,
+            mean=_IMAGENET[0],
+            std=_IMAGENET[1],
+            patch=14,
         ),
         "dinov2-large": _Recipe(
-            1024, shortest_edge=256, mean=_IMAGENET[0], std=_IMAGENET[1]
+            1024,
+            shortest_edge=256,
+            mean=_IMAGENET[0],
+            std=_IMAGENET[1],
+            patch=14,
         ),
         "siglip2-base-patch16-224": _Recipe(
             768,
@@ -676,6 +771,8 @@ class Pretrained(_pretrained.PretrainedEncoder):
             resample="bilinear",
             mean=(0.5, 0.5, 0.5),
             std=(0.5, 0.5, 0.5),
+            patch=16,
+            interpolate=True,
         ),
         "clip-vit-base-patch16": _Recipe(
             512,
@@ -684,12 +781,20 @@ class Pretrained(_pretrained.PretrainedEncoder):
             shortest_edge=224,
             mean=_OPENAI[0],
             std=_OPENAI[1],
+            patch=16,
+            interpolate=True,
         ),
         # Zoobot's preprocessing at test time, from galaxy-datasets'
         # minimal_view_config: no normalization, which its config.json,
-        # copied from ImageNet's ConvNeXt, would wrongly apply.
+        # copied from ImageNet's ConvNeXt, would wrongly apply. Its
+        # padding is mid-grey; its patch is the ConvNeXt's total stride.
         "zoobot-encoder-convnext_nano": _Recipe(
-            640, resample="bilinear", zoom=1.2, requires=("timm",)
+            640,
+            resample="bilinear",
+            zoom=1.2,
+            requires=("timm",),
+            fill=(0.5, 0.5, 0.5),
+            patch=32,
         ),
     }
 
@@ -697,11 +802,13 @@ class Pretrained(_pretrained.PretrainedEncoder):
         self,
         *,
         model: str = "dinov2-with-registers-small",
+        framing: str = "crop",
         device: str = "auto",
         batch_size: int = 64,
         cache: bool | str | os.PathLike[str] = True,
     ) -> None:
         self.model = model
+        self.framing = framing
         self.device = device
         self.batch_size = batch_size
         self.cache = cache
@@ -714,9 +821,51 @@ class Pretrained(_pretrained.PretrainedEncoder):
         # A checkpoint of two towers holds the text tower's weights too.
         return _pretrained.load_quietly(network, path).to(device)
 
+    def fit(self, X: Any, y: Any = None) -> Pretrained:  # noqa: GS030 - scikit-learn's X, y.
+        """Checks ``framing``, then what :class:`PretrainedEncoder` checks.
+
+        Args:
+            X: One column of images; see the class docstring.
+            y: Ignored; scikit-learn passes it.
+
+        Returns:
+            The encoder itself.
+
+        Raises:
+            ValueError: If ``framing`` is not one of ``"crop"``, ``"pad"``
+                and ``"native"``, or is ``"native"`` for a network that
+                reads only its own square.
+            UnknownNameError: If ``model`` is not one of ``recipes``.
+            ImportError: If the extra of ``model`` is not installed.
+            RuntimeError: If ``device`` names an accelerator that is not
+                there.
+        """
+        if self.framing not in _FRAMINGS:
+            raise ValueError(
+                f"framing must be one of {', '.join(map(repr, _FRAMINGS))}:"
+                f" framing={self.framing!r}"
+            )
+        if self.framing == "native" and self._recipe().patch is None:
+            raise ValueError(
+                "framing='native' needs a network that reads an image of any"
+                f" size, and {self.model!r} does not; use framing='pad' to"
+                " keep the whole image"
+            )
+        super().fit(X, y)
+        return self
+
     def _identity_head(self) -> list[str]:
-        """The base's, and the version of the preprocessing."""
-        return [*super()._identity_head(), f"preprocessing {_PREPROCESSING}"]
+        """The base's, the version of the preprocessing, and the framing.
+
+        The framing ``"crop"`` is left out, so that a cache filed before
+        ``framing`` existed is still read.
+        """
+        framing = [] if self.framing == "crop" else [f"framing {self.framing}"]
+        return [
+            *super()._identity_head(),
+            f"preprocessing {_PREPROCESSING}",
+            *framing,
+        ]
 
     def _array(self, item: Any) -> _typing.FloatArray | None:
         """One image as the network reads it; see :func:`_image`."""
@@ -730,18 +879,26 @@ class Pretrained(_pretrained.PretrainedEncoder):
         """The embedding of each image, as the recipe names it.
 
         Each image is resampled as it is read, so that one image at a time
-        is held at its full size in float64.
+        is held at its full size in float64. The images that the network
+        reads at one size, all of them but at the framing ``"native"``, pass
+        it together.
         """
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
         recipe = self._recipe()
-        pixels = torch.cat(
-            [
-                recipe.pixels(torch.from_numpy(_image(item))[None])
-                for item in items
-            ]
-        )
-        return self._embedded(network, pixels).float().cpu().numpy()
+        pixels = [
+            recipe.pixels(torch.from_numpy(_image(item))[None], self.framing)
+            for item in items
+        ]
+        groups: dict[tuple[int, ...], list[int]] = {}
+        for row, read in enumerate(pixels):
+            groups.setdefault(tuple(read.shape), []).append(row)
+        embeddings = np.empty((len(items), recipe.width), dtype=np.float32)
+        for rows in groups.values():
+            group = torch.cat([pixels[row] for row in rows])
+            embedded = self._embedded(network, group)
+            embeddings[rows] = embedded.float().cpu().numpy()
+        return embeddings
 
     def forward(self, items: Any) -> Any:
         """The embeddings of stacked images, on torch's autograd graph.
@@ -769,7 +926,10 @@ class Pretrained(_pretrained.PretrainedEncoder):
             )
         network, recipe = self._network(), self._recipe()
         embeddings = self._in_passes(
-            items, lambda part: self._embedded(network, recipe.pixels(part))
+            items,
+            lambda part: self._embedded(
+                network, recipe.pixels(part, self.framing)
+            ),
         )
         return embeddings.to(items)
 
@@ -778,8 +938,8 @@ class Pretrained(_pretrained.PretrainedEncoder):
 
         Args:
             network: What :meth:`_load` returned.
-            pixels: What :meth:`_Recipe.pixels` gives, shape (n, 3, side,
-                side).
+            pixels: What :meth:`_Recipe.pixels` gives, shape (n, 3, rows,
+                columns).
 
         Returns:
             The embeddings, a tensor of shape (n, width) on the device of
@@ -787,8 +947,16 @@ class Pretrained(_pretrained.PretrainedEncoder):
         """
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
-        result = network(pixel_values=pixels.to(network.device, torch.float32))
-        return getattr(result, self._recipe().output)
+        recipe = self._recipe()
+        settings = (
+            {"interpolate_pos_encoding": True}
+            if self.framing == "native" and recipe.interpolate
+            else {}
+        )
+        result = network(
+            pixel_values=pixels.to(network.device, torch.float32), **settings
+        )
+        return getattr(result, recipe.output)
 
     def _read_item(self, item: Any) -> Any:
         """A file or a Pillow image as an array: RGB, or a deep band."""
