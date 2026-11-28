@@ -147,8 +147,9 @@ def test_the_feature_that_sets_the_target_is_the_most_important(
 
 def test_shapley_values_sum_to_what_the_features_add(data, model):
     X_context, y_context, X, y = data
-    explanation = interp.explain(model, X, y, X_context, y_context)
-    assert explanation.method == "shapley"
+    explanation = interp.explain(
+        model, X, y, X_context, y_context, method="shapley"
+    )
     np.testing.assert_allclose(
         explanation.values.sum(axis=-1),
         explanation.full_values - explanation.base_values,
@@ -1422,3 +1423,8 @@ def test_plot_puts_a_dominated_panel_on_a_symlog_scale():
     linear = explanation.plot(scale="linear")
     plt.close(linear.figure)
     assert linear.axes[0].get_xscale() == "linear"
+
+
+def test_the_default_method_is_loco_with_a_context_and_else_permutation():
+    assert interp._check_method("auto", [[0.0]], [0.0]) == "loco"
+    assert interp._check_method("auto", None, None) == "permutation"

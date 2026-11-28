@@ -384,6 +384,9 @@ change the API.
 
 ### Changed
 
+- `lazy.interp.explain` with `method="auto"`, the default, runs leave
+  one covariate out (`"loco"`) when a context is given, in place of
+  Shapley values, for speed: `p + 1` fits against `2**p` or more.
 - `lazy.Tabularizer`: `n_columns` is now the width of the whole output,
   for `reducer="pca"` and for an adaptive reducer. The other columns, as
   `remainder` gives them, no longer pass through: they form one more
