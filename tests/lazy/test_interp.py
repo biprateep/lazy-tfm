@@ -148,8 +148,9 @@ def test_the_feature_that_sets_the_target_is_the_most_important(
 
 def test_shapley_values_sum_to_what_the_features_add(data, model):
     X_context, y_context, X, y = data
-    explanation = interp.explain(model, X, y, X_context, y_context)
-    assert explanation.method == "shapley"
+    explanation = interp.explain(
+        model, X, y, X_context, y_context, method="shapley"
+    )
     np.testing.assert_allclose(
         explanation.values.sum(axis=-1),
         explanation.full_values - explanation.base_values,
@@ -214,7 +215,14 @@ def test_the_same_seed_gives_the_same_values(data, model):
     X_context, y_context, X, y = data
     first, second = (
         interp.explain(
-            model, X, y, X_context, y_context, n_permutations=2, random_state=7
+            model,
+            X,
+            y,
+            X_context,
+            y_context,
+            method="shapley",
+            n_permutations=2,
+            random_state=7,
         )
         for _ in range(2)
     )
@@ -227,7 +235,7 @@ def test_the_same_seed_gives_the_same_values(data, model):
         ({"method": "shap"}, "method must be"),
         ({"method": "loco", "X_context": None}, "given together"),
         ({"method": "loco", "X_context": None, "y_context": None}, "needs X_"),
-        ({"n_permutations": 3}, "must be even"),
+        ({"method": "shapley", "n_permutations": 3}, "must be even"),
         ({"groups": {"g": ["missing"]}}, "not a feature at the input"),
         ({"groups": {"a": ["zero"], "b": ["zero"]}}, "in two groups"),
         ({"groups": {"noise": ["zero"]}}, "name of a feature"),
@@ -1232,7 +1240,7 @@ def test_a_context_outlier_moves_tabpfns_prediction_beside_it_most():
 
 def test_the_error_of_the_sum_is_zero_for_exact_shapley_values(data, model):
     X_context, y_context, X, y = data
-    exact = interp.explain(model, X, y, X_context, y_context)
+    exact = interp.explain(model, X, y, X_context, y_context, method="shapley")
     assert exact.sum_error.shape == exact.full_values.shape
     np.testing.assert_allclose(exact.sum_error, 0.0, atol=1e-12)
     removed = interp.explain(model, X, y, X_context, y_context, method="loco")
@@ -1521,3 +1529,8 @@ def test_plot_puts_a_dominated_panel_on_a_symlog_scale():
     linear = explanation.plot(scale="linear")
     plt.close(linear.figure)
     assert linear.axes[0].get_xscale() == "linear"
+
+
+def test_the_default_method_is_loco_with_a_context_and_else_permutation():
+    assert interp._check_method("auto", [[0.0]], [0.0]) == "loco"
+    assert interp._check_method("auto", None, None) == "permutation"

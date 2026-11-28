@@ -883,8 +883,10 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             a prediction of :data:`PREDICTIONS`, which has no direction.
             ``"cde_loss"``, the default, is the score that ``score``
             reports.
-        method: One of :data:`METHODS`, or ``"auto"``: ``"shapley"`` when a
-            context is given, and ``"permutation"`` otherwise.
+        method: One of :data:`METHODS`, or ``"auto"``: ``"loco"`` when a
+            context is given, the fastest that refits, ``p + 1`` fits of
+            the model at the end of a frozen pipeline; and
+            ``"permutation"`` otherwise.
             ``"permutation"`` does not use a context. ``"gradient"``
             (gradient times input) and ``"integrated_gradients"`` need
             ``model`` fitted with a differentiable forward pass: a
@@ -1811,7 +1813,7 @@ def _check_method(method: str, X_context: Any, y_context: Any) -> str:  # noqa: 
     if (X_context is None) != (y_context is None):
         raise ValueError("X_context and y_context must be given together")
     if method == "auto":
-        method = "permutation" if X_context is None else "shapley"
+        method = "permutation" if X_context is None else "loco"
     if method not in METHODS:
         raise ValueError(
             f"method must be 'auto' or one of {METHODS}: {method=}"
