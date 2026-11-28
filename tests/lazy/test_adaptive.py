@@ -162,7 +162,7 @@ def test_a_gradient_method_passes_the_trained_reducer(model, data):
         fitted, X_test[:4], y_test[:4], X, y, method="gradient"
     )
     assert explanation.feature_names == ("curve", "number")
-    assert explanation.item_values["curve"].shape == (3, 4, 1, 1, 6)
+    assert explanation.item_values["curve"].shape == (1, 4, 1, 1, 6)
 
 
 def test_a_trained_reducer_encodes_once_and_fits_on_the_support_then_after(

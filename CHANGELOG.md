@@ -141,9 +141,10 @@ change the API.
   integrated gradients are from summing to `full_values - base_values`.
   `ContextExplanation.top` takes `X_context`, and then shows each context
   row's features beside its attribution.
-- `lazy.interp.Explanation.plot(statistic="crps", ax=None)`: draws one
-  statistic's `importance()` as a horizontal bar chart, with the most
-  important feature at the top, and returns the matplotlib axes.
+- `lazy.interp.Explanation.plot(metric=None, ax=None)`: draws one
+  metric's `importance()` as a horizontal bar chart, with the most
+  important feature at the top and the metric and its units on the axis,
+  and returns the matplotlib axes.
   `lazy.plotting.plot_importance` draws such bars from any series of
   importances.
 - `lazy.text.Pretrained(max_batch_tokens=32768)`: the most tokens, padding
@@ -157,12 +158,12 @@ change the API.
   to the rows of the context, as a `ContextExplanation`, whose `top(k)` lists
   each row's `k` most influential context rows. `method="gradient"`, the
   default, sums gradient times input over each context row's features, in
-  three backward passes per explained row, with no refit;
+  one backward pass per metric and explained row, with no refit;
   `method="loo"` refits the model without each context row, or without each
   of the rows that `rows` picks.
 - `lazy.interp.explain(method="gradient")` and
   `method="integrated_gradients"`: attributions from gradients of each
-  row's statistics through a fitted model's differentiable forward pass,
+  row's metrics through a fitted model's differentiable forward pass,
   with no refit. The first multiplies the gradient by the row's offset from
   a baseline; the second averages the gradient along the path from the
   baseline, in `n_steps` steps (32 by default), so that the attributions
@@ -215,9 +216,17 @@ change the API.
   pretrained models, scikit-learn's API and tools first, and methods that
   need no training before any that do.
 - `lazy.interp.explain`: which features a model's predicted distributions
-  rely on. It attributes each row's CRPS, negative log likelihood and
-  predicted mean to the features, or to groups of columns, by Shapley
-  values, by leaving one feature out, or by permutation. The first two
+  rely on. It attributes a metric of each row's predicted distribution to
+  the features, or to groups of columns, by Shapley values, by leaving one
+  feature out, or by permutation. `metric` names one metric or a list of
+  them (`lazy.interp.METRICS`): by default the CDE loss, the score that
+  `score` reports, and on request the CRPS, the negative log likelihood or
+  the predicted mean. The scores come from the registry that `score` and
+  `evaluate` use, and are attributed as minus the score, so that a positive
+  value means that the feature improves the prediction; the mean has no
+  direction. `Explanation.metrics` records each metric's name, units and
+  whether it has a direction, and `table`, `importance` and `plot` take a
+  metric's name. `explain_context` takes the same `metric`. The first two
   remove a feature by refitting the model without its column. The user
   guide has a page on it, "Interpretability".
 - `lazy.base.default_grid`: the grid a model without a native grid answers
@@ -370,7 +379,8 @@ change the API.
   numpy results are unchanged, bit for bit.
 - The "Feature importance" tutorial uses `lazy.interp`: permutation
   importance, Shapley values by refit, integrated gradients and the context
-  rows behind a prediction, for the CRPS, the NLL and the mean. It no longer
+  rows behind a prediction, for the CRPS, the NLL and the mean, which it asks
+  for with `metric`. It no longer
   needs the `shap` package.
 
 ### Deprecated
