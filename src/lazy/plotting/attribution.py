@@ -170,8 +170,8 @@ def plot_importance(
         max_features: The most features to draw, the first of ``order``;
             ``None`` for all. The caption counts those left out.
         max_expanded: The most features of an expanded column's row to
-            draw: the dimensions of largest importance of an embedding, or
-            the first components of a reduction. An integer for every
+            draw: the dimensions of an embedding, or the components of a
+            reduction, of largest importance. An integer for every
             row, or a column's name -> its own, the others taking
             ``max_features``; ``None`` for ``max_features`` in every row.
             Image rows draw every patch.
@@ -440,8 +440,9 @@ def _draw_rows(
         shape = _shape(level, mine.index, source)
         shapes.append(shape)
         unit = "pixel" if shape == "image" and level == "element" else None
-        # One order of an embedding's dimensions for every panel, by the
-        # first metric, as the top row orders its features.
+        # One order of an embedding's dimensions, or a reduction's
+        # components, for every panel, by the first metric, as the top row
+        # orders its features.
         ranked = np.argsort(
             -np.abs(mine[chosen[0].name].to_numpy()), kind="stable"
         )
@@ -459,11 +460,16 @@ def _draw_rows(
                 _heat(axis, mine.index, values, source, signed, item)
             elif shape == "series":
                 _series(axis, mine.index, values, source, one)
-            elif shape == "embedding":
-                top = ranked[: most[source]]
-                _embedding(axis, values, top, one, labelled=k == 0)
             else:
-                _components(axis, values[: most[source]], one)
+                prefix = "dim" if shape == "embedding" else "pc"
+                _ranked(
+                    axis,
+                    values,
+                    ranked[: most[source]],
+                    one,
+                    prefix=prefix,
+                    labelled=k == 0,
+                )
             # The row's label stands on the left of its first panel, as the
             # top row's feature names do.
             label = ""
@@ -617,51 +623,31 @@ def _series(
     _quiet_columns(ax, "position in the series")
 
 
-def _components(
-    ax: mpl_axes.Axes, values: npt.NDArray[np.float64], metric: interp.Metric
-) -> None:
-    """Draws the importances of a column's reduced columns as bars.
-
-    Args:
-        ax: The axes to draw into.
-        values: Their importances, in the Tabularizer's order, shape
-            (n_components,).
-        metric: The metric of this panel.
-    """
-    ax.bar(
-        np.arange(len(values)),
-        values,
-        width=_BAR_HEIGHT,
-        color=_interp_style.METRIC_COLORS[metric.name],
-        linewidth=0,
-    )
-    ax.set_xlim(-0.75, len(values) - 0.25)
-    ax.xaxis.set_major_locator(ticker.MaxNLocator(integer=True))
-    _quiet_columns(ax, "component")
-
-
-def _embedding(
+def _ranked(
     ax: mpl_axes.Axes,
     values: npt.NDArray[np.float64],
     top: npt.NDArray[np.intp],
     metric: interp.Metric,
     *,
+    prefix: str,
     labelled: bool,
 ) -> None:
-    """Draws an embedding's dimensions of largest importance as bars.
+    """Draws an expanded column's features of largest importance as bars.
 
-    Like the top row: horizontal bars of the dimensions of ``top``, the
-    first on top, each labelled by its index in the
-    embedding. A note gives the share of the total absolute importance
-    that they carry.
+    Like the top row: horizontal bars of the features of ``top``, such as
+    an embedding's dimensions or a reduction's components, the first on
+    top, each labelled by its index among them. The axis label gives the
+    share of the total absolute importance that they carry.
 
     Args:
         ax: The axes to draw into.
-        values: The importances of the embedding's columns, in order, shape
-            (n_dimensions,).
-        top: The dimensions to draw, in order, shape (k,).
+        values: The importances of the column's features, in their order,
+            shape (n_features,).
+        top: The features to draw, in order, shape (k,).
         metric: The metric of this panel.
-        labelled: Whether to label the dimensions, on the first panel.
+        prefix: What a label puts before a feature's index, such as
+            ``"dim"`` or ``"pc"``.
+        labelled: Whether to label the features, on the first panel.
     """
     positions = np.arange(len(top))[::-1]
     ax.barh(
@@ -672,7 +658,7 @@ def _embedding(
         linewidth=0,
     )
     ax.axvline(0.0, color=_interp_style.BASELINE, lw=0.8, zorder=2.5)
-    ax.set_yticks(positions, [f"dim {k}" for k in top] if labelled else [])
+    ax.set_yticks(positions, [f"{prefix} {k}" for k in top] if labelled else [])
     _quiet_axes(ax)
     ax.tick_params(axis="y", labelsize="small")
     ax.tick_params(axis="x", labelsize="small")
@@ -851,7 +837,7 @@ def _row_height(
         if one == source
     ]
     shape = _shape(level, names, source)
-    if shape == "embedding":
+    if shape in ("embedding", "component"):
         return 0.7 + 0.2 * min(len(names), most or len(names))
     if shape != "image":
         return _ROW_HEIGHT
@@ -1079,8 +1065,10 @@ def _rows_caption(
             " its elements or patches."
         ),
         "component": (
-            f" Bars by component: an expanded column's {kind} over its"
-            " leading reduced columns, in the Tabularizer's order."
+            f" Bars by component: a reduction's components of largest"
+            f" {kind} in size by the first metric, in one order, labelled"
+            " by their rank in explained variance; each axis gives the"
+            " share of the total they carry."
         ),
         "embedding": (
             f" Bars by dimension: an embedding's dimensions of largest"
