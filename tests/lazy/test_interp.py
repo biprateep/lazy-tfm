@@ -9,6 +9,7 @@ import warnings
 import fakes
 from matplotlib import colors
 from matplotlib import container
+from matplotlib import markers
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -1757,11 +1758,77 @@ def test_highlight_marks_one_rows_own_attribution_in_every_panel(kind, signed):
             bars = sorted(outlined, key=lambda bar: -bar.get_y())
             np.testing.assert_allclose([bar.get_width() for bar in bars], own)
         else:
-            (ring,) = _gid(ax, "highlight")
-            np.testing.assert_allclose(ring.get_offsets()[:, 0], own)
+            (diamond,) = _gid(ax, "highlight")
+            np.testing.assert_allclose(diamond.get_offsets()[:, 0], own)
+            (marker,) = diamond.get_paths()
+            # A diamond, distinct from the round mean of a violin.
+            style = markers.MarkerStyle("D")
+            expected = style.get_path().transformed(style.get_transform())
+            np.testing.assert_allclose(marker.vertices, expected.vertices)
     for ax in drawn.rows["img"]:
         assert not _gid(ax, "highlight")
     assert "explained row 7's own" in drawn.caption
+
+
+def test_auto_scale_of_rows_follows_their_spread_not_their_means():
+    explanation = _explanation()
+    rows = np.random.default_rng(4).normal(size=(40, 3))
+    # Means 1, 2 and 1.5, but feature c swings by a thousand either way.
+    rows += [1.0, 2.0, 1.5]
+    rows[:, 2] += 1e3 * np.resize([1.0, -1.0], 40)
+    explanation.values[0] = rows
+    for kind in ("violin", "beeswarm"):
+        drawn = explanation.plot("crps", kind=kind)
+        plt.close(drawn.figure)
+        assert drawn.axes[0].get_xscale() == "symlog"
+        assert "largest absolute attributions over the rows" in drawn.caption
+    bars = explanation.plot("crps")
+    plt.close(bars.figure)
+    assert bars.axes[0].get_xscale() == "linear"
+
+
+def test_a_beeswarm_counts_exact_zeros_with_one_tick_not_dots():
+    explanation = _explanation()
+    explanation.values[0, :30, 1] = 0.0
+    drawn = explanation.plot(
+        "crps", kind="beeswarm", order=["a", "b", "c"], highlight=3
+    )
+    plt.close(drawn.figure)
+    ax = drawn.axes[0]
+    (tick,) = _gid(ax, "zeros")
+    (segment,) = tick.get_segments()
+    # Feature b is the middle row, at height 1.
+    np.testing.assert_allclose(segment[:, 0], 0.0)
+    assert segment[:, 1].min() < 1.0 < segment[:, 1].max()
+    (count,) = [one for one in ax.texts if one.get_gid() == "zero_count"]
+    assert count.get_text() == "\N{MULTIPLICATION SIGN}30"
+    (swarm,) = _gid(ax, "swarm")
+    assert len(swarm.get_offsets()) == 40 * 3 - 30
+    assert not (swarm.get_offsets()[:, 0] == 0.0).any()
+    (diamond,) = _gid(ax, "highlight")
+    np.testing.assert_allclose(diamond.get_offsets()[1], [0.0, 1.0])
+    assert "A tick at zero counts the rows with no effect." in drawn.caption
+
+
+def test_beeswarm_dots_do_not_overlap_in_the_figure_as_laid_out():
+    explanation = _explanation(n_rows=12)
+    X = np.random.default_rng(5).normal(size=(12, 3))
+    # The colour bar, added after the dots, narrows the panels.
+    drawn = explanation.plot("crps", kind="beeswarm", color_by="value", X=X)
+    drawn.figure.canvas.draw()
+    plt.close(drawn.figure)
+    ax = drawn.axes[0]
+    (swarm,) = _gid(ax, "swarm")
+    dots = ax.transData.transform(swarm.get_offsets())
+    rows = np.round(swarm.get_offsets()[:, 1])
+    # Few enough dots that no row is squeezed into its band.
+    assert np.abs(swarm.get_offsets()[:, 1] - rows).max() < attribution._HALF
+    diameter = attribution._DOT * drawn.figure.dpi / 72.0
+    for row in np.unique(rows):
+        mine = dots[rows == row]
+        gaps = np.hypot(*(mine[:, None] - mine).T)
+        np.fill_diagonal(gaps, np.inf)
+        assert gaps.min() >= diameter
 
 
 def test_a_swarms_dots_do_not_overlap_until_they_fill_their_band():

@@ -24,13 +24,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import dataclasses
+import itertools
 import math
 import numbers
 import typing
 
 import matplotlib as mpl
+from matplotlib import artist as mpl_artist
 from matplotlib import axes as mpl_axes
 from matplotlib import cm
+from matplotlib import collections as mpl_collections
 from matplotlib import colors
 from matplotlib import figure as mpl_figure
 from matplotlib import ticker
@@ -57,8 +60,9 @@ _METHOD_LABELS = {
     "integrated_gradients": "Integrated gradients",
 }
 
-# The ratio of the largest bar to the next above which "auto" draws a
-# panel on a symmetric log scale.
+# The ratio of the largest feature's reach to the next above which "auto"
+# draws a panel on a symmetric log scale: of the largest bar to the next, or
+# of the largest absolute attribution over the rows to the next.
 _DOMINANCE = 10.0
 _SCALES = ("auto", "linear", "symlog")
 _KINDS = ("bar", "violin", "beeswarm")
@@ -70,6 +74,13 @@ _BAR_HEIGHT = 0.62
 _HALF = 0.4
 # The diameter of a beeswarm's dot, in points.
 _DOT = 3.2
+# The area of the highlighted row's diamond, and of a violin's mean dot, in
+# square points.
+_DIAMOND = 30.0
+_MEAN_DOT = 18.0
+# The half-height of the tick that counts a beeswarm's rows of exactly zero,
+# as a fraction of a row.
+_ZERO_TICK = 0.2
 # The points at which a violin's density is drawn.
 _DENSITY_POINTS = 128
 # The height of a row of the top panels, and of an expanded column's
@@ -172,8 +183,11 @@ def plot_importance(
       agree is a line;
     * ``"beeswarm"``: a dot per explained row, spread across its feature's
       row so that no two dots overlap, or squeezed together when they
-      would spill out of it. It costs about ``n_rows`` times the dots
-      that overlap one dot, per feature and panel.
+      would spill out of it. The rows whose attribution is exactly zero
+      are no dots but a short tick at zero, labelled with their count.
+      The dots are spread each time the figure is drawn, at the axes'
+      final size. It costs about ``n_rows`` times the dots that overlap
+      one dot, per feature and panel.
 
     Every kind ranks and leaves out the features by their importance, as
     the bars do. Rows of image heat maps draw the mean in every kind.
@@ -235,11 +249,13 @@ def plot_importance(
             and interval, is exactly zero in every metric drawn, such as a
             constant column; the caption counts them.
         scale: The scale of each panel's values: ``"linear"``,
-            ``"symlog"`` (linear up to the second-largest bar, logarithmic
-            beyond), or ``"auto"``, which is ``"symlog"`` in a panel whose
-            largest bar is over ten times the next and ``"linear"``
-            otherwise. The axis label and the caption state a log scale.
-            It applies to the top row.
+            ``"symlog"``, or ``"auto"``, which is ``"symlog"`` in a panel
+            whose largest feature reaches over ten times as far from zero
+            as the next and ``"linear"`` otherwise. A bar reaches its
+            mean; a violin or a swarm, its largest absolute attribution
+            over the rows. A symlog axis is linear up to the second-largest
+            reach and logarithmic beyond. The axis label and the caption
+            state a log scale. It applies to the top row.
         items: For a column whose elements are drawn as a heat map, the
             explained rows' items, in order, such as their images: the
             column's name -> arrays of the items' shape. Only ``example``
@@ -250,8 +266,8 @@ def plot_importance(
             ``kind="bar"`` only.
         highlight: The position of an explained row to draw over the
             others, in every panel and row but those of heat maps: its own
-            attributions as hollow bars, rings over the violins, or its
-            dots ringed; ``None`` for none.
+            attributions as hollow bars, or as dark diamonds over the
+            violins or the dots; ``None`` for none.
         color_by: ``None`` to draw every mark in its metric's colour, or,
             with ``kind="beeswarm"``, ``"value"`` to colour each dot of a
             top-row feature by its row's value of the feature, ranked
@@ -475,7 +491,14 @@ def plot_importance(
         highlight=highlight,
         grey=shades is not None,
     )
-    caption = _caption(frame.attrs, hidden, any(logs), kind, coloured)
+    panels = [*axes, *itertools.chain.from_iterable(rows.values())]
+    ticked = any(
+        drawn.get_gid() == "zeros"
+        for drawn in itertools.chain.from_iterable(
+            axis.collections for axis in panels
+        )
+    )
+    caption = _caption(frame.attrs, hidden, any(logs), kind, coloured, ticked)
     caption += _rows_caption(
         shapes, signed, uncertainty is not None, example, cropped, kind
     )
@@ -1239,7 +1262,9 @@ def _bars(
             color=_interp_style.INK_SECONDARY,
         )
         return False
-    sizes = np.sort(np.abs(values))[::-1]
+    # How far each feature's marks reach from zero: its bar, or its rows.
+    reach = np.abs(values) if kind == "bar" else np.abs(samples).max(axis=0)
+    sizes = np.sort(reach)[::-1]
     log = scale == "symlog" or (
         scale == "auto"
         and len(sizes) > 1
@@ -1303,8 +1328,10 @@ def _marks(
     """Draws each feature's attributions on its own row, the first on top.
 
     Bars of the means; violins of the rows, with their middle half and
-    their mean; or a dot per row. A violin and a swarm are placed in the
-    axis's coordinates, so set its scale first.
+    their mean; or a dot per row, but for the rows of exactly zero, which a
+    tick at zero counts. A violin and a swarm are placed in the axis's
+    coordinates, so set its scale first. The highlighted row is a hollow
+    bar, or a dark diamond over a violin or a swarm.
 
     Args:
         ax: The axes to draw into.
@@ -1359,82 +1386,179 @@ def _marks(
         ax.scatter(
             means,
             positions,
-            s=18,
+            s=_MEAN_DOT,
             facecolor="white",
             edgecolor=_interp_style.INK,
             linewidth=0.8,
             zorder=4,
         )
         if highlight is not None:
-            ax.scatter(
-                samples[highlight],
-                positions,
-                s=55,
-                facecolor="none",
-                edgecolor=_interp_style.INK,
-                linewidth=1.2,
-                zorder=5,
-                gid="highlight",
-            )
+            _diamond(ax, samples[highlight], positions)
         return
-    heights = positions + _offsets(ax, samples, forward, inverse)
-    faces = _faces(color, samples.shape, shades)
-    ax.scatter(
-        samples.ravel(),
-        heights.ravel(),
+    placed = forward(samples)
+    low, high = placed.min(), placed.max()
+    pad = 0.04 * (high - low) or 0.5
+    ax.set_xlim(*inverse(np.array([low - pad, high + pad])))
+    # Rows of exactly zero are counted by a tick, not piled into dots.
+    nonzero = samples != 0
+    rows = np.broadcast_to(positions, samples.shape)
+    swarm = ax.scatter(
+        samples[nonzero],
+        rows[nonzero],
         s=_DOT**2,
-        c=faces.reshape(-1, 4),
+        c=_faces(color, samples.shape, shades)[nonzero],
         linewidths=0,
         zorder=3,
         gid="swarm",
     )
+    diamond = None
     if highlight is not None:
-        ax.scatter(
-            samples[highlight],
-            heights[highlight],
-            s=(1.8 * _DOT) ** 2,
-            c=faces[highlight],
-            edgecolors=_interp_style.INK,
-            linewidths=1.0,
-            zorder=5,
-            gid="highlight",
+        diamond = _diamond(ax, samples[highlight], positions)
+    ax.add_artist(_Spread(ax, swarm, diamond, samples, positions, highlight))
+    _zero_ticks(
+        ax,
+        np.count_nonzero(~nonzero, axis=0),
+        positions,
+        color if shades is None else _interp_style.NEUTRAL,
+    )
+
+
+def _zero_ticks(
+    ax: mpl_axes.Axes,
+    zeros: npt.NDArray[np.intp],
+    positions: npt.NDArray[np.float64],
+    color: str,
+) -> None:
+    """Draws a tick at zero, labelled with its count, for a swarm's zeros.
+
+    Args:
+        ax: The axes of the swarm.
+        zeros: Each feature's rows whose attribution is exactly zero, a
+            count, shape (n_features,); a feature with none gets no tick.
+        positions: Each feature's row, shape (n_features,).
+        color: The ticks' colour.
+    """
+    ticked = zeros > 0
+    if not ticked.any():
+        return
+    ax.vlines(
+        np.zeros(np.count_nonzero(ticked)),
+        positions[ticked] - _ZERO_TICK,
+        positions[ticked] + _ZERO_TICK,
+        color=color,
+        linewidth=1.2,
+        zorder=3,
+        gid="zeros",
+    )
+    for y, count in zip(positions[ticked], zeros[ticked], strict=True):
+        ax.annotate(
+            f"\N{MULTIPLICATION SIGN}{count}",
+            (0.0, y + _ZERO_TICK),
+            xytext=(0.0, 1.0),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            fontsize="x-small",
+            color=_interp_style.INK_SECONDARY,
+            gid="zero_count",
         )
 
 
-def _offsets(
+def _diamond(
     ax: mpl_axes.Axes,
-    samples: npt.NDArray[np.float64],
-    forward: Callable[[npt.ArrayLike], npt.NDArray[np.float64]],
-    inverse: Callable[[npt.ArrayLike], npt.NDArray[np.float64]],
-) -> npt.NDArray[np.float64]:
-    """Fits the panel's limits to a swarm and spreads each feature's dots.
+    values: npt.NDArray[np.float64],
+    positions: npt.NDArray[np.float64],
+) -> mpl_collections.PathCollection:
+    """Draws the highlighted row's attributions as dark diamonds, on top.
 
     Args:
-        ax: The axes of the panel, its scale set.
-        samples: The dots' values, shape (n_rows, n_features).
-        forward: The map of values to the axis's coordinates.
-        inverse: Its inverse.
+        ax: The axes to draw into.
+        values: The row's attribution to each feature, shape (n_features,).
+        positions: Each feature's row, shape (n_features,).
 
     Returns:
-        Each dot's offset from its feature's row, in rows, shape
-        (n_rows, n_features).
+        The diamonds.
     """
-    placed = forward(samples)
-    low, high = placed.min(), placed.max()
-    pad = 0.04 * (high - low) or 0.5
-    low, high = low - pad, high + pad
-    ax.set_xlim(*inverse(np.array([low, high])))
-    # Points of the axes per unit of the scale and per row, from its size
-    # before a constrained layout shrinks it a little.
-    points = 72.0 / ax.figure.dpi
-    across = ax.bbox.width * points / (high - low)
-    down = ax.bbox.height * points / (samples.shape[1] + 0.2)
-    return np.column_stack(
-        [
-            _swarm(one * across, 1.1 * _DOT, _HALF * down) / down
-            for one in placed.T
-        ]
+    return ax.scatter(
+        values,
+        positions,
+        s=_DIAMOND,
+        marker="D",
+        facecolor=_interp_style.INK,
+        edgecolor="white",
+        linewidth=0.8,
+        zorder=5,
+        gid="highlight",
     )
+
+
+class _Spread(mpl_artist.Artist):
+    """Spreads a swarm's dots across their rows each time the axes draw.
+
+    It draws nothing itself, and draws before the dots, once a constrained
+    layout has set the axes' final size, so that the dots' spacing in
+    points holds in the figure as drawn, at any size or resolution.
+    """
+
+    def __init__(
+        self,
+        ax: mpl_axes.Axes,
+        swarm: mpl_collections.PathCollection,
+        diamond: mpl_collections.PathCollection | None,
+        samples: npt.NDArray[np.float64],
+        positions: npt.NDArray[np.float64],
+        highlight: int | None,
+    ) -> None:
+        """Keeps what the spreading needs.
+
+        Args:
+            ax: The axes of the swarm, its scale and limits set.
+            swarm: The dots of the rows whose attribution is not exactly
+                zero, in the order of ``samples[samples != 0]``.
+            diamond: The highlighted row's diamonds, or ``None``.
+            samples: Every row's attribution to each feature, shape
+                (n_rows, n_features).
+            positions: Each feature's row, shape (n_features,).
+            highlight: ``highlight`` of :func:`plot_importance`.
+        """
+        super().__init__()
+        self.set_zorder(0)
+        self.set_in_layout(False)
+        self._ax = ax
+        self._swarm = swarm
+        self._diamond = diamond
+        self._samples = samples
+        self._positions = positions
+        self._highlight = highlight
+
+    def draw(self, renderer: typing.Any) -> None:
+        """Moves the dots, and the diamonds onto theirs, to their offsets.
+
+        Args:
+            renderer: The renderer, unused: nothing is drawn.
+        """
+        del renderer
+        ax = self._ax
+        forward, _ = _scale_maps(ax)
+        low, high = forward(np.array(ax.get_xlim()))
+        bottom, top = ax.get_ylim()
+        # Points of the axes per unit of the scale and per row.
+        points = 72.0 / ax.figure.dpi
+        across = ax.bbox.width * points / abs(high - low)
+        down = ax.bbox.height * points / abs(top - bottom)
+        samples = self._samples
+        kept = samples != 0
+        placed = forward(samples) * across
+        heights = np.broadcast_to(self._positions, samples.shape).copy()
+        for k in range(samples.shape[1]):
+            spread = _swarm(placed[kept[:, k], k], 1.1 * _DOT, _HALF * down)
+            heights[kept[:, k], k] += spread / down
+        self._swarm.set_offsets(np.column_stack([samples[kept], heights[kept]]))
+        if self._diamond is not None:
+            row = self._highlight
+            self._diamond.set_offsets(
+                np.column_stack([samples[row], heights[row]])
+            )
 
 
 def _faces(
@@ -1676,6 +1800,7 @@ def _caption(
     log: bool,
     kind: str,
     coloured: bool,
+    ticked: bool,
 ) -> str:
     """What the marks and their error bars are, and what is not drawn.
 
@@ -1686,6 +1811,7 @@ def _caption(
         log: Whether a panel is on a symmetric log scale.
         kind: ``kind`` of :func:`plot_importance`.
         coloured: Whether the dots are coloured by the rank of a value.
+        ticked: Whether a tick at zero counts a swarm's rows of zero.
 
     Returns:
         A caption of a few sentences.
@@ -1695,7 +1821,7 @@ def _caption(
     if kind == "violin":
         caption = (
             f"Violins: the density of each feature's {what} over {rows};"
-            " bars, the middle half; dots, the mean."
+            " bars, the middle half; white dots, the mean."
         )
     elif kind == "beeswarm":
         caption = f"Dots: each explained row's {what}, over {rows}."
@@ -1711,6 +1837,8 @@ def _caption(
         )
     elif kind != "bar":
         caption += " Colour: the metric."
+    if ticked:
+        caption += " A tick at zero counts the rows with no effect."
     if attrs["uncertainty"] == "bootstrap":
         lower, upper = (f"{100 * one:g}" for one in attrs["interval"])
         caption += (
@@ -1740,9 +1868,14 @@ def _caption(
         parts += [f"{beyond:,} smaller ones"] if beyond else []
         caption += f" Not shown: {' and '.join(parts)}."
     if log:
+        reach = (
+            "bar"
+            if kind == "bar"
+            else "of the features' largest absolute attributions over the rows"
+        )
         caption += (
-            " A symlog axis is linear up to the panel's second-largest"
-            f" {'bar' if kind == 'bar' else 'mean'} and logarithmic beyond."
+            f" A symlog axis is linear up to the panel's second-largest"
+            f" {reach} and logarithmic beyond."
         )
     return caption
 
@@ -1829,7 +1962,7 @@ def _highlight_caption(
         The sentence, after a space.
     """
     what = "attribution" if signed else "absolute attribution"
-    marks = {"bar": "Outlined", "violin": "Ringed", "beeswarm": "Ringed dots"}
+    marks = {"bar": "Outlined", "violin": "Diamond", "beeswarm": "Diamond"}
     series = kind != "bar" and "series" in shapes
     return (
         f" {marks[kind]}{', and outlined along a series' if series else ''}:"
