@@ -292,8 +292,13 @@ def plot_importance(
             ha="left",
             fontweight="bold",
         )
+    level_of = dict(zip(top.feature_names, top.levels, strict=False))
+    labels = [
+        f"{name} (mixed)" if level_of.get(name) == "mixed" else name
+        for name in frame.index
+    ]
     logs = [
-        _bars(axis, frame, one, scale=scale)
+        _bars(axis, frame, one, scale=scale, labels=labels)
         for one, axis in zip(chosen, axes, strict=True)
     ]
     if created:
@@ -713,7 +718,8 @@ def _level(levels: Sequence[str]) -> str:
         ``", by column"``, or ``", by column and patch"`` for several
         levels, in the order they first appear; empty with no levels.
     """
-    distinct = list(dict.fromkeys(levels))
+    words = {"mixed": "mixed reduced column"}
+    distinct = list(dict.fromkeys(words.get(one, one) for one in levels))
     if not distinct:
         return ""
     if len(distinct) == 1:
@@ -856,6 +862,7 @@ def _bars(
     metric: interp.Metric,
     *,
     scale: str,
+    labels: Sequence[str],
 ) -> bool:
     """Draws one metric's importances as bars, the first feature on top.
 
@@ -864,6 +871,7 @@ def _bars(
         frame: The importances drawn, as :func:`plot_importance` holds them.
         metric: The metric of this panel.
         scale: ``scale`` of :func:`plot_importance`.
+        labels: The label of each feature, in the frame's order.
 
     Returns:
         Whether the panel is on a symmetric log scale.
@@ -914,7 +922,7 @@ def _bars(
     elif high <= 0:
         ax.set_xlim(right=0.0)
     ax.axvline(0.0, color=_interp_style.BASELINE, lw=0.8, zorder=2.5)
-    ax.set_yticks(positions, frame.index)
+    ax.set_yticks(positions, labels)
     _quiet_axes(ax)
     sizes = np.sort(np.abs(values))[::-1]
     log = scale == "symlog" or (
