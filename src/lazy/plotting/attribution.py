@@ -251,9 +251,11 @@ def plot_importance(
         scale: The scale of each panel's values: ``"linear"``,
             ``"symlog"``, or ``"auto"``, which is ``"symlog"`` in a panel
             whose largest feature reaches over ten times as far from zero
-            as the next and ``"linear"`` otherwise. A bar reaches its
-            mean; a violin or a swarm, its largest absolute attribution
-            over the rows. A symlog axis is linear up to the second-largest
+            as a typical one, and ``"linear"`` otherwise. For bars, a
+            feature reaches its mean and the typical one is the next
+            largest; for a violin or a swarm, it reaches its largest
+            absolute attribution over the rows and the typical one is the
+            median feature. A symlog axis is linear up to the typical
             reach and logarithmic beyond. The axis label and the caption
             state a log scale. It applies to the top row.
         items: For a column whose elements are drawn as a heat map, the
@@ -1265,13 +1267,23 @@ def _bars(
     # How far each feature's marks reach from zero: its bar, or its rows.
     reach = np.abs(values) if kind == "bar" else np.abs(samples).max(axis=0)
     sizes = np.sort(reach)[::-1]
+    # A bar panel compares its largest bar with the next. A distribution
+    # compares its widest feature with a typical one, the median of the
+    # features that reach past zero: several wide features can each be
+    # far wider than the rest without one being ten times the next.
+    reaching = sizes[sizes > 0]
+    typical = (
+        (sizes[1] if len(sizes) > 1 else 0.0)
+        if kind == "bar"
+        else (float(np.median(reaching)) if len(reaching) else 0.0)
+    )
     log = scale == "symlog" or (
         scale == "auto"
         and len(sizes) > 1
-        and sizes[1] > 0
-        and sizes[0] > _DOMINANCE * sizes[1]
+        and typical > 0
+        and sizes[0] > _DOMINANCE * typical
     )
-    second = sizes[1] if len(sizes) > 1 and sizes[1] > 0 else sizes[0]
+    second = typical if typical > 0 else sizes[0]
     if log:
         # Before the marks, which a violin or a swarm places on the axis's
         # scale.
@@ -1450,14 +1462,18 @@ def _zero_ticks(
         zorder=3,
         gid="zeros",
     )
+    # The counts stand in a column at the panel's right edge, where no
+    # mark of a band can cover them.
     for y, count in zip(positions[ticked], zeros[ticked], strict=True):
         ax.annotate(
-            f"\N{MULTIPLICATION SIGN}{count}",
-            (0.0, y + _ZERO_TICK),
-            xytext=(0.0, 1.0),
+            f"0\N{MULTIPLICATION SIGN}{count}",
+            (1.0, y),
+            xycoords=("axes fraction", "data"),
+            xytext=(3.0, 0.0),
             textcoords="offset points",
-            ha="center",
-            va="bottom",
+            ha="left",
+            va="center",
+            annotation_clip=False,
             fontsize="x-small",
             color=_interp_style.INK_SECONDARY,
             gid="zero_count",
@@ -1869,13 +1885,13 @@ def _caption(
         caption += f" Not shown: {' and '.join(parts)}."
     if log:
         reach = (
-            "bar"
+            "second-largest bar"
             if kind == "bar"
-            else "of the features' largest absolute attributions over the rows"
+            else "median feature's largest absolute attribution over the rows"
         )
         caption += (
-            f" A symlog axis is linear up to the panel's second-largest"
-            f" {reach} and logarithmic beyond."
+            f" A symlog axis is linear up to the panel's {reach} and"
+            " logarithmic beyond."
         )
     return caption
 
