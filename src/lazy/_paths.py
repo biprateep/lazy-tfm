@@ -10,11 +10,13 @@ densities, for each kind of model:
 * a backend, or a ``LazyModel``: the columns of the table, through the
   backend's differentiable forward pass;
 * a :class:`~lazy.pipeline.LazyPipeline`: the output of one of its steps,
-  the *stage*, through the forward of each later step (:mod:`lazy._steps`)
-  and then the model's pass. With no stage named, the path starts as far
-  back as a gradient reaches: after the last step that is a barrier, or at
-  the raw input. A ``Tabularizer`` at the start is entered column by
-  column, down to the items of each encoder that has a forward;
+  or the embedding of one column of items of a ``Tabularizer``, the
+  *stage* (:func:`stages`), through the forward of each later step
+  (:mod:`lazy._steps`) and then the model's pass. With no stage named, the
+  path starts as far back as a gradient reaches: after the last step that
+  is a barrier, or at the raw input. A ``Tabularizer`` at the start is
+  entered column by column, down to the items of each encoder that has a
+  forward;
 * a :class:`~lazy.models.ensemble.LazyEnsembleModel`: every member's
   leaves, through each member's path to the pooled density, so that one
   backward pass gives every member its share.
@@ -27,7 +29,7 @@ Typical usage example:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 import dataclasses
 import functools
 from typing import Any
@@ -46,7 +48,10 @@ from lazy import pipeline
 from lazy.models import _differentiable as differentiable
 from lazy.models import ensemble
 
-__all__ = ["Path", "build", "tensor"]
+__all__ = ["INPUT", "Path", "build", "check_stage", "stages", "tensor"]
+
+INPUT = "input"
+"""The name of the stage that is the raw input of every model."""
 
 # From one tensor per leaf to the table a model reads, on the graph.
 _Table = Callable[[Sequence[Any]], Any]
@@ -58,8 +63,9 @@ class Path:
 
     Attributes:
         leaves: The inputs to differentiate, in order.
-        stage: The step of a pipeline whose output the leaves are, or
-            ``None`` for the model's raw input, or for an ensemble.
+        stage: The stage (:func:`stages`) that the leaves are, or ``None``
+            for the model's raw input, or for an ensemble whose members
+            start at different stages.
         barriers: The steps on the way from the raw input that a gradient
             cannot cross, with the reason.
         table: What the model reads of some rows, on the autograd graph:
@@ -110,8 +116,8 @@ def build(  # noqa: GS030 - scikit-learn's X, y.
         y_context: Its targets, shape (n_context,).
         label: What takes the gradient, for the errors, such as
             ``"method='gradient'"``.
-        at: The step of a pipeline whose output to differentiate in;
-            ``None`` for as far back as a gradient reaches.
+        at: The stage (:func:`stages`) to differentiate in; ``None`` or
+            :data:`INPUT` for as far back as a gradient reaches.
         items: Whether a path that reaches a ``Tabularizer`` goes through
             its encoders to the items; if not, it starts at the embeddings.
         context_rows: Whether the context rows are differentiated too. If
@@ -125,11 +131,11 @@ def build(  # noqa: GS030 - scikit-learn's X, y.
     Raises:
         sklearn.exceptions.NotFittedError: If the model is not fitted.
         ValueError: If the model has no differentiable forward pass, ``at``
-            names no step before the model of a pipeline, a barrier stands
-            between the stage and the model, or a leaf is not numeric and
-            finite.
+            is not one of its stages, a barrier stands between the stage
+            and the model, or a leaf is not numeric and finite.
     """
     validation.check_is_fitted(model)
+    at = check_stage(model, at)
     if isinstance(model, ensemble.LazyEnsembleModel):
         return _pooled(
             model, X, X_context, y_context, label, at, items, context_rows
@@ -138,8 +144,6 @@ def build(  # noqa: GS030 - scikit-learn's X, y.
         return _piped(
             model, X, X_context, y_context, label, at, items, context_rows
         )
-    if at is not None:
-        raise no_steps(model, at)
     backend = differentiable.backend(model, label)
     (queries, named), (context, _) = (
         _inputs.to_frame(part) for part in (X, X_context)
@@ -162,32 +166,100 @@ def build(  # noqa: GS030 - scikit-learn's X, y.
     )
 
 
-def no_steps(model: Any, at: str) -> ValueError:
-    """The error for ``at`` given with a model that is no pipeline."""
-    return ValueError(
-        f"at names a step of a LazyPipeline; {type(model).__name__} has"
-        f" none: {at=}"
-    )
-
-
-def position(at: str, names: Sequence[str]) -> int:
-    """The position of the step ``at`` among a pipeline's steps.
+def stages(model: Any) -> tuple[str, ...]:
+    """The stages at which an attribution of ``model`` can start.
 
     Args:
-        at: The name given.
-        names: The names of the steps before the model, in order.
+        model: A backend, ``LazyModel``, ``LazyPipeline`` or
+            ``LazyEnsembleModel``, fitted or not.
 
     Returns:
-        The position of ``at`` in ``names``.
+        :data:`INPUT`, then for a pipeline each step before its model in
+        order, as :func:`_flattened` names them; a ``Tabularizer``'s step
+        ``<step>`` is preceded by ``<step>[<column>]``, the embedding of
+        each of its columns of items, as ``tabularizer['poster']``. An
+        ensemble has the stages that all its members have, in the order
+        of its first member's.
+    """
+    if isinstance(model, ensemble.LazyEnsembleModel):
+        found = [
+            stages(ensemble._as_estimator(item))  # noqa: SLF001 - the members as fit makes them.
+            for _, item in ensemble._named_items(model.models)  # noqa: SLF001 - as above.
+        ]
+        return tuple(
+            stage
+            for stage in (found[0] if found else (INPUT,))
+            if all(stage in other for other in found[1:])
+        )
+    named = [INPUT]
+    if isinstance(model, pipeline.LazyPipeline):
+        for name, step in _flattened(model)[0]:
+            named.extend(_embeddings(name, step))
+            named.append(name)
+    return tuple(named)
+
+
+def check_stage(model: Any, at: str | None) -> str | None:
+    """``at`` as the paths take it: ``None`` for the input.
+
+    Args:
+        model: The model, as :func:`stages` takes it.
+        at: A stage, or ``None`` for the input.
+
+    Returns:
+        ``at``, or ``None`` for :data:`INPUT`.
 
     Raises:
-        ValueError: If ``at`` is none of ``names``.
+        ValueError: If ``at`` is not one of the model's stages.
     """
-    if at not in names:
+    if at is None or at == INPUT:
+        return None
+    named = stages(model)
+    if at not in named:
         raise ValueError(
-            f"at must name a step before the model, one of {list(names)}: {at=}"
+            f"at must be one of interp.stages(model), {list(named)}: {at=}"
         )
-    return list(names).index(at)
+    return at
+
+
+def locate(
+    steps: Sequence[tuple[str, Any]], at: str
+) -> tuple[int, Hashable | None]:
+    """Where a stage of a pipeline is, among its steps.
+
+    Args:
+        steps: The pipeline's named steps before its model, flattened.
+        at: One of the pipeline's stages, but the input.
+
+    Returns:
+        A tuple (index, column): the position of the step whose output
+        the stage is, or inside which it is; and the column of items whose
+        embedding it is, or ``None`` for the step's output.
+    """
+    for index, (name, step) in enumerate(steps):
+        if at == name:
+            return index, None
+        inside = _embeddings(name, step)
+        if at in inside:
+            return index, inside[at]
+    raise AssertionError(f"check_stage lets no such stage through: {at=}")
+
+
+def _embeddings(name: str, step: Any) -> dict[str, Hashable]:
+    """The stages inside a step, by name: a ``Tabularizer``'s embeddings.
+
+    Args:
+        name: The step's name.
+        step: The step, fitted or not.
+
+    Returns:
+        ``{"<name>[<column>]": column}`` for each column of items of a step
+        that a path can open (:func:`_opens`), in the order of its
+        ``columns``; empty for any other step.
+    """
+    if not _opens(step):
+        return {}
+    return {f"{name}[{column!r}]": column for column in step.columns}
 
 
 def _pass(
@@ -332,40 +404,44 @@ def _flattened(
     return kept, model
 
 
-def _start(steps: list[tuple[str, Any]], at: str | None, label: str) -> int:
-    """The number of steps that run before the leaves.
+def _start(
+    steps: list[tuple[str, Any]], at: str | None, label: str
+) -> tuple[int, Hashable | None]:
+    """The number of steps that run before the leaves, and the column.
 
     Args:
         steps: A pipeline's named steps before its model.
-        at: The step whose output is the stage, or ``None``.
+        at: The stage, or ``None``.
         label: What takes the gradient, for the errors.
 
     Returns:
-        The position of the first step that the gradient passes.
+        A tuple (start, column): the position of the first step that the
+        gradient passes; and, for a stage inside a ``Tabularizer``, the
+        column of items whose embedding it is, else ``None``.
 
     Raises:
-        ValueError: If ``at`` names no step, or a later step is a barrier.
+        ValueError: If a later step is a barrier.
     """
-    names = [name for name, _ in steps]
     if at is None:
         for index in reversed(range(len(steps))):
             step = steps[index][1]
             # Such a step is entered leaf by leaf, from its table.
             if _opens(step):
-                return index
+                return index, None
             if _steps.gradient_kind(step) == "barrier":
-                return index + 1
-        return 0
-    start = position(at, names) + 1
-    for index, (name, step) in enumerate(steps[start:]):
-        entered = index == 0 and _opens(step)
+                return index + 1, None
+        return 0, None
+    index, column = locate(steps, at)
+    start = index if column is not None else index + 1
+    for offset, (name, step) in enumerate(steps[start:]):
+        entered = offset == 0 and _opens(step)
         found = None if entered else _steps.barrier(name, step)
         if found is not None:
             raise ValueError(
                 f"{label} cannot start at {at=}: the gradient does not cross"
                 f" the later step {found.step!r} ({found.reason})"
             )
-    return start
+    return start, column
 
 
 def _fills(step: Any) -> bool:
@@ -420,7 +496,7 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
 ) -> Path:
     """The path through a fitted pipeline; see :func:`build`."""
     steps, model = _flattened(pipe)
-    start = _start(steps, at, label)
+    start, embedded = _start(steps, at, label)
     barriers = []
     if at is None and start:
         # Where attribution ends; an earlier barrier is never reached.
@@ -434,7 +510,7 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
     if tail and _opens(tail[0]):
         first = tail.pop(0)
         leaves, through, closed = first._leaves(  # noqa: SLF001 - lazy's own step.
-            queries, context, items, steps[start][0], context_rows
+            queries, context, items, steps[start][0], context_rows, embedded
         )
         barriers.extend(closed)
         for leaf in leaves:
@@ -479,9 +555,11 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
         return after(enter(tensors))
 
     backend = differentiable.backend(model, label)
+    if at is None:
+        at = steps[start - 1][0] if start else None
     return Path(
         tuple(leaves),
-        steps[start - 1][0] if start else None,
+        at,
         tuple(barriers),
         table,
         _pass(backend, label, y_context),

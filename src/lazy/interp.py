@@ -53,13 +53,13 @@ from sklearn.utils import validation
 
 from lazy import _inputs
 from lazy import _paths
+from lazy import _stages
 from lazy import _steps
 from lazy import _typing
 from lazy import _warnings
 from lazy import base
 from lazy import grid as grid_lib
 from lazy import metrics
-from lazy import pipeline
 from lazy.models import _differentiable as differentiable
 
 if typing.TYPE_CHECKING:
@@ -80,6 +80,7 @@ __all__ = [
     "Metric",
     "explain",
     "explain_context",
+    "stages",
 ]
 
 PREDICTIONS: tuple[str, ...] = ("mean",)
@@ -472,8 +473,9 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
 ) -> Explanation:
     """Attributes each row's predicted distribution to the features.
 
-    The features are the columns of ``X``, unless ``at`` names a step of a
-    pipeline: they are then that step's output columns, the *stage*.
+    The features are the columns of ``X``, unless ``at`` names another
+    *stage* (:func:`stages`): they are then the stage's columns, such as a
+    pipeline step's output columns.
 
     ``"shapley"`` fits the model once per coalition, ``2**p`` times when it
     is exact and at most ``n_permutations * (p - 1) + 2`` times when it is
@@ -591,15 +593,21 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             the item of no content that an encoder gives, such as a text of
             padding tokens. A row can be given only when the features are
             the columns of one table.
-        at: The name of a step of a :class:`~lazy.pipeline.LazyPipeline`
-            before its model: the features are that step's output columns,
-            named as the table it returns names them, or ``x0`` onwards
-            for a step that returns an array. A removal method runs
-            the pipeline to that stage, removes or permutes the stage's
-            columns, then runs the rest; a gradient method takes the
-            gradient in them, and every later step needs a forward.
-            ``None`` for the raw input, or, for a gradient method, as far
-            back as the gradient reaches.
+        at: One of the model's stages (:func:`stages`): the features are
+            its columns. At a step of a pipeline, they are the step's
+            output columns, named as the table it returns names them, or
+            ``x0`` onwards for a step that returns an array. At
+            ``<step>[<column>]``, the embedding of a column of items of a
+            ``Tabularizer``, they are the Tabularizer's input columns,
+            the embedding's columns, ``<column>__<name>``, in place of the
+            items. At a stage of an ensemble, each member's columns are
+            features of their own, ``<member>__<column>``. A removal method
+            runs the model to the stage, removes or permutes the stage's
+            columns, then runs the rest, which ``"shapley"`` and
+            ``"loco"`` refit; a gradient method takes the gradient in
+            them, and every later step needs a forward. ``None`` or
+            ``"input"`` for the raw input, or, for a gradient method, as
+            far back as the gradient reaches.
         random_state: The seed of the permutations, the shuffles and the
             column of noise that stands in for no feature at all.
 
@@ -609,8 +617,9 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     Raises:
         ValueError: If an argument is not as described above, an option
             is given to a method that does not use it, a gradient
-            method's model has no differentiable forward pass, or ``at``
-            leaves a barrier between the stage and the model.
+            method's model has no differentiable forward pass, ``at`` is
+            not one of the model's stages, or ``at`` leaves a barrier
+            between the stage and a gradient method's model.
         TypeError: If ``n_permutations``, ``n_repeats`` or ``n_steps`` is
             not an integer.
         sklearn.exceptions.NotFittedError: If ``method`` is
@@ -626,8 +635,9 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         n_steps=n_steps,
         baseline=baseline,
     )
-    if at is not None and method not in _GRADIENT_METHODS:
-        model, X, X_context = _staged(
+    at = _paths.check_stage(model, at)
+    if method not in _GRADIENT_METHODS:
+        model, X, X_context = _stages.cut(
             model, at, X, X_context, y_context, refit=method != "permutation"
         )
     X, named = _frame(X)
@@ -781,9 +791,9 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             every row.
         random_state: For ``"loo"``, the seed of the rows that an integer
             ``rows`` draws; ``None`` for 0.
-        at: For ``"gradient"`` on a :class:`~lazy.pipeline.LazyPipeline`,
-            the name of the step in whose output columns each context
-            row's gradient is taken; ``None`` for as far back as the
+        at: For ``"gradient"``, the stage (:func:`stages`) in whose
+            columns each context row's gradient is taken, as
+            :func:`explain` takes it; ``None`` for as far back as the
             gradient reaches.
         through_encoders: For ``"gradient"``, whether the gradient goes
             through the encoders of a ``Tabularizer`` to the context's
@@ -796,8 +806,9 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
 
     Raises:
         ValueError: If an argument is not as described above, an option is
-            given to the method that does not use it, or the model of
-            ``"gradient"`` has no differentiable forward pass.
+            given to the method that does not use it, ``at`` is not one of
+            the model's stages, or the model of ``"gradient"`` has no
+            differentiable forward pass.
         sklearn.exceptions.NotFittedError: If ``method`` is ``"gradient"``
             and ``model`` is not fitted.
     """
@@ -851,6 +862,37 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             chosen,
         )
     return ContextExplanation(method, attributed, values, chosen, full)
+
+
+def stages(model: Any) -> tuple[str, ...]:
+    """The stages at which :func:`explain` can attribute, for its ``at``.
+
+    A stage is a table whose columns can be the features:
+
+    * ``"input"``: the raw input, ``X`` itself, of every model;
+    * the name of a step of a :class:`~lazy.pipeline.LazyPipeline` before
+      its model, the user's own steps included: the step's output. A
+      step of a pipeline at the end of a pipeline is
+      ``<pipeline>__<step>``;
+    * ``<step>[<column>]``, as ``"tabularizer['poster']"``, for each
+      column of items of a :class:`~lazy.encoders.Tabularizer`: the
+      Tabularizer's input with the column's embedding, before any
+      reduction, in place of its items. The Tabularizer's own step,
+      ``"tabularizer"``, is its output, reduced by its fixed or its
+      trained reducer.
+
+    A :class:`~lazy.models.ensemble.LazyEnsembleModel` has the stages that
+    all its members have.
+
+    Args:
+        model: A backend, ``LazyModel``, ``LazyPipeline`` or
+            ``LazyEnsembleModel``, fitted or not.
+
+    Returns:
+        The stages, from the input to the last step before the model, a
+        Tabularizer's embeddings before its output.
+    """
+    return _paths.stages(model)
 
 
 def _context(  # noqa: GS030 - scikit-learn's X, y.
@@ -1427,55 +1469,6 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
                 model, shuffled, y, named, grid, attributed
             )
     return values / n_repeats, full
-
-
-def _staged(  # noqa: GS030 - scikit-learn's X, y.
-    model: Any,
-    at: str,
-    X: Any,
-    X_context: Any,
-    y_context: Any,
-    refit: bool,
-) -> tuple[Any, Any, Any]:
-    """A pipeline cut after one of its steps, for a removal method.
-
-    Args:
-        model: A :class:`~lazy.pipeline.LazyPipeline`.
-        at: The name of a step before its model.
-        X: The rows to explain, as the pipeline takes them.
-        X_context: The context, in the same form, or ``None``.
-        y_context: Its targets, or ``None``.
-        refit: Whether the method refits: the steps up to ``at`` are then
-            cloned and fitted on the context, and the rest is cloned.
-
-    Returns:
-        A tuple (rest, X, X_context): the steps after ``at`` as a
-        pipeline, fitted unless ``refit``; and the rows and the context as
-        the step ``at`` gives them, the context ``None`` unless ``refit``.
-
-    Raises:
-        ValueError: If ``model`` is not a pipeline, or ``at`` names no step
-            before its model.
-        sklearn.exceptions.NotFittedError: If the pipeline must be fitted
-            and is not.
-    """
-    if not isinstance(model, pipeline.LazyPipeline):
-        raise _paths.no_steps(model, at)
-    cut = _paths.position(at, [name for name, _ in model.steps[:-1]]) + 1
-    head, rest = model[:cut], model[cut:]
-    if not refit:
-        validation.check_is_fitted(model)
-        return rest, head.transform(X), None
-    if any(
-        getattr(step, "trains_through_model", False) for _, step in head.steps
-    ):
-        # Such a step is fitted through the model, by the whole pipeline.
-        head = sklearn_base.clone(model).fit(X_context, y_context)[:cut]
-        context = head.transform(X_context)
-    else:
-        head = sklearn_base.clone(head)
-        context = head.fit_transform(X_context, y_context)
-    return sklearn_base.clone(rest), head.transform(X), context
 
 
 def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.

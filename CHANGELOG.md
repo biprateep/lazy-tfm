@@ -9,6 +9,16 @@ change the API.
 
 ### Added
 
+- `lazy.interp.stages(model)`: the stages at which `explain` can attribute,
+  which `at=` now names for every method of `explain`, and for
+  `explain_context(method="gradient")`. They are `"input"`, the name of
+  each step of a `LazyPipeline` before its model, the user's own steps
+  included, and, for each column of items of a `Tabularizer`,
+  `"<step>['<column>']"`: the Tabularizer's input with that column's
+  embedding, before the reduction, in place of its items, its columns
+  named `<column>__<name>`. An ensemble has the stages that all its
+  members have, each member's columns features of their own,
+  `<member>__<column>`, for the removal methods too. No output changes.
 - `Explanation.smoothing_gap`: for a gradient method on a model that ranks
   each query value among the context's values (TabPFN v3.5), each
   statistic of the smoothed model that the values attribute minus the
@@ -306,6 +316,10 @@ change the API.
 
 ### Changed
 
+- `explain` and `explain_context` refuse an `at` that is not a stage with a
+  `ValueError` that lists `interp.stages(model)`; it named a pipeline's
+  steps before. A removal method also takes a step of a pipeline at the
+  end of a pipeline, `<pipeline>__<step>`, as the gradient methods did.
 - `explain` on a pipeline with `lazy.image.Pretrained` attributes to the
   pixels of each image, through the network, and no longer to the columns
   of its embedding: its `feature_names`, `values` and `item_values` change.
@@ -424,6 +438,11 @@ change the API.
 
 ### Fixed
 
+- Shapley values and `"loco"` on a pipeline with a `Tabularizer`: a
+  coalition without a column of items refitted a Tabularizer that named
+  the missing column, and failed. It now refits the Tabularizer without
+  it, and with no column of items, passes the other columns on as its
+  `remainder` leaves them, or a column of noise if none is left.
 - The gradient methods of `lazy.interp.explain` on TabPFN v3.5 (`"v3.5"`
   and `"v3.5-fast"`). Its network ranks each cell among the context's
   values, a step function of the query whose gradient is zero, so

@@ -16,6 +16,7 @@ from sklearn import preprocessing
 import standins
 
 import lazy
+from lazy import _stages
 from lazy import encoders
 from lazy import interp
 
@@ -332,7 +333,7 @@ def test_a_refit_at_a_stage_trains_the_reducer_through_the_model(model, data):
     pipe = _pipeline(model, n_steps=30, learning_rate=1e-2)
     fitted = sklearn_base.clone(pipe).fit(X, y)
     assert fitted[0].best_step_ > 0
-    _, stage, context = interp._staged(pipe, "tabularizer", X_test, X, y, True)
+    _, stage, context = _stages.cut(pipe, "tabularizer", X_test, X, y, True)
     np.testing.assert_allclose(context, fitted[0].transform(X))
     np.testing.assert_allclose(stage, fitted[0].transform(X_test))
 
