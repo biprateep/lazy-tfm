@@ -58,8 +58,9 @@ RC_PARAMS: dict[mpl_typing.RcKeyType, Any] = {
             "mathtext.fontset",
         )
     },
-    "font.family": "sans-serif",
-    "font.sans-serif": [
+    # Named fonts, not the generic "sans-serif": text resolves a generic
+    # family when the figure is drawn, after the context has ended.
+    "font.family": [
         "Inter",
         "Helvetica Neue",
         "Arial",
