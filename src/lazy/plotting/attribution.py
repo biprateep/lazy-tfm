@@ -26,13 +26,16 @@ from collections.abc import Mapping, Sequence
 import dataclasses
 import math
 import numbers
+import re
 import typing
 
 from matplotlib import axes as mpl_axes
+from matplotlib import colors
 from matplotlib import figure as mpl_figure
 from matplotlib import ticker
 import matplotlib.pyplot as plt
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 
 from lazy.plotting import _interp_style
@@ -58,6 +61,18 @@ _SCALES = ("auto", "linear", "symlog")
 # The thickness of a bar, as a fraction of a row: the rest is air between
 # the bars.
 _BAR_HEIGHT = 0.62
+# The height of a row of an expanded column's features, in inches.
+_ROW_HEIGHT = 1.7
+# The dimensions of an embedding drawn as bars.
+_TOP_DIMENSIONS = 20
+# The levels of features drawn in their native form, and what a row of each
+# is "by".
+_UNITS = {
+    "element": "element",
+    "patch": "patch",
+    "embedding": "embedding dimension",
+    "component": "component",
+}
 
 
 @dataclasses.dataclass
@@ -66,18 +81,25 @@ class ImportancePlot:
 
     Attributes:
         figure: The figure, or the subfigure, of the axes.
-        axes: One axes per metric, in the order of the metrics.
-        importance: The numbers drawn: the table of
-            :meth:`lazy.interp.Explanation.importance`, with the features
-            drawn as rows, from the top bar to the bottom one.
+        axes: The top row's axes, one per metric, in the order of the
+            metrics.
+        importance: The numbers the top row draws: the table of
+            :meth:`lazy.interp.Explanation.importance` at the column level,
+            with the features drawn as rows, from the top bar to the
+            bottom one.
         caption: What the bars and the error bars are, in a sentence or
             two, for the figure's caption.
+        rows: The axes of the rows below, one per expanded source column,
+            from the top: its name -> one axes per metric.
     """
 
     figure: mpl_figure.Figure | mpl_figure.SubFigure
     axes: tuple[mpl_axes.Axes, ...]
     importance: pd.DataFrame
     caption: str
+    rows: Mapping[str, tuple[mpl_axes.Axes, ...]] = dataclasses.field(
+        default_factory=dict
+    )
 
 
 def plot_importance(
@@ -93,6 +115,7 @@ def plot_importance(
     max_features: int | None = 15,
     hide_zeros: bool = True,
     scale: str = "auto",
+    items: Mapping[str, Sequence[npt.ArrayLike]] | None = None,
     ax: mpl_axes.Axes | Sequence[mpl_axes.Axes] | None = None,
     fig: mpl_figure.Figure | None = None,
 ) -> ImportancePlot:
@@ -105,6 +128,25 @@ def plot_importance(
     such as "Shapley values at the input, by column: mean attribution", its
     panels in one row, and the features labelled on the left of the row.
     Each panel's title names the metric, and its axis the units.
+
+    The top row draws the column level, each source column one bar: the
+    explanation's ``columns`` when ``expand`` opened a column. In a new
+    figure, each opened column then gets a row below, in the order of the
+    top row, its panels under the top row's, which draws its features as
+    they are, with the same ``signed``:
+
+    * elements, or patches, of items with two or more axes, such as
+      images: a heat map on the grid of the patches, or of the pixels
+      summed over the channels, diverging around zero when ``signed``;
+    * elements of series: bars along the series;
+    * reduced columns: bars by component, in the Tabularizer's order;
+    * an embedding's columns: the 20 of largest absolute importance as
+      bars, labelled by their index in the embedding, and, inset, the
+      share of the column's total absolute importance that its top ``k``
+      dimensions carry, for every ``k``.
+
+    Error bars, ``order``, ``max_features`` and ``hide_zeros`` apply to the
+    top row only. With ``ax``, only the top row is drawn.
 
     Args:
         explanation: The attributions to draw.
@@ -131,8 +173,13 @@ def plot_importance(
             beyond), or ``"auto"``, which is ``"symlog"`` in a panel whose
             largest bar is over ten times the next and ``"linear"``
             otherwise. The axis label and the caption state a log scale.
+            It applies to the top row.
+        items: For a column whose elements are drawn as a heat map, its
+            items, such as the explained rows' images: the column's name ->
+            arrays of the items' shape. Their mean, in grey, lies under a
+            translucent heat map of the pixels. ``None`` for none.
         ax: The axes to draw into: one axes for one metric, or one per
-            metric; new axes if ``None``.
+            metric; new axes if ``None``. Only the top row is drawn.
         fig: The figure to lay the panels out in, if ``ax`` is ``None``; a
             new figure if ``None``.
 
@@ -141,7 +188,8 @@ def plot_importance(
 
     Raises:
         ValueError: If ``metric`` names no metric of the explanation, if
-            ``scale`` is not one of the scales, or with
+            ``scale`` is not one of the scales, if the mean of ``items``
+            does not fit its column's pixels, or with
             ``uncertainty="method"`` for a method that keeps no error of
             its own.
     """
@@ -157,8 +205,9 @@ def plot_importance(
         raise ValueError(
             f"max_features must be a positive integer: {max_features=}"
         )
-    _check_order(order, explanation.feature_names)
-    frame = explanation.importance(
+    top = explanation if explanation.columns is None else explanation.columns
+    _check_order(order, top.feature_names)
+    frame = top.importance(
         metric,
         signed=signed,
         uncertainty=uncertainty,
@@ -171,7 +220,6 @@ def plot_importance(
     if order is None:
         first = frame[chosen[0].name].abs()
         order = first.sort_values(ascending=False, kind="stable").index
-    level = _level(frame.attrs["levels"])
     order = list(order)
     drawn = frame.select_dtypes("number").to_numpy()
     zero = set(frame.index[(drawn == 0).all(axis=1)]) if hide_zeros else set()
@@ -179,16 +227,38 @@ def plot_importance(
     shown = kept[:max_features]
     hidden = (len(order) - len(kept), len(kept) - len(shown))
     frame = frame.loc[shown]
+    opened = [] if axes else _opened(explanation, top, order)
+    rows: dict[str, tuple[mpl_axes.Axes, ...]] = {}
     if not axes:
-        figure = fig if fig is not None else _figure(len(chosen), len(frame))
-        axes = list(
-            figure.subplots(1, len(chosen), sharey=True, squeeze=False)[0]
+        figure = fig or _figure(len(chosen), len(frame), len(opened))
+        grid = figure.add_gridspec(
+            1 + len(opened),
+            len(chosen),
+            height_ratios=[
+                max(
+                    figure.get_figheight() - _ROW_HEIGHT * len(opened),
+                    _ROW_HEIGHT,
+                ),
+                *[_ROW_HEIGHT] * len(opened),
+            ],
         )
+        axes = [figure.add_subplot(grid[0, 0])]
+        axes += [
+            figure.add_subplot(grid[0, k], sharey=axes[0])
+            for k in range(1, len(chosen))
+        ]
+        rows = {
+            source: tuple(
+                figure.add_subplot(grid[1 + r, k]) for k in range(len(chosen))
+            )
+            for r, (source, _) in enumerate(opened)
+        }
         stage = frame.attrs["stage"] or "the input"
         label = _METHOD_LABELS.get(frame.attrs["method"], frame.attrs["method"])
         kind = "attribution" if signed else "absolute attribution"
+        levels = [*frame.attrs["levels"], *(level for _, level in opened)]
         figure.suptitle(
-            f"{label} at {stage}{level}: mean {kind}",
+            f"{label} at {stage}{_level(levels)}: mean {kind}",
             color=_interp_style.INK,
             x=0.0,
             ha="left",
@@ -200,8 +270,345 @@ def plot_importance(
     ]
     for axis in axes[1:]:
         axis.tick_params(axis="y", labelleft=False)
+    shapes = _draw_rows(
+        explanation, opened, rows, chosen, signed=signed, items=items or {}
+    )
     caption = _caption(frame.attrs, hidden, any(logs))
-    return ImportancePlot(axes[0].figure, tuple(axes), frame, caption)
+    caption += _rows_caption(shapes, signed, uncertainty is not None)
+    return ImportancePlot(axes[0].figure, tuple(axes), frame, caption, rows)
+
+
+def _sources(explanation: interp.Explanation) -> tuple[str, ...]:
+    """Each feature's source column.
+
+    Args:
+        explanation: The attributions.
+
+    Returns:
+        Its ``sources``, or, for an explanation that has none, such as one
+        pickled before they were kept, each name up to its first ``[`` or
+        ``__``.
+    """
+    if explanation.sources:
+        return explanation.sources
+    return tuple(
+        re.split(r"\[|__", name, maxsplit=1)[0]
+        for name in explanation.feature_names
+    )
+
+
+def _opened(
+    explanation: interp.Explanation,
+    top: interp.Explanation,
+    order: Sequence[str],
+) -> list[tuple[str, str]]:
+    """The source columns that ``expand`` opened, and their features' level.
+
+    Args:
+        explanation: The attributions, at the granularity of ``expand``.
+        top: Their column level, which the top row draws.
+        order: The top row's features, from the top bar down.
+
+    Returns:
+        One (source, level) per opened source column, in the order of
+        ``order``, those outside it last.
+    """
+    if top is explanation:
+        return []
+    levels = explanation.levels or ("embedding",) * len(
+        explanation.feature_names
+    )
+    found: dict[str, str] = {}
+    for name, source, level in zip(
+        explanation.feature_names, _sources(explanation), levels, strict=True
+    ):
+        if name not in top.feature_names:
+            found.setdefault(source, level)
+    rank = {name: k for k, name in enumerate(order)}
+    return sorted(found.items(), key=lambda one: rank.get(one[0], len(rank)))
+
+
+def _draw_rows(
+    explanation: interp.Explanation,
+    opened: Sequence[tuple[str, str]],
+    rows: Mapping[str, Sequence[mpl_axes.Axes]],
+    chosen: Sequence[interp.Metric],
+    *,
+    signed: bool,
+    items: Mapping[str, Sequence[npt.ArrayLike]],
+) -> list[str]:
+    """Draws each opened column's features, a row a column.
+
+    Args:
+        explanation: The attributions, at the granularity of ``expand``.
+        opened: Each opened column and its features' level, from the top.
+        rows: The axes of each opened column's row, one per metric.
+        chosen: The metrics, one per panel.
+        signed: ``signed`` of :func:`plot_importance`.
+        items: ``items`` of :func:`plot_importance`.
+
+    Returns:
+        What each row draws: ``"image"``, ``"series"``, ``"embedding"`` or
+        ``"component"``, from the top.
+
+    Raises:
+        ValueError: If the mean of ``items`` does not fit the pixels.
+    """
+    if not opened:
+        return []
+    frame = explanation.importance([one.name for one in chosen], signed=signed)
+    sources = np.array(_sources(explanation))
+    shapes = []
+    for source, level in opened:
+        mine = frame.loc[np.array(explanation.feature_names)[sources == source]]
+        shape = _shape(level, mine.index, source)
+        shapes.append(shape)
+        unit = "pixel" if shape == "image" and level == "element" else None
+        for k, (one, axis) in enumerate(zip(chosen, rows[source], strict=True)):
+            values = mine[one.name].to_numpy()
+            if shape == "image":
+                _heat(axis, mine.index, values, source, signed, items)
+            elif shape == "series":
+                _series(axis, mine.index, values, source, one)
+            elif shape == "embedding":
+                _embedding(axis, values, one)
+            else:
+                _components(axis, values, one)
+            if k == 0:
+                axis.set_title(
+                    f"{source}, by {unit or _UNITS.get(level, level)}",
+                    loc="left",
+                    fontsize="small",
+                    color=_interp_style.INK_SECONDARY,
+                )
+    return shapes
+
+
+def _shape(level: str, names: Sequence[str], source: str) -> str:
+    """How a row draws an opened column's features.
+
+    Args:
+        level: The features' level.
+        names: Their names.
+        source: Their source column.
+
+    Returns:
+        ``"image"`` for elements, or patches, of items of two or more
+        axes; ``"series"`` for those of one axis; ``"embedding"`` or
+        ``"component"`` otherwise, by ``level``.
+    """
+    if level in ("element", "patch"):
+        n_axes = len(_bounds(names[0], source))
+        return "image" if n_axes >= 2 else "series"
+    return "embedding" if level == "embedding" else "component"
+
+
+def _bounds(name: str, source: str) -> list[tuple[int, int]]:
+    """The bounds of an element's, or a patch's, index along each axis.
+
+    Args:
+        name: Its name, ``<source>[i, j, k]`` or ``<source>[0:16, 16:32]``.
+        source: Its source column.
+
+    Returns:
+        One (start, stop) per axis that the name gives.
+    """
+    bounds = []
+    for part in name[len(source) + 1 : -1].split(", "):
+        start, _, stop = part.partition(":")
+        bounds.append((int(start), int(stop) if stop else int(start) + 1))
+    return bounds
+
+
+def _heat(
+    ax: mpl_axes.Axes,
+    names: Sequence[str],
+    values: npt.NDArray[np.float64],
+    source: str,
+    signed: bool,
+    items: Mapping[str, Sequence[npt.ArrayLike]],
+) -> None:
+    """Draws the importances of an image's elements, or patches, as a map.
+
+    The axes after the first two are summed, such as an image's channels.
+
+    Args:
+        ax: The axes to draw into.
+        names: The features' names.
+        values: Their importances, shape (n_features,).
+        source: Their source column.
+        signed: Whether the importances are signed.
+        items: ``items`` of :func:`plot_importance`.
+
+    Raises:
+        ValueError: If the mean of the column's items does not fit its
+            pixels.
+    """
+    bounds = [_bounds(name, source)[:2] for name in names]
+    starts = [sorted({one[axis][0] for one in bounds}) for axis in (0, 1)]
+    grid = np.zeros([len(one) for one in starts])
+    pixels = np.zeros([max(one[axis][1] for one in bounds) for axis in (0, 1)])
+    for ((r0, r1), (c0, c1)), value in zip(bounds, values, strict=True):
+        grid[starts[0].index(r0), starts[1].index(c0)] += value
+        pixels[r0:r1, c0:c1] += value
+    top = float(np.abs(grid).max()) or 1.0
+    norm = (
+        colors.CenteredNorm(0.0, top) if signed else colors.Normalize(0.0, top)
+    )
+    cmap = _interp_style.DIVERGING if signed else _interp_style.SEQUENTIAL
+    shown = grid
+    if source in items:
+        mean = np.mean([np.asarray(one, float) for one in items[source]], 0)
+        grey = mean.mean(axis=tuple(range(2, mean.ndim)))
+        if grey.shape != pixels.shape:
+            raise ValueError(
+                f"items[{source!r}] must hold items of {pixels.shape} pixels"
+                f" along their first two axes: {mean.shape=}"
+            )
+        ax.imshow(grey, cmap="gray", alpha=0.5, interpolation="nearest")
+        shown = pixels
+    image = ax.imshow(
+        shown,
+        cmap=cmap,
+        norm=norm,
+        alpha=0.7 if source in items else 1.0,
+        interpolation="nearest",
+        aspect="equal",
+    )
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    bar = ax.figure.colorbar(image, ax=ax, fraction=0.05, pad=0.02)
+    bar.outline.set_visible(False)
+    bar.ax.tick_params(
+        labelsize="x-small", length=2, labelcolor=_interp_style.INK_SECONDARY
+    )
+
+
+def _series(
+    ax: mpl_axes.Axes,
+    names: Sequence[str],
+    values: npt.NDArray[np.float64],
+    source: str,
+    metric: interp.Metric,
+) -> None:
+    """Draws the importances of a series' elements, or patches, as bars.
+
+    Args:
+        ax: The axes to draw into.
+        names: The features' names.
+        values: Their importances, shape (n_features,).
+        source: Their source column.
+        metric: The metric of this panel.
+    """
+    bounds = np.array([_bounds(name, source)[0] for name in names])
+    ax.bar(
+        bounds[:, 0],
+        values,
+        width=bounds[:, 1] - bounds[:, 0],
+        align="edge",
+        color=_interp_style.METRIC_COLORS[metric.name],
+        linewidth=0,
+    )
+    _quiet_columns(ax, "position in the series")
+
+
+def _components(
+    ax: mpl_axes.Axes, values: npt.NDArray[np.float64], metric: interp.Metric
+) -> None:
+    """Draws the importances of a column's reduced columns as bars.
+
+    Args:
+        ax: The axes to draw into.
+        values: Their importances, in the Tabularizer's order, shape
+            (n_components,).
+        metric: The metric of this panel.
+    """
+    ax.bar(
+        np.arange(len(values)),
+        values,
+        width=_BAR_HEIGHT,
+        color=_interp_style.METRIC_COLORS[metric.name],
+        linewidth=0,
+    )
+    ax.set_xlim(-0.75, len(values) - 0.25)
+    ax.xaxis.set_major_locator(ticker.MaxNLocator(integer=True))
+    _quiet_columns(ax, "component")
+
+
+def _embedding(
+    ax: mpl_axes.Axes, values: npt.NDArray[np.float64], metric: interp.Metric
+) -> None:
+    """Draws an embedding's dimensions of largest absolute importance.
+
+    Bars show the largest :data:`_TOP_DIMENSIONS`, labelled by their index
+    in the embedding; an inset shows the share of the total absolute
+    importance that the top ``k`` dimensions carry, for every ``k``.
+
+    Args:
+        ax: The axes to draw into.
+        values: The importances of the embedding's columns, in order, shape
+            (n_dimensions,).
+        metric: The metric of this panel.
+    """
+    ranked = np.argsort(-np.abs(values), kind="stable")
+    top = ranked[:_TOP_DIMENSIONS]
+    ax.bar(
+        np.arange(len(top)),
+        values[top],
+        width=_BAR_HEIGHT,
+        color=_interp_style.METRIC_COLORS[metric.name],
+        linewidth=0,
+    )
+    ax.set_xticks(np.arange(len(top)), [str(k) for k in top])
+    ax.tick_params(axis="x", labelsize="xx-small", labelrotation=90)
+    _quiet_columns(ax, "dimension, largest first")
+    sizes = np.abs(values[ranked])
+    total = sizes.sum()
+    share = np.cumsum(sizes) / total if total > 0 else np.zeros(len(sizes))
+    inset = ax.inset_axes((0.55, 0.5, 0.42, 0.45))
+    inset.plot(
+        np.arange(len(sizes) + 1),
+        np.concatenate([[0.0], share]),
+        color=_interp_style.INK_SECONDARY,
+        linewidth=1.0,
+    )
+    inset.set(ylim=(0.0, 1.02), xlim=(0, len(sizes)), yticks=[0.0, 1.0])
+    inset.set_xlabel("top k", fontsize="xx-small", labelpad=1)
+    inset.tick_params(
+        labelsize="xx-small", length=2, pad=1, top=False, right=False
+    )
+    for side in ("top", "right"):
+        inset.spines[side].set_visible(False)
+
+
+def _quiet_columns(ax: mpl_axes.Axes, label: str) -> None:
+    """Makes a panel of vertical bars recede behind them, with a zero line.
+
+    Args:
+        ax: The axes of the panel.
+        label: The label of its horizontal axis.
+    """
+    ax.axhline(0.0, color=_interp_style.BASELINE, lw=0.8, zorder=2.5)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("bottom", "left"):
+        ax.spines[side].set(color=_interp_style.BASELINE, linewidth=0.6)
+    ax.grid(axis="y", color=_interp_style.GRID, linewidth=0.6)
+    ax.grid(axis="x", visible=False)
+    ax.set_axisbelow(True)
+    ax.tick_params(
+        which="both",
+        top=False,
+        right=False,
+        length=2,
+        width=0.6,
+        color=_interp_style.BASELINE,
+        labelcolor=_interp_style.INK_SECONDARY,
+        labelsize="x-small",
+    )
+    ax.set_xlabel(label, color=_interp_style.INK_SECONDARY, fontsize="x-small")
 
 
 def _level(levels: Sequence[str]) -> str:
@@ -271,15 +678,16 @@ def _axes(
     return axes
 
 
-def _figure(n_panels: int, n_features: int) -> mpl_figure.Figure:
+def _figure(n_panels: int, n_features: int, n_rows: int) -> mpl_figure.Figure:
     """A new figure sized for the panels.
 
-    One panel spans a column, and more span the text, in one row tall
-    enough for one bar a feature.
+    One panel spans a column, and more span the text, in a top row tall
+    enough for one bar a feature, and :data:`_ROW_HEIGHT` a row below it.
 
     Args:
-        n_panels: The number of panels.
-        n_features: The number of bars in each panel.
+        n_panels: The number of panels a row.
+        n_features: The number of bars in each top panel.
+        n_rows: The number of rows below the top row.
 
     Returns:
         The figure, with a constrained layout.
@@ -288,7 +696,9 @@ def _figure(n_panels: int, n_features: int) -> mpl_figure.Figure:
     height = max(
         style.GOLDEN * width / max(n_panels, 2), 0.9 + 0.2 * n_features
     )
-    return plt.figure(figsize=(width, height), layout="constrained")
+    return plt.figure(
+        figsize=(width, height + _ROW_HEIGHT * n_rows), layout="constrained"
+    )
 
 
 def _bars(
@@ -463,4 +873,45 @@ def _caption(
             " A symlog axis is linear up to the panel's second-largest bar"
             " and logarithmic beyond."
         )
+    return caption
+
+
+def _rows_caption(shapes: Sequence[str], signed: bool, uncertain: bool) -> str:
+    """What the rows below the top row draw, a sentence a kind of row.
+
+    Args:
+        shapes: What each row draws, as :func:`_draw_rows` returns it.
+        signed: Whether the importances are signed.
+        uncertain: Whether the top row has error bars.
+
+    Returns:
+        The sentences, each after a space; empty with no rows.
+    """
+    if not shapes:
+        return ""
+    kind = "mean attribution" if signed else "mean absolute attribution"
+    sentences = {
+        "image": (
+            f" Heat maps: an expanded image column's {kind} over its pixels"
+            " or patches, summed over channels"
+            + (", centred at zero." if signed else ".")
+        ),
+        "series": (
+            f" Bars along a series: an expanded series column's {kind} over"
+            " its elements or patches."
+        ),
+        "component": (
+            f" Bars by component: an expanded column's {kind} over its"
+            " reduced columns, in the Tabularizer's order."
+        ),
+        "embedding": (
+            f" Bars by dimension: the {_TOP_DIMENSIONS} embedding dimensions"
+            f" whose {kind} is largest in size; inset: the share of the"
+            " column's total in size that its top k dimensions carry."
+        ),
+    }
+    caption = " Lower rows: one expanded column each, over the same rows."
+    caption += "".join(sentences[one] for one in dict.fromkeys(shapes))
+    if uncertain:
+        caption += " Error bars apply to the top row only."
     return caption

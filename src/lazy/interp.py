@@ -299,6 +299,18 @@ class Explanation:
             refitted the whole model (``True``, always for a model with no
             steps) or only the model at the end of a pipeline, behind its
             fitted steps (``False``); ``None`` for the other methods.
+        sources: The source column of each feature, in the order of
+            ``feature_names``, or a group's own name for a group; empty
+            for an explanation made by hand.
+        columns: When ``expand`` opens a source column, the attributions
+            at the column level, each source column one feature, by the
+            same method, metrics, stage and options: for a gradient
+            method, the sums of the values over each source column's
+            features, exact by completeness; for the removal methods, a
+            run of their own without ``expand``, since removing a column
+            whole is not removing its parts one by one. ``None`` when
+            ``expand`` opens nothing, and the features are then the
+            column level.
     """
 
     method: str
@@ -313,6 +325,8 @@ class Explanation:
     smoothing_gap: _typing.FloatArray | None = None
     levels: tuple[str, ...] = ()
     exact: bool | None = None
+    sources: tuple[str, ...] = ()
+    columns: Explanation | None = None
 
     @property
     def sum_error(self) -> _typing.FloatArray | None:
@@ -680,7 +694,11 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     is a feature of its own by default, and ``"column"`` raises an error.
     The fixed reduction (``"pca"``) keeps each reduced column within one
     column's embedding. ``Explanation.levels`` records each feature's
-    granularity.
+    granularity, and ``Explanation.sources`` its source column. When
+    ``expand`` opens a column, ``Explanation.columns`` holds the column
+    level too, each source column one feature: for a gradient method, the
+    sums of the values over each source column's features; for a removal
+    method, a second run without ``expand``, at the cost of the first.
 
     ``"shapley"`` and ``"loco"`` remove a feature and refit. On a
     :class:`~lazy.pipeline.LazyPipeline` at the input, by default
@@ -868,6 +886,64 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             ``"permutation"`` or a gradient method, or ``exact`` is
             ``False`` on a pipeline, and ``model`` is not fitted.
     """
+    options: dict[str, Any] = {
+        "metric": metric,
+        "method": method,
+        "y_grid": y_grid,
+        "n_permutations": n_permutations,
+        "n_repeats": n_repeats,
+        "n_steps": n_steps,
+        "baseline": baseline,
+        "at": at,
+        "exact": exact,
+        "random_state": random_state,
+    }
+    explanation, rerun, column_groups = _explain(
+        model, X, y, X_context, y_context, groups, expand, **options
+    )
+    if not rerun:
+        return explanation
+    # Removing a whole column is another game than removing its parts, so
+    # the column level is a run of its own.
+    columns, _, _ = _explain(
+        model, X, y, X_context, y_context, column_groups, None, **options
+    )
+    return dataclasses.replace(explanation, columns=columns)
+
+
+def _explain(  # noqa: GS030 - scikit-learn's X, y.
+    model: Any,
+    X: Any,
+    y: npt.ArrayLike,
+    X_context: Any,
+    y_context: npt.ArrayLike | None,
+    groups: Mapping[str, Sequence[str]] | None,
+    expand: Mapping[str, Any] | None,
+    *,
+    metric: str | Sequence[str],
+    method: str,
+    y_grid: grid_lib.Grid | npt.ArrayLike | None,
+    n_permutations: int | None,
+    n_repeats: int | None,
+    n_steps: int | None,
+    baseline: npt.ArrayLike | None,
+    at: str | None,
+    exact: bool | None,
+    random_state: int,
+) -> tuple[Explanation, bool, dict[str, list[str]] | None]:
+    """The attributions of :func:`explain`, which takes the same arguments.
+
+    Returns:
+        A tuple (explanation, rerun, groups): the attributions, with their
+        column level for a gradient method; whether a removal method's
+        column level differs from them and needs a run of its own; and the
+        ``groups`` of that run, each group as its column-level features.
+
+    Raises:
+        ValueError: As :func:`explain` raises.
+        TypeError: As :func:`explain` raises.
+        sklearn.exceptions.NotFittedError: As :func:`explain` raises.
+    """
     attributed = _check_metric(metric)
     method = _check_method(method, X_context, y_context)
     _check_options(
@@ -912,7 +988,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             if method == "integrated_gradients"
             else 1
         )
-        return _gradient_explanation(
+        gradients = _gradient_explanation(
             model,
             method,
             context,
@@ -928,6 +1004,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             expansions,
             attributed,
         )
+        return gradients, False, None
     if method == "permutation":
         validation.check_is_fitted(model)
         grid = _grid(y_grid, given)
@@ -935,15 +1012,25 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         model, X, _, described = _open_elements(
             model, X, None, described, expansions, at
         )
-        names, levels, feature_of = _granularity.features(
+        names, levels, feature_of, origins = _granularity.features(
             described, expansions, groups, at
         )
+        rerun, column_groups = _column_run(described, groups, names, at)
         values, full = _permutation(
             model, X, y, named, feature_of, grid, attributed, n_repeats, rng
         )
-        return Explanation(
-            method, attributed, names, values, full, None, at, levels=levels
+        explanation = Explanation(
+            method,
+            attributed,
+            names,
+            values,
+            full,
+            None,
+            at,
+            levels=levels,
+            sources=origins,
         )
+        return explanation, rerun, column_groups
 
     context, context_targets, grid = _context(
         X_context, y_context, X, y, y_grid, given
@@ -952,9 +1039,10 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     model, X, context, described = _open_elements(
         model, X, context, described, expansions, at
     )
-    names, levels, feature_of = _granularity.features(
+    names, levels, feature_of, origins = _granularity.features(
         described, expansions, groups, at
     )
+    rerun, column_groups = _column_run(described, groups, names, at)
     _warn_of_fits(method, len(names), n_permutations)
     shared = (context, context_targets, X, y, named, feature_of, grid)
     value_function = (
@@ -971,7 +1059,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         )
         table = value_function(coalitions)
         values = np.moveaxis(table[0] - table[1:], 0, -1)
-        return Explanation(
+        explanation = Explanation(
             method,
             attributed,
             names,
@@ -981,7 +1069,9 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             at,
             levels=levels,
             exact=exact,
+            sources=origins,
         )
+        return explanation, rerun, column_groups
     if n_permutations is None and n_features <= EXACT_MAX_FEATURES:
         values, full, empty = _exact_shapley(value_function, n_features)
     else:
@@ -991,7 +1081,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         values, full, empty = _sampled_shapley(
             value_function, n_features, n_permutations, rng
         )
-    return Explanation(
+    explanation = Explanation(
         method,
         attributed,
         names,
@@ -1001,7 +1091,32 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         at,
         levels=levels,
         exact=exact,
+        sources=origins,
     )
+    return explanation, rerun, column_groups
+
+
+def _column_run(
+    described: Sequence[_granularity.Described],
+    groups: Mapping[str, Sequence[str]] | None,
+    names: tuple[str, ...],
+    at: str | None,
+) -> tuple[bool, dict[str, list[str]] | None]:
+    """Whether a removal method's column level needs a run of its own.
+
+    Args:
+        described: The stage's columns, its items opened into elements.
+        groups: ``groups`` as given to :func:`explain`.
+        names: The features that ``expand`` gives.
+        at: The stage, for the errors.
+
+    Returns:
+        A tuple (rerun, groups): whether the column level's features differ
+        from ``names``, and the ``groups`` of its run.
+    """
+    columns, column_groups = _granularity.as_columns(described, groups)
+    found = _granularity.features(columns, {}, column_groups, at)[0]
+    return found != names, column_groups
 
 
 def explain_context(  # noqa: GS030 - scikit-learn's X, y.
@@ -2200,7 +2315,8 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     Returns:
         The explanation. Its ``base_values`` are the metrics at the
         baseline for ``"integrated_gradients"``, and ``None`` for
-        ``"gradient"``.
+        ``"gradient"``. Its ``columns`` are the sums of its values over
+        each source column, if ``expand`` opens one.
 
     Raises:
         sklearn.exceptions.NotFittedError: If the model is not fitted.
@@ -2234,8 +2350,14 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     for layout in layouts:
         for key, one in zip(layout[0], layout[1], strict=True):
             described.setdefault(key, one)
-    names, levels, feature_of = _granularity.features(
+    names, levels, feature_of, sources = _granularity.features(
         list(described.values()), expansions, groups, path.stage or at
+    )
+    columns, column_groups = _granularity.as_columns(
+        list(described.values()), groups
+    )
+    column_features = _granularity.features(
+        columns, {}, column_groups, path.stage or at
     )
     deltas = [
         leaf.queries - origin
@@ -2332,9 +2454,10 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     by_column, item_values = _by_feature(
         path.leaves, layouts, list(described), gradients
     )
-    # A feature's attribution is the sum of its columns'.
+    # A feature's attribution is the sum of its columns', by completeness;
+    # so is a source column's, at the column level.
     one_hot = feature_of[:, None] == np.arange(len(names))
-    return Explanation(
+    explanation = Explanation(
         method,
         attributed,
         names,
@@ -2346,7 +2469,20 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         item_values or None,
         None if exact is None else full - exact,
         levels,
+        sources=sources,
     )
+    column_names, column_levels, column_of, column_sources = column_features
+    if column_names == names:
+        return explanation
+    column_hot = column_of[:, None] == np.arange(len(column_names))
+    column_level = dataclasses.replace(
+        explanation,
+        feature_names=column_names,
+        values=by_column @ column_hot,
+        levels=column_levels,
+        sources=column_sources,
+    )
+    return dataclasses.replace(explanation, columns=column_level)
 
 
 def _pass_means(
