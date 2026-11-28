@@ -40,6 +40,18 @@ change the API.
   `"element"`, `"patch"`, `"embedding"`, `"component"` or `"group"`),
   which `importance()` records in its `attrs` and the title of
   `plot_importance` names.
+- `Explanation.sources`, the source column of each feature, or a group's
+  name; and `Explanation.columns`, the attributions at the column level
+  when `expand` opens a column, each source column one feature. For the
+  gradient methods it sums each source column's features; for Shapley
+  values, leave one out and permutation it is a second run without
+  `expand`, which doubles the cost.
+- `plot_importance` draws an explanation with `expand` as a top row of the
+  column level and a row per opened column below it, in the order of the
+  top row: a heat map of an image's pixels or patches, bars along a
+  series, bars by reduced column, or an embedding's 20 largest dimensions
+  with the cumulative share of the top `k`. `items=` lays the mean image
+  under its heat map. `ImportancePlot.rows` holds the rows' axes.
 - `lazy.interp.groups_by_modality(model, X)`: the source columns of each
   modality, `"tabular"` and each encoder's, such as `"image"`, as
   `explain`'s `groups`.

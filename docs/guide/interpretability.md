@@ -513,9 +513,21 @@ and `expand={column: "column"}` raises an error; attribute at
 default holds there.
 
 `Explanation.levels` records each feature's granularity: `"column"`,
-`"element"`, `"patch"`, `"embedding"`, `"component"` or `"group"`. The title
-of {func}`lazy.plotting.plot_importance` names them, as "Shapley values at
-the input, by column and patch".
+`"element"`, `"patch"`, `"embedding"`, `"component"` or `"group"`, and
+`Explanation.sources` each feature's source column. When `expand` opens a
+column, `Explanation.columns` holds the column level too, each source column
+one feature. For the gradient methods it is the sum of each source column's
+features, exact by completeness. For the removal methods it is a second run
+without `expand`: removing a whole column is not removing its parts one by
+one, so the parts' values do not sum to the column's.
+
+The title of {func}`lazy.plotting.plot_importance` names the levels, as
+"Shapley values at the input, by column and patch". Its top row draws the
+column level; below it, each opened column gets a row: a heat map of an
+image's pixels or patches, bars along a series, bars by reduced column, or
+an embedding's 20 largest dimensions with the share of the column's total
+that the top `k` carry. `items={"poster": images}` lays the mean image, in
+grey, under its heat map.
 
 ## Groups of features
 
