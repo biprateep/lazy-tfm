@@ -111,7 +111,7 @@ def test_integrated_gradients_pass_a_pipelines_steps_to_the_raw_columns(
     explanation = _integrated(model, numbers)
     assert explanation.feature_names == ("a", "b", "c")
     assert explanation.stage is None and explanation.barriers == ()
-    assert explanation.importance()["nll"].idxmax() == "a"
+    assert explanation.importance()["cde_loss"].idxmax() == "a"
 
 
 def test_a_linear_steps_gradient_is_the_stages_gradient(backend, numbers):
@@ -177,7 +177,7 @@ def test_gradients_reach_the_pixels_through_the_tabularizer(backend, images):
     explanation = _integrated(model, images)
     assert explanation.feature_names == ("cutout", "number")
     pixels = explanation.item_values["cutout"]
-    assert pixels.shape == (3, N_ROWS, 4, 4, 1)
+    assert pixels.shape == (1, N_ROWS, 4, 4, 1)
     np.testing.assert_allclose(
         pixels.sum(axis=(2, 3, 4)), explanation.values[..., 0]
     )
@@ -194,7 +194,7 @@ def test_a_table_of_items_alone_is_attributed_to_its_pixels(
         model, only[1], y, only[0], y_context, method=method
     )
     assert explanation.feature_names == ("cutout",)
-    assert explanation.item_values["cutout"].shape == (3, N_ROWS, 4, 4, 1)
+    assert explanation.item_values["cutout"].shape == (1, N_ROWS, 4, 4, 1)
 
 
 def test_an_encoder_that_is_a_barrier_gives_its_columns_as_features(
@@ -245,13 +245,15 @@ def test_an_ensembles_gradients_are_those_of_its_pooled_density(
     model.fit(*numbers[:2])
     explanation = _integrated(model, numbers)
     assert explanation.feature_names == ("a", "b", "c")
-    # The pass pools as predict does: its statistics, unsmoothed, are
+    # The pass pools as predict does: its metrics, unsmoothed, are
     # predict's.
     X_context, y_context, X, y = numbers
     grid = lazy.base.default_grid(
         min(y.min(), y_context.min()), max(y.max(), y_context.max())
     )
-    expected = interp._statistics(model, X, y, True, grid)
+    expected = interp._metric_values(
+        model, X, y, True, grid, explanation.metrics
+    )
     np.testing.assert_allclose(
         explanation.full_values - explanation.smoothing_gap,
         expected,
@@ -347,7 +349,7 @@ def test_context_gradients_stop_at_the_embeddings_unless_asked(backend, images):
     args = (model, X[:3], y[:3], X_context, y_context)
     at_embeddings = interp.explain_context(*args)
     at_pixels = interp.explain_context(*args, through_encoders=True)
-    assert at_embeddings.values.shape == (3, 3, N_CONTEXT)
+    assert at_embeddings.values.shape == (1, 3, N_CONTEXT)
     np.testing.assert_allclose(
         at_embeddings.values, at_pixels.values, atol=1e-9
     )

@@ -28,10 +28,11 @@
 # A tabular foundation model has no coefficients to read and no tree splits to
 # count. To learn which features a prediction depends on, we change the inputs
 # and watch the outputs. `lazy.interp` does this for a whole predicted
-# distribution, not only for a point estimate. It attributes three statistics
-# of each row's distribution to the features: the CRPS and the negative log
-# likelihood (NLL), which score the distribution against the true target, and
-# the predicted mean.
+# distribution, not only for a point estimate. It attributes metrics of each
+# row's distribution to the features: by default the CDE loss, the model's own
+# score. Here we ask for three others, with `metric`: the CRPS and the negative
+# log likelihood (NLL), which score the distribution against the true target,
+# and the predicted mean.
 #
 # In this tutorial, we use it on a small engineering dataset in four ways:
 # permutation importance, Shapley values by refit, integrated gradients, and
@@ -64,6 +65,7 @@ from lazy import interp
 from lazy import plotting
 
 SEED = 299792458  # One seed for the split, the models and the explanations
+METRICS = ["crps", "nll", "mean"]  # What every explanation attributes
 
 plotting.use_style()
 plt.rcParams["figure.dpi"] = 110  # Readable in a notebook
@@ -117,7 +119,7 @@ print(f"Median width of the 68% interval: {np.median(high - low):.1f} MPa")
 #
 # Permutation importance shuffles one feature across the test rows, which
 # breaks its relation to the target while keeping its distribution, and
-# measures how much each statistic changes as a result. A feature the model
+# measures how much each metric changes as a result. A feature the model
 # does not use loses nothing when shuffled, and the more the model relies on a
 # feature, the larger the loss. The shuffle is repeated `n_repeats` times (5
 # by default), and the losses are averaged. The method keeps the fitted model
@@ -129,6 +131,7 @@ permutation = interp.explain(
     model,
     X_test,
     y_test,
+    metric=METRICS,
     method="permutation",
     random_state=SEED,
 )
@@ -140,13 +143,13 @@ permutation.importance().round(3)
 # prediction: it lowers the CRPS (in MPa) or the NLL (in nats). For the mean,
 # the importance is the absolute change of the predicted mean, averaged over
 # the shuffles and then over the rows, in MPa.
-# `Explanation.plot` draws one statistic's importance as bars, with the most
+# `Explanation.plot` draws one metric's importance as bars, with the most
 # important feature at the top.
 
 # %%
 fig, axes = plt.subplots(1, 2, figsize=(8.0, 3.6), layout="constrained")
-for ax, statistic in zip(axes, ["crps", "nll"], strict=True):
-    permutation.plot(statistic, ax=ax)
+for ax, metric in zip(axes, ["crps", "nll"], strict=True):
+    permutation.plot(metric, ax=ax)
 
 # %% [markdown]
 # Age and cement should dominate, followed by blast furnace slag and water.
@@ -165,7 +168,7 @@ for ax, statistic in zip(axes, ["crps", "nll"], strict=True):
 # Shapley values, from cooperative game theory, give each feature its average
 # gain over every order in which the features can be added to the model
 # ([Lundberg & Lee 2017](https://arxiv.org/abs/1705.07874)). The values of a
-# row add up to the difference between its statistic with every feature and
+# row add up to the difference between its metric with every feature and
 # with none.
 #
 # Every removal method must decide what the model predicts without a feature.
@@ -187,19 +190,20 @@ shapley = interp.explain(
     y_test,
     X_train,
     y_train,
+    metric=METRICS,
     method="shapley",
     random_state=SEED,
 )
 
 # %% [markdown]
 # The figure shows the Shapley importance of each feature for the three
-# statistics. Averaged over rows, the Shapley values of a score measure how
+# metrics. Averaged over rows, the Shapley values of a score measure how
 # much each feature lowers the average loss.
 
 # %% tags=["thumbnail"]
 fig, axes = plt.subplots(1, 3, figsize=(10.0, 3.6), layout="constrained")
-for ax, statistic in zip(axes, interp.STATISTICS, strict=True):
-    shapley.plot(statistic, ax=ax)
+for ax, metric in zip(axes, METRICS, strict=True):
+    shapley.plot(metric, ax=ax)
 
 # %% [markdown]
 # The Shapley values should agree with permutation importance on the features
@@ -239,7 +243,7 @@ plt.show()
 # The removal methods need only `fit` and `predict`, so they work on any model.
 # Their cost grows with the number of features, since each subset or shuffle
 # is a new prediction of every row. A gradient method instead takes the
-# derivatives of a statistic in the features through the model's
+# derivatives of a metric in the features through the model's
 # differentiable forward pass, with no refit. Integrated gradients
 # ([Sundararajan et al. 2017](https://arxiv.org/abs/1703.01365)) averages the
 # gradient along the straight path from a baseline row to each row, in
@@ -247,7 +251,7 @@ plt.show()
 # the baseline. The baseline stands in for no feature at all; by default it is
 # the mean of the context.
 #
-# The values of a row add up to the statistic at the row minus that at the
+# The values of a row add up to the metric at the row minus that at the
 # baseline, up to the error of the sum over the steps.
 #
 # The gradient is taken in the columns as the model receives them, so a
@@ -291,11 +295,12 @@ gradients = interp.explain(
     y_test,
     X_train,
     y_train,
+    metric=METRICS,
     method="integrated_gradients",
     n_steps=128,
 )
 gap = gradients.full_values - gradients.base_values - gradients.values.sum(-1)
-mean_gap = np.abs(gap[interp.STATISTICS.index("mean")])
+mean_gap = np.abs(gap[METRICS.index("mean")])
 print(f"Error of the sum for the mean: median {np.median(mean_gap):.2f} MPa,")
 print(f"largest {mean_gap.max():.2f} MPa")
 
@@ -313,6 +318,7 @@ smooth_shapley = interp.explain(
     y_test,
     X_train,
     y_train,
+    metric=METRICS,
     method="shapley",
     random_state=SEED,
 )
@@ -329,7 +335,7 @@ pd.DataFrame(
 # The methods need not agree. Shapley values remove a feature, while
 # integrated gradients moves it from the context mean. `method="gradient"`
 # (gradient times input) is cheaper still: one gradient at the row instead of
-# `n_steps`, which is exact only for a statistic linear in the features.
+# `n_steps`, which is exact only for a metric linear in the features.
 
 # %%
 gradients.plot("mean")
@@ -339,22 +345,22 @@ plt.show()
 # ## Which context rows drive a prediction
 #
 # A prediction depends on the context as much as on the features of the row.
-# `interp.explain_context` attributes the same three statistics to the rows of
-# the context. Its default method, `"gradient"`, gives each context row the
-# gradient of the statistic in that row's features, times their offsets from
-# the baseline, summed over the features. It takes three backward passes per
-# explained row, with no refit, and needs the same differentiable fit. We
-# explain three test rows.
+# `interp.explain_context` attributes the same metrics to the rows of the
+# context. Its default method, `"gradient"`, gives each context row the
+# gradient of the metric in that row's features, times their offsets from
+# the baseline, summed over the features. It takes one backward pass per
+# metric and explained row, with no refit, and needs the same differentiable
+# fit. We explain three test rows.
 
 # %%
 X_few, y_few = X_test.iloc[:3], y_test[:3]
 context_explanation = interp.explain_context(
-    smooth, X_few, y_few, X_train, y_train
+    smooth, X_few, y_few, X_train, y_train, metric=METRICS
 )
 X_few.assign(strength=y_few).round(1)
 
 # %% [markdown]
-# `top(k, statistic)` lists, for each explained row, the `k` context rows with
+# `top(k, metric)` lists, for each explained row, the `k` context rows with
 # the largest absolute attribution, by their position in `X_train`. We rank by
 # the predicted mean: a row's attributions to the NLL can be noisy, since the
 # NLL depends on the tails of the distribution. We join the rows to their
@@ -377,11 +383,12 @@ pd.concat([top, neighbours], axis=1).round(2)
 # %% [markdown]
 # ## Summary
 #
-# `interp.explain` attributes the CRPS, the NLL and the predicted mean of each
-# row to the features, so it shows which features drive the uncertainty of a
-# prediction as well as its value. Permutation importance keeps the fitted
-# model and needs no context. Shapley values by refit, the default when a
-# context is given, remove a feature the same way on every backend.
+# `interp.explain` attributes the CDE loss, or on request the CRPS, the NLL
+# and the predicted mean, of each row to the features, so it shows which
+# features drive the uncertainty of a prediction as well as its value.
+# Permutation importance keeps the fitted model and needs no context. Shapley
+# values by refit, the default when a context is given, remove a feature the
+# same way on every backend.
 # Integrated gradients needs no refit and gives a cheap per-row attribution,
 # but needs a fit with a differentiable forward pass, and attributes to the
 # columns as the model receives them. `interp.explain_context` asks the same

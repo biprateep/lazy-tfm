@@ -2,32 +2,35 @@
 # Copyright (c) 2025 Biprateep Dey
 """Which features and context rows a model's predicted distributions rely on.
 
-:func:`explain` attributes three statistics of each explained row's predicted
-distribution to the features: minus its CRPS and minus its negative log
-likelihood at the true target, and its mean. Its removal methods need only
+:func:`explain` attributes metrics of each explained row's predicted
+distribution to the features: by default minus its CDE loss at the true
+target, the model's own score, and on request others of :data:`METRICS`:
+another score, or the distribution's mean. Its removal methods need only
 ``fit`` and ``predict_distribution``, so they work on every model::
 
-    explanation = interp.explain(model, X_test, y_test, X_train, y_train)
-    explanation.importance()  # One row per feature, one column per statistic.
+    explanation = interp.explain(
+        model, X_test, y_test, X_train, y_train, metric=["cde_loss", "nll"]
+    )
+    explanation.importance()  # One row per feature, one column per metric.
     explanation.table("nll")  # One row per explained row.
 
 The methods are Shapley values and leave-one-out, which remove a feature by
 refitting the model without its column; permutation, which keeps the fitted
 model; and gradient times input and integrated gradients, which take
-gradients of the statistics through a fitted model's differentiable forward
+gradients of the metrics through a fitted model's differentiable forward
 pass. The "Interpretability" page of the documentation
 (``docs/guide/interpretability.md``) defines each one.
 
-:func:`explain_context` attributes the same statistics to the rows of the
+:func:`explain_context` attributes the same metrics to the rows of the
 context, by gradient times input in each context row's features or by
 leaving each context row out::
 
     explanation = interp.explain_context(
         model, X_test, y_test, X_train, y_train
     )
-    explanation.top(5, "nll")  # Each row's 5 most influential context rows.
+    explanation.top(5)  # Each row's 5 most influential context rows.
 
-The values of the CRPS and of the NLL are signed so that a positive value
+The values of a score are of minus the score, so that a positive value
 means the feature, or the context row, improves the prediction. Explain rows
 that are not in the context: a model recognizes its context rows and
 predicts their targets whatever the features.
@@ -69,19 +72,24 @@ __all__ = [
     "DEFAULT_STEPS",
     "EXACT_MAX_FEATURES",
     "METHODS",
-    "STATISTICS",
+    "METRICS",
+    "PREDICTIONS",
     "Barrier",
     "ContextExplanation",
     "Explanation",
+    "Metric",
     "explain",
     "explain_context",
 ]
 
-STATISTICS: tuple[str, ...] = ("crps", "nll", "mean")
-"""The statistics that are attributed. They are minus the CRPS and minus the
-negative log likelihood of each row's predicted distribution at its true
-target, and the mean of that distribution.
-"""
+PREDICTIONS: tuple[str, ...] = ("mean",)
+"""The quantities of each row's predicted distribution, other than its
+scores, that ``metric`` accepts. They have no direction."""
+
+METRICS: tuple[str, ...] = (*metrics.DENSITY_SCORES, *PREDICTIONS)
+"""The accepted values of ``metric``: the scores of
+:data:`lazy.metrics.DENSITY_SCORES`, each attributed as minus the score at
+each row's true target, then :data:`PREDICTIONS`."""
 
 METHODS: tuple[str, ...] = (
     "shapley",
@@ -113,13 +121,6 @@ Barrier = _steps.Barrier
 """A step that a gradient cannot cross, with the reason; see
 :attr:`Explanation.barriers`."""
 
-# The x-axis label of Explanation.plot, for each statistic's importance.
-_IMPORTANCE_LABELS = {
-    "crps": "minus CRPS (target units)",
-    "nll": "minus NLL (nats)",
-    "mean": "|mean| (target units)",
-}
-
 # The query points on one autograd graph at a time, about.
 _QUERY_BUDGET = 64
 
@@ -130,9 +131,84 @@ _QUERY_BUDGET = 64
 # the exact attribution; with 36% to 55% (concrete), within 28%.
 _TIED_SHARE = 0.1
 
-# From coalitions, shape (m, p) of bool, to every statistic of every explained
-# row, shape (m, n_statistics, n_rows).
+# From coalitions, shape (m, p) of bool, to every metric of every explained
+# row, shape (m, n_metrics, n_rows).
 _ValueFunction = Callable[[npt.NDArray[np.bool_]], _typing.FloatArray]
+
+
+@dataclasses.dataclass(frozen=True)
+class Metric:
+    """A metric that :func:`explain` attributes.
+
+    Attributes:
+        name: Its name, one of :data:`METRICS`.
+        label: What the attributions are of, such as ``"minus CRPS"``.
+        units: The units of the attributions, such as ``"target units"``.
+        directed: Whether a positive attribution means that the feature
+            improved the metric: ``True`` for a score, whose attributions
+            are of minus the score, and ``False`` for a prediction of
+            :data:`PREDICTIONS`, which has no direction.
+    """
+
+    name: str
+    label: str
+    units: str
+    directed: bool
+
+
+def _check_metric(metric: str | Sequence[str]) -> tuple[Metric, ...]:
+    """The metrics that ``metric`` names, checked.
+
+    Args:
+        metric: A name of :data:`METRICS`, or a sequence of distinct names.
+
+    Returns:
+        Each metric, in the order given.
+
+    Raises:
+        ValueError: If a name is not one of :data:`METRICS`, a name
+            repeats, or there is none.
+    """
+    names = (metric,) if isinstance(metric, str) else tuple(metric)
+    unknown = [name for name in names if name not in METRICS]
+    if unknown or not names:
+        raise ValueError(
+            f"metric must be one of {METRICS}, or a list of them: {metric=}"
+        )
+    if len(set(names)) < len(names):
+        raise ValueError(f"metric names a metric twice: {metric=}")
+    return tuple(
+        Metric(name, "mean", "target units", directed=False)
+        if name in PREDICTIONS
+        else Metric(
+            name,
+            f"minus {metrics._METRICS[name].label}",  # noqa: SLF001 - the metric registry.
+            metrics._METRICS[name].units,  # noqa: SLF001 - the metric registry.
+            directed=True,
+        )
+        for name in names
+    )
+
+
+def _metric_index(chosen: tuple[Metric, ...], metric: str | None) -> int:
+    """The position of ``metric`` among an explanation's metrics.
+
+    Args:
+        chosen: The metrics of an explanation.
+        metric: The name of the one asked for; ``None`` for the first.
+
+    Returns:
+        Its position.
+
+    Raises:
+        ValueError: If it is not the name of one of ``chosen``.
+    """
+    if metric is None:
+        return 0
+    names = [one.name for one in chosen]
+    if metric not in names:
+        raise ValueError(f"metric must be one of {names}: {metric=}")
+    return names.index(metric)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -141,17 +217,17 @@ class Explanation:
 
     Attributes:
         method: The method that ran, one of :data:`METHODS`.
-        statistics: The statistics attributed, in the order of the first
-            axis of ``values``.
+        metrics: The metrics attributed, in the order of the first axis of
+            ``values``, each with its units and whether it has a
+            direction.
         feature_names: The features, in the order of the last axis of
             ``values``: column names, or group names.
         values: Each feature's attribution, shape
-            (n_statistics, n_rows, n_features). The CRPS is in the target's
-            units, the NLL in nats, and the mean in the target's units.
-        full_values: Each statistic with every feature present, shape
-            (n_statistics, n_rows).
-        base_values: Each statistic with no feature, shape
-            (n_statistics, n_rows), for ``"shapley"``, and at the baseline
+            (n_metrics, n_rows, n_features), in each metric's units.
+        full_values: Each metric with every feature present, shape
+            (n_metrics, n_rows).
+        base_values: Each metric with no feature, shape
+            (n_metrics, n_rows), for ``"shapley"``, and at the baseline
             for ``"integrated_gradients"``; the values of either sum to
             ``full_values - base_values`` over the features, for the
             latter to the error of its Riemann sum. ``None`` for the other
@@ -165,7 +241,7 @@ class Explanation:
         item_values: For a gradient method, each attribution to a column
             of items spread over the items' elements, such as the pixels
             of an image: the column's name -> an array of shape
-            (n_statistics, n_rows, ...) that sums to the column's
+            (n_metrics, n_rows, ...) that sums to the column's
             ``values`` over its trailing axes. Items of other lengths are
             padded, as their encoder's ``pads_items`` says, to the longest
             of the explained rows, and a padded or missing element
@@ -174,17 +250,17 @@ class Explanation:
             element whose encoder reads it as a vector, as
             :class:`lazy.text.Pretrained` reads a token, gets one value,
             the sum over the vector: for texts, an array of shape
-            (n_statistics, n_rows, longest), padded on the right, of each
+            (n_metrics, n_rows, longest), padded on the right, of each
             token that the network reads, in the order of its
             ``token_spans``. ``None`` if no feature is a column of items.
         smoothing_gap: For a gradient method on a model whose network
             ranks each query value among the context's values of its
-            column (TabPFN v3.5), each statistic of the smoothed model
+            column (TabPFN v3.5), each metric of the smoothed model
             that the values attribute minus the model's own, at each row,
-            shape (n_statistics, n_rows), in the statistic's units.
+            shape (n_metrics, n_rows), in the metric's units.
             ``full_values`` and ``base_values`` are the smoothed model's,
             and ``full_values - smoothing_gap`` are the model's own
-            statistics, those of ``predict_distribution``. The gap also
+            metrics, those of ``predict_distribution``. The gap also
             holds the float32 rounding by which the forward pass differs
             from ``predict_distribution``: on TabPFN v3.5-fast, up to
             2e-6 of the target's units for the CRPS and the mean and 1e-5
@@ -192,7 +268,7 @@ class Explanation:
     """
 
     method: str
-    statistics: tuple[str, ...]
+    metrics: tuple[Metric, ...]
     feature_names: tuple[str, ...]
     values: _typing.FloatArray
     full_values: _typing.FloatArray
@@ -215,7 +291,7 @@ class Explanation:
 
         Returns:
             ``values.sum(axis=-1) - (full_values - base_values)``, shape
-            (n_statistics, n_rows), or ``None`` for a method without
+            (n_metrics, n_rows), or ``None`` for a method without
             ``base_values``.
         """
         if self.base_values is None:
@@ -223,53 +299,57 @@ class Explanation:
         gained = self.full_values - self.base_values
         return np.asarray(self.values.sum(axis=-1) - gained)
 
-    def table(self, statistic: str = "crps") -> pd.DataFrame:
-        """One statistic's attributions, per explained row.
+    def table(self, metric: str | None = None) -> pd.DataFrame:
+        """One metric's attributions, per explained row.
 
         Args:
-            statistic: One of ``statistics``.
+            metric: The name of one of ``metrics``; ``None`` for the first.
 
         Returns:
             A table of shape (n_rows, n_features), with the features as
             columns.
 
         Raises:
-            ValueError: If ``statistic`` is not one of ``statistics``.
+            ValueError: If ``metric`` is not the name of one of
+                ``metrics``.
         """
         return pd.DataFrame(
-            self.values[_statistic_index(self.statistics, statistic)],
+            self.values[_metric_index(self.metrics, metric)],
             columns=list(self.feature_names),
         )
 
     def importance(self) -> pd.DataFrame:
         """Each feature's importance over the explained rows.
 
-        For the CRPS and the NLL it is the mean attribution: how much the
-        feature lowers the average loss (for ``"shapley"``, the SAGE value
-        of Covert et al. 2020). For the mean it is the mean absolute
-        attribution, since contributions to a prediction cancel over rows.
+        For a metric with a direction, a score, it is the mean attribution:
+        how much the feature lowers the average score (for ``"shapley"``,
+        the SAGE value of Covert et al. 2020). For a prediction, such as
+        the mean, it is the mean absolute attribution, since contributions
+        to a prediction cancel over rows.
 
         Returns:
-            A table of shape (n_features, n_statistics), with the features
-            as rows and ``statistics`` as columns.
+            A table of shape (n_features, n_metrics), with the features as
+            rows and the names of ``metrics`` as columns.
         """
         columns = {
-            name: (np.abs(values) if name == "mean" else values).mean(axis=0)
-            for name, values in zip(self.statistics, self.values, strict=True)
+            metric.name: (values if metric.directed else np.abs(values)).mean(
+                axis=0
+            )
+            for metric, values in zip(self.metrics, self.values, strict=True)
         }
         return pd.DataFrame(columns, index=list(self.feature_names))
 
     def plot(
-        self, statistic: str = "crps", *, ax: mpl_axes.Axes | None = None
+        self, metric: str | None = None, *, ax: mpl_axes.Axes | None = None
     ) -> mpl_axes.Axes:
-        """Draws one statistic's :meth:`importance` as horizontal bars.
+        """Draws one metric's :meth:`importance` as horizontal bars.
 
-        The most important feature is at the top. The plot changes no
-        global state: call :func:`lazy.plotting.use_style` first for the
-        house rcParams.
+        The most important feature is at the top, and the axis label gives
+        the metric and its units. The plot changes no global state: call
+        :func:`lazy.plotting.use_style` first for the house rcParams.
 
         Args:
-            statistic: One of ``statistics``.
+            metric: The name of one of ``metrics``; ``None`` for the first.
             ax: The axes to draw into; a new column-width figure, taller
                 with more features, if None.
 
@@ -277,15 +357,17 @@ class Explanation:
             The axes drawn into.
 
         Raises:
-            ValueError: If ``statistic`` is not one of ``statistics``.
+            ValueError: If ``metric`` is not the name of one of
+                ``metrics``.
         """
-        _statistic_index(self.statistics, statistic)
+        chosen = self.metrics[_metric_index(self.metrics, metric)]
         # Matplotlib is slow to import, and ``import lazy`` leaves it out.
         from lazy import plotting  # noqa: PLC0415 - see above.
 
+        label = chosen.label if chosen.directed else f"|{chosen.label}|"
         return plotting.plot_importance(
-            self.importance()[statistic],
-            _IMPORTANCE_LABELS[statistic],
+            self.importance()[chosen.name],
+            f"{label} ({chosen.units})",
             ax=ax,
         )
 
@@ -296,27 +378,27 @@ class ContextExplanation:
 
     Attributes:
         method: The method that ran, one of :data:`CONTEXT_METHODS`.
-        statistics: The statistics attributed, in the order of the first
-            axis of ``values``.
+        metrics: The metrics attributed, in the order of the first axis of
+            ``values``, each with its units and whether it has a
+            direction.
         values: Each explained context row's attribution, shape
-            (n_statistics, n_rows, n_context_rows_explained). The CRPS is in
-            the target's units, the NLL in nats, and the mean in the
-            target's units.
+            (n_metrics, n_rows, n_context_rows_explained), in each
+            metric's units.
         context_rows: The positions in ``X_context`` of the explained
             context rows, in the order of the last axis of ``values``, shape
             (n_context_rows_explained,).
-        full_values: Each statistic with the whole context, shape
-            (n_statistics, n_rows).
+        full_values: Each metric with the whole context, shape
+            (n_metrics, n_rows).
     """
 
     method: str
-    statistics: tuple[str, ...]
+    metrics: tuple[Metric, ...]
     values: _typing.FloatArray
     context_rows: _typing.IntArray
     full_values: _typing.FloatArray
 
     def top(  # noqa: GS030 - scikit-learn's X.
-        self, k: int, statistic: str = "crps", X_context: Any = None
+        self, k: int, metric: str | None = None, X_context: Any = None
     ) -> pd.DataFrame:
         """Each explained row's most influential context rows.
 
@@ -325,7 +407,7 @@ class ContextExplanation:
         Args:
             k: How many context rows to give per explained row; all of them
                 if there are fewer.
-            statistic: One of ``statistics``.
+            metric: The name of one of ``metrics``; ``None`` for the first.
             X_context: The context that was explained, to show each context
                 row's features beside its attribution; ``None`` for none.
 
@@ -339,12 +421,12 @@ class ContextExplanation:
             ``x0`` onwards for a table without names.
 
         Raises:
-            ValueError: If ``statistic`` is not one of ``statistics``,
-                ``k`` is below 1, or ``X_context`` has fewer rows than the
-                context rows explained need.
+            ValueError: If ``metric`` is not the name of one of
+                ``metrics``, ``k`` is below 1, or ``X_context`` has fewer
+                rows than the context rows explained need.
             TypeError: If ``k`` is not an integer.
         """
-        values = self.values[_statistic_index(self.statistics, statistic)]
+        values = self.values[_metric_index(self.metrics, metric)]
         validation.check_scalar(k, "k", numbers.Integral, min_val=1)
         k = min(int(k), values.shape[1])
         order = np.argsort(-np.abs(values), axis=1, kind="stable")[:, :k]
@@ -370,24 +452,6 @@ class ContextExplanation:
         return pd.concat([table, features], axis=1)
 
 
-def _statistic_index(statistics: tuple[str, ...], statistic: str) -> int:
-    """The position of ``statistic`` in ``statistics``.
-
-    Args:
-        statistics: The statistics of an explanation.
-        statistic: The one asked for.
-
-    Returns:
-        Its position.
-
-    Raises:
-        ValueError: If it is not one of ``statistics``.
-    """
-    if statistic not in statistics:
-        raise ValueError(f"statistic must be one of {statistics}: {statistic=}")
-    return statistics.index(statistic)
-
-
 def explain(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X: Any,
@@ -395,6 +459,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     X_context: Any = None,
     y_context: npt.ArrayLike | None = None,
     *,
+    metric: str | Sequence[str] = "cde_loss",
     method: str = "auto",
     groups: Mapping[str, Sequence[str]] | None = None,
     y_grid: grid_lib.Grid | npt.ArrayLike | None = None,
@@ -415,14 +480,15 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     sampled; ``"loco"`` fits it ``p + 1`` times; ``"permutation"`` predicts
     ``1 + p * n_repeats`` times. Every fit serves all the explained rows.
     The distributions of all the explained rows are held at once, and so
-    is every coalition's statistics, ``24 * n_rows`` bytes each: about
-    60 kB per explained row at the peak for exact values of 10 features.
+    are every coalition's metrics, ``8 * n_rows`` bytes per metric: about
+    20 kB per explained row and metric at the peak for exact values of 10
+    features.
 
     ``"gradient"`` runs the model's differentiable forward pass once, and
-    three backward passes through it, one per statistic, for each batch of
-    64 rows; ``"integrated_gradients"`` takes ``n_steps + 1`` points on
-    the path to each row, the baseline included, so it runs about
-    ``n_steps + 1`` times as many batches. Both also predict
+    a backward pass through it per metric, for each batch of 64 rows;
+    ``"integrated_gradients"`` takes ``n_steps + 1`` points on the path to
+    each row, the baseline included, so it runs about ``n_steps + 1``
+    times as many batches. Both also predict
     the rows once, all together and before the first batch, to check that
     ``X_context`` is the model's context and that every step's forward
     gives what its ``transform`` gives, so that a wrong one fails after
@@ -464,7 +530,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     for ``"gradient"``, whose ``s`` is 0. The interpretability guide gives
     the reason for this width. The ranks of the context rows stay exact.
     ``Explanation.smoothing_gap`` reports how far the smoothed model's
-    statistics are from the model's own, at the cost of one more pass per
+    metrics are from the model's own, at the cost of one more pass per
     batch of 64 rows. A warning names the ties where the smoothed model
     departs most: a column of the model's input in which one value fills
     at least a tenth of the context rows.
@@ -485,6 +551,13 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             ``"loco"``, and the one ``model`` was fitted on for the
             gradient methods.
         y_context: Its finite targets, shape (n_context,).
+        metric: What to attribute, one name of :data:`METRICS` or a list
+            of them: a score of :data:`lazy.metrics.DENSITY_SCORES`, as
+            minus the score at each row's true target, so that a positive
+            attribution means that the feature improves the prediction, or
+            a prediction of :data:`PREDICTIONS`, which has no direction.
+            ``"cde_loss"``, the default, is the score that ``score``
+            reports.
         method: One of :data:`METHODS`, or ``"auto"``: ``"shapley"`` when a
             context is given, and ``"permutation"`` otherwise.
             ``"permutation"`` does not use a context. ``"gradient"``
@@ -498,8 +571,8 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             ``{feature name: column names}``: the columns of an embedding,
             say. A column in no group is a feature of its own. ``None`` for
             no groups.
-        y_grid: The grid on which the CRPS and the NLL are computed, the
-            same for every coalition. ``None`` means the fitted model's
+        y_grid: The grid on which the scores are computed, the same for
+            every coalition. ``None`` means the fitted model's
             default grid for ``"permutation"``, and
             :func:`lazy.base.default_grid` over the targets of the rows and
             of the context for the other methods.
@@ -544,6 +617,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             ``"permutation"`` or a gradient method and ``model`` is not
             fitted.
     """
+    attributed = _check_metric(metric)
     method = _check_method(method, X_context, y_context)
     _check_options(
         method,
@@ -585,6 +659,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             n_steps,
             at,
             groups,
+            attributed,
         )
     names, feature_of = _features(X.columns, groups)
     if method == "permutation":
@@ -596,15 +671,24 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         grid = model.grid_ if y_grid is None else grid_lib.as_grid(y_grid)
         n_repeats = _count(n_repeats, "n_repeats", DEFAULT_REPEATS)
         values, full = _permutation(
-            model, X, y, named, feature_of, grid, n_repeats, rng
+            model, X, y, named, feature_of, grid, attributed, n_repeats, rng
         )
-        return Explanation(method, STATISTICS, names, values, full, None, at)
+        return Explanation(method, attributed, names, values, full, None, at)
 
     context, context_targets, grid = _context(
         X_context, y_context, X, y, y_grid
     )
     value_function = _refit_values(
-        model, context, context_targets, X, y, named, feature_of, grid, rng
+        model,
+        context,
+        context_targets,
+        X,
+        y,
+        named,
+        feature_of,
+        grid,
+        attributed,
+        rng,
     )
     n_features = len(names)
     if method == "loco":
@@ -614,7 +698,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         table = value_function(coalitions)
         values = np.moveaxis(table[0] - table[1:], 0, -1)
         return Explanation(
-            method, STATISTICS, names, values, table[0], None, at
+            method, attributed, names, values, table[0], None, at
         )
     if n_permutations is None and n_features <= EXACT_MAX_FEATURES:
         values, full, empty = _exact_shapley(value_function, n_features)
@@ -625,7 +709,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         values, full, empty = _sampled_shapley(
             value_function, n_features, n_permutations, rng
         )
-    return Explanation(method, STATISTICS, names, values, full, empty, at)
+    return Explanation(method, attributed, names, values, full, empty, at)
 
 
 def explain_context(  # noqa: GS030 - scikit-learn's X, y.
@@ -635,6 +719,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     X_context: Any,
     y_context: npt.ArrayLike,
     *,
+    metric: str | Sequence[str] = "cde_loss",
     method: str = "gradient",
     y_grid: grid_lib.Grid | npt.ArrayLike | None = None,
     baseline: npt.ArrayLike | None = None,
@@ -647,20 +732,19 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
 
     ``"gradient"`` gives context row ``r`` gradient times input in its
     features, summed over them: the derivative of an explained row's
-    statistic in each feature of ``r``, times that feature's offset from
+    metric in each feature of ``r``, times that feature's offset from
     the baseline. It runs the model's differentiable forward pass once for
     each batch of 64 rows, and one backward pass through it for each
-    statistic of each row, ``3 * n_rows`` in all, each about as costly as
-    the forward pass; it also predicts the rows once, all together,
+    metric of each row, ``n_metrics * n_rows`` in all, each about as costly
+    as the forward pass; it also predicts the rows once, all together,
     to check that ``X_context`` is the model's context. The autograd graph
-    holds the
-    context and one batch of rows, and ``values`` holds
-    ``24 * n_rows * n_context`` bytes.
+    holds the context and one batch of rows, and ``values`` holds
+    ``8 * n_metrics * n_rows * n_context`` bytes.
     On a model that ranks each value among the context's values, as
     TabPFN v3.5 does, the gradient goes through the exact ranks, whose
     gradient is zero, and misses what they carry; it warns so.
 
-    ``"loo"`` (leave one out) gives context row ``r`` the statistic of a
+    ``"loo"`` (leave one out) gives context row ``r`` the metric of a
     clone of ``model`` fitted on the whole context minus that of a clone
     fitted without ``r``: ``n_context_rows_explained + 1`` fits, each of
     which serves all the explained rows.
@@ -682,10 +766,11 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         X_context: The context, shape (n_context, n_columns), with the
             columns of ``X``.
         y_context: Its finite targets, shape (n_context,).
+        metric: What to attribute, as :func:`explain` takes it.
         method: One of :data:`CONTEXT_METHODS`.
-        y_grid: The grid on which the CRPS and the NLL are computed;
-            ``None`` for :func:`lazy.base.default_grid` over the targets of
-            the rows and of the context.
+        y_grid: The grid on which the scores are computed; ``None`` for
+            :func:`lazy.base.default_grid` over the targets of the rows and
+            of the context.
         baseline: For ``"gradient"``, the finite row from which each context
             row's offset is measured, shape (n_columns,); ``None`` for the
             mean of ``X_context``, or the item of no content that an
@@ -716,6 +801,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         sklearn.exceptions.NotFittedError: If ``method`` is ``"gradient"``
             and ``model`` is not fitted.
     """
+    attributed = _check_metric(metric)
     if method not in CONTEXT_METHODS:
         raise ValueError(f"method must be one of {CONTEXT_METHODS}: {method=}")
     _check_options(
@@ -744,6 +830,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             y,
             named,
             grid,
+            attributed,
             baseline,
             at,
             bool(through_encoders),
@@ -753,9 +840,17 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             rows, len(context), np.random.default_rng(random_state or 0)
         )
         values, full = _leave_one_out(
-            model, context, context_targets, X, y, named, grid, chosen
+            model,
+            context,
+            context_targets,
+            X,
+            y,
+            named,
+            grid,
+            attributed,
+            chosen,
         )
-    return ContextExplanation(method, STATISTICS, values, chosen, full)
+    return ContextExplanation(method, attributed, values, chosen, full)
 
 
 def _context(  # noqa: GS030 - scikit-learn's X, y.
@@ -993,48 +1088,64 @@ def _table(
     return frame if named else frame.to_numpy()
 
 
-def _statistics(
+def _metric_values(
     model: Any,
     X: pd.DataFrame,  # noqa: GS030 - scikit-learn's X, y.
     y: _typing.FloatArray,
     named: bool,
     grid: grid_lib.Grid,
+    attributed: tuple[Metric, ...],
 ) -> _typing.FloatArray:
-    """Every statistic of each row's predicted distribution.
+    """Every attributed metric of each row's predicted distribution.
 
     Args:
         model: A fitted model.
         X: Query rows, shape (n, p).
         y: Their true targets, shape (n,).
         named: Whether the caller named the columns; see :func:`_table`.
-        grid: The grid on which the CRPS and the NLL are computed.
+        grid: The grid on which the scores are computed.
+        attributed: The metrics.
 
     Returns:
-        The statistics, in the order of :data:`STATISTICS`, shape (3, n).
+        The metrics, in the order of ``attributed``, shape (n_metrics, n).
     """
     distribution = model.predict_distribution(_table(X, named))
-    return np.stack(_scores(distribution, y, grid))
+    return np.stack(_distribution_metrics(distribution, y, grid, attributed))
 
 
-def _scores(
-    distribution: Any, y: _typing.FloatArray, grid: grid_lib.Grid
-) -> tuple[Any, ...]:
-    """The statistics of numpy's or torch's distributions, in order.
+def _distribution_metrics(
+    distribution: Any,
+    y: _typing.FloatArray,
+    grid: grid_lib.Grid,
+    attributed: tuple[Metric, ...],
+) -> list[Any]:
+    """The attributed metrics of numpy's or torch's distributions, in order.
+
+    A score is minus its terms in :data:`lazy.metrics._METRICS`, each of
+    which is lower-is-better; the mean is the distribution's own.
 
     Args:
         distribution: One distribution per row, with ``on_grid`` and
             ``mean``: a :mod:`lazy.distributions` one, or a torch density,
-            whose statistics keep its autograd graph.
+            whose metrics keep its autograd graph.
         y: Their true targets, shape (n,).
-        grid: The grid on which the CRPS and the NLL are computed.
+        grid: The grid on which the scores are computed.
+        attributed: The metrics.
 
     Returns:
-        The statistics, in the order of :data:`STATISTICS`, each of the
+        The metrics, in the order of ``attributed``, each of the
         distribution's array kind and shape (n,).
     """
-    scores = STATISTICS[:-1]
-    _, terms = metrics._row_terms(y, grid, distribution.on_grid(grid), scores)  # noqa: SLF001 - the metric registry, for torch too.
-    return *(-terms[name] for name in scores), distribution.mean()
+    scores = [metric.name for metric in attributed if metric.directed]
+    terms = (
+        metrics._row_terms(y, grid, distribution.on_grid(grid), scores)[1]  # noqa: SLF001 - the metric registry, for torch too.
+        if scores
+        else {}
+    )
+    return [
+        -terms[metric.name] if metric.directed else distribution.mean()
+        for metric in attributed
+    ]
 
 
 def _refit_values(  # noqa: GS030 - scikit-learn's X, y.
@@ -1046,6 +1157,7 @@ def _refit_values(  # noqa: GS030 - scikit-learn's X, y.
     named: bool,
     feature_of: _typing.IntArray,
     grid: grid_lib.Grid,
+    attributed: tuple[Metric, ...],
     rng: np.random.Generator,
 ) -> _ValueFunction:
     """A value function that removes absent features and refits.
@@ -1065,7 +1177,8 @@ def _refit_values(  # noqa: GS030 - scikit-learn's X, y.
         y: Their true targets, shape (n,).
         named: Whether the caller named the columns; see :func:`_table`.
         feature_of: The index of each column's feature, shape (n_columns,).
-        grid: The grid on which the CRPS and the NLL are computed.
+        grid: The grid on which the scores are computed.
+        attributed: The metrics.
         rng: The source of the column of noise.
 
     Returns:
@@ -1083,7 +1196,7 @@ def _refit_values(  # noqa: GS030 - scikit-learn's X, y.
     )
 
     def values(coalitions: npt.NDArray[np.bool_]) -> _typing.FloatArray:
-        """Every statistic of every row, for each coalition."""
+        """Every metric of every row, for each coalition."""
         table = []
         for coalition in coalitions:
             clone = sklearn_base.clone(model)
@@ -1096,8 +1209,15 @@ def _refit_values(  # noqa: GS030 - scikit-learn's X, y.
             if is_categorical is not None:
                 clone.set_params(categorical_features=marked)
             table.append(
-                _fit_statistics(
-                    clone, context, y_context, queries, y, True, grid
+                _fit_metric_values(
+                    clone,
+                    context,
+                    y_context,
+                    queries,
+                    y,
+                    True,
+                    grid,
+                    attributed,
                 )
             )
         return np.stack(table)
@@ -1105,7 +1225,7 @@ def _refit_values(  # noqa: GS030 - scikit-learn's X, y.
     return values
 
 
-def _fit_statistics(  # noqa: GS030 - scikit-learn's X, y.
+def _fit_metric_values(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X_context: pd.DataFrame,
     y_context: _typing.FloatArray,
@@ -1113,6 +1233,7 @@ def _fit_statistics(  # noqa: GS030 - scikit-learn's X, y.
     y: _typing.FloatArray,
     named: bool,
     grid: grid_lib.Grid,
+    attributed: tuple[Metric, ...],
 ) -> _typing.FloatArray:
     """Fits ``model`` on a context, and scores every row.
 
@@ -1123,13 +1244,14 @@ def _fit_statistics(  # noqa: GS030 - scikit-learn's X, y.
         X: Query rows, shape (n, p).
         y: Their true targets, shape (n,).
         named: Whether the caller named the columns; see :func:`_table`.
-        grid: The grid on which the CRPS and the NLL are computed.
+        grid: The grid on which the scores are computed.
+        attributed: The metrics.
 
     Returns:
-        The statistics, in the order of :data:`STATISTICS`, shape (3, n).
+        The metrics, in the order of ``attributed``, shape (n_metrics, n).
     """
     model.fit(_table(X_context, named), y_context)
-    return _statistics(model, X, y, named, grid)
+    return _metric_values(model, X, y, named, grid, attributed)
 
 
 def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
@@ -1140,9 +1262,10 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
     y: _typing.FloatArray,
     named: bool,
     grid: grid_lib.Grid,
+    attributed: tuple[Metric, ...],
     chosen: _typing.IntArray,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
-    """What each statistic loses when a clone is fitted without a row.
+    """What each metric loses when a clone is fitted without a row.
 
     Args:
         model: The model to clone.
@@ -1151,21 +1274,29 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n, n_columns).
         y: Their true targets, shape (n,).
         named: Whether the caller named the columns; see :func:`_table`.
-        grid: The grid on which the CRPS and the NLL are computed.
+        grid: The grid on which the scores are computed.
+        attributed: The metrics.
         chosen: The positions of the context rows to leave out, shape (m,).
 
     Returns:
-        A tuple (values, full): each statistic with the whole context minus
-        that without each row, shape (n_statistics, n, m), and the former,
-        shape (n_statistics, n).
+        A tuple (values, full): each metric with the whole context minus
+        that without each row, shape (n_metrics, n, m), and the former,
+        shape (n_metrics, n).
     """
-    full = _fit_statistics(
-        sklearn_base.clone(model), X_context, y_context, X, y, named, grid
+    full = _fit_metric_values(
+        sklearn_base.clone(model),
+        X_context,
+        y_context,
+        X,
+        y,
+        named,
+        grid,
+        attributed,
     )
     values = np.empty((*full.shape, len(chosen)))
     for index, row in enumerate(chosen):
         keep = np.delete(np.arange(len(X_context)), row)
-        values[..., index] = full - _fit_statistics(
+        values[..., index] = full - _fit_metric_values(
             sklearn_base.clone(model),
             X_context.iloc[keep],
             y_context[keep],
@@ -1173,6 +1304,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             y,
             named,
             grid,
+            attributed,
         )
     return values, full
 
@@ -1188,13 +1320,13 @@ def _exact_shapley(
 
     Args:
         value_function: From coalitions, shape (m, p), to values, shape
-            (m, n_statistics, n_rows).
+            (m, n_metrics, n_rows).
         n_features: The number of features, p.
 
     Returns:
         A tuple (values, full, empty): the Shapley values, shape
-        (n_statistics, n_rows, p), and the values of the full and of the
-        empty coalition, each shape (n_statistics, n_rows).
+        (n_metrics, n_rows, p), and the values of the full and of the
+        empty coalition, each shape (n_metrics, n_rows).
     """
     p = n_features
     index = np.arange(1 << p)  # A coalition's index is its bit mask.
@@ -1225,7 +1357,7 @@ def _sampled_shapley(
 
     Args:
         value_function: From coalitions, shape (m, p), to values, shape
-            (m, n_statistics, n_rows).
+            (m, n_metrics, n_rows).
         n_features: The number of features, p.
         n_permutations: The even number of permutations.
         rng: The source of the permutations.
@@ -1258,10 +1390,11 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
     named: bool,
     feature_of: _typing.IntArray,
     grid: grid_lib.Grid,
+    attributed: tuple[Metric, ...],
     n_repeats: int,
     rng: np.random.Generator,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
-    """What each statistic loses when one feature is shuffled among rows.
+    """What each metric loses when one feature is shuffled among rows.
 
     Args:
         model: A fitted model.
@@ -1270,16 +1403,17 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
         named: Whether the caller named the columns; see :func:`_table`.
         feature_of: The index of each column's feature, shape (n_columns,);
             a feature's columns are shuffled together.
-        grid: The grid on which the CRPS and the NLL are computed.
+        grid: The grid on which the scores are computed.
+        attributed: The metrics.
         n_repeats: The shuffles of each feature, which are averaged.
         rng: The source of the shuffles.
 
     Returns:
-        A tuple (values, full): the mean loss of each statistic, shape
-        (n_statistics, n, n_features), and the statistics of the rows as
-        they are, shape (n_statistics, n).
+        A tuple (values, full): the mean loss of each metric, shape
+        (n_metrics, n, n_features), and the metrics of the rows as they
+        are, shape (n_metrics, n).
     """
-    full = _statistics(model, X, y, named, grid)
+    full = _metric_values(model, X, y, named, grid, attributed)
     n_features = feature_of.max() + 1
     values = np.zeros((*full.shape, n_features))
     for j in range(n_features):
@@ -1289,8 +1423,8 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
             moved = X.loc[:, columns].iloc[rng.permutation(len(X))]
             # A frame keeps each column's type, a category's included.
             shuffled.loc[:, columns] = moved.set_axis(X.index)
-            values[..., j] += full - _statistics(
-                model, shuffled, y, named, grid
+            values[..., j] += full - _metric_values(
+                model, shuffled, y, named, grid, attributed
             )
     return values / n_repeats, full
 
@@ -1357,16 +1491,17 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     n_steps: int,
     at: str | None,
     groups: Mapping[str, Sequence[str]] | None,
+    attributed: tuple[Metric, ...],
 ) -> Explanation:
-    """Gradient times input, or integrated gradients, of every statistic.
+    """Gradient times input, or integrated gradients, of every metric.
 
     Element ``j`` of a leaf ``x`` of a row gets ``x_j - b_j`` times the
-    mean of the statistic's derivative in ``x_j`` at ``b + (k / m) (x - b)``
+    mean of the metric's derivative in ``x_j`` at ``b + (k / m) (x - b)``
     for ``k = 1, ..., m``: at ``x`` alone for ``"gradient"``, whose ``m`` is
-    1. Every leaf moves along its own line at once. Each point's statistics
+    1. Every leaf moves along its own line at once. Each point's metrics
     depend only on its own row, so the gradient of their sum over a batch
     of points is each point's gradient. For ``"integrated_gradients"`` the
-    baseline, ``k = 0``, goes in the same pass, which gives its statistics:
+    baseline, ``k = 0``, goes in the same pass, which gives its metrics:
     a model that smooths its ranks sizes them by each row's whole path
     (:func:`lazy.models._differentiable.soft_rank_offsets`). A batch holds
     the ``n`` points of each of about ``_QUERY_BUDGET / n`` rows, where
@@ -1381,15 +1516,16 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n, n_columns).
         y: Their true targets, shape (n,).
         named: Whether the caller named the columns; see :func:`_table`.
-        grid: The grid on which the CRPS and the NLL are computed.
+        grid: The grid on which the scores are computed.
         baseline: The baseline ``b``, checked, or ``None`` for each leaf's
             own baselines or else the mean of its context (:func:`_origins`).
         n_steps: The steps ``m``; 1 for ``"gradient"``.
         at: The stage to start at, or ``None``; see :func:`explain`.
         groups: Features to treat as one each, or ``None``.
+        attributed: The metrics.
 
     Returns:
-        The explanation. Its ``base_values`` are the statistics at the
+        The explanation. Its ``base_values`` are the metrics at the
         baseline for ``"integrated_gradients"``, and ``None`` for
         ``"gradient"``.
 
@@ -1437,28 +1573,27 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         tuple(range(delta.ndim - leaf.element_ndim, delta.ndim))
         for leaf, delta in zip(path.leaves, deltas, strict=True)
     ]
+    n_metrics = len(attributed)
     gradients = [
-        np.zeros((len(STATISTICS), *delta.shape[: delta.ndim - len(axes)]))
+        np.zeros((n_metrics, *delta.shape[: delta.ndim - len(axes)]))
         for delta, axes in zip(deltas, element_axes, strict=True)
     ]
-    full = np.empty((len(STATISTICS), len(y)))
+    full = np.empty((n_metrics, len(y)))
     base = np.empty_like(full)
     distribution = model.predict_distribution(_table(X, named))
     predicted = distribution.mean()
     exact = None
     if ranked:
-        # The model's own statistics, which the smoothed ones depart from;
+        # The model's own metrics, which the smoothed ones depart from;
         # its first batch, unsmoothed, checks the pass against predict.
-        exact = np.stack(_scores(distribution, y, grid))
-        rows = slice(0, _QUERY_BUDGET)
-        first = _pass_statistics(
-            path,
-            context,
-            [leaf.queries[rows] for leaf in path.leaves],
-            y[rows],
-            grid,
+        exact = np.stack(
+            _distribution_metrics(distribution, y, grid, attributed)
         )
-        _check_context(method, y_context, first[-1], predicted[rows])
+        rows = slice(0, _QUERY_BUDGET)
+        first = _pass_means(
+            path, context, [leaf.queries[rows] for leaf in path.leaves]
+        )
+        _check_context(method, y_context, first, predicted[rows])
     # Inside torch.no_grad() too, which would build no graph.
     with (
         torch.enable_grad(),
@@ -1477,19 +1612,29 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                 )
                 points.append(torch.from_numpy(line).requires_grad_())
             density = path.density(path.table(points), context)
-            statistics = _scores(density, np.tile(y[rows], n_points), grid)
+            values = _distribution_metrics(
+                density, np.tile(y[rows], n_points), grid, attributed
+            )
             # The last point, k = m, is the row itself.
-            at_points = torch.stack(statistics).detach().numpy()
-            at_points = at_points.reshape(len(STATISTICS), n_points, -1)
+            at_points = torch.stack(values).detach().numpy()
+            at_points = at_points.reshape(n_metrics, n_points, -1)
             full[:, rows] = at_points[:, -1]
             base[:, rows] = at_points[:, 0]
-            # The three backward passes share one forward pass's graph,
-            # which the last of them frees.
-            for index, statistic in enumerate(statistics):
+            if exact is None:
+                means = density.mean().detach().numpy()
+                _check_context(
+                    method,
+                    y_context,
+                    means.reshape(n_points, -1)[-1],
+                    predicted[rows],
+                )
+            # The backward passes, one per metric, share one forward pass's
+            # graph, which the last of them frees.
+            for index, value in enumerate(values):
                 found = torch.autograd.grad(
-                    statistic.sum(),
+                    value.sum(),
                     points,
-                    retain_graph=index < len(statistics) - 1,
+                    retain_graph=index < n_metrics - 1,
                     allow_unused=True,
                 )
                 for gradient, delta, held, axes in zip(
@@ -1503,20 +1648,16 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                         held[index, rows] = (
                             summed.sum(axis=axes) if axes else summed
                         )
-            if exact is None:
-                _check_context(
-                    method, y_context, full[-1, rows], predicted[rows]
-                )
     for held in gradients:
         held /= n_steps
-    _, values, item_values = _by_feature(path.leaves, gradients)
+    _, by_column, item_values = _by_feature(path.leaves, gradients)
     # A feature's attribution is the sum of its columns'.
     one_hot = feature_of[:, None] == np.arange(len(names))
     return Explanation(
         method,
-        STATISTICS,
+        attributed,
         names,
-        values @ one_hot,
+        by_column @ one_hot,
         full,
         base if method == "integrated_gradients" else None,
         path.stage,
@@ -1526,32 +1667,26 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     )
 
 
-def _pass_statistics(
+def _pass_means(
     path: _paths.Path,
     context: Any,
     leaves: Sequence[npt.NDArray[np.float64]],
-    y: _typing.FloatArray,
-    grid: grid_lib.Grid,
 ) -> _typing.FloatArray:
-    """Every statistic of some points, through a path's pass, without a graph.
+    """The predicted means of some points, through a path's pass.
 
     Args:
         path: The path.
         context: The context's table, as ``path.table`` gives it.
-        leaves: Each leaf's points, with one row per row of ``y``.
-        y: The targets the points are scored at, shape (n,).
-        grid: The grid on which the CRPS and the NLL are computed.
+        leaves: Each leaf's points, with one row per point.
 
     Returns:
-        The statistics, shape (n_statistics, n).
+        The means, shape (n,), computed without a graph.
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
     with torch.no_grad():
         query = path.table([_paths.tensor(points) for points in leaves])
-        return torch.stack(
-            _scores(path.density(query, context), y, grid)
-        ).numpy()
+        return path.density(query, context).mean().numpy()
 
 
 def _warn_of_ties(tables: list[Any], label: str) -> None:
@@ -1712,13 +1847,13 @@ def _by_feature(
 
     Args:
         leaves: The leaves of a path.
-        values: Each leaf's attributions, shape (n_statistics, n_rows, ...)
+        values: Each leaf's attributions, shape (n_metrics, n_rows, ...)
             with the leaf's trailing shape, an element's axes summed.
 
     Returns:
         A tuple (names, values, item_values): the distinct feature names,
         in the order they first appear; their attributions, shape
-        (n_statistics, n_rows, n_names); and the attributions of each
+        (n_metrics, n_rows, n_names); and the attributions of each
         column of items, by name, with the items' shape.
     """
     index: dict[str, int] = {}
@@ -1749,15 +1884,16 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     y: _typing.FloatArray,
     named: bool,
     grid: grid_lib.Grid,
+    attributed: tuple[Metric, ...],
     baseline: _typing.FloatArray | None,
     at: str | None,
     through_encoders: bool,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
-    """Gradient times input of every statistic in the context's leaves.
+    """Gradient times input of every metric in the context's leaves.
 
     Context row ``r`` gets the sum over the elements ``j`` of its leaves of
-    the statistic's derivative in ``x_rj`` times ``x_rj - b_j``. Every
-    row's statistics depend on the whole context, so each statistic of each
+    the metric's derivative in ``x_rj`` times ``x_rj - b_j``. Every
+    row's metrics depend on the whole context, so each metric of each
     row takes a backward pass of its own, all through one forward pass per
     batch of ``_QUERY_BUDGET`` rows, which keeps one graph in memory.
 
@@ -1768,7 +1904,8 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n, n_columns).
         y: Their true targets, shape (n,).
         named: Whether the caller named the columns; see :func:`_table`.
-        grid: The grid on which the CRPS and the NLL are computed.
+        grid: The grid on which the scores are computed.
+        attributed: The metrics.
         baseline: The baseline ``b``, checked, or ``None`` for each leaf's
             own baselines or else the mean of its context (:func:`_origins`).
         at: The stage to differentiate in, or ``None``; see
@@ -1778,8 +1915,8 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
 
     Returns:
         A tuple (values, full): each context row's attribution, shape
-        (n_statistics, n, n_context), and the statistics of the rows, shape
-        (n_statistics, n).
+        (n_metrics, n, n_context), and the metrics of the rows, shape
+        (n_metrics, n).
 
     Raises:
         sklearn.exceptions.NotFittedError: If the model is not fitted.
@@ -1824,8 +1961,8 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
         _paths.tensor(leaf.context).requires_grad_() for leaf in path.leaves
     ]
     n_context = len(y_context)
-    values = np.zeros((len(STATISTICS), len(y), n_context))
-    full = np.empty((len(STATISTICS), len(y)))
+    values = np.zeros((len(attributed), len(y), n_context))
+    full = np.empty((len(attributed), len(y)))
     predicted = model.predict_distribution(_table(X, named)).mean()
     # Inside torch.no_grad() too, which would build no graph.
     with torch.enable_grad():
@@ -1836,15 +1973,23 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
                     [_paths.tensor(leaf.queries[rows]) for leaf in path.leaves]
                 )
             density = path.density(query, path.table(contexts))
-            statistics = torch.stack(_scores(density, y[rows], grid))
-            full[:, rows] = statistics.detach().numpy()
-            # One backward pass per statistic of a row; the last frees the
+            _check_context(
+                "gradient",
+                y_context,
+                density.mean().detach().numpy(),
+                predicted[rows],
+            )
+            at_rows = torch.stack(
+                _distribution_metrics(density, y[rows], grid, attributed)
+            )
+            full[:, rows] = at_rows.detach().numpy()
+            # One backward pass per metric of a row; the last frees the
             # graph.
-            flat = statistics.reshape(-1)
-            n_queries = statistics.shape[1]
-            for index, statistic in enumerate(flat):
+            flat = at_rows.reshape(-1)
+            n_queries = at_rows.shape[1]
+            for index, value in enumerate(flat):
                 found = torch.autograd.grad(
-                    statistic,
+                    value,
                     contexts,
                     retain_graph=index < len(flat) - 1,
                     allow_unused=True,
@@ -1858,9 +2003,6 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
                             .sum(dim=1)
                             .numpy()
                         )
-            _check_context(
-                "gradient", y_context, full[-1, rows], predicted[rows]
-            )
     return values, full
 
 

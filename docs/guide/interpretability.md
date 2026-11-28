@@ -11,8 +11,8 @@ of them; its gradient methods need a backend's differentiable forward pass.
 from lazy import interp
 
 explanation = interp.explain(model, X_test, y_test, X_train, y_train)
-explanation.importance()   # one row per feature, one column per statistic
-explanation.table("nll")   # one row per explained row
+explanation.importance()   # one row per feature, one column per metric
+explanation.table()        # one row per explained row
 ```
 
 The rows to explain should not be rows of the context. A model recognizes its
@@ -22,25 +22,41 @@ feature would look less important than it is.
 ## What is attributed
 
 A point prediction hides the features that change only the spread of a
-distribution. `explain` therefore attributes three statistics of each row's
-predicted distribution $\hat p_i$, given the true target $y_i$:
+distribution. `explain` therefore attributes a score of each row's predicted
+distribution $\hat p_i$, given the true target $y_i$. By default it is the
+CDE loss, the score that `model.score` reports. `metric` names another
+metric, or a list of them:
 
-| Statistic | Value | Units |
-| --------- | ----- | ----- |
+| Metric | Value | Units |
+| ------ | ----- | ----- |
+| `"cde_loss"` | $2\hat p_i(y_i) - \int \hat p_i(y)^2\,dy$ | the target's inverse |
 | `"crps"` | $-\mathrm{CRPS}(\hat p_i, y_i)$ | the target's |
 | `"nll"` | $\log \hat p_i(y_i)$ | nats |
 | `"mean"` | $\mathrm{E}_{\hat p_i}[y]$ | the target's |
 
-The two scores are negated, so that a positive attribution means that the
-feature improves the prediction. Both are computed on one grid for every
-feature set, which `y_grid` sets ({doc}`distributions` defines the scores).
+```python
+explanation = interp.explain(
+    model, X_test, y_test, X_train, y_train, metric=["cde_loss", "nll", "mean"]
+)
+```
+
+The scores come from the registry of {mod}`lazy.metrics`, which `score` and
+`evaluate` use too, and are negated, so that a positive attribution means that
+the feature improves the prediction. Each score is computed on one grid for
+every feature set, which `y_grid` sets ({doc}`distributions` defines the
+scores). The mean has no direction: a positive attribution raises the
+prediction. `explanation.metrics` records each metric's name, units and whether
+it has a direction.
 
 `explanation.importance()` averages the attributions over the explained rows.
 For the mean it averages their absolute values, since contributions to a
 prediction cancel over rows.
 
-`explanation.plot()` draws one statistic's importance as horizontal bars, with
-the most important feature at the top, and returns the matplotlib axes:
+`explanation.plot()` draws one metric's importance as horizontal bars, with
+the most important feature at the top, and returns the matplotlib axes. The
+axis label gives the metric and its units. `table`, `importance` columns and
+`plot` take a metric's name, and `table` and `plot` take the first metric by
+default:
 
 ```python
 ax = explanation.plot("nll")   # a new figure, or plot("nll", ax=ax)
@@ -53,7 +69,7 @@ must decide what the model predicts without it. The models are fitted by storing
 their context, which makes the direct answer cheap: remove the feature's
 column from the context and from the queries, and fit a clone of the model on
 the columns that remain. One fit serves all the explained rows. We write
-$v_i(S)$ for a statistic of row $i$ when the model has only the features in
+$v_i(S)$ for a metric of row $i$ when the model has only the features in
 the set $S$.
 
 This removal means the same on every backend. Setting a feature to `NaN` does
@@ -90,7 +106,7 @@ when no more than two features interact.
 
 ### Leave one covariate out
 
-`method="loco"` gives feature $j$ what the statistic loses when it alone is
+`method="loco"` gives feature $j$ what the metric loses when it alone is
 removed, $v_i(F) - v_i(F \setminus \{j\})$, in $p + 1$ fits. A feature that
 the others can stand in for gets little credit, even if the model relies on
 it, so these values rank features as the Shapley values do only when the
@@ -99,7 +115,7 @@ features are independent.
 ### Permutation
 
 `method="permutation"` shuffles the values of one feature among the explained
-rows and gives the feature what the statistic loses, averaged over
+rows and gives the feature what the metric loses, averaged over
 `n_repeats` shuffles. It keeps the fitted model and its context, needs no
 refit and no context from the caller, and is what `explain` runs when no
 context is given. A shuffled row can pair values that never occur together,
@@ -109,7 +125,7 @@ correlated.
 ### Gradients
 
 The two gradient methods keep the fitted model, and take the derivatives of a
-statistic $s$ of row $x$ in its features through the model's forward pass.
+metric $s$ of row $x$ in its features through the model's forward pass.
 Neither refits; both need the context the model was fitted on, as `X_context`
 and `y_context`. They compare the row with a baseline row $b$, which stands in
 for no feature at all: the mean of `X_context` by default, or the row that
@@ -122,8 +138,8 @@ $$
 \phi_{ij} = (x_{ij} - b_j)\,\frac{\partial s}{\partial x_j}(x_i).
 $$
 
-It costs one forward pass and one backward pass per statistic. It is exact
-for a statistic that is linear in the features, and only a local view
+It costs one forward pass and one backward pass per metric. It is exact
+for a metric that is linear in the features, and only a local view
 otherwise.
 
 `method="integrated_gradients"` averages the gradient along the straight path
@@ -211,9 +227,9 @@ gap was 1.09%, 0.56% and 0.17% of the largest gain at 128, 512 and 2,048
 steps.
 
 `explanation.full_values`, `base_values` and `sum_error` are then the smoothed
-model's, and `explanation.smoothing_gap` holds each statistic of the smoothed
+model's, and `explanation.smoothing_gap` holds each metric of the smoothed
 model minus the model's own at each row; `full_values - smoothing_gap` are the
-model's own statistics, those of `predict_distribution`. A value that many
+model's own metrics, those of `predict_distribution`. A value that many
 context rows share is a large step, around which the smoothed model departs
 most from the model itself, so `explain` warns when one value fills at least a
 tenth of a column's context rows.
@@ -268,14 +284,14 @@ explanation = interp.explain(
     model.fit(X_train, y_train), X_test, y_test, X_train, y_train,
     method="integrated_gradients",
 )
-explanation.item_values["cutout"]  # (n_statistics, n_rows, height, width, channels)
+explanation.item_values["cutout"]  # (n_metrics, n_rows, height, width, channels)
 ```
 
 The networks of `lazy.time.Pretrained`, but Chronos-T5, also take series of
 different lengths, and series with missing values. The series of a column
 are padded on the left with `NaN` to the longest of the explained rows,
 and the network reads a `NaN` as a missing value, whose attribution is 0.
-`item_values` then has shape (n_statistics, n_rows, longest), and the
+`item_values` then has shape (n_metrics, n_rows, longest), and the
 attributions of a series of `k` values, from its first finite value to its
 last, are the last `k`:
 
@@ -306,15 +322,15 @@ e_j & \text{a special or prefix token,} \end{cases}
 $$
 
 so a special or prefix token, which the baseline keeps, gets 0, and the
-values of the text's own tokens sum to the statistic's gain from the text of
+values of the text's own tokens sum to the metric's gain from the text of
 padding tokens, to the error of the Riemann sum. `item_values` has shape
-(n_statistics, n_rows, longest), in the order of the encoder's `token_spans`,
+(n_metrics, n_rows, longest), in the order of the encoder's `token_spans`,
 which locates each token in the text. `word_values` sums a row's values over
 each word:
 
 ```python
 encoder = model[0].encoders_["note"]
-values = explanation.item_values["note"]  # (n_statistics, n_rows, longest)
+values = explanation.item_values["note"]  # (n_metrics, n_rows, longest)
 words, sums = encoder.word_values(X_test["note"].iloc[row], values[0, row])
 ```
 
@@ -381,16 +397,16 @@ group's value is the sum of its columns' values, and the cost does not change.
 ## Context rows
 
 A model's prediction depends on its context as much as on the features of the
-row. {func}`lazy.interp.explain_context` attributes the same three statistics
-to the rows of the context, with the same signs: a positive CRPS or NLL value
-means that the context row improves the prediction.
+row. {func}`lazy.interp.explain_context` attributes the same metrics to the
+rows of the context, with the same `metric` and the same signs: a positive
+value of a score means that the context row improves the prediction.
 
 ```python
 explanation = interp.explain_context(model, X_test, y_test, X_train, y_train)
-explanation.top(5, "nll")  # each row's 5 most influential context rows
+explanation.top(5)         # each row's 5 most influential context rows
 ```
 
-`explanation.values` has one value per statistic, explained row and context
+`explanation.values` has one value per metric, explained row and context
 row, and `explanation.context_rows` gives the positions of those context rows
 in `X_context`. `explanation.top(k)` lists, for each explained row, the $k$
 context rows with the largest absolute values, and
@@ -403,7 +419,7 @@ there.
 ### Gradient times input
 
 `method="gradient"`, the default, gives context row $r$ the gradient of the
-statistic $s_i$ of row $i$ in the row's features, times their offsets from the
+metric $s_i$ of row $i$ in the row's features, times their offsets from the
 baseline $b$, summed over the features:
 
 $$
@@ -417,9 +433,9 @@ what moving the context row from the baseline to where it is does to the
 prediction, to first order. It does not see the row's target, so a row whose
 target is wrong but whose features are typical can get a small value.
 
-Every statistic of a row depends on the whole context, so each takes a
-backward pass of its own: the cost is one forward pass per 64 rows and three
-backward passes per row, each about as costly as a forward pass. The model must
+Every metric of a row depends on the whole context, so each takes a
+backward pass of its own: the cost is one forward pass per 64 rows and one
+backward pass per metric and row, each about as costly as a forward pass. The model must
 be fitted on `X_context` and `y_context` with a differentiable forward pass,
 as for the gradient methods of `explain`.
 
