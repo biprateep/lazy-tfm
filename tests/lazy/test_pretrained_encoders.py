@@ -1283,20 +1283,19 @@ def test_an_ensemble_adds_up_the_tokens_of_encoders_that_read_alike(
     explanation = lazy.interp.explain(
         model, X[16:], y[16:], X[:16], y[:16], method="gradient"
     )
+    # The source column is one feature, whatever its members' encoders.
+    assert explanation.feature_names == ("note",)
     if names is None:
-        # Seeded copies of one pipeline: one feature, its tokens summed.
-        assert explanation.feature_names == ("note",)
+        # Seeded copies of one pipeline: one entry, its tokens summed.
+        assert list(explanation.item_values) == ["note"]
     else:
-        # E5 reads a prefix that BGE does not: a feature per member.
-        assert len(explanation.feature_names) == names
-        assert all(
-            name.endswith("__note") for name in explanation.feature_names
-        )
-    for position, name in enumerate(explanation.feature_names):
-        np.testing.assert_allclose(
-            explanation.item_values[name].sum(axis=-1),
-            explanation.values[..., position],
-        )
+        # E5 reads a prefix that BGE does not: an entry per member.
+        assert len(explanation.item_values) == names
+        assert all(name.endswith("__note") for name in explanation.item_values)
+    tokens = sum(
+        values.sum(axis=-1) for values in explanation.item_values.values()
+    )
+    np.testing.assert_allclose(tokens, explanation.values[..., 0])
 
 
 def test_integrated_gradients_reach_each_token_of_texts_of_other_lengths(

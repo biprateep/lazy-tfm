@@ -371,12 +371,14 @@ A *stage* is a table whose columns can be the features. `at` names one, and
 | `"input"` | The raw input, `X` itself. Every model has it. |
 | a step's name, as `"scale"` | The output of that step of a {class}`~lazy.LazyPipeline`, the user's own steps included, named as the table it returns names them (`x0` onwards for a step that returns an array). A step of a pipeline at the end of a pipeline is `<pipeline>__<step>`. |
 | `"<step>['<column>']"`, as `"tabularizer['poster']"` | The input of a {class}`~lazy.Tabularizer`, with the embedding of that column of items, before any reduction, in place of the items: its columns are `<column>__<name>`, as `poster__image_pixels_y0x0c0`. The other columns stay as the Tabularizer takes them. |
-| the Tabularizer's own name, as `"tabularizer"` | The Tabularizer's output: the reduced embeddings, by the fixed or the trained reducer, and the columns it keeps. |
+| `"<step>[*]"`, as `"tabularizer[*]"` | The encodings: the input of a Tabularizer with every column of items at its embedding, right after the encoders and before any reduction. The tabular columns stay raw. |
+| the Tabularizer's own name, as `"tabularizer"` | The Tabularizer's output, which the model reads: the reduced embeddings, by the fixed or the trained reducer, and the columns it keeps. |
 
 ```python
 interp.stages(model)
-# ('input', "tabularizer['poster']", "tabularizer['tagline']", 'tabularizer')
-interp.explain(model, X_test, y_test, X_train, y_train, at="tabularizer['poster']")
+# ('input', "tabularizer['poster']", "tabularizer['tagline']",
+#  'tabularizer[*]', 'tabularizer')
+interp.explain(model, X_test, y_test, X_train, y_train, at="tabularizer[*]")
 ```
 
 Every method takes every stage, and a name that is not a stage raises an
@@ -405,22 +407,97 @@ A {class}`~lazy.LazyEnsembleModel` that pools densities (`"geometric"` or
 methods take one backward pass from the pooled density, which gives each
 member's path its share: a feature's value is the sum over the members, and
 each member's barriers are reported under `<member>__<step>`. A member that
-stops at a barrier contributes that stage's columns as features of their own,
-named `<member>__<column>`. So does a column of items whose members' encoders
-read the items differently, such as two networks of text with other
-tokenizers, whose `item_values` would not line up; seeded copies of one
-pipeline share the column. `pooling="quantile"` has no differentiable pass.
+stops at a barrier of its own, without `at`, contributes that stage's columns
+as features of their own, named `<member>__<column>`. A column of items whose
+members' encoders read the items differently, such as two networks of text
+with other tokenizers, is still one feature, but keeps an entry of
+`item_values` per member, `<member>__<column>`, since the members' elements
+would not line up; seeded copies of one pipeline share one entry.
+`pooling="quantile"` has no differentiable pass.
 
-The stages of an ensemble are those that all its members have. At a stage
-other than the input, each member's columns are features of their own,
-`<member>__<column>`, for every method: a removal method removes or permutes
-a column for its member alone, and a member left without a column gets a
-column of noise.
+The members of an ensemble may have different pipelines. A stage other than
+the input means the same columns in every member only if the members are
+alike up to it: each step before it has the same class and parameters, and so
+does the stage's own step, or, at an embedding, the encoder and the
+augmentations of each column of items it holds. Seeds, batch sizes, caches and
+devices are not compared, so seeded copies of one pipeline are alike.
+`interp.stages(ensemble)` lists the input and the stages up to which the
+members are alike. A stage that every member has, but up to which two members
+differ, raises an error that names the two members and the parameter. At a
+stage, a column of every member is one feature: a removal method removes or
+permutes it in every member at once.
 
-## Groups of columns
+## Granularity
 
-`groups` treats several columns as one feature, which is removed, added or
-shuffled as a whole:
+By default each *source column*, a column of the raw input `X`, is one
+feature at every stage, a tabular column and a column of items alike. A stage
+may hold a source column as several columns: an image as its embedding's
+columns, or as the reduced columns that come from it. They are one feature,
+which a removal method removes or shuffles as a whole, and whose gradient
+attribution is the sum of theirs:
+
+| Stage | What one feature holds of an image column |
+|---|---|
+| `"input"` | its items |
+| `"tabularizer['poster']"`, `"tabularizer[*]"` | the columns of its embedding |
+| `"tabularizer"` | the reduced columns that come from it |
+| a later step of scikit-learn's one-to-one kind, as a scaler | the same columns, scaled |
+
+A step that scikit-learn does not mark as one-to-one makes columns that are
+sources of their own. `expand` opens chosen source columns, where the stage
+holds what it asks for:
+
+```python
+interp.explain(
+    model, X_test, y_test, X_train, y_train,
+    expand={"poster": ("elements", 16)},  # patches of 16 by 16 pixels
+)
+interp.explain(
+    model, X_test, y_test, X_train, y_train,
+    at="tabularizer[*]", expand={"tagline": "embedding"},
+)
+```
+
+| `expand[column]` | Its features | Where |
+|---|---|---|
+| `"column"` (the default) | the column | any stage, but one whose reduced columns mix sources |
+| `"elements"` | each element of its items, as `poster[0, 3, 1]` | where its items are arrays of numbers of one shape, such as images of one size |
+| `("elements", patch)` | each patch, as `poster[0:16, 16:32]` | as above |
+| `"embedding"` | each column of its embedding | `"<tabularizer>['<column>']"` and `"<tabularizer>[*]"` |
+| `"components"` | each reduced column | the Tabularizer's output |
+
+A patch spans `patch` elements along each leading axis, and the other axes
+whole: an integer spans every axis but the last, the channels of an image,
+or the one axis of a series, and a tuple gives a size per leading axis. A
+request that the stage cannot satisfy raises an error that says why: texts
+have no fixed elements, nor have series of different lengths, so their
+elements exist only per row, in `item_values`; and an embedding exists only at
+an embedding's stage.
+
+A removal method sets a left-out element to its mean over the context's
+items, or over the explained rows for `"permutation"`, and refits on the
+elements that are present. The number of features grows with the elements, and
+so does the cost of Shapley values and leave one out. `explain` warns when
+they would fit the model more than 2,048 times, the fits of exact values of 11
+features. A gradient method sums each element's attribution into its patch.
+
+The reduced columns of an adaptive reducer (`reducer="mlp"`, or a module) mix
+every column of items: the network reads all the embeddings at once. At that
+Tabularizer's output each reduced column is a feature of its own by default,
+and `expand={column: "column"}` raises an error; attribute at
+`"tabularizer[*]"` for a feature per source column. The fixed reduction
+(`"pca"`) keeps each reduced column within one column's embedding, so the
+default holds there.
+
+`Explanation.levels` records each feature's granularity: `"column"`,
+`"element"`, `"patch"`, `"embedding"`, `"component"` or `"group"`. The title
+of {func}`lazy.plotting.plot_importance` names them, as "Shapley values at
+the input, by column and patch".
+
+## Groups of features
+
+`groups` treats several features, at the granularity that `expand` gives, as
+one feature, which is removed, added or shuffled as a whole:
 
 ```python
 interp.explain(
@@ -429,9 +506,21 @@ interp.explain(
 )
 ```
 
-This also lowers the cost, which depends on the number of features and not of
-columns. The gradient methods take the gradient of every column at once, so a
-group's value is the sum of its columns' values, and the cost does not change.
+{func}`lazy.interp.groups_by_modality` gives a group per modality: every
+tabular column, and the columns of items of each encoder's modality, such as
+`"image"`. With it, each modality is one feature, at any stage whose features
+are the source columns:
+
+```python
+groups = interp.groups_by_modality(model, X_test)
+# {'tabular': ['year', 'runtime'], 'image': ['poster'], 'text': ['tagline']}
+interp.explain(model, X_test, y_test, X_train, y_train, groups=groups)
+```
+
+Groups also lower the cost, which depends on the number of features and not
+of columns. The gradient methods take the gradient of every column at once,
+so a group's value is the sum of its columns' values, and the cost does not
+change.
 
 ## Context rows
 

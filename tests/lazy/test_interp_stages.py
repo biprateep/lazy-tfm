@@ -123,13 +123,13 @@ def test_integrated_gradients_pass_a_pipelines_steps_to_the_raw_columns(
 
 def test_a_linear_steps_gradient_is_the_stages_gradient(backend, numbers):
     # Scaling is linear, so gradient times input is the same in the raw
-    # columns and in the scaled ones.
+    # columns and in the scaled ones, each of which keeps its source.
     model = lazy.make_pipeline(preprocessing.StandardScaler(), backend())
     model.fit(*numbers[:2])
     raw = _explain(model, numbers, method="gradient")
     staged = _explain(model, numbers, method="gradient", at="standardscaler")
     assert staged.stage == "standardscaler"
-    assert staged.feature_names == ("x0", "x1", "x2")
+    assert staged.feature_names == ("a", "b", "c")
     np.testing.assert_allclose(raw.values, staged.values, atol=1e-9)
     np.testing.assert_allclose(raw.full_values, staged.full_values)
 
@@ -217,16 +217,25 @@ def test_an_encoder_that_is_a_barrier_gives_its_columns_as_features(
     ).fit(*items[:2])
     with pytest.warns(lazy.LazyWarning, match=r"tabularizer\['notes'\]"):
         explanation = _explain(model, items, method="gradient")
-    assert explanation.feature_names == (
+    # The text's embedding is one feature, the text, unless opened.
+    assert explanation.feature_names == ("cutout", "notes", "number")
+    assert [b.step for b in explanation.barriers] == ["tabularizer['notes']"]
+    assert "characters" in explanation.barriers[0].reason
+    with pytest.warns(lazy.LazyWarning, match=r"tabularizer\['notes'\]"):
+        opened = _explain(
+            model, items, method="gradient", expand={"notes": "embedding"}
+        )
+    assert opened.feature_names == (
         "cutout",
         *(f"notes__text_hashing_{i}" for i in range(4)),
         "number",
     )
-    assert [b.step for b in explanation.barriers] == ["tabularizer['notes']"]
-    assert "characters" in explanation.barriers[0].reason
-    # At the Tabularizer's output, the features are its columns.
+    np.testing.assert_allclose(
+        opened.values[..., 1:5].sum(axis=-1), explanation.values[..., 1]
+    )
+    # At the Tabularizer's output, its columns keep their sources.
     staged = _explain(model, items, method="gradient", at="tabularizer")
-    assert staged.feature_names[-1] == "remainder__number"
+    assert staged.feature_names == ("cutout", "notes", "number")
     assert staged.item_values is None
 
 
@@ -240,7 +249,7 @@ def test_images_of_several_sizes_are_attributed_at_their_embedding(
         explanation = interp.explain(
             model, X, y, X_context, y_context, method="gradient"
         )
-    assert explanation.feature_names[0] == "cutout__image_pixels_y0x0c0"
+    assert explanation.feature_names == ("cutout", "number")
 
 
 @pytest.mark.parametrize("pooling", ["geometric", "linear"])
@@ -297,12 +306,12 @@ def test_an_ensemble_reports_each_members_barriers_and_refuses_quantiles(
     with pytest.warns(lazy.LazyWarning, match="tabpfn__kbinsdiscretizer"):
         explanation = _explain(model, numbers, method="gradient")
     assert explanation.barriers[0].step == "tabpfn__kbinsdiscretizer"
-    # The first member's stage columns, named after it, then the second's
-    # raw columns: the stage's x0 is not the raw table's first column.
+    # The first member's stage columns, named after it and the column
+    # that each bins, then the second's raw columns.
     assert explanation.feature_names == (
-        "tabpfn__x0",
-        "tabpfn__x1",
-        "tabpfn__x2",
+        "tabpfn__a",
+        "tabpfn__b",
+        "tabpfn__c",
         "a",
         "b",
         "c",
@@ -326,17 +335,32 @@ def test_a_removal_method_at_a_stage_is_that_method_on_the_rest(items):
     grid = lazy.base.default_grid(
         float(y_context.min()), float(y_context.max())
     )
+    components = {"cutout": "components"}
     staged = interp.explain(
-        model, X, y, method="permutation", at="tabularizer", y_grid=grid
+        model,
+        X,
+        y,
+        method="permutation",
+        at="tabularizer",
+        y_grid=grid,
+        expand=components,
     )
     assert staged.stage == "tabularizer"
     assert staged.feature_names == ("cutout__pc0", "cutout__pc1")
+    assert staged.levels == ("component", "component")
     direct = interp.explain(
         model[-1], model[0].transform(X), y, method="permutation", y_grid=grid
     )
     np.testing.assert_allclose(staged.values, direct.values)
     refit = interp.explain(
-        model, X, y, X_context, y_context, method="loco", at="tabularizer"
+        model,
+        X,
+        y,
+        X_context,
+        y_context,
+        method="loco",
+        at="tabularizer",
+        expand=components,
     )
     direct = interp.explain(
         model[-1],
@@ -552,16 +576,17 @@ def test_integrated_gradients_start_at_every_stage_and_sum_to_the_gain(
     model = _three_items(backend, n_columns=n_columns).fit(*series[:2])
     for at in interp.stages(model):
         explanation = _integrated(model, series, at=at)
+        # Each source column is one feature at every stage.
+        assert explanation.feature_names == (
+            "cutout",
+            "notes",
+            "curve",
+            "number",
+        )
         if at == "tabularizer['cutout']":
             # The image at its embedding, the series at its values, and
             # the text, a barrier, at its embedding.
             assert explanation.stage == at
-            assert explanation.feature_names == (
-                *CUTOUT,
-                *(f"notes__text_hashing_{i}" for i in range(4)),
-                "curve",
-                "number",
-            )
             assert list(explanation.item_values) == ["curve"]
             assert explanation.barriers[0].step == "tabularizer['notes']"
         if at == "tabularizer['notes']":
@@ -575,15 +600,18 @@ def test_a_linear_encoders_embedding_gets_what_its_pixels_get(backend, images):
     model = _tabularized(backend, n_columns=3).fit(X_context, y_context)
     args = (model, X, y, X_context, y_context)
     pixels = interp.explain(*args, method="gradient")
-    embedded = interp.explain(
-        *args, method="gradient", at="tabularizer['cutout']"
-    )
-    np.testing.assert_allclose(
-        embedded.values[..., :4].sum(axis=-1),
-        pixels.values[..., 0],
-        atol=1e-9,
-    )
-    np.testing.assert_allclose(embedded.values[..., 4], pixels.values[..., 1])
+    for at in ("tabularizer['cutout']", "tabularizer[*]"):
+        embedded = interp.explain(*args, method="gradient", at=at)
+        np.testing.assert_allclose(embedded.values, pixels.values, atol=1e-9)
+        opened = interp.explain(
+            *args, method="gradient", at=at, expand={"cutout": "embedding"}
+        )
+        assert opened.feature_names == (*CUTOUT, "number")
+        np.testing.assert_allclose(
+            opened.values[..., :4].sum(axis=-1),
+            pixels.values[..., 0],
+            atol=1e-9,
+        )
     context = interp.explain_context(
         *args, at="tabularizer['cutout']", through_encoders=True
     )
@@ -599,14 +627,19 @@ def test_an_ensemble_attributes_at_its_members_embedding(backend, images):
         _tabularized(backend, n_columns=None),
     ]
     model = lazy.LazyEnsembleModel(members).fit(*images[:2])
+    # The members are alike up to the embedding, whose columns are then
+    # the same in both, and each is one feature over the members.
     explanation = _explain(
-        model, images, method="gradient", at="tabularizer['cutout']"
+        model,
+        images,
+        method="gradient",
+        at="tabularizer['cutout']",
+        expand={"cutout": "embedding"},
     )
     assert explanation.stage == "tabularizer['cutout']"
-    assert explanation.feature_names[0] == (
-        "tabpfn__cutout__image_pixels_y0x0c0"
-    )
-    assert explanation.feature_names[-1] == "tabpfn_2__number"
+    assert explanation.feature_names == (*CUTOUT, "number")
+    with pytest.raises(ValueError, match="tabularizer.n_columns is 3 and No"):
+        _explain(model, images, method="gradient", at="tabularizer")
 
 
 @pytest.mark.parametrize("method", ["loco", "permutation"])
@@ -629,12 +662,7 @@ def test_the_trained_reducers_embedding_taken_as_one_feature_is_the_column(
         options |= {"X_context": X_context, "y_context": y_context}
     raw = interp.explain(model, X, y, **options)
     embedded = interp.explain(
-        model,
-        X,
-        y,
-        at="tabularizer['cutout']",
-        groups={"cutout": list(CUTOUT)},
-        **options,
+        model, X, y, at="tabularizer['cutout']", **options
     )
     np.testing.assert_allclose(embedded.values, raw.values, atol=1e-9)
     np.testing.assert_allclose(embedded.full_values, raw.full_values)

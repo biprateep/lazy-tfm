@@ -91,7 +91,7 @@ def _explain(model, items, method, **options):
     )
 
 
-EMBEDDINGS = ("tab['cutout']", "tab['notes']", "tab['curve']")
+EMBEDDINGS = ("tab['cutout']", "tab['notes']", "tab['curve']", "tab[*]")
 
 
 def test_stages_list_the_input_every_step_and_each_embedding():
@@ -105,11 +105,22 @@ def test_stages_list_the_input_every_step_and_each_embedding():
     )
     nested = lazy.LazyPipeline([("tab", _tab()), ("inner", _pipeline()[2:])])
     assert interp.stages(nested)[-2:] == ("tab", "inner__scale")
-    # An ensemble has the stages that all its members have.
+    # An ensemble has the stages that all its members have, and up to
+    # which they are alike: the same steps, with the same parameters but
+    # their seeds.
+    seeded = lazy.LazyPipeline(
+        [
+            ("mine", preprocessing.FunctionTransformer()),
+            ("tab", _tab()),
+            ("scale", preprocessing.StandardScaler()),
+            ("model", standins.HistogramStandIn(random_state=7)),
+        ]
+    )
+    pooled = lazy.LazyEnsembleModel([_pipeline(), seeded])
+    assert interp.stages(pooled) == interp.stages(_pipeline())
+    fewer = lazy.LazyEnsembleModel([_pipeline(), _pipeline(n_columns=2)])
+    assert interp.stages(fewer) == ("input", "mine", *EMBEDDINGS)
     shorter = lazy.make_pipeline(_tab(), _standin())
-    named = lazy.LazyPipeline([("tab", _tab()), ("model", _standin())])
-    pooled = lazy.LazyEnsembleModel([_pipeline(), named])
-    assert interp.stages(pooled) == ("input", *EMBEDDINGS, "tab")
     assert interp.stages(lazy.LazyEnsembleModel([_pipeline(), shorter])) == (
         "input",
     )
@@ -132,14 +143,16 @@ def test_every_removal_method_starts_at_every_stage_from_one_model(
         at: _explain(model, items, method, at=at, y_grid=_grid(items))
         for at in interp.stages(model)
     }
-    names = explanations["tab['notes']"].feature_names
-    assert names == (
-        "number",
-        "cutout",
-        *(f"notes__text_hashing_{i}" for i in range(4)),
-        "curve",
-    )
-    assert explanations["tab"].feature_names[-1] == "remainder__number"
+    # Each source column is one feature at every stage, the user's own
+    # step's and the scaling's included.
+    for explanation in explanations.values():
+        assert set(explanation.feature_names) == {
+            "number",
+            "cutout",
+            "notes",
+            "curve",
+        }
+        assert set(explanation.levels) == {"column"}
     for at, explanation in explanations.items():
         assert explanation.stage == (None if at == "input" else at)
         np.testing.assert_allclose(
@@ -162,20 +175,9 @@ def test_a_columns_embedding_taken_as_one_feature_is_the_column(
     model = _pipeline(remainder=remainder)
     grid = _grid(items)
     raw = _explain(model, items, method, y_grid=grid, n_permutations=None)
-    encoders = _tab().fit(items[0]).encoders_
-    for column in ("cutout", "curve"):
-        embedding = [
-            f"{column}__{name}"
-            for name in encoders[column].get_feature_names_out()
-        ]
+    for at in ("tab['cutout']", "tab['curve']", "tab[*]"):
         embedded = _explain(
-            model,
-            items,
-            method,
-            at=f"tab[{column!r}]",
-            y_grid=grid,
-            n_permutations=None,
-            groups={column: embedding},
+            model, items, method, at=at, y_grid=grid, n_permutations=None
         )
         assert embedded.feature_names == raw.feature_names
         np.testing.assert_allclose(embedded.values, raw.values, atol=1e-9)
@@ -183,9 +185,9 @@ def test_a_columns_embedding_taken_as_one_feature_is_the_column(
 
 def test_an_embedding_with_no_items_left_keeps_the_others_or_noise():
     X = pd.DataFrame({"number": np.arange(5.0)})
-    kept = _stages.Embedded(_tab(), "cutout", CUTOUT).fit_transform(X)
+    kept = _stages.Embedded(_tab(), {"cutout": CUTOUT}).fit_transform(X)
     pd.testing.assert_frame_equal(kept, X)
-    dropped = _stages.Embedded(_tab(remainder="drop"), "cutout", CUTOUT)
+    dropped = _stages.Embedded(_tab(remainder="drop"), {"cutout": CUTOUT})
     noise = dropped.fit_transform(X)
     assert list(noise.columns) == ["noise"]
     # The rows to predict get draws of their own, not the context's.
@@ -194,16 +196,28 @@ def test_an_embedding_with_no_items_left_keeps_the_others_or_noise():
 
 @pytest.mark.filterwarnings("ignore::lazy.EnsembleSizeWarning")
 @pytest.mark.parametrize("method", ["loco", "permutation"])
-def test_an_ensemble_explains_at_its_members_shared_stages(items, method):
+def test_an_ensemble_explains_at_the_stages_up_to_which_its_members_agree(
+    items, method
+):
     members = [_pipeline(), _pipeline(n_columns=2)]
     model = lazy.LazyEnsembleModel(members, pooling="linear")
     grid = _grid(items)
     raw = _explain(model, items, method, y_grid=grid)
-    for at in ("tab['cutout']", "tab"):
+    for at in ("tab['cutout']", "tab[*]"):
         explanation = _explain(model, items, method, at=at, y_grid=grid)
-        names = explanation.feature_names
-        assert names[0].startswith("histogramstandin__")
-        assert any(name.startswith("histogramstandin_2__") for name in names)
+        # A column of every member is one feature.
+        assert explanation.feature_names == raw.feature_names
         np.testing.assert_allclose(
             explanation.full_values, raw.full_values, rtol=1e-9
         )
+        opened = _explain(
+            model,
+            items,
+            method,
+            at=at,
+            y_grid=grid,
+            expand={"cutout": "embedding"},
+        )
+        assert opened.feature_names[1:5] == CUTOUT
+    with pytest.raises(ValueError, match="tab.n_columns is 4 and 2"):
+        _explain(model, items, method, at="tab", y_grid=grid)
