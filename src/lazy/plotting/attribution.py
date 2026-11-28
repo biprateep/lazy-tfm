@@ -205,6 +205,10 @@ def plot_importance(
     """
     if scale not in _SCALES:
         raise ValueError(f"scale must be one of {_SCALES}: {scale=}")
+    if example is not None:
+        if uncertainty is not None:
+            raise ValueError("example draws one row: pass no uncertainty")
+        explanation = _one_row(explanation, example)
     if ax is not None and fig is not None:
         raise ValueError("pass ax or fig, not both")
     if max_features is not None and (
@@ -268,7 +272,8 @@ def plot_importance(
         kind = "attribution" if signed else "absolute attribution"
         levels = [*frame.attrs["levels"], *(level for _, level in opened)]
         figure.suptitle(
-            f"{label} at {stage}{_level(levels)}: mean {kind}",
+            f"{label} at {stage}{_level(levels)}: "
+            + (f"mean {kind}" if example is None else f"{kind}, row {example}"),
             color=_interp_style.INK,
             x=0.0,
             ha="left",
@@ -292,6 +297,42 @@ def plot_importance(
     caption = _caption(frame.attrs, hidden, any(logs))
     caption += _rows_caption(shapes, signed, uncertainty is not None, example)
     return ImportancePlot(axes[0].figure, tuple(axes), frame, caption, rows)
+
+
+def _one_row(explanation: interp.Explanation, row: int) -> interp.Explanation:
+    """The attributions of one explained row, its column level included.
+
+    Args:
+        explanation: The attributions.
+        row: The position of the explained row.
+
+    Returns:
+        The explanation of that row alone, as one explained row.
+
+    Raises:
+        ValueError: If ``row`` is not an explained row.
+    """
+    n_rows = explanation.values.shape[1]
+    if not (isinstance(row, numbers.Integral) and 0 <= row < n_rows):
+        raise ValueError(f"example must be a row of the {n_rows}: {row=}")
+    keep = slice(row, row + 1)
+
+    def cut(array: typing.Any) -> typing.Any:
+        """The row of an array whose second axis is the rows."""
+        return None if array is None else array[:, keep]
+
+    columns = explanation.columns
+    return dataclasses.replace(
+        explanation,
+        values=explanation.values[:, keep],
+        full_values=cut(explanation.full_values),
+        base_values=cut(explanation.base_values),
+        smoothing_gap=cut(explanation.smoothing_gap),
+        item_values=None
+        if explanation.item_values is None
+        else {name: cut(one) for name, one in explanation.item_values.items()},
+        columns=None if columns is None else _one_row(columns, row),
+    )
 
 
 def _sources(explanation: interp.Explanation) -> tuple[str, ...]:
@@ -377,8 +418,6 @@ def _draw_rows(
         return []
     frame = explanation.importance([one.name for one in chosen], signed=signed)
     sources = np.array(_sources(explanation))
-    names = np.array(explanation.feature_names)
-    metric_of = {one.name: k for k, one in enumerate(explanation.metrics)}
     shapes = []
     for source, level in opened:
         mine = frame.loc[np.array(explanation.feature_names)[sources == source]]
@@ -396,10 +435,6 @@ def _draw_rows(
                             f" of {len(items[source])}: {example=}"
                         )
                     item = np.asarray(items[source][example])
-                    values = explanation.values[
-                        metric_of[one.name], example, np.isin(names, mine.index)
-                    ]
-                    values = values if signed else np.abs(values)
                 _heat(axis, mine.index, values, source, signed, item)
             elif shape == "series":
                 _series(axis, mine.index, values, source, one)
@@ -407,20 +442,20 @@ def _draw_rows(
                 _embedding(axis, values, one)
             else:
                 _components(axis, values, one)
-            if k > 0:
-                axis.set_ylabel("")
+            # The row's label stands on the left of its first panel, as the
+            # top row's feature names do.
+            label = ""
             if k == 0:
                 row = (
                     ""
                     if example is None or shape != "image"
                     else (f", row {example}")
                 )
-                axis.set_title(
-                    f"{source}{row}, by {unit or _UNITS.get(level, level)}",
-                    loc="left",
-                    fontsize="small",
-                    color=_interp_style.INK_SECONDARY,
-                )
+                by = unit or _UNITS.get(level, level)
+                label = f"{source}{row}\nby {by}"
+                if shape == "embedding":
+                    label += "\n(share of total)"
+            axis.set_ylabel(label, color=_interp_style.INK, fontsize="small")
     return shapes
 
 
@@ -518,7 +553,16 @@ def _heat(
     ax.set_yticks([])
     for spine in ax.spines.values():
         spine.set_visible(False)
-    bar = ax.figure.colorbar(image, ax=ax, fraction=0.05, pad=0.02)
+    # In axes coordinates, which an equal aspect fits to the image, so the
+    # bar is exactly as wide as the map.
+    bar = ax.figure.colorbar(
+        image,
+        cax=ax.inset_axes((0.0, -0.08, 1.0, 0.035)),
+        orientation="horizontal",
+    )
+    bar.solids.set_alpha(1.0)
+    bar.set_ticks([-top, 0.0, top] if signed else [0.0, top])
+    bar.ax.xaxis.set_major_formatter(ticker.FormatStrFormatter("%.2g"))
     bar.outline.set_visible(False)
     bar.ax.tick_params(
         labelsize="x-small", length=2, labelcolor=_interp_style.INK_SECONDARY
@@ -617,9 +661,6 @@ def _embedding(
     ax.xaxis.set_major_formatter(ticker.PercentFormatter(1.0, decimals=0))
     ax.yaxis.set_major_formatter(ticker.PercentFormatter(1.0, decimals=0))
     _quiet_columns(ax, f"share of the {len(sizes)} dimensions, largest first")
-    ax.set_ylabel(
-        "share of total", color=_interp_style.INK_SECONDARY, fontsize="small"
-    )
 
 
 def _quiet_columns(ax: mpl_axes.Axes, label: str) -> None:
@@ -918,7 +959,11 @@ def _caption(
     """
     rows = f"the {attrs['n_rows']:,} explained rows"
     kind = "attribution" if attrs["signed"] else "absolute attribution"
-    caption = f"Bars: each feature's mean {kind} over {rows}."
+    caption = (
+        f"Bars: each feature's mean {kind} over {rows}."
+        if attrs["n_rows"] > 1
+        else f"Bars: each feature's {kind} for one explained row."
+    )
     if attrs["uncertainty"] == "bootstrap":
         lower, upper = (f"{100 * one:g}" for one in attrs["interval"])
         caption += (
