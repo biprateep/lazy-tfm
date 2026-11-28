@@ -52,6 +52,24 @@ change the API.
 - `lazy.interp.groups_by_modality(model, X)`: the source columns of each
   modality, `"tabular"` and each encoder's, such as `"image"`, as
   `explain`'s `groups`.
+- `lazy.interp.groups_by_encoder(model, X)`: the source columns of each
+  encoder, the same class with the same parameters, named such as
+  `"text: Pretrained(bge-small-en-v1.5)"`, and `"tabular"`, as `explain`'s
+  `groups`. The members of an ensemble that read a column with different
+  encoders raise an error.
+- `Explanation.draws`: each shuffle's attributions for `"permutation"`, and
+  each antithetic pair's for sampled Shapley values, `n_repeats` or
+  `n_permutations / 2` times the memory of `values`.
+  `importance(uncertainty="method")` now gives a normal interval with the
+  jackknife standard error over the draws, the error of the method's own
+  sampling, and `plot_importance` draws it with a caption that says so.
+  Other methods still raise an error. `importance()` records `"n_draws"`
+  in its `attrs`. No output changes.
+- `patch=` on `plot_importance`: for a gradient method, sums the
+  attributions to an image's pixels in `Explanation.item_values` into
+  patches as it draws, a heat map row per image column. A removal method
+  raises an error, since the patch defines its features: give it to
+  `explain` as `expand={column: ("elements", patch)}`.
 - `Explanation.smoothing_gap`: for a gradient method on a model that ranks
   each query value among the context's values (TabPFN v3.5), each
   statistic of the smoothed model that the values attribute minus the
@@ -369,6 +387,12 @@ change the API.
 
 ### Changed
 
+- `plot_importance` draws its text in matplotlib's sans-serif font at its
+  default sizes, whether or not `plotting.use_style()` set the serif paper
+  fonts, so its figures look the same either way.
+- `groups` that name a source column at the output of an adaptive reducer,
+  whose columns mix every source, raise an error that says no column there
+  belongs to one source, and to group at the input or the encodings.
 - `exact=` on `lazy.interp.explain`, for `"shapley"` and `"loco"`, and
   `Explanation.exact`, which records it and which the caption of
   `plot_importance` states. `exact=False`, the new default on a

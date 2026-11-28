@@ -55,9 +55,17 @@ rows, so its signed importance can be near zero for a feature that moves each
 row's prediction a lot. `uncertainty="bootstrap"` adds the columns
 `<metric>_lower` and `<metric>_upper`, the 16% and 84% quantiles (`interval`)
 of the importance over `n_resamples` resamples of the explained rows, drawn
-with `seed`. `uncertainty="method"` asks for the error that the method itself
-estimates; no method keeps one yet, so it raises an error. The table's
-`attrs` record the metrics, the sign and the source of the interval.
+with `seed`. `uncertainty="method"` gives the error of the method's own
+sampling, the rows fixed: `"permutation"` keeps each of its `n_repeats`
+shuffles, and sampled Shapley values each antithetic pair of permutations, in
+`explanation.draws`. The interval is normal around the importance, with the
+jackknife standard error over the draws, $\sqrt{(D-1)/D \sum_d
+(\hat\imath_{-d} - \bar\imath)^2}$ for $D$ draws, where $\hat\imath_{-d}$
+is the importance without draw $d$ and $\bar\imath$ their mean. For a
+signed importance this is the standard deviation of the draws' row means over
+$\sqrt{D}$, the error of their mean. Exact Shapley values, leave one out and the gradient methods have
+no randomness of their own, so they raise an error. The table's `attrs`
+record the metrics, the sign and the source of the interval.
 
 `explanation.plot()` draws the same numbers as horizontal bars, one panel per
 metric, with the features in one order across the panels: by default the
@@ -519,7 +527,15 @@ column level; below it, each opened column gets a row: a heat map of an
 image's pixels or patches, bars along a series, bars by reduced column, or
 an embedding's 20 largest dimensions with the share of the column's total
 that the top `k` carry. `items={"poster": images}` lays the mean image, in
-grey, under its heat map.
+grey, under its heat map. For a gradient method, `patch=8` sums the
+attributions to each image's pixels (`Explanation.item_values`) into patches
+of 8 by 8 pixels as it draws, and draws a row per image column. A removal
+method raises an error for `patch`: removing a patch is not removing its
+pixels one by one, so the patch goes to `explain` as
+`expand={"poster": ("elements", 8)}`.
+
+The figures draw their text in matplotlib's sans-serif font, whether or not
+{func}`lazy.plotting.use_style` has set the serif fonts of the paper style.
 
 ## Groups of features
 
@@ -543,6 +559,16 @@ groups = interp.groups_by_modality(model, X_test)
 # {'tabular': ['year', 'runtime'], 'image': ['poster'], 'text': ['tagline']}
 interp.explain(model, X_test, y_test, X_train, y_train, groups=groups)
 ```
+
+{func}`lazy.interp.groups_by_encoder` gives a group per encoder instead:
+the columns that one encoder reads, the same class with the same parameters,
+named by its modality, class and the parameters that set what it computes,
+such as `"text: Pretrained(bge-small-en-v1.5)"`. The members of an ensemble
+must read each column with the same encoder, or it raises an error.
+
+At the output of an adaptive reducer, whose columns mix every source, no
+column belongs to one source column, so a group of source columns raises an
+error there: group at the input or at `"tabularizer[*]"`.
 
 Groups also lower the cost, which depends on the number of features and not
 of columns. The gradient methods take the gradient of every column at once,

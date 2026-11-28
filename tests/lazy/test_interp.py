@@ -13,6 +13,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import special
 from sklearn import base as sklearn_base
 from sklearn import decomposition
 from sklearn import dummy
@@ -23,6 +24,7 @@ import standins
 import lazy
 from lazy import _paths
 from lazy import interp
+from lazy import plotting
 from lazy.plotting import _interp_style
 
 
@@ -72,11 +74,15 @@ def test_exact_shapley_values_are_the_mean_gain_over_every_order():
 
 def test_antithetic_pairs_are_exact_when_features_interact_in_pairs():
     value_function, table = _game(5, seed=1, pairwise_only=True)
-    values, full, empty = interp._sampled_shapley(
+    values, full, empty, draws = interp._sampled_shapley(
         value_function, 5, 4, np.random.default_rng(0)
     )
+    expected = _shapley_by_definition(table, 5)
+    np.testing.assert_allclose(values, expected, atol=1e-12)
+    # Each pair alone is exact, so a draw that splits a pair is not.
+    assert draws.shape == (*expected.shape, 2)
     np.testing.assert_allclose(
-        values, _shapley_by_definition(table, 5), atol=1e-12
+        draws, np.broadcast_to(expected[..., None], draws.shape), atol=1e-12
     )
     np.testing.assert_array_equal(full, table[-1])
     np.testing.assert_array_equal(empty, table[0])
@@ -329,9 +335,41 @@ def test_the_bootstrap_interval_has_the_width_of_the_standard_error():
     np.testing.assert_allclose(width, 2 * error, rtol=0.1)
 
 
-def test_no_method_keeps_an_error_of_its_own():
+def test_exact_values_have_no_error_of_the_methods_own():
     with pytest.raises(ValueError, match="'shapley' keeps none"):
         _explanation().importance(uncertainty="method")
+
+
+@pytest.mark.parametrize("signed", [True, False])
+def test_the_method_interval_is_the_jackknife_over_the_shuffles(
+    data, model, signed
+):
+    X_context, y_context, X, y = data
+    model.fit(X_context, y_context)
+    explanation = interp.explain(model, X, y, method="permutation", n_repeats=4)
+    draws = explanation.draws
+    assert draws.shape == (*explanation.values.shape, 4)
+    np.testing.assert_allclose(draws.mean(axis=-1), explanation.values)
+    importance = explanation.importance(
+        signed=signed, uncertainty="method", interval=(0.16, 0.84)
+    )
+    # Each shuffle left out in turn, by its definition.
+    left_out = [np.delete(draws, r, axis=-1).mean(axis=-1) for r in range(4)]
+    if not signed:
+        left_out = [np.abs(one) for one in left_out]
+    estimates = np.stack([one.mean(axis=1) for one in left_out])
+    error = np.sqrt(3 / 4 * ((estimates - estimates.mean(0)) ** 2).sum(0))
+    centre = importance["cde_loss"].to_numpy()
+    np.testing.assert_allclose(
+        importance["cde_loss_upper"] - centre, special.ndtri(0.84) * error[0]
+    )
+    np.testing.assert_allclose(
+        centre - importance["cde_loss_lower"], special.ndtri(0.84) * error[0]
+    )
+    assert importance.attrs["n_draws"] == 4
+    one = interp.explain(model, X, y, method="permutation", n_repeats=1)
+    with pytest.raises(ValueError, match="keeps 1"):
+        one.importance(uncertainty="method")
 
 
 @pytest.mark.parametrize(
@@ -414,6 +452,47 @@ def test_plot_draws_into_given_axes():
     figure = plt.figure()
     plt.close(figure)
     assert _explanation().plot("crps", fig=figure).figure is figure
+
+
+def test_plot_sums_a_gradients_pixels_into_the_patches_asked_for():
+    pixels = np.random.default_rng(0).normal(size=(1, 3, 4, 6, 2))
+    explanation = interp.Explanation(
+        "gradient",
+        interp._check_metric("crps"),
+        ("poster",),
+        pixels.sum(axis=(2, 3, 4))[..., None],
+        np.zeros((1, 3)),
+        None,
+        item_values={"poster": pixels},
+    )
+    drawn = explanation.plot(patch=(2, 3))
+    plt.close(drawn.figure)
+    shown = drawn.rows["poster"][0].images[0].get_array()
+    # Each row's sum over a patch's pixels and channels, then their mean.
+    expected = pixels[0].reshape(3, 2, 2, 2, 3, 2).sum(axis=(2, 4, 5))
+    np.testing.assert_allclose(shown, expected.mean(axis=0))
+    with pytest.raises(ValueError, match="explain.expand="):
+        dataclasses.replace(explanation, method="permutation").plot(patch=2)
+    with pytest.raises(ValueError, match="item_values hold none"):
+        dataclasses.replace(explanation, item_values=None).plot(patch=2)
+
+
+def test_plot_draws_its_own_fonts_whatever_the_style():
+    names = []
+    for styled in (False, True):
+        with plt.rc_context():
+            if styled:
+                plotting.use_style()
+            drawn = _explanation().plot()
+            drawn.figure.canvas.draw()
+            plt.close(drawn.figure)
+        texts = [
+            drawn.figure._suptitle,
+            *drawn.axes[0].get_yticklabels(),
+            *drawn.axes[0].get_xticklabels(),
+        ]
+        names.append({text.get_fontname() for text in texts})
+    assert names[0] == names[1] == {"DejaVu Sans"}
 
 
 @pytest.mark.parametrize(

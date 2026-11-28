@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""Colours and mark styles of the figures of :mod:`lazy.plotting.attribution`.
+"""Colours, fonts and mark styles of :mod:`lazy.plotting.attribution`.
 
-The figures keep the house fonts and journal geometry of
-:mod:`lazy.plotting.style`, and take their colours from here rather than
-from the property cycle, so a colour names the same thing in every figure.
+The figures keep the journal geometry of :mod:`lazy.plotting.style`, draw
+their text with the fonts of :data:`RC_PARAMS`, whether or not
+:func:`lazy.plotting.use_style` set the serif paper fonts, and take their
+colours from here rather than from the property cycle, so a colour names
+the same thing in every figure.
 Each colour does one job:
 
 - Categorical: eight hues in a fixed order, anchored on the University of
@@ -23,7 +25,11 @@ Each colour does one job:
 
 from __future__ import annotations
 
+from typing import Any
+
+import matplotlib as mpl
 from matplotlib import colors
+from matplotlib import typing as mpl_typing
 
 __all__ = [
     "BASELINE",
@@ -35,8 +41,34 @@ __all__ = [
     "INK_SECONDARY",
     "METRIC_COLORS",
     "MODALITY_COLORS",
+    "RC_PARAMS",
     "SEQUENTIAL",
 ]
+
+RC_PARAMS: dict[mpl_typing.RcKeyType, Any] = {
+    **{
+        key: mpl.rcParamsDefault[key]
+        for key in (
+            "font.size",
+            "axes.titlesize",
+            "axes.labelsize",
+            "xtick.labelsize",
+            "ytick.labelsize",
+            "figure.titlesize",
+            "mathtext.fontset",
+        )
+    },
+    "font.family": "sans-serif",
+    "font.sans-serif": [
+        "Inter",
+        "Helvetica Neue",
+        "Arial",
+        *mpl.rcParamsDefault["font.sans-serif"],
+    ],
+}
+"""The fonts of the figures: a sans-serif family, Inter where it is
+installed, then Helvetica Neue, Arial and matplotlib's own (DejaVu Sans),
+at matplotlib's default sizes."""
 
 CATEGORICAL = (
     "#3860ac",  # Blue, the logo's hue at a lightness that reads as a mark.

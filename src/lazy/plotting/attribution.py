@@ -29,6 +29,7 @@ import numbers
 import re
 import typing
 
+import matplotlib as mpl
 from matplotlib import axes as mpl_axes
 from matplotlib import colors
 from matplotlib import figure as mpl_figure
@@ -38,6 +39,7 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
+from lazy import _granularity
 from lazy.plotting import _interp_style
 from lazy.plotting import style
 
@@ -46,6 +48,7 @@ if typing.TYPE_CHECKING:
 
 __all__ = ["ImportancePlot", "plot_importance"]
 
+_GRADIENT_METHODS = ("gradient", "integrated_gradients")
 _METHOD_LABELS = {
     "shapley": "Shapley values",
     "loco": "Leave one covariate out",
@@ -103,6 +106,7 @@ class ImportancePlot:
     )
 
 
+@mpl.rc_context(_interp_style.RC_PARAMS)
 def plot_importance(
     explanation: interp.Explanation,
     metric: str | Sequence[str] | None = None,
@@ -119,6 +123,7 @@ def plot_importance(
     scale: str = "auto",
     items: Mapping[str, Sequence[npt.ArrayLike]] | None = None,
     example: int | None = None,
+    patch: int | tuple[int, int] | None = None,
     ax: mpl_axes.Axes | Sequence[mpl_axes.Axes] | None = None,
     fig: mpl_figure.Figure | None = None,
 ) -> ImportancePlot:
@@ -149,8 +154,16 @@ def plot_importance(
       importance that its largest dimensions carry, against the share of
       the dimensions, beside the diagonal of an even spread.
 
+    For a gradient method, ``patch`` sums the attributions to each pixel
+    of an image column, its ``item_values``, into patches as it draws:
+    each image column then gets a row of heat maps on the grid of the
+    patches, opened by ``expand`` or not. A removal method has no such
+    sums, since removing a patch is not removing its pixels one by one.
+
     Error bars, ``order``, ``max_features`` and ``hide_zeros`` apply to the
-    top row only. With ``ax``, only the top row is drawn.
+    top row only. With ``ax``, only the top row is drawn. The text takes
+    the fonts of the attribution figures, matplotlib's sans-serif, whether
+    or not :func:`lazy.plotting.use_style` set the paper fonts.
 
     Args:
         explanation: The attributions to draw.
@@ -163,7 +176,7 @@ def plot_importance(
             takes it.
         n_resamples: The bootstrap's resamples.
         seed: The seed of the bootstrap's resamples.
-        interval: The quantiles of the bootstrap's interval.
+        interval: The quantiles of the interval.
         order: The features to draw, from the top bar down, each once; by
             default every feature, by the absolute importance of the first
             metric, the largest on top.
@@ -191,6 +204,9 @@ def plot_importance(
         example: The position of an explained row, whose own attributions
             the heat maps then draw over its own item from ``items``,
             instead of the mean over the rows; ``None`` for the mean.
+        patch: For a gradient method, the patch of an image's pixels, in
+            rows and columns, that its heat maps draw: an integer for a
+            square, or a pair; ``None`` for the features of ``expand``.
         ax: The axes to draw into: one axes for one metric, or one per
             metric; new axes if ``None``. Only the top row is drawn.
         fig: The figure to lay the panels out in, if ``ax`` is ``None``; a
@@ -203,12 +219,16 @@ def plot_importance(
         ValueError: If ``metric`` names no metric of the explanation, if
             ``scale`` is not one of the scales, if ``example`` is not a
             row of ``items``, or its item does not fit its column's
-            pixels, or with
-            ``uncertainty="method"`` for a method that keeps no error of
-            its own.
+            pixels, with ``uncertainty="method"`` for a method that keeps
+            no error of its own, or with ``patch`` for a method other than
+            a gradient method, an explanation with no image in its
+            ``item_values``, or ``ax``.
     """
     if scale not in _SCALES:
         raise ValueError(f"scale must be one of {_SCALES}: {scale=}")
+    sizes = _check_patch(explanation, patch)
+    if sizes is not None and ax is not None:
+        raise ValueError("patch draws rows that ax leaves out: pass no ax")
     if example is not None:
         if uncertainty is not None:
             raise ValueError("example draws one row: pass no uncertainty")
@@ -244,6 +264,20 @@ def plot_importance(
     hidden = (len(order) - len(kept), len(kept) - len(shown))
     frame = frame.loc[shown]
     opened = [] if axes else _opened(explanation, top, order)
+    patches = (
+        {}
+        if sizes is None
+        else _patches(explanation, sizes, chosen, signed=signed)
+    )
+    if patches:
+        rank = {name: k for k, name in enumerate(order)}
+        opened = sorted(
+            [
+                *((source, "patch") for source in patches),
+                *(one for one in opened if one[0] not in patches),
+            ],
+            key=lambda one: rank.get(one[0], len(rank)),
+        )
     most = {
         source: (
             max_expanded.get(source, max_features)
@@ -259,7 +293,14 @@ def plot_importance(
         figure = fig or _figure(len(chosen), len(frame))
         panel = figure.get_figwidth() / len(chosen)
         heights = [
-            _row_height(explanation, source, level, panel, most[source])
+            _row_height(
+                explanation,
+                source,
+                level,
+                panel,
+                most[source],
+                None if source not in patches else list(patches[source].index),
+            )
             for source, level in opened
         ]
         top_height = figure.get_figheight()
@@ -311,6 +352,7 @@ def plot_importance(
         items=items or {},
         example=example,
         most=most,
+        patches=patches,
     )
     caption = _caption(frame.attrs, hidden, any(logs))
     caption += _rows_caption(shapes, signed, uncertainty is not None, example)
@@ -346,11 +388,108 @@ def _one_row(explanation: interp.Explanation, row: int) -> interp.Explanation:
         full_values=cut(explanation.full_values),
         base_values=cut(explanation.base_values),
         smoothing_gap=cut(explanation.smoothing_gap),
+        draws=cut(explanation.draws),
         item_values=None
         if explanation.item_values is None
         else {name: cut(one) for name, one in explanation.item_values.items()},
         columns=None if columns is None else _one_row(columns, row),
     )
+
+
+def _check_patch(
+    explanation: interp.Explanation, patch: int | tuple[int, int] | None
+) -> tuple[int, int] | None:
+    """``patch`` of :func:`plot_importance`, checked.
+
+    Args:
+        explanation: The attributions.
+        patch: ``None``, a positive integer or a pair of them.
+
+    Returns:
+        The patch's rows and columns, or ``None``.
+
+    Raises:
+        ValueError: If ``patch`` is not ``None``, a positive integer or a
+            pair of them, or the explanation is not of a gradient method
+            or holds no image in its ``item_values``.
+    """
+    if patch is None:
+        return None
+    sizes = (patch, patch) if isinstance(patch, numbers.Integral) else patch
+    if not (
+        isinstance(sizes, tuple)
+        and len(sizes) == 2
+        and all(
+            isinstance(one, numbers.Integral)
+            and not isinstance(one, bool)
+            and one > 0
+            for one in sizes
+        )
+    ):
+        raise ValueError(
+            f"patch must be a positive integer or a pair of them: {patch=}"
+        )
+    if explanation.method not in _GRADIENT_METHODS:
+        raise ValueError(
+            f"patch sums a gradient method's attributions to pixels; for"
+            f" {explanation.method!r}, the patch defines the features, which"
+            " are removed whole, so give it to explain(expand={column:"
+            " ('elements', patch)})"
+        )
+    if not any(
+        one.ndim >= 4 for one in (explanation.item_values or {}).values()
+    ):
+        raise ValueError(
+            "patch needs the attributions to an image's pixels, and this"
+            " explanation's item_values hold none"
+        )
+    return int(sizes[0]), int(sizes[1])
+
+
+def _patches(
+    explanation: interp.Explanation,
+    sizes: tuple[int, int],
+    chosen: Sequence[interp.Metric],
+    *,
+    signed: bool,
+) -> dict[str, pd.DataFrame]:
+    """The importances of the patches of each image of ``item_values``.
+
+    A row's attribution to a patch is the sum over its pixels and
+    channels; a patch's importance is its mean over the rows, or that of
+    its absolute value.
+
+    Args:
+        explanation: The attributions of a gradient method.
+        sizes: The patch's rows and columns.
+        chosen: The metrics, one per panel.
+        signed: Whether the importances are signed.
+
+    Returns:
+        For each column of items with two or more axes, such as images,
+        a table with a row per patch, named ``<column>[0:8, 0:8]``, and a
+        column of importances per metric.
+    """
+    names = [one.name for one in explanation.metrics]
+    found = {}
+    for source, held in (explanation.item_values or {}).items():
+        if held.ndim < 4:
+            continue
+        n_rows = held.shape[1]
+        patch_names, patch_of = _granularity.element_features(
+            source, held.shape[2:], sizes
+        )
+        n_patches = len(patch_names)
+        index = (np.arange(n_rows)[:, None] * n_patches + patch_of).ravel()
+        columns = {}
+        for one in chosen:
+            flat = held[names.index(one.name)].reshape(n_rows, -1)
+            sums = np.bincount(
+                index, weights=flat.ravel(), minlength=n_rows * n_patches
+            ).reshape(n_rows, n_patches)
+            columns[one.name] = (sums if signed else np.abs(sums)).mean(axis=0)
+        found[source] = pd.DataFrame(columns, index=patch_names)
+    return found
 
 
 def _sources(explanation: interp.Explanation) -> tuple[str, ...]:
@@ -413,6 +552,7 @@ def _draw_rows(
     items: Mapping[str, Sequence[npt.ArrayLike]],
     example: int | None,
     most: Mapping[str, int | None],
+    patches: Mapping[str, pd.DataFrame],
 ) -> list[str]:
     """Draws each opened column's features, a row a column.
 
@@ -426,6 +566,8 @@ def _draw_rows(
         example: ``example`` of :func:`plot_importance`.
         most: The most features to draw of each opened column; ``None``
             for all.
+        patches: The importances of the patches of the columns that
+            ``patch`` sums, which their rows draw.
 
     Returns:
         What each row draws: ``"image"``, ``"series"``, ``"embedding"`` or
@@ -441,8 +583,15 @@ def _draw_rows(
     sources = np.array(_sources(explanation))
     shapes = []
     for source, level in opened:
-        mine = frame.loc[np.array(explanation.feature_names)[sources == source]]
-        shape = _shape(level, mine.index, source)
+        mine = (
+            patches[source]
+            if source in patches
+            else frame.loc[
+                np.array(explanation.feature_names)[sources == source]
+            ]
+        )
+        names = list(mine.index)
+        shape = _shape(level, names, source)
         shapes.append(shape)
         unit = "pixel" if shape == "image" and level == "element" else None
         # One order of an embedding's dimensions, or a reduction's
@@ -462,9 +611,9 @@ def _draw_rows(
                             f" of {len(items[source])}: {example=}"
                         )
                     item = np.asarray(items[source][example])
-                _heat(axis, mine.index, values, source, signed, item)
+                _heat(axis, names, values, source, signed, item)
             elif shape == "series":
-                _series(axis, mine.index, values, source, one)
+                _series(axis, names, values, source, one)
             else:
                 prefix = "dim" if shape == "embedding" else "pc"
                 _ranked(
@@ -818,6 +967,7 @@ def _row_height(
     level: str,
     panel: float,
     most: int | None,
+    names: Sequence[str] | None = None,
 ) -> float:
     """The height of an opened column's row, in inches.
 
@@ -831,17 +981,20 @@ def _row_height(
         level: Its features' level.
         panel: The width of a panel, in inches.
         most: The most of its features to draw; ``None`` for all.
+        names: Its features' names; ``None`` for those of the
+            explanation.
 
     Returns:
         The height.
     """
-    names = [
-        name
-        for name, one in zip(
-            explanation.feature_names, _sources(explanation), strict=True
-        )
-        if one == source
-    ]
+    if names is None:
+        names = [
+            name
+            for name, one in zip(
+                explanation.feature_names, _sources(explanation), strict=True
+            )
+            if one == source
+        ]
     shape = _shape(level, names, source)
     if shape in ("embedding", "component"):
         return 0.7 + 0.2 * min(len(names), most or len(names))
@@ -878,7 +1031,7 @@ def _bars(
     error = None
     if frame.attrs["uncertainty"] is not None:
         bounds = frame[[f"{metric.name}_lower", f"{metric.name}_upper"]]
-        # A percentile interval need not hold its point; draw it from the
+        # A bootstrap interval need not hold its point; draw it from the
         # point outwards then, rather than fail on a negative length.
         error = np.abs(bounds.to_numpy().T - values)
     ax.barh(
@@ -1012,6 +1165,19 @@ def _caption(
         caption += (
             f" Error bars: the {lower}–{upper}% bootstrap interval over "
             f"{rows}, {attrs['n_resamples']:,} resamples."
+        )
+    elif attrs["uncertainty"] == "method":
+        lower, upper = (f"{100 * one:g}" for one in attrs["interval"])
+        draws = (
+            "shuffles"
+            if attrs["method"] == "permutation"
+            else "antithetic pairs of permutations"
+        )
+        caption += (
+            f" Error bars: the {lower}–{upper}% normal interval of the"
+            f" method's own sampling error, the rows fixed, from the"
+            f" jackknife standard error over its {attrs['n_draws']:,}"
+            f" {draws}."
         )
     exact = attrs.get("exact")
     if exact is not None:
