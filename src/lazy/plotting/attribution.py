@@ -66,8 +66,6 @@ _ROW_HEIGHT = 1.7
 # The bounds, in inches, of the height of a row of image heat maps, which
 # otherwise follows the image's aspect ratio.
 _IMAGE_HEIGHT = (1.7, 3.6)
-# The embedding dimensions that a row draws, those of largest importance.
-_TOP_DIMENSIONS = 10
 # The levels of features drawn in their native form, and what a row of each
 # is "by".
 _UNITS = {
@@ -116,6 +114,7 @@ def plot_importance(
     interval: tuple[float, float] = (0.16, 0.84),
     order: Sequence[str] | None = None,
     max_features: int | None = 15,
+    max_expanded: int | Mapping[str, int | None] | None = None,
     hide_zeros: bool = True,
     scale: str = "auto",
     items: Mapping[str, Sequence[npt.ArrayLike]] | None = None,
@@ -170,6 +169,12 @@ def plot_importance(
             metric, the largest on top.
         max_features: The most features to draw, the first of ``order``;
             ``None`` for all. The caption counts those left out.
+        max_expanded: The most features of an expanded column's row to
+            draw: the dimensions of largest importance of an embedding, or
+            the first components of a reduction. An integer for every
+            row, or a column's name -> its own, the others taking
+            ``max_features``; ``None`` for ``max_features`` in every row.
+            Image rows draw every patch.
         hide_zeros: Whether to leave out the features whose importance,
             and interval, is exactly zero in every metric drawn, such as a
             constant column; the caption counts them.
@@ -210,14 +215,12 @@ def plot_importance(
         explanation = _one_row(explanation, example)
     if ax is not None and fig is not None:
         raise ValueError("pass ax or fig, not both")
-    if max_features is not None and (
-        not isinstance(max_features, numbers.Integral)
-        or isinstance(max_features, bool)
-        or max_features < 1
-    ):
-        raise ValueError(
-            f"max_features must be a positive integer: {max_features=}"
-        )
+    _check_most("max_features", max_features)
+    if isinstance(max_expanded, Mapping):
+        for name, most in max_expanded.items():
+            _check_most(f"max_expanded[{name!r}]", most)
+    else:
+        _check_most("max_expanded", max_expanded)
     top = explanation if explanation.columns is None else explanation.columns
     _check_order(order, top.feature_names)
     frame = top.importance(
@@ -241,12 +244,22 @@ def plot_importance(
     hidden = (len(order) - len(kept), len(kept) - len(shown))
     frame = frame.loc[shown]
     opened = [] if axes else _opened(explanation, top, order)
+    most = {
+        source: (
+            max_expanded.get(source, max_features)
+            if isinstance(max_expanded, Mapping)
+            else max_features
+            if max_expanded is None
+            else max_expanded
+        )
+        for source, _ in opened
+    }
     rows: dict[str, tuple[mpl_axes.Axes, ...]] = {}
     if not axes:
         figure = fig or _figure(len(chosen), len(frame))
         panel = figure.get_figwidth() / len(chosen)
         heights = [
-            _row_height(explanation, source, level, panel)
+            _row_height(explanation, source, level, panel, most[source])
             for source, level in opened
         ]
         top_height = figure.get_figheight()
@@ -292,6 +305,7 @@ def plot_importance(
         signed=signed,
         items=items or {},
         example=example,
+        most=most,
     )
     caption = _caption(frame.attrs, hidden, any(logs))
     caption += _rows_caption(shapes, signed, uncertainty is not None, example)
@@ -393,6 +407,7 @@ def _draw_rows(
     signed: bool,
     items: Mapping[str, Sequence[npt.ArrayLike]],
     example: int | None,
+    most: Mapping[str, int | None],
 ) -> list[str]:
     """Draws each opened column's features, a row a column.
 
@@ -404,6 +419,8 @@ def _draw_rows(
         signed: ``signed`` of :func:`plot_importance`.
         items: ``items`` of :func:`plot_importance`.
         example: ``example`` of :func:`plot_importance`.
+        most: The most features to draw of each opened column; ``None``
+            for all.
 
     Returns:
         What each row draws: ``"image"``, ``"series"``, ``"embedding"`` or
@@ -443,9 +460,10 @@ def _draw_rows(
             elif shape == "series":
                 _series(axis, mine.index, values, source, one)
             elif shape == "embedding":
-                _embedding(axis, values, ranked, one, labelled=k == 0)
+                top = ranked[: most[source]]
+                _embedding(axis, values, top, one, labelled=k == 0)
             else:
-                _components(axis, values, one)
+                _components(axis, values[: most[source]], one)
             # The row's label stands on the left of its first panel, as the
             # top row's feature names do.
             label = ""
@@ -625,15 +643,15 @@ def _components(
 def _embedding(
     ax: mpl_axes.Axes,
     values: npt.NDArray[np.float64],
-    ranked: npt.NDArray[np.intp],
+    top: npt.NDArray[np.intp],
     metric: interp.Metric,
     *,
     labelled: bool,
 ) -> None:
     """Draws an embedding's dimensions of largest importance as bars.
 
-    Like the top row: horizontal bars of the first :data:`_TOP_DIMENSIONS`
-    of ``ranked``, the first on top, each labelled by its index in the
+    Like the top row: horizontal bars of the dimensions of ``top``, the
+    first on top, each labelled by its index in the
     embedding. A note gives the share of the total absolute importance
     that they carry.
 
@@ -641,12 +659,10 @@ def _embedding(
         ax: The axes to draw into.
         values: The importances of the embedding's columns, in order, shape
             (n_dimensions,).
-        ranked: The dimensions in the order to draw them, shape
-            (n_dimensions,).
+        top: The dimensions to draw, in order, shape (k,).
         metric: The metric of this panel.
         labelled: Whether to label the dimensions, on the first panel.
     """
-    top = ranked[:_TOP_DIMENSIONS]
     positions = np.arange(len(top))[::-1]
     ax.barh(
         positions,
@@ -715,6 +731,24 @@ def _level(levels: Sequence[str]) -> str:
     if len(distinct) == 1:
         return f", by {distinct[0]}"
     return f", by {', '.join(distinct[:-1])} and {distinct[-1]}"
+
+
+def _check_most(name: str, most: typing.Any) -> None:
+    """Checks a most number of features to draw.
+
+    Args:
+        name: The argument, for the error.
+        most: Its value.
+
+    Raises:
+        ValueError: If ``most`` is neither ``None`` nor a positive integer.
+    """
+    if most is not None and (
+        not isinstance(most, numbers.Integral)
+        or isinstance(most, bool)
+        or most < 1
+    ):
+        raise ValueError(f"{name} must be a positive integer: {most=}")
 
 
 def _check_order(order: Sequence[str] | None, features: Sequence[str]) -> None:
@@ -788,19 +822,24 @@ def _figure(n_panels: int, n_features: int) -> mpl_figure.Figure:
 
 
 def _row_height(
-    explanation: interp.Explanation, source: str, level: str, panel: float
+    explanation: interp.Explanation,
+    source: str,
+    level: str,
+    panel: float,
+    most: int | None,
 ) -> float:
     """The height of an opened column's row, in inches.
 
     A row of image heat maps is as tall as the image's aspect ratio makes a
-    panel, within :data:`_IMAGE_HEIGHT`; any other row is
-    :data:`_ROW_HEIGHT`.
+    panel, within :data:`_IMAGE_HEIGHT`; a row of an embedding's bars, as
+    tall as the top row's bars; any other row is :data:`_ROW_HEIGHT`.
 
     Args:
         explanation: The attributions, at the granularity of ``expand``.
         source: The opened column.
         level: Its features' level.
         panel: The width of a panel, in inches.
+        most: The most of its features to draw; ``None`` for all.
 
     Returns:
         The height.
@@ -814,7 +853,7 @@ def _row_height(
     ]
     shape = _shape(level, names, source)
     if shape == "embedding":
-        return 0.7 + 0.2 * min(len(names), _TOP_DIMENSIONS)
+        return 0.7 + 0.2 * min(len(names), most or len(names))
     if shape != "image":
         return _ROW_HEIGHT
     bounds = [_bounds(name, source) for name in names]
@@ -1042,11 +1081,11 @@ def _rows_caption(
         ),
         "component": (
             f" Bars by component: an expanded column's {kind} over its"
-            " reduced columns, in the Tabularizer's order."
+            " leading reduced columns, in the Tabularizer's order."
         ),
         "embedding": (
-            f" Bars by dimension: an embedding's {_TOP_DIMENSIONS} dimensions"
-            f" of largest {kind} in size by the first metric, in one order;"
+            f" Bars by dimension: an embedding's dimensions of largest"
+            f" {kind} in size by the first metric, in one order;"
             " each axis gives the share of the total they carry."
         ),
     }
