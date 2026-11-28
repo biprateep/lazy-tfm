@@ -6,6 +6,7 @@ import fakes
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn import base as sklearn_base
 from sklearn import compose
 from sklearn import preprocessing
 import standins
@@ -266,12 +267,9 @@ def test_an_ensembles_gradients_are_those_of_its_pooled_density(
     assert explanation.feature_names == ("a", "b", "c")
     # The pass pools as predict does: its metrics, unsmoothed, are
     # predict's.
-    X_context, y_context, X, y = numbers
-    grid = lazy.base.default_grid(
-        min(y.min(), y_context.min()), max(y.max(), y_context.max())
-    )
+    _, _, X, y = numbers
     expected = interp._metric_values(
-        model, X, y, True, grid, explanation.metrics
+        model, X, y, True, model.grid_, explanation.metrics
     )
     np.testing.assert_allclose(
         explanation.full_values - explanation.smoothing_gap,
@@ -659,10 +657,58 @@ def test_the_trained_reducers_embedding_taken_as_one_feature_is_the_column(
     )
     options = {"method": method, "y_grid": grid}
     if method == "loco":
+        # The whole model refits at the input, as at the embedding.
         options |= {"X_context": X_context, "y_context": y_context}
+        options["exact"] = True
     raw = interp.explain(model, X, y, **options)
     embedded = interp.explain(
         model, X, y, at="tabularizer['cutout']", **options
     )
     np.testing.assert_allclose(embedded.values, raw.values, atol=1e-9)
     np.testing.assert_allclose(embedded.full_values, raw.full_values)
+
+
+@pytest.mark.parametrize("reducer", ["pca", "mlp"])
+def test_a_frozen_shapley_run_never_fits_the_tabularizer(
+    backend, images, monkeypatch, reducer
+):
+    X_context, y_context, X, y = images
+    if reducer == "mlp":
+        reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
+    model = _tabularized(backend, n_columns=2, reducer=reducer)
+    model.fit(X_context, y_context)
+    network = model[0].network_
+    fits = []
+    for name in ("fit", "fit_transform", "_fit_through"):
+        monkeypatch.setattr(
+            lazy.Tabularizer, name, lambda *args, _name=name: fits.append(_name)
+        )
+    explanation = _explain(model, images, method="shapley")
+    assert explanation.exact is False
+    assert not fits
+    assert model[0].network_ is network
+
+
+def test_a_mixing_reducers_absent_column_goes_in_as_missing_items(
+    backend, images
+):
+    X_context, y_context, X, y = images
+    reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
+    model = _tabularized(backend, n_columns=2, reducer=reducer)
+    model.fit(X_context, y_context)
+    explanation = _explain(model, images, method="loco")
+    assert explanation.feature_names == ("number", "cutout")
+    tab = model[0]
+
+    def without_items(table):
+        return tab.transform(table.assign(cutout=[None] * len(table)))
+
+    clone = sklearn_base.clone(model[-1]).fit(
+        without_items(X_context), y_context
+    )
+    expected = interp._metric_values(
+        clone, without_items(X), y, True, model[-1].grid_, explanation.metrics
+    )
+    np.testing.assert_allclose(
+        explanation.values[..., 1], explanation.full_values - expected
+    )

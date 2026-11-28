@@ -43,8 +43,8 @@ explanation = interp.explain(
 The scores come from the registry of {mod}`lazy.metrics`, which `score` and
 `evaluate` use too, and are negated, so that a positive attribution means that
 the feature improves the prediction. Each score is computed on one grid for
-every feature set, which `y_grid` sets ({doc}`distributions` defines the
-scores). The mean has no direction: a positive attribution raises the
+every feature set: the fitted model's grid by default, or `y_grid`
+({doc}`distributions` defines the scores). The mean has no direction: a positive attribution raises the
 prediction. `explanation.metrics` records each metric's name, units and whether
 it has a direction.
 
@@ -93,6 +93,19 @@ not: each model handles a missing value in its own way (see
 For the empty set there is no column to fit on, so the model is fitted on one
 column of standard normal noise. Its prediction is then the model's estimate
 of the distribution of the target with no feature.
+
+A {class}`~lazy.pipeline.LazyPipeline` can hold steps that learn from the
+context, such as the reduction of a `Tabularizer`, which `reducer="mlp"`
+trains through the model. By default (`exact=False`), Shapley values and
+`"loco"` keep the pipeline's fitted steps and refit only the model at its
+end, on the steps' output, so nothing trains per feature set. A feature's
+columns there are dropped where each comes from one source column, as a
+scaler's or a principal component of one embedding does. A column of items
+that an adaptive reducer reads goes in as missing items instead, in the
+context and the queries, since each reduced column mixes every embedding.
+The pipeline must then be fitted on `X_context`. `exact=True` fits a clone of
+the whole pipeline on the columns that remain, which retrains every step for
+every feature set; `explanation.exact` records the mode.
 
 ## The methods
 

@@ -79,11 +79,16 @@ def _grid(items):
 
 
 def _explain(model, items, method, **options):
-    """``method`` on ``items``; permutation fits ``model`` first."""
+    """``method`` on ``items``; permutation fits ``model`` first.
+
+    The removal methods refit the whole, unfitted model.
+    """
     X_context, y_context, X, y = items
     if method == "permutation":
         model = sklearn_base.clone(model).fit(X_context, y_context)
         return interp.explain(model, X, y, method=method, **options)
+    if method in ("shapley", "loco"):
+        options.setdefault("exact", True)
     if method == "shapley":
         options.setdefault("n_permutations", 2)
     return interp.explain(
