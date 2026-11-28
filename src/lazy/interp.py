@@ -299,6 +299,10 @@ class Explanation:
             ``"patch"``, ``"embedding"`` (a column of an embedding),
             ``"component"`` (a reduced column) or ``"group"``; empty for
             an explanation made by hand.
+        exact: For ``"shapley"`` and ``"loco"``, whether each coalition
+            refitted the whole model (``True``, always for a model with no
+            steps) or only the model at the end of a pipeline, behind its
+            fitted steps (``False``); ``None`` for the other methods.
     """
 
     method: str
@@ -312,6 +316,7 @@ class Explanation:
     item_values: Mapping[str, _typing.FloatArray] | None = None
     smoothing_gap: _typing.FloatArray | None = None
     levels: tuple[str, ...] = ()
+    exact: bool | None = None
 
     @property
     def sum_error(self) -> _typing.FloatArray | None:
@@ -397,8 +402,8 @@ class Explanation:
             ``<name>_upper`` follow each metric's. Its ``attrs`` record
             ``"metrics"`` (the :class:`Metric` of each), ``"signed"``,
             ``"uncertainty"``, ``"interval"``, ``"n_resamples"``,
-            ``"n_rows"``, ``"method"``, ``"stage"`` and ``"levels"``, the
-            explanation's ``levels``.
+            ``"n_rows"``, ``"method"``, ``"stage"``, ``"levels"`` and
+            ``"exact"``, the explanation's own.
 
         Raises:
             ValueError: If ``metric`` names no metric of ``metrics``, or
@@ -443,6 +448,7 @@ class Explanation:
             "method": self.method,
             "stage": self.stage,
             "levels": self.levels,
+            "exact": self.exact,
         }
         return frame
 
@@ -647,6 +653,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     n_steps: int | None = None,
     baseline: npt.ArrayLike | None = None,
     at: str | None = None,
+    exact: bool | None = None,
     random_state: int = 0,
 ) -> Explanation:
     """Attributes each row's predicted distribution to the features.
@@ -681,10 +688,25 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     column's embedding. ``Explanation.levels`` records each feature's
     granularity.
 
+    ``"shapley"`` and ``"loco"`` remove a feature and refit. On a
+    :class:`~lazy.pipeline.LazyPipeline` at the input, by default
+    (``exact=False``), the fitted steps stay as they are, and only the
+    model at the end is fitted, on the steps' output: an absent feature's
+    columns there are dropped, or, for a column of items that a reduction
+    which mixes columns of items reads (``reducer="mlp"`` or a module), its
+    items go in as missing, in the context and the rows, and every reduced
+    column stays. No reducer trains, and the model is the one the caller
+    fitted, so ``model`` must be fitted on ``X_context``. ``exact=True``
+    fits a clone of the whole pipeline on the columns present.
+
     ``"shapley"`` fits the model once per coalition, ``2**p`` times when it
     is exact and at most ``n_permutations * (p - 1) + 2`` times when it is
     sampled; ``"loco"`` fits it ``p + 1`` times; ``"permutation"`` predicts
     ``1 + p * n_repeats`` times. Every fit serves all the explained rows.
+    With ``exact=False`` a fit is the model's at the end of the pipeline
+    alone, which for an in-context model only stores the context; the
+    steps run once per set of columns of items fed as missing, and never
+    train a reducer.
     The distributions of all the explained rows are held at once, and so
     are every coalition's metrics, ``8 * n_rows`` bytes per metric: about
     20 kB per explained row and metric at the peak for exact values of 10
@@ -745,8 +767,9 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
 
     Args:
         model: An estimator with ``fit`` and ``predict_distribution``.
-            ``"permutation"`` needs it fitted; the other methods fit clones
-            of it and leave it as it is. A clone fitted on some of the
+            ``"permutation"``, the gradient methods and ``exact=False`` on
+            a pipeline need it fitted; the other methods fit clones of it
+            and leave it as it is. A clone fitted on some of the
             columns gets, as its ``categorical_features``, those columns'
             mask; inside a pipeline, whose steps change the columns, the
             model should mark its categorical columns by their pandas type
@@ -757,7 +780,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         X_context: The context, shape (n_context, n_columns), with the
             columns of ``X``: the one to refit on for ``"shapley"`` and
             ``"loco"``, and the one ``model`` was fitted on for the
-            gradient methods.
+            gradient methods and for ``exact=False`` on a pipeline.
         y_context: Its finite targets, shape (n_context,).
         metric: What to attribute, one name of :data:`METRICS` or a list
             of them: a score of :data:`lazy.metrics.DENSITY_SCORES`, as
@@ -785,10 +808,11 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             ``("elements", patch)``, ``"embedding"``, ``"components"`` or
             ``"column"``, as described above.
         y_grid: The grid on which the scores are computed, the same for
-            every coalition. ``None`` means the fitted model's
-            default grid for ``"permutation"``, and
+            every coalition. ``None`` means the fitted model's grid,
+            ``grid_`` of the model or of a pipeline's last step, and,
+            for a model that is not fitted,
             :func:`lazy.base.default_grid` over the targets of the rows and
-            of the context for the other methods.
+            of the context.
         n_permutations: For ``"shapley"``, the even number of permutations
             to sample, in antithetic pairs; ``None`` for exact values up to
             :data:`EXACT_MAX_FEATURES` features and
@@ -820,6 +844,13 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             them, and every later step needs a forward. ``None`` or
             ``"input"`` for the raw input, or, for a gradient method, as
             far back as the gradient reaches.
+        exact: For ``"shapley"`` and ``"loco"``: ``True`` to refit the
+            whole model per coalition, ``False`` to refit only the model at
+            the end of a pipeline behind its fitted steps, as described
+            above; a model with no steps refits either way. ``None`` is
+            ``False``, but at a stage other than the input and on an
+            ensemble whose members are pipelines with steps, where it is
+            ``True``, the only mode there.
         random_state: The seed of the permutations, the shuffles and the
             column of noise that stands in for no feature at all.
 
@@ -828,7 +859,10 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
 
     Raises:
         ValueError: If an argument is not as described above, an option
-            is given to a method that does not use it, a gradient
+            is given to a method that does not use it, ``exact=False`` is
+            given where only the whole model refits, or a step's output
+            columns cannot be traced to source columns for it, or the
+            fitted model's context is not ``X_context``, a gradient
             method's model has no differentiable forward pass, ``at`` is
             not one of the model's stages, the members of an ensemble
             differ up to it, ``at`` leaves a barrier between the stage
@@ -837,8 +871,8 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         TypeError: If ``n_permutations``, ``n_repeats`` or ``n_steps`` is
             not an integer.
         sklearn.exceptions.NotFittedError: If ``method`` is
-            ``"permutation"`` or a gradient method and ``model`` is not
-            fitted.
+            ``"permutation"`` or a gradient method, or ``exact`` is
+            ``False`` on a pipeline, and ``model`` is not fitted.
     """
     attributed = _check_metric(metric)
     method = _check_method(method, X_context, y_context)
@@ -848,12 +882,25 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         n_repeats=n_repeats,
         n_steps=n_steps,
         baseline=baseline,
+        exact=exact,
     )
     expansions = _granularity.check_expand(expand)
     at = _paths.check_stage(model, at)
+    exact = _check_exact(exact, method, model, at)
+    frozen = exact is False and _steps_of(model) is not None
+    if frozen:
+        validation.check_is_fitted(model)
+    elif exact is False:
+        exact = True  # A model with no steps refits whole either way.
+    given = model
     if method not in _GRADIENT_METHODS:
         model, X, X_context, described = _stages.cut(
-            model, at, X, X_context, y_context, refit=method != "permutation"
+            model,
+            at,
+            X,
+            X_context,
+            y_context,
+            refit=method != "permutation" and not frozen,
         )
     X, named = _frame(X)
     if X.empty:
@@ -864,7 +911,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     if method in _GRADIENT_METHODS:
         baseline = _check_baseline(baseline)
         context, context_targets, grid = _context(
-            X_context, y_context, X, y, y_grid
+            X_context, y_context, X, y, y_grid, given
         )
         n_steps = (
             _count(n_steps, "n_steps", DEFAULT_STEPS)
@@ -889,11 +936,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         )
     if method == "permutation":
         validation.check_is_fitted(model)
-        if y_grid is None and not hasattr(model, "grid_"):
-            raise ValueError(
-                "y_grid is needed: the model has no default grid (grid_)"
-            )
-        grid = model.grid_ if y_grid is None else grid_lib.as_grid(y_grid)
+        grid = _grid(y_grid, given)
         n_repeats = _count(n_repeats, "n_repeats", DEFAULT_REPEATS)
         model, X, _, described = _open_elements(
             model, X, None, described, expansions, at
@@ -909,8 +952,9 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         )
 
     context, context_targets, grid = _context(
-        X_context, y_context, X, y, y_grid
+        X_context, y_context, X, y, y_grid, given
     )
+    sources = [one.source for one in described]
     model, X, context, described = _open_elements(
         model, X, context, described, expansions, at
     )
@@ -918,17 +962,13 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         described, expansions, groups, at
     )
     _warn_of_fits(method, len(names), n_permutations)
-    value_function = _refit_values(
-        model,
-        context,
-        context_targets,
-        X,
-        y,
-        named,
-        feature_of,
-        grid,
-        attributed,
-        rng,
+    shared = (context, context_targets, X, y, named, feature_of, grid)
+    value_function = (
+        _frozen_values(
+            model, *shared, attributed, rng, described, sources, method
+        )
+        if frozen
+        else _refit_values(model, *shared, attributed, rng)
     )
     n_features = len(names)
     if method == "loco":
@@ -938,7 +978,15 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         table = value_function(coalitions)
         values = np.moveaxis(table[0] - table[1:], 0, -1)
         return Explanation(
-            method, attributed, names, values, table[0], None, at, levels=levels
+            method,
+            attributed,
+            names,
+            values,
+            table[0],
+            None,
+            at,
+            levels=levels,
+            exact=exact,
         )
     if n_permutations is None and n_features <= EXACT_MAX_FEATURES:
         values, full, empty = _exact_shapley(value_function, n_features)
@@ -950,7 +998,15 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             value_function, n_features, n_permutations, rng
         )
     return Explanation(
-        method, attributed, names, values, full, empty, at, levels=levels
+        method,
+        attributed,
+        names,
+        values,
+        full,
+        empty,
+        at,
+        levels=levels,
+        exact=exact,
     )
 
 
@@ -1296,6 +1352,7 @@ def _context(  # noqa: GS030 - scikit-learn's X, y.
     X: pd.DataFrame,
     y: _typing.FloatArray,
     y_grid: grid_lib.Grid | npt.ArrayLike | None,
+    model: Any = None,
 ) -> tuple[pd.DataFrame, _typing.FloatArray, grid_lib.Grid]:
     """The context, checked against the rows, and the grid of the scores.
 
@@ -1304,8 +1361,10 @@ def _context(  # noqa: GS030 - scikit-learn's X, y.
         y_context: Their targets, as given.
         X: The rows to explain, shape (n, n_columns).
         y: Their true targets, shape (n,).
-        y_grid: The grid as given, or ``None`` for
-            :func:`lazy.base.default_grid` over ``y`` and ``y_context``.
+        y_grid: The grid as given, or ``None`` for the grid of
+            :func:`_grid`.
+        model: The model as given to :func:`explain`, whose fitted grid
+            :func:`_grid` takes; ``None`` for none.
 
     Returns:
         A tuple (X_context, y_context, grid): the context as a frame, shape
@@ -1325,11 +1384,43 @@ def _context(  # noqa: GS030 - scikit-learn's X, y.
             "X_context must have the columns of X:"
             f" {list(context.columns)} != {list(X.columns)}"
         )
+    return context, targets, _grid(y_grid, model, y, targets)
+
+
+def _grid(
+    y_grid: grid_lib.Grid | npt.ArrayLike | None,
+    model: Any,
+    *targets: _typing.FloatArray,
+) -> grid_lib.Grid:
+    """The grid on which the scores are computed.
+
+    Args:
+        y_grid: The grid as given, which wins if not ``None``.
+        model: The model as given; its fitted grid, ``grid_`` of the model
+            or of a pipeline's last step, is the default.
+        *targets: Targets, each of shape (n,), whose range
+            :func:`lazy.base.default_grid` covers when the model has no
+            fitted grid.
+
+    Returns:
+        The grid.
+
+    Raises:
+        ValueError: If there is neither a grid nor a target to cover.
+    """
     if y_grid is not None:
-        return context, targets, grid_lib.as_grid(y_grid)
-    both = np.concatenate([y, targets])
-    grid = base.default_grid(float(both.min()), float(both.max()))
-    return context, targets, grid
+        return grid_lib.as_grid(y_grid)
+    while isinstance(model, pipeline.LazyPipeline):
+        model = model[-1]
+    fitted = getattr(model, "grid_", None)
+    if isinstance(fitted, grid_lib.Grid):
+        return fitted
+    if not targets:
+        raise ValueError(
+            "y_grid is needed: the model has no fitted grid (grid_)"
+        )
+    both = np.concatenate(targets)
+    return base.default_grid(float(both.min()), float(both.max()))
 
 
 def _context_rows(
@@ -1407,7 +1498,8 @@ def _check_options(method: str, **options: Any) -> None:
         ValueError: If an option of another method is not ``None``.
     """
     used = {
-        "shapley": ("n_permutations",),
+        "shapley": ("n_permutations", "exact"),
+        "loco": ("exact",),
         "permutation": ("n_repeats",),
         "gradient": ("baseline", "at", "through_encoders"),
         "integrated_gradients": ("n_steps", "baseline"),
@@ -1416,6 +1508,57 @@ def _check_options(method: str, **options: Any) -> None:
     for name, value in options.items():
         if value is not None and name not in used.get(method, ()):
             raise ValueError(f"{name} does not apply to method={method!r}")
+
+
+def _check_exact(
+    exact: bool | None, method: str, model: Any, at: str | None
+) -> bool | None:
+    """``exact`` as given to :func:`explain`, checked and resolved.
+
+    Args:
+        exact: ``exact`` as given.
+        method: One of :data:`METHODS`.
+        model: The model as given.
+        at: The checked stage, ``None`` for the input.
+
+    Returns:
+        ``None`` for a method that does not refit; else whether the whole
+        model refits per coalition. ``None`` as given is ``False``, but at
+        a stage other than the input and for an ensemble of pipelines with
+        steps, where only the whole model can refit.
+
+    Raises:
+        ValueError: If ``exact`` is not a bool or ``None``, or is ``False``
+            where only the whole model can refit.
+    """
+    if method not in ("shapley", "loco"):
+        return None
+    if not (exact is None or isinstance(exact, bool)):
+        raise ValueError(f"exact must be True, False or None: {exact=}")
+    where = None
+    if at is not None:
+        where = f"at={at!r}, after which the rest of the model refits"
+    elif isinstance(model, ensemble.LazyEnsembleModel) and any(
+        _steps_of(member) is not None
+        for _, member in ensemble._named_items(model.models)  # noqa: SLF001 - one reading of the members.
+    ):
+        where = "on an ensemble whose members are pipelines with steps"
+    if where is None:
+        return bool(exact)
+    if exact is False:
+        raise ValueError(
+            f"exact=False cannot be given {where}: only the whole model can"
+            " refit there; pass exact=True or None"
+        )
+    return True
+
+
+def _steps_of(model: Any) -> list[Any] | None:
+    """The steps of a pipeline before its model; ``None`` if it has none."""
+    if not isinstance(model, pipeline.LazyPipeline):
+        return None
+    steps = [step for _, step in _paths._flattened(model)[0]]  # noqa: SLF001 - one reading of a pipeline's steps.
+    return steps or None
 
 
 def _count(
@@ -1611,6 +1754,174 @@ def _refit_values(  # noqa: GS030 - scikit-learn's X, y.
                     True,
                     grid,
                     attributed,
+                )
+            )
+        return np.stack(table)
+
+    return values
+
+
+def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
+    model: pipeline.LazyPipeline,
+    X_context: pd.DataFrame,
+    y_context: _typing.FloatArray,
+    X: pd.DataFrame,
+    y: _typing.FloatArray,
+    named: bool,
+    feature_of: _typing.IntArray,
+    grid: grid_lib.Grid,
+    attributed: tuple[Metric, ...],
+    rng: np.random.Generator,
+    described: list[_granularity.Described],
+    sources: list[str],
+    method: str,
+) -> _ValueFunction:
+    """A value function that refits only the model after the fitted steps.
+
+    The pipeline's steps stay as fitted. For a coalition, a clone of its
+    model is fitted on the context's table after them, and predicts the
+    rows' table. The columns of that table that come from one absent
+    source column are dropped. A column of items that a reduction which
+    mixes sources reads (``Tabularizer.mixes_columns``) goes in as missing
+    items instead, in the context and the rows, and every reduced column
+    stays. A left-out element takes its fill, as in :func:`_refit_values`.
+    A coalition that leaves the model no column gets one column of
+    standard normal noise, and a clone's ``categorical_features`` is the
+    mask of the columns kept. The steps run once per set of columns of
+    items fed as missing, and of elements left out.
+
+    Args:
+        model: The fitted pipeline, behind the steps that assemble any
+            elements.
+        X_context: The context it was fitted on, shape (n_context,
+            n_columns).
+        y_context: Its targets, shape (n_context,).
+        X: The rows to explain, shape (n, n_columns).
+        y: Their true targets, shape (n,).
+        named: Whether the caller named the columns; see :func:`_table`.
+        feature_of: The index of each column's feature, shape (n_columns,).
+        grid: The grid on which the scores are computed.
+        attributed: The metrics.
+        rng: The source of the column of noise.
+        described: Each column of ``X``, described.
+        sources: The source columns, the columns of the pipeline's input.
+        method: The method, for the errors.
+
+    Returns:
+        The value function, which raises a ValueError if the model
+        refitted on the whole context predicts other means than the fitted
+        model: ``X_context`` is then not its context.
+
+    Raises:
+        ValueError: If a column of the steps' table comes from no source
+            column and from no reduction that mixes sources, so that no
+            column can be dropped for a feature.
+    """
+    noise = [
+        pd.DataFrame({"noise": rng.standard_normal(len(table))})
+        for table in (X_context, X)
+    ]
+    head = [
+        step.fit() if isinstance(step, _granularity.Assembled) else step
+        for _, step in _paths._flattened(model)[0]  # noqa: SLF001 - one reading of a pipeline's steps.
+    ]
+    end = model.steps[-1][1]
+    while isinstance(end, pipeline.LazyPipeline):
+        end = end.steps[-1][1]
+    fitted = [
+        step for step in head if not isinstance(step, _granularity.Assembled)
+    ]
+    elements = np.array([one.kind == "elements" for one in described])
+    as_frame = named or len(fitted) < len(head)
+
+    def through(dropped: tuple[int, ...], missing: frozenset[Any]) -> Any:
+        """The context's and the rows' tables after the steps."""
+        tables = []
+        for frame in (X_context, X):
+            frame = frame.drop(columns=frame.columns[list(dropped)])
+            for column in missing:
+                frame[column] = pd.Series(
+                    [None] * len(frame), index=frame.index, dtype=object
+                )
+            table: Any = _table(frame, as_frame)
+            for step in head:
+                table = step.transform(table)
+            tables.append(_inputs.to_frame(table))
+        return tables
+
+    tables: dict[tuple[tuple[int, ...], frozenset[Any]], Any] = {}
+    tables[(), frozenset()] = through((), frozenset())
+    (context_full, named_out), _ = tables[(), frozenset()]
+    out = _granularity.describe(fitted, sources)
+    if out is None or len(out) != context_full.shape[1]:
+        raise ValueError(
+            "exact=False needs the source column of each column that the"
+            " pipeline's steps give, and a step's output columns have no"
+            " names; pass exact=True to refit the whole pipeline"
+        )
+    stray = [
+        one.name
+        for one in out
+        if one.kind != "mixed" and one.source not in sources
+    ]
+    if stray:
+        raise ValueError(
+            f"exact=False cannot drop the columns {stray} for a feature: a"
+            " step mixes source columns in them; pass exact=True to refit"
+            " the whole pipeline"
+        )
+    mixed = _granularity.mixed_sources(fitted, sources)
+    own = np.array(
+        [None if one.kind == "mixed" else one.source for one in out],
+        dtype=object,
+    )
+    params = end.get_params()
+    is_categorical = (
+        _inputs.categorical_mask(
+            params["categorical_features"], context_full, named_out
+        )
+        if "categorical_features" in params
+        else None
+    )
+    stage_sources = np.array([one.source for one in described], dtype=object)
+
+    def values(coalitions: npt.NDArray[np.bool_]) -> _typing.FloatArray:
+        """Every metric of every row, for each coalition."""
+        table = []
+        for coalition in coalitions:
+            absent = ~coalition[feature_of]
+            dropped = tuple(int(i) for i in np.flatnonzero(absent & elements))
+            gone = absent & ~elements
+            missing = frozenset(
+                X.columns[gone & np.isin(stage_sources, list(mixed))]
+            )
+            if (dropped, missing) not in tables:
+                tables[dropped, missing] = through(dropped, missing)
+            (context, _), (queries, _) = tables[dropped, missing]
+            keep = ~np.isin(own, list(set(stage_sources[gone]) - mixed))
+            clone = sklearn_base.clone(end)
+            if keep.any():
+                context, queries = context.loc[:, keep], queries.loc[:, keep]
+                marked = (
+                    None if is_categorical is None else is_categorical[keep]
+                )
+                names = named_out
+            else:
+                context, queries, marked, names = *noise, None, True
+            if is_categorical is not None:
+                clone.set_params(categorical_features=marked)
+            clone.fit(_table(context, names), y_context)
+            distribution = clone.predict_distribution(_table(queries, names))
+            if coalition.all():
+                _check_context(
+                    method,
+                    y_context,
+                    distribution.mean(),
+                    end.predict_distribution(_table(queries, names)).mean(),
+                )
+            table.append(
+                np.stack(
+                    _distribution_metrics(distribution, y, grid, attributed)
                 )
             )
         return np.stack(table)
@@ -2450,13 +2761,13 @@ def _check_context(
     The forward pass's context is the caller's; predict's is the fit's.
     Their means agree to float32 rounding, far inside this tolerance, when
     they are the same context and every step's forward gives what its
-    ``transform`` gives.
+    ``transform`` gives; for a model refitted on the same table, exactly.
 
     Args:
-        method: The gradient method, for the errors.
+        method: The method, for the errors.
         y_context: The caller's context targets, shape (n_context,).
-        means: Some rows' means from the forward pass on the caller's
-            context, shape (n,).
+        means: Some rows' means from a pass on the caller's context, shape
+            (n,).
         predicted: Their means as the fitted model predicts them, shape
             (n,).
 
@@ -2467,7 +2778,7 @@ def _check_context(
     if not np.allclose(means, predicted, rtol=0.0, atol=tolerance):
         raise ValueError(
             f"method={method!r} needs X_context and y_context to be the"
-            " context the model was fitted on: its forward pass on them"
+            " context the model was fitted on: a pass of the model on them"
             " predicts means that differ from predict's by up to"
             f" {np.abs(means - predicted).max():.3g}"
         )

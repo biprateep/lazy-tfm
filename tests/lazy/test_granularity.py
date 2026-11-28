@@ -77,7 +77,10 @@ def _pipeline(model=None, size=2, **options):
 
 
 def _explain(model, films, method, **options):
-    """``method`` on ``films``; permutation fits ``model`` first."""
+    """``method`` on ``films``; permutation fits ``model`` first.
+
+    The removal methods refit the whole, unfitted model.
+    """
     X_context, y_context, X, y = films
     grid = lazy.base.default_grid(
         min(y.min(), y_context.min()), max(y.max(), y_context.max())
@@ -88,6 +91,8 @@ def _explain(model, films, method, **options):
     if method == "permutation":
         model = sklearn_base.clone(model).fit(X_context, y_context)
         return interp.explain(model, X, y, method=method, **options)
+    if method in ("shapley", "loco"):
+        options.setdefault("exact", True)
     return interp.explain(
         model, X, y, X_context, y_context, method=method, **options
     )
@@ -223,6 +228,7 @@ def test_series_of_different_lengths_have_no_fixed_elements(films):
             y_context,
             method="loco",
             expand={"views": "elements"},
+            exact=True,
         )
 
 

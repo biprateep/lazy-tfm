@@ -200,6 +200,16 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         return self._settings() is not None
 
+    @property
+    def mixes_columns(self) -> bool:
+        """Whether a reduced column can depend on several columns of items.
+
+        True for an adaptive reducer, whose network reads every embedding;
+        false for ``"pca"``, whose reduced columns each come from one
+        column of items.
+        """
+        return self._settings() is not None
+
     def _settings(self) -> _adaptive.AdaptiveReducer | None:
         """The settings of an adaptive ``reducer``; ``None`` for ``"pca"``.
 

@@ -58,6 +58,7 @@ __all__ = [
     "features",
     "inside_tabularizer",
     "item_shape",
+    "mixed_sources",
     "structure",
 ]
 
@@ -180,6 +181,27 @@ def describe(
     return described
 
 
+def mixed_sources(steps: Sequence[Any], columns: Sequence[str]) -> set[str]:
+    """The source columns that a reduction which mixes sources reads.
+
+    Args:
+        steps: The fitted steps of a pipeline, in order.
+        columns: The names of the input's columns.
+
+    Returns:
+        The sources of the columns of items of each ``Tabularizer`` whose
+        reduced columns mix them (``mixes_columns``).
+    """
+    mixed = set()
+    for index, step in enumerate(steps):
+        if isinstance(step, tabularizer_lib.Tabularizer) and step.mixes_columns:
+            by_name = _sources(describe(steps[:index], columns))
+            for column in step.encoders_:
+                known = by_name.get(str(column))
+                mixed.add(known.source if known else str(column))
+    return mixed
+
+
 def described_as(
     described: list[Described] | None, stage: Sequence[Hashable]
 ) -> list[Described]:
@@ -259,7 +281,7 @@ def _through_tabularizer(
         One description per output column.
     """
     by_name = _sources(described)
-    kind = "mixed" if tab._settings() is not None else "components"  # noqa: SLF001 - the Tabularizer's own reading.
+    kind = "mixed" if tab.mixes_columns else "components"
     found = []
     for name in names:
         if name.startswith("remainder__"):

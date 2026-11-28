@@ -354,6 +354,25 @@ change the API.
 
 ### Changed
 
+- `exact=` on `lazy.interp.explain`, for `"shapley"` and `"loco"`, and
+  `Explanation.exact`, which records it and which the caption of
+  `plot_importance` states. `exact=False`, the new default on a
+  `LazyPipeline` at the input, keeps the fitted steps and refits only the
+  model at the end on their output, once per coalition: an absent
+  feature's columns there are dropped, and a column of items that an
+  adaptive reducer (`reducer="mlp"` or a module) reads goes in as missing
+  items, so no reducer trains. The pipeline must then be fitted on
+  `X_context`. `exact=True` refits the whole pipeline per coalition, the
+  previous behaviour, and stays the only mode at a later stage and on an
+  ensemble of pipelines with steps. This changes the default output of
+  Shapley values and leave one covariate out on such pipelines.
+- `lazy.interp.explain` scores every method, by default, on the fitted
+  model's grid: `grid_` of the model, or of a pipeline's last step.
+  `"permutation"` on a `LazyPipeline` no longer needs `y_grid`. A model
+  that is not fitted, which `exact=True` refits, still takes a grid over
+  the targets of the rows and of the context. This changes the default
+  output of Shapley values, leave one covariate out and the gradient
+  methods on a fitted model.
 - `lazy.interp.explain` makes each source column, a column of the raw
   input, one feature at every stage, whatever its type. At an embedding's
   stage, a column's embedding columns are one feature, named after the

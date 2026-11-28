@@ -396,4 +396,12 @@ def _caption(attrs: Mapping[typing.Any, typing.Any]) -> str:
             f" Error bars: the {lower}–{upper}% bootstrap interval over "
             f"{rows}, {attrs['n_resamples']:,} resamples."
         )
+    exact = attrs.get("exact")
+    if exact is not None:
+        caption += (
+            " Each coalition refit the whole model, its steps included."
+            if exact
+            else " Each coalition refit the final model alone; the"
+            " pipeline's steps, any reducer included, stayed as fitted."
+        )
     return caption
