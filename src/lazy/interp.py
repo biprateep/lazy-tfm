@@ -15,7 +15,8 @@ another score, or the distribution's mean. Its removal methods need only
     explanation.table("nll")  # One row per explained row.
 
 The methods are Shapley values and leave-one-out, which remove a feature by
-refitting the model without its column; permutation, which keeps the fitted
+refitting the model without its column (leave-one-out is the default given
+a context, permutation without one); permutation, which keeps the fitted
 model; and gradient times input and integrated gradients, which take
 gradients of the metrics through a fitted model's differentiable forward
 pass. The "Interpretability" page of the documentation
@@ -886,7 +887,9 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         method: One of :data:`METHODS`, or ``"auto"``: ``"loco"`` when a
             context is given, the fastest that refits, ``p + 1`` fits of
             the model at the end of a frozen pipeline; and
-            ``"permutation"`` otherwise.
+            ``"permutation"`` otherwise. Unlike Shapley values, LOCO's
+            values need not sum to the full value less the value with no
+            feature; pass ``"shapley"`` for that.
             ``"permutation"`` does not use a context. ``"gradient"``
             (gradient times input) and ``"integrated_gradients"`` need
             ``model`` fitted with a differentiable forward pass: a

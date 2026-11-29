@@ -151,7 +151,8 @@ when no more than two features interact.
 
 ### Leave one covariate out
 
-`method="loco"` gives feature $j$ what the metric loses when it alone is
+`method="loco"`, the default when a context is given (`method="auto"`; without
+a context the default is `"permutation"`), gives feature $j$ what the metric loses when it alone is
 removed, $v_i(F) - v_i(F \setminus \{j\})$, in $p + 1$ fits. A feature that
 the others can stand in for gets little credit, even if the model relies on
 it, so these values rank features as the Shapley values do only when the

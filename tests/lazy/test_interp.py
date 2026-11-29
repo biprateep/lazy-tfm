@@ -1531,6 +1531,11 @@ def test_plot_puts_a_dominated_panel_on_a_symlog_scale():
     assert linear.axes[0].get_xscale() == "linear"
 
 
-def test_the_default_method_is_loco_with_a_context_and_else_permutation():
-    assert interp._check_method("auto", [[0.0]], [0.0]) == "loco"
-    assert interp._check_method("auto", None, None) == "permutation"
+def test_the_default_method_is_loco_with_a_context_and_else_permutation(
+    data, model
+):
+    X_context, y_context, X, y = data
+    given = interp.explain(model, X, y, X_context, y_context)
+    assert given.method == "loco"
+    fitted = sklearn_base.clone(model).fit(X_context, y_context)
+    assert interp.explain(fitted, X, y).method == "permutation"
