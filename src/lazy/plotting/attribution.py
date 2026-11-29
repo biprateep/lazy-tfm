@@ -81,6 +81,11 @@ _INFLUENCE = {
     ),
 }
 
+# The words for a positive and a negative attribution, by whether the
+# metric has a direction: a score that a row helps or hurts, else a value
+# that it raises or lowers.
+_MOVES = {True: ("helps", "hurts"), False: ("raises", "lowers")}
+
 # The ratio of the largest feature's reach to the next above which "auto"
 # draws a panel on a symmetric log scale: of the largest bar to the next, or
 # of the largest absolute attribution over the rows to the next.
@@ -2896,7 +2901,7 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     )
 
     norm, cmap = _norm(table["influence"].to_numpy(), True)
-    words = ("helps", "hurts") if chosen.directed else ("raises", "lowers")
+    words = _MOVES[chosen.directed]
     verbs = [word[:-1] for word in words]
     for lane, word in zip(_LANES, words, strict=True):
         part = table[table["lane"] == lane]

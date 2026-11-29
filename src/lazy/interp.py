@@ -156,6 +156,9 @@ _REMOVES = {"shapley": "columns", "loco": "columns", "loo": "rows"}
 # The accepted values of Explanation.importance's uncertainty, besides None.
 _UNCERTAINTIES = ("bootstrap", "method")
 
+# The accepted values of ContextExplanation.top's sign.
+_SIGNS = ("absolute", "positive", "negative")
+
 Barrier = _steps.Barrier
 """A step that a gradient cannot cross, with the reason; see
 :attr:`Explanation.barriers`."""
@@ -725,6 +728,10 @@ class ContextExplanation:
             pickled before they were kept.
         y: The explained rows' true targets, shape (n_rows,), in the
             target's units; ``None`` as for ``y_context``.
+        modalities: The modality of each column of items that an encoder
+            of the model reads, such as ``"image"``, as
+            :attr:`Explanation.modalities` holds it; ``None`` for an
+            explanation made by hand.
     """
 
     method: str
@@ -735,6 +742,7 @@ class ContextExplanation:
     exact: bool | None = None
     y_context: _typing.FloatArray | None = None
     y: _typing.FloatArray | None = None
+    modalities: Mapping[str, str] | None = None
 
     def as_explanation(self) -> Explanation:
         """The attributions as an :class:`Explanation` of context rows.
@@ -860,12 +868,49 @@ class ContextExplanation:
             self, row, model=model, X=X, metric=metric, max_context=max_context
         )
 
+    def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
+        self,
+        row: int,
+        *,
+        X: Any,
+        X_context: Any,
+        metric: str | None = None,
+        **options: Any,
+    ) -> plotting.RowsPlot:
+        """Draws an explained row and the context rows that most move it.
+
+        Args:
+            row: The position of an explained row.
+            X: The explained rows, as given to :func:`explain_context`.
+            X_context: The context that was explained.
+            metric: The name of one of ``metrics``; ``None`` for the first.
+            **options: The other arguments of
+                :func:`lazy.plotting.plot_neighbors`.
+
+        Returns:
+            The figure, its axes, what each strip shows and a caption, as
+            :func:`lazy.plotting.plot_neighbors` returns them.
+
+        Raises:
+            ValueError: If ``row`` is not an explained row, ``metric``
+                names no metric, or ``X``, ``X_context`` or an option is
+                not what :func:`lazy.plotting.plot_neighbors` takes.
+        """
+        # Matplotlib is slow to import, and ``import lazy`` leaves it out.
+        from lazy import plotting  # noqa: PLC0415 - see above.
+
+        return plotting.plot_neighbors(
+            self, row, X=X, X_context=X_context, metric=metric, **options
+        )
+
     def top(  # noqa: GS030 - scikit-learn's X.
-        self, k: int, metric: str | None = None, X_context: Any = None
+        self,
+        k: int,
+        metric: str | None = None,
+        X_context: Any = None,
+        sign: str = "absolute",
     ) -> pd.DataFrame:
         """Each explained row's most influential context rows.
-
-        The most influential have the largest absolute attribution.
 
         Args:
             k: How many context rows to give per explained row; all of them
@@ -873,10 +918,16 @@ class ContextExplanation:
             metric: The name of one of ``metrics``; ``None`` for the first.
             X_context: The context that was explained, to show each context
                 row's features beside its attribution; ``None`` for none.
+            sign: ``"absolute"`` ranks by absolute attribution;
+                ``"positive"`` ranks the positive attributions from the
+                largest, and ``"negative"`` the negative ones from the
+                most negative, leaving out the others. An infinite
+                attribution ranks first and NaN last; NaN is of neither
+                sign.
 
         Returns:
-            A table with one row per explained row and rank, shape
-            (n_rows * k, 4), sorted by both. Its columns are ``row``, the
+            A table with one row per explained row and rank, at most
+            n_rows * k rows, sorted by both. Its columns are ``row``, the
             explained row's position in ``X``; ``rank``, from 1 for the most
             influential; ``context_row``, its position in ``X_context``; and
             ``value``, its attribution. With ``X_context``, the columns of
@@ -885,25 +936,43 @@ class ContextExplanation:
 
         Raises:
             ValueError: If ``metric`` is not the name of one of
-                ``metrics``, ``k`` is below 1, or ``X_context`` has fewer
-                rows than the context rows explained need.
+                ``metrics``, ``k`` is below 1, ``sign`` is not one of
+                ``"absolute"``, ``"positive"`` and ``"negative"``, or
+                ``X_context`` has fewer rows than the context rows
+                explained need.
             TypeError: If ``k`` is not an integer.
         """
         values = self.values[_metric_index(self.metrics, metric)]
         validation.check_scalar(k, "k", numbers.Integral, min_val=1)
-        k = min(int(k), values.shape[1])
-        order = np.argsort(-np.abs(values), axis=1, kind="stable")[:, :k]
-        n_rows = len(values)
+        order, kept = _ranked(values, int(k), sign)
+        rows, ranks = np.nonzero(kept)
         table = pd.DataFrame(
             {
-                "row": np.repeat(np.arange(n_rows), k),
-                "rank": np.tile(np.arange(1, k + 1), n_rows),
-                "context_row": self.context_rows[order].ravel(),
-                "value": np.take_along_axis(values, order, axis=1).ravel(),
+                "row": rows,
+                "rank": ranks + 1,
+                "context_row": self.context_rows[order[kept]],
+                "value": values[rows, order[kept]],
             }
         )
         if X_context is None:
             return table
+        context = self._context_table(X_context)
+        features = context.iloc[table["context_row"]].reset_index(drop=True)
+        return pd.concat([table, features], axis=1)
+
+    def _context_table(self, X_context: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X.
+        """The context that was explained, as a table, checked.
+
+        Args:
+            X_context: The context, shape (n_context, n_features).
+
+        Returns:
+            It as a table, its columns named ``x0`` onwards if unnamed.
+
+        Raises:
+            ValueError: If it has fewer rows than the context rows
+                explained need.
+        """
         context, _ = _frame(X_context)
         if len(context) <= self.context_rows.max():
             raise ValueError(
@@ -911,8 +980,37 @@ class ContextExplanation:
                 f" {self.context_rows.max()} was explained: give the context"
                 " that explain_context was given"
             )
-        features = context.iloc[table["context_row"]].reset_index(drop=True)
-        return pd.concat([table, features], axis=1)
+        return context
+
+
+def _ranked(
+    values: _typing.FloatArray, k: int, sign: str
+) -> tuple[_typing.IntArray, npt.NDArray[np.bool_]]:
+    """Each row's ``k`` context rows of largest attribution, by ``sign``.
+
+    Args:
+        values: The attributions, shape (n_rows, n_context_rows).
+        k: How many to rank per row; all of them if there are fewer.
+        sign: ``sign`` of :meth:`ContextExplanation.top`.
+
+    Returns:
+        The positions on the last axis of ``values`` in rank order, shape
+        (n_rows, min(k, n_context_rows)), and whether each is of the sign
+        asked for, of the same shape; the rows of the wrong sign rank
+        last. An infinite value ranks first; NaN ranks last and is kept
+        for ``"absolute"``, and is of neither sign.
+
+    Raises:
+        ValueError: If ``sign`` is not one of :data:`_SIGNS`.
+    """
+    if sign not in _SIGNS:
+        raise ValueError(f"sign must be one of {_SIGNS}: {sign=}")
+    wanted = np.ones(values.shape, dtype=bool)
+    if sign != "absolute":
+        wanted = values > 0 if sign == "positive" else values < 0
+    keys = np.where(wanted, -np.abs(values), np.inf)
+    order = np.argsort(keys, axis=1, kind="stable")[:, :k]
+    return order, np.take_along_axis(wanted, order, axis=1)
 
 
 def explain(  # noqa: GS030 - scikit-learn's X, y.
@@ -1551,6 +1649,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     context, context_targets, grid = _context(
         X_context, y_context, X, y, y_grid
     )
+    modalities = _modalities_of(model)
     if method == "gradient":
         chosen = np.arange(len(context))
         values, full = _context_gradients(
@@ -1597,6 +1696,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         exact=exact,
         y_context=context_targets,
         y=y,
+        modalities=modalities,
     )
 
 

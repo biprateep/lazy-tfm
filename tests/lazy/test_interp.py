@@ -1200,6 +1200,54 @@ def test_top_ranks_context_rows_by_absolute_value():
 
 
 @pytest.mark.parametrize(
+    ("sign", "context_rows"),
+    [
+        ("absolute", [20, 30, 40, 0, 10]),
+        ("positive", [30, 0]),
+        ("negative", [20, 40]),
+    ],
+)
+def test_top_ranks_an_infinite_value_first_and_nan_last(sign, context_rows):
+    values = np.array([[[0.1, np.nan, -np.inf, np.inf, -0.5]]])
+    explanation = interp.ContextExplanation(
+        "loo",
+        interp._check_metric("nll"),
+        values,
+        np.array([0, 10, 20, 30, 40]),
+        np.zeros((1, 1)),
+    )
+    top = explanation.top(5, "nll", sign=sign)
+    assert top["context_row"].tolist() == context_rows
+
+
+@pytest.mark.parametrize(
+    ("sign", "rows", "ranks", "context_rows"),
+    [
+        ("positive", [0, 0, 1], [1, 2, 1], [30, 10, 20]),
+        ("negative", [0, 1], [1, 1], [20, 30]),
+    ],
+)
+def test_top_with_a_sign_ranks_only_the_context_rows_of_that_sign(
+    sign, rows, ranks, context_rows
+):
+    values = np.array([[[0.1, -0.5, 0.3], [0.0, 0.2, -0.1]]])
+    explanation = interp.ContextExplanation(
+        "loo",
+        interp._check_metric("nll"),
+        values,
+        np.array([10, 20, 30]),
+        np.zeros((1, 2)),
+    )
+    top = explanation.top(2, "nll", sign=sign)
+    assert top["row"].tolist() == rows
+    assert top["rank"].tolist() == ranks
+    assert top["context_row"].tolist() == context_rows
+    assert np.all(np.sign(top["value"]) == (1 if sign == "positive" else -1))
+    with pytest.raises(ValueError, match="sign must be one of"):
+        explanation.top(2, "nll", sign="largest")
+
+
+@pytest.mark.parametrize(
     ("options", "message"),
     [
         ({"method": "shapley"}, "method must be one of"),

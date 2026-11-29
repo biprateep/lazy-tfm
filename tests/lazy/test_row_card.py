@@ -9,12 +9,15 @@ import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from PIL import Image
 import pytest
 import standins
 
 import lazy
 from lazy import interp
 from lazy import plotting
+from lazy.plotting import _interp_style
+from lazy.plotting import row as row_lib
 
 mpl.use("Agg")
 
@@ -366,3 +369,307 @@ def test_modalities_are_read_inside_an_ensemble_at_a_pipelines_end():
         "tagline": "text",
         "poster": "image",
     }
+
+
+# -- the row preview, plot_rows, and the neighbours, plot_neighbors -----------
+
+
+def _texts(ax):
+    """The texts of a cell's axes."""
+    return [one.get_text() for one in ax.texts]
+
+
+def test_plot_rows_draws_a_strip_per_row_with_a_cell_per_column_and_a_header():
+    drawn = plotting.plot_rows(_films(), [2, 0], max_text=4)
+    heads = ["row", "poster", "views", "tagline", "year", "runtime"]
+    assert drawn.axes.shape == (3, len(heads))
+    assert [_texts(ax)[0] for ax in drawn.axes[0]] == heads
+    assert list(drawn.table.index) == ["row 2", "row 0"]
+    assert list(drawn.table["row"]) == [2, 0]
+    for strip in drawn.axes[1:]:
+        assert len(strip[1].get_images()) == 1
+        assert len(strip[2].lines) == 1
+    assert _texts(drawn.axes[1, 3]) == ["dar\N{HORIZONTAL ELLIPSIS}"]
+    assert _texts(drawn.axes[2, 4]) == ["1999"]
+
+
+def test_plot_rows_prints_each_value_beside_its_bar_on_one_shared_scale():
+    values = np.array([0.5, -1.0, 0.25])
+    drawn = plotting.plot_rows(
+        _films(), [0, 1, 2], columns=["year"], values=values
+    )
+    cells = drawn.axes[1:, 1]
+    assert {ax.get_xlim() for ax in cells} == {(-2.1, 2.1)}
+    for ax, value in zip(cells, values, strict=True):
+        width = sum(bar.get_width() for bar in ax.patches)
+        np.testing.assert_allclose(width, value)
+        (text,) = [one for one in ax.texts if one.get_gid() == "value"]
+        x, y = text.get_position()
+        assert y == 0.0
+        assert (x > value) if value > 0 else (x < value)
+        assert text.get_ha() == ("left" if value > 0 else "right")
+        assert text.get_text() == f"{value:+.2g}"
+
+
+def test_plot_rows_bolds_the_reference_rows_label_and_the_values_it_shares():
+    X = _films().assign(year=[1999.0, 2004.0, 2004.0])
+    drawn = plotting.plot_rows(X, [0, 1, 2], columns=["year"], emphasize=1)
+    weights = [
+        [one.texts[0].get_fontweight() for one in strip]
+        for strip in drawn.axes[1:]
+    ]
+    assert weights == [
+        ["normal", "normal"],
+        ["bold", "bold"],
+        ["normal", "bold"],
+    ]
+    assert (
+        drawn.axes[1, 1].texts[0].get_color()
+        != drawn.axes[3, 1].texts[0].get_color()
+    )
+
+
+def test_plot_rows_draws_a_rule_before_each_group_in_the_order_given():
+    drawn = plotting.plot_rows(
+        _films(), [0, 1, 2], columns=["year"], groups={"b": [2], "a": [0]}
+    )
+    assert list(drawn.table.index) == ["row 1", "row 2", "row 0"]
+    assert list(drawn.table["group"].fillna("")) == ["", "b", "a"]
+    assert list(drawn.rules) == ["b", "a"]
+    for group, ax in drawn.rules.items():
+        assert [one.get_gid() for one in ax.lines] == ["rule"]
+        assert _texts(ax) == [group]
+    tops = [drawn.rules["b"].get_position().y0]
+    tops += [drawn.axes[2, 0].get_position().y1]
+    assert tops[0] > tops[1]
+
+
+def test_plot_rows_of_tabular_columns_alone_is_shorter_than_with_images():
+    tabular = plotting.plot_rows(_films(), [0, 1], columns=["year"])
+    images = plotting.plot_rows(_films(), [0, 1], columns=["year", "poster"])
+    assert tabular.figure.get_figheight() < images.figure.get_figheight()
+
+
+def _neighbors(influence=(0.3, -0.5, 0.1, 0.0, -0.2, 0.6)):
+    """A context explanation of the films' 3 rows by 6 context rows.
+
+    Explained row 1 has ``influence``; the context rows are 0 to 5 of
+    :func:`_context`, whose targets fall from 5 to 0.
+    """
+    values = np.zeros((1, N_ROWS, len(influence)))
+    values[0, 1] = influence
+    return interp.ContextExplanation(
+        "loo",
+        interp._check_metric("cde_loss"),
+        values,
+        np.arange(len(influence)),
+        np.zeros((1, N_ROWS)),
+        y_context=np.arange(len(influence), dtype=float)[::-1],
+        y=np.arange(N_ROWS, dtype=float),
+    )
+
+
+def _context():
+    """Six context rows of the films' columns."""
+    return pd.concat([_films()] * 2, ignore_index=True)
+
+
+@pytest.mark.parametrize(
+    ("most", "helps", "hurts"), [(2, [5, 0], [1, 4]), (4, [5, 0, 2], [1, 4])]
+)
+def test_plot_neighbors_picks_the_rows_that_help_and_hurt_most_in_order(
+    most, helps, hurts
+):
+    context = _neighbors()
+    drawn = context.plot_neighbors(
+        1, X=_films(), X_context=_context(), max_neighbors=most
+    )
+    labels = ["explained 1"] + [f"context {r}" for r in helps + hurts]
+    assert list(drawn.table.index) == labels
+    groups = ["helps"] * len(helps) + ["hurts"] * len(hurts)
+    assert list(drawn.table["group"].fillna("")) == ["", *groups]
+    np.testing.assert_array_equal(
+        drawn.table["influence"].iloc[1:],
+        context.values[0, 1, helps + hurts],
+    )
+    np.testing.assert_array_equal(
+        drawn.table["target"], [1.0, *(5.0 - np.array(helps + hurts))]
+    )
+    assert drawn.axes[1, 0].texts[0].get_fontweight() == "bold"
+    assert drawn.figure.get_suptitle().startswith(
+        "Explained row 1: the context rows that most help and hurt"
+    )
+    assert "minus that without the row" in drawn.caption
+
+
+def test_plot_neighbors_leaves_room_for_its_title_above_the_header():
+    drawn = plotting.plot_neighbors(
+        _neighbors(), 1, X=_films(), X_context=_context()
+    )
+    figure = drawn.figure
+    renderer = figure.canvas.get_renderer()
+    (title,) = figure.texts
+    title = title.get_window_extent(renderer)
+    header = max(ax.get_window_extent(renderer).y1 for ax in drawn.axes[0])
+    assert title.y0 > header
+
+
+def test_plot_neighbors_reads_the_modalities_the_explanation_keeps():
+    X = _films().assign(code=["a.png", "b.png", "c.png"])
+    context = dataclasses.replace(
+        _neighbors(), modalities={**MODALITIES, "code": "text"}
+    )
+    drawn = context.plot_neighbors(1, X=X, X_context=pd.concat([X] * 2))
+    assert drawn.table["code"].iloc[0] == "b.png"
+
+
+def test_plot_rows_draws_a_large_image_from_a_capped_thumbnail(tmp_path):
+    rng = np.random.default_rng(2)
+    pixels = rng.integers(0, 256, size=(900, 600, 3), dtype=np.uint8)
+    path = tmp_path / "large.png"
+    Image.fromarray(pixels).save(path)
+    X = pd.DataFrame(
+        {
+            "array": [pixels],
+            "pillow": [Image.fromarray(pixels)],
+            "path": [str(path)],
+        }
+    )
+    modalities = dict.fromkeys(X.columns, "image")
+    drawn = plotting.plot_rows(X, [0], modalities=modalities)
+    for ax in drawn.axes[1, 1:]:
+        (image,) = ax.get_images()
+        shape = image.get_array().shape
+        assert max(shape[:2]) <= 256
+        assert shape[2] == 3
+        assert shape[0] / shape[1] == pytest.approx(1.5, rel=0.01)
+
+
+def test_plot_neighbors_default_columns_follow_the_explanations_ranking():
+    X = _films().assign(a=1.0, b=2.0, c=3.0)
+    features = ("year", "runtime", "a", "b", "c")
+    values = np.zeros((1, N_ROWS, len(features)))
+    values[0, 1] = [0.1, -0.9, 0.5, 0.05, -0.3]
+    explanation = interp.Explanation(
+        "permutation",
+        interp._check_metric("cde_loss"),
+        features,
+        values,
+        values.sum(axis=-1),
+        None,
+    )
+    context = pd.concat([X] * 2, ignore_index=True)
+    items = ["poster", "views", "tagline"]
+    ranked = plotting.plot_neighbors(
+        _neighbors(), 1, X=X, X_context=context, explanation=explanation
+    )
+    assert list(ranked.table.columns[4:]) == items + ["runtime", "a", "c"] + [
+        "year"
+    ]
+    assert "largest absolute attribution" in ranked.caption
+    first = plotting.plot_neighbors(_neighbors(), 1, X=X, X_context=context)
+    assert list(first.table.columns[4:]) == items + ["year", "runtime", "a"] + [
+        "b"
+    ]
+
+
+def test_plot_rows_names_columns_that_are_not_strings_by_their_str():
+    X = pd.DataFrame({0: [np.zeros((4, 4, 3))] * 2, 1: [1.0, 2.0]})
+    drawn = plotting.plot_rows(X, [0, 1], modalities={0: "image"})
+    assert [_texts(ax)[0] for ax in drawn.axes[0]] == ["row", "0", "1"]
+    assert len(drawn.axes[1, 1].get_images()) == 1
+    assert list(drawn.table["1"]) == ["1", "2"]
+
+
+@pytest.mark.parametrize("table", [np.asarray, pd.DataFrame])
+def test_plot_neighbors_names_unnamed_columns_as_explain_context_does(table):
+    X = np.arange(2.0 * N_ROWS).reshape(N_ROWS, 2)
+    X_context = np.arange(12.0).reshape(6, 2)
+    drawn = plotting.plot_neighbors(
+        _neighbors(), 1, X=table(X), X_context=table(X_context)
+    )
+    assert list(drawn.table.columns[-2:]) == ["x0", "x1"]
+    assert list(drawn.table["x0"]) == ["2", "10", "0", "4", "2", "8"]
+    with pytest.raises(ValueError, match="X must"):
+        plotting.plot_neighbors(_neighbors(), 1, X=None, X_context=X_context)
+
+
+@pytest.mark.parametrize(
+    ("pixels", "shown"),
+    [
+        (np.ones((2, 2, 3), dtype=np.uint8), 1 / 255),
+        (np.full((2, 2, 3), 32768, dtype=np.uint16), 32768 / 65535),
+        (np.full((2, 2, 3), 51, dtype=np.int64), 51 / 255),
+        (np.full((2, 2, 3), 1.5), 1.0),
+    ],
+)
+def test_plot_rows_draws_an_image_on_the_range_of_its_type(pixels, shown):
+    X = pd.DataFrame({"image": [pixels]})
+    drawn = plotting.plot_rows(X, [0], modalities={"image": "image"})
+    (image,) = drawn.axes[1, 1].get_images()
+    np.testing.assert_allclose(image.get_array(), shown)
+
+
+def test_inferred_items_leave_single_words_and_lists_of_words_tabular():
+    X = pd.DataFrame(
+        {
+            "city": ["Paris", "Lyon"],
+            "tags": [["a", "b"], ["c"]],
+            "review": ["a fine film", "dull"],
+            "views": [[1, 2, 3], [4, 5]],
+        }
+    )
+    assert row_lib._item_kinds(X) == {"review": "text", "views": "time"}
+
+
+def test_plot_rows_writes_an_infinite_value_without_a_bar():
+    drawn = plotting.plot_rows(
+        _films(), [0, 1, 2], columns=["year"], values=[0.5, -np.inf, np.nan]
+    )
+    cells = drawn.axes[1:, 1]
+    assert cells[0].get_xlim() == (-1.05, 1.05)
+    assert _texts(cells[1]) == ["-inf"]
+    assert not cells[1].patches
+    assert not cells[2].texts
+
+
+@pytest.mark.parametrize(
+    ("name", "options"),
+    [
+        ("row", {}),
+        ("group", {"groups": {"a": [0]}}),
+        ("target", {"targets": [1.0]}),
+        ("value", {"values": [1.0]}),
+    ],
+)
+def test_plot_rows_refuses_a_column_named_as_one_of_its_own(name, options):
+    X = pd.DataFrame({name: [1.0]})
+    with pytest.raises(ValueError, match=f"'{name}'"):
+        plotting.plot_rows(X, [0], **options)
+
+
+def test_plot_rows_cells_are_as_wide_as_their_headers(monkeypatch):
+    # DejaVu Sans ships with matplotlib and has a bold face, wider than its
+    # regular one, as the headers are drawn.
+    monkeypatch.setitem(_interp_style.RC_PARAMS, "font.family", ["DejaVu Sans"])
+    # Matplotlib's own hinting and dpi, which widen a line over its
+    # outlines; a matplotlibrc may set others.
+    for key, value in {
+        "text.hinting": "default",
+        "figure.dpi": 100.0,
+    }.items():
+        monkeypatch.setitem(mpl.rcParams, key, value)
+    long = "a column of a very long name, longer than any cell"
+    X = pd.DataFrame(
+        {
+            f"series: {long}": [np.arange(4.0)],
+            f"image: {long}": [np.zeros((2, 2, 3))],
+            f"text: {long}": ["two words"],
+        }
+    )
+    drawn = plotting.plot_rows(X, [0])
+    renderer = drawn.figure.canvas.get_renderer()
+    for ax in drawn.axes[0, 1:]:
+        (text,) = ax.texts
+        right = text.get_window_extent(renderer).x1
+        assert right <= ax.get_window_extent(renderer).x1
