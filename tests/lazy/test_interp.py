@@ -347,7 +347,7 @@ def test_the_bootstrap_interval_has_the_width_of_the_standard_error():
 
 
 def test_exact_values_have_no_error_of_the_methods_own():
-    with pytest.raises(ValueError, match="'shapley' keeps none"):
+    with pytest.raises(ValueError, match="'shapley': it is deterministic"):
         _explanation().importance(uncertainty="method")
 
 
@@ -1901,3 +1901,219 @@ def test_the_buildup_plot_names_the_units_the_stage_and_the_order(data, model):
     plt.close(drawn.figure)
     assert "(ensemble of 3): explained row 4" in drawn.figure.get_suptitle()
     assert "this row's own attributions" in drawn.caption
+
+
+# -- frozen leave one out -----------------------------------------------------
+
+
+def test_frozen_leave_one_out_refits_only_the_model_behind_the_steps(
+    data, model, monkeypatch
+):
+    X_context, y_context, X, y = data
+    X_context, y_context, X, y = X_context[:30], y_context[:30], X[:6], y[:6]
+    pipe = _scaled(model).fit(X_context, y_context)
+    grid = lazy.Grid.linear(-12.0, 12.0, 300, normalization="trapezoid")
+    options = {"metric": "crps", "method": "loo", "rows": [17, 4]}
+    fits = []
+    fit = preprocessing.StandardScaler.fit
+
+    def counted(self, *args, **kwargs):
+        fits.append(self)
+        return fit(self, *args, **kwargs)
+
+    monkeypatch.setattr(preprocessing.StandardScaler, "fit", counted)
+    frozen = interp.explain_context(
+        pipe, X, y, X_context, y_context, y_grid=grid, **options
+    )
+    assert not fits and frozen.exact is False
+    scaler, end = pipe[0], pipe[-1]
+
+    def losses(estimator, context, queries):
+        """What each left-out row loses, refitting a clone of estimator."""
+        scores = []
+        for keep in [slice(None)] + [np.arange(30) != r for r in (17, 4)]:
+            fitted = sklearn_base.clone(estimator)
+            fitted.fit(context[keep], y_context[keep])
+            scores.append(
+                interp._metric_values(
+                    fitted, pd.DataFrame(queries), y, True, grid, frozen.metrics
+                )
+            )
+        return np.stack([scores[0] - one for one in scores[1:]], axis=-1)
+
+    np.testing.assert_allclose(
+        frozen.values,
+        losses(end, scaler.transform(X_context), scaler.transform(X)),
+        atol=1e-12,
+    )
+    exact = interp.explain_context(
+        pipe, X, y, X_context, y_context, y_grid=grid, exact=True, **options
+    )
+    assert exact.exact is True and len(fits) == 3
+    np.testing.assert_allclose(
+        exact.values, losses(pipe, X_context, X), atol=1e-12
+    )
+
+
+def test_frozen_leave_one_out_needs_the_pipelines_own_context(data, model):
+    X_context, y_context, X, y = data
+    X_context, y_context = X_context[:20], y_context[:20]
+    arguments = (X[:3], y[:3], X_context, y_context)
+    with pytest.raises(exceptions.NotFittedError):
+        interp.explain_context(_scaled(model), *arguments, method="loo")
+    pipe = _scaled(model).fit(X_context, y_context)
+    with pytest.raises(ValueError, match="the context the model was fitted"):
+        interp.explain_context(
+            pipe, X[:3], y[:3], X_context, y_context + 5.0, method="loo"
+        )
+    alone = interp.explain_context(model, *arguments, method="loo", rows=1)
+    assert alone.exact is True
+    np.testing.assert_array_equal(alone.y_context, y_context)
+    np.testing.assert_array_equal(alone.y, y[:3])
+    with pytest.raises(ValueError, match="exact does not apply"):
+        interp.explain_context(pipe, *arguments, exact=True)
+
+
+# -- context rows in the column plots -----------------------------------------
+
+
+def _context_explanation(n_rows=12, n_context=6):
+    """Random leave-one-out values of context rows 10 to 15 of 20."""
+    rng = np.random.default_rng(3)
+    return interp.ContextExplanation(
+        "loo",
+        interp._check_metric("cde_loss"),
+        rng.normal(size=(1, n_rows, n_context)),
+        np.arange(10, 10 + n_context),
+        np.zeros((1, n_rows)),
+        exact=False,
+        y_context=np.linspace(0.0, 1.9, 20),
+        y=rng.normal(size=n_rows),
+    )
+
+
+def test_context_rows_are_the_features_of_the_column_plots():
+    explanation = _context_explanation()
+    assert explanation.feature_names[0] == "context 10 (y=1)"
+    assert set(explanation.levels) == {"context row"}
+    drawn = explanation.plot(max_features=4)
+    plt.close(drawn.figure)
+    means = explanation.values[0].mean(axis=0)
+    top = np.argsort(-np.abs(means), kind="stable")[:4]
+    assert _labels(drawn.axes[0]) == [explanation.feature_names[k] for k in top]
+    np.testing.assert_allclose(_widths(drawn.axes[0]), means[top])
+    title = drawn.figure.get_suptitle()
+    assert title.startswith("Leave one out over the context: mean")
+    assert "each context row's mean influence" in drawn.caption
+    assert "minus that without the row" in drawn.caption
+    assert "Each fit without a row refit the final model" in drawn.caption
+    assert "Not shown: 2 smaller ones." in drawn.caption
+    with pytest.raises(ValueError, match="'loo': it is deterministic"):
+        explanation.importance(uncertainty="method")
+    bootstrap = explanation.importance(uncertainty="bootstrap")
+    assert list(bootstrap.columns) == [
+        "cde_loss",
+        "cde_loss_lower",
+        "cde_loss_upper",
+    ]
+    with pytest.raises(ValueError, match="a ContextExplanation's are"):
+        explanation.plot(kind="beeswarm", color_by="value", X=np.zeros(1))
+
+
+@pytest.mark.parametrize("kind", ["bar", "beeswarm"])
+def test_a_context_plot_highlights_a_row_and_draws_a_dot_per_row(kind):
+    explanation = _context_explanation()
+    drawn = explanation.plot(kind=kind, highlight=5)
+    plt.close(drawn.figure)
+    ax = drawn.axes[0]
+    index = [explanation.feature_names.index(n) for n in drawn.importance.index]
+    own = explanation.values[0, 5, index]
+    if kind == "bar":
+        outlined = [one for one in ax.patches if one.get_gid() == "highlight"]
+        bars = sorted(outlined, key=lambda bar: -bar.get_y())
+        np.testing.assert_allclose([bar.get_width() for bar in bars], own)
+    else:
+        (swarm,) = _gid(ax, "swarm")
+        assert len(swarm.get_offsets()) == 12 * 6
+        (diamond,) = _gid(ax, "highlight")
+        np.testing.assert_allclose(diamond.get_offsets()[:, 0], own)
+
+
+def test_the_density_plot_puts_a_tick_per_context_row_in_its_lane(data, model):
+    X_context, y_context, X, y = data
+    X_context, y_context, X, y = X_context[:30], y_context[:30], X[:4], y[:4]
+    model.fit(X_context, y_context)
+    explanation = interp.explain_context(
+        model, X, y, X_context, y_context, method="loo"
+    )
+    values = explanation.values.copy()
+    values[0, 2, :5] = 0.0
+    explanation = dataclasses.replace(explanation, values=values)
+    drawn = explanation.plot_density(2, model=model, X=X)
+    plt.close(drawn.figure)
+    influence = values[0, 2]
+    for lane, sign in (("up", 1.0), ("down", -1.0)):
+        rows = np.flatnonzero(np.sign(influence) == sign)
+        (ticks,) = _gid(drawn.axes[1], lane)
+        positions = sorted(segment[0, 0] for segment in ticks.get_segments())
+        np.testing.assert_allclose(positions, np.sort(y_context[rows]))
+    assert len(drawn.context) == np.count_nonzero(influence)
+    assert drawn.figure.get_suptitle() == (
+        "Explained row 2: predicted density and the context rows' targets,"
+        "\nby influence on minus CDE loss"
+    )
+    assert "Not shown: 5 with no influence." in drawn.caption
+    two = explanation.plot_density(2, model=model, X=X, max_context=2)
+    plt.close(two.figure)
+    largest = np.argsort(-np.abs(influence), kind="stable")[:2]
+    assert set(two.context.index) == set(largest)
+    with pytest.raises(ValueError, match="needs the targets"):
+        dataclasses.replace(explanation, y_context=None).plot_density(
+            0, model=model, X=X
+        )
+
+
+# -- the quadrature error of integrated gradients -----------------------------
+
+
+def test_the_quadrature_error_is_the_gap_to_half_the_steps_and_shrinks(
+    differentiable,
+):
+    model, X_context, y_context, X, y = differentiable
+    arguments = (model, X, y, X_context, y_context)
+    options = {"method": "integrated_gradients"}
+    sizes = []
+    for n_steps in (8, 64):
+        fine, coarse = (
+            interp.explain(*arguments, n_steps=steps, **options)
+            for steps in (n_steps, n_steps // 2)
+        )
+        # The fake's network has no ranks to smooth, so the halved sum on
+        # the same points is the sum of half the steps.
+        np.testing.assert_allclose(
+            fine.quadrature_error, fine.values - coarse.values, atol=1e-6
+        )
+        sizes.append(np.abs(fine.quadrature_error).mean())
+        importance = fine.importance(
+            uncertainty="method", interval=(0.16, 0.84)
+        )
+        error = np.abs(fine.quadrature_error[0].mean(axis=0))
+        np.testing.assert_allclose(
+            importance["cde_loss_upper"] - importance["cde_loss"],
+            special.ndtri(0.84) * error,
+        )
+    # A right Riemann sum's error falls as 1 / n_steps: by 8 here.
+    assert sizes[1] < sizes[0] / 4
+    drawn = fine.plot(uncertainty="method")
+    plt.close(drawn.figure)
+    assert "quadrature error of integrated gradients, from halving" in (
+        drawn.caption
+    )
+    odd = interp.explain(*arguments, n_steps=5, **options)
+    assert odd.quadrature_error is None
+    with pytest.raises(ValueError, match="even n_steps"):
+        odd.importance(uncertainty="method")
+    gradient = interp.explain(*arguments, method="gradient")
+    assert gradient.quadrature_error is None
+    with pytest.raises(ValueError, match="'gradient': it is deterministic"):
+        gradient.importance(uncertainty="method")

@@ -63,8 +63,15 @@ jackknife standard error over the draws, $\sqrt{(D-1)/D \sum_d
 (\hat\imath_{-d} - \bar\imath)^2}$ for $D$ draws, where $\hat\imath_{-d}$
 is the importance without draw $d$ and $\bar\imath$ their mean. For a
 signed importance this is the standard deviation of the draws' row means over
-$\sqrt{D}$, the error of their mean. Exact Shapley values, leave one out and the gradient methods have
-no randomness of their own, so they raise an error. The table's `attrs`
+$\sqrt{D}$, the error of their mean. For integrated gradients, it is the
+error of the Riemann sum, which `explanation.quadrature_error` estimates (see
+[Gradients](#gradients)); the standard error is
+$|\hat\imath - \hat\imath_{\mathrm{coarse}}|$, the importance of the values
+less that of the values minus their quadrature error, for a signed importance
+the absolute mean of the quadrature error over the rows. Exact Shapley
+values, leave one out, `"gradient"` and the context methods are
+deterministic, so they raise an error, as integrated gradients of an odd
+`n_steps` do. The table's `attrs`
 record the metrics, the sign and the source of the interval.
 
 `explanation.plot()` draws the same numbers as horizontal bars, one panel per
@@ -218,6 +225,16 @@ $\sum_j \phi_{ij} \approx s(x_i) - s(b)$, with an error that falls as $1/m$.
 `explanation.full_values` and `explanation.base_values` hold the two terms,
 and `explanation.sum_error` their difference from the sum, which shows whether
 `n_steps` is enough. The cost is $m$ times that of `"gradient"`.
+
+For an even $m$, the gradients at the points of even $k$ make the same sum
+with $m/2$ steps, $\phi^{(m/2)}_{ij}$, at no extra pass, and
+`explanation.quadrature_error` keeps
+$\phi^{(m)}_{ij} - \phi^{(m/2)}_{ij}$ for each row and feature. A right
+Riemann sum's error is $c/m$ to first order, so halving the steps doubles
+it, and Richardson's extrapolation gives the error of $\phi^{(m)}$ as
+$(\phi^{(m)} - \phi^{(m/2)}) / (2^1 - 1)$, the difference itself. On a
+model that ranks its inputs, both sums are of the same smoothed model.
+`importance(uncertainty="method")` turns it into error bars.
 
 ### Models that rank their inputs
 
@@ -720,3 +737,33 @@ a number of them, drawn with `random_state`, or their positions. A model that
 bags its context rows (`bag_size`) draws other bags without $r$, so its values
 hold that redraw as well as $r$'s own effect; fit it without bagging to
 measure $r$ alone.
+
+On a {class}`~lazy.pipeline.LazyPipeline`, by default (`exact=False`), the
+fitted steps stay as they are: the context and the rows go through them once,
+and each fit is a clone of the model at the end, on the steps' output without
+$r$. For an in-context model a fit only stores the context, so the cost is
+one pass through the steps and $n+1$ predictions. The pipeline must be fitted
+on `X_context`, and the values leave out how the steps, such as a scaler or a
+reducer, depend on $r$. `exact=True` refits the whole pipeline without each
+row. `explanation.exact` records which ran; a model with no steps refits
+either way and records `True`.
+
+### Plots of context rows
+
+`explanation.importance()` and `explanation.plot()` read the context rows as
+the features of [the plots above](#what-is-attributed), each named
+`context <r> (y=<target>)`: a context row's importance is its mean influence
+$\frac{1}{n}\sum_i \psi_{ir}$ over the explained rows. `kind`, `max_features`
+(the most influential context rows), `highlight=` and
+`uncertainty="bootstrap"`, over the explained rows, work as for features;
+`uncertainty="method"` raises an error, since both methods are deterministic.
+
+`explanation.plot_density(i, model=model, X=X_test)`
+({func}`lazy.plotting.plot_context_density`) draws explained row $i$'s
+predicted density with its true target as a dashed line, and below it a tick
+per context row at its target $y^{\mathrm{c}}_r$: in the upper lane the rows
+with $\psi_{ir} > 0$, which help its score, in the lower lane those with
+$\psi_{ir} < 0$. A tick's colour is $\psi_{ir}$ on a diverging map centred at
+zero, blue for help, and its width grows with $|\psi_{ir}|$; a row of zero
+influence is not drawn, and `max_context` keeps the most influential. It shows
+whether the rows that help sit where the density puts its mass.
