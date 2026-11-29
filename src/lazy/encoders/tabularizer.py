@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Hashable, Mapping, Sequence
 import copy
+import math
 import numbers
 from typing import Any
 
@@ -44,6 +45,7 @@ _FITTED = (
     "encoders_",
     "augmentations_",
     "remainder_",
+    "table_encoders_",
     "mean_",
     "scale_",
     "remainder_mean_",
@@ -141,6 +143,17 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             :class:`~sklearn.compose.ColumnTransformer`; a transformer
             such as ``OneHotEncoder`` encodes columns that are not
             numeric.
+        categorical_encoder: The encoder of each column of the table that
+            is not numeric, which the reduction reads in its place; a copy
+            is fitted per column. ``None`` is
+            ``OneHotEncoder(min_frequency=0.01,
+            handle_unknown="infrequent_if_exist")``: a column per category,
+            the categories of less than 1% of the rows, and unseen ones,
+            as one. A column that it makes ``k > 1`` columns of counts as
+            one column in the reduction: each of its columns is scaled by
+            ``1 / sqrt(k - 1)`` after standardizing. With no reduction,
+            such columns pass unchanged, for the model to read as
+            categories.
         random_state: The seed of the columns' augmentations: augmentation
             ``j`` of column ``k`` whose own ``random_state`` is still its
             default is seeded from ``SeedSequence([random_state, k, j])``;
@@ -197,6 +210,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         weights: str | Sequence[float] | None = "equal",
         reducer: Any = "pca",
         remainder: Any = "passthrough",
+        categorical_encoder: Any = None,
         random_state: int | None = None,
     ) -> None:
         self.columns = columns
@@ -204,6 +218,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self.weights = weights
         self.reducer = reducer
         self.remainder = remainder
+        self.categorical_encoder = categorical_encoder
         self.random_state = random_state
 
     # To a tensor of a table; a path of gradients starts inside, at the
@@ -365,6 +380,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self.remainder_ = remainder
         self._positions = positions
         try:
+            self.table_encoders_ = _table_encoders(
+                self._kept(rest), self.categorical_encoder
+            )
             others = self._others(rest)
             self.__dict__.update(self._fit_reduction(blocks, others))
             self._rest_names = self._names_of(rest)
@@ -441,6 +459,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         ]
         table_mean, table_scale, table_varying = _finite_moments(others)
         n_tabular = others.shape[1]
+        table_scale = table_scale * self._spread(n_tabular)
         # A column that is constant has no variance to share.
         varying = [
             0 if scaler is None else int((scaler.var_ > 0).sum())
@@ -1135,22 +1154,50 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         return self.components_ is not None or self.network_ is not None
 
     def _others(self, rest: pd.DataFrame) -> _typing.FloatArray:
-        """The columns of the table, which the reduction reads.
+        """The columns of the table, as numbers, which the reduction reads.
+
+        The numeric and bool columns that ``remainder`` gives come first,
+        then the encoded columns of the others (``table_encoders_``). Those
+        reach the output only where the sources are reduced; otherwise the
+        table passes unchanged, its categories for the model to read.
 
         Args:
             rest: The columns that are not in ``columns``.
 
         Returns:
-            The columns that ``remainder`` gives, float64, shape (n_rows,
-            n_tabular).
-
-        Raises:
-            ValueError: If such a column is not numeric.
+            The table as numbers, float64, shape (n_rows, n_tabular).
         """
         kept = self._kept(rest)
         if kept is None:
             return np.empty((len(rest), 0))
-        return _numeric_values(kept, "the Tabularizer")
+        numeric = kept.select_dtypes(include=["number", "bool"])
+        return np.hstack(
+            [
+                numeric.to_numpy(dtype=np.float64),
+                *(
+                    np.asarray(encoder.transform(kept[[column]]), np.float64)
+                    for column, encoder, _ in self.table_encoders_
+                ),
+            ]
+        )
+
+    def _spread(self, n_tabular: int) -> _typing.FloatArray:
+        """How much each column of the table is shrunk after standardizing.
+
+        Args:
+            n_tabular: The number of columns of the table, as numbers.
+
+        Returns:
+            1 for a numeric column, and ``sqrt(k - 1)`` for each of the
+            ``k > 1`` columns that an encoder makes of one column, so that
+            the column counts as one in the reduction; shape (n_tabular,).
+        """
+        spread = [
+            np.full(width, math.sqrt(max(width - 1, 1)))
+            for _, _, width in self.table_encoders_
+        ]
+        n_numeric = n_tabular - sum(map(len, spread))
+        return np.concatenate([np.ones(n_numeric), *spread])
 
     def _kept(self, rest: pd.DataFrame) -> pd.DataFrame | None:
         """The other columns as ``remainder`` leaves them; ``None`` if none.
@@ -1364,6 +1411,39 @@ def _factors(
     return np.asarray(np.sqrt(totals[: len(varying)] / counts))
 
 
+def _table_encoders(
+    kept: pd.DataFrame | None, spec: Any
+) -> list[tuple[Hashable, Any, int]]:
+    """An encoder of each column of the table that is not numeric.
+
+    Args:
+        kept: The columns of the table, as ``remainder`` gives them, or
+            ``None`` for none.
+        spec: ``categorical_encoder``, of which each column gets a copy.
+
+    Returns:
+        A (column, fitted encoder, number of columns it makes) per column
+        that is not numeric, in the table's order.
+    """
+    if kept is None:
+        return []
+    encoder = (
+        preprocessing.OneHotEncoder(
+            min_frequency=0.01,
+            handle_unknown="infrequent_if_exist",
+            sparse_output=False,
+        )
+        if spec is None
+        else spec
+    )
+    found: list[tuple[Hashable, Any, int]] = []
+    for column in kept.select_dtypes(exclude=["number", "bool"]).columns:
+        fitted = sklearn_base.clone(encoder).fit(kept[[column]])
+        width = np.asarray(fitted.transform(kept[[column]].iloc[:1])).shape[1]
+        found.append((column, fitted, int(width)))
+    return found
+
+
 def _numeric_values(frame: pd.DataFrame, label: str) -> _typing.FloatArray:
     """The values of the columns of the table, which must be numeric or bool.
 
@@ -1382,8 +1462,7 @@ def _numeric_values(frame: pd.DataFrame, label: str) -> _typing.FloatArray:
         raise ValueError(
             f"{label} needs the columns of the Tabularizer's table, those"
             f" not in columns, to be numeric; these are not: {list(other)}."
-            " Encode them through"
-            " remainder=, a transformer such as"
+            " Encode them through remainder=, a transformer such as"
             " sklearn.preprocessing.OneHotEncoder"
         )
     return frame.to_numpy(dtype=np.float64)

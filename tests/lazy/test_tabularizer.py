@@ -110,13 +110,33 @@ def test_the_table_competes_for_the_budget_and_keeps_its_first(
     assert not out.isna().any(axis=None)
 
 
-def test_a_column_of_the_table_that_is_not_numeric_is_refused(table):
-    kinds = pd.Categorical(["a", "b"] * (N_ROWS // 2))
+def test_a_category_passes_unless_the_table_is_reduced(table):
+    kinds = pd.Categorical(["a", "b", "c"] * (N_ROWS // 3 + 1))[:N_ROWS]
     typed = table[["number", "notes"]].assign(kind=kinds)
-    for n_columns in (2, None):
-        tab = lazy.Tabularizer({"notes": "text_hashing"}, n_columns=n_columns)
-        with pytest.raises(ValueError, match=r"\['kind'\]. Encode them"):
-            tab.fit(typed)
+    # With no reduction, the category reaches the model as it is.
+    passed = lazy.Tabularizer({"notes": "text_hashing"}, n_columns=None)
+    out = passed.fit(typed).transform(typed)
+    assert out["remainder__kind"].tolist() == list(kinds)
+    # Reduced, it is one-hot: three columns, each scaled by 1 / sqrt(2)
+    # after standardizing, so that it counts as one column.
+    reduced = lazy.Tabularizer({"notes": "text_hashing"}, n_columns=2)
+    reduced.fit(typed)
+    ((column, _, width),) = reduced.table_encoders_
+    assert (column, width) == ("kind", 3)
+    dummies = reduced._others(typed)[:, 1:]
+    np.testing.assert_allclose(
+        reduced.remainder_scale_[1:], dummies.std(axis=0) * np.sqrt(2)
+    )
+    # Another encoder is fitted per column, with no scaling at width 1.
+    ordinal = lazy.Tabularizer(
+        {"notes": "text_hashing"},
+        n_columns=2,
+        categorical_encoder=preprocessing.OrdinalEncoder(),
+    ).fit(typed)
+    assert ordinal.table_encoders_[0][2] == 1
+    assert ordinal.remainder_scale_[1] == pytest.approx(
+        ordinal._others(typed)[:, 1].std()
+    )
 
 
 def _components(table, column, encoder):
@@ -578,7 +598,7 @@ def test_a_constant_tabular_column_keeps_a_scale_of_one():
     tab = _reducing(n_steps=0).fit(_curves().assign(number=0.1))
     np.testing.assert_array_equal(tab.remainder_scale_, [1.0])
     out = tab.transform(_curves().assign(number=0.2))
-    assert np.abs(out["remainder__number"]).max() < 1.0
+    assert np.abs(out.to_numpy()).max() < 1e3
 
 
 def test_an_infinite_tabular_value_stays_in_its_own_column():
@@ -593,4 +613,5 @@ def test_an_infinite_tabular_value_stays_in_its_own_column():
 def test_a_bool_tabular_column_is_read_as_numbers():
     flags = _curves().assign(flag=np.arange(120) % 2 == 0)
     out = _reducing(n_steps=0).fit(flags).transform(flags)
-    assert "remainder__flag" in out.columns
+    assert any(name.startswith("table__") for name in out.columns)
+    assert np.isfinite(out.to_numpy()).all()

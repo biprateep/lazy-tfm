@@ -731,8 +731,9 @@ def test_pipelines_pool_the_items_each_encodes(standin_backends, items):
     assert list(model.named_estimators_) == ["tabpfn", "tabpfn_2"]
     label = model.estimators_[0][-1].name_
     assert model.name_ == f"geometric(tabularizer+{label}, tabularizer+{label})"
+    # n_columns is the whole context, the table's columns included.
     widths = [m[-1].n_features_in_ for m in model.estimators_[:2]]
-    assert widths == [2 + 4, 4 + 4]
+    assert widths == [2, 4]
     tabpfn = model.provenance_["members"]["tabpfn"]
     assert tabpfn["steps"] == ["tabularizer"]
     assert tabpfn["model"] == model.estimators_[0][-1].provenance_
@@ -794,11 +795,13 @@ def test_a_pipelines_model_marks_the_columns_its_steps_make(
     standin_backends, items
 ):
     frame, y = items
-    model = lazy.LazyEnsembleModel([_encoded(2)], categorical_features=["a"])
+    # With no reduction, the table's category reaches the model as one.
+    model = lazy.LazyEnsembleModel([_encoded(None)], categorical_features=["a"])
     model.fit(frame, y)
     member = model.estimators_[0][-1]
     assert member.categorical_features == "from_dtype"
-    assert list(member.is_categorical_) == [False] * 5 + [True]
+    assert list(member.is_categorical_)[-1]
+    assert sum(member.is_categorical_) == 1
 
 
 def test_a_model_member_is_fitted_on_codes_beside_a_pipeline(

@@ -303,11 +303,17 @@ embedding with fewer rows that have an item than it would keep components
 keeps one fewer than it has such rows, with a warning.
 
 The reduced columns of the table are named `table__pc0` onwards. Each mixes
-the table's columns, so no output column is one tabular column's alone. The
-table's columns must be numeric: a column that is not, such as a category,
-is refused at `fit`, and a transformer given as `remainder`, such as
-{class}`~sklearn.preprocessing.OneHotEncoder` in a
-{class}`~sklearn.compose.ColumnTransformer`, encodes it first. A column of the
+the table's columns, so no output column is one tabular column's alone. A
+column of the table that is not numeric, such as a category, joins the table
+through `categorical_encoder`: by default
+{class}`~sklearn.preprocessing.OneHotEncoder`, fitted per column, which
+groups the categories of less than 1% of the rows, and unseen ones, as one.
+A category of `k` columns would weigh `k` times a numeric column once each
+is standardized, so each of its columns is then scaled by $1/\sqrt{k-1}$,
+and the category counts as one column. `categorical_encoder` takes any other
+encoder, such as {class}`~sklearn.preprocessing.OrdinalEncoder`, of which a
+copy is fitted per column; a transformer given as `remainder` encodes the
+columns before they reach the table. A column of the
 table is standardized with the mean and standard deviation of its finite
 values in the context, a constant column or one with no finite value with a
 standard deviation of 1. A missing or infinite value is read as its column's
@@ -321,7 +327,8 @@ The standardization and the components are fitted on the rows given to
 `fit`, the context, as the model is. Sources with no more than `n_columns`
 columns between them pass unchanged: the embeddings with their encoders'
 names, and the table's columns as `remainder` gives them, named
-`remainder__<column>`, each keeping its type. `n_columns=None` keeps every
+`remainder__<column>`, each keeping its type: a category reaches the model
+as a category, for its own handling of them. `n_columns=None` keeps every
 column of every source likewise.
 
 The budget only shrinks: sources with fewer columns than it are never

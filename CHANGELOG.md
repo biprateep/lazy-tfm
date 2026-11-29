@@ -400,10 +400,15 @@ change the API.
   principal components of its own, `table__pc0` onwards, which compete in
   the same ranking as the embeddings' and keep at least one column if
   there is room. A list of `weights` takes one more entry, last, for the
-  table. A column of the table that is not numeric is refused at `fit`;
-  a transformer given as `remainder` encodes it. Sources with no more than
-  `n_columns` columns between them, or `n_columns=None`, still pass
-  unchanged. This changes the Tabularizer's output for both reducers.
+  table. A column of the table that is not numeric, such as a category,
+  joins the table through `categorical_encoder`, by default a one-hot
+  encoder fitted per column that groups the categories of less than 1% of
+  the rows, and unseen ones, as one; its `k > 1` columns are each scaled by
+  `1 / sqrt(k - 1)` after standardizing, so that it counts as one column.
+  Sources with no more than `n_columns` columns between them, or
+  `n_columns=None`, still pass unchanged, a category included, for the
+  model to read as one. This changes the Tabularizer's output for both
+  reducers.
 - `plot_importance` draws its text in matplotlib's sans-serif font at its
   default sizes, whether or not `plotting.use_style()` set the serif paper
   fonts, so its figures look the same either way.
