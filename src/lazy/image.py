@@ -34,7 +34,7 @@ import itertools
 import math
 import os
 import pathlib
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import numpy.typing as npt
@@ -747,7 +747,10 @@ class Pretrained(_pretrained.PretrainedEncoder):
     package = "transformers"
     gradient_kind = "differentiable"
     # The framing is keyed in _identity_head, which leaves "crop" out.
-    _UNKEYED = (*_pretrained.PretrainedEncoder._UNKEYED, "framing")  # noqa: SLF001 - its base's.
+    _UNKEYED: ClassVar[tuple[str, ...]] = (
+        *_pretrained.PretrainedEncoder._UNKEYED,  # noqa: SLF001 - its base's.
+        "framing",
+    )
     # Each processor's settings, from its preprocessor_config.json at the
     # pinned commit. CLIP's omits the scale, whose default is 1 / 255.
     recipes = {
