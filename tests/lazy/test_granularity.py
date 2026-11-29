@@ -269,10 +269,16 @@ def test_modalities_are_groups_of_source_columns_at_any_stage(films):
 
 
 def test_encoders_group_the_columns_they_read_alike(films):
-    X = films[2].assign(still=films[2]["poster"], blurb=films[2]["tagline"])
+    X = films[2].assign(
+        still=films[2]["poster"],
+        blurb=films[2]["tagline"],
+        motto=films[2]["tagline"],
+    )
     encoders = _encoders() | {
         "still": lazy.image.Pixels(size=2, n_channels=1, batch_size=7),
         "blurb": lazy.text.Hashing(n_features=8),
+        # Equal to the tagline's encoder, though it prints otherwise.
+        "motto": lazy.text.Hashing(n_features=np.int64(4)),
     }
     model = lazy.make_pipeline(
         lazy.Tabularizer(encoders, n_columns=4),
@@ -283,7 +289,7 @@ def test_encoders_group_the_columns_they_read_alike(films):
     assert groups == {
         "tabular": ["year", "runtime"],
         "image: Pixels(n_channels=1, size=2)": ["poster", "still"],
-        "text: Hashing(n_features=4)": ["tagline"],
+        "text: Hashing(n_features=4)": ["tagline", "motto"],
         "time: Statistics": ["views"],
         "text: Hashing(n_features=8)": ["blurb"],
     }

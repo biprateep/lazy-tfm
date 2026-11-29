@@ -47,7 +47,6 @@ if typing.TYPE_CHECKING:
 
 __all__ = ["ImportancePlot", "plot_importance"]
 
-_GRADIENT_METHODS = ("gradient", "integrated_gradients")
 _METHOD_LABELS = {
     "shapley": "Shapley values",
     "loco": "Leave one covariate out",
@@ -427,6 +426,8 @@ def _check_patch(
             pair of them, or the explanation is not of a gradient method
             or holds no image in its ``item_values``.
     """
+    from lazy import interp as interp_lib  # noqa: PLC0415 - a cycle.
+
     if patch is None:
         return None
     sizes = _granularity.check_patch(patch, "patch")
@@ -436,7 +437,7 @@ def _check_patch(
         raise ValueError(
             f"patch must be a positive integer or a pair of them: {patch=}"
         )
-    if explanation.method not in _GRADIENT_METHODS:
+    if explanation.method not in interp_lib._GRADIENT_METHODS:  # noqa: SLF001 - the methods' own list.
         raise ValueError(
             f"patch sums a gradient method's attributions to pixels; for"
             f" {explanation.method!r}, the patch defines the features, which"
@@ -1035,8 +1036,9 @@ def _bars(
     error = None
     if frame.attrs["uncertainty"] is not None:
         bounds = frame[[f"{metric.name}_lower", f"{metric.name}_upper"]]
-        # A bootstrap interval need not hold its point; draw it from the
-        # point outwards then, rather than fail on a negative length.
+        # A bootstrap interval need not hold its point, though a method's
+        # always does; draw it from the point outwards then, rather than
+        # fail on a negative length.
         error = np.abs(bounds.to_numpy().T - values)
     ax.barh(
         positions,

@@ -51,6 +51,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import inspect
+import itertools
 import math
 import numbers
 import typing
@@ -598,7 +599,7 @@ def _check_importance(
         uncertainty: ``None``, ``"bootstrap"`` or ``"method"``.
         n_resamples: The bootstrap's resamples.
         seed: The seed of the bootstrap.
-        interval: The quantiles of the bootstrap's interval.
+        interval: The quantiles of the interval.
 
     Raises:
         ValueError: If an argument is not as
@@ -630,6 +631,13 @@ def _check_importance(
         raise ValueError(
             f"interval must be two quantiles, 0 <= lower < upper <= 1: "
             f"{interval=}"
+        )
+    # The normal interval of a method's draws is infinite at 0 and 1, and
+    # holds its point only around the median.
+    if uncertainty == "method" and not 0 < lower < 0.5 < upper < 1:
+        raise ValueError(
+            "interval must be two quantiles, 0 < lower < 0.5 < upper < 1,"
+            f" for uncertainty='method': {interval=}"
         )
 
 
@@ -1441,9 +1449,23 @@ def groups_by_encoder(model: Any, X: Any) -> dict[str, list[str]]:  # noqa: GS03
                     f" {_label(another)}, so it has no one encoder; use"
                     " groups_by_modality"
                 )
-    return _grouped(
-        X, {column: _label(one) for column, one in encoder_of.items()}
-    )
+    # Columns are grouped by what their encoder computes; the label names
+    # each group, made unique where two encoders print alike.
+    kinds: list[tuple[Any, str]] = []
+    group_of = {}
+    for column, one in encoder_of.items():
+        kind = _granularity.structure(one)
+        found = next((name for known, name in kinds if known == kind), None)
+        if found is None:
+            found = label = _label(one)
+            taken = {name for _, name in kinds}
+            for k in itertools.count(2):
+                if found not in taken:
+                    break
+                found = f"{label} #{k}"
+            kinds.append((kind, found))
+        group_of[column] = found
+    return _grouped(X, group_of)
 
 
 def _members(model: Any, name: str = "") -> list[tuple[str, Any]]:
@@ -1508,7 +1530,9 @@ def _label(encoder: Any) -> str:
     parts += [
         f"{key}={params[key]!r}"
         for key in _granularity.structure(encoder)[1]
-        if key != "model" and repr(params[key]) != repr(defaults[key].default)
+        if key != "model"
+        and _granularity.structure(params[key])
+        != _granularity.structure(defaults[key].default)
     ]
     shown = f"({', '.join(parts)})" if parts else ""
     return f"{encoder.modality}: {type(encoder).__name__}{shown}"

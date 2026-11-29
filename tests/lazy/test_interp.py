@@ -371,6 +371,10 @@ def test_the_method_interval_is_the_jackknife_over_the_shuffles(
     one = interp.explain(model, X, y, method="permutation", n_repeats=1)
     with pytest.raises(ValueError, match="keeps 1"):
         one.importance(uncertainty="method")
+    # A normal interval is infinite at 0 and misses its point off-centre.
+    for interval in ((0.0, 0.84), (0.6, 0.9)):
+        with pytest.raises(ValueError, match="0 < lower < 0.5 < upper < 1"):
+            explanation.importance(uncertainty="method", interval=interval)
 
 
 @pytest.mark.parametrize(
@@ -527,21 +531,24 @@ def test_plot_sums_a_gradients_pixels_into_the_patches_asked_for():
 
 
 def test_plot_draws_its_own_fonts_whatever_the_style():
+    expected = {_interp_style.RC_PARAMS["font.family"][0]}
     names = []
     for styled in (False, True):
         with plt.rc_context():
             if styled:
                 plotting.use_style()
             drawn = _explanation().plot()
+        # Drawn later, under another style, as a saved figure would be.
+        with plt.rc_context({"font.sans-serif": ["DejaVu Serif"]}):
             drawn.figure.canvas.draw()
-            plt.close(drawn.figure)
+        plt.close(drawn.figure)
         texts = [
             drawn.figure._suptitle,
             *drawn.axes[0].get_yticklabels(),
             *drawn.axes[0].get_xticklabels(),
         ]
         names.append({text.get_fontname() for text in texts})
-    assert names[0] == names[1] == {"DejaVu Sans"}
+    assert names[0] == names[1] == expected
 
 
 @pytest.mark.parametrize(
