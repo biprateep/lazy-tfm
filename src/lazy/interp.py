@@ -2691,6 +2691,19 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
             tables[key] = pair
         (context, _), (queries, _) = pair
         keep = ~np.isin(own, list(set(stage_sources[gone]) - mixed))
+        # A column that every absent source left constant, such as a
+        # component of the table when no tabular column is present, says
+        # nothing; with none that varies, the coalition is the empty one.
+        numbers = context.apply(pd.to_numeric, errors="coerce")
+        spread = numbers.std().to_numpy()
+        size = numbers.abs().max().to_numpy()
+        # Rounding leaves a constant column a spread of about 1e-16 of its
+        # size; a column of no numbers, such as a category, is kept.
+        varies = spread > 1e-9 * np.fmax(size, 1.0)
+        keep &= (
+            varies
+            | numbers.isna().all().to_numpy() & ~context.isna().all().to_numpy()
+        )
         clone = sklearn_base.clone(end)
         if keep.any():
             context, queries = context.loc[:, keep], queries.loc[:, keep]
