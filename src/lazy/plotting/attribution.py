@@ -18,6 +18,9 @@ figure, and the axes recede behind the bars::
     )
     drawn.figure.savefig("importance.pdf")
     print(drawn.caption)
+
+:func:`plot_buildup` draws the density build-up of one row, from
+:func:`lazy.interp.buildup`, as a ridgeline with a waterfall of its scores.
 """
 
 from __future__ import annotations
@@ -51,7 +54,7 @@ from lazy.plotting import style
 if typing.TYPE_CHECKING:
     from lazy import interp
 
-__all__ = ["ImportancePlot", "plot_importance"]
+__all__ = ["BuildupPlot", "ImportancePlot", "plot_buildup", "plot_importance"]
 
 _GRADIENT_METHODS = ("gradient", "integrated_gradients")
 _METHOD_LABELS = {
@@ -2119,3 +2122,319 @@ def _rank_bar(axes: Sequence[mpl_axes.Axes]) -> None:
         color=_interp_style.INK_SECONDARY,
         fontsize="small",
     )
+
+
+# The width of a waterfall bar, as a fraction of a ridge's row.
+_STEP_BAR = 0.45
+# The fraction of the tallest density below which the ridges' x axis is
+# trimmed away at either end.
+_TRIM = 1e-3
+
+
+@dataclasses.dataclass
+class BuildupPlot:
+    """A ridgeline of a density build-up, with the numbers it draws.
+
+    Attributes:
+        figure: The figure, or the subfigure, of the axes.
+        axes: The ridges' axes and the waterfall's axes.
+        steps: The numbers drawn: one row per step, from the top ridge to
+            the bottom one, labelled as drawn, with the columns
+            ``"score"`` (the metric after the step) and ``"change"`` (its
+            change from the step above; ``NaN`` for the first).
+        caption: What the ridges, the line and the bars are, in a few
+            sentences, for the figure's caption.
+    """
+
+    figure: mpl_figure.Figure | mpl_figure.SubFigure
+    axes: tuple[mpl_axes.Axes, mpl_axes.Axes]
+    steps: pd.DataFrame
+    caption: str
+
+
+@mpl.rc_context(_interp_style.RC_PARAMS)
+def plot_buildup(
+    buildup: interp.Buildup,
+    metric: str | None = None,
+    *,
+    overlap: float = 0.6,
+    ax: Sequence[mpl_axes.Axes] | None = None,
+    fig: mpl_figure.Figure | mpl_figure.SubFigure | None = None,
+) -> BuildupPlot:
+    """Draws how one row's predicted density builds up, as a ridgeline.
+
+    Each step of :func:`lazy.interp.buildup` is a ridge, the first (no
+    features) at the top and the full prediction at the bottom, drawn
+    thicker. Every ridge shares one vertical scale, so heights compare
+    across steps, and each lower ridge hides the one above where they
+    overlap. A dashed line marks the true target. A narrow column on the
+    right draws each step's change in the metric as a bar, the metric's
+    colour for a gain and the warm end of the diverging map for a loss,
+    with its value; the top row gives the score with no features and the
+    bottom row the full score. The x axis is trimmed to where any density
+    exceeds a thousandth of the tallest, the true target kept in view. The
+    plot changes no global state.
+
+    Args:
+        buildup: The build-up of :func:`lazy.interp.buildup`.
+        metric: The name of one of ``buildup.metrics``; ``None`` for the
+            first.
+        overlap: How far a ridge's tallest peak may rise into the row above,
+            as a fraction of a row; 0 for none.
+        ax: The ridges' axes and the waterfall's axes, which should share
+            the y axis; ``None`` for new ones.
+        fig: A figure or subfigure to draw the two axes into; ``None`` for
+            a new one. Ignored with ``ax``.
+
+    Returns:
+        The figure, its axes, the numbers drawn and a caption.
+
+    Raises:
+        ValueError: If ``metric`` is not one of ``buildup.metrics``,
+            ``overlap`` is negative or not finite, or ``ax`` is not two
+            axes.
+    """
+    names = [one.name for one in buildup.metrics]
+    if metric is None:
+        metric = names[0]
+    if metric not in names:
+        raise ValueError(f"metric must be one of {names}: {metric=}")
+    if not (isinstance(overlap, numbers.Real) and 0 <= overlap < math.inf):
+        raise ValueError(f"overlap must be a finite number >= 0: {overlap=}")
+    chosen = buildup.metrics[names.index(metric)]
+    scores = buildup.scores[names.index(metric)]
+    n_steps = len(buildup.steps)
+    if ax is not None:
+        axes = list(ax)
+        if len(axes) != 2:
+            raise ValueError(
+                "ax must hold two axes, the ridges' and the waterfall's:"
+                f" {len(axes)=}"
+            )
+        ridges, waterfall = axes
+    else:
+        width, _ = style.figsize("text")
+        figure = fig or plt.figure(
+            figsize=(width, 1.0 + 0.32 * n_steps), layout="constrained"
+        )
+        grid = figure.add_gridspec(1, 2, width_ratios=[3.0, 1.0])
+        ridges = figure.add_subplot(grid[0, 0])
+        waterfall = figure.add_subplot(grid[0, 1], sharey=ridges)
+    color = _interp_style.METRIC_COLORS.get(chosen.name, _interp_style.INK)
+    level_of = dict(zip(buildup.feature_names, buildup.levels, strict=False))
+    labels = [
+        f"{label} (mixed)"
+        if len(added) == 1 and level_of.get(added[0]) == "mixed"
+        else label
+        for label, added in zip(
+            buildup.steps, buildup.features_added, strict=True
+        )
+    ]
+    bases = np.arange(n_steps)[::-1].astype(float)
+    _ridges(ridges, buildup, bases, labels, color, overlap)
+    changes = _waterfall(waterfall, scores, bases, color)
+    ridges.figure.suptitle(
+        f"Density build-up of explained row {buildup.row}: {chosen.label}",
+        color=_interp_style.INK,
+        x=0.0,
+        ha="left",
+        fontweight="bold",
+    )
+    frame = pd.DataFrame(
+        {"score": scores, "change": np.concatenate([[np.nan], changes])},
+        index=labels,
+    )
+    return BuildupPlot(
+        ridges.figure,
+        (ridges, waterfall),
+        frame,
+        _buildup_caption(buildup, chosen.label),
+    )
+
+
+def _ridges(
+    ax: mpl_axes.Axes,
+    buildup: interp.Buildup,
+    bases: npt.NDArray[np.float64],
+    labels: Sequence[str],
+    color: str,
+    overlap: float,
+) -> None:
+    """Draws the densities of a build-up as ridges, the first on top.
+
+    Each ridge is filled with white under its line, and a later ridge is
+    drawn above an earlier one, so that it hides the earlier one where
+    they overlap.
+
+    Args:
+        ax: The axes to draw into.
+        buildup: The build-up.
+        bases: The baseline of each step's ridge, shape (n_steps,).
+        labels: The label of each step.
+        color: The colour of the lines and their tint.
+        overlap: ``overlap`` of :func:`plot_buildup`.
+    """
+    x = buildup.grid.centers
+    densities = buildup.densities
+    peak = float(densities.max()) or 1.0
+    heights = densities / peak * (1.0 + overlap)
+    n_steps = len(bases)
+    for step in range(n_steps):
+        last = step == n_steps - 1
+        base, top = bases[step], bases[step] + heights[step]
+        z = 3 + 3 * step
+        ax.fill_between(x, base, top, color="white", lw=0, zorder=z)
+        ax.fill_between(
+            x,
+            base,
+            top,
+            color=color,
+            alpha=0.3 if last else 0.08,
+            lw=0,
+            zorder=z + 1,
+        )
+        ax.plot(x, top, color=color, lw=1.6 if last else 0.9, zorder=z + 2)
+    ax.axvline(
+        buildup.y,
+        color=_interp_style.INK,
+        ls="--",
+        lw=0.8,
+        zorder=3 + 3 * n_steps,
+        gid="truth",
+    )
+    shown = np.flatnonzero(densities.max(axis=0) > _TRIM * peak)
+    if shown.size:
+        low = min(x[shown[0]], buildup.y)
+        high = max(x[shown[-1]], buildup.y)
+        pad = 0.03 * (high - low or 1.0)
+        ax.set_xlim(low - pad, high + pad)
+    ax.set_yticks(bases, labels)
+    ax.set_ylim(-0.25, n_steps + overlap)
+    _quiet_axes(ax)
+    ax.grid(axis="x", visible=False)
+    ax.set_xlabel("target", color=_interp_style.INK_SECONDARY)
+
+
+def _waterfall(
+    ax: mpl_axes.Axes,
+    scores: npt.NDArray[np.float64],
+    bases: npt.NDArray[np.float64],
+    color: str,
+) -> npt.NDArray[np.float64]:
+    """Draws each step's change in a score as a bar, with its value.
+
+    Args:
+        ax: The axes to draw into.
+        scores: The score after each step, shape (n_steps,).
+        bases: The row of each step, shape (n_steps,).
+        color: The colour of a gain; a loss takes the warm end of
+            :data:`lazy.plotting._interp_style.DIVERGING`.
+
+    Returns:
+        The changes, shape (n_steps - 1,).
+    """
+    changes = np.diff(scores)
+    warm = colors.to_hex(_interp_style.DIVERGING(0.15))
+    ax.barh(
+        bases[1:],
+        changes,
+        height=_STEP_BAR,
+        color=[color if change >= 0 else warm for change in changes],
+        zorder=3,
+    )
+    ax.axvline(0.0, color=_interp_style.BASELINE, lw=0.8, zorder=2.5)
+    reach = float(np.abs(changes).max()) if changes.size else 0.0
+    ax.set_xlim(-2.0 * reach or -1.0, 2.0 * reach or 1.0)
+    ax.xaxis.set_major_locator(ticker.MaxNLocator(3, symmetric=True))
+    text: dict[str, typing.Any] = {
+        "color": _interp_style.INK,
+        "fontsize": "small",
+        "va": "center",
+    }
+    ax.text(0.0, bases[0], f"{scores[0]:.3g} ", ha="right", **text)
+    for step, change in enumerate(changes, start=1):
+        full = f" \u2192 {scores[-1]:.3g}" if step == len(changes) else ""
+        ax.text(
+            change,
+            bases[step],
+            f" {change:+.2g}{full} ",
+            ha="left" if change >= 0 else "right",
+            **text,
+        )
+    _quiet_axes(ax)
+    ax.tick_params(axis="y", labelleft=False)
+    ax.set_xlabel("change in score", color=_interp_style.INK_SECONDARY)
+    return changes
+
+
+def _buildup_level(buildup: interp.Buildup) -> str:
+    """The granularity of a build-up's features, for a caption.
+
+    Args:
+        buildup: The build-up.
+
+    Returns:
+        ``", by column"``, ``", by modality group"``, ``", by embedding
+        dimension of poster"`` and the like; empty with no levels.
+    """
+    groups = {
+        name
+        for name, level in zip(
+            buildup.feature_names, buildup.levels, strict=False
+        )
+        if level == "group"
+    }
+    words = {
+        "mixed": "mixed reduced column",
+        "group": "modality group"
+        if groups <= set(_interp_style.MODALITY_COLORS)
+        else "group",
+    }
+    parts = []
+    for level in dict.fromkeys(buildup.levels):
+        if level not in _UNITS:
+            parts.append(words.get(level, level))
+            continue
+        opened = dict.fromkeys(
+            source
+            for source, one in zip(
+                buildup.sources, buildup.levels, strict=False
+            )
+            if one == level
+        )
+        parts.append(f"{_UNITS[level]} of {', '.join(opened)}")
+    return f", by {' and '.join(parts)}" if parts else ""
+
+
+def _buildup_caption(buildup: interp.Buildup, label: str) -> str:
+    """What a build-up's ridges, line and bars are.
+
+    Args:
+        buildup: The build-up drawn.
+        label: The label of the metric drawn.
+
+    Returns:
+        A caption of a few sentences.
+    """
+    stage = buildup.stage or "the input"
+    parts = [
+        f"Ridges: the predicted density of explained row {buildup.row} after"
+        f" adding the features at {stage}{_buildup_level(buildup)} in order,"
+        " from none at the top (the model's estimate of the target's"
+        " marginal distribution) to all at the bottom. Dashed line: the true"
+        f" value. Right: each step's change in {label}, with the score with"
+        " no features at the top and the full score at the bottom. A change"
+        " is the marginal contribution of the step's features given those"
+        " above it, which depends on the order; it is not their attribution"
+        " unless the method adds the features in this fixed order.",
+        "Each step refit the whole model, its steps included."
+        if buildup.exact
+        else "Each step refit the final model alone; the pipeline's steps"
+        " stayed as fitted.",
+    ]
+    if buildup.steps[-1].endswith(" others"):
+        parts.append(
+            f"The last step adds the remaining"
+            f" {len(buildup.features_added[-1])} features together."
+        )
+    return " ".join(parts)

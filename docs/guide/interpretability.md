@@ -602,6 +602,29 @@ of columns. The gradient methods take the gradient of every column at once,
 so a group's value is the sum of its columns' values, and the cost does not
 change.
 
+## Density build-up
+
+{func}`lazy.interp.buildup` shows how one row's predicted distribution
+changes as the features are added one at a time. Step $k$ predicts from the
+first $k$ features of an order, $S_k$, removed and refitted as in Shapley
+values, with the same `at`, `expand`, `groups` and `exact`. Step 0 has no
+feature and gives the model's marginal estimate, $v(\emptyset)$, and the
+last step gives $v(F)$. The change at step $k$ is
+$v(S_k) - v(S_{k-1})$, the marginal contribution of the features it adds
+given those before it. It depends on the order, so it is not an
+attribution. By default the order ranks the row's leave-one-covariate-out
+values by magnitude; `order` or `explanation` sets it. `max_features=k`
+adds the first $k$ features alone and the rest together in one step:
+
+```python
+built = interp.buildup(
+    model, X_test, y_test, X_train, y_train, row=0, max_features=5
+)
+built.plot()  # Ridges from no features (top) to all, and each change.
+```
+
+It costs one fit and one prediction of the row per step.
+
 ## Context rows
 
 A model's prediction depends on its context as much as on the features of the

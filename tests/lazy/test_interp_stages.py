@@ -3,6 +3,7 @@
 """Attributions through pipelines and ensembles, and at any stage."""
 
 import fakes
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
@@ -721,3 +722,60 @@ def test_a_mixing_reducers_absent_column_goes_in_as_missing(backend, images):
             explanation.values[..., position],
             explanation.full_values - expected,
         )
+
+
+def _builds_up_from_shapleys_ends(model, data, **options):
+    """A row's build-up, checked against the ends of its Shapley values."""
+    X_context, y_context, X, y = data
+    arguments = (model, X, y, X_context, y_context)
+    explanation = interp.explain(*arguments, method="shapley", **options)
+    built = interp.buildup(
+        *arguments, row=2, explanation=explanation, **options
+    )
+    assert built.feature_names == explanation.feature_names
+    assert built.levels == explanation.levels
+    np.testing.assert_allclose(
+        built.scores[:, 0], explanation.base_values[:, 2]
+    )
+    np.testing.assert_allclose(
+        built.scores[:, -1], explanation.full_values[:, 2]
+    )
+    return built
+
+
+def test_a_buildup_by_modality_adds_each_group_whole(backend, series):
+    model = _three_items(backend).fit(*series[:2])
+    groups = interp.groups_by_modality(model, series[2])
+    built = _builds_up_from_shapleys_ends(model, series, groups=groups)
+    assert set(built.feature_names) == {"tabular", "image", "text", "time"}
+    assert len(built.steps) == 5
+    drawn = built.plot()
+    plt.close(drawn.figure)
+    assert "by modality group" in drawn.caption
+
+
+def test_a_buildup_at_an_embedding_adds_its_dimensions(backend, images):
+    model = _tabularized(backend, n_columns=3).fit(*images[:2])
+    built = _builds_up_from_shapleys_ends(
+        model, images, at="tabularizer[*]", expand={"cutout": "embedding"}
+    )
+    assert built.feature_names == ("number", *CUTOUT)
+    assert built.exact is True
+    drawn = built.plot()
+    plt.close(drawn.figure)
+    assert "by column and embedding dimension of cutout" in drawn.caption
+
+
+def test_a_buildup_after_a_trained_reducer_adds_its_mixed_columns(
+    backend, images
+):
+    reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
+    model = _tabularized(backend, n_columns=2, reducer=reducer)
+    model.fit(*images[:2])
+    built = _builds_up_from_shapleys_ends(model, images, at="tabularizer")
+    assert set(built.levels) == {"mixed"}
+    drawn = built.plot()
+    plt.close(drawn.figure)
+    labels = [t.get_text() for t in drawn.axes[0].get_yticklabels()]
+    assert all(label.endswith("(mixed)") for label in labels[1:])
+    assert "by mixed reduced column" in drawn.caption

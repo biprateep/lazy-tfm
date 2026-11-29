@@ -9,6 +9,12 @@ change the API.
 
 ### Added
 
+- `lazy.interp.buildup`: how one row's predicted density and scores change
+  as features are added one at a time, from none (the model's marginal
+  estimate) to all, with the features and removal of `explain`. By default
+  the row's leave-one-covariate-out values order the features.
+  `lazy.plotting.plot_buildup` (and `Buildup.plot`) draws it as a
+  ridgeline beside a waterfall of each step's change in the score.
 - `framing=` on `lazy.image.Pretrained`: how an image fills the network's
   square input. `"crop"`, the default, is the network's own preprocessing,
   with unchanged embeddings and cache. `"pad"` resizes the longer side to
