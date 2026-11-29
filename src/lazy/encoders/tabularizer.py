@@ -331,7 +331,6 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ValueError: As :meth:`fit` raises it.
         """
         del y  # Unused: the steps are fitted without the target.
-        self._reset()
         if not isinstance(self.columns, Mapping):
             raise TypeError(
                 "columns must map a column to a modality, an encoder name or"
@@ -817,7 +816,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             support = _constant((self.components_ != 0).astype(float), scaled)
             components = _constant(network["components"], scaled) * support
         # The table, the last source, is never missing.
-        never = xp.any(absent, axis=1, keepdims=True) & False
+        never = xp.zeros_like(joined[:, :1], dtype=xp.bool)
         gone = xp.concat([absent, never], axis=1)[:, self.blocks_]
         reduced = xp.where(
             gone, zero, joined @ components.T - _constant(self.offset_, scaled)

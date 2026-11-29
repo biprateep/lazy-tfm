@@ -229,12 +229,9 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         }
         self._rng = np.random.default_rng(0)
         remainder = self.tabularizer.remainder
-        if not columns and (
-            frame.shape[1] == 0
-            or (isinstance(remainder, str) and remainder == "drop")
-        ):
+        if not columns and (frame.shape[1] == 0 or remainder == "drop"):
             self.tabularizer_ = None
-            return self._noise(frame)
+            return _noise(self._rng, frame.index)
         weights = self.tabularizer.weights
         if not (weights is None or isinstance(weights, str)):
             # The columns' weights that are given, then the table's.
@@ -264,7 +261,7 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         validation.check_is_fitted(self, "tabularizer_")
         frame, _ = self._packed(X)
         if self.tabularizer_ is None:
-            return self._noise(frame)
+            return _noise(self._rng, frame.index)
         return self.tabularizer_.transform(frame)
 
     def _fit_through(  # noqa: GS030 - scikit-learn's X, y.
@@ -323,10 +320,6 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 ),
             )
         return frame, present
-
-    def _noise(self, frame: pd.DataFrame) -> pd.DataFrame:
-        """A column of standard normal noise, for a table of no column."""
-        return _noise(self._rng, frame.index)
 
 
 class _Embedding(_base.BaseEncoder):
