@@ -654,6 +654,10 @@ change the API.
 
 ### Fixed
 
+- `explain` with `exact=False` on a pipeline whose model has
+  `random_state=None` refused the model's own context, since each refit of
+  the model drew a seed of its own. Each refit now takes the fitted model's
+  seed, and the error suggests `exact=True`.
 - `explain` with `exact=False` no longer hands the model only constant
   columns. A column that varies over the context, but that a coalition's
   absent features leave constant, such as a reduced component of the table

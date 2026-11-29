@@ -74,9 +74,9 @@ _METHOD_LABELS = {
 # What a context row's influence on explained rows is, by method, with
 # whose score it is to fill in.
 _INFLUENCE = {
-    "loo": "{} score with the whole context minus that without the row",
+    "loo": "{} metric with the whole context minus that without the row",
     "gradient": (
-        "the gradient of {} score in the context row's features times"
+        "the gradient of {} metric in the context row's features times"
         " their offsets from the baseline"
     ),
 }
@@ -2566,7 +2566,8 @@ def _truth_in_view(
     """Draws the true target as a dashed line, and trims the x axis.
 
     The x axis keeps where any density exceeds ``_TRIM`` of their
-    peak, the true target and ``kept``, with a margin of 3% of the span.
+    peak, the true target and ``kept``, with a margin of 3% of the span;
+    with no density above zero, it is left as matplotlib scales it.
 
     Args:
         axes: The axes to draw the line into, which share their x axis.
@@ -2588,9 +2589,9 @@ def _truth_in_view(
         )
     peak = float(densities.max()) or 1.0
     shown = np.flatnonzero(np.atleast_2d(densities).max(axis=0) > _TRIM * peak)
-    ends = [truth, *kept]
-    if shown.size:
-        ends += [x[shown[0]], x[shown[-1]]]
+    if not shown.size:
+        return
+    ends = [truth, *kept, x[shown[0]], x[shown[-1]]]
     low, high = min(ends), max(ends)
     pad = 0.03 * (high - low or 1.0)
     axes[0].set_xlim(low - pad, high + pad)
@@ -2855,7 +2856,7 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         else np.asarray(X)[row : row + 1]
     )
     truth = float(explanation.y[row])
-    grid = interp._grid(  # noqa: SLF001 - the grid explain scores on.
+    grid = interp._grid(  # noqa: SLF001 - the model's own grid.
         None, model, explanation.y_context, explanation.y
     )
     density = model.predict_distribution(query).on_grid(grid)[0]

@@ -813,6 +813,9 @@ class ContextExplanation:
 
         Returns:
             The figure, its axes, the numbers drawn and a caption.
+
+        Raises:
+            ValueError: As :func:`lazy.plotting.plot_importance` raises.
         """
         # Matplotlib is slow to import, and ``import lazy`` leaves it out.
         from lazy import plotting  # noqa: PLC0415 - see above.
@@ -843,6 +846,12 @@ class ContextExplanation:
         Returns:
             The figure, its axes, the numbers drawn and a caption, as
             :func:`lazy.plotting.plot_context_density` returns them.
+
+        Raises:
+            ValueError: As :func:`lazy.plotting.plot_context_density`
+                raises: if ``y_context`` or ``y`` is not kept, ``row``,
+                ``X``, ``metric`` or ``max_context`` is not valid.
+            sklearn.exceptions.NotFittedError: If ``model`` is not fitted.
         """
         # Matplotlib is slow to import, and ``import lazy`` leaves it out.
         from lazy import plotting  # noqa: PLC0415 - see above.
@@ -1501,10 +1510,11 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             outputs.
         exact: For ``"loo"``: ``True`` to refit the whole model without
             each row, ``False`` to refit only the model at the end of a
-            pipeline behind its fitted steps, as described above; a model
-            with no steps refits either way. ``None`` is ``False``, but on
-            an ensemble whose members are pipelines with steps, where it
-            is ``True``, as :func:`explain` takes it.
+            fitted pipeline behind its steps, as described above. ``None``
+            is ``False`` on a fitted pipeline at the input, and ``True``
+            on a model with no steps, an unfitted pipeline, or an ensemble
+            whose members are pipelines with steps, where ``False`` is
+            refused.
 
     Returns:
         The attributions.
@@ -1516,9 +1526,8 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             differentiable forward pass, ``exact=False`` is given where
             only the whole model refits, or the fitted pipeline of
             ``exact=False`` was not fitted on ``X_context``.
-        sklearn.exceptions.NotFittedError: If ``method`` is ``"gradient"``,
-            or ``exact`` is ``False`` on a pipeline, and ``model`` is not
-            fitted.
+        sklearn.exceptions.NotFittedError: If ``method`` is ``"gradient"``
+            and ``model`` is not fitted.
     """
     attributed = _check_metric(metric)
     if method not in CONTEXT_METHODS:
@@ -3002,6 +3011,11 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
     is_mixed = np.isin(stage_sources, list(mixed))
     varies_full = _varies(context_full)
 
+    # Every clone takes the fitted model's seed, so that the whole
+    # coalition predicts as it does and a coalition's value holds no other
+    # seed's noise.
+    seed = getattr(end, "random_state_", None)
+
     def play(coalition: npt.NDArray[np.bool_]) -> Any:
         """The distribution of a clone fitted on a coalition's columns."""
         absent = ~coalition[feature_of]
@@ -3022,6 +3036,8 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
         # coalition is the empty one.
         keep &= ~(varies_full & ~_varies(context))
         clone = sklearn_base.clone(end)
+        if seed is not None:
+            clone.set_params(random_state=seed)
         if keep.any():
             context, queries = context.loc[:, keep], queries.loc[:, keep]
             marked = None if is_categorical is None else is_categorical[keep]
@@ -3041,6 +3057,7 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
         y_context,
         full.mean(),
         end.predict_distribution(_table(queries_full, named_out)).mean(),
+        "; pass exact=True to refit the whole pipeline",
     )
 
     def distribution_of(coalition: npt.NDArray[np.bool_]) -> Any:
@@ -3149,6 +3166,10 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             context.
     """
     context, queries = _table(X_context, named), _table(X, named)
+    # Behind fitted steps, every clone takes the fitted model's seed, so
+    # that the whole context's predicts as it does and a row's difference
+    # holds no other seed's noise.
+    seed = getattr(model, "random_state_", None) if check else None
 
     def metric_values(keep: Any) -> tuple[_typing.FloatArray, Any]:
         """Fits a clone on some context rows, and scores every row.
@@ -3161,6 +3182,8 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             (n_metrics, n), and the rows' predicted distributions.
         """
         clone = sklearn_base.clone(model)
+        if seed is not None:
+            clone.set_params(random_state=seed)
         clone.fit(
             context.iloc[keep]
             if isinstance(context, pd.DataFrame)
@@ -3180,6 +3203,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             model.predict_distribution(
                 _table(X.iloc[:_QUERY_BUDGET], named)
             ).mean(),
+            "; pass exact=True to refit the whole pipeline",
         )
     values = np.empty((*full.shape, len(chosen)))
     for index, row in enumerate(chosen):
@@ -4003,6 +4027,7 @@ def _check_context(
     y_context: _typing.FloatArray,
     means: _typing.FloatArray,
     predicted: _typing.FloatArray,
+    remedy: str = "",
 ) -> None:
     """Refuses a pass that does not predict what the fitted model predicts.
 
@@ -4018,6 +4043,8 @@ def _check_context(
             (n,).
         predicted: Their means as the fitted model predicts them, shape
             (n,).
+        remedy: What the error suggests after its reason, from ``"; "``;
+            empty for nothing.
 
     Raises:
         ValueError: If ``predicted`` differs from ``means``.
@@ -4028,5 +4055,5 @@ def _check_context(
             f"{label} needs X_context and y_context to be the"
             " context the model was fitted on: a pass of the model on them"
             " predicts means that differ from predict's by up to"
-            f" {np.abs(means - predicted).max():.3g}"
+            f" {np.abs(means - predicted).max():.3g}{remedy}"
         )

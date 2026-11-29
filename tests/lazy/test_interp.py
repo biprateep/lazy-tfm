@@ -2357,3 +2357,25 @@ def test_leave_one_out_keeps_steps_that_mix_columns_as_fitted(data, model):
         interp.explain_context(*arguments, method="loo", rows=1).exact is False
     )
     assert interp.explain(*arguments, method="loco").exact is True
+
+
+@pytest.mark.parametrize("context", [False, True], ids=["features", "rows"])
+def test_frozen_refits_take_the_fitted_models_seed(data, context):
+    X_context, y_context, X, y = data
+    X_context, y_context, X, y = X_context[:30], y_context[:30], X[:4], y[:4]
+    # A seed of None draws a new one at each fit; the frozen refits must
+    # take the fitted model's, or the whole context predicts otherwise.
+    # Bagged rows depend on the seed.
+    unseeded = standins.HistogramStandIn(
+        n_estimators=2, progress=False, random_state=None, bag_size=20
+    )
+    pipe = _scaled(unseeded).fit(X_context, y_context)
+    if context:
+        found = interp.explain_context(
+            pipe, X, y, X_context, y_context, method="loo", rows=1
+        )
+    else:
+        found = interp.explain(
+            pipe, X, y, X_context, y_context, method="loco", exact=False
+        )
+    assert found.exact is False
