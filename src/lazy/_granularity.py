@@ -280,7 +280,8 @@ def mixed_sources(steps: Sequence[Any], columns: Sequence[str]) -> set[str]:
         items = [str(column) for column in step.encoders_]
         read = items if step.mixes_columns else []
         if not (isinstance(step.remainder_, str) and step.remainder_ == "drop"):
-            read = read + [name for name in own if name not in items]
+            known = set(items)
+            read = read + [name for name in own if name not in known]
         mixed.update(source_of.get(column, column) for column in read)
     return mixed
 

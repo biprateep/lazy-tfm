@@ -583,7 +583,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         validation.check_is_fitted(self, "encoders_")
         validation.validate_data(self, X, reset=False, skip_check_array=True)
         blocks, rest = self._encoded(X)
-        return self._table(self._reduced(blocks, self._others(rest)), rest)
+        # Sources that pass unchanged read no table as numbers.
+        others = (
+            self._others(rest) if self._reduces() else np.empty((len(rest), 0))
+        )
+        return self._table(self._reduced(blocks, others), rest)
 
     def _encoded(self, X: Any) -> tuple[list[_typing.FloatArray], pd.DataFrame]:  # noqa: GS030 - scikit-learn's X.
         """Each column's embeddings of a table, and its other columns.
@@ -1170,7 +1174,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         kept = self._kept(rest)
         if kept is None:
             return np.empty((len(rest), 0))
-        numeric = kept.select_dtypes(include=["number", "bool"])
+        numeric = kept[_numeric_columns(kept)]
         return np.hstack(
             [
                 numeric.to_numpy(dtype=np.float64),
@@ -1411,6 +1415,11 @@ def _factors(
     return np.asarray(np.sqrt(totals[: len(varying)] / counts))
 
 
+def _numeric_columns(frame: pd.DataFrame) -> list[Hashable]:
+    """The columns of a table that are numbers or bools, in its order."""
+    return list(frame.select_dtypes(include=["number", "bool"]).columns)
+
+
 def _table_encoders(
     kept: pd.DataFrame | None, spec: Any
 ) -> list[tuple[Hashable, Any, int]]:
@@ -1437,10 +1446,10 @@ def _table_encoders(
         else spec
     )
     found: list[tuple[Hashable, Any, int]] = []
-    for column in kept.select_dtypes(exclude=["number", "bool"]).columns:
+    numeric = set(_numeric_columns(kept))
+    for column in (one for one in kept.columns if one not in numeric):
         fitted = sklearn_base.clone(encoder).fit(kept[[column]])
-        width = np.asarray(fitted.transform(kept[[column]].iloc[:1])).shape[1]
-        found.append((column, fitted, int(width)))
+        found.append((column, fitted, len(fitted.get_feature_names_out())))
     return found
 
 
@@ -1457,8 +1466,9 @@ def _numeric_values(frame: pd.DataFrame, label: str) -> _typing.FloatArray:
     Raises:
         ValueError: If a column is not numeric.
     """
-    other = frame.select_dtypes(exclude=["number", "bool"]).columns
-    if len(other):
+    numeric = set(_numeric_columns(frame))
+    other = [column for column in frame.columns if column not in numeric]
+    if other:
         raise ValueError(
             f"{label} needs the columns of the Tabularizer's table, those"
             f" not in columns, to be numeric; these are not: {list(other)}."
