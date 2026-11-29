@@ -372,6 +372,15 @@ class Explanation:
             exact Shapley values, ``"loco"`` and the gradient methods.
         n_members: For a :class:`~lazy.models.ensemble.LazyEnsembleModel`,
             its number of members; ``None`` for any other model.
+        modalities: The modality of each column of items that an encoder
+            of a :class:`~lazy.encoders.Tabularizer` of the model reads,
+            such as ``"image"``, ``"text"`` or ``"time"``, by the column's
+            name, as :func:`groups_by_modality` reads it; a source column
+            not in it is tabular. ``None`` for an explanation made by
+            hand or pickled before it was kept.
+        y: The explained rows' true targets, shape (n_rows,), in the
+            target's units; ``None`` for an explanation made by hand or
+            pickled before they were kept.
     """
 
     method: str
@@ -390,6 +399,8 @@ class Explanation:
     columns: Explanation | None = None
     draws: _typing.FloatArray | None = None
     n_members: int | None = None
+    modalities: Mapping[str, str] | None = None
+    y: _typing.FloatArray | None = None
 
     @property
     def sum_error(self) -> _typing.FloatArray | None:
@@ -573,6 +584,28 @@ class Explanation:
         from lazy import plotting  # noqa: PLC0415 - see above.
 
         return plotting.plot_importance(self, metric, kind=kind, **options)
+
+    def plot_row(
+        self, row: int, metric: str | None = None, **options: Any
+    ) -> plotting.RowPlot:
+        """Draws one explained row's attributions as a card, by group.
+
+        The plot changes no global state, and draws its text in the
+        attribution figures' own fonts.
+
+        Args:
+            row: The position of an explained row.
+            metric: The name of one of ``metrics``; ``None`` for the first.
+            **options: The other arguments of
+                :func:`lazy.plotting.plot_row`.
+
+        Returns:
+            The figure, its axes, the numbers drawn and a caption.
+        """
+        # Matplotlib is slow to import, and ``import lazy`` leaves it out.
+        from lazy import plotting  # noqa: PLC0415 - see above.
+
+        return plotting.plot_row(self, row, metric, **options)
 
 
 def _jackknife_error(
@@ -1015,16 +1048,20 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             model, X, y, X_context, y_context, column_groups, None, **options
         )
         explanation = dataclasses.replace(explanation, columns=columns)
+    recorded: dict[str, Any] = {
+        "modalities": _modalities_of(model),
+        "y": _inputs.check_target(y, explanation.values.shape[1]),
+    }
     n_members = _n_members(model)
-    if n_members is None:
-        return explanation
+    if n_members is not None:
+        recorded["n_members"] = n_members
     level = explanation.columns
     return dataclasses.replace(
         explanation,
-        n_members=n_members,
+        **recorded,
         columns=None
         if level is None
-        else dataclasses.replace(level, n_members=n_members),
+        else dataclasses.replace(level, **recorded),
     )
 
 
@@ -1802,10 +1839,7 @@ def groups_by_modality(model: Any, X: Any) -> dict[str, list[str]]:  # noqa: GS0
         ``{modality: source columns}``, the modalities in the order of
         their first column, each holding at least one column.
     """
-    encoder_of = _encoders(_members(model)[0][1])
-    return _grouped(
-        X, {column: one.modality for column, one in encoder_of.items()}
-    )
+    return _grouped(X, _modalities_of(model))
 
 
 def groups_by_encoder(model: Any, X: Any) -> dict[str, list[str]]:  # noqa: GS030 - scikit-learn's X.
@@ -1907,6 +1941,42 @@ def _encoders(model: Any) -> dict[str, Any]:
                     )
                     encoder_of[str(column)] = encoder
     return encoder_of
+
+
+def _item_encoders(model: Any) -> dict[str, Any]:
+    """The encoder of each column of items of any model.
+
+    Args:
+        model: A backend, ``LazyModel``, ``LazyPipeline`` or
+            ``LazyEnsembleModel``, or a pipeline that ends in one; an
+            ensemble's first member stands for its members.
+
+    Returns:
+        ``{column: encoder}``, unfitted, for each column of items of each
+        ``Tabularizer`` before the ensemble and in its first member; empty
+        for none.
+    """
+    encoder_of = _encoders(model)
+    end = (
+        _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
+        if isinstance(model, pipeline.LazyPipeline)
+        else model
+    )
+    return encoder_of | _encoders(_members(end)[0][1])
+
+
+def _modalities_of(model: Any) -> dict[str, str]:
+    """The modality of each column of items of a model.
+
+    Args:
+        model: A model, as :func:`_item_encoders` takes it.
+
+    Returns:
+        ``{column: modality}``, such as ``"image"``, for each column of
+        items of each ``Tabularizer`` of the model; empty for none.
+    """
+    encoder_of = _item_encoders(model)
+    return {column: one.modality for column, one in encoder_of.items()}
 
 
 def _label(encoder: Any) -> str:

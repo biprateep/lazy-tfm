@@ -618,6 +618,36 @@ of columns. The gradient methods take the gradient of every column at once,
 so a group's value is the sum of its columns' values, and the cost does not
 change.
 
+## One row
+
+{func}`lazy.plotting.plot_row` (or `explanation.plot_row(row)`) draws one
+explained row's attributions as a card. Its top panel sums the row's
+attributions over each group of source columns, by default each modality
+of the columns' encoders, the largest group on top: a solid bar for the sum
+of the positive attributions, a hatched bar for the sum of the negative
+ones, and a tick at their net sum. Below it, a panel per group draws the
+columns' inputs from `X`, each with its own colour scale centred at zero:
+an image under a heat map of its pixels' attributions summed into square
+patches of `patch` pixels, a series as a line coloured point by point, a
+text's tokenizer pieces in shaded boxes, and the tabular columns as bars.
+A gradient method gives values below the column in `item_values`, and
+`expand` gives them for any method; a column without them draws its item
+alone. The text panel needs `model`, whose encoder splits the text into
+the pieces of its attributions; the prefix and the special tokens get none
+and are left out:
+
+```python
+explanation = interp.explain(
+    model, X_test, y_test, X_train, y_train, method="gradient"
+)
+drawn = explanation.plot_row(12, X=X_test, model=model)
+drawn.summary  # each group's positive, negative, net and absolute sums
+```
+
+`explain` records each column's modality in `explanation.modalities` and the
+rows' targets in `explanation.y`, which the card's title gives. `groups`
+takes `{group: source columns}` in place of the modalities.
+
 ## Density build-up
 
 {func}`lazy.interp.buildup` shows how one row's predicted distribution

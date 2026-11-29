@@ -540,6 +540,7 @@ def _one_row(explanation: interp.Explanation, row: int) -> interp.Explanation:
         if explanation.item_values is None
         else {name: cut(one) for name, one in explanation.item_values.items()},
         columns=None if columns is None else _one_row(columns, row),
+        y=None if explanation.y is None else explanation.y[keep],
     )
 
 
@@ -654,6 +655,19 @@ def _sources(explanation: interp.Explanation) -> tuple[str, ...]:
     return explanation.sources or explanation.feature_names
 
 
+def _levels(explanation: interp.Explanation) -> tuple[str, ...]:
+    """Each feature's level.
+
+    Args:
+        explanation: The attributions.
+
+    Returns:
+        Its ``levels``, or ``"embedding"`` for each feature of an
+        explanation made by hand without them.
+    """
+    return explanation.levels or ("embedding",) * len(explanation.feature_names)
+
+
 def _opened(
     explanation: interp.Explanation,
     top: interp.Explanation,
@@ -672,12 +686,12 @@ def _opened(
     """
     if top is explanation or not explanation.sources:
         return []
-    levels = explanation.levels or ("embedding",) * len(
-        explanation.feature_names
-    )
     found: dict[str, str] = {}
     for name, source, level in zip(
-        explanation.feature_names, _sources(explanation), levels, strict=True
+        explanation.feature_names,
+        _sources(explanation),
+        _levels(explanation),
+        strict=True,
     ):
         if name not in top.feature_names:
             found.setdefault(source, level)
@@ -766,7 +780,8 @@ def _draw_rows(
                         )
                     # By position, as the explained rows are numbered.
                     item = np.asarray(list(items[source])[example])
-                cropped |= _heat(axis, names, values, source, signed, item)
+                bounds = [_bounds(name, source) for name in names]
+                cropped |= _heat(axis, bounds, values, source, signed, item)
             elif shape == "series":
                 own = None
                 if highlight is not None:
@@ -839,7 +854,7 @@ def _bounds(name: str, source: str) -> list[tuple[int, int]]:
 
 def _heat(
     ax: mpl_axes.Axes,
-    names: Sequence[str],
+    bounds: Sequence[Sequence[tuple[int, int]]],
     values: npt.NDArray[np.float64],
     source: str,
     signed: bool,
@@ -852,7 +867,8 @@ def _heat(
 
     Args:
         ax: The axes to draw into.
-        names: The features' names.
+        bounds: Each feature's bounds along each axis, as :func:`_bounds`
+            reads them from its name.
         values: Their importances, shape (n_features,).
         source: Their source column.
         signed: Whether the importances are signed.
@@ -866,18 +882,45 @@ def _heat(
     Raises:
         ValueError: If ``item`` does not fit the pixels.
     """
-    bounds = [_bounds(name, source)[:2] for name in names]
     starts = [sorted({one[axis][0] for one in bounds}) for axis in (0, 1)]
     grid = np.zeros([len(one) for one in starts])
     pixels = np.zeros([max(one[axis][1] for one in bounds) for axis in (0, 1)])
-    for ((r0, r1), (c0, c1)), value in zip(bounds, values, strict=True):
+    for one, value in zip(bounds, values, strict=True):
+        (r0, r1), (c0, c1) = one[:2]
         grid[starts[0].index(r0), starts[1].index(c0)] += value
         pixels[r0:r1, c0:c1] += value
-    top = float(np.abs(grid).max()) or 1.0
-    norm = (
-        colors.CenteredNorm(0.0, top) if signed else colors.Normalize(0.0, top)
-    )
-    cmap = _interp_style.DIVERGING if signed else _interp_style.SEQUENTIAL
+    return _heat_map(ax, grid, pixels, source, signed, item)
+
+
+def _heat_map(
+    ax: mpl_axes.Axes,
+    grid: npt.NDArray[np.float64],
+    pixels: npt.NDArray[np.float64],
+    source: str,
+    signed: bool,
+    item: npt.NDArray[typing.Any] | None,
+) -> bool:
+    """Draws a map of an image's patches, with its colour bar under it.
+
+    Args:
+        ax: The axes to draw into.
+        grid: Each patch's value, on the grid of the patches, shape
+            (n_patch_rows, n_patch_columns).
+        pixels: Each pixel's patch's value, shape (height, width).
+        source: The source column, for an error.
+        signed: Whether the values are signed.
+        item: The item to draw in grey under ``pixels``, or ``None`` to
+            draw ``grid`` alone.
+
+    Returns:
+        Whether the map, not all zero, has a first or last row or column
+        of exactly zero, as :func:`_heat` returns it.
+
+    Raises:
+        ValueError: If ``item`` does not fit the pixels.
+    """
+    norm, cmap = _norm(grid, signed)
+    top = float(typing.cast(float, norm.vmax))
     shown = grid
     if item is not None:
         if item.shape[:2] != pixels.shape:
@@ -885,8 +928,7 @@ def _heat(
                 f"the item of {source!r} must have {pixels.shape} pixels"
                 f" along its first two axes: {item.shape=}"
             )
-        grey = item.mean(axis=tuple(range(2, item.ndim)))
-        ax.imshow(grey, cmap="gray", interpolation="nearest")
+        _grey_image(ax, item)
         shown = pixels
     image = ax.imshow(
         shown,
@@ -914,6 +956,44 @@ def _heat(
     _quiet_colorbar(bar, "x-small")
     edges = (pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1])
     return bool(pixels.any()) and any(not edge.any() for edge in edges)
+
+
+def _norm(
+    values: npt.NDArray[np.float64], signed: bool
+) -> tuple[colors.Normalize, colors.Colormap]:
+    """The norm and colour map of a panel's own colour scale.
+
+    Args:
+        values: The values the panel shades, of any shape.
+        signed: Whether they are signed.
+
+    Returns:
+        A norm centred at zero with a diverging map for signed values,
+        else one from zero with a sequential map, each to the largest
+        absolute value, 1 for none or all zero.
+    """
+    top = (float(np.abs(values).max()) if np.size(values) else 0.0) or 1.0
+    if signed:
+        return colors.CenteredNorm(0.0, top), _interp_style.DIVERGING
+    return colors.Normalize(0.0, top), _interp_style.SEQUENTIAL
+
+
+def _grey_image(ax: mpl_axes.Axes, item: npt.NDArray[typing.Any]) -> None:
+    """Draws an image in grey, its channels averaged, with no ticks or frame.
+
+    Args:
+        ax: The axes to draw into.
+        item: The image, shape (height, width, ...).
+    """
+    ax.imshow(
+        item.mean(axis=tuple(range(2, item.ndim))),
+        cmap="gray",
+        interpolation="nearest",
+    )
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for spine in ax.spines.values():
+        spine.set_visible(False)
 
 
 def _series(
@@ -1028,13 +1108,23 @@ def _quiet_columns(ax: mpl_axes.Axes, label: str) -> None:
         label: The label of its horizontal axis.
     """
     ax.axhline(0.0, color=_interp_style.BASELINE, lw=0.8, zorder=2.5)
+    ax.grid(axis="y", color=_interp_style.GRID, linewidth=0.6)
+    ax.grid(axis="x", visible=False)
+    ax.set_axisbelow(True)
+    _quiet_frame(ax, label)
+
+
+def _quiet_frame(ax: mpl_axes.Axes, label: str) -> None:
+    """Thins a panel's left and bottom axes, hides the others, greys ticks.
+
+    Args:
+        ax: The axes of the panel.
+        label: The label of its horizontal axis.
+    """
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
     for side in ("bottom", "left"):
         ax.spines[side].set(color=_interp_style.BASELINE, linewidth=0.6)
-    ax.grid(axis="y", color=_interp_style.GRID, linewidth=0.6)
-    ax.grid(axis="x", visible=False)
-    ax.set_axisbelow(True)
     ax.tick_params(
         which="both",
         top=False,
