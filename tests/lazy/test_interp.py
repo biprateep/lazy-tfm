@@ -1900,3 +1900,226 @@ def test_no_colour_bar_is_added_to_axes_the_caller_laid_out():
     explanation.plot("crps", kind="beeswarm", color_by="value", X=X, ax=ax)
     plt.close(fig)
     assert fig.axes == [ax]
+
+
+@pytest.mark.parametrize("piped", [False, True], ids=["model", "pipeline"])
+def test_a_buildup_runs_from_shapleys_base_to_the_full_score(
+    data, model, piped
+):
+    X_context, y_context, X, y = data
+    if piped:
+        model = _scaled(model).fit(X_context, y_context)
+    arguments = (model, X, y, X_context, y_context)
+    names = ["cde_loss", "crps"]
+    explanation = interp.explain(*arguments, method="shapley", metric=names)
+    built = interp.buildup(
+        *arguments, row=3, order=["zero", "signal", "noise"], metric=names
+    )
+    assert built.exact is not piped
+    assert built.steps == ("no features", "+ zero", "+ signal", "+ noise")
+    np.testing.assert_allclose(
+        built.scores[:, 0], explanation.base_values[:, 3]
+    )
+    np.testing.assert_allclose(
+        built.scores[:, -1], explanation.full_values[:, 3]
+    )
+    assert built.y == y[3]
+
+
+def test_max_features_adds_the_rest_together_in_a_last_step(data, model):
+    X_context, y_context, X, y = data
+    arguments = (model, X, y, X_context, y_context)
+    order = ["zero", "signal", "noise"]
+    built = interp.buildup(*arguments, row=0, order=order, max_features=1)
+    assert built.steps == ("no features", "+ zero", "+ 2 others")
+    assert built.features_added == ((), ("zero",), ("signal", "noise"))
+    whole = interp.buildup(*arguments, row=0, order=order)
+    np.testing.assert_allclose(built.scores[:, -1], whole.scores[:, -1])
+    partial = interp.buildup(*arguments, row=0, order=["zero", "signal"])
+    assert partial.steps[-1] == "+ noise"
+
+
+def test_the_order_defaults_to_the_bar_plots_ranking_and_can_be_the_rows(
+    data, model
+):
+    X_context, y_context, X, y = data
+    arguments = (model, X, y, X_context, y_context)
+    explanation = interp.explain(*arguments, method="shapley")
+    # Signed values that cancel over the rows rank low in the bar plot,
+    # whatever their sizes.
+    values = explanation.values.copy()
+    values[0, :, 0] = np.where(np.arange(len(X)) % 2, 5.0, -4.99)
+    explanation = dataclasses.replace(explanation, values=values)
+
+    def added(built):
+        return tuple(f for (f,) in built.features_added[1:])
+
+    drawn = explanation.plot(explanation.metrics[0].name)
+    plt.close(drawn.figure)
+    population = interp.buildup(*arguments, row=5, explanation=explanation)
+    assert list(added(population)) == _labels(drawn.axes[0])
+    row = interp.buildup(
+        *arguments, row=5, explanation=explanation, order="row"
+    )
+    order = np.argsort(-np.abs(values[0, 5]), kind="stable")
+    assert added(row) == tuple(explanation.feature_names[i] for i in order)
+    # The row's own order needs only the row explained.
+    loco = interp.explain(*arguments, method="loco")
+    alone = interp.buildup(*arguments, row=5, order="row")
+    order = np.argsort(-np.abs(loco.values[0, 5]), kind="stable")
+    assert added(alone) == tuple(loco.feature_names[i] for i in order)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"order": ["signal", "signal"]}, "each once"),
+        ({"order": ["nope"]}, "each once"),
+        ({"order": ["signal"], "max_features": 0}, "max_features"),
+        ({"order": ["signal"], "row": 40}, "row"),
+        ({"groups": {"both": ["signal", "noise"]}}, "explanation must"),
+    ],
+)
+def test_a_bad_buildup_argument_is_refused_by_name(
+    data, model, options, message
+):
+    X_context, y_context, X, y = data
+    arguments = (model, X, y, X_context, y_context)
+    if "groups" in options:
+        options["explanation"] = interp.explain(*arguments, method="loco")
+    with pytest.raises(ValueError, match=message):
+        interp.buildup(*arguments, **{"row": 0, **options})
+
+
+def test_buildup_densities_integrate_to_one_as_the_grid_states(data, model):
+    X_context, y_context, X, y = data
+    grid = lazy.Grid.linear(-12.0, 12.0, 300, normalization="trapezoid")
+    built = interp.buildup(
+        model, X, y, X_context, y_context, row=1, order=["signal"], y_grid=grid
+    )
+    assert built.densities.shape == (3, grid.n_bins)
+    np.testing.assert_allclose(
+        np.trapezoid(built.densities, grid.centers, axis=1), 1.0
+    )
+
+
+def test_the_buildup_plot_draws_a_ridge_a_step_the_truth_and_each_change(
+    data, model
+):
+    X_context, y_context, X, y = data
+    built = interp.buildup(
+        model,
+        X,
+        y,
+        X_context,
+        y_context,
+        row=2,
+        order=["signal", "noise", "zero"],
+        max_features=1,
+    )
+    drawn = built.plot()
+    plt.close(drawn.figure)
+    ridges, sidebar = drawn.axes
+    truth = [line for line in ridges.lines if line.get_gid() == "truth"]
+    assert len(ridges.lines) - len(truth) == len(built.steps) == 3
+    assert truth[0].get_xdata()[0] == built.y
+    widths = [bar.get_width() for bar in sidebar.patches]
+    np.testing.assert_allclose(widths, np.diff(built.scores[0]))
+    np.testing.assert_allclose(drawn.steps["cde_loss_change"][1:], widths)
+    assert [t.get_text() for t in ridges.get_yticklabels()] == list(built.steps)
+    ends = {t.get_gid(): t.get_text() for t in sidebar.texts if t.get_gid()}
+    assert ends == {
+        "base": f"base {built.scores[0, 0]:.3g}",
+        "full": f"full {built.scores[0, -1]:.3g}",
+    }
+    assert "adds the 2 remaining features together" in drawn.caption
+    assert "Features in a given order." in drawn.caption
+
+
+def test_each_buildup_metric_gets_a_sidebar_of_bars_in_its_colour(data, model):
+    X_context, y_context, X, y = data
+    metrics = ["cde_loss", "crps", "nll"]
+    built = interp.buildup(
+        model, X, y, X_context, y_context, row=2, metric=metrics
+    )
+    drawn = built.plot()
+    plt.close(drawn.figure)
+    assert len(drawn.axes) == 1 + len(metrics)
+    for metric, sidebar, scores in zip(
+        built.metrics, drawn.axes[1:], built.scores, strict=True
+    ):
+        assert sidebar.get_title(loc="left") == metric.label
+        np.testing.assert_allclose(
+            [bar.get_width() for bar in sidebar.patches], np.diff(scores)
+        )
+        assert {
+            colors.to_hex(bar.get_facecolor()) for bar in sidebar.patches
+        } == {_interp_style.METRIC_COLORS[metric.name]}
+
+
+def test_the_buildup_plot_names_the_units_the_stage_and_the_order(data, model):
+    X_context, y_context, X, y = data
+    built = interp.buildup(
+        model, X, y, X_context, y_context, row=4, metric=["cde_loss", "crps"]
+    )
+    drawn = built.plot("crps")
+    plt.close(drawn.figure)
+    (crps,) = (one for one in built.metrics if one.name == "crps")
+    assert drawn.axes[1].get_xlabel().startswith(f"change\n({crps.units})")
+    assert drawn.figure.get_suptitle() == (
+        "Density build-up at the input, by column: explained row 4"
+    )
+    assert built.order_by == "population"
+    assert "absolute value of their mean attribution over the explained" in (
+        drawn.caption
+    )
+    row = dataclasses.replace(built, order_by="row", n_members=3)
+    drawn = row.plot("crps")
+    plt.close(drawn.figure)
+    assert "(ensemble of 3): explained row 4" in drawn.figure.get_suptitle()
+    assert "this row's own attributions" in drawn.caption
+
+
+def test_a_buildup_counts_the_members_of_an_ensemble_inside_a_pipeline(
+    data, model
+):
+    X_context, y_context, X, y = data
+    piped = _scaled(lazy.LazyEnsembleModel([sklearn_base.clone(model)] * 2))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.EnsembleSizeWarning)
+        piped.fit(X_context, y_context)
+        arguments = (piped, X, y, X_context, y_context)
+        built = interp.buildup(*arguments, row=0, order=["signal"])
+        explanation = interp.explain(*arguments, method="loco")
+    assert built.n_members == explanation.n_members == 2
+
+
+def test_a_buildup_drawn_into_given_axes_keeps_the_figures_title(data, model):
+    X_context, y_context, X, y = data
+    built = interp.buildup(
+        model, X, y, X_context, y_context, row=0, order=["signal"]
+    )
+    fig, axes = plt.subplots(1, 1 + len(built.metrics))
+    fig.suptitle("mine")
+    built.plot(ax=axes)
+    plt.close(fig)
+    assert fig.get_suptitle() == "mine"
+
+
+def test_a_buildup_refuses_an_explanation_it_would_not_use(data, model):
+    X_context, y_context, X, y = data
+    arguments = (model, X, y, X_context, y_context)
+    explanation = interp.explain(*arguments, method="loco")
+    with pytest.raises(ValueError, match="not used"):
+        interp.buildup(
+            *arguments, row=0, order=["signal"], explanation=explanation
+        )
+
+
+def test_a_buildup_on_another_context_names_buildup(data, model):
+    X_context, y_context, X, y = data
+    piped = _scaled(model).fit(X_context, y_context)
+    with pytest.raises(ValueError, match="^buildup needs X_context"):
+        interp.buildup(
+            piped, X, y, X_context, y_context + 5.0, row=0, order=["signal"]
+        )

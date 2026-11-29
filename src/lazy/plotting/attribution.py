@@ -18,6 +18,10 @@ figure, and the axes recede behind the bars::
     )
     drawn.figure.savefig("importance.pdf")
     print(drawn.caption)
+
+:func:`plot_buildup` draws the density build-up of one row, from
+:func:`lazy.interp.buildup`, as a ridgeline beside a panel per metric of
+each step's change in the score.
 """
 
 from __future__ import annotations
@@ -44,13 +48,11 @@ import pandas as pd
 from scipy import stats
 
 from lazy import _granularity
+from lazy import interp
 from lazy.plotting import _interp_style
 from lazy.plotting import style
 
-if typing.TYPE_CHECKING:
-    from lazy import interp
-
-__all__ = ["ImportancePlot", "plot_importance"]
+__all__ = ["BuildupPlot", "ImportancePlot", "plot_buildup", "plot_importance"]
 
 _METHOD_LABELS = {
     "shapley": "Shapley values",
@@ -431,24 +433,15 @@ def plot_importance(
         label = _METHOD_LABELS.get(frame.attrs["method"], frame.attrs["method"])
         what = "attribution" if signed else "absolute attribution"
         levels = [*frame.attrs["levels"], *(level for _, level in opened)]
-        pooled = (
-            ""
-            if explanation.n_members is None
-            else f" (ensemble of {explanation.n_members})"
-        )
-        figure.suptitle(
-            f"{label} at {stage}{_level(levels)}{pooled}: "
-            + (
-                f"{what}, row {example}"
-                if example is not None
-                else f"mean {what}"
-                if kind == "bar"
-                else f"{what} of each row"
-            ),
-            color=_interp_style.INK,
-            x=0.0,
-            ha="left",
-            fontweight="bold",
+        _suptitle(
+            figure,
+            f"{label} at {stage}{_level(levels)}",
+            explanation.n_members,
+            f"{what}, row {example}"
+            if example is not None
+            else f"mean {what}"
+            if kind == "bar"
+            else f"{what} of each row",
         )
     level_of = dict(zip(top.feature_names, top.levels, strict=False))
     labels = [
@@ -1055,6 +1048,30 @@ def _quiet_columns(ax: mpl_axes.Axes, label: str) -> None:
     ax.set_xlabel(label, color=_interp_style.INK_SECONDARY, fontsize="x-small")
 
 
+def _suptitle(
+    figure: mpl_figure.Figure | mpl_figure.SubFigure,
+    head: str,
+    n_members: int | None,
+    tail: str,
+) -> None:
+    """Titles an attribution figure: what, where, the ensemble, and how.
+
+    Args:
+        figure: The figure.
+        head: The method, the stage and the level.
+        n_members: The ensemble's number of members; ``None`` for none.
+        tail: What the figure shows.
+    """
+    pooled = "" if n_members is None else f" (ensemble of {n_members})"
+    figure.suptitle(
+        f"{head}{pooled}: {tail}",
+        color=_interp_style.INK,
+        x=0.0,
+        ha="left",
+        fontweight="bold",
+    )
+
+
 def _level(levels: Sequence[str]) -> str:
     """The granularity of an explanation's features, for a title.
 
@@ -1268,30 +1285,11 @@ def _bars(
         return False
     # How far each feature's marks reach from zero: its bar, or its rows.
     reach = np.abs(values) if kind == "bar" else np.abs(samples).max(axis=0)
-    sizes = np.sort(reach)[::-1]
-    # A bar panel compares its largest bar with the next. A distribution
-    # compares its widest feature with a typical one, the median of the
-    # features that reach past zero: several wide features can each be
-    # far wider than the rest without one being ten times the next.
-    # The widest is left out of the median, which it would pull up: with
-    # two features, the median is the other one.
-    reaching = sizes[1:][sizes[1:] > 0]
-    typical = (
-        (sizes[1] if len(sizes) > 1 else 0.0)
-        if kind == "bar"
-        else (float(np.median(reaching)) if len(reaching) else 0.0)
-    )
-    log = scale == "symlog" or (
-        scale == "auto"
-        and len(sizes) > 1
-        and typical > 0
-        and sizes[0] > _DOMINANCE * typical
-    )
-    second = typical if typical > 0 else sizes[0]
+    log, linthresh = _log_scale(reach, kind, scale)
     if log:
         # Before the marks, which a violin or a swarm places on the axis's
         # scale.
-        ax.set_xscale("symlog", linthresh=second or 1.0, linscale=1.0)
+        ax.set_xscale("symlog", linthresh=linthresh, linscale=1.0)
     _marks(
         ax,
         values,
@@ -1322,12 +1320,51 @@ def _bars(
     ax.set_yticks(np.arange(len(frame))[::-1], labels)
     _quiet_axes(ax)
     if log:
-        _decade_ticks(ax, second or 1.0)
+        _decade_ticks(ax, linthresh)
     ax.set_xlabel(
         metric.units + ("\n(symlog)" if log else ""),
         color=_interp_style.INK_SECONDARY,
     )
-    return bool(log)
+    return log
+
+
+def _log_scale(
+    reach: npt.NDArray[np.float64], kind: str, scale: str
+) -> tuple[bool, float]:
+    """Whether a panel is on a symmetric log scale, and its linear range.
+
+    Args:
+        reach: How far each feature's marks reach from zero, shape
+            (n_features,).
+        kind: ``kind`` of :func:`plot_importance`.
+        scale: ``scale`` of :func:`plot_importance`.
+
+    Returns:
+        Whether the panel is on a symmetric log scale, and the half-width
+        of the linear range that such a scale would have, as a tuple
+        (log, linthresh).
+    """
+    sizes = np.sort(reach)[::-1]
+    # A bar panel compares its largest bar with the next. A distribution
+    # compares its widest feature with a typical one, the median of the
+    # features that reach past zero: several wide features can each be
+    # far wider than the rest without one being ten times the next.
+    # The widest is left out of the median, which it would pull up: with
+    # two features, the median is the other one.
+    reaching = sizes[1:][sizes[1:] > 0]
+    typical = (
+        (sizes[1] if len(sizes) > 1 else 0.0)
+        if kind == "bar"
+        else (float(np.median(reaching)) if len(reaching) else 0.0)
+    )
+    log = scale == "symlog" or (
+        scale == "auto"
+        and len(sizes) > 1
+        and typical > 0
+        and sizes[0] > _DOMINANCE * typical
+    )
+    second = typical if typical > 0 else (sizes[0] if sizes.size else 0.0)
+    return bool(log), float(second or 1.0)
 
 
 def _marks(
@@ -1917,16 +1954,28 @@ def _caption(
         parts += [f"{beyond:,} smaller ones"] if beyond else []
         caption += f" Not shown: {' and '.join(parts)}."
     if log:
-        reach = (
-            "second-largest bar"
-            if kind == "bar"
-            else "median feature's largest absolute attribution over the rows"
-        )
-        caption += (
-            f" A symlog axis is linear up to the panel's {reach} and"
-            " logarithmic beyond."
-        )
+        caption += _symlog_caption(kind)
     return caption
+
+
+def _symlog_caption(kind: str) -> str:
+    """The sentence of a caption that explains a symlog axis.
+
+    Args:
+        kind: ``kind`` of :func:`plot_importance`.
+
+    Returns:
+        The sentence, after a space.
+    """
+    reach = (
+        "second-largest bar"
+        if kind == "bar"
+        else "median feature's largest absolute attribution over the rows"
+    )
+    return (
+        f" A symlog axis is linear up to the panel's {reach} and"
+        " logarithmic beyond."
+    )
 
 
 def _rows_caption(
@@ -2172,3 +2221,383 @@ def _rank_bar(axes: Sequence[mpl_axes.Axes]) -> None:
         color=_interp_style.INK_SECONDARY,
         fontsize="small",
     )
+
+
+# The width of a sidebar's bar, as a fraction of a ridge's row.
+_STEP_BAR = 0.45
+# The fraction of the tallest density below which the ridges' x axis is
+# trimmed away at either end.
+_TRIM = 1e-3
+# The margin of a sidebar's values' axis beyond its bars, as a fraction of
+# their span, which holds the value written beside each bar.
+_SIDEBAR_MARGIN = 0.4
+# The sentence of a build-up's caption on its order, by ``order_by``.
+_ORDER_CAPTIONS = {
+    "population": "Features in the order of the absolute value of their"
+    " mean attribution over the explained rows, as the bar plot ranks them.",
+    "row": "Features in the order of this row's own attributions.",
+    None: "Features in a given order.",
+}
+
+
+@dataclasses.dataclass
+class BuildupPlot:
+    """A ridgeline of a density build-up, with the numbers it draws.
+
+    Attributes:
+        figure: The figure, or the subfigure, of the axes.
+        axes: The ridges' axes, then one sidebar's axes per metric, in the
+            order of the metrics.
+        steps: The numbers drawn: one row per step, from the top ridge to
+            the bottom one, labelled as drawn, with two columns per metric:
+            its name (the score after the step) and ``<name>_change`` (its
+            change from the step above; ``NaN`` for the first).
+        caption: What the ridges, the line and the bars are, in a few
+            sentences, for the figure's caption.
+    """
+
+    figure: mpl_figure.Figure | mpl_figure.SubFigure
+    axes: tuple[mpl_axes.Axes, ...]
+    steps: pd.DataFrame
+    caption: str
+
+
+@mpl.rc_context(_interp_style.RC_PARAMS)
+def plot_buildup(
+    buildup: interp.Buildup,
+    metric: str | Sequence[str] | None = None,
+    *,
+    overlap: float = 1.5,
+    scale: str = "auto",
+    ax: Sequence[mpl_axes.Axes] | None = None,
+    fig: mpl_figure.Figure | mpl_figure.SubFigure | None = None,
+) -> BuildupPlot:
+    """Draws how one row's predicted density builds up, as a ridgeline.
+
+    Each step of :func:`lazy.interp.buildup` is a ridge, the first (no
+    features) at the top and the full prediction at the bottom, drawn
+    thicker. Every ridge shares one vertical scale, so heights compare
+    across steps, and each lower ridge hides the one above where they
+    overlap. A dashed line marks the true target. The x axis is trimmed to
+    where any density exceeds a thousandth of the tallest, the true target
+    kept in view.
+
+    To the right of the ridges, a sidebar panel per metric draws each
+    step's change in the metric as a bar in the metric's colour, with its
+    value, on the ridges' rows. Its title names the metric, and its axis
+    the units; the score with no features stands beside its first row
+    ("base") and the full score beside its last ("full"). A new figure
+    has a title that names the stage, the features' levels and the row,
+    such as "Density build-up at the input, by column: explained row 12".
+    The text takes the fonts of the attribution figures, as
+    :func:`plot_importance` does. The plot changes no global state.
+
+    Args:
+        buildup: The build-up of :func:`lazy.interp.buildup`.
+        metric: The name of one of ``buildup.metrics``, or a list of them,
+            one sidebar panel each; ``None`` for every metric.
+        overlap: How far a ridge's tallest peak may rise into the row above,
+            as a fraction of a row; 0 for none.
+        scale: The scale of each sidebar panel's changes: ``"linear"``,
+            ``"symlog"``, or ``"auto"``, which is ``"symlog"`` in a panel
+            whose largest absolute change is over ten times the next, and
+            ``"linear"`` otherwise, as :func:`plot_importance` scales its
+            bars. The axis label and the caption state a log scale.
+        ax: The ridges' axes, then one axes per metric for its sidebar,
+            which should share the ridges' y axis; ``None`` for new ones.
+        fig: A figure or subfigure to draw the axes into; ``None`` for a
+            new one. Ignored with ``ax``.
+
+    Returns:
+        The figure, its axes, the numbers drawn and a caption.
+
+    Raises:
+        ValueError: If ``metric`` names no metric of ``buildup.metrics`` or
+            repeats one, ``overlap`` is negative or not finite, ``scale``
+            is not one of its values, or ``ax`` does not hold one axes
+            more than the metrics.
+    """
+    # The metrics are chosen as Explanation.importance chooses them.
+    positions = interp._metric_positions(  # noqa: SLF001 - see above.
+        buildup.metrics, metric
+    )
+    if not (isinstance(overlap, numbers.Real) and 0 <= overlap < math.inf):
+        raise ValueError(f"overlap must be a finite number >= 0: {overlap=}")
+    if scale not in _SCALES:
+        raise ValueError(f"scale must be one of {_SCALES}: {scale=}")
+    chosen = [buildup.metrics[position] for position in positions]
+    n_steps = len(buildup.steps)
+    if ax is not None:
+        axes = list(ax)
+        if len(axes) != 1 + len(chosen):
+            raise ValueError(
+                "ax must hold the ridges' axes and one axes per metric,"
+                f" {1 + len(chosen)}: {len(axes)=}"
+            )
+        ridges, *sidebars = axes
+    else:
+        width, _ = style.figsize("text")
+        figure = fig or plt.figure(
+            figsize=(width, 1.0 + 0.32 * n_steps), layout="constrained"
+        )
+        grid = figure.add_gridspec(
+            1, 1 + len(chosen), width_ratios=[1.5, *[1.0] * len(chosen)]
+        )
+        ridges = figure.add_subplot(grid[0, 0])
+        sidebars = [
+            figure.add_subplot(grid[0, 1 + k], sharey=ridges)
+            for k in range(len(chosen))
+        ]
+    level_of = dict(zip(buildup.feature_names, buildup.levels, strict=False))
+    labels = [
+        f"{label} (mixed)"
+        if len(added) == 1 and level_of.get(added[0]) == "mixed"
+        else label
+        for label, added in zip(
+            buildup.steps, buildup.features_added, strict=True
+        )
+    ]
+    bases = np.arange(n_steps)[::-1].astype(float)
+    _ridges(ridges, buildup, bases, labels, overlap)
+    columns: dict[str, npt.NDArray[np.float64]] = {}
+    logs = []
+    for one, position, axis in zip(chosen, positions, sidebars, strict=True):
+        scores = buildup.scores[position]
+        changes, log = _sidebar(axis, one, scores, bases, scale)
+        columns[one.name] = scores
+        columns[f"{one.name}_change"] = np.concatenate([[np.nan], changes])
+        logs.append(log)
+    # A title would replace one that the caller set.
+    if ax is None:
+        _suptitle(
+            ridges.figure,
+            f"Density build-up at {buildup.stage or 'the input'}"
+            f"{_level(buildup.levels)}",
+            buildup.n_members,
+            f"explained row {buildup.row}",
+        )
+    return BuildupPlot(
+        ridges.figure,
+        (ridges, *sidebars),
+        pd.DataFrame(columns, index=labels),
+        _buildup_caption(buildup, any(logs)),
+    )
+
+
+def _ridges(
+    ax: mpl_axes.Axes,
+    buildup: interp.Buildup,
+    bases: npt.NDArray[np.float64],
+    labels: Sequence[str],
+    overlap: float,
+) -> None:
+    """Draws the densities of a build-up as ridges, the first on top.
+
+    Each ridge is filled with white under its line, and a later ridge is
+    drawn above an earlier one, so that it hides the earlier one where
+    they overlap. The ridges are ink, since the metrics' colours belong to
+    the sidebar and the densities do not depend on a metric.
+
+    Args:
+        ax: The axes to draw into.
+        buildup: The build-up.
+        bases: The baseline of each step's ridge, shape (n_steps,).
+        labels: The label of each step.
+        overlap: ``overlap`` of :func:`plot_buildup`.
+    """
+    x = buildup.grid.centers
+    densities = buildup.densities
+    peak = float(densities.max()) or 1.0
+    heights = densities / peak * (1.0 + overlap)
+    n_steps = len(bases)
+    color = _interp_style.INK
+    for step in range(n_steps):
+        last = step == n_steps - 1
+        base, top = bases[step], bases[step] + heights[step]
+        z = 3 + 3 * step
+        ax.fill_between(x, base, top, color="white", lw=0, zorder=z)
+        ax.fill_between(
+            x,
+            base,
+            top,
+            color=color,
+            alpha=0.3 if last else 0.08,
+            lw=0,
+            zorder=z + 1,
+        )
+        ax.plot(x, top, color=color, lw=1.6 if last else 0.9, zorder=z + 2)
+    ax.axvline(
+        buildup.y,
+        color=_interp_style.INK,
+        ls="--",
+        lw=0.8,
+        zorder=3 + 3 * n_steps,
+        gid="truth",
+    )
+    shown = np.flatnonzero(densities.max(axis=0) > _TRIM * peak)
+    if shown.size:
+        low = min(x[shown[0]], buildup.y)
+        high = max(x[shown[-1]], buildup.y)
+        pad = 0.03 * (high - low or 1.0)
+        ax.set_xlim(low - pad, high + pad)
+    ax.set_yticks(bases, labels)
+    ax.set_ylim(-0.25, n_steps + overlap)
+    _quiet_axes(ax)
+    ax.grid(axis="x", visible=False)
+    ax.set_xlabel("target", color=_interp_style.INK_SECONDARY)
+
+
+def _sidebar(
+    ax: mpl_axes.Axes,
+    metric: interp.Metric,
+    scores: npt.NDArray[np.float64],
+    bases: npt.NDArray[np.float64],
+    scale: str,
+) -> tuple[npt.NDArray[np.float64], bool]:
+    """Draws each step's change in one metric as a bar, with its value.
+
+    Args:
+        ax: The axes to draw into.
+        metric: The metric of this panel.
+        scores: The score after each step, shape (n_steps,), in the
+            metric's units.
+        bases: The row of each step, shape (n_steps,).
+        scale: ``scale`` of :func:`plot_buildup`.
+
+    Returns:
+        The changes, shape (n_steps - 1,), and whether the panel is on a
+        symmetric log scale, as a tuple (changes, log).
+    """
+    changes = np.diff(scores)
+    log, linthresh = _log_scale(np.abs(changes), "bar", scale)
+    if log:
+        ax.set_xscale("symlog", linthresh=linthresh, linscale=1.0)
+    ax.barh(
+        bases[1:],
+        changes,
+        height=_STEP_BAR,
+        color=_interp_style.METRIC_COLORS[metric.name],
+        zorder=3,
+    )
+    ax.axvline(0.0, color=_interp_style.BASELINE, lw=0.8, zorder=2.5)
+    # The margin, in the axis's own scale, holds each bar's value; a bar's
+    # base at zero stays at the panel's edge when every bar has one sign.
+    ax.margins(x=_SIDEBAR_MARGIN)
+    for step, change in enumerate(changes, start=1):
+        ax.text(
+            change,
+            bases[step],
+            f" {change:+.2g} ",
+            ha="left" if change >= 0 else "right",
+            va="center",
+            color=_interp_style.INK,
+            fontsize="small",
+        )
+    # The base and full scores stand in a column at the panel's right
+    # edge, where no bar can cover them.
+    for word, score, base in (
+        ("base", scores[0], bases[0]),
+        ("full", scores[-1], bases[-1]),
+    ):
+        ax.annotate(
+            f"{word} {score:.3g}",
+            (1.0, base),
+            xycoords=("axes fraction", "data"),
+            xytext=(3.0, 0.0),
+            textcoords="offset points",
+            ha="left",
+            va="center",
+            annotation_clip=False,
+            fontsize="x-small",
+            color=_interp_style.INK_SECONDARY,
+            gid=word,
+        )
+    _quiet_axes(ax)
+    ax.tick_params(axis="y", labelleft=False)
+    if log:
+        _decade_ticks(ax, linthresh)
+    # The units go on a line of their own, since a sidebar is narrow.
+    ax.set_xlabel(
+        f"change\n({metric.units})" + ("\n(symlog)" if log else ""),
+        color=_interp_style.INK_SECONDARY,
+    )
+    ax.set_title(
+        metric.label, color=_interp_style.INK, loc="left", fontsize="medium"
+    )
+    return changes, log
+
+
+def _buildup_level(buildup: interp.Buildup) -> str:
+    """The granularity of a build-up's features, for a caption.
+
+    Args:
+        buildup: The build-up.
+
+    Returns:
+        ``", by column"``, ``", by modality group"``, ``", by embedding
+        dimension of poster"`` and the like; empty with no levels.
+    """
+    groups = {
+        name
+        for name, level in zip(
+            buildup.feature_names, buildup.levels, strict=False
+        )
+        if level == "group"
+    }
+    words = {
+        "mixed": "mixed reduced column",
+        "group": "modality group"
+        if groups <= set(_interp_style.MODALITY_COLORS)
+        else "group",
+    }
+    parts = []
+    for level in dict.fromkeys(buildup.levels):
+        if level not in _UNITS:
+            parts.append(words.get(level, level))
+            continue
+        opened = dict.fromkeys(
+            source
+            for source, one in zip(
+                buildup.sources, buildup.levels, strict=False
+            )
+            if one == level
+        )
+        parts.append(f"{_UNITS[level]} of {', '.join(opened)}")
+    return f", by {' and '.join(parts)}" if parts else ""
+
+
+def _buildup_caption(buildup: interp.Buildup, log: bool) -> str:
+    """What a build-up's ridges, line and bars are.
+
+    Args:
+        buildup: The build-up drawn.
+        log: Whether a sidebar panel is on a symmetric log scale.
+
+    Returns:
+        A caption of a few sentences.
+    """
+    stage = buildup.stage or "the input"
+    parts = [
+        f"Ridges: the predicted density of explained row {buildup.row} after"
+        f" adding the features at {stage}{_buildup_level(buildup)} in order,"
+        " from none at the top (the model's estimate of the target's"
+        " marginal distribution) to all at the bottom.",
+        "Dashed line: the true value.",
+        "Bars: each step's change in the score, the feature's marginal"
+        " contribution given the features above it in this order, not its"
+        " attribution.",
+        _ORDER_CAPTIONS[buildup.order_by],
+    ]
+    n_folded = len(buildup.features_added[-1])
+    if n_folded > 1:
+        which = "remaining" if buildup.order_by is None else "smaller"
+        parts.append(
+            f"The last step adds the {n_folded} {which} features together."
+        )
+    parts.append(
+        "Each step refit the whole model, its steps included."
+        if buildup.exact
+        else "Each step refit the final model alone; the pipeline's steps"
+        " stayed as fitted."
+    )
+    return " ".join(parts) + (_symlog_caption("bar") if log else "")
