@@ -70,7 +70,7 @@ class PretrainedEncoder(_base.BaseEncoder):
     package: ClassVar[str]
     barrier_reason = "lazy runs its network without gradients"
 
-    _UNKEYED = (*_base.BASE_PARAMS, "device")
+    _UNKEYED: ClassVar[tuple[str, ...]] = (*_base.BASE_PARAMS, "device")
 
     # Set by each encoder's __init__; declared for the type checker only.
     model: str

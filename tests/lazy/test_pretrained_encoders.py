@@ -8,6 +8,7 @@ and run in the backends job. The golden test runs the real weights, on
 request.
 """
 
+import dataclasses
 from importlib import metadata
 import json
 import sys
@@ -448,6 +449,102 @@ def test_an_image_is_cached_by_the_version_of_its_preprocessing():
     pytest.importorskip("transformers")
     identity = json.loads(lazy.image.Pretrained()._cache_identity())
     assert f"preprocessing {lazy.image._PREPROCESSING}" in identity
+
+
+def test_only_a_framing_other_than_crop_enters_the_cache_key():
+    """A cache filed before ``framing`` existed stays valid for "crop"."""
+    pytest.importorskip("transformers")
+    crop = json.loads(lazy.image.Pretrained()._cache_identity())
+    pad = json.loads(lazy.image.Pretrained(framing="pad")._cache_identity())
+    assert "framing" not in crop[-1]
+    assert pad[-1] == {**crop[-1], "framing": "pad"}
+    assert pad[:-1] == crop[:-1]
+    # Framings give other embeddings, so attributions tell them apart.
+    from lazy import _granularity  # noqa: PLC0415 - used here alone.
+
+    assert _granularity.structure(
+        lazy.image.Pretrained()
+    ) != _granularity.structure(lazy.image.Pretrained(framing="pad"))
+
+
+def test_native_framing_keeps_a_long_image_within_four_squares():
+    recipe = lazy.image.Pretrained()._recipe()
+    short, long = 4, 2000
+    *_, n_short = recipe.axis(short, short, long, "native")
+    *_, n_long = recipe.axis(long, short, long, "native")
+    assert n_long <= 4 * recipe.side
+    assert n_short >= recipe.patch
+
+
+@pytest.mark.parametrize(
+    "model", ["dinov2-with-registers-small", "zoobot-encoder-convnext_nano"]
+)
+def test_padding_keeps_the_columns_that_cropping_cuts(fakes, model):
+    """A wide image: "crop" cuts its edges, "pad" reads every pixel."""
+    items = _items(f"image:{model}")  # 40 by 52 pixels.
+    edges = []
+    for framing in ("crop", "pad"):
+        encoder = _encoder(f"image:{model}", framing=framing)
+        forward, transform, gradient = _forward_and_transform(encoder, items)
+        np.testing.assert_allclose(forward, transform, rtol=1e-6, atol=1e-6)
+        edges.append(gradient[:, :, [0, -1]].abs().sum(dim=(1, 2, 3)))
+    assert (edges[0] == 0).all()
+    assert (edges[1] > 0).all()
+
+
+def test_padding_fills_the_square_with_the_colour_that_normalizes_to_0():
+    torch = pytest.importorskip("torch")
+    recipe = lazy.image.Pretrained.recipes["dinov2-with-registers-small"]
+    image = torch.full((1, 40, 52, 3), 255.0)
+    pixels = recipe.pixels(image, "pad")
+    # 40 rows become round(224 * 40 / 52) = 172; 52 pad the rest, 26 a side.
+    assert pixels.shape == (1, 3, 224, 224)
+    assert (pixels[:, :, :26] == 0).all() and (pixels[:, :, -26:] == 0).all()
+    assert (pixels[:, :, 26:-26] > 0).all()
+
+
+@pytest.mark.parametrize(
+    ("model", "columns", "settings"),
+    [
+        # 224 * 52 / 40 = 291.2: 21 patches of 14, or 18 of 16.
+        ("dinov2-with-registers-small", 294, {}),
+        ("clip-vit-base-patch16", 288, {"interpolate_pos_encoding": True}),
+    ],
+)
+def test_native_framing_runs_the_network_at_the_images_aspect_ratio(
+    fakes, model, columns, settings
+):
+    encoder = _encoder(f"image:{model}", framing="native")
+    wide = _items(f"image:{model}")  # 40 by 52 pixels.
+    tall = [np.swapaxes(image, 0, 1) for image in wide]
+    rows = encoder.fit(wide).transform([wide[0], tall[0], wide[1]])
+    calls = encoder._network().calls
+    assert calls == [
+        ((2, 3, 224, columns), settings),
+        ((1, 3, columns, 224), settings),
+    ]
+    # Each image keeps its own size whatever else is in its batch.
+    np.testing.assert_allclose(rows[1], encoder.transform([tall[0]])[0])
+    forward, transform, gradient = _forward_and_transform(encoder, wide)
+    np.testing.assert_allclose(forward, transform, rtol=1e-6, atol=1e-6)
+    _check_gradient(gradient)
+
+
+def test_an_unknown_framing_is_refused_at_fit(fakes):
+    encoder = _encoder("image:dinov2-with-registers-small", framing="fill")
+    with pytest.raises(ValueError, match="framing must be one of"):
+        encoder.fit(_items("image:dinov2-with-registers-small"))
+
+
+def test_native_framing_is_refused_for_a_network_of_one_input_size(
+    fakes, monkeypatch
+):
+    key = "image:clip-vit-base-patch16"
+    recipes = lazy.image.Pretrained.recipes
+    square = dataclasses.replace(recipes["clip-vit-base-patch16"], patch=None)
+    monkeypatch.setitem(recipes, "clip-vit-base-patch16", square)
+    with pytest.raises(ValueError, match="framing='native' needs"):
+        _encoder(key, framing="native").fit(_items(key))
 
 
 def test_tirex_without_its_package_names_its_own_extra(monkeypatch):
