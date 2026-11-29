@@ -1048,11 +1048,8 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             model, X, y, X_context, y_context, column_groups, None, **options
         )
         explanation = dataclasses.replace(explanation, columns=columns)
-    encoder_of = _encoders(_members(model)[0][1])
     recorded: dict[str, Any] = {
-        "modalities": {
-            column: one.modality for column, one in encoder_of.items()
-        },
+        "modalities": _modalities_of(model),
         "y": _inputs.check_target(y, explanation.values.shape[1]),
     }
     n_members = _n_members(model)
@@ -1842,10 +1839,7 @@ def groups_by_modality(model: Any, X: Any) -> dict[str, list[str]]:  # noqa: GS0
         ``{modality: source columns}``, the modalities in the order of
         their first column, each holding at least one column.
     """
-    encoder_of = _encoders(_members(model)[0][1])
-    return _grouped(
-        X, {column: one.modality for column, one in encoder_of.items()}
-    )
+    return _grouped(X, _modalities_of(model))
 
 
 def groups_by_encoder(model: Any, X: Any) -> dict[str, list[str]]:  # noqa: GS030 - scikit-learn's X.
@@ -1947,6 +1941,22 @@ def _encoders(model: Any) -> dict[str, Any]:
                     )
                     encoder_of[str(column)] = encoder
     return encoder_of
+
+
+def _modalities_of(model: Any) -> dict[str, str]:
+    """The modality of each column of items of a model.
+
+    Args:
+        model: A backend, ``LazyModel``, ``LazyPipeline`` or
+            ``LazyEnsembleModel``; an ensemble's first member names the
+            modalities.
+
+    Returns:
+        ``{column: modality}``, such as ``"image"``, for each column of
+        items of each ``Tabularizer`` of the model; empty for none.
+    """
+    encoder_of = _encoders(_members(model)[0][1])
+    return {column: one.modality for column, one in encoder_of.items()}
 
 
 def _label(encoder: Any) -> str:

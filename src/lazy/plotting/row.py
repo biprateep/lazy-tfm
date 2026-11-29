@@ -27,16 +27,15 @@ import matplotlib as mpl
 from matplotlib import axes as mpl_axes
 from matplotlib import cm
 from matplotlib import collections as mpl_collections
-from matplotlib import colors
 from matplotlib import figure as mpl_figure
 from matplotlib import font_manager
-from matplotlib import text as mpl_text
 from matplotlib import textpath
 import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
+from lazy import _granularity
 from lazy import interp
 from lazy.plotting import _interp_style
 from lazy.plotting import attribution
@@ -52,8 +51,6 @@ _HATCH = "////"
 # The share of an image's pixels whose share of its absolute attribution a
 # panel's second title line gives.
 _TOP_SHARE = 0.1
-# The thickness of a bar, as a fraction of a row.
-_BAR_HEIGHT = 0.62
 # The half-height of a summary bar's tick at the net, as a fraction of a
 # row.
 _TICK = 0.38
@@ -65,9 +62,11 @@ _PIECE_PAD = 3.0
 # The space from the bottom of a line of pieces' text to the top of the
 # next's, which holds the boxes' padding and the values, in points.
 _LINE_GAP = 2 * _PIECE_PAD + 15.0
-# The share of a panel's estimated width that a text's lines fill; the
-# estimate already leaves out the labels and margins of the row.
-_TEXT_SHARE = 1.0
+# The height of a line of pieces' text, as matplotlib lays out one line
+# at its default line spacing, and of such a line with its values and the
+# gap to the next, in points.
+_PIECE_HEIGHT = 1.2 * _PIECE_SIZE
+_LINE_HEIGHT = _PIECE_HEIGHT + _LINE_GAP
 # The heights of a panel's title of two lines and of a colour bar under
 # it, in inches.
 _TITLE_HEIGHT = 0.5
@@ -115,17 +114,20 @@ class _Panel:
         source: The column of items it draws; ``None`` for bars.
         values: The attributions to the column's elements for the row:
             an image's pixels, shape (height, width, ...), a series' or a
-            text's positions, shape (length,); ``None`` if there are none.
-        names: The names of the features that ``expand`` opened the
-            column into, whose attributions ``values`` then holds, shape
-            (n_features,); ``None`` for elements of ``item_values``.
+            text's positions, shape (length,); for bars, those of the
+            features drawn, from the top bar down, shape (n_bars,); absolute
+            values without ``signed``; ``None`` if there are none.
+        bounds: The bounds along each axis of each feature that ``expand``
+            opened the column into, as :func:`attribution._bounds` reads
+            them, whose attributions ``values`` then holds, one per
+            feature; ``None`` for elements of ``item_values``.
         item: The row's item from ``X``; ``None`` without it.
         pieces: A text's tokenizer pieces, with ``values`` theirs;
             ``None`` without the model's tokenizer or the text.
+        slots: The width of each piece's text and of the room it takes, in
+            points, as :func:`_slots` measures them.
         lines: The pieces' positions on each line of a text panel.
-        order: The positions in ``index`` of the features that a panel of
-            bars draws, from the top bar down.
-        labels: Their labels.
+        labels: The labels of a panel of bars, from the top bar down.
     """
 
     key: str
@@ -134,11 +136,11 @@ class _Panel:
     index: list[int]
     source: str | None = None
     values: npt.NDArray[np.float64] | None = None
-    names: list[str] | None = None
+    bounds: list[list[tuple[int, int]]] | None = None
     item: typing.Any = None
     pieces: list[str] | None = None
+    slots: list[tuple[float, float]] = dataclasses.field(default_factory=list)
     lines: list[list[int]] = dataclasses.field(default_factory=list)
-    order: list[int] = dataclasses.field(default_factory=list)
     labels: list[str] = dataclasses.field(default_factory=list)
 
 
@@ -204,17 +206,13 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
             source columns; ``None`` to draw without the inputs.
         model: The fitted model explained, whose text encoders split a
             text into the tokens of its attributions, through their
-            ``token_spans``; ``None`` to draw texts by token position. It
-            also gives the modalities of an explanation that does not
-            record them.
+            ``token_spans``; ``None`` to draw texts by token position.
         groups: ``"modality"``, a group per modality of the columns'
-            encoders and ``"tabular"`` for the others, from the
-            explanation's ``modalities``, else from ``model``, else from
-            the items: a column of ``item_values`` with two or more axes
-            per item, or of arrays of two or more axes in ``X``, is an
-            image, one of strings a text and one of other arrays a series.
-            Or ``{group: source columns}``, as :func:`lazy.interp.explain`
-            takes them, a feature in no group a group of its own.
+            encoders, from the explanation's ``modalities``, and
+            ``"tabular"`` for the others, every column for an explanation
+            that does not record them; or ``{group: source columns}``, as
+            :func:`lazy.interp.explain` takes them, a feature in no group a
+            group of its own.
         signed: Whether to draw the attributions with their sign (``True``)
             or their absolute values (``False``).
         max_features: The most columns a panel of bars draws.
@@ -257,7 +255,7 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
     top = explanation if explanation.columns is None else explanation.columns
     values = top.values[position, row]
     sources = attribution._sources(top)  # noqa: SLF001 - one reading.
-    modalities = _modalities(explanation, model, X)
+    modalities = dict(explanation.modalities or {})
     members = _groups(groups, top.feature_names, sources, modalities)
     summary = _summary(members, values)
     colour = _interp_style.METRIC_COLORS.get(
@@ -273,34 +271,30 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
         log = _summary_bars(ax, summary, labels, chosen, colour, signed, words)
         caption = _caption(chosen, signed, log, words, [], X is not None)
         return RowPlot(ax.figure, ax, panels, summary, caption)
+    encoder_of: dict[str, typing.Any] = {}
+    if model is not None:
+        encoder_of = interp._encoders(interp._members(model)[0][1])  # noqa: SLF001 - the encoders as explain reads them.
     planned = _plan(
         members,
         summary,
         labels,
-        values,
+        top,
         explanation,
-        sources,
         modalities,
         position,
         row,
         X,
-        model,
+        encoder_of,
         signed,
+        max_features,
     )
-    for one in planned:
-        if one.kind == "bars":
-            own = np.abs(values[one.index])
-            one.order = list(np.argsort(-own, kind="stable")[:max_features])
-            one.labels = [
-                _labelled(top.feature_names[one.index[k]], X, row)
-                for k in one.order
-            ]
     width = style.TEXT_WIDTH
     panel_width = width / 2 - 0.3
     for k, one in enumerate(planned):
         if one.kind == "text" and one.pieces is not None:
             pair = planned[k - k % 2 : k - k % 2 + 2]
-            one.lines = _wrap(one, _text_width(pair, width))
+            one.slots = _slots(one)
+            one.lines = _wrap(one.slots, _text_width(pair, width))
     heights = [_height(one, panel_width) for one in planned]
     rows = [max(heights[k : k + 2]) for k in range(0, len(planned), 2)]
     summary_height = 0.9 + 0.3 * len(summary)
@@ -319,16 +313,7 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
     for k, one in enumerate(planned):
         panel = figure.add_subplot(cells[k // 2][0, k % 2])
         panels[one.key] = panel
-        cropped |= _draw(
-            panel,
-            one,
-            values,
-            chosen,
-            colour,
-            signed,
-            patch,
-        )
-    stage = explanation.stage or "the input"
+        cropped |= _draw(panel, one, chosen, colour, signed, patch)
     method = attribution._METHOD_LABELS.get(  # noqa: SLF001 - shared labels.
         explanation.method, explanation.method
     )
@@ -337,58 +322,15 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
         if explanation.y is None
         else f" (true value {explanation.y[row]:.3g})"
     )
-    pooled = (
-        ""
-        if explanation.n_members is None
-        else f" (ensemble of {explanation.n_members})"
-    )
-    figure.suptitle(
-        f"Explained row {row}{truth}: {method}{pooled} at {stage},"
-        f" {chosen.label}",
-        color=_interp_style.INK,
-        x=0.0,
-        ha="left",
-        fontweight="bold",
+    attribution._suptitle(  # noqa: SLF001 - one title for the figures.
+        figure,
+        f"{method} at {explanation.stage or 'the input'}",
+        explanation.n_members,
+        f"{chosen.label}, explained row {row}{truth}",
     )
     caption = _caption(chosen, signed, log, words, planned, X is not None)
     caption += _groups_caption(groups, cropped)
     return RowPlot(figure, axes, panels, summary, caption)
-
-
-def _modalities(
-    explanation: interp.Explanation,
-    model: typing.Any,
-    X: pd.DataFrame | None,
-) -> dict[str, str]:
-    """The modality of each column of items.
-
-    Args:
-        explanation: The attributions.
-        model: ``model`` of :func:`plot_row`.
-        X: ``X`` of :func:`plot_row`.
-
-    Returns:
-        ``{column: modality}``: the explanation's ``modalities``; else
-        those of the model's encoders; else, for each column of
-        ``item_values`` or of arrays or strings in ``X``, ``"image"`` for
-        items of two or more axes, ``"text"`` for strings and ``"time"``
-        otherwise.
-    """
-    if explanation.modalities is not None:
-        return dict(explanation.modalities)
-    if model is not None:
-        encoder_of = interp._encoders(interp._members(model)[0][1])  # noqa: SLF001 - the encoders as explain reads them.
-        return {column: one.modality for column, one in encoder_of.items()}
-    found = {
-        column: "image" if np.ndim(held) >= 4 else "time"
-        for column, held in (explanation.item_values or {}).items()
-    }
-    for name, first in ({} if X is None else X.iloc[0]).items():
-        if isinstance(first, str):
-            found[str(name)] = "text"
-        elif isinstance(first, np.ndarray | list):
-            found[str(name)] = "image" if np.ndim(first) >= 2 else "time"
-    return found
 
 
 def _groups(
@@ -473,60 +415,52 @@ def _summary(
     return frame.sort_values("absolute", ascending=False, kind="stable")
 
 
-def _split_bars(
+def _bar_rows(
     ax: mpl_axes.Axes,
-    positions: npt.NDArray[np.float64],
     positive: npt.NDArray[np.float64],
-    negative: npt.NDArray[np.float64],
+    negative: npt.NDArray[np.float64] | None,
+    labels: Sequence[str],
     colour: str,
-) -> None:
-    """Draws positive sums as solid bars and negative ones as hatched bars.
+    units: str,
+) -> bool:
+    """Draws a row of bars per label, the first on top, and their axis.
 
     Args:
         ax: The axes to draw into.
-        positions: Each bar's row, shape (n,).
-        positive: The bars to the right of zero, shape (n,).
-        negative: The bars to the left of zero, shape (n,).
+        positive: The solid bars, to the right of zero, shape (n,).
+        negative: The hatched bars, to the left of zero, shape (n,);
+            ``None`` for solid bars alone.
+        labels: Each row's label.
         colour: The metric's colour.
-    """
-    ax.barh(positions, positive, height=_BAR_HEIGHT, color=colour, lw=0)
-    ax.barh(
-        positions,
-        negative,
-        height=_BAR_HEIGHT,
-        facecolor="white",
-        edgecolor=colour,
-        hatch=_HATCH,
-        linewidth=0.8,
-        gid="negative",
-    )
-
-
-def _value_axis(
-    ax: mpl_axes.Axes,
-    reach: npt.NDArray[np.float64],
-    low: float,
-    high: float,
-    units: str,
-) -> bool:
-    """Sets a panel of horizontal bars' scale, limits, zero line and label.
-
-    Args:
-        ax: The axes of the panel.
-        reach: How far each bar reaches from zero, shape (n,).
-        low: The lowest value drawn.
-        high: The highest value drawn.
         units: The label of the values' axis.
 
     Returns:
         Whether the panel is on a symmetric log scale.
     """
+    positions = np.arange(len(labels))[::-1].astype(float)
+    height = attribution._BAR_HEIGHT  # noqa: SLF001 - one look for the figures.
+    ax.barh(positions, positive, height=height, color=colour, lw=0)
+    if negative is None:
+        negative = np.zeros_like(positive)
+    else:
+        ax.barh(
+            positions,
+            negative,
+            height=height,
+            facecolor="white",
+            edgecolor=colour,
+            hatch=_HATCH,
+            linewidth=0.8,
+            gid="negative",
+        )
+    ax.set_yticks(positions, labels)
+    reach = np.maximum(positive, -negative)
     log, linthresh = attribution._log_scale(reach, "bar", "auto")  # noqa: SLF001 - one scale for the figures.
     if log:
         ax.set_xscale("symlog", linthresh=linthresh, linscale=1.0)
-    if low >= 0:
+    if min(negative.min(), 0.0) >= 0:
         ax.set_xlim(left=0.0)
-    elif high <= 0:
+    elif max(positive.max(), 0.0) <= 0:
         ax.set_xlim(right=0.0)
     ax.axvline(0.0, color=_interp_style.BASELINE, lw=0.8, zorder=2.5)
     attribution._quiet_axes(ax)  # noqa: SLF001 - one look for the figures.
@@ -564,11 +498,16 @@ def _summary_bars(
     Returns:
         Whether the panel is on a symmetric log scale.
     """
-    positions = np.arange(len(summary))[::-1].astype(float)
+    log = _bar_rows(
+        ax,
+        summary["positive" if signed else "absolute"].to_numpy(dtype=float),
+        summary["negative"].to_numpy(dtype=float) if signed else None,
+        [labels[group] for group in summary.index],
+        colour,
+        metric.units,
+    )
     if signed:
-        positive = summary["positive"].to_numpy(dtype=float)
-        negative = summary["negative"].to_numpy(dtype=float)
-        _split_bars(ax, positions, positive, negative, colour)
+        positions = np.arange(len(summary))[::-1]
         ax.vlines(
             summary["net"].to_numpy(dtype=float),
             positions - _TICK,
@@ -578,14 +517,6 @@ def _summary_bars(
             zorder=4,
             gid="net",
         )
-        reach = np.maximum(positive, -negative)
-        low, high = float(negative.min()), float(positive.max())
-    else:
-        absolute = summary["absolute"].to_numpy(dtype=float)
-        ax.barh(positions, absolute, height=_BAR_HEIGHT, color=colour, lw=0)
-        reach, low, high = absolute, 0.0, float(absolute.max())
-    ax.set_yticks(positions, [labels[group] for group in summary.index])
-    log = _value_axis(ax, reach, low, high, metric.units)
     modalities = set(_interp_style.MODALITY_COLORS)
     by = "by modality" if set(summary.index) <= modalities else "by group"
     ax.set_title(
@@ -606,15 +537,15 @@ def _plan(
     members: Mapping[str, list[int]],
     summary: pd.DataFrame,
     labels: Mapping[str, str],
-    values: npt.NDArray[np.float64],
+    top: interp.Explanation,
     explanation: interp.Explanation,
-    sources: Sequence[str],
     modalities: Mapping[str, str],
     position: int,
     row: int,
     X: pd.DataFrame | None,
-    model: typing.Any,
+    encoder_of: Mapping[str, typing.Any],
     signed: bool,
+    max_features: int,
 ) -> list[_Panel]:
     """The panels of a card, in the order drawn.
 
@@ -625,20 +556,34 @@ def _plan(
         members: The features of each group.
         summary: :attr:`RowPlot.summary`.
         labels: Each group's label.
-        values: The row's attributions to the column level's features,
-            shape (n_features,).
+        top: The column level of the attributions.
         explanation: The attributions.
-        sources: The column level's source columns.
         modalities: The modality of each column of items.
         position: The metric's position.
         row: The explained row.
         X: ``X`` of :func:`plot_row`.
-        model: ``model`` of :func:`plot_row`.
+        encoder_of: The encoder of each column of items of ``model`` of
+            :func:`plot_row`.
         signed: ``signed`` of :func:`plot_row`.
+        max_features: ``max_features`` of :func:`plot_row`.
 
     Returns:
         The panels.
     """
+    values = top.values[position, row]
+    sources = attribution._sources(top)  # noqa: SLF001 - one reading.
+    # The features below the column level, by source column.
+    below: dict[str, list[int]] = {}
+    if explanation.columns is not None:
+        for k, (source, level) in enumerate(
+            zip(
+                attribution._sources(explanation),  # noqa: SLF001 - one reading.
+                attribution._levels(explanation),  # noqa: SLF001 - see above.
+                strict=True,
+            )
+        ):
+            if level in ("element", "patch"):
+                below.setdefault(source, []).append(k)
     items, bars = [], []
     net = summary["net"]
     for group in summary.index:
@@ -648,7 +593,21 @@ def _plan(
         kind = kinds.pop() if len(kinds) == 1 else "tabular"
         title = f"{labels[group]}   net {net[group]:+.3g}"
         if kind not in _ITEMS:
-            bars.append(_Panel(group, "bars", title, index))
+            own = values[index]
+            order = np.argsort(-np.abs(own), kind="stable")[:max_features]
+            bars.append(
+                _Panel(
+                    group,
+                    "bars",
+                    title,
+                    index,
+                    values=own[order] if signed else np.abs(own[order]),
+                    labels=[
+                        _labelled(top.feature_names[index[k]], X, row)
+                        for k in order
+                    ],
+                )
+            )
             continue
         for column in columns:
             one = _Panel(
@@ -659,9 +618,18 @@ def _plan(
                 column,
             )
             if len(columns) > 1:
-                own = values[one.index].sum()
-                one.title = f"{column} ({labels[group]})   net {own:+.3g}"
-            _fill(one, explanation, position, row, X, model, signed)
+                own_net = values[one.index].sum()
+                one.title = f"{column} ({labels[group]})   net {own_net:+.3g}"
+            _fill(
+                one,
+                explanation,
+                below.get(column, []),
+                position,
+                row,
+                X,
+                encoder_of.get(column),
+                signed,
+            )
             items.append(one)
     items.sort(key=lambda one: _ITEMS.index(one.kind))
     return items + bars
@@ -670,10 +638,11 @@ def _plan(
 def _fill(
     panel: _Panel,
     explanation: interp.Explanation,
+    below: Sequence[int],
     position: int,
     row: int,
     X: pd.DataFrame | None,
-    model: typing.Any,
+    encoder: typing.Any,
     signed: bool,
 ) -> None:
     """Fills a panel of a column of items with what it draws.
@@ -681,10 +650,13 @@ def _fill(
     Args:
         panel: The panel, of a column of items.
         explanation: The attributions.
+        below: The positions of the column's elements or patches among
+            the features of ``explanation``, below its column level.
         position: The metric's position.
         row: The explained row.
         X: ``X`` of :func:`plot_row`.
-        model: ``model`` of :func:`plot_row`.
+        encoder: The column's encoder in ``model`` of :func:`plot_row`;
+            ``None`` without one.
         signed: ``signed`` of :func:`plot_row`.
     """
     source = typing.cast(str, panel.source)
@@ -696,46 +668,38 @@ def _fill(
         if panel.kind != "image":
             values = values.reshape(len(values), -1).sum(axis=1)
         panel.values = values
-    elif explanation.columns is not None:
-        sources = attribution._sources(explanation)  # noqa: SLF001 - one reading.
-        levels = explanation.levels or ("embedding",) * len(sources)
-        index = [
-            k
-            for k, (one, level) in enumerate(zip(sources, levels, strict=True))
-            if one == source and level in ("element", "patch")
+    elif below:
+        panel.bounds = [
+            attribution._bounds(explanation.feature_names[k], source)  # noqa: SLF001 - one reading of a feature's name.
+            for k in below
         ]
-        if index:
-            panel.names = [explanation.feature_names[k] for k in index]
-            panel.values = explanation.values[position, row, index]
+        panel.values = explanation.values[position, row, list(below)]
     if panel.values is not None and not signed:
         panel.values = np.abs(panel.values)
     if (
         panel.kind == "text"
         and panel.values is not None
         and isinstance(panel.item, str)
-        and model is not None
+        and hasattr(encoder, "token_spans")
     ):
-        encoder = interp._encoders(interp._members(model)[0][1]).get(source)  # noqa: SLF001 - the encoders as explain reads them.
-        if encoder is not None and hasattr(encoder, "token_spans"):
-            spans = encoder.token_spans(panel.item)
-            kept = spans[:, 0] >= 0
-            panel.pieces = [panel.item[a:b] for a, b in spans[kept]]
-            panel.values = panel.values[: len(spans)][kept]
+        spans = encoder.token_spans(panel.item)
+        kept = spans[:, 0] >= 0
+        panel.pieces = [panel.item[a:b] for a, b in spans[kept]]
+        panel.values = panel.values[: len(spans)][kept]
 
 
-def _measure(text: str, size: str | float) -> float:
-    """The width of a line of text in the figures' font, in points.
+def _measure(text: str, font: font_manager.FontProperties) -> float:
+    """The width of a line of text, in points.
 
     Args:
         text: The text.
-        size: Its font size, in points or as a name such as
-            ``"x-small"``.
+        font: Its font.
 
     Returns:
         The width.
     """
     width, _, _ = textpath.text_to_path.get_text_width_height_descent(
-        text, font_manager.FontProperties(size=size), ismath=False
+        text, font, ismath=False
     )
     return float(width)
 
@@ -754,19 +718,24 @@ def _slots(panel: _Panel) -> list[tuple[float, float]]:
     """
     pieces = typing.cast(list[str], panel.pieces)
     values = typing.cast(npt.NDArray[np.float64], panel.values)
+    piece_font = font_manager.FontProperties(size=_PIECE_SIZE)
+    value_font = font_manager.FontProperties(size="x-small")
     found = []
     for piece, value in zip(pieces, values, strict=True):
-        text = _measure(piece, _PIECE_SIZE)
-        room = max(text + 2 * _PIECE_PAD, _measure(f"{value:+.2g}", "x-small"))
+        text = _measure(piece, piece_font)
+        room = max(text + 2 * _PIECE_PAD, _measure(f"{value:+.2g}", value_font))
         found.append((text, room))
     return found
 
 
-def _wrap(panel: _Panel, width: float) -> list[list[int]]:
+def _wrap(
+    slots: Sequence[tuple[float, float]], width: float
+) -> list[list[int]]:
     """Breaks a text's pieces into lines no wider than a panel.
 
     Args:
-        panel: A text panel with pieces.
+        slots: Each piece's text width and room, as :func:`_slots` gives
+            them.
         width: The panel's width, in points.
 
     Returns:
@@ -774,22 +743,13 @@ def _wrap(panel: _Panel, width: float) -> list[list[int]]:
     """
     lines: list[list[int]] = [[]]
     used = 0.0
-    for k, (_, room) in enumerate(_slots(panel)):
+    for k, (_, room) in enumerate(slots):
         if lines[-1] and used + _PIECE_GAP + room > width:
             lines.append([])
             used = 0.0
         used += (_PIECE_GAP if lines[-1] else 0.0) + room
         lines[-1].append(k)
     return lines
-
-
-def _line_height() -> float:
-    """The height of a line of a text's pieces with their values, in points.
-
-    Returns:
-        The height.
-    """
-    return 1.2 * _PIECE_SIZE + _LINE_GAP
 
 
 def _text_width(pair: Sequence[_Panel], width: float) -> float:
@@ -805,13 +765,13 @@ def _text_width(pair: Sequence[_Panel], width: float) -> float:
     Returns:
         The width, about.
     """
+    font = font_manager.FontProperties(size="small")
     labels = [
-        max(_measure(label, "small") for label in one.labels) + 12.0
+        max(_measure(label, font) for label in one.labels) + 12.0
         for one in pair
         if one.labels
     ]
-    room = width * 72.0 - sum(labels) - 30.0
-    return _TEXT_SHARE * room / 2
+    return (width * 72.0 - sum(labels) - 30.0) / 2
 
 
 def _height(panel: _Panel, width: float) -> float:
@@ -825,13 +785,13 @@ def _height(panel: _Panel, width: float) -> float:
         The height.
     """
     if panel.kind == "bars":
-        return _TITLE_HEIGHT + 0.5 + 0.22 * len(panel.order)
+        return _TITLE_HEIGHT + 0.5 + 0.22 * len(panel.labels)
     if panel.kind == "image":
         rows, columns = _image_shape(panel)
         drawn = float(np.clip(0.85 * width * rows / columns, 1.2, 3.2))
         return _TITLE_HEIGHT + drawn + _BAR_ROOM
     if panel.kind == "text" and panel.lines:
-        lines = len(panel.lines) * _line_height() / 72.0
+        lines = len(panel.lines) * _LINE_HEIGHT / 72.0
         return _TITLE_HEIGHT + lines + 0.2 + _BAR_ROOM
     return _TITLE_HEIGHT + 1.4 + _BAR_ROOM
 
@@ -846,14 +806,10 @@ def _image_shape(panel: _Panel) -> tuple[int, int]:
         Those of its opened features, else of its values, else of its
         item; (1, 1) with none.
     """
-    if panel.names is not None:
-        bounds = [
-            attribution._bounds(name, typing.cast(str, panel.source))  # noqa: SLF001 - one reading of a feature's name.
-            for name in panel.names
-        ]
+    if panel.bounds is not None:
         return (
-            max(one[0][1] for one in bounds),
-            max(one[1][1] for one in bounds),
+            max(one[0][1] for one in panel.bounds),
+            max(one[1][1] for one in panel.bounds),
         )
     held: typing.Any
     for held in (panel.values, panel.item):
@@ -861,26 +817,6 @@ def _image_shape(panel: _Panel) -> tuple[int, int]:
             rows, columns = np.shape(held)[:2]
             return int(rows), int(columns)
     return 1, 1
-
-
-def _scale(
-    values: npt.NDArray[np.float64], signed: bool
-) -> tuple[colors.Colormap, colors.Normalize]:
-    """The colour map and the norm of a panel's own colour scale.
-
-    Args:
-        values: The values the panel shades.
-        signed: Whether they are signed.
-
-    Returns:
-        A diverging map centred at zero for signed values, else a
-        sequential one from zero, each to the largest absolute value.
-    """
-    top = float(np.abs(values).max()) if np.size(values) else 0.0
-    top = top or 1.0
-    if signed:
-        return _interp_style.DIVERGING, colors.CenteredNorm(0.0, top)
-    return _interp_style.SEQUENTIAL, colors.Normalize(0.0, top)
 
 
 def _bar_under(
@@ -904,16 +840,12 @@ def _bar_under(
     top = float(typing.cast(float, mappable.norm.vmax))
     bar.set_ticks([-top, 0.0, top] if signed else [0.0, top])
     bar.ax.xaxis.set_major_formatter(mpl.ticker.FormatStrFormatter("%.2g"))
-    bar.outline.set_visible(False)
-    bar.ax.tick_params(
-        labelsize="x-small", length=2, labelcolor=_interp_style.INK_SECONDARY
-    )
+    attribution._quiet_colorbar(bar, "x-small")  # noqa: SLF001 - one look.
 
 
 def _draw(
     ax: mpl_axes.Axes,
     panel: _Panel,
-    values: npt.NDArray[np.float64],
     metric: interp.Metric,
     colour: str,
     signed: bool,
@@ -924,8 +856,6 @@ def _draw(
     Args:
         ax: The axes to draw into.
         panel: The panel.
-        values: The row's attributions to the column level's features,
-            shape (n_features,).
         metric: The metric drawn.
         colour: Its colour.
         signed: ``signed`` of :func:`plot_row`.
@@ -937,7 +867,7 @@ def _draw(
     second = ""
     cropped = False
     if panel.kind == "bars":
-        second = _bars(ax, panel, values, metric, colour, signed)
+        second = _bars(ax, panel, metric, colour, signed)
     elif panel.values is None:
         second = (
             "no values below the column for this method; expand it or use a"
@@ -966,34 +896,24 @@ def _plain(ax: mpl_axes.Axes, panel: _Panel) -> None:
         ax: The axes to draw into.
         panel: The panel of a column of items.
     """
-    ax.set_axis_off()
     item = panel.item
     if panel.kind == "image" and np.ndim(item) >= 2:
-        array = np.asarray(item, dtype=float)
-        ax.set_axis_on()
-        ax.imshow(
-            array.mean(axis=tuple(range(2, array.ndim))),
-            cmap="gray",
-            interpolation="nearest",
-        )
-        ax.set_xticks([])
-        ax.set_yticks([])
-        for spine in ax.spines.values():
-            spine.set_visible(False)
+        attribution._grey_image(ax, np.asarray(item, dtype=float))  # noqa: SLF001 - one look.
     elif panel.kind == "time" and item is not None:
-        ax.set_axis_on()
         ax.plot(np.asarray(item, dtype=float), color=_interp_style.NEUTRAL)
         attribution._quiet_columns(ax, "position in the series")  # noqa: SLF001 - one look.
-    elif isinstance(item, str):
-        ax.text(
-            0.0,
-            1.0,
-            item,
-            va="top",
-            wrap=True,
-            transform=ax.transAxes,
-            parse_math=False,
-        )
+    else:
+        ax.set_axis_off()
+        if isinstance(item, str):
+            ax.text(
+                0.0,
+                1.0,
+                item,
+                va="top",
+                wrap=True,
+                transform=ax.transAxes,
+                parse_math=False,
+            )
 
 
 def _image(
@@ -1014,31 +934,31 @@ def _image(
     source = typing.cast(str, panel.source)
     values = typing.cast(npt.NDArray[np.float64], panel.values)
     item = None if np.ndim(panel.item) < 2 else np.asarray(panel.item, float)
-    if panel.names is not None:
+    if panel.bounds is not None:
         cropped = attribution._heat(  # noqa: SLF001 - one heat map.
-            ax, panel.names, values, source, signed, item
+            ax, panel.bounds, values, source, signed, item
         )
         return "", cropped
     pixels = values.reshape(*values.shape[:2], -1).sum(axis=-1)
     grid, spread = pixels, pixels
     if patch is not None:
         height, width = pixels.shape
-        grid = np.add.reduceat(
-            np.add.reduceat(pixels, np.arange(0, height, patch), axis=0),
-            np.arange(0, width, patch),
-            axis=1,
+        _, patch_of = _granularity.element_features(
+            source, pixels.shape, (patch, patch)
         )
-        spread = np.repeat(np.repeat(grid, patch, axis=0), patch, axis=1)
-        spread = spread[:height, :width]
+        sums = np.bincount(patch_of, weights=pixels.ravel())
+        grid = sums.reshape(-(-height // patch), -(-width // patch))
+        spread = sums[patch_of].reshape(height, width)
     cropped = attribution._heat_map(ax, grid, spread, source, signed, item)  # noqa: SLF001 - one heat map.
-    sizes = np.sort(np.abs(pixels).ravel())[::-1]
+    sizes = np.abs(pixels).ravel()
     total = sizes.sum()
     n_top = max(1, math.ceil(_TOP_SHARE * sizes.size))
-    share = sizes[:n_top].sum() / total if total > 0 else 0.0
+    largest = np.partition(sizes, sizes.size - n_top)[-n_top:]
+    share = largest.sum() / total if total > 0 else 0.0
     # Short, since an image's axes are as narrow as its aspect makes them
     # and a longer title would run into the next panel's.
     unit = "pixels" if patch is None else f"{patch}-px patches"
-    return f"{unit}; top 10%: {share:.0%}", cropped
+    return f"{unit}; top {_TOP_SHARE:.0%}: {share:.0%}", cropped
 
 
 def _per_position(panel: _Panel, length: int) -> npt.NDArray[np.float64]:
@@ -1055,13 +975,12 @@ def _per_position(panel: _Panel, length: int) -> npt.NDArray[np.float64]:
         Shape (length,).
     """
     values = typing.cast(npt.NDArray[np.float64], panel.values)
-    if panel.names is None:
+    if panel.bounds is None:
         # A series longer than its encoder reads keeps its last positions.
         return np.pad(values, (max(length - len(values), 0), 0))[-length:]
     found = np.zeros(length)
-    source = typing.cast(str, panel.source)
-    for name, value in zip(panel.names, values, strict=True):
-        start, stop = attribution._bounds(name, source)[0]  # noqa: SLF001 - one reading of a feature's name.
+    for one, value in zip(panel.bounds, values, strict=True):
+        start, stop = one[0]
         found[start:stop] = value
     return found
 
@@ -1079,14 +998,14 @@ def _series(ax: mpl_axes.Axes, panel: _Panel, signed: bool) -> str:
     """
     if panel.item is None:
         values = typing.cast(npt.NDArray[np.float64], panel.values)
-        if panel.names is not None:
+        if panel.bounds is not None:
             values = _per_position(panel, len(values))
         ax.bar(np.arange(len(values)), values, color=_interp_style.NEUTRAL)
         attribution._quiet_columns(ax, "position")  # noqa: SLF001 - one look.
         return "attributions by position; the series was not given"
     series = np.asarray(panel.item, dtype=float).ravel()
     own = _per_position(panel, len(series))
-    cmap, norm = _scale(own, signed)
+    norm, cmap = attribution._norm(own, signed)  # noqa: SLF001 - one scale.
     x = np.arange(len(series))
     ax.plot(x, series, color=_interp_style.GRID, lw=5, zorder=1)
     points = np.column_stack([x, series])[:, None, :]
@@ -1099,18 +1018,8 @@ def _series(ax: mpl_axes.Axes, panel: _Panel, signed: bool) -> str:
     if len(series) == 1:
         ax.scatter(x, series, c=own, cmap=cmap, norm=norm, zorder=3)
     ax.autoscale_view()
-    for side in ("top", "right"):
-        ax.spines[side].set_visible(False)
-    for side in ("bottom", "left"):
-        ax.spines[side].set(color=_interp_style.BASELINE, linewidth=0.6)
-    ax.tick_params(
-        labelsize="x-small", labelcolor=_interp_style.INK_SECONDARY, length=2
-    )
-    ax.set_xlabel(
-        "position in the series",
-        color=_interp_style.INK_SECONDARY,
-        fontsize="x-small",
-    )
+    # Not _quiet_columns: its zero line would stretch the axis to zero.
+    attribution._quiet_frame(ax, "position in the series")  # noqa: SLF001 - one look.
     _bar_under(ax, lines, signed)
     return ""
 
@@ -1118,10 +1027,10 @@ def _series(ax: mpl_axes.Axes, panel: _Panel, signed: bool) -> str:
 def _text(ax: mpl_axes.Axes, panel: _Panel, signed: bool) -> str:
     """Draws a text's pieces in boxes shaded by their attributions.
 
-    Each piece is placed after the one before it in points, from the top
-    left, so no layout can make two overlap; the lines break as
-    :func:`_wrap` planned. Without the pieces, the attributions are bars
-    by token position.
+    Each piece and its value are placed in points from the axes' top left,
+    in the slots that :func:`_slots` measured and on the lines that
+    :func:`_wrap` broke, so no layout can make two overlap. Without the
+    pieces, the attributions are bars by token position.
 
     Args:
         ax: The axes to draw into.
@@ -1138,39 +1047,21 @@ def _text(ax: mpl_axes.Axes, panel: _Panel, signed: bool) -> str:
         ax.bar(np.arange(len(values)), values, color=_interp_style.NEUTRAL)
         attribution._quiet_columns(ax, "token position")  # noqa: SLF001 - one look.
         return "by token position; model and X give the pieces"
-    cmap, norm = _scale(values, signed)
+    norm, cmap = attribution._norm(values, signed)  # noqa: SLF001 - one scale.
     ax.set_axis_off()
-    slots = _slots(panel)
-    pieces = panel.pieces
-    # Each line's first piece is placed under the last line's first, the
-    # first of all at the top left; every other after the piece before it.
-    anchor: tuple[typing.Any, tuple[float, float], float, str] = (
-        "axes fraction",
-        (0.0, 1.0),
-        _PIECE_PAD,
-        "top",
-    )
-    margin_before = 0.0
-    for line in panel.lines:
-        first: tuple[mpl_text.Text, float] | None = None
-        last: tuple[mpl_text.Text, float] | None = None
+    for n, line in enumerate(panel.lines):
+        top = -_PIECE_PAD - n * _LINE_HEIGHT
+        start = 0.0
         for k in line:
-            text, room = slots[k]
-            margin = (room - text) / 2
-            if last is None:
-                coords, xy, down, va = anchor
-                offset = (margin - margin_before, -down)
-            else:
-                coords, xy, va = last[0], (1.0, 0.5), "center"
-                offset = (last[1] + _PIECE_GAP + margin, 0.0)
-            shown = ax.annotate(
-                pieces[k],
-                xy,
-                xycoords=coords,
-                xytext=offset,
+            text, room = panel.slots[k]
+            ax.annotate(
+                panel.pieces[k],
+                (0.0, 1.0),
+                xycoords="axes fraction",
+                xytext=(start + (room - text) / 2, top),
                 textcoords="offset points",
                 ha="left",
-                va=va,
+                va="top",
                 fontsize=_PIECE_SIZE,
                 bbox={
                     "boxstyle": f"round,pad={_PIECE_PAD / _PIECE_SIZE:.3g}",
@@ -1183,9 +1074,12 @@ def _text(ax: mpl_axes.Axes, panel: _Panel, signed: bool) -> str:
             )
             ax.annotate(
                 f"{values[k]:+.2g}",
-                (0.5, 0.0),
-                xycoords=shown,
-                xytext=(0.0, -_PIECE_PAD - 1.0),
+                (0.0, 1.0),
+                xycoords="axes fraction",
+                xytext=(
+                    start + room / 2,
+                    top - _PIECE_HEIGHT - _PIECE_PAD - 1.0,
+                ),
                 textcoords="offset points",
                 ha="center",
                 va="top",
@@ -1193,11 +1087,7 @@ def _text(ax: mpl_axes.Axes, panel: _Panel, signed: bool) -> str:
                 color=_interp_style.INK_SECONDARY,
                 annotation_clip=False,
             )
-            last = (shown, margin)
-            first = first or last
-        if first is not None:
-            anchor = (first[0], (0.0, 0.0), _LINE_GAP, "top")
-            margin_before = first[1]
+            start += room + _PIECE_GAP
     _bar_under(ax, cm.ScalarMappable(norm, cmap), signed)
     return "tokenizer pieces; the prefix and special tokens get none"
 
@@ -1205,7 +1095,6 @@ def _text(ax: mpl_axes.Axes, panel: _Panel, signed: bool) -> str:
 def _bars(
     ax: mpl_axes.Axes,
     panel: _Panel,
-    values: npt.NDArray[np.float64],
     metric: interp.Metric,
     colour: str,
     signed: bool,
@@ -1214,9 +1103,7 @@ def _bars(
 
     Args:
         ax: The axes to draw into.
-        panel: The panel of bars, its order and labels set.
-        values: The row's attributions to the column level's features,
-            shape (n_features,).
+        panel: The panel of bars.
         metric: The metric drawn.
         colour: Its colour.
         signed: ``signed`` of :func:`plot_row`.
@@ -1225,31 +1112,18 @@ def _bars(
         The second line of its title: how many columns it draws of the
         group's, when not all.
     """
-    order = panel.order
-    shown = values[panel.index][order]
-    positions = np.arange(len(order))[::-1].astype(float)
-    if signed:
-        _split_bars(
-            ax,
-            positions,
-            np.maximum(shown, 0.0),
-            np.minimum(shown, 0.0),
-            colour,
-        )
-    else:
-        shown = np.abs(shown)
-        ax.barh(positions, shown, height=_BAR_HEIGHT, color=colour, lw=0)
-    ax.set_yticks(positions, panel.labels)
-    ax.tick_params(axis="y", labelsize="small")
-    _value_axis(
+    shown = typing.cast(npt.NDArray[np.float64], panel.values)
+    _bar_rows(
         ax,
-        np.abs(shown),
-        float(min(shown.min(), 0.0)),
-        float(max(shown.max(), 0.0)),
+        np.maximum(shown, 0.0) if signed else shown,
+        np.minimum(shown, 0.0) if signed else None,
+        panel.labels,
+        colour,
         metric.units,
     )
+    ax.tick_params(axis="y", labelsize="small")
     n_columns = len(panel.index)
-    return "" if len(order) == n_columns else f"top {len(order)} of {n_columns}"
+    return "" if len(shown) == n_columns else f"top {len(shown)} of {n_columns}"
 
 
 def _labelled(name: str, X: pd.DataFrame | None, row: int) -> str:
@@ -1342,7 +1216,11 @@ def _caption(
             " labelled with the row's value"
             + ("; hatched where negative." if signed else ".")
         )
-    opened = [one.source for one in planned if one.values is not None]
+    opened = [
+        one.source
+        for one in planned
+        if one.kind != "bars" and one.values is not None
+    ]
     whole = [
         one.source
         for one in planned

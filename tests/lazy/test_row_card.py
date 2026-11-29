@@ -259,7 +259,7 @@ def test_explain_records_the_modalities_and_targets_that_the_card_draws(
     assert explanation.modalities == {"poster": "image", "views": "time"}
     np.testing.assert_array_equal(explanation.y, y[24:])
     drawn = explanation.plot_row(1, X=X[24:].reset_index(drop=True))
-    assert drawn.figure.get_suptitle().startswith(
-        f"Explained row 1 (true value {y[25]:.3g})"
+    assert drawn.figure.get_suptitle().endswith(
+        f", explained row 1 (true value {y[25]:.3g})"
     )
     assert set(drawn.summary.index) == {"tabular", "image", "time"}
