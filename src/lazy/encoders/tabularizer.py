@@ -297,8 +297,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             UnknownNameError: If a text value is neither a modality nor a
                 registered encoder.
             ValueError: If ``columns`` is empty, names a column that
-                ``X`` does not have or one named ``"table"``,
-                ``n_columns`` is not a positive integer or ``None``,
+                ``X`` does not have, or one named ``"table"`` beside a
+                reduced table, ``n_columns`` is not a positive integer or
+                ``None``,
                 ``weights``, ``reducer``, ``remainder`` or
                 ``categorical_encoder`` is not valid, or the embeddings to
                 reduce have fewer than two rows with an item that is not
@@ -338,11 +339,26 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             )
         if not self.columns:
             raise ValueError("columns must name at least one column")
-        if "table" in map(str, self.columns):
-            raise ValueError(
-                "columns cannot name a column 'table': the table's own"
-                " columns are named table__<name>; rename that column"
-            )
+        return self._fit_table(X)
+
+    def _fit_table(self, X: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X.
+        """Fits as :meth:`fit_transform` does, ``columns`` maybe empty.
+
+        With no column of items, the table is the one source, reduced as
+        it is beside embeddings.
+
+        Args:
+            X: The table, as :meth:`fit` takes it.
+
+        Returns:
+            The table as :meth:`transform` returns it.
+
+        Raises:
+            TypeError: As :meth:`fit` raises it.
+            UnknownNameError: As :meth:`fit` raises it.
+            ValueError: As :meth:`fit` raises it.
+        """
+        self._reset()
         if self.categorical_encoder is not None and not (
             hasattr(self.categorical_encoder, "fit")
             and hasattr(self.categorical_encoder, "transform")
@@ -418,6 +434,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             others = (
                 self._others(rest) if reducing else np.empty((len(rest), 0))
             )
+            if others.shape[1] and "table" in map(str, encoders):
+                raise ValueError(
+                    "columns names a column of items 'table', which is the"
+                    " name of the source of the other columns; rename it, or"
+                    " set remainder='drop'"
+                )
             self.__dict__.update(self._fit_reduction(blocks, others))
             self._rest_names = self._names_of(rest)
             reduced = self._reduced(blocks, others)
@@ -512,14 +534,20 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         fitted: dict[str, Any] = {
             "mean_": np.concatenate(
                 [
-                    np.zeros(width) if scaler is None else scaler.mean_
-                    for scaler, width in zip(scalers, widths, strict=True)
+                    np.empty(0),
+                    *(
+                        np.zeros(width) if scaler is None else scaler.mean_
+                        for scaler, width in zip(scalers, widths, strict=True)
+                    ),
                 ]
             ),
             "scale_": np.concatenate(
                 [
-                    np.ones(width) if scaler is None else scaler.scale_
-                    for scaler, width in zip(scalers, widths, strict=True)
+                    np.ones(0),
+                    *(
+                        np.ones(width) if scaler is None else scaler.scale_
+                        for scaler, width in zip(scalers, widths, strict=True)
+                    ),
                 ]
             ),
             "remainder_mean_": table_mean,
@@ -686,13 +714,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             network makes of the sources, of that kind and shape (n_rows,
             n_reduced).
         """
-        xp = array_api_compat.array_namespace(*blocks)
-        wide = xp.concat(list(blocks), axis=1)
+        if others is None:
+            others = blocks[0][:, :0]
+        wide = _side_by_side(blocks, others)
         if self.components_ is None and self.network_ is None:
             return wide
         scaled, absent = self._scaled(blocks, wide)
-        if others is None:
-            others = wide[:, :0]
         others = (others - _constant(self.remainder_mean_, wide)) / _constant(
             self.remainder_scale_, wide
         )
@@ -714,8 +741,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             that kind and of shape (n_rows, n_item_columns).
         """
         xp = array_api_compat.array_namespace(wide)
-        absent = xp.stack(
-            [xp.any(xp.isnan(block), axis=1) for block in blocks], axis=1
+        absent = (
+            xp.stack(
+                [xp.any(xp.isnan(block), axis=1) for block in blocks], axis=1
+            )
+            if blocks
+            else xp.isnan(wide[:, :0])
         )
         scaled = (wide - _constant(self.mean_, wide)) / _constant(
             self.scale_, wide
@@ -786,9 +817,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             support = _constant((self.components_ != 0).astype(float), scaled)
             components = _constant(network["components"], scaled) * support
         # The table, the last source, is never missing.
-        gone = xp.concat([absent, absent[:, :1] & False], axis=1)[
-            :, self.blocks_
-        ]
+        never = xp.zeros_like(joined[:, :1], dtype=xp.bool)
+        gone = xp.concat([absent, never], axis=1)[:, self.blocks_]
         reduced = xp.where(
             gone, zero, joined @ components.T - _constant(self.offset_, scaled)
         )
@@ -887,7 +917,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         generator = torch.Generator().manual_seed(int(rng.integers(2**31 - 1)))
         n_blocks = len(blocks)
         # Scaled once: a step changes only the dropped items and the network.
-        scaled, native = self._scaled(tensors, torch.cat(tensors, dim=1))
+        scaled, native = self._scaled(tensors, _side_by_side(tensors, others))
         owner = _owners(blocks)
         del blocks, tensors
         drops = n_blocks > 1 and reducer.block_dropout > 0
@@ -1690,6 +1720,23 @@ def _constant(values: Any, like: Any) -> Any:
     return xp.asarray(
         values, dtype=like.dtype, device=array_api_compat.device(like)
     )
+
+
+def _side_by_side(blocks: Sequence[Any], others: Any) -> Any:
+    """Some rows' embeddings side by side, of the kind of ``others``.
+
+    Args:
+        blocks: Each column's embeddings, shape (n_rows, width).
+        others: The rows' columns of the table, of that kind, for the
+            number of rows when there is no column of items.
+
+    Returns:
+        The embeddings, shape (n_rows, n_embedding_columns).
+    """
+    if not blocks:
+        return others[:, :0]
+    xp = array_api_compat.array_namespace(*blocks)
+    return xp.concat(list(blocks), axis=1)
 
 
 def _owners(blocks: Sequence[Any]) -> _typing.IntArray:

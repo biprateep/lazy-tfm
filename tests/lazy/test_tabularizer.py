@@ -394,6 +394,14 @@ def test_any_column_name_works_and_names_its_output(table, name):
     assert names[-1] == "remainder__number"
 
 
+def test_a_column_of_items_named_table_beside_a_table_is_refused(table):
+    renamed = table[["number", "curve"]].rename(columns={"curve": "table"})
+    tab = lazy.Tabularizer({"table": "time_statistics"}, n_columns=2)
+    with pytest.raises(ValueError, match="'table'"):
+        tab.fit(renamed)
+    tab.set_params(remainder="drop").fit(renamed)
+
+
 def test_an_integer_label_of_a_dataframe_is_a_label_not_a_position(table):
     labelled = table[["notes", "curve"]].set_axis([1, 0], axis=1)
     tab = lazy.Tabularizer(
@@ -412,6 +420,11 @@ def test_a_failed_fit_leaves_the_tabularizer_unfitted(table):
     tab.fit(table[["number", "curve"]])
     with pytest.raises(ValueError, match="remainder"):
         tab.set_params(remainder="keep").fit(table)
+    with pytest.raises(exceptions.NotFittedError):
+        tab.transform(table)
+    tab.set_params(remainder="passthrough").fit(table[["number", "curve"]])
+    with pytest.raises(ValueError, match="at least one column"):
+        tab.set_params(columns={}).fit(table)
     with pytest.raises(exceptions.NotFittedError):
         tab.transform(table)
     refit = tab.set_params(columns={1: "time_statistics"}, remainder="drop")
@@ -672,18 +685,9 @@ def test_a_table_that_is_not_reduced_is_not_encoded(table):
     assert out["remainder__odd"].tolist() == mixed["odd"].tolist()
 
 
-@pytest.mark.parametrize(
-    ("options", "message"),
-    [
-        (
-            {"columns": {"table": "text_hashing"}},
-            "cannot name a column 'table'",
-        ),
-        ({"categorical_encoder": "onehot"}, "categorical_encoder must be"),
-    ],
-)
-def test_a_bad_table_setting_is_refused_by_name(table, options, message):
-    settings = {"columns": {"notes": "text_hashing"}} | options
-    frame = table[["number", "notes"]].assign(table=table["notes"])
-    with pytest.raises(ValueError, match=message):
-        lazy.Tabularizer(**settings).fit(frame)
+def test_a_categorical_encoder_that_is_not_a_transformer_is_refused(table):
+    tab = lazy.Tabularizer(
+        {"notes": "text_hashing"}, categorical_encoder="onehot"
+    )
+    with pytest.raises(ValueError, match="categorical_encoder must be"):
+        tab.fit(table[["number", "notes"]])

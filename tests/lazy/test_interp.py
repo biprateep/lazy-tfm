@@ -444,6 +444,43 @@ def test_plot_draws_a_panel_a_metric_in_one_order(names, signed, uncertainty):
     assert ("bootstrap interval" in drawn.caption) is bool(uncertainty)
 
 
+@pytest.mark.parametrize("cropped", [True, False])
+def test_the_plot_names_an_ensemble_and_a_heat_maps_border_left_out(cropped):
+    # The pixels of the first row and column, as outside a crop, get none.
+    values = np.random.default_rng(0).normal(size=(1, 5, 3, 3))
+    if cropped:
+        values[:, :, 0] = values[:, :, :, 0] = 0.0
+    values = values.reshape(1, 5, 9)
+    metrics = interp._check_metric("crps")
+    columns = interp.Explanation(
+        "gradient",
+        metrics,
+        ("img",),
+        values.sum(axis=-1, keepdims=True),
+        np.zeros((1, 5)),
+        None,
+        levels=("column",),
+        sources=("img",),
+    )
+    explanation = dataclasses.replace(
+        columns,
+        feature_names=tuple(f"img[{i}, {j}]" for i, j in np.ndindex(3, 3)),
+        values=values,
+        levels=("element",) * 9,
+        sources=("img",) * 9,
+        columns=columns,
+        n_members=2,
+    )
+    drawn = explanation.plot()
+    plt.close(drawn.figure)
+    assert drawn.figure.get_suptitle().endswith(
+        "at the input, by column and element (ensemble of 2): mean attribution"
+    )
+    assert ("A border of pixels gets no attribution" in drawn.caption) is (
+        cropped
+    )
+
+
 def test_plot_takes_the_order_and_the_most_features_to_draw():
     drawn = _explanation().plot(order=["a", "c", "b"], max_features=2)
     plt.close(drawn.figure)
@@ -547,7 +584,6 @@ def test_plot_sums_a_gradients_pixels_into_the_patches_asked_for():
 
 
 def test_plot_draws_its_own_fonts_whatever_the_style():
-    expected = {_interp_style.RC_PARAMS["font.family"][0]}
     names = []
     for styled in (False, True):
         with plt.rc_context():
@@ -564,7 +600,11 @@ def test_plot_draws_its_own_fonts_whatever_the_style():
             *drawn.axes[0].get_xticklabels(),
         ]
         names.append({text.get_fontname() for text in texts})
-    assert names[0] == names[1] == expected
+    # One named font in both, the first of the figures' own list that is
+    # installed, whatever the machine has.
+    assert names[0] == names[1]
+    assert len(names[0]) == 1
+    assert names[0] <= set(_interp_style.RC_PARAMS["font.family"])
 
 
 @pytest.mark.parametrize(
