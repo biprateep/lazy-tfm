@@ -2280,8 +2280,8 @@ def test_context_rows_are_the_features_of_the_column_plots():
     assert _labels(drawn.axes[0]) == [names[k] for k in top]
     np.testing.assert_allclose(_widths(drawn.axes[0]), means[top])
     title = drawn.figure.get_suptitle()
-    assert title.startswith(
-        "Leave one out at the context, by context row: mean"
+    assert title == (
+        "Leave one out at the context, by context row: mean influence"
     )
     assert "each context row's mean influence" in drawn.caption
     assert "minus that without the row" in drawn.caption
@@ -2302,6 +2302,10 @@ def test_a_context_plot_highlights_a_row_and_draws_a_dot_per_row(kind):
     explanation = _context_explanation()
     drawn = explanation.plot(kind=kind, highlight=5)
     plt.close(drawn.figure)
+    assert drawn.figure.get_suptitle().endswith(
+        "mean influence" if kind == "bar" else "influence on each explained row"
+    )
+    assert "explained row 5's own influence." in drawn.caption
     ax = drawn.axes[0]
     names = explanation.as_explanation().feature_names
     index = [names.index(n) for n in drawn.importance.index]
@@ -2349,6 +2353,53 @@ def test_the_density_plot_puts_a_tick_per_context_row_in_its_lane(data, model):
         dataclasses.replace(explanation, y_context=None).plot_density(
             0, model=model, X=X
         )
+
+
+def test_the_density_plot_keeps_the_60_most_influential_rows_by_default(
+    data, model
+):
+    X_context, y_context, X, y = data
+    model.fit(X_context, y_context)
+    influence = np.random.default_rng(4).normal(size=(1, 4, len(X_context)))
+    explanation = interp.ContextExplanation(
+        "loo",
+        interp._check_metric("cde_loss"),
+        influence,
+        np.arange(len(X_context)),
+        np.zeros((1, 4)),
+        y_context=y_context,
+        y=y[:4],
+    )
+    drawn = explanation.plot_density(1, model=model, X=X[:4])
+    plt.close(drawn.figure)
+    largest = np.argsort(-np.abs(influence[0, 1]), kind="stable")[:60]
+    assert set(drawn.context.index) == set(largest)
+    assert f"Not shown: {len(X_context) - 60} of smaller" in drawn.caption
+    assert drawn.axes[1].get_xlabel() == "target"
+    every = explanation.plot_density(1, model=model, X=X[:4], max_context=None)
+    plt.close(every.figure)
+    assert len(every.context) == len(X_context)
+
+
+def test_the_context_plots_of_an_ensemble_name_its_members(data, model):
+    X_context, y_context, X, y = data
+    X_context, y_context, X, y = X_context[:30], y_context[:30], X[:4], y[:4]
+    piped = _scaled(lazy.LazyEnsembleModel([sklearn_base.clone(model)] * 2))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.EnsembleSizeWarning)
+        piped.fit(X_context, y_context)
+        explanation = interp.explain_context(
+            piped, X, y, X_context, y_context, method="loo", rows=3
+        )
+        density = explanation.plot_density(0, model=piped, X=X)
+    assert explanation.n_members == explanation.as_explanation().n_members == 2
+    for drawn in (
+        explanation.plot(),
+        explanation.plot_neighbors(0, X=X, X_context=X_context),
+        density,
+    ):
+        plt.close(drawn.figure)
+        assert "(ensemble of 2): " in drawn.figure.get_suptitle()
 
 
 # -- the half-step sums of integrated gradients ------------------------------
@@ -2427,3 +2478,11 @@ def test_frozen_refits_take_the_fitted_models_seed(data, context):
             pipe, X, y, X_context, y_context, method="loco", exact=False
         )
     assert found.exact is False
+
+
+def test_a_symlog_caption_of_context_rows_says_influence():
+    explanation = _context_explanation()
+    explanation.values[..., 0] *= 1e3
+    drawn = explanation.plot(kind="beeswarm", scale="symlog")
+    plt.close(drawn.figure)
+    assert "median context row's largest absolute influence" in drawn.caption

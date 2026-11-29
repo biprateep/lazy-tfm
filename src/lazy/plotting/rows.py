@@ -54,6 +54,8 @@ _TABULAR_HEIGHT = 0.3
 _HEADER_HEIGHT = 0.3
 _RULE_HEIGHT = 0.26
 _TITLE_HEIGHT = 0.7
+# The height a header gains with a second line, in inches.
+_HEADER_LINE = 0.15
 # The room after each cell's content, in inches.
 _PAD = 0.15
 # The gap between two strips, as a fraction of the mean strip's height.
@@ -78,6 +80,10 @@ _VALUE_GAP = 0.08
 _TEXT_LINE = 1.25 * 6.94 / 72.0
 # The tabular columns that plot_neighbors draws by default.
 _N_TABULAR = 4
+# The largest distance from the reference row's number at which a number
+# is near it, as a fraction of its column's interquartile range over the
+# rows drawn.
+_NEAR = 0.05
 
 # A measure of a word's width and a space's width, in inches.
 _Ruler = tuple[Callable[[str], float], float]
@@ -142,8 +148,10 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
     about zero. A strip with an image or a series is taller than one
     without, so that the thumbnails are legible, and a long text makes its
     strip taller. A thumbnail is drawn from at most 256 pixels on a side.
-    A header names the cells. The text takes the fonts of the attribution
-    figures, and the plot changes no global state.
+    A header names the cells; a name wider than its column's cells is
+    broken onto two lines at the underscore nearest its middle. The text
+    takes the fonts of the attribution figures, and the plot changes no
+    global state.
 
     Args:
         X: The table, shape (n, n_columns); its columns are named by
@@ -158,11 +166,15 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
         labels: Each row's label, shape (len(rows),); ``None`` for
             ``"row <position>"``.
         targets: Each row's target, shape (len(rows),), in the target's
-            units; NaN leaves a cell empty. ``None`` for no cell.
+            units, printed to 3 significant figures; NaN leaves a cell
+            empty. ``None`` for no cell.
         emphasize: The position in ``rows`` of a reference row: its label
             and each tabular value equal to its own are drawn bold in ink,
-            any other value in the secondary ink. ``None`` draws every
-            value in ink.
+            a number within 5% of its column's interquartile range over
+            the rows drawn of its own in regular ink, and any other value
+            in the secondary ink; each other row's target is followed by
+            its difference from the reference's, to 2 significant figures,
+            as "2.85 (−0.27)". ``None`` draws every value in ink.
         groups: ``{group: positions in rows}``, each strip in at most one
             group: the strips in no group come first, then each group's
             strips, in the order given, after a thin rule labelled with
@@ -252,19 +264,34 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
         if kinds[name] == "image"
     }
 
+    differenced = (
+        target is not None
+        and emphasize is not None
+        and math.isfinite(target[emphasize])
+    )
+    shown_targets = (
+        []
+        if target is None
+        else [
+            f"{_number(one)} ({_signed(one - target[emphasize])})"
+            if differenced and k != emphasize and math.isfinite(one)
+            else _number(one)
+            for k, one in enumerate(target)
+        ]
+    )
+
     # In bold, as the headers, the reference row and its matches are.
     small, tiny = _ruler("small", "bold"), _ruler("x-small")
     heads = ["row"]
     widths = [_text_cell(["row", *names], small)]
     if target is not None:
         heads.append("target")
-        widths.append(_text_cell(["target", *map(_number, target)], small))
+        widths.append(_text_cell(["target", *shown_targets], small))
     if value is not None:
         heads.append(value_label)
         widths.append(max(_VALUE_WIDTH, _text_cell([value_label], small)))
     lines: dict[str, list[list[str]]] = {}
     for name in shown:
-        heads.append(name)
         if kinds[name] == "image":
             width = _image_width(pixels[name])
         elif kinds[name] == "time":
@@ -273,7 +300,8 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
             width = _text_cell(cells[name], tiny, _TEXT_WIDTH)
         else:
             width = _text_cell(cells[name], small)
-        widths.append(max(width, _text_cell([name], small)))
+        heads.append(_head(name, width, small))
+        widths.append(max(width, _text_cell(heads[-1].split("\n"), small)))
         if kinds[name] == "text":
             lines[name] = [
                 _wrapped(text, widths[-1] - _PAD, tiny) for text in cells[name]
@@ -287,7 +315,10 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
         max([base] + [len(one[k]) * _TEXT_LINE + 0.1 for one in lines.values()])
         for k in range(n)
     ]
-    layout, sizes = _layout(order, group_of, heights)
+    header = _HEADER_HEIGHT + _HEADER_LINE * max(
+        head.count("\n") for head in heads
+    )
+    layout, sizes = _layout(order, group_of, heights, header)
     height = sum(sizes) * (1.0 + _GAP * (len(sizes) - 1) / len(sizes))
     figure = fig or plt.figure(figsize=(sum(widths), height))
     grid = figure.add_gridspec(
@@ -303,6 +334,8 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
         hspace=_GAP,
     )
     colour = color or _interp_style.METRIC_COLORS["cde_loss"]
+    if emphasize is not None:
+        near = _near(frame, shown, kinds, emphasize)
     finite = np.array([]) if value is None else value[np.isfinite(value)]
     reach = float(np.abs(finite).max(initial=0.0)) or 1.0
     axes = np.empty((1 + n, len(widths)), dtype=object)
@@ -323,10 +356,12 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
         strip += 1
         axes[strip] = drawn
         cell = iter(drawn)
-        reference = key == emphasize
-        _write(next(cell), names[key], "small", _interp_style.INK, reference)
+        reference_row = key == emphasize
+        _write(
+            next(cell), names[key], "small", _interp_style.INK, reference_row
+        )
         if target is not None:
-            _write(next(cell), _number(target[key]), "small", _interp_style.INK)
+            _write(next(cell), shown_targets[key], "small", _interp_style.INK)
         if value is not None:
             _value(next(cell), float(value[key]), reach, colour)
         for name, one in zip(shown, cell, strict=True):
@@ -341,15 +376,14 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
                 text = "\n".join(lines[name][key])
                 _write(one, text, "x-small", _interp_style.INK)
             elif kinds[name] == "tabular":
-                same = emphasize is not None and _same(
-                    item, frame[name].iloc[emphasize]
-                )
-                ink = (
-                    _interp_style.INK_SECONDARY
-                    if emphasize is not None and not same
-                    else _interp_style.INK
-                )
-                _write(one, cells[name][key], "small", ink, same)
+                ink, bold = _interp_style.INK, False
+                if emphasize is not None:
+                    # By column: a row of mixed columns upcasts integers.
+                    if _same(item, frame[name].iloc[emphasize]):
+                        bold = True
+                    elif not near[name][key]:
+                        ink = _interp_style.INK_SECONDARY
+                _write(one, cells[name][key], "small", ink, bold)
 
     table = pd.DataFrame(
         {"row": [positions[k] for k in order]},
@@ -366,13 +400,17 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
     caption = _caption(
         None if value is None else value_label,
         emphasize is not None,
+        differenced,
         max_text,
     )
     return RowsPlot(figure, axes, rules, table, caption)
 
 
 def _layout(
-    order: Sequence[int], group_of: Mapping[int, str], heights: Sequence[float]
+    order: Sequence[int],
+    group_of: Mapping[int, str],
+    heights: Sequence[float],
+    header: float,
 ) -> tuple[list[tuple[str, typing.Any]], list[float]]:
     """The lines of :func:`plot_rows`'s grid, from the top, and their heights.
 
@@ -380,6 +418,7 @@ def _layout(
         order: The strips' positions in ``rows``, in the order drawn.
         group_of: The group of each strip in a group.
         heights: Each strip's height, in inches, by its position.
+        header: The header's height, in inches.
 
     Returns:
         ``("header", None)``, then ``("rule", group)`` before each group's
@@ -387,7 +426,7 @@ def _layout(
         line's height, in inches.
     """
     layout: list[tuple[str, typing.Any]] = [("header", None)]
-    sizes = [_HEADER_HEIGHT]
+    sizes = [header]
     for k in order:
         group = group_of.get(k)
         if group is not None and ("rule", group) not in layout:
@@ -520,6 +559,82 @@ def _same(value: typing.Any, reference: typing.Any) -> bool:
         return bool(value == reference)
     except (TypeError, ValueError):
         return False
+
+
+def _near(
+    frame: pd.DataFrame,
+    shown: Sequence[str],
+    kinds: Mapping[str, str],
+    emphasize: int,
+) -> dict[str, npt.NDArray[np.bool_]]:
+    """Which numbers are near the reference row's, by tabular column.
+
+    Args:
+        frame: The rows drawn, with the columns drawn.
+        shown: The columns drawn.
+        kinds: The modality of each column drawn, or ``"tabular"``.
+        emphasize: The reference row's position in ``frame``.
+
+    Returns:
+        ``{column: whether each row's number is within _NEAR (5%) of the
+        column's interquartile range, over the finite numbers of the rows
+        drawn, of the reference row's}``, shape (len(frame),) each, for
+        each tabular column drawn; all ``False`` for a column that is not
+        numeric, or is boolean, and where either number is missing or
+        infinite.
+    """
+    near: dict[str, npt.NDArray[np.bool_]] = {}
+    for name in shown:
+        if kinds[name] != "tabular":
+            continue
+        column = frame[name]
+        if pd.api.types.is_numeric_dtype(
+            column
+        ) and not pd.api.types.is_bool_dtype(column):
+            numbers = column.to_numpy(dtype=float, na_value=np.nan)
+            finite = numbers[np.isfinite(numbers)]
+            low, high = (
+                np.quantile(finite, [0.25, 0.75]) if finite.size else (0, 0)
+            )
+            near[name] = np.abs(numbers - numbers[emphasize]) <= _NEAR * (
+                high - low
+            )
+        else:
+            near[name] = np.zeros(len(column), dtype=bool)
+    return near
+
+
+def _signed(value: float) -> str:
+    """A signed number as text: 2 significant figures, a sign, a true minus.
+
+    Args:
+        value: The number.
+
+    Returns:
+        The text, such as ``"+0.27"`` or ``"\N{MINUS SIGN}0.27"``.
+    """
+    return f"{value:+.2g}".replace("-", "\N{MINUS SIGN}")
+
+
+def _head(name: str, width: float, ruler: _Ruler) -> str:
+    """A column's header, broken onto two lines where it is too wide.
+
+    Args:
+        name: The column's name.
+        width: The width of the column's cells, in inches, with their
+            room after them.
+        ruler: The header's font's measures, from :func:`_ruler`.
+
+    Returns:
+        ``name``; or, when it is wider than ``width`` and holds an
+        underscore between two characters, ``name`` broken after the
+        underscore nearest its middle.
+    """
+    cuts = [k for k in range(1, len(name) - 1) if name[k] == "_"]
+    if not cuts or _text_cell([name], ruler) <= width:
+        return name
+    cut = min(cuts, key=lambda k: abs(2 * k + 1 - len(name)))
+    return f"{name[: cut + 1]}\n{name[cut + 1 :]}"
 
 
 def _number(value: float) -> str:
@@ -715,7 +830,7 @@ def _value(ax: mpl_axes.Axes, value: float, reach: float, colour: str) -> None:
     if math.isnan(value):
         return
     if math.isinf(value):
-        _write(ax, f"{value:+}", "x-small", _interp_style.INK)
+        _write(ax, _signed(value), "x-small", _interp_style.INK)
         return
     ax.set_axis_on()
     row_lib._split_bars(  # noqa: SLF001 - one look for signed bars.
@@ -736,7 +851,7 @@ def _value(ax: mpl_axes.Axes, value: float, reach: float, colour: str) -> None:
     ax.text(
         value + (gap if value >= 0 else -gap),
         0.0,
-        f"{value:+.2g}",
+        _signed(value),
         ha="left" if value >= 0 else "right",
         va="center",
         fontsize="x-small",
@@ -786,13 +901,18 @@ def _rule(ax: mpl_axes.Axes, group: str) -> mpl_axes.Axes:
 
 
 def _caption(
-    value_label: str | None, emphasized: bool, max_text: int | None
+    value_label: str | None,
+    emphasized: bool,
+    differenced: bool,
+    max_text: int | None,
 ) -> str:
     """What the cells of :func:`plot_rows` are.
 
     Args:
         value_label: The header of the values' cell; ``None`` for no cell.
         emphasized: Whether ``emphasize`` was given.
+        differenced: Whether each other row's target is followed by its
+            difference from the reference row's.
         max_text: ``max_text`` of :func:`plot_rows`.
 
     Returns:
@@ -815,7 +935,14 @@ def _caption(
     if emphasized:
         caption += (
             " Bold: the reference row's label, and each tabular value equal"
-            " to the reference row's."
+            f" to the reference row's; in dark ink, a number within"
+            f" {_NEAR:.0%} of its column's interquartile range over the rows"
+            " drawn of the reference row's; in grey, any other value."
+        )
+    if differenced:
+        caption += (
+            " Target: each other row's, with its difference from the"
+            " reference row's in parentheses."
         )
     return caption
 
@@ -841,8 +968,11 @@ def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
     ``max_neighbors`` of most negative, each group from the largest
     absolute influence, after a rule labelled with the group. Each strip
     holds the row's target, its influence and its columns; the explained
-    row is the reference, so a tabular value equal to its own is bold. A
-    context row of no influence is in neither group.
+    row is the reference, so a context row's target is followed by its
+    difference from the explained row's, a tabular value equal to its own
+    is bold, and a number near its own in dark ink, any other in grey, as
+    :func:`plot_rows` draws them. A context row of no influence is in
+    neither group.
 
     Args:
         context_explanation: The attributions of
@@ -962,7 +1092,7 @@ def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
     attribution._suptitle(  # noqa: SLF001 - one look for titles.
         figure,
         f"Explained row {row}",
-        None,
+        context.n_members,
         f"the context rows that most {verbs[0]} and {verbs[1]} its"
         f" {chosen.label}\n({method.lower()})",
     )

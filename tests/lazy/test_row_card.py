@@ -3,6 +3,7 @@
 """The card of one explained row's attributions, plot_row."""
 
 import dataclasses
+import warnings
 
 from fakes import encoders as fake_encoders
 import matplotlib as mpl
@@ -408,7 +409,7 @@ def test_plot_rows_prints_each_value_beside_its_bar_on_one_shared_scale():
         assert y == 0.0
         assert (x > value) if value > 0 else (x < value)
         assert text.get_ha() == ("left" if value > 0 else "right")
-        assert text.get_text() == f"{value:+.2g}"
+        assert text.get_text() == f"{value:+.2g}".replace("-", "\N{MINUS SIGN}")
 
 
 def test_plot_rows_bolds_the_reference_rows_label_and_the_values_it_shares():
@@ -427,6 +428,55 @@ def test_plot_rows_bolds_the_reference_rows_label_and_the_values_it_shares():
         drawn.axes[1, 1].texts[0].get_color()
         != drawn.axes[3, 1].texts[0].get_color()
     )
+
+
+def test_plot_rows_draws_a_number_near_the_reference_in_dark_ink():
+    # Over the rows drawn, the quartiles of x are 0.15 and 6.25, so 5% of
+    # the interquartile range is 0.305: 0.2 is near 0, and 5 is not.
+    X = pd.DataFrame(
+        {"x": [0.0, 0.2, 5.0, 10.0], "flag": [True, False, True, True]}
+    )
+    drawn = plotting.plot_rows(X, [0, 1, 2, 3], emphasize=0)
+    texts = [strip[1].texts[0] for strip in drawn.axes[1:]]
+    assert [one.get_fontweight() for one in texts] == ["bold"] + ["normal"] * 3
+    ink, grey = _interp_style.INK, _interp_style.INK_SECONDARY
+    assert [one.get_color() for one in texts] == [ink, ink, grey, grey]
+    # A boolean is never near another: unequal ones are grey.
+    assert drawn.axes[2, 2].texts[0].get_color() == grey
+    assert "in dark ink, a number within 5% of its column's" in drawn.caption
+
+
+def test_plot_rows_prints_each_targets_difference_from_the_reference():
+    drawn = plotting.plot_rows(
+        _films(),
+        [0, 1, 2],
+        columns=["year"],
+        targets=[2.85, 2.58, np.nan],
+        emphasize=0,
+    )
+    assert [_texts(strip[1]) for strip in drawn.axes[1:]] == [
+        ["2.85"],
+        ["2.58 (\N{MINUS SIGN}0.27)"],
+        [""],
+    ]
+    np.testing.assert_array_equal(drawn.table["target"], [2.85, 2.58, np.nan])
+    assert "with its difference from the reference row's" in drawn.caption
+    plain = plotting.plot_rows(_films(), [0, 1], targets=[2.85, 2.58])
+    assert _texts(plain.axes[2, 1]) == ["2.58"]
+
+
+def test_plot_rows_breaks_a_wide_header_at_its_middle_underscore():
+    X = pd.DataFrame(
+        {"a_long_column_name": [1.0], "short_name": ["a_wider_category"]}
+    )
+    drawn = plotting.plot_rows(X, [0])
+    assert [_texts(ax) for ax in drawn.axes[0, 1:]] == [
+        ["a_long_\ncolumn_name"],
+        ["short_name"],
+    ]
+    assert list(drawn.table.columns) == ["row", *X.columns]
+    one_line = plotting.plot_rows(X[["short_name"]], [0])
+    assert drawn.figure.get_figheight() > one_line.figure.get_figheight()
 
 
 def test_plot_rows_draws_a_rule_before_each_group_in_the_order_given():
@@ -496,6 +546,9 @@ def test_plot_neighbors_picks_the_rows_that_help_and_hurt_most_in_order(
         drawn.table["target"], [1.0, *(5.0 - np.array(helps + hurts))]
     )
     assert drawn.axes[1, 0].texts[0].get_fontweight() == "bold"
+    # Context row 5's target is 0, and the explained row's is 1.
+    assert _texts(drawn.axes[1, 1]) == ["1"]
+    assert _texts(drawn.axes[2, 1]) == ["0 (\N{MINUS SIGN}1)"]
     assert drawn.figure.get_suptitle().startswith(
         "Explained row 1: the context rows that most help and hurt"
     )
@@ -628,7 +681,7 @@ def test_plot_rows_writes_an_infinite_value_without_a_bar():
     )
     cells = drawn.axes[1:, 1]
     assert cells[0].get_xlim() == (-1.05, 1.05)
-    assert _texts(cells[1]) == ["-inf"]
+    assert _texts(cells[1]) == ["\N{MINUS SIGN}inf"]
     assert not cells[1].patches
     assert not cells[2].texts
 
@@ -665,11 +718,47 @@ def test_plot_rows_cells_are_as_wide_as_their_headers(monkeypatch):
             f"series: {long}": [np.arange(4.0)],
             f"image: {long}": [np.zeros((2, 2, 3))],
             f"text: {long}": ["two words"],
+            # Wrapped onto two lines, the wider as wide as the cell.
+            f"number_{long.replace(' ', '_')}": [1.0],
         }
     )
     drawn = plotting.plot_rows(X, [0])
     renderer = drawn.figure.canvas.get_renderer()
+    assert drawn.axes[0, -1].texts[0].get_text().count("\n") == 1
     for ax in drawn.axes[0, 1:]:
         (text,) = ax.texts
         right = text.get_window_extent(renderer).x1
         assert right <= ax.get_window_extent(renderer).x1
+
+
+def test_plot_rows_takes_no_difference_of_an_infinite_target():
+    infinite = plotting.plot_rows(
+        _films(), [0, 1], targets=[np.inf, np.inf], emphasize=1
+    )
+    assert [_texts(strip[1]) for strip in infinite.axes[1:]] == [
+        ["inf"],
+        ["inf"],
+    ]
+    assert "difference" not in infinite.caption
+    one = plotting.plot_rows(
+        _films(), [0, 1], targets=[1.0, np.inf], emphasize=0
+    )
+    assert _texts(one.axes[2, 1]) == ["inf"]
+
+
+def test_plot_rows_compares_integers_in_their_own_column():
+    # Read across a row with a float column, these two would be one float.
+    X = pd.DataFrame({"id": [2**53 + 1, 2**53], "b": [0.5, 1.5]})
+    drawn = plotting.plot_rows(X, [0, 1], emphasize=0)
+    weights = [strip[1].texts[0].get_fontweight() for strip in drawn.axes[1:]]
+    assert weights == ["bold", "normal"]
+
+
+def test_plot_rows_reads_near_numbers_over_the_finite_ones():
+    X = pd.DataFrame({"x": [1.0, np.inf, 1.02, 3.0, np.inf]})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        drawn = plotting.plot_rows(X, range(5), emphasize=0)
+    colours = [strip[1].texts[0].get_color() for strip in drawn.axes[1:]]
+    ink, grey = _interp_style.INK, _interp_style.INK_SECONDARY
+    assert colours == [ink, grey, ink, grey, grey]

@@ -192,6 +192,9 @@ def plot_importance(
     that names the method, the stage, the features' levels and the sign,
     such as "Shapley values at the input, by column: mean attribution", its
     panels in one row, and the features labelled on the left of the row.
+    Features at the level ``"context row"``, as
+    :meth:`lazy.interp.ContextExplanation.as_explanation` gives them, are
+    named by their influence, as "mean influence".
     Each panel's title names the metric, and its axis the units.
 
     ``kind`` sets how each feature's attributions are drawn, in the top row
@@ -379,6 +382,10 @@ def plot_importance(
         interval=interval,
     )
     chosen = frame.attrs["metrics"]
+    # The features of ContextExplanation.as_explanation are context rows.
+    context = "context row" in frame.attrs["levels"]
+    noun = "influence" if context else "attribution"
+    what = noun if signed else f"absolute {noun}"
     axes = _axes(len(chosen), ax)
     if order is None:
         first = frame[chosen[0].name].abs()
@@ -455,7 +462,6 @@ def plot_importance(
         }
         stage = frame.attrs["stage"] or "the input"
         label = _METHOD_LABELS.get(frame.attrs["method"], frame.attrs["method"])
-        what = "attribution" if signed else "absolute attribution"
         levels = [*frame.attrs["levels"], *(level for _, level in opened)]
         _suptitle(
             figure,
@@ -465,6 +471,8 @@ def plot_importance(
             if example is not None
             else f"mean {what}"
             if kind == "bar"
+            else f"{what} on each explained row"
+            if context
             else f"{what} of each row",
         )
     level_of = dict(zip(top.feature_names, top.levels, strict=False))
@@ -522,12 +530,14 @@ def plot_importance(
             axis.collections for axis in panels
         )
     )
-    caption = _caption(frame.attrs, hidden, any(logs), kind, coloured, ticked)
+    caption = _caption(
+        frame.attrs, what, hidden, any(logs), kind, coloured, ticked
+    )
     caption += _rows_caption(
         shapes, signed, uncertainty is not None, example, cropped, kind
     )
     if highlight is not None:
-        caption += _highlight_caption(highlight, kind, signed, shapes)
+        caption += _highlight_caption(highlight, kind, what, shapes)
     return ImportancePlot(axes[0].figure, tuple(axes), frame, caption, rows)
 
 
@@ -1993,6 +2003,7 @@ def _quiet_axes(ax: mpl_axes.Axes) -> None:
 
 def _caption(
     attrs: Mapping[typing.Any, typing.Any],
+    what: str,
     hidden: tuple[int, int],
     log: bool,
     kind: str,
@@ -2003,6 +2014,9 @@ def _caption(
 
     Args:
         attrs: The ``attrs`` of the table of importances.
+        what: What a value is, as :func:`plot_importance` names it, such
+            as ``"absolute attribution"``; ``"influence"`` or ``"absolute
+            influence"`` for context rows.
         hidden: The features left out: with no effect, and beyond
             ``max_features``.
         log: Whether a panel is on a symmetric log scale.
@@ -2015,15 +2029,13 @@ def _caption(
         A caption of a few sentences.
     """
     rows = f"the {attrs['n_rows']:,} explained rows"
-    # The features of ContextExplanation.as_explanation are context rows,
-    # each fit of which leaves one out.
-    if "context row" in attrs["levels"]:
-        noun, word, fit = "context row", "influence", "fit without a row"
+    # Each fit of a context row's influence leaves one row out.
+    if what.endswith("influence"):
+        noun, fit = "context row", "fit without a row"
         influence = _INFLUENCE[attrs["method"]].format("the explained rows'")
         meaning = f" A context row's influence: {influence}."
     else:
-        noun, word, fit, meaning = "feature", "attribution", "coalition", ""
-    what = word if attrs["signed"] else f"absolute {word}"
+        noun, fit, meaning = "feature", "coalition", ""
     if kind == "violin":
         caption = (
             f"Violins: the density of each {noun}'s {what} over {rows};"
@@ -2080,15 +2092,20 @@ def _caption(
         parts += [f"{beyond:,} smaller ones"] if beyond else []
         caption += f" Not shown: {' and '.join(parts)}."
     if log:
-        caption += _symlog_caption(kind)
+        word = "influence" if noun == "context row" else "attribution"
+        caption += _symlog_caption(kind, noun, word)
     return caption
 
 
-def _symlog_caption(kind: str) -> str:
+def _symlog_caption(
+    kind: str, noun: str = "feature", word: str = "attribution"
+) -> str:
     """The sentence of a caption that explains a symlog axis.
 
     Args:
         kind: ``kind`` of :func:`plot_importance`.
+        noun: What the panel's rows are, such as ``"context row"``.
+        word: What their values are, such as ``"influence"``.
 
     Returns:
         The sentence, after a space.
@@ -2096,7 +2113,7 @@ def _symlog_caption(kind: str) -> str:
     reach = (
         "second-largest bar"
         if kind == "bar"
-        else "median feature's largest absolute attribution over the rows"
+        else f"median {noun}'s largest absolute {word} over the rows"
     )
     return (
         f" A symlog axis is linear up to the panel's {reach} and"
@@ -2171,21 +2188,21 @@ def _rows_caption(
 
 
 def _highlight_caption(
-    highlight: int, kind: str, signed: bool, shapes: Sequence[str]
+    highlight: int, kind: str, what: str, shapes: Sequence[str]
 ) -> str:
     """What marks the highlighted row, in a sentence.
 
     Args:
         highlight: ``highlight`` of :func:`plot_importance`.
         kind: ``kind`` of :func:`plot_importance`.
-        signed: Whether the importances are signed.
+        what: What a value is, such as ``"absolute attribution"`` or
+            ``"influence"``.
         shapes: What each lower row draws, as :func:`_draw_rows` returns
             it.
 
     Returns:
         The sentence, after a space.
     """
-    what = "attribution" if signed else "absolute attribution"
     marks = {"bar": "Outlined", "violin": "Diamond", "beeswarm": "Diamond"}
     series = kind != "bar" and "series" in shapes
     return (
@@ -2796,7 +2813,7 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     model: typing.Any,
     X: typing.Any,
     metric: str | None = None,
-    max_context: int | None = None,
+    max_context: int | None = interp._MAX_CONTEXT,  # noqa: SLF001 - one default.
 ) -> ContextDensityPlot:
     """Draws one explained row's density over the context rows' targets.
 
@@ -2943,7 +2960,7 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     _suptitle(
         figure,
         f"Explained row {row}",
-        None,
+        explanation.n_members,
         # Two lines, so that the title fits the text's width.
         f"predicted density and the context rows' targets,\nby influence"
         f" on {chosen.label}",

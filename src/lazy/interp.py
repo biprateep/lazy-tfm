@@ -173,6 +173,10 @@ _QUERY_BUDGET = 64
 # the exact attribution; with 36% to 55% (concrete), within 28%.
 _TIED_SHARE = 0.1
 
+# The most context rows that a plot of one row's density draws by default,
+# for ContextExplanation.plot_density and plotting.plot_context_density.
+_MAX_CONTEXT = 60
+
 # From coalitions, shape (m, p) of bool, to every metric of every explained
 # row, shape (m, n_metrics, n_rows).
 _ValueFunction = Callable[[npt.NDArray[np.bool_]], _typing.FloatArray]
@@ -732,6 +736,10 @@ class ContextExplanation:
             of the model reads, such as ``"image"``, as
             :attr:`Explanation.modalities` holds it; ``None`` for an
             explanation made by hand.
+        n_members: For a model that ends in a
+            :class:`~lazy.models.ensemble.LazyEnsembleModel`, its number of
+            members; ``None`` for any other model, or for an explanation
+            made by hand or pickled before it was kept.
     """
 
     method: str
@@ -743,6 +751,7 @@ class ContextExplanation:
     y_context: _typing.FloatArray | None = None
     y: _typing.FloatArray | None = None
     modalities: Mapping[str, str] | None = None
+    n_members: int | None = None
 
     def as_explanation(self) -> Explanation:
         """The attributions as an :class:`Explanation` of context rows.
@@ -773,6 +782,7 @@ class ContextExplanation:
             levels=("context row",) * len(names),
             exact=self.exact,
             sources=names,
+            n_members=self.n_members,
             y=self.y,
         )
 
@@ -839,7 +849,7 @@ class ContextExplanation:
         model: Any,
         X: Any,
         metric: str | None = None,
-        max_context: int | None = None,
+        max_context: int | None = _MAX_CONTEXT,
     ) -> plotting.ContextDensityPlot:
         """Draws one row's density over the context rows' targets.
 
@@ -849,7 +859,8 @@ class ContextExplanation:
             X: The explained rows, as given to :func:`explain_context`.
             metric: The name of one of ``metrics``; ``None`` for the first.
             max_context: The most context rows to draw, those of largest
-                absolute influence; ``None`` for all.
+                absolute influence; ``None`` for every row of nonzero
+                influence.
 
         Returns:
             The figure, its axes, the numbers drawn and a caption, as
@@ -1649,7 +1660,9 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     context, context_targets, grid = _context(
         X_context, y_context, X, y, y_grid
     )
+    # Read before the frozen path replaces the model by its last step.
     modalities = _modalities_of(model)
+    n_members = _n_members(model)
     if method == "gradient":
         chosen = np.arange(len(context))
         values, full = _context_gradients(
@@ -1697,6 +1710,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         y_context=context_targets,
         y=y,
         modalities=modalities,
+        n_members=n_members,
     )
 
 

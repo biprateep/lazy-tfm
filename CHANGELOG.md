@@ -14,7 +14,11 @@ change the API.
   a sparkline, a text wrapped or cut at `max_text`, a tabular value as
   text), with an optional target, a signed value as a small bar on one
   shared scale, a reference row (`emphasize`, its position in `rows`)
-  whose label and equal values are in bold, and labelled groups of strips.
+  whose label and equal values are in bold, whose near numbers (within 5%
+  of their column's interquartile range over the rows drawn) are in dark
+  ink and other values grey, and from whose target each other target's
+  difference is printed, and labelled groups of strips. A header wider
+  than its cells breaks at an underscore onto two lines.
   `lazy.plotting.plot_neighbors` (and
   `ContextExplanation.plot_neighbors`) draws through it an explained row
   and the context rows that most help and hurt its score, with their
@@ -32,15 +36,21 @@ change the API.
   `lazy.plotting.plot_importance`, its context rows as the features, named
   `context <r> (y=<target>)`: bars, violins or a beeswarm of each context
   row's influence on the explained rows, `max_features` the most
-  influential, and `highlight=` an explained row. `ContextExplanation`
-  gains `importance` (with `uncertainty="bootstrap"`) and
-  `as_explanation`, the `Explanation` that both read.
+  influential, and `highlight=` an explained row; its titles say
+  "influence", as "mean influence". `ContextExplanation` gains
+  `importance` (with `uncertainty="bootstrap"`) and `as_explanation`, the
+  `Explanation` that both read.
 - `lazy.plotting.plot_context_density` (and
   `ContextExplanation.plot_density`): one explained row's predicted density
   and its true target, over two lanes of ticks at the targets of the context
-  rows that help and hurt it, coloured and sized by influence.
+  rows that help and hurt it, coloured and sized by influence, the 60 of
+  largest influence by default (`max_context=None` for all).
   `ContextExplanation` gains `y_context` and `y`, which `explain_context`
   fills, and `exact`; all are `None` in an explanation pickled before.
+- `ContextExplanation.n_members`: the number of members of an ensemble,
+  which `explain_context` records, `as_explanation` passes on and the
+  three context plots name in their titles, as `Explanation.n_members`
+  does. It is `None` in an explanation pickled before.
 - Integrated gradients of an even `n_steps` keep `Explanation.draws`: the
   two interleaved half-step Riemann sums, of the odd and of the even
   steps, at no extra pass. `importance(uncertainty="method")` and its
