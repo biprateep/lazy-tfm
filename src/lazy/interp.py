@@ -1989,9 +1989,10 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
         step for step in head if not isinstance(step, _granularity.Assembled)
     ]
     elements = np.array([one.kind == "elements" for one in described])
-    kind_of = {
-        column: one.kind
+    tabular = {
+        column
         for column, one in zip(X.columns, described, strict=True)
+        if one.kind == "column"
     }
     as_frame = named or len(fitted) < len(head)
 
@@ -2003,7 +2004,7 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
             for column in missing:
                 frame[column] = (
                     pd.Series(np.nan, index=frame.index)
-                    if kind_of[column] == "column"
+                    if column in tabular
                     else pd.Series(
                         [None] * len(frame), index=frame.index, dtype=object
                     )

@@ -239,16 +239,15 @@ def mixed_sources(steps: Sequence[Any], columns: Sequence[str]) -> set[str]:
     for index, step in enumerate(steps):
         if isinstance(step, tabularizer_lib.Tabularizer) and step.mixes_columns:
             by_name = _sources(describe(steps[:index], columns))
-            read = [str(column) for column in step.encoders_]
+            read = dict.fromkeys(str(column) for column in step.encoders_)
             if not (
                 isinstance(step.remainder_, str) and step.remainder_ == "drop"
             ):
+                # The step's own input names, which earlier steps may set.
                 names = getattr(
                     step, "feature_names_in_", range(step.n_features_in_)
                 )
-                read.extend(
-                    str(name) for name in names if str(name) not in read
-                )
+                read.update(dict.fromkeys(map(str, names)))
             for column in read:
                 known = by_name.get(column)
                 mixed.add(known.source if known else column)
@@ -335,7 +334,8 @@ def _through_tabularizer(
         One description per output column.
     """
     by_name = _sources(described)
-    kind = "mixed" if tab.mixes_columns else "components"
+    mixed = tab.mixes_columns
+    kind = "mixed" if mixed else "components"
     found = []
     for name in names:
         if name.startswith("remainder__"):
@@ -345,7 +345,7 @@ def _through_tabularizer(
                 Described(
                     name,
                     known.source if known else kept,
-                    "mixed" if tab.mixes_columns else "column",
+                    "mixed" if mixed else "column",
                 )
             )
             continue
