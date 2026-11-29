@@ -66,28 +66,21 @@ def _as_images(X):
     return X.assign(curve=[curve.reshape(1, 1, 6) for curve in X["curve"]])
 
 
-def test_step_zero_is_pca_and_the_standardized_numbers_then_the_model(
-    model, data
-):
+def test_step_zero_is_pca_then_the_model(model, data):
     X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
     adaptive = _pipeline(model, n_steps=0).fit(X, y)
-    mean, scale = X["number"].mean(), X["number"].std(ddof=0)
-    standardized = [
-        part.assign(number=(part["number"] - mean) / scale)
-        for part in (X, X_test)
-    ]
-    fixed = _pipeline(model).fit(standardized[0], y)
+    fixed = _pipeline(model).fit(X, y)
     assert len(adaptive[0].history_) == 1 and adaptive[0].best_step_ == 0
     np.testing.assert_allclose(
-        adaptive[0].transform(X_test), fixed[0].transform(standardized[1])
+        adaptive[0].transform(X_test), fixed[0].transform(X_test)
     )
     np.testing.assert_allclose(
-        adaptive.predict_proba(X_test),
-        fixed.predict_proba(standardized[1]),
+        adaptive.predict_proba(X_test), fixed.predict_proba(X_test)
     )
-    assert list(adaptive[0].get_feature_names_out()[[0, -1]]) == [
+    assert list(adaptive[0].get_feature_names_out()) == [
         "curve__z0",
-        "remainder__number",
+        "curve__z1",
+        "table__z0",
     ]
 
 
@@ -422,15 +415,11 @@ def test_the_network_reads_a_mask_and_a_missing_item_stays_nan(model, data):
     assert fitted.predict(X_test, method="mode").shape == (len(X_test),)
 
 
-def test_a_bad_reducer_and_a_missing_number_are_refused(model, data):
-    X, y = _as_images(data[0]), data[1]
+def test_a_bad_reducer_is_refused(data):
+    X = _as_images(data[0])
     columns = {"curve": lazy.image.Pixels(size=1, n_channels=6)}
     with pytest.raises(ValueError, match="reducer must be 'pca', 'mlp'"):
         lazy.Tabularizer(columns, reducer="svd").fit(X)
-    gappy = X.copy()
-    gappy.loc[3, "number"] = np.nan
-    with pytest.raises(ValueError, match="without missing or infinite"):
-        _pipeline(model, n_steps=1).fit(gappy, y)
 
 
 @pytest.mark.checkpoint
@@ -534,7 +523,7 @@ def test_training_never_copies_a_weight_off_the_graph(model, data, monkeypatch):
     assert np.isfinite(fitted[0].history_["train_nll"]).all()
 
 
-def test_a_module_refuses_a_missing_tabular_value_as_the_mlp_does(model, data):
+def test_a_missing_tabular_value_trains_as_its_mean(model, data):
     X, y = _as_images(data[0]), data[1]
     X = X.assign(number=X["number"].where(np.arange(len(X)) != 3))
     tab = lazy.Tabularizer(
@@ -544,5 +533,7 @@ def test_a_module_refuses_a_missing_tabular_value_as_the_mlp_does(model, data):
             torch.nn.Linear(8, 3).double(), n_steps=1
         ),
     )
-    with pytest.raises(ValueError, match="without missing or infinite"):
-        lazy.make_pipeline(tab, model).fit(X, y)
+    # The table is a source of the reduction, which reads a missing value
+    # as its mean, 0 once standardized, at training as at prediction.
+    fitted = lazy.make_pipeline(tab, model).fit(X, y)
+    assert np.isfinite(fitted[0].transform(X).to_numpy()).all()

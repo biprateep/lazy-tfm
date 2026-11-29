@@ -160,9 +160,10 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     place of its items. ``fit`` fits a Tabularizer of the same settings
     on the columns of items that it gets, each of ``embedded`` read by an
     encoder that passes the embedding's columns on as they are, and keeps
-    the weights of those columns if ``weights`` is a list. With no column
-    of items, the other columns go on as ``remainder`` leaves them, and a
-    column of standard normal noise stands in if none is left.
+    the weights of those columns and of the table if ``weights`` is a
+    list. With no column of items, the other columns go on as
+    ``remainder`` leaves them, and a column of standard normal noise
+    stands in if none is left.
 
     A trained reducer is trained through the model as the Tabularizer's
     is (``trains_through_model``).
@@ -238,10 +239,14 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             return self._kept(frame)
         weights = self.tabularizer.weights
         if not (weights is None or isinstance(weights, str)):
+            # The columns' weights that are given, then the table's.
             weights = [
-                weight
-                for name, weight in zip(given, weights, strict=True)
-                if name in columns
+                *(
+                    weight
+                    for name, weight in zip(given, weights, strict=False)
+                    if name in columns
+                ),
+                *list(weights)[len(given) :],
             ]
         self.tabularizer_ = sklearn_base.clone(self.tabularizer).set_params(
             columns=columns, weights=weights

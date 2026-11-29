@@ -36,41 +36,39 @@ it starts, which is PCA.
 
 ## The network
 
-Let $z$ be the standardized embeddings of a row, side by side, and $h = W z -
-c$ the components that the Tabularizer keeps ({doc}`encoders` defines them).
-Let $t$ be the row's tabular columns, those that `remainder` gives,
-standardized with the mean and standard deviation of the context's finite
-values (`remainder_mean_` and `remainder_scale_`), and $\tilde t$ the same
-with a missing value set to 0, the mean. Let $m$ be the row's mask: one entry
-per column of items, 1 if the row has that item and 0 if it is missing. The
-network reads $x = [z, \tilde t, m]$ and gives every column the model reads,
-$k$ components (`n_columns`) and then the $r$ tabular columns:
+Let $z$ be the standardized embeddings of a row, side by side, and $t$ the
+row's columns of the table, those that `remainder` gives, standardized with
+the mean and standard deviation of the context's finite values
+(`remainder_mean_` and `remainder_scale_`), a missing or infinite value set
+to 0, the mean. Let $h = W [z, t] - c$ be the $k$ components that the Tabularizer keeps
+(`n_columns`), of the embeddings and of the table, as {doc}`encoders` defines
+them. Let $m$ be the row's mask: one entry per column of items, 1 if the row
+has that item and 0 if it is missing. The network reads $x = [z, t, m]$ and
+gives every column the model reads, $k$ in all:
 
 $$
-f(z, t, m) = [h, t] + B \tanh\bigl(A\,x + a\bigr) + b,
+f(z, t, m) = h + B \tanh\bigl(A\,x + a\bigr) + b,
 $$
 
 where $A$, $a$, $B$ and $b$ are the weights of a multilayer perceptron (MLP)
-with one hidden layer of `hidden` units, added to $[h, t]$ as a residual. The
-tabular columns keep their names, `remainder__<column>`, and must be
-numeric.
+with one hidden layer of `hidden` units, added to $h$ as a residual. The
+columns keep the names of the components, with `z` in place of `pc`:
+`notes__z0` for a column of items, `table__z0` for the table.
 
-Each row of $W$ is zero outside one embedding, at step 0 and through
-training. Where a row's item is missing, its entries of $z$ and $h$ are 0
-inside the network, the mask says so, and its own components are `NaN` for
-the model, as without a network. A missing tabular value stays `NaN` in its
-own output column.
+Each row of $W$ is zero outside one source, an embedding or the table, at
+step 0 and through training. Where a row's item is missing, its entries of
+$z$ and $h$ are 0 inside the network, the mask says so, and its own
+components are `NaN` for the model, as without a network.
 
 At step 0, $W$ holds the principal components kept, and $B$ and $b$ are zero,
-so that $f = [h, t]$: PCA beside the standardized tabular columns, a rescaling
-of each tabular column. $A$ and $a$ are drawn uniformly within
-$1 / \sqrt{d + r + K}$ of zero, for $d$ embedding columns and $K$ columns of
-items. The standardizations stay as fitted.
+so that $f = h$: PCA. $A$ and $a$ are drawn uniformly within
+$1 / \sqrt{d + r + K}$ of zero, for $d$ embedding columns, $r$ columns of the
+table and $K$ columns of items. The standardizations stay as fitted.
 
 `AdaptiveReducer(network=module)`, or a `torch.nn.Module` given as `reducer`,
 trains that module in place of the network above. It maps $x$, of shape
-(rows, $d + r + K$), to every column the model reads, named `embedding__z0`
-onwards, and it starts as it is given. A copy of the module is trained, and
+(rows, $d + r + K$), to every column the model reads, at most `n_columns`,
+named `embedding__z0` onwards, and it starts as it is given. A copy of the module is trained, and
 the one given is left as it is.
 
 ## Training
@@ -119,8 +117,8 @@ each step, and `best_step_` the step kept.
   as `"quantile"`: its fitted parameters would not follow the columns that the
   network changes at each step. `transforms=("none",)` and
   `outlier_threshold=None` qualify.
-- The tabular columns must be numeric, and for training no value of them may
-  be missing. An item may be missing.
+- The columns of the table must be numeric. A missing or infinite value is
+  read as its column's mean, and an item may be missing.
 - A query whose target falls outside the model's buckets has an infinite NLL.
   A step whose validation NLL is infinite is never kept.
 - The model's own limits hold for the new columns too. TabPFN, for example,

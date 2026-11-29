@@ -149,15 +149,17 @@ def test_every_removal_method_starts_at_every_stage_from_one_model(
         for at in interp.stages(model)
     }
     # Each source column is one feature at every stage, the user's own
-    # step's and the scaling's included.
-    for explanation in explanations.values():
-        assert set(explanation.feature_names) == {
-            "number",
-            "cutout",
-            "notes",
-            "curve",
-        }
-        assert set(explanation.levels) == {"column"}
+    # step's and the scaling's included; after the Tabularizer, the
+    # table's reduced column, which mixes the tabular ones, is one too,
+    # under the stage's name for it.
+    items = dict.fromkeys(["cutout", "notes", "curve"], "column")
+    tables = {"tab": {"table__pc0": "mixed"}, "scale": {"x3": "mixed"}}
+    for at, explanation in explanations.items():
+        table = tables.get(at, {"number": "column"})
+        assert (
+            dict(zip(explanation.feature_names, explanation.levels))
+            == items | table
+        )
     for at, explanation in explanations.items():
         assert explanation.stage == (None if at == "input" else at)
         np.testing.assert_allclose(

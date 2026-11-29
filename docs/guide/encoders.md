@@ -263,68 +263,89 @@ If you use a pretrained encoder, cite its network as well as LAZY:
 - an encoder, such as `lazy.text.Hashing(n_features=32)`.
 
 An embedding can have many columns, such as the 192 of `image_pixels`, and a
-table can have several columns of items. The Tabularizer gives all the
-embeddings one budget of `n_columns` columns (default 120), whatever the number
-of columns of items, so that the model's width does not grow with them.
+table can have several columns of items. The Tabularizer gives its output one
+budget of `n_columns` columns (default 120), whatever the number of columns of
+items, so that the model's width does not grow with them.
 
-Let column of items $k$ have the embedding $e_k \in \mathbb{R}^{w_k}$ of a
-row. Each column $j$ of each embedding is standardized with its mean
-$\mu_{kj}$ and standard deviation $\sigma_{kj}$ over the context,
-$z_k = (e_k - \mu_k) / \sigma_k$. Each embedding then gets principal
-components of its own: component $i$ of embedding $k$ has the loadings
+The budget is shared by the *sources*: each embedding, and *the table*, the
+other columns as `remainder` gives them. Let source $k$ have the columns
+$e_k \in \mathbb{R}^{w_k}$ of a row. Each column $j$ of each source is
+standardized with its mean $\mu_{kj}$ and standard deviation $\sigma_{kj}$
+over the context, $z_k = (e_k - \mu_k) / \sigma_k$. Each source then gets
+principal components of its own: component $i$ of source $k$ has the loadings
 $c_{ki}$ and explains the variance $\lambda_{ki}$ of $z_k$ in the context.
 
-All the components of all the embeddings are ranked together by their
-weighted variance,
+All the components of all the sources are ranked together by their weighted
+variance,
 
 $$
 s_{ki} = f_k^2\,\lambda_{ki}, \qquad f_k^2 = \frac{v_k}{m_k},
 $$
 
 where $m_k$ is the number of columns of $e_k$ that vary in the context, so
-that embedding $k$ counts for a total variance of $v_k$. The $n$ components
-with the largest $s_{ki}$ are kept (`n_columns`), after the first component of
-every embedding, which is always kept if there is room. The output column of
-a kept component is its score, $h_{ki} = c_{ki}^\top z_k$. `weights` sets
+that source $k$ counts for a total variance of $v_k$. The $n$ components with
+the largest $s_{ki}$ are kept (`n_columns`), after the first component of
+every source, which is always kept if there is room. The output column of a
+kept component is its score, $h_{ki} = c_{ki}^\top z_k$. `weights` sets
 $v_k$:
 
 | `weights` | $v_k$ | Effect |
 |---|---|---|
-| `"equal"` (default) | 1 | Every embedding counts the same, whatever its width. |
-| `None` | $m_k$ | Every standardized column counts the same, so a wider embedding takes more of the budget. |
-| a list | its entry $k$ | Each embedding counts as given. |
+| `"equal"` (default) | 1 | Every source counts the same, whatever its width. |
+| `None` | $m_k$ | Every standardized column counts the same, so a wider source takes more of the budget. |
+| a list | its entry $k$ | Each source counts as given: one entry per column of items, in the order of `columns`, then one for the table. |
 
-Each output column belongs to one column of items, and is named after it, as
-`notes__pc0`. So a missing item is `NaN` in its own columns alone: the model
-reads those as missing, and the row keeps what its other items say. A missing
-item is left out of the fit of its embedding. An embedding with fewer rows
-that have an item than it would keep components keeps one fewer than it has
-such rows, with a warning.
+Each reduced column of an embedding belongs to one column of items, and is
+named after it, as `notes__pc0`. So a missing item is `NaN` in its own columns
+alone: the model reads those as missing, and the row keeps what its other
+items say. A missing item is left out of the fit of its embedding. An
+embedding with fewer rows that have an item than it would keep components
+keeps one fewer than it has such rows, with a warning.
 
-The price of components that belong to one embedding is that a direction
-which two embeddings share takes a column in each.
+The reduced columns of the table are named `table__pc0` onwards. Each mixes
+the table's columns, so no output column is one tabular column's alone. A
+column of the table that is not numeric, such as a category, joins the table
+through `categorical_encoder`: by default
+{class}`~sklearn.preprocessing.OneHotEncoder`, fitted per column, which
+groups the categories of less than 1% of the rows, and unseen ones, as one.
+A category of `k` columns would weigh `k` times a numeric column once each
+is standardized, so each of its columns is then scaled by $1/\sqrt{k-1}$,
+and the category counts as one column. `categorical_encoder` takes any other
+encoder, such as {class}`~sklearn.preprocessing.OrdinalEncoder`, of which a
+copy is fitted per column; a transformer given as `remainder` encodes the
+columns before they reach the table. A column of the
+table is standardized with the mean and standard deviation of its finite
+values in the context, a constant column or one with no finite value with a
+standard deviation of 1. A missing or infinite value is read as its column's
+mean, 0 once standardized, in the fit and at prediction. `remainder="drop"` leaves no
+table.
+
+The price of components that belong to one source is that a direction which
+two sources share takes a column in each.
 
 The standardization and the components are fitted on the rows given to
-`fit`, the context, as the model is. Embeddings with no more than `n_columns`
-columns between them pass unchanged, with their encoders' names, and
-`n_columns=None` keeps every column of every embedding.
+`fit`, the context, as the model is. Sources with no more than `n_columns`
+columns between them pass unchanged: the embeddings with their encoders'
+names, and the table's columns as `remainder` gives them, named
+`remainder__<column>`, each keeping its type: a category reaches the model
+as a category, for its own handling of them. `n_columns=None` keeps every
+column of every source likewise.
 
-The budget only shrinks: embeddings with fewer columns than it are never
+The budget only shrinks: sources with fewer columns than it are never
 widened. The default, 120, is not yet measured on full data. The published
 pipelines (MulTaBench, TabPFN's own text features, STRABLE) keep 30
 components for one column of items; STRABLE measured 15 as worse than 30, and
 60 or 120 as no better and slower, for one column. A pilot on a CPU, on ten of
 MulTaBench's text tables at 512 training rows with TabPFN v3.5-fast, found
 budgets of 30, 60 and 120 within 1% of each other in median CRPS, and 300
-much worse on one table.
+much worse on one table. These measurements predate the table's share of the
+budget, when the tabular columns passed unreduced beside it.
 
-The other columns pass through unreduced, so that they keep their meaning,
-unless `remainder` says otherwise. The output is a DataFrame with the index
-of the input, and its columns carry the names of `get_feature_names_out`,
-such as `notes__pc0` or `remainder__price`, so the model after it knows
-each column by name. The encoded columns are float64, and a column that
-passes through keeps its type. A search tunes the Tabularizer as any step,
-for example over `tabularizer__n_columns`.
+The output is a DataFrame with the index of the input, and its columns carry
+the names of `get_feature_names_out`, such as `notes__pc0` or `table__pc0`,
+so the model after it knows each column by name. The reduced columns are
+float64. A search tunes the Tabularizer as any step, for example over
+`tabularizer__n_columns`.
 
 For another reduction, or a search over an encoder's own parameters, build a
 {class}`~sklearn.compose.ColumnTransformer` of encoders and any other steps:
