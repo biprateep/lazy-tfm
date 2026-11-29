@@ -41,9 +41,7 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 from sklearn import base as sklearn_base
-from sklearn import compose
 from sklearn import impute
-from sklearn import pipeline as sklearn_pipeline
 from sklearn import preprocessing
 from sklearn.utils import validation
 
@@ -185,20 +183,19 @@ def describe(
     return described
 
 
-# scikit-learn transformers each of whose output columns reads one input
-# column, and in transform as in fit_transform.
+# scikit-learn transformers each of whose output columns reads the input
+# column of its name, in transform as in fit_transform. Those that rename
+# their columns, such as OneHotEncoder, are left out: describe() cannot
+# trace their columns to a source.
 _PER_COLUMN = (
     preprocessing.Binarizer,
-    preprocessing.KBinsDiscretizer,
     preprocessing.MaxAbsScaler,
     preprocessing.MinMaxScaler,
-    preprocessing.OneHotEncoder,
     preprocessing.OrdinalEncoder,
     preprocessing.PowerTransformer,
     preprocessing.QuantileTransformer,
     preprocessing.RobustScaler,
     preprocessing.StandardScaler,
-    impute.MissingIndicator,
     impute.SimpleImputer,
 )
 
@@ -208,9 +205,9 @@ def keeps_sources(step: Any) -> bool:
 
     A step says so with a ``keeps_sources`` attribute, as the
     ``Tabularizer`` does; else it is one of a list of scikit-learn
-    transformers, or a ``ColumnTransformer`` or ``Pipeline`` of them. Such
-    a step also transforms its training table as its ``fit_transform``
-    did, so that a model behind it can be refitted on its output.
+    transformers that keep their columns' names. Such a step also
+    transforms its training table as its ``fit_transform`` did, so that a
+    model behind it can be refitted on its output.
 
     Args:
         step: A fitted step.
@@ -221,16 +218,6 @@ def keeps_sources(step: Any) -> bool:
     declared = getattr(step, "keeps_sources", None)
     if isinstance(declared, bool):
         return declared
-    if isinstance(step, compose.ColumnTransformer):
-        return all(
-            part in ("drop", "passthrough") or keeps_sources(part)
-            for _, part, _ in step.transformers_
-        )
-    if isinstance(step, sklearn_pipeline.Pipeline):
-        return all(
-            part in (None, "passthrough") or keeps_sources(part)
-            for _, part in step.steps
-        )
     return isinstance(step, _PER_COLUMN)
 
 

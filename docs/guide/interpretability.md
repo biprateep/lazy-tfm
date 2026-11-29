@@ -96,7 +96,8 @@ of the distribution of the target with no feature.
 
 A {class}`~lazy.pipeline.LazyPipeline` can hold steps that learn from the
 context, such as the reduction of a `Tabularizer`, which `reducer="mlp"`
-trains through the model. By default (`exact=False`), Shapley values and
+trains through the model. By default (`exact=None`, which resolves to
+`exact=False` where it can, as below), Shapley values and
 `"loco"` keep the pipeline's fitted steps and refit only the model at its
 end, on the steps' output, so nothing trains per feature set. A feature's
 columns there are dropped where each comes from one source column, as a
@@ -104,11 +105,13 @@ scaler's or a principal component of one embedding does. A column of items
 that an adaptive reducer reads goes in as missing items instead, in the
 context and the queries, since each reduced column mixes every embedding.
 The pipeline must then be fitted on `X_context`. This default holds where each
-step keeps every output column on one source column: the `Tabularizer`, and
-scikit-learn's scalers, encoders and simple imputers, alone or in a
-`ColumnTransformer`. Behind any other step, such as a PCA or a `Normalizer`,
-which mix columns, on a pipeline that is not fitted, and at a later stage,
-the default is `exact=True`. It fits a clone of the whole pipeline on the
+step keeps every output column on one source column: a `Tabularizer` whose
+`remainder` is not a transformer, and scikit-learn's scalers, `OrdinalEncoder`
+and `SimpleImputer`. A step of your own opts in with a `keeps_sources`
+attribute that is `True`, a promise that each output column reads only the
+input column of its name. Behind any other step, such as a PCA or a
+`Normalizer`, which mix columns, on a pipeline that is not fitted, and at a
+later stage, the default is `exact=True`. It fits a clone of the whole pipeline on the
 columns that remain, which retrains every step for every feature set.
 `explanation.exact` records the mode.
 

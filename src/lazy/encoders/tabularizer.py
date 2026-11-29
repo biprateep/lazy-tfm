@@ -200,10 +200,16 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         return self._settings() is not None
 
-    # Each output column reads one column of items, or, where the reduced
-    # columns mix them (mixes_columns), the columns of items together;
-    # lazy.interp's frozen attributions read this.
-    keeps_sources = True
+    @property
+    def keeps_sources(self) -> bool:
+        """Whether attributions can keep this step as fitted.
+
+        True unless ``remainder`` is a transformer, which may mix the
+        tabular columns. Each reduced column then reads one column of
+        items, or all of them together where :attr:`mixes_columns`, and
+        each kept tabular column is its input column.
+        """
+        return isinstance(self.remainder, str)
 
     @property
     def mixes_columns(self) -> bool:

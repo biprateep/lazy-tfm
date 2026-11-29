@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from sklearn import base as sklearn_base
+from sklearn import preprocessing
 import standins
 
 import lazy
@@ -230,6 +231,13 @@ def test_series_of_different_lengths_have_no_fixed_elements(films):
             expand={"views": "elements"},
             exact=True,
         )
+
+
+def test_a_tabularizer_keeps_sources_unless_its_remainder_transforms():
+    columns = {"poster": lazy.image.Pixels(size=2, n_channels=1)}
+    assert _granularity.keeps_sources(lazy.Tabularizer(columns))
+    mixing = lazy.Tabularizer(columns, remainder=preprocessing.Normalizer())
+    assert not _granularity.keeps_sources(mixing)
 
 
 def test_modalities_group_unnamed_columns_by_their_names_as_features():

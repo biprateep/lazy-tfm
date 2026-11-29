@@ -363,8 +363,10 @@ change the API.
   adaptive reducer (`reducer="mlp"` or a module) reads goes in as missing
   items, so no reducer trains. The pipeline must then be fitted on
   `X_context`. This default holds where every step keeps each output column
-  on one source column: the `Tabularizer`, and scikit-learn's scalers,
-  encoders and simple imputers. `exact=True` refits the whole pipeline per
+  on one source column: a `Tabularizer` whose `remainder` is not a
+  transformer (`Tabularizer.keeps_sources`), scikit-learn's scalers,
+  `OrdinalEncoder` and `SimpleImputer`, and any step with a
+  `keeps_sources` attribute that is true. `exact=True` refits the whole pipeline per
   coalition, the previous behaviour, and stays the default behind any other
   step, on a pipeline that is not fitted, and the only mode at a later
   stage, on a model with no steps and behind an ensemble of pipelines with

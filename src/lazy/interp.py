@@ -849,10 +849,11 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             whole model per coalition, ``False`` to refit only the model at
             the end of a pipeline behind its fitted steps, as described
             above. ``None`` is ``False`` on a fitted pipeline whose every
-            step keeps each output column on one source column (the
-            ``Tabularizer`` and scikit-learn's scalers, encoders and simple
-            imputers), and ``True`` elsewhere: at a stage other than the
-            input, on a model with no steps, behind an ensemble of
+            step keeps each output column on one source column (a
+            ``Tabularizer`` whose ``remainder`` is not a transformer, and
+            scikit-learn's scalers, ``OrdinalEncoder`` and
+            ``SimpleImputer``), and ``True`` elsewhere: at a stage other
+            than the input, on a model with no steps, behind an ensemble of
             pipelines with steps, behind any other step, and on a pipeline
             that is not fitted.
         random_state: The seed of the permutations, the shuffles and the

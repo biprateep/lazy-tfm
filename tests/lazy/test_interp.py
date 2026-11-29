@@ -1330,11 +1330,19 @@ def test_exact_false_is_refused_where_only_the_whole_model_refits(data, model):
 
 
 @pytest.mark.parametrize(
-    "step", [decomposition.PCA(2), preprocessing.Normalizer()]
+    "step",
+    [
+        decomposition.PCA(2),
+        preprocessing.Normalizer(),
+        preprocessing.OneHotEncoder(
+            sparse_output=False, handle_unknown="ignore"
+        ),
+    ],
 )
-def test_steps_that_mix_source_columns_refit_whole(data, model, step):
+def test_steps_that_mix_or_rename_columns_refit_whole(data, model, step):
     # A Normalizer names its columns after its input's, yet scales each
-    # row by all of them.
+    # row by all of them; a one-hot encoder's columns cannot be traced
+    # to their source by name.
     X_context, y_context, X, y = data
     pipe = lazy.make_pipeline(step, model).fit(X_context, y_context)
     arguments = (pipe, X, y, X_context, y_context)
