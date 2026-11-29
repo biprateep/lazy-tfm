@@ -80,7 +80,7 @@ _BAR_ROOM = 0.45
 _LONGEST_VALUE = 16
 # The suffixes of the image files that a column of paths holds.
 _IMAGE_SUFFIXES = frozenset(
-    (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp")
+    suffix.lower() for suffix in Image.registered_extensions()
 )
 
 
@@ -270,7 +270,7 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
     colour = _interp_style.METRIC_COLORS.get(
         chosen.name, _interp_style.CATEGORICAL[0]
     )
-    words = ("helps", "hurts") if chosen.directed else ("raises", "lowers")
+    words = attribution._MOVES[chosen.directed]  # noqa: SLF001 - one wording.
     labels = {
         str(group): f"{group} ({count} column{'s' if count > 1 else ''})"
         for group, count in summary["n_columns"].items()
@@ -1272,10 +1272,24 @@ def _shown(value: typing.Any) -> str | None:
             return f"{int(number)}"
         return f"{number:.3g}"
     if isinstance(value, str):
-        if len(value) <= _LONGEST_VALUE:
-            return value
-        return value[: _LONGEST_VALUE - 1] + "\N{HORIZONTAL ELLIPSIS}"
+        return _cut(value, _LONGEST_VALUE)
     return None
+
+
+def _cut(text: str, most: int) -> str:
+    """A text cut to its first characters, with an ellipsis.
+
+    Args:
+        text: The text.
+        most: The most characters it keeps, the ellipsis included.
+
+    Returns:
+        The text if it is short enough, else its first ``most - 1``
+        characters, without trailing spaces, and an ellipsis.
+    """
+    if len(text) <= most:
+        return text
+    return text[: most - 1].rstrip() + "\N{HORIZONTAL ELLIPSIS}"
 
 
 def _caption(

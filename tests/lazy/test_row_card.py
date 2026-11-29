@@ -9,6 +9,7 @@ import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from PIL import Image
 import pytest
 import standins
 
@@ -408,17 +409,22 @@ def test_plot_rows_prints_each_value_beside_its_bar_on_one_shared_scale():
         assert text.get_text() == f"{value:+.2g}"
 
 
-def test_plot_rows_bolds_the_tabular_values_equal_to_the_reference():
-    drawn = plotting.plot_rows(
-        _films(),
-        [0, 1],
-        columns=["year"],
-        emphasize={"year": 2004.0, "runtime": 0.0},
+def test_plot_rows_bolds_the_reference_rows_label_and_the_values_it_shares():
+    X = _films().assign(year=[1999.0, 2004.0, 2004.0])
+    drawn = plotting.plot_rows(X, [0, 1, 2], columns=["year"], emphasize=1)
+    weights = [
+        [one.texts[0].get_fontweight() for one in strip]
+        for strip in drawn.axes[1:]
+    ]
+    assert weights == [
+        ["normal", "normal"],
+        ["bold", "bold"],
+        ["normal", "bold"],
+    ]
+    assert (
+        drawn.axes[1, 1].texts[0].get_color()
+        != drawn.axes[3, 1].texts[0].get_color()
     )
-    (other,), (same,) = drawn.axes[1, 1].texts, drawn.axes[2, 1].texts
-    assert same.get_fontweight() == "bold"
-    assert other.get_fontweight() == "normal"
-    assert other.get_color() != same.get_color()
 
 
 def test_plot_rows_draws_a_rule_before_each_group_in_the_order_given():
@@ -489,17 +495,52 @@ def test_plot_neighbors_picks_the_rows_that_help_and_hurt_most_in_order(
     )
     assert drawn.axes[1, 0].texts[0].get_fontweight() == "bold"
     assert drawn.figure.get_suptitle().startswith(
-        "Explained row 1 and the context rows that most help and hurt"
+        "Explained row 1: the context rows that most help and hurt"
     )
     assert "minus that without the row" in drawn.caption
 
 
-def test_plot_neighbors_sort_target_reorders_rows_within_each_group():
+def test_plot_neighbors_leaves_room_for_its_title_above_the_header():
     drawn = plotting.plot_neighbors(
-        _neighbors(), 1, X=_films(), X_context=_context(), sort="target"
+        _neighbors(), 1, X=_films(), X_context=_context()
     )
-    order = ["explained 1", *(f"context {r}" for r in (5, 2, 0, 4, 1))]
-    assert list(drawn.table.index) == order
+    figure = drawn.figure
+    renderer = figure.canvas.get_renderer()
+    (title,) = figure.texts
+    title = title.get_window_extent(renderer)
+    header = max(ax.get_window_extent(renderer).y1 for ax in drawn.axes[0])
+    assert title.y0 > header
+
+
+def test_plot_neighbors_reads_the_modalities_the_explanation_keeps():
+    X = _films().assign(code=["a.png", "b.png", "c.png"])
+    context = dataclasses.replace(
+        _neighbors(), modalities={**MODALITIES, "code": "text"}
+    )
+    drawn = context.plot_neighbors(1, X=X, X_context=pd.concat([X] * 2))
+    assert drawn.table["code"].iloc[0] == "b.png"
+
+
+def test_plot_rows_draws_a_large_image_from_a_capped_thumbnail(tmp_path):
+    rng = np.random.default_rng(2)
+    pixels = rng.integers(0, 256, size=(900, 600, 3), dtype=np.uint8)
+    path = tmp_path / "large.png"
+    Image.fromarray(pixels).save(path)
+    X = pd.DataFrame(
+        {
+            "array": [pixels],
+            "pillow": [Image.fromarray(pixels)],
+            "path": [str(path)],
+        }
+    )
+    modalities = dict.fromkeys(X.columns, "image")
+    drawn = plotting.plot_rows(X, [0], modalities=modalities)
+    for ax in drawn.axes[1, 1:]:
+        (image,) = ax.get_images()
+        shape = image.get_array().shape
+        assert max(shape[:2]) <= 256
+        assert shape[2] == 3
+        assert shape[0] / shape[1] == pytest.approx(1.5, rel=0.01)
 
 
 def test_plot_neighbors_default_columns_follow_the_explanations_ranking():

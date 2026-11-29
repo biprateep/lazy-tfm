@@ -707,8 +707,10 @@ explanation.top(5)         # each row's 5 most influential context rows
 `explanation.values` has one value per metric, explained row and context
 row, and `explanation.context_rows` gives the positions of those context rows
 in `X_context`. `explanation.top(k)` lists, for each explained row, the $k$
-context rows with the largest absolute values, and
-`explanation.top(k, X_context=X_train)` adds each context row's features.
+context rows with the largest absolute values; `sign="positive"` keeps only
+the positive values, from the largest, and `sign="negative"` only the
+negative ones, from the most negative. `explanation.top(k, X_context=X_train)`
+adds each context row's features.
 
 Explain rows that are not in the context here too. A model recognizes its
 context rows, so the prediction of a row of the context rests on its own copy
@@ -799,6 +801,7 @@ and of most negative $\psi_{ir}$, as strips of
 {func}`lazy.plotting.plot_rows`. Each strip holds the row's target, its
 influence as a small bar on one scale, and one cell per column: an image as
 a thumbnail, a series as a sparkline, a text, and a tabular value, bold
-where it equals row $i$'s. With `explanation=` from {func}`lazy.interp.explain`
-of the same rows, the tabular columns are row $i$'s 4 of largest
-$|\phi_{ij}|$; `sort="target"` orders each group by target.
+where it equals row $i$'s. The columns of items are those that
+`explain_context` read from the model's encoders (`explanation.modalities`).
+With `explanation=` from {func}`lazy.interp.explain` of the same rows, the
+tabular columns are row $i$'s 4 of largest $|\phi_{ij}|$.

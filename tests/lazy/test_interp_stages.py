@@ -392,6 +392,18 @@ def test_context_gradients_stop_at_the_embeddings_unless_asked(backend, images):
         interp.explain_context(*args, method="loo", at="tabularizer")
 
 
+def test_a_context_explanation_keeps_the_modalities_of_the_columns(
+    backend, images
+):
+    X_context, y_context, X, y = images
+    model = _tabularized(backend, n_columns=None).fit(X_context, y_context)
+    # Behind the fitted steps, the model refitted is the pipeline's end.
+    context = interp.explain_context(
+        model, X[:2], y[:2], X_context, y_context, method="loo", exact=False
+    )
+    assert context.modalities == {"cutout": "image"}
+
+
 def test_an_index_map_carries_the_gradient_back_to_the_pixels(backend, images):
     # The quarter turn moves each pixel, so its attribution moves back
     # with it: the image's top-left pixel gets what the encoder's cell at
