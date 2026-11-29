@@ -6,6 +6,8 @@ import itertools
 import warnings
 
 import fakes
+from matplotlib import colors
+from matplotlib import container
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -19,6 +21,7 @@ import standins
 import lazy
 from lazy import _paths
 from lazy import interp
+from lazy.plotting import _interp_style
 
 
 def _game(n_features, seed, pairwise_only):
@@ -116,11 +119,18 @@ def test_the_feature_that_sets_the_target_is_the_most_important(
 ):
     X_context, y_context, X, y = data
     model.fit(X_context, y_context)
-    explanation = interp.explain(model, X, y, X_context, y_context, **options)
+    explanation = interp.explain(
+        model, X, y, X_context, y_context, metric=interp.METRICS, **options
+    )
     importance = explanation.importance()
     assert list(importance.index) == ["signal", "noise", "zero"]
-    assert list(importance.columns) == list(interp.STATISTICS)
-    assert (importance.idxmax() == "signal").all()
+    assert list(importance.columns) == list(interp.METRICS)
+    scores = [name for name in interp.METRICS if name not in interp.PREDICTIONS]
+    assert (importance[scores].idxmax() == "signal").all()
+    # Contributions to the mean cancel over rows, so it is ranked by their
+    # magnitudes.
+    absolute = explanation.importance("mean", signed=False)
+    assert absolute["mean"].idxmax() == "signal"
     # The stand-in's CRPS without the signal is the spread of the target,
     # about 3, so the signal gains more than 1 by any method.
     assert importance.loc["signal", "crps"] > 1.0
@@ -142,7 +152,14 @@ def test_loco_is_the_loss_of_a_refit_without_the_feature(data, model):
     X_context, y_context, X, y = data
     grid = lazy.Grid.linear(-12.0, 12.0, 300, normalization="trapezoid")
     explanation = interp.explain(
-        model, X, y, X_context, y_context, method="loco", y_grid=grid
+        model,
+        X,
+        y,
+        X_context,
+        y_context,
+        metric="crps",
+        method="loco",
+        y_grid=grid,
     )
     kept = ["noise", "zero"]
     pdfs = model.fit(X_context[kept], y_context).predict_proba(X[kept], grid)
@@ -176,7 +193,7 @@ def test_a_group_of_columns_is_one_feature(data, model):
         groups={"rest": ["zero", "noise"]},
     )
     assert grouped.feature_names == ("signal", "rest")
-    assert grouped.values.shape == (3, 40, 2)
+    assert grouped.values.shape == (1, 40, 2)
     singles = interp.explain(
         model, X, y, X_context, y_context, groups={"s": ["signal"]}
     )
@@ -202,13 +219,16 @@ def test_the_same_seed_gives_the_same_values(data, model):
         ({"method": "loco", "X_context": None}, "given together"),
         ({"method": "loco", "X_context": None, "y_context": None}, "needs X_"),
         ({"n_permutations": 3}, "must be even"),
-        ({"groups": {"g": ["missing"]}}, "not a column of X"),
+        ({"groups": {"g": ["missing"]}}, "not a feature at the input"),
         ({"groups": {"a": ["zero"], "b": ["zero"]}}, "in two groups"),
-        ({"groups": {"noise": ["zero"]}}, "name of a column"),
+        ({"groups": {"noise": ["zero"]}}, "name of a feature"),
         ({"n_repeats": 3}, "n_repeats does not apply"),
         ({"method": "loco", "n_permutations": 2}, "does not apply"),
         ({"method": "gradient", "n_steps": 4}, "n_steps does not apply"),
         ({"baseline": np.zeros(3)}, "baseline does not apply"),
+        ({"metric": "r2"}, r"metric must be one of \('cde_loss', 'crps'"),
+        ({"metric": []}, "metric must be one of"),
+        ({"metric": ["nll", "nll"]}, "names a metric twice"),
     ],
 )
 def test_a_bad_argument_is_refused_by_name(data, model, options, message):
@@ -230,41 +250,203 @@ def test_permutation_needs_a_fitted_model(data, model):
         interp.explain(model, X, y)
 
 
-def test_an_unknown_statistic_is_refused():
+def test_a_metric_that_was_not_attributed_is_refused():
     explanation = interp.Explanation(
-        "loco", ("crps",), ("a",), np.zeros((1, 2, 1)), np.zeros((1, 2)), None
+        "loco",
+        interp._check_metric("crps"),
+        ("a",),
+        np.zeros((1, 2, 1)),
+        np.zeros((1, 2)),
+        None,
     )
     for show in (explanation.table, explanation.plot):
-        with pytest.raises(ValueError, match="statistic must be one of"):
+        with pytest.raises(ValueError, match="metric must be one of"):
             show("nll")
 
 
-def _bars(ax):
-    """The tick labels and bar lengths of a bar chart, from bottom to top."""
-    labels = [label.get_text() for label in ax.get_yticklabels()]
-    return labels, [bar.get_width() for bar in ax.patches]
-
-
-def test_plot_draws_the_importance_with_the_most_important_on_top():
-    # Rows (1, -3) and (-2, 0) and (0.5, 0.5): mean |values| 2, 1, 0.5.
-    values = np.array([[[1.0, -2.0, 0.5], [-3.0, 0.0, 0.5]]])
-    explanation = interp.Explanation(
-        "loco", ("mean",), ("a", "b", "c"), values, np.zeros((1, 2)), None
+def _explanation(names=("crps", "mean"), n_rows=40, seed=0):
+    """An explanation of random values of three features, a to c."""
+    values = np.random.default_rng(seed).normal(size=(len(names), n_rows, 3))
+    # Feature c matters most to the first metric, and a least.
+    values[0] += [[0.0, -1.0, 2.0]]
+    return interp.Explanation(
+        "shapley",
+        interp._check_metric(names),
+        ("a", "b", "c"),
+        values,
+        np.zeros((len(names), n_rows)),
+        None,
     )
-    ax = explanation.plot("mean")
-    plt.close(ax.figure)
-    assert _bars(ax) == (["c", "b", "a"], [0.5, 1.0, 2.0])
-    assert ax.get_xlabel() == "|mean| (target units)"
 
 
-def test_plot_draws_into_a_given_axes():
-    explanation = interp.Explanation(
-        "loco", ("crps",), ("a",), np.ones((1, 2, 1)), np.zeros((1, 2)), None
+def _labels(ax):
+    """The features labelled on a bar chart, from top to bottom."""
+    ticks = zip(ax.get_yticks(), ax.get_yticklabels(), strict=True)
+    return [label.get_text() for _, label in sorted(ticks, reverse=True)]
+
+
+def _widths(ax):
+    """The lengths of the bars of a bar chart, from top to bottom."""
+    bars = sorted(ax.patches, key=lambda bar: -bar.get_y())
+    return [bar.get_width() for bar in bars]
+
+
+@pytest.mark.parametrize("signed", [True, False])
+def test_importance_is_the_mean_of_the_values_or_of_their_magnitudes(signed):
+    explanation = _explanation()
+    importance = explanation.importance(signed=signed)
+    transform = (lambda values: values) if signed else np.abs
+    expected = transform(explanation.values).mean(axis=1).T
+    np.testing.assert_allclose(importance.to_numpy(), expected)
+    assert list(importance.columns) == ["crps", "mean"]
+    assert importance.attrs["signed"] is signed
+
+
+def test_the_bootstrap_interval_is_seeded_and_holds_the_importance():
+    explanation = _explanation()
+    first, again, other = (
+        explanation.importance("mean", uncertainty="bootstrap", seed=seed)
+        for seed in (0, 0, 1)
     )
+    pd.testing.assert_frame_equal(first, again)
+    assert not first.equals(other)
+    assert list(first.columns) == ["mean", "mean_lower", "mean_upper"]
+    assert (first["mean_lower"] < first["mean"]).all()
+    assert (first["mean"] < first["mean_upper"]).all()
+
+
+def test_the_bootstrap_interval_has_the_width_of_the_standard_error():
+    # The 16-84% interval of a mean spans about two standard errors.
+    explanation = _explanation(n_rows=400)
+    importance = explanation.importance("crps", uncertainty="bootstrap")
+    width = importance["crps_upper"] - importance["crps_lower"]
+    error = explanation.values[0].std(axis=0) / np.sqrt(400)
+    # With 2,000 resamples, the quantiles of the width scatter by about 3%.
+    np.testing.assert_allclose(width, 2 * error, rtol=0.1)
+
+
+def test_no_method_keeps_an_error_of_its_own():
+    with pytest.raises(ValueError, match="'shapley' keeps none"):
+        _explanation().importance(uncertainty="method")
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"metric": []},
+        {"metric": ["crps", "crps"]},
+        {"signed": "yes"},
+        {"uncertainty": "jackknife"},
+        {"n_resamples": 0},
+        {"seed": 0.5},
+        {"interval": (0.84, 0.16)},
+        {"interval": (0.16,)},
+    ],
+)
+def test_importance_refuses_bad_arguments(options):
+    with pytest.raises(ValueError, match="must"):
+        _explanation().importance(**options)
+
+
+@pytest.mark.parametrize("signed", [True, False])
+@pytest.mark.parametrize("uncertainty", [None, "bootstrap"])
+@pytest.mark.parametrize(
+    "names", [("nll",), ("crps", "nll", "mean", "cde_loss")]
+)
+def test_plot_draws_a_panel_a_metric_in_one_order(names, signed, uncertainty):
+    explanation = _explanation(names)
+    drawn = explanation.plot(signed=signed, uncertainty=uncertainty)
+    plt.close(drawn.figure)
+    importance = explanation.importance(signed=signed, uncertainty=uncertainty)
+    assert len(drawn.axes) == len(names) == len(drawn.figure.axes)
+    assert list(drawn.importance.index) == ["c", "b", "a"]
+    pd.testing.assert_frame_equal(
+        drawn.importance, importance.loc[["c", "b", "a"]]
+    )
+    sign = "signed" if signed else "absolute"
+    for ax, metric in zip(drawn.axes, explanation.metrics, strict=True):
+        np.testing.assert_allclose(_widths(ax), drawn.importance[metric.name])
+        assert metric.label in ax.get_title()
+        assert metric.units in ax.get_title()
+        assert sign in ax.get_title()
+        assert metric.units in ax.get_xlabel()
+        error_bars = [
+            one
+            for one in ax.containers
+            if isinstance(one, container.ErrorbarContainer)
+        ]
+        assert len(error_bars) == bool(uncertainty)
+    assert _labels(drawn.axes[0]) == ["c", "b", "a"]
+    assert drawn.figure.get_suptitle() == "Shapley values at the input"
+    assert ("bootstrap interval" in drawn.caption) is bool(uncertainty)
+
+
+def test_plot_takes_the_order_and_the_most_features_to_draw():
+    drawn = _explanation().plot(order=["a", "c", "b"], max_features=2)
+    plt.close(drawn.figure)
+    assert _labels(drawn.axes[0]) == ["a", "c"]
+    expected = drawn.importance.loc[["a", "c"], "mean"]
+    np.testing.assert_allclose(_widths(drawn.axes[1]), expected)
+
+
+def test_plot_takes_the_order_as_an_index():
+    explanation = _explanation()
+    order = explanation.importance().sort_values("mean").index
+    drawn = explanation.plot(order=order)
+    plt.close(drawn.figure)
+    assert _labels(drawn.axes[0]) == list(order)
+
+
+@pytest.mark.parametrize("metric", [None, 3])
+def test_a_metric_that_is_not_names_is_refused(metric):
+    with pytest.raises(ValueError, match="metric must"):
+        interp._check_metric(metric)
+
+
+def test_each_metric_keeps_one_colour_whatever_else_is_drawn():
+    colours = _interp_style.METRIC_COLORS
+    assert set(colours) == set(interp.METRICS)
+    assert len(set(colours.values())) == len(colours)
+    for names in [("nll",), ("crps", "nll", "mean", "cde_loss")]:
+        drawn = _explanation(names).plot()
+        plt.close(drawn.figure)
+        for ax, name in zip(drawn.axes, names, strict=True):
+            for bar in ax.patches:
+                assert bar.get_facecolor() == colors.to_rgba(colours[name])
+
+
+def test_plot_draws_into_given_axes():
+    figure, axes = plt.subplots(1, 2)
+    plt.close(figure)
+    drawn = _explanation().plot(ax=axes)
+    assert drawn.axes == tuple(axes)
+    assert drawn.figure is figure
+    figure = plt.figure()
+    plt.close(figure)
+    assert _explanation().plot("crps", fig=figure).figure is figure
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"kind": "violin"},
+        {"order": ["a", "z"]},
+        {"order": "abc"},
+        {"order": ["a", "a"]},
+        {"max_features": 0},
+        {"ax": "single"},
+        {"ax": "single", "fig": "new"},
+    ],
+)
+def test_plot_refuses_bad_arguments(options):
     figure, ax = plt.subplots()
     plt.close(figure)
-    assert explanation.plot(ax=ax) is ax
-    assert _bars(ax) == (["a"], [1.0])
+    if options.get("ax") == "single":
+        options["ax"] = ax
+    if options.get("fig") == "new":
+        options["fig"] = figure
+    with pytest.raises(ValueError, match="must|not both"):
+        _explanation().plot(**options)
 
 
 def test_unnamed_rows_reach_a_model_fitted_on_unnamed_rows(data, model):
@@ -445,7 +627,9 @@ def test_the_smoothing_gap_is_how_far_the_smoothed_statistics_are_from_predicts(
         if not smoothed:
             assert explanation.smoothing_gap is None
             continue
-        predicted = interp._statistics(model, X, y, True, grid)
+        predicted = interp._metric_values(
+            model, X, y, True, grid, explanation.metrics
+        )
         np.testing.assert_allclose(
             explanation.full_values - explanation.smoothing_gap,
             predicted,
@@ -505,18 +689,22 @@ def test_gradient_times_input_is_the_derivative_times_the_offset(
         y,
         X_context,
         y_context,
+        metric=interp.METRICS,
         method="gradient",
         baseline=baseline,
         y_grid=grid,
     )
-    # Central differences of the statistics as predict gives them.
+    # Central differences of the metrics as predict gives them.
     step = 1e-3
     expected = np.empty_like(explanation.values)
     for j, column in enumerate(X.columns):
         moved = [
             X.assign(**{column: X[column] + sign * step}) for sign in (1, -1)
         ]
-        up, down = (interp._statistics(model, m, y, True, grid) for m in moved)
+        up, down = (
+            interp._metric_values(model, m, y, True, grid, explanation.metrics)
+            for m in moved
+        )
         expected[..., j] = (
             (up - down) / (2 * step) * (X[column] - baseline[j]).to_numpy()
         )
@@ -524,7 +712,7 @@ def test_gradient_times_input_is_the_derivative_times_the_offset(
     np.testing.assert_allclose(explanation.values, expected, atol=2e-3)
     np.testing.assert_allclose(
         explanation.full_values,
-        interp._statistics(model, X, y, True, grid),
+        interp._metric_values(model, X, y, True, grid, explanation.metrics),
         rtol=1e-5,
         atol=1e-6,
     )
@@ -642,10 +830,11 @@ def test_integrated_gradients_find_tabpfns_signal():
         y[100:],
         X[:100],
         y[:100],
+        metric="mean",
         method="integrated_gradients",
         n_steps=8,
     )
-    importance = explanation.importance()
+    importance = explanation.importance(signed=False)
     assert np.isfinite(explanation.values).all()
     assert importance["mean"].idxmax() == "x0"
     # y = 2 x0 + noise of 0.1, so the mean moves with x0 alone: x0's
@@ -676,6 +865,7 @@ def test_integrated_gradients_sum_to_the_gain_through_tabpfns_ranks():
         y[200:],
         X[:200],
         y[:200],
+        metric=("crps", "nll", "mean"),
         method="integrated_gradients",
         n_steps=128,
     )
@@ -703,6 +893,7 @@ def test_leaving_a_context_row_out_is_what_a_refit_without_it_loses(
         y,
         X_context,
         y_context,
+        metric=("crps", "mean"),
         method="loo",
         rows=[17, 4],
         y_grid=grid,
@@ -716,14 +907,12 @@ def test_leaving_a_context_row_out_is_what_a_refit_without_it_loses(
         return np.stack([crps, fitted.predict_distribution(X).mean()])
 
     full = crps_and_mean(np.ones(30, dtype=bool))
-    np.testing.assert_allclose(
-        explanation.full_values[[0, 2]], full, atol=1e-12
-    )
+    np.testing.assert_allclose(explanation.full_values, full, atol=1e-12)
     for k, row in enumerate([17, 4]):
         expected = full - crps_and_mean(np.arange(30) != row)
         assert np.abs(expected).max() > 0  # The stand-in's neighbours move.
         np.testing.assert_allclose(
-            explanation.values[[0, 2], :, k], expected, atol=1e-12
+            explanation.values[..., k], expected, atol=1e-12
         )
 
 
@@ -765,19 +954,26 @@ def test_context_gradients_are_the_derivative_along_the_rows_offset(
     grid = lazy.Grid.linear(-4.0, 4.0, 200, normalization="trapezoid")
     baseline = np.array([0.5, -1.0, 2.0])
     explanation = interp.explain_context(
-        model, X, y, X_context, y_context, baseline=baseline, y_grid=grid
+        model,
+        X,
+        y,
+        X_context,
+        y_context,
+        metric=interp.METRICS,
+        baseline=baseline,
+        y_grid=grid,
     )
-    assert explanation.values.shape == (3, 20, 40)
+    assert explanation.values.shape == (4, 20, 40)
     np.testing.assert_array_equal(explanation.context_rows, np.arange(40))
     np.testing.assert_allclose(
         explanation.full_values,
-        interp._statistics(model, X, y, True, grid),
+        interp._metric_values(model, X, y, True, grid, explanation.metrics),
         rtol=1e-5,
         atol=1e-6,
     )
     # The sum over a row's features of the derivative times the offset is
     # the derivative along the offset: central differences of predict's
-    # statistics, refitting with the row moved along it. The fake's float32
+    # metrics, refitting with the row moved along it. The fake's float32
     # logits err by about 1e-7 / step (measured: 1e-5 at this step, values
     # up to 0.8); a smaller step only raises that.
     step = 1e-2
@@ -788,7 +984,11 @@ def test_context_gradients_are_the_derivative_along_the_rows_offset(
             context = X_context.copy()
             context.iloc[row] += sign * step * offset
             refit = sklearn_base.clone(model).fit(context, y_context)
-            moved.append(interp._statistics(refit, X, y, True, grid))
+            moved.append(
+                interp._metric_values(
+                    refit, X, y, True, grid, explanation.metrics
+                )
+            )
         expected = (moved[0] - moved[1]) / (2 * step)
         np.testing.assert_allclose(
             explanation.values[..., row], expected, atol=1e-4
@@ -798,7 +998,11 @@ def test_context_gradients_are_the_derivative_along_the_rows_offset(
 def test_top_ranks_context_rows_by_absolute_value():
     values = np.array([[[0.1, -0.5, 0.3], [0.0, 0.2, -0.1]]])
     explanation = interp.ContextExplanation(
-        "loo", ("nll",), values, np.array([10, 20, 30]), np.zeros((1, 2))
+        "loo",
+        interp._check_metric("nll"),
+        values,
+        np.array([10, 20, 30]),
+        np.zeros((1, 2)),
     )
     top = explanation.top(2, "nll")
     assert list(top.columns) == ["row", "rank", "context_row", "value"]
@@ -807,8 +1011,8 @@ def test_top_ranks_context_rows_by_absolute_value():
     assert top["context_row"].tolist() == [20, 30, 20, 30]
     assert top["value"].tolist() == [-0.5, 0.3, 0.2, -0.1]
     assert len(explanation.top(5, "nll")) == 6
-    with pytest.raises(ValueError, match="statistic must be one of"):
-        explanation.top(1)
+    with pytest.raises(ValueError, match="metric must be one of"):
+        explanation.top(1, "crps")
 
 
 @pytest.mark.parametrize(
@@ -825,6 +1029,7 @@ def test_top_ranks_context_rows_by_absolute_value():
         ({"method": "loo", "rows": [[1, 2]]}, "a 1-D array of positions"),
         ({"method": "loo", "rows": []}, "a 1-D array of positions"),
         ({"random_state": 5}, "random_state does not apply"),
+        ({"metric": "median"}, "metric must be one of"),
     ],
 )
 def test_a_bad_context_argument_is_refused_by_name(
@@ -882,7 +1087,14 @@ def test_a_context_outlier_moves_tabpfns_prediction_beside_it_most():
         transforms=("none",),
         outlier_threshold=None,
     ).fit(X[:60], y[:60])
-    explanation = interp.explain_context(model, X[60:], y[60:], X[:60], y[:60])
+    explanation = interp.explain_context(
+        model,
+        X[60:],
+        y[60:],
+        X[:60],
+        y[:60],
+        metric=("crps", "nll", "mean"),
+    )
     assert np.isfinite(explanation.values).all()
     # The outlier pulls the mean of the row beside it most: 20 times more
     # than that of any other explained row here (measured: 3.0 against
@@ -905,7 +1117,7 @@ def test_the_error_of_the_sum_is_zero_for_exact_shapley_values(data, model):
 def test_top_shows_each_context_rows_features_when_given_the_context():
     explanation = interp.ContextExplanation(
         "loo",
-        ("crps",),
+        interp._check_metric("crps"),
         np.array([[[0.1, -0.9], [0.5, 0.2]]]),
         np.array([3, 1]),
         np.zeros((1, 2)),
@@ -918,3 +1130,124 @@ def test_top_shows_each_context_rows_features_when_given_the_context():
     assert unnamed["x0"].tolist() == [1.0, 3.0]
     with pytest.raises(ValueError, match="context row 3 was explained"):
         explanation.top(1, "crps", context[:3])
+
+
+# -- the metrics --------------------------------------------------------------
+
+_ALL = ("cde_loss", "crps", "nll", "mean")
+
+
+def _per_row(model, X, y, grid):
+    """Each metric of ``_ALL`` at each row, as lazy.metrics gives it.
+
+    The scores are negated, as explain attributes them.
+    """
+    pdfs = model.predict_proba(X, grid)
+    cde_terms, _, crps, nll = lazy.metrics.per_object_metrics(y, grid, pdfs)
+    mean = model.predict_distribution(X).mean()
+    return np.stack([-cde_terms, -crps, -nll, mean])
+
+
+def test_the_cde_loss_is_attributed_by_default(data, model):
+    X_context, y_context, X, y = data
+    cde_loss = interp.Metric(
+        "cde_loss", "minus CDE loss", "inverse target units", directed=True
+    )
+    explanation = interp.explain(model, X, y, X_context, y_context)
+    assert explanation.metrics == (cde_loss,)
+    context = interp.explain_context(
+        model, X, y, X_context, y_context, method="loo", rows=1
+    )
+    assert context.metrics == (cde_loss,)
+    drawn = explanation.plot()
+    plt.close(drawn.figure)
+    assert drawn.axes[0].get_title() == (
+        "minus CDE loss (inverse target units), signed"
+    )
+
+
+@pytest.mark.parametrize("method", ["shapley", "loco", "permutation"])
+def test_a_removal_method_attributes_each_metric_as_lazy_metrics_gives_it(
+    data, model, method
+):
+    X_context, y_context, X, y = data
+    grid = lazy.Grid.linear(-12.0, 12.0, 300, normalization="trapezoid")
+    model.fit(X_context, y_context)
+    context = (
+        {}
+        if method == "permutation"
+        else {"X_context": X_context, "y_context": y_context}
+    )
+    options = {"method": method, "y_grid": grid, **context}
+    explanation = interp.explain(model, X, y, metric=_ALL, **options)
+    assert tuple(metric.name for metric in explanation.metrics) == _ALL
+    np.testing.assert_allclose(
+        explanation.full_values, _per_row(model, X, y, grid), atol=1e-12
+    )
+    # Each metric's values are those it gets alone, in the order asked.
+    for index, name in enumerate(_ALL):
+        alone = interp.explain(model, X, y, metric=name, **options)
+        np.testing.assert_array_equal(
+            alone.values[0], explanation.values[index]
+        )
+
+
+@pytest.mark.parametrize("method", ["gradient", "integrated_gradients"])
+def test_a_gradient_method_attributes_each_metric_as_lazy_metrics_gives_it(
+    differentiable, method
+):
+    model, X_context, y_context, X, y = differentiable
+    grid = lazy.Grid.linear(-4.0, 4.0, 200, normalization="trapezoid")
+    options = {"method": method, "y_grid": grid}
+    if method == "integrated_gradients":
+        options["n_steps"] = 4
+    explanation = interp.explain(
+        model, X, y, X_context, y_context, metric=_ALL, **options
+    )
+    # The fake's float32 logits make the pass differ from predict by 1e-6.
+    np.testing.assert_allclose(
+        explanation.full_values,
+        _per_row(model, X, y, grid),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    if method == "integrated_gradients":
+        at_baseline = pd.DataFrame(
+            np.tile(X_context.mean().to_numpy(), (len(X), 1)), columns=X.columns
+        )
+        np.testing.assert_allclose(
+            explanation.base_values,
+            _per_row(model, at_baseline, y, grid),
+            rtol=1e-5,
+            atol=1e-6,
+        )
+    for index, name in enumerate(_ALL):
+        alone = interp.explain(
+            model, X, y, X_context, y_context, metric=name, **options
+        )
+        np.testing.assert_allclose(alone.values[0], explanation.values[index])
+
+
+@pytest.mark.parametrize("method", ["gradient", "loo"])
+def test_a_context_method_attributes_each_metric_as_lazy_metrics_gives_it(
+    differentiable, method
+):
+    model, X_context, y_context, X, y = differentiable
+    grid = lazy.Grid.linear(-4.0, 4.0, 200, normalization="trapezoid")
+    options = {"method": method, "y_grid": grid}
+    if method == "loo":
+        options["rows"] = [3, 11]
+    explanation = interp.explain_context(
+        model, X, y, X_context, y_context, metric=_ALL, **options
+    )
+    np.testing.assert_allclose(
+        explanation.full_values,
+        _per_row(model, X, y, grid),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    for index, name in enumerate(_ALL):
+        alone = interp.explain_context(
+            model, X, y, X_context, y_context, metric=name, **options
+        )
+        np.testing.assert_allclose(alone.values[0], explanation.values[index])

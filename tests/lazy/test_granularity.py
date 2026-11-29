@@ -1,0 +1,502 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025 Biprateep Dey
+"""The features of an attribution: source columns, and what expand opens."""
+
+import matplotlib as mpl
+import numpy as np
+import pandas as pd
+import pytest
+from sklearn import base as sklearn_base
+import standins
+
+import lazy
+from lazy import _granularity
+from lazy import _steps
+from lazy import interp
+
+mpl.use("Agg")
+
+N_CONTEXT, N_ROWS = 40, 9
+POSTER = (
+    "poster__image_pixels_y0x0c0",
+    "poster__image_pixels_y0x1c0",
+    "poster__image_pixels_y1x0c0",
+    "poster__image_pixels_y1x1c0",
+)
+"""The columns of the embedding of a 4 by 4 image by Pixels(size=2)."""
+PATCHES = (
+    "poster[0:2, 0:2]",
+    "poster[0:2, 2:4]",
+    "poster[2:4, 0:2]",
+    "poster[2:4, 2:4]",
+)
+"""The patches of 2 by 2 pixels of a 4 by 4 image."""
+SOURCES = ("year", "runtime", "poster", "tagline", "views")
+
+
+@pytest.fixture(name="films")
+def _films():
+    """A table shaped as MulTaBench's films.
+
+    Each row has numbers, an image, a text and a series; the image and the
+    year set the target.
+    """
+    rng = np.random.default_rng(0)
+    n = N_CONTEXT + N_ROWS
+    posters = [rng.uniform(size=(4, 4, 1)) for _ in range(n)]
+    words = np.array(["red", "green", "blue", "dark"])
+    X = pd.DataFrame(
+        {
+            "year": rng.normal(size=n),
+            "runtime": rng.normal(size=n),
+            "poster": posters,
+            "tagline": [
+                " ".join(rng.choice(words, rng.integers(2, 5)))
+                for _ in range(n)
+            ],
+            "views": [rng.normal(size=8) for _ in range(n)],
+        }
+    )
+    y = np.array([p.mean() for p in posters]) * 4 + 0.3 * X["year"].to_numpy()
+    return X[:N_CONTEXT], y[:N_CONTEXT], X[N_CONTEXT:], y[N_CONTEXT:]
+
+
+def _encoders(size=2):
+    return {
+        "poster": lazy.image.Pixels(size=size, n_channels=1),
+        "tagline": lazy.text.Hashing(n_features=4),
+        "views": lazy.time.Statistics(),
+    }
+
+
+def _pipeline(model=None, size=2, **options):
+    """A Tabularizer of the films' items, and a model."""
+    tab = lazy.Tabularizer(_encoders(size), **{"n_columns": 4} | options)
+    model = model or standins.HistogramStandIn(n_estimators=2, progress=False)
+    return lazy.make_pipeline(tab, model)
+
+
+def _explain(model, films, method, **options):
+    """``method`` on ``films``; permutation fits ``model`` first."""
+    X_context, y_context, X, y = films
+    grid = lazy.base.default_grid(
+        min(y.min(), y_context.min()), max(y.max(), y_context.max())
+    )
+    options.setdefault("y_grid", grid)
+    if method != "shapley":
+        options.pop("n_permutations", None)
+    if method == "permutation":
+        model = sklearn_base.clone(model).fit(X_context, y_context)
+        return interp.explain(model, X, y, method=method, **options)
+    return interp.explain(
+        model, X, y, X_context, y_context, method=method, **options
+    )
+
+
+@pytest.mark.parametrize("method", ["shapley", "loco", "permutation"])
+def test_each_source_column_is_one_feature_at_every_stage(films, method):
+    model = _pipeline()
+    assert interp.stages(model) == (
+        "input",
+        "tabularizer['poster']",
+        "tabularizer['tagline']",
+        "tabularizer['views']",
+        "tabularizer[*]",
+        "tabularizer",
+    )
+    for at in interp.stages(model):
+        explanation = _explain(model, films, method, at=at, n_permutations=2)
+        # In the order of the stage's columns: the Tabularizer's output
+        # puts the columns of items first.
+        assert sorted(explanation.feature_names) == sorted(SOURCES)
+        assert explanation.levels == ("column",) * len(SOURCES)
+
+
+@pytest.mark.parametrize("method", ["shapley", "loco", "permutation"])
+def test_expand_opens_a_column_at_a_stage_that_holds_it(films, method):
+    model = _pipeline()
+    for at, how, opened, level in [
+        (None, ("elements", 2), PATCHES, "patch"),
+        ("tabularizer['poster']", "embedding", POSTER, "embedding"),
+        ("tabularizer[*]", "embedding", POSTER, "embedding"),
+        ("tabularizer", "components", ("poster__pc0",), "component"),
+    ]:
+        explanation = _explain(
+            model,
+            films,
+            method,
+            at=at,
+            expand={"poster": how},
+            n_permutations=2,
+        )
+        names = list(explanation.feature_names)
+        start = names.index(opened[0])
+        assert tuple(names[start : start + len(opened)]) == opened
+        assert set(names) - set(opened) == set(SOURCES) - {"poster"}
+        levels = explanation.levels[start : start + len(opened)]
+        assert levels == (level,) * len(opened)
+        if method == "shapley":
+            np.testing.assert_allclose(explanation.sum_error, 0.0, atol=1e-9)
+
+
+def test_shuffling_every_patch_together_shuffles_the_image(films):
+    # The same draws shuffle the patches of a row as one, which puts the
+    # row's image back together elsewhere.
+    model = _pipeline()
+    raw = _explain(model, films, "permutation")
+    patches = _explain(
+        model,
+        films,
+        "permutation",
+        expand={"poster": ("elements", 2)},
+        groups={"image": list(PATCHES)},
+    )
+    assert patches.feature_names == ("year", "runtime", "image", *SOURCES[3:])
+    assert patches.levels[2] == "group"
+    np.testing.assert_allclose(patches.values, raw.values)
+
+
+def test_a_left_out_element_takes_its_fill_and_its_place():
+    names = [f"e{i}" for i in range(4)]
+    step = _granularity.Assembled(
+        "image", names, (2, 2), [9.0, 8.0, 7.0, 6.0], ["a"]
+    ).fit()
+    X = pd.DataFrame({"a": [1.0], "e1": [2.0], "e3": [3.0], "b": [4.0]})
+    out = step.transform(X)
+    assert list(out.columns) == ["a", "image", "b"]
+    np.testing.assert_array_equal(out["image"][0], [[9.0, 2.0], [7.0, 3.0]])
+
+
+def test_patches_name_their_bounds_and_hold_each_element_once():
+    names, patch_of = _granularity.element_features("s", (5,), 2)
+    assert names == ["s[0:2]", "s[2:4]", "s[4:5]"]
+    np.testing.assert_array_equal(patch_of, [0, 0, 1, 1, 2])
+    names, patch_of = _granularity.element_features("i", (2, 3, 2), (1,))
+    assert names == ["i[0:1]", "i[1:2]"]
+    np.testing.assert_array_equal(patch_of, [0] * 6 + [1] * 6)
+    names, _ = _granularity.element_features("i", (1, 2), None)
+    assert names == ["i[0, 0]", "i[0, 1]"]
+
+
+def test_an_integer_patch_of_items_of_two_axes_asks_for_a_tuple():
+    # A grayscale image and a series of channels both have two axes.
+    with pytest.raises(ValueError, match=r"such as \(16, 16\)"):
+        _granularity.element_features("i", (32, 32), 16)
+    names, _ = _granularity.element_features("i", (32, 32), (16, 16))
+    assert len(names) == 4
+
+
+@pytest.mark.parametrize(
+    ("at", "expand", "message"),
+    [
+        (None, {"tagline": "elements"}, "its items are texts"),
+        (None, {"poster": "embedding"}, r"\"<tabularizer>\['poster'\]\""),
+        (None, {"year": "components"}, "needs the output of the Tabular"),
+        ("tabularizer", {"poster": "embedding"}, "a reduced column"),
+        (
+            "tabularizer['poster']",
+            {"poster": "elements"},
+            "a stage before its encoder",
+        ),
+        (None, {"cover": "embedding"}, r"no source columns at the input"),
+        (None, {"poster": "pixels"}, "must be one of"),
+        (None, {"poster": ("elements", 0)}, "positive integer"),
+        (None, ["poster"], "a mapping of columns"),
+    ],
+)
+def test_expand_refuses_what_the_stage_does_not_hold(
+    films, at, expand, message
+):
+    with pytest.raises(ValueError, match=message):
+        _explain(_pipeline(), films, "loco", at=at, expand=expand)
+
+
+def test_series_of_different_lengths_have_no_fixed_elements(films):
+    X_context, y_context, X, y = films
+    X = X.assign(views=[np.ones(3 + i) for i in range(len(X))])
+    with pytest.raises(ValueError, match="different shapes, .3,. and .4,."):
+        interp.explain(
+            _pipeline(),
+            X,
+            y,
+            X_context,
+            y_context,
+            method="loco",
+            expand={"views": "elements"},
+        )
+
+
+def test_modalities_group_unnamed_columns_by_their_names_as_features():
+    tab = lazy.Tabularizer({1: lazy.image.Pixels(size=2, n_channels=1)})
+    model = lazy.make_pipeline(tab, standins.HistogramStandIn())
+    X = pd.DataFrame({0: [1.0], 1: pd.Series([np.zeros((2, 2))])})
+    assert interp.groups_by_modality(model, X) == {
+        "tabular": ["x0"],
+        "image": ["x1"],
+    }
+
+
+def test_modalities_are_groups_of_source_columns_at_any_stage(films):
+    model = _pipeline()
+    groups = interp.groups_by_modality(model, films[2])
+    assert groups == {
+        "tabular": ["year", "runtime"],
+        "image": ["poster"],
+        "text": ["tagline"],
+        "time": ["views"],
+    }
+    ensembled = lazy.LazyEnsembleModel([model, model])
+    assert interp.groups_by_modality(ensembled, films[2]) == groups
+    for at in ("input", "tabularizer[*]", "tabularizer"):
+        explanation = _explain(model, films, "loco", at=at, groups=groups)
+        assert set(explanation.feature_names) == set(groups)
+        assert explanation.levels == ("group",) * 4
+
+
+def test_the_plot_title_names_the_levels(films):
+    explanation = _explain(
+        _pipeline(), films, "loco", expand={"poster": ("elements", 2)}
+    )
+    frame = explanation.importance()
+    assert frame.attrs["levels"] == explanation.levels
+    drawn = explanation.plot()
+    title = drawn.figure._suptitle.get_text()
+    assert title.endswith("at the input, by column and patch")
+
+
+def test_shapley_over_many_features_warns_of_its_fits():
+    with pytest.warns(lazy.LazyWarning, match="up to 3170 times, for 100"):
+        interp._warn_of_fits("shapley", 100, None)
+    with pytest.warns(lazy.LazyWarning, match="up to 4097 times"):
+        interp._warn_of_fits("loco", 4096, None)
+
+
+@pytest.mark.filterwarnings("ignore::lazy.EnsembleSizeWarning")
+def test_an_ensemble_opens_stages_only_up_to_which_its_members_agree(films):
+    def model(size, seed):
+        return _pipeline(
+            standins.HistogramStandIn(n_estimators=2, random_state=seed),
+            size=size,
+        )
+
+    alike = lazy.LazyEnsembleModel([model(2, 0), model(2, 1)])
+    unlike = lazy.LazyEnsembleModel([model(2, 0), model(4, 1)])
+    assert interp.stages(alike) == interp.stages(_pipeline())
+    assert interp.stages(unlike) == (
+        "input",
+        "tabularizer['tagline']",
+        "tabularizer['views']",
+    )
+    with pytest.raises(ValueError, match="tabularizer.poster.size is 2 and 4"):
+        _explain(unlike, films, "loco", at="tabularizer[*]")
+    # At the input, the members may differ, and a source column is one
+    # feature over them, its patches too.
+    for ensembled in (alike, unlike):
+        explanation = _explain(
+            ensembled, films, "loco", expand={"poster": ("elements", 2)}
+        )
+        assert explanation.feature_names == (
+            "year",
+            "runtime",
+            *PATCHES,
+            "tagline",
+            "views",
+        )
+    staged = _explain(alike, films, "loco", at="tabularizer[*]")
+    assert staged.feature_names == SOURCES
+
+
+def test_structures_differ_where_a_parameter_differs():
+    def structure(**options):
+        return _granularity.structure(lazy.Tabularizer(_encoders(), **options))
+
+    assert _granularity.difference(structure(), structure()) is None
+    # Seeds, batch sizes and caches are left out.
+    assert (
+        _granularity.difference(structure(), structure(random_state=3)) is None
+    )
+    found = _granularity.difference(structure(), structure(n_columns=3))
+    assert found == "n_columns is 120 and 3"
+    found = _granularity.difference(
+        structure(), structure(remainder=lazy.text.Hashing())
+    )
+    assert found == "remainder is 'passthrough' and" + found.split("and")[-1]
+
+
+class TestGradients:
+    """The gradient methods, which need torch."""
+
+    @pytest.fixture(autouse=True)
+    def _torch(self):
+        pytest.importorskip("torch")
+
+    @pytest.fixture(name="backend")
+    def _backend(self, monkeypatch):
+        """A maker of TabPFN's fake, with a differentiable pass."""
+        import fakes  # noqa: PLC0415 - beside torch.
+
+        monkeypatch.setattr(interp, "_QUERY_BUDGET", 16)
+        cls = fakes.install("tabpfn", monkeypatch)
+
+        def make(**params):
+            return cls(
+                n_estimators=2,
+                device="cpu",
+                progress=False,
+                transforms=("none",),
+                outlier_threshold=None,
+                **params,
+            )
+
+        return make
+
+    @pytest.mark.filterwarnings(
+        "ignore:.*barrier to gradients:lazy.LazyWarning"
+    )
+    @pytest.mark.parametrize("method", ["gradient", "integrated_gradients"])
+    def test_each_source_column_is_one_feature_at_every_stage(
+        self, backend, films, method
+    ):
+        model = _pipeline(backend()).fit(*films[:2])
+        for at in interp.stages(model):
+            explanation = _explain(model, films, method, at=at)
+            assert set(explanation.feature_names) == set(SOURCES)
+            assert set(explanation.levels) == {"column"}
+
+    @pytest.mark.filterwarnings(
+        "ignore:.*barrier to gradients:lazy.LazyWarning"
+    )
+    def test_patches_are_sums_of_the_pixels_values(self, backend, films):
+        model = _pipeline(backend()).fit(*films[:2])
+        whole = _explain(model, films, "gradient")
+        patches = _explain(
+            model, films, "gradient", expand={"poster": ("elements", 2)}
+        )
+        assert patches.feature_names[:4] == PATCHES
+        assert patches.levels[:4] == ("patch",) * 4
+        pixels = patches.item_values["poster"]
+        np.testing.assert_allclose(
+            patches.values[..., 0], pixels[:, :, :2, :2].sum(axis=(2, 3, 4))
+        )
+        np.testing.assert_allclose(
+            patches.values[..., :4].sum(axis=-1),
+            whole.values[..., whole.feature_names.index("poster")],
+        )
+
+    @pytest.mark.filterwarnings(
+        "ignore:.*barrier to gradients:lazy.LazyWarning"
+    )
+    def test_a_text_opens_at_its_embedding_but_not_into_elements(
+        self, backend, films
+    ):
+        model = _pipeline(backend()).fit(*films[:2])
+        with pytest.raises(ValueError, match="reaches only its embedding"):
+            _explain(model, films, "gradient", expand={"tagline": "elements"})
+        opened = _explain(
+            model,
+            films,
+            "gradient",
+            at="tabularizer['tagline']",
+            expand={"tagline": "embedding"},
+        )
+        assert opened.feature_names[1:5] == tuple(
+            f"tagline__text_hashing_{i}" for i in range(4)
+        )
+
+    def test_series_of_different_lengths_have_no_fixed_elements(
+        self, backend, films
+    ):
+        X_context, y_context, X, y = films
+        model = lazy.make_pipeline(
+            lazy.Tabularizer({"views": lazy.time.Statistics()}),
+            backend(),
+        )
+        X_context, X = (part[["year", "views"]] for part in (X_context, X))
+        X = X.assign(views=[np.ones(3 + i) for i in range(len(X))])
+        model.fit(X_context, y_context)
+        with (
+            pytest.warns(lazy.LazyWarning, match="do not all have one shape"),
+            pytest.raises(ValueError, match="reaches only its embedding"),
+        ):
+            interp.explain(
+                model,
+                X,
+                y,
+                X_context,
+                y_context,
+                method="gradient",
+                expand={"views": "elements"},
+            )
+
+    @pytest.mark.parametrize("method", ["shapley", "gradient"])
+    def test_an_adaptive_reducers_columns_mix_sources_so_each_is_a_feature(
+        self, backend, films, method
+    ):
+        reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
+        model = _pipeline(backend(), n_columns=3, reducer=reducer)
+        model.fit(*films[:2])
+        options = {"n_permutations": 2} if method == "shapley" else {}
+        explanation = _explain(
+            model, films, method, at="tabularizer", **options
+        )
+        assert explanation.feature_names == (
+            "poster__z0",
+            "tagline__z0",
+            "views__z0",
+            "year",
+            "runtime",
+        )
+        assert explanation.levels == ("component",) * 3 + ("column",) * 2
+        with pytest.raises(ValueError, match="mix every column of items"):
+            _explain(
+                model,
+                films,
+                method,
+                at="tabularizer",
+                expand={"poster": "column"},
+                **options,
+            )
+        # Before the reducer, each source column is one feature.
+        staged = _explain(model, films, method, at="tabularizer[*]", **options)
+        assert set(staged.feature_names) == set(SOURCES)
+
+    @pytest.mark.filterwarnings("ignore::lazy.EnsembleSizeWarning")
+    @pytest.mark.filterwarnings(
+        "ignore:.*barrier to gradients:lazy.LazyWarning"
+    )
+    def test_an_ensembles_members_that_differ_share_the_inputs_features(
+        self, backend, films
+    ):
+        members = [
+            _pipeline(backend()),
+            _pipeline(backend(random_state=1), size=4),
+        ]
+        model = lazy.LazyEnsembleModel(members).fit(*films[:2])
+        explanation = _explain(
+            model, films, "gradient", expand={"poster": ("elements", 2)}
+        )
+        assert explanation.feature_names[:4] == PATCHES
+        # Each member's encoder reads the pixels, which add up.
+        assert {"tabpfn__poster", "tabpfn_2__poster"} <= set(
+            explanation.item_values
+        )
+        with pytest.raises(ValueError, match="poster.size is 2 and 4"):
+            _explain(model, films, "gradient", at="tabularizer['poster']")
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"padded": True}, "different lengths"),
+        ({"element_ndim": 1}, "a token of a text"),
+    ],
+)
+def test_items_padded_or_read_as_vectors_have_no_fixed_elements(
+    options, message
+):
+    queries = np.ones((2, 3, 2))
+    queries[0, 2] = np.nan
+    leaf = _steps.Leaf(("notes",), queries, None, per_column=False, **options)
+    expand = _granularity.check_expand({"notes": "elements"})
+    with pytest.raises(ValueError, match=message):
+        interp._layout(leaf, expand, None)

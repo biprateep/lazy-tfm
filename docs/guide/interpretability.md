@@ -11,8 +11,8 @@ of them; its gradient methods need a backend's differentiable forward pass.
 from lazy import interp
 
 explanation = interp.explain(model, X_test, y_test, X_train, y_train)
-explanation.importance()   # one row per feature, one column per statistic
-explanation.table("nll")   # one row per explained row
+explanation.importance()   # one row per feature, one column per metric
+explanation.table()        # one row per explained row
 ```
 
 The rows to explain should not be rows of the context. A model recognizes its
@@ -22,29 +22,59 @@ feature would look less important than it is.
 ## What is attributed
 
 A point prediction hides the features that change only the spread of a
-distribution. `explain` therefore attributes three statistics of each row's
-predicted distribution $\hat p_i$, given the true target $y_i$:
+distribution. `explain` therefore attributes a score of each row's predicted
+distribution $\hat p_i$, given the true target $y_i$. By default it is the
+CDE loss, the score that `model.score` reports. `metric` names another
+metric, or a list of them:
 
-| Statistic | Value | Units |
-| --------- | ----- | ----- |
+| Metric | Value | Units |
+| ------ | ----- | ----- |
+| `"cde_loss"` | $2\hat p_i(y_i) - \int \hat p_i(y)^2\,dy$ | the target's inverse |
 | `"crps"` | $-\mathrm{CRPS}(\hat p_i, y_i)$ | the target's |
 | `"nll"` | $\log \hat p_i(y_i)$ | nats |
 | `"mean"` | $\mathrm{E}_{\hat p_i}[y]$ | the target's |
 
-The two scores are negated, so that a positive attribution means that the
-feature improves the prediction. Both are computed on one grid for every
-feature set, which `y_grid` sets ({doc}`distributions` defines the scores).
+```python
+explanation = interp.explain(
+    model, X_test, y_test, X_train, y_train, metric=["cde_loss", "nll", "mean"]
+)
+```
 
-`explanation.importance()` averages the attributions over the explained rows.
-For the mean it averages their absolute values, since contributions to a
-prediction cancel over rows.
+The scores come from the registry of {mod}`lazy.metrics`, which `score` and
+`evaluate` use too, and are negated, so that a positive attribution means that
+the feature improves the prediction. Each score is computed on one grid for
+every feature set, which `y_grid` sets ({doc}`distributions` defines the
+scores). The mean has no direction: a positive attribution raises the
+prediction. `explanation.metrics` records each metric's name, units and whether
+it has a direction.
 
-`explanation.plot()` draws one statistic's importance as horizontal bars, with
-the most important feature at the top, and returns the matplotlib axes:
+`explanation.importance()` averages the attributions over the explained rows,
+one column per metric. `signed=False` averages their absolute values instead,
+for every metric: contributions to a prediction such as the mean cancel over
+rows, so its signed importance can be near zero for a feature that moves each
+row's prediction a lot. `uncertainty="bootstrap"` adds the columns
+`<metric>_lower` and `<metric>_upper`, the 16% and 84% quantiles (`interval`)
+of the importance over `n_resamples` resamples of the explained rows, drawn
+with `seed`. `uncertainty="method"` asks for the error that the method itself
+estimates; no method keeps one yet, so it raises an error. The table's
+`attrs` record the metrics, the sign and the source of the interval.
+
+`explanation.plot()` draws the same numbers as horizontal bars, one panel per
+metric, with the features in one order across the panels: by default the
+first metric's, the largest absolute importance at the top. It takes the
+arguments of `importance`, and `order`, `max_features`, and `ax` or `fig` to
+draw into. Its title names the method and the stage, and each panel's title
+the metric, its units, and whether the importance is signed or absolute. It
+returns the figure, its axes, the numbers drawn and a caption that states
+what the bars and the error bars are:
 
 ```python
-ax = explanation.plot("nll")   # a new figure, or plot("nll", ax=ax)
+drawn = explanation.plot(["cde_loss", "nll"], uncertainty="bootstrap")
+drawn.importance   # the numbers drawn, as importance() gives them
+drawn.caption      # "... the 16–84% bootstrap interval over the 40 ..."
 ```
+
+`table` takes a metric's name, and the first metric by default.
 
 ## Removing a feature
 
@@ -53,7 +83,7 @@ must decide what the model predicts without it. The models are fitted by storing
 their context, which makes the direct answer cheap: remove the feature's
 column from the context and from the queries, and fit a clone of the model on
 the columns that remain. One fit serves all the explained rows. We write
-$v_i(S)$ for a statistic of row $i$ when the model has only the features in
+$v_i(S)$ for a metric of row $i$ when the model has only the features in
 the set $S$.
 
 This removal means the same on every backend. Setting a feature to `NaN` does
@@ -90,7 +120,7 @@ when no more than two features interact.
 
 ### Leave one covariate out
 
-`method="loco"` gives feature $j$ what the statistic loses when it alone is
+`method="loco"` gives feature $j$ what the metric loses when it alone is
 removed, $v_i(F) - v_i(F \setminus \{j\})$, in $p + 1$ fits. A feature that
 the others can stand in for gets little credit, even if the model relies on
 it, so these values rank features as the Shapley values do only when the
@@ -99,7 +129,7 @@ features are independent.
 ### Permutation
 
 `method="permutation"` shuffles the values of one feature among the explained
-rows and gives the feature what the statistic loses, averaged over
+rows and gives the feature what the metric loses, averaged over
 `n_repeats` shuffles. It keeps the fitted model and its context, needs no
 refit and no context from the caller, and is what `explain` runs when no
 context is given. A shuffled row can pair values that never occur together,
@@ -109,7 +139,7 @@ correlated.
 ### Gradients
 
 The two gradient methods keep the fitted model, and take the derivatives of a
-statistic $s$ of row $x$ in its features through the model's forward pass.
+metric $s$ of row $x$ in its features through the model's forward pass.
 Neither refits; both need the context the model was fitted on, as `X_context`
 and `y_context`. They compare the row with a baseline row $b$, which stands in
 for no feature at all: the mean of `X_context` by default, or the row that
@@ -122,8 +152,8 @@ $$
 \phi_{ij} = (x_{ij} - b_j)\,\frac{\partial s}{\partial x_j}(x_i).
 $$
 
-It costs one forward pass and one backward pass per statistic. It is exact
-for a statistic that is linear in the features, and only a local view
+It costs one forward pass and one backward pass per metric. It is exact
+for a metric that is linear in the features, and only a local view
 otherwise.
 
 `method="integrated_gradients"` averages the gradient along the straight path
@@ -211,9 +241,9 @@ gap was 1.09%, 0.56% and 0.17% of the largest gain at 128, 512 and 2,048
 steps.
 
 `explanation.full_values`, `base_values` and `sum_error` are then the smoothed
-model's, and `explanation.smoothing_gap` holds each statistic of the smoothed
+model's, and `explanation.smoothing_gap` holds each metric of the smoothed
 model minus the model's own at each row; `full_values - smoothing_gap` are the
-model's own statistics, those of `predict_distribution`. A value that many
+model's own metrics, those of `predict_distribution`. A value that many
 context rows share is a large step, around which the smoothed model departs
 most from the model itself, so `explain` warns when one value fills at least a
 tenth of a column's context rows.
@@ -268,14 +298,14 @@ explanation = interp.explain(
     model.fit(X_train, y_train), X_test, y_test, X_train, y_train,
     method="integrated_gradients",
 )
-explanation.item_values["cutout"]  # (n_statistics, n_rows, height, width, channels)
+explanation.item_values["cutout"]  # (n_metrics, n_rows, height, width, channels)
 ```
 
 The networks of `lazy.time.Pretrained`, but Chronos-T5, also take series of
 different lengths, and series with missing values. The series of a column
 are padded on the left with `NaN` to the longest of the explained rows,
 and the network reads a `NaN` as a missing value, whose attribution is 0.
-`item_values` then has shape (n_statistics, n_rows, longest), and the
+`item_values` then has shape (n_metrics, n_rows, longest), and the
 attributions of a series of `k` values, from its first finite value to its
 last, are the last `k`:
 
@@ -306,15 +336,15 @@ e_j & \text{a special or prefix token,} \end{cases}
 $$
 
 so a special or prefix token, which the baseline keeps, gets 0, and the
-values of the text's own tokens sum to the statistic's gain from the text of
+values of the text's own tokens sum to the metric's gain from the text of
 padding tokens, to the error of the Riemann sum. `item_values` has shape
-(n_statistics, n_rows, longest), in the order of the encoder's `token_spans`,
+(n_metrics, n_rows, longest), in the order of the encoder's `token_spans`,
 which locates each token in the text. `word_values` sums a row's values over
 each word:
 
 ```python
 encoder = model[0].encoders_["note"]
-values = explanation.item_values["note"]  # (n_statistics, n_rows, longest)
+values = explanation.item_values["note"]  # (n_metrics, n_rows, longest)
 words, sums = encoder.word_values(X_test["note"].iloc[row], values[0, row])
 ```
 
@@ -333,21 +363,42 @@ still predicts as before.
 
 ### Stages
 
-A *stage* is the output of one step of a pipeline. `at` names the step, and
-the features are then that step's output columns, named as the table it
-returns names them (`x0` onwards for a step that returns an array):
+A *stage* is a table whose columns can be the features. `at` names one, and
+`interp.stages(model)` lists those of a model, fitted or not:
+
+| Stage | Its columns |
+|---|---|
+| `"input"` | The raw input, `X` itself. Every model has it. |
+| a step's name, as `"scale"` | The output of that step of a {class}`~lazy.LazyPipeline`, the user's own steps included, named as the table it returns names them (`x0` onwards for a step that returns an array). A step of a pipeline at the end of a pipeline is `<pipeline>__<step>`. |
+| `"<step>['<column>']"`, as `"tabularizer['poster']"` | The input of a {class}`~lazy.Tabularizer`, with the embedding of that column of items, before any reduction, in place of the items: its columns are `<column>__<name>`, as `poster__image_pixels_y0x0c0`. The other columns stay as the Tabularizer takes them. |
+| `"<step>[*]"`, as `"tabularizer[*]"` | The encodings: the input of a Tabularizer with every column of items at its embedding, right after the encoders and before any reduction. The tabular columns stay raw. |
+| the Tabularizer's own name, as `"tabularizer"` | The Tabularizer's output, which the model reads: the reduced embeddings, by the fixed or the trained reducer, and the columns it keeps. |
 
 ```python
-interp.explain(model, X_test, y_test, X_train, y_train, at="tabularizer")
+interp.stages(model)
+# ('input', "tabularizer['poster']", "tabularizer['tagline']",
+#  'tabularizer[*]', 'tabularizer')
+interp.explain(model, X_test, y_test, X_train, y_train, at="tabularizer[*]")
 ```
 
-Every method takes `at`. A removal method runs the pipeline to the stage,
-removes or permutes the stage's columns, and runs the rest: Shapley values and
-`"loco"` refit the later steps and the model on the stage's columns, and
-`"permutation"` keeps them fitted. A gradient method takes the gradient in the
-stage's columns, so every later step needs a forward. Without `at`, a removal
+Every method takes every stage, and a name that is not a stage raises an
+error that lists the stages. A removal method runs the model to the stage,
+removes or permutes the stage's columns, and runs the rest: Shapley values
+and `"loco"` refit the later steps and the model on the stage's columns, and
+`"permutation"` keeps them fitted. At an embedding, the rest starts with the
+Tabularizer, which reduces the embedding's columns that are present, refitted
+for a removal method, or trained again through the model for a trained
+reducer. A Tabularizer that a coalition leaves without a column of items
+refits without it; with no column of items at all, the other columns go on as
+its `remainder` leaves them, and a column of noise stands in if none is left.
+
+A gradient method takes the gradient in the stage's columns, so every later
+step needs a forward; at an embedding, the Tabularizer's other columns of
+items are entered as far as the gradient reaches. `explain_context` takes the
+same stages for `"gradient"`. Without `at`, or with `at="input"`, a removal
 method works on the raw columns, and a gradient method goes as far back as the
-gradient reaches. `explanation.stage` records the stage.
+gradient reaches. `explanation.stage` records the stage, or `None` for the
+input.
 
 ### Ensembles
 
@@ -356,16 +407,99 @@ A {class}`~lazy.LazyEnsembleModel` that pools densities (`"geometric"` or
 methods take one backward pass from the pooled density, which gives each
 member's path its share: a feature's value is the sum over the members, and
 each member's barriers are reported under `<member>__<step>`. A member that
-stops at a barrier contributes that stage's columns as features of their own,
-named `<member>__<column>`. So does a column of items whose members' encoders
-read the items differently, such as two networks of text with other
-tokenizers, whose `item_values` would not line up; seeded copies of one
-pipeline share the column. `pooling="quantile"` has no differentiable pass.
+stops at a barrier of its own, without `at`, contributes that stage's columns
+as features of their own, named `<member>__<column>`. A column of items whose
+members' encoders read the items differently, such as two networks of text
+with other tokenizers, is still one feature, but keeps an entry of
+`item_values` per member, `<member>__<column>`, since the members' elements
+would not line up; seeded copies of one pipeline share one entry.
+`pooling="quantile"` has no differentiable pass.
 
-## Groups of columns
+The members of an ensemble may have different pipelines. A stage other than
+the input means the same columns in every member only if the members are
+alike up to it: each step before it has the same class and parameters, and so
+does the stage's own step, or, at an embedding, the encoder and the
+augmentations of each column of items it holds. Seeds, batch sizes, caches and
+devices are not compared, so seeded copies of one pipeline are alike.
+`interp.stages(ensemble)` lists the input and the stages up to which the
+members are alike. A stage that every member has, but up to which two members
+differ, raises an error that names the two members and the parameter. At a
+stage, a column of every member is one feature: a removal method removes or
+permutes it in every member at once.
 
-`groups` treats several columns as one feature, which is removed, added or
-shuffled as a whole:
+## Granularity
+
+By default each *source column*, a column of the raw input `X`, is one
+feature at every stage, a tabular column and a column of items alike. A stage
+may hold a source column as several columns: an image as its embedding's
+columns, or as the reduced columns that come from it. They are one feature,
+which a removal method removes or shuffles as a whole, and whose gradient
+attribution is the sum of theirs:
+
+| Stage | What one feature holds of an image column |
+|---|---|
+| `"input"` | its items |
+| `"tabularizer['poster']"`, `"tabularizer[*]"` | the columns of its embedding |
+| `"tabularizer"` | the reduced columns that come from it |
+| a later step of scikit-learn's one-to-one kind, as a scaler | the same columns, scaled |
+
+A step that scikit-learn does not mark as one-to-one makes columns that are
+sources of their own. `expand` opens chosen source columns, where the stage
+holds what it asks for:
+
+```python
+interp.explain(
+    model, X_test, y_test, X_train, y_train,
+    expand={"poster": ("elements", 16)},  # patches of 16 by 16 pixels
+)
+interp.explain(
+    model, X_test, y_test, X_train, y_train,
+    at="tabularizer[*]", expand={"tagline": "embedding"},
+)
+```
+
+| `expand[column]` | Its features | Where |
+|---|---|---|
+| `"column"` (the default) | the column | any stage, but one whose reduced columns mix sources |
+| `"elements"` | each element of its items, as `poster[0, 3, 1]` | where its items are arrays of numbers of one shape, such as images of one size |
+| `("elements", patch)` | each patch, as `poster[0:16, 16:32]` | as above |
+| `"embedding"` | each column of its embedding | `"<tabularizer>['<column>']"` and `"<tabularizer>[*]"` |
+| `"components"` | each reduced column | the Tabularizer's output |
+
+A patch spans `patch` elements along each leading axis, and the other axes
+whole: an integer spans every axis but the last, the channels of an image,
+or the one axis of a series, and a tuple gives a size per leading axis.
+Items of two axes, such as grayscale images, need a tuple, since their last
+axis may or may not hold channels. A
+request that the stage cannot satisfy raises an error that says why: texts
+have no fixed elements, nor have series of different lengths, so their
+elements exist only per row, in `item_values`; and an embedding exists only at
+an embedding's stage.
+
+A removal method sets a left-out element to its mean over the context's
+items, or over the explained rows for `"permutation"`, and refits on the
+elements that are present. The number of features grows with the elements, and
+so does the cost of Shapley values and leave one out. `explain` warns when
+they would fit the model more than 2,048 times, the fits of exact values of 11
+features. A gradient method sums each element's attribution into its patch.
+
+The reduced columns of an adaptive reducer (`reducer="mlp"`, or a module) mix
+every column of items: the network reads all the embeddings at once. At that
+Tabularizer's output each reduced column is a feature of its own by default,
+and `expand={column: "column"}` raises an error; attribute at
+`"tabularizer[*]"` for a feature per source column. The fixed reduction
+(`"pca"`) keeps each reduced column within one column's embedding, so the
+default holds there.
+
+`Explanation.levels` records each feature's granularity: `"column"`,
+`"element"`, `"patch"`, `"embedding"`, `"component"` or `"group"`. The title
+of {func}`lazy.plotting.plot_importance` names them, as "Shapley values at
+the input, by column and patch".
+
+## Groups of features
+
+`groups` treats several features, at the granularity that `expand` gives, as
+one feature, which is removed, added or shuffled as a whole:
 
 ```python
 interp.explain(
@@ -374,23 +508,35 @@ interp.explain(
 )
 ```
 
-This also lowers the cost, which depends on the number of features and not of
-columns. The gradient methods take the gradient of every column at once, so a
-group's value is the sum of its columns' values, and the cost does not change.
+{func}`lazy.interp.groups_by_modality` gives a group per modality: every
+tabular column, and the columns of items of each encoder's modality, such as
+`"image"`. With it, each modality is one feature, at any stage whose features
+are the source columns:
+
+```python
+groups = interp.groups_by_modality(model, X_test)
+# {'tabular': ['year', 'runtime'], 'image': ['poster'], 'text': ['tagline']}
+interp.explain(model, X_test, y_test, X_train, y_train, groups=groups)
+```
+
+Groups also lower the cost, which depends on the number of features and not
+of columns. The gradient methods take the gradient of every column at once,
+so a group's value is the sum of its columns' values, and the cost does not
+change.
 
 ## Context rows
 
 A model's prediction depends on its context as much as on the features of the
-row. {func}`lazy.interp.explain_context` attributes the same three statistics
-to the rows of the context, with the same signs: a positive CRPS or NLL value
-means that the context row improves the prediction.
+row. {func}`lazy.interp.explain_context` attributes the same metrics to the
+rows of the context, with the same `metric` and the same signs: a positive
+value of a score means that the context row improves the prediction.
 
 ```python
 explanation = interp.explain_context(model, X_test, y_test, X_train, y_train)
-explanation.top(5, "nll")  # each row's 5 most influential context rows
+explanation.top(5)         # each row's 5 most influential context rows
 ```
 
-`explanation.values` has one value per statistic, explained row and context
+`explanation.values` has one value per metric, explained row and context
 row, and `explanation.context_rows` gives the positions of those context rows
 in `X_context`. `explanation.top(k)` lists, for each explained row, the $k$
 context rows with the largest absolute values, and
@@ -403,7 +549,7 @@ there.
 ### Gradient times input
 
 `method="gradient"`, the default, gives context row $r$ the gradient of the
-statistic $s_i$ of row $i$ in the row's features, times their offsets from the
+metric $s_i$ of row $i$ in the row's features, times their offsets from the
 baseline $b$, summed over the features:
 
 $$
@@ -417,9 +563,9 @@ what moving the context row from the baseline to where it is does to the
 prediction, to first order. It does not see the row's target, so a row whose
 target is wrong but whose features are typical can get a small value.
 
-Every statistic of a row depends on the whole context, so each takes a
-backward pass of its own: the cost is one forward pass per 64 rows and three
-backward passes per row, each about as costly as a forward pass. The model must
+Every metric of a row depends on the whole context, so each takes a
+backward pass of its own: the cost is one forward pass per 64 rows and one
+backward pass per metric and row, each about as costly as a forward pass. The model must
 be fitted on `X_context` and `y_context` with a differentiable forward pass,
 as for the gradient methods of `explain`.
 

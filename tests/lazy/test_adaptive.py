@@ -16,6 +16,7 @@ from sklearn import preprocessing
 import standins
 
 import lazy
+from lazy import _stages
 from lazy import encoders
 from lazy import interp
 
@@ -162,7 +163,7 @@ def test_a_gradient_method_passes_the_trained_reducer(model, data):
         fitted, X_test[:4], y_test[:4], X, y, method="gradient"
     )
     assert explanation.feature_names == ("curve", "number")
-    assert explanation.item_values["curve"].shape == (3, 4, 1, 1, 6)
+    assert explanation.item_values["curve"].shape == (1, 4, 1, 1, 6)
 
 
 def test_a_trained_reducer_encodes_once_and_fits_on_the_support_then_after(
@@ -332,7 +333,7 @@ def test_a_refit_at_a_stage_trains_the_reducer_through_the_model(model, data):
     pipe = _pipeline(model, n_steps=30, learning_rate=1e-2)
     fitted = sklearn_base.clone(pipe).fit(X, y)
     assert fitted[0].best_step_ > 0
-    _, stage, context = interp._staged(pipe, "tabularizer", X_test, X, y, True)
+    _, stage, context, _ = _stages.cut(pipe, "tabularizer", X_test, X, y, True)
     np.testing.assert_allclose(context, fitted[0].transform(X))
     np.testing.assert_allclose(stage, fitted[0].transform(X_test))
 

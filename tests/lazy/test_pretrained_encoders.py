@@ -789,7 +789,7 @@ def test_a_gradient_reaches_each_value_of_a_series_through_its_network(
     assert explanation.feature_names == ("curve",)
     assert explanation.barriers == ()
     values = explanation.item_values["curve"]
-    assert values.shape == (3, 6, 40)
+    assert values.shape == (1, 6, 40)
     np.testing.assert_allclose(values.sum(axis=-1), explanation.values[..., 0])
 
 
@@ -824,7 +824,7 @@ def test_integrated_gradients_reach_series_of_other_lengths_with_gaps(
     assert explanation.barriers == ()
     values = explanation.item_values["curve"]
     # Padded on the left to the longest series; padding and gaps get 0.
-    assert values.shape == (3, 6, 50)
+    assert values.shape == (1, 6, 50)
     for row, curve in enumerate(curves[24:]):
         own = values[:, row, 50 - len(curve) :]
         assert (values[:, row, : 50 - len(curve)] == 0).all()
@@ -990,7 +990,7 @@ def test_a_gradient_reaches_each_pixel_of_an_image_through_its_network(
     assert explanation.feature_names == ("cutout",)
     assert explanation.barriers == ()
     values = explanation.item_values["cutout"]
-    assert values.shape == (3, 6, 12, 10, 3)
+    assert values.shape == (1, 6, 12, 10, 3)
     np.testing.assert_allclose(
         values.sum(axis=(-3, -2, -1)), explanation.values[..., 0]
     )
@@ -1283,20 +1283,19 @@ def test_an_ensemble_adds_up_the_tokens_of_encoders_that_read_alike(
     explanation = lazy.interp.explain(
         model, X[16:], y[16:], X[:16], y[:16], method="gradient"
     )
+    # The source column is one feature, whatever its members' encoders.
+    assert explanation.feature_names == ("note",)
     if names is None:
-        # Seeded copies of one pipeline: one feature, its tokens summed.
-        assert explanation.feature_names == ("note",)
+        # Seeded copies of one pipeline: one entry, its tokens summed.
+        assert list(explanation.item_values) == ["note"]
     else:
-        # E5 reads a prefix that BGE does not: a feature per member.
-        assert len(explanation.feature_names) == names
-        assert all(
-            name.endswith("__note") for name in explanation.feature_names
-        )
-    for position, name in enumerate(explanation.feature_names):
-        np.testing.assert_allclose(
-            explanation.item_values[name].sum(axis=-1),
-            explanation.values[..., position],
-        )
+        # E5 reads a prefix that BGE does not: an entry per member.
+        assert len(explanation.item_values) == names
+        assert all(name.endswith("__note") for name in explanation.item_values)
+    tokens = sum(
+        values.sum(axis=-1) for values in explanation.item_values.values()
+    )
+    np.testing.assert_allclose(tokens, explanation.values[..., 0])
 
 
 def test_integrated_gradients_reach_each_token_of_texts_of_other_lengths(
@@ -1320,7 +1319,7 @@ def test_integrated_gradients_reach_each_token_of_texts_of_other_lengths(
     assert explanation.barriers == ()
     values = explanation.item_values["note"]
     # A token each: the first, the prefix, six words and the last.
-    assert values.shape == (3, 6, 9)
+    assert values.shape == (1, 6, 9)
     encoder = model[0].encoders_["note"]
     own = _own(encoder, notes[24:], 9)
     # The padding, the first and last tokens and the prefix get 0.

@@ -1168,14 +1168,29 @@ def _crps_piecewise_linear(
     )
 
 
-_METRICS: dict[str, Callable[[_Rows], Any]] = {
-    "cde_loss": _cde_terms,
-    "crps": _crps_terms,
-    "nll": _nll_terms,
+@dataclasses.dataclass(frozen=True)
+class _Metric:
+    """A score of densities on a grid, lower is better.
+
+    Attributes:
+        terms: The function of each row's term, whose mean is the score.
+        label: The score's name in prose, such as ``"CRPS"``.
+        units: The units of a term, such as ``"target units"``.
+    """
+
+    terms: Callable[[_Rows], Any]
+    label: str
+    units: str
+
+
+_METRICS: dict[str, _Metric] = {
+    "cde_loss": _Metric(_cde_terms, "CDE loss", "inverse target units"),
+    "crps": _Metric(_crps_terms, "CRPS", "target units"),
+    "nll": _Metric(_nll_terms, "NLL", "nats"),
 }
-"""Each score of densities on a grid, by name: the function of each row's
-term, whose mean is the score, lower is better. :func:`_row_terms` computes
-the terms from here; :func:`summarize_scores` names its columns itself."""
+"""Each score of densities on a grid, by name. :func:`_row_terms` computes
+the terms from here, and :func:`lazy.interp.explain` names and orients its
+attributions from here; :func:`summarize_scores` names its columns itself."""
 
 DENSITY_SCORES: tuple[str, ...] = tuple(_METRICS)
 """The scores :func:`density_scorer` accepts, each lower-is-better."""
@@ -1210,7 +1225,7 @@ def _row_terms(
     rows = _Rows(
         truth, centers, density, pdf_at_truth, pit, edges, NLL_DENSITY_FLOOR
     )
-    return pit, {name: _METRICS[name](rows) for name in names}
+    return pit, {name: _METRICS[name].terms(rows) for name in names}
 
 
 def _negated_mean(terms: _typing.FloatArray) -> float:

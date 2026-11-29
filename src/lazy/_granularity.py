@@ -1,0 +1,721 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025 Biprateep Dey
+"""The features of an attribution: which columns of a stage form each one.
+
+:func:`lazy.interp.explain` attributes to *features*. By default each
+*source column*, a column of the model's raw input, is one feature at every
+stage: a tabular column, or a column of items such as images, whatever
+the stage holds of it (its items, its embedding's columns, or the reduced
+columns that come from it). ``expand`` opens chosen source columns:
+
+* ``"elements"``: the elements of its items, where they are numeric arrays
+  of one shape at the stage, such as the pixels of images of one size,
+  optionally summed into patches;
+* ``"embedding"``: its embedding's columns, at a stage that holds them;
+* ``"components"``: the columns that a ``Tabularizer`` reduces it to, at
+  the Tabularizer's output;
+* ``"column"``: the source column as one feature, the default, which a
+  stage whose reduced columns mix sources cannot give.
+
+Each column of a stage is described by a :class:`Described`: its name as a
+feature when it is opened, its source column, and its kind. This module
+describes the columns that a pipeline's fitted steps give, forms the
+features from the descriptions, and opens items into elements.
+
+Typical usage example:
+
+  how = _granularity.check_expand(expand)
+  described = _granularity.describe(steps, columns, stage_columns)
+  names, levels, feature_of = _granularity.features(described, how, groups)
+"""
+
+from __future__ import annotations
+
+from collections.abc import Hashable, Mapping, Sequence
+import dataclasses
+import itertools
+import numbers
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
+import pandas as pd
+from sklearn import base as sklearn_base
+from sklearn.utils import validation
+
+from lazy import _typing
+from lazy.encoders import tabularizer as tabularizer_lib
+
+__all__ = [
+    "EXPANSIONS",
+    "Assembled",
+    "Described",
+    "check_expand",
+    "describe",
+    "difference",
+    "described_as",
+    "element_features",
+    "features",
+    "inside_tabularizer",
+    "item_shape",
+    "structure",
+]
+
+EXPANSIONS: tuple[str, ...] = ("column", "elements", "embedding", "components")
+"""The accepted values of ``expand``'s entries."""
+
+# The kinds of a stage's columns. "mixed" is a reduced column that mixes
+# sources, as an adaptive reducer's do.
+_REDUCED = ("components", "mixed")
+
+# How the errors name the input stage.
+_AT_INPUT = "at the input"
+
+# Parameters that change how an estimator runs, not what it computes, or
+# that seed copies of one pipeline apart; structure() leaves them out.
+_UNSTRUCTURED = frozenset(
+    {"random_state", "batch_size", "cache", "device", "progress", "n_jobs"}
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class Described:
+    """A column of a stage, as the features see it.
+
+    Attributes:
+        name: Its name as a feature of its own, when its source is opened.
+        source: The source column it comes from.
+        kind: ``"column"`` (a tabular column), ``"items"`` (a column of
+            items), ``"embedding"`` (a column of an embedding),
+            ``"components"`` (a reduced column of one source),
+            ``"mixed"`` (a reduced column that mixes sources) or
+            ``"elements"`` (an element, or a patch, of items).
+    """
+
+    name: str
+    source: str
+    kind: str
+
+
+@dataclasses.dataclass(frozen=True)
+class _Expansion:
+    """One entry of ``expand``: how to open a source, and its patch."""
+
+    how: str
+    patch: tuple[int, ...] | int | None = None
+
+
+def check_expand(
+    expand: Mapping[str, Any] | None,
+) -> dict[str, _Expansion]:
+    """``expand`` as given to :func:`lazy.interp.explain`, checked.
+
+    Args:
+        expand: ``None``, or ``{source column: how}``, where ``how`` is one
+            of :data:`EXPANSIONS`, or ``("elements", patch)`` with
+            ``patch`` a positive integer or a tuple of them.
+
+    Returns:
+        The entries, by source column.
+
+    Raises:
+        ValueError: If ``expand`` is not as described.
+    """
+    if expand is None:
+        return {}
+    if not isinstance(expand, Mapping):
+        raise ValueError(
+            f"expand must be None or a mapping of columns: {expand=}"
+        )
+    checked = {}
+    for column, how in expand.items():
+        patch = None
+        if isinstance(how, tuple) and len(how) == 2 and how[0] == "elements":
+            how, patch = how
+            sizes = patch if isinstance(patch, tuple) else (patch,)
+            if not sizes or not all(
+                isinstance(size, numbers.Integral)
+                and not isinstance(size, bool)
+                and int(size) >= 1
+                for size in sizes
+            ):
+                raise ValueError(
+                    f"expand[{column!r}]: a patch must be a positive integer"
+                    f" or a tuple of them: {patch=}"
+                )
+        if how not in EXPANSIONS:
+            raise ValueError(
+                f"expand[{column!r}] must be one of {EXPANSIONS}, or"
+                f" ('elements', patch): {how!r}"
+            )
+        checked[str(column)] = _Expansion(how, patch)
+    return checked
+
+
+def describe(
+    steps: Sequence[Any], columns: Sequence[str]
+) -> list[Described] | None:
+    """The columns after some fitted steps of a pipeline, described.
+
+    A column of the input is its own source. A ``Tabularizer`` maps each
+    of its output columns to the column of items it comes from, by its
+    name (:func:`_through_tabularizer`), and a remainder column to the
+    input column it keeps. A step of scikit-learn's ``OneToOneFeatureMixin``
+    keeps each column's description; any other step's output columns are
+    their own sources.
+
+    Args:
+        steps: The fitted steps, in order.
+        columns: The names of the input's columns.
+
+    Returns:
+        One description per output column, or ``None`` if a step's output
+        columns cannot be named.
+    """
+    described: list[Described] | None = [
+        Described(name, name, "column") for name in columns
+    ]
+    for step in steps:
+        described = _through(step, described)
+    return described
+
+
+def described_as(
+    described: list[Described] | None, stage: Sequence[Hashable]
+) -> list[Described]:
+    """Descriptions of a stage's columns, named as the stage names them.
+
+    Args:
+        described: The columns as :func:`describe` gives them, or
+            ``None``.
+        stage: The names of the stage's columns.
+
+    Returns:
+        One description per column of the stage; each column is its own
+        source if ``described`` is ``None`` or of another length.
+    """
+    if described is None or len(described) != len(stage):
+        return [Described(str(name), str(name), "column") for name in stage]
+    return [
+        dataclasses.replace(one, name=str(name))
+        for one, name in zip(described, stage, strict=True)
+    ]
+
+
+def _through(step: Any, described: list[Described] | None) -> Any:
+    """The descriptions of a fitted step's output columns; see describe."""
+    if isinstance(step, tabularizer_lib.Tabularizer):
+        names = [str(name) for name in step.get_feature_names_out()]
+        return _through_tabularizer(step, described, names)
+    if described is not None and isinstance(
+        step, sklearn_base.OneToOneFeatureMixin
+    ):
+        return described
+    try:
+        names = [str(name) for name in step.get_feature_names_out()]
+    except (AttributeError, ValueError, TypeError):
+        return None
+    return [Described(name, name, "column") for name in names]
+
+
+def _sources(
+    described: list[Described] | None,
+) -> dict[str, Described]:
+    """Descriptions by name; empty when unknown."""
+    return {} if described is None else {one.name: one for one in described}
+
+
+def _owner(tab: tabularizer_lib.Tabularizer, name: str) -> str | None:
+    """The column of items whose ``<column>__`` prefixes ``name``, if any.
+
+    The longest such column wins, so that ``a__b`` is not read as ``a``'s.
+    """
+    columns = sorted((str(column) for column in tab.encoders_), key=len)
+    return next(
+        (c for c in reversed(columns) if name.startswith(f"{c}__")), None
+    )
+
+
+def _through_tabularizer(
+    tab: tabularizer_lib.Tabularizer,
+    described: list[Described] | None,
+    names: Sequence[str],
+) -> list[Described]:
+    """The descriptions of a fitted Tabularizer's output columns.
+
+    A column named ``<column>__<name>`` comes from the column of items
+    ``column``: a reduced column of it, ``"components"``, or, from an
+    adaptive reducer, whose network reads every embedding, ``"mixed"``. A
+    module's ``embedding__z<i>`` mixes every column, under the source
+    ``"embedding"``. ``remainder__<name>`` is the input column ``name``
+    that it keeps, or a column of its own.
+
+    Args:
+        tab: The fitted Tabularizer.
+        described: Its input's columns, or ``None`` if unknown.
+        names: Its output's column names.
+
+    Returns:
+        One description per output column.
+    """
+    by_name = _sources(described)
+    kind = "mixed" if tab._settings() is not None else "components"  # noqa: SLF001 - the Tabularizer's own reading.
+    found = []
+    for name in names:
+        if name.startswith("remainder__"):
+            kept = name.removeprefix("remainder__")
+            known = by_name.get(kept)
+            found.append(
+                Described(name, known.source if known else kept, "column")
+            )
+            continue
+        owner = _owner(tab, name)
+        if owner is None:
+            # A module's columns, which read every embedding.
+            found.append(Described(name, "embedding", "mixed"))
+            continue
+        known = by_name.get(owner)
+        found.append(Described(name, known.source if known else owner, kind))
+    return found
+
+
+def inside_tabularizer(
+    tab: tabularizer_lib.Tabularizer,
+    described: list[Described] | None,
+    names: Sequence[str],
+    items: bool,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The sources and kinds of columns inside a Tabularizer, before it.
+
+    Args:
+        tab: The fitted Tabularizer.
+        described: Its input's columns, or ``None`` if unknown.
+        names: Columns of a leaf of its own: a column of items, its
+            embedding's columns ``<column>__<name>``, or input columns.
+        items: Whether the leaf is a column of items.
+
+    Returns:
+        A tuple (sources, kinds), one per name.
+    """
+    by_name = _sources(described)
+    sources, kinds = [], []
+    for name in names:
+        owner = _owner(tab, name)
+        if items or owner is None:
+            known = by_name.get(name)
+            sources.append(known.source if known else name)
+            kinds.append("items" if items else "column")
+            continue
+        known = by_name.get(owner)
+        sources.append(known.source if known else owner)
+        kinds.append("embedding")
+    return tuple(sources), tuple(kinds)
+
+
+def features(
+    described: Sequence[Described],
+    expand: Mapping[str, _Expansion],
+    groups: Mapping[str, Sequence[str]] | None,
+    stage: str | None,
+) -> tuple[tuple[str, ...], tuple[str, ...], _typing.IntArray]:
+    """The features of a stage's columns, and the feature of each column.
+
+    Args:
+        described: The stage's columns.
+        expand: The checked ``expand``.
+        groups: ``{feature name: feature names}`` that are one feature each,
+            or ``None``.
+        stage: The stage, for the errors; ``None`` for the input.
+
+    Returns:
+        A tuple (names, levels, feature_of): each feature's name, in the
+        order its first column appears; its level (``"column"``,
+        ``"element"``, ``"patch"``, ``"embedding"``, ``"component"`` or
+        ``"group"``); and the index of each column's feature, shape
+        (n_columns,).
+
+    Raises:
+        ValueError: If ``expand`` names no source of the stage, or asks for
+            what the stage does not hold, or ``groups`` names an unknown
+            feature, two groups share a feature, or a group has the name of
+            a feature outside it.
+    """
+    where = _AT_INPUT if stage is None else f"at={stage!r}"
+    sources = {one.source for one in described}
+    unknown = [column for column in expand if column not in sources]
+    if unknown:
+        raise ValueError(
+            f"expand names {unknown}, which are no source columns {where}:"
+            f" {sorted(sources)}"
+        )
+    base: list[str] = []
+    level_of: dict[str, str] = {}
+    for one in described:
+        name, level = _feature(one, expand.get(one.source), where)
+        base.append(name)
+        level_of.setdefault(name, level)
+    owner: dict[str, str] = {}
+    for group, members in (groups or {}).items():
+        if group in level_of and group not in members:
+            raise ValueError(
+                f"groups[{group!r}] has the name of a feature that is not in it"
+            )
+        for member in members:
+            if member not in level_of:
+                raise ValueError(
+                    f"groups[{group!r}] names {member!r}, which is not a"
+                    f" feature {where}: {list(level_of)}"
+                )
+            if owner.setdefault(member, group) != group:
+                raise ValueError(
+                    f"Feature {member!r} is in two groups: {owner[member]!r}"
+                    f" and {group!r}"
+                )
+    index: dict[str, int] = {}
+    levels: list[str] = []
+    feature_of = []
+    for name in base:
+        grouped = owner.get(name)
+        feature = name if grouped is None else grouped
+        if feature not in index:
+            index[feature] = len(index)
+            levels.append(level_of[name] if grouped is None else "group")
+        feature_of.append(index[feature])
+    return tuple(index), tuple(levels), np.array(feature_of, dtype=np.intp)
+
+
+def _feature(
+    one: Described, expansion: _Expansion | None, where: str
+) -> tuple[str, str]:
+    """The feature of one column, and its level; see :func:`features`.
+
+    Raises:
+        ValueError: If ``expansion`` asks for what the column is not.
+    """
+    how = None if expansion is None else expansion.how
+    if one.kind == "elements":
+        level = "element" if expansion and expansion.patch is None else "patch"
+        return one.name, level
+    if how is None and one.kind == "mixed":
+        return one.name, "component"
+    if how in (None, "column"):
+        if one.kind == "mixed":
+            raise ValueError(
+                f"expand[{one.source!r}]='column' cannot be given {where}:"
+                f" its reduced columns, such as {one.name!r}, mix every"
+                " column of items, as an adaptive reducer's do, so no"
+                " column is the source column's alone; attribute to them"
+                " (the default here), or at an earlier stage"
+            )
+        return one.source, "column"
+    if how == "embedding":
+        if one.kind != "embedding":
+            raise ValueError(
+                f"expand[{one.source!r}]='embedding' needs a stage that holds"
+                f' its embedding, such as "<tabularizer>[{one.source!r}]"'
+                f' or "<tabularizer>[*]"; {where} it is {_what(one.kind)}'
+            )
+        return one.name, "embedding"
+    if how == "components":
+        if one.kind not in _REDUCED:
+            raise ValueError(
+                f"expand[{one.source!r}]='components' needs the output of"
+                f" the Tabularizer that reduces it; {where} it is"
+                f" {_what(one.kind)}"
+            )
+        return one.name, "component"
+    # "elements" of a tabular column: it is its own one element.
+    if one.kind == "embedding" and where == _AT_INPUT:
+        raise ValueError(
+            f"expand[{one.source!r}]='elements' needs its items {where}, but"
+            " the gradient reaches only its embedding: its encoder has no"
+            " forward, or its items do not have one shape, as the warning"
+            " of the barrier says"
+        )
+    if one.kind == "embedding":
+        raise ValueError(
+            f"expand[{one.source!r}]='elements' needs its items, but {where}"
+            " the stage holds its embedding; give a stage before its"
+            " encoder"
+        )
+    if one.kind != "column":
+        raise ValueError(
+            f"expand[{one.source!r}]='elements' needs its items {where};"
+            f" here it is {_what(one.kind)}"
+        )
+    return one.source, "column"
+
+
+def _what(kind: str) -> str:
+    """What a kind of column is, in words, for the errors."""
+    return {
+        "column": "a column of the table",
+        "items": "a column of items",
+        "embedding": "a column of its embedding",
+        "components": "a reduced column",
+        "mixed": "a reduced column that mixes sources",
+    }[kind]
+
+
+def item_shape(
+    items: Sequence[pd.Series], column: str, where: str
+) -> tuple[int, ...]:
+    """The one shape of a column's items, which have fixed elements.
+
+    Args:
+        items: The column in each table that holds it, such as the rows to
+            explain and the context.
+        column: The source column, for the errors.
+        where: The stage, in words, for the errors.
+
+    Returns:
+        The items' shape.
+
+    Raises:
+        ValueError: If an item is missing or is not an array of numbers,
+            or the items do not all have one shape.
+    """
+    shape = None
+    for item in itertools.chain.from_iterable(items):
+        if isinstance(item, str):
+            reason = "its items are texts, of no fixed elements"
+        elif item is None:
+            reason = "some of its items are missing"
+        else:
+            array = np.asarray(item)
+            if array.dtype.kind not in "biuf" or array.ndim == 0:
+                reason = "its items are not arrays of numbers"
+            elif shape is not None and array.shape != shape:
+                reason = (
+                    f"its items have different shapes, {shape} and"
+                    f" {array.shape}, so no fixed elements"
+                )
+            else:
+                shape = array.shape
+                continue
+        raise ValueError(
+            f"expand[{column!r}]='elements' cannot be given {where}: {reason};"
+            f" expand it to 'embedding' at its embedding's stage instead"
+        )
+    if shape is None:
+        raise ValueError(f"expand[{column!r}]='elements': it has no items")
+    return shape
+
+
+def element_features(
+    source: str, shape: tuple[int, ...], patch: tuple[int, ...] | int | None
+) -> tuple[list[str], _typing.IntArray]:
+    """The features of the elements of items of one shape.
+
+    Args:
+        source: The source column.
+        shape: The items' shape.
+        patch: ``None`` for a feature per element; else the size of a
+            patch along each leading axis, the axes after them whole. An
+            integer is that size along every axis but the last, the
+            channels of an image, or along the one axis of a series; items
+            of two axes need a tuple, as the last may or may not be
+            channels.
+
+    Returns:
+        A tuple (names, feature_of): each feature's name,
+        ``<source>[i, j, k]`` for an element and ``<source>[0:16, 16:32]``
+        for a patch; and the feature of each element, in C order, shape
+        (prod(shape),).
+
+    Raises:
+        ValueError: If ``patch`` is an integer and the items have two axes.
+    """
+    if patch is None:
+        names = [
+            f"{source}[{', '.join(map(str, index))}]"
+            for index in np.ndindex(*shape)
+        ]
+        return names, np.arange(len(names), dtype=np.intp)
+    if not isinstance(patch, tuple) and len(shape) == 2:
+        raise ValueError(
+            f"expand[{source!r}] has an integer patch, but its items have"
+            f" shape {shape}, whose last axis may be channels or not: give"
+            " a tuple of patch sizes, one per leading axis, such as"
+            f" ({patch}, {patch}) for a grayscale image"
+        )
+    sizes = (
+        patch if isinstance(patch, tuple) else (patch,) * max(len(shape) - 1, 1)
+    )[: len(shape)]
+    counts = [-(-length // size) for length, size in zip(shape, sizes)]
+    grids = np.meshgrid(
+        *(np.arange(length) // size for length, size in zip(shape, sizes)),
+        indexing="ij",
+    )
+    patch_of = np.zeros(shape[: len(sizes)], dtype=np.intp)
+    for grid, count in zip(grids, counts, strict=True):
+        patch_of = patch_of * count + grid
+    patch_of = np.broadcast_to(
+        patch_of.reshape(*patch_of.shape, *[1] * (len(shape) - len(sizes))),
+        shape,
+    ).ravel()
+    names = []
+    for index in np.ndindex(*counts):
+        bounds = ", ".join(
+            f"{i * size}:{min((i + 1) * size, length)}"
+            for i, size, length in zip(index, sizes, shape)
+        )
+        names.append(f"{source}[{bounds}]")
+    return names, patch_of
+
+
+class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
+    """Puts a column of items back together from its elements' columns.
+
+    The elements' columns, ``names`` in the C order of ``shape``, give way
+    to one column of items, ``column``, placed after the columns
+    ``before`` that the table has. An element whose column the table
+    lacks, as a coalition that leaves it out lacks it, takes its value in
+    ``fill``.
+
+    Attributes:
+        column: The column of items.
+        names: Its elements' columns, in order.
+        shape: The items' shape.
+        fill: The value of each element that is left out, shape
+            (len(names),).
+        before: The columns that come before the items' column.
+    """
+
+    def __init__(
+        self,
+        column: Hashable = None,
+        names: Sequence[str] = (),
+        shape: tuple[int, ...] = (),
+        fill: npt.ArrayLike = (),
+        before: Sequence[Hashable] = (),
+    ) -> None:
+        self.column = column
+        self.names = names
+        self.shape = shape
+        self.fill = fill
+        self.before = before
+
+    def fit(self, X: Any = None, y: Any = None) -> Assembled:  # noqa: GS030 - scikit-learn's X, y.
+        """Learns nothing.
+
+        Args:
+            X: Ignored.
+            y: Ignored; scikit-learn passes it.
+
+        Returns:
+            The step itself.
+        """
+        del X, y  # Unused: everything is given.
+        self.n_elements_ = len(self.names)
+        return self
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X.
+        """The table with its elements' columns as one column of items.
+
+        Args:
+            X: A table with some of the elements' columns.
+
+        Returns:
+            The table, the items where the elements were.
+        """
+        validation.check_is_fitted(self, "n_elements_")
+        kept = pd.Index(self.names).isin(X.columns)
+        present = [n for n, k in zip(self.names, kept, strict=True) if k]
+        values = np.tile(np.asarray(self.fill, dtype=np.float64), (len(X), 1))
+        if present:
+            values[:, kept] = X[present].to_numpy(dtype=np.float64)
+        frame = X.drop(columns=present)
+        frame.insert(
+            sum(name in frame.columns for name in self.before),
+            self.column,
+            pd.Series(
+                list(values.reshape(len(X), *self.shape)),
+                index=X.index,
+                dtype=object,
+            ),
+        )
+        return frame
+
+
+def structure(obj: Any) -> Any:
+    """What an estimator computes, as plain values that compare by ``==``.
+
+    An estimator is its class and its parameters, each likewise, without
+    those that only run it or seed it (``random_state``, ``batch_size``,
+    ``cache``, ``device``, ``progress`` and ``n_jobs``, and an encoder's
+    ``_UNKEYED`` parameters).
+
+    Args:
+        obj: An estimator, or a parameter's value.
+
+    Returns:
+        Nested tuples and dicts of classes and values.
+    """
+    if hasattr(obj, "get_params") and not isinstance(obj, type):
+        params = obj.get_params(deep=False)
+        skipped = _UNSTRUCTURED.union(getattr(obj, "_UNKEYED", ()))
+        return (
+            type(obj),
+            {
+                key: structure(value)
+                for key, value in sorted(params.items())
+                if key not in skipped
+            },
+        )
+    if isinstance(obj, Mapping):
+        return {key: structure(value) for key, value in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return tuple(structure(value) for value in obj)
+    if isinstance(obj, np.ndarray):
+        return ("array", obj.shape, obj.tobytes())
+    return obj
+
+
+def difference(first: Any, second: Any, where: str = "") -> str | None:
+    """Where two structures (:func:`structure`) first differ, in words.
+
+    Args:
+        first: One structure.
+        second: The other.
+        where: The path to them, for the description.
+
+    Returns:
+        ``None`` if they are equal, else the path and the two values.
+    """
+    if (
+        isinstance(first, tuple)
+        and isinstance(second, tuple)
+        and len(first) == 2
+        and isinstance(first[0], type)
+        and isinstance(second[0], type)
+    ):
+        if first[0] is not second[0]:
+            return (
+                f"{where.lstrip('.') or 'it'} is a {first[0].__name__} and a"
+                f" {second[0].__name__}"
+            )
+        return difference(first[1], second[1], where)
+    if isinstance(first, dict) and isinstance(second, dict):
+        for key in dict.fromkeys([*first, *second]):
+            found = difference(
+                first.get(key), second.get(key), f"{where}.{key}"
+            )
+            if found is not None:
+                return found
+        return None
+    if (
+        isinstance(first, tuple)
+        and isinstance(second, tuple)
+        and len(first) == len(second)
+    ):
+        for index, (one, other) in enumerate(zip(first, second, strict=True)):
+            found = difference(one, other, f"{where}[{index}]")
+            if found is not None:
+                return found
+        return None
+    try:
+        equal = bool(first == second)
+    except (TypeError, ValueError):
+        equal = first is second
+    return None if equal else f"{where.lstrip('.')} is {first!r} and {second!r}"

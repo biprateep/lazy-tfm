@@ -9,6 +9,40 @@ change the API.
 
 ### Added
 
+- `lazy.interp.stages(model)`: the stages at which `explain` can attribute,
+  which `at=` now names for every method of `explain`, and for
+  `explain_context(method="gradient")`. They are `"input"`, the name of
+  each step of a `LazyPipeline` before its model, the user's own steps
+  included, and, for each column of items of a `Tabularizer`,
+  `"<step>['<column>']"`: the Tabularizer's input with that column's
+  embedding, before the reduction, in place of its items, its columns
+  named `<column>__<name>`; and `"<step>[*]"`, the encodings: every
+  column of items at its embedding, right after the encoders, and the
+  tabular columns raw. An ensemble has the input, and the stages that all
+  its members have and up to which they are alike: the same classes and
+  parameters, seeds aside, and none after a step that each member trains
+  through its model, such as an adaptive reducer. At another stage that
+  every member has,
+  `explain` raises an error that names the two members and the parameter
+  that differ. No output changes.
+- `expand=` on `lazy.interp.explain`, for every method: opens chosen source
+  columns into finer features where the stage holds them: `"elements"`, the
+  elements of items that are arrays of numbers of one shape, such as the
+  pixels of images of one size, or `("elements", patch)`, their patches
+  (a tuple of sizes for items of two axes, such as grayscale images);
+  `"embedding"`, the columns of an embedding; `"components"`, the reduced
+  columns of a `Tabularizer`; and `"column"`, the default. A request that
+  the stage cannot satisfy, such as the elements of texts, raises an error
+  that says why. A removal method sets a left-out element to its mean over
+  the context's items. `explain` warns when Shapley values or leave one out
+  would fit the model more than 2,048 times.
+- `Explanation.levels`: the granularity of each feature (`"column"`,
+  `"element"`, `"patch"`, `"embedding"`, `"component"` or `"group"`),
+  which `importance()` records in its `attrs` and the title of
+  `plot_importance` names.
+- `lazy.interp.groups_by_modality(model, X)`: the source columns of each
+  modality, `"tabular"` and each encoder's, such as `"image"`, as
+  `explain`'s `groups`.
 - `Explanation.smoothing_gap`: for a gradient method on a model that ranks
   each query value among the context's values (TabPFN v3.5), each
   statistic of the smoothed model that the values attribute minus the
@@ -141,11 +175,26 @@ change the API.
   integrated gradients are from summing to `full_values - base_values`.
   `ContextExplanation.top` takes `X_context`, and then shows each context
   row's features beside its attribution.
-- `lazy.interp.Explanation.plot(statistic="crps", ax=None)`: draws one
-  statistic's `importance()` as a horizontal bar chart, with the most
-  important feature at the top, and returns the matplotlib axes.
-  `lazy.plotting.plot_importance` draws such bars from any series of
-  importances.
+- `lazy.interp.Explanation.importance(metric=None, signed=True,
+  uncertainty=None, n_resamples=2000, seed=0, interval=(0.16, 0.84))`: each
+  feature's mean attribution over the explained rows, or with `signed=False`
+  its mean absolute attribution, for every metric alike.
+  `uncertainty="bootstrap"` adds a percentile interval over resamples of the
+  explained rows, in the columns `<metric>_lower` and `<metric>_upper`; the
+  table's `attrs` record the metrics, the sign and the interval's source.
+  `uncertainty="method"` raises an error, since no method keeps an error of
+  its own yet.
+- `lazy.plotting.plot_importance(explanation, metric=None, ...)`, and
+  `Explanation.plot(metric=None, kind="bar", ...)`, which calls it: the
+  numbers of `importance()` as horizontal bars, one panel per metric, in one
+  order of the features, with error bars when `uncertainty` is set. Titles
+  name the method, the stage, each metric with its units, and whether the
+  importances are signed or absolute. It returns an
+  `lazy.plotting.ImportancePlot`: the figure, its axes, the numbers drawn and
+  a caption that states what the bars and the error bars are. Each metric
+  has its own colour in every figure, from a colour-blind-safe palette
+  anchored on the logo's blue, and the axes recede: a hairline grid on the
+  values, no frame, and thin error bars without caps.
 - `lazy.text.Pretrained(max_batch_tokens=32768)`: the most tokens, padding
   included, in one forward pass. A batch that would exceed it is split into
   passes, so that a few long texts do not exhaust a GPU's memory. Embeddings
@@ -157,12 +206,12 @@ change the API.
   to the rows of the context, as a `ContextExplanation`, whose `top(k)` lists
   each row's `k` most influential context rows. `method="gradient"`, the
   default, sums gradient times input over each context row's features, in
-  three backward passes per explained row, with no refit;
+  one backward pass per metric and explained row, with no refit;
   `method="loo"` refits the model without each context row, or without each
   of the rows that `rows` picks.
 - `lazy.interp.explain(method="gradient")` and
   `method="integrated_gradients"`: attributions from gradients of each
-  row's statistics through a fitted model's differentiable forward pass,
+  row's metrics through a fitted model's differentiable forward pass,
   with no refit. The first multiplies the gradient by the row's offset from
   a baseline; the second averages the gradient along the path from the
   baseline, in `n_steps` steps (32 by default), so that the attributions
@@ -215,9 +264,17 @@ change the API.
   pretrained models, scikit-learn's API and tools first, and methods that
   need no training before any that do.
 - `lazy.interp.explain`: which features a model's predicted distributions
-  rely on. It attributes each row's CRPS, negative log likelihood and
-  predicted mean to the features, or to groups of columns, by Shapley
-  values, by leaving one feature out, or by permutation. The first two
+  rely on. It attributes a metric of each row's predicted distribution to
+  the features, or to groups of columns, by Shapley values, by leaving one
+  feature out, or by permutation. `metric` names one metric or a list of
+  them (`lazy.interp.METRICS`): by default the CDE loss, the score that
+  `score` reports, and on request the CRPS, the negative log likelihood or
+  the predicted mean. The scores come from the registry that `score` and
+  `evaluate` use, and are attributed as minus the score, so that a positive
+  value means that the feature improves the prediction; the mean has no
+  direction. `Explanation.metrics` records each metric's name, units and
+  whether it has a direction, and `table`, `importance` and `plot` take a
+  metric's name. `explain_context` takes the same `metric`. The first two
   remove a feature by refitting the model without its column. The user
   guide has a page on it, "Interpretability".
 - `lazy.base.default_grid`: the grid a model without a native grid answers
@@ -297,6 +354,26 @@ change the API.
 
 ### Changed
 
+- `lazy.interp.explain` makes each source column, a column of the raw
+  input, one feature at every stage, whatever its type. At an embedding's
+  stage, a column's embedding columns are one feature, named after the
+  column; at a `Tabularizer`'s output, so are the reduced columns of each
+  column, and a kept column is named after itself, not
+  `remainder__<column>`; after a step of scikit-learn's one-to-one kind,
+  such as a scaler, each column keeps its source's name, not `x0` onwards.
+  A gradient method sums an encoder's embedding into its column when the
+  gradient stops there. The reduced columns of an adaptive reducer mix
+  every column of items, so each stays a feature of its own. At an
+  ensemble's stage, a column of every member is one feature, no longer one
+  per member. `expand` gives the former features back, and `groups` now
+  names features, not a stage's columns. The values per column are
+  unchanged; the features and their number change at a stage other than
+  the input, and at the input for a gradient method whose gradient stops
+  at an encoder's embedding.
+- `explain` and `explain_context` refuse an `at` that is not a stage with a
+  `ValueError` that lists `interp.stages(model)`; it named a pipeline's
+  steps before. A removal method also takes a step of a pipeline at the
+  end of a pipeline, `<pipeline>__<step>`, as the gradient methods did.
 - `explain` on a pipeline with `lazy.image.Pretrained` attributes to the
   pixels of each image, through the network, and no longer to the columns
   of its embedding: its `feature_names`, `values` and `item_values` change.
@@ -370,7 +447,8 @@ change the API.
   numpy results are unchanged, bit for bit.
 - The "Feature importance" tutorial uses `lazy.interp`: permutation
   importance, Shapley values by refit, integrated gradients and the context
-  rows behind a prediction, for the CRPS, the NLL and the mean. It no longer
+  rows behind a prediction, for the CRPS, the NLL and the mean, which it asks
+  for with `metric`. It no longer
   needs the `shap` package.
 
 ### Deprecated
@@ -414,6 +492,11 @@ change the API.
 
 ### Fixed
 
+- Shapley values and `"loco"` on a pipeline with a `Tabularizer`: a
+  coalition without a column of items refitted a Tabularizer that named
+  the missing column, and failed. It now refits the Tabularizer without
+  it, and with no column of items, passes the other columns on as its
+  `remainder` leaves them, or a column of noise if none is left.
 - The gradient methods of `lazy.interp.explain` on TabPFN v3.5 (`"v3.5"`
   and `"v3.5-fast"`). Its network ranks each cell among the context's
   values, a step function of the query whose gradient is zero, so
