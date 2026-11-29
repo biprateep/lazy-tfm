@@ -890,6 +890,11 @@ class ContextExplanation:
         Returns:
             The figure, its axes, what each strip shows and a caption, as
             :func:`lazy.plotting.plot_neighbors` returns them.
+
+        Raises:
+            ValueError: If ``row`` is not an explained row, ``metric``
+                names no metric, or ``X``, ``X_context`` or an option is
+                not what :func:`lazy.plotting.plot_neighbors` takes.
         """
         # Matplotlib is slow to import, and ``import lazy`` leaves it out.
         from lazy import plotting  # noqa: PLC0415 - see above.
@@ -916,7 +921,9 @@ class ContextExplanation:
             sign: ``"absolute"`` ranks by absolute attribution;
                 ``"positive"`` ranks the positive attributions from the
                 largest, and ``"negative"`` the negative ones from the
-                most negative, leaving out the others.
+                most negative, leaving out the others. An infinite
+                attribution ranks first and NaN last; NaN is of neither
+                sign.
 
         Returns:
             A table with one row per explained row and rank, at most
@@ -990,19 +997,20 @@ def _ranked(
         The positions on the last axis of ``values`` in rank order, shape
         (n_rows, min(k, n_context_rows)), and whether each is of the sign
         asked for, of the same shape; the rows of the wrong sign rank
-        last.
+        last. An infinite value ranks first; NaN ranks last and is kept
+        for ``"absolute"``, and is of neither sign.
 
     Raises:
         ValueError: If ``sign`` is not one of :data:`_SIGNS`.
     """
     if sign not in _SIGNS:
         raise ValueError(f"sign must be one of {_SIGNS}: {sign=}")
-    keys = -np.abs(values)
+    wanted = np.ones(values.shape, dtype=bool)
     if sign != "absolute":
         wanted = values > 0 if sign == "positive" else values < 0
-        keys = np.where(wanted, keys, np.inf)
+    keys = np.where(wanted, -np.abs(values), np.inf)
     order = np.argsort(keys, axis=1, kind="stable")[:, :k]
-    return order, np.isfinite(np.take_along_axis(keys, order, axis=1))
+    return order, np.take_along_axis(wanted, order, axis=1)
 
 
 def explain(  # noqa: GS030 - scikit-learn's X, y.

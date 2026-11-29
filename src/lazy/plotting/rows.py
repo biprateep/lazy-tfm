@@ -146,7 +146,9 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
     figures, and the plot changes no global state.
 
     Args:
-        X: The table, shape (n, n_columns).
+        X: The table, shape (n, n_columns); its columns are named by
+            their ``str``, in ``columns``, ``modalities`` and ``table``
+            too.
         rows: The positions in ``X`` of the rows to draw, in order.
         columns: The columns of ``X`` to draw, in order; ``None`` for
             every column, the columns of items first (images, series, then
@@ -169,10 +171,11 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
             beyond; ``None`` for every character. Either way the text is
             wrapped to its cell.
         modalities: ``{column: "image", "time" or "text"}`` for the columns
-            of items; ``None`` to infer them from the first row: an array
-            of two or more axes, a Pillow image, a path or a string that
-            names an image file is an image, any other string a text and
-            any other array or list a series.
+            of items; ``None`` to infer them from the first row: a numeric
+            array of two or more axes, a Pillow image, a path or a string
+            that names an image file is an image, any other string of two
+            or more words a text, and any other numeric array or list a
+            series; a single word, such as a category, is tabular.
         value_label: The header of the values' cell.
         color: The colour of the bars; ``None`` for the colour of the
             CDE loss.
@@ -190,23 +193,41 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
             row, ``emphasize`` is not a position in ``rows``, ``groups``
             holds a position outside ``rows`` or one twice, ``max_text``
             is not a positive integer or ``None``, or ``modalities`` names
-            a modality other than an image, a series or a text.
+            a modality other than an image, a series or a text, or a
+            column drawn is named ``row``, or ``group``, ``target`` or
+            ``value_label`` when given.
     """
     if not isinstance(X, pd.DataFrame):
         raise ValueError(f"X must be a table: {type(X).__name__}")
+    X = X.rename(columns=str)
     positions = list(rows)
     if not positions:
         raise ValueError("rows must hold at least one position: []")
     for position in positions:
         attribution._check_row("rows", position, len(X))  # noqa: SLF001 - one check.
     attribution._check_most("max_text", max_text)  # noqa: SLF001 - one check.
-    found = row_lib._item_kinds(X) if modalities is None else dict(modalities)  # noqa: SLF001 - one inference.
+    found = (
+        row_lib._item_kinds(X)  # noqa: SLF001 - one inference.
+        if modalities is None
+        else {str(name): kind for name, kind in modalities.items()}
+    )
     unknown = set(found.values()) - set(row_lib._ITEMS)  # noqa: SLF001 - the item modalities.
     if unknown:
         raise ValueError(
             f"modalities must be 'image', 'time' or 'text': {sorted(unknown)}"
         )
-    shown = _columns(X, columns, found)
+    asked = None if columns is None else [str(name) for name in columns]
+    shown = _columns(X, asked, found)
+    own = {"row"}
+    own |= {"group"} if groups is not None else set()
+    own |= {"target"} if targets is not None else set()
+    own |= {value_label} if values is not None else set()
+    clashes = sorted(own.intersection(shown))
+    if clashes:
+        raise ValueError(
+            f"the columns drawn must not share a name with the table's"
+            f" own columns, {sorted(own)}: {clashes}"
+        )
     n = len(positions)
     if emphasize is not None:
         attribution._check_row("emphasize", emphasize, n)  # noqa: SLF001 - one check.
@@ -244,16 +265,18 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
     for name in shown:
         heads.append(name)
         if kinds[name] == "image":
-            widths.append(_image_width(pixels[name]))
+            width = _image_width(pixels[name])
         elif kinds[name] == "time":
-            widths.append(_SERIES_WIDTH + _PAD)
+            width = _SERIES_WIDTH + _PAD
         elif kinds[name] == "text":
-            widths.append(_text_cell(cells[name], tiny, _TEXT_WIDTH))
+            width = _text_cell(cells[name], tiny, _TEXT_WIDTH)
+        else:
+            width = _text_cell(cells[name], small)
+        widths.append(max(width, _text_cell([name], small)))
+        if kinds[name] == "text":
             lines[name] = [
                 _wrapped(text, widths[-1] - _PAD, tiny) for text in cells[name]
             ]
-        else:
-            widths.append(_text_cell([name, *cells[name]], small))
     base = (
         _ITEM_HEIGHT
         if {"image", "time"} & set(kinds.values())
@@ -279,9 +302,8 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
         hspace=_GAP,
     )
     colour = color or _interp_style.METRIC_COLORS["cde_loss"]
-    reach = 1.0
-    if value is not None and np.isfinite(value).any():
-        reach = float(np.nanmax(np.abs(value))) or 1.0
+    finite = np.array([]) if value is None else value[np.isfinite(value)]
+    reach = float(np.abs(finite).max(initial=0.0)) or 1.0
     axes = np.empty((1 + n, len(widths)), dtype=object)
     rules: dict[str, mpl_axes.Axes] = {}
     strip = 0
@@ -583,7 +605,7 @@ def _text_cell(
     return found + _PAD
 
 
-def _image_width(pixels: Sequence[npt.NDArray[np.float64] | None]) -> float:
+def _image_width(pixels: Sequence[npt.NDArray[typing.Any] | None]) -> float:
     """The width of a cell of thumbnails.
 
     Args:
@@ -598,14 +620,14 @@ def _image_width(pixels: Sequence[npt.NDArray[np.float64] | None]) -> float:
     return float(np.clip(widest, 0.3, _IMAGE_WIDTH)) + _PAD
 
 
-def _thumbnail(item: typing.Any) -> npt.NDArray[np.float64]:
+def _thumbnail(item: typing.Any) -> npt.NDArray[typing.Any]:
     """An image item's pixels, at most :data:`_THUMBNAIL_PIXELS` a side.
 
     Args:
         item: An array, a Pillow image, or the path of an image file.
 
     Returns:
-        Its pixels, shape (height, width, ...), as
+        Its pixels, shape (height, width, ...), in their own type, as
         :func:`~lazy.plotting.plot_row` reads them: a file or a Pillow
         image shrunk by Pillow, keeping its aspect, and an array taken
         every few pixels.
@@ -619,7 +641,7 @@ def _thumbnail(item: typing.Any) -> npt.NDArray[np.float64]:
             return row_lib._pixels(image)  # noqa: SLF001 - one reading of an image.
     array = np.asarray(item)
     step = -(-max(array.shape[:2]) // _THUMBNAIL_PIXELS)
-    return np.asarray(array[::step, ::step], dtype=float)
+    return array[::step, ::step]
 
 
 def _wrapped(text: str, width: float, ruler: _Ruler) -> list[str]:
@@ -683,11 +705,15 @@ def _value(ax: mpl_axes.Axes, value: float, reach: float, colour: str) -> None:
 
     Args:
         ax: The cell's axes.
-        value: The value; NaN leaves the cell empty.
-        reach: The largest absolute value of the cells.
+        value: The value; NaN leaves the cell empty, and an infinite
+            value is written with no bar.
+        reach: The largest absolute finite value of the cells.
         colour: The bars' colour.
     """
     if math.isnan(value):
+        return
+    if math.isinf(value):
+        _write(ax, f"{value:+}", "x-small", _interp_style.INK)
         return
     ax.set_axis_on()
     row_lib._split_bars(  # noqa: SLF001 - one look for signed bars.
@@ -797,8 +823,8 @@ def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
     context_explanation: interp.ContextExplanation,
     row: int,
     *,
-    X: pd.DataFrame,
-    X_context: pd.DataFrame,
+    X: typing.Any,
+    X_context: typing.Any,
     metric: str | None = None,
     max_neighbors: int = 4,
     columns: Sequence[str] | None = None,
@@ -821,9 +847,10 @@ def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
             :func:`lazy.interp.explain_context`.
         row: The position of an explained row.
         X: The explained rows, as given to
-            :func:`lazy.interp.explain_context`, as a table.
-        X_context: The context that was explained, as a table with the
-            columns drawn.
+            :func:`lazy.interp.explain_context`, shape (n_rows,
+            n_features); columns without names are named ``x0`` onwards.
+        X_context: The context that was explained, named as ``X``, with
+            the columns drawn.
         metric: The name of one of the explanation's metrics; ``None`` for
             the first.
         max_neighbors: The most context rows of each group.
@@ -845,8 +872,8 @@ def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
 
     Raises:
         ValueError: If ``row`` is not an explained row, ``metric`` names no
-            metric of the explanation, ``X`` is not a table of the
-            explained rows, ``X_context`` does not hold the explained
+            metric of the explanation, ``X`` does not hold the explained
+            rows, ``X_context`` does not hold the explained
             context rows and the columns drawn, ``max_neighbors`` is not
             a positive integer, or ``explanation`` is not one of the
             explained rows.
@@ -859,10 +886,12 @@ def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
     if max_neighbors is None:
         raise ValueError("max_neighbors must be a positive integer: None")
     attribution._check_most("max_neighbors", max_neighbors)  # noqa: SLF001 - one check.
-    if not (isinstance(X, pd.DataFrame) and len(X) == n_rows):
+    if X is None:
+        raise ValueError("X must hold the explained rows: None")
+    X, _ = interp._frame(X)  # noqa: SLF001 - the names explain_context gives.
+    if len(X) != n_rows:
         raise ValueError(
-            f"X must be a table of the {n_rows} explained rows, in order:"
-            f" {type(X).__name__} of {len(X)} rows"
+            f"X must hold the {n_rows} explained rows, in order: {len(X)}"
         )
     X_context = context._context_table(X_context)  # noqa: SLF001 - one check of the context.
     if explanation is not None and explanation.values.shape[1] != n_rows:

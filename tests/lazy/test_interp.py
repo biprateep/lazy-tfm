@@ -1200,6 +1200,27 @@ def test_top_ranks_context_rows_by_absolute_value():
 
 
 @pytest.mark.parametrize(
+    ("sign", "context_rows"),
+    [
+        ("absolute", [20, 30, 40, 0, 10]),
+        ("positive", [30, 0]),
+        ("negative", [20, 40]),
+    ],
+)
+def test_top_ranks_an_infinite_value_first_and_nan_last(sign, context_rows):
+    values = np.array([[[0.1, np.nan, -np.inf, np.inf, -0.5]]])
+    explanation = interp.ContextExplanation(
+        "loo",
+        interp._check_metric("nll"),
+        values,
+        np.array([0, 10, 20, 30, 40]),
+        np.zeros((1, 1)),
+    )
+    top = explanation.top(5, "nll", sign=sign)
+    assert top["context_row"].tolist() == context_rows
+
+
+@pytest.mark.parametrize(
     ("sign", "rows", "ranks", "context_rows"),
     [
         ("positive", [0, 0, 1], [1, 2, 1], [30, 10, 20]),

@@ -16,6 +16,7 @@ import standins
 import lazy
 from lazy import interp
 from lazy import plotting
+from lazy.plotting import row as row_lib
 
 mpl.use("Agg")
 
@@ -569,3 +570,95 @@ def test_plot_neighbors_default_columns_follow_the_explanations_ranking():
     assert list(first.table.columns[4:]) == items + ["year", "runtime", "a"] + [
         "b"
     ]
+
+
+def test_plot_rows_names_columns_that_are_not_strings_by_their_str():
+    X = pd.DataFrame({0: [np.zeros((4, 4, 3))] * 2, 1: [1.0, 2.0]})
+    drawn = plotting.plot_rows(X, [0, 1], modalities={0: "image"})
+    assert [_texts(ax)[0] for ax in drawn.axes[0]] == ["row", "0", "1"]
+    assert len(drawn.axes[1, 1].get_images()) == 1
+    assert list(drawn.table["1"]) == ["1", "2"]
+
+
+@pytest.mark.parametrize("table", [np.asarray, pd.DataFrame])
+def test_plot_neighbors_names_unnamed_columns_as_explain_context_does(table):
+    X = np.arange(2.0 * N_ROWS).reshape(N_ROWS, 2)
+    X_context = np.arange(12.0).reshape(6, 2)
+    drawn = plotting.plot_neighbors(
+        _neighbors(), 1, X=table(X), X_context=table(X_context)
+    )
+    assert list(drawn.table.columns[-2:]) == ["x0", "x1"]
+    assert list(drawn.table["x0"]) == ["2", "10", "0", "4", "2", "8"]
+    with pytest.raises(ValueError, match="X must"):
+        plotting.plot_neighbors(_neighbors(), 1, X=None, X_context=X_context)
+
+
+@pytest.mark.parametrize(
+    ("pixels", "shown"),
+    [
+        (np.ones((2, 2, 3), dtype=np.uint8), 1 / 255),
+        (np.full((2, 2, 3), 32768, dtype=np.uint16), 32768 / 65535),
+        (np.full((2, 2, 3), 51, dtype=np.int64), 51 / 255),
+        (np.full((2, 2, 3), 1.5), 1.0),
+    ],
+)
+def test_plot_rows_draws_an_image_on_the_range_of_its_type(pixels, shown):
+    X = pd.DataFrame({"image": [pixels]})
+    drawn = plotting.plot_rows(X, [0], modalities={"image": "image"})
+    (image,) = drawn.axes[1, 1].get_images()
+    np.testing.assert_allclose(image.get_array(), shown)
+
+
+def test_inferred_items_leave_single_words_and_lists_of_words_tabular():
+    X = pd.DataFrame(
+        {
+            "city": ["Paris", "Lyon"],
+            "tags": [["a", "b"], ["c"]],
+            "review": ["a fine film", "dull"],
+            "views": [[1, 2, 3], [4, 5]],
+        }
+    )
+    assert row_lib._item_kinds(X) == {"review": "text", "views": "time"}
+
+
+def test_plot_rows_writes_an_infinite_value_without_a_bar():
+    drawn = plotting.plot_rows(
+        _films(), [0, 1, 2], columns=["year"], values=[0.5, -np.inf, np.nan]
+    )
+    cells = drawn.axes[1:, 1]
+    assert cells[0].get_xlim() == (-1.05, 1.05)
+    assert _texts(cells[1]) == ["-inf"]
+    assert not cells[1].patches
+    assert not cells[2].texts
+
+
+@pytest.mark.parametrize(
+    ("name", "options"),
+    [
+        ("row", {}),
+        ("group", {"groups": {"a": [0]}}),
+        ("target", {"targets": [1.0]}),
+        ("value", {"values": [1.0]}),
+    ],
+)
+def test_plot_rows_refuses_a_column_named_as_one_of_its_own(name, options):
+    X = pd.DataFrame({name: [1.0]})
+    with pytest.raises(ValueError, match=f"'{name}'"):
+        plotting.plot_rows(X, [0], **options)
+
+
+def test_plot_rows_cells_are_as_wide_as_their_headers():
+    long = "a column of a very long name, longer than any cell"
+    X = pd.DataFrame(
+        {
+            f"series: {long}": [np.arange(4.0)],
+            f"image: {long}": [np.zeros((2, 2, 3))],
+            f"text: {long}": ["two words"],
+        }
+    )
+    drawn = plotting.plot_rows(X, [0])
+    renderer = drawn.figure.canvas.get_renderer()
+    for ax in drawn.axes[0, 1:]:
+        (text,) = ax.texts
+        right = text.get_window_extent(renderer).x1
+        assert right <= ax.get_window_extent(renderer).x1

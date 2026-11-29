@@ -352,9 +352,11 @@ def _item_kinds(X: pd.DataFrame | None) -> dict[str, str]:
 
     Returns:
         ``{column: modality}`` for each column whose first value is an
-        item: ``"image"`` for an array of two or more axes, a Pillow
-        image, a path or a string that names an image file; ``"text"``
-        for any other string; ``"time"`` for any other array or list.
+        item: ``"image"`` for a numeric array of two or more axes, a
+        Pillow image, a path or a string that names an image file;
+        ``"text"`` for any other string of two or more words, so that a
+        single word, such as a category, is a tabular value; ``"time"``
+        for any other numeric array or list.
     """
     found = {}
     for name, first in ({} if X is None else X.iloc[0]).items():
@@ -363,25 +365,27 @@ def _item_kinds(X: pd.DataFrame | None) -> dict[str, str]:
             and pathlib.PurePath(first).suffix.lower() in _IMAGE_SUFFIXES
         ):
             found[str(name)] = "image"
-        elif isinstance(first, str):
+        elif isinstance(first, str) and len(first.split()) > 1:
             found[str(name)] = "text"
-        elif isinstance(first, np.ndarray | list):
+        elif (
+            isinstance(first, np.ndarray | list)
+            and np.asarray(first).dtype.kind in "biuf"
+        ):
             found[str(name)] = "image" if np.ndim(first) >= 2 else "time"
     return found
 
 
-def _pixels(item: typing.Any) -> npt.NDArray[np.float64]:
-    """An image item's pixels.
+def _pixels(item: typing.Any) -> npt.NDArray[typing.Any]:
+    """An image item's pixels, in their own type.
 
     Args:
         item: An array, a Pillow image, or the path of an image file.
 
     Returns:
         Its pixels, shape (height, width, ...), a file or a Pillow image
-        read as RGB unless it is one band of more than 8 bits.
+        read as 8-bit RGB unless it is one band of more than 8 bits.
     """
-    read = image_lib._read(item, image_lib._rgb)  # noqa: SLF001 - one reading of an image.
-    return np.asarray(read, dtype=float)
+    return np.asarray(image_lib._read(item, image_lib._rgb))  # noqa: SLF001 - one reading of an image.
 
 
 def _groups(
@@ -998,23 +1002,29 @@ def _plain(ax: mpl_axes.Axes, panel: _Panel) -> None:
 
 
 def _show_image(
-    ax: mpl_axes.Axes, pixels: npt.NDArray[np.float64], grey: bool
+    ax: mpl_axes.Axes, pixels: npt.NDArray[typing.Any], grey: bool
 ) -> None:
     """Draws an image's pixels, with no ticks or spines.
 
     Args:
         ax: The axes to draw into.
-        pixels: The pixels, shape (height, width, ...).
+        pixels: The pixels, shape (height, width, ...), in their own type.
         grey: Whether to draw the mean over the axes after the first two
-            in grey (``True``), or an image of 3 or 4 channels in colour,
-            its values read on [0, 255] if any exceeds 1, else on [0, 1].
+            in grey, on the range of its values (``True``), or an image of
+            3 or 4 channels in colour, on the range of its type: [0, 255]
+            or [0, 65535] for 8- or 16-bit integers, [0, 255] for wider
+            ones, as numpy makes them of Python's, and [0, 1] for any
+            other, clipped.
     """
-    array = np.asarray(pixels, dtype=float)
+    array = np.asarray(pixels)
     if grey or array.ndim != 3 or array.shape[2] not in (3, 4):
-        attribution._grey_image(ax, array)  # noqa: SLF001 - one look.
+        attribution._grey_image(ax, array.astype(float))  # noqa: SLF001 - one look.
         return
-    scale = 255.0 if array.max() > 1.0 else 1.0
-    ax.imshow(np.clip(array / scale, 0.0, 1.0), interpolation="nearest")
+    scale = 1.0
+    if array.dtype.kind in "iu":
+        scale = np.iinfo(array.dtype).max if array.dtype.itemsize <= 2 else 255
+    shown = np.clip(array.astype(float) / scale, 0.0, 1.0)
+    ax.imshow(shown, interpolation="nearest")
     ax.set_xticks([])
     ax.set_yticks([])
     for spine in ax.spines.values():
