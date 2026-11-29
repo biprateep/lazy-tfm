@@ -2157,7 +2157,7 @@ def plot_buildup(
     buildup: interp.Buildup,
     metric: str | None = None,
     *,
-    overlap: float = 0.6,
+    overlap: float = 1.5,
     ax: Sequence[mpl_axes.Axes] | None = None,
     fig: mpl_figure.Figure | mpl_figure.SubFigure | None = None,
 ) -> BuildupPlot:
