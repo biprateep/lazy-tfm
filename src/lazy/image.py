@@ -591,14 +591,12 @@ class _Recipe:
             # The longer side becomes the square's; the shorter keeps the
             # aspect ratio, rounded to the nearest pixel.
             return 0.0, float(n), max(1, round(self.side * n / long))
-        # "native": the shorter side becomes the square's, and each side
-        # the nearest multiple of the patch.
+        # "native": the shorter side becomes the square's, unless that
+        # makes the longer one more than _NATIVE_LONGEST squares, and each
+        # side the nearest multiple of the patch.
         patch = self.patch or 1  # Fit checks that the network has one.
-        return (
-            0.0,
-            float(n),
-            max(1, round(self.side * n / short / patch)) * patch,
-        )
+        scale = min(self.side / short, _NATIVE_LONGEST * self.side / long)
+        return 0.0, float(n), max(1, round(n * scale / patch)) * patch
 
     def pixels(self, images: Any, framing: str = "crop") -> Any:
         """What the network reads of images, on torch's autograd graph.
@@ -676,6 +674,10 @@ _PREPROCESSING = 2
 # The ways Pretrained frames an image in its network's input.
 _FRAMINGS = ("crop", "pad", "native")
 
+_NATIVE_LONGEST = 4
+"""At the framing ``"native"``, the most squares that an image's longer
+side spans; a longer image is resized to fit."""
+
 # The stretch of an image that is not 8-bit: the percentiles of each band
 # that map to 0 and 1, and the softening of the asinh that follows.
 _LOW, _HIGH, _SOFTENING = 1.0, 99.0, 20.0
@@ -692,8 +694,9 @@ class Pretrained(_pretrained.PretrainedEncoder):
     The embedding is the class token for DINOv2, the attention-pooled
     tokens for SigLIP 2, the projected class token for CLIP and the pooled
     features of the last stage for Zoobot, a network trained on galaxy
-    images. Zoobot reads the central square of an image, of 1/1.2 of its
-    shorter side, at 224 by 224 pixels with values in [0, 1].
+    images. Zoobot reads, at the framing ``"crop"``, the central square of
+    an image, of 1/1.2 of its shorter side, at 224 by 224 pixels with
+    values in [0, 1].
     :doc:`/guide/encoders` lists the networks and gives the evidence behind
     the choice.
 
@@ -707,11 +710,13 @@ class Pretrained(_pretrained.PretrainedEncoder):
     square. ``"pad"`` keeps the whole image: its longer side is resized to
     224 pixels, its shorter side keeps the aspect ratio, and the square is
     padded evenly on both sides of the shorter one with the network's mean
-    colour (mid-grey for Zoobot, which has no mean), which normalizes to 0.
+    colour, which normalizes to 0; Zoobot, which does not normalize, is
+    padded with mid-grey, 0.5.
     ``"native"`` keeps the aspect ratio and every pixel without padding:
-    the shorter side is resized to 224 pixels, and each side to the
-    nearest multiple of the network's patch (14 pixels for DINOv2, 16 for
-    SigLIP 2 and CLIP, the total stride of 32 for Zoobot). The network
+    the shorter side is resized to 224 pixels, or less if the longer side
+    would then span more than four squares (896 pixels), and each side to
+    the nearest multiple of the network's patch (14 pixels for DINOv2, 16
+    for SigLIP 2 and CLIP, the total stride of 32 for Zoobot). The network
     then reads that size, with its position embeddings interpolated, so
     that an image of one shape is a pass of its own.
 
@@ -747,10 +752,8 @@ class Pretrained(_pretrained.PretrainedEncoder):
     package = "transformers"
     gradient_kind = "differentiable"
     # The framing is keyed in _identity_head, which leaves "crop" out.
-    _UNKEYED: ClassVar[tuple[str, ...]] = (
-        *_pretrained.PretrainedEncoder._UNKEYED,  # noqa: SLF001 - its base's.
-        "framing",
-    )
+    # A cache filed before framing existed is "crop"'s.
+    _KEYED_UNLESS: ClassVar[dict[str, Any]] = {"framing": "crop"}
     # Each processor's settings, from its preprocessor_config.json at the
     # pinned commit. CLIP's omits the scale, whose default is 1 / 255.
     recipes = {
@@ -835,9 +838,12 @@ class Pretrained(_pretrained.PretrainedEncoder):
             The encoder itself.
 
         Raises:
+            TypeError: If ``X`` is not a column of items.
             ValueError: If ``framing`` is not one of ``"crop"``, ``"pad"``
                 and ``"native"``, or is ``"native"`` for a network that
-                reads only its own square.
+                reads only its own square; if ``batch_size``, ``cache`` or
+                ``device`` is not valid; or if ``X`` has more than one
+                column.
             UnknownNameError: If ``model`` is not one of ``recipes``.
             ImportError: If the extra of ``model`` is not installed.
             RuntimeError: If ``device`` names an accelerator that is not
@@ -858,17 +864,8 @@ class Pretrained(_pretrained.PretrainedEncoder):
         return self
 
     def _identity_head(self) -> list[str]:
-        """The base's, the version of the preprocessing, and the framing.
-
-        The framing ``"crop"`` is left out, so that a cache filed before
-        ``framing`` existed is still read.
-        """
-        framing = [] if self.framing == "crop" else [f"framing {self.framing}"]
-        return [
-            *super()._identity_head(),
-            f"preprocessing {_PREPROCESSING}",
-            *framing,
-        ]
+        """The base's, and the version of the preprocessing."""
+        return [*super()._identity_head(), f"preprocessing {_PREPROCESSING}"]
 
     def _array(self, item: Any) -> _typing.FloatArray | None:
         """One image as the network reads it; see :func:`_image`."""

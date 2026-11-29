@@ -457,8 +457,23 @@ def test_only_a_framing_other_than_crop_enters_the_cache_key():
     crop = json.loads(lazy.image.Pretrained()._cache_identity())
     pad = json.loads(lazy.image.Pretrained(framing="pad")._cache_identity())
     assert "framing" not in crop[-1]
-    assert not any(str(part).startswith("framing") for part in crop)
-    assert pad[:-3] == [*crop[:-3], "framing pad"]
+    assert pad[-1] == {**crop[-1], "framing": "pad"}
+    assert pad[:-1] == crop[:-1]
+    # Framings give other embeddings, so attributions tell them apart.
+    from lazy import _granularity  # noqa: PLC0415 - used here alone.
+
+    assert _granularity.structure(
+        lazy.image.Pretrained()
+    ) != _granularity.structure(lazy.image.Pretrained(framing="pad"))
+
+
+def test_native_framing_keeps_a_long_image_within_four_squares():
+    recipe = lazy.image.Pretrained()._recipe()
+    short, long = 4, 2000
+    *_, n_short = recipe.axis(short, short, long, "native")
+    *_, n_long = recipe.axis(long, short, long, "native")
+    assert n_long <= 4 * recipe.side
+    assert n_short >= recipe.patch
 
 
 @pytest.mark.parametrize(

@@ -196,10 +196,11 @@ That is the default, `framing="crop"`, which cuts the edges of an image that
 is not square. Two other framings keep the whole image, and give other
 embeddings. `framing="pad"` resizes the longer side to the network's square,
 224 pixels, keeps the aspect ratio, and pads the shorter side evenly on both
-ends with the network's mean colour, which normalizes to 0 (mid-grey for
+ends with the network's mean colour, which normalizes to 0 (mid-grey, 0.5, for
 Zoobot, which has no normalization). `framing="native"` pads nothing: it
-resizes the shorter side to 224 pixels and each side to the nearest multiple
-of the network's patch (14 pixels for DINOv2, 16 for SigLIP 2 and CLIP, 32
+resizes the shorter side to 224 pixels (less if the longer side would then
+pass 896 pixels, four squares) and each side to the nearest multiple of the
+network's patch (14 pixels for DINOv2, 16 for SigLIP 2 and CLIP, 32
 for Zoobot's total stride), and the network reads that size with its
 position embeddings interpolated. A network trained on squares may read
 other sizes less well, so compare the framings on your own data.

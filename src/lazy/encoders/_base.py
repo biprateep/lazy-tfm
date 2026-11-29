@@ -154,6 +154,11 @@ class BaseEncoder(
     # identity of the cache.
     _UNKEYED: ClassVar[tuple[str, ...]] = BASE_PARAMS
 
+    # Parameters left out of the identity of the cache at these values
+    # alone, which they had before the parameter existed, so that the
+    # caches filed then are still read. They do change an embedding.
+    _KEYED_UNLESS: ClassVar[dict[str, Any]] = {}
+
     # Set by each encoder's __init__; declared for the type checker only.
     batch_size: int
     cache: bool | str | os.PathLike[str]
@@ -376,7 +381,8 @@ class BaseEncoder(
         """What sets the encoder's output, which names its cache folder.
 
         It holds :meth:`_identity_head`, the class and every parameter but
-        those in :attr:`_UNKEYED`.
+        those in :attr:`_UNKEYED`, and those of :attr:`_KEYED_UNLESS` at
+        their listed values.
 
         Returns:
             Text that two encoders share only if their outputs are equal.
@@ -397,6 +403,9 @@ class BaseEncoder(
             name: value
             for name, value in self.get_params(deep=False).items()
             if name not in self._UNKEYED
+            and not (
+                name in self._KEYED_UNLESS and value == self._KEYED_UNLESS[name]
+            )
         }
         return json.dumps(
             [*self._identity_head(), cls.__module__, cls.__qualname__, params],

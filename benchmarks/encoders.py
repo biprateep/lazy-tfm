@@ -189,6 +189,7 @@ def main() -> None:
     parser.add_argument(
         "--image-model",
         default=image.Pretrained().model,
+        choices=sorted(image.Pretrained.recipes),
         help="the pretrained image network of the pretrained arm",
     )
     parser.add_argument(
