@@ -3,6 +3,7 @@
 """The card of one explained row's attributions, plot_row."""
 
 import dataclasses
+import warnings
 
 from fakes import encoders as fake_encoders
 import matplotlib as mpl
@@ -202,20 +203,6 @@ def test_a_column_with_no_values_below_it_draws_its_item_alone():
         loc="left"
     )
     assert "No values below the column: poster" in drawn.caption
-
-
-def test_the_title_names_the_row_by_its_label_in_x():
-    X = _films().set_axis([10, 11, 12])
-    drawn = _explanation().plot_row(2, X=X)
-    assert drawn.figure.get_suptitle().endswith(
-        "explained row 12 (true value 2)"
-    )
-    assert (
-        _explanation()
-        .plot_row(2)
-        .figure.get_suptitle()
-        .endswith("explained row 2 (true value 2)")
-    )
 
 
 def test_a_mapping_of_groups_is_accepted_and_leaves_the_rest_alone():
@@ -444,10 +431,10 @@ def test_plot_rows_bolds_the_reference_rows_label_and_the_values_it_shares():
 
 
 def test_plot_rows_draws_a_number_near_the_reference_in_dark_ink():
-    # Over the rows drawn, the interquartile range of x is 7.5 - 0.225,
-    # and 5% of it is 0.36: 0.3 is near 0, and 5 is not.
+    # Over the rows drawn, the quartiles of x are 0.15 and 6.25, so 5% of
+    # the interquartile range is 0.305: 0.2 is near 0, and 5 is not.
     X = pd.DataFrame(
-        {"x": [0.0, 0.3, 5.0, 10.0], "flag": [True, False, True, True]}
+        {"x": [0.0, 0.2, 5.0, 10.0], "flag": [True, False, True, True]}
     )
     drawn = plotting.plot_rows(X, [0, 1, 2, 3], emphasize=0)
     texts = [strip[1].texts[0] for strip in drawn.axes[1:]]
@@ -742,3 +729,36 @@ def test_plot_rows_cells_are_as_wide_as_their_headers(monkeypatch):
         (text,) = ax.texts
         right = text.get_window_extent(renderer).x1
         assert right <= ax.get_window_extent(renderer).x1
+
+
+def test_plot_rows_takes_no_difference_of_an_infinite_target():
+    infinite = plotting.plot_rows(
+        _films(), [0, 1], targets=[np.inf, np.inf], emphasize=1
+    )
+    assert [_texts(strip[1]) for strip in infinite.axes[1:]] == [
+        ["inf"],
+        ["inf"],
+    ]
+    assert "difference" not in infinite.caption
+    one = plotting.plot_rows(
+        _films(), [0, 1], targets=[1.0, np.inf], emphasize=0
+    )
+    assert _texts(one.axes[2, 1]) == ["inf"]
+
+
+def test_plot_rows_compares_integers_in_their_own_column():
+    # Read across a row with a float column, these two would be one float.
+    X = pd.DataFrame({"id": [2**53 + 1, 2**53], "b": [0.5, 1.5]})
+    drawn = plotting.plot_rows(X, [0, 1], emphasize=0)
+    weights = [strip[1].texts[0].get_fontweight() for strip in drawn.axes[1:]]
+    assert weights == ["bold", "normal"]
+
+
+def test_plot_rows_reads_near_numbers_over_the_finite_ones():
+    X = pd.DataFrame({"x": [1.0, np.inf, 1.02, 3.0, np.inf]})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        drawn = plotting.plot_rows(X, range(5), emphasize=0)
+    colours = [strip[1].texts[0].get_color() for strip in drawn.axes[1:]]
+    ink, grey = _interp_style.INK, _interp_style.INK_SECONDARY
+    assert colours == [ink, grey, ink, grey, grey]

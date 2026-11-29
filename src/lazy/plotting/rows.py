@@ -267,14 +267,14 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
     differenced = (
         target is not None
         and emphasize is not None
-        and not math.isnan(target[emphasize])
+        and math.isfinite(target[emphasize])
     )
     shown_targets = (
         []
         if target is None
         else [
             f"{_number(one)} ({_signed(one - target[emphasize])})"
-            if differenced and k != emphasize and not math.isnan(one)
+            if differenced and k != emphasize and math.isfinite(one)
             else _number(one)
             for k, one in enumerate(target)
         ]
@@ -335,7 +335,6 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
     )
     colour = color or _interp_style.METRIC_COLORS["cde_loss"]
     if emphasize is not None:
-        reference = frame.iloc[emphasize]
         near = _near(frame, shown, kinds, emphasize)
     finite = np.array([]) if value is None else value[np.isfinite(value)]
     reach = float(np.abs(finite).max(initial=0.0)) or 1.0
@@ -379,7 +378,8 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
             elif kinds[name] == "tabular":
                 ink, bold = _interp_style.INK, False
                 if emphasize is not None:
-                    if _same(item, reference[name]):
+                    # By column: a row of mixed columns upcasts integers.
+                    if _same(item, frame[name].iloc[emphasize]):
                         bold = True
                     elif not near[name][key]:
                         ink = _interp_style.INK_SECONDARY
@@ -577,10 +577,11 @@ def _near(
 
     Returns:
         ``{column: whether each row's number is within _NEAR (5%) of the
-        column's interquartile range over the rows drawn of the reference
-        row's}``, shape (len(frame),) each, for each tabular column drawn;
-        all ``False`` for a column that is not numeric, or is boolean, and
-        where either number is missing.
+        column's interquartile range, over the finite numbers of the rows
+        drawn, of the reference row's}``, shape (len(frame),) each, for
+        each tabular column drawn; all ``False`` for a column that is not
+        numeric, or is boolean, and where either number is missing or
+        infinite.
     """
     near: dict[str, npt.NDArray[np.bool_]] = {}
     for name in shown:
@@ -590,10 +591,14 @@ def _near(
         if pd.api.types.is_numeric_dtype(
             column
         ) and not pd.api.types.is_bool_dtype(column):
-            spread = column.quantile([0.25, 0.75])
-            tolerance = _NEAR * float(spread.iloc[1] - spread.iloc[0])
             numbers = column.to_numpy(dtype=float, na_value=np.nan)
-            near[name] = np.abs(numbers - numbers[emphasize]) <= tolerance
+            finite = numbers[np.isfinite(numbers)]
+            low, high = (
+                np.quantile(finite, [0.25, 0.75]) if finite.size else (0, 0)
+            )
+            near[name] = np.abs(numbers - numbers[emphasize]) <= _NEAR * (
+                high - low
+            )
         else:
             near[name] = np.zeros(len(column), dtype=bool)
     return near

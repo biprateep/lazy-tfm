@@ -2092,15 +2092,20 @@ def _caption(
         parts += [f"{beyond:,} smaller ones"] if beyond else []
         caption += f" Not shown: {' and '.join(parts)}."
     if log:
-        caption += _symlog_caption(kind)
+        word = "influence" if noun == "context row" else "attribution"
+        caption += _symlog_caption(kind, noun, word)
     return caption
 
 
-def _symlog_caption(kind: str) -> str:
+def _symlog_caption(
+    kind: str, noun: str = "feature", word: str = "attribution"
+) -> str:
     """The sentence of a caption that explains a symlog axis.
 
     Args:
         kind: ``kind`` of :func:`plot_importance`.
+        noun: What the panel's rows are, such as ``"context row"``.
+        word: What their values are, such as ``"influence"``.
 
     Returns:
         The sentence, after a space.
@@ -2108,7 +2113,7 @@ def _symlog_caption(kind: str) -> str:
     reach = (
         "second-largest bar"
         if kind == "bar"
-        else "median feature's largest absolute attribution over the rows"
+        else f"median {noun}'s largest absolute {word} over the rows"
     )
     return (
         f" A symlog axis is linear up to the panel's {reach} and"

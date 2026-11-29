@@ -25,7 +25,7 @@ change the API.
   targets and influence; its default columns are the columns of items and
   the explained row's 4 tabular columns of largest attribution in
   `explanation=`. `plot_row` now reads an image column of file paths or
-  Pillow images, and titles the row by its label in the index of `X`.
+  Pillow images.
 - `ContextExplanation.modalities` holds the modality of each column of
   items that the model's encoders read, as `Explanation.modalities` does.
 - `ContextExplanation.top(sign=...)`: `"positive"` ranks only the context

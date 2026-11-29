@@ -2478,3 +2478,11 @@ def test_frozen_refits_take_the_fitted_models_seed(data, context):
             pipe, X, y, X_context, y_context, method="loco", exact=False
         )
     assert found.exact is False
+
+
+def test_a_symlog_caption_of_context_rows_says_influence():
+    explanation = _context_explanation()
+    explanation.values[..., 0] *= 1e3
+    drawn = explanation.plot(kind="beeswarm", scale="symlog")
+    plt.close(drawn.figure)
+    assert "median context row's largest absolute influence" in drawn.caption
