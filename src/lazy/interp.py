@@ -1402,12 +1402,8 @@ class Buildup:
 
     Attributes:
         steps: The label of each step: ``"no features"``, then
-            ``"+ <feature>"`` for each feature added alone, then the
-            features added together last: ``"+ <k> helping"`` and
-            ``"+ <k> hurting"`` (``"+ <k> hurting or none"`` when one has
-            a zero attribution) for those that the ranking explanation
-            attributes a positive, or a zero or negative, value for the
-            row, or ``"+ <k> others"`` for an order given as a list.
+            ``"+ <feature>"`` for each feature added alone, then
+            ``"+ <k> others"`` for the features added together last.
         features_added: The features each step adds, in the order of
             ``steps``; empty for the first.
         grid: The grid of the densities and the scores.
@@ -1515,7 +1511,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
 
     It costs one fit of the model, or of the model at the end of the
     pipeline with ``exact=False``, and one prediction of the row per step:
-    at most ``max_features + 3`` steps, or the number of features plus
+    at most ``max_features + 2`` steps, or the number of features plus
     one. Without ``order`` or ``explanation``, the order costs
     ``explain(method="loco")`` of the row besides: one fit per feature,
     plus one.
@@ -1543,16 +1539,9 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
             same features, metrics and ``exact``, whose fits serve all
             the rows at once.
         max_features: The number of features of the order to add one at a
-            time, a positive integer. When ``order`` names a ranking, the
-            rest are split by the sign of the explanation's attribution
-            to its first metric for the row: one step adds those with a
-            positive value, labelled ``"+ <k> helping"``, then one adds
-            the others, labelled ``"+ <k> hurting"``, or ``"+ <k> hurting
-            or none"`` when one has a value of zero; a step with no
-            feature is left out. For an order given as a list, which has
-            no attribution to split by, the rest are added together in
-            one last step, labelled ``"+ <k> others"``, or ``"+
-            <feature>"`` for one. ``None`` for every feature alone.
+            time, a positive integer; the rest are added together in one
+            last step, labelled ``"+ <k> others"``. ``None`` for every
+            feature alone.
         groups: As :func:`explain` takes it.
         expand: As :func:`explain` takes it.
         at: As :func:`explain` takes it.
@@ -1636,27 +1625,12 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     order = _buildup_order(order, explanation, names, at, int(row), len(X))
     alone = order if max_features is None else order[:max_features]
     rest = tuple(name for name in names if name not in alone)
-    added = [(), *((name,) for name in alone)]
+    added = [(), *((name,) for name in alone), *([rest] if rest else [])]
     steps = ["no features", *(f"+ {name}" for name in alone)]
-    if order_by is None:
-        if rest:
-            added.append(rest)
-            steps.append(
-                f"+ {rest[0]}" if len(rest) == 1 else f"+ {len(rest)} others"
-            )
-    elif rest:
-        values = typing.cast(Explanation, explanation).values[0, int(row)]
-        value = {name: values[names.index(name)] for name in rest}
-        helping = tuple(name for name in rest if value[name] > 0.0)
-        hurting = tuple(name for name in rest if value[name] <= 0.0)
-        none = any(value[name] == 0.0 for name in hurting)
-        for group, label in (
-            (helping, "helping"),
-            (hurting, "hurting or none" if none else "hurting"),
-        ):
-            if group:
-                added.append(group)
-                steps.append(f"+ {len(group)} {label}")
+    if rest:
+        steps.append(
+            f"+ {rest[0]}" if len(rest) == 1 else f"+ {len(rest)} others"
+        )
     present = np.zeros(len(names), dtype=bool)
     densities, scores = [], []
     for features in added:

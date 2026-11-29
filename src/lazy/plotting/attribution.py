@@ -2533,50 +2533,6 @@ def _buildup_level(buildup: interp.Buildup) -> str:
     return f", by {' and '.join(parts)}" if parts else ""
 
 
-# What the features of a build-up's folded step do for the row, by the end
-# of its label.
-_FOLDED = {
-    "helping": "help",
-    "hurting": "hurt",
-    "hurting or none": "do not help",
-}
-
-
-def _folded_caption(buildup: interp.Buildup) -> list[str]:
-    """The sentence of a build-up's caption on its folded last steps.
-
-    Args:
-        buildup: The build-up drawn.
-
-    Returns:
-        The sentence, or none when no step adds features together.
-    """
-    if buildup.order_by is None:
-        n_folded = len(buildup.features_added[-1])
-        if n_folded < 2:
-            return []
-        return [
-            f"The last step adds the {n_folded} remaining features together."
-        ]
-    labels = (re.fullmatch(r"\+ \d+ (.+)", step) for step in buildup.steps)
-    does = [
-        _FOLDED[label[1]]
-        for label in labels
-        if label is not None and label[1] in _FOLDED
-    ]
-    if not does:
-        return []
-    if len(does) == 1:
-        return [
-            f"The last step adds the smaller features that {does[0]} this"
-            " row, together."
-        ]
-    return [
-        f"The last steps add the smaller features that {does[0]} this row,"
-        f" then those that {does[1]} it, together."
-    ]
-
-
 def _buildup_caption(buildup: interp.Buildup, log: bool) -> str:
     """What a build-up's ridges, line and bars are.
 
@@ -2599,7 +2555,12 @@ def _buildup_caption(buildup: interp.Buildup, log: bool) -> str:
         " attribution.",
         _ORDER_CAPTIONS[buildup.order_by],
     ]
-    parts.extend(_folded_caption(buildup))
+    n_folded = len(buildup.features_added[-1])
+    if n_folded > 1:
+        which = "remaining" if buildup.order_by is None else "smaller"
+        parts.append(
+            f"The last step adds the {n_folded} {which} features together."
+        )
     parts.append(
         "Each step refit the whole model, its steps included."
         if buildup.exact
