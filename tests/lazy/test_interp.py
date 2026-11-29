@@ -2,6 +2,7 @@
 # Copyright (c) 2025 Biprateep Dey
 """lazy.interp: the Shapley arithmetic on known games, and explain itself."""
 
+import dataclasses
 import itertools
 import warnings
 
@@ -13,6 +14,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from sklearn import base as sklearn_base
+from sklearn import decomposition
 from sklearn import dummy
 from sklearn import exceptions
 from sklearn import preprocessing
@@ -229,6 +231,8 @@ def test_the_same_seed_gives_the_same_values(data, model):
         ({"metric": "r2"}, r"metric must be one of \('cde_loss', 'crps'"),
         ({"metric": []}, "metric must be one of"),
         ({"metric": ["nll", "nll"]}, "names a metric twice"),
+        ({"method": "permutation", "exact": True}, "exact does not apply"),
+        ({"exact": 1}, "exact must be True, False or None"),
     ],
 )
 def test_a_bad_argument_is_refused_by_name(data, model, options, message):
@@ -1251,3 +1255,116 @@ def test_a_context_method_attributes_each_metric_as_lazy_metrics_gives_it(
             model, X, y, X_context, y_context, metric=name, **options
         )
         np.testing.assert_allclose(alone.values[0], explanation.values[index])
+
+
+def _scaled(model):
+    """``model`` behind a scaler, a step that keeps each source column."""
+    return lazy.make_pipeline(preprocessing.StandardScaler(), model)
+
+
+def test_frozen_steps_that_learn_each_column_alone_agree_with_a_refit(
+    data, model
+):
+    # A scaler learns each column from that column alone, so dropping a
+    # column after it is refitting it without the column.
+    X_context, y_context, X, y = data
+    pipe = _scaled(model).fit(X_context, y_context)
+    frozen, exact = (
+        interp.explain(
+            pipe, X, y, X_context, y_context, method="loco", exact=exact
+        )
+        for exact in (False, True)
+    )
+    assert (frozen.exact, exact.exact) == (False, True)
+    np.testing.assert_array_equal(frozen.values, exact.values)
+    np.testing.assert_array_equal(frozen.full_values, exact.full_values)
+
+
+def test_a_model_without_steps_refits_whole_and_says_so(data, model):
+    X_context, y_context, X, y = data
+    explanation = interp.explain(model, X, y, X_context, y_context)
+    assert explanation.exact is True
+    assert interp.explain(model.fit(X_context, y_context), X, y).exact is None
+
+
+def test_frozen_steps_need_the_context_the_pipeline_was_fitted_on(data, model):
+    X_context, y_context, X, y = data
+    # An unfitted pipeline refits whole, as before frozen steps.
+    unfitted = interp.explain(
+        _scaled(model), X, y, X_context, y_context, method="loco"
+    )
+    assert unfitted.exact is True
+    with pytest.raises(ValueError, match="a pipeline that is not fitted"):
+        interp.explain(_scaled(model), X, y, X_context, y_context, exact=False)
+    pipe = _scaled(model).fit(X_context, y_context)
+    with pytest.raises(ValueError, match="the context the model was fitted"):
+        interp.explain(pipe, X, y, X_context, y_context + 5.0, method="loco")
+
+
+def test_exact_false_is_refused_where_only_the_whole_model_refits(data, model):
+    X_context, y_context, X, y = data
+    pipe = _scaled(model).fit(X_context, y_context)
+    arguments = (X, y, X_context, y_context)
+    with pytest.raises(ValueError, match="exact=False cannot be given at="):
+        interp.explain(
+            pipe, *arguments, method="loco", at="standardscaler", exact=False
+        )
+    staged = interp.explain(
+        pipe, *arguments, method="loco", at="standardscaler"
+    )
+    assert staged.exact is True
+    pair = lazy.LazyEnsembleModel([pipe, sklearn_base.clone(model)])
+    with pytest.raises(ValueError, match="exact=False cannot be given on an"):
+        interp.explain(pair, *arguments, method="loco", exact=False)
+    # An ensemble of pipelines at the end of a pipeline refits its steps.
+    nested = _scaled(lazy.LazyEnsembleModel([_scaled(model)] * 2))
+    nested.fit(X_context, y_context)
+    assert interp.explain(nested, *arguments, method="loco").exact is True
+    with pytest.raises(ValueError, match="no steps"):
+        interp.explain(
+            sklearn_base.clone(model).fit(X_context, y_context),
+            *arguments,
+            method="loco",
+            exact=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        decomposition.PCA(2),
+        preprocessing.Normalizer(),
+        preprocessing.OneHotEncoder(
+            sparse_output=False, handle_unknown="ignore"
+        ),
+    ],
+)
+def test_steps_that_mix_or_rename_columns_refit_whole(data, model, step):
+    # A Normalizer names its columns after its input's, yet scales each
+    # row by all of them; a one-hot encoder's columns cannot be traced
+    # to their source by name.
+    X_context, y_context, X, y = data
+    pipe = lazy.make_pipeline(step, model).fit(X_context, y_context)
+    arguments = (pipe, X, y, X_context, y_context)
+    assert interp.explain(*arguments, method="loco").exact is True
+    with pytest.raises(ValueError, match="not known to keep each column"):
+        interp.explain(*arguments, method="loco", exact=False)
+
+
+def test_permutation_scores_a_pipeline_on_its_models_grid(data, model):
+    X_context, y_context, X, y = data
+    pipe = _scaled(model).fit(X_context, y_context)
+    default = interp.explain(pipe, X, y, method="permutation")
+    given = interp.explain(
+        pipe, X, y, method="permutation", y_grid=pipe[-1].grid_
+    )
+    np.testing.assert_array_equal(default.values, given.values)
+
+
+@pytest.mark.parametrize("exact", [None, True, False])
+def test_the_caption_says_whether_the_steps_were_refitted(exact):
+    explanation = dataclasses.replace(_explanation(), exact=exact)
+    drawn = explanation.plot()
+    plt.close(drawn.figure)
+    assert ("final model alone" in drawn.caption) is (exact is False)
+    assert ("whole model" in drawn.caption) is (exact is True)

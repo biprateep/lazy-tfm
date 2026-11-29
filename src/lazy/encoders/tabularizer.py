@@ -200,6 +200,27 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         return self._settings() is not None
 
+    @property
+    def keeps_sources(self) -> bool:
+        """Whether attributions can keep this step as fitted.
+
+        True unless ``remainder`` is a transformer, which may mix the
+        tabular columns. Each reduced column then reads one column of
+        items, or all of them together where :attr:`mixes_columns`, and
+        each kept tabular column is its input column.
+        """
+        return isinstance(self.remainder, str)
+
+    @property
+    def mixes_columns(self) -> bool:
+        """Whether a reduced column can depend on several columns of items.
+
+        True for an adaptive reducer, whose network reads every embedding;
+        false for ``"pca"``, whose reduced columns each come from one
+        column of items.
+        """
+        return self._settings() is not None
+
     def _settings(self) -> _adaptive.AdaptiveReducer | None:
         """The settings of an adaptive ``reducer``; ``None`` for ``"pca"``.
 

@@ -41,6 +41,8 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 from sklearn import base as sklearn_base
+from sklearn import impute
+from sklearn import preprocessing
 from sklearn.utils import validation
 
 from lazy import _typing
@@ -58,6 +60,7 @@ __all__ = [
     "features",
     "inside_tabularizer",
     "item_shape",
+    "mixed_sources",
     "structure",
 ]
 
@@ -180,6 +183,65 @@ def describe(
     return described
 
 
+# scikit-learn transformers each of whose output columns reads the input
+# column of its name, in transform as in fit_transform. Those that rename
+# their columns, such as OneHotEncoder, are left out: describe() cannot
+# trace their columns to a source.
+_PER_COLUMN = (
+    preprocessing.Binarizer,
+    preprocessing.MaxAbsScaler,
+    preprocessing.MinMaxScaler,
+    preprocessing.OrdinalEncoder,
+    preprocessing.PowerTransformer,
+    preprocessing.QuantileTransformer,
+    preprocessing.RobustScaler,
+    preprocessing.StandardScaler,
+    impute.SimpleImputer,
+)
+
+
+def keeps_sources(step: Any) -> bool:
+    """Whether each output column of a fitted step reads one source column.
+
+    A step says so with a ``keeps_sources`` attribute, as the
+    ``Tabularizer`` does; else it is one of a list of scikit-learn
+    transformers that keep their columns' names. Such a step also
+    transforms its training table as its ``fit_transform`` did, so that a
+    model behind it can be refitted on its output.
+
+    Args:
+        step: A fitted step.
+
+    Returns:
+        Whether it does; ``False`` for a step that is not known to.
+    """
+    declared = getattr(step, "keeps_sources", None)
+    if isinstance(declared, bool):
+        return declared
+    return isinstance(step, _PER_COLUMN)
+
+
+def mixed_sources(steps: Sequence[Any], columns: Sequence[str]) -> set[str]:
+    """The source columns that a reduction which mixes sources reads.
+
+    Args:
+        steps: The fitted steps of a pipeline, in order.
+        columns: The names of the input's columns.
+
+    Returns:
+        The sources of the columns of items of each ``Tabularizer`` whose
+        reduced columns mix them (``mixes_columns``).
+    """
+    mixed = set()
+    for index, step in enumerate(steps):
+        if isinstance(step, tabularizer_lib.Tabularizer) and step.mixes_columns:
+            by_name = _sources(describe(steps[:index], columns))
+            for column in step.encoders_:
+                known = by_name.get(str(column))
+                mixed.add(known.source if known else str(column))
+    return mixed
+
+
 def described_as(
     described: list[Described] | None, stage: Sequence[Hashable]
 ) -> list[Described]:
@@ -259,7 +321,7 @@ def _through_tabularizer(
         One description per output column.
     """
     by_name = _sources(described)
-    kind = "mixed" if tab._settings() is not None else "components"  # noqa: SLF001 - the Tabularizer's own reading.
+    kind = "mixed" if tab.mixes_columns else "components"
     found = []
     for name in names:
         if name.startswith("remainder__"):
