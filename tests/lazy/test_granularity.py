@@ -3,6 +3,7 @@
 """The features of an attribution: source columns, and what expand opens."""
 
 import matplotlib as mpl
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
@@ -274,8 +275,120 @@ def test_the_plot_title_names_the_levels(films):
     frame = explanation.importance()
     assert frame.attrs["levels"] == explanation.levels
     drawn = explanation.plot()
+    plt.close(drawn.figure)
     title = drawn.figure._suptitle.get_text()
-    assert title.endswith("at the input, by column and patch")
+    assert title.endswith("at the input, by column and patch: mean attribution")
+
+
+def test_a_removal_methods_column_level_is_a_run_without_expand(films):
+    model = _pipeline()
+    whole = _explain(model, films, "permutation")
+    assert whole.columns is None
+    opened = _explain(
+        model, films, "permutation", expand={"poster": ("elements", 2)}
+    )
+    assert opened.columns.feature_names == whole.feature_names
+    assert opened.columns.sources == whole.feature_names
+    np.testing.assert_array_equal(opened.columns.values, whole.values)
+    assert opened.columns.columns is None
+
+
+def test_sources_name_each_features_source_column_or_group(films):
+    explanation = _explain(
+        _pipeline(),
+        films,
+        "permutation",
+        expand={"poster": ("elements", 2)},
+        groups={"numbers": ["year", "runtime"]},
+    )
+    assert explanation.feature_names == ("numbers", *PATCHES, *SOURCES[3:])
+    assert explanation.sources == (
+        "numbers",
+        *["poster"] * 4,
+        *SOURCES[3:],
+    )
+    assert explanation.columns.feature_names == ("numbers", *SOURCES[2:])
+
+
+def test_the_plot_adds_a_row_per_expanded_column_under_the_columns(films):
+    explanation = _explain(
+        _pipeline(),
+        films,
+        "loco",
+        expand={"poster": ("elements", 2), "views": "elements"},
+        metric=["cde_loss", "crps"],
+    )
+    drawn = explanation.plot()
+    plt.close(drawn.figure)
+    importance = explanation.columns.importance()
+    pd.testing.assert_frame_equal(
+        drawn.importance, importance.loc[drawn.importance.index]
+    )
+    assert set(drawn.importance.index) == set(SOURCES)
+    for ax, name in zip(drawn.axes, ["cde_loss", "crps"], strict=True):
+        bars = sorted(ax.patches, key=lambda bar: -bar.get_y())
+        np.testing.assert_allclose(
+            [bar.get_width() for bar in bars], drawn.importance[name]
+        )
+    first = importance["cde_loss"].abs().sort_values(ascending=False).index
+    assert list(drawn.rows) == [s for s in first if s in ("poster", "views")]
+    assert all(len(axes) == 2 for axes in drawn.rows.values())
+    assert "Heat maps" in drawn.caption
+    assert "Bars along a series" in drawn.caption
+    # The heat map of each metric is its patches' importances, on their grid.
+    patches = explanation.importance().loc[list(PATCHES)]
+    for ax, name in zip(
+        drawn.rows["poster"], ["cde_loss", "crps"], strict=True
+    ):
+        (image,) = ax.images
+        np.testing.assert_allclose(
+            image.get_array(), patches[name].to_numpy().reshape(2, 2)
+        )
+
+
+def test_an_example_row_draws_its_own_attributions_over_its_own_item(films):
+    explanation = _explain(
+        _pipeline(), films, "permutation", expand={"poster": ("elements", 2)}
+    )
+    posters = list(films[2]["poster"])
+    mean = explanation.plot(items={"poster": posters})
+    plt.close(mean.figure)
+    assert len(mean.rows["poster"][0].images) == 1
+    drawn = explanation.plot(items={"poster": posters}, example=1)
+    plt.close(drawn.figure)
+    grey, heat = drawn.rows["poster"][0].images
+    np.testing.assert_allclose(grey.get_array(), posters[1][..., 0])
+    columns = [explanation.feature_names.index(name) for name in PATCHES]
+    own = explanation.values[0, 1, columns]
+    expected = np.kron(own.reshape(2, 2), np.ones((2, 2)))
+    np.testing.assert_allclose(heat.get_array(), expected)
+    with pytest.raises(ValueError, match="must have .4, 4. pixels"):
+        explanation.plot(items={"poster": [np.ones((3, 3, 1))]}, example=0)
+    with pytest.raises(ValueError, match="example must be a row"):
+        explanation.plot(items={"poster": posters}, example=len(posters))
+    # Items are read by position, as the explained rows are numbered.
+    shuffled = pd.Series(posters, index=range(100, 100 + len(posters)))
+    by_position = explanation.plot(items={"poster": shuffled}, example=1)
+    plt.close(by_position.figure)
+    np.testing.assert_allclose(
+        by_position.rows["poster"][0].images[0].get_array(),
+        posters[1][..., 0],
+    )
+    with pytest.raises(ValueError, match="example must be a row"):
+        explanation.plot(items={"poster": posters}, example=True)
+
+
+def test_groups_that_split_a_column_leave_no_column_level(films):
+    groups = {"left": list(PATCHES[::2]), "right": list(PATCHES[1::2])}
+    explanation = _explain(
+        _pipeline(),
+        films,
+        "loco",
+        expand={"poster": ("elements", 2)},
+        groups=groups,
+    )
+    assert {"left", "right"} <= set(explanation.feature_names)
+    assert explanation.columns is None
 
 
 def test_shapley_over_many_features_warns_of_its_fits():
@@ -396,6 +509,33 @@ class TestGradients:
             patches.values[..., :4].sum(axis=-1),
             whole.values[..., whole.feature_names.index("poster")],
         )
+
+    @pytest.mark.filterwarnings(
+        "ignore:.*barrier to gradients:lazy.LazyWarning"
+    )
+    def test_the_column_level_sums_each_source_columns_features(
+        self, backend, films
+    ):
+        model = _pipeline(backend()).fit(*films[:2])
+        whole = _explain(model, films, "integrated_gradients", n_steps=2)
+        opened = _explain(
+            model,
+            films,
+            "integrated_gradients",
+            n_steps=2,
+            expand={"poster": ("elements", 2)},
+        )
+        assert whole.columns is None
+        columns = opened.columns
+        assert columns.feature_names == whole.feature_names
+        sources = np.array(opened.sources)
+        for k, source in enumerate(columns.feature_names):
+            np.testing.assert_allclose(
+                columns.values[..., k],
+                opened.values[..., sources == source].sum(axis=-1),
+            )
+        np.testing.assert_allclose(columns.values, whole.values)
+        np.testing.assert_array_equal(columns.base_values, opened.base_values)
 
     @pytest.mark.filterwarnings(
         "ignore:.*barrier to gradients:lazy.LazyWarning"
