@@ -31,7 +31,7 @@ from matplotlib import cm
 from matplotlib import collections as mpl_collections
 from matplotlib import figure as mpl_figure
 from matplotlib import font_manager
-from matplotlib import textpath
+from matplotlib.backends import backend_agg
 import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
@@ -773,7 +773,10 @@ def _fill(
 
 
 def _measure(text: str, font: font_manager.FontProperties) -> float:
-    """The width of a line of text, in points.
+    """The width of a line of text as the figures draw it, in points.
+
+    The text is measured by Agg at the figures' dpi, with its hinting,
+    which can widen a line by a few percent over its outlines.
 
     Args:
         text: The text.
@@ -782,10 +785,11 @@ def _measure(text: str, font: font_manager.FontProperties) -> float:
     Returns:
         The width.
     """
-    width, _, _ = textpath.text_to_path.get_text_width_height_descent(
-        text, font, ismath=False
-    )
-    return float(width)
+    dpi = float(mpl.rcParams["figure.dpi"])
+    width, _, _ = backend_agg.RendererAgg(
+        1, 1, dpi
+    ).get_text_width_height_descent(text, font, ismath=False)
+    return float(width) * 72.0 / dpi
 
 
 def _slots(panel: _Panel) -> list[tuple[float, float]]:

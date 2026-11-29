@@ -652,6 +652,13 @@ def test_plot_rows_cells_are_as_wide_as_their_headers(monkeypatch):
     # DejaVu Sans ships with matplotlib and has a bold face, wider than its
     # regular one, as the headers are drawn.
     monkeypatch.setitem(_interp_style.RC_PARAMS, "font.family", ["DejaVu Sans"])
+    # Matplotlib's own hinting and dpi, which widen a line over its
+    # outlines; a matplotlibrc may set others.
+    for key, value in {
+        "text.hinting": "default",
+        "figure.dpi": 100.0,
+    }.items():
+        monkeypatch.setitem(mpl.rcParams, key, value)
     long = "a column of a very long name, longer than any cell"
     X = pd.DataFrame(
         {
