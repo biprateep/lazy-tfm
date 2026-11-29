@@ -9,6 +9,24 @@ change the API.
 
 ### Added
 
+- `ContextExplanation.plot` draws a `ContextExplanation` with
+  `lazy.plotting.plot_importance`, its context rows as the features, named
+  `context <r> (y=<target>)`: bars, violins or a beeswarm of each context
+  row's influence on the explained rows, `max_features` the most
+  influential, and `highlight=` an explained row. `ContextExplanation`
+  gains `importance` (with `uncertainty="bootstrap"`) and
+  `as_explanation`, the `Explanation` that both read.
+- `lazy.plotting.plot_context_density` (and
+  `ContextExplanation.plot_density`): one explained row's predicted density
+  and its true target, over two lanes of ticks at the targets of the context
+  rows that help and hurt it, coloured and sized by influence.
+  `ContextExplanation` gains `y_context` and `y`, which `explain_context`
+  fills, and `exact`; all are `None` in an explanation pickled before.
+- Integrated gradients of an even `n_steps` keep `Explanation.draws`: the
+  two interleaved half-step Riemann sums, of the odd and of the even
+  steps, at no extra pass. `importance(uncertainty="method")` and its
+  plot's error bars give half their gap, the Richardson estimate of the
+  Riemann sum's error, not a sampling error.
 - `lazy.plotting.plot_row` (and `Explanation.plot_row`): a card of one
   explained row's attributions. It sums them over each modality, or each
   given group of columns, into solid bars of what helps, hatched bars of
@@ -437,6 +455,13 @@ change the API.
 
 ### Changed
 
+- `explain_context(method="loo")` takes `exact`, as `explain` does. On a
+  fitted `LazyPipeline`, the default is now `exact=False`: the fitted steps
+  stay as they are, and only the model at the end refits without each
+  context row. This changes its values on a pipeline whose steps learn from
+  the context. A step that mixes columns can stay as fitted, since a row
+  left out leaves every column. An unfitted pipeline still refits whole,
+  and `exact=True` gives the previous values.
 - `lazy.Tabularizer`: `n_columns` is now the width of the whole output,
   for `reducer="pca"` and for an adaptive reducer. The other columns, as
   `remainder` gives them, no longer pass through: they form one more
@@ -629,6 +654,10 @@ change the API.
 
 ### Fixed
 
+- `explain` with `exact=False` on a pipeline whose model has
+  `random_state=None` refused the model's own context, since each refit of
+  the model drew a seed of its own. Each refit now takes the fitted model's
+  seed, and the error suggests `exact=True`.
 - `explain` with `exact=False` no longer hands the model only constant
   columns. A column that varies over the context, but that a coalition's
   absent features leave constant, such as a reduced component of the table

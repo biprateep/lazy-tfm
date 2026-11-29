@@ -55,16 +55,18 @@ rows, so its signed importance can be near zero for a feature that moves each
 row's prediction a lot. `uncertainty="bootstrap"` adds the columns
 `<metric>_lower` and `<metric>_upper`, the 16% and 84% quantiles (`interval`)
 of the importance over `n_resamples` resamples of the explained rows, drawn
-with `seed`. `uncertainty="method"` gives the error of the method's own
-sampling, the rows fixed: `"permutation"` keeps each of its `n_repeats`
-shuffles, and sampled Shapley values each antithetic pair of permutations, in
-`explanation.draws`. The interval is normal around the importance, with the
+with `seed`. `uncertainty="method"` gives the error of the method itself, the
+rows fixed, from `explanation.draws`: `"permutation"` keeps each of its
+`n_repeats` shuffles, sampled Shapley values each antithetic pair of
+permutations, and integrated gradients of an even `n_steps` its two
+half-step Riemann sums (see [Gradients](#gradients)). The interval is normal around the importance, with the
 jackknife standard error over the draws, $\sqrt{(D-1)/D \sum_d
 (\hat\imath_{-d} - \bar\imath)^2}$ for $D$ draws, where $\hat\imath_{-d}$
 is the importance without draw $d$ and $\bar\imath$ their mean. For a
 signed importance this is the standard deviation of the draws' row means over
-$\sqrt{D}$, the error of their mean. Exact Shapley values, leave one out and the gradient methods have
-no randomness of their own, so they raise an error. The table's `attrs`
+$\sqrt{D}$, the error of their mean. Exact Shapley values, leave one out,
+`"gradient"`, integrated gradients of an odd `n_steps` and the context
+methods keep no draws, so they raise an error. The table's `attrs`
 record the metrics, the sign and the source of the interval.
 
 `explanation.plot()` draws the same numbers as horizontal bars, one panel per
@@ -228,6 +230,20 @@ $\sum_j \phi_{ij} \approx s(x_i) - s(b)$, with an error that falls as $1/m$.
 `explanation.full_values` and `explanation.base_values` hold the two terms,
 and `explanation.sum_error` their difference from the sum, which shows whether
 `n_steps` is enough. The cost is $m$ times that of `"gradient"`.
+
+For an even $m$, the gradients at the points of odd $k$ and those at the
+points of even $k$ each make the sum with $m/2$ steps, $\phi^{\mathrm{odd}}_{ij}$
+and $\phi^{\mathrm{even}}_{ij}$, at no extra pass, and `explanation.draws`
+keeps the two, whose mean is $\phi^{(m)}_{ij}$. A right Riemann sum's error is
+$c/m$ to first order, so halving the steps doubles it, and Richardson's
+extrapolation gives the error of $\phi^{(m)}$ as
+$(\phi^{(m)} - \phi^{\mathrm{even}}) / (2^1 - 1)
+= (\phi^{\mathrm{odd}} - \phi^{\mathrm{even}}) / 2$, half the gap between the
+two. `importance(uncertainty="method")` turns it into error bars: the
+jackknife over two draws is half their gap. The two half-sums are not
+independent samples, so their spread estimates the quadrature error, not a
+sampling error. On a model that ranks its inputs, both sums are of the same
+smoothed model.
 
 ### Models that rank their inputs
 
@@ -740,3 +756,38 @@ a number of them, drawn with `random_state`, or their positions. A model that
 bags its context rows (`bag_size`) draws other bags without $r$, so its values
 hold that redraw as well as $r$'s own effect; fit it without bagging to
 measure $r$ alone.
+
+On a fitted {class}`~lazy.pipeline.LazyPipeline`, by default
+(`exact=False`), the fitted steps stay as they are: the context and the rows go through them once,
+and each fit is a clone of the model at the end, on the steps' output without
+$r$. For an in-context model a fit only stores the context, so the cost is
+one pass through the steps and $n+1$ predictions. The pipeline must have
+been fitted on `X_context`, and the values leave out how the steps, such as a
+scaler or a reducer, depend on $r$. Unlike a feature left out, a row left out
+leaves every column, so a step that mixes columns can stay as fitted too.
+`exact=True` refits the whole pipeline without each row, as an unfitted
+pipeline, a stage other than the input, or an ensemble of pipelines with
+steps does. `explanation.exact` records which ran; a model with no steps
+refits either way and records `True`.
+
+### Plots of context rows
+
+`explanation.importance()` and `explanation.plot()` read the context rows as
+the features of [the plots above](#what-is-attributed), each named
+`context <r> (y=<target>)`: a context row's importance is its mean influence
+$\frac{1}{n}\sum_i \psi_{ir}$ over the explained rows. `kind`, `max_features`
+(the most influential context rows), `highlight=` and
+`uncertainty="bootstrap"`, over the explained rows, work as for features;
+`uncertainty="method"` raises an error, since both methods keep no draws.
+`explanation.as_explanation()` gives the {class}`~lazy.interp.Explanation`
+they read, at the stage `"the context"` and the level `"context row"`.
+
+`explanation.plot_density(i, model=model, X=X_test)`
+({func}`lazy.plotting.plot_context_density`) draws explained row $i$'s
+predicted density with its true target as a dashed line, and below it a tick
+per context row at its target $y^{\mathrm{c}}_r$: in the upper lane the rows
+with $\psi_{ir} > 0$, which help its score, in the lower lane those with
+$\psi_{ir} < 0$. A tick's colour is $\psi_{ir}$ on a diverging map centred at
+zero, blue for help, and its width grows with $|\psi_{ir}|$; a row of zero
+influence is not drawn, and `max_context` keeps the most influential. It shows
+whether the rows that help sit where the density puts its mass.
