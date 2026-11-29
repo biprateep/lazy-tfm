@@ -91,6 +91,18 @@ change the API.
   patches as it draws, a heat map row per image column. A removal method
   raises an error, since the patch defines its features: give it to
   `explain` as `expand={column: ("elements", patch)}`.
+- `kind=`, `highlight=`, `color_by=` and `X=` on `plot_importance` and
+  `Explanation.plot`. `kind="violin"` draws each feature's attributions over
+  the explained rows as a density, estimated in the axis's coordinates so
+  that it is true on a symlog axis, with their middle half and their mean;
+  `kind="beeswarm"` draws a dot per row. Both apply to the top row and to
+  the rows of an embedding's dimensions and a reduction's components;
+  image rows stay heat maps of the mean. `highlight=` marks one explained
+  row in every kind. With `kind="beeswarm"`, `color_by="value"` and
+  `X=` colour each dot by the rank of its row's value, on the new colour
+  map `lazy.plotting._interp_style.RANK`. The default, `kind="bar"`, draws
+  as before, except that a symlog axis leaves out a decade tick too close
+  to the last one, so that their labels do not overlap.
 - `Explanation.smoothing_gap`: for a gradient method on a model that ranks
   each query value among the context's values (TabPFN v3.5), each
   statistic of the smoothed model that the values attribute minus the

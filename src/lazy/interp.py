@@ -515,7 +515,7 @@ class Explanation:
         kind: str = "bar",
         **options: Any,
     ) -> plotting.ImportancePlot:
-        """Draws the importances of :meth:`importance`.
+        """Draws the importances of :meth:`importance`, or the rows themselves.
 
         The plot changes no global state, and draws its text in the
         attribution figures' own fonts.
@@ -523,19 +523,18 @@ class Explanation:
         Args:
             metric: The name of one of ``metrics``, or a list of them, one
                 panel each; ``None`` for every metric.
-            kind: The kind of plot: ``"bar"``, the bars of
-                :func:`lazy.plotting.plot_importance`.
+            kind: How each feature's attributions are drawn: ``"bar"``,
+                ``"violin"`` or ``"beeswarm"``, as
+                :func:`lazy.plotting.plot_importance` takes it.
             **options: The other arguments of that function.
 
         Returns:
             The figure, its axes, the numbers drawn and a caption.
         """
-        if kind != "bar":
-            raise ValueError(f"kind must be 'bar': {kind=}")
         # Matplotlib is slow to import, and ``import lazy`` leaves it out.
         from lazy import plotting  # noqa: PLC0415 - see above.
 
-        return plotting.plot_importance(self, metric, **options)
+        return plotting.plot_importance(self, metric, kind=kind, **options)
 
     def _chosen(self, metric: str | Sequence[str] | None) -> list[int]:
         """The positions among ``metrics`` of the metrics ``metric`` names.
