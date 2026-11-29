@@ -54,6 +54,7 @@ __all__ = [
     "Assembled",
     "Described",
     "as_columns",
+    "check_patch",
     "column_features",
     "check_expand",
     "describe",
@@ -111,6 +112,33 @@ class _Expansion:
     patch: tuple[int, ...] | int | None = None
 
 
+def check_patch(patch: Any, name: str) -> tuple[int, ...]:
+    """A patch's sizes, checked: a positive integer or a tuple of them.
+
+    Args:
+        patch: The patch as given.
+        name: Where it was given, to start the error.
+
+    Returns:
+        Its sizes, one for an integer.
+
+    Raises:
+        ValueError: If ``patch`` is neither.
+    """
+    sizes = patch if isinstance(patch, tuple) else (patch,)
+    if not sizes or not all(
+        isinstance(size, numbers.Integral)
+        and not isinstance(size, bool)
+        and int(size) >= 1
+        for size in sizes
+    ):
+        raise ValueError(
+            f"{name}: a patch must be a positive integer or a tuple of"
+            f" them: {patch=}"
+        )
+    return tuple(int(size) for size in sizes)
+
+
 def check_expand(
     expand: Mapping[str, Any] | None,
 ) -> dict[str, _Expansion]:
@@ -138,17 +166,7 @@ def check_expand(
         patch = None
         if isinstance(how, tuple) and len(how) == 2 and how[0] == "elements":
             how, patch = how
-            sizes = patch if isinstance(patch, tuple) else (patch,)
-            if not sizes or not all(
-                isinstance(size, numbers.Integral)
-                and not isinstance(size, bool)
-                and int(size) >= 1
-                for size in sizes
-            ):
-                raise ValueError(
-                    f"expand[{column!r}]: a patch must be a positive integer"
-                    f" or a tuple of them: {patch=}"
-                )
+            check_patch(patch, f"expand[{column!r}]")
         if how not in EXPANSIONS:
             raise ValueError(
                 f"expand[{column!r}] must be one of {EXPANSIONS}, or"

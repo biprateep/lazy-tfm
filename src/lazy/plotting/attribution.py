@@ -394,12 +394,20 @@ def _one_row(explanation: interp.Explanation, row: int) -> interp.Explanation:
         full_values=cut(explanation.full_values),
         base_values=cut(explanation.base_values),
         smoothing_gap=cut(explanation.smoothing_gap),
-        draws=cut(explanation.draws),
+        # Error bars are refused for one row, so its draws are not kept.
+        draws=None,
         item_values=None
         if explanation.item_values is None
         else {name: cut(one) for name, one in explanation.item_values.items()},
         columns=None if columns is None else _one_row(columns, row),
     )
+
+
+# What each method that keeps its draws draws, for the caption.
+_DRAWS = {
+    "permutation": "shuffles",
+    "shapley": "antithetic pairs of permutations",
+}
 
 
 def _check_patch(
@@ -421,17 +429,10 @@ def _check_patch(
     """
     if patch is None:
         return None
-    sizes = (patch, patch) if isinstance(patch, numbers.Integral) else patch
-    if not (
-        isinstance(sizes, tuple)
-        and len(sizes) == 2
-        and all(
-            isinstance(one, numbers.Integral)
-            and not isinstance(one, bool)
-            and one > 0
-            for one in sizes
-        )
-    ):
+    sizes = _granularity.check_patch(patch, "patch")
+    if len(sizes) == 1:
+        sizes *= 2
+    if len(sizes) != 2:
         raise ValueError(
             f"patch must be a positive integer or a pair of them: {patch=}"
         )
@@ -1183,11 +1184,7 @@ def _caption(
         )
     elif attrs["uncertainty"] == "method":
         lower, upper = (f"{100 * one:g}" for one in attrs["interval"])
-        draws = (
-            "shuffles"
-            if attrs["method"] == "permutation"
-            else "antithetic pairs of permutations"
-        )
+        draws = _DRAWS[attrs["method"]]
         caption += (
             f" Error bars: the {lower}–{upper}% normal interval of the"
             f" method's own sampling error, the rows fixed, from the"
