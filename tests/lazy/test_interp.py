@@ -1842,12 +1842,62 @@ def test_the_buildup_plot_draws_a_ridge_a_step_the_truth_and_each_change(
     )
     drawn = built.plot()
     plt.close(drawn.figure)
-    ridges, waterfall = drawn.axes
+    ridges, sidebar = drawn.axes
     truth = [line for line in ridges.lines if line.get_gid() == "truth"]
     assert len(ridges.lines) - len(truth) == len(built.steps) == 3
     assert truth[0].get_xdata()[0] == built.y
-    widths = [bar.get_width() for bar in waterfall.patches]
+    widths = [bar.get_width() for bar in sidebar.patches]
     np.testing.assert_allclose(widths, np.diff(built.scores[0]))
-    np.testing.assert_allclose(drawn.steps["change"][1:], widths)
+    np.testing.assert_allclose(drawn.steps["cde_loss_change"][1:], widths)
     assert [t.get_text() for t in ridges.get_yticklabels()] == list(built.steps)
-    assert "remaining 2 features together" in drawn.caption
+    ends = {t.get_gid(): t.get_text() for t in sidebar.texts if t.get_gid()}
+    assert ends == {
+        "base": f"base {built.scores[0, 0]:.3g}",
+        "full": f"full {built.scores[0, -1]:.3g}",
+    }
+    assert "adds the 2 remaining features together" in drawn.caption
+    assert "Features in a given order." in drawn.caption
+
+
+def test_each_buildup_metric_gets_a_sidebar_of_bars_in_its_colour(data, model):
+    X_context, y_context, X, y = data
+    metrics = ["cde_loss", "crps", "nll"]
+    built = interp.buildup(
+        model, X, y, X_context, y_context, row=2, metric=metrics
+    )
+    drawn = built.plot()
+    plt.close(drawn.figure)
+    assert len(drawn.axes) == 1 + len(metrics)
+    for metric, sidebar, scores in zip(
+        built.metrics, drawn.axes[1:], built.scores, strict=True
+    ):
+        assert sidebar.get_title(loc="left") == metric.label
+        np.testing.assert_allclose(
+            [bar.get_width() for bar in sidebar.patches], np.diff(scores)
+        )
+        assert {
+            colors.to_hex(bar.get_facecolor()) for bar in sidebar.patches
+        } == {_interp_style.METRIC_COLORS[metric.name]}
+
+
+def test_the_buildup_plot_names_the_units_the_stage_and_the_order(data, model):
+    X_context, y_context, X, y = data
+    built = interp.buildup(
+        model, X, y, X_context, y_context, row=4, metric=["cde_loss", "crps"]
+    )
+    drawn = built.plot("crps")
+    plt.close(drawn.figure)
+    (crps,) = (one for one in built.metrics if one.name == "crps")
+    assert drawn.axes[1].get_xlabel().startswith(f"change\n({crps.units})")
+    assert drawn.figure.get_suptitle() == (
+        "Density build-up at the input, by column: explained row 4"
+    )
+    assert built.order_by == "population"
+    assert "mean absolute attribution over the explained rows" in (
+        drawn.caption
+    )
+    row = dataclasses.replace(built, order_by="row", n_members=3)
+    drawn = row.plot("crps")
+    plt.close(drawn.figure)
+    assert "(ensemble of 3): explained row 4" in drawn.figure.get_suptitle()
+    assert "this row's own attributions" in drawn.caption

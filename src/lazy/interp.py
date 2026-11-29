@@ -247,6 +247,33 @@ def _metric_index(chosen: tuple[Metric, ...], metric: str | None) -> int:
     return names.index(metric)
 
 
+def _metric_positions(
+    chosen: tuple[Metric, ...], metric: str | Sequence[str] | None
+) -> list[int]:
+    """The positions among ``chosen`` of the metrics ``metric`` names.
+
+    Args:
+        chosen: The metrics of an explanation or a build-up.
+        metric: A name, a sequence of distinct names, or ``None`` for
+            every metric.
+
+    Returns:
+        Their positions, in the order given.
+
+    Raises:
+        ValueError: If a name is not one of ``chosen``, a name repeats, or
+            there is none.
+    """
+    if metric is None:
+        return list(range(len(chosen)))
+    names = [metric] if isinstance(metric, str) else list(metric)
+    if not names or len(set(names)) < len(names):
+        raise ValueError(
+            f"metric must name distinct metrics, at least one: {metric=}"
+        )
+    return [_metric_index(chosen, name) for name in names]
+
+
 @dataclasses.dataclass(frozen=True)
 class Explanation:
     """The attributions of :func:`explain`.
@@ -456,7 +483,7 @@ class Explanation:
                 with ``uncertainty="method"``, for a method with no
                 randomness of its own or fewer than two draws.
         """
-        chosen = self._chosen(metric)
+        chosen = _metric_positions(self.metrics, metric)
         _check_importance(signed, uncertainty, n_resamples, seed, interval)
         n_draws = None if self.draws is None else self.draws.shape[-1]
         if uncertainty == "method" and (n_draws or 0) < 2:
@@ -535,29 +562,6 @@ class Explanation:
         from lazy import plotting  # noqa: PLC0415 - see above.
 
         return plotting.plot_importance(self, metric, kind=kind, **options)
-
-    def _chosen(self, metric: str | Sequence[str] | None) -> list[int]:
-        """The positions among ``metrics`` of the metrics ``metric`` names.
-
-        Args:
-            metric: A name, a sequence of distinct names, or ``None`` for
-                every metric.
-
-        Returns:
-            Their positions, in the order given.
-
-        Raises:
-            ValueError: If a name is not one of ``metrics``, a name repeats,
-                or there is none.
-        """
-        if metric is None:
-            return list(range(len(self.metrics)))
-        names = [metric] if isinstance(metric, str) else list(metric)
-        if not names or len(set(names)) < len(names):
-            raise ValueError(
-                f"metric must name distinct metrics, at least one: {metric=}"
-            )
-        return [_metric_index(self.metrics, name) for name in names]
 
 
 def _jackknife_error(
@@ -1384,6 +1388,11 @@ class Buildup:
             :attr:`Explanation.levels`.
         sources: The source column of each feature of ``feature_names``,
             as :attr:`Explanation.sources`.
+        n_members: For a :class:`~lazy.models.ensemble.LazyEnsembleModel`,
+            its number of members; ``None`` for any other model.
+        order_by: How the features were ordered: ``"population"`` or
+            ``"row"``, as :func:`buildup`'s ``order`` names the rankings;
+            ``None`` for an order given as a list.
     """
 
     steps: tuple[str, ...]
@@ -1399,14 +1408,17 @@ class Buildup:
     feature_names: tuple[str, ...] = ()
     levels: tuple[str, ...] = ()
     sources: tuple[str, ...] = ()
+    n_members: int | None = None
+    order_by: str | None = None
 
     def plot(
-        self, metric: str | None = None, **options: Any
+        self, metric: str | Sequence[str] | None = None, **options: Any
     ) -> plotting.BuildupPlot:
-        """Draws the build-up as a ridgeline.
+        """Draws the build-up as a ridgeline, with a panel of changes a metric.
 
         Args:
-            metric: The name of one of ``metrics``; ``None`` for the first.
+            metric: The name of one of ``metrics``, or a list of them, one
+                panel each; ``None`` for every metric.
             **options: The other arguments of
                 :func:`lazy.plotting.plot_buildup`.
 
@@ -1554,8 +1566,8 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         "buildup",
         rows,
     )
-    ranks = isinstance(order, str) and order in _RANKINGS
-    if ranks and explanation is None:
+    order_by = order if isinstance(order, str) and order in _RANKINGS else None
+    if order_by is not None and explanation is None:
         explanation = explain(
             given,
             raw,
@@ -1605,6 +1617,10 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         names,
         levels,
         origins,
+        len(given.models)
+        if isinstance(given, ensemble.LazyEnsembleModel)
+        else None,
+        order_by,
     )
 
 

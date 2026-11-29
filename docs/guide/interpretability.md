@@ -612,15 +612,16 @@ feature and gives the model's marginal estimate, $v(\emptyset)$, and the
 last step gives $v(F)$. The change at step $k$ is
 $v(S_k) - v(S_{k-1})$, the marginal contribution of the features it adds
 given those before it. It depends on the order, so it is not an
-attribution. By default the order ranks the row's leave-one-covariate-out
-values by magnitude; `order` or `explanation` sets it. `max_features=k`
+attribution. By default the order ranks the features by their mean
+absolute leave-one-covariate-out value over the rows of `X`, as the bar plot
+ranks them; `order` or `explanation` sets it. `max_features=k`
 adds the first $k$ features alone and the rest together in one step:
 
 ```python
 built = interp.buildup(
     model, X_test, y_test, X_train, y_train, row=0, max_features=5
 )
-built.plot()  # Ridges from no features (top) to all, and each change.
+built.plot()  # Ridges from no features (top) to all; changes per metric.
 ```
 
 It costs one fit and one prediction of the row per step.
