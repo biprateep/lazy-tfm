@@ -1900,3 +1900,117 @@ def test_no_colour_bar_is_added_to_axes_the_caller_laid_out():
     explanation.plot("crps", kind="beeswarm", color_by="value", X=X, ax=ax)
     plt.close(fig)
     assert fig.axes == [ax]
+
+
+@pytest.mark.parametrize("piped", [False, True], ids=["model", "pipeline"])
+def test_a_buildup_runs_from_shapleys_base_to_the_full_score(
+    data, model, piped
+):
+    X_context, y_context, X, y = data
+    if piped:
+        model = _scaled(model).fit(X_context, y_context)
+    arguments = (model, X, y, X_context, y_context)
+    names = ["cde_loss", "crps"]
+    explanation = interp.explain(*arguments, method="shapley", metric=names)
+    built = interp.buildup(
+        *arguments, row=3, order=["zero", "signal", "noise"], metric=names
+    )
+    assert built.exact is not piped
+    assert built.steps == ("no features", "+ zero", "+ signal", "+ noise")
+    np.testing.assert_allclose(
+        built.scores[:, 0], explanation.base_values[:, 3]
+    )
+    np.testing.assert_allclose(
+        built.scores[:, -1], explanation.full_values[:, 3]
+    )
+    assert built.y == y[3]
+
+
+def test_max_features_adds_the_rest_together_in_a_last_step(data, model):
+    X_context, y_context, X, y = data
+    arguments = (model, X, y, X_context, y_context)
+    order = ["zero", "signal", "noise"]
+    built = interp.buildup(*arguments, row=0, order=order, max_features=1)
+    assert built.steps == ("no features", "+ zero", "+ 2 others")
+    assert built.features_added == ((), ("zero",), ("signal", "noise"))
+    whole = interp.buildup(*arguments, row=0, order=order)
+    np.testing.assert_allclose(built.scores[:, -1], whole.scores[:, -1])
+    partial = interp.buildup(*arguments, row=0, order=["zero", "signal"])
+    assert partial.steps[-1] == "+ noise"
+
+
+def test_the_order_defaults_to_the_rows_ranking_of_the_features(data, model):
+    X_context, y_context, X, y = data
+    arguments = (model, X, y, X_context, y_context)
+    explanation = interp.explain(*arguments, method="shapley")
+    ranked = np.argsort(-np.abs(explanation.values[0, 5]), kind="stable")
+    built = interp.buildup(*arguments, row=5, explanation=explanation)
+    expected = tuple(explanation.feature_names[i] for i in ranked)
+    assert tuple(f for (f,) in built.features_added[1:]) == expected
+    loco = interp.explain(
+        model, X.iloc[[5]], y[[5]], X_context, y_context, method="loco"
+    )
+    ranked = np.argsort(-np.abs(loco.values[0, 0]), kind="stable")
+    default = interp.buildup(*arguments, row=5)
+    expected = tuple(loco.feature_names[i] for i in ranked)
+    assert tuple(f for (f,) in default.features_added[1:]) == expected
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"order": ["signal", "signal"]}, "each once"),
+        ({"order": ["nope"]}, "each once"),
+        ({"order": ["signal"], "max_features": 0}, "max_features"),
+        ({"order": ["signal"], "row": 40}, "row"),
+        ({"groups": {"both": ["signal", "noise"]}}, "explanation must"),
+    ],
+)
+def test_a_bad_buildup_argument_is_refused_by_name(
+    data, model, options, message
+):
+    X_context, y_context, X, y = data
+    arguments = (model, X, y, X_context, y_context)
+    if "groups" in options:
+        options["explanation"] = interp.explain(*arguments, method="loco")
+    with pytest.raises(ValueError, match=message):
+        interp.buildup(*arguments, **{"row": 0, **options})
+
+
+def test_buildup_densities_integrate_to_one_as_the_grid_states(data, model):
+    X_context, y_context, X, y = data
+    grid = lazy.Grid.linear(-12.0, 12.0, 300, normalization="trapezoid")
+    built = interp.buildup(
+        model, X, y, X_context, y_context, row=1, order=["signal"], y_grid=grid
+    )
+    assert built.densities.shape == (3, grid.n_bins)
+    np.testing.assert_allclose(
+        np.trapezoid(built.densities, grid.centers, axis=1), 1.0
+    )
+
+
+def test_the_buildup_plot_draws_a_ridge_a_step_the_truth_and_each_change(
+    data, model
+):
+    X_context, y_context, X, y = data
+    built = interp.buildup(
+        model,
+        X,
+        y,
+        X_context,
+        y_context,
+        row=2,
+        order=["signal", "noise", "zero"],
+        max_features=1,
+    )
+    drawn = built.plot()
+    plt.close(drawn.figure)
+    ridges, waterfall = drawn.axes
+    truth = [line for line in ridges.lines if line.get_gid() == "truth"]
+    assert len(ridges.lines) - len(truth) == len(built.steps) == 3
+    assert truth[0].get_xdata()[0] == built.y
+    widths = [bar.get_width() for bar in waterfall.patches]
+    np.testing.assert_allclose(widths, np.diff(built.scores[0]))
+    np.testing.assert_allclose(drawn.steps["change"][1:], widths)
+    assert [t.get_text() for t in ridges.get_yticklabels()] == list(built.steps)
+    assert "remaining 2 features together" in drawn.caption

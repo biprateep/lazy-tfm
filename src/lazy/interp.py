@@ -42,6 +42,9 @@ leaving each context row out::
     )
     explanation.top(5)  # Each row's 5 most influential context rows.
 
+:func:`buildup` shows how one row's predicted distribution changes as its
+features are added one at a time, from none to all.
+
 The values of a score are of minus the score, so that a positive value
 means the feature, or the context row, improves the prediction. Explain rows
 that are not in the context: a model recognizes its context rows and
@@ -95,9 +98,11 @@ __all__ = [
     "METRICS",
     "PREDICTIONS",
     "Barrier",
+    "Buildup",
     "ContextExplanation",
     "Explanation",
     "Metric",
+    "buildup",
     "explain",
     "explain_context",
     "groups_by_encoder",
@@ -165,6 +170,10 @@ _TIED_SHARE = 0.1
 # From coalitions, shape (m, p) of bool, to every metric of every explained
 # row, shape (m, n_metrics, n_rows).
 _ValueFunction = Callable[[npt.NDArray[np.bool_]], _typing.FloatArray]
+
+# From one coalition, shape (p,) of bool, to the predicted distribution of
+# each explained row.
+_DistributionFunction = Callable[[npt.NDArray[np.bool_]], Any]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1141,23 +1150,23 @@ def _explain(  # noqa: GS030 - scikit-learn's X, y.
     context, context_targets, grid = _context(
         X_context, y_context, X, y, y_grid, given
     )
-    sources = [one.source for one in described]
-    model, X, context, described = _open_elements(
-        model, X, context, described, expansions, at
-    )
-    names, levels, feature_of, origins = _granularity.features(
-        described, expansions, groups, at
+    described, names, levels, origins, distribution_of = _removal(
+        model,
+        X,
+        named,
+        context,
+        context_targets,
+        described,
+        expansions,
+        groups,
+        at,
+        frozen,
+        rng,
+        method,
     )
     rerun, column_groups = _column_run(described, groups, names, at)
     _warn_of_fits(method, len(names), n_permutations)
-    shared = (context, context_targets, X, y, named, feature_of, grid)
-    value_function = (
-        _frozen_values(
-            model, *shared, attributed, rng, described, sources, method
-        )
-        if frozen
-        else _refit_values(model, *shared, attributed, rng)
-    )
+    value_function = _value_function(distribution_of, y, grid, attributed)
     n_features = len(names)
     if method == "loco":
         coalitions = np.vstack(
@@ -1371,6 +1380,312 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             chosen,
         )
     return ContextExplanation(method, attributed, values, chosen, full)
+
+
+@dataclasses.dataclass(frozen=True)
+class Buildup:
+    """How one row's predicted distribution builds up, from :func:`buildup`.
+
+    Attributes:
+        steps: The label of each step: ``"no features"``, then
+            ``"+ <feature>"`` for each feature added alone, then
+            ``"+ <k> others"`` for the features added together last.
+        features_added: The features each step adds, in the order of
+            ``steps``; empty for the first.
+        grid: The grid of the densities and the scores.
+        densities: The row's predicted density after each step, at the
+            grid's centres, normalized as the grid states, shape
+            (n_steps, n_bins), in inverse target units.
+        metrics: The metrics of ``scores``, as :func:`explain` takes them.
+        scores: Each metric of the row's predicted distribution after each
+            step, shape (n_metrics, n_steps), in each metric's units: minus
+            a score, so that higher is better, as :class:`Explanation`
+            gives them.
+        y: The row's true target, in target units.
+        row: The row's position in the ``X`` given.
+        exact: Whether each step refitted the whole model (``True``) or
+            only the model at the end of a pipeline, behind its fitted
+            steps (``False``).
+        stage: The stage whose columns are the features, as
+            :attr:`Explanation.stage`; ``None`` for the input.
+        feature_names: Every feature, in the order of the stage's columns.
+        levels: The granularity of each feature of ``feature_names``, as
+            :attr:`Explanation.levels`.
+        sources: The source column of each feature of ``feature_names``,
+            as :attr:`Explanation.sources`.
+    """
+
+    steps: tuple[str, ...]
+    features_added: tuple[tuple[str, ...], ...]
+    grid: grid_lib.Grid
+    densities: _typing.FloatArray
+    metrics: tuple[Metric, ...]
+    scores: _typing.FloatArray
+    y: float
+    row: int
+    exact: bool
+    stage: str | None = None
+    feature_names: tuple[str, ...] = ()
+    levels: tuple[str, ...] = ()
+    sources: tuple[str, ...] = ()
+
+    def plot(
+        self, metric: str | None = None, **options: Any
+    ) -> plotting.BuildupPlot:
+        """Draws the build-up as a ridgeline.
+
+        Args:
+            metric: The name of one of ``metrics``; ``None`` for the first.
+            **options: The other arguments of
+                :func:`lazy.plotting.plot_buildup`.
+
+        Returns:
+            The figure, its axes, the numbers drawn and a caption.
+        """
+        # Matplotlib is slow to import, and ``import lazy`` leaves it out.
+        from lazy import plotting  # noqa: PLC0415 - see above.
+
+        return plotting.plot_buildup(self, metric, **options)
+
+
+def buildup(  # noqa: GS030 - scikit-learn's X, y.
+    model: Any,
+    X: Any,
+    y: npt.ArrayLike,
+    X_context: Any,
+    y_context: npt.ArrayLike,
+    *,
+    row: int,
+    order: Sequence[str] | None = None,
+    explanation: Explanation | None = None,
+    max_features: int | None = None,
+    groups: Mapping[str, Sequence[str]] | None = None,
+    expand: Mapping[str, Any] | None = None,
+    at: str | None = None,
+    exact: bool | None = None,
+    y_grid: grid_lib.Grid | npt.ArrayLike | None = None,
+    metric: str | Sequence[str] = "cde_loss",
+    random_state: int = 0,
+) -> Buildup:
+    """How one row's predicted distribution changes as features are added.
+
+    The features are those of :func:`explain` with the same ``at``,
+    ``expand`` and ``groups``. Each step adds the next features of
+    ``order`` and predicts the row from the features added so far,
+    removing the others as :func:`explain`'s ``"shapley"`` does: a clone
+    of the model refits on the present features' columns, behind the
+    pipeline's fitted steps with ``exact=False``, and the whole rest of
+    the model refits at a stage other than the input. The first step has
+    no feature and predicts from :func:`explain`'s column of noise, drawn
+    from ``random_state`` as :func:`explain` draws it: the model's
+    estimate of the target's marginal distribution, whose scores are the
+    ``base_values`` of ``explain(method="shapley")`` for the row. The last
+    step has every feature.
+
+    A step's change in a score is the marginal contribution of its
+    features given those of the steps before it, which depends on the
+    order: it is a feature's attribution only for a method that adds the
+    features in one fixed order.
+
+    It costs one fit of the model, or of the model at the end of the
+    pipeline with ``exact=False``, and one prediction of the row per step:
+    at most ``max_features + 2`` steps, or the number of features plus
+    one. Without ``order`` or ``explanation``, the order costs
+    ``explain(method="loco")`` of the row besides: one fit per feature,
+    plus one.
+
+    Args:
+        model: A model; fitted on ``X_context`` and ``y_context`` when
+            ``exact=False`` on a pipeline.
+        X: Rows, shape (n, n_columns), as the model takes them.
+        y: Their true targets, shape (n,).
+        X_context: The context, shape (n_context, n_columns).
+        y_context: Its targets, shape (n_context,).
+        row: The position of the row to build up, in ``X``.
+        order: The features to add, first to last, each named once; the
+            features it leaves out are added together in the last step.
+            ``None`` for the order of ``explanation``.
+        explanation: An :class:`Explanation` of ``X`` by the same model,
+            with the same features, whose attributions to its first metric
+            for the row, by absolute value from the largest, give the order
+            when ``order`` is ``None``. ``None`` for the row's
+            :func:`explain` by ``"loco"``, with the same features, metrics
+            and ``exact``.
+        max_features: The number of features of the order to add one at a
+            time, a positive integer; the rest are added together in one
+            last step, labelled ``"+ <k> others"``. ``None`` for every
+            feature alone.
+        groups: As :func:`explain` takes it.
+        expand: As :func:`explain` takes it.
+        at: As :func:`explain` takes it.
+        exact: As :func:`explain` takes it for ``"shapley"``.
+        y_grid: The grid of the densities and the scores; ``None`` for the
+            fitted model's grid.
+        metric: A name of :data:`METRICS`, or a list of distinct names.
+        random_state: The seed of the column of noise of the first step.
+
+    Returns:
+        The steps' labels, densities and scores.
+
+    Raises:
+        ValueError: If ``row`` is not a position in ``X``, ``order`` names
+            an unknown feature or one twice, ``explanation`` has other
+            features, stage or rows, ``max_features`` is not positive, or
+            as :func:`explain` raises for its other arguments.
+        TypeError: If ``row`` or ``max_features`` is not an integer.
+        sklearn.exceptions.NotFittedError: If ``exact=False`` on a pipeline
+            that is not fitted.
+    """
+    attributed = _check_metric(metric)
+    _check_method("shapley", X_context, y_context)
+    if max_features is not None:
+        validation.check_scalar(
+            max_features, "max_features", numbers.Integral, min_val=1
+        )
+    expansions = _granularity.check_expand(expand)
+    at = _paths.check_stage(model, at)
+    exact = _check_exact(exact, "shapley", model, at)
+    frozen = exact is False and _steps_of(model) is not None
+    if frozen:
+        validation.check_is_fitted(model)
+    elif exact is False:
+        exact = True  # A model with no steps refits whole either way.
+    given, raw, raw_context = model, X, X_context
+    model, X, X_context, described = _stages.cut(
+        model, at, X, X_context, y_context, refit=not frozen
+    )
+    X, named = _frame(X)
+    y = _inputs.check_target(y, len(X))
+    validation.check_scalar(
+        row, "row", numbers.Integral, min_val=0, max_val=len(X) - 1
+    )
+    context, context_targets, grid = _context(
+        X_context, y_context, X, y, y_grid, given
+    )
+    rows = np.array([int(row)])
+    _, names, levels, origins, distribution_of = _removal(
+        model,
+        X,
+        named,
+        context,
+        context_targets,
+        described,
+        expansions,
+        groups,
+        at,
+        frozen,
+        np.random.default_rng(random_state),
+        "buildup",
+        rows,
+    )
+    ranked, n_rows = int(row), len(X)
+    if order is None and explanation is None:
+        explanation = explain(
+            given,
+            raw.iloc[rows]
+            if isinstance(raw, pd.DataFrame)
+            else np.asarray(raw)[rows],
+            y[rows],
+            raw_context,
+            y_context,
+            metric=metric,
+            method="loco",
+            groups=groups,
+            expand=expand,
+            y_grid=grid,
+            at=at,
+            exact=exact,
+            random_state=random_state,
+        )
+        ranked, n_rows = 0, 1
+    order = _buildup_order(order, explanation, names, at, ranked, n_rows)
+    alone = order if max_features is None else order[:max_features]
+    rest = tuple(name for name in names if name not in alone)
+    added = [(), *((name,) for name in alone), *([rest] if rest else [])]
+    steps = ["no features", *(f"+ {name}" for name in alone)]
+    if rest:
+        steps.append(
+            f"+ {rest[0]}" if len(rest) == 1 else f"+ {len(rest)} others"
+        )
+    present = np.zeros(len(names), dtype=bool)
+    densities, scores = [], []
+    for features in added:
+        present[[names.index(name) for name in features]] = True
+        distribution = distribution_of(present)
+        densities.append(distribution.on_grid(grid)[0])
+        scores.append(
+            np.stack(
+                _distribution_metrics(distribution, y[rows], grid, attributed)
+            )[:, 0]
+        )
+    return Buildup(
+        tuple(steps),
+        tuple(added),
+        grid,
+        np.stack(densities),
+        attributed,
+        np.stack(scores, axis=1),
+        float(y[row]),
+        int(row),
+        bool(exact),
+        at,
+        names,
+        levels,
+        origins,
+    )
+
+
+def _buildup_order(
+    order: Sequence[str] | None,
+    explanation: Explanation | None,
+    names: tuple[str, ...],
+    at: str | None,
+    row: int,
+    n_rows: int,
+) -> tuple[str, ...]:
+    """The order of :func:`buildup`, checked or taken from an explanation.
+
+    Args:
+        order: ``order`` as given, or ``None``.
+        explanation: The explanation that orders the features when
+            ``order`` is ``None``.
+        names: The features.
+        at: The checked stage, ``None`` for the input.
+        row: The row's position among the explanation's rows.
+        n_rows: The number of rows the explanation must have.
+
+    Returns:
+        The features to add, first to last.
+
+    Raises:
+        ValueError: If ``order`` names an unknown feature or one twice, or
+            ``explanation`` has other features, stage or number of rows.
+    """
+    if order is not None:
+        order = (order,) if isinstance(order, str) else tuple(order)
+        unknown = [name for name in order if name not in names]
+        if unknown or len(set(order)) < len(order):
+            raise ValueError(
+                f"order must name features of {list(names)}, each once:"
+                f" {order=}"
+            )
+        return order
+    explanation = typing.cast(Explanation, explanation)
+    if (
+        explanation.feature_names != names
+        or explanation.stage != at
+        or explanation.values.shape[1] != n_rows
+    ):
+        raise ValueError(
+            "explanation must explain the rows of X with the features of"
+            f" buildup, {list(names)} at {at or 'the input'}: it has"
+            f" {list(explanation.feature_names)} at"
+            f" {explanation.stage or 'the input'}, for"
+            f" {explanation.values.shape[1]} rows; pass the same at,"
+            " expand and groups"
+        )
+    ranking = np.argsort(-np.abs(explanation.values[0, row]), kind="stable")
+    return tuple(names[index] for index in ranking)
 
 
 def stages(model: Any) -> tuple[str, ...]:
@@ -2075,19 +2390,114 @@ def _distribution_metrics(
     ]
 
 
-def _refit_values(  # noqa: GS030 - scikit-learn's X, y.
+def _removal(  # noqa: GS030 - scikit-learn's X.
+    model: Any,
+    X: pd.DataFrame,
+    named: bool,
+    X_context: pd.DataFrame,
+    y_context: _typing.FloatArray,
+    described: list[_granularity.Described],
+    expansions: Mapping[str, Any],
+    groups: Mapping[str, Sequence[str]] | None,
+    at: str | None,
+    frozen: bool,
+    rng: np.random.Generator,
+    method: str,
+    rows: _typing.IntArray | None = None,
+) -> tuple[
+    list[_granularity.Described],
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+    _DistributionFunction,
+]:
+    """The features of a removal method, and their distribution function.
+
+    Args:
+        model: What predicts from the stage, as :func:`lazy._stages.cut`
+            gives it.
+        X: The rows at the stage, shape (n, n_columns).
+        named: Whether the caller named the columns; see :func:`_table`.
+        X_context: The context at the stage, shape (n_context, n_columns).
+        y_context: Its targets, shape (n_context,).
+        described: The stage's columns, described.
+        expansions: The checked ``expand``.
+        groups: ``groups`` of :func:`explain`.
+        at: The stage, or ``None`` for the input.
+        frozen: Whether a pipeline's fitted steps stay as they are.
+        rng: The source of the column of noise.
+        method: The method, for the errors.
+        rows: The positions of the rows of ``X`` to predict, shape (m,);
+            ``None`` for every row.
+
+    Returns:
+        A tuple (described, names, levels, sources, distribution_of): the
+        columns with any elements opened, described; each feature's name,
+        level and source, as :func:`lazy._granularity.features` gives them;
+        and the distribution function of a coalition of the features.
+    """
+    sources = [one.source for one in described]
+    model, X, X_context, described = _open_elements(
+        model, X, X_context, described, expansions, at
+    )
+    names, levels, feature_of, origins = _granularity.features(
+        described, expansions, groups, at
+    )
+    shared = (X_context, y_context, X, named, feature_of, rng)
+    distribution_of = (
+        _frozen_distributions(model, *shared, described, sources, method, rows)
+        if frozen
+        else _refit_distributions(model, *shared, rows)
+    )
+    return described, names, levels, origins, distribution_of
+
+
+def _value_function(
+    distribution_of: _DistributionFunction,
+    y: _typing.FloatArray,
+    grid: grid_lib.Grid,
+    attributed: tuple[Metric, ...],
+) -> _ValueFunction:
+    """The value function that scores each coalition's distributions.
+
+    Args:
+        distribution_of: The distributions of the explained rows for a
+            coalition.
+        y: Their true targets, shape (n,).
+        grid: The grid on which the scores are computed.
+        attributed: The metrics.
+
+    Returns:
+        The value function.
+    """
+
+    def values(coalitions: npt.NDArray[np.bool_]) -> _typing.FloatArray:
+        """Every metric of every row, for each coalition."""
+        return np.stack(
+            [
+                np.stack(
+                    _distribution_metrics(
+                        distribution_of(coalition), y, grid, attributed
+                    )
+                )
+                for coalition in coalitions
+            ]
+        )
+
+    return values
+
+
+def _refit_distributions(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X_context: pd.DataFrame,
     y_context: _typing.FloatArray,
     X: pd.DataFrame,
-    y: _typing.FloatArray,
     named: bool,
     feature_of: _typing.IntArray,
-    grid: grid_lib.Grid,
-    attributed: tuple[Metric, ...],
     rng: np.random.Generator,
-) -> _ValueFunction:
-    """A value function that removes absent features and refits.
+    rows: _typing.IntArray | None = None,
+) -> _DistributionFunction:
+    """A distribution function that removes absent features and refits.
 
     For a coalition, a clone of ``model`` is fitted on the context's columns
     of the features present, and predicts the same columns of ``X``. No
@@ -2101,18 +2511,20 @@ def _refit_values(  # noqa: GS030 - scikit-learn's X, y.
         X_context: The context, shape (n_context, n_columns).
         y_context: Its targets, shape (n_context,).
         X: The rows to explain, shape (n, n_columns).
-        y: Their true targets, shape (n,).
         named: Whether the caller named the columns; see :func:`_table`.
         feature_of: The index of each column's feature, shape (n_columns,).
-        grid: The grid on which the scores are computed.
-        attributed: The metrics.
-        rng: The source of the column of noise.
+        rng: The source of the column of noise, drawn for every row of
+            ``X`` whatever ``rows``.
+        rows: The positions of the rows of ``X`` to predict, shape (m,);
+            ``None`` for every row.
 
     Returns:
-        The value function.
+        The distribution function.
     """
     noise_context = pd.DataFrame({"noise": rng.standard_normal(len(X_context))})
     noise_queries = pd.DataFrame({"noise": rng.standard_normal(len(X))})
+    if rows is not None:
+        X, noise_queries = X.iloc[rows], noise_queries.iloc[rows]
     params = model.get_params()
     is_categorical = (
         _inputs.categorical_mask(
@@ -2122,52 +2534,37 @@ def _refit_values(  # noqa: GS030 - scikit-learn's X, y.
         else None
     )
 
-    def values(coalitions: npt.NDArray[np.bool_]) -> _typing.FloatArray:
-        """Every metric of every row, for each coalition."""
-        table = []
-        for coalition in coalitions:
-            clone = sklearn_base.clone(model)
-            context, queries, marked = noise_context, noise_queries, None
-            if coalition.any():
-                present = coalition[feature_of]
-                context, queries = X_context.loc[:, present], X.loc[:, present]
-                if is_categorical is not None:
-                    marked = is_categorical[present]
+    def distribution_of(coalition: npt.NDArray[np.bool_]) -> Any:
+        """The rows' distributions, for one coalition."""
+        clone = sklearn_base.clone(model)
+        context, queries, marked = noise_context, noise_queries, None
+        if coalition.any():
+            present = coalition[feature_of]
+            context, queries = X_context.loc[:, present], X.loc[:, present]
             if is_categorical is not None:
-                clone.set_params(categorical_features=marked)
-            table.append(
-                _fit_metric_values(
-                    clone,
-                    context,
-                    y_context,
-                    queries,
-                    y,
-                    True,
-                    grid,
-                    attributed,
-                )
-            )
-        return np.stack(table)
+                marked = is_categorical[present]
+        if is_categorical is not None:
+            clone.set_params(categorical_features=marked)
+        clone.fit(context, y_context)
+        return clone.predict_distribution(queries)
 
-    return values
+    return distribution_of
 
 
-def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
+def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
     model: pipeline.LazyPipeline,
     X_context: pd.DataFrame,
     y_context: _typing.FloatArray,
     X: pd.DataFrame,
-    y: _typing.FloatArray,
     named: bool,
     feature_of: _typing.IntArray,
-    grid: grid_lib.Grid,
-    attributed: tuple[Metric, ...],
     rng: np.random.Generator,
     described: list[_granularity.Described],
     sources: list[str],
     method: str,
-) -> _ValueFunction:
-    """A value function that refits only the model after the fitted steps.
+    rows: _typing.IntArray | None = None,
+) -> _DistributionFunction:
+    """A distribution function that refits only the model after the steps.
 
     The pipeline's steps stay as fitted. For a coalition, a clone of its
     model is fitted on the context's table after them, and predicts the
@@ -2177,7 +2574,7 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
     missing instead, in the context and the rows, and every reduced
     column stays: a column of items as missing items, a tabular column
     as ``NaN``. A left-out element takes its fill, as in
-    :func:`_refit_values`.
+    :func:`_refit_distributions`.
     A coalition that leaves the model no column gets one column of
     standard normal noise, and a clone's ``categorical_features`` is the
     mask of the columns kept. The steps run once per set of columns of
@@ -2191,18 +2588,20 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
             n_columns).
         y_context: Its targets, shape (n_context,).
         X: The rows to explain, shape (n, n_columns).
-        y: Their true targets, shape (n,).
         named: Whether the caller named the columns; see :func:`_table`.
         feature_of: The index of each column's feature, shape (n_columns,).
-        grid: The grid on which the scores are computed.
-        attributed: The metrics.
-        rng: The source of the column of noise.
+        rng: The source of the column of noise, drawn for every row of
+            ``X`` whatever ``rows``.
         described: Each column of ``X``, described.
         sources: The source columns, the columns of the pipeline's input.
         method: The method, for the errors.
+        rows: The positions of the rows of ``X`` to predict, shape (m,);
+            ``None`` for every row.
 
     Returns:
-        The value function.
+        The distribution function, which raises a ValueError if the model
+        refitted on the whole context predicts other means than the fitted
+        model: ``X_context`` is then not its context.
 
     Raises:
         ValueError: If a column of the steps' table comes from no source
@@ -2216,6 +2615,8 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
         pd.DataFrame({"noise": rng.standard_normal(len(table))})
         for table in (X_context, X)
     ]
+    if rows is not None:
+        X, noise[1] = X.iloc[rows], noise[1].iloc[rows]
     steps, end = _paths._flattened(model)  # noqa: SLF001 - one reading of a pipeline's steps.
     head = [
         step.fit() if isinstance(step, _granularity.Assembled) else step
@@ -2312,22 +2713,12 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
         full.mean(),
         end.predict_distribution(_table(queries_full, named_out)).mean(),
     )
-    full_metrics = np.stack(_distribution_metrics(full, y, grid, attributed))
 
-    def values(coalitions: npt.NDArray[np.bool_]) -> _typing.FloatArray:
-        """Every metric of every row, for each coalition."""
-        return np.stack(
-            [
-                full_metrics
-                if coalition.all()
-                else np.stack(
-                    _distribution_metrics(play(coalition), y, grid, attributed)
-                )
-                for coalition in coalitions
-            ]
-        )
+    def distribution_of(coalition: npt.NDArray[np.bool_]) -> Any:
+        """The rows' distributions, for one coalition."""
+        return full if coalition.all() else play(coalition)
 
-    return values
+    return distribution_of
 
 
 def _fit_metric_values(  # noqa: GS030 - scikit-learn's X, y.
