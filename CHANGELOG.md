@@ -16,19 +16,16 @@ change the API.
   shared scale, a reference row (`emphasize`, its position in `rows`)
   whose label and equal values are in bold, whose near numbers (within 5%
   of their column's interquartile range over the rows drawn) are in dark
-  ink and other values grey, and from whose target each other target's difference is
-  printed, and labelled groups of strips. A header wider than its cells
-  breaks at an underscore onto two lines.
+  ink and other values grey, and from whose target each other target's
+  difference is printed, and labelled groups of strips. A header wider
+  than its cells breaks at an underscore onto two lines.
   `lazy.plotting.plot_neighbors` (and
   `ContextExplanation.plot_neighbors`) draws through it an explained row
   and the context rows that most help and hurt its score, with their
   targets and influence; its default columns are the columns of items and
   the explained row's 4 tabular columns of largest attribution in
   `explanation=`. `plot_row` now reads an image column of file paths or
-  Pillow images, and titles the row by its label in the index of `X`. Where
-  an ensemble's members' encoders keep apart values of an image or series
-  column on one grid, it draws their sum; on different grids, or for a
-  text, it draws the item alone and says why.
+  Pillow images, and titles the row by its label in the index of `X`.
 - `ContextExplanation.modalities` holds the modality of each column of
   items that the model's encoders read, as `Explanation.modalities` does.
 - `ContextExplanation.top(sign=...)`: `"positive"` ranks only the context
@@ -47,15 +44,13 @@ change the API.
   `ContextExplanation.plot_density`): one explained row's predicted density
   and its true target, over two lanes of ticks at the targets of the context
   rows that help and hurt it, coloured and sized by influence, the 60 of
-  largest influence by default (`max_context=None` for all), over an axis
-  named after a target given as a named pandas Series.
+  largest influence by default (`max_context=None` for all).
   `ContextExplanation` gains `y_context` and `y`, which `explain_context`
   fills, and `exact`; all are `None` in an explanation pickled before.
 - `ContextExplanation.n_members`: the number of members of an ensemble,
   which `explain_context` records, `as_explanation` passes on and the
   three context plots name in their titles, as `Explanation.n_members`
-  does; and `ContextExplanation.target_name`, the name of `y` given as a
-  named pandas Series. Both are `None` in an explanation pickled before.
+  does. It is `None` in an explanation pickled before.
 - Integrated gradients of an even `n_steps` keep `Explanation.draws`: the
   two interleaved half-step Riemann sums, of the odd and of the even
   steps, at no extra pass. `importance(uncertainty="method")` and its

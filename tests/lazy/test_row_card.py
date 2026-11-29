@@ -204,41 +204,6 @@ def test_a_column_with_no_values_below_it_draws_its_item_alone():
     assert "No values below the column: poster" in drawn.caption
 
 
-def test_an_ensembles_members_values_of_one_shape_are_drawn_summed():
-    poster = _explanation().item_values["poster"]
-    first = np.random.default_rng(2).normal(size=poster.shape)
-    explanation = _explanation(
-        item_values={"a__poster": first, "b__poster": poster - first}
-    )
-    drawn = plotting.plot_row(explanation, 2, patch=1)
-    (heat,) = drawn.panels["image"].get_images()
-    np.testing.assert_allclose(heat.get_array(), poster[0, 2].sum(axis=-1))
-
-
-@pytest.mark.parametrize(
-    ("column", "shapes"), [("tagline", (6, 6)), ("views", (8, 4))]
-)
-def test_an_ensembles_members_values_on_other_grids_draw_the_item_alone(
-    column, shapes
-):
-    rng = np.random.default_rng(2)
-    item_values = {
-        f"{member}__{column}": rng.normal(size=(1, N_ROWS, size))
-        for member, size in zip("ab", shapes, strict=True)
-    }
-    drawn = plotting.plot_row(
-        _explanation(item_values=item_values), 0, X=_films()
-    )
-    kind = MODALITIES[column]
-    assert (
-        drawn.panels[kind]
-        .get_title(loc="left")
-        .endswith("members' values do not share one grid")
-    )
-    assert f"Drawn alone: {column}, whose ensemble" in drawn.caption
-    assert f"No values below the column: poster, {column}" not in drawn.caption
-
-
 def test_the_title_names_the_row_by_its_label_in_x():
     X = _films().set_axis([10, 11, 12])
     drawn = _explanation().plot_row(2, X=X)
@@ -457,7 +422,7 @@ def test_plot_rows_prints_each_value_beside_its_bar_on_one_shared_scale():
         assert y == 0.0
         assert (x > value) if value > 0 else (x < value)
         assert text.get_ha() == ("left" if value > 0 else "right")
-        assert text.get_text() == f"{value:+.2g}"
+        assert text.get_text() == f"{value:+.2g}".replace("-", "\N{MINUS SIGN}")
 
 
 def test_plot_rows_bolds_the_reference_rows_label_and_the_values_it_shares():
@@ -729,7 +694,7 @@ def test_plot_rows_writes_an_infinite_value_without_a_bar():
     )
     cells = drawn.axes[1:, 1]
     assert cells[0].get_xlim() == (-1.05, 1.05)
-    assert _texts(cells[1]) == ["-inf"]
+    assert _texts(cells[1]) == ["\N{MINUS SIGN}inf"]
     assert not cells[1].patches
     assert not cells[2].texts
 

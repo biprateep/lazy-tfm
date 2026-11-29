@@ -137,8 +137,6 @@ class _Panel:
             points, as :func:`_slots` measures them.
         lines: The pieces' positions on each line of a text panel.
         labels: The labels of a panel of bars, from the top bar down.
-        note: Why a column of items with values below it draws its item
-            alone, for its title; ``""`` for none.
     """
 
     key: str
@@ -153,7 +151,6 @@ class _Panel:
     slots: list[tuple[float, float]] = dataclasses.field(default_factory=list)
     lines: list[list[int]] = dataclasses.field(default_factory=list)
     labels: list[str] = dataclasses.field(default_factory=list)
-    note: str = ""
 
 
 @mpl.rc_context(_interp_style.RC_PARAMS)
@@ -743,23 +740,9 @@ def _fill(
         panel.item = X[source].iloc[row]
         if panel.kind == "image" and panel.item is not None:
             panel.item = _pixels(panel.item)
-    sources = attribution._sources(explanation)  # noqa: SLF001 - one reading.
-    # An ensemble keeps a member's values apart, as <member>__<column>,
-    # where its encoder reads the items otherwise than another's.
-    held = [
-        np.asarray(kept[position, row], dtype=float)
-        for key, kept in (explanation.item_values or {}).items()
-        if key == source or (key.endswith(f"__{source}") and key not in sources)
-    ]
-    # An image's pixels and a series' points are the item's own grid,
-    # which the members share where their values have one shape; a text's
-    # tokens are each tokenizer's own, so members' values never add.
-    apart = len(held) > 1 and (
-        panel.kind == "text" or len({one.shape for one in held}) > 1
-    )
-    if held and not apart:
-        # The members' values, already weighted, sum to the ensemble's.
-        values = np.sum(held, axis=0)
+    held = (explanation.item_values or {}).get(source)
+    if held is not None:
+        values = np.asarray(held[position, row], dtype=float)
         if panel.kind != "image":
             values = values.reshape(len(values), -1).sum(axis=1)
         panel.values = values
@@ -769,8 +752,6 @@ def _fill(
             for k in below
         ]
         panel.values = explanation.values[position, row, list(below)]
-    elif apart:
-        panel.note = "members' values do not share one grid"
     if panel.values is not None and not signed:
         panel.values = np.abs(panel.values)
     if (
@@ -978,14 +959,10 @@ def _draw(
     if panel.kind == "bars":
         second = _bars(ax, panel, metric, colour, signed)
     elif panel.values is None:
-        second = (
-            panel.note
-            or "no values below the column for this method; "
-            + (
-                "use a gradient method"
-                if panel.kind == "text"
-                else "expand it or use a gradient method"
-            )
+        second = "no values below the column for this method; " + (
+            "use a gradient method"
+            if panel.kind == "text"
+            else "expand it or use a gradient method"
         )
         _plain(ax, panel)
     elif panel.kind == "image":
@@ -1394,9 +1371,8 @@ def _caption(
     whole = [
         one.source
         for one in planned
-        if one.kind != "bars" and one.values is None and not one.note
+        if one.kind != "bars" and one.values is None
     ]
-    apart = [one.source for one in planned if one.note]
     if opened:
         caption += (
             f" Values below the column: {', '.join(map(str, opened))}, whose"
@@ -1407,11 +1383,6 @@ def _caption(
         caption += (
             f" No values below the column: {', '.join(map(str, whole))},"
             " which the method removes whole."
-        )
-    if apart:
-        caption += (
-            f" Drawn alone: {', '.join(map(str, apart))}, whose ensemble"
-            " members' encoders give values on different grids."
         )
     if not given:
         caption += " The inputs (X) were not given: the panels draw values."

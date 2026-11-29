@@ -530,7 +530,9 @@ def plot_importance(
             axis.collections for axis in panels
         )
     )
-    caption = _caption(frame.attrs, hidden, any(logs), kind, coloured, ticked)
+    caption = _caption(
+        frame.attrs, what, hidden, any(logs), kind, coloured, ticked
+    )
     caption += _rows_caption(
         shapes, signed, uncertainty is not None, example, cropped, kind
     )
@@ -2001,6 +2003,7 @@ def _quiet_axes(ax: mpl_axes.Axes) -> None:
 
 def _caption(
     attrs: Mapping[typing.Any, typing.Any],
+    what: str,
     hidden: tuple[int, int],
     log: bool,
     kind: str,
@@ -2011,6 +2014,9 @@ def _caption(
 
     Args:
         attrs: The ``attrs`` of the table of importances.
+        what: What a value is, as :func:`plot_importance` names it, such
+            as ``"absolute attribution"``; ``"influence"`` or ``"absolute
+            influence"`` for context rows.
         hidden: The features left out: with no effect, and beyond
             ``max_features``.
         log: Whether a panel is on a symmetric log scale.
@@ -2023,15 +2029,13 @@ def _caption(
         A caption of a few sentences.
     """
     rows = f"the {attrs['n_rows']:,} explained rows"
-    # The features of ContextExplanation.as_explanation are context rows,
-    # each fit of which leaves one out.
-    if "context row" in attrs["levels"]:
-        noun, word, fit = "context row", "influence", "fit without a row"
+    # Each fit of a context row's influence leaves one row out.
+    if what.endswith("influence"):
+        noun, fit = "context row", "fit without a row"
         influence = _INFLUENCE[attrs["method"]].format("the explained rows'")
         meaning = f" A context row's influence: {influence}."
     else:
-        noun, word, fit, meaning = "feature", "attribution", "coalition", ""
-    what = word if attrs["signed"] else f"absolute {word}"
+        noun, fit, meaning = "feature", "coalition", ""
     if kind == "violin":
         caption = (
             f"Violins: the density of each {noun}'s {what} over {rows};"
@@ -2804,7 +2808,7 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     model: typing.Any,
     X: typing.Any,
     metric: str | None = None,
-    max_context: int | None = 60,
+    max_context: int | None = interp._MAX_CONTEXT,  # noqa: SLF001 - one default.
 ) -> ContextDensityPlot:
     """Draws one explained row's density over the context rows' targets.
 
@@ -2818,10 +2822,9 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     the lower those whose influence is negative. A tick's colour is its
     influence on :data:`lazy.plotting._interp_style.DIVERGING`, centred at
     zero, blue for a positive one, and its width grows with the influence's
-    size. A context row of no influence is not drawn. The x axis is
-    labelled with the explanation's ``target_name``, or "target". The text
-    takes the fonts of the attribution figures, and the plot changes no
-    global state.
+    size. A context row of no influence is not drawn. The text takes the
+    fonts of the attribution figures, and the plot changes no global
+    state.
 
     Args:
         explanation: The attributions of
@@ -2935,9 +2938,7 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     )
     _quiet_axes(lanes)
     lanes.grid(axis="x", visible=False)
-    lanes.set_xlabel(
-        explanation.target_name or "target", color=_interp_style.INK_SECONDARY
-    )
+    lanes.set_xlabel("target", color=_interp_style.INK_SECONDARY)
     bar = figure.colorbar(
         cm.ScalarMappable(norm, cmap),
         ax=[top, lanes],

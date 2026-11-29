@@ -792,9 +792,8 @@ with $\psi_{ir} > 0$, which help its score, in the lower lane those with
 $\psi_{ir} < 0$. A tick's colour is $\psi_{ir}$ on a diverging map centred at
 zero, blue for help, and its width grows with $|\psi_{ir}|$; a row of zero
 influence is not drawn, and `max_context` keeps the most influential, 60 by
-default (`None` for all). The x axis is labelled with the target's name when
-`y` was a named pandas Series. It shows whether the rows that help sit where
-the density puts its mass.
+default (`None` for all). It shows whether the rows that help sit where the
+density puts its mass.
 
 `explanation.plot_neighbors(i, X=X_test, X_context=X_train)`
 ({func}`lazy.plotting.plot_neighbors`) shows the rows themselves: explained
@@ -803,10 +802,10 @@ and of most negative $\psi_{ir}$, as strips of
 {func}`lazy.plotting.plot_rows`. Each strip holds the row's target (a context
 row's followed by its difference from row $i$'s), its influence as a small
 bar on one scale, and one cell per column: an image as a thumbnail, a series
-as a sparkline, a text, and a tabular value, bold where it equals row $i$'s
+as a sparkline, a text, and a tabular value: bold where it equals row $i$'s,
 in dark ink where a number is within 5% of its column's interquartile range,
-over the rows drawn, of row $i$'s, and grey otherwise. A long column name wraps at an underscore
-onto two lines. The columns of items are those that
+over the rows drawn, of row $i$'s, and grey otherwise. A long column name
+wraps at an underscore onto two lines. The columns of items are those that
 `explain_context` read from the model's encoders (`explanation.modalities`).
 With `explanation=` from {func}`lazy.interp.explain` of the same rows, the
 tabular columns are row $i$'s 4 of largest $|\phi_{ij}|$.

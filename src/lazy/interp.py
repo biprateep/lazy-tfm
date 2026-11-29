@@ -173,6 +173,10 @@ _QUERY_BUDGET = 64
 # the exact attribution; with 36% to 55% (concrete), within 28%.
 _TIED_SHARE = 0.1
 
+# The most context rows that a plot of one row's density draws by default,
+# for ContextExplanation.plot_density and plotting.plot_context_density.
+_MAX_CONTEXT = 60
+
 # From coalitions, shape (m, p) of bool, to every metric of every explained
 # row, shape (m, n_metrics, n_rows).
 _ValueFunction = Callable[[npt.NDArray[np.bool_]], _typing.FloatArray]
@@ -736,9 +740,6 @@ class ContextExplanation:
             :class:`~lazy.models.ensemble.LazyEnsembleModel`, its number of
             members; ``None`` for any other model, or for an explanation
             made by hand or pickled before it was kept.
-        target_name: The name of the target, from ``y`` given as a named
-            pandas Series; ``None`` otherwise, or for an explanation made
-            by hand or pickled before it was kept.
     """
 
     method: str
@@ -751,7 +752,6 @@ class ContextExplanation:
     y: _typing.FloatArray | None = None
     modalities: Mapping[str, str] | None = None
     n_members: int | None = None
-    target_name: str | None = None
 
     def as_explanation(self) -> Explanation:
         """The attributions as an :class:`Explanation` of context rows.
@@ -849,7 +849,7 @@ class ContextExplanation:
         model: Any,
         X: Any,
         metric: str | None = None,
-        max_context: int | None = 60,
+        max_context: int | None = _MAX_CONTEXT,
     ) -> plotting.ContextDensityPlot:
         """Draws one row's density over the context rows' targets.
 
@@ -1589,8 +1589,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             clones of it and leaves it as it is.
         X: The rows to explain, shape (n_rows, n_columns), in any form the
             models take. They should not be rows of the context.
-        y: Their finite true targets, shape (n_rows,); the name of a named
-            pandas Series is kept as ``target_name``.
+        y: Their finite true targets, shape (n_rows,).
         X_context: The context, shape (n_context, n_columns), with the
             columns of ``X``.
         y_context: Its finite targets, shape (n_context,).
@@ -1657,13 +1656,11 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     X, named = _frame(X)
     if X.empty:
         raise ValueError("X has no rows to explain")
-    target_name = (
-        str(y.name) if isinstance(y, pd.Series) and y.name is not None else None
-    )
     y = _inputs.check_target(y, len(X))
     context, context_targets, grid = _context(
         X_context, y_context, X, y, y_grid
     )
+    # Read before the frozen path replaces the model by its last step.
     modalities = _modalities_of(model)
     n_members = _n_members(model)
     if method == "gradient":
@@ -1714,7 +1711,6 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         y=y,
         modalities=modalities,
         n_members=n_members,
-        target_name=target_name,
     )
 
 

@@ -264,16 +264,21 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
         if kinds[name] == "image"
     }
 
-    shown_targets: list[str] = []
-    if target is not None:
-        shown_targets = [_number(one) for one in target]
-        if emphasize is not None and not math.isnan(target[emphasize]):
-            shown_targets = [
-                text
-                if k == emphasize or not text
-                else f"{text} ({_signed(target[k] - target[emphasize])})"
-                for k, text in enumerate(shown_targets)
-            ]
+    differenced = (
+        target is not None
+        and emphasize is not None
+        and not math.isnan(target[emphasize])
+    )
+    shown_targets = (
+        []
+        if target is None
+        else [
+            f"{_number(one)} ({_signed(one - target[emphasize])})"
+            if differenced and k != emphasize and not math.isnan(one)
+            else _number(one)
+            for k, one in enumerate(target)
+        ]
+    )
 
     # In bold, as the headers, the reference row and its matches are.
     small, tiny = _ruler("small", "bold"), _ruler("x-small")
@@ -329,7 +334,9 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
         hspace=_GAP,
     )
     colour = color or _interp_style.METRIC_COLORS["cde_loss"]
-    near = {} if emphasize is None else _tolerances(frame, shown, kinds)
+    if emphasize is not None:
+        reference = frame.iloc[emphasize]
+        near = _near(frame, shown, kinds, emphasize)
     finite = np.array([]) if value is None else value[np.isfinite(value)]
     reach = float(np.abs(finite).max(initial=0.0)) or 1.0
     axes = np.empty((1 + n, len(widths)), dtype=object)
@@ -344,14 +351,16 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
             one.set_axis_off()
         if kind == "header":
             for one, head in zip(drawn, heads, strict=True):
-                _write(one, head, "small", _interp_style.INK_SECONDARY, "bold")
+                _write(one, head, "small", _interp_style.INK_SECONDARY, True)
             axes[0] = drawn
             continue
         strip += 1
         axes[strip] = drawn
         cell = iter(drawn)
-        weight = "bold" if key == emphasize else "normal"
-        _write(next(cell), names[key], "small", _interp_style.INK, weight)
+        reference_row = key == emphasize
+        _write(
+            next(cell), names[key], "small", _interp_style.INK, reference_row
+        )
         if target is not None:
             _write(next(cell), shown_targets[key], "small", _interp_style.INK)
         if value is not None:
@@ -368,19 +377,13 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
                 text = "\n".join(lines[name][key])
                 _write(one, text, "x-small", _interp_style.INK)
             elif kinds[name] == "tabular":
-                # Ink, not a weight between regular and bold, marks a
-                # near number: matplotlib warns of a weight that a family
-                # of the list lacks, as DejaVu Sans lacks semibold.
-                ink, weight = _interp_style.INK, "normal"
+                ink, bold = _interp_style.INK, False
                 if emphasize is not None:
-                    reference = frame[name].iloc[emphasize]
-                    if _same(item, reference):
-                        weight = "bold"
-                    elif name not in near or not _near(
-                        item, reference, near[name]
-                    ):
+                    if _same(item, reference[name]):
+                        bold = True
+                    elif not near[name][key]:
                         ink = _interp_style.INK_SECONDARY
-                _write(one, cells[name][key], "small", ink, weight)
+                _write(one, cells[name][key], "small", ink, bold)
 
     table = pd.DataFrame(
         {"row": [positions[k] for k in order]},
@@ -397,7 +400,7 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
     caption = _caption(
         None if value is None else value_label,
         emphasize is not None,
-        target is not None,
+        differenced,
         max_text,
     )
     return RowsPlot(figure, axes, rules, table, caption)
@@ -558,56 +561,49 @@ def _same(value: typing.Any, reference: typing.Any) -> bool:
         return False
 
 
-def _tolerances(
-    frame: pd.DataFrame, shown: Sequence[str], kinds: Mapping[str, str]
-) -> dict[str, float]:
-    """How near a number must be to the reference row's to be in ink.
+def _near(
+    frame: pd.DataFrame,
+    shown: Sequence[str],
+    kinds: Mapping[str, str],
+    emphasize: int,
+) -> dict[str, npt.NDArray[np.bool_]]:
+    """Which numbers are near the reference row's, by tabular column.
 
     Args:
         frame: The rows drawn, with the columns drawn.
         shown: The columns drawn.
         kinds: The modality of each column drawn, or ``"tabular"``.
+        emphasize: The reference row's position in ``frame``.
 
     Returns:
-        ``{column: 5% of its interquartile range over the rows drawn}``,
-        for each numeric tabular column drawn that is not boolean.
+        ``{column: whether each row's number is within _NEAR (5%) of the
+        column's interquartile range over the rows drawn of the reference
+        row's}``, shape (len(frame),) each, for each tabular column drawn;
+        all ``False`` for a column that is not numeric, or is boolean, and
+        where either number is missing.
     """
-    numeric = [
-        name
-        for name in shown
-        if kinds[name] == "tabular"
-        and pd.api.types.is_numeric_dtype(frame[name])
-        and not pd.api.types.is_bool_dtype(frame[name])
-    ]
-    spread = frame[numeric].quantile([0.25, 0.75])
-    return {
-        name: _NEAR * float(spread[name].iloc[1] - spread[name].iloc[0])
-        for name in numeric
-    }
-
-
-def _near(value: typing.Any, reference: typing.Any, tolerance: float) -> bool:
-    """Whether a number is within a tolerance of the reference row's.
-
-    Args:
-        value: The number.
-        reference: The reference row's.
-        tolerance: The largest distance, in the column's units.
-
-    Returns:
-        Whether neither is missing and they are at most ``tolerance``
-        apart.
-    """
-    if _is_missing(value) or _is_missing(reference):
-        return False
-    return bool(abs(float(value) - float(reference)) <= tolerance)
+    near: dict[str, npt.NDArray[np.bool_]] = {}
+    for name in shown:
+        if kinds[name] != "tabular":
+            continue
+        column = frame[name]
+        if pd.api.types.is_numeric_dtype(
+            column
+        ) and not pd.api.types.is_bool_dtype(column):
+            spread = column.quantile([0.25, 0.75])
+            tolerance = _NEAR * float(spread.iloc[1] - spread.iloc[0])
+            numbers = column.to_numpy(dtype=float, na_value=np.nan)
+            near[name] = np.abs(numbers - numbers[emphasize]) <= tolerance
+        else:
+            near[name] = np.zeros(len(column), dtype=bool)
+    return near
 
 
 def _signed(value: float) -> str:
-    """A difference as text: 2 significant figures, a sign, a true minus.
+    """A signed number as text: 2 significant figures, a sign, a true minus.
 
     Args:
-        value: The difference.
+        value: The number.
 
     Returns:
         The text, such as ``"+0.27"`` or ``"\N{MINUS SIGN}0.27"``.
@@ -790,7 +786,7 @@ def _wrapped(text: str, width: float, ruler: _Ruler) -> list[str]:
 
 
 def _write(
-    ax: mpl_axes.Axes, text: str, size: str, ink: str, weight: str = "normal"
+    ax: mpl_axes.Axes, text: str, size: str, ink: str, bold: bool = False
 ) -> None:
     """Writes a cell's text at its left, centred vertically.
 
@@ -799,7 +795,7 @@ def _write(
         text: The text.
         size: Its font size.
         ink: Its colour.
-        weight: Its font weight.
+        bold: Whether it is bold.
     """
     ax.text(
         0.0,
@@ -809,7 +805,7 @@ def _write(
         ha="left",
         fontsize=size,
         color=ink,
-        fontweight=weight,
+        fontweight="bold" if bold else "normal",
         linespacing=1.25,
         parse_math=False,
         transform=ax.transAxes,
@@ -829,7 +825,7 @@ def _value(ax: mpl_axes.Axes, value: float, reach: float, colour: str) -> None:
     if math.isnan(value):
         return
     if math.isinf(value):
-        _write(ax, f"{value:+}", "x-small", _interp_style.INK)
+        _write(ax, _signed(value), "x-small", _interp_style.INK)
         return
     ax.set_axis_on()
     row_lib._split_bars(  # noqa: SLF001 - one look for signed bars.
@@ -850,7 +846,7 @@ def _value(ax: mpl_axes.Axes, value: float, reach: float, colour: str) -> None:
     ax.text(
         value + (gap if value >= 0 else -gap),
         0.0,
-        f"{value:+.2g}",
+        _signed(value),
         ha="left" if value >= 0 else "right",
         va="center",
         fontsize="x-small",
@@ -902,7 +898,7 @@ def _rule(ax: mpl_axes.Axes, group: str) -> mpl_axes.Axes:
 def _caption(
     value_label: str | None,
     emphasized: bool,
-    targeted: bool,
+    differenced: bool,
     max_text: int | None,
 ) -> str:
     """What the cells of :func:`plot_rows` are.
@@ -910,7 +906,8 @@ def _caption(
     Args:
         value_label: The header of the values' cell; ``None`` for no cell.
         emphasized: Whether ``emphasize`` was given.
-        targeted: Whether ``targets`` was given.
+        differenced: Whether each other row's target is followed by its
+            difference from the reference row's.
         max_text: ``max_text`` of :func:`plot_rows`.
 
     Returns:
@@ -933,11 +930,11 @@ def _caption(
     if emphasized:
         caption += (
             " Bold: the reference row's label, and each tabular value equal"
-            " to the reference row's; in dark ink, a number within 5% of its"
-            " column's interquartile range over the rows drawn of the"
-            " reference row's; in grey, any other value."
+            f" to the reference row's; in dark ink, a number within"
+            f" {_NEAR:.0%} of its column's interquartile range over the rows"
+            " drawn of the reference row's; in grey, any other value."
         )
-    if emphasized and targeted:
+    if differenced:
         caption += (
             " Target: each other row's, with its difference from the"
             " reference row's in parentheses."
