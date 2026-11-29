@@ -828,7 +828,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
         return _pretrained.load_quietly(network, path).to(device)
 
     def fit(self, X: Any, y: Any = None) -> Pretrained:  # noqa: GS030 - scikit-learn's X, y.
-        """Checks ``framing``, then what :class:`PretrainedEncoder` checks.
+        """Checks ``framing``, then what the pretrained base class checks.
 
         Args:
             X: One column of images; see the class docstring.
