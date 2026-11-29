@@ -913,10 +913,7 @@ def _heat(
         bar.solids.set_alpha(1.0)
     bar.set_ticks([-top, 0.0, top] if signed else [0.0, top])
     bar.ax.xaxis.set_major_formatter(ticker.FormatStrFormatter("%.2g"))
-    bar.outline.set_visible(False)
-    bar.ax.tick_params(
-        labelsize="x-small", length=2, labelcolor=_interp_style.INK_SECONDARY
-    )
+    _quiet_colorbar(bar, "x-small")
     edges = (pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1])
     return bool(pixels.any()) and any(not edge.any() for edge in edges)
 
@@ -2114,6 +2111,14 @@ def _per_row(
     return values if signed else np.abs(values)
 
 
+def _quiet_colorbar(bar: typing.Any, size: str) -> None:
+    """Hides a colour bar's frame and greys its small ticks."""
+    bar.outline.set_visible(False)
+    bar.ax.tick_params(
+        labelsize=size, length=2, labelcolor=_interp_style.INK_SECONDARY
+    )
+
+
 def _rank_bar(axes: Sequence[mpl_axes.Axes]) -> None:
     """Adds the colour bar of the ranks of values beside the top row.
 
@@ -2125,10 +2130,7 @@ def _rank_bar(axes: Sequence[mpl_axes.Axes]) -> None:
         mappable, ax=list(axes), location="right", shrink=0.6, aspect=25
     )
     bar.set_ticks([0.0, 1.0], labels=["low", "high"])
-    bar.outline.set_visible(False)
-    bar.ax.tick_params(
-        labelsize="small", length=2, labelcolor=_interp_style.INK_SECONDARY
-    )
+    _quiet_colorbar(bar, "small")
     bar.set_label(
         "rank within the explained rows",
         color=_interp_style.INK_SECONDARY,
