@@ -1753,7 +1753,9 @@ def test_a_buildup_runs_from_shapleys_base_to_the_full_score(
     assert built.y == y[3]
 
 
-def test_max_features_adds_the_rest_together_in_a_last_step(data, model):
+def test_max_features_adds_the_rest_of_a_listed_order_in_one_last_step(
+    data, model
+):
     X_context, y_context, X, y = data
     arguments = (model, X, y, X_context, y_context)
     order = ["zero", "signal", "noise"]
@@ -1764,6 +1766,39 @@ def test_max_features_adds_the_rest_together_in_a_last_step(data, model):
     np.testing.assert_allclose(built.scores[:, -1], whole.scores[:, -1])
     partial = interp.buildup(*arguments, row=0, order=["zero", "signal"])
     assert partial.steps[-1] == "+ noise"
+
+
+def test_max_features_splits_a_ranked_rest_by_the_sign_of_the_rows_values(
+    data, model
+):
+    X_context, y_context, X, y = data
+    arguments = (model, X, y, X_context, y_context)
+    explanation = interp.explain(*arguments, method="shapley")
+    # The row's values, set by hand: signal ranks first, noise helps the
+    # row and zero hurts it.
+    values = explanation.values.copy()
+    for name, value in (("signal", 3.0), ("noise", 0.5), ("zero", -0.1)):
+        values[0, 0, explanation.feature_names.index(name)] = value
+    ranked = dataclasses.replace(explanation, values=values)
+    built = interp.buildup(
+        *arguments, row=0, order="row", explanation=ranked, max_features=1
+    )
+    assert built.steps == (
+        "no features",
+        "+ signal",
+        "+ 1 helping",
+        "+ 1 hurting",
+    )
+    assert built.features_added[2:] == (("noise",), ("zero",))
+    np.testing.assert_allclose(
+        built.scores[:, -1], explanation.full_values[:, 0]
+    )
+    drawn = built.plot()
+    plt.close(drawn.figure)
+    assert (
+        "The last steps add the smaller features that help this row, then"
+        " those that hurt it, together." in drawn.caption
+    )
 
 
 def test_the_order_defaults_to_the_population_ranking_and_can_be_the_rows(

@@ -615,7 +615,11 @@ given those before it. It depends on the order, so it is not an
 attribution. By default the order ranks the features by their mean
 absolute leave-one-covariate-out value over the rows of `X`, as the bar plot
 ranks them; `order` or `explanation` sets it. `max_features=k`
-adds the first $k$ features alone and the rest together in one step:
+adds the first $k$ features alone and the rest in at most two steps: first
+those whose attribution for the row in the ranking explanation is positive
+(`"+ n helping"`), then the others (`"+ m hurting"`). An order given as a
+list has no attribution to split by, so its rest is one step
+(`"+ n others"`):
 
 ```python
 built = interp.buildup(
