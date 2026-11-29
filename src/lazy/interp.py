@@ -1148,9 +1148,7 @@ def groups_by_modality(model: Any, X: Any) -> dict[str, list[str]]:  # noqa: GS0
         their first column, each holding at least one column.
     """
     while isinstance(model, ensemble.LazyEnsembleModel):
-        model = ensemble._as_estimator(  # noqa: SLF001 - the members as fit makes them.
-            ensemble._named_items(model.models)[0][1]  # noqa: SLF001 - as above.
-        )
+        model = _paths._members(model)[0][1]  # noqa: SLF001 - the members as fit makes them.
     modality_of = {}
     if isinstance(model, pipeline.LazyPipeline):
         for _, step in _paths._flattened(model)[0]:  # noqa: SLF001 - one reading of a pipeline's steps.
@@ -1218,14 +1216,11 @@ def _open_elements(  # noqa: GS030 - scikit-learn's X.
         features, feature_of = _granularity.element_features(
             one.source, shape, expansion.patch
         )
-        names = [
-            f"{column}[{', '.join(map(str, index))}]"
-            for index in np.ndindex(*shape)
-        ]
-        flat = [
-            np.stack([np.asarray(item, np.float64).ravel() for item in table])
-            for table in (X[column], tables[-1][column])
-        ]
+        names, _ = _granularity.element_features(str(column), shape, None)
+        flat = [_flattened(X[column])]
+        flat.append(
+            flat[0] if X_context is None else _flattened(X_context[column])
+        )
         steps.append(
             _granularity.Assembled(
                 column,
@@ -1235,9 +1230,9 @@ def _open_elements(  # noqa: GS030 - scikit-learn's X.
                 list(X.columns[:position]),
             )
         )
-        X = _spread(X, position, names, flat[0])
+        X = _stages.spread(X, position, names, flat[0])
         if X_context is not None:
-            X_context = _spread(X_context, position, names, flat[1])
+            X_context = _stages.spread(X_context, position, names, flat[1])
         described[position : position + 1] = [
             _granularity.Described(features[k], one.source, "elements")
             for k in feature_of
@@ -1256,28 +1251,9 @@ def _open_elements(  # noqa: GS030 - scikit-learn's X.
     )
 
 
-def _spread(
-    table: pd.DataFrame,
-    position: int,
-    names: Sequence[str],
-    flat: _typing.FloatArray,
-) -> pd.DataFrame:
-    """A table with one column replaced by its elements' columns.
-
-    Args:
-        table: The table.
-        position: The column's position.
-        names: The elements' columns' names.
-        flat: The elements of each row, shape (n_rows, len(names)).
-
-    Returns:
-        The table, the elements' columns where the column was.
-    """
-    elements = pd.DataFrame(flat, index=table.index, columns=list(names))
-    return pd.concat(
-        [table.iloc[:, :position], elements, table.iloc[:, position + 1 :]],
-        axis=1,
-    )
+def _flattened(items: pd.Series) -> _typing.FloatArray:
+    """Each item's elements in C order, shape (n_items, n_elements)."""
+    return np.stack([np.asarray(item, np.float64).ravel() for item in items])
 
 
 def _warn_of_fits(
@@ -1475,7 +1451,7 @@ def _frame(features: Any) -> tuple[pd.DataFrame, bool]:
     """
     frame, named = _inputs.to_frame(features)
     if not named:
-        frame.columns = [f"x{i}" for i in range(frame.shape[1])]
+        frame.columns = _inputs._default_names(frame.shape[1])  # noqa: SLF001 - the shared placeholder names.
     return frame, named
 
 

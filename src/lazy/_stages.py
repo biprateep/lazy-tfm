@@ -100,7 +100,8 @@ def cut(  # noqa: GS030 - scikit-learn's X, y.
     steps, end = _paths._flattened(model)  # noqa: SLF001 - one reading of a pipeline's steps.
     last = (model.steps[-1][0], end)
     if at is None:
-        if not (refit and any(_items(step) for _, step in steps)):
+        opens = any(_paths._opens(step) for _, step in steps)  # noqa: SLF001 - one test of a step of items.
+        if not (refit and opens):
             return model, X, X_context, described
         return _piped([*steps, last], refit), X, X_context, described
     if not refit:
@@ -307,7 +308,12 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 position,
                 column,
                 pd.Series(
-                    [None if np.isnan(row).any() else row for row in values],
+                    [
+                        None if missing else row
+                        for row, missing in zip(
+                            values, np.isnan(values).any(axis=1), strict=True
+                        )
+                    ],
                     index=X.index,
                     dtype=object,
                 ),
@@ -326,9 +332,7 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             )
         if kept.shape[1]:
             return kept
-        return pd.DataFrame(
-            {"noise": self._rng.standard_normal(len(frame))}, index=frame.index
-        )
+        return _noise(self._rng, frame.index)
 
 
 class _Embedding(_base.BaseEncoder):
@@ -413,9 +417,7 @@ class _Selected(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         validation.check_is_fitted(self, "rng_")
         own = [name for name in X.columns if str(name).startswith(self.prefix)]
         if not own:
-            return pd.DataFrame(
-                {"noise": self.rng_.standard_normal(len(X))}, index=X.index
-            )
+            return _noise(self.rng_, X.index)
         return X[own].set_axis(
             [str(name)[len(self.prefix) :] for name in own], axis=1
         )
@@ -572,17 +574,14 @@ def _piped(steps: list[tuple[str, Any]], refit: bool) -> pipeline.LazyPipeline:
         [
             (
                 name.replace("__", "-"),
-                Embedded(_seeded(step)) if refit and _items(step) else step,
+                Embedded(_seeded(step))
+                if refit and _paths._opens(step)  # noqa: SLF001 - as above.
+                else step,
             )
             for name, step in steps
         ]
     )
     return sklearn_base.clone(piped) if refit else piped
-
-
-def _items(step: Any) -> bool:
-    """Whether a step is a ``Tabularizer``, which reads columns of items."""
-    return isinstance(step, tabularizer_lib.Tabularizer)
 
 
 def _seeded(
@@ -640,17 +639,7 @@ def _embedding(
         block = tab.encoders_[column].transform(
             tab._augmented(column, frame.iloc[:, position])  # noqa: SLF001 - as above.
         )
-        embedding = pd.DataFrame(
-            block, index=frame.index, columns=_names(tab, column)
-        )
-        frame = pd.concat(
-            [
-                frame.iloc[:, :position],
-                embedding,
-                frame.iloc[:, position + 1 :],
-            ],
-            axis=1,
-        )
+        frame = spread(frame, position, _names(tab, column), block)
     return frame
 
 
@@ -689,6 +678,35 @@ def _joined(names: list[str], tables: list[Any]) -> pd.DataFrame:
     for name, table in zip(names, tables, strict=True):
         frame, named = _inputs.to_frame(table)
         if not named:
-            frame.columns = [f"x{i}" for i in range(frame.shape[1])]
+            frame.columns = _inputs._default_names(frame.shape[1])  # noqa: SLF001 - the shared placeholder names.
         frames.append(frame.add_prefix(f"{name}__"))
     return pd.concat(frames, axis=1)
+
+
+def _noise(rng: np.random.Generator, index: pd.Index) -> pd.DataFrame:
+    """A column of standard normal noise, which stands in for no columns."""
+    return pd.DataFrame({"noise": rng.standard_normal(len(index))}, index=index)
+
+
+def spread(
+    table: pd.DataFrame,
+    position: int,
+    names: Sequence[str],
+    block: _typing.FloatArray,
+) -> pd.DataFrame:
+    """A table with one column replaced by a block of columns.
+
+    Args:
+        table: The table.
+        position: The column's position.
+        names: The block's columns' names.
+        block: The block's values, shape (n_rows, len(names)).
+
+    Returns:
+        The table, the block's columns where the column was.
+    """
+    columns = pd.DataFrame(block, index=table.index, columns=list(names))
+    return pd.concat(
+        [table.iloc[:, :position], columns, table.iloc[:, position + 1 :]],
+        axis=1,
+    )

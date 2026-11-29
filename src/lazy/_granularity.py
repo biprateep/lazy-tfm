@@ -222,6 +222,17 @@ def _sources(
     return {} if described is None else {one.name: one for one in described}
 
 
+def _owner(tab: tabularizer_lib.Tabularizer, name: str) -> str | None:
+    """The column of items whose ``<column>__`` prefixes ``name``, if any.
+
+    The longest such column wins, so that ``a__b`` is not read as ``a``'s.
+    """
+    columns = sorted((str(column) for column in tab.encoders_), key=len)
+    return next(
+        (c for c in reversed(columns) if name.startswith(f"{c}__")), None
+    )
+
+
 def _through_tabularizer(
     tab: tabularizer_lib.Tabularizer,
     described: list[Described] | None,
@@ -246,7 +257,6 @@ def _through_tabularizer(
     """
     by_name = _sources(described)
     kind = "mixed" if tab._settings() is not None else "components"  # noqa: SLF001 - the Tabularizer's own reading.
-    items = sorted((str(column) for column in tab.encoders_), key=len)
     found = []
     for name in names:
         if name.startswith("remainder__"):
@@ -256,9 +266,7 @@ def _through_tabularizer(
                 Described(name, known.source if known else kept, "column")
             )
             continue
-        owner = next(
-            (c for c in reversed(items) if name.startswith(f"{c}__")), None
-        )
+        owner = _owner(tab, name)
         if owner is None:
             # A module's columns, which read every embedding.
             found.append(Described(name, "embedding", "mixed"))
@@ -287,12 +295,9 @@ def inside_tabularizer(
         A tuple (sources, kinds), one per name.
     """
     by_name = _sources(described)
-    columns = sorted((str(column) for column in tab.encoders_), key=len)
     sources, kinds = [], []
     for name in names:
-        owner = next(
-            (c for c in reversed(columns) if name.startswith(f"{c}__")), None
-        )
+        owner = _owner(tab, name)
         if items or owner is None:
             known = by_name.get(name)
             sources.append(known.source if known else name)
@@ -594,11 +599,11 @@ class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             The table, the items where the elements were.
         """
         validation.check_is_fitted(self, "n_elements_")
-        present = [name for name in self.names if name in X.columns]
+        kept = pd.Index(self.names).isin(X.columns)
+        present = [n for n, k in zip(self.names, kept, strict=True) if k]
         values = np.tile(np.asarray(self.fill, dtype=np.float64), (len(X), 1))
         if present:
-            positions = [list(self.names).index(name) for name in present]
-            values[:, positions] = X[present].to_numpy(dtype=np.float64)
+            values[:, kept] = X[present].to_numpy(dtype=np.float64)
         frame = X.drop(columns=present)
         frame.insert(
             sum(name in frame.columns for name in self.before),
@@ -617,7 +622,8 @@ def structure(obj: Any) -> Any:
 
     An estimator is its class and its parameters, each likewise, without
     those that only run it or seed it (``random_state``, ``batch_size``,
-    ``cache``, ``device``, ``progress`` and ``n_jobs``).
+    ``cache``, ``device``, ``progress`` and ``n_jobs``, and an encoder's
+    ``_UNKEYED`` parameters).
 
     Args:
         obj: An estimator, or a parameter's value.
@@ -627,12 +633,13 @@ def structure(obj: Any) -> Any:
     """
     if hasattr(obj, "get_params") and not isinstance(obj, type):
         params = obj.get_params(deep=False)
+        skipped = _UNSTRUCTURED.union(getattr(obj, "_UNKEYED", ()))
         return (
             type(obj),
             {
                 key: structure(value)
                 for key, value in sorted(params.items())
-                if key not in _UNSTRUCTURED
+                if key not in skipped
             },
         )
     if isinstance(obj, Mapping):

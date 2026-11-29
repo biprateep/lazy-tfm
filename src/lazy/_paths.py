@@ -528,7 +528,7 @@ def _columns(table: Any) -> list[str]:
     """A table's column names as the leaves name them, ``x0`` onwards."""
     frame, named = _inputs.to_frame(table)
     if not named:
-        return [f"x{i}" for i in range(frame.shape[1])]
+        return _inputs._default_names(frame.shape[1])  # noqa: SLF001 - the shared placeholder names.
     return [str(column) for column in frame.columns]
 
 
