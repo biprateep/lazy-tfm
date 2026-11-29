@@ -17,6 +17,7 @@ from sklearn import base as sklearn_base
 from sklearn import decomposition
 from sklearn import dummy
 from sklearn import exceptions
+from sklearn import impute
 from sklearn import preprocessing
 import standins
 
@@ -405,6 +406,40 @@ def test_plot_takes_the_order_as_an_index():
 def test_a_metric_that_is_not_names_is_refused(metric):
     with pytest.raises(ValueError, match="metric must"):
         interp._check_metric(metric)
+
+
+def test_a_plot_of_zeros_draws_empty_panels():
+    explanation = _explanation()
+    zeros = dataclasses.replace(
+        explanation, values=np.zeros_like(explanation.values)
+    )
+    drawn = zeros.plot()
+    plt.close(drawn.figure)
+    assert _labels(drawn.axes[0]) == []
+
+
+def test_a_plot_fits_a_subfigure_and_keeps_given_axes_labelled():
+    figure = plt.figure()
+    drawn = _explanation().plot(fig=figure.subfigures(1, 2)[0])
+    assert len(drawn.axes) == 2
+    _, stacked = plt.subplots(2, 1)
+    given = _explanation().plot(ax=list(stacked))
+    plt.close("all")
+    assert _labels(given.axes[1]) == ["c", "b", "a"]
+    assert all(label.get_visible() for label in given.axes[1].get_yticklabels())
+
+
+def test_a_hand_made_explanation_without_sources_opens_no_row():
+    top = _explanation()
+    finer = dataclasses.replace(
+        top,
+        feature_names=("a[0]", "a[1]", "c"),
+        levels=("element", "element", "column"),
+        columns=top,
+    )
+    drawn = finer.plot()
+    plt.close(drawn.figure)
+    assert drawn.rows == {}
 
 
 def test_each_metric_keeps_one_colour_whatever_else_is_drawn():
@@ -1285,7 +1320,9 @@ def test_a_model_without_steps_refits_whole_and_says_so(data, model):
     assert interp.explain(model.fit(X_context, y_context), X, y).exact is None
 
 
-def test_frozen_steps_need_the_context_the_pipeline_was_fitted_on(data, model):
+def test_frozen_steps_need_the_context_the_pipeline_was_fitted_on(
+    data, model, monkeypatch
+):
     X_context, y_context, X, y = data
     # An unfitted pipeline refits whole, as before frozen steps.
     unfitted = interp.explain(
@@ -1295,8 +1332,17 @@ def test_frozen_steps_need_the_context_the_pipeline_was_fitted_on(data, model):
     with pytest.raises(ValueError, match="a pipeline that is not fitted"):
         interp.explain(_scaled(model), X, y, X_context, y_context, exact=False)
     pipe = _scaled(model).fit(X_context, y_context)
+    scored = []
+    score = interp._distribution_metrics
+    monkeypatch.setattr(
+        interp,
+        "_distribution_metrics",
+        lambda *args: scored.append(1) or score(*args),
+    )
     with pytest.raises(ValueError, match="the context the model was fitted"):
-        interp.explain(pipe, X, y, X_context, y_context + 5.0, method="loco")
+        interp.explain(pipe, X, y, X_context, y_context + 5.0, method="shapley")
+    # The whole coalition is checked first, before any is scored.
+    assert not scored
 
 
 def test_exact_false_is_refused_where_only_the_whole_model_refits(data, model):
@@ -1332,6 +1378,7 @@ def test_exact_false_is_refused_where_only_the_whole_model_refits(data, model):
     [
         decomposition.PCA(2),
         preprocessing.Normalizer(),
+        impute.SimpleImputer(add_indicator=True),
         preprocessing.OneHotEncoder(
             sparse_output=False, handle_unknown="ignore"
         ),

@@ -366,6 +366,29 @@ def test_an_example_row_draws_its_own_attributions_over_its_own_item(films):
         explanation.plot(items={"poster": [np.ones((3, 3, 1))]}, example=0)
     with pytest.raises(ValueError, match="example must be a row"):
         explanation.plot(items={"poster": posters}, example=len(posters))
+    # Items are read by position, as the explained rows are numbered.
+    shuffled = pd.Series(posters, index=range(100, 100 + len(posters)))
+    by_position = explanation.plot(items={"poster": shuffled}, example=1)
+    plt.close(by_position.figure)
+    np.testing.assert_allclose(
+        by_position.rows["poster"][0].images[0].get_array(),
+        posters[1][..., 0],
+    )
+    with pytest.raises(ValueError, match="example must be a row"):
+        explanation.plot(items={"poster": posters}, example=True)
+
+
+def test_groups_that_split_a_column_leave_no_column_level(films):
+    groups = {"left": list(PATCHES[::2]), "right": list(PATCHES[1::2])}
+    explanation = _explain(
+        _pipeline(),
+        films,
+        "loco",
+        expand={"poster": ("elements", 2)},
+        groups=groups,
+    )
+    assert {"left", "right"} <= set(explanation.feature_names)
+    assert explanation.columns is None
 
 
 def test_shapley_over_many_features_warns_of_its_fits():

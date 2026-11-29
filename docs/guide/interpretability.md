@@ -62,10 +62,12 @@ estimates; no method keeps one yet, so it raises an error. The table's
 `explanation.plot()` draws the same numbers as horizontal bars, one panel per
 metric, with the features in one order across the panels: by default the
 first metric's, the largest absolute importance at the top. It takes the
-arguments of `importance`, and `order`, `max_features`, and `ax` or `fig` to
-draw into. Its title names the method and the stage, and each panel's title
-the metric, its units, and whether the importance is signed or absolute. It
-returns the figure, its axes, the numbers drawn and a caption that states
+arguments of `importance`, and `order`, `max_features` (15 by default),
+`hide_zeros`, `scale`, and `ax` or `fig` to draw into. Its title names the
+method, the stage, the levels and whether the importance is signed or
+absolute; each panel's title names the metric, and its axis the units. A bar
+over ten times the next puts its panel on a symmetric log scale
+(`scale="auto"`). It returns the figure, its axes, the numbers drawn and a caption that states
 what the bars and the error bars are:
 
 ```python
@@ -106,8 +108,8 @@ that an adaptive reducer reads goes in as missing items instead, in the
 context and the queries, since each reduced column mixes every embedding.
 The pipeline must then be fitted on `X_context`. This default holds where each
 step keeps every output column on one source column: a `Tabularizer` whose
-`remainder` is not a transformer, and scikit-learn's scalers, `OrdinalEncoder`
-and `SimpleImputer`. A step of your own opts in with a `keeps_sources`
+`remainder` is not a transformer, and scikit-learn's scalers and
+`OrdinalEncoder`. A step of your own opts in with a `keeps_sources`
 attribute that is `True`, a promise that each output column reads only the
 input column of its name. Behind any other step, such as a PCA or a
 `Normalizer`, which mix columns, on a pipeline that is not fitted, and at a
@@ -524,10 +526,11 @@ one, so the parts' values do not sum to the column's.
 The title of {func}`lazy.plotting.plot_importance` names the levels, as
 "Shapley values at the input, by column and patch". Its top row draws the
 column level; below it, each opened column gets a row: a heat map of an
-image's pixels or patches, bars along a series, bars by reduced column, or
-an embedding's 20 largest dimensions with the share of the column's total
-that the top `k` carry. `items={"poster": images}` lays the mean image, in
-grey, under its heat map.
+image's pixels or patches at the image's aspect, bars along a series, or
+ranked bars of the reduced columns, or of an embedding's dimensions, of
+largest importance, at most `max_expanded`. With `example=k` and
+`items={"poster": images}`, a heat map draws row `k`'s own attributions over
+its own image.
 
 ## Groups of features
 

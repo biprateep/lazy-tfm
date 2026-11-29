@@ -48,10 +48,14 @@ change the API.
   `expand`, which doubles the cost.
 - `plot_importance` draws an explanation with `expand` as a top row of the
   column level and a row per opened column below it, in the order of the
-  top row: a heat map of an image's pixels or patches, bars along a
-  series, bars by reduced column, or an embedding's 20 largest dimensions
-  with the cumulative share of the top `k`. `items=` lays the mean image
-  under its heat map. `ImportancePlot.rows` holds the rows' axes.
+  top row: a heat map of an image's pixels or patches, at the image's
+  aspect, bars along a series, or ranked bars of the components or
+  dimensions of largest importance, at most `max_expanded`. With
+  `example=`, a heat map draws that row's attributions over its own image
+  from `items=`. `ImportancePlot.rows` holds the rows' axes. The panels sit
+  in one row, the features labelled once on the left; `max_features=15`,
+  `hide_zeros=True` and `scale="auto"` (a symmetric log scale when one bar
+  is over ten times the next) are the new defaults.
 - `lazy.interp.groups_by_modality(model, X)`: the source columns of each
   modality, `"tabular"` and each encoder's, such as `"image"`, as
   `explain`'s `groups`.
@@ -199,9 +203,9 @@ change the API.
 - `lazy.plotting.plot_importance(explanation, metric=None, ...)`, and
   `Explanation.plot(metric=None, kind="bar", ...)`, which calls it: the
   numbers of `importance()` as horizontal bars, one panel per metric, in one
-  order of the features, with error bars when `uncertainty` is set. Titles
-  name the method, the stage, each metric with its units, and whether the
-  importances are signed or absolute. It returns an
+  order of the features, with error bars when `uncertainty` is set. The
+  title names the method, the stage, the levels and the sign, each panel
+  its metric, and each axis the units. It returns an
   `lazy.plotting.ImportancePlot`: the figure, its axes, the numbers drawn and
   a caption that states what the bars and the error bars are. Each metric
   has its own colour in every figure, from a colour-blind-safe palette
@@ -377,7 +381,7 @@ change the API.
   `X_context`. This default holds where every step keeps each output column
   on one source column: a `Tabularizer` whose `remainder` is not a
   transformer (`Tabularizer.keeps_sources`), scikit-learn's scalers,
-  `OrdinalEncoder` and `SimpleImputer`, and any step with a
+  `OrdinalEncoder`, and any step with a
   `keeps_sources` attribute that is true. `exact=True` refits the whole pipeline per
   coalition, the previous behaviour, and stays the default behind any other
   step, on a pipeline that is not fitted, and the only mode at a later

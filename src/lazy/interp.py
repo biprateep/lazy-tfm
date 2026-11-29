@@ -869,8 +869,8 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             above. ``None`` is ``False`` on a fitted pipeline whose every
             step keeps each output column on one source column (a
             ``Tabularizer`` whose ``remainder`` is not a transformer, and
-            scikit-learn's scalers, ``OrdinalEncoder`` and
-            ``SimpleImputer``), and ``True`` elsewhere: at a stage other
+            scikit-learn's scalers and ``OrdinalEncoder``), and ``True``
+            elsewhere: at a stage other
             than the input, on a model with no steps, behind an ensemble of
             pipelines with steps, behind any other step, and on a pipeline
             that is not fitted.
@@ -1119,11 +1119,15 @@ def _column_run(
 
     Returns:
         A tuple (rerun, groups): whether the column level's features differ
-        from ``names``, and the ``groups`` of its run.
+        from ``names``, and the ``groups`` of its run; no run when
+        ``groups`` splits a source column's parts, which leaves the column
+        level no features.
     """
-    columns, column_groups = _granularity.as_columns(described, groups)
-    found = _granularity.features(columns, {}, column_groups, at)[0]
-    return found != names, column_groups
+    found = _granularity.column_features(described, groups, at)
+    if found is None:
+        return False, None
+    _, column_groups = _granularity.as_columns(described, groups)
+    return found[0] != names, column_groups
 
 
 def explain_context(  # noqa: GS030 - scikit-learn's X, y.
@@ -1958,14 +1962,15 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
         method: The method, for the errors.
 
     Returns:
-        The value function, which raises a ValueError if the model
-        refitted on the whole context predicts other means than the fitted
-        model: ``X_context`` is then not its context.
+        The value function.
 
     Raises:
         ValueError: If a column of the steps' table comes from no source
             column and from no reduction that mixes sources, so that no
-            column can be dropped for a feature.
+            column can be dropped for a feature, or if the model refitted
+            on the whole context predicts other means than the fitted
+            model: ``X_context`` is then not its context. The whole
+            coalition is fitted first, so this fails before other fits.
     """
     noise = [
         pd.DataFrame({"noise": rng.standard_normal(len(table))})
@@ -2031,51 +2036,57 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
     )
     stage_sources = np.array([one.source for one in described], dtype=object)
     is_mixed = np.isin(stage_sources, list(mixed))
-    fitted_means: list[_typing.FloatArray] = []
+
+    def play(coalition: npt.NDArray[np.bool_]) -> Any:
+        """The distribution of a clone fitted on a coalition's columns."""
+        absent = ~coalition[feature_of]
+        dropped = tuple(int(i) for i in np.flatnonzero(absent & elements))
+        gone = absent & ~elements
+        missing = frozenset(X.columns[gone & is_mixed])
+        # Only the tables without dropped elements are kept: those with
+        # them are nearly one per coalition.
+        key = (dropped, missing)
+        pair = tables.get(key) or through(dropped, missing)
+        if not dropped:
+            tables[key] = pair
+        (context, _), (queries, _) = pair
+        keep = ~np.isin(own, list(set(stage_sources[gone]) - mixed))
+        clone = sklearn_base.clone(end)
+        if keep.any():
+            context, queries = context.loc[:, keep], queries.loc[:, keep]
+            marked = None if is_categorical is None else is_categorical[keep]
+            names = named_out
+        else:
+            context, queries, marked, names = *noise, None, True
+        if is_categorical is not None:
+            clone.set_params(categorical_features=marked)
+        clone.fit(_table(context, names), y_context)
+        return clone.predict_distribution(_table(queries, names))
+
+    # The whole coalition first, so that a context the pipeline was not
+    # fitted on fails before any other fit.
+    full = play(np.ones(int(feature_of.max()) + 1, dtype=bool))
+    queries_full = tables[(), frozenset()][1][0]
+    _check_context(
+        method,
+        y_context,
+        full.mean(),
+        end.predict_distribution(_table(queries_full, named_out)).mean(),
+    )
+    full_metrics = np.stack(_distribution_metrics(full, y, grid, attributed))
 
     def values(coalitions: npt.NDArray[np.bool_]) -> _typing.FloatArray:
         """Every metric of every row, for each coalition."""
-        table = []
-        for coalition in coalitions:
-            absent = ~coalition[feature_of]
-            dropped = tuple(int(i) for i in np.flatnonzero(absent & elements))
-            gone = absent & ~elements
-            missing = frozenset(X.columns[gone & is_mixed])
-            # Only the tables without dropped elements are kept: those
-            # with them are nearly one per coalition.
-            key = (dropped, missing)
-            pair = tables.get(key) or through(dropped, missing)
-            if not dropped:
-                tables[key] = pair
-            (context, _), (queries, _) = pair
-            keep = ~np.isin(own, list(set(stage_sources[gone]) - mixed))
-            clone = sklearn_base.clone(end)
-            if keep.any():
-                context, queries = context.loc[:, keep], queries.loc[:, keep]
-                marked = (
-                    None if is_categorical is None else is_categorical[keep]
+        return np.stack(
+            [
+                full_metrics
+                if coalition.all()
+                else np.stack(
+                    _distribution_metrics(play(coalition), y, grid, attributed)
                 )
-                names = named_out
-            else:
-                context, queries, marked, names = *noise, None, True
-            if is_categorical is not None:
-                clone.set_params(categorical_features=marked)
-            clone.fit(_table(context, names), y_context)
-            distribution = clone.predict_distribution(_table(queries, names))
-            if coalition.all():
-                if not fitted_means:
-                    fitted_means.append(
-                        end.predict_distribution(_table(queries, names)).mean()
-                    )
-                _check_context(
-                    method, y_context, distribution.mean(), fitted_means[0]
-                )
-            table.append(
-                np.stack(
-                    _distribution_metrics(distribution, y, grid, attributed)
-                )
-            )
-        return np.stack(table)
+                for coalition in coalitions
+            ]
+        )
 
     return values
 
@@ -2373,11 +2384,8 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     names, levels, feature_of, sources = _granularity.features(
         list(described.values()), expansions, groups, path.stage or at
     )
-    columns, column_groups = _granularity.as_columns(
-        list(described.values()), groups
-    )
-    column_features = _granularity.features(
-        columns, {}, column_groups, path.stage or at
+    column_features = _granularity.column_features(
+        list(described.values()), groups, path.stage or at
     )
     deltas = [
         leaf.queries - origin
@@ -2491,9 +2499,9 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         levels,
         sources=sources,
     )
-    column_names, column_levels, column_of, column_sources = column_features
-    if column_names == names:
+    if column_features is None or column_features[0] == names:
         return explanation
+    column_names, column_levels, column_of, column_sources = column_features
     column_hot = column_of[:, None] == np.arange(len(column_names))
     column_level = dataclasses.replace(
         explanation,

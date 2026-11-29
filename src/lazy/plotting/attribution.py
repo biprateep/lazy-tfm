@@ -143,10 +143,9 @@ def plot_importance(
       tall as the image's aspect ratio makes it; with ``example``, that
       explained row's own attributions over its own image;
     * elements of series: bars along the series;
-    * reduced columns: bars by component, in the Tabularizer's order;
-    * an embedding's columns: the share of the column's total absolute
-      importance that its largest dimensions carry, against the share of
-      the dimensions, beside the diagonal of an even spread.
+    * reduced columns and an embedding's columns: horizontal bars of the
+      components, or dimensions, of largest importance, ranked as the top
+      row's bars are, at most ``max_expanded``.
 
     Error bars, ``order``, ``max_features`` and ``hide_zeros`` apply to the
     top row only. With ``ax``, only the top row is drawn.
@@ -201,8 +200,8 @@ def plot_importance(
     Raises:
         ValueError: If ``metric`` names no metric of the explanation, if
             ``scale`` is not one of the scales, if ``example`` is not a
-            row of ``items``, or its item does not fit its column's
-            pixels, or with
+            row of the explanation or of ``items``, or its item does not
+            fit its column's pixels, or with
             ``uncertainty="method"`` for a method that keeps no error of
             its own.
     """
@@ -242,8 +241,9 @@ def plot_importance(
     shown = kept[:max_features]
     hidden = (len(order) - len(kept), len(kept) - len(shown))
     frame = frame.loc[shown]
-    opened = [] if axes else _opened(explanation, top, order)
-    most = {
+    created = not axes
+    opened = _opened(explanation, top, order) if created else []
+    caps = {
         source: (
             max_expanded.get(source, max_features)
             if isinstance(max_expanded, Mapping)
@@ -254,14 +254,16 @@ def plot_importance(
         for source, _ in opened
     }
     rows: dict[str, tuple[mpl_axes.Axes, ...]] = {}
-    if not axes:
+    if created:
         figure = fig if fig is not None else _figure(len(chosen), len(frame))
-        panel = figure.get_figwidth() / len(chosen)
+        # A subfigure has no size of its own, only its box.
+        width = figure.bbox.width / figure.dpi
+        top_height = figure.bbox.height / figure.dpi
+        panel = width / len(chosen)
         heights = [
-            _row_height(explanation, source, level, panel, most[source])
+            _row_height(explanation, source, level, panel, caps[source])
             for source, level in opened
         ]
-        top_height = figure.get_figheight()
         if fig is None:
             figure.set_figheight(top_height + sum(heights))
         grid = figure.add_gridspec(
@@ -294,8 +296,9 @@ def plot_importance(
         _bars(axis, frame, one, scale=scale)
         for one, axis in zip(chosen, axes, strict=True)
     ]
-    for axis in axes[1:]:
-        axis.tick_params(axis="y", labelleft=False)
+    if created:
+        for axis in axes[1:]:
+            axis.tick_params(axis="y", labelleft=False)
     shapes = _draw_rows(
         explanation,
         opened,
@@ -304,7 +307,7 @@ def plot_importance(
         signed=signed,
         items=items or {},
         example=example,
-        most=most,
+        most=caps,
     )
     caption = _caption(frame.attrs, hidden, any(logs))
     caption += _rows_caption(shapes, signed, uncertainty is not None, example)
@@ -325,7 +328,11 @@ def _one_row(explanation: interp.Explanation, row: int) -> interp.Explanation:
         ValueError: If ``row`` is not an explained row.
     """
     n_rows = explanation.values.shape[1]
-    if not (isinstance(row, numbers.Integral) and 0 <= row < n_rows):
+    if not (
+        isinstance(row, numbers.Integral)
+        and not isinstance(row, bool)
+        and 0 <= row < n_rows
+    ):
         raise ValueError(f"example must be a row of the {n_rows}: {row=}")
     keep = slice(row, row + 1)
 
@@ -355,7 +362,7 @@ def _sources(explanation: interp.Explanation) -> tuple[str, ...]:
 
     Returns:
         Its ``sources``, or, for an explanation made by hand without them,
-        each feature as its own source, so that nothing is expanded.
+        each feature as its own source; :func:`_opened` then opens none.
     """
     return explanation.sources or explanation.feature_names
 
@@ -376,7 +383,7 @@ def _opened(
         One (source, level) per opened source column, in the order of
         ``order``, those outside it last.
     """
-    if top is explanation:
+    if top is explanation or not explanation.sources:
         return []
     levels = explanation.levels or ("embedding",) * len(
         explanation.feature_names
@@ -449,7 +456,8 @@ def _draw_rows(
                             f"example must be a row of items[{source!r}],"
                             f" of {len(items[source])}: {example=}"
                         )
-                    item = np.asarray(items[source][example])
+                    # By position, as the explained rows are numbered.
+                    item = np.asarray(list(items[source])[example])
                 _heat(axis, mine.index, values, source, signed, item)
             elif shape == "series":
                 _series(axis, mine.index, values, source, one)
@@ -579,7 +587,8 @@ def _heat(
         cax=ax.inset_axes((0.0, -0.08, 1.0, 0.035)),
         orientation="horizontal",
     )
-    bar.solids.set_alpha(1.0)
+    if bar.solids is not None:
+        bar.solids.set_alpha(1.0)
     bar.set_ticks([-top, 0.0, top] if signed else [0.0, top])
     bar.ax.xaxis.set_major_formatter(ticker.FormatStrFormatter("%.2g"))
     bar.outline.set_visible(False)
@@ -880,6 +889,21 @@ def _bars(
             "capsize": 0,
         },
     )
+    ax.set_title(
+        metric.label, color=_interp_style.INK, loc="left", fontsize="medium"
+    )
+    if not len(values):
+        # Every feature's importance is zero, and hide_zeros hid them all.
+        ax.set_yticks([])
+        ax.text(
+            0.5,
+            0.5,
+            "every importance is zero",
+            transform=ax.transAxes,
+            ha="center",
+            color=_interp_style.INK_SECONDARY,
+        )
+        return False
     low, high = values.min(), values.max()
     if error is not None:
         low, high = (values - error[0]).min(), (values + error[1]).max()
@@ -906,9 +930,6 @@ def _bars(
     ax.set_xlabel(
         metric.units + ("\n(symlog)" if log else ""),
         color=_interp_style.INK_SECONDARY,
-    )
-    ax.set_title(
-        metric.label, color=_interp_style.INK, loc="left", fontsize="medium"
     )
     return bool(log)
 

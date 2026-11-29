@@ -43,7 +43,6 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 from sklearn import base as sklearn_base
-from sklearn import impute
 from sklearn import preprocessing
 from sklearn.utils import validation
 
@@ -55,6 +54,7 @@ __all__ = [
     "Assembled",
     "Described",
     "as_columns",
+    "column_features",
     "check_expand",
     "describe",
     "difference",
@@ -188,8 +188,8 @@ def describe(
 
 # scikit-learn transformers each of whose output columns reads the input
 # column of its name, in transform as in fit_transform. Those that rename
-# their columns, such as OneHotEncoder, are left out: describe() cannot
-# trace their columns to a source.
+# their columns, such as OneHotEncoder, or may add some, as SimpleImputer's
+# indicators do, are left out: describe() cannot trace those to a source.
 _PER_COLUMN = (
     preprocessing.Binarizer,
     preprocessing.MaxAbsScaler,
@@ -199,7 +199,6 @@ _PER_COLUMN = (
     preprocessing.QuantileTransformer,
     preprocessing.RobustScaler,
     preprocessing.StandardScaler,
-    impute.SimpleImputer,
 )
 
 
@@ -455,6 +454,35 @@ def features(
         np.array(feature_of, dtype=np.intp),
         tuple(origins),
     )
+
+
+def column_features(
+    described: Sequence[Described],
+    groups: Mapping[str, Sequence[str]] | None,
+    stage: str | None,
+) -> (
+    tuple[tuple[str, ...], tuple[str, ...], _typing.IntArray, tuple[str, ...]]
+    | None
+):
+    """The features of the column level, as :func:`features` gives them.
+
+    Args:
+        described: The stage's columns, its items opened into elements.
+        groups: ``{group: feature names}`` at the granularity that
+            ``expand`` gives, or ``None``.
+        stage: The stage, for the errors; ``None`` for the input.
+
+    Returns:
+        The column level's features, or ``None`` when ``groups`` splits a
+        source column's parts across groups, which leaves the column level
+        no features.
+    """
+    columns, column_groups = as_columns(described, groups)
+    if column_groups is not None:
+        listed = list(itertools.chain.from_iterable(column_groups.values()))
+        if len(set(listed)) < len(listed):
+            return None
+    return features(columns, {}, column_groups, stage)
 
 
 def as_columns(
