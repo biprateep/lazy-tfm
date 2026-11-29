@@ -1943,19 +1943,39 @@ def _encoders(model: Any) -> dict[str, Any]:
     return encoder_of
 
 
+def _item_encoders(model: Any) -> dict[str, Any]:
+    """The encoder of each column of items of any model.
+
+    Args:
+        model: A backend, ``LazyModel``, ``LazyPipeline`` or
+            ``LazyEnsembleModel``, or a pipeline that ends in one; an
+            ensemble's first member stands for its members.
+
+    Returns:
+        ``{column: encoder}``, unfitted, for each column of items of each
+        ``Tabularizer`` before the ensemble and in its first member; empty
+        for none.
+    """
+    encoder_of = _encoders(model)
+    end = (
+        _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
+        if isinstance(model, pipeline.LazyPipeline)
+        else model
+    )
+    return encoder_of | _encoders(_members(end)[0][1])
+
+
 def _modalities_of(model: Any) -> dict[str, str]:
     """The modality of each column of items of a model.
 
     Args:
-        model: A backend, ``LazyModel``, ``LazyPipeline`` or
-            ``LazyEnsembleModel``; an ensemble's first member names the
-            modalities.
+        model: A model, as :func:`_item_encoders` takes it.
 
     Returns:
         ``{column: modality}``, such as ``"image"``, for each column of
         items of each ``Tabularizer`` of the model; empty for none.
     """
-    encoder_of = _encoders(_members(model)[0][1])
+    encoder_of = _item_encoders(model)
     return {column: one.modality for column, one in encoder_of.items()}
 
 

@@ -35,7 +35,6 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
-from lazy import _granularity
 from lazy import interp
 from lazy.plotting import _interp_style
 from lazy.plotting import attribution
@@ -67,6 +66,8 @@ _LINE_GAP = 2 * _PIECE_PAD + 15.0
 # gap to the next, in points.
 _PIECE_HEIGHT = 1.2 * _PIECE_SIZE
 _LINE_HEIGHT = _PIECE_HEIGHT + _LINE_GAP
+# How a piece of text shows the spaces that would break its line.
+_SHOWN_SPACE = str.maketrans({"\n": "\\n", "\r": "\\r", "\t": "\\t"})
 # The heights of a panel's title of two lines and of a colour bar under
 # it, in inches.
 _TITLE_HEIGHT = 0.5
@@ -273,7 +274,7 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
         return RowPlot(ax.figure, ax, panels, summary, caption)
     encoder_of: dict[str, typing.Any] = {}
     if model is not None:
-        encoder_of = interp._encoders(interp._members(model)[0][1])  # noqa: SLF001 - the encoders as explain reads them.
+        encoder_of = interp._item_encoders(model)  # noqa: SLF001 - the encoders as explain reads them.
     planned = _plan(
         members,
         summary,
@@ -288,7 +289,9 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
         signed,
         max_features,
     )
-    width = style.TEXT_WIDTH
+    # In inches: the pieces of a text are placed in points, so they wrap
+    # to the figure drawn into.
+    width = style.TEXT_WIDTH if fig is None else fig.bbox.width / fig.dpi
     panel_width = width / 2 - 0.3
     for k, one in enumerate(planned):
         if one.kind == "text" and one.pieces is not None:
@@ -683,8 +686,16 @@ def _fill(
         and hasattr(encoder, "token_spans")
     ):
         spans = encoder.token_spans(panel.item)
+        if len(panel.values) < len(spans):
+            raise ValueError(
+                f"the text of {source!r} in X has {len(spans)} tokens, but"
+                f" its attributions {len(panel.values)}: pass the X explained"
+            )
         kept = spans[:, 0] >= 0
-        panel.pieces = [panel.item[a:b] for a, b in spans[kept]]
+        # A piece is drawn on one line: its line breaks and tabs are shown.
+        panel.pieces = [
+            panel.item[a:b].translate(_SHOWN_SPACE) for a, b in spans[kept]
+        ]
         panel.values = panel.values[: len(spans)][kept]
 
 
@@ -869,9 +880,10 @@ def _draw(
     if panel.kind == "bars":
         second = _bars(ax, panel, metric, colour, signed)
     elif panel.values is None:
-        second = (
-            "no values below the column for this method; expand it or use a"
-            " gradient method"
+        second = "no values below the column for this method; " + (
+            "use a gradient method"
+            if panel.kind == "text"
+            else "expand it or use a gradient method"
         )
         _plain(ax, panel)
     elif panel.kind == "image":
@@ -943,11 +955,13 @@ def _image(
     grid, spread = pixels, pixels
     if patch is not None:
         height, width = pixels.shape
-        _, patch_of = _granularity.element_features(
-            source, pixels.shape, (patch, patch)
-        )
+        n_columns = -(-width // patch)
+        patch_of = (
+            (np.arange(height) // patch)[:, None] * n_columns
+            + np.arange(width) // patch
+        ).ravel()
         sums = np.bincount(patch_of, weights=pixels.ravel())
-        grid = sums.reshape(-(-height // patch), -(-width // patch))
+        grid = sums.reshape(-1, n_columns)
         spread = sums[patch_of].reshape(height, width)
     cropped = attribution._heat_map(ax, grid, spread, source, signed, item)  # noqa: SLF001 - one heat map.
     sizes = np.abs(pixels).ravel()
@@ -999,7 +1013,8 @@ def _series(ax: mpl_axes.Axes, panel: _Panel, signed: bool) -> str:
     if panel.item is None:
         values = typing.cast(npt.NDArray[np.float64], panel.values)
         if panel.bounds is not None:
-            values = _per_position(panel, len(values))
+            length = max(one[0][1] for one in panel.bounds)
+            values = _per_position(panel, length)
         ax.bar(np.arange(len(values)), values, color=_interp_style.NEUTRAL)
         attribution._quiet_columns(ax, "position")  # noqa: SLF001 - one look.
         return "attributions by position; the series was not given"

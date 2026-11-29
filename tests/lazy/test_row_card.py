@@ -2,6 +2,8 @@
 # Copyright (c) 2025 Biprateep Dey
 """The card of one explained row's attributions, plot_row."""
 
+import dataclasses
+
 from fakes import encoders as fake_encoders
 import matplotlib as mpl
 import matplotlib.pyplot as plt
@@ -263,3 +265,104 @@ def test_explain_records_the_modalities_and_targets_that_the_card_draws(
         f", explained row 1 (true value {y[25]:.3g})"
     )
     assert set(drawn.summary.index) == {"tabular", "image", "time"}
+
+
+def test_a_series_opened_into_patches_draws_each_patch_over_its_positions():
+    columns = _explanation(item_values=None)
+    names = ("year", "runtime", "views[0:4]", "views[4:8]")
+    values = np.array([[[0.5, -0.5, 1.0, 2.0]] * N_ROWS])
+    explanation = interp.Explanation(
+        "gradient",
+        columns.metrics,
+        names,
+        values,
+        values.sum(axis=-1),
+        None,
+        levels=("column", "column", "patch", "patch"),
+        sources=("year", "runtime", "views", "views"),
+        modalities={"views": "time"},
+        columns=dataclasses.replace(
+            columns,
+            feature_names=("year", "runtime", "views"),
+            values=np.array([[[0.5, -0.5, 3.0]] * N_ROWS]),
+            levels=("column",) * 3,
+            sources=("year", "runtime", "views"),
+            modalities={"views": "time"},
+        ),
+    )
+    drawn = plotting.plot_row(explanation, 0)
+    heights = [bar.get_height() for bar in drawn.panels["time"].patches]
+    np.testing.assert_allclose(heights, [1.0] * 4 + [2.0] * 4)
+
+
+class _Spans:
+    """A text encoder that splits its text where it is told to."""
+
+    def __init__(self, spans):
+        self.spans = np.array(spans)
+
+    def token_spans(self, text):
+        """The spans given, whatever the text."""
+        return self.spans
+
+
+def _with_encoder(monkeypatch, spans):
+    """Makes plot_row's model read the tagline with ``_Spans(spans)``."""
+    monkeypatch.setattr(
+        interp, "_item_encoders", lambda model: {"tagline": _Spans(spans)}
+    )
+
+
+def test_a_text_piece_shows_its_line_break_on_one_line(monkeypatch):
+    _with_encoder(monkeypatch, [[0, 4], [4, 5], [5, 8]])
+    X = _films().assign(tagline="dark\nred")
+    drawn = plotting.plot_row(_explanation(), 0, X=X, model=object())
+    pieces = [
+        one.get_text()
+        for one in drawn.panels["text"].texts
+        if one.get_gid() == "piece"
+    ]
+    assert pieces == ["dark", "\\n", "red"]
+
+
+def test_a_text_with_more_tokens_than_attributions_is_refused(monkeypatch):
+    _with_encoder(monkeypatch, [[k, k + 1] for k in range(7)])
+    with pytest.raises(ValueError, match="7 tokens, but its attributions 6"):
+        plotting.plot_row(_explanation(), 0, X=_films(), model=object())
+
+
+def test_a_text_wraps_to_the_width_of_the_figure_given(monkeypatch):
+    _with_encoder(monkeypatch, [[0, 4], [4, 9], [9, 13]] * 2)
+    X = _films().assign(tagline="dark red blue")
+
+    def lines(fig):
+        drawn = plotting.plot_row(
+            _explanation(), 0, X=X, model=object(), fig=fig
+        )
+        texts = drawn.panels["text"].texts
+        return len({one.xyann[1] for one in texts if one.get_gid() == "piece"})
+
+    assert lines(plt.figure(figsize=(2.0, 8.0))) > lines(None)
+
+
+def test_a_text_without_values_below_it_is_not_told_to_expand():
+    explanation = _explanation(method="loco", item_values=None)
+    drawn = plotting.plot_row(explanation, 0, X=_films())
+    title = drawn.panels["text"].get_title(loc="left")
+    assert "use a gradient method" in title
+    assert "expand" not in title
+
+
+def test_modalities_are_read_inside_an_ensemble_at_a_pipelines_end():
+    member = lazy.make_pipeline(
+        lazy.Tabularizer({"poster": lazy.image.Pixels(size=2)}),
+        standins.HistogramStandIn(),
+    )
+    model = lazy.make_pipeline(
+        lazy.Tabularizer({"tagline": lazy.text.Hashing(n_features=4)}),
+        lazy.LazyEnsembleModel([member, member]),
+    )
+    assert interp._modalities_of(model) == {
+        "tagline": "text",
+        "poster": "image",
+    }
