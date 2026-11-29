@@ -21,6 +21,8 @@ from collections.abc import Mapping, Sequence
 import dataclasses
 import math
 import numbers
+import os
+import pathlib
 import typing
 
 import matplotlib as mpl
@@ -34,7 +36,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+from PIL import Image
 
+from lazy import image as image_lib
 from lazy import interp
 from lazy.plotting import _interp_style
 from lazy.plotting import attribution
@@ -74,6 +78,10 @@ _TITLE_HEIGHT = 0.5
 _BAR_ROOM = 0.45
 # The longest text a bar's label shows of a value.
 _LONGEST_VALUE = 16
+# The suffixes of the image files that a column of paths holds.
+_IMAGE_SUFFIXES = frozenset(
+    (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp")
+)
 
 
 @dataclasses.dataclass
@@ -336,6 +344,46 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
     return RowPlot(figure, axes, panels, summary, caption)
 
 
+def _item_kinds(X: pd.DataFrame | None) -> dict[str, str]:
+    """The modality of each column of items of a table, from its first row.
+
+    Args:
+        X: The table, or ``None``.
+
+    Returns:
+        ``{column: modality}`` for each column whose first value is an
+        item: ``"image"`` for an array of two or more axes, a Pillow
+        image, a path or a string that names an image file; ``"text"``
+        for any other string; ``"time"`` for any other array or list.
+    """
+    found = {}
+    for name, first in ({} if X is None else X.iloc[0]).items():
+        if isinstance(first, Image.Image | os.PathLike) or (
+            isinstance(first, str)
+            and pathlib.PurePath(first).suffix.lower() in _IMAGE_SUFFIXES
+        ):
+            found[str(name)] = "image"
+        elif isinstance(first, str):
+            found[str(name)] = "text"
+        elif isinstance(first, np.ndarray | list):
+            found[str(name)] = "image" if np.ndim(first) >= 2 else "time"
+    return found
+
+
+def _pixels(item: typing.Any) -> npt.NDArray[np.float64]:
+    """An image item's pixels.
+
+    Args:
+        item: An array, a Pillow image, or the path of an image file.
+
+    Returns:
+        Its pixels, shape (height, width, ...), a file or a Pillow image
+        read as RGB unless it is one band of more than 8 bits.
+    """
+    read = image_lib._read(item, image_lib._rgb)  # noqa: SLF001 - one reading of an image.
+    return np.asarray(read, dtype=float)
+
+
 def _groups(
     groups: str | Mapping[str, Sequence[str]],
     features: Sequence[str],
@@ -418,6 +466,37 @@ def _summary(
     return frame.sort_values("absolute", ascending=False, kind="stable")
 
 
+def _split_bars(
+    ax: mpl_axes.Axes,
+    positions: npt.NDArray[np.float64],
+    positive: npt.NDArray[np.float64],
+    negative: npt.NDArray[np.float64] | None,
+    colour: str,
+) -> None:
+    """Draws solid bars to the right of zero and hatched ones to the left.
+
+    Args:
+        ax: The axes to draw into.
+        positions: Each bar's row, shape (n,).
+        positive: The solid bars, shape (n,).
+        negative: The hatched bars, shape (n,); ``None`` for none.
+        colour: The metric's colour.
+    """
+    height = attribution._BAR_HEIGHT  # noqa: SLF001 - one look for the figures.
+    ax.barh(positions, positive, height=height, color=colour, lw=0)
+    if negative is not None:
+        ax.barh(
+            positions,
+            negative,
+            height=height,
+            facecolor="white",
+            edgecolor=colour,
+            hatch=_HATCH,
+            linewidth=0.8,
+            gid="negative",
+        )
+
+
 def _bar_rows(
     ax: mpl_axes.Axes,
     positive: npt.NDArray[np.float64],
@@ -441,21 +520,9 @@ def _bar_rows(
         Whether the panel is on a symmetric log scale.
     """
     positions = np.arange(len(labels))[::-1].astype(float)
-    height = attribution._BAR_HEIGHT  # noqa: SLF001 - one look for the figures.
-    ax.barh(positions, positive, height=height, color=colour, lw=0)
+    _split_bars(ax, positions, positive, negative, colour)
     if negative is None:
         negative = np.zeros_like(positive)
-    else:
-        ax.barh(
-            positions,
-            negative,
-            height=height,
-            facecolor="white",
-            edgecolor=colour,
-            hatch=_HATCH,
-            linewidth=0.8,
-            gid="negative",
-        )
     ax.set_yticks(positions, labels)
     reach = np.maximum(positive, -negative)
     log, linthresh = attribution._log_scale(reach, "bar", "auto")  # noqa: SLF001 - one scale for the figures.
@@ -665,6 +732,8 @@ def _fill(
     source = typing.cast(str, panel.source)
     if X is not None and source in X.columns:
         panel.item = X[source].iloc[row]
+        if panel.kind == "image" and panel.item is not None:
+            panel.item = _pixels(panel.item)
     held = (explanation.item_values or {}).get(source)
     if held is not None:
         values = np.asarray(held[position, row], dtype=float)
@@ -910,7 +979,7 @@ def _plain(ax: mpl_axes.Axes, panel: _Panel) -> None:
     """
     item = panel.item
     if panel.kind == "image" and np.ndim(item) >= 2:
-        attribution._grey_image(ax, np.asarray(item, dtype=float))  # noqa: SLF001 - one look.
+        _show_image(ax, item, grey=True)
     elif panel.kind == "time" and item is not None:
         ax.plot(np.asarray(item, dtype=float), color=_interp_style.NEUTRAL)
         attribution._quiet_columns(ax, "position in the series")  # noqa: SLF001 - one look.
@@ -926,6 +995,30 @@ def _plain(ax: mpl_axes.Axes, panel: _Panel) -> None:
                 transform=ax.transAxes,
                 parse_math=False,
             )
+
+
+def _show_image(
+    ax: mpl_axes.Axes, pixels: npt.NDArray[np.float64], grey: bool
+) -> None:
+    """Draws an image's pixels, with no ticks or spines.
+
+    Args:
+        ax: The axes to draw into.
+        pixels: The pixels, shape (height, width, ...).
+        grey: Whether to draw the mean over the axes after the first two
+            in grey (``True``), or an image of 3 or 4 channels in colour,
+            its values read on [0, 255] if any exceeds 1, else on [0, 1].
+    """
+    array = np.asarray(pixels, dtype=float)
+    if grey or array.ndim != 3 or array.shape[2] not in (3, 4):
+        attribution._grey_image(ax, array)  # noqa: SLF001 - one look.
+        return
+    scale = 255.0 if array.max() > 1.0 else 1.0
+    ax.imshow(np.clip(array / scale, 0.0, 1.0), interpolation="nearest")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for spine in ax.spines.values():
+        spine.set_visible(False)
 
 
 def _image(
@@ -1155,25 +1248,34 @@ def _labelled(name: str, X: pd.DataFrame | None, row: int) -> str:
     """
     if X is None or name not in X.columns:
         return name
-    value = X[name].iloc[row]
+    shown = _shown(X[name].iloc[row])
+    return name if shown is None else f"{name} = {shown}"
+
+
+def _shown(value: typing.Any) -> str | None:
+    """A tabular value as text.
+
+    Args:
+        value: The value.
+
+    Returns:
+        An integer as it is, a real number as an integer if it is one
+        below a million, else to 3 significant figures, a string cut to
+        :data:`_LONGEST_VALUE` characters with an ellipsis; ``None`` for
+        any other value, such as an item.
+    """
     if isinstance(value, numbers.Integral | np.bool_):
-        return f"{name} = {value}"
+        return f"{value}"
     if isinstance(value, numbers.Real):
         number = float(value)
-        shown = (
-            f"{int(number)}"
-            if number.is_integer() and abs(number) < 1e6
-            else f"{number:.3g}"
-        )
-        return f"{name} = {shown}"
+        if number.is_integer() and abs(number) < 1e6:
+            return f"{int(number)}"
+        return f"{number:.3g}"
     if isinstance(value, str):
-        cut = (
-            value
-            if len(value) <= _LONGEST_VALUE
-            else value[: _LONGEST_VALUE - 1] + "\N{HORIZONTAL ELLIPSIS}"
-        )
-        return f"{name} = {cut}"
-    return name
+        if len(value) <= _LONGEST_VALUE:
+            return value
+        return value[: _LONGEST_VALUE - 1] + "\N{HORIZONTAL ELLIPSIS}"
+    return None
 
 
 def _caption(
