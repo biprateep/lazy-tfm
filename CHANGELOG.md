@@ -9,24 +9,24 @@ change the API.
 
 ### Added
 
-- `lazy.plotting.plot_importance` (and `ContextExplanation.plot`) draws a
-  `ContextExplanation`, with its context rows as the features, named
+- `ContextExplanation.plot` draws a `ContextExplanation` with
+  `lazy.plotting.plot_importance`, its context rows as the features, named
   `context <r> (y=<target>)`: bars, violins or a beeswarm of each context
   row's influence on the explained rows, `max_features` the most
-  influential, and `highlight=` an explained row.
-  `ContextExplanation` gains `feature_names`, `levels`, `stage`,
-  `importance` (with `uncertainty="bootstrap"`) and `as_explanation`.
+  influential, and `highlight=` an explained row. `ContextExplanation`
+  gains `importance` (with `uncertainty="bootstrap"`) and
+  `as_explanation`, the `Explanation` that both read.
 - `lazy.plotting.plot_context_density` (and
   `ContextExplanation.plot_density`): one explained row's predicted density
   and its true target, over two lanes of ticks at the targets of the context
   rows that help and hurt it, coloured and sized by influence.
   `ContextExplanation` gains `y_context` and `y`, which `explain_context`
   fills, and `exact`; all are `None` in an explanation pickled before.
-- `Explanation.quadrature_error`: for integrated gradients of an even
-  `n_steps`, the values minus those of half the steps on the same points,
-  the Richardson estimate of the Riemann sum's error, at no extra pass.
-  `importance(uncertainty="method")` and its plot's error bars use it. The
-  error for a deterministic method now says that it is deterministic.
+- Integrated gradients of an even `n_steps` keep `Explanation.draws`: the
+  two interleaved half-step Riemann sums, of the odd and of the even
+  steps, at no extra pass. `importance(uncertainty="method")` and its
+  plot's error bars give half their gap, the Richardson estimate of the
+  Riemann sum's error, not a sampling error.
 - `lazy.plotting.plot_row` (and `Explanation.plot_row`): a card of one
   explained row's attributions. It sums them over each modality, or each
   given group of columns, into solid bars of what helps, hatched bars of

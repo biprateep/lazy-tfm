@@ -356,7 +356,7 @@ def test_the_bootstrap_interval_has_the_width_of_the_standard_error():
 
 
 def test_exact_values_have_no_error_of_the_methods_own():
-    with pytest.raises(ValueError, match="'shapley': it is deterministic"):
+    with pytest.raises(ValueError, match="'shapley' keeps none"):
         _explanation().importance(uncertainty="method")
 
 
@@ -2223,21 +2223,23 @@ def _context_explanation(n_rows=12, n_context=6):
 
 def test_context_rows_are_the_features_of_the_column_plots():
     explanation = _context_explanation()
-    assert explanation.feature_names[0] == "context 10 (y=1)"
-    assert set(explanation.levels) == {"context row"}
+    names = explanation.as_explanation().feature_names
+    assert names[0] == "context 10 (y=1)"
     drawn = explanation.plot(max_features=4)
     plt.close(drawn.figure)
     means = explanation.values[0].mean(axis=0)
     top = np.argsort(-np.abs(means), kind="stable")[:4]
-    assert _labels(drawn.axes[0]) == [explanation.feature_names[k] for k in top]
+    assert _labels(drawn.axes[0]) == [names[k] for k in top]
     np.testing.assert_allclose(_widths(drawn.axes[0]), means[top])
     title = drawn.figure.get_suptitle()
-    assert title.startswith("Leave one out over the context: mean")
+    assert title.startswith(
+        "Leave one out at the context, by context row: mean"
+    )
     assert "each context row's mean influence" in drawn.caption
     assert "minus that without the row" in drawn.caption
     assert "Each fit without a row refit the final model" in drawn.caption
     assert "Not shown: 2 smaller ones." in drawn.caption
-    with pytest.raises(ValueError, match="'loo': it is deterministic"):
+    with pytest.raises(ValueError, match="'loo' keeps none"):
         explanation.importance(uncertainty="method")
     bootstrap = explanation.importance(uncertainty="bootstrap")
     assert list(bootstrap.columns) == [
@@ -2245,8 +2247,6 @@ def test_context_rows_are_the_features_of_the_column_plots():
         "cde_loss_lower",
         "cde_loss_upper",
     ]
-    with pytest.raises(ValueError, match="a ContextExplanation's are"):
-        explanation.plot(kind="beeswarm", color_by="value", X=np.zeros(1))
 
 
 @pytest.mark.parametrize("kind", ["bar", "beeswarm"])
@@ -2255,7 +2255,8 @@ def test_a_context_plot_highlights_a_row_and_draws_a_dot_per_row(kind):
     drawn = explanation.plot(kind=kind, highlight=5)
     plt.close(drawn.figure)
     ax = drawn.axes[0]
-    index = [explanation.feature_names.index(n) for n in drawn.importance.index]
+    names = explanation.as_explanation().feature_names
+    index = [names.index(n) for n in drawn.importance.index]
     own = explanation.values[0, 5, index]
     if kind == "bar":
         outlined = [one for one in ax.patches if one.get_gid() == "highlight"]
@@ -2302,10 +2303,10 @@ def test_the_density_plot_puts_a_tick_per_context_row_in_its_lane(data, model):
         )
 
 
-# -- the quadrature error of integrated gradients -----------------------------
+# -- the half-step sums of integrated gradients ------------------------------
 
 
-def test_the_quadrature_error_is_the_gap_to_half_the_steps_and_shrinks(
+def test_the_draws_of_integrated_gradients_are_its_half_step_sums(
     differentiable,
 ):
     model, X_context, y_context, X, y = differentiable
@@ -2317,16 +2318,17 @@ def test_the_quadrature_error_is_the_gap_to_half_the_steps_and_shrinks(
             interp.explain(*arguments, n_steps=steps, **options)
             for steps in (n_steps, n_steps // 2)
         )
-        # The fake's network has no ranks to smooth, so the halved sum on
-        # the same points is the sum of half the steps.
-        np.testing.assert_allclose(
-            fine.quadrature_error, fine.values - coarse.values, atol=1e-6
-        )
-        sizes.append(np.abs(fine.quadrature_error).mean())
+        odd, even = np.moveaxis(fine.draws, -1, 0)
+        # The fake's network has no ranks to smooth, so the sum of the
+        # even steps is the sum of half the steps.
+        np.testing.assert_allclose(even, coarse.values, atol=1e-6)
+        np.testing.assert_allclose((odd + even) / 2, fine.values, atol=1e-12)
+        sizes.append(np.abs(odd - even).mean())
         importance = fine.importance(
             uncertainty="method", interval=(0.16, 0.84)
         )
-        error = np.abs(fine.quadrature_error[0].mean(axis=0))
+        # Over two draws, the jackknife's error is half their gap.
+        error = np.abs((odd - even)[0].mean(axis=0)) / 2
         np.testing.assert_allclose(
             importance["cde_loss_upper"] - importance["cde_loss"],
             special.ndtri(0.84) * error,
@@ -2335,17 +2337,11 @@ def test_the_quadrature_error_is_the_gap_to_half_the_steps_and_shrinks(
     assert sizes[1] < sizes[0] / 4
     drawn = fine.plot(uncertainty="method")
     plt.close(drawn.figure)
-    assert "quadrature error of integrated gradients, from halving" in (
-        drawn.caption
-    )
-    odd = interp.explain(*arguments, n_steps=5, **options)
-    assert odd.quadrature_error is None
-    with pytest.raises(ValueError, match="even n_steps"):
-        odd.importance(uncertainty="method")
-    gradient = interp.explain(*arguments, method="gradient")
-    assert gradient.quadrature_error is None
-    with pytest.raises(ValueError, match="'gradient': it is deterministic"):
-        gradient.importance(uncertainty="method")
+    assert "over its 2 interleaved half-step Riemann sums" in drawn.caption
+    odd_steps = interp.explain(*arguments, n_steps=5, **options)
+    assert odd_steps.draws is None
+    with pytest.raises(ValueError, match="'integrated_gradients' keeps none"):
+        odd_steps.importance(uncertainty="method")
 
 
 def test_leave_one_out_keeps_steps_that_mix_columns_as_fitted(data, model):

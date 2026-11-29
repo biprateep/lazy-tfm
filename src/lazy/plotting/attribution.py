@@ -21,10 +21,9 @@ figure, and the axes recede behind the bars::
 
 :func:`plot_buildup` draws the density build-up of one row, from
 :func:`lazy.interp.buildup`, as a ridgeline beside a panel per metric of
-each step's change in the score. :func:`plot_importance` also draws the
-context rows of :func:`lazy.interp.explain_context` as its features, and
-:func:`plot_context_density` draws one row's density over the targets of
-the context rows that help and hurt it.
+each step's change in the score. :func:`plot_context_density` draws one
+row's density over the targets of the context rows of
+:func:`lazy.interp.explain_context` that help and hurt it.
 """
 
 from __future__ import annotations
@@ -70,12 +69,7 @@ _METHOD_LABELS = {
     "permutation": "Permutation importance",
     "gradient": "Gradient times input",
     "integrated_gradients": "Integrated gradients",
-}
-# The title of each method of explain_context, whose features are the
-# context rows.
-_CONTEXT_LABELS = {
-    "loo": "Leave one out over the context",
-    "gradient": "Gradient times input over the context",
+    "loo": "Leave one out",
 }
 # What a context row's influence on explained rows is, by method, with
 # whose score it is to fill in.
@@ -162,7 +156,7 @@ class ImportancePlot:
 
 @mpl.rc_context(_interp_style.RC_PARAMS)
 def plot_importance(
-    explanation: interp.Explanation | interp.ContextExplanation,
+    explanation: interp.Explanation,
     metric: str | Sequence[str] | None = None,
     *,
     kind: str = "bar",
@@ -241,12 +235,6 @@ def plot_importance(
     patches, opened by ``expand`` or not. A removal method has no such
     sums, since removing a patch is not removing its pixels one by one.
 
-    A :class:`~lazy.interp.ContextExplanation` draws its context rows as
-    the features, a row each, labelled with their targets: each context
-    row's influence on the explained rows, with its title naming the
-    method over the context, such as "Leave one out over the context:
-    mean attribution". ``max_features`` keeps the most influential.
-
     Error bars, ``order``, ``max_features``, ``hide_zeros`` and the colours
     of ``color_by`` apply to the top row only. With ``ax``, only the top
     row is drawn. The text takes the fonts of the attribution figures,
@@ -254,8 +242,7 @@ def plot_importance(
     set the paper fonts.
 
     Args:
-        explanation: The attributions to draw, of :func:`lazy.interp.explain`
-            or of :func:`lazy.interp.explain_context`.
+        explanation: The attributions to draw.
         metric: The name of one of the explanation's metrics, or a list of
             them, one panel each; ``None`` for every metric.
         kind: How to draw each feature's attributions: ``"bar"``,
@@ -339,17 +326,8 @@ def plot_importance(
             than ``"bar"``, with ``color_by="value"`` for a kind other than
             ``"beeswarm"`` or without ``X``, or with ``patch`` for a method
             other than a gradient method, an explanation with no image in
-            its ``item_values``, or ``ax``, or with ``color_by``, ``patch``
-            or ``items`` for a context explanation.
+            its ``item_values``, or ``ax``.
     """
-    context = isinstance(explanation, interp.ContextExplanation)
-    if isinstance(explanation, interp.ContextExplanation):
-        if color_by is not None or patch is not None or items is not None:
-            raise ValueError(
-                "color_by, patch and items draw an Explanation's features;"
-                " a ContextExplanation's are context rows: pass none of them"
-            )
-        explanation = explanation.as_explanation()
     if kind not in _KINDS:
         raise ValueError(f"kind must be one of {_KINDS}: {kind=}")
     if scale not in _SCALES:
@@ -476,9 +454,7 @@ def plot_importance(
         levels = [*frame.attrs["levels"], *(level for _, level in opened)]
         _suptitle(
             figure,
-            _CONTEXT_LABELS[frame.attrs["method"]]
-            if context
-            else f"{label} at {stage}{_level(levels)}",
+            f"{label} at {stage}{_level(levels)}",
             explanation.n_members,
             f"{what}, row {example}"
             if example is not None
@@ -577,8 +553,7 @@ def _one_row(explanation: interp.Explanation, row: int) -> interp.Explanation:
         full_values=cut(explanation.full_values),
         base_values=cut(explanation.base_values),
         smoothing_gap=cut(explanation.smoothing_gap),
-        # Error bars are refused for one row, so its draws and its
-        # quadrature error are not kept.
+        # Error bars are refused for one row, so its draws are not kept.
         draws=None,
         item_values=None
         if explanation.item_values is None
@@ -592,6 +567,9 @@ def _one_row(explanation: interp.Explanation, row: int) -> interp.Explanation:
 _DRAWS = {
     "permutation": "shuffles",
     "shapley": "antithetic pairs of permutations",
+    "integrated_gradients": (
+        "interleaved half-step Riemann sums of the path integral"
+    ),
 }
 
 
@@ -2032,11 +2010,15 @@ def _caption(
         A caption of a few sentences.
     """
     rows = f"the {attrs['n_rows']:,} explained rows"
-    context = "context row" in attrs["levels"]
-    noun = "context row" if context else "feature"
-    what = "attribution" if attrs["signed"] else "absolute attribution"
-    if context:
-        what = "influence" if attrs["signed"] else "absolute influence"
+    # The features of ContextExplanation.as_explanation are context rows,
+    # each fit of which leaves one out.
+    if "context row" in attrs["levels"]:
+        noun, word, fit = "context row", "influence", "fit without a row"
+        influence = _INFLUENCE[attrs["method"]].format("the explained rows'")
+        meaning = f" A context row's influence: {influence}."
+    else:
+        noun, word, fit, meaning = "feature", "attribution", "coalition", ""
+    what = word if attrs["signed"] else f"absolute {word}"
     if kind == "violin":
         caption = (
             f"Violins: the density of each {noun}'s {what} over {rows};"
@@ -2048,9 +2030,7 @@ def _caption(
         caption = f"Bars: each {noun}'s mean {what} over {rows}."
     else:
         caption = f"Bars: each {noun}'s {what} for one explained row."
-    if context:
-        influence = _INFLUENCE[attrs["method"]].format("the explained rows'")
-        caption += f" A context row's influence: {influence}."
+    caption += meaning
     if coloured:
         caption += (
             " Colour: each row's value of the feature, ranked within the"
@@ -2072,26 +2052,16 @@ def _caption(
             f" Error bars: the {lower}–{upper}% bootstrap interval over "
             f"{rows}, {attrs['n_resamples']:,} resamples."
         )
-    elif attrs["uncertainty"] == "method" and (
-        attrs["method"] == "integrated_gradients"
-    ):
-        lower, upper = (f"{100 * one:g}" for one in attrs["interval"])
-        caption += (
-            f" Error bars: the {lower}–{upper}% normal interval of the"
-            " quadrature error of integrated gradients, from halving its"
-            " steps."
-        )
     elif attrs["uncertainty"] == "method":
         lower, upper = (f"{100 * one:g}" for one in attrs["interval"])
         draws = _DRAWS[attrs["method"]]
         caption += (
             f" Error bars: the {lower}–{upper}% normal interval of the"
-            f" method's own sampling error, the rows fixed, from the"
+            f" method's own error, the rows fixed, from the"
             f" jackknife standard error over its {attrs['n_draws']:,}"
             f" {draws}."
         )
     exact = attrs.get("exact")
-    fit = "fit without a row" if context else "coalition"
     if exact is not None:
         caption += (
             f" Each {fit} refit the whole model, any steps included."
@@ -2577,25 +2547,53 @@ def _ridges(
             zorder=z + 1,
         )
         ax.plot(x, top, color=color, lw=1.6 if last else 0.9, zorder=z + 2)
-    ax.axvline(
-        buildup.y,
-        color=_interp_style.INK,
-        ls="--",
-        lw=0.8,
-        zorder=3 + 3 * n_steps,
-        gid="truth",
-    )
-    shown = np.flatnonzero(densities.max(axis=0) > _TRIM * peak)
-    if shown.size:
-        low = min(x[shown[0]], buildup.y)
-        high = max(x[shown[-1]], buildup.y)
-        pad = 0.03 * (high - low or 1.0)
-        ax.set_xlim(low - pad, high + pad)
+    _truth_in_view([ax], x, densities, buildup.y, zorder=3 + 3 * n_steps)
     ax.set_yticks(bases, labels)
     ax.set_ylim(-0.25, n_steps + overlap)
     _quiet_axes(ax)
     ax.grid(axis="x", visible=False)
     ax.set_xlabel("target", color=_interp_style.INK_SECONDARY)
+
+
+def _truth_in_view(
+    axes: Sequence[mpl_axes.Axes],
+    x: npt.NDArray[np.float64],
+    densities: npt.NDArray[np.float64],
+    truth: float,
+    *kept: float,
+    zorder: float = 2.0,
+) -> None:
+    """Draws the true target as a dashed line, and trims the x axis.
+
+    The x axis keeps where any density exceeds ``_TRIM`` of their
+    peak, the true target and ``kept``, with a margin of 3% of the span.
+
+    Args:
+        axes: The axes to draw the line into, which share their x axis.
+        x: The grid's centres, shape (n_bins,).
+        densities: The densities on them, shape (n_bins,) or
+            (n_densities, n_bins).
+        truth: The true target.
+        *kept: Other targets to keep in view.
+        zorder: The line's z-order.
+    """
+    for ax in axes:
+        ax.axvline(
+            truth,
+            color=_interp_style.INK,
+            ls="--",
+            lw=0.8,
+            zorder=zorder,
+            gid="truth",
+        )
+    peak = float(densities.max()) or 1.0
+    shown = np.flatnonzero(np.atleast_2d(densities).max(axis=0) > _TRIM * peak)
+    ends = [truth, *kept]
+    if shown.size:
+        ends += [x[shown[0]], x[shown[-1]]]
+    low, high = min(ends), max(ends)
+    pad = 0.03 * (high - low or 1.0)
+    axes[0].set_xlim(low - pad, high + pad)
 
 
 def _sidebar(
@@ -2786,7 +2784,7 @@ class ContextDensityPlot:
 
 @mpl.rc_context(_interp_style.RC_PARAMS)
 def plot_context_density(  # noqa: GS030 - scikit-learn's X.
-    context_explanation: interp.ContextExplanation,
+    explanation: interp.ContextExplanation,
     row: int,
     *,
     model: typing.Any,
@@ -2811,7 +2809,7 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     state.
 
     Args:
-        context_explanation: The attributions of
+        explanation: The attributions of
             :func:`lazy.interp.explain_context`, which keep ``y_context``
             and ``y``.
         row: The position of an explained row.
@@ -2834,7 +2832,6 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
             or ``max_context`` is not a positive integer or ``None``.
         sklearn.exceptions.NotFittedError: If ``model`` is not fitted.
     """
-    explanation = context_explanation
     if explanation.y_context is None or explanation.y is None:
         raise ValueError(
             "plot_context_density needs the targets of the context and of"
@@ -2888,17 +2885,8 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     ink = _interp_style.INK
     top.fill_between(x, 0.0, density, color=ink, alpha=0.08, lw=0)
     top.plot(x, density, color=ink, lw=1.2)
-    for ax in (top, lanes):
-        ax.axvline(truth, color=ink, ls="--", lw=0.8, gid="truth")
-    peak = float(density.max()) or 1.0
-    shown = np.flatnonzero(density > _TRIM * peak)
-    ends = [truth, *targets]
-    if shown.size:
-        ends += [x[shown[0]], x[shown[-1]]]
-    low, high = min(ends), max(ends)
-    pad = 0.03 * (high - low or 1.0)
-    top.set_xlim(low - pad, high + pad)
-    top.set_ylim(0.0, 1.05 * peak)
+    _truth_in_view([top, lanes], x, density, truth, *targets)
+    top.set_ylim(0.0, 1.05 * (float(density.max()) or 1.0))
     _quiet_axes(top)
     top.tick_params(axis="x", labelbottom=False)
     top.tick_params(axis="y", labelcolor=_interp_style.INK_SECONDARY)
@@ -2906,8 +2894,7 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         "density\n(inverse target units)", color=_interp_style.INK_SECONDARY
     )
 
-    reach = float(np.abs(table["influence"]).max()) if len(table) else 1.0
-    norm = colors.CenteredNorm(0.0, reach)
+    norm, cmap = _norm(table["influence"].to_numpy(), True)
     words = ("helps", "hurts") if chosen.directed else ("raises", "lowers")
     verbs = [word[:-1] for word in words]
     for lane, word in zip(_LANES, words, strict=True):
@@ -2917,11 +2904,11 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
             [(target, bottom), (target, ceiling)]
             for target in part["y_context"]
         ]
-        size = np.abs(part["influence"].to_numpy()) / reach
+        size = np.abs(part["influence"].to_numpy()) / norm.vmax
         lanes.add_collection(
             mpl_collections.LineCollection(
                 segments,
-                colors=_interp_style.DIVERGING(norm(part["influence"])),
+                colors=cmap(norm(part["influence"])),
                 linewidths=_TICK_WIDTHS[0]
                 + (_TICK_WIDTHS[1] - _TICK_WIDTHS[0]) * size,
                 gid=lane,
@@ -2935,31 +2922,26 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     lanes.grid(axis="x", visible=False)
     lanes.set_xlabel("target", color=_interp_style.INK_SECONDARY)
     bar = figure.colorbar(
-        cm.ScalarMappable(norm, _interp_style.DIVERGING),
+        cm.ScalarMappable(norm, cmap),
         ax=[top, lanes],
         location="right",
         shrink=0.6,
         aspect=25,
     )
-    bar.outline.set_visible(False)
-    bar.ax.tick_params(
-        labelsize="small", length=2, labelcolor=_interp_style.INK_SECONDARY
-    )
+    _quiet_colorbar(bar, "small")
     bar.set_label(
         f"influence ({chosen.units})",
         color=_interp_style.INK_SECONDARY,
         fontsize="small",
     )
-    figure.suptitle(
+    _suptitle(
+        figure,
+        f"Explained row {row}",
+        None,
         # Two lines, so that the title fits the text's width.
-        f"Explained row {row}: predicted density and the context rows'"
-        f" targets,\nby influence on {chosen.label}",
-        color=ink,
-        x=0.0,
-        ha="left",
-        fontweight="bold",
+        f"predicted density and the context rows' targets,\nby influence"
+        f" on {chosen.label}",
     )
-    own = "the row's"
     caption = (
         f"Line: explained row {row}'s predicted density; dashed line: its"
         f" true target. Ticks: one per context row, at its target; the upper"
@@ -2967,7 +2949,9 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         f" (positive influence), the lower those that {verbs[1]} it."
         " Colour: the influence, blue for positive and warm for negative,"
         " centred at zero; width grows with its size. A context row's"
-        f" influence: {_INFLUENCE[explanation.method].format(own)}."
+        " influence: "
+        + _INFLUENCE[explanation.method].format("the row's")
+        + "."
     )
     parts = [f"{n_zero:,} with no influence"] if n_zero else []
     parts += [f"{n_beyond:,} of smaller influence"] if n_beyond else []
