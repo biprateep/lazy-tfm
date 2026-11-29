@@ -15,8 +15,10 @@ explained row's attributions. All are re-exported here.
 # ruff: noqa: GS001
 
 from lazy.plotting.attribution import BuildupPlot
+from lazy.plotting.attribution import ContextDensityPlot
 from lazy.plotting.attribution import ImportancePlot
 from lazy.plotting.attribution import plot_buildup
+from lazy.plotting.attribution import plot_context_density
 from lazy.plotting.attribution import plot_importance
 from lazy.plotting.diagnostics import diagnostic_panel
 from lazy.plotting.diagnostics import plot_actual_vs_predicted
@@ -51,6 +53,7 @@ __all__ = [
     "RC_PARAMS",
     "TEXT_WIDTH",
     "BuildupPlot",
+    "ContextDensityPlot",
     "ImportancePlot",
     "RowPlot",
     "Journal",
@@ -67,6 +70,7 @@ __all__ = [
     "plot_residuals",
     "plot_actual_vs_predicted",
     "plot_buildup",
+    "plot_context_density",
     "plot_importance",
     "plot_row",
     "register_journal",

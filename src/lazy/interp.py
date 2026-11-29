@@ -381,6 +381,16 @@ class Explanation:
         y: The explained rows' true targets, shape (n_rows,), in the
             target's units; ``None`` for an explanation made by hand or
             pickled before they were kept.
+        quadrature_error: For ``"integrated_gradients"`` with an even
+            ``n_steps``, the error of each value's Riemann sum, estimated
+            from the same path's points: the values minus those of every
+            other point, ``n_steps / 2`` steps, at no extra pass. The sum
+            is a right Riemann sum, whose error falls as ``1 / n_steps``,
+            so halving the steps doubles the error and the difference
+            estimates the error of the values themselves (Richardson).
+            Shape (n_metrics, n_rows, n_features), in each metric's
+            units. ``None`` for the other methods, an odd ``n_steps``, or
+            an explanation pickled before it was kept.
     """
 
     method: str
@@ -401,6 +411,7 @@ class Explanation:
     n_members: int | None = None
     modalities: Mapping[str, str] | None = None
     y: _typing.FloatArray | None = None
+    quadrature_error: _typing.FloatArray | None = None
 
     @property
     def sum_error(self) -> _typing.FloatArray | None:
@@ -464,19 +475,25 @@ class Explanation:
         ``uncertainty="bootstrap"`` resamples the explained rows with
         replacement, the same resamples for every metric, and gives the
         quantiles ``interval`` of the importances of the resamples.
-        ``uncertainty="method"`` gives the error of the method's own
-        sampling, the explained rows fixed: that of the shuffles of
+        ``uncertainty="method"`` gives the error of the method itself, the
+        explained rows fixed, as a normal interval at the quantiles
+        ``interval`` around the importance. For the shuffles of
         ``"permutation"`` or the antithetic pairs of sampled ``"shapley"``,
-        the ``draws``. The importance is a function of the mean of the
-        draws, which are independent, so the interval is normal, at the
-        quantiles ``interval``, around the importance, with the jackknife
-        standard error over the draws: for a signed importance, the
-        standard deviation of the draws' row means over the square root
-        of their number. A percentile interval of the draws would be the
-        spread of one draw, not of their mean. It needs two draws or
-        more, and holds as much memory as ``draws`` per metric. The
-        bootstrap costs about ``n_resamples * n_rows * n_features``
-        operations per metric.
+        the ``draws``, it is their sampling error: the importance is a
+        function of the mean of the draws, which are independent, so the
+        standard error is the jackknife's over the draws, for a signed
+        importance the standard deviation of the draws' row means over the
+        square root of their number. A percentile interval of the draws
+        would be the spread of one draw, not of their mean. It needs two
+        draws or more, and holds as much memory as ``draws`` per metric.
+        For ``"integrated_gradients"``, it is the error of the Riemann
+        sum, from ``quadrature_error``: the standard error is the
+        absolute difference between the importance and that of the values
+        minus their ``quadrature_error``, for a signed importance the
+        absolute mean of ``quadrature_error`` over the rows. The other
+        methods are deterministic, and have no such error. The bootstrap
+        costs about ``n_resamples * n_rows * n_features`` operations per
+        metric.
 
         Args:
             metric: The name of one of ``metrics``, or a list of them;
@@ -502,20 +519,15 @@ class Explanation:
 
         Raises:
             ValueError: If ``metric`` names no metric of ``metrics``, or
-                with ``uncertainty="method"``, for a method with no
-                randomness of its own or fewer than two draws.
+                with ``uncertainty="method"``, for a deterministic method,
+                fewer than two draws, or integrated gradients of an odd
+                ``n_steps``.
         """
         chosen = _metric_positions(self.metrics, metric)
         _check_importance(signed, uncertainty, n_resamples, seed, interval)
         n_draws = None if self.draws is None else self.draws.shape[-1]
-        if uncertainty == "method" and (n_draws or 0) < 2:
-            raise ValueError(
-                f"uncertainty='method' needs two draws or more of a method "
-                f"with randomness of its own, the shuffles of 'permutation' "
-                f"or the antithetic pairs of sampled 'shapley', and an "
-                f"Explanation of {self.method!r} keeps "
-                f"{n_draws or 'none'}: use uncertainty='bootstrap'"
-            )
+        if uncertainty == "method":
+            self._check_method_error(n_draws)
         values = self.values[chosen]
         if not signed:
             values = np.abs(values)
@@ -529,8 +541,14 @@ class Explanation:
             resampled = np.einsum("bn,knp->kbp", counts, values) / n_rows
             lower, upper = np.quantile(resampled, interval, axis=1)
         elif uncertainty == "method":
-            draws = typing.cast(_typing.FloatArray, self.draws)
-            error = _jackknife_error(draws[chosen], signed)
+            if self.quadrature_error is not None:
+                coarse = self.values[chosen] - self.quadrature_error[chosen]
+                if not signed:
+                    coarse = np.abs(coarse)
+                error = np.abs(importances - coarse.mean(axis=1))
+            else:
+                draws = typing.cast(_typing.FloatArray, self.draws)
+                error = _jackknife_error(draws[chosen], signed)
             lower, upper = (
                 importances + special.ndtri(one) * error for one in interval
             )
@@ -556,6 +574,39 @@ class Explanation:
             "exact": self.exact,
         }
         return frame
+
+    def _check_method_error(self, n_draws: int | None) -> None:
+        """Refuses ``uncertainty="method"`` where the method has no error.
+
+        Args:
+            n_draws: The method's draws, or ``None``.
+
+        Raises:
+            ValueError: If the explanation keeps no ``quadrature_error``
+                and fewer than two draws.
+        """
+        if self.quadrature_error is not None or (n_draws or 0) >= 2:
+            return
+        if self.method == "integrated_gradients":
+            reason = (
+                "its quadrature error is kept only for an even n_steps, "
+                "whose every other point makes the coarser sum"
+            )
+        elif n_draws:
+            reason = (
+                f"its error is the spread of its draws, and it keeps "
+                f"{n_draws}, fewer than two"
+            )
+        else:
+            reason = (
+                "it is deterministic, with no sampling or quadrature error "
+                "of its own (exact Shapley values, 'loco', 'gradient' and "
+                "the context methods)"
+            )
+        raise ValueError(
+            f"uncertainty='method' does not apply to {self.method!r}: "
+            f"{reason}; use uncertainty='bootstrap'"
+        )
 
     def plot(
         self,
@@ -708,6 +759,15 @@ class ContextExplanation:
             (n_context_rows_explained,).
         full_values: Each metric with the whole context, shape
             (n_metrics, n_rows).
+        exact: For ``"loo"``, whether each fit refitted the whole model
+            (``True``, always for a model with no steps) or only the model
+            at the end of a pipeline, behind its fitted steps
+            (``False``); ``None`` for ``"gradient"``.
+        y_context: The context's targets, shape (n_context,), in the
+            target's units; ``None`` for an explanation made by hand or
+            pickled before they were kept.
+        y: The explained rows' true targets, shape (n_rows,), in the
+            target's units; ``None`` as for ``y_context``.
     """
 
     method: str
@@ -715,6 +775,139 @@ class ContextExplanation:
     values: _typing.FloatArray
     context_rows: _typing.IntArray
     full_values: _typing.FloatArray
+    exact: bool | None = None
+    y_context: _typing.FloatArray | None = None
+    y: _typing.FloatArray | None = None
+
+    @property
+    def feature_names(self) -> tuple[str, ...]:
+        """The explained context rows as features, for the column plots.
+
+        Returns:
+            ``"context <r>"`` for each explained context row ``r``, in the
+            order of the last axis of ``values``, followed by
+            ``" (y=<target>)"`` when ``y_context`` is kept.
+        """
+        if self.y_context is None:
+            return tuple(f"context {r}" for r in self.context_rows)
+        return tuple(
+            f"context {r} (y={self.y_context[r]:.3g})"
+            for r in self.context_rows
+        )
+
+    @property
+    def levels(self) -> tuple[str, ...]:
+        """``"context row"`` for each feature of :attr:`feature_names`."""
+        return ("context row",) * len(self.context_rows)
+
+    @property
+    def stage(self) -> None:
+        """``None``, since the features are the context's own rows."""
+        return None
+
+    def as_explanation(self) -> Explanation:
+        """The attributions as an :class:`Explanation` of context rows.
+
+        Its features are the explained context rows, named as
+        :attr:`feature_names`, at the level ``"context row"``, so that
+        :meth:`Explanation.importance` and the column plots read them.
+
+        Returns:
+            The explanation, which shares this one's arrays.
+        """
+        return Explanation(
+            self.method,
+            self.metrics,
+            self.feature_names,
+            self.values,
+            self.full_values,
+            None,
+            levels=self.levels,
+            exact=self.exact,
+            sources=self.feature_names,
+            y=self.y,
+        )
+
+    def importance(
+        self, metric: str | Sequence[str] | None = None, **options: Any
+    ) -> pd.DataFrame:
+        """Each context row's influence over the explained rows.
+
+        The arguments and the table are those of
+        :meth:`Explanation.importance`, with the context rows as features:
+        a signed importance is a context row's mean attribution over the
+        explained rows. ``uncertainty="bootstrap"`` resamples the
+        explained rows; ``uncertainty="method"`` is refused, since both
+        context methods are deterministic.
+
+        Args:
+            metric: The name of one of ``metrics``, or a list of them;
+                ``None`` for every metric.
+            **options: The other arguments of
+                :meth:`Explanation.importance`.
+
+        Returns:
+            A table with the context rows as rows, named as
+            :attr:`feature_names`, and a column per metric.
+
+        Raises:
+            ValueError: As :meth:`Explanation.importance` raises.
+        """
+        return self.as_explanation().importance(metric, **options)
+
+    def plot(
+        self,
+        metric: str | Sequence[str] | None = None,
+        *,
+        kind: str = "bar",
+        **options: Any,
+    ) -> plotting.ImportancePlot:
+        """Draws the context rows' influence, as :meth:`Explanation.plot`.
+
+        Args:
+            metric: The name of one of ``metrics``, or a list of them, one
+                panel each; ``None`` for every metric.
+            kind: ``"bar"``, ``"violin"`` or ``"beeswarm"``, as
+                :func:`lazy.plotting.plot_importance` takes it.
+            **options: The other arguments of that function.
+
+        Returns:
+            The figure, its axes, the numbers drawn and a caption.
+        """
+        # Matplotlib is slow to import, and ``import lazy`` leaves it out.
+        from lazy import plotting  # noqa: PLC0415 - see above.
+
+        return plotting.plot_importance(self, metric, kind=kind, **options)
+
+    def plot_density(  # noqa: GS030 - scikit-learn's X.
+        self,
+        row: int,
+        *,
+        model: Any,
+        X: Any,
+        metric: str | None = None,
+        max_context: int | None = None,
+    ) -> plotting.ContextDensityPlot:
+        """Draws one row's density over the context rows' targets.
+
+        Args:
+            row: The position of an explained row.
+            model: The fitted model that was explained.
+            X: The explained rows, as given to :func:`explain_context`.
+            metric: The name of one of ``metrics``; ``None`` for the first.
+            max_context: The most context rows to draw, those of largest
+                absolute influence; ``None`` for all.
+
+        Returns:
+            The figure, its axes, the numbers drawn and a caption, as
+            :func:`lazy.plotting.plot_context_density` returns them.
+        """
+        # Matplotlib is slow to import, and ``import lazy`` leaves it out.
+        from lazy import plotting  # noqa: PLC0415 - see above.
+
+        return plotting.plot_context_density(
+            self, row, model=model, X=X, metric=metric, max_context=max_context
+        )
 
     def top(  # noqa: GS030 - scikit-learn's X.
         self, k: int, metric: str | None = None, X_context: Any = None
@@ -860,7 +1053,9 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     a backward pass through it per metric, for each batch of 64 rows;
     ``"integrated_gradients"`` takes ``n_steps + 1`` points on the path to
     each row, the baseline included, so it runs about ``n_steps + 1``
-    times as many batches. Both also predict
+    times as many batches; with an even ``n_steps``, it also keeps
+    ``Explanation.quadrature_error`` from the same points, at no extra
+    pass. Both also predict
     the rows once, all together and before the first batch, to check that
     ``X_context`` is the model's context and that every step's forward
     gives what its ``transform`` gives, so that a wrong one fails after
@@ -1291,6 +1486,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     random_state: int | None = None,
     at: str | None = None,
     through_encoders: bool | None = None,
+    exact: bool | None = None,
 ) -> ContextExplanation:
     """Attributes each row's predicted distribution to the context rows.
 
@@ -1309,9 +1505,16 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     gradient is zero, and misses what they carry; it warns so.
 
     ``"loo"`` (leave one out) gives context row ``r`` the metric of a
-    clone of ``model`` fitted on the whole context minus that of a clone
-    fitted without ``r``: ``n_context_rows_explained + 1`` fits, each of
-    which serves all the explained rows.
+    model fitted on the whole context minus that of one fitted without
+    ``r``: ``n_context_rows_explained + 1`` fits, each of which serves all
+    the explained rows. On a :class:`~lazy.pipeline.LazyPipeline`, by
+    default (``exact=False``), the fitted steps stay as they are: the
+    context and the rows go through them once, and each fit is a clone of
+    the model at the end alone, on the steps' output without ``r``, which
+    for an in-context model only stores the context. ``model`` must then
+    be fitted on ``X_context``, and the values leave out how the steps
+    depend on ``r``. ``exact=True`` fits a clone of the whole pipeline,
+    its steps included, each time.
     A model that bags its context rows (``bag_size``) draws other bags
     without ``r``, so its values hold that redraw as well as ``r``'s own
     effect; fit it without bagging to measure ``r`` alone.
@@ -1354,6 +1557,12 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             items, which encodes the whole context on the autograd graph
             once per batch; ``None`` or ``False`` stops at the encoders'
             outputs.
+        exact: For ``"loo"``: ``True`` to refit the whole model without
+            each row, ``False`` to refit only the model at the end of a
+            pipeline behind its fitted steps, as described above; a model
+            with no steps refits either way. ``None`` is ``False``, but on
+            an ensemble whose members are pipelines with steps, where it
+            is ``True``, as :func:`explain` takes it.
 
     Returns:
         The attributions.
@@ -1361,10 +1570,13 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     Raises:
         ValueError: If an argument is not as described above, an option is
             given to the method that does not use it, ``at`` is not one of
-            the model's stages, or the model of ``"gradient"`` has no
-            differentiable forward pass.
-        sklearn.exceptions.NotFittedError: If ``method`` is ``"gradient"``
-            and ``model`` is not fitted.
+            the model's stages, the model of ``"gradient"`` has no
+            differentiable forward pass, ``exact=False`` is given where
+            only the whole model refits, or the fitted pipeline of
+            ``exact=False`` was not fitted on ``X_context``.
+        sklearn.exceptions.NotFittedError: If ``method`` is ``"gradient"``,
+            or ``exact`` is ``False`` on a pipeline, and ``model`` is not
+            fitted.
     """
     attributed = _check_metric(metric)
     if method not in CONTEXT_METHODS:
@@ -1376,7 +1588,10 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         random_state=random_state,
         at=at,
         through_encoders=through_encoders,
+        exact=exact,
     )
+    exact = _check_exact(exact, method, model, None)
+    frozen = exact is False
     baseline = _check_baseline(baseline)
     X, named = _frame(X)
     if X.empty:
@@ -1404,18 +1619,39 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         chosen = _context_rows(
             rows, len(context), np.random.default_rng(random_state or 0)
         )
+        fitted = None
+        context_table, queries = context, X
+        if frozen:
+            named_steps, fitted = _paths._flattened(model)  # noqa: SLF001 - one reading of a pipeline's steps.
+            steps = [step for _, step in named_steps]
+            queries, _ = _inputs.to_frame(
+                _stages._through(steps, _table(X, named))  # noqa: SLF001 - the steps as a stage runs them.
+            )
+            context_table, named = _inputs.to_frame(
+                _stages._through(steps, _table(context, named))  # noqa: SLF001 - see above.
+            )
         values, full = _leave_one_out(
-            model,
-            context,
+            model if fitted is None else fitted,
+            context_table,
             context_targets,
-            X,
+            queries,
             y,
             named,
             grid,
             attributed,
             chosen,
+            fitted,
         )
-    return ContextExplanation(method, attributed, values, chosen, full)
+    return ContextExplanation(
+        method,
+        attributed,
+        values,
+        chosen,
+        full,
+        exact=exact,
+        y_context=context_targets,
+        y=y,
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2303,7 +2539,7 @@ def _check_options(method: str, **options: Any) -> None:
         "permutation": ("n_repeats",),
         "gradient": ("baseline", "at", "through_encoders"),
         "integrated_gradients": ("n_steps", "baseline"),
-        "loo": ("rows", "random_state"),
+        "loo": ("rows", "random_state", "exact"),
     }
     for name, value in options.items():
         if value is not None and name not in used.get(method, ()):
@@ -2337,7 +2573,7 @@ def _check_exact(
 
     Args:
         exact: ``exact`` as given.
-        method: One of :data:`METHODS`.
+        method: One of :data:`METHODS` or :data:`CONTEXT_METHODS`.
         model: The model as given.
         at: The checked stage, ``None`` for the input.
 
@@ -2351,13 +2587,15 @@ def _check_exact(
         ValueError: If ``exact`` is not a bool or ``None``, or is ``False``
             where only the whole model can refit.
     """
-    if method not in ("shapley", "loco"):
+    if method not in ("shapley", "loco", "loo"):
         return None
     if not (exact is None or isinstance(exact, bool)):
         raise ValueError(f"exact must be True, False or None: {exact=}")
     if exact is True:
         return True
-    where = _whole_only(model, at)
+    # Leaving out a context row leaves every column, whatever the steps
+    # make of them.
+    where = _whole_only(model, at, by_column=method != "loo")
     if where is None:
         return False
     if exact is False:
@@ -2368,12 +2606,16 @@ def _check_exact(
     return True
 
 
-def _whole_only(model: Any, at: str | None) -> str | None:
+def _whole_only(
+    model: Any, at: str | None, by_column: bool = True
+) -> str | None:
     """Why only the whole model can refit per coalition, if it can't.
 
     Args:
         model: The model as given to :func:`explain`.
         at: The checked stage, ``None`` for the input.
+        by_column: Whether the fits leave out columns, which each step
+            must then keep on one source column.
 
     Returns:
         ``None`` if a model behind fitted steps can refit alone, else
@@ -2394,7 +2636,9 @@ def _whole_only(model: Any, at: str | None) -> str | None:
         return "on an ensemble whose members are pipelines with steps"
     if steps is None:
         return "on a model with no steps"
-    if not all(_granularity.keeps_sources(step) for step in steps):
+    if by_column and not all(
+        _granularity.keeps_sources(step) for step in steps
+    ):
         return (
             "on a pipeline with a step that is not known to keep each"
             " column on one source column"
@@ -2938,6 +3182,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
     grid: grid_lib.Grid,
     attributed: tuple[Metric, ...],
     chosen: _typing.IntArray,
+    fitted: Any = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
     """What each metric loses when a clone is fitted without a row.
 
@@ -2951,22 +3196,30 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
         grid: The grid on which the scores are computed.
         attributed: The metrics.
         chosen: The positions of the context rows to leave out, shape (m,).
+        fitted: A model fitted on ``X_context``, whose means the clone
+            fitted on it must predict; ``None`` for no check.
 
     Returns:
         A tuple (values, full): each metric with the whole context minus
         that without each row, shape (n_metrics, n, m), and the former,
         shape (n_metrics, n).
+
+    Raises:
+        ValueError: If the clone fitted on the whole context predicts other
+            means than ``fitted``: ``X_context`` is not its context.
     """
+    clone = sklearn_base.clone(model)
     full = _fit_metric_values(
-        sklearn_base.clone(model),
-        X_context,
-        y_context,
-        X,
-        y,
-        named,
-        grid,
-        attributed,
+        clone, X_context, y_context, X, y, named, grid, attributed
     )
+    if fitted is not None:
+        queries = _table(X, named)
+        _check_context(
+            "loo",
+            y_context,
+            clone.predict_distribution(queries).mean(),
+            fitted.predict_distribution(queries).mean(),
+        )
     values = np.empty((*full.shape, len(chosen)))
     for index, row in enumerate(chosen):
         keep = np.delete(np.arange(len(X_context)), row)
@@ -3170,7 +3423,10 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         The explanation. Its ``base_values`` are the metrics at the
         baseline for ``"integrated_gradients"``, and ``None`` for
         ``"gradient"``. Its ``columns`` are the sums of its values over
-        each source column, if ``expand`` opens one.
+        each source column, if ``expand`` opens one. Its
+        ``quadrature_error`` is, for an even ``m``, its values minus those
+        of the steps of even ``k``, weighted ``2 / m``, from the same
+        gradients.
 
     Raises:
         sklearn.exceptions.NotFittedError: If the model is not fitted.
@@ -3226,8 +3482,17 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         for leaf, delta in zip(path.leaves, deltas, strict=True)
     ]
     n_metrics = len(attributed)
+    # Each step's weight in the values and, for an even n_steps, in the
+    # values minus those of every other step, a Riemann sum of half the
+    # steps on the same points.
+    weights = np.ones((1, n_steps))
+    if method == "integrated_gradients" and n_steps % 2 == 0:
+        signs = np.where(np.arange(1, n_steps + 1) % 2, 1.0, -1.0)
+        weights = np.vstack([weights, signs])
     gradients = [
-        np.zeros((n_metrics, *delta.shape[: delta.ndim - len(axes)]))
+        np.zeros(
+            (len(weights), n_metrics, *delta.shape[: delta.ndim - len(axes)])
+        )
         for delta, axes in zip(deltas, element_axes, strict=True)
     ]
     full = np.empty((n_metrics, len(y)))
@@ -3293,18 +3558,28 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                     found, deltas, gradients, element_axes, strict=True
                 ):
                     if gradient is not None:
-                        summed = gradient.numpy().reshape(
+                        along = gradient.numpy().reshape(
                             n_points, count, *delta.shape[1:]
-                        )[n_baseline:].sum(axis=0) * np.nan_to_num(delta[rows])
+                        )[n_baseline:]
                         # A missing element, NaN on the line, gets 0.
-                        held[index, rows] = (
-                            summed.sum(axis=axes) if axes else summed
+                        summed = np.tensordot(
+                            weights, along, axes=1
+                        ) * np.nan_to_num(delta[rows])
+                        held[:, index, rows] = (
+                            summed.sum(axis=tuple(a + 1 for a in axes))
+                            if axes
+                            else summed
                         )
     for held in gradients:
         held /= n_steps
     by_column, item_values = _by_feature(
-        path.leaves, layouts, list(described), gradients
+        path.leaves, layouts, list(described), [one[0] for one in gradients]
     )
+    errors = None
+    if len(weights) > 1:
+        errors = _by_feature(
+            path.leaves, layouts, list(described), [one[1] for one in gradients]
+        )[0]
     # A feature's attribution is the sum of its columns', by completeness;
     # so is a source column's, at the column level.
     one_hot = feature_of[:, None] == np.arange(len(names))
@@ -3321,6 +3596,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         None if exact is None else full - exact,
         levels,
         sources=sources,
+        quadrature_error=None if errors is None else errors @ one_hot,
     )
     if column_features is None or column_features[0] == names:
         return explanation
@@ -3332,6 +3608,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         values=by_column @ column_hot,
         levels=column_levels,
         sources=column_sources,
+        quadrature_error=None if errors is None else errors @ column_hot,
     )
     return dataclasses.replace(explanation, columns=column_level)
 
