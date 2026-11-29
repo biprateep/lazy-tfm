@@ -252,7 +252,8 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
         if kinds[name] == "image"
     }
 
-    small, tiny = _ruler("small"), _ruler("x-small")
+    # In bold, as the headers, the reference row and its matches are.
+    small, tiny = _ruler("small", "bold"), _ruler("x-small")
     heads = ["row"]
     widths = [_text_cell(["row", *names], small)]
     if target is not None:
@@ -561,17 +562,18 @@ def _cell_texts(items: pd.Series, kind: str, max_text: int | None) -> list[str]:
     return [row_lib._cut(text, max_text) for text in texts]  # noqa: SLF001 - one cut of a text.
 
 
-def _ruler(size: str) -> _Ruler:
+def _ruler(size: str, weight: str = "normal") -> _Ruler:
     """Measures of text at a font size, each word measured once.
 
     Args:
         size: The font size.
+        weight: The font weight.
 
     Returns:
         A measure of a word's width, which keeps each word's, and a
         space's width, in inches.
     """
-    font = font_manager.FontProperties(size=size)
+    font = font_manager.FontProperties(size=size, weight=weight)
     word = functools.cache(lambda text: row_lib._measure(text, font) / 72.0)  # noqa: SLF001 - one measure of text.
     return word, word(" ")
 

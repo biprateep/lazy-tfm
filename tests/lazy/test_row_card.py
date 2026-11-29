@@ -16,6 +16,7 @@ import standins
 import lazy
 from lazy import interp
 from lazy import plotting
+from lazy.plotting import _interp_style
 from lazy.plotting import row as row_lib
 
 mpl.use("Agg")
@@ -647,7 +648,10 @@ def test_plot_rows_refuses_a_column_named_as_one_of_its_own(name, options):
         plotting.plot_rows(X, [0], **options)
 
 
-def test_plot_rows_cells_are_as_wide_as_their_headers():
+def test_plot_rows_cells_are_as_wide_as_their_headers(monkeypatch):
+    # DejaVu Sans ships with matplotlib and has a bold face, wider than its
+    # regular one, as the headers are drawn.
+    monkeypatch.setitem(_interp_style.RC_PARAMS, "font.family", ["DejaVu Sans"])
     long = "a column of a very long name, longer than any cell"
     X = pd.DataFrame(
         {
