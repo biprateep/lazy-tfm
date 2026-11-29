@@ -260,7 +260,9 @@ def _unlike(model: ensemble.LazyEnsembleModel, at: str) -> str | None:
     member's, and so does the stage's own step, or, at an embedding, the
     encoder and the augmentations of each column of items that it holds.
     Seeds, batch sizes, caches and devices are not compared, so seeded
-    copies of one pipeline are alike.
+    copies of one pipeline are alike, except at or after a step that
+    trains through the model, such as an adaptive reducer: each member
+    trains its own, so no two members are alike there.
 
     Args:
         model: The ensemble.
@@ -272,12 +274,38 @@ def _unlike(model: ensemble.LazyEnsembleModel, at: str) -> str | None:
     """
     members = _members(model)
     first_name, first = members[0]
+    if len(members) > 1:
+        trained = _trained(first, at)
+        if trained is not None:
+            return (
+                f"each member trains its own step {trained!r} through its"
+                " model, so their columns there are unrelated"
+            )
     reference = _upto(first, at)
     for name, member in members[1:]:
         found = _granularity.difference(reference, _upto(member, at))
         if found is not None:
             return f"members {first_name!r} and {name!r} differ: {found}"
     return None
+
+
+def _trained(member: Any, at: str) -> str | None:
+    """The first step up to a stage that trains through the model, if any.
+
+    At an embedding, the stage's own step counts only up to its encoders,
+    which train nothing.
+    """
+    steps = _flattened(member)[0]
+    index, columns = locate(steps, at)
+    upto = steps[: index if columns is not None else index + 1]
+    return next(
+        (
+            name
+            for name, step in upto
+            if getattr(step, "trains_through_model", False)
+        ),
+        None,
+    )
 
 
 def _upto(member: Any, at: str) -> dict[str, Any]:

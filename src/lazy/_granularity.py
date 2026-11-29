@@ -68,6 +68,9 @@ EXPANSIONS: tuple[str, ...] = ("column", "elements", "embedding", "components")
 # sources, as an adaptive reducer's do.
 _REDUCED = ("components", "mixed")
 
+# How the errors name the input stage.
+_AT_INPUT = "at the input"
+
 # Parameters that change how an estimator runs, not what it computes, or
 # that seed copies of one pipeline apart; structure() leaves them out.
 _UNSTRUCTURED = frozenset(
@@ -337,7 +340,7 @@ def features(
             feature, two groups share a feature, or a group has the name of
             a feature outside it.
     """
-    where = "at the input" if stage is None else f"at={stage!r}"
+    where = _AT_INPUT if stage is None else f"at={stage!r}"
     sources = {one.source for one in described}
     unknown = [column for column in expand if column not in sources]
     if unknown:
@@ -422,12 +425,18 @@ def _feature(
             )
         return one.name, "component"
     # "elements" of a tabular column: it is its own one element.
-    if one.kind == "embedding":
+    if one.kind == "embedding" and where == _AT_INPUT:
         raise ValueError(
             f"expand[{one.source!r}]='elements' needs its items {where}, but"
             " the gradient reaches only its embedding: its encoder has no"
             " forward, or its items do not have one shape, as the warning"
             " of the barrier says"
+        )
+    if one.kind == "embedding":
+        raise ValueError(
+            f"expand[{one.source!r}]='elements' needs its items, but {where}"
+            " the stage holds its embedding; give a stage before its"
+            " encoder"
         )
     if one.kind != "column":
         raise ValueError(
@@ -504,13 +513,18 @@ def element_features(
         patch: ``None`` for a feature per element; else the size of a
             patch along each leading axis, the axes after them whole. An
             integer is that size along every axis but the last, the
-            channels of an image, or along the one axis of a series.
+            channels of an image, or along the one axis of a series; items
+            of two axes need a tuple, as the last may or may not be
+            channels.
 
     Returns:
         A tuple (names, feature_of): each feature's name,
         ``<source>[i, j, k]`` for an element and ``<source>[0:16, 16:32]``
         for a patch; and the feature of each element, in C order, shape
         (prod(shape),).
+
+    Raises:
+        ValueError: If ``patch`` is an integer and the items have two axes.
     """
     if patch is None:
         names = [
@@ -518,6 +532,13 @@ def element_features(
             for index in np.ndindex(*shape)
         ]
         return names, np.arange(len(names), dtype=np.intp)
+    if not isinstance(patch, tuple) and len(shape) == 2:
+        raise ValueError(
+            f"expand[{source!r}] has an integer patch, but its items have"
+            f" shape {shape}, whose last axis may be channels or not: give"
+            " a tuple of patch sizes, one per leading axis, such as"
+            f" ({patch}, {patch}) for a grayscale image"
+        )
     sizes = (
         patch if isinstance(patch, tuple) else (patch,) * max(len(shape) - 1, 1)
     )[: len(shape)]

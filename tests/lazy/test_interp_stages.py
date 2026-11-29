@@ -666,3 +666,19 @@ def test_the_trained_reducers_embedding_taken_as_one_feature_is_the_column(
     )
     np.testing.assert_allclose(embedded.values, raw.values, atol=1e-9)
     np.testing.assert_allclose(embedded.full_values, raw.full_values)
+
+
+def test_an_ensemble_refuses_stages_after_each_members_own_trained_reducer(
+    backend,
+):
+    tab = lazy.Tabularizer(
+        {"cutout": lazy.image.Pixels(size=2, n_channels=1)},
+        n_columns=2,
+        reducer=lazy.encoders.AdaptiveReducer(n_steps=2),
+    )
+    pipe = lazy.make_pipeline(tab, backend())
+    model = lazy.LazyEnsembleModel([pipe, pipe])
+    # Each member trains its own reducer, whose columns are then
+    # unrelated; the embedding before it is shared.
+    assert "tabularizer['cutout']" in interp.stages(model)
+    assert "tabularizer" not in interp.stages(model)

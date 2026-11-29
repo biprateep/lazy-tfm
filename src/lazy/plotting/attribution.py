@@ -97,8 +97,8 @@ def plot_importance(
     with the same ``metric``, ``signed`` and ``uncertainty``. Error bars
     show its interval when ``uncertainty`` is set. A new figure has a title
     that names the method, the stage and the features' levels, such as
-    "Shapley at the input, by column and patch", panels laid out in rows
-    of at most three, and features labelled on the left of each row. Each
+    "Shapley values at the input, by column and patch", panels laid out in
+    rows of at most three, and features labelled on the left of each row. Each
     panel's title names the metric, its units and whether the importance is
     signed or absolute.
 
@@ -201,8 +201,9 @@ def _check_order(order: Sequence[str] | None, features: Sequence[str]) -> None:
     """
     if order is None:
         return
-    if isinstance(order, str) or not order:
+    if isinstance(order, str) or not len(order):
         raise ValueError(f"order must be a list of features: {order=}")
+    order = list(order)
     unknown = [name for name in order if name not in features]
     if unknown or len(set(order)) < len(order):
         raise ValueError(

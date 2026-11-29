@@ -468,7 +468,9 @@ interp.explain(
 
 A patch spans `patch` elements along each leading axis, and the other axes
 whole: an integer spans every axis but the last, the channels of an image,
-or the one axis of a series, and a tuple gives a size per leading axis. A
+or the one axis of a series, and a tuple gives a size per leading axis.
+Items of two axes, such as grayscale images, need a tuple, since their last
+axis may or may not hold channels. A
 request that the stage cannot satisfy raises an error that says why: texts
 have no fixed elements, nor have series of different lengths, so their
 elements exist only per row, in `item_values`; and an embedding exists only at

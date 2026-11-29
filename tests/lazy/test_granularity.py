@@ -178,6 +178,14 @@ def test_patches_name_their_bounds_and_hold_each_element_once():
     assert names == ["i[0, 0]", "i[0, 1]"]
 
 
+def test_an_integer_patch_of_items_of_two_axes_asks_for_a_tuple():
+    # A grayscale image and a series of channels both have two axes.
+    with pytest.raises(ValueError, match=r"such as \(16, 16\)"):
+        _granularity.element_features("i", (32, 32), 16)
+    names, _ = _granularity.element_features("i", (32, 32), (16, 16))
+    assert len(names) == 4
+
+
 @pytest.mark.parametrize(
     ("at", "expand", "message"),
     [
@@ -185,7 +193,11 @@ def test_patches_name_their_bounds_and_hold_each_element_once():
         (None, {"poster": "embedding"}, r"\"<tabularizer>\['poster'\]\""),
         (None, {"year": "components"}, "needs the output of the Tabular"),
         ("tabularizer", {"poster": "embedding"}, "a reduced column"),
-        ("tabularizer['poster']", {"poster": "elements"}, "needs its items"),
+        (
+            "tabularizer['poster']",
+            {"poster": "elements"},
+            "a stage before its encoder",
+        ),
         (None, {"cover": "embedding"}, r"no source columns at the input"),
         (None, {"poster": "pixels"}, "must be one of"),
         (None, {"poster": ("elements", 0)}, "positive integer"),
@@ -212,6 +224,16 @@ def test_series_of_different_lengths_have_no_fixed_elements(films):
             method="loco",
             expand={"views": "elements"},
         )
+
+
+def test_modalities_group_unnamed_columns_by_their_names_as_features():
+    tab = lazy.Tabularizer({1: lazy.image.Pixels(size=2, n_channels=1)})
+    model = lazy.make_pipeline(tab, standins.HistogramStandIn())
+    X = pd.DataFrame({0: [1.0], 1: pd.Series([np.zeros((2, 2))])})
+    assert interp.groups_by_modality(model, X) == {
+        "tabular": ["x0"],
+        "image": ["x1"],
+    }
 
 
 def test_modalities_are_groups_of_source_columns_at_any_stage(films):

@@ -389,6 +389,20 @@ def test_plot_takes_the_order_and_the_most_features_to_draw():
     np.testing.assert_allclose(_widths(drawn.axes[1]), expected)
 
 
+def test_plot_takes_the_order_as_an_index():
+    explanation = _explanation()
+    order = explanation.importance().sort_values("mean").index
+    drawn = explanation.plot(order=order)
+    plt.close(drawn.figure)
+    assert _labels(drawn.axes[0]) == list(order)
+
+
+@pytest.mark.parametrize("metric", [None, 3])
+def test_a_metric_that_is_not_names_is_refused(metric):
+    with pytest.raises(ValueError, match="metric must"):
+        interp._check_metric(metric)
+
+
 def test_each_metric_keeps_one_colour_whatever_else_is_drawn():
     colours = _interp_style.METRIC_COLORS
     assert set(colours) == set(interp.METRICS)

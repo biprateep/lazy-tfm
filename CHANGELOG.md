@@ -20,13 +20,16 @@ change the API.
   column of items at its embedding, right after the encoders, and the
   tabular columns raw. An ensemble has the input, and the stages that all
   its members have and up to which they are alike: the same classes and
-  parameters, seeds aside. At another stage that every member has,
+  parameters, seeds aside, and none after a step that each member trains
+  through its model, such as an adaptive reducer. At another stage that
+  every member has,
   `explain` raises an error that names the two members and the parameter
   that differ. No output changes.
 - `expand=` on `lazy.interp.explain`, for every method: opens chosen source
   columns into finer features where the stage holds them: `"elements"`, the
   elements of items that are arrays of numbers of one shape, such as the
-  pixels of images of one size, or `("elements", patch)`, their patches;
+  pixels of images of one size, or `("elements", patch)`, their patches
+  (a tuple of sizes for items of two axes, such as grayscale images);
   `"embedding"`, the columns of an embedding; `"components"`, the reduced
   columns of a `Tabularizer`; and `"column"`, the default. A request that
   the stage cannot satisfy, such as the elements of texts, raises an error

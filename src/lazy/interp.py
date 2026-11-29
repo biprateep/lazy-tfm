@@ -193,6 +193,10 @@ def _check_metric(metric: str | Sequence[str]) -> tuple[Metric, ...]:
         ValueError: If a name is not one of :data:`METRICS`, a name
             repeats, or there is none.
     """
+    if not isinstance(metric, (str, Sequence)):
+        raise ValueError(
+            f"metric must be one of {METRICS}, or a list of them: {metric=}"
+        )
     names = (metric,) if isinstance(metric, str) else tuple(metric)
     unknown = [name for name in names if name not in METRICS]
     if unknown or not names:
@@ -487,6 +491,8 @@ class Explanation:
         """
         if metric is None:
             return list(range(len(self.metrics)))
+        if not isinstance(metric, (str, Sequence)):
+            raise ValueError(f"metric must name metrics: {metric=}")
         names = [metric] if isinstance(metric, str) else list(metric)
         if not names or len(set(names)) < len(names):
             raise ValueError(
@@ -1159,8 +1165,10 @@ def groups_by_modality(model: Any, X: Any) -> dict[str, list[str]]:  # noqa: GS0
                     )
                     modality_of[str(column)] = encoder.modality
     groups: dict[str, list[str]] = {}
-    for column in _frame(X)[0].columns:
-        groups.setdefault(modality_of.get(column, "tabular"), []).append(column)
+    raw, _ = _inputs.to_frame(X)
+    for column, name in zip(raw.columns, _frame(X)[0].columns, strict=True):
+        modality = modality_of.get(str(column), "tabular")
+        groups.setdefault(modality, []).append(name)
     return groups
 
 
