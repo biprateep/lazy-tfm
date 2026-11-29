@@ -2676,6 +2676,7 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
     )
     stage_sources = np.array([one.source for one in described], dtype=object)
     is_mixed = np.isin(stage_sources, list(mixed))
+    varies_full = _varies(context_full)
 
     def play(coalition: npt.NDArray[np.bool_]) -> Any:
         """The distribution of a clone fitted on a coalition's columns."""
@@ -2691,19 +2692,11 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
             tables[key] = pair
         (context, _), (queries, _) = pair
         keep = ~np.isin(own, list(set(stage_sources[gone]) - mixed))
-        # A column that every absent source left constant, such as a
-        # component of the table when no tabular column is present, says
-        # nothing; with none that varies, the coalition is the empty one.
-        numbers = context.apply(pd.to_numeric, errors="coerce")
-        spread = numbers.std().to_numpy()
-        size = numbers.abs().max().to_numpy()
-        # Rounding leaves a constant column a spread of about 1e-16 of its
-        # size; a column of no numbers, such as a category, is kept.
-        varies = spread > 1e-9 * np.fmax(size, 1.0)
-        keep &= (
-            varies
-            | numbers.isna().all().to_numpy() & ~context.isna().all().to_numpy()
-        )
+        # A column that varies over the full context but that the absent
+        # sources left constant, such as a component of the table when no
+        # tabular column is present, says nothing; with none left, the
+        # coalition is the empty one.
+        keep &= ~(varies_full & ~_varies(context))
         clone = sklearn_base.clone(end)
         if keep.any():
             context, queries = context.loc[:, keep], queries.loc[:, keep]
@@ -2732,6 +2725,25 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
         return full if coalition.all() else play(coalition)
 
     return distribution_of
+
+
+def _varies(table: pd.DataFrame) -> npt.NDArray[np.bool_]:
+    """Which columns of a table vary over its rows.
+
+    Args:
+        table: A table, shape (n_rows, n_columns).
+
+    Returns:
+        For each column, whether its numbers spread beyond rounding, about
+        1e-16 of their size; a column with no numbers, such as categories
+        or the missing values an absent item gives, counts as varying,
+        since the model reads it as such, shape (n_columns,).
+    """
+    numbers = table.apply(pd.to_numeric, errors="coerce")
+    spread = numbers.std().to_numpy()
+    size = numbers.abs().max().to_numpy()
+    no_numbers = numbers.isna().all().to_numpy()
+    return (spread > 1e-9 * np.fmax(size, 1.0)) | no_numbers
 
 
 def _fit_metric_values(  # noqa: GS030 - scikit-learn's X, y.
