@@ -192,7 +192,8 @@ def test_permuting_a_constant_feature_changes_nothing(data, model):
     pd.testing.assert_frame_equal(X, before)
 
 
-def test_a_group_of_columns_is_one_feature(data, model):
+@pytest.mark.parametrize("method", ["loco", "shapley"])
+def test_a_group_of_columns_is_one_feature(data, model, method):
     X_context, y_context, X, y = data
     grouped = interp.explain(
         model,
@@ -200,14 +201,21 @@ def test_a_group_of_columns_is_one_feature(data, model):
         y,
         X_context,
         y_context,
+        method=method,
         groups={"rest": ["zero", "noise"]},
     )
     assert grouped.feature_names == ("signal", "rest")
     assert grouped.values.shape == (1, 40, 2)
     singles = interp.explain(
-        model, X, y, X_context, y_context, groups={"s": ["signal"]}
+        model,
+        X,
+        y,
+        X_context,
+        y_context,
+        method=method,
+        groups={"s": ["signal"]},
     )
-    plain = interp.explain(model, X, y, X_context, y_context)
+    plain = interp.explain(model, X, y, X_context, y_context, method=method)
     np.testing.assert_array_equal(singles.values, plain.values)
 
 

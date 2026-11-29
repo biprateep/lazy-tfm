@@ -15,12 +15,13 @@ another score, or the distribution's mean. Its removal methods need only
     explanation.table("nll")  # One row per explained row.
 
 The methods are Shapley values and leave-one-out, which remove a feature by
-refitting the model without its column (leave-one-out is the default given
-a context, permutation without one); permutation, which keeps the fitted
+refitting the model without its column; permutation, which keeps the fitted
 model; and gradient times input and integrated gradients, which take
 gradients of the metrics through a fitted model's differentiable forward
 pass. The "Interpretability" page of the documentation
-(``docs/guide/interpretability.md``) defines each one.
+(``docs/guide/interpretability.md``) defines each one. By default
+(``method="auto"``), leave-one-out runs given a context, and permutation
+without one.
 
 By default each source column, a column of the raw input, is one feature
 at every stage, a column of items such as images included; ``expand``
@@ -885,9 +886,8 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             ``"cde_loss"``, the default, is the score that ``score``
             reports.
         method: One of :data:`METHODS`, or ``"auto"``: ``"loco"`` when a
-            context is given, the fastest that refits, ``p + 1`` fits of
-            the model at the end of a frozen pipeline; and
-            ``"permutation"`` otherwise. Unlike Shapley values, LOCO's
+            context is given, the fastest that refits, with ``p + 1``
+            fits; and ``"permutation"`` otherwise. Unlike Shapley values, LOCO's
             values need not sum to the full value less the value with no
             feature; pass ``"shapley"`` for that.
             ``"permutation"`` does not use a context. ``"gradient"``
@@ -912,7 +912,8 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             for a model that is not fitted,
             :func:`lazy.base.default_grid` over the targets of the rows and
             of the context.
-        n_permutations: For ``"shapley"``, the even number of permutations
+        n_permutations: For ``method="shapley"``, which ``"auto"`` never
+            is, the even number of permutations
             to sample, in antithetic pairs; ``None`` for exact values up to
             :data:`EXACT_MAX_FEATURES` features and
             :data:`DEFAULT_PERMUTATIONS` permutations above.
