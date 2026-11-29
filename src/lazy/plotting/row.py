@@ -134,6 +134,8 @@ class _Panel:
         order: The positions in ``index`` of the features that a panel of
             bars draws, from the top bar down.
         labels: Their labels.
+        note: Why an item has no ``values``, for its title; ``""`` for
+            the default reason.
     """
 
     key: str
@@ -148,6 +150,7 @@ class _Panel:
     lines: list[list[int]] = dataclasses.field(default_factory=list)
     order: list[int] = dataclasses.field(default_factory=list)
     labels: list[str] = dataclasses.field(default_factory=list)
+    note: str = ""
 
 
 @mpl.rc_context(_interp_style.RC_PARAMS)
@@ -738,14 +741,25 @@ def _fill(
         panel.item = X[source].iloc[row]
         if panel.kind == "image" and panel.item is not None:
             panel.item = _pixels(panel.item)
-    held = (explanation.item_values or {}).get(source)
-    if held is not None:
-        values = np.asarray(held[position, row], dtype=float)
+    sources = attribution._sources(explanation)  # noqa: SLF001 - one reading.
+    held = [
+        np.asarray(kept[position, row], dtype=float)
+        for key, kept in (explanation.item_values or {}).items()
+        if key == source or (key.endswith(f"__{source}") and key not in sources)
+    ]
+    # An image's pixels and a series' points are the item's own grid, which
+    # every member shares; a text's tokens are each tokenizer's own, so
+    # members' token values never add, whatever their count.
+    apart = len(held) > 1 and panel.kind == "text"
+    if apart or len({one.shape for one in held}) > 1:
+        panel.note = "members' values do not share one grid"
+    elif held:
+        # An ensemble's members' values, already weighted, sum to its own.
+        values = np.sum(held, axis=0)
         if panel.kind != "image":
             values = values.reshape(len(values), -1).sum(axis=1)
         panel.values = values
     elif explanation.columns is not None:
-        sources = attribution._sources(explanation)  # noqa: SLF001 - one reading.
         levels = explanation.levels or ("embedding",) * len(sources)
         index = [
             k
@@ -987,10 +1001,7 @@ def _draw(
     if panel.kind == "bars":
         second = _bars(ax, panel, values, metric, colour, signed)
     elif panel.values is None:
-        second = (
-            "no values below the column for this method; expand it or use a"
-            " gradient method"
-        )
+        second = panel.note or "no values below the column"
         _plain(ax, panel)
     elif panel.kind == "image":
         second, cropped = _image(ax, panel, signed, patch)
@@ -1419,8 +1430,9 @@ def _caption(
     whole = [
         one.source
         for one in planned
-        if one.kind != "bars" and one.values is None
+        if one.kind != "bars" and one.values is None and not one.note
     ]
+    apart = [one.source for one in planned if one.note]
     if opened:
         caption += (
             f" Values below the column: {', '.join(map(str, opened))}, whose"
@@ -1430,7 +1442,13 @@ def _caption(
     if whole:
         caption += (
             f" No values below the column: {', '.join(map(str, whole))},"
-            " which the method removes whole."
+            " which the method removes whole: expand it, or use a gradient"
+            " method."
+        )
+    if apart:
+        caption += (
+            f" Drawn plain: {', '.join(map(str, apart))}, whose ensemble"
+            " members' encoders give values of different shapes."
         )
     if not given:
         caption += " The inputs (X) were not given: the panels draw values."

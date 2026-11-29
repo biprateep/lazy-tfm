@@ -207,6 +207,37 @@ def test_a_column_with_no_values_below_it_draws_its_item_alone():
     assert "No values below the column: poster" in drawn.caption
 
 
+def test_an_ensembles_members_values_of_one_shape_are_drawn_summed():
+    poster = _explanation().item_values["poster"]
+    first = np.random.default_rng(2).normal(size=poster.shape)
+    explanation = _explanation(
+        item_values={"a__poster": first, "b__poster": poster - first}
+    )
+    explanation.values[..., FEATURES.index("poster")] = poster.sum(
+        axis=(2, 3, 4)
+    )
+    drawn = plotting.plot_row(explanation, 2, patch=1)
+    (heat,) = drawn.panels["image"].get_images()
+    np.testing.assert_allclose(heat.get_array(), poster[0, 2].sum(axis=-1))
+    assert np.isclose(heat.get_array().sum(), drawn.summary.loc["image", "net"])
+
+
+def test_an_ensembles_members_values_of_different_shapes_are_drawn_plain():
+    rng = np.random.default_rng(2)
+    item_values = {
+        "a__tagline": rng.normal(size=(1, N_ROWS, 6)),
+        "b__tagline": rng.normal(size=(1, N_ROWS, 4)),
+    }
+    drawn = plotting.plot_row(
+        _explanation(item_values=item_values), 0, X=_films()
+    )
+    assert (
+        drawn.panels["text"]
+        .get_title(loc="left")
+        .endswith("members' values do not share one grid")
+    )
+
+
 def test_a_mapping_of_groups_is_accepted_and_leaves_the_rest_alone():
     explanation = _explanation()
     drawn = plotting.plot_row(
