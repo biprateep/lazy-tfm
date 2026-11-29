@@ -26,7 +26,6 @@ from collections.abc import Mapping, Sequence
 import dataclasses
 import math
 import numbers
-import re
 import typing
 
 from matplotlib import axes as mpl_axes
@@ -256,7 +255,7 @@ def plot_importance(
     }
     rows: dict[str, tuple[mpl_axes.Axes, ...]] = {}
     if not axes:
-        figure = fig or _figure(len(chosen), len(frame))
+        figure = fig if fig is not None else _figure(len(chosen), len(frame))
         panel = figure.get_figwidth() / len(chosen)
         heights = [
             _row_height(explanation, source, level, panel, most[source])
@@ -355,16 +354,10 @@ def _sources(explanation: interp.Explanation) -> tuple[str, ...]:
         explanation: The attributions.
 
     Returns:
-        Its ``sources``, or, for an explanation that has none, such as one
-        pickled before they were kept, each name up to its first ``[`` or
-        ``__``.
+        Its ``sources``, or, for an explanation made by hand without them,
+        each feature as its own source, so that nothing is expanded.
     """
-    if explanation.sources:
-        return explanation.sources
-    return tuple(
-        re.split(r"\[|__", name, maxsplit=1)[0]
-        for name in explanation.feature_names
-    )
+    return explanation.sources or explanation.feature_names
 
 
 def _opened(
