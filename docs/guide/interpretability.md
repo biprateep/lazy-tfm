@@ -516,7 +516,9 @@ and `expand={column: "column"}` raises an error; attribute at
 default holds there.
 
 `Explanation.levels` records each feature's granularity: `"column"`,
-`"element"`, `"patch"`, `"embedding"`, `"component"` or `"group"`, and
+`"element"`, `"patch"`, `"embedding"`, `"component"`, `"mixed"` (a column
+of an adaptive reducer, which reads every source; its bar reads
+"(mixed)") or `"group"`, and
 `Explanation.sources` each feature's source column. When `expand` opens a
 column, `Explanation.columns` holds the column level too, each source column
 one feature. For the gradient methods it is the sum of each source column's

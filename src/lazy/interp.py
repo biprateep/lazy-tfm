@@ -307,8 +307,9 @@ class Explanation:
             end of a pipeline, behind its fitted steps (``False``);
             ``None`` for the other methods.
         sources: The source column of each feature, in the order of
-            ``feature_names``, or a group's own name for a group; empty
-            for an explanation made by hand.
+            ``feature_names``, a group's own name for a group, or ``""``
+            for a mixed feature, which reads every source; empty for an
+            explanation made by hand.
         columns: When ``expand`` opens a source column, the attributions
             at the column level, each source column one feature, by the
             same method, metrics, stage and options: for a gradient
@@ -1989,11 +1990,6 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
         step for step in head if not isinstance(step, _granularity.Assembled)
     ]
     elements = np.array([one.kind == "elements" for one in described])
-    tabular = {
-        column
-        for column, one in zip(X.columns, described, strict=True)
-        if one.kind == "column"
-    }
     as_frame = named or len(fitted) < len(head)
 
     def through(dropped: tuple[int, ...], missing: frozenset[Any]) -> Any:
@@ -2002,13 +1998,8 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
         for frame in (X_context, X):
             frame = frame.drop(columns=frame.columns[list(dropped)])
             for column in missing:
-                frame[column] = (
-                    pd.Series(np.nan, index=frame.index)
-                    if column in tabular
-                    else pd.Series(
-                        [None] * len(frame), index=frame.index, dtype=object
-                    )
-                )
+                # NaN is a missing value and a missing item alike.
+                frame[column] = pd.Series(np.nan, index=frame.index)
             table = _stages._through(head, _table(frame, as_frame))  # noqa: SLF001 - the steps as a stage runs them.
             tables.append(_inputs.to_frame(table))
         return tables

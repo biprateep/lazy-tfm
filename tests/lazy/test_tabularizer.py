@@ -523,3 +523,27 @@ def test_a_leaf_of_series_without_context_rows_has_their_mean_as_baseline():
     # The mean that the stacked context gives, at the rows' 30 positions.
     mean = lazy.interp._observed_mean(stacked.context)[-30:]
     np.testing.assert_allclose(leaf.baselines, np.broadcast_to(mean, (2, 30)))
+
+
+def test_a_constant_tabular_column_keeps_a_scale_of_one():
+    # 0.1 is not exact in binary, so its mean rounds and leaves the
+    # column a tiny scale, which would blow up any other value.
+    tab = _reducing(n_steps=0).fit(_curves().assign(number=0.1))
+    np.testing.assert_array_equal(tab.remainder_scale_, [1.0])
+    out = tab.transform(_curves().assign(number=0.2))
+    assert np.abs(out["remainder__number"]).max() < 1.0
+
+
+def test_an_infinite_tabular_value_stays_in_its_own_column():
+    X = _curves().assign(other=np.linspace(0.0, 1.0, 120))
+    tab = _reducing(n_steps=0).fit(X)
+    row = X.iloc[:1].assign(number=np.inf, other=-np.inf)
+    out = tab.transform(row)
+    curve = [name for name in out.columns if name.startswith("curve__")]
+    assert np.isfinite(out[curve].to_numpy()).all()
+
+
+def test_a_bool_tabular_column_is_read_as_numbers():
+    flags = _curves().assign(flag=np.arange(120) % 2 == 0)
+    out = _reducing(n_steps=0).fit(flags).transform(flags)
+    assert "remainder__flag" in out.columns

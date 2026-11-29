@@ -235,22 +235,30 @@ def mixed_sources(steps: Sequence[Any], columns: Sequence[str]) -> set[str]:
         reduced columns mix them (``mixes_columns``): its columns of
         items, and the tabular columns, unless ``remainder`` drops them.
     """
-    mixed = set()
+    mixed: set[str] = set()
     for index, step in enumerate(steps):
         if isinstance(step, tabularizer_lib.Tabularizer) and step.mixes_columns:
-            by_name = _sources(describe(steps[:index], columns))
-            read = dict.fromkeys(str(column) for column in step.encoders_)
+            described = describe(steps[:index], columns)
+            own = [
+                str(name)
+                for name in getattr(
+                    step, "feature_names_in_", range(step.n_features_in_)
+                )
+            ]
+            # The step's input columns by position, as the sources name
+            # them where the steps before it are known.
+            named = (
+                own
+                if described is None or len(described) != len(own)
+                else [one.source for one in described]
+            )
+            source_of = dict(zip(own, named, strict=True))
+            read = [str(column) for column in step.encoders_]
             if not (
                 isinstance(step.remainder_, str) and step.remainder_ == "drop"
             ):
-                # The step's own input names, which earlier steps may set.
-                names = getattr(
-                    step, "feature_names_in_", range(step.n_features_in_)
-                )
-                read.update(dict.fromkeys(map(str, names)))
-            for column in read:
-                known = by_name.get(column)
-                mixed.add(known.source if known else column)
+                read = own
+            mixed.update(source_of.get(column, column) for column in read)
     return mixed
 
 

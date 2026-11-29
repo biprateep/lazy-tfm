@@ -532,3 +532,17 @@ def test_training_never_copies_a_weight_off_the_graph(model, data, monkeypatch):
     monkeypatch.setattr(torch, "asarray", checked)
     fitted = _pipeline(model, n_steps=2).fit(_as_images(data[0]), data[1])
     assert np.isfinite(fitted[0].history_["train_nll"]).all()
+
+
+def test_a_module_refuses_a_missing_tabular_value_as_the_mlp_does(model, data):
+    X, y = _as_images(data[0]), data[1]
+    X = X.assign(number=X["number"].where(np.arange(len(X)) != 3))
+    tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=None,
+        reducer=encoders.AdaptiveReducer(
+            torch.nn.Linear(8, 3).double(), n_steps=1
+        ),
+    )
+    with pytest.raises(ValueError, match="without missing or infinite"):
+        lazy.make_pipeline(tab, model).fit(X, y)

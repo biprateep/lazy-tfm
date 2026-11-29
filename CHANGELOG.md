@@ -37,7 +37,8 @@ change the API.
   the context's items. `explain` warns when Shapley values or leave one out
   would fit the model more than 2,048 times.
 - `Explanation.levels`: the granularity of each feature (`"column"`,
-  `"element"`, `"patch"`, `"embedding"`, `"component"` or `"group"`),
+  `"element"`, `"patch"`, `"embedding"`, `"component"`, `"mixed"` or
+  `"group"`),
   which `importance()` records in its `attrs` and the title of
   `plot_importance` names.
 - `Explanation.sources`, the source column of each feature, or a group's

@@ -735,3 +735,26 @@ def test_a_mixing_reducers_absent_column_goes_in_as_missing(backend, images):
             explanation.values[..., position],
             explanation.full_values - expected,
         )
+
+
+def test_a_mixing_reducer_finds_its_sources_without_column_names(
+    backend, images
+):
+    X_context, y_context, X, y = (
+        frame.rename(columns={"number": 7, "cutout": 9})
+        if isinstance(frame, pd.DataFrame)
+        else frame
+        for frame in images
+    )
+    tab = lazy.Tabularizer(
+        {9: lazy.image.Pixels(size=2, n_channels=1)},
+        n_columns=2,
+        reducer=lazy.encoders.AdaptiveReducer(n_steps=2),
+    )
+    model = lazy.make_pipeline(tab, backend()).fit(X_context, y_context)
+    explanation = interp.explain(
+        model, X, y, X_context, y_context, method="loco"
+    )
+    # Each column, named x0 and x1, is set missing when it is left out.
+    assert explanation.exact is False
+    assert (np.abs(explanation.values) > 0).any(axis=(0, 1)).all()

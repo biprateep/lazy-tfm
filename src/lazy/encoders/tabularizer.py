@@ -221,8 +221,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         True unless ``remainder`` is a transformer, which may mix the
         tabular columns. Each reduced column then reads one column of
-        items, or all of them together where :attr:`mixes_columns`, and
-        each kept tabular column is its input column.
+        items, and each kept tabular column is its input column; or,
+        where :attr:`mixes_columns`, every output column reads every input
+        column, which attributions handle as mixed.
         """
         return isinstance(self.remainder, str)
 
@@ -683,8 +684,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Returns:
             The components, or what the network makes of them and of
             ``others``, of the kind of ``scaled`` and of shape (n_rows,
-            n_reduced). A ``NaN`` of ``others`` stays ``NaN`` in the
-            network's output, and is 0, its mean, in its input.
+            n_reduced). A missing or infinite value of ``others`` is 0, its
+            mean, in the network's input. The "mlp" network keeps it in its
+            own output column, through the columns it corrects; a module's
+            output is whatever the module makes of its input.
         """
         xp = array_api_compat.array_namespace(scaled)
         if dropped is not None:
@@ -697,7 +700,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         if network is not None:
             mask = xp.where(absent, zero, one)
             inputs = xp.concat(
-                [standardized, xp.where(xp.isnan(others), zero, others), mask],
+                [
+                    standardized,
+                    xp.where(xp.isfinite(others), others, zero),
+                    mask,
+                ],
                 axis=1,
             )
         if _adaptive.is_module(network):
@@ -779,6 +786,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         others = torch.as_tensor(
             (self._others(rest) - self.remainder_mean_) / self.remainder_scale_
         )
+        # A module reads a missing value as 0 and need not carry it to its
+        # output, so the check on its first output would miss it.
+        if not torch.isfinite(others).all():
+            raise ValueError(
+                f"{_adaptive.LABEL} needs the tabular columns of the"
+                " Tabularizer without missing or infinite values"
+            )
         rng = np.random.default_rng(reducer.random_state)
         parts = reducer.split(len(y), rng)
         if _adaptive.is_module(self.network_):
@@ -1346,10 +1360,10 @@ def _factors(weights: object, varying: list[int]) -> _typing.FloatArray:
 
 
 def _numeric_values(frame: pd.DataFrame, label: str) -> _typing.FloatArray:
-    """The values of columns that pass through, which must be numeric.
+    """The values of the tabular columns, which must be numeric or bool.
 
     Args:
-        frame: The columns that pass through the Tabularizer.
+        frame: The tabular columns that the Tabularizer keeps.
         label: What needs them numeric, to start the error.
 
     Returns:
@@ -1358,11 +1372,11 @@ def _numeric_values(frame: pd.DataFrame, label: str) -> _typing.FloatArray:
     Raises:
         ValueError: If a column is not numeric.
     """
-    other = frame.select_dtypes(exclude="number").columns
+    other = frame.select_dtypes(exclude=["number", "bool"]).columns
     if len(other):
         raise ValueError(
-            f"{label} needs the columns that pass through the Tabularizer"
-            f" to be numeric; these are not: {list(other)}"
+            f"{label} needs the tabular columns of the Tabularizer to be"
+            f" numeric; these are not: {list(other)}"
         )
     return frame.to_numpy(dtype=np.float64)
 
@@ -1379,7 +1393,8 @@ def _finite_moments(
     Returns:
         A tuple (mean, scale), each of shape (n_tabular,): 0 and 1 for a
         column with no finite value, and a scale of 1 for a constant one,
-        as scikit-learn's ``StandardScaler`` does.
+        a scale within rounding of zero included, as scikit-learn's
+        ``StandardScaler`` does.
     """
     if values is None:
         return np.zeros(0), np.ones(0)
@@ -1388,7 +1403,10 @@ def _finite_moments(
     mean = np.where(finite, values, 0.0).sum(axis=0) / count
     variance = np.where(finite, values - mean, 0.0) ** 2
     scale = np.sqrt(variance.sum(axis=0) / count)
-    return mean, np.where(scale > 0, scale, 1.0)
+    # Rounding of the mean leaves a constant column a tiny scale, which
+    # StandardScaler also reads as zero.
+    tiny = 10 * np.finfo(np.float64).eps * np.maximum(np.abs(mean), 1.0)
+    return mean, np.where(scale > tiny, scale, 1.0)
 
 
 def _frame(X: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
@@ -1522,13 +1540,14 @@ def _owners(blocks: Sequence[Any]) -> _typing.IntArray:
 
 
 def _through_module(module: Any, standardized: Any) -> Any:
-    """A torch module's columns of standardized embeddings.
+    """A torch module's output columns.
 
     Args:
-        module: The module, which maps (n_rows, n_embedding_columns) to
-            (n_rows, n_columns).
-        standardized: The embeddings, a numpy array or a torch tensor,
-            which keeps its gradient.
+        module: The module, which maps its input, of shape (n_rows,
+            n_inputs), to the Tabularizer's output, (n_rows, n_columns).
+        standardized: Its input: the standardized embeddings, the
+            standardized tabular columns and the item mask, side by side;
+            a numpy array or a torch tensor, which keeps its gradient.
 
     Returns:
         The module's output, of the kind and type of ``standardized``.
