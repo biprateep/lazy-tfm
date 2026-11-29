@@ -1258,6 +1258,7 @@ def test_a_context_method_attributes_each_metric_as_lazy_metrics_gives_it(
 
 
 def _scaled(model):
+    """``model`` behind a scaler, a step that keeps each source column."""
     return lazy.make_pipeline(preprocessing.StandardScaler(), model)
 
 
@@ -1288,8 +1289,13 @@ def test_a_model_without_steps_refits_whole_and_says_so(data, model):
 
 def test_frozen_steps_need_the_context_the_pipeline_was_fitted_on(data, model):
     X_context, y_context, X, y = data
-    with pytest.raises(exceptions.NotFittedError):
-        interp.explain(_scaled(model), X, y, X_context, y_context)
+    # An unfitted pipeline refits whole, as before frozen steps.
+    unfitted = interp.explain(
+        _scaled(model), X, y, X_context, y_context, method="loco"
+    )
+    assert unfitted.exact is True
+    with pytest.raises(ValueError, match="a pipeline that is not fitted"):
+        interp.explain(_scaled(model), X, y, X_context, y_context, exact=False)
     pipe = _scaled(model).fit(X_context, y_context)
     with pytest.raises(ValueError, match="the context the model was fitted"):
         interp.explain(pipe, X, y, X_context, y_context + 5.0, method="loco")
@@ -1310,14 +1316,31 @@ def test_exact_false_is_refused_where_only_the_whole_model_refits(data, model):
     pair = lazy.LazyEnsembleModel([pipe, sklearn_base.clone(model)])
     with pytest.raises(ValueError, match="exact=False cannot be given on an"):
         interp.explain(pair, *arguments, method="loco", exact=False)
+    # An ensemble of pipelines at the end of a pipeline refits its steps.
+    nested = _scaled(lazy.LazyEnsembleModel([_scaled(model)] * 2))
+    nested.fit(X_context, y_context)
+    assert interp.explain(nested, *arguments, method="loco").exact is True
+    with pytest.raises(ValueError, match="no steps"):
+        interp.explain(
+            sklearn_base.clone(model).fit(X_context, y_context),
+            *arguments,
+            method="loco",
+            exact=False,
+        )
 
 
-def test_frozen_steps_that_mix_source_columns_are_refused(data, model):
+@pytest.mark.parametrize(
+    "step", [decomposition.PCA(2), preprocessing.Normalizer()]
+)
+def test_steps_that_mix_source_columns_refit_whole(data, model, step):
+    # A Normalizer names its columns after its input's, yet scales each
+    # row by all of them.
     X_context, y_context, X, y = data
-    pipe = lazy.make_pipeline(decomposition.PCA(2), model)
-    pipe.fit(X_context, y_context)
-    with pytest.raises(ValueError, match="pass exact=True"):
-        interp.explain(pipe, X, y, X_context, y_context, method="loco")
+    pipe = lazy.make_pipeline(step, model).fit(X_context, y_context)
+    arguments = (pipe, X, y, X_context, y_context)
+    assert interp.explain(*arguments, method="loco").exact is True
+    with pytest.raises(ValueError, match="not known to keep each column"):
+        interp.explain(*arguments, method="loco", exact=False)
 
 
 def test_permutation_scores_a_pipeline_on_its_models_grid(data, model):

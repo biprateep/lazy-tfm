@@ -717,6 +717,7 @@ def test_a_mixing_reducers_absent_column_goes_in_as_missing_items(
     tab = model[0]
 
     def without_items(table):
+        """The table with no items in the column ``cutout``."""
         return tab.transform(table.assign(cutout=[None] * len(table)))
 
     clone = sklearn_base.clone(model[-1]).fit(

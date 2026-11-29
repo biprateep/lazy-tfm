@@ -59,6 +59,7 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 from sklearn import base as sklearn_base
+from sklearn import exceptions
 from sklearn.utils import validation
 
 from lazy import _granularity
@@ -300,9 +301,9 @@ class Explanation:
             ``"component"`` (a reduced column) or ``"group"``; empty for
             an explanation made by hand.
         exact: For ``"shapley"`` and ``"loco"``, whether each coalition
-            refitted the whole model (``True``, always for a model with no
-            steps) or only the model at the end of a pipeline, behind its
-            fitted steps (``False``); ``None`` for the other methods.
+            refitted the whole model (``True``) or only the model at the
+            end of a pipeline, behind its fitted steps (``False``);
+            ``None`` for the other methods.
     """
 
     method: str
@@ -847,10 +848,13 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         exact: For ``"shapley"`` and ``"loco"``: ``True`` to refit the
             whole model per coalition, ``False`` to refit only the model at
             the end of a pipeline behind its fitted steps, as described
-            above; a model with no steps refits either way. ``None`` is
-            ``False``, but at a stage other than the input and on an
-            ensemble whose members are pipelines with steps, where it is
-            ``True``, the only mode there.
+            above. ``None`` is ``False`` on a fitted pipeline whose every
+            step keeps each output column on one source column (the
+            ``Tabularizer`` and scikit-learn's scalers, encoders and simple
+            imputers), and ``True`` elsewhere: at a stage other than the
+            input, on a model with no steps, behind an ensemble of
+            pipelines with steps, behind any other step, and on a pipeline
+            that is not fitted.
         random_state: The seed of the permutations, the shuffles and the
             column of noise that stands in for no feature at all.
 
@@ -888,8 +892,6 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     at = _paths.check_stage(model, at)
     exact = _check_exact(exact, method, model, at)
     frozen = exact is False
-    if frozen:
-        validation.check_is_fitted(model)
     given = model
     if method not in _GRADIENT_METHODS:
         model, X, X_context, described = _stages.cut(
@@ -1521,10 +1523,9 @@ def _check_exact(
 
     Returns:
         ``None`` for a method that does not refit; else whether the whole
-        model refits per coalition. ``None`` as given is ``False``, but at
-        a stage other than the input, for an ensemble of pipelines with
-        steps, where only the whole model can refit, and for a model with
-        no steps, which refits whole either way.
+        model refits per coalition. ``None`` as given is ``False`` where
+        a fitted pipeline's steps can stay as fitted, and ``True`` where
+        they cannot (:func:`_whole_only`).
 
     Raises:
         ValueError: If ``exact`` is not a bool or ``None``, or is ``False``
@@ -1534,23 +1535,55 @@ def _check_exact(
         return None
     if not (exact is None or isinstance(exact, bool)):
         raise ValueError(f"exact must be True, False or None: {exact=}")
-    where = None
-    if at is not None:
-        where = f"at={at!r}, after which the rest of the model refits"
-    elif isinstance(model, ensemble.LazyEnsembleModel) and any(
-        _steps_of(member) is not None
-        for _, member in _paths._members(model)  # noqa: SLF001 - the members as fit makes them.
-    ):
-        where = "on an ensemble whose members are pipelines with steps"
+    if exact is True:
+        return True
+    where = _whole_only(model, at)
     if where is None:
-        # A model with no steps refits whole either way.
-        return bool(exact) or _steps_of(model) is None
+        return False
     if exact is False:
         raise ValueError(
             f"exact=False cannot be given {where}: only the whole model can"
             " refit there; pass exact=True or None"
         )
     return True
+
+
+def _whole_only(model: Any, at: str | None) -> str | None:
+    """Why only the whole model can refit per coalition, if it can't.
+
+    Args:
+        model: The model as given to :func:`explain`.
+        at: The checked stage, ``None`` for the input.
+
+    Returns:
+        ``None`` if a model behind fitted steps can refit alone, else
+        where the model is, as the error of :func:`_check_exact` says it.
+    """
+    if at is not None:
+        return f"at={at!r}, after which the rest of the model refits"
+    steps = _steps_of(model)
+    end = (
+        _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
+        if isinstance(model, pipeline.LazyPipeline)
+        else model
+    )
+    if isinstance(end, ensemble.LazyEnsembleModel) and any(
+        _steps_of(member) is not None
+        for _, member in _paths._members(end)  # noqa: SLF001 - the members as fit makes them.
+    ):
+        return "on an ensemble whose members are pipelines with steps"
+    if steps is None:
+        return "on a model with no steps"
+    if not all(_granularity.keeps_sources(step) for step in steps):
+        return (
+            "on a pipeline with a step that is not known to keep each"
+            " column on one source column"
+        )
+    try:
+        validation.check_is_fitted(model)
+    except exceptions.NotFittedError:
+        return "on a pipeline that is not fitted"
+    return None
 
 
 def _steps_of(model: Any) -> list[Any] | None:
@@ -1788,7 +1821,8 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
     A coalition that leaves the model no column gets one column of
     standard normal noise, and a clone's ``categorical_features`` is the
     mask of the columns kept. The steps run once per set of columns of
-    items fed as missing, and of elements left out.
+    items fed as missing, and of elements left out; the tables of the
+    sets without elements left out are kept.
 
     Args:
         model: The fitted pipeline, behind the steps that assemble any
@@ -1891,9 +1925,13 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
             dropped = tuple(int(i) for i in np.flatnonzero(absent & elements))
             gone = absent & ~elements
             missing = frozenset(X.columns[gone & is_mixed])
-            if (dropped, missing) not in tables:
-                tables[dropped, missing] = through(dropped, missing)
-            (context, _), (queries, _) = tables[dropped, missing]
+            # Only the tables without dropped elements are kept: those
+            # with them are nearly one per coalition.
+            key = (dropped, missing)
+            pair = tables.get(key) or through(dropped, missing)
+            if not dropped:
+                tables[key] = pair
+            (context, _), (queries, _) = pair
             keep = ~np.isin(own, list(set(stage_sources[gone]) - mixed))
             clone = sklearn_base.clone(end)
             if keep.any():

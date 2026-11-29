@@ -200,6 +200,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         return self._settings() is not None
 
+    # Each output column reads one column of items, or, where the reduced
+    # columns mix them (mixes_columns), the columns of items together;
+    # lazy.interp's frozen attributions read this.
+    keeps_sources = True
+
     @property
     def mixes_columns(self) -> bool:
         """Whether a reduced column can depend on several columns of items.

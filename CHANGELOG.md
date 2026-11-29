@@ -362,10 +362,15 @@ change the API.
   feature's columns there are dropped, and a column of items that an
   adaptive reducer (`reducer="mlp"` or a module) reads goes in as missing
   items, so no reducer trains. The pipeline must then be fitted on
-  `X_context`. `exact=True` refits the whole pipeline per coalition, the
-  previous behaviour, and stays the only mode at a later stage and on an
-  ensemble of pipelines with steps. This changes the default output of
-  Shapley values and leave one covariate out on such pipelines.
+  `X_context`. This default holds where every step keeps each output column
+  on one source column: the `Tabularizer`, and scikit-learn's scalers,
+  encoders and simple imputers. `exact=True` refits the whole pipeline per
+  coalition, the previous behaviour, and stays the default behind any other
+  step, on a pipeline that is not fitted, and the only mode at a later
+  stage, on a model with no steps and behind an ensemble of pipelines with
+  steps. `Tabularizer.mixes_columns` says whether its reduced columns mix
+  its columns of items. This changes the default output of Shapley values
+  and leave one covariate out on such pipelines.
 - `lazy.interp.explain` scores every method, by default, on the fitted
   model's grid: `grid_` of the model, or of a pipeline's last step.
   `"permutation"` on a `LazyPipeline` no longer needs `y_grid`. A model

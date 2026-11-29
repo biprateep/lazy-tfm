@@ -103,9 +103,14 @@ columns there are dropped where each comes from one source column, as a
 scaler's or a principal component of one embedding does. A column of items
 that an adaptive reducer reads goes in as missing items instead, in the
 context and the queries, since each reduced column mixes every embedding.
-The pipeline must then be fitted on `X_context`. `exact=True` fits a clone of
-the whole pipeline on the columns that remain, which retrains every step for
-every feature set; `explanation.exact` records the mode.
+The pipeline must then be fitted on `X_context`. This default holds where each
+step keeps every output column on one source column: the `Tabularizer`, and
+scikit-learn's scalers, encoders and simple imputers, alone or in a
+`ColumnTransformer`. Behind any other step, such as a PCA or a `Normalizer`,
+which mix columns, on a pipeline that is not fitted, and at a later stage,
+the default is `exact=True`. It fits a clone of the whole pipeline on the
+columns that remain, which retrains every step for every feature set.
+`explanation.exact` records the mode.
 
 ## The methods
 

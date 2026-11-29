@@ -41,6 +41,10 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 from sklearn import base as sklearn_base
+from sklearn import compose
+from sklearn import impute
+from sklearn import pipeline as sklearn_pipeline
+from sklearn import preprocessing
 from sklearn.utils import validation
 
 from lazy import _typing
@@ -179,6 +183,55 @@ def describe(
     for step in steps:
         described = _through(step, described)
     return described
+
+
+# scikit-learn transformers each of whose output columns reads one input
+# column, and in transform as in fit_transform.
+_PER_COLUMN = (
+    preprocessing.Binarizer,
+    preprocessing.KBinsDiscretizer,
+    preprocessing.MaxAbsScaler,
+    preprocessing.MinMaxScaler,
+    preprocessing.OneHotEncoder,
+    preprocessing.OrdinalEncoder,
+    preprocessing.PowerTransformer,
+    preprocessing.QuantileTransformer,
+    preprocessing.RobustScaler,
+    preprocessing.StandardScaler,
+    impute.MissingIndicator,
+    impute.SimpleImputer,
+)
+
+
+def keeps_sources(step: Any) -> bool:
+    """Whether each output column of a fitted step reads one source column.
+
+    A step says so with a ``keeps_sources`` attribute, as the
+    ``Tabularizer`` does; else it is one of a list of scikit-learn
+    transformers, or a ``ColumnTransformer`` or ``Pipeline`` of them. Such
+    a step also transforms its training table as its ``fit_transform``
+    did, so that a model behind it can be refitted on its output.
+
+    Args:
+        step: A fitted step.
+
+    Returns:
+        Whether it does; ``False`` for a step that is not known to.
+    """
+    declared = getattr(step, "keeps_sources", None)
+    if isinstance(declared, bool):
+        return declared
+    if isinstance(step, compose.ColumnTransformer):
+        return all(
+            part in ("drop", "passthrough") or keeps_sources(part)
+            for _, part, _ in step.transformers_
+        )
+    if isinstance(step, sklearn_pipeline.Pipeline):
+        return all(
+            part in (None, "passthrough") or keeps_sources(part)
+            for _, part in step.steps
+        )
+    return isinstance(step, _PER_COLUMN)
 
 
 def mixed_sources(steps: Sequence[Any], columns: Sequence[str]) -> set[str]:
