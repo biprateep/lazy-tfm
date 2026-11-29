@@ -313,8 +313,12 @@ change the API.
   direction. `Explanation.metrics` records each metric's name, units and
   whether it has a direction, and `table`, `importance` and `plot` take a
   metric's name. `explain_context` takes the same `metric`. The first two
-  remove a feature by refitting the model without its column. The user
-  guide has a page on it, "Interpretability".
+  remove a feature by refitting the model without its column. With
+  `method="auto"`, the default, it leaves one feature out (`"loco"`, `p +
+  1` fits) when a context is given, and permutes without one; Shapley
+  values, and the options and error bars that only they have, such as
+  `n_permutations`, are asked for by `method="shapley"`. The user guide
+  has a page on it, "Interpretability".
 - `lazy.base.default_grid`: the grid a model without a native grid answers
   on, for targets between two values.
 - `lazy.encoders`: the contract for encoders, the transformers that turn a

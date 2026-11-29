@@ -19,7 +19,9 @@ refitting the model without its column; permutation, which keeps the fitted
 model; and gradient times input and integrated gradients, which take
 gradients of the metrics through a fitted model's differentiable forward
 pass. The "Interpretability" page of the documentation
-(``docs/guide/interpretability.md``) defines each one.
+(``docs/guide/interpretability.md``) defines each one. By default
+(``method="auto"``), leave-one-out runs given a context, and permutation
+without one.
 
 By default each source column, a column of the raw input, is one feature
 at every stage, a column of items such as images included; ``expand``
@@ -883,8 +885,11 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             a prediction of :data:`PREDICTIONS`, which has no direction.
             ``"cde_loss"``, the default, is the score that ``score``
             reports.
-        method: One of :data:`METHODS`, or ``"auto"``: ``"shapley"`` when a
-            context is given, and ``"permutation"`` otherwise.
+        method: One of :data:`METHODS`, or ``"auto"``: ``"loco"`` when a
+            context is given, the fastest that refits, with ``p + 1``
+            fits; and ``"permutation"`` otherwise. Unlike Shapley values, LOCO's
+            values need not sum to the full value less the value with no
+            feature; pass ``"shapley"`` for that.
             ``"permutation"`` does not use a context. ``"gradient"``
             (gradient times input) and ``"integrated_gradients"`` need
             ``model`` fitted with a differentiable forward pass: a
@@ -907,7 +912,8 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             for a model that is not fitted,
             :func:`lazy.base.default_grid` over the targets of the rows and
             of the context.
-        n_permutations: For ``"shapley"``, the even number of permutations
+        n_permutations: For ``method="shapley"``, which ``"auto"`` never
+            is, the even number of permutations
             to sample, in antithetic pairs; ``None`` for exact values up to
             :data:`EXACT_MAX_FEATURES` features and
             :data:`DEFAULT_PERMUTATIONS` permutations above.
@@ -1811,7 +1817,7 @@ def _check_method(method: str, X_context: Any, y_context: Any) -> str:  # noqa: 
     if (X_context is None) != (y_context is None):
         raise ValueError("X_context and y_context must be given together")
     if method == "auto":
-        method = "permutation" if X_context is None else "shapley"
+        method = "permutation" if X_context is None else "loco"
     if method not in METHODS:
         raise ValueError(
             f"method must be 'auto' or one of {METHODS}: {method=}"

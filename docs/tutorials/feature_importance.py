@@ -180,9 +180,10 @@ print(drawn.caption)
 #
 # Setting a feature to a missing value instead would mean something different
 # on each model, since each fills a missing value in its own way. Removal by
-# refit means the same on every backend, so it is the default: given a
-# context, `explain` computes Shapley values by refit. With eight features, it
-# evaluates all 256 subsets exactly.
+# refit means the same on every backend. Given a context, `explain` removes
+# features by refit by default, one at a time (leave one covariate out); here
+# we ask for Shapley values by name, which with eight features evaluate all 256
+# subsets exactly.
 
 # %%
 shapley = interp.explain(
