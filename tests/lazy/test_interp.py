@@ -1939,31 +1939,35 @@ def test_max_features_adds_the_rest_together_in_a_last_step(data, model):
     assert partial.steps[-1] == "+ noise"
 
 
-def test_the_order_defaults_to_the_population_ranking_and_can_be_the_rows(
+def test_the_order_defaults_to_the_bar_plots_ranking_and_can_be_the_rows(
     data, model
 ):
     X_context, y_context, X, y = data
     arguments = (model, X, y, X_context, y_context)
     explanation = interp.explain(*arguments, method="shapley")
+    # Signed values that cancel over the rows rank low in the bar plot,
+    # whatever their sizes.
+    values = explanation.values.copy()
+    values[0, :, 0] = np.where(np.arange(len(X)) % 2, 5.0, -4.99)
+    explanation = dataclasses.replace(explanation, values=values)
 
     def added(built):
         return tuple(f for (f,) in built.features_added[1:])
 
-    def ranked(sizes):
-        order = np.argsort(-sizes, kind="stable")
-        return tuple(explanation.feature_names[i] for i in order)
-
-    sizes = np.abs(explanation.values[0])
+    drawn = explanation.plot(explanation.metrics[0].name)
+    plt.close(drawn.figure)
     population = interp.buildup(*arguments, row=5, explanation=explanation)
-    assert added(population) == ranked(sizes.mean(axis=0))
+    assert list(added(population)) == _labels(drawn.axes[0])
     row = interp.buildup(
         *arguments, row=5, explanation=explanation, order="row"
     )
-    assert added(row) == ranked(sizes[5])
+    order = np.argsort(-np.abs(values[0, 5]), kind="stable")
+    assert added(row) == tuple(explanation.feature_names[i] for i in order)
+    # The row's own order needs only the row explained.
     loco = interp.explain(*arguments, method="loco")
-    default = interp.buildup(*arguments, row=5)
-    order = np.argsort(-np.abs(loco.values[0]).mean(axis=0), kind="stable")
-    assert added(default) == tuple(loco.feature_names[i] for i in order)
+    alone = interp.buildup(*arguments, row=5, order="row")
+    order = np.argsort(-np.abs(loco.values[0, 5]), kind="stable")
+    assert added(alone) == tuple(loco.feature_names[i] for i in order)
 
 
 @pytest.mark.parametrize(
@@ -2074,3 +2078,17 @@ def test_the_buildup_plot_names_the_units_the_stage_and_the_order(data, model):
     plt.close(drawn.figure)
     assert "(ensemble of 3): explained row 4" in drawn.figure.get_suptitle()
     assert "this row's own attributions" in drawn.caption
+
+
+def test_a_buildup_counts_the_members_of_an_ensemble_inside_a_pipeline(
+    data, model
+):
+    X_context, y_context, X, y = data
+    piped = _scaled(lazy.LazyEnsembleModel([sklearn_base.clone(model)] * 2))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.EnsembleSizeWarning)
+        piped.fit(X_context, y_context)
+        arguments = (piped, X, y, X_context, y_context)
+        built = interp.buildup(*arguments, row=0, order=["signal"])
+        explanation = interp.explain(*arguments, method="loco")
+    assert built.n_members == explanation.n_members == 2

@@ -12,8 +12,8 @@ change the API.
 - `lazy.interp.buildup`: how one row's predicted density and scores change
   as features are added one at a time, from none (the model's marginal
   estimate) to all, with the features and removal of `explain`. By default
-  their mean absolute leave-one-covariate-out values over the rows order the
-  features.
+  the features follow the bar plot's ranking of their leave-one-covariate-out
+  values: the absolute value of their mean over the rows.
   `lazy.plotting.plot_buildup` (and `Buildup.plot`) draws it as a
   ridgeline beside a panel per metric of each step's change in the score.
 - `framing=` on `lazy.image.Pretrained`: how an image fills the network's

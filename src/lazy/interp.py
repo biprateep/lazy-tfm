@@ -1015,14 +1015,9 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             model, X, y, X_context, y_context, column_groups, None, **options
         )
         explanation = dataclasses.replace(explanation, columns=columns)
-    end = (
-        _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
-        if isinstance(model, pipeline.LazyPipeline)
-        else model
-    )
-    if not isinstance(end, ensemble.LazyEnsembleModel):
+    n_members = _n_members(model)
+    if n_members is None:
         return explanation
-    n_members = len(_paths._members(end))  # noqa: SLF001 - the members as fit makes them.
     level = explanation.columns
     return dataclasses.replace(
         explanation,
@@ -1391,11 +1386,8 @@ class Buildup:
     """How one row's predicted distribution builds up, from :func:`buildup`.
 
     Attributes:
-        steps: The label of each step: ``"no features"``, then
-            ``"+ <feature>"`` for each feature added alone, then
-            ``"+ <k> others"`` for the features added together last.
-        features_added: The features each step adds, in the order of
-            ``steps``; empty for the first.
+        features_added: The features each step adds, first to last; empty
+            for the first step.
         grid: The grid of the densities and the scores.
         densities: The row's predicted density after each step, at the
             grid's centres, normalized as the grid states, shape
@@ -1424,7 +1416,6 @@ class Buildup:
             ``None`` for an order given as a list.
     """
 
-    steps: tuple[str, ...]
     features_added: tuple[tuple[str, ...], ...]
     grid: grid_lib.Grid
     densities: _typing.FloatArray
@@ -1433,12 +1424,29 @@ class Buildup:
     y: float
     row: int
     exact: bool
-    stage: str | None = None
-    feature_names: tuple[str, ...] = ()
-    levels: tuple[str, ...] = ()
-    sources: tuple[str, ...] = ()
-    n_members: int | None = None
-    order_by: str | None = None
+    stage: str | None
+    feature_names: tuple[str, ...]
+    levels: tuple[str, ...]
+    sources: tuple[str, ...]
+    n_members: int | None
+    order_by: str | None
+
+    @property
+    def steps(self) -> tuple[str, ...]:
+        """The label of each step, from ``features_added``.
+
+        ``"no features"``, then ``"+ <feature>"`` for each feature added
+        alone, then ``"+ <k> others"`` for the features added together
+        last.
+        """
+        return tuple(
+            "no features"
+            if not added
+            else f"+ {added[0]}"
+            if len(added) == 1
+            else f"+ {len(added)} others"
+            for added in self.features_added
+        )
 
     def plot(
         self, metric: str | Sequence[str] | None = None, **options: Any
@@ -1520,14 +1528,14 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
             ``"population"``, by their mean over the explained rows, as
             :func:`~lazy.plotting.plot_importance` ranks them, so that
             every row adds the features in one order; or ``"row"``, by the
-            row's own. Features left out of a list are added in the last
-            step.
+            row's own, for which only the row is explained. Features left
+            out of a list are added in the last step.
         explanation: An :class:`Explanation` of ``X`` by the same model,
             with the same features, whose attributions rank the features
             when ``order`` is ``"population"`` or ``"row"``. ``None`` for
-            :func:`explain` of every row of ``X`` by ``"loco"``, with the
-            same features, metrics and ``exact``, whose fits serve all
-            the rows at once.
+            :func:`explain` by ``"loco"``, with the same features, metrics
+            and ``exact``: of every row of ``X`` for ``"population"``, and
+            of the row alone for ``"row"``.
         max_features: The number of features of the order to add one at a
             time, a positive integer; the rest are added together in one
             last step, labelled ``"+ <k> others"``. ``None`` for every
@@ -1562,11 +1570,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     expansions = _granularity.check_expand(expand)
     at = _paths.check_stage(model, at)
     exact = _check_exact(exact, "shapley", model, at)
-    frozen = exact is False and _steps_of(model) is not None
-    if frozen:
-        validation.check_is_fitted(model)
-    elif exact is False:
-        exact = True  # A model with no steps refits whole either way.
+    frozen = exact is False
     given, raw, raw_context = model, X, X_context
     model, X, X_context, described = _stages.cut(
         model, at, X, X_context, y_context, refit=not frozen
@@ -1596,11 +1600,13 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         rows,
     )
     order_by = order if isinstance(order, str) and order in _RANKINGS else None
+    # The row's own ranking needs only the row explained.
+    one_row = order_by == "row" and explanation is None
     if order_by is not None and explanation is None:
         explanation = explain(
             given,
-            raw,
-            y,
+            _row_of(raw, int(row)) if one_row else raw,
+            y[rows] if one_row else y,
             raw_context,
             y_context,
             metric=metric,
@@ -1612,15 +1618,18 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
             exact=exact,
             random_state=random_state,
         )
-    order = _buildup_order(order, explanation, names, at, int(row), len(X))
+    order = _buildup_order(
+        order,
+        order_by,
+        explanation,
+        names,
+        at,
+        0 if one_row else int(row),
+        1 if one_row else len(X),
+    )
     alone = order if max_features is None else order[:max_features]
     rest = tuple(name for name in names if name not in alone)
     added = [(), *((name,) for name in alone), *([rest] if rest else [])]
-    steps = ["no features", *(f"+ {name}" for name in alone)]
-    if rest:
-        steps.append(
-            f"+ {rest[0]}" if len(rest) == 1 else f"+ {len(rest)} others"
-        )
     present = np.zeros(len(names), dtype=bool)
     densities, scores = [], []
     for features in added:
@@ -1633,7 +1642,6 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
             )[:, 0]
         )
     return Buildup(
-        tuple(steps),
         tuple(added),
         grid,
         np.stack(densities),
@@ -1646,9 +1654,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         names,
         levels,
         origins,
-        len(given.models)
-        if isinstance(given, ensemble.LazyEnsembleModel)
-        else None,
+        _n_members(given),
         order_by,
     )
 
@@ -1659,6 +1665,7 @@ _RANKINGS = ("population", "row")
 
 def _buildup_order(
     order: Sequence[str] | str,
+    order_by: str | None,
     explanation: Explanation | None,
     names: tuple[str, ...],
     at: str | None,
@@ -1669,6 +1676,7 @@ def _buildup_order(
 
     Args:
         order: ``order`` as given.
+        order_by: The ranking ``order`` names; ``None`` for a list.
         explanation: The explanation whose attributions rank the features
             when ``order`` names a ranking.
         names: The features.
@@ -1683,7 +1691,7 @@ def _buildup_order(
         ValueError: If ``order`` names an unknown feature or one twice, or
             ``explanation`` has other features, stage or number of rows.
     """
-    if not (isinstance(order, str) and order in _RANKINGS):
+    if order_by is None:
         order = (order,) if isinstance(order, str) else tuple(order)
         unknown = [name for name in order if name not in names]
         if unknown or len(set(order)) < len(order):
@@ -1706,10 +1714,30 @@ def _buildup_order(
             f" {explanation.values.shape[1]} rows; pass the same at,"
             " expand and groups"
         )
-    sizes = np.abs(explanation.values[0])
-    size = sizes.mean(axis=0) if order == "population" else sizes[row]
+    # The bar plot's ranking: the first metric's mean, or the row's own
+    # attribution, by its size.
+    values = explanation.values[0]
+    size = np.abs(
+        values.mean(axis=0) if order_by == "population" else values[row]
+    )
     ranking = np.argsort(-size, kind="stable")
     return tuple(names[index] for index in ranking)
+
+
+def _row_of(X: Any, row: int) -> Any:  # noqa: GS030 - scikit-learn's X.
+    """Row ``row`` of a table, as a table of one row of the same type.
+
+    Args:
+        X: A table, as :func:`explain` takes it.
+        row: A position in it.
+
+    Returns:
+        The row, as a ``DataFrame`` for a ``DataFrame``, else an array of
+        shape (1, ...).
+    """
+    if isinstance(X, pd.DataFrame):
+        return X.iloc[[row]]
+    return np.asarray(X)[[row]]
 
 
 def stages(model: Any) -> tuple[str, ...]:
@@ -2205,6 +2233,26 @@ def _check_options(method: str, **options: Any) -> None:
     for name, value in options.items():
         if value is not None and name not in used.get(method, ()):
             raise ValueError(f"{name} does not apply to method={method!r}")
+
+
+def _n_members(model: Any) -> int | None:
+    """The members of the ensemble at the end of a model, as fit makes them.
+
+    Args:
+        model: The model as given to :func:`explain`.
+
+    Returns:
+        Their number; ``None`` if the model does not end in a
+        :class:`~lazy.models.ensemble.LazyEnsembleModel`.
+    """
+    end = (
+        _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
+        if isinstance(model, pipeline.LazyPipeline)
+        else model
+    )
+    if not isinstance(end, ensemble.LazyEnsembleModel):
+        return None
+    return len(_paths._members(end))  # noqa: SLF001 - the members as fit makes them.
 
 
 def _check_exact(

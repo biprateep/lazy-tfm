@@ -433,24 +433,15 @@ def plot_importance(
         label = _METHOD_LABELS.get(frame.attrs["method"], frame.attrs["method"])
         what = "attribution" if signed else "absolute attribution"
         levels = [*frame.attrs["levels"], *(level for _, level in opened)]
-        pooled = (
-            ""
-            if explanation.n_members is None
-            else f" (ensemble of {explanation.n_members})"
-        )
-        figure.suptitle(
-            f"{label} at {stage}{_level(levels)}{pooled}: "
-            + (
-                f"{what}, row {example}"
-                if example is not None
-                else f"mean {what}"
-                if kind == "bar"
-                else f"{what} of each row"
-            ),
-            color=_interp_style.INK,
-            x=0.0,
-            ha="left",
-            fontweight="bold",
+        _suptitle(
+            figure,
+            f"{label} at {stage}{_level(levels)}",
+            explanation.n_members,
+            f"{what}, row {example}"
+            if example is not None
+            else f"mean {what}"
+            if kind == "bar"
+            else f"{what} of each row",
         )
     level_of = dict(zip(top.feature_names, top.levels, strict=False))
     labels = [
@@ -1055,6 +1046,30 @@ def _quiet_columns(ax: mpl_axes.Axes, label: str) -> None:
         labelsize="x-small",
     )
     ax.set_xlabel(label, color=_interp_style.INK_SECONDARY, fontsize="x-small")
+
+
+def _suptitle(
+    figure: mpl_figure.Figure | mpl_figure.SubFigure,
+    head: str,
+    n_members: int | None,
+    tail: str,
+) -> None:
+    """Titles an attribution figure: what, where, the ensemble, and how.
+
+    Args:
+        figure: The figure.
+        head: The method, the stage and the level.
+        n_members: The ensemble's number of members; ``None`` for none.
+        tail: What the figure shows.
+    """
+    pooled = "" if n_members is None else f" (ensemble of {n_members})"
+    figure.suptitle(
+        f"{head}{pooled}: {tail}",
+        color=_interp_style.INK,
+        x=0.0,
+        ha="left",
+        fontweight="bold",
+    )
 
 
 def _level(levels: Sequence[str]) -> str:
@@ -2352,18 +2367,12 @@ def plot_buildup(
         columns[one.name] = scores
         columns[f"{one.name}_change"] = np.concatenate([[np.nan], changes])
         logs.append(log)
-    pooled = (
-        ""
-        if buildup.n_members is None
-        else f" (ensemble of {buildup.n_members})"
-    )
-    ridges.figure.suptitle(
+    _suptitle(
+        ridges.figure,
         f"Density build-up at {buildup.stage or 'the input'}"
-        f"{_level(buildup.levels)}{pooled}: explained row {buildup.row}",
-        color=_interp_style.INK,
-        x=0.0,
-        ha="left",
-        fontweight="bold",
+        f"{_level(buildup.levels)}",
+        buildup.n_members,
+        f"explained row {buildup.row}",
     )
     return BuildupPlot(
         ridges.figure,

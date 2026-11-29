@@ -628,9 +628,10 @@ feature and gives the model's marginal estimate, $v(\emptyset)$, and the
 last step gives $v(F)$. The change at step $k$ is
 $v(S_k) - v(S_{k-1})$, the marginal contribution of the features it adds
 given those before it. It depends on the order, so it is not an
-attribution. By default the order ranks the features by their mean
-absolute leave-one-covariate-out value over the rows of `X`, as the bar plot
-ranks them; `order` or `explanation` sets it. `max_features=k`
+attribution. By default the order ranks the features as the bar plot
+does: by the absolute value of the mean of their leave-one-covariate-out
+values over the rows of `X`. `order="row"` ranks them by the row's own
+values, and a list of names, or an `explanation`, sets the order. `max_features=k`
 adds the first $k$ features alone and the rest together in one step:
 
 ```python
