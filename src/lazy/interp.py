@@ -887,11 +887,9 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     expansions = _granularity.check_expand(expand)
     at = _paths.check_stage(model, at)
     exact = _check_exact(exact, method, model, at)
-    frozen = exact is False and _steps_of(model) is not None
+    frozen = exact is False
     if frozen:
         validation.check_is_fitted(model)
-    elif exact is False:
-        exact = True  # A model with no steps refits whole either way.
     given = model
     if method not in _GRADIENT_METHODS:
         model, X, X_context, described = _stages.cut(
@@ -1410,8 +1408,8 @@ def _grid(
     """
     if y_grid is not None:
         return grid_lib.as_grid(y_grid)
-    while isinstance(model, pipeline.LazyPipeline):
-        model = model[-1]
+    if isinstance(model, pipeline.LazyPipeline):
+        model = _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
     fitted = getattr(model, "grid_", None)
     if isinstance(fitted, grid_lib.Grid):
         return fitted
@@ -1524,8 +1522,9 @@ def _check_exact(
     Returns:
         ``None`` for a method that does not refit; else whether the whole
         model refits per coalition. ``None`` as given is ``False``, but at
-        a stage other than the input and for an ensemble of pipelines with
-        steps, where only the whole model can refit.
+        a stage other than the input, for an ensemble of pipelines with
+        steps, where only the whole model can refit, and for a model with
+        no steps, which refits whole either way.
 
     Raises:
         ValueError: If ``exact`` is not a bool or ``None``, or is ``False``
@@ -1540,11 +1539,12 @@ def _check_exact(
         where = f"at={at!r}, after which the rest of the model refits"
     elif isinstance(model, ensemble.LazyEnsembleModel) and any(
         _steps_of(member) is not None
-        for _, member in ensemble._named_items(model.models)  # noqa: SLF001 - one reading of the members.
+        for _, member in _paths._members(model)  # noqa: SLF001 - the members as fit makes them.
     ):
         where = "on an ensemble whose members are pipelines with steps"
     if where is None:
-        return bool(exact)
+        # A model with no steps refits whole either way.
+        return bool(exact) or _steps_of(model) is None
     if exact is False:
         raise ValueError(
             f"exact=False cannot be given {where}: only the whole model can"
@@ -1821,13 +1821,11 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
         pd.DataFrame({"noise": rng.standard_normal(len(table))})
         for table in (X_context, X)
     ]
+    steps, end = _paths._flattened(model)  # noqa: SLF001 - one reading of a pipeline's steps.
     head = [
         step.fit() if isinstance(step, _granularity.Assembled) else step
-        for _, step in _paths._flattened(model)[0]  # noqa: SLF001 - one reading of a pipeline's steps.
+        for _, step in steps
     ]
-    end = model.steps[-1][1]
-    while isinstance(end, pipeline.LazyPipeline):
-        end = end.steps[-1][1]
     fitted = [
         step for step in head if not isinstance(step, _granularity.Assembled)
     ]
@@ -1843,9 +1841,7 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
                 frame[column] = pd.Series(
                     [None] * len(frame), index=frame.index, dtype=object
                 )
-            table: Any = _table(frame, as_frame)
-            for step in head:
-                table = step.transform(table)
+            table = _stages._through(head, _table(frame, as_frame))  # noqa: SLF001 - the steps as a stage runs them.
             tables.append(_inputs.to_frame(table))
         return tables
 
@@ -1884,6 +1880,8 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
         else None
     )
     stage_sources = np.array([one.source for one in described], dtype=object)
+    is_mixed = np.isin(stage_sources, list(mixed))
+    fitted_means: list[_typing.FloatArray] = []
 
     def values(coalitions: npt.NDArray[np.bool_]) -> _typing.FloatArray:
         """Every metric of every row, for each coalition."""
@@ -1892,9 +1890,7 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
             absent = ~coalition[feature_of]
             dropped = tuple(int(i) for i in np.flatnonzero(absent & elements))
             gone = absent & ~elements
-            missing = frozenset(
-                X.columns[gone & np.isin(stage_sources, list(mixed))]
-            )
+            missing = frozenset(X.columns[gone & is_mixed])
             if (dropped, missing) not in tables:
                 tables[dropped, missing] = through(dropped, missing)
             (context, _), (queries, _) = tables[dropped, missing]
@@ -1913,11 +1909,12 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
             clone.fit(_table(context, names), y_context)
             distribution = clone.predict_distribution(_table(queries, names))
             if coalition.all():
+                if not fitted_means:
+                    fitted_means.append(
+                        end.predict_distribution(_table(queries, names)).mean()
+                    )
                 _check_context(
-                    method,
-                    y_context,
-                    distribution.mean(),
-                    end.predict_distribution(_table(queries, names)).mean(),
+                    method, y_context, distribution.mean(), fitted_means[0]
                 )
             table.append(
                 np.stack(
