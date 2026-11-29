@@ -372,6 +372,15 @@ class Explanation:
             exact Shapley values, ``"loco"`` and the gradient methods.
         n_members: For a :class:`~lazy.models.ensemble.LazyEnsembleModel`,
             its number of members; ``None`` for any other model.
+        modalities: The modality of each column of items that an encoder
+            of a :class:`~lazy.encoders.Tabularizer` of the model reads,
+            such as ``"image"``, ``"text"`` or ``"time"``, by the column's
+            name, as :func:`groups_by_modality` reads it; a source column
+            not in it is tabular. ``None`` for an explanation made by
+            hand or pickled before it was kept.
+        y: The explained rows' true targets, shape (n_rows,), in the
+            target's units; ``None`` for an explanation made by hand or
+            pickled before they were kept.
     """
 
     method: str
@@ -390,6 +399,8 @@ class Explanation:
     columns: Explanation | None = None
     draws: _typing.FloatArray | None = None
     n_members: int | None = None
+    modalities: Mapping[str, str] | None = None
+    y: _typing.FloatArray | None = None
 
     @property
     def sum_error(self) -> _typing.FloatArray | None:
@@ -573,6 +584,28 @@ class Explanation:
         from lazy import plotting  # noqa: PLC0415 - see above.
 
         return plotting.plot_importance(self, metric, kind=kind, **options)
+
+    def plot_row(
+        self, row: int, metric: str | None = None, **options: Any
+    ) -> plotting.RowPlot:
+        """Draws one explained row's attributions as a card, by group.
+
+        The plot changes no global state, and draws its text in the
+        attribution figures' own fonts.
+
+        Args:
+            row: The position of an explained row.
+            metric: The name of one of ``metrics``; ``None`` for the first.
+            **options: The other arguments of
+                :func:`lazy.plotting.plot_row`.
+
+        Returns:
+            The figure, its axes, the numbers drawn and a caption.
+        """
+        # Matplotlib is slow to import, and ``import lazy`` leaves it out.
+        from lazy import plotting  # noqa: PLC0415 - see above.
+
+        return plotting.plot_row(self, row, metric, **options)
 
 
 def _jackknife_error(
@@ -1015,16 +1048,23 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             model, X, y, X_context, y_context, column_groups, None, **options
         )
         explanation = dataclasses.replace(explanation, columns=columns)
+    encoder_of = _encoders(_members(model)[0][1])
+    recorded: dict[str, Any] = {
+        "modalities": {
+            column: one.modality for column, one in encoder_of.items()
+        },
+        "y": _inputs.check_target(y, explanation.values.shape[1]),
+    }
     n_members = _n_members(model)
-    if n_members is None:
-        return explanation
+    if n_members is not None:
+        recorded["n_members"] = n_members
     level = explanation.columns
     return dataclasses.replace(
         explanation,
-        n_members=n_members,
+        **recorded,
         columns=None
         if level is None
-        else dataclasses.replace(level, n_members=n_members),
+        else dataclasses.replace(level, **recorded),
     )
 
 

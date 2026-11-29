@@ -540,6 +540,7 @@ def _one_row(explanation: interp.Explanation, row: int) -> interp.Explanation:
         if explanation.item_values is None
         else {name: cut(one) for name, one in explanation.item_values.items()},
         columns=None if columns is None else _one_row(columns, row),
+        y=None if explanation.y is None else explanation.y[keep],
     )
 
 
@@ -873,6 +874,36 @@ def _heat(
     for ((r0, r1), (c0, c1)), value in zip(bounds, values, strict=True):
         grid[starts[0].index(r0), starts[1].index(c0)] += value
         pixels[r0:r1, c0:c1] += value
+    return _heat_map(ax, grid, pixels, source, signed, item)
+
+
+def _heat_map(
+    ax: mpl_axes.Axes,
+    grid: npt.NDArray[np.float64],
+    pixels: npt.NDArray[np.float64],
+    source: str,
+    signed: bool,
+    item: npt.NDArray[typing.Any] | None,
+) -> bool:
+    """Draws a map of an image's patches, with its colour bar under it.
+
+    Args:
+        ax: The axes to draw into.
+        grid: Each patch's value, on the grid of the patches, shape
+            (n_patch_rows, n_patch_columns).
+        pixels: Each pixel's patch's value, shape (height, width).
+        source: The source column, for an error.
+        signed: Whether the values are signed.
+        item: The item to draw in grey under ``pixels``, or ``None`` to
+            draw ``grid`` alone.
+
+    Returns:
+        Whether the map, not all zero, has a first or last row or column
+        of exactly zero, as :func:`_heat` returns it.
+
+    Raises:
+        ValueError: If ``item`` does not fit the pixels.
+    """
     top = float(np.abs(grid).max()) or 1.0
     norm = (
         colors.CenteredNorm(0.0, top) if signed else colors.Normalize(0.0, top)
