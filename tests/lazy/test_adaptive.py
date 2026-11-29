@@ -523,7 +523,7 @@ def test_training_never_copies_a_weight_off_the_graph(model, data, monkeypatch):
     assert np.isfinite(fitted[0].history_["train_nll"]).all()
 
 
-def test_a_module_refuses_a_missing_tabular_value_as_the_mlp_does(model, data):
+def test_a_missing_tabular_value_trains_as_its_mean(model, data):
     X, y = _as_images(data[0]), data[1]
     X = X.assign(number=X["number"].where(np.arange(len(X)) != 3))
     tab = lazy.Tabularizer(
@@ -533,5 +533,7 @@ def test_a_module_refuses_a_missing_tabular_value_as_the_mlp_does(model, data):
             torch.nn.Linear(8, 3).double(), n_steps=1
         ),
     )
-    with pytest.raises(ValueError, match="without missing or infinite"):
-        lazy.make_pipeline(tab, model).fit(X, y)
+    # The table is a source of the reduction, which reads a missing value
+    # as its mean, 0 once standardized, at training as at prediction.
+    fitted = lazy.make_pipeline(tab, model).fit(X, y)
+    assert np.isfinite(fitted[0].transform(X).to_numpy()).all()

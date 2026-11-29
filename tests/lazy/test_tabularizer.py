@@ -122,8 +122,8 @@ def test_a_category_passes_unless_the_table_is_reduced(table):
     reduced = lazy.Tabularizer({"notes": "text_hashing"}, n_columns=2)
     reduced.fit(typed)
     ((column, _, width),) = reduced.table_encoders_
-    assert (column, width) == ("kind", 3)
-    dummies = reduced._others(typed)[:, 1:]
+    assert (column, width) == (1, 3)  # The table's second column.
+    dummies = reduced._others(typed.drop(columns="notes"))[:, 1:]
     np.testing.assert_allclose(
         reduced.remainder_scale_[1:], dummies.std(axis=0) * np.sqrt(2)
     )
@@ -135,7 +135,7 @@ def test_a_category_passes_unless_the_table_is_reduced(table):
     ).fit(typed)
     assert ordinal.table_encoders_[0][2] == 1
     assert ordinal.remainder_scale_[1] == pytest.approx(
-        ordinal._others(typed)[:, 1].std()
+        ordinal._others(typed.drop(columns="notes"))[:, 1].std()
     )
 
 
@@ -615,3 +615,75 @@ def test_a_bool_tabular_column_is_read_as_numbers():
     out = _reducing(n_steps=0).fit(flags).transform(flags)
     assert any(name.startswith("table__") for name in out.columns)
     assert np.isfinite(out.to_numpy()).all()
+
+
+def _typed(table):
+    """The table's number and notes, a category and a constant column."""
+    kinds = pd.Categorical(list("pqrst") * (N_ROWS // 5 + 1))[:N_ROWS]
+    return table[["number", "notes"]].assign(kind=kinds, one=1.0)
+
+
+def test_a_reduced_table_reads_by_its_fitted_columns(table):
+    typed = _typed(table)
+    tab = lazy.Tabularizer({"notes": "text_hashing"}, n_columns=3)
+    tab.fit(typed)
+    # A number that arrives as an object, and a missing category.
+    odd = typed.iloc[:2].astype({"number": object})
+    odd.iloc[0, 0] = None
+    odd["kind"] = odd["kind"].astype(object)
+    odd.iloc[1, 2] = None
+    assert np.isfinite(tab.transform(odd).to_numpy()).all()
+    # An absent category, as frozen attributions feed it: float NaN.
+    absent = typed.assign(kind=np.nan)
+    assert np.isfinite(tab.transform(absent).to_numpy()).all()
+
+
+def test_a_category_counts_as_one_column_in_the_weights(table):
+    tab = lazy.Tabularizer({"notes": "text_hashing"}, n_columns=3)
+    tab.fit(_typed(table))
+    # The number and the category vary, the constant does not: two.
+    np.testing.assert_allclose(tab.weights_[-1], 1 / np.sqrt(2))
+
+
+def test_a_table_with_nothing_that_varies_takes_no_column(table):
+    constant = table[["number", "notes"]].assign(number=1.0)
+    tab = lazy.Tabularizer({"notes": "text_hashing"}, n_columns=3)
+    out = tab.fit(constant).transform(constant)
+    assert not any(name.startswith("table__") for name in out.columns)
+    assert out.shape[1] == 3
+
+
+def test_a_sparse_categorical_encoder_is_read_dense(table):
+    tab = lazy.Tabularizer(
+        {"notes": "text_hashing"},
+        n_columns=3,
+        categorical_encoder=preprocessing.OneHotEncoder(
+            handle_unknown="ignore"
+        ),
+    )
+    out = tab.fit(_typed(table)).transform(_typed(table))
+    assert np.isfinite(out.to_numpy()).all()
+
+
+def test_a_table_that_is_not_reduced_is_not_encoded(table):
+    mixed = table[["number", "notes"]].assign(odd=["a", 1] * (N_ROWS // 2))
+    tab = lazy.Tabularizer({"notes": "text_hashing"}, n_columns=None)
+    out = tab.fit(mixed).transform(mixed)
+    assert out["remainder__odd"].tolist() == mixed["odd"].tolist()
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (
+            {"columns": {"table": "text_hashing"}},
+            "cannot name a column 'table'",
+        ),
+        ({"categorical_encoder": "onehot"}, "categorical_encoder must be"),
+    ],
+)
+def test_a_bad_table_setting_is_refused_by_name(table, options, message):
+    settings = {"columns": {"notes": "text_hashing"}} | options
+    frame = table[["number", "notes"]].assign(table=table["notes"])
+    with pytest.raises(ValueError, match=message):
+        lazy.Tabularizer(**settings).fit(frame)

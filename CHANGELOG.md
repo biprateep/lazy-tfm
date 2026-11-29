@@ -407,8 +407,10 @@ change the API.
   `1 / sqrt(k - 1)` after standardizing, so that it counts as one column.
   Sources with no more than `n_columns` columns between them, or
   `n_columns=None`, still pass unchanged, a category included, for the
-  model to read as one. This changes the Tabularizer's output for both
-  reducers.
+  model to read as one. A table with no column that varies takes no
+  column of the budget, and a column of items named `"table"`, whose names
+  would clash with the table's, is refused. This changes the Tabularizer's
+  output for both reducers.
 - `plot_importance` draws its text in matplotlib's sans-serif font at its
   default sizes, whether or not `plotting.use_style()` set the serif paper
   fonts, so its figures look the same either way.

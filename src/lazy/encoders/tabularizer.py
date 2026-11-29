@@ -25,6 +25,7 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 from scipy import linalg
+from scipy import sparse
 from sklearn import base as sklearn_base
 from sklearn import preprocessing
 from sklearn.utils import extmath
@@ -46,6 +47,7 @@ _FITTED = (
     "augmentations_",
     "remainder_",
     "table_encoders_",
+    "table_numeric_",
     "mean_",
     "scale_",
     "remainder_mean_",
@@ -294,12 +296,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 neither text nor an encoder.
             UnknownNameError: If a text value is neither a modality nor a
                 registered encoder.
-            ValueError: If ``columns`` is empty or names a column that
-                ``X`` does not have, ``n_columns`` is not a positive
-                integer or ``None``, ``weights``, ``reducer`` or
-                ``remainder`` is not valid, a column of the table is not
-                numeric, or the embeddings to reduce have fewer than two
-                rows with an item that is not missing.
+            ValueError: If ``columns`` is empty, names a column that
+                ``X`` does not have or one named ``"table"``,
+                ``n_columns`` is not a positive integer or ``None``,
+                ``weights``, ``reducer``, ``remainder`` or
+                ``categorical_encoder`` is not valid, or the embeddings to
+                reduce have fewer than two rows with an item that is not
+                missing.
         """
         self.fit_transform(X, y)
         # Only a pipeline's training uses it.
@@ -335,6 +338,19 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             )
         if not self.columns:
             raise ValueError("columns must name at least one column")
+        if "table" in map(str, self.columns):
+            raise ValueError(
+                "columns cannot name a column 'table': the table's own"
+                " columns are named table__<name>; rename that column"
+            )
+        if self.categorical_encoder is not None and not (
+            hasattr(self.categorical_encoder, "fit")
+            and hasattr(self.categorical_encoder, "transform")
+        ):
+            raise ValueError(
+                "categorical_encoder must be None or a transformer with fit"
+                f" and transform: {self.categorical_encoder!r}"
+            )
         if self.n_columns is not None:
             _base.positive_integer("n_columns", self.n_columns)
         if self.random_state is not None:
@@ -380,10 +396,28 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self.remainder_ = remainder
         self._positions = positions
         try:
-            self.table_encoders_ = _table_encoders(
-                self._kept(rest), self.categorical_encoder
+            kept = self._kept(rest)
+            # A table that will pass unchanged is not read as numbers, so
+            # a column the model reads but no encoder takes still passes.
+            n_raw = 0 if kept is None else kept.shape[1]
+            reducing = self._settings() is not None or (
+                self.n_columns is not None
+                and sum(block.shape[1] for block in blocks) + n_raw
+                > self.n_columns
             )
-            others = self._others(rest)
+            self.table_numeric_ = (
+                _numeric_positions(kept)
+                if reducing and kept is not None
+                else []
+            )
+            self.table_encoders_ = (
+                _table_encoders(kept, self.categorical_encoder)
+                if reducing
+                else []
+            )
+            others = (
+                self._others(rest) if reducing else np.empty((len(rest), 0))
+            )
             self.__dict__.update(self._fit_reduction(blocks, others))
             self._rest_names = self._names_of(rest)
             reduced = self._reduced(blocks, others)
@@ -457,9 +491,16 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             else None
             for block, rows in zip(blocks, present, strict=True)
         ]
-        table_mean, table_scale, table_varying = _finite_moments(others)
+        table_mean, table_scale, varies = _finite_moments(others)
         n_tabular = others.shape[1]
         table_scale = table_scale * self._spread(n_tabular)
+        # An encoded category counts as one column, as its scale makes it.
+        n_numeric = len(self.table_numeric_)
+        table_varying = int(varies[:n_numeric].sum())
+        start = n_numeric
+        for _, _, width in self.table_encoders_:
+            table_varying += int(varies[start : start + width].any())
+            start += width
         # A column that is constant has no variance to share.
         varying = [
             0 if scaler is None else int((scaler.var_ > 0).sum())
@@ -531,7 +572,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             fits.append((mean, components.copy()))
             for number in range(len(components)):
                 # A source's first component is kept before any other.
-                first = number == 0 and target >= len(sources)
+                first = (
+                    number == 0
+                    and target >= len(sources)
+                    and varying[index] > 0
+                )
                 value = variances[number] * factors[index] ** 2
                 scores.append(np.inf if first else value)
                 owners.append(index)
@@ -786,10 +831,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             and the model are fitted next.
 
         Raises:
-            ValueError: If a feature is infinite, a later step is a
-                barrier,
-                the model has no differentiable forward pass, or a part of
-                the split has no row.
+            ValueError: If an embedding's feature is infinite, a later
+                step is a barrier, the model has no differentiable forward
+                pass, or a part of the split has no row.
         """
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
@@ -807,13 +851,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         others = torch.as_tensor(
             (self._others(rest) - self.remainder_mean_) / self.remainder_scale_
         )
-        # A module reads a missing value as 0 and need not carry it to its
-        # output, so the check on its first output would miss it.
-        if not torch.isfinite(others).all():
-            raise ValueError(
-                f"{_adaptive.LABEL} needs the tabular columns of the"
-                " Tabularizer without missing or infinite values"
-            )
+        # A missing value of the table reads as its mean, 0, as in fit.
+        others = torch.where(torch.isfinite(others), others, 0.0)
         rng = np.random.default_rng(reducer.random_state)
         parts = reducer.split(len(y), rng)
         if _adaptive.is_module(self.network_):
@@ -1174,16 +1213,22 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         kept = self._kept(rest)
         if kept is None:
             return np.empty((len(rest), 0))
-        numeric = kept[_numeric_columns(kept)]
-        return np.hstack(
-            [
-                numeric.to_numpy(dtype=np.float64),
-                *(
-                    np.asarray(encoder.transform(kept[[column]]), np.float64)
-                    for column, encoder, _ in self.table_encoders_
-                ),
-            ]
+        # The columns as fit split them, by position, whatever their type
+        # and names now.
+        numeric = kept.iloc[:, self.table_numeric_].apply(
+            pd.to_numeric, errors="coerce"
         )
+        parts = [numeric.to_numpy(dtype=np.float64)]
+        for position, encoder, width in self.table_encoders_:
+            values = kept.iloc[:, [position]]
+            missing = values.iloc[:, 0].isna().to_numpy()
+            # A missing category is NaN in its columns, which then read
+            # as their mean, as a missing number does.
+            block = np.full((len(kept), width), np.nan)
+            if (~missing).any():
+                block[~missing] = _dense(encoder.transform(values[~missing]))
+            parts.append(block)
+        return np.hstack(parts)
 
     def _spread(self, n_tabular: int) -> _typing.FloatArray:
         """How much each column of the table is shrunk after standardizing.
@@ -1415,14 +1460,26 @@ def _factors(
     return np.asarray(np.sqrt(totals[: len(varying)] / counts))
 
 
-def _numeric_columns(frame: pd.DataFrame) -> list[Hashable]:
-    """The columns of a table that are numbers or bools, in its order."""
-    return list(frame.select_dtypes(include=["number", "bool"]).columns)
+def _dense(values: Any) -> _typing.FloatArray:
+    """An encoder's output as a dense float64 array, a sparse one too."""
+    if sparse.issparse(values):
+        values = values.toarray()
+    return np.asarray(values, dtype=np.float64)
+
+
+def _numeric_positions(frame: pd.DataFrame) -> list[int]:
+    """The positions of a table's columns that are numbers or bools."""
+    return [
+        position
+        for position, dtype in enumerate(frame.dtypes)
+        if pd.api.types.is_numeric_dtype(dtype)
+        or pd.api.types.is_bool_dtype(dtype)
+    ]
 
 
 def _table_encoders(
     kept: pd.DataFrame | None, spec: Any
-) -> list[tuple[Hashable, Any, int]]:
+) -> list[tuple[int, Any, int]]:
     """An encoder of each column of the table that is not numeric.
 
     Args:
@@ -1431,8 +1488,8 @@ def _table_encoders(
         spec: ``categorical_encoder``, of which each column gets a copy.
 
     Returns:
-        A (column, fitted encoder, number of columns it makes) per column
-        that is not numeric, in the table's order.
+        A (position, fitted encoder, number of columns it makes) per
+        column that is not numeric, in the table's order.
     """
     if kept is None:
         return []
@@ -1445,11 +1502,13 @@ def _table_encoders(
         if spec is None
         else spec
     )
-    found: list[tuple[Hashable, Any, int]] = []
-    numeric = set(_numeric_columns(kept))
-    for column in (one for one in kept.columns if one not in numeric):
-        fitted = sklearn_base.clone(encoder).fit(kept[[column]])
-        found.append((column, fitted, len(fitted.get_feature_names_out())))
+    found: list[tuple[int, Any, int]] = []
+    numeric = set(_numeric_positions(kept))
+    for position in (k for k in range(kept.shape[1]) if k not in numeric):
+        # A missing category is no category; it reads as the mean.
+        present = kept.iloc[:, [position]].dropna()
+        fitted = sklearn_base.clone(encoder).fit(present)
+        found.append((position, fitted, len(fitted.get_feature_names_out())))
     return found
 
 
@@ -1466,8 +1525,12 @@ def _numeric_values(frame: pd.DataFrame, label: str) -> _typing.FloatArray:
     Raises:
         ValueError: If a column is not numeric.
     """
-    numeric = set(_numeric_columns(frame))
-    other = [column for column in frame.columns if column not in numeric]
+    numeric = set(_numeric_positions(frame))
+    other = [
+        column
+        for position, column in enumerate(frame.columns)
+        if position not in numeric
+    ]
     if other:
         raise ValueError(
             f"{label} needs the columns of the Tabularizer's table, those"
@@ -1480,7 +1543,7 @@ def _numeric_values(frame: pd.DataFrame, label: str) -> _typing.FloatArray:
 
 def _finite_moments(
     values: _typing.FloatArray,
-) -> tuple[_typing.FloatArray, _typing.FloatArray, int]:
+) -> tuple[_typing.FloatArray, _typing.FloatArray, npt.NDArray[np.bool_]]:
     """The mean and standard deviation of each column's finite values.
 
     Args:
@@ -1488,11 +1551,11 @@ def _finite_moments(
             n_tabular).
 
     Returns:
-        A tuple (mean, scale, n_varying): the first two of shape
-        (n_tabular,), 0 and 1 for a column with no finite value, and a
-        scale of 1 for a constant one, a scale within rounding of zero
-        included, as scikit-learn's ``StandardScaler`` does; and the
-        number of columns that vary.
+        A tuple (mean, scale, varies), each of shape (n_tabular,): 0 and
+        1 for a column with no finite value, and a scale of 1 for a
+        constant one, a scale within rounding of zero included, as
+        scikit-learn's ``StandardScaler`` does; and whether each column
+        varies.
     """
     finite = np.isfinite(values)
     count = np.maximum(finite.sum(axis=0), 1)
@@ -1503,7 +1566,7 @@ def _finite_moments(
     # StandardScaler also reads as zero.
     tiny = 10 * np.finfo(np.float64).eps * np.maximum(np.abs(mean), 1.0)
     varying = scale > tiny
-    return mean, np.where(varying, scale, 1.0), int(varying.sum())
+    return mean, np.where(varying, scale, 1.0), varying
 
 
 def _frame(X: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
