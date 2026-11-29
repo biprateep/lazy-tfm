@@ -65,9 +65,9 @@ _PIECE_PAD = 3.0
 # The space from the bottom of a line of pieces' text to the top of the
 # next's, which holds the boxes' padding and the values, in points.
 _LINE_GAP = 2 * _PIECE_PAD + 15.0
-# The share of a panel's width that a text's lines fill, which leaves
-# room for the margins that the layout sets after they are placed.
-_TEXT_SHARE = 0.85
+# The share of a panel's estimated width that a text's lines fill; the
+# estimate already leaves out the labels and margins of the row.
+_TEXT_SHARE = 1.0
 # The heights of a panel's title of two lines and of a colour bar under
 # it, in inches.
 _TITLE_HEIGHT = 0.5
@@ -1035,8 +1035,10 @@ def _image(
     total = sizes.sum()
     n_top = max(1, math.ceil(_TOP_SHARE * sizes.size))
     share = sizes[:n_top].sum() / total if total > 0 else 0.0
-    unit = "pixels" if patch is None else f"patches of {patch} px"
-    return f"{unit}; top 10% of pixels: {share:.0%}", cropped
+    # Short, since an image's axes are as narrow as its aspect makes them
+    # and a longer title would run into the next panel's.
+    unit = "pixels" if patch is None else f"{patch}-px patches"
+    return f"{unit}; top 10%: {share:.0%}", cropped
 
 
 def _per_position(panel: _Panel, length: int) -> npt.NDArray[np.float64]:
