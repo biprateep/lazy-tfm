@@ -304,7 +304,8 @@ embedding with fewer rows that have an item than it would keep components
 keeps one fewer than it has such rows, with a warning.
 
 The reduced columns of the table are named `table__pc0` onwards, so a column
-of items named `table` is refused at `fit` when there is a table. Each mixes
+of items named `table` is refused at `fit` when the table is reduced. Each
+mixes
 the table's columns, so no output column is one tabular column's alone. A
 column of the table that is not numeric, such as a category, joins the table
 through `categorical_encoder`: by default

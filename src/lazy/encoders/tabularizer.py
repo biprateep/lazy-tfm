@@ -298,8 +298,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 registered encoder.
             ValueError: If ``columns`` is empty, names a column that
                 ``X`` does not have, or one named ``"table"`` beside a
-                table,
-                ``n_columns`` is not a positive integer or ``None``,
+                reduced table, ``n_columns`` is not a positive integer or
+                ``None``,
                 ``weights``, ``reducer``, ``remainder`` or
                 ``categorical_encoder`` is not valid, or the embeddings to
                 reduce have fewer than two rows with an item that is not
@@ -331,6 +331,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ValueError: As :meth:`fit` raises it.
         """
         del y  # Unused: the steps are fitted without the target.
+        self._reset()
         if not isinstance(self.columns, Mapping):
             raise TypeError(
                 "columns must map a column to a modality, an encoder name or"

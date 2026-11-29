@@ -163,7 +163,8 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     the weights of those columns and of the table if ``weights`` is a
     list. With no column of items, the table is reduced as the
     Tabularizer reduces it, and a column of standard normal noise stands
-    in if there is no table.
+    in if there is no table, ``remainder`` is ``"drop"``, or the table has
+    no column.
 
     A trained reducer is trained through the model as the Tabularizer's
     is (``trains_through_model``).
@@ -173,7 +174,7 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         embedded: Each column of items given as its embedding -> the
             embedding's columns, ``<column>__<name>``, in order.
         tabularizer_: The fitted Tabularizer, or ``None`` with no column of
-            items and no table.
+            items and no table, or ``remainder="drop"``.
     """
 
     def __init__(
@@ -247,7 +248,8 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             columns=columns, weights=weights
         )
         # The Tabularizer's own fit, which takes no column of items too.
-        return self.tabularizer_._fit_table(frame)  # noqa: SLF001 - its fit.
+        table = self.tabularizer_._fit_table(frame)  # noqa: SLF001 - its fit.
+        return table if table.shape[1] else _noise(self._rng, frame.index)
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
         """The fitted Tabularizer's table of some rows.
@@ -262,7 +264,8 @@ class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         frame, _ = self._packed(X)
         if self.tabularizer_ is None:
             return _noise(self._rng, frame.index)
-        return self.tabularizer_.transform(frame)
+        table = self.tabularizer_.transform(frame)
+        return table if table.shape[1] else _noise(self._rng, frame.index)
 
     def _fit_through(  # noqa: GS030 - scikit-learn's X, y.
         self, X: pd.DataFrame, y: Any, later: Sequence[Any], model: Any

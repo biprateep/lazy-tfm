@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from sklearn import base as sklearn_base
+from sklearn import compose
 from sklearn import decomposition
 from sklearn import preprocessing
 import standins
@@ -211,6 +212,11 @@ def test_an_embedding_with_no_items_left_reduces_the_table_or_is_noise():
     assert list(noise.columns) == ["noise"]
     # The rows to predict get draws of their own, not the context's.
     assert not np.allclose(dropped.transform(X), noise)
+    # A transformer that leaves no column leaves noise too.
+    empty = compose.ColumnTransformer([], remainder="drop")
+    none = _stages.Embedded(_tab(remainder=empty), {"cutout": CUTOUT})
+    assert list(none.fit_transform(X).columns) == ["noise"]
+    assert list(none.transform(X).columns) == ["noise"]
 
 
 @pytest.mark.filterwarnings("ignore::lazy.EnsembleSizeWarning")

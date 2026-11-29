@@ -1286,7 +1286,10 @@ def _rows_caption(
     caption = " Lower rows: one expanded column each, over the same rows."
     caption += "".join(sentences[one] for one in dict.fromkeys(shapes))
     if cropped:
-        caption += " Pixels outside the network's crop get no attribution."
+        caption += (
+            " A border of pixels gets no attribution, as the pixels"
+            " outside a network's crop do."
+        )
     if uncertain:
         caption += " Error bars apply to the top row only."
     return caption

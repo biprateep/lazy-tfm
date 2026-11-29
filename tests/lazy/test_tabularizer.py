@@ -422,6 +422,11 @@ def test_a_failed_fit_leaves_the_tabularizer_unfitted(table):
         tab.set_params(remainder="keep").fit(table)
     with pytest.raises(exceptions.NotFittedError):
         tab.transform(table)
+    tab.set_params(remainder="passthrough").fit(table[["number", "curve"]])
+    with pytest.raises(ValueError, match="at least one column"):
+        tab.set_params(columns={}).fit(table)
+    with pytest.raises(exceptions.NotFittedError):
+        tab.transform(table)
     refit = tab.set_params(columns={1: "time_statistics"}, remainder="drop")
     refit.fit(table.to_numpy())
     assert not hasattr(refit, "feature_names_in_")

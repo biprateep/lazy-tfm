@@ -476,7 +476,9 @@ def test_the_plot_names_an_ensemble_and_a_heat_maps_border_left_out(cropped):
     assert drawn.figure.get_suptitle().endswith(
         "at the input, by column and element (ensemble of 2): mean attribution"
     )
-    assert ("outside the network's crop" in drawn.caption) is cropped
+    assert ("A border of pixels gets no attribution" in drawn.caption) is (
+        cropped
+    )
 
 
 def test_plot_takes_the_order_and_the_most_features_to_draw():

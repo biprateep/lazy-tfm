@@ -419,7 +419,7 @@ change the API.
   `n_columns=None`, still pass unchanged, a category included, for the
   model to read as one. A table with no column that varies takes no
   column of the budget, and a column of items named `"table"` is refused
-  beside a table, whose names it would take. This changes the
+  beside a reduced table, whose names it would take. This changes the
   Tabularizer's output for both reducers. `explain` with `exact=True`
   refits a Tabularizer that a coalition leaves with no column of items as
   it would fit one with items: the table is reduced to `n_columns`, not

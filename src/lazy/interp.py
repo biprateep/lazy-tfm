@@ -1003,9 +1003,14 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             model, X, y, X_context, y_context, column_groups, None, **options
         )
         explanation = dataclasses.replace(explanation, columns=columns)
-    if not isinstance(model, ensemble.LazyEnsembleModel):
+    end = (
+        _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
+        if isinstance(model, pipeline.LazyPipeline)
+        else model
+    )
+    if not isinstance(end, ensemble.LazyEnsembleModel):
         return explanation
-    n_members = len(model.models)
+    n_members = len(_paths._members(end))  # noqa: SLF001 - the members as fit makes them.
     level = explanation.columns
     return dataclasses.replace(
         explanation,
