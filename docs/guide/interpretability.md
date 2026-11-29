@@ -97,8 +97,8 @@ without overlap at the figure's final size, and squeezed together when the
 dots would spill out of it; the rows whose attribution is exactly zero are a
 short tick at zero, labelled with their count. With `scale="auto"`, a panel
 of violins or dots is on a symlog axis when one feature's largest absolute
-attribution over the rows is over ten times the next feature's, and is
-linear up to that next one. `color_by="value"` with `X=` the explained rows colours each dot by the
+attribution over the rows is over ten times the median of the others' that
+are not zero, and is linear up to that median. `color_by="value"` with `X=` the explained rows colours each dot by the
 rank of its row's value of the feature among the explained rows, ties
 sharing a rank, so a binary or a skewed column spans the colour map;
 columns of items, groups and mixed columns are grey. `highlight=12` marks

@@ -255,9 +255,10 @@ def plot_importance(
             feature reaches its mean and the typical one is the next
             largest; for a violin or a swarm, it reaches its largest
             absolute attribution over the rows and the typical one is the
-            median feature. A symlog axis is linear up to the typical
-            reach and logarithmic beyond. The axis label and the caption
-            state a log scale. It applies to the top row.
+            median of the others that reach past zero. A symlog axis is
+            linear up to the typical reach and logarithmic beyond. The
+            axis label and the caption state a log scale. It applies to
+            the top row.
         items: For a column whose elements are drawn as a heat map, the
             explained rows' items, in order, such as their images: the
             column's name -> arrays of the items' shape. Only ``example``
@@ -474,10 +475,14 @@ def plot_importance(
     if created:
         for axis in axes[1:]:
             axis.tick_params(axis="y", labelleft=False)
-    coloured = shades is not None and any(
-        shades[name] is not None for name in frame.index
+    # None with no color_by; else whether a top-row feature is coloured.
+    coloured = (
+        None
+        if shades is None
+        else any(shades[name] is not None for name in frame.index)
     )
-    if coloured:
+    # A colour bar would take space from axes that the caller laid out.
+    if coloured and created:
         _rank_bar(axes)
     shapes, cropped = _draw_rows(
         explanation,
@@ -1268,7 +1273,9 @@ def _bars(
     # compares its widest feature with a typical one, the median of the
     # features that reach past zero: several wide features can each be
     # far wider than the rest without one being ten times the next.
-    reaching = sizes[sizes > 0]
+    # The widest is left out of the median, which it would pull up: with
+    # two features, the median is the other one.
+    reaching = sizes[1:][sizes[1:] > 0]
     typical = (
         (sizes[1] if len(sizes) > 1 else 0.0)
         if kind == "bar"
@@ -1405,7 +1412,8 @@ def _marks(
             _diamond(ax, samples[highlight], positions)
         return
     placed = forward(samples)
-    low, high = placed.min(), placed.max()
+    # Zero stays in view, as the bars and violins keep it.
+    low, high = min(placed.min(), 0.0), max(placed.max(), 0.0)
     pad = 0.04 * (high - low) or 0.5
     ax.set_xlim(*inverse(np.array([low - pad, high + pad])))
     # Rows of exactly zero are counted by a tick, not piled into dots.
@@ -1744,32 +1752,54 @@ def _decade_ticks(ax: mpl_axes.Axes, linthresh: float) -> None:
     """Ticks a symlog axis at zero and at the decades past its linear range.
 
     Matplotlib's default ticks of a symlog axis crowd its linear range,
-    where their labels overlap. Outwards from zero, a decade closer than
-    :data:`_TICK_GAP` to the last tick kept is left out.
+    where their labels overlap; :class:`_DecadeLocator` places them as
+    the axis is drawn.
 
     Args:
         ax: The axes of a panel on a symmetric log scale.
         linthresh: The half-width of its linear range.
     """
-    low, high = ax.get_xlim()
-    top = max(abs(low), abs(high))
-    first = math.ceil(math.log10(linthresh))
-    decades = 10.0 ** np.arange(first, math.floor(math.log10(top)) + 1)
-    if not decades.size:
-        decades = np.array([10.0**first])
-    forward, _ = _scale_maps(ax)
-    span = np.ptp(forward(np.array([low, high])))
-    gap = _TICK_GAP * span * ax.figure.dpi / ax.bbox.width
-    ticks = [0.0]
-    for sign in (1.0, -1.0):
-        last = 0.0
-        for decade in sign * decades:
-            place = float(forward(np.array([decade]))[0])
-            if low <= decade <= high and abs(place - last) >= gap:
-                ticks.append(float(decade))
-                last = place
-    ax.set_xticks(sorted(ticks))
+    ax.xaxis.set_major_locator(_DecadeLocator(ax, linthresh))
     ax.xaxis.set_minor_locator(ticker.NullLocator())
+
+
+class _DecadeLocator(ticker.Locator):
+    """Zero, and the decades past a linear range, spaced to be read.
+
+    The ticks are chosen when the axis is drawn, at the panel's final
+    width. Outwards from zero, on each side, the outermost decade is kept
+    first, so that the far end is labelled, then each decade inwards that
+    is :data:`_TICK_GAP` from every tick kept.
+    """
+
+    def __init__(self, ax: mpl_axes.Axes, linthresh: float) -> None:
+        """Stores the axes and the half-width of its linear range."""
+        self.ax = ax
+        self.linthresh = linthresh
+
+    def __call__(self) -> list[float]:
+        """The ticks of the axis as it is now."""
+        ax = self.ax
+        low, high = ax.get_xlim()
+        top = max(abs(low), abs(high))
+        first = math.ceil(math.log10(self.linthresh))
+        decades = 10.0 ** np.arange(first, math.floor(math.log10(top)) + 1)
+        if not decades.size:
+            decades = np.array([10.0**first])
+        forward, _ = _scale_maps(ax)
+        span = np.ptp(forward(np.array([low, high])))
+        gap = _TICK_GAP * span * ax.figure.dpi / max(ax.bbox.width, 1.0)
+        kept = [0.0]
+        places = [float(forward(np.array([0.0]))[0])]
+        for sign in (1.0, -1.0):
+            for decade in sign * decades[::-1]:
+                place = float(forward(np.array([decade]))[0])
+                if low <= decade <= high and all(
+                    abs(place - one) >= gap for one in places
+                ):
+                    kept.append(float(decade))
+                    places.append(place)
+        return sorted(kept)
 
 
 def _quiet_axes(ax: mpl_axes.Axes) -> None:
@@ -1812,7 +1842,7 @@ def _caption(
     hidden: tuple[int, int],
     log: bool,
     kind: str,
-    coloured: bool,
+    coloured: bool | None,
     ticked: bool,
 ) -> str:
     """What the marks and their error bars are, and what is not drawn.
@@ -1823,7 +1853,8 @@ def _caption(
             ``max_features``.
         log: Whether a panel is on a symmetric log scale.
         kind: ``kind`` of :func:`plot_importance`.
-        coloured: Whether the dots are coloured by the rank of a value.
+        coloured: Whether the dots are coloured by the rank of a value;
+            ``None`` without ``color_by``.
         ticked: Whether a tick at zero counts a swarm's rows of zero.
 
     Returns:
@@ -1847,6 +1878,11 @@ def _caption(
             " Colour: each row's value of the feature, ranked within the"
             " explained rows, from low (violet) to high (ochre); grey for a"
             " feature with no single value."
+        )
+    elif coloured is False:
+        caption += (
+            " Colour: grey, as no feature drawn has a numeric value in X"
+            " under its name."
         )
     elif kind != "bar":
         caption += " Colour: the metric."

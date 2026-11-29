@@ -1840,3 +1840,63 @@ def test_a_swarms_dots_do_not_overlap_until_they_fill_their_band():
     assert gaps.min() >= 1.0 - 1e-9
     squeezed = attribution._swarm(x, 1.0, band=3.0)
     assert np.abs(squeezed).max() == pytest.approx(3.0)
+
+
+def _two_features(values):
+    """An explanation of one metric by features a and b, rows by columns."""
+    values = np.asarray(values, dtype=float)[None]
+    return interp.Explanation(
+        "shapley",
+        interp._check_metric(("crps",)),
+        ("a", "b"),
+        values,
+        np.zeros(values.shape[:2]),
+        None,
+    )
+
+
+def test_violins_of_two_features_go_symlog_when_one_dwarfs_the_other():
+    rng = np.random.default_rng(0)
+    values = np.column_stack([1e3 * rng.normal(size=40), rng.normal(size=40)])
+    drawn = _two_features(values).plot(kind="violin")
+    plt.close(drawn.figure)
+    assert drawn.axes[0].get_xscale() == "symlog"
+
+
+def test_a_symlog_axis_labels_its_outermost_decade_as_drawn():
+    explanation = _explanation()
+    explanation.values[..., 2] *= 1e3
+    drawn = explanation.plot("crps")
+    drawn.figure.canvas.draw()
+    ticks = drawn.axes[0].get_xticks()
+    plt.close(drawn.figure)
+    high = drawn.axes[0].get_xlim()[1]
+    assert 10.0 ** np.floor(np.log10(high)) in ticks
+    assert 0.0 in ticks
+
+
+def test_a_beeswarm_keeps_zero_in_view():
+    explanation = _explanation()
+    explanation.values[:] = np.abs(explanation.values) + 5.0
+    drawn = explanation.plot("crps", kind="beeswarm")
+    plt.close(drawn.figure)
+    low, high = drawn.axes[0].get_xlim()
+    assert low <= 0.0 < high
+
+
+def test_the_caption_says_why_every_dot_is_grey():
+    explanation = _explanation(n_rows=6)
+    X = pd.DataFrame({name: [np.zeros(2)] * 6 for name in "abc"})
+    drawn = explanation.plot("crps", kind="beeswarm", color_by="value", X=X)
+    plt.close(drawn.figure)
+    assert "Colour: grey" in drawn.caption
+    assert drawn.figure.axes == list(drawn.axes)
+
+
+def test_no_colour_bar_is_added_to_axes_the_caller_laid_out():
+    explanation = _explanation(n_rows=6)
+    X = pd.DataFrame(np.arange(18.0).reshape(6, 3), columns=list("abc"))
+    fig, ax = plt.subplots()
+    explanation.plot("crps", kind="beeswarm", color_by="value", X=X, ax=ax)
+    plt.close(fig)
+    assert fig.axes == [ax]

@@ -515,7 +515,7 @@ class Explanation:
         kind: str = "bar",
         **options: Any,
     ) -> plotting.ImportancePlot:
-        """Draws the importances of :meth:`importance`.
+        """Draws the importances of :meth:`importance`, or the rows themselves.
 
         The plot changes no global state, and draws its text in the
         attribution figures' own fonts.
