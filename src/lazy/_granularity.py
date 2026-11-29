@@ -54,6 +54,7 @@ __all__ = [
     "Assembled",
     "Described",
     "as_columns",
+    "check_patch",
     "column_features",
     "check_expand",
     "describe",
@@ -111,6 +112,33 @@ class _Expansion:
     patch: tuple[int, ...] | int | None = None
 
 
+def check_patch(patch: Any, name: str) -> tuple[int, ...]:
+    """A patch's sizes, checked: a positive integer or a tuple of them.
+
+    Args:
+        patch: The patch as given.
+        name: Where it was given, to start the error.
+
+    Returns:
+        Its sizes, one for an integer.
+
+    Raises:
+        ValueError: If ``patch`` is neither.
+    """
+    sizes = patch if isinstance(patch, tuple) else (patch,)
+    if not sizes or not all(
+        isinstance(size, numbers.Integral)
+        and not isinstance(size, bool)
+        and int(size) >= 1
+        for size in sizes
+    ):
+        raise ValueError(
+            f"{name}: a patch must be a positive integer or a tuple of"
+            f" them: {patch=}"
+        )
+    return tuple(int(size) for size in sizes)
+
+
 def check_expand(
     expand: Mapping[str, Any] | None,
 ) -> dict[str, _Expansion]:
@@ -138,17 +166,7 @@ def check_expand(
         patch = None
         if isinstance(how, tuple) and len(how) == 2 and how[0] == "elements":
             how, patch = how
-            sizes = patch if isinstance(patch, tuple) else (patch,)
-            if not sizes or not all(
-                isinstance(size, numbers.Integral)
-                and not isinstance(size, bool)
-                and int(size) >= 1
-                for size in sizes
-            ):
-                raise ValueError(
-                    f"expand[{column!r}]: a patch must be a positive integer"
-                    f" or a tuple of them: {patch=}"
-                )
+            check_patch(patch, f"expand[{column!r}]")
         if how not in EXPANSIONS:
             raise ValueError(
                 f"expand[{column!r}] must be one of {EXPANSIONS}, or"
@@ -427,8 +445,9 @@ def features(
     Raises:
         ValueError: If ``expand`` names no source of the stage, or asks for
             what the stage does not hold, or ``groups`` names an unknown
-            feature, two groups share a feature, or a group has the name of
-            a feature outside it.
+            feature, such as a source column whose columns mix sources at
+            the stage, two groups share a feature, or a group has the name
+            of a feature outside it.
     """
     where = _AT_INPUT if stage is None else f"at={stage!r}"
     sources = {one.source for one in described}
@@ -445,12 +464,22 @@ def features(
         base.append(name)
         level_of.setdefault(name, level)
     owner: dict[str, str] = {}
+    mixed = {one.source for one in described if one.kind == "mixed"}
     for group, members in (groups or {}).items():
         if group in level_of and group not in members:
             raise ValueError(
                 f"groups[{group!r}] has the name of a feature that is not in it"
             )
         for member in members:
+            if member not in level_of and member in mixed:
+                raise ValueError(
+                    f"groups[{group!r}] names the source column {member!r},"
+                    f" but {where} its columns mix sources, as an adaptive"
+                    " reducer's do, so no column belongs to one"
+                    " source or modality; group source columns at the"
+                    " input or at the encodings ('<tabularizer>[*]'), or"
+                    f" group this stage's own features: {list(level_of)}"
+                )
             if member not in level_of:
                 raise ValueError(
                     f"groups[{group!r}] names {member!r}, which is not a"

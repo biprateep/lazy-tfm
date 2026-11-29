@@ -50,6 +50,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import dataclasses
+import inspect
+import itertools
 import math
 import numbers
 import typing
@@ -58,6 +60,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+from scipy import special
 from sklearn import base as sklearn_base
 from sklearn import exceptions
 from sklearn.utils import validation
@@ -95,6 +98,7 @@ __all__ = [
     "Metric",
     "explain",
     "explain_context",
+    "groups_by_encoder",
     "groups_by_modality",
     "stages",
 ]
@@ -319,6 +323,13 @@ class Explanation:
             whole is not removing its parts one by one. ``None`` when
             ``expand`` opens nothing, and the features are then the
             column level.
+        draws: For ``"permutation"``, each shuffle's attributions, and for
+            sampled ``"shapley"``, each antithetic pair's mean, shape
+            (n_metrics, n_rows, n_features, n_draws), whose mean over the
+            last axis is ``values``, up to float rounding: ``n_repeats``
+            or ``n_permutations / 2`` times the memory of ``values``.
+            ``None`` for the methods with no randomness of their own:
+            exact Shapley values, ``"loco"`` and the gradient methods.
     """
 
     method: str
@@ -335,6 +346,7 @@ class Explanation:
     exact: bool | None = None
     sources: tuple[str, ...] = ()
     columns: Explanation | None = None
+    draws: _typing.FloatArray | None = None
 
     @property
     def sum_error(self) -> _typing.FloatArray | None:
@@ -398,9 +410,19 @@ class Explanation:
         ``uncertainty="bootstrap"`` resamples the explained rows with
         replacement, the same resamples for every metric, and gives the
         quantiles ``interval`` of the importances of the resamples.
-        ``uncertainty="method"`` asks for the error that the method itself
-        estimates, which no method keeps yet. Costs about ``n_resamples *
-        n_rows * n_features`` operations per metric.
+        ``uncertainty="method"`` gives the error of the method's own
+        sampling, the explained rows fixed: that of the shuffles of
+        ``"permutation"`` or the antithetic pairs of sampled ``"shapley"``,
+        the ``draws``. The importance is a function of the mean of the
+        draws, which are independent, so the interval is normal, at the
+        quantiles ``interval``, around the importance, with the jackknife
+        standard error over the draws: for a signed importance, the
+        standard deviation of the draws' row means over the square root
+        of their number. A percentile interval of the draws would be the
+        spread of one draw, not of their mean. It needs two draws or
+        more, and holds as much memory as ``draws`` per metric. The
+        bootstrap costs about ``n_resamples * n_rows * n_features``
+        operations per metric.
 
         Args:
             metric: The name of one of ``metrics``, or a list of them;
@@ -410,8 +432,8 @@ class Explanation:
             uncertainty: ``None``, ``"bootstrap"`` or ``"method"``.
             n_resamples: The bootstrap's resamples, a positive integer.
             seed: The seed of the bootstrap's resamples.
-            interval: The lower and upper quantiles of the bootstrap's
-                interval, with ``0 <= lower < upper <= 1``.
+            interval: The lower and upper quantiles of the interval, with
+                ``0 <= lower < upper <= 1``.
 
         Returns:
             A table with the features as rows and, per metric, a column of
@@ -420,21 +442,25 @@ class Explanation:
             ``<name>_upper`` follow each metric's. Its ``attrs`` record
             ``"metrics"`` (the :class:`Metric` of each), ``"signed"``,
             ``"uncertainty"``, ``"interval"``, ``"n_resamples"``,
-            ``"n_rows"``, ``"method"``, ``"stage"``, ``"levels"`` and
-            ``"exact"``, the explanation's own.
+            ``"n_draws"`` (the method's draws, or ``None``), ``"n_rows"``,
+            ``"method"``, ``"stage"``, ``"levels"`` and ``"exact"``, the
+            explanation's own.
 
         Raises:
             ValueError: If ``metric`` names no metric of ``metrics``, or
-                with ``uncertainty="method"``, which this explanation's
-                method cannot give.
+                with ``uncertainty="method"``, for a method with no
+                randomness of its own or fewer than two draws.
         """
         chosen = self._chosen(metric)
         _check_importance(signed, uncertainty, n_resamples, seed, interval)
-        if uncertainty == "method":
+        n_draws = None if self.draws is None else self.draws.shape[-1]
+        if uncertainty == "method" and (n_draws or 0) < 2:
             raise ValueError(
-                f"uncertainty='method' needs an error that the method "
-                f"estimates itself, and an Explanation of {self.method!r} "
-                f"keeps none: use uncertainty='bootstrap'"
+                f"uncertainty='method' needs two draws or more of a method "
+                f"with randomness of its own, the shuffles of 'permutation' "
+                f"or the antithetic pairs of sampled 'shapley', and an "
+                f"Explanation of {self.method!r} keeps "
+                f"{n_draws or 'none'}: use uncertainty='bootstrap'"
             )
         values = self.values[chosen]
         if not signed:
@@ -448,11 +474,17 @@ class Explanation:
             )
             resampled = np.einsum("bn,knp->kbp", counts, values) / n_rows
             lower, upper = np.quantile(resampled, interval, axis=1)
+        elif uncertainty == "method":
+            draws = typing.cast(_typing.FloatArray, self.draws)
+            error = _jackknife_error(draws[chosen], signed)
+            lower, upper = (
+                importances + special.ndtri(one) * error for one in interval
+            )
         columns = {}
         for k, index in enumerate(chosen):
             name = self.metrics[index].name
             columns[name] = importances[k]
-            if uncertainty == "bootstrap":
+            if uncertainty is not None:
                 columns[f"{name}_lower"] = lower[k]
                 columns[f"{name}_upper"] = upper[k]
         frame = pd.DataFrame(columns, index=list(self.feature_names))
@@ -462,6 +494,7 @@ class Explanation:
             "uncertainty": uncertainty,
             "interval": tuple(interval),
             "n_resamples": n_resamples,
+            "n_draws": n_draws,
             "n_rows": n_rows,
             "method": self.method,
             "stage": self.stage,
@@ -479,8 +512,8 @@ class Explanation:
     ) -> plotting.ImportancePlot:
         """Draws the importances of :meth:`importance`.
 
-        The plot changes no global state: call
-        :func:`lazy.plotting.use_style` first for the house rcParams.
+        The plot changes no global state, and draws its text in the
+        attribution figures' own fonts.
 
         Args:
             metric: The name of one of ``metrics``, or a list of them, one
@@ -525,6 +558,33 @@ class Explanation:
         return [_metric_index(self.metrics, name) for name in names]
 
 
+def _jackknife_error(
+    draws: _typing.FloatArray, signed: bool
+) -> _typing.FloatArray:
+    """The jackknife standard error of importances over a method's draws.
+
+    Each draw left out in turn gives the importance of the mean of the
+    others; for a signed importance, the error is then exactly the
+    standard error of the mean of the draws' row means.
+
+    Args:
+        draws: The draws of the metrics asked for, shape
+            (n_metrics, n_rows, n_features, n_draws), two draws or more.
+        signed: Whether the importance averages the attributions or their
+            absolute values.
+
+    Returns:
+        The standard error of each importance, shape
+        (n_metrics, n_features).
+    """
+    n_draws = draws.shape[-1]
+    left_out = (draws.sum(axis=-1, keepdims=True) - draws) / (n_draws - 1)
+    if not signed:
+        left_out = np.abs(left_out)
+    estimates = left_out.mean(axis=1)
+    return np.asarray(estimates.std(axis=-1) * math.sqrt(n_draws - 1))
+
+
 def _check_importance(
     signed: bool,
     uncertainty: str | None,
@@ -539,7 +599,7 @@ def _check_importance(
         uncertainty: ``None``, ``"bootstrap"`` or ``"method"``.
         n_resamples: The bootstrap's resamples.
         seed: The seed of the bootstrap.
-        interval: The quantiles of the bootstrap's interval.
+        interval: The quantiles of the interval.
 
     Raises:
         ValueError: If an argument is not as
@@ -571,6 +631,13 @@ def _check_importance(
         raise ValueError(
             f"interval must be two quantiles, 0 <= lower < upper <= 1: "
             f"{interval=}"
+        )
+    # The normal interval of a method's draws is infinite at 0 and 1, and
+    # holds its point only around the median.
+    if uncertainty == "method" and not 0 < lower < 0.5 < upper < 1:
+        raise ValueError(
+            "interval must be two quantiles, 0 < lower < 0.5 < upper < 1,"
+            f" for uncertainty='method': {interval=}"
         )
 
 
@@ -1027,7 +1094,7 @@ def _explain(  # noqa: GS030 - scikit-learn's X, y.
             described, expansions, groups, at
         )
         rerun, column_groups = _column_run(described, groups, names, at)
-        values, full = _permutation(
+        values, full, draws = _permutation(
             model, X, y, named, feature_of, grid, attributed, n_repeats, rng
         )
         explanation = Explanation(
@@ -1040,6 +1107,7 @@ def _explain(  # noqa: GS030 - scikit-learn's X, y.
             at,
             levels=levels,
             sources=origins,
+            draws=draws,
         )
         return explanation, rerun, column_groups
 
@@ -1083,13 +1151,14 @@ def _explain(  # noqa: GS030 - scikit-learn's X, y.
             sources=origins,
         )
         return explanation, rerun, column_groups
+    sampled = None
     if n_permutations is None and n_features <= EXACT_MAX_FEATURES:
         values, full, empty = _exact_shapley(value_function, n_features)
     else:
         n_permutations = _count(
             n_permutations, "n_permutations", DEFAULT_PERMUTATIONS, even=True
         )
-        values, full, empty = _sampled_shapley(
+        values, full, empty, sampled = _sampled_shapley(
             value_function, n_features, n_permutations, rng
         )
     explanation = Explanation(
@@ -1103,6 +1172,7 @@ def _explain(  # noqa: GS030 - scikit-learn's X, y.
         levels=levels,
         exact=exact,
         sources=origins,
+        draws=sampled,
     )
     return explanation, rerun, column_groups
 
@@ -1333,9 +1403,102 @@ def groups_by_modality(model: Any, X: Any) -> dict[str, list[str]]:  # noqa: GS0
         ``{modality: source columns}``, the modalities in the order of
         their first column, each holding at least one column.
     """
-    while isinstance(model, ensemble.LazyEnsembleModel):
-        model = _paths._members(model)[0][1]  # noqa: SLF001 - the members as fit makes them.
-    modality_of = {}
+    encoder_of = _encoders(_members(model)[0][1])
+    return _grouped(
+        X, {column: one.modality for column, one in encoder_of.items()}
+    )
+
+
+def groups_by_encoder(model: Any, X: Any) -> dict[str, list[str]]:  # noqa: GS030 - scikit-learn's X.
+    """The source columns of each encoder, as :func:`explain`'s ``groups``.
+
+    Columns of items of a :class:`~lazy.encoders.Tabularizer` of the model
+    that one encoder reads, the same class with the same parameters, are
+    one group, named by the encoder's modality, class and the parameters
+    that set what it computes: the network of a pretrained encoder, then
+    those not at their defaults, such as
+    ``"text: Pretrained(bge-small-en-v1.5)"`` or ``"image: Statistics"``.
+    Every other column is ``"tabular"``. Each group is then one feature,
+    at any stage whose features are the source columns.
+
+    Args:
+        model: A backend, ``LazyModel``, ``LazyPipeline`` or
+            ``LazyEnsembleModel``, fitted or not. The members of an
+            ensemble must read each column with the same encoder, batch
+            sizes, caches, devices and seeds aside.
+        X: A table with the model's input columns, such as the rows to
+            explain.
+
+    Returns:
+        ``{encoder: source columns}``, the encoders in the order of their
+        first column, each holding at least one column.
+
+    Raises:
+        ValueError: If two members of an ensemble read a column with
+            different encoders.
+    """
+    members = [(name, _encoders(member)) for name, member in _members(model)]
+    (first, encoder_of), *others = members
+    for name, other in others:
+        for column in dict.fromkeys([*encoder_of, *other]):
+            one, another = encoder_of.get(column), other.get(column)
+            if _granularity.structure(one) != _granularity.structure(another):
+                raise ValueError(
+                    f"members {first!r} and {name!r} read column {column!r}"
+                    f" with different encoders, {_label(one)} and"
+                    f" {_label(another)}, so it has no one encoder; use"
+                    " groups_by_modality"
+                )
+    # Columns are grouped by what their encoder computes; the label names
+    # each group, made unique where two encoders print alike.
+    kinds: list[tuple[Any, str]] = []
+    group_of = {}
+    for column, one in encoder_of.items():
+        kind = _granularity.structure(one)
+        found = next((name for known, name in kinds if known == kind), None)
+        if found is None:
+            found = label = _label(one)
+            taken = {name for _, name in kinds}
+            for k in itertools.count(2):
+                if found not in taken:
+                    break
+                found = f"{label} #{k}"
+            kinds.append((kind, found))
+        group_of[column] = found
+    return _grouped(X, group_of)
+
+
+def _members(model: Any, name: str = "") -> list[tuple[str, Any]]:
+    """The models of an ensemble, nested ensembles opened, or the model.
+
+    Args:
+        model: A model, or a ``LazyEnsembleModel``.
+        name: The model's name.
+
+    Returns:
+        Each member that is no ensemble, as fit makes them, by its name
+        in the innermost ensemble; for a model that is no ensemble, the
+        model, named ``name``.
+    """
+    if not isinstance(model, ensemble.LazyEnsembleModel):
+        return [(name, model)]
+    found = []
+    for inner, member in _paths._members(model):  # noqa: SLF001 - the members as fit makes them.
+        found += _members(member, inner)
+    return found
+
+
+def _encoders(model: Any) -> dict[str, Any]:
+    """The encoder of each column of items of a model that is no ensemble.
+
+    Args:
+        model: A backend, ``LazyModel`` or ``LazyPipeline``.
+
+    Returns:
+        ``{column: encoder}``, unfitted, for each column of items of each
+        ``Tabularizer`` of a pipeline; empty for any other model.
+    """
+    encoder_of = {}
     if isinstance(model, pipeline.LazyPipeline):
         for _, step in _paths._flattened(model)[0]:  # noqa: SLF001 - one reading of a pipeline's steps.
             if isinstance(step, tabularizer_lib.Tabularizer):
@@ -1343,12 +1506,56 @@ def groups_by_modality(model: Any, X: Any) -> dict[str, list[str]]:  # noqa: GS0
                     _, encoder = tabularizer_lib._steps_of(  # noqa: SLF001 - the Tabularizer's own reading.
                         column, spec, None, 0
                     )
-                    modality_of[str(column)] = encoder.modality
+                    encoder_of[str(column)] = encoder
+    return encoder_of
+
+
+def _label(encoder: Any) -> str:
+    """An encoder's modality, class and the parameters that identify it.
+
+    Args:
+        encoder: An encoder, or ``None`` for a tabular column.
+
+    Returns:
+        ``"<modality>: <class>(<network>, <name>=<value>, ...)"``, the
+        network for a pretrained encoder, then each parameter that
+        :func:`lazy._granularity.structure` keeps and that is not at its
+        default; ``"tabular"`` for ``None``.
+    """
+    if encoder is None:
+        return "tabular"
+    params = encoder.get_params(deep=False)
+    defaults = inspect.signature(type(encoder)).parameters
+    parts = [str(params["model"])] if "model" in params else []
+    parts += [
+        f"{key}={params[key]!r}"
+        for key in _granularity.structure(encoder)[1]
+        if key != "model"
+        and _granularity.structure(params[key])
+        != _granularity.structure(defaults[key].default)
+    ]
+    shown = f"({', '.join(parts)})" if parts else ""
+    return f"{encoder.modality}: {type(encoder).__name__}{shown}"
+
+
+def _grouped(  # noqa: GS030 - scikit-learn's X.
+    X: Any, group_of: Mapping[str, str]
+) -> dict[str, list[str]]:
+    """The columns of ``X`` by group, ``"tabular"`` for a column of none.
+
+    Args:
+        X: A table.
+        group_of: The group of each column of items.
+
+    Returns:
+        ``{group: columns}``, the groups in the order of their first
+        column.
+    """
     groups: dict[str, list[str]] = {}
     raw, _ = _inputs.to_frame(X)
     for column, name in zip(raw.columns, _frame(X)[0].columns, strict=True):
-        modality = modality_of.get(str(column), "tabular")
-        groups.setdefault(modality, []).append(name)
+        group = group_of.get(str(column), "tabular")
+        groups.setdefault(group, []).append(name)
     return groups
 
 
@@ -2217,7 +2424,12 @@ def _sampled_shapley(
     n_features: int,
     n_permutations: int,
     rng: np.random.Generator,
-) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
+) -> tuple[
+    _typing.FloatArray,
+    _typing.FloatArray,
+    _typing.FloatArray,
+    _typing.FloatArray,
+]:
     """Shapley values from antithetic pairs of permutations.
 
     Each permutation adds the features one at a time, and a feature's value
@@ -2233,7 +2445,10 @@ def _sampled_shapley(
         rng: The source of the permutations.
 
     Returns:
-        A tuple (values, full, empty), as :func:`_exact_shapley` returns.
+        A tuple (values, full, empty, draws): the first three as
+        :func:`_exact_shapley` returns them, and the mean gains of each
+        antithetic pair, which are independent, shape
+        (n_metrics, n_rows, p, n_permutations / 2).
     """
     p = n_features
     half = rng.permuted(np.tile(np.arange(p), (n_permutations // 2, 1)), axis=1)
@@ -2250,7 +2465,11 @@ def _sampled_shapley(
     gains = table[step[:, 1:]] - table[step[:, :-1]]  # (t, step, s, n)
     by_feature = np.take_along_axis(gains, rank[:, :, None, None], axis=1)
     values = np.moveaxis(by_feature.mean(axis=0), 0, -1)
-    return values, table[step[0, -1]], table[step[0, 0]]
+    # Permutation t is paired with its reverse, t + n_permutations / 2.
+    n_pairs = len(orders) // 2
+    pairs = (by_feature[:n_pairs] + by_feature[n_pairs:]) / 2  # (u, p, s, n)
+    draws = pairs.transpose(2, 3, 1, 0)
+    return values, table[step[0, -1]], table[step[0, 0]], draws
 
 
 def _permutation(  # noqa: GS030 - scikit-learn's X, y.
@@ -2263,7 +2482,7 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
     attributed: tuple[Metric, ...],
     n_repeats: int,
     rng: np.random.Generator,
-) -> tuple[_typing.FloatArray, _typing.FloatArray]:
+) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
     """What each metric loses when one feature is shuffled among rows.
 
     Args:
@@ -2279,24 +2498,27 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
         rng: The source of the shuffles.
 
     Returns:
-        A tuple (values, full): the mean loss of each metric, shape
-        (n_metrics, n, n_features), and the metrics of the rows as they
-        are, shape (n_metrics, n).
+        A tuple (values, full, draws): the mean loss of each metric, shape
+        (n_metrics, n, n_features); the metrics of the rows as they are,
+        shape (n_metrics, n); and the loss of each shuffle, shape
+        (n_metrics, n, n_features, n_repeats).
     """
     full = _metric_values(model, X, y, named, grid, attributed)
     n_features = feature_of.max() + 1
     values = np.zeros((*full.shape, n_features))
+    draws = np.empty((*values.shape, n_repeats))
     for j in range(n_features):
         columns = feature_of == j
-        for _ in range(n_repeats):
+        for r in range(n_repeats):
             shuffled = X.copy()
             moved = X.loc[:, columns].iloc[rng.permutation(len(X))]
             # A frame keeps each column's type, a category's included.
             shuffled.loc[:, columns] = moved.set_axis(X.index)
-            values[..., j] += full - _metric_values(
+            draws[..., j, r] = full - _metric_values(
                 model, shuffled, y, named, grid, attributed
             )
-    return values / n_repeats, full
+            values[..., j] += draws[..., j, r]
+    return values / n_repeats, full, draws
 
 
 def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.

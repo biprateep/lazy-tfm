@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""Colours and mark styles of the figures of :mod:`lazy.plotting.attribution`.
+"""Colours, fonts and mark styles of :mod:`lazy.plotting.attribution`.
 
-The figures keep the house fonts and journal geometry of
-:mod:`lazy.plotting.style`, and take their colours from here rather than
-from the property cycle, so a colour names the same thing in every figure.
+The figures keep the journal geometry of :mod:`lazy.plotting.style`, draw
+their text with the fonts of :data:`RC_PARAMS`, whether or not
+:func:`lazy.plotting.use_style` set the serif paper fonts, and take their
+colours from here rather than from the property cycle, so a colour names
+the same thing in every figure.
 Each colour does one job:
 
 - Categorical: eight hues in a fixed order, anchored on the University of
@@ -23,7 +25,12 @@ Each colour does one job:
 
 from __future__ import annotations
 
+from typing import Any
+
+import matplotlib as mpl
 from matplotlib import colors
+from matplotlib import font_manager
+from matplotlib import typing as mpl_typing
 
 __all__ = [
     "BASELINE",
@@ -35,8 +42,38 @@ __all__ = [
     "INK_SECONDARY",
     "METRIC_COLORS",
     "MODALITY_COLORS",
+    "RC_PARAMS",
     "SEQUENTIAL",
 ]
+
+RC_PARAMS: dict[mpl_typing.RcKeyType, Any] = {
+    **{
+        key: mpl.rcParamsDefault[key]
+        for key in (
+            "font.size",
+            "axes.titlesize",
+            "axes.labelsize",
+            "xtick.labelsize",
+            "ytick.labelsize",
+            "figure.titlesize",
+            "mathtext.fontset",
+        )
+    },
+    # Named families, which each text keeps, so that a figure drawn or
+    # saved after the call keeps them; those not installed are left out,
+    # with no warning from matplotlib's search.
+    "font.family": [
+        *(
+            name
+            for name in ("Inter", "Helvetica Neue", "Arial")
+            if name in {font.name for font in font_manager.fontManager.ttflist}
+        ),
+        # Matplotlib ships it, so a family always resolves to a face.
+        "DejaVu Sans",
+    ],
+}
+"""The fonts of the figures: Inter where it is installed, then Helvetica
+Neue, Arial and DejaVu Sans, at matplotlib's default sizes."""
 
 CATEGORICAL = (
     "#3860ac",  # Blue, the logo's hue at a lightness that reads as a mark.
