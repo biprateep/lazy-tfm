@@ -620,6 +620,12 @@ change the API.
 
 ### Fixed
 
+- `explain` with `exact=False` no longer hands the model only constant
+  columns. A column that varies over the context, but that a coalition's
+  absent features leave constant, such as a reduced component of the table
+  with no tabular column present, is left out of that coalition's fit.
+  TabPFN failed on such a coalition, and other models' attributions on a
+  pipeline whose `Tabularizer` reduces its table can change.
 - Shapley values and `"loco"` on a pipeline with a `Tabularizer`: a
   coalition without a column of items refitted a Tabularizer that named
   the missing column, and failed. It now refits the Tabularizer without

@@ -2070,7 +2070,7 @@ def test_the_buildup_plot_names_the_units_the_stage_and_the_order(data, model):
         "Density build-up at the input, by column: explained row 4"
     )
     assert built.order_by == "population"
-    assert "mean absolute attribution over the explained rows" in (
+    assert "absolute value of their mean attribution over the explained" in (
         drawn.caption
     )
     row = dataclasses.replace(built, order_by="row", n_members=3)
@@ -2092,3 +2092,34 @@ def test_a_buildup_counts_the_members_of_an_ensemble_inside_a_pipeline(
         built = interp.buildup(*arguments, row=0, order=["signal"])
         explanation = interp.explain(*arguments, method="loco")
     assert built.n_members == explanation.n_members == 2
+
+
+def test_a_buildup_drawn_into_given_axes_keeps_the_figures_title(data, model):
+    X_context, y_context, X, y = data
+    built = interp.buildup(
+        model, X, y, X_context, y_context, row=0, order=["signal"]
+    )
+    fig, axes = plt.subplots(1, 1 + len(built.metrics))
+    fig.suptitle("mine")
+    built.plot(ax=axes)
+    plt.close(fig)
+    assert fig.get_suptitle() == "mine"
+
+
+def test_a_buildup_refuses_an_explanation_it_would_not_use(data, model):
+    X_context, y_context, X, y = data
+    arguments = (model, X, y, X_context, y_context)
+    explanation = interp.explain(*arguments, method="loco")
+    with pytest.raises(ValueError, match="not used"):
+        interp.buildup(
+            *arguments, row=0, order=["signal"], explanation=explanation
+        )
+
+
+def test_a_buildup_on_another_context_names_buildup(data, model):
+    X_context, y_context, X, y = data
+    piped = _scaled(model).fit(X_context, y_context)
+    with pytest.raises(ValueError, match="^buildup needs X_context"):
+        interp.buildup(
+            piped, X, y, X_context, y_context + 5.0, row=0, order=["signal"]
+        )

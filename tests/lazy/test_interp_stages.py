@@ -818,3 +818,28 @@ def test_a_buildup_after_a_trained_reducer_adds_its_mixed_columns(
     labels = [t.get_text() for t in drawn.axes[0].get_yticklabels()]
     assert all(label.endswith("(mixed)") for label in labels[1:])
     assert "by mixed reduced column" in drawn.caption
+
+
+def test_a_frozen_coalition_drops_the_columns_its_absences_make_constant(
+    backend, series, monkeypatch
+):
+    model = _three_items(backend, n_columns=4).fit(*series[:2])
+    end = type(model.steps[-1][1])
+    fit = end.fit
+
+    def strict(self, X, y):
+        # TabPFN fails on a table whose every column is constant.
+        table = np.asarray(X, dtype=float)
+        if len(table) > 1 and np.ptp(table, axis=0).max() == 0:
+            raise ValueError("every column is constant")
+        return fit(self, X, y)
+
+    monkeypatch.setattr(end, "fit", strict)
+    groups = interp.groups_by_modality(model, series[2])
+    explanation = interp.explain(
+        *(model, series[2], series[3], *series[:2]),
+        method="shapley",
+        groups=groups,
+        exact=False,
+    )
+    assert np.isfinite(explanation.values).all()

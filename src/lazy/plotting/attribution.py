@@ -2233,8 +2233,8 @@ _TRIM = 1e-3
 _SIDEBAR_MARGIN = 0.4
 # The sentence of a build-up's caption on its order, by ``order_by``.
 _ORDER_CAPTIONS = {
-    "population": "Features in the order of their mean absolute attribution"
-    " over the explained rows, as the bar plot ranks them.",
+    "population": "Features in the order of the absolute value of their"
+    " mean attribution over the explained rows, as the bar plot ranks them.",
     "row": "Features in the order of this row's own attributions.",
     None: "Features in a given order.",
 }
@@ -2367,13 +2367,15 @@ def plot_buildup(
         columns[one.name] = scores
         columns[f"{one.name}_change"] = np.concatenate([[np.nan], changes])
         logs.append(log)
-    _suptitle(
-        ridges.figure,
-        f"Density build-up at {buildup.stage or 'the input'}"
-        f"{_level(buildup.levels)}",
-        buildup.n_members,
-        f"explained row {buildup.row}",
-    )
+    # A title would replace one that the caller set.
+    if ax is None:
+        _suptitle(
+            ridges.figure,
+            f"Density build-up at {buildup.stage or 'the input'}"
+            f"{_level(buildup.levels)}",
+            buildup.n_members,
+            f"explained row {buildup.row}",
+        )
     return BuildupPlot(
         ridges.figure,
         (ridges, *sidebars),

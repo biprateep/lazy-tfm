@@ -1161,7 +1161,7 @@ def _explain(  # noqa: GS030 - scikit-learn's X, y.
         at,
         frozen,
         rng,
-        method,
+        f"method={method!r}",
     )
     rerun, column_groups = _column_run(described, groups, names, at)
     _warn_of_fits(method, len(names), n_permutations)
@@ -1451,7 +1451,7 @@ class Buildup:
     def plot(
         self, metric: str | Sequence[str] | None = None, **options: Any
     ) -> plotting.BuildupPlot:
-        """Draws the build-up as a ridgeline, with a panel of changes a metric.
+        """Draws the build-up as ridges, beside a panel of changes per metric.
 
         Args:
             metric: The name of one of ``metrics``, or a list of them, one
@@ -1510,9 +1510,9 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     It costs one fit of the model, or of the model at the end of the
     pipeline with ``exact=False``, and one prediction of the row per step:
     at most ``max_features + 2`` steps, or the number of features plus
-    one. Without ``order`` or ``explanation``, the order costs
-    ``explain(method="loco")`` of the row besides: one fit per feature,
-    plus one.
+    one. Without ``explanation``, a ranking costs ``explain(method="loco")``
+    besides: one fit per feature, plus one, each predicting every row of
+    ``X`` for ``order="population"``, and the row alone for ``"row"``.
 
     Args:
         model: A model; fitted on ``X_context`` and ``y_context`` when
@@ -1692,6 +1692,11 @@ def _buildup_order(
             ``explanation`` has other features, stage or number of rows.
     """
     if order_by is None:
+        if explanation is not None:
+            raise ValueError(
+                "explanation ranks the features only for order='population'"
+                f" or 'row'; with a list of names it is not used: {order=}"
+            )
         order = (order,) if isinstance(order, str) else tuple(order)
         unknown = [name for name in order if name not in names]
         if unknown or len(set(order)) < len(order):
@@ -2474,7 +2479,7 @@ def _removal(  # noqa: GS030 - scikit-learn's X.
     at: str | None,
     frozen: bool,
     rng: np.random.Generator,
-    method: str,
+    label: str,
     rows: _typing.IntArray | None = None,
 ) -> tuple[
     list[_granularity.Described],
@@ -2498,7 +2503,7 @@ def _removal(  # noqa: GS030 - scikit-learn's X.
         at: The stage, or ``None`` for the input.
         frozen: Whether a pipeline's fitted steps stay as they are.
         rng: The source of the column of noise.
-        method: The method, for the errors.
+        label: What the errors name, as ``"method='shapley'"``.
         rows: The positions of the rows of ``X`` to predict, shape (m,);
             ``None`` for every row.
 
@@ -2517,7 +2522,7 @@ def _removal(  # noqa: GS030 - scikit-learn's X.
     )
     shared = (X_context, y_context, X, named, feature_of, rng)
     distribution_of = (
-        _frozen_distributions(model, *shared, described, sources, method, rows)
+        _frozen_distributions(model, *shared, described, sources, label, rows)
         if frozen
         else _refit_distributions(model, *shared, rows)
     )
@@ -2633,7 +2638,7 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
     rng: np.random.Generator,
     described: list[_granularity.Described],
     sources: list[str],
-    method: str,
+    label: str,
     rows: _typing.IntArray | None = None,
 ) -> _DistributionFunction:
     """A distribution function that refits only the model after the steps.
@@ -2666,7 +2671,7 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
             ``X`` whatever ``rows``.
         described: Each column of ``X``, described.
         sources: The source columns, the columns of the pipeline's input.
-        method: The method, for the errors.
+        label: What the errors name, as ``"method='shapley'"``.
         rows: The positions of the rows of ``X`` to predict, shape (m,);
             ``None`` for every row.
 
@@ -2786,7 +2791,7 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
     full = play(np.ones(int(feature_of.max()) + 1, dtype=bool))
     queries_full = tables[(), frozenset()][1][0]
     _check_context(
-        method,
+        label,
         y_context,
         full.mean(),
         end.predict_distribution(_table(queries_full, named_out)).mean(),
@@ -2806,16 +2811,22 @@ def _varies(table: pd.DataFrame) -> npt.NDArray[np.bool_]:
         table: A table, shape (n_rows, n_columns).
 
     Returns:
-        For each column, whether its numbers spread beyond rounding, about
-        1e-16 of their size; a column with no numbers, such as categories
-        or the missing values an absent item gives, counts as varying,
-        since the model reads it as such, shape (n_columns,).
+        For each column, whether its numbers spread by more than 1e-9 of
+        their size, or than 1e-9 below a size of 1: rounding leaves a
+        constant column a spread of about 1e-16 of its size. A column with
+        no numbers, such as categories or the missing values an absent
+        item gives, or with numbers and missing values both, counts as
+        varying, since the model reads it as such, shape (n_columns,).
     """
-    numbers = table.apply(pd.to_numeric, errors="coerce")
-    spread = numbers.std().to_numpy()
-    size = numbers.abs().max().to_numpy()
-    no_numbers = numbers.isna().all().to_numpy()
-    return (spread > 1e-9 * np.fmax(size, 1.0)) | no_numbers
+    numeric = table.apply(pd.to_numeric, errors="coerce")
+    spread = numeric.std().to_numpy()
+    size = numeric.abs().max().to_numpy()
+    missing = numeric.isna()
+    return (
+        (spread > 1e-9 * np.fmax(size, 1.0))
+        | missing.all().to_numpy()
+        | missing.any().to_numpy()
+    )
 
 
 def _fit_metric_values(  # noqa: GS030 - scikit-learn's X, y.
@@ -3164,7 +3175,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         first = _pass_means(
             path, context, [leaf.queries[rows] for leaf in path.leaves]
         )
-        _check_context(method, y_context, first, predicted[rows])
+        _check_context(label, y_context, first, predicted[rows])
     # Inside torch.no_grad() too, which would build no graph.
     with (
         torch.enable_grad(),
@@ -3194,7 +3205,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
             if exact is None:
                 means = density.mean().detach().numpy()
                 _check_context(
-                    method,
+                    label,
                     y_context,
                     means.reshape(n_points, -1)[-1],
                     predicted[rows],
@@ -3640,7 +3651,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
                 )
             density = path.density(query, path.table(contexts))
             _check_context(
-                "gradient",
+                "method='gradient'",
                 y_context,
                 density.mean().detach().numpy(),
                 predicted[rows],
@@ -3673,7 +3684,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
 
 
 def _check_context(
-    method: str,
+    label: str,
     y_context: _typing.FloatArray,
     means: _typing.FloatArray,
     predicted: _typing.FloatArray,
@@ -3686,7 +3697,7 @@ def _check_context(
     ``transform`` gives; for a model refitted on the same table, exactly.
 
     Args:
-        method: The method, for the errors.
+        label: What the errors name, as ``"method='shapley'"``.
         y_context: The caller's context targets, shape (n_context,).
         means: Some rows' means from a pass on the caller's context, shape
             (n,).
@@ -3699,7 +3710,7 @@ def _check_context(
     tolerance = 1e-3 * (np.std(y_context) + np.abs(np.mean(y_context)))
     if not np.allclose(means, predicted, rtol=0.0, atol=tolerance):
         raise ValueError(
-            f"method={method!r} needs X_context and y_context to be the"
+            f"{label} needs X_context and y_context to be the"
             " context the model was fitted on: a pass of the model on them"
             " predicts means that differ from predict's by up to"
             f" {np.abs(means - predicted).max():.3g}"

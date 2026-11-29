@@ -641,7 +641,10 @@ built = interp.buildup(
 built.plot()  # Ridges from no features (top) to all; changes per metric.
 ```
 
-It costs one fit and one prediction of the row per step.
+It costs one fit and one prediction of the row per step. The default order
+costs leave-one-covariate-out over every row of `X` besides, one fit per
+feature plus one; `order="row"` explains the row alone, and an `explanation`
+that is already computed costs nothing.
 
 ## Context rows
 
