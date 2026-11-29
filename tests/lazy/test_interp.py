@@ -2044,8 +2044,9 @@ def test_the_density_plot_puts_a_tick_per_context_row_in_its_lane(data, model):
     X_context, y_context, X, y = X_context[:30], y_context[:30], X[:4], y[:4]
     model.fit(X_context, y_context)
     explanation = interp.explain_context(
-        model, X, y, X_context, y_context, method="loo"
+        model, X, pd.Series(y, name="z"), X_context, y_context, method="loo"
     )
+    assert explanation.target_name == "z"
     values = explanation.values.copy()
     values[0, 2, :5] = 0.0
     explanation = dataclasses.replace(explanation, values=values)
@@ -2063,6 +2064,7 @@ def test_the_density_plot_puts_a_tick_per_context_row_in_its_lane(data, model):
         "\nby influence on minus CDE loss"
     )
     assert "Not shown: 5 with no influence." in drawn.caption
+    assert drawn.axes[1].get_xlabel() == "z"
     two = explanation.plot_density(2, model=model, X=X, max_context=2)
     plt.close(two.figure)
     largest = np.argsort(-np.abs(influence), kind="stable")[:2]
@@ -2071,6 +2073,32 @@ def test_the_density_plot_puts_a_tick_per_context_row_in_its_lane(data, model):
         dataclasses.replace(explanation, y_context=None).plot_density(
             0, model=model, X=X
         )
+
+
+def test_the_density_plot_keeps_the_60_most_influential_rows_by_default(
+    data, model
+):
+    X_context, y_context, X, y = data
+    model.fit(X_context, y_context)
+    influence = np.random.default_rng(4).normal(size=(1, 4, len(X_context)))
+    explanation = interp.ContextExplanation(
+        "loo",
+        interp._check_metric("cde_loss"),
+        influence,
+        np.arange(len(X_context)),
+        np.zeros((1, 4)),
+        y_context=y_context,
+        y=y[:4],
+    )
+    drawn = explanation.plot_density(1, model=model, X=X[:4])
+    plt.close(drawn.figure)
+    largest = np.argsort(-np.abs(influence[0, 1]), kind="stable")[:60]
+    assert set(drawn.context.index) == set(largest)
+    assert "the 60 context rows of largest influence of 200." in drawn.caption
+    assert drawn.axes[1].get_xlabel() == "target"
+    every = explanation.plot_density(1, model=model, X=X[:4], max_context=None)
+    plt.close(every.figure)
+    assert len(every.context) == len(X_context)
 
 
 # -- the quadrature error of integrated gradients -----------------------------

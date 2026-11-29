@@ -37,6 +37,7 @@ from typing import Any
 
 import matplotlib as mpl
 from matplotlib import colors
+from matplotlib import font_manager
 from matplotlib import typing as mpl_typing
 
 __all__ = [
@@ -55,6 +56,9 @@ __all__ = [
     "SEQUENTIAL",
 ]
 
+# The families of the fonts that matplotlib finds on this machine.
+_INSTALLED = {font.name for font in font_manager.fontManager.ttflist}
+
 RC_PARAMS: dict[mpl_typing.RcKeyType, Any] = {
     **{
         key: mpl.rcParamsDefault[key]
@@ -69,17 +73,23 @@ RC_PARAMS: dict[mpl_typing.RcKeyType, Any] = {
         )
     },
     # Named fonts, not the generic "sans-serif": text resolves a generic
-    # family when the figure is drawn, after the context has ended.
+    # family when the figure is drawn, after the context has ended. Only
+    # installed ones: matplotlib logs a "findfont" warning for each family
+    # of the list that is missing, each time it lays out a text.
     "font.family": [
-        "Inter",
-        "Helvetica Neue",
-        "Arial",
-        *mpl.rcParamsDefault["font.sans-serif"],
+        name
+        for name in (
+            "Inter",
+            "Helvetica Neue",
+            "Arial",
+            *mpl.rcParamsDefault["font.sans-serif"],
+        )
+        if name in _INSTALLED
     ],
 }
 """The fonts of the figures: a sans-serif family, Inter where it is
 installed, then Helvetica Neue, Arial and matplotlib's own (DejaVu Sans),
-at matplotlib's default sizes."""
+each kept only where it is installed, at matplotlib's default sizes."""
 
 CATEGORICAL = (
     "#3860ac",  # Blue, the logo's hue at a lightness that reads as a mark.

@@ -380,6 +380,9 @@ class Explanation:
             Shape (n_metrics, n_rows, n_features), in each metric's
             units. ``None`` for the other methods, an odd ``n_steps``, or
             an explanation pickled before it was kept.
+        target_name: The name of the target, from ``y`` given as a named
+            pandas Series; ``None`` otherwise, or for an explanation made
+            by hand or pickled before it was kept.
     """
 
     method: str
@@ -401,6 +404,7 @@ class Explanation:
     modalities: Mapping[str, str] | None = None
     y: _typing.FloatArray | None = None
     quadrature_error: _typing.FloatArray | None = None
+    target_name: str | None = None
 
     @property
     def sum_error(self) -> _typing.FloatArray | None:
@@ -750,6 +754,9 @@ class ContextExplanation:
             pickled before they were kept.
         y: The explained rows' true targets, shape (n_rows,), in the
             target's units; ``None`` as for ``y_context``.
+        target_name: The name of the target, from ``y`` given as a named
+            pandas Series; ``None`` otherwise, or for an explanation made
+            by hand or pickled before it was kept.
     """
 
     method: str
@@ -760,6 +767,7 @@ class ContextExplanation:
     exact: bool | None = None
     y_context: _typing.FloatArray | None = None
     y: _typing.FloatArray | None = None
+    target_name: str | None = None
 
     @property
     def feature_names(self) -> tuple[str, ...]:
@@ -808,6 +816,7 @@ class ContextExplanation:
             exact=self.exact,
             sources=self.feature_names,
             y=self.y,
+            target_name=self.target_name,
         )
 
     def importance(
@@ -868,7 +877,7 @@ class ContextExplanation:
         model: Any,
         X: Any,
         metric: str | None = None,
-        max_context: int | None = None,
+        max_context: int | None = 60,
     ) -> plotting.ContextDensityPlot:
         """Draws one row's density over the context rows' targets.
 
@@ -878,7 +887,8 @@ class ContextExplanation:
             X: The explained rows, as given to :func:`explain_context`.
             metric: The name of one of ``metrics``; ``None`` for the first.
             max_context: The most context rows to draw, those of largest
-                absolute influence; ``None`` for all.
+                absolute influence; ``None`` for every row of nonzero
+                influence.
 
         Returns:
             The figure, its axes, the numbers drawn and a caption, as
@@ -1255,6 +1265,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             column: one.modality for column, one in encoder_of.items()
         },
         "y": _inputs.check_target(y, explanation.values.shape[1]),
+        "target_name": _target_name(y),
     }
     if isinstance(model, ensemble.LazyEnsembleModel):
         recorded["n_members"] = len(model.models)
@@ -1266,6 +1277,20 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         if level is None
         else dataclasses.replace(level, **recorded),
     )
+
+
+def _target_name(y: Any) -> str | None:
+    """The name of a target given as a named pandas Series.
+
+    Args:
+        y: The target, as given.
+
+    Returns:
+        Its name as text; ``None`` for anything but a named Series.
+    """
+    if isinstance(y, pd.Series) and y.name is not None:
+        return str(y.name)
+    return None
 
 
 def _explain(  # noqa: GS030 - scikit-learn's X, y.
@@ -1598,6 +1623,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     X, named = _frame(X)
     if X.empty:
         raise ValueError("X has no rows to explain")
+    target_name = _target_name(y)
     y = _inputs.check_target(y, len(X))
     context, context_targets, grid = _context(
         X_context, y_context, X, y, y_grid
@@ -1649,6 +1675,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         exact=exact,
         y_context=context_targets,
         y=y,
+        target_name=target_name,
     )
 
 

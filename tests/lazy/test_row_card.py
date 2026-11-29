@@ -183,6 +183,14 @@ def test_a_text_panel_draws_the_tokenizers_pieces_without_prefix_or_specials(
     lazy.clear_model_cache()
 
 
+def test_the_title_names_the_row_by_its_label_in_x(caplog):
+    X = _films().set_axis([10, 11, 12])
+    drawn = _explanation().plot_row(2, X=X)
+    drawn.figure.canvas.draw()
+    assert drawn.figure.get_suptitle().startswith("Explained row 12 ")
+    assert not [one for one in caplog.records if "findfont" in one.message]
+
+
 def test_without_x_the_panels_draw_the_values_alone_and_the_caption_says_so():
     drawn = plotting.plot_row(_explanation(), 0)
     assert "(X) were not given" in drawn.caption
@@ -318,6 +326,22 @@ def test_plot_rows_bolds_the_tabular_values_equal_to_the_reference():
     assert other.get_color() != same.get_color()
 
 
+def test_plot_rows_draws_a_number_near_the_reference_semibold():
+    # The interquartile range of x is 6.25 - 0.225, so 5% of it is 0.30.
+    X = pd.DataFrame({"x": [0.0, 0.3, 5.0, 10.0]})
+    drawn = plotting.plot_rows(X, [0, 1, 2], emphasize={"x": 0.0})
+    weights = [strip[1].texts[0].get_fontweight() for strip in drawn.axes[1:]]
+    assert weights == ["bold", "semibold", "normal"]
+    assert "semibold: within 5% of the column's" in drawn.caption
+
+
+def test_plot_rows_breaks_a_wide_header_at_an_underscore():
+    X = pd.DataFrame({"a_long_column_name": [1.0]})
+    drawn = plotting.plot_rows(X, [0])
+    assert _texts(drawn.axes[0, 1]) == ["a_long_\ncolumn_name"]
+    assert list(drawn.table.columns) == ["row", "a_long_column_name"]
+
+
 def test_plot_rows_draws_a_rule_before_each_group_in_the_order_given():
     drawn = plotting.plot_rows(
         _films(), [0, 1, 2], columns=["year"], groups={"b": [2], "a": [0]}
@@ -385,6 +409,9 @@ def test_plot_neighbors_picks_the_rows_that_help_and_hurt_most_in_order(
         drawn.table["target"], [1.0, *(5.0 - np.array(helps + hurts))]
     )
     assert drawn.axes[1, 0].texts[0].get_fontweight() == "bold"
+    # Context row 5's target is 0, and the explained row's is 1.
+    assert _texts(drawn.axes[1, 1]) == ["1"]
+    assert _texts(drawn.axes[2, 1]) == ["0 (\N{MINUS SIGN}1)"]
     assert drawn.figure.get_suptitle().startswith(
         "Explained row 1 and the context rows that most help and hurt"
     )

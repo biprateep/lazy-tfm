@@ -200,8 +200,9 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
     column. A column of items with no attributions below the column, as a
     removal method gives without ``expand``, draws its item alone. Without
     ``X``, the panels draw the attributions alone: heat maps on the grid
-    of the patches, and series and texts as bars by position. The text
-    takes the fonts of the attribution figures.
+    of the patches, and series and texts as bars by position. The title
+    names the row by its label in the index of ``X``, or by its position
+    without ``X``. The text takes the fonts of the attribution figures.
 
     Args:
         explanation: The attributions, of :func:`lazy.interp.explain`.
@@ -350,8 +351,9 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
         if explanation.n_members is None
         else f" (ensemble of {explanation.n_members})"
     )
+    name = row if X is None else X.index[row]
     figure.suptitle(
-        f"Explained row {row}{truth}: {method}{pooled} at {stage},"
+        f"Explained row {name}{truth}: {method}{pooled} at {stage},"
         f" {chosen.label}",
         color=_interp_style.INK,
         x=0.0,

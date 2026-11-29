@@ -247,8 +247,10 @@ def plot_importance(
     A :class:`~lazy.interp.ContextExplanation` draws its context rows as
     the features, a row each, labelled with their targets: each context
     row's influence on the explained rows, with its title naming the
-    method over the context, such as "Leave one out over the context:
-    mean attribution". ``max_features`` keeps the most influential.
+    method over the context and the influence, such as "Leave one out
+    over the context: mean influence", or "influence on each explained
+    row" for a violin or a beeswarm. ``max_features`` keeps the most
+    influential.
 
     Error bars, ``order``, ``max_features``, ``hide_zeros`` and the colours
     of ``color_by`` apply to the top row only. With ``ax``, only the top
@@ -345,6 +347,8 @@ def plot_importance(
             or ``items`` for a context explanation.
     """
     context = isinstance(explanation, interp.ContextExplanation)
+    noun = "influence" if context else "attribution"
+    what = noun if signed else f"absolute {noun}"
     if isinstance(explanation, interp.ContextExplanation):
         if color_by is not None or patch is not None or items is not None:
             raise ValueError(
@@ -469,7 +473,6 @@ def plot_importance(
         }
         stage = frame.attrs["stage"] or "the input"
         label = _METHOD_LABELS.get(frame.attrs["method"], frame.attrs["method"])
-        what = "attribution" if signed else "absolute attribution"
         levels = [*frame.attrs["levels"], *(level for _, level in opened)]
         pooled = (
             ""
@@ -488,6 +491,8 @@ def plot_importance(
                 if example is not None
                 else f"mean {what}"
                 if kind == "bar"
+                else f"{what} on each explained row"
+                if context
                 else f"{what} of each row"
             ),
             color=_interp_style.INK,
@@ -550,7 +555,7 @@ def plot_importance(
         shapes, signed, uncertainty is not None, example, cropped, kind
     )
     if highlight is not None:
-        caption += _highlight_caption(highlight, kind, signed, shapes)
+        caption += _highlight_caption(highlight, kind, what, shapes)
     return ImportancePlot(axes[0].figure, tuple(axes), frame, caption, rows)
 
 
@@ -2077,21 +2082,21 @@ def _rows_caption(
 
 
 def _highlight_caption(
-    highlight: int, kind: str, signed: bool, shapes: Sequence[str]
+    highlight: int, kind: str, what: str, shapes: Sequence[str]
 ) -> str:
     """What marks the highlighted row, in a sentence.
 
     Args:
         highlight: ``highlight`` of :func:`plot_importance`.
         kind: ``kind`` of :func:`plot_importance`.
-        signed: Whether the importances are signed.
+        what: What a value is, such as ``"absolute attribution"`` or
+            ``"influence"``.
         shapes: What each lower row draws, as :func:`_draw_rows` returns
             it.
 
     Returns:
         The sentence, after a space.
     """
-    what = "attribution" if signed else "absolute attribution"
     marks = {"bar": "Outlined", "violin": "Diamond", "beeswarm": "Diamond"}
     series = kind != "bar" and "series" in shapes
     return (
@@ -2672,7 +2677,7 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     model: typing.Any,
     X: typing.Any,
     metric: str | None = None,
-    max_context: int | None = None,
+    max_context: int | None = 60,
 ) -> ContextDensityPlot:
     """Draws one explained row's density over the context rows' targets.
 
@@ -2686,9 +2691,10 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     the lower those whose influence is negative. A tick's colour is its
     influence on :data:`lazy.plotting._interp_style.DIVERGING`, centred at
     zero, blue for a positive one, and its width grows with the influence's
-    size. A context row of no influence is not drawn. The text takes the
-    fonts of the attribution figures, and the plot changes no global
-    state.
+    size. A context row of no influence is not drawn. The x axis is
+    labelled with the explanation's ``target_name``, or "target". The text
+    takes the fonts of the attribution figures, and the plot changes no
+    global state.
 
     Args:
         context_explanation: The attributions of
@@ -2702,7 +2708,8 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
             the first.
         max_context: The most context rows to draw, those of largest
             absolute influence; ``None`` for every row of nonzero
-            influence. The caption counts those left out.
+            influence. The caption counts the rows drawn and those left
+            out.
 
     Returns:
         The figure, its axes, the numbers drawn and a caption.
@@ -2813,7 +2820,9 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     )
     _quiet_axes(lanes)
     lanes.grid(axis="x", visible=False)
-    lanes.set_xlabel("target", color=_interp_style.INK_SECONDARY)
+    lanes.set_xlabel(
+        explanation.target_name or "target", color=_interp_style.INK_SECONDARY
+    )
     bar = figure.colorbar(
         cm.ScalarMappable(norm, _interp_style.DIVERGING),
         ax=[top, lanes],
@@ -2849,8 +2858,11 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         " centred at zero; width grows with its size. A context row's"
         f" influence: {_INFLUENCE[explanation.method].format(own)}."
     )
-    parts = [f"{n_zero:,} with no influence"] if n_zero else []
-    parts += [f"{n_beyond:,} of smaller influence"] if n_beyond else []
-    if parts:
-        caption += f" Not shown: {' and '.join(parts)}."
+    if n_beyond:
+        caption += (
+            f" Drawn: the {len(drawn):,} context rows of largest influence"
+            f" of {len(influence):,}."
+        )
+    if n_zero:
+        caption += f" Not shown: {n_zero:,} with no influence."
     return ContextDensityPlot(figure, (top, lanes), table, caption)
