@@ -1,0 +1,265 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025 Biprateep Dey
+"""The card of one explained row's attributions, plot_row."""
+
+from fakes import encoders as fake_encoders
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import pytest
+import standins
+
+import lazy
+from lazy import interp
+from lazy import plotting
+
+mpl.use("Agg")
+
+FEATURES = ("year", "runtime", "poster", "tagline", "views")
+MODALITIES = {"poster": "image", "tagline": "text", "views": "time"}
+N_ROWS = 3
+
+
+@pytest.fixture(autouse=True)
+def _close():
+    """Closes the figures that a test draws."""
+    yield
+    plt.close("all")
+
+
+def _explanation(method="gradient", **fields):
+    """A gradient method's attributions to the films' five columns.
+
+    Each row's image has 4 by 6 pixels of 3 channels, its text 6 token
+    positions and its series 8 positions.
+    """
+    rng = np.random.default_rng(0)
+    values = rng.normal(size=(1, N_ROWS, len(FEATURES)))
+    fields = {
+        "item_values": {
+            "poster": rng.normal(size=(1, N_ROWS, 4, 6, 3)),
+            "tagline": rng.normal(size=(1, N_ROWS, 6)),
+            "views": rng.normal(size=(1, N_ROWS, 8)),
+        },
+        "levels": ("column",) * len(FEATURES),
+        "sources": FEATURES,
+        "modalities": MODALITIES,
+        "y": np.arange(N_ROWS, dtype=float),
+        **fields,
+    }
+    return interp.Explanation(
+        method,
+        interp._check_metric("cde_loss"),
+        FEATURES,
+        values,
+        values.sum(axis=-1),
+        None,
+        **fields,
+    )
+
+
+def _films(lengths=(8, 5, 8)):
+    """The explained rows: numbers, an image, a text and a series each."""
+    rng = np.random.default_rng(1)
+    return pd.DataFrame(
+        {
+            "year": [1999.0, 2004.0, 2011.0],
+            "runtime": rng.normal(size=N_ROWS),
+            "poster": [rng.uniform(size=(4, 6, 3)) for _ in range(N_ROWS)],
+            "tagline": ["red green", "blue", "dark red blue"],
+            "views": [rng.normal(size=k) for k in lengths],
+        }
+    )
+
+
+@pytest.mark.parametrize("row", [0, 2])
+def test_the_summary_sums_each_groups_positive_negative_and_all_values(row):
+    explanation = _explanation()
+    drawn = plotting.plot_row(explanation, row, X=_films())
+    values = explanation.values[0, row]
+    for group, index in {
+        "tabular": [0, 1],
+        "image": [2],
+        "text": [3],
+        "time": [4],
+    }.items():
+        own = values[index]
+        np.testing.assert_allclose(
+            drawn.summary.loc[group, ["positive", "negative", "net"]],
+            [own[own > 0].sum(), own[own < 0].sum(), own.sum()],
+        )
+    positive, negative = drawn.axes.containers
+    order = drawn.summary.index
+    np.testing.assert_allclose(
+        [bar.get_width() for bar in positive], drawn.summary["positive"]
+    )
+    np.testing.assert_allclose(
+        [bar.get_width() for bar in negative], drawn.summary["negative"]
+    )
+    (ticks,) = [one for one in drawn.axes.collections if one.get_gid() == "net"]
+    np.testing.assert_allclose(
+        [segment[0, 0] for segment in ticks.get_segments()],
+        drawn.summary["net"],
+    )
+    absolute = drawn.summary["absolute"].to_numpy()
+    assert (np.diff(absolute) <= 0).all(), order
+
+
+def test_signed_false_draws_each_groups_sum_of_absolute_values():
+    explanation = _explanation()
+    drawn = plotting.plot_row(explanation, 1, signed=False)
+    (bars,) = drawn.axes.containers
+    np.testing.assert_allclose(
+        [bar.get_width() for bar in bars], drawn.summary["absolute"]
+    )
+    tabular = np.abs(explanation.values[0, 1, :2]).sum()
+    np.testing.assert_allclose(
+        drawn.summary.loc["tabular", "absolute"], tabular
+    )
+
+
+def test_each_group_gets_a_panel_and_each_column_of_a_group_of_items_one():
+    explanation = _explanation(
+        modalities={"poster": "image", "tagline": "image", "views": "time"},
+        item_values={"views": _explanation().item_values["views"]},
+    )
+    drawn = plotting.plot_row(explanation, 0)
+    assert set(drawn.panels) == {"poster", "tagline", "time", "tabular"}
+    title = drawn.panels["poster"].get_title(loc="left")
+    assert title.startswith("poster (image (2 columns))")
+
+
+@pytest.mark.parametrize("given", [False, True])
+def test_an_image_panel_draws_the_patch_sums_of_the_rows_pixel_values(given):
+    explanation = _explanation()
+    X = _films() if given else None
+    drawn = plotting.plot_row(explanation, 2, X=X, patch=2)
+    pixels = explanation.item_values["poster"][0, 2].sum(axis=-1)
+    patches = pixels.reshape(2, 2, 3, 2).sum(axis=(1, 3))
+    *under, heat = drawn.panels["image"].get_images()
+    expected = np.kron(patches, np.ones((2, 2))) if given else patches
+    np.testing.assert_allclose(heat.get_array(), expected)
+    # The image in grey under the map, when X gives it.
+    assert len(under) == given
+
+
+def test_a_series_takes_the_last_k_positions_of_its_padded_values():
+    explanation = _explanation()
+    drawn = plotting.plot_row(explanation, 1, X=_films())
+    own = explanation.item_values["views"][0, 1, -5:]
+    (line,) = [
+        one
+        for one in drawn.panels["time"].collections
+        if isinstance(one, mpl.collections.LineCollection)
+    ]
+    np.testing.assert_allclose(line.get_array(), (own[:-1] + own[1:]) / 2)
+    np.testing.assert_allclose(
+        [segment[0, 1] for segment in line.get_segments()],
+        _films()["views"][1][:-1],
+    )
+
+
+def test_a_text_panel_draws_the_tokenizers_pieces_without_prefix_or_specials(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("transformers")
+    fake_encoders.install(monkeypatch, tmp_path)
+    lazy.clear_model_cache()
+    encoder = lazy.text.Pretrained(device="cpu", cache=False)
+    model = lazy.make_pipeline(
+        lazy.Tabularizer({"tagline": encoder}), standins.HistogramStandIn()
+    )
+    explanation = _explanation()
+    drawn = plotting.plot_row(explanation, 2, X=_films(), model=model)
+    panel = drawn.panels["text"]
+    pieces = [one for one in panel.texts if one.get_gid() == "piece"]
+    # The fake reads "query: dark red blue" as [CLS] query: dark red blue
+    # [SEP], whose prefix and special tokens are left out.
+    assert [one.get_text() for one in pieces] == ["dark", "red", "blue"]
+    own = explanation.item_values["tagline"][0, 2, 2:5]
+    shown = [one.get_text() for one in panel.texts if one.get_gid() is None]
+    assert shown == [f"{value:+.2g}" for value in own]
+    lazy.clear_model_cache()
+
+
+def test_without_x_the_panels_draw_the_values_alone_and_the_caption_says_so():
+    drawn = plotting.plot_row(_explanation(), 0)
+    assert "(X) were not given" in drawn.caption
+    assert len(drawn.panels["image"].get_images()) == 1
+    assert len(drawn.panels["time"].patches) == 8
+
+
+def test_a_column_with_no_values_below_it_draws_its_item_alone():
+    explanation = _explanation(method="loco", item_values=None)
+    drawn = plotting.plot_row(explanation, 0, X=_films())
+    assert "no values below the column" in drawn.panels["image"].get_title(
+        loc="left"
+    )
+    assert "No values below the column: poster" in drawn.caption
+
+
+def test_a_mapping_of_groups_is_accepted_and_leaves_the_rest_alone():
+    explanation = _explanation()
+    drawn = plotting.plot_row(
+        explanation, 0, groups={"numbers": ["year", "runtime"]}
+    )
+    assert set(drawn.summary.index) == {"numbers", "poster", "tagline", "views"}
+    np.testing.assert_allclose(
+        drawn.summary.loc["numbers", "net"], explanation.values[0, 0, :2].sum()
+    )
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"row": N_ROWS}, "row must be a row"),
+        ({"row": True}, "row must be a row"),
+        ({"groups": "encoder"}, "groups must be"),
+        ({"groups": {"a": ["year"], "b": ["year"]}}, "each in one group"),
+        ({"groups": {"a": ["nope"]}}, "source columns"),
+        ({"X": pd.DataFrame({"year": [1.0]})}, "explained rows"),
+        ({"patch": 0}, "patch must be"),
+    ],
+)
+def test_bad_arguments_are_refused(options, match):
+    with pytest.raises(ValueError, match=match):
+        plotting.plot_row(_explanation(), **{"row": 0} | options)
+
+
+@pytest.mark.filterwarnings("ignore:.*smooths the model:lazy.LazyWarning")
+def test_explain_records_the_modalities_and_targets_that_the_card_draws(
+    monkeypatch,
+):
+    pytest.importorskip("torch")
+    import fakes  # noqa: PLC0415 - beside torch.
+
+    backend = fakes.install("tabpfn", monkeypatch)(
+        n_estimators=2,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    )
+    X = pd.concat([_films()] * 10, ignore_index=True)
+    X["tagline"] = X["tagline"].str.len().astype(float)
+    y = X["year"].to_numpy() / 1000 + X["poster"].map(np.mean).to_numpy()
+    tab = lazy.Tabularizer(
+        {
+            "poster": lazy.image.Pixels(size=2, n_channels=3),
+            "views": lazy.time.Statistics(),
+        },
+        n_columns=4,
+    )
+    X["views"] = [np.resize(one, 8) for one in X["views"]]
+    model = lazy.make_pipeline(tab, backend).fit(X[:24], y[:24])
+    explanation = interp.explain(
+        model, X[24:], y[24:], X[:24], y[:24], method="gradient"
+    )
+    assert explanation.modalities == {"poster": "image", "views": "time"}
+    np.testing.assert_array_equal(explanation.y, y[24:])
+    drawn = explanation.plot_row(1, X=X[24:].reset_index(drop=True))
+    assert drawn.figure.get_suptitle().startswith(
+        f"Explained row 1 (true value {y[25]:.3g})"
+    )
+    assert set(drawn.summary.index) == {"tabular", "image", "time"}

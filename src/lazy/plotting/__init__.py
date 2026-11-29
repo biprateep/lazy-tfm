@@ -7,7 +7,8 @@ helpers for any figure. ``lazy.plotting.diagnostics`` holds the accuracy,
 calibration and sample-distribution figures a conditional density estimate is
 judged by, and ``lazy.plotting.attribution`` the figures of the attributions
 of :func:`lazy.interp.explain` and the density build-up of
-:func:`lazy.interp.buildup`. All are re-exported here.
+:func:`lazy.interp.buildup`, and ``lazy.plotting.row`` the card of one
+explained row's attributions. All are re-exported here.
 """
 
 # The re-exports below define the package's public API, so they name members.
@@ -25,6 +26,8 @@ from lazy.plotting.diagnostics import plot_pit
 from lazy.plotting.diagnostics import plot_pit_qq
 from lazy.plotting.diagnostics import plot_residuals
 from lazy.plotting.diagnostics import plot_stacked_pdfs
+from lazy.plotting.row import plot_row
+from lazy.plotting.row import RowPlot
 from lazy.plotting.style import ASPECTS
 from lazy.plotting.style import COLUMN_WIDTH
 from lazy.plotting.style import figsize
@@ -49,6 +52,7 @@ __all__ = [
     "TEXT_WIDTH",
     "BuildupPlot",
     "ImportancePlot",
+    "RowPlot",
     "Journal",
     "diagnostic_panel",
     "figsize",
@@ -64,6 +68,7 @@ __all__ = [
     "plot_actual_vs_predicted",
     "plot_buildup",
     "plot_importance",
+    "plot_row",
     "register_journal",
     "save",
     "set_palette",

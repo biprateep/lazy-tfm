@@ -9,6 +9,15 @@ change the API.
 
 ### Added
 
+- `lazy.plotting.plot_row` (and `Explanation.plot_row`): a card of one
+  explained row's attributions. It sums them over each modality, or each
+  given group of columns, into solid bars of what helps, hatched bars of
+  what hurts and a tick at the net. Below, a panel per group draws the
+  row's image under a heat map, its series as a coloured line, its text's
+  tokenizer pieces in shaded boxes and its tabular columns as bars.
+  `Explanation` gains `modalities`, each column's encoder modality, and
+  `y`, the explained rows' targets, which `explain` fills; both are `None`
+  in an explanation pickled before.
 - `lazy.interp.buildup`: how one row's predicted density and scores change
   as features are added one at a time, from none (the model's marginal
   estimate) to all, with the features and removal of `explain`. By default
