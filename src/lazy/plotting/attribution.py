@@ -192,6 +192,9 @@ def plot_importance(
     that names the method, the stage, the features' levels and the sign,
     such as "Shapley values at the input, by column: mean attribution", its
     panels in one row, and the features labelled on the left of the row.
+    Features at the level ``"context row"``, as
+    :meth:`lazy.interp.ContextExplanation.as_explanation` gives them, are
+    named by their influence, as "mean influence".
     Each panel's title names the metric, and its axis the units.
 
     ``kind`` sets how each feature's attributions are drawn, in the top row
@@ -379,6 +382,10 @@ def plot_importance(
         interval=interval,
     )
     chosen = frame.attrs["metrics"]
+    # The features of ContextExplanation.as_explanation are context rows.
+    context = "context row" in frame.attrs["levels"]
+    noun = "influence" if context else "attribution"
+    what = noun if signed else f"absolute {noun}"
     axes = _axes(len(chosen), ax)
     if order is None:
         first = frame[chosen[0].name].abs()
@@ -455,7 +462,6 @@ def plot_importance(
         }
         stage = frame.attrs["stage"] or "the input"
         label = _METHOD_LABELS.get(frame.attrs["method"], frame.attrs["method"])
-        what = "attribution" if signed else "absolute attribution"
         levels = [*frame.attrs["levels"], *(level for _, level in opened)]
         _suptitle(
             figure,
@@ -465,6 +471,8 @@ def plot_importance(
             if example is not None
             else f"mean {what}"
             if kind == "bar"
+            else f"{what} on each explained row"
+            if context
             else f"{what} of each row",
         )
     level_of = dict(zip(top.feature_names, top.levels, strict=False))
@@ -527,7 +535,7 @@ def plot_importance(
         shapes, signed, uncertainty is not None, example, cropped, kind
     )
     if highlight is not None:
-        caption += _highlight_caption(highlight, kind, signed, shapes)
+        caption += _highlight_caption(highlight, kind, what, shapes)
     return ImportancePlot(axes[0].figure, tuple(axes), frame, caption, rows)
 
 
@@ -2171,21 +2179,21 @@ def _rows_caption(
 
 
 def _highlight_caption(
-    highlight: int, kind: str, signed: bool, shapes: Sequence[str]
+    highlight: int, kind: str, what: str, shapes: Sequence[str]
 ) -> str:
     """What marks the highlighted row, in a sentence.
 
     Args:
         highlight: ``highlight`` of :func:`plot_importance`.
         kind: ``kind`` of :func:`plot_importance`.
-        signed: Whether the importances are signed.
+        what: What a value is, such as ``"absolute attribution"`` or
+            ``"influence"``.
         shapes: What each lower row draws, as :func:`_draw_rows` returns
             it.
 
     Returns:
         The sentence, after a space.
     """
-    what = "attribution" if signed else "absolute attribution"
     marks = {"bar": "Outlined", "violin": "Diamond", "beeswarm": "Diamond"}
     series = kind != "bar" and "series" in shapes
     return (
@@ -2796,7 +2804,7 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     model: typing.Any,
     X: typing.Any,
     metric: str | None = None,
-    max_context: int | None = None,
+    max_context: int | None = 60,
 ) -> ContextDensityPlot:
     """Draws one explained row's density over the context rows' targets.
 
@@ -2810,9 +2818,10 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     the lower those whose influence is negative. A tick's colour is its
     influence on :data:`lazy.plotting._interp_style.DIVERGING`, centred at
     zero, blue for a positive one, and its width grows with the influence's
-    size. A context row of no influence is not drawn. The text takes the
-    fonts of the attribution figures, and the plot changes no global
-    state.
+    size. A context row of no influence is not drawn. The x axis is
+    labelled with the explanation's ``target_name``, or "target". The text
+    takes the fonts of the attribution figures, and the plot changes no
+    global state.
 
     Args:
         explanation: The attributions of
@@ -2926,7 +2935,9 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     )
     _quiet_axes(lanes)
     lanes.grid(axis="x", visible=False)
-    lanes.set_xlabel("target", color=_interp_style.INK_SECONDARY)
+    lanes.set_xlabel(
+        explanation.target_name or "target", color=_interp_style.INK_SECONDARY
+    )
     bar = figure.colorbar(
         cm.ScalarMappable(norm, cmap),
         ax=[top, lanes],
@@ -2943,7 +2954,7 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     _suptitle(
         figure,
         f"Explained row {row}",
-        None,
+        explanation.n_members,
         # Two lines, so that the title fits the text's width.
         f"predicted density and the context rows' targets,\nby influence"
         f" on {chosen.label}",

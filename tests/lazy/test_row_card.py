@@ -204,6 +204,55 @@ def test_a_column_with_no_values_below_it_draws_its_item_alone():
     assert "No values below the column: poster" in drawn.caption
 
 
+def test_an_ensembles_members_values_of_one_shape_are_drawn_summed():
+    poster = _explanation().item_values["poster"]
+    first = np.random.default_rng(2).normal(size=poster.shape)
+    explanation = _explanation(
+        item_values={"a__poster": first, "b__poster": poster - first}
+    )
+    drawn = plotting.plot_row(explanation, 2, patch=1)
+    (heat,) = drawn.panels["image"].get_images()
+    np.testing.assert_allclose(heat.get_array(), poster[0, 2].sum(axis=-1))
+
+
+@pytest.mark.parametrize(
+    ("column", "shapes"), [("tagline", (6, 6)), ("views", (8, 4))]
+)
+def test_an_ensembles_members_values_on_other_grids_draw_the_item_alone(
+    column, shapes
+):
+    rng = np.random.default_rng(2)
+    item_values = {
+        f"{member}__{column}": rng.normal(size=(1, N_ROWS, size))
+        for member, size in zip("ab", shapes, strict=True)
+    }
+    drawn = plotting.plot_row(
+        _explanation(item_values=item_values), 0, X=_films()
+    )
+    kind = MODALITIES[column]
+    assert (
+        drawn.panels[kind]
+        .get_title(loc="left")
+        .endswith("members' values do not share one grid")
+    )
+    assert f"Drawn alone: {column}, whose ensemble" in drawn.caption
+    assert f"No values below the column: poster, {column}" not in drawn.caption
+
+
+def test_the_title_names_the_row_by_its_label_in_x():
+    X = _films().set_axis([10, 11, 12])
+    drawn = _explanation().plot_row(2, X=X)
+    assert drawn.figure.get_suptitle().endswith(
+        "explained row 12 (true value 2)"
+    )
+    assert (
+        _explanation()
+        .plot_row(2)
+        .figure.get_suptitle()
+        .endswith("explained row 2 (true value 2)")
+    )
+
+
 def test_a_mapping_of_groups_is_accepted_and_leaves_the_rest_alone():
     explanation = _explanation()
     drawn = plotting.plot_row(
@@ -429,6 +478,55 @@ def test_plot_rows_bolds_the_reference_rows_label_and_the_values_it_shares():
     )
 
 
+def test_plot_rows_draws_a_number_near_the_reference_in_dark_ink():
+    # Over the rows drawn, the interquartile range of x is 7.5 - 0.225,
+    # and 5% of it is 0.36: 0.3 is near 0, and 5 is not.
+    X = pd.DataFrame(
+        {"x": [0.0, 0.3, 5.0, 10.0], "flag": [True, False, True, True]}
+    )
+    drawn = plotting.plot_rows(X, [0, 1, 2, 3], emphasize=0)
+    texts = [strip[1].texts[0] for strip in drawn.axes[1:]]
+    assert [one.get_fontweight() for one in texts] == ["bold"] + ["normal"] * 3
+    ink, grey = _interp_style.INK, _interp_style.INK_SECONDARY
+    assert [one.get_color() for one in texts] == [ink, ink, grey, grey]
+    # A boolean is never near another: unequal ones are grey.
+    assert drawn.axes[2, 2].texts[0].get_color() == grey
+    assert "in dark ink, a number within 5% of its column's" in drawn.caption
+
+
+def test_plot_rows_prints_each_targets_difference_from_the_reference():
+    drawn = plotting.plot_rows(
+        _films(),
+        [0, 1, 2],
+        columns=["year"],
+        targets=[2.85, 2.58, np.nan],
+        emphasize=0,
+    )
+    assert [_texts(strip[1]) for strip in drawn.axes[1:]] == [
+        ["2.85"],
+        ["2.58 (\N{MINUS SIGN}0.27)"],
+        [""],
+    ]
+    np.testing.assert_array_equal(drawn.table["target"], [2.85, 2.58, np.nan])
+    assert "with its difference from the reference row's" in drawn.caption
+    plain = plotting.plot_rows(_films(), [0, 1], targets=[2.85, 2.58])
+    assert _texts(plain.axes[2, 1]) == ["2.58"]
+
+
+def test_plot_rows_breaks_a_wide_header_at_its_middle_underscore():
+    X = pd.DataFrame(
+        {"a_long_column_name": [1.0], "short_name": ["a_wider_category"]}
+    )
+    drawn = plotting.plot_rows(X, [0])
+    assert [_texts(ax) for ax in drawn.axes[0, 1:]] == [
+        ["a_long_\ncolumn_name"],
+        ["short_name"],
+    ]
+    assert list(drawn.table.columns) == ["row", *X.columns]
+    one_line = plotting.plot_rows(X[["short_name"]], [0])
+    assert drawn.figure.get_figheight() > one_line.figure.get_figheight()
+
+
 def test_plot_rows_draws_a_rule_before_each_group_in_the_order_given():
     drawn = plotting.plot_rows(
         _films(), [0, 1, 2], columns=["year"], groups={"b": [2], "a": [0]}
@@ -496,6 +594,9 @@ def test_plot_neighbors_picks_the_rows_that_help_and_hurt_most_in_order(
         drawn.table["target"], [1.0, *(5.0 - np.array(helps + hurts))]
     )
     assert drawn.axes[1, 0].texts[0].get_fontweight() == "bold"
+    # Context row 5's target is 0, and the explained row's is 1.
+    assert _texts(drawn.axes[1, 1]) == ["1"]
+    assert _texts(drawn.axes[2, 1]) == ["0 (\N{MINUS SIGN}1)"]
     assert drawn.figure.get_suptitle().startswith(
         "Explained row 1: the context rows that most help and hurt"
     )
@@ -665,10 +766,13 @@ def test_plot_rows_cells_are_as_wide_as_their_headers(monkeypatch):
             f"series: {long}": [np.arange(4.0)],
             f"image: {long}": [np.zeros((2, 2, 3))],
             f"text: {long}": ["two words"],
+            # Wrapped onto two lines, the wider as wide as the cell.
+            f"number_{long.replace(' ', '_')}": [1.0],
         }
     )
     drawn = plotting.plot_rows(X, [0])
     renderer = drawn.figure.canvas.get_renderer()
+    assert drawn.axes[0, -1].texts[0].get_text().count("\n") == 1
     for ax in drawn.axes[0, 1:]:
         (text,) = ax.texts
         right = text.get_window_extent(renderer).x1
