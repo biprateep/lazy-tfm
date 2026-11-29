@@ -9,6 +9,9 @@ change the API.
 
 ### Added
 
+- `ContextExplanation.n_members`: the number of an ensemble's members,
+  which `explain_context` records and the context plots name in their
+  titles, as `Explanation.n_members` does.
 - `lazy.plotting.plot_rows`: a preview of rows of a table, one strip per
   row and one compact cell per column (an image as a thumbnail, a series as
   a sparkline, a text wrapped or cut at `max_text`, a tabular value as

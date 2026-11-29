@@ -1035,6 +1035,11 @@ def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
             f"Explained row {row} and the context rows that most"
             f" {verbs[0]} and {verbs[1]} its {chosen.label}\n"
             f"({method[0].lower() + method[1:]})"
+            + (
+                ""
+                if context.n_members is None
+                else f" (ensemble of {context.n_members})"
+            )
         ),
     )
     drawn.axes[1, 0].texts[0].set_fontweight("bold")

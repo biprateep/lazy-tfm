@@ -480,7 +480,7 @@ def plot_importance(
             else f" (ensemble of {explanation.n_members})"
         )
         head = (
-            _CONTEXT_LABELS[frame.attrs["method"]]
+            _CONTEXT_LABELS[frame.attrs["method"]] + pooled
             if context
             else f"{label} at {stage}{_level(levels)}{pooled}"
         )
@@ -2839,10 +2839,15 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         color=_interp_style.INK_SECONDARY,
         fontsize="small",
     )
+    pooled = (
+        ""
+        if explanation.n_members is None
+        else f" (ensemble of {explanation.n_members})"
+    )
     figure.suptitle(
         # Two lines, so that the title fits the text's width.
         f"Explained row {row}: predicted density and the context rows'"
-        f" targets,\nby influence on {chosen.label}",
+        f" targets,\nby influence on {chosen.label}{pooled}",
         color=ink,
         x=0.0,
         ha="left",

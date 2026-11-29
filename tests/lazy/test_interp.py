@@ -2075,6 +2075,24 @@ def test_the_density_plot_puts_a_tick_per_context_row_in_its_lane(data, model):
         )
 
 
+def test_a_context_explanation_of_an_ensemble_titles_its_members(data, model):
+    X_context, y_context, X, y = data
+    X_context, y_context, X, y = X_context[:30], y_context[:30], X[:4], y[:4]
+    pair = lazy.LazyEnsembleModel([model, sklearn_base.clone(model)])
+    pair.fit(X_context, y_context)
+    explanation = interp.explain_context(
+        pair, X, y, X_context, y_context, method="loo"
+    )
+    assert explanation.n_members == 2
+    for drawn in (
+        explanation.plot(),
+        explanation.plot_neighbors(0, X=X, X_context=X_context),
+        explanation.plot_density(0, model=pair, X=X),
+    ):
+        plt.close(drawn.figure)
+        assert "(ensemble of 2)" in drawn.figure.get_suptitle()
+
+
 def test_the_density_plot_keeps_the_60_most_influential_rows_by_default(
     data, model
 ):

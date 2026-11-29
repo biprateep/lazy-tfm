@@ -757,6 +757,9 @@ class ContextExplanation:
         target_name: The name of the target, from ``y`` given as a named
             pandas Series; ``None`` otherwise, or for an explanation made
             by hand or pickled before it was kept.
+        n_members: For a :class:`~lazy.models.ensemble.LazyEnsembleModel`,
+            its number of members; ``None`` for any other model, or for an
+            explanation pickled before it was kept.
     """
 
     method: str
@@ -768,6 +771,7 @@ class ContextExplanation:
     y_context: _typing.FloatArray | None = None
     y: _typing.FloatArray | None = None
     target_name: str | None = None
+    n_members: int | None = None
 
     @property
     def feature_names(self) -> tuple[str, ...]:
@@ -815,6 +819,7 @@ class ContextExplanation:
             levels=self.levels,
             exact=self.exact,
             sources=self.feature_names,
+            n_members=self.n_members,
             y=self.y,
             target_name=self.target_name,
         )
@@ -1676,6 +1681,9 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         y_context=context_targets,
         y=y,
         target_name=target_name,
+        n_members=len(model.models)
+        if isinstance(model, ensemble.LazyEnsembleModel)
+        else None,
     )
 
 
