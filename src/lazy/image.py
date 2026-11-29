@@ -884,7 +884,8 @@ class Pretrained(_pretrained.PretrainedEncoder):
         Each image is resampled as it is read, so that one image at a time
         is held at its full size in float64. The images that the network
         reads at one size, all of them but at the framing ``"native"``, pass
-        it together.
+        it together; the base class gives this at most ``batch_size``
+        images.
         """
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
