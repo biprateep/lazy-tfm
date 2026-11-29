@@ -705,9 +705,7 @@ def test_a_frozen_shapley_run_never_fits_the_tabularizer(
     assert model[0].network_ is network
 
 
-def test_a_mixing_reducers_absent_column_goes_in_as_missing_items(
-    backend, images
-):
+def test_a_mixing_reducers_absent_column_goes_in_as_missing(backend, images):
     X_context, y_context, X, y = images
     reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
     model = _tabularized(backend, n_columns=2, reducer=reducer)
@@ -716,16 +714,47 @@ def test_a_mixing_reducers_absent_column_goes_in_as_missing_items(
     assert explanation.feature_names == ("number", "cutout")
     tab = model[0]
 
-    def without_items(table):
-        """The table with no items in the column ``cutout``."""
-        return tab.transform(table.assign(cutout=[None] * len(table)))
+    def without(table, column):
+        """The table with ``column`` missing: no items, or NaN."""
+        missing = np.nan if column == "number" else [None] * len(table)
+        return tab.transform(table.assign(**{column: missing}))
 
-    clone = sklearn_base.clone(model[-1]).fit(
-        without_items(X_context), y_context
+    for position, column in enumerate(explanation.feature_names):
+        clone = sklearn_base.clone(model[-1]).fit(
+            without(X_context, column), y_context
+        )
+        expected = interp._metric_values(
+            clone,
+            without(X, column),
+            y,
+            True,
+            model[-1].grid_,
+            explanation.metrics,
+        )
+        np.testing.assert_allclose(
+            explanation.values[..., position],
+            explanation.full_values - expected,
+        )
+
+
+def test_a_mixing_reducer_finds_its_sources_without_column_names(
+    backend, images
+):
+    X_context, y_context, X, y = (
+        frame.rename(columns={"number": 7, "cutout": 9})
+        if isinstance(frame, pd.DataFrame)
+        else frame
+        for frame in images
     )
-    expected = interp._metric_values(
-        clone, without_items(X), y, True, model[-1].grid_, explanation.metrics
+    tab = lazy.Tabularizer(
+        {9: lazy.image.Pixels(size=2, n_channels=1)},
+        n_columns=2,
+        reducer=lazy.encoders.AdaptiveReducer(n_steps=2),
     )
-    np.testing.assert_allclose(
-        explanation.values[..., 1], explanation.full_values - expected
+    model = lazy.make_pipeline(tab, backend()).fit(X_context, y_context)
+    explanation = interp.explain(
+        model, X, y, X_context, y_context, method="loco"
     )
+    # Each column, named x0 and x1, is set missing when it is left out.
+    assert explanation.exact is False
+    assert (np.abs(explanation.values) > 0).any(axis=(0, 1)).all()

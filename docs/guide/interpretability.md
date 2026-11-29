@@ -103,19 +103,19 @@ trains through the model. By default (`exact=None`, which resolves to
 `"loco"` keep the pipeline's fitted steps and refit only the model at its
 end, on the steps' output, so nothing trains per feature set. A feature's
 columns there are dropped where each comes from one source column, as a
-scaler's or a principal component of one embedding does. A column of items
-that an adaptive reducer reads goes in as missing items instead, in the
-context and the queries, since each reduced column mixes every embedding.
-The pipeline must then be fitted on `X_context`. This default holds where each
-step keeps every output column on one source column: a `Tabularizer` whose
-`remainder` is not a transformer, and scikit-learn's scalers and
-`OrdinalEncoder`. A step of your own opts in with a `keeps_sources`
-attribute that is `True`, a promise that each output column reads only the
-input column of its name. Behind any other step, such as a PCA or a
-`Normalizer`, which mix columns, on a pipeline that is not fitted, and at a
-later stage, the default is `exact=True`. It fits a clone of the whole pipeline on the
-columns that remain, which retrains every step for every feature set.
-`explanation.exact` records the mode.
+scaler's or a principal component of one embedding does. A column that an
+adaptive reducer reads goes in as missing instead, in the context and the
+queries, since each of its columns mixes every input column: a column of
+items as missing items, a tabular column as `NaN`. The pipeline must then be
+fitted on `X_context`. This default holds where each step keeps every output
+column on one source column: a `Tabularizer` whose `remainder` is not a
+transformer, and scikit-learn's scalers and `OrdinalEncoder`. A step of your
+own opts in with a `keeps_sources` attribute that is `True`, a promise that
+each output column reads only the input column of its name. Behind any other
+step, such as a PCA or a `Normalizer`, which mix columns, on a pipeline that
+is not fitted, and at a later stage, the default is `exact=True`. It fits a
+clone of the whole pipeline on the columns that remain, which retrains every
+step for every feature set. `explanation.exact` records the mode.
 
 ## The methods
 
@@ -506,16 +506,19 @@ so does the cost of Shapley values and leave one out. `explain` warns when
 they would fit the model more than 2,048 times, the fits of exact values of 11
 features. A gradient method sums each element's attribution into its patch.
 
-The reduced columns of an adaptive reducer (`reducer="mlp"`, or a module) mix
-every column of items: the network reads all the embeddings at once. At that
-Tabularizer's output each reduced column is a feature of its own by default,
+The columns of an adaptive reducer (`reducer="mlp"`, or a module) mix every
+input column: the network reads all the embeddings and the tabular columns at
+once. At that Tabularizer's output each column is a feature of its own by
+default, the tabular ones included,
 and `expand={column: "column"}` raises an error; attribute at
 `"tabularizer[*]"` for a feature per source column. The fixed reduction
 (`"pca"`) keeps each reduced column within one column's embedding, so the
 default holds there.
 
 `Explanation.levels` records each feature's granularity: `"column"`,
-`"element"`, `"patch"`, `"embedding"`, `"component"` or `"group"`, and
+`"element"`, `"patch"`, `"embedding"`, `"component"`, `"mixed"` (a column
+of an adaptive reducer, which reads every source; its bar reads
+"(mixed)") or `"group"`, and
 `Explanation.sources` each feature's source column. When `expand` opens a
 column, `Explanation.columns` holds the column level too, each source column
 one feature. For the gradient methods it is the sum of each source column's

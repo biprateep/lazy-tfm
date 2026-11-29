@@ -66,18 +66,29 @@ def _as_images(X):
     return X.assign(curve=[curve.reshape(1, 1, 6) for curve in X["curve"]])
 
 
-def test_step_zero_is_the_pca_reduction_then_the_model(model, data):
+def test_step_zero_is_pca_and_the_standardized_numbers_then_the_model(
+    model, data
+):
     X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
     adaptive = _pipeline(model, n_steps=0).fit(X, y)
-    fixed = _pipeline(model).fit(X, y)
+    mean, scale = X["number"].mean(), X["number"].std(ddof=0)
+    standardized = [
+        part.assign(number=(part["number"] - mean) / scale)
+        for part in (X, X_test)
+    ]
+    fixed = _pipeline(model).fit(standardized[0], y)
     assert len(adaptive[0].history_) == 1 and adaptive[0].best_step_ == 0
     np.testing.assert_allclose(
-        adaptive[0].transform(X_test), fixed[0].transform(X_test)
+        adaptive[0].transform(X_test), fixed[0].transform(standardized[1])
     )
     np.testing.assert_allclose(
-        adaptive.predict_proba(X_test), fixed.predict_proba(X_test)
+        adaptive.predict_proba(X_test),
+        fixed.predict_proba(standardized[1]),
     )
-    assert adaptive[0].get_feature_names_out()[0] == "curve__z0"
+    assert list(adaptive[0].get_feature_names_out()[[0, -1]]) == [
+        "curve__z0",
+        "remainder__number",
+    ]
 
 
 def test_training_keeps_the_step_with_the_lowest_validation_nll(model, data):
@@ -106,7 +117,7 @@ def test_a_training_that_only_worsens_keeps_the_start(model, data):
     assert worse[0].best_step_ == 0
     np.testing.assert_allclose(
         worse[0].transform(X_test),
-        _pipeline(model).fit(X, y)[0].transform(X_test),
+        _pipeline(model, n_steps=0).fit(X, y)[0].transform(X_test),
     )
 
 
@@ -127,8 +138,9 @@ def test_a_module_is_trained_as_the_reducer_and_the_given_one_is_not(
 ):
     X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
     torch.manual_seed(0)
-    # Its input is the six standardized columns, then the mask of items.
-    module = torch.nn.Linear(7, 2).double()
+    # Its input is the six standardized columns, the standardized number,
+    # then the mask of items; its output is every column the model reads.
+    module = torch.nn.Linear(8, 3).double()
     before = module.weight.detach().clone()
     tab = lazy.Tabularizer(
         {"curve": lazy.image.Pixels(size=1, n_channels=6)},
@@ -147,7 +159,7 @@ def test_a_module_is_trained_as_the_reducer_and_the_given_one_is_not(
         fitted[0].history_["train_nll"].iloc[-1]
         < (fitted[0].history_["train_nll"].iloc[0])
     )
-    with pytest.raises(ValueError, match="gives 2 columns, more than n_col"):
+    with pytest.raises(ValueError, match="gives 3 columns, more than n_col"):
         lazy.Tabularizer(
             {"curve": lazy.image.Pixels(size=1, n_channels=6)},
             n_columns=1,
@@ -391,8 +403,8 @@ def test_the_network_reads_a_mask_and_a_missing_item_stays_nan(model, data):
         {"left": pixels, "right": pixels}, n_columns=4, reducer=reducer
     )
     fitted = lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, data[1])
-    # The hidden layer reads the four components and the two masks.
-    assert fitted[0].network_["hidden_weight"].shape == (64, 6)
+    # The hidden layer reads the six standardized columns and the two masks.
+    assert fitted[0].network_["hidden_weight"].shape == (64, 8)
     assert np.isfinite(fitted[0].history_["train_nll"]).all()
     out = fitted[0].transform(X_test)
     left = [name for name in out.columns if name.startswith("left__")]
@@ -463,7 +475,7 @@ class _Recorder(torch.nn.Module):
 
     def __init__(self):
         super().__init__()
-        self.linear = torch.nn.Linear(7, 2).double()
+        self.linear = torch.nn.Linear(8, 2).double()
         self.modes = []
 
     def forward(self, x):
@@ -494,10 +506,10 @@ def test_block_dropout_leaves_a_row_an_item_that_it_has(
     seen = []
     mapped = lazy.Tabularizer._mapped
 
-    def spy(self, scaled, absent, owner, network, dropped=None):
+    def spy(self, scaled, absent, others, owner, network, dropped=None):
         if dropped is not None:
             seen.append((absent | dropped).all(dim=1) & ~absent.all(dim=1))
-        return mapped(self, scaled, absent, owner, network, dropped)
+        return mapped(self, scaled, absent, others, owner, network, dropped)
 
     monkeypatch.setattr(lazy.Tabularizer, "_mapped", spy)
     pixels = lazy.image.Pixels(size=1, n_channels=3)
@@ -520,3 +532,17 @@ def test_training_never_copies_a_weight_off_the_graph(model, data, monkeypatch):
     monkeypatch.setattr(torch, "asarray", checked)
     fitted = _pipeline(model, n_steps=2).fit(_as_images(data[0]), data[1])
     assert np.isfinite(fitted[0].history_["train_nll"]).all()
+
+
+def test_a_module_refuses_a_missing_tabular_value_as_the_mlp_does(model, data):
+    X, y = _as_images(data[0]), data[1]
+    X = X.assign(number=X["number"].where(np.arange(len(X)) != 3))
+    tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=None,
+        reducer=encoders.AdaptiveReducer(
+            torch.nn.Linear(8, 3).double(), n_steps=1
+        ),
+    )
+    with pytest.raises(ValueError, match="without missing or infinite"):
+        lazy.make_pipeline(tab, model).fit(X, y)

@@ -37,7 +37,8 @@ change the API.
   the context's items. `explain` warns when Shapley values or leave one out
   would fit the model more than 2,048 times.
 - `Explanation.levels`: the granularity of each feature (`"column"`,
-  `"element"`, `"patch"`, `"embedding"`, `"component"` or `"group"`),
+  `"element"`, `"patch"`, `"embedding"`, `"component"`, `"mixed"` or
+  `"group"`),
   which `importance()` records in its `attrs` and the title of
   `plot_importance` names.
 - `Explanation.sources`, the source column of each feature, or a group's
@@ -174,11 +175,17 @@ change the API.
   runs Zoobot's network.
 - An adaptive reducer for `lazy.Tabularizer`, opt-in since it trains
   weights: `reducer="mlp"`, a `torch.nn.Module`, or a
-  `lazy.encoders.AdaptiveReducer`, which holds the settings. The `"mlp"`
-  network starts at the principal components kept of the standardized
-  embeddings and adds a residual MLP whose output layer starts at zero. It
-  reads a mask of the items a row has, and training drops items at random
-  (`block_dropout`), so that it maps a row that lacks an item.
+  `lazy.encoders.AdaptiveReducer`, which holds the settings. The network
+  reads the whole standardized embeddings, the tabular columns that
+  `remainder` gives (numeric, standardized with the context's mean and
+  standard deviation, `remainder_mean_` and `remainder_scale_`, a missing
+  value read as 0) and a mask of the items a row has. It gives every
+  column the model reads: the `"mlp"` network gives the principal
+  components kept and the standardized tabular columns, under their
+  `remainder__<column>` names, each plus a residual MLP whose output layer
+  starts at zero, so that step 0 is PCA beside the standardized tabular
+  columns; a module gives `embedding__z0` onwards. Training drops items at
+  random (`block_dropout`), so that it maps a row that lacks an item.
   `LazyPipeline.fit` trains it through the model that follows: Adam lowers
   the NLL of training queries given support rows, both mapped, through the
   forward of each later step and the model's differentiable forward pass.
@@ -375,20 +382,20 @@ change the API.
   `plot_importance` states. `exact=False`, the new default on a
   `LazyPipeline` at the input, keeps the fitted steps and refits only the
   model at the end on their output, once per coalition: an absent
-  feature's columns there are dropped, and a column of items that an
-  adaptive reducer (`reducer="mlp"` or a module) reads goes in as missing
-  items, so no reducer trains. The pipeline must then be fitted on
-  `X_context`. This default holds where every step keeps each output column
-  on one source column: a `Tabularizer` whose `remainder` is not a
-  transformer (`Tabularizer.keeps_sources`), scikit-learn's scalers,
-  `OrdinalEncoder`, and any step with a
-  `keeps_sources` attribute that is true. `exact=True` refits the whole pipeline per
-  coalition, the previous behaviour, and stays the default behind any other
-  step, on a pipeline that is not fitted, and the only mode at a later
-  stage, on a model with no steps and behind an ensemble of pipelines with
-  steps. `Tabularizer.mixes_columns` says whether its reduced columns mix
-  its columns of items. This changes the default output of Shapley values
-  and leave one covariate out on such pipelines.
+  feature's columns there are dropped, and a column that an adaptive
+  reducer (`reducer="mlp"` or a module) reads goes in as missing, as
+  missing items or a tabular column of `NaN`, so no reducer trains. The
+  pipeline must then be fitted on `X_context`. This default holds where
+  every step keeps each output column on one source column: a `Tabularizer`
+  whose `remainder` is not a transformer (`Tabularizer.keeps_sources`),
+  scikit-learn's scalers and `OrdinalEncoder`, and any step with a
+  `keeps_sources` attribute that is true. `exact=True` refits the whole
+  pipeline per coalition, the previous behaviour, and stays the default
+  behind any other step, on a pipeline that is not fitted, and the only
+  mode at a later stage, on a model with no steps and behind an ensemble of
+  pipelines with steps. `Tabularizer.mixes_columns` says whether its
+  reduced columns mix its input columns. This changes the default output
+  of Shapley values and leave one covariate out on such pipelines.
 - `lazy.interp.explain` scores every method, by default, on the fitted
   model's grid: `grid_` of the model, or of a pipeline's last step.
   `"permutation"` on a `LazyPipeline` no longer needs `y_grid`. A model
@@ -404,8 +411,8 @@ change the API.
   `remainder__<column>`; after a step of scikit-learn's one-to-one kind,
   such as a scaler, each column keeps its source's name, not `x0` onwards.
   A gradient method sums an encoder's embedding into its column when the
-  gradient stops there. The reduced columns of an adaptive reducer mix
-  every column of items, so each stays a feature of its own. At an
+  gradient stops there. The columns of an adaptive reducer mix every input
+  column, the tabular ones included, so each stays a feature of its own. At an
   ensemble's stage, a column of every member is one feature, no longer one
   per member. `expand` gives the former features back, and `groups` now
   names features, not a stage's columns. The values per column are

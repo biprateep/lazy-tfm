@@ -231,16 +231,34 @@ def mixed_sources(steps: Sequence[Any], columns: Sequence[str]) -> set[str]:
         columns: The names of the input's columns.
 
     Returns:
-        The sources of the columns of items of each ``Tabularizer`` whose
-        reduced columns mix them (``mixes_columns``).
+        The sources of the input columns of each ``Tabularizer`` whose
+        reduced columns mix them (``mixes_columns``): its columns of
+        items, and the tabular columns, unless ``remainder`` drops them.
     """
-    mixed = set()
+    mixed: set[str] = set()
     for index, step in enumerate(steps):
         if isinstance(step, tabularizer_lib.Tabularizer) and step.mixes_columns:
-            by_name = _sources(describe(steps[:index], columns))
-            for column in step.encoders_:
-                known = by_name.get(str(column))
-                mixed.add(known.source if known else str(column))
+            described = describe(steps[:index], columns)
+            own = [
+                str(name)
+                for name in getattr(
+                    step, "feature_names_in_", range(step.n_features_in_)
+                )
+            ]
+            # The step's input columns by position, as the sources name
+            # them where the steps before it are known.
+            named = (
+                own
+                if described is None or len(described) != len(own)
+                else [one.source for one in described]
+            )
+            source_of = dict(zip(own, named, strict=True))
+            read = [str(column) for column in step.encoders_]
+            if not (
+                isinstance(step.remainder_, str) and step.remainder_ == "drop"
+            ):
+                read = own
+            mixed.update(source_of.get(column, column) for column in read)
     return mixed
 
 
@@ -309,10 +327,11 @@ def _through_tabularizer(
 
     A column named ``<column>__<name>`` comes from the column of items
     ``column``: a reduced column of it, ``"components"``, or, from an
-    adaptive reducer, whose network reads every embedding, ``"mixed"``. A
-    module's ``embedding__z<i>`` mixes every column, under the source
+    adaptive reducer, whose network reads every input column, ``"mixed"``.
+    A module's ``embedding__z<i>`` mixes every column, under the source
     ``"embedding"``. ``remainder__<name>`` is the input column ``name``
-    that it keeps, or a column of its own.
+    that it keeps, or a column of its own; ``"mixed"`` too from an
+    adaptive reducer.
 
     Args:
         tab: The fitted Tabularizer.
@@ -323,14 +342,19 @@ def _through_tabularizer(
         One description per output column.
     """
     by_name = _sources(described)
-    kind = "mixed" if tab.mixes_columns else "components"
+    mixed = tab.mixes_columns
+    kind = "mixed" if mixed else "components"
     found = []
     for name in names:
         if name.startswith("remainder__"):
             kept = name.removeprefix("remainder__")
             known = by_name.get(kept)
             found.append(
-                Described(name, known.source if known else kept, "column")
+                Described(
+                    name,
+                    known.source if known else kept,
+                    "mixed" if mixed else "column",
+                )
             )
             continue
         owner = _owner(tab, name)
@@ -394,10 +418,11 @@ def features(
     Returns:
         A tuple (names, levels, feature_of, sources): each feature's name,
         in the order its first column appears; its level (``"column"``,
-        ``"element"``, ``"patch"``, ``"embedding"``, ``"component"`` or
-        ``"group"``); the index of each column's feature, shape
+        ``"element"``, ``"patch"``, ``"embedding"``, ``"component"``,
+        ``"mixed"`` or ``"group"``); the index of each column's feature, shape
         (n_columns,); and each feature's source column, a group's own
-        name for a group.
+        name for a group, and empty for a reduced column that mixes
+        sources.
 
     Raises:
         ValueError: If ``expand`` names no source of the stage, or asks for
@@ -446,7 +471,14 @@ def features(
         if feature not in index:
             index[feature] = len(index)
             levels.append(level_of[name] if grouped is None else "group")
-            origins.append(one.source if grouped is None else grouped)
+            # A reduced column that mixes sources has no source of its own.
+            origins.append(
+                grouped
+                if grouped is not None
+                else ""
+                if one.kind == "mixed"
+                else one.source
+            )
         feature_of.append(index[feature])
     return (
         tuple(index),
@@ -539,13 +571,13 @@ def _feature(
         level = "element" if expansion and expansion.patch is None else "patch"
         return one.name, level
     if how is None and one.kind == "mixed":
-        return one.name, "component"
+        return one.name, "mixed"
     if how in (None, "column"):
         if one.kind == "mixed":
             raise ValueError(
                 f"expand[{one.source!r}]='column' cannot be given {where}:"
                 f" its reduced columns, such as {one.name!r}, mix every"
-                " column of items, as an adaptive reducer's do, so no"
+                " input column, as an adaptive reducer's do, so no"
                 " column is the source column's alone; attribute to them"
                 " (the default here), or at an earlier stage"
             )
@@ -565,7 +597,7 @@ def _feature(
                 f" the Tabularizer that reduces it; {where} it is"
                 f" {_what(one.kind)}"
             )
-        return one.name, "component"
+        return one.name, "mixed" if one.kind == "mixed" else "component"
     # "elements" of a tabular column: it is its own one element.
     if one.kind == "embedding" and where == _AT_INPUT:
         raise ValueError(

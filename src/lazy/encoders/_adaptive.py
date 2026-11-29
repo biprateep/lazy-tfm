@@ -4,10 +4,10 @@
 
 :class:`AdaptiveReducer` configures the reducer of a
 :class:`~lazy.encoders.Tabularizer` that trains weights: a small network
-that maps the standardized embeddings to the columns the model reads, by
-the negative log-likelihood of the frozen model given the mapped context.
-Unlike the rest of lazy, it trains weights (the network's, never the
-model's), so it is opt-in::
+that maps the standardized embeddings and tabular columns to the columns
+the model reads, by the negative log-likelihood of the frozen model given
+the mapped context. Unlike the rest of lazy, it trains weights (the
+network's, never the model's), so it is opt-in::
 
     tab = lazy.Tabularizer({"notes": "text"}, n_columns=8, reducer="mlp")
     model = lazy.make_pipeline(
@@ -63,13 +63,15 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
     gradient is zero: the network learns through the values alone.
 
     Attributes:
-        network: ``"mlp"``, the principal components plus a residual
-            multilayer perceptron (MLP) whose output layer starts at zero,
-            so that the untrained network is principal component analysis
-            (PCA); or a ``torch.nn.Module`` that maps the standardized
-            embeddings, side by side, then the mask of the items a row
-            has, shape (n_rows, n_embedding_columns + n_item_columns), to
-            the columns the model reads.
+        network: ``"mlp"``, the principal components and the
+            standardized tabular columns plus a residual multilayer
+            perceptron (MLP) whose output layer starts at zero, so that
+            the untrained network is principal component analysis (PCA);
+            or a ``torch.nn.Module``. Either reads the standardized
+            embeddings, side by side, then the standardized tabular
+            columns, ``NaN`` as 0, then the mask of the items a row has,
+            shape (n_rows, n_embedding_columns + n_tabular_columns +
+            n_item_columns), and gives every column the model reads.
         hidden: For ``"mlp"``, the units of the one hidden layer, which
             applies ``tanh``.
         n_steps: The steps of Adam; 0 keeps the network as it starts.
@@ -199,28 +201,31 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
     def initial(
         self,
         components: _typing.FloatArray,
-        n_blocks: int,
+        n_inputs: int,
+        n_tabular: int,
         rng: np.random.Generator,
     ) -> dict[str, _typing.FloatArray]:
         """The ``"mlp"`` network at step 0: the components, and an MLP.
 
-        The hidden layer reads the components and the mask of the items a
-        row has. Its weights and biases are drawn uniformly within
-        ``1 / sqrt(n_inputs)`` of zero, as ``torch.nn.Linear`` draws them;
-        the output layer is zero, so that the network is PCA.
+        The hidden layer reads the network's inputs. Its weights and
+        biases are drawn uniformly within ``1 / sqrt(n_inputs)`` of zero,
+        as ``torch.nn.Linear`` draws them; the output layer is zero, so
+        that the network is PCA beside the standardized tabular columns.
 
         Args:
             components: The principal components, shape (n_columns,
                 n_embedding_columns).
-            n_blocks: The number of columns of items.
+            n_inputs: The width of the network's inputs, n_embedding_columns
+                + n_tabular + n_item_columns.
+            n_tabular: The number of tabular columns.
             rng: The generator that draws the hidden layer.
 
         Returns:
             The network as float64 arrays by name, which are
-            ``components``, the hidden layer and the output layer.
+            ``components``, the hidden layer and the output layer, of
+            n_columns + n_tabular outputs.
         """
-        n_columns = len(components)
-        n_inputs = n_columns + n_blocks
+        n_outputs = len(components) + n_tabular
         bound = 1.0 / math.sqrt(n_inputs)
         return {
             "components": components.copy(),
@@ -228,8 +233,8 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
                 -bound, bound, (self.hidden, n_inputs)
             ),
             "hidden_bias": rng.uniform(-bound, bound, self.hidden),
-            "output_weight": np.zeros((n_columns, self.hidden)),
-            "output_bias": np.zeros(n_columns),
+            "output_weight": np.zeros((n_outputs, self.hidden)),
+            "output_bias": np.zeros(n_outputs),
         }
 
 
@@ -242,31 +247,27 @@ def is_module(network: object) -> bool:
 
 
 def residual(
-    network: Mapping[str, Any], components: Any, mask: Any, xp: Any
+    network: Mapping[str, Any], base: Any, inputs: Any, xp: Any
 ) -> Any:
-    """The ``"mlp"`` network's columns, ``h + tanh([h, m] A^T + a) B^T + b``.
+    """The ``"mlp"`` network's columns, ``h + tanh(x A^T + a) B^T + b``.
 
     Args:
-        network: The network's arrays, of the kind of ``components``.
-        components: The projection ``h`` of some rows, 0 where an item is
-            missing, a numpy array or a torch tensor of shape (n_rows,
-            n_columns).
-        mask: ``m``, 1 for each item a row has and 0 for one it lacks, of
-            that kind, shape (n_rows, n_item_columns).
-        xp: The array namespace of ``components``.
+        network: The network's arrays, of the kind of ``base``.
+        base: ``h``: the projection of some rows, 0 where an item is
+            missing, then their standardized tabular columns, a numpy
+            array or a torch tensor of shape (n_rows, n_columns +
+            n_tabular).
+        inputs: ``x``: what the hidden layer reads, of that kind, shape
+            (n_rows, n_inputs).
+        xp: The array namespace of ``base``.
 
     Returns:
-        The new columns, of that kind and shape.
+        The new columns, of the kind and shape of ``base``.
     """
-    inputs = xp.concat([components, mask], axis=1)
     hidden = xp.tanh(
         inputs @ network["hidden_weight"].T + network["hidden_bias"]
     )
-    return (
-        components
-        + hidden @ network["output_weight"].T
-        + network["output_bias"]
-    )
+    return base + hidden @ network["output_weight"].T + network["output_bias"]
 
 
 def train(  # noqa: GS030 - scikit-learn's y.

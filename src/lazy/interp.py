@@ -298,15 +298,18 @@ class Explanation:
         levels: The granularity of each feature, in the order of
             ``feature_names``: ``"column"`` (a source column), ``"element"``,
             ``"patch"``, ``"embedding"`` (a column of an embedding),
-            ``"component"`` (a reduced column) or ``"group"``; empty for
+            ``"component"`` (a reduced column), ``"mixed"`` (a reduced
+            column that mixes sources, as an adaptive reducer's do) or
+            ``"group"``; empty for
             an explanation made by hand.
         exact: For ``"shapley"`` and ``"loco"``, whether each coalition
             refitted the whole model (``True``) or only the model at the
             end of a pipeline, behind its fitted steps (``False``);
             ``None`` for the other methods.
         sources: The source column of each feature, in the order of
-            ``feature_names``, or a group's own name for a group; empty
-            for an explanation made by hand.
+            ``feature_names``, a group's own name for a group, or ``""``
+            for a mixed feature, which reads every source; empty for an
+            explanation made by hand.
         columns: When ``expand`` opens a source column, the attributions
             at the column level, each source column one feature, by the
             same method, metrics, stage and options: for a gradient
@@ -697,7 +700,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     * ``"column"``: the source column as one feature, the default.
 
     The reduced columns of an adaptive reducer (``reducer="mlp"`` or a
-    module) mix every column of items, so at that Tabularizer's output each
+    module) mix every input column, so at that Tabularizer's output each
     is a feature of its own by default, and ``"column"`` raises an error.
     The fixed reduction (``"pca"``) keeps each reduced column within one
     column's embedding. ``Explanation.levels`` records each feature's
@@ -711,12 +714,13 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     :class:`~lazy.pipeline.LazyPipeline` at the input, by default
     (``exact=False``), the fitted steps stay as they are, and only the
     model at the end is fitted, on the steps' output: an absent feature's
-    columns there are dropped, or, for a column of items that a reduction
-    which mixes columns of items reads (``reducer="mlp"`` or a module), its
-    items go in as missing, in the context and the rows, and every reduced
-    column stays. No reducer trains, and the model is the one the caller
-    fitted, so ``model`` must be fitted on ``X_context``. ``exact=True``
-    fits a clone of the whole pipeline on the columns present.
+    columns there are dropped, or, for a column that a reduction which
+    mixes columns reads (``reducer="mlp"`` or a module), it goes in as
+    missing, in the context and the rows: a column of items as missing
+    items, a tabular column as ``NaN``; every reduced column stays. No
+    reducer trains, and the model is the one the caller fitted, so
+    ``model`` must be fitted on ``X_context``. ``exact=True`` fits a clone
+    of the whole pipeline on the columns present.
 
     ``"shapley"`` fits the model once per coalition, ``2**p`` times when it
     is exact and at most ``n_permutations * (p - 1) + 2`` times when it is
@@ -1934,10 +1938,11 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
     The pipeline's steps stay as fitted. For a coalition, a clone of its
     model is fitted on the context's table after them, and predicts the
     rows' table. The columns of that table that come from one absent
-    source column are dropped. A column of items that a reduction which
-    mixes sources reads (``Tabularizer.mixes_columns``) goes in as missing
-    items instead, in the context and the rows, and every reduced column
-    stays. A left-out element takes its fill, as in :func:`_refit_values`.
+    source column are dropped. A column that a reduction which mixes
+    sources reads (``Tabularizer.mixes_columns``) goes in as missing
+    instead, in the context and the rows, and every reduced column stays:
+    a column of items as missing items, a tabular column as ``NaN``. A
+    left-out element takes its fill, as in :func:`_refit_values`.
     A coalition that leaves the model no column gets one column of
     standard normal noise, and a clone's ``categorical_features`` is the
     mask of the columns kept. The steps run once per set of columns of
@@ -1993,9 +1998,8 @@ def _frozen_values(  # noqa: GS030 - scikit-learn's X, y.
         for frame in (X_context, X):
             frame = frame.drop(columns=frame.columns[list(dropped)])
             for column in missing:
-                frame[column] = pd.Series(
-                    [None] * len(frame), index=frame.index, dtype=object
-                )
+                # NaN is a missing value and a missing item alike.
+                frame[column] = pd.Series(np.nan, index=frame.index)
             table = _stages._through(head, _table(frame, as_frame))  # noqa: SLF001 - the steps as a stage runs them.
             tables.append(_inputs.to_frame(table))
         return tables
