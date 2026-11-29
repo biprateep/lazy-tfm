@@ -1939,21 +1939,31 @@ def test_max_features_adds_the_rest_together_in_a_last_step(data, model):
     assert partial.steps[-1] == "+ noise"
 
 
-def test_the_order_defaults_to_the_rows_ranking_of_the_features(data, model):
+def test_the_order_defaults_to_the_population_ranking_and_can_be_the_rows(
+    data, model
+):
     X_context, y_context, X, y = data
     arguments = (model, X, y, X_context, y_context)
     explanation = interp.explain(*arguments, method="shapley")
-    ranked = np.argsort(-np.abs(explanation.values[0, 5]), kind="stable")
-    built = interp.buildup(*arguments, row=5, explanation=explanation)
-    expected = tuple(explanation.feature_names[i] for i in ranked)
-    assert tuple(f for (f,) in built.features_added[1:]) == expected
-    loco = interp.explain(
-        model, X.iloc[[5]], y[[5]], X_context, y_context, method="loco"
+
+    def added(built):
+        return tuple(f for (f,) in built.features_added[1:])
+
+    def ranked(sizes):
+        order = np.argsort(-sizes, kind="stable")
+        return tuple(explanation.feature_names[i] for i in order)
+
+    sizes = np.abs(explanation.values[0])
+    population = interp.buildup(*arguments, row=5, explanation=explanation)
+    assert added(population) == ranked(sizes.mean(axis=0))
+    row = interp.buildup(
+        *arguments, row=5, explanation=explanation, order="row"
     )
-    ranked = np.argsort(-np.abs(loco.values[0, 0]), kind="stable")
+    assert added(row) == ranked(sizes[5])
+    loco = interp.explain(*arguments, method="loco")
     default = interp.buildup(*arguments, row=5)
-    expected = tuple(loco.feature_names[i] for i in ranked)
-    assert tuple(f for (f,) in default.features_added[1:]) == expected
+    order = np.argsort(-np.abs(loco.values[0]).mean(axis=0), kind="stable")
+    assert added(default) == tuple(loco.feature_names[i] for i in order)
 
 
 @pytest.mark.parametrize(

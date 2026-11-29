@@ -1456,7 +1456,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     y_context: npt.ArrayLike,
     *,
     row: int,
-    order: Sequence[str] | None = None,
+    order: Sequence[str] | str = "population",
     explanation: Explanation | None = None,
     max_features: int | None = None,
     groups: Mapping[str, Sequence[str]] | None = None,
@@ -1502,15 +1502,20 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         X_context: The context, shape (n_context, n_columns).
         y_context: Its targets, shape (n_context,).
         row: The position of the row to build up, in ``X``.
-        order: The features to add, first to last, each named once; the
-            features it leaves out are added together in the last step.
-            ``None`` for the order of ``explanation``.
+        order: The features to add, first to last, a list of their
+            names; or how to rank them by the explanation's attributions to
+            its first metric, by absolute value from the largest:
+            ``"population"``, by their mean over the explained rows, as
+            :func:`~lazy.plotting.plot_importance` ranks them, so that
+            every row adds the features in one order; or ``"row"``, by the
+            row's own. Features left out of a list are added in the last
+            step.
         explanation: An :class:`Explanation` of ``X`` by the same model,
-            with the same features, whose attributions to its first metric
-            for the row, by absolute value from the largest, give the order
-            when ``order`` is ``None``. ``None`` for the row's
-            :func:`explain` by ``"loco"``, with the same features, metrics
-            and ``exact``.
+            with the same features, whose attributions rank the features
+            when ``order`` is ``"population"`` or ``"row"``. ``None`` for
+            :func:`explain` of every row of ``X`` by ``"loco"``, with the
+            same features, metrics and ``exact``, whose fits serve all
+            the rows at once.
         max_features: The number of features of the order to add one at a
             time, a positive integer; the rest are added together in one
             last step, labelled ``"+ <k> others"``. ``None`` for every
@@ -1578,14 +1583,12 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         "buildup",
         rows,
     )
-    ranked, n_rows = int(row), len(X)
-    if order is None and explanation is None:
+    ranks = isinstance(order, str) and order in _RANKINGS
+    if ranks and explanation is None:
         explanation = explain(
             given,
-            raw.iloc[rows]
-            if isinstance(raw, pd.DataFrame)
-            else np.asarray(raw)[rows],
-            y[rows],
+            raw,
+            y,
             raw_context,
             y_context,
             metric=metric,
@@ -1597,8 +1600,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
             exact=exact,
             random_state=random_state,
         )
-        ranked, n_rows = 0, 1
-    order = _buildup_order(order, explanation, names, at, ranked, n_rows)
+    order = _buildup_order(order, explanation, names, at, int(row), len(X))
     alone = order if max_features is None else order[:max_features]
     rest = tuple(name for name in names if name not in alone)
     added = [(), *((name,) for name in alone), *([rest] if rest else [])]
@@ -1635,8 +1637,12 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     )
 
 
+_RANKINGS = ("population", "row")
+"""The rankings that :func:`buildup`'s ``order`` may name."""
+
+
 def _buildup_order(
-    order: Sequence[str] | None,
+    order: Sequence[str] | str,
     explanation: Explanation | None,
     names: tuple[str, ...],
     at: str | None,
@@ -1646,9 +1652,9 @@ def _buildup_order(
     """The order of :func:`buildup`, checked or taken from an explanation.
 
     Args:
-        order: ``order`` as given, or ``None``.
-        explanation: The explanation that orders the features when
-            ``order`` is ``None``.
+        order: ``order`` as given.
+        explanation: The explanation whose attributions rank the features
+            when ``order`` names a ranking.
         names: The features.
         at: The checked stage, ``None`` for the input.
         row: The row's position among the explanation's rows.
@@ -1661,7 +1667,7 @@ def _buildup_order(
         ValueError: If ``order`` names an unknown feature or one twice, or
             ``explanation`` has other features, stage or number of rows.
     """
-    if order is not None:
+    if not (isinstance(order, str) and order in _RANKINGS):
         order = (order,) if isinstance(order, str) else tuple(order)
         unknown = [name for name in order if name not in names]
         if unknown or len(set(order)) < len(order):
@@ -1684,7 +1690,9 @@ def _buildup_order(
             f" {explanation.values.shape[1]} rows; pass the same at,"
             " expand and groups"
         )
-    ranking = np.argsort(-np.abs(explanation.values[0, row]), kind="stable")
+    sizes = np.abs(explanation.values[0])
+    size = sizes.mean(axis=0) if order == "population" else sizes[row]
+    ranking = np.argsort(-size, kind="stable")
     return tuple(names[index] for index in ranking)
 
 
