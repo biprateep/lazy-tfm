@@ -9,6 +9,18 @@ change the API.
 
 ### Added
 
+- `lazy.plotting.plot_rows`: a preview of rows of a table, one strip per
+  row and one compact cell per column (an image as a thumbnail, a series as
+  a sparkline, a text wrapped or cut at `max_text`, a tabular value as
+  text), with an optional target, a signed value as a small bar on one
+  shared scale, values equal to a reference row's in bold (`emphasize`),
+  and labelled groups of strips. `lazy.plotting.plot_neighbors` (and
+  `ContextExplanation.plot_neighbors`) draws through it an explained row
+  and the context rows that most help and hurt its score, with their
+  targets and influence; its default columns are the columns of items and
+  the explained row's 4 tabular columns of largest attribution in
+  `explanation=`. `plot_row` now reads an image column of file paths or
+  Pillow images.
 - `lazy.plotting.plot_importance` (and `ContextExplanation.plot`) draws a
   `ContextExplanation`, with its context rows as the features, named
   `context <r> (y=<target>)`: bars, violins or a beeswarm of each context

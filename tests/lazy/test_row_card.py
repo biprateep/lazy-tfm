@@ -263,3 +263,165 @@ def test_explain_records_the_modalities_and_targets_that_the_card_draws(
         f"Explained row 1 (true value {y[25]:.3g})"
     )
     assert set(drawn.summary.index) == {"tabular", "image", "time"}
+
+
+# -- the row preview, plot_rows, and the neighbours, plot_neighbors -----------
+
+
+def _texts(ax):
+    """The texts of a cell's axes."""
+    return [one.get_text() for one in ax.texts]
+
+
+def test_plot_rows_draws_a_strip_per_row_with_a_cell_per_column_and_a_header():
+    drawn = plotting.plot_rows(_films(), [2, 0], max_text=4)
+    heads = ["row", "poster", "views", "tagline", "year", "runtime"]
+    assert drawn.axes.shape == (3, len(heads))
+    assert [_texts(ax)[0] for ax in drawn.axes[0]] == heads
+    assert list(drawn.table.index) == ["row 2", "row 0"]
+    assert list(drawn.table["row"]) == [2, 0]
+    for strip in drawn.axes[1:]:
+        assert len(strip[1].get_images()) == 1
+        assert len(strip[2].lines) == 1
+    assert _texts(drawn.axes[1, 3]) == ["dar\N{HORIZONTAL ELLIPSIS}"]
+    assert _texts(drawn.axes[2, 4]) == ["1999"]
+
+
+def test_plot_rows_prints_each_value_beside_its_bar_on_one_shared_scale():
+    values = np.array([0.5, -1.0, 0.25])
+    drawn = plotting.plot_rows(
+        _films(), [0, 1, 2], columns=["year"], values=values
+    )
+    cells = drawn.axes[1:, 1]
+    assert {ax.get_xlim() for ax in cells} == {(-2.1, 2.1)}
+    for ax, value in zip(cells, values, strict=True):
+        width = sum(bar.get_width() for bar in ax.patches)
+        np.testing.assert_allclose(width, value)
+        (text,) = [one for one in ax.texts if one.get_gid() == "value"]
+        x, y = text.get_position()
+        assert y == 0.0
+        assert (x > value) if value > 0 else (x < value)
+        assert text.get_ha() == ("left" if value > 0 else "right")
+        assert text.get_text() == f"{value:+.2g}"
+
+
+def test_plot_rows_bolds_the_tabular_values_equal_to_the_reference():
+    drawn = plotting.plot_rows(
+        _films(),
+        [0, 1],
+        columns=["year"],
+        emphasize={"year": 2004.0, "runtime": 0.0},
+    )
+    (other,), (same,) = drawn.axes[1, 1].texts, drawn.axes[2, 1].texts
+    assert same.get_fontweight() == "bold"
+    assert other.get_fontweight() == "normal"
+    assert other.get_color() != same.get_color()
+
+
+def test_plot_rows_draws_a_rule_before_each_group_in_the_order_given():
+    drawn = plotting.plot_rows(
+        _films(), [0, 1, 2], columns=["year"], groups={"b": [2], "a": [0]}
+    )
+    assert list(drawn.table.index) == ["row 1", "row 2", "row 0"]
+    assert list(drawn.table["group"].fillna("")) == ["", "b", "a"]
+    assert list(drawn.rules) == ["b", "a"]
+    for group, ax in drawn.rules.items():
+        assert [one.get_gid() for one in ax.lines] == ["rule"]
+        assert _texts(ax) == [group]
+    tops = [drawn.rules["b"].get_position().y0]
+    tops += [drawn.axes[2, 0].get_position().y1]
+    assert tops[0] > tops[1]
+
+
+def test_plot_rows_of_tabular_columns_alone_is_shorter_than_with_images():
+    tabular = plotting.plot_rows(_films(), [0, 1], columns=["year"])
+    images = plotting.plot_rows(_films(), [0, 1], columns=["year", "poster"])
+    assert tabular.figure.get_figheight() < images.figure.get_figheight()
+
+
+def _neighbors(influence=(0.3, -0.5, 0.1, 0.0, -0.2, 0.6)):
+    """A context explanation of the films' 3 rows by 6 context rows.
+
+    Explained row 1 has ``influence``; the context rows are 0 to 5 of
+    :func:`_context`, whose targets fall from 5 to 0.
+    """
+    values = np.zeros((1, N_ROWS, len(influence)))
+    values[0, 1] = influence
+    return interp.ContextExplanation(
+        "loo",
+        interp._check_metric("cde_loss"),
+        values,
+        np.arange(len(influence)),
+        np.zeros((1, N_ROWS)),
+        y_context=np.arange(len(influence), dtype=float)[::-1],
+        y=np.arange(N_ROWS, dtype=float),
+    )
+
+
+def _context():
+    """Six context rows of the films' columns."""
+    return pd.concat([_films()] * 2, ignore_index=True)
+
+
+@pytest.mark.parametrize(
+    ("most", "helps", "hurts"), [(2, [5, 0], [1, 4]), (4, [5, 0, 2], [1, 4])]
+)
+def test_plot_neighbors_picks_the_rows_that_help_and_hurt_most_in_order(
+    most, helps, hurts
+):
+    context = _neighbors()
+    drawn = context.plot_neighbors(
+        1, X=_films(), X_context=_context(), max_neighbors=most
+    )
+    labels = ["explained 1"] + [f"context {r}" for r in helps + hurts]
+    assert list(drawn.table.index) == labels
+    groups = ["helps"] * len(helps) + ["hurts"] * len(hurts)
+    assert list(drawn.table["group"].fillna("")) == ["", *groups]
+    np.testing.assert_array_equal(
+        drawn.table["influence"].iloc[1:],
+        context.values[0, 1, helps + hurts],
+    )
+    np.testing.assert_array_equal(
+        drawn.table["target"], [1.0, *(5.0 - np.array(helps + hurts))]
+    )
+    assert drawn.axes[1, 0].texts[0].get_fontweight() == "bold"
+    assert drawn.figure.get_suptitle().startswith(
+        "Explained row 1 and the context rows that most help and hurt"
+    )
+    assert "minus that without the row" in drawn.caption
+
+
+def test_plot_neighbors_sort_target_reorders_rows_within_each_group():
+    drawn = plotting.plot_neighbors(
+        _neighbors(), 1, X=_films(), X_context=_context(), sort="target"
+    )
+    order = ["explained 1", *(f"context {r}" for r in (5, 2, 0, 4, 1))]
+    assert list(drawn.table.index) == order
+
+
+def test_plot_neighbors_default_columns_follow_the_explanations_ranking():
+    X = _films().assign(a=1.0, b=2.0, c=3.0)
+    features = ("year", "runtime", "a", "b", "c")
+    values = np.zeros((1, N_ROWS, len(features)))
+    values[0, 1] = [0.1, -0.9, 0.5, 0.05, -0.3]
+    explanation = interp.Explanation(
+        "permutation",
+        interp._check_metric("cde_loss"),
+        features,
+        values,
+        values.sum(axis=-1),
+        None,
+    )
+    context = pd.concat([X] * 2, ignore_index=True)
+    items = ["poster", "views", "tagline"]
+    ranked = plotting.plot_neighbors(
+        _neighbors(), 1, X=X, X_context=context, explanation=explanation
+    )
+    assert list(ranked.table.columns[4:]) == items + ["runtime", "a", "c"] + [
+        "year"
+    ]
+    assert "largest absolute attribution" in ranked.caption
+    first = plotting.plot_neighbors(_neighbors(), 1, X=X, X_context=context)
+    assert list(first.table.columns[4:]) == items + ["year", "runtime", "a"] + [
+        "b"
+    ]

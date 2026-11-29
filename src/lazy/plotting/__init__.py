@@ -8,7 +8,9 @@ calibration and sample-distribution figures a conditional density estimate is
 judged by, and ``lazy.plotting.attribution`` the figures of the attributions
 of :func:`lazy.interp.explain` and the density build-up of
 :func:`lazy.interp.buildup`, and ``lazy.plotting.row`` the card of one
-explained row's attributions. All are re-exported here.
+explained row's attributions, and ``lazy.plotting.rows`` a preview of rows
+of a table and of an explained row's most influential context rows. All are
+re-exported here.
 """
 
 # The re-exports below define the package's public API, so they name members.
@@ -30,6 +32,9 @@ from lazy.plotting.diagnostics import plot_residuals
 from lazy.plotting.diagnostics import plot_stacked_pdfs
 from lazy.plotting.row import plot_row
 from lazy.plotting.row import RowPlot
+from lazy.plotting.rows import plot_neighbors
+from lazy.plotting.rows import plot_rows
+from lazy.plotting.rows import RowsPlot
 from lazy.plotting.style import ASPECTS
 from lazy.plotting.style import COLUMN_WIDTH
 from lazy.plotting.style import figsize
@@ -56,6 +61,7 @@ __all__ = [
     "ContextDensityPlot",
     "ImportancePlot",
     "RowPlot",
+    "RowsPlot",
     "Journal",
     "diagnostic_panel",
     "figsize",
@@ -72,7 +78,9 @@ __all__ = [
     "plot_buildup",
     "plot_context_density",
     "plot_importance",
+    "plot_neighbors",
     "plot_row",
+    "plot_rows",
     "register_journal",
     "save",
     "set_palette",

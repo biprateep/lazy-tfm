@@ -891,6 +891,36 @@ class ContextExplanation:
             self, row, model=model, X=X, metric=metric, max_context=max_context
         )
 
+    def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
+        self,
+        row: int,
+        *,
+        X: Any,
+        X_context: Any,
+        metric: str | None = None,
+        **options: Any,
+    ) -> plotting.RowsPlot:
+        """Draws an explained row and the context rows that most move it.
+
+        Args:
+            row: The position of an explained row.
+            X: The explained rows, as given to :func:`explain_context`.
+            X_context: The context that was explained.
+            metric: The name of one of ``metrics``; ``None`` for the first.
+            **options: The other arguments of
+                :func:`lazy.plotting.plot_neighbors`.
+
+        Returns:
+            The figure, its axes, what each strip shows and a caption, as
+            :func:`lazy.plotting.plot_neighbors` returns them.
+        """
+        # Matplotlib is slow to import, and ``import lazy`` leaves it out.
+        from lazy import plotting  # noqa: PLC0415 - see above.
+
+        return plotting.plot_neighbors(
+            self, row, X=X, X_context=X_context, metric=metric, **options
+        )
+
     def top(  # noqa: GS030 - scikit-learn's X.
         self, k: int, metric: str | None = None, X_context: Any = None
     ) -> pd.DataFrame:
