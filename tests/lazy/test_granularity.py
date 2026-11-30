@@ -749,9 +749,13 @@ class TestGradients:
             model, films, "gradient", expand={"poster": ("elements", 2)}
         )
         assert explanation.feature_names[:4] == PATCHES
-        # Each member's encoder reads the pixels, which add up.
-        assert {"tabpfn__poster", "tabpfn_2__poster"} <= set(
-            explanation.item_values
+        # Each member's encoder reads the pixels at their places, so the
+        # members' attributions to a pixel add up into one map.
+        pixels = explanation.item_values["poster"]
+        assert pixels.shape[2:] == PATCH_GRID[0]
+        np.testing.assert_allclose(
+            pixels.sum(axis=(2, 3, 4)),
+            explanation.values[..., :4].sum(axis=-1),
         )
         with pytest.raises(ValueError, match="poster.size is 2 and 4"):
             _explain(model, films, "gradient", at="tabularizer['poster']")

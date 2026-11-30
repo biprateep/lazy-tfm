@@ -305,11 +305,16 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
     # Each row of panels is a grid of its own, so that the long labels of
     # a panel of bars do not narrow the panel above or below it.
     cells = [grid[1 + r, :].subgridspec(1, 2) for r in range(len(rows))]
-    cropped = False
     for k, one in enumerate(planned):
         panel = figure.add_subplot(cells[k // 2][0, k % 2])
         panels[one.key] = panel
-        cropped |= _draw(panel, one, chosen, colour, signed, patch)
+        _draw(panel, one, chosen, colour, signed, patch)
+    # The panels that _draw draws as heat maps.
+    images = [
+        str(one.source)
+        for one in planned
+        if one.kind == "image" and one.values is not None
+    ]
     method = _figures.METHOD_LABELS.get(explanation.method, explanation.method)
     truth = (
         ""
@@ -323,7 +328,8 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
         f"{chosen.label}, explained row {row}{truth}",
     )
     caption = _caption(chosen, signed, log, words, planned, X is not None)
-    caption += _groups_caption(groups, cropped)
+    caption += _groups_caption(groups)
+    caption += _figures.crop_caption(explanation.crops, images)
     return RowPlot(figure, axes, panels, summary, caption)
 
 
@@ -820,7 +826,7 @@ def _draw(
     colour: str,
     signed: bool,
     patch: int | None,
-) -> bool:
+) -> None:
     """Draws one panel, with its title.
 
     Args:
@@ -830,12 +836,8 @@ def _draw(
         colour: Its colour.
         signed: ``signed`` of :func:`plot_row`.
         patch: ``patch`` of :func:`plot_row`.
-
-    Returns:
-        Whether an image's map has a border of no attribution.
     """
     second = ""
-    cropped = False
     if panel.kind == "bars":
         second = _bars(ax, panel, metric, colour, signed)
     elif panel.values is None:
@@ -846,7 +848,7 @@ def _draw(
         )
         _plain(ax, panel)
     elif panel.kind == "image":
-        second, cropped = _image(ax, panel, signed, patch)
+        second = _image(ax, panel, signed, patch)
     elif panel.kind == "time":
         second = _series(ax, panel, signed)
     else:
@@ -857,7 +859,6 @@ def _draw(
         loc="left",
         fontsize="medium",
     )
-    return cropped
 
 
 def _plain(ax: mpl_axes.Axes, panel: _Panel) -> None:
@@ -889,7 +890,7 @@ def _plain(ax: mpl_axes.Axes, panel: _Panel) -> None:
 
 def _image(
     ax: mpl_axes.Axes, panel: _Panel, signed: bool, patch: int | None
-) -> tuple[str, bool]:
+) -> str:
     """Draws an image's attributions as a heat map, over the image if given.
 
     Args:
@@ -899,15 +900,14 @@ def _image(
         patch: ``patch`` of :func:`plot_row`.
 
     Returns:
-        The second line of its title, and whether the map has a border of
-        no attribution.
+        The second line of its title.
     """
     source = typing.cast(str, panel.source)
     values = typing.cast(npt.NDArray[np.float64], panel.values)
     item = None if np.ndim(panel.item) < 2 else np.asarray(panel.item, float)
     if panel.bounds is not None:
-        cropped = _figures.heat(ax, panel.bounds, values, source, signed, item)
-        return "", cropped
+        _figures.heat(ax, panel.bounds, values, source, signed, item)
+        return ""
     pixels = values.reshape(*values.shape[:2], -1).sum(axis=-1)
     grid, spread = pixels, pixels
     if patch is not None:
@@ -923,7 +923,7 @@ def _image(
         )
         grid = sums.reshape(-1, n_columns)
         spread = sums[patch_of]
-    cropped = _figures.heat_map(ax, grid, spread, source, signed, item)
+    _figures.heat_map(ax, grid, spread, source, signed, item)
     sizes = np.abs(pixels).ravel()
     total = sizes.sum()
     n_top = max(1, math.ceil(_TOP_SHARE * sizes.size))
@@ -932,7 +932,7 @@ def _image(
     # Short, since an image's axes are as narrow as its aspect makes them
     # and a longer title would run into the next panel's.
     unit = "pixels" if patch is None else f"{patch}-px patches"
-    return f"{unit}; top {_TOP_SHARE:.0%}: {share:.0%}", cropped
+    return f"{unit}; top {_TOP_SHARE:.0%}: {share:.0%}"
 
 
 def _per_position(panel: _Panel, length: int) -> npt.NDArray[np.float64]:
@@ -1201,24 +1201,18 @@ def _caption(
     return caption
 
 
-def _groups_caption(
-    groups: str | Mapping[str, Sequence[str]], cropped: bool
-) -> str:
-    """The sentences of a card's caption on its groups and crops.
+def _groups_caption(groups: str | Mapping[str, Sequence[str]]) -> str:
+    """The sentence of a card's caption on its groups.
 
     Args:
         groups: ``groups`` of :func:`plot_row`.
-        cropped: Whether an image's map has a border of no attribution.
 
     Returns:
-        The sentences, each after a space.
+        The sentence, after a space.
     """
-    caption = (
+    return (
         " Groups: the modality of each column's encoder, tabular for the"
         " others."
         if isinstance(groups, str)
         else " Groups: as given."
     )
-    if cropped:
-        caption += " Pixels outside the network's crop get no attribution."
-    return caption

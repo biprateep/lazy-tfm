@@ -871,6 +871,31 @@ class Pretrained(_pretrained.PretrainedEncoder):
         """One image as the network reads it; see :func:`_image`."""
         return _image(item)
 
+    def _crop(self, shape: tuple[int, ...]) -> _typing.Crop | None:
+        """The pixels that the framing ``"crop"`` reads, if not all.
+
+        Args:
+            shape: The images' shape, (height, width) or (height, width, 3).
+
+        Returns:
+            The (start, stop) of the rows and of the columns whose pixels
+            any output pixel's resampling weighs; ``None`` at another
+            framing, or when they are every pixel.
+        """
+        if self.framing != "crop":
+            return None
+        recipe = self._recipe()
+        height, width = shape[:2]
+        short, long = sorted((height, width))
+        spans = []
+        for n in (height, width):
+            start, stop, n_out = recipe.axis(n, short, long, "crop")
+            indices, _ = _resampling(n, start, stop, n_out, recipe.resample)
+            spans.append((int(indices[1].min()), int(indices[1].max()) + 1))
+        if spans == [(0, height), (0, width)]:
+            return None
+        return spans[0], spans[1]
+
     def _keeps_values(self, item: Any) -> bool:
         """Whether the image is 8-bit, which the network reads unstretched."""
         return bool(np.asarray(self._read_item(item)).dtype == np.uint8)

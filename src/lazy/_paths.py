@@ -829,11 +829,14 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
 def _apart(names: list[str], paths: list[Path]) -> list[Path]:
     """Members' paths, a column of items named per member where it must be.
 
-    The leaves of a column of items add up element by element, which
-    holds only if their encoders read the items alike, as seeded copies
-    of one pipeline do. Where two members' encoders differ, or stack the
-    items to other shapes, each member's leaf of the column is named
-    ``<member>__<column>``, a feature of its own.
+    The leaves of a column of items add up element by element where their
+    elements are the same: where they have one shape and either their
+    encoders read the items alike, as seeded copies of one pipeline do, or
+    each element is a number of the item itself, at its place in the item,
+    as the pixels of an image are to every encoder of images
+    (:func:`_on_the_item`). Elsewhere, such as for the tokens of two
+    networks of text, each member's leaf of the column is named
+    ``<member>__<column>``, a column of its own.
 
     Args:
         names: The members' names.
@@ -847,7 +850,10 @@ def _apart(names: list[str], paths: list[Path]) -> list[Path]:
     for path in paths:
         for leaf in path.leaves:
             if not leaf.per_column:
-                key = (leaf.source, leaf.queries.shape[1:])
+                key = (
+                    leaf.queries.shape[1:],
+                    "item" if _on_the_item(leaf) else leaf.source,
+                )
                 if seen.setdefault(leaf.names[0], key) != key:
                     apart.add(leaf.names[0])
     return [
@@ -862,6 +868,19 @@ def _apart(names: list[str], paths: list[Path]) -> list[Path]:
         )
         for name, path in zip(names, paths, strict=True)
     ]
+
+
+def _on_the_item(leaf: _steps.Leaf) -> bool:
+    """Whether each element of a leaf of items is a number of the item.
+
+    It is, at its own place in the item, where the encoder reads each
+    number as an element (``element_ndim`` 0) and stacks items of one
+    shape without padding, whose side the leaf does not record: an image's
+    pixels, or a series of one length. A token's vector is not. The
+    encoders' contract (``docs/adding_an_encoder.md``) asks this of every
+    such ``_array``.
+    """
+    return not (leaf.element_ndim or leaf.padded)
 
 
 def _named_barriers(

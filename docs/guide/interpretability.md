@@ -130,19 +130,26 @@ not: each model handles a missing value in its own way (see
 
 For the empty set there is no column to fit on, so the model is fitted on one
 column of standard normal noise. Its prediction is then the model's estimate
-of the distribution of the target with no feature.
+of the distribution of the target with no feature. A row's noise is drawn from
+`random_state` and the row's position alone, so a row gets the same noise
+whichever other rows are explained with it, and {func}`~lazy.interp.buildup`
+gives a row the noise that `explain` gives it.
 
 A {class}`~lazy.pipeline.LazyPipeline` can hold steps that learn from the
 context, such as the reduction of a `Tabularizer`, which `reducer="mlp"`
 trains through the model. By default (`exact=None`, which resolves to
 `exact=False` where it can, as below), Shapley values and
 `"loco"` keep the pipeline's fitted steps and refit only the model at its
-end, on the steps' output, so nothing trains per feature set. A feature's
-columns there are dropped where each comes from one source column, as a
-scaler's or a principal component of one embedding does. A column that an
-adaptive reducer reads goes in as missing instead, in the context and the
-queries, since each of its columns mixes every input column: a column of
-items as missing items, a tabular column as `NaN`. The pipeline must then be
+end, on the steps' output, so nothing trains per feature set. A column of the
+steps' output is dropped when every source column it reads is absent: one
+source column for a scaler's column or a principal component of one
+embedding, and every column of the table for a principal component of the
+table. A source column opened into elements is absent when all its elements
+are. A column that an adaptive reducer reads goes in as missing instead, in
+the context and the queries, since each of its columns mixes every input
+column: a column of items as missing items, a tabular column as `NaN`. A
+reduced column stays while a source column it reads is present, even where
+the absent ones leave it the same in every row. The pipeline must then be
 fitted on `X_context`. This default holds where each step keeps every output
 column on one source column: a `Tabularizer` whose `remainder` is not a
 transformer, and scikit-learn's scalers and `OrdinalEncoder`. A step of your
@@ -487,11 +494,13 @@ methods take one backward pass from the pooled density, which gives each
 member's path its share: a feature's value is the sum over the members, and
 each member's barriers are reported under `<member>__<step>`. A member that
 stops at a barrier of its own, without `at`, contributes that stage's columns
-as features of their own, named `<member>__<column>`. A column of items whose
-members' encoders read the items differently, such as two networks of text
-with other tokenizers, is still one feature, but keeps an entry of
-`item_values` per member, `<member>__<column>`, since the members' elements
-would not line up; seeded copies of one pipeline share one entry.
+as features of their own, named `<member>__<column>`. A column of items is one
+feature whatever its members' encoders. Its `item_values` add up over the
+members into one entry where their elements line up: for seeded copies of one
+pipeline, and for encoders that read each number of an item at its place, as
+every image encoder reads the pixels of images of one size. Two networks of
+text with other tokenizers read other tokens, so the column keeps an entry
+per member, `<member>__<column>`.
 `pooling="quantile"` has no differentiable pass.
 
 The members of an ensemble may have different pipelines. A stage other than
@@ -595,7 +604,14 @@ largest importance, at most `max_expanded`. With `example=k` and
 its own image.
 For a gradient method, `patch=8` sums the
 attributions to each image's pixels (`Explanation.item_values`) into patches
-of 8 by 8 pixels as it draws, and draws a row per image column.
+of 8 by 8 pixels as it draws, and draws a row per image column. An encoder
+that reads only a window of each image, as {class}`lazy.image.Pretrained`
+crops the central square of an image that is not square, gives the pixels
+outside none of the attribution: `explanation.crops` records the rows and
+columns that it reads, and the captions of `plot_importance` and `plot_row`
+name them. A column behind an augmentation that moves its pixels, such as a
+crop or a turn, gets no window, nor does an entry of `item_values` kept per
+member of an ensemble.
 {meth}`~lazy.interp.Explanation.patches` gives those patches as an
 `Explanation` of their own, whose `importance()` and bootstrap interval
 apply to each patch. A removal
@@ -799,7 +815,8 @@ they read, at the stage `"the context"` and the level `"context row"`.
 
 `explanation.plot_density(i, model=model, X=X_test)`
 ({func}`lazy.plotting.plot_context_density`) draws explained row $i$'s
-predicted density with its true target as a dashed line, and below it a tick
+predicted density, on the grid that scored it (`explanation.grid`), with its
+true target as a dashed line, and below it a tick
 per context row at its target $y^{\mathrm{c}}_r$: in the upper lane the rows
 with $\psi_{ir} > 0$, which help its score, in the lower lane those with
 $\psi_{ir} < 0$. A tick's colour is $\psi_{ir}$ on a diverging map centred at

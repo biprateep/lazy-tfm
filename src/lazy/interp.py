@@ -417,6 +417,17 @@ class Explanation:
             on the items by its grid. ``None`` when no column is opened so;
             an explanation made by hand needs it to plot elements or
             patches.
+        crops: For each column of images whose pixels are attributed, in
+            ``item_values`` or as elements or patches, and whose encoder
+            reads only a window of them, such as a pretrained network's
+            central square: the (start, stop) of the rows and of the
+            columns of pixels that it reads, by the column's name, the
+            union over an ensemble's members. The pixels outside get no
+            attribution, which the plots say. A column behind an
+            augmentation that moves its pixels, such as a crop or a turn,
+            has none, nor has an entry of ``item_values`` kept per member,
+            ``<member>__<column>``. ``None`` when no column is cropped, and
+            for an explanation made by hand.
     """
 
     method: str
@@ -438,6 +449,7 @@ class Explanation:
     modalities: Mapping[str, str] | None = None
     y: _typing.FloatArray | None = None
     element_grids: Mapping[str, _granularity.ElementGrid] | None = None
+    crops: Mapping[str, _typing.Crop] | None = None
 
     @property
     def sum_error(self) -> _typing.FloatArray | None:
@@ -899,6 +911,10 @@ class ContextExplanation:
             :class:`~lazy.models.ensemble.LazyEnsembleModel`, its number of
             members; ``None`` for any other model, or for an explanation
             made by hand or pickled before it was kept.
+        grid: The grid on which the scores were computed, ``y_grid`` or
+            its default, on which :meth:`plot_density` draws the density;
+            ``None`` for an explanation made by hand or pickled before it
+            was kept.
     """
 
     method: str
@@ -911,6 +927,7 @@ class ContextExplanation:
     y: _typing.FloatArray | None = None
     modalities: Mapping[str, str] | None = None
     n_members: int | None = None
+    grid: grid_lib.Grid | None = None
 
     def as_explanation(self) -> Explanation:
         """The attributions as an :class:`Explanation` of context rows.
@@ -1249,11 +1266,13 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     mixes columns reads (the table of a Tabularizer, and every column
     under ``reducer="mlp"`` or a module), it goes in as missing, in the
     context and the rows: a column of items as missing items, a tabular
-    column as ``NaN``, which the table reads as its mean; every reduced
-    column stays. No
+    column as ``NaN``, which the table reads as its mean; a reduced
+    column is dropped only when every source column it reads is absent. No
     reducer trains, and the model is the one the caller fitted, so
     ``model`` must be fitted on ``X_context``. ``exact=True`` fits a clone
-    of the whole pipeline on the columns present.
+    of the whole pipeline on the columns present. With no feature present,
+    the model fits on a column of standard normal noise, drawn for each
+    row from ``random_state`` and the row's position alone.
 
     ``"shapley"`` fits the model once per coalition, ``2**p`` times when it
     is exact and at most ``n_permutations * (p - 1) + 2`` times when it is
@@ -1295,9 +1314,13 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     member's path its share, and a feature's attribution is the sum over
     the members. A member that stops at a barrier of its own, without
     ``at``, gives that stage's columns as features of its own,
-    ``<member>__<column>``. A column of items whose members' encoders read
-    the items differently, such as two networks of text, keeps an entry
-    of ``item_values`` per member, ``<member>__<column>``.
+    ``<member>__<column>``. A column of items has one entry of
+    ``item_values``, the members' attributions to each element summed,
+    where the members' elements are the same: those of seeded copies of
+    one pipeline, or the numbers of the items themselves, such as the
+    pixels of images of one size, which every image encoder reads at
+    their places. Where they differ, such as the tokens of two networks
+    of text, the column keeps an entry per member, ``<member>__<column>``.
 
     The context takes no gradient: its columns come from each step's
     ``transform``, and those of a ``Tabularizer`` from its encoders', with
@@ -1471,7 +1494,11 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         baseline=baseline,
     )
     explanation = _explain(run, groups, rng, random_state)
-    recorded: dict[str, Any] = {"modalities": _modalities_of(model), "y": y}
+    recorded: dict[str, Any] = {
+        "modalities": _modalities_of(model),
+        "y": y,
+        "crops": _crops_of(model, explanation),
+    }
     n_members = _n_members(model)
     if n_members is not None:
         recorded["n_members"] = n_members
@@ -1669,8 +1696,7 @@ def _explain(
     Args:
         run: The checked arguments.
         groups: ``groups`` of the run.
-        rng: The source of the run's permutations, shuffles and column of
-            noise.
+        rng: The source of the run's permutations and shuffles.
         random_state: The seed of a fresh source for the column level's
             run.
         top: Whether this is the requested level, which may need a
@@ -1733,7 +1759,11 @@ def _explain(
         )
     else:
         described, names, levels, origins, distribution_of = _removal(
-            prepared, *run.context, groups, rng, f"method={method!r}"
+            prepared,
+            *run.context,
+            groups,
+            random_state,
+            f"method={method!r}",
         )
 
         def attributions() -> _Attributions:
@@ -2009,6 +2039,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         y=y,
         modalities=modalities,
         n_members=n_members,
+        grid=grid,
     )
 
 
@@ -2214,13 +2245,13 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     # A run of "shapley" always has a context; the cast narrows its type.
     context = typing.cast(tuple[pd.DataFrame, _typing.FloatArray], run.context)
     rows = np.array([int(row)])
+    # The row alone, at its own index, which seeds its noise as explain's.
     _, names, levels, origins, distribution_of = _removal(
-        prepared,
+        dataclasses.replace(prepared, X=prepared.X.iloc[rows]),
         *context,
         groups,
-        np.random.default_rng(random_state),
+        random_state,
         "buildup",
-        rows,
     )
     # The last step and a ranking of the row's own share the whole
     # coalition's fit.
@@ -2240,17 +2271,11 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     if order_by is not None and explanation is None:
         # The ranking of explain(method="loco") with the same features.
         _warn_of_fits("loco", len(names), None)
-        ranked_of = (
-            of_row
-            if one_row
-            else _removal(
-                prepared,
-                *context,
-                groups,
-                np.random.default_rng(random_state),
-                "buildup",
-            )[-1]
-        )
+        ranked_of: _DistributionFunction = of_row
+        if not one_row:
+            *_, ranked_of = _removal(
+                prepared, *context, groups, random_state, "buildup"
+            )
         values, full = _loco(
             _value_function(
                 ranked_of, y[rows] if one_row else y, grid, attributed
@@ -2610,6 +2635,62 @@ def _modalities_of(model: Any) -> dict[str, str]:
             }
         found |= {str(column): one for column, one in modalities.items()}
     return found
+
+
+def _crops_of(
+    model: Any, explanation: Explanation
+) -> dict[str, _typing.Crop] | None:
+    """The window of each attributed column of images that its encoders read.
+
+    Args:
+        model: A model, as :func:`_item_encoders` takes it.
+        explanation: Its explanation, whose ``item_values`` and
+            ``element_grids`` give the shapes of the items.
+
+    Returns:
+        ``{column: crop}`` as :attr:`Explanation.crops` holds it; ``None``
+        for none.
+    """
+    shapes = {
+        source: grid[0]
+        for source, grid in (explanation.element_grids or {}).items()
+    }
+    for source, held in (explanation.item_values or {}).items():
+        shapes.setdefault(source, held.shape[2:])
+    if not shapes:
+        return None
+    # Each column's crop by each Tabularizer that reads it, in any member;
+    # the Tabularizers before an ensemble are listed for every member.
+    crops: dict[str, list[_typing.Crop | None]] = {}
+    seen: set[int] = set()
+    for _, tabs in _member_tabularizers(model):
+        for tab in tabs:
+            if id(tab) in seen:
+                continue
+            seen.add(id(tab))
+            named = [name for name in tab.columns if str(name) in shapes]
+            for name, (augmentations, encoder) in _reading.new_steps(
+                tab, named
+            ).items():
+                # An augmentation that moves the elements, or that does not
+                # say how a gradient passes it, moves the window.
+                moved = any(
+                    getattr(step, "gradient_kind", None)
+                    not in ("differentiable", "mask")
+                    for step in augmentations
+                )
+                crops.setdefault(str(name), []).append(
+                    None if moved else encoder._crop(shapes[str(name)])  # noqa: SLF001 - the encoders' contract.
+                )
+    found = {}
+    for column, each in crops.items():
+        windows = [crop for crop in each if crop is not None]
+        if len(windows) == len(each):
+            found[column] = (
+                (min(c[0][0] for c in windows), max(c[0][1] for c in windows)),
+                (min(c[1][0] for c in windows), max(c[1][1] for c in windows)),
+            )
+    return found or None
 
 
 def _label(encoder: Any) -> str:
@@ -3174,9 +3255,8 @@ def _removal(
     context: pd.DataFrame,
     context_targets: _typing.FloatArray,
     groups: Mapping[str, Sequence[str]] | None,
-    rng: np.random.Generator,
+    random_state: int,
     label: str,
-    rows: _typing.IntArray | None = None,
 ) -> tuple[
     list[_granularity.Described],
     tuple[str, ...],
@@ -3192,10 +3272,8 @@ def _removal(
             n_columns).
         context_targets: Its targets, shape (n_context,).
         groups: ``groups`` of :func:`explain`.
-        rng: The source of the column of noise.
+        random_state: The seed of the column of noise (:func:`_noise`).
         label: What the errors name, as ``"method='shapley'"``.
-        rows: The positions of the rows of ``X`` to predict, shape (m,);
-            ``None`` for every row.
 
     Returns:
         A tuple (described, names, levels, sources, distribution_of): the
@@ -3210,14 +3288,21 @@ def _removal(
     names, levels, feature_of, origins = _granularity.features(
         described, expansions, groups, at
     )
-    shared = (context, context_targets, X, prepared.named, feature_of, rng)
+    shared = (
+        context,
+        context_targets,
+        X,
+        prepared.named,
+        feature_of,
+        random_state,
+    )
     if prepared.exact is False:
         sources = [one.source for one in prepared.described]
         distribution_of = _frozen_distributions(
-            model, *shared, described, sources, label, rows
+            model, *shared, described, sources, label
         )
     else:
-        distribution_of = _refit_distributions(model, *shared, rows)
+        distribution_of = _refit_distributions(model, *shared)
     return described, names, levels, origins, distribution_of
 
 
@@ -3263,8 +3348,7 @@ def _refit_distributions(  # noqa: GS030 - scikit-learn's X, y.
     X: pd.DataFrame,
     named: bool,
     feature_of: _typing.IntArray,
-    rng: np.random.Generator,
-    rows: _typing.IntArray | None = None,
+    random_state: int,
 ) -> _DistributionFunction:
     """A distribution function that removes absent features and refits.
 
@@ -3282,18 +3366,12 @@ def _refit_distributions(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n, n_columns).
         named: Whether the caller named the columns; see :func:`_table`.
         feature_of: The index of each column's feature, shape (n_columns,).
-        rng: The source of the column of noise, drawn for every row of
-            ``X`` whatever ``rows``.
-        rows: The positions of the rows of ``X`` to predict, shape (m,);
-            ``None`` for every row.
+        random_state: The seed of the column of noise (:func:`_noise`).
 
     Returns:
         The distribution function.
     """
-    noise_context = _inputs.noise(rng, X_context.index)
-    noise_queries = _inputs.noise(rng, X.index)
-    if rows is not None:
-        X, noise_queries = X.iloc[rows], noise_queries.iloc[rows]
+    noise_context, noise_queries = _noise(random_state, X_context, X)
     is_categorical = _categorical_mask(model, X_context, named)
 
     def distribution_of(coalition: npt.NDArray[np.bool_]) -> Any:
@@ -3310,6 +3388,44 @@ def _refit_distributions(  # noqa: GS030 - scikit-learn's X, y.
         return _fit_predict(model, params, context, y_context, queries)
 
     return distribution_of
+
+
+def _noise(
+    random_state: int | np.random.Generator | None, *tables: pd.DataFrame
+) -> list[pd.DataFrame]:
+    """The column of noise that stands in for no column, of some tables.
+
+    The row of index ``i`` of the ``k``-th table gets the ``i``-th draw of
+    standard normal noise seeded from ``(random_state, k)``: its noise does
+    not depend on which other rows are asked, so that one row predicted
+    alone gets the noise it gets among all the rows, and the context's
+    noise does not repeat the rows'.
+
+    Args:
+        random_state: The seed; ``None`` or a generator, as numpy's
+            ``default_rng`` takes them, gives one draw that seeds the
+            noise of every table instead, fresh for ``None``.
+        *tables: Tables that came through :func:`_frame`, whose index
+            labels are their rows' positions, or rows of such a table, such
+            as the context and the rows.
+
+    Returns:
+        One column of noise per table, with its index.
+
+    Raises:
+        ValueError: If a table has no rows.
+    """
+    seed = random_state
+    if not isinstance(seed, numbers.Integral):
+        seed = int(np.random.default_rng(seed).integers(2**63))
+    found = []
+    for side, table in enumerate(tables):
+        if not len(table):
+            raise ValueError("a column of noise needs a table with rows")
+        rng = np.random.default_rng([int(seed), side])
+        drawn = _inputs.noise(rng, pd.RangeIndex(table.index.max() + 1))
+        found.append(drawn.loc[table.index])
+    return found
 
 
 def _categorical_mask(
@@ -3366,23 +3482,22 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
     X: pd.DataFrame,
     named: bool,
     feature_of: _typing.IntArray,
-    rng: np.random.Generator,
+    random_state: int,
     described: list[_granularity.Described],
     sources: list[str],
     label: str,
-    rows: _typing.IntArray | None = None,
 ) -> _DistributionFunction:
     """A distribution function that refits only the model after the steps.
 
     The pipeline's steps stay as fitted. For a coalition, a clone of its
     model is fitted on the context's table after them, and predicts the
-    rows' table. The columns of that table that come from one absent
-    source column are dropped. A column that a reduction which mixes
-    sources reads (:func:`lazy._granularity.mixed_sources`) goes in as
-    missing instead, in the context and the rows, and every reduced
-    column stays: a column of items as missing items, a tabular column
-    as ``NaN``. A left-out element takes its fill, as in
-    :func:`_refit_distributions`.
+    rows' table. A column of that table is dropped when every source
+    column it reads is absent (:func:`_output_sources`): a source column
+    is absent when all its columns at the stage are, its elements
+    included. A source column that a reduction which mixes sources reads
+    goes in as missing instead, in the context and the rows: a column of
+    items as missing items, a tabular column as ``NaN``. A left-out
+    element takes its fill, as in :func:`_refit_distributions`.
     A coalition that leaves the model no column gets one column of
     standard normal noise, and a clone's ``categorical_features`` is the
     mask of the columns kept. The steps run once per set of columns of
@@ -3398,13 +3513,10 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n, n_columns).
         named: Whether the caller named the columns; see :func:`_table`.
         feature_of: The index of each column's feature, shape (n_columns,).
-        rng: The source of the column of noise, drawn for every row of
-            ``X`` whatever ``rows``.
+        random_state: The seed of the column of noise (:func:`_noise`).
         described: Each column of ``X``, described.
         sources: The source columns, the columns of the pipeline's input.
         label: What the errors name, as ``"method='shapley'"``.
-        rows: The positions of the rows of ``X`` to predict, shape (m,);
-            ``None`` for every row.
 
     Returns:
         The distribution function.
@@ -3417,9 +3529,7 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
             model: ``X_context`` is then not its context. The whole
             coalition is fitted first, so this fails before other fits.
     """
-    noise = [_inputs.noise(rng, table.index) for table in (X_context, X)]
-    if rows is not None:
-        X, noise[1] = X.iloc[rows], noise[1].iloc[rows]
+    noise = _noise(random_state, X_context, X)
     steps, end = _paths._flattened(model)  # noqa: SLF001 - one reading of a pipeline's steps.
     fitted = [
         step
@@ -3428,13 +3538,11 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
     ]
     tables_of = _tables_after_steps(model, X_context, X, named)
     (context_full, queries_full), named_out = tables_of((), frozenset())
-    own = _output_sources(fitted, sources, context_full.shape[1])
-    mixed = _granularity.mixed_sources(fitted, sources)
+    reads, mixed = _output_sources(fitted, sources, context_full.shape[1])
     is_categorical = _categorical_mask(end, context_full, named_out)
     elements = np.array([one.kind == "elements" for one in described])
     stage_sources = np.array([one.source for one in described], dtype=object)
     is_mixed = np.isin(stage_sources, list(mixed))
-    varies_full = _varies(context_full)
 
     # Every clone takes the fitted model's seed, so that the whole
     # coalition predicts as it does and a coalition's value holds no other
@@ -3450,12 +3558,9 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
         (context, queries), _ = tables_of(
             dropped, frozenset(X.columns[gone & is_mixed])
         )
-        keep = ~np.isin(own, list(set(stage_sources[gone]) - mixed))
-        # A column that varies over the full context but that the absent
-        # sources left constant, such as a component of the table when no
-        # tabular column is present, says nothing; with none left, the
-        # coalition is the empty one.
-        keep &= ~(varies_full & ~_varies(context))
+        present = set(stage_sources[~absent])
+        # With no column left, the coalition is the empty one.
+        keep = np.array([not one.isdisjoint(present) for one in reads])
         if keep.any():
             context, queries = context.loc[:, keep], queries.loc[:, keep]
             marked = None if is_categorical is None else is_categorical[keep]
@@ -3544,8 +3649,8 @@ def _tables_after_steps(
 
 def _output_sources(
     fitted: list[Any], sources: list[str], n_out: int
-) -> npt.NDArray[np.object_]:
-    """The source column of each column that a pipeline's steps give.
+) -> tuple[list[frozenset[str]], set[str]]:
+    """The source columns that each column of a pipeline's steps reads.
 
     Args:
         fitted: The pipeline's fitted steps.
@@ -3553,8 +3658,10 @@ def _output_sources(
         n_out: The number of columns of the steps' output.
 
     Returns:
-        Each output column's source column, or ``None`` for a column of a
-        reduction that mixes sources, shape (n_out,).
+        A tuple (reads, mixed): the source columns that each output column
+        reads, its own source, or every source that a reduction which
+        mixes sources reads, length n_out; and the sources that such
+        reductions read.
 
     Raises:
         ValueError: If the steps' output columns cannot all be described,
@@ -3569,10 +3676,16 @@ def _output_sources(
             " pipeline's steps give, and a step's output columns have no"
             " names; pass exact=True to refit the whole pipeline"
         )
+    known = set(sources)
+    # A mixed column reads some source columns, and nothing else.
     stray = [
         one.name
         for one in out
-        if one.kind != "mixed" and one.source not in sources
+        if (
+            one.source not in known
+            if one.reads is None
+            else not one.reads or not one.reads <= known
+        )
     ]
     if stray:
         raise ValueError(
@@ -3580,10 +3693,9 @@ def _output_sources(
             " step mixes source columns in them; pass exact=True to refit"
             " the whole pipeline"
         )
-    return np.array(
-        [None if one.kind == "mixed" else one.source for one in out],
-        dtype=object,
-    )
+    reads = [one.reads or frozenset({one.source}) for one in out]
+    mixed = set().union(*(one.reads for one in out if one.reads is not None))
+    return reads, mixed
 
 
 def _through_steps(
@@ -3619,31 +3731,6 @@ def _through_steps(
         for frame in frames
     ]
     return [table for table, _ in tables], tables[0][1]
-
-
-def _varies(table: pd.DataFrame) -> npt.NDArray[np.bool_]:
-    """Which columns of a table vary over its rows.
-
-    Args:
-        table: A table, shape (n_rows, n_columns).
-
-    Returns:
-        For each column, whether its numbers spread by more than 1e-9 of
-        their size, or than 1e-9 below a size of 1: rounding leaves a
-        constant column a spread of about 1e-16 of its size. A column with
-        no numbers, such as categories or the missing values an absent
-        item gives, or with numbers and missing values both, counts as
-        varying, since the model reads it as such, shape (n_columns,).
-    """
-    numeric = table.apply(pd.to_numeric, errors="coerce")
-    spread = numeric.std().to_numpy()
-    size = numeric.abs().max().to_numpy()
-    missing = numeric.isna()
-    return (
-        (spread > 1e-9 * np.fmax(size, 1.0))
-        | missing.all().to_numpy()
-        | missing.any().to_numpy()
-    )
 
 
 def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.

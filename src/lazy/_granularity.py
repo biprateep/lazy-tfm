@@ -47,6 +47,7 @@ from sklearn import preprocessing
 from sklearn.utils import validation
 
 from lazy import _typing
+from lazy.encoders import _reading
 from lazy.encoders import tabularizer as tabularizer_lib
 
 __all__ = [
@@ -66,7 +67,6 @@ __all__ = [
     "features",
     "inside_tabularizer",
     "item_shape",
-    "mixed_sources",
     "structure",
     "summed",
 ]
@@ -111,12 +111,15 @@ class Described:
         grid: For an element or a patch, how its source's items open into
             features (:data:`ElementGrid`), one tuple shared by them all;
             ``None`` for any other kind.
+        reads: For a ``"mixed"`` column, the source columns it reads;
+            ``None`` for any other kind, which reads ``source`` alone.
     """
 
     name: str
     source: str
     kind: str
     grid: ElementGrid | None = None
+    reads: frozenset[str] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -257,50 +260,6 @@ def keeps_sources(step: Any) -> bool:
     return isinstance(step, _PER_COLUMN)
 
 
-def mixed_sources(steps: Sequence[Any], columns: Sequence[str]) -> set[str]:
-    """The source columns that a reduction which mixes columns reads.
-
-    Args:
-        steps: The fitted steps of a pipeline, in order.
-        columns: The names of the input's columns.
-
-    Returns:
-        The sources of the input columns that each ``Tabularizer`` mixes:
-        its columns of items, if its reduced columns mix them
-        (``mixes_columns``); and the columns of its table, if that mixes
-        them too or a reduced column of the table is kept.
-    """
-    mixed: set[str] = set()
-    for index, step in enumerate(steps):
-        if not isinstance(step, tabularizer_lib.Tabularizer):
-            continue
-        table = ("table", None) in step.sources_
-        if not (step.mixes_columns or table):
-            continue
-        described = describe(steps[:index], columns)
-        own = [
-            str(name)
-            for name in getattr(
-                step, "feature_names_in_", range(step.n_features_in_)
-            )
-        ]
-        # The step's input columns by position, as the sources name them
-        # where the steps before it are known.
-        named = (
-            own
-            if described is None or len(described) != len(own)
-            else [one.source for one in described]
-        )
-        source_of = dict(zip(own, named, strict=True))
-        items = [str(column) for column in step.encoders_]
-        read = items if step.mixes_columns else []
-        if not (isinstance(step.remainder_, str) and step.remainder_ == "drop"):
-            known = set(items)
-            read = read + [name for name in own if name not in known]
-        mixed.update(source_of.get(column, column) for column in read)
-    return mixed
-
-
 def described_as(
     described: list[Described] | None, stage: Sequence[Hashable]
 ) -> list[Described]:
@@ -358,8 +317,10 @@ def _through_tabularizer(
     from an adaptive reducer, whose network reads every input column,
     ``"mixed"``. A reduced column of the table mixes its columns,
     ``"mixed"`` under the source ``"table"``. A module's columns mix every
-    column, under the source ``"embedding"``. A column of the table that
-    passes unchanged is its input column, or a column of its own.
+    column, under the source ``"embedding"``. A mixed column records the
+    sources it reads: the table's, or every input column's. A column of
+    the table that passes unchanged is its input column, or a column of
+    its own.
 
     Args:
         tab: The fitted Tabularizer.
@@ -370,19 +331,49 @@ def _through_tabularizer(
         One description per output column.
     """
     by_name = _sources(described)
+    own = [
+        str(name)
+        for name in getattr(tab, "feature_names_in_", range(tab.n_features_in_))
+    ]
+    # The input columns by position, as the descriptions name them where
+    # the steps before are known: by position, since an input without
+    # column names leaves the Tabularizer only placeholders.
+    inputs = (
+        described
+        if described is not None and len(described) == len(own)
+        else [Described(name, name, "column") for name in own]
+    )
+    items = _reading.item_positions(tab)
+    table = (
+        []
+        if isinstance(tab.remainder_, str) and tab.remainder_ == "drop"
+        else [k for k in range(len(own)) if k not in items]
+    )
+
+    def read(positions: list[int]) -> frozenset[str]:
+        """The sources that the input columns at some positions read."""
+        found: set[str] = set()
+        for k in positions:
+            found |= inputs[k].reads or {inputs[k].source}
+        return frozenset(found)
+
+    every, tabular = read(items + table), read(table)
     kind = "mixed" if tab.mixes_columns else "components"
     found = []
     for name, (of, column) in zip(names, tab.sources_, strict=True):
         if column is None:
             source = "embedding" if of is None else "table"
-            found.append(Described(name, source, "mixed"))
+            reads = every if of is None or tab.mixes_columns else tabular
+            found.append(Described(name, source, "mixed", reads=reads))
             continue
         known = by_name.get(str(column))
+        mixed = of == "items" and tab.mixes_columns
         found.append(
             Described(
                 name,
                 known.source if known else str(column),
                 kind if of == "items" else "column",
+                reads=every if mixed else None,
             )
         )
     return found

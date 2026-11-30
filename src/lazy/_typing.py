@@ -20,3 +20,6 @@ IntArray: TypeAlias = npt.NDArray[np.intp]
 """A NumPy array of platform integers, such as bin indices."""
 BoolArray: TypeAlias = npt.NDArray[np.bool_]
 """A NumPy array of booleans, such as a selection mask."""
+Crop: TypeAlias = tuple[tuple[int, int], tuple[int, int]]
+"""The rows and the columns of an image that an encoder reads, each a
+(start, stop) of pixels, as ``range(start, stop)`` counts them."""

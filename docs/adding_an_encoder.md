@@ -178,7 +178,12 @@ things.
    item through a function of all its values, as `lazy.image.Pretrained`
    stretches an image that is not 8-bit, returns `False` from
    `_keeps_values(item)` for such an item: behind augmentations, whose
-   forwards run on the arrays, its column is then a barrier.
+   forwards run on the arrays, its column is then a barrier. Unless it sets
+   `element_ndim` or `pads_items`, each number of its `_array` must sit at
+   the place of the item's own element, as an image's pixels do: through an
+   ensemble, the attributions of members whose encoders differ but stack
+   the items to one shape are then added element by element into one entry
+   of `Explanation.item_values`.
 3. It implements `forward(items)`: the embeddings of the stacked array as a
    torch tensor, on the autograd graph. It must give what `transform` gives for
    the same items, to float rounding, with the type and on the device of
@@ -197,7 +202,12 @@ them. An attribution measures each element against a baseline, by default
 the mean of the context's items. An encoder that knows the item of no content
 implements `_baseline(X, stacked)`: the baselines of stacked items, of their
 shape, as `lazy.text.Pretrained` puts the padding token in place of each of a
-text's own tokens.
+text's own tokens. An encoder that reads only a window of each item
+implements `_crop(shape)`: for items of that shape, the (start, stop) of the
+rows and of the columns that it reads, or `None` for the whole item, the
+default. `lazy.image.Pretrained` gives the pixels that its central crop
+weighs; `explain` records the window in `Explanation.crops`, and the plots
+say that the pixels outside get no attribution.
 
 An encoder that cannot have a forward, such as one of the characters of a
 text, may say why in `barrier_reason`. A subclass that changes the embedding

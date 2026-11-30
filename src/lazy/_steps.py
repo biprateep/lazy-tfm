@@ -99,8 +99,12 @@ class Leaf:
             element, such as a token's embedding; 0 when each number is
             one.
         source: What sets the elements of an item, such as its encoder's
-            class and parameters; leaves of one name add up element by
-            element only if their sources and shapes agree.
+            class and parameters. Leaves of one name and shape add up
+            element by element where their sources agree, or where neither
+            reads an element as a vector (``element_ndim``) nor pads its
+            items (``padded``): each number of such a leaf is then the
+            item's own element at its place, as the encoders' contract
+            asks, such as an image's pixel.
         sources: The source column of the model's input that each name
             comes from (:mod:`lazy._granularity`); ``None`` when each
             name is its own.
