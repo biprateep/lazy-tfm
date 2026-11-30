@@ -1093,6 +1093,52 @@ def test_a_gradient_reaches_each_pixel_of_an_image_through_its_network(
     )
 
 
+def test_an_explanation_records_the_pixels_a_networks_crop_reads(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("torch")
+    generator = np.random.default_rng(7)
+    images = generator.integers(0, 256, (20, 24, 16, 3), dtype=np.uint8)
+    X = pd.DataFrame({"cutout": list(images)})
+    y = images.mean(axis=(1, 2, 3)) / 255
+    backend = backend_fakes.install("tabpfn", monkeypatch)(
+        n_estimators=2,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    )
+    # After the backend's, whose download the encoders' replaces.
+    fake_encoders.install(monkeypatch, tmp_path)
+    tab = lazy.Tabularizer(
+        {"cutout": _encoder("image:dinov2-with-registers-small")},
+        n_columns=4,
+        remainder="drop",
+    )
+    model = lazy.make_pipeline(tab, backend).fit(X[:16], y[:16])
+    explanation = lazy.interp.explain(
+        model, X[16:], y[16:], X[:16], y[:16], method="gradient"
+    )
+    # The central square of a tall image: rows 3 to 20 reach the network.
+    assert explanation.crops == {"cutout": ((3, 21), (0, 16))}
+    rows = np.abs(explanation.item_values["cutout"]).sum(axis=(0, 1, 3, 4))
+    assert (rows[:3] == 0).all() and (rows[21:] == 0).all()
+    assert (rows[3:21] > 0).all()
+    # A mask leaves each pixel at its place, and the window with it; a
+    # turn moves the pixels, and no window is recorded.
+    encoder = tab.columns["cutout"]
+    for augmentation, crops in (
+        (lazy.augment.Mask(), explanation.crops),
+        (lazy.augment.Dihedral(), None),
+    ):
+        tab.set_params(columns={"cutout": [augmentation, encoder]})
+        model.fit(X[:16], y[:16])
+        behind = lazy.interp.explain(
+            model, X[16:], y[16:], X[:16], y[:16], method="gradient"
+        )
+        assert behind.crops == crops
+
+
 def _forward_cases():
     """The networks with a forward, each with the items to check it on."""
     cases = []

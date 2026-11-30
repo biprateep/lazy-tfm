@@ -12,7 +12,7 @@ fitted Tabularizer. None of this is public API.
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 import itertools
 from typing import Any
 
@@ -32,7 +32,9 @@ __all__ = [
     "embed",
     "fit_embed",
     "fitted_reading",
+    "item_positions",
     "new_encoders",
+    "new_steps",
     "reading",
 ]
 
@@ -406,6 +408,19 @@ def fitted_reading(
     return copied
 
 
+def item_positions(tab: tabularizer.Tabularizer) -> list[int]:
+    """The input position of each column of items of a fitted Tabularizer.
+
+    Args:
+        tab: A fitted Tabularizer.
+
+    Returns:
+        Each column of items' position in the table it was fitted on, in
+        the order of ``encoders_``.
+    """
+    return list(tab._positions)  # noqa: SLF001 - the Tabularizer's own record.
+
+
 def new_encoders(
     tab: tabularizer.Tabularizer,
 ) -> dict[Hashable, _base.BaseEncoder]:
@@ -423,8 +438,34 @@ def new_encoders(
         ValueError: As the Tabularizer's fit raises it.
     """
     return {
-        column: tabularizer._steps_of(column, spec, None, 0)[1]  # noqa: SLF001 - the Tabularizer's reading of a spec.
+        column: encoder
+        for column, (_, encoder) in new_steps(tab, tab.columns).items()
+    }
+
+
+def new_steps(
+    tab: tabularizer.Tabularizer, columns: Iterable[Hashable]
+) -> dict[Hashable, tuple[list[Any], _base.BaseEncoder]]:
+    """New, unfitted augmentations and encoder of some columns of items.
+
+    Args:
+        tab: A Tabularizer, fitted or not.
+        columns: Names of its ``columns``; others are skipped.
+
+    Returns:
+        ``{column: (augmentations, encoder)}``, in the order of
+        ``columns`` of the Tabularizer.
+
+    Raises:
+        TypeError: As the Tabularizer's fit raises it.
+        UnknownNameError: As the Tabularizer's fit raises it.
+        ValueError: As the Tabularizer's fit raises it.
+    """
+    wanted = set(columns)
+    return {
+        column: tabularizer._steps_of(column, spec, None, 0)  # noqa: SLF001 - the Tabularizer's reading of a spec.
         for column, spec in tab.columns.items()
+        if column in wanted
     }
 
 

@@ -266,6 +266,24 @@ class BaseEncoder(
         del item  # Unused: by default, the array holds the item's values.
         return True
 
+    def _crop(self, shape: tuple[int, ...]) -> _typing.Crop | None:
+        """The part of an item's array that the encoder reads, if not all.
+
+        An encoder that reads only a window of each item, such as the
+        central square that a network of images crops, gives it, so that
+        a plot can say which elements get no attribution.
+
+        Args:
+            shape: The shape of the items' arrays (:meth:`_array`).
+
+        Returns:
+            The (start, stop) of each of the first two axes that the
+            encoder reads, the rows and columns of an image; ``None``, by
+            default, when it reads every element.
+        """
+        del shape  # Unused: by default, the encoder reads the whole item.
+        return None
+
     def _baseline(  # noqa: GS030 - scikit-learn's X.
         self, X: Any, stacked: _typing.FloatArray
     ) -> _typing.FloatArray | None:

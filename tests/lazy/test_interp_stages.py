@@ -775,6 +775,33 @@ def test_a_mixing_reducer_finds_its_sources_without_column_names(
     assert (np.abs(explanation.values) > 0).any(axis=(0, 1)).all()
 
 
+def test_a_frozen_fit_keeps_the_columns_of_a_source_still_present(
+    backend, images, monkeypatch
+):
+    # Pixels(size=2) averages each 2 by 2 patch into a column. Without a
+    # patch, its pixels take their mean, so its column is the same in
+    # every row; but the image is still present, so the column stays.
+    X_context, y_context, X, y = images
+    model = _tabularized(backend, n_columns=None).fit(X_context, y_context)
+    widths = []
+    fit = type(model[-1]).fit
+
+    def counted(self, X, *args, **kwargs):
+        """The fake's fit, counting the columns that it is given."""
+        widths.append(np.shape(X)[1])
+        return fit(self, X, *args, **kwargs)
+
+    monkeypatch.setattr(type(model[-1]), "fit", counted)
+    explanation = _explain(
+        model, images, method="loco", expand={"cutout": ("elements", 2)}
+    )
+    assert explanation.exact is False
+    assert len(explanation.feature_names) == 5
+    # Of the run of the patches and the number, before the column level's:
+    # every coalition but the one without the number has every column.
+    assert sorted(widths[:6]) == [4, *[5] * 5]
+
+
 def _builds_up_from_shapleys_ends(model, data, **options):
     """A row's build-up, checked against the ends of its Shapley values."""
     X_context, y_context, X, y = data

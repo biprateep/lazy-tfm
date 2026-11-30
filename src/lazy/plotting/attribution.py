@@ -464,7 +464,7 @@ def plot_importance(
     # A colour bar would take space from axes that the caller laid out.
     if coloured and created:
         _rank_bar(axes)
-    shapes, cropped = _draw_rows(
+    shapes, images = _draw_rows(
         explanation,
         opened,
         rows,
@@ -488,7 +488,12 @@ def plot_importance(
         frame.attrs, what, hidden, any(logs), kind, coloured, ticked
     )
     caption += _rows_caption(
-        shapes, signed, uncertainty is not None, example, cropped, kind
+        shapes,
+        signed,
+        uncertainty is not None,
+        example,
+        _figures.crop_caption(explanation.crops, images),
+        kind,
     )
     if highlight is not None:
         caption += _highlight_caption(highlight, kind, what, shapes)
@@ -590,7 +595,7 @@ def _draw_rows(
     kind: str,
     highlight: int | None,
     grey: bool,
-) -> tuple[list[str], bool]:
+) -> tuple[list[str], list[str]]:
     """Draws each opened column's features, a row a column.
 
     Args:
@@ -609,26 +614,27 @@ def _draw_rows(
             the dots of features with no single value.
 
     Returns:
-        A tuple (shapes, cropped): what each row draws, ``"image"``,
+        A tuple (shapes, images): what each row draws, ``"image"``,
         ``"series"``, ``"embedding"`` or ``"component"``, from the top;
-        and whether a heat map has a border of no attribution, as
-        :func:`_figures.heat` returns it.
+        and the source column of each row drawn as heat maps.
 
     Raises:
         ValueError: If ``example`` is not a row of ``items``, or its item
             does not fit the pixels.
     """
     if not opened:
-        return [], False
+        return [], []
     frame = explanation.importance([one.name for one in chosen], signed=signed)
     shapes = []
-    cropped = False
+    images = []
     for opening in opened:
         source, level, shape = opening.source, opening.level, opening.shape
         index = opening.positions
         mine = frame.iloc[index]
         bounds = typing.cast(npt.NDArray[np.intp], opening.bounds)
         shapes.append(shape)
+        if shape == "image":
+            images.append(source)
         unit = "pixel" if shape == "image" and level == "element" else None
         # One order of an embedding's dimensions, or a reduction's
         # components, for every panel, by the first metric, as the top row
@@ -648,9 +654,7 @@ def _draw_rows(
                         )
                     # By position, as the explained rows are numbered.
                     item = np.asarray(list(items[source])[example])
-                cropped |= _figures.heat(
-                    axis, bounds, values, source, signed, item
-                )
+                _figures.heat(axis, bounds, values, source, signed, item)
             elif shape == "series":
                 own = None
                 if highlight is not None:
@@ -682,7 +686,7 @@ def _draw_rows(
                 by = unit or _UNITS.get(level, level)
                 label = f"{source}{row}\nby {by}"
             axis.set_ylabel(label, color=_interp_style.INK, fontsize="small")
-    return shapes, cropped
+    return shapes, images
 
 
 def _series(
@@ -1535,7 +1539,7 @@ def _rows_caption(
     signed: bool,
     uncertain: bool,
     example: int | None,
-    cropped: bool,
+    cropped: str,
     kind: str,
 ) -> str:
     """What the rows below the top row draw, a sentence a kind of row.
@@ -1545,7 +1549,8 @@ def _rows_caption(
         signed: Whether the importances are signed.
         uncertain: Whether the top row has error bars.
         example: ``example`` of :func:`plot_importance`.
-        cropped: Whether a heat map has a border of no attribution.
+        cropped: The sentences on the heat maps' crops, as
+            :func:`_figures.crop_caption` gives them.
         kind: ``kind`` of :func:`plot_importance`.
 
     Returns:
@@ -1586,11 +1591,7 @@ def _rows_caption(
     }
     caption = " Lower rows: one expanded column each, over the same rows."
     caption += "".join(sentences[one] for one in dict.fromkeys(shapes))
-    if cropped:
-        caption += (
-            " A border of pixels gets no attribution, as the pixels"
-            " outside a network's crop do."
-        )
+    caption += cropped
     if uncertain:
         caption += " Error bars apply to the top row only."
     return caption
@@ -2164,7 +2165,9 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     """Draws one explained row's density over the context rows' targets.
 
     The top panel draws the row's predicted density, from
-    ``model.predict_distribution``, on the model's grid, with its true
+    ``model.predict_distribution``, on the grid on which the explanation
+    scored it (its ``grid``), or, for an explanation that keeps none, on
+    the model's grid, with its true
     target as a dashed line. Its x axis is trimmed to where the density
     exceeds a thousandth of its peak, the true target and the context
     targets drawn kept in view. Below, each context row is a tick at its
@@ -2224,9 +2227,11 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         else np.asarray(X)[row : row + 1]
     )
     truth = float(explanation.y[row])
-    grid = interp._grid(  # noqa: SLF001 - the model's own grid.
-        None, model, explanation.y_context, explanation.y
-    )
+    grid = explanation.grid
+    if grid is None:
+        grid = interp._grid(  # noqa: SLF001 - the model's own grid.
+            None, model, explanation.y_context, explanation.y
+        )
     density = model.predict_distribution(query).on_grid(grid)[0]
     influence = explanation.values[position, row]
     drawn = np.flatnonzero(influence != 0)

@@ -447,13 +447,9 @@ def test_plot_draws_a_panel_a_metric_in_one_order(names, signed, uncertainty):
     assert ("bootstrap interval" in drawn.caption) is bool(uncertainty)
 
 
-@pytest.mark.parametrize("cropped", [True, False])
-def test_the_plot_names_an_ensemble_and_a_heat_maps_border_left_out(cropped):
-    # The pixels of the first row and column, as outside a crop, get none.
-    values = np.random.default_rng(0).normal(size=(1, 5, 3, 3))
-    if cropped:
-        values[:, :, 0] = values[:, :, :, 0] = 0.0
-    values = values.reshape(1, 5, 9)
+@pytest.mark.parametrize("crops", [{"img": ((1, 3), (0, 2))}, None])
+def test_the_plot_names_an_ensemble_and_the_pixels_its_encoder_crops(crops):
+    values = np.random.default_rng(0).normal(size=(1, 5, 9))
     metrics = interp._check_metric("crps")
     columns = interp.Explanation(
         "gradient",
@@ -474,6 +470,7 @@ def test_the_plot_names_an_ensemble_and_a_heat_maps_border_left_out(cropped):
         columns=columns,
         n_members=2,
         element_grids={"img": ((3, 3), None)},
+        crops=crops,
     )
     with pytest.raises(ValueError, match="element_grids must give"):
         dataclasses.replace(explanation, element_grids=None).plot()
@@ -482,9 +479,11 @@ def test_the_plot_names_an_ensemble_and_a_heat_maps_border_left_out(cropped):
     assert drawn.figure.get_suptitle().endswith(
         "at the input, by column and element (ensemble of 2): mean attribution"
     )
-    assert ("A border of pixels gets no attribution" in drawn.caption) is (
-        cropped
+    sentence = (
+        "The encoder of img reads its rows 1 to 2 and columns 0 to 1,"
+        " counted from 0: the pixels outside get no attribution."
     )
+    assert (sentence in drawn.caption) is (crops is not None)
 
 
 def test_plot_takes_the_order_and_the_most_features_to_draw():
@@ -2426,6 +2425,49 @@ def test_the_density_plot_puts_a_tick_per_context_row_in_its_lane(data, model):
         dataclasses.replace(explanation, y_context=None).plot_density(
             0, model=model, X=X
         )
+
+
+def test_the_density_plot_draws_on_the_grid_that_scored_the_rows(data, model):
+    X_context, y_context, X, y = data
+    X_context, y_context, X, y = X_context[:30], y_context[:30], X[:4], y[:4]
+    model.fit(X_context, y_context)
+    grid = lazy.base.default_grid(-20.0, 20.0)
+    explanation = interp.explain_context(
+        model, X, y, X_context, y_context, method="loo", y_grid=grid
+    )
+    assert explanation.grid is grid
+    drawn = explanation.plot_density(1, model=model, X=X)
+    plt.close(drawn.figure)
+    # The first line drawn is the density.
+    density = drawn.axes[0].lines[0]
+    np.testing.assert_array_equal(density.get_xdata(), grid.centers)
+
+
+@pytest.mark.parametrize(
+    "random_state", [None, np.random.default_rng(3)], ids=["none", "generator"]
+)
+def test_removal_and_buildup_take_a_seed_that_is_none_or_a_generator(
+    data, model, random_state
+):
+    X_context, y_context, X, y = data
+    arguments = (model, X[:4], y[:4], X_context, y_context)
+    explanation = interp.explain(
+        *arguments, method="shapley", random_state=random_state
+    )
+    assert np.isfinite(explanation.base_values).all()
+    built = interp.buildup(*arguments, row=1, random_state=random_state)
+    assert np.isfinite(built.scores).all()
+
+
+def test_a_rows_noise_is_the_same_whichever_other_rows_are_asked(data):
+    X_context, _, X, _ = data
+    context, rows = (interp._frame(frame)[0] for frame in (X_context, X))
+    every = interp._noise(7, context, rows)
+    some = interp._noise(7, context, rows.iloc[[5, 3]])
+    pd.testing.assert_frame_equal(some[0], every[0])
+    pd.testing.assert_frame_equal(some[1], every[1].iloc[[5, 3]])
+    # The context's noise is drawn apart from the rows'.
+    assert not np.isin(every[1]["noise"], every[0]["noise"]).any()
 
 
 def test_the_density_plot_keeps_the_60_most_influential_rows_by_default(

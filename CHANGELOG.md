@@ -21,7 +21,10 @@ change the API.
   the mean has no direction. `Explanation.metrics` records each metric's
   name, units and whether it has a direction, and `table`, `importance`
   and `plot` take a metric's name. Shapley values and `"loco"` remove a
-  feature by refitting the model without its column. With
+  feature by refitting the model without its column; with no feature at
+  all, the model fits on a column of standard normal noise, whose value
+  in each row is drawn from `random_state` and the row's position alone.
+  With
   `method="auto"`, the default, it leaves one feature out (`"loco"`,
   `p + 1` fits) when a context is given, and permutes without one;
   Shapley values, and the options and error bars that only they have,
@@ -82,8 +85,12 @@ change the API.
   encoders' with their cache, since the context takes no gradient; only
   the explained rows' items are stacked, so a column of items in
   `item_values` is padded to the longest of the explained rows. Through an
-  ensemble whose members' encoders read a column of items differently,
-  the column keeps an entry of `item_values` per member,
+  ensemble, the members' attributions to a column of items add up into
+  one entry of `item_values` where their elements are the same: those of
+  seeded copies of one pipeline, or the numbers of the items themselves,
+  such as the pixels of images of one size, which every image encoder
+  reads at their places. Where they differ, such as the tokens of two
+  networks of text, the column keeps an entry per member,
   `<member>__<column>`.
 - A `forward` on the classical encoders of images and time series
   (`lazy.image.Pixels`, `lazy.image.Statistics`, `lazy.time.Statistics` and
@@ -183,9 +190,10 @@ change the API.
   end on their output, once per coalition: an absent feature's columns
   there are dropped, and a column that an adaptive reducer
   (`reducer="mlp"` or a module) reads goes in as missing, as missing items
-  or a tabular column of `NaN`, so no reducer trains. A column that varies
-  over the context, but that a coalition's absent features leave
-  constant, is left out of that coalition's fit. Each refit takes the
+  or a tabular column of `NaN`, so no reducer trains. A column of the
+  steps' output is left out of a coalition's fit when every source column
+  that it reads is absent: a reduced column that mixes sources stays
+  while one of them is present. Each refit takes the
   fitted model's seed. The pipeline must be fitted on `X_context`. This
   default holds where every step keeps each output column on one source
   column: a `Tabularizer` whose `remainder` is not a transformer
@@ -260,10 +268,13 @@ change the API.
   aspect, bars along a series, or ranked bars of the components or
   dimensions of largest importance, at most `max_expanded`. With
   `example=`, a heat map draws that row's attributions over its own image
-  from `items=`. `ImportancePlot.rows` holds the rows' axes. When a heat
-  map has a first or last row or column of exactly zero attribution, as
-  the pixels outside a pretrained encoder's crop have, its caption says
-  that they get none. `patch=`, for a gradient method, sums the
+  from `items=`. `ImportancePlot.rows` holds the rows' axes. Where an
+  image's encoder reads only a window of its pixels, as
+  `lazy.image.Pretrained` crops the central square at
+  `framing="crop"`, `explain` records the rows and columns it reads in
+  `Explanation.crops`, and the captions of `plot_importance` and
+  `plot_row` name them: the pixels outside get no attribution.
+  `patch=`, for a gradient method, sums the
   attributions to an image's pixels in `Explanation.item_values` into
   patches as it draws (`Explanation.patches`), a heat map row per image
   column. A removal method
@@ -323,8 +334,9 @@ change the API.
   out leaves every column. An unfitted pipeline refits whole, as
   `exact=True` does. `ContextExplanation` records `exact`, `y_context`,
   `y`, `n_members` (the number of members of an ensemble, which the three
-  context plots name in their titles) and `modalities` (the modality of
-  each column of items that the model's encoders read).
+  context plots name in their titles), `modalities` (the modality of
+  each column of items that the model's encoders read) and `grid`, the
+  grid on which it scored the rows.
 - `ContextExplanation.top(sign=...)`: `"absolute"`, the default, ranks the
   context rows by absolute attribution, `"positive"` ranks only those of
   positive attribution, from the largest, and `"negative"` only those of
@@ -341,7 +353,9 @@ change the API.
   `ContextExplanation.plot_density`): one explained row's predicted density
   and its true target, over two lanes of ticks at the targets of the context
   rows that help and hurt it, coloured and sized by influence, the 60 of
-  largest influence by default (`max_context=None` for all).
+  largest influence by default (`max_context=None` for all). It draws the
+  density on the explanation's `grid`, or on the model's grid for a
+  `ContextExplanation` that keeps none.
 - `lazy.plotting.plot_neighbors` (and `ContextExplanation.plot_neighbors`)
   draws through `plot_rows` an explained row and the context rows that
   most help and hurt its score, with their targets and influence; its

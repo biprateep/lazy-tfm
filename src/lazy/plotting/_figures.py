@@ -12,7 +12,7 @@ bars and the heat maps of images. Their colours and fonts are those of
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import math
 import numbers
 import os
@@ -32,6 +32,7 @@ import pandas as pd
 from PIL import Image
 
 from lazy import _granularity
+from lazy import _typing
 from lazy import image as image_lib
 from lazy import interp
 from lazy.plotting import _interp_style
@@ -656,7 +657,7 @@ def heat(
     source: str,
     signed: bool,
     item: npt.NDArray[typing.Any] | None,
-) -> bool:
+) -> None:
     """Draws the importances of an image's elements, or patches, as a map.
 
     The axes after the first two are summed, such as an image's channels.
@@ -671,11 +672,6 @@ def heat(
         signed: Whether the importances are signed.
         item: The item to draw under the map, or ``None``.
 
-    Returns:
-        Whether the map, not all zero, has a first or last row or column
-        of exactly zero: pixels that, as outside a pretrained encoder's
-        crop, never reach the network.
-
     Raises:
         ValueError: If ``item`` does not fit the pixels.
     """
@@ -687,7 +683,7 @@ def heat(
         (r0, r1), (c0, c1) = one[:2]
         grid[starts[0].index(r0), starts[1].index(c0)] += value
         pixels[r0:r1, c0:c1] += value
-    return heat_map(ax, grid, pixels, source, signed, item)
+    heat_map(ax, grid, pixels, source, signed, item)
 
 
 def heat_map(
@@ -697,7 +693,7 @@ def heat_map(
     source: str,
     signed: bool,
     item: npt.NDArray[typing.Any] | None,
-) -> bool:
+) -> None:
     """Draws a map of an image's patches, with its colour bar under it.
 
     Args:
@@ -709,10 +705,6 @@ def heat_map(
         signed: Whether the values are signed.
         item: The item to draw in grey under ``pixels``, or ``None`` to
             draw ``grid`` alone.
-
-    Returns:
-        Whether the map, not all zero, has a first or last row or column
-        of exactly zero, as :func:`heat` returns it.
 
     Raises:
         ValueError: If ``item`` does not fit the pixels.
@@ -746,5 +738,30 @@ def heat_map(
     if bar.solids is not None:
         bar.solids.set_alpha(1.0)
     scale_bar(bar, signed)
-    edges = (pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1])
-    return bool(pixels.any()) and any(not edge.any() for edge in edges)
+
+
+def crop_caption(
+    crops: Mapping[str, _typing.Crop] | None,
+    sources: Iterable[str],
+) -> str:
+    """The sentences that name the pixels each drawn image's encoder reads.
+
+    Args:
+        crops: :attr:`lazy.interp.Explanation.crops`.
+        sources: The columns of images drawn as heat maps.
+
+    Returns:
+        A sentence, after a space, for each of ``sources`` that ``crops``
+        holds, in order; empty for none.
+    """
+    sentences = []
+    for source in dict.fromkeys(sources):
+        crop = (crops or {}).get(source)
+        if crop is not None:
+            (top, bottom), (left, right) = crop
+            sentences.append(
+                f" The encoder of {source} reads its rows {top} to"
+                f" {bottom - 1} and columns {left} to {right - 1}, counted"
+                " from 0: the pixels outside get no attribution."
+            )
+    return "".join(sentences)
