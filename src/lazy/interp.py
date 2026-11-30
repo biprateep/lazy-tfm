@@ -186,6 +186,17 @@ _ValueFunction = Callable[[npt.NDArray[np.bool_]], _typing.FloatArray]
 # each explained row.
 _DistributionFunction = Callable[[npt.NDArray[np.bool_]], Any]
 
+# A method's attributions: the values, shape (n_metrics, n_rows,
+# n_features); the scores with every feature and with none, each shape
+# (n_metrics, n_rows), the latter None where there is none; and any draws
+# whose mean is the values, shape (n_metrics, n_rows, n_features, n_draws).
+_Attributions = tuple[
+    _typing.FloatArray,
+    _typing.FloatArray,
+    _typing.FloatArray | None,
+    _typing.FloatArray | None,
+]
+
 
 @dataclasses.dataclass(frozen=True)
 class Metric:
@@ -1282,32 +1293,38 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             ``"permutation"`` or a gradient method, or ``exact`` is
             ``False`` on a pipeline, and ``model`` is not fitted.
     """
-    options: dict[str, Any] = {
-        "metric": metric,
-        "method": method,
-        "y_grid": y_grid,
-        "n_permutations": n_permutations,
-        "n_repeats": n_repeats,
-        "n_steps": n_steps,
-        "baseline": baseline,
-        "at": at,
-        "exact": exact,
-        "random_state": random_state,
-    }
-    explanation, rerun, column_groups = _explain(
-        model, X, y, X_context, y_context, groups, expand, **options
+    attributed = _check_metric(metric)
+    method = _check_method(method, X_context, y_context)
+    _check_options(
+        method,
+        n_permutations=n_permutations,
+        n_repeats=n_repeats,
+        n_steps=n_steps,
+        baseline=baseline,
+        exact=exact,
     )
-    if rerun:
-        # Removing a whole column is another game than removing its parts,
-        # so the column level is a run of its own.
-        columns, _, _ = _explain(
-            model, X, y, X_context, y_context, column_groups, None, **options
-        )
-        explanation = dataclasses.replace(explanation, columns=columns)
-    recorded: dict[str, Any] = {
-        "modalities": _modalities_of(model),
-        "y": _inputs.check_target(y, explanation.values.shape[1]),
-    }
+    prepared = _prepare(
+        model, X, X_context, y_context, method, expand, at, exact
+    )
+    if prepared.X.empty:
+        raise ValueError("X has no rows to explain")
+    y = _inputs.check_target(y, len(prepared.X))
+    rng = np.random.default_rng(random_state)
+    run = _checked_run(
+        prepared,
+        model,
+        method,
+        attributed,
+        y,
+        y_context,
+        y_grid,
+        n_permutations=n_permutations,
+        n_repeats=n_repeats,
+        n_steps=n_steps,
+        baseline=baseline,
+    )
+    explanation = _explain(run, groups, rng, random_state)
+    recorded: dict[str, Any] = {"modalities": _modalities_of(model), "y": y}
     n_members = _n_members(model)
     if n_members is not None:
         recorded["n_members"] = n_members
@@ -1321,54 +1338,67 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     )
 
 
-def _explain(  # noqa: GS030 - scikit-learn's X, y.
+@dataclasses.dataclass(frozen=True)
+class _Prepared:
+    """The checked arguments of :func:`explain` or :func:`buildup`.
+
+    Attributes:
+        model: What predicts from the stage, as :func:`lazy._stages.cut`
+            gives it; for a gradient method, the model as given.
+        X: The rows at the stage, as a frame, shape (n, n_columns).
+        named: Whether the caller named the columns; see :func:`_table`.
+        X_context: The context at the stage, as the cut gives it, or as
+            given for a gradient method; :func:`_context` checks it.
+        described: The stage's columns, described; empty for a gradient
+            method.
+        expansions: The checked ``expand``.
+        at: The checked stage, ``None`` for the input.
+        exact: ``exact`` as :func:`_check_exact` resolves it: ``False``
+            when a pipeline's fitted steps stay as they are.
+    """
+
+    model: Any
+    X: pd.DataFrame
+    named: bool
+    X_context: Any
+    described: list[_granularity.Described]
+    expansions: Mapping[str, Any]
+    at: str | None
+    exact: bool | None
+
+
+def _prepare(
     model: Any,
     X: Any,
-    y: npt.ArrayLike,
     X_context: Any,
     y_context: npt.ArrayLike | None,
-    groups: Mapping[str, Sequence[str]] | None,
-    expand: Mapping[str, Any] | None,
-    *,
-    metric: str | Sequence[str],
     method: str,
-    y_grid: grid_lib.Grid | npt.ArrayLike | None,
-    n_permutations: int | None,
-    n_repeats: int | None,
-    n_steps: int | None,
-    baseline: npt.ArrayLike | None,
+    expand: Mapping[str, Any] | None,
     at: str | None,
     exact: bool | None,
-    random_state: int,
-) -> tuple[Explanation, bool, dict[str, list[str]] | None]:
-    """The attributions of :func:`explain`, which takes the same arguments.
+) -> _Prepared:
+    """Checks ``expand``, ``at`` and ``exact``, and cuts the model there.
+
+    Args:
+        model: The model as given.
+        X: The rows as given.
+        X_context: The context as given.
+        y_context: Its targets as given.
+        method: The checked method; a gradient method takes no cut.
+        expand: ``expand`` as given.
+        at: ``at`` as given.
+        exact: ``exact`` as given.
 
     Returns:
-        A tuple (explanation, rerun, groups): the attributions, with their
-        column level for a gradient method; whether a removal method's
-        column level differs from them and needs a run of its own; and the
-        ``groups`` of that run, each group as its column-level features.
+        The checked arguments, and the model and tables at the stage.
 
     Raises:
-        ValueError: As :func:`explain` raises.
-        TypeError: As :func:`explain` raises.
-        sklearn.exceptions.NotFittedError: As :func:`explain` raises.
+        ValueError: As :func:`explain` raises for these arguments.
     """
-    attributed = _check_metric(metric)
-    method = _check_method(method, X_context, y_context)
-    _check_options(
-        method,
-        n_permutations=n_permutations,
-        n_repeats=n_repeats,
-        n_steps=n_steps,
-        baseline=baseline,
-        exact=exact,
-    )
     expansions = _granularity.check_expand(expand)
     at = _paths.check_stage(model, at)
     exact = _check_exact(exact, method, model, at)
-    frozen = exact is False
-    given = model
+    described: list[_granularity.Described] = []
     if method not in _GRADIENT_METHODS:
         model, X, X_context, described = _stages.cut(
             model,
@@ -1376,133 +1406,249 @@ def _explain(  # noqa: GS030 - scikit-learn's X, y.
             X,
             X_context,
             y_context,
-            refit=method != "permutation" and not frozen,
+            refit=method != "permutation" and exact is not False,
         )
     X, named = _frame(X)
-    if X.empty:
-        raise ValueError("X has no rows to explain")
-    y = _inputs.check_target(y, len(X))
-    rng = np.random.default_rng(random_state)
+    return _Prepared(
+        model, X, named, X_context, described, expansions, at, exact
+    )
 
-    if method in _GRADIENT_METHODS:
-        baseline = _check_baseline(baseline)
-        context, context_targets, grid = _context(
-            X_context, y_context, X, y, y_grid, given
-        )
-        n_steps = (
-            _count(n_steps, "n_steps", DEFAULT_STEPS)
-            if method == "integrated_gradients"
-            else 1
-        )
-        gradients = _gradient_explanation(
-            model,
-            method,
-            context,
-            context_targets,
-            X,
-            y,
-            named,
-            grid,
-            baseline,
-            n_steps,
-            at,
-            groups,
-            expansions,
-            attributed,
-        )
-        return gradients, False, None
+
+@dataclasses.dataclass(frozen=True)
+class _Run:
+    """The checked arguments of one run of :func:`explain` or :func:`buildup`.
+
+    Attributes:
+        prepared: The checked arguments, at the stage.
+        method: The checked method.
+        attributed: The metrics.
+        y: The rows' true targets, shape (n,).
+        context: The checked context at the stage, shape (n_context,
+            n_columns), and its targets, shape (n_context,); ``None`` for
+            ``"permutation"``, which keeps the fitted model's context.
+        grid: The grid on which the scores are computed.
+        n_permutations: ``n_permutations`` as given.
+        n_repeats: ``n_repeats`` as given.
+        n_steps: ``n_steps`` as given.
+        baseline: The checked ``baseline`` of a gradient method.
+    """
+
+    prepared: _Prepared
+    method: str
+    attributed: tuple[Metric, ...]
+    y: _typing.FloatArray
+    context: tuple[pd.DataFrame, _typing.FloatArray] | None
+    grid: grid_lib.Grid
+    n_permutations: int | None
+    n_repeats: int | None
+    n_steps: int | None
+    baseline: _typing.FloatArray | None
+
+
+def _checked_run(
+    prepared: _Prepared,
+    model: Any,
+    method: str,
+    attributed: tuple[Metric, ...],
+    y: _typing.FloatArray,
+    y_context: npt.ArrayLike | None,
+    y_grid: grid_lib.Grid | npt.ArrayLike | None,
+    *,
+    n_permutations: int | None = None,
+    n_repeats: int | None = None,
+    n_steps: int | None = None,
+    baseline: npt.ArrayLike | None = None,
+) -> _Run:
+    """Checks the baseline and the context, and resolves the grid.
+
+    Args:
+        prepared: The checked arguments, at the stage.
+        model: The model as given, whose fitted grid is the default.
+        method: The checked method.
+        attributed: The metrics.
+        y: The rows' checked targets, shape (n,).
+        y_context: The context's targets as given.
+        y_grid: ``y_grid`` as given.
+        n_permutations: ``n_permutations`` as given.
+        n_repeats: ``n_repeats`` as given.
+        n_steps: ``n_steps`` as given.
+        baseline: ``baseline`` as given, ``None`` but for a gradient
+            method.
+
+    Returns:
+        The checked arguments of the run.
+
+    Raises:
+        ValueError: As :func:`explain` raises for these arguments.
+        sklearn.exceptions.NotFittedError: If ``method`` is
+            ``"permutation"`` and the model is not fitted.
+    """
+    checked = _check_baseline(baseline)
     if method == "permutation":
-        validation.check_is_fitted(model)
-        grid = _grid(y_grid, given)
-        n_repeats = _count(n_repeats, "n_repeats", DEFAULT_REPEATS)
+        validation.check_is_fitted(prepared.model)
+        context = None
+        grid = _grid(y_grid, model)
+    else:
+        context = _context(prepared.X_context, y_context, prepared.X)
+        grid = _grid(y_grid, model, y, context[1])
+    return _Run(
+        prepared,
+        method,
+        attributed,
+        y,
+        context,
+        grid,
+        n_permutations,
+        n_repeats,
+        n_steps,
+        checked,
+    )
+
+
+def _explain(
+    run: _Run,
+    groups: Mapping[str, Sequence[str]] | None,
+    rng: np.random.Generator,
+    random_state: int,
+    *,
+    top: bool = True,
+) -> Explanation:
+    """The attributions of :func:`explain`, with their column level.
+
+    Removing a whole source column is another game than removing its
+    parts, so a removal method's column level, when it has other features
+    than ``expand`` gives, is a run of its own.
+
+    Args:
+        run: The checked arguments.
+        groups: ``groups`` of the run.
+        rng: The source of the run's permutations, shuffles and column of
+            noise.
+        random_state: The seed of a fresh source for the column level's
+            run.
+        top: Whether this is the requested level, which may need a
+            column-level run; the column level itself needs none.
+
+    Returns:
+        The attributions, with their column level.
+
+    Raises:
+        ValueError: As :func:`explain` raises.
+        TypeError: As :func:`explain` raises.
+        sklearn.exceptions.NotFittedError: As :func:`explain` raises.
+    """
+    prepared, method, y, grid = run.prepared, run.method, run.y, run.grid
+    at, expansions = prepared.at, prepared.expansions
+    if run.context is None:
+        n_repeats = _count(run.n_repeats, "n_repeats", DEFAULT_REPEATS)
         model, X, _, described = _open_elements(
-            model, X, None, described, expansions, at
+            prepared.model, prepared.X, None, prepared.described, expansions, at
         )
         names, levels, feature_of, origins = _granularity.features(
             described, expansions, groups, at
         )
-        rerun, column_groups = _column_run(described, groups, names, at)
-        values, full, draws = _permutation(
-            model, X, y, named, feature_of, grid, attributed, n_repeats, rng
-        )
-        explanation = Explanation(
-            method,
-            attributed,
-            names,
-            values,
-            full,
-            None,
-            at,
-            levels=levels,
-            sources=origins,
-            draws=draws,
-        )
-        return explanation, rerun, column_groups
 
-    context, context_targets, grid = _context(
-        X_context, y_context, X, y, y_grid, given
-    )
-    described, names, levels, origins, distribution_of = _removal(
-        model,
-        X,
-        named,
-        context,
-        context_targets,
-        described,
-        expansions,
-        groups,
-        at,
-        frozen,
-        rng,
-        f"method={method!r}",
-    )
-    rerun, column_groups = _column_run(described, groups, names, at)
-    _warn_of_fits(method, len(names), n_permutations)
-    value_function = _value_function(distribution_of, y, grid, attributed)
-    n_features = len(names)
-    if method == "loco":
-        coalitions = np.vstack(
-            [np.ones(n_features, dtype=bool), ~np.eye(n_features, dtype=bool)]
+        def attributions() -> _Attributions:
+            """Each feature's loss when shuffled, and its draws."""
+            values, full, draws = _permutation(
+                model,
+                X,
+                y,
+                prepared.named,
+                feature_of,
+                grid,
+                run.attributed,
+                n_repeats,
+                rng,
+            )
+            return values, full, None, draws
+
+    elif method in _GRADIENT_METHODS:
+        n_steps = (
+            _count(run.n_steps, "n_steps", DEFAULT_STEPS)
+            if method == "integrated_gradients"
+            else 1
         )
-        table = value_function(coalitions)
-        values = np.moveaxis(table[0] - table[1:], 0, -1)
-        explanation = Explanation(
+        return _gradient_explanation(
+            prepared.model,
             method,
-            attributed,
-            names,
-            values,
-            table[0],
-            None,
+            *run.context,
+            prepared.X,
+            y,
+            prepared.named,
+            grid,
+            run.baseline,
+            n_steps,
             at,
-            levels=levels,
-            exact=exact,
-            sources=origins,
+            groups,
+            expansions,
+            run.attributed,
         )
-        return explanation, rerun, column_groups
-    sampled = None
-    if n_permutations is None and n_features <= EXACT_MAX_FEATURES:
-        values, full, empty = _exact_shapley(value_function, n_features)
     else:
-        n_permutations = _count(
-            n_permutations, "n_permutations", DEFAULT_PERMUTATIONS, even=True
+        described, names, levels, origins, distribution_of = _removal(
+            prepared, *run.context, groups, rng, f"method={method!r}"
         )
-        values, full, empty, sampled = _sampled_shapley(
-            value_function, n_features, n_permutations, rng
-        )
+
+        def attributions() -> _Attributions:
+            """The values of the coalitions' scores, and any draws."""
+            n_features = len(names)
+            _warn_of_fits(method, n_features, run.n_permutations)
+            value_function = _value_function(
+                distribution_of, y, grid, run.attributed
+            )
+            if method == "loco":
+                coalitions = np.vstack(
+                    [
+                        np.ones(n_features, dtype=bool),
+                        ~np.eye(n_features, dtype=bool),
+                    ]
+                )
+                table = value_function(coalitions)
+                return (
+                    np.moveaxis(table[0] - table[1:], 0, -1),
+                    table[0],
+                    None,
+                    None,
+                )
+            if run.n_permutations is None and n_features <= EXACT_MAX_FEATURES:
+                return *_exact_shapley(value_function, n_features), None
+            n_permutations = _count(
+                run.n_permutations,
+                "n_permutations",
+                DEFAULT_PERMUTATIONS,
+                even=True,
+            )
+            return _sampled_shapley(
+                value_function, n_features, n_permutations, rng
+            )
+
+    rerun, column_groups = _column_run(described, groups, names, at)
+    values, full, empty, draws = attributions()
     explanation = Explanation(
         method,
-        attributed,
+        run.attributed,
         names,
         values,
         full,
         empty,
         at,
         levels=levels,
-        exact=exact,
+        exact=prepared.exact,
         sources=origins,
-        draws=sampled,
+        draws=draws,
     )
-    return explanation, rerun, column_groups
+    if not (top and rerun):
+        return explanation
+    columns = _explain(
+        dataclasses.replace(
+            run, prepared=dataclasses.replace(prepared, expansions={})
+        ),
+        column_groups,
+        np.random.default_rng(random_state),
+        random_state,
+        top=False,
+    )
+    return dataclasses.replace(explanation, columns=columns)
 
 
 def _column_run(
@@ -1658,9 +1804,8 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     if X.empty:
         raise ValueError("X has no rows to explain")
     y = _inputs.check_target(y, len(X))
-    context, context_targets, grid = _context(
-        X_context, y_context, X, y, y_grid
-    )
+    context, context_targets = _context(X_context, y_context, X)
+    grid = _grid(y_grid, None, y, context_targets)
     # Read before the frozen path replaces the model by its last step.
     modalities = _modalities_of(model)
     n_members = _n_members(model)
@@ -1901,34 +2046,24 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         validation.check_scalar(
             max_features, "max_features", numbers.Integral, min_val=1
         )
-    expansions = _granularity.check_expand(expand)
-    at = _paths.check_stage(model, at)
-    exact = _check_exact(exact, "shapley", model, at)
-    frozen = exact is False
-    given, raw, raw_context = model, X, X_context
-    model, X, X_context, described = _stages.cut(
-        model, at, X, X_context, y_context, refit=not frozen
+    prepared = _prepare(
+        model, X, X_context, y_context, "shapley", expand, at, exact
     )
-    X, named = _frame(X)
-    y = _inputs.check_target(y, len(X))
+    y = _inputs.check_target(y, len(prepared.X))
     validation.check_scalar(
-        row, "row", numbers.Integral, min_val=0, max_val=len(X) - 1
+        row, "row", numbers.Integral, min_val=0, max_val=len(prepared.X) - 1
     )
-    context, context_targets, grid = _context(
-        X_context, y_context, X, y, y_grid, given
+    run = _checked_run(
+        prepared, model, "shapley", attributed, y, y_context, y_grid
     )
+    grid = run.grid
+    # A run of "shapley" always has a context; the cast narrows its type.
+    context = typing.cast(tuple[pd.DataFrame, _typing.FloatArray], run.context)
     rows = np.array([int(row)])
     _, names, levels, origins, distribution_of = _removal(
-        model,
-        X,
-        named,
-        context,
-        context_targets,
-        described,
-        expansions,
+        prepared,
+        *context,
         groups,
-        at,
-        frozen,
         np.random.default_rng(random_state),
         "buildup",
         rows,
@@ -1938,18 +2073,18 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     one_row = order_by == "row" and explanation is None
     if order_by is not None and explanation is None:
         explanation = explain(
-            given,
-            _row_of(raw, int(row)) if one_row else raw,
+            model,
+            _row_of(X, int(row)) if one_row else X,
             y[rows] if one_row else y,
-            raw_context,
+            X_context,
             y_context,
             metric=metric,
             method="loco",
             groups=groups,
             expand=expand,
             y_grid=grid,
-            at=at,
-            exact=exact,
+            at=prepared.at,
+            exact=prepared.exact,
             random_state=random_state,
         )
     order = _buildup_order(
@@ -1957,9 +2092,9 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         order_by,
         explanation,
         names,
-        at,
+        prepared.at,
         0 if one_row else int(row),
-        1 if one_row else len(X),
+        1 if one_row else len(y),
     )
     alone = order if max_features is None else order[:max_features]
     rest = tuple(name for name in names if name not in alone)
@@ -1983,12 +2118,12 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         np.stack(scores, axis=1),
         float(y[row]),
         int(row),
-        bool(exact),
-        at,
+        bool(prepared.exact),
+        prepared.at,
         names,
         levels,
         origins,
-        _n_members(given),
+        _n_members(model),
         order_by,
     )
 
@@ -2473,29 +2608,18 @@ def _warn_of_fits(
 
 
 def _context(  # noqa: GS030 - scikit-learn's X, y.
-    X_context: Any,
-    y_context: Any,
-    X: pd.DataFrame,
-    y: _typing.FloatArray,
-    y_grid: grid_lib.Grid | npt.ArrayLike | None,
-    model: Any = None,
-) -> tuple[pd.DataFrame, _typing.FloatArray, grid_lib.Grid]:
-    """The context, checked against the rows, and the grid of the scores.
+    X_context: Any, y_context: Any, X: pd.DataFrame
+) -> tuple[pd.DataFrame, _typing.FloatArray]:
+    """The context, checked against the rows.
 
     Args:
         X_context: The context features, as given.
         y_context: Their targets, as given.
         X: The rows to explain, shape (n, n_columns).
-        y: Their true targets, shape (n,).
-        y_grid: The grid as given, or ``None`` for the grid of
-            :func:`_grid`.
-        model: The model as given to :func:`explain`, whose fitted grid
-            :func:`_grid` takes; ``None`` for none.
 
     Returns:
-        A tuple (X_context, y_context, grid): the context as a frame, shape
-        (n_context, n_columns), its targets, shape (n_context,), and the
-        grid.
+        A tuple (X_context, y_context): the context as a frame, shape
+        (n_context, n_columns), and its targets, shape (n_context,).
 
     Raises:
         ValueError: If the targets are not finite, their number is not the
@@ -2510,7 +2634,7 @@ def _context(  # noqa: GS030 - scikit-learn's X, y.
             "X_context must have the columns of X:"
             f" {list(context.columns)} != {list(X.columns)}"
         )
-    return context, targets, _grid(y_grid, model, y, targets)
+    return context, targets
 
 
 def _grid(
@@ -2871,17 +2995,11 @@ def _distribution_metrics(
     ]
 
 
-def _removal(  # noqa: GS030 - scikit-learn's X.
-    model: Any,
-    X: pd.DataFrame,
-    named: bool,
-    X_context: pd.DataFrame,
-    y_context: _typing.FloatArray,
-    described: list[_granularity.Described],
-    expansions: Mapping[str, Any],
+def _removal(
+    prepared: _Prepared,
+    context: pd.DataFrame,
+    context_targets: _typing.FloatArray,
     groups: Mapping[str, Sequence[str]] | None,
-    at: str | None,
-    frozen: bool,
     rng: np.random.Generator,
     label: str,
     rows: _typing.IntArray | None = None,
@@ -2895,17 +3013,11 @@ def _removal(  # noqa: GS030 - scikit-learn's X.
     """The features of a removal method, and their distribution function.
 
     Args:
-        model: What predicts from the stage, as :func:`lazy._stages.cut`
-            gives it.
-        X: The rows at the stage, shape (n, n_columns).
-        named: Whether the caller named the columns; see :func:`_table`.
-        X_context: The context at the stage, shape (n_context, n_columns).
-        y_context: Its targets, shape (n_context,).
-        described: The stage's columns, described.
-        expansions: The checked ``expand``.
+        prepared: The checked arguments, at the stage.
+        context: The checked context at the stage, shape (n_context,
+            n_columns).
+        context_targets: Its targets, shape (n_context,).
         groups: ``groups`` of :func:`explain`.
-        at: The stage, or ``None`` for the input.
-        frozen: Whether a pipeline's fitted steps stay as they are.
         rng: The source of the column of noise.
         label: What the errors name, as ``"method='shapley'"``.
         rows: The positions of the rows of ``X`` to predict, shape (m,);
@@ -2917,19 +3029,21 @@ def _removal(  # noqa: GS030 - scikit-learn's X.
         level and source, as :func:`lazy._granularity.features` gives them;
         and the distribution function of a coalition of the features.
     """
-    sources = [one.source for one in described]
-    model, X, X_context, described = _open_elements(
-        model, X, X_context, described, expansions, at
+    at, expansions = prepared.at, prepared.expansions
+    model, X, context, described = _open_elements(
+        prepared.model, prepared.X, context, prepared.described, expansions, at
     )
     names, levels, feature_of, origins = _granularity.features(
         described, expansions, groups, at
     )
-    shared = (X_context, y_context, X, named, feature_of, rng)
-    distribution_of = (
-        _frozen_distributions(model, *shared, described, sources, label, rows)
-        if frozen
-        else _refit_distributions(model, *shared, rows)
-    )
+    shared = (context, context_targets, X, prepared.named, feature_of, rng)
+    if prepared.exact is False:
+        sources = [one.source for one in prepared.described]
+        distribution_of = _frozen_distributions(
+            model, *shared, described, sources, label, rows
+        )
+    else:
+        distribution_of = _refit_distributions(model, *shared, rows)
     return described, names, levels, origins, distribution_of
 
 
@@ -3006,30 +3120,69 @@ def _refit_distributions(  # noqa: GS030 - scikit-learn's X, y.
     noise_queries = _inputs.noise(rng, X.index)
     if rows is not None:
         X, noise_queries = X.iloc[rows], noise_queries.iloc[rows]
-    params = model.get_params()
-    is_categorical = (
-        _inputs.categorical_mask(
-            params["categorical_features"], X_context, named
-        )
-        if "categorical_features" in params
-        else None
-    )
+    is_categorical = _categorical_mask(model, X_context, named)
 
     def distribution_of(coalition: npt.NDArray[np.bool_]) -> Any:
         """The rows' distributions, for one coalition."""
-        clone = sklearn_base.clone(model)
         context, queries, marked = noise_context, noise_queries, None
         if coalition.any():
             present = coalition[feature_of]
             context, queries = X_context.loc[:, present], X.loc[:, present]
             if is_categorical is not None:
                 marked = is_categorical[present]
-        if is_categorical is not None:
-            clone.set_params(categorical_features=marked)
-        clone.fit(context, y_context)
-        return clone.predict_distribution(queries)
+        params = (
+            {} if is_categorical is None else {"categorical_features": marked}
+        )
+        return _fit_predict(model, params, context, y_context, queries)
 
     return distribution_of
+
+
+def _categorical_mask(
+    model: Any, table: pd.DataFrame, named: bool
+) -> npt.NDArray[np.bool_] | None:
+    """Which columns of a table the model reads as categorical.
+
+    Args:
+        model: The model, whose ``categorical_features`` marks them.
+        table: The table it is fitted on, shape (n, n_columns).
+        named: Whether the table's column names came from the caller.
+
+    Returns:
+        One boolean per column, shape (n_columns,); ``None`` for a model
+        that takes no ``categorical_features``.
+    """
+    params = model.get_params()
+    if "categorical_features" not in params:
+        return None
+    return _inputs.categorical_mask(
+        params["categorical_features"], table, named
+    )
+
+
+def _fit_predict(
+    model: Any,
+    params: Mapping[str, Any],
+    context: Any,
+    y_context: _typing.FloatArray,
+    queries: Any,
+) -> Any:
+    """The distributions of a clone of the model, fitted on a context.
+
+    Args:
+        model: The model to clone.
+        params: Parameters to set on the clone before it fits.
+        context: The context it fits on, shape (n_context, p).
+        y_context: Its targets, shape (n_context,).
+        queries: The rows it predicts, shape (n, p).
+
+    Returns:
+        The rows' distributions.
+    """
+    clone = sklearn_base.clone(model)
+    clone.set_params(**params)
+    clone.fit(context, y_context)
+    return clone.predict_distribution(queries)
 
 
 def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
@@ -3080,9 +3233,7 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
             ``None`` for every row.
 
     Returns:
-        The distribution function, which raises a ValueError if the model
-        refitted on the whole context predicts other means than the fitted
-        model: ``X_context`` is then not its context.
+        The distribution function.
 
     Raises:
         ValueError: If a column of the steps' table comes from no source
@@ -3101,53 +3252,12 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
         for _, step in steps
         if not isinstance(step, _granularity.Assembled)
     ]
-    elements = np.array([one.kind == "elements" for one in described])
-
-    def through(dropped: tuple[int, ...], missing: frozenset[Any]) -> Any:
-        """The context's and the rows' tables after the steps."""
-        frames = []
-        for frame in (X_context, X):
-            frame = frame.drop(columns=frame.columns[list(dropped)])
-            for column in missing:
-                # NaN is a missing value and a missing item alike.
-                frame[column] = pd.Series(np.nan, index=frame.index)
-            frames.append(frame)
-        return _through_steps(model, frames, named)
-
-    tables: dict[tuple[tuple[int, ...], frozenset[Any]], Any] = {}
-    tables[(), frozenset()] = through((), frozenset())
-    (context_full, queries_full), named_out = tables[(), frozenset()]
-    out = _granularity.describe(fitted, sources)
-    if out is None or len(out) != context_full.shape[1]:
-        raise ValueError(
-            "exact=False needs the source column of each column that the"
-            " pipeline's steps give, and a step's output columns have no"
-            " names; pass exact=True to refit the whole pipeline"
-        )
-    stray = [
-        one.name
-        for one in out
-        if one.kind != "mixed" and one.source not in sources
-    ]
-    if stray:
-        raise ValueError(
-            f"exact=False cannot drop the columns {stray} for a feature: a"
-            " step mixes source columns in them; pass exact=True to refit"
-            " the whole pipeline"
-        )
+    tables_of = _tables_after_steps(model, X_context, X, named)
+    (context_full, queries_full), named_out = tables_of((), frozenset())
+    own = _output_sources(fitted, sources, context_full.shape[1])
     mixed = _granularity.mixed_sources(fitted, sources)
-    own = np.array(
-        [None if one.kind == "mixed" else one.source for one in out],
-        dtype=object,
-    )
-    params = end.get_params()
-    is_categorical = (
-        _inputs.categorical_mask(
-            params["categorical_features"], context_full, named_out
-        )
-        if "categorical_features" in params
-        else None
-    )
+    is_categorical = _categorical_mask(end, context_full, named_out)
+    elements = np.array([one.kind == "elements" for one in described])
     stage_sources = np.array([one.source for one in described], dtype=object)
     is_mixed = np.isin(stage_sources, list(mixed))
     varies_full = _varies(context_full)
@@ -3156,39 +3266,40 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
     # coalition predicts as it does and a coalition's value holds no other
     # seed's noise.
     seed = getattr(end, "random_state_", None)
+    seeded = {} if seed is None else {"random_state": seed}
 
     def play(coalition: npt.NDArray[np.bool_]) -> Any:
         """The distribution of a clone fitted on a coalition's columns."""
         absent = ~coalition[feature_of]
         dropped = tuple(int(i) for i in np.flatnonzero(absent & elements))
         gone = absent & ~elements
-        missing = frozenset(X.columns[gone & is_mixed])
-        # Only the tables without dropped elements are kept: those with
-        # them are nearly one per coalition.
-        key = (dropped, missing)
-        pair = tables.get(key) or through(dropped, missing)
-        if not dropped:
-            tables[key] = pair
-        (context, queries), _ = pair
+        (context, queries), _ = tables_of(
+            dropped, frozenset(X.columns[gone & is_mixed])
+        )
         keep = ~np.isin(own, list(set(stage_sources[gone]) - mixed))
         # A column that varies over the full context but that the absent
         # sources left constant, such as a component of the table when no
         # tabular column is present, says nothing; with none left, the
         # coalition is the empty one.
         keep &= ~(varies_full & ~_varies(context))
-        clone = sklearn_base.clone(end)
-        if seed is not None:
-            clone.set_params(random_state=seed)
         if keep.any():
             context, queries = context.loc[:, keep], queries.loc[:, keep]
             marked = None if is_categorical is None else is_categorical[keep]
             names = named_out
         else:
             context, queries, marked, names = *noise, None, True
-        if is_categorical is not None:
-            clone.set_params(categorical_features=marked)
-        clone.fit(_table(context, names), y_context)
-        return clone.predict_distribution(_table(queries, names))
+        params = (
+            seeded
+            if is_categorical is None
+            else {**seeded, "categorical_features": marked}
+        )
+        return _fit_predict(
+            end,
+            params,
+            _table(context, names),
+            y_context,
+            _table(queries, names),
+        )
 
     # The whole coalition first, so that a context the pipeline was not
     # fitted on fails before any other fit.
@@ -3206,6 +3317,99 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
         return full if coalition.all() else play(coalition)
 
     return distribution_of
+
+
+def _tables_after_steps(
+    model: pipeline.LazyPipeline,
+    X_context: pd.DataFrame,
+    X: pd.DataFrame,
+    named: bool,
+) -> Callable[
+    [tuple[int, ...], frozenset[Any]], tuple[list[pd.DataFrame], bool]
+]:
+    """The context's and the rows' tables after a pipeline's fitted steps.
+
+    The tables of each set of missing columns with no dropped column are
+    kept: those with dropped columns, elements left out, are nearly one
+    per coalition.
+
+    Args:
+        model: The fitted pipeline.
+        X_context: The context, shape (n_context, n_columns).
+        X: The rows, shape (n, n_columns).
+        named: Whether the caller named the columns; see :func:`_table`.
+
+    Returns:
+        A function of the positions of the columns to drop and the names
+        of the columns to feed as missing, which returns the tables, as
+        :func:`_through_steps` does.
+    """
+    kept: dict[tuple[tuple[int, ...], frozenset[Any]], Any] = {}
+
+    def tables_of(
+        dropped: tuple[int, ...], missing: frozenset[Any]
+    ) -> tuple[list[pd.DataFrame], bool]:
+        """The tables after the steps, without and with missing columns."""
+        key = (dropped, missing)
+        if key in kept:
+            return kept[key]
+        frames = []
+        for frame in (X_context, X):
+            frame = frame.drop(columns=frame.columns[list(dropped)])
+            for column in missing:
+                # NaN is a missing value and a missing item alike.
+                frame[column] = pd.Series(np.nan, index=frame.index)
+            frames.append(frame)
+        tables = _through_steps(model, frames, named)
+        if not dropped:
+            kept[key] = tables
+        return tables
+
+    return tables_of
+
+
+def _output_sources(
+    fitted: list[Any], sources: list[str], n_out: int
+) -> npt.NDArray[np.object_]:
+    """The source column of each column that a pipeline's steps give.
+
+    Args:
+        fitted: The pipeline's fitted steps.
+        sources: The source columns, the columns of the pipeline's input.
+        n_out: The number of columns of the steps' output.
+
+    Returns:
+        Each output column's source column, or ``None`` for a column of a
+        reduction that mixes sources, shape (n_out,).
+
+    Raises:
+        ValueError: If the steps' output columns cannot all be described,
+            or a column comes from no source column and from no reduction
+            that mixes sources, so that no column can be dropped for a
+            feature.
+    """
+    out = _granularity.describe(fitted, sources)
+    if out is None or len(out) != n_out:
+        raise ValueError(
+            "exact=False needs the source column of each column that the"
+            " pipeline's steps give, and a step's output columns have no"
+            " names; pass exact=True to refit the whole pipeline"
+        )
+    stray = [
+        one.name
+        for one in out
+        if one.kind != "mixed" and one.source not in sources
+    ]
+    if stray:
+        raise ValueError(
+            f"exact=False cannot drop the columns {stray} for a feature: a"
+            " step mixes source columns in them; pass exact=True to refit"
+            " the whole pipeline"
+        )
+    return np.array(
+        [None if one.kind == "mixed" else one.source for one in out],
+        dtype=object,
+    )
 
 
 def _through_steps(
@@ -3322,16 +3526,15 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             A tuple (metrics, distribution): the metrics, shape
             (n_metrics, n), and the rows' predicted distributions.
         """
-        clone = sklearn_base.clone(model)
-        if seed is not None:
-            clone.set_params(random_state=seed)
-        clone.fit(
+        distribution = _fit_predict(
+            model,
+            {} if seed is None else {"random_state": seed},
             context.iloc[keep]
             if isinstance(context, pd.DataFrame)
             else context[keep],
             y_context[keep],
+            queries,
         )
-        distribution = clone.predict_distribution(queries)
         scores = _distribution_metrics(distribution, y, grid, attributed)
         return np.stack(scores), distribution
 
