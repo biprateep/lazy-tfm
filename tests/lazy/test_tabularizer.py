@@ -240,6 +240,24 @@ def test_a_missing_item_is_nan_in_its_own_columns_alone(table):
     )
 
 
+def test_the_products_by_source_are_the_dense_projection(table):
+    gappy = table.drop(columns="cutout").assign(kind=np.arange(N_ROWS) % 3 == 0)
+    gappy.loc[[2, 7], "notes"] = None
+    columns = {"notes": "text_hashing", "curve": "time_statistics"}
+    tab = lazy.Tabularizer(columns, n_columns=6).fit(gappy)
+    blocks, rest = tab._encoded(gappy)
+    sources = np.hstack(blocks)
+    absent = np.isnan(sources)
+    sources = np.where(absent, 0.0, (sources - tab.mean_) / tab.scale_)
+    others = (tab._others(rest) - tab.remainder_mean_) / tab.remainder_scale_
+    dense = np.hstack([sources, others]) @ tab.components_.T - tab.offset_
+    # A column of the missing notes is NaN, as a component of them.
+    gone = np.isin(tab.blocks_, [0]) & absent[:, :1]
+    np.testing.assert_allclose(
+        tab.transform(gappy), np.where(gone, np.nan, dense), rtol=1e-12
+    )
+
+
 def test_the_reduction_is_fitted_on_the_context_only(table):
     context, queries = table.iloc[:30], table.iloc[30:]
     tab = lazy.Tabularizer(

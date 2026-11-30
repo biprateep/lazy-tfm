@@ -271,7 +271,7 @@ def residual(
 def train(  # noqa: GS030 - scikit-learn's y.
     reducer: AdaptiveReducer,
     weights: list[Any],
-    features: Callable[[bool], Any],
+    features: Callable[[bool, _typing.IntArray], Any],
     y: _typing.FloatArray,
     parts: tuple[_typing.IntArray, _typing.IntArray, _typing.IntArray],
     backend: Any,
@@ -279,13 +279,18 @@ def train(  # noqa: GS030 - scikit-learn's y.
 ) -> tuple[Any, list[tuple[float, float]], int]:
     """Trains a network's weights by Adam, through a frozen backend.
 
+    Each step maps the support rows and the training queries alone, and
+    then, for the validation NLL, the support rows and the validation
+    queries.
+
     Args:
         reducer: The settings.
         weights: The torch tensors to train, which require gradients.
-        features: Gives every row's features as the model reads them, a
+        features: Gives some rows' features as the model reads them, a
             torch tensor of shape (n_rows, n_features) on the graph of
-            ``weights`` at their current values; its argument says
-            whether to drop items at random, as a training step does.
+            ``weights`` at their current values; its arguments say
+            whether to drop items at random, as a training step does, and
+            which rows, an int array of positions.
         y: Every row's target, shape (n_rows,).
         parts: The rows of the support, the training and the validation
             queries.
@@ -307,15 +312,16 @@ def train(  # noqa: GS030 - scikit-learn's y.
     label = LABEL
     differentiable.refuse_inference_mode(label)
     support, queries, held_out = parts
+    n_support = len(support)
 
     def nll(columns: Any, rows: _typing.IntArray) -> Any:
-        """The mean NLL of some rows given the support rows, on the graph."""
+        """The mean NLL of some rows, whose columns follow the support's."""
         # The network moves the context's columns at every step.
         density = differentiable.density(
             backend,
             label,
-            columns[rows],
-            columns[support],
+            columns[n_support:],
+            columns[:n_support],
             y[support],
             context_moves=True,
         )
@@ -324,15 +330,19 @@ def train(  # noqa: GS030 - scikit-learn's y.
     optimizer = torch.optim.Adam(weights, lr=reducer.learning_rate)
     kept, best, best_step = snapshot(), math.inf, 0
     history = []
+    fitting = np.concatenate([support, queries])
+    checking = np.concatenate([support, held_out])
     # Inside torch.no_grad() too, which would build no graph.
     with torch.enable_grad():
         for step in range(reducer.n_steps + 1):
-            columns = features(True)
-            if not bool(columns.isfinite().all()):
+            columns = features(True, fitting)
+            with torch.no_grad():
+                checked = features(False, checking)
+            if not bool(columns.isfinite().all() & checked.isfinite().all()):
                 break
             loss = nll(columns, queries)
             with torch.no_grad():
-                held = float(nll(features(False), held_out))
+                held = float(nll(checked, held_out))
             history.append((float(loss.detach()), held))
             if held < best:
                 kept, best, best_step = snapshot(), held, step
