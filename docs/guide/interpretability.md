@@ -595,7 +595,10 @@ largest importance, at most `max_expanded`. With `example=k` and
 its own image.
 For a gradient method, `patch=8` sums the
 attributions to each image's pixels (`Explanation.item_values`) into patches
-of 8 by 8 pixels as it draws, and draws a row per image column. A removal
+of 8 by 8 pixels as it draws, and draws a row per image column.
+{meth}`~lazy.interp.Explanation.patches` gives those patches as an
+`Explanation` of their own, whose `importance()` and bootstrap interval
+apply to each patch. A removal
 method raises an error for `patch`: removing a patch is not removing its
 pixels one by one, so the patch goes to `explain` as
 `expand={"poster": ("elements", 8)}`.
@@ -615,18 +618,18 @@ interp.explain(
 )
 ```
 
-{func}`lazy.interp.groups_by_modality` gives a group per modality: every
-tabular column, and the columns of items of each encoder's modality, such as
+{func}`lazy.interp.groups_by` gives a group per modality: every tabular
+column, and the columns of items of each encoder's modality, such as
 `"image"`. With it, each modality is one feature, at any stage whose features
 are the source columns:
 
 ```python
-groups = interp.groups_by_modality(model, X_test)
+groups = interp.groups_by(model, X_test)
 # {'tabular': ['year', 'runtime'], 'image': ['poster'], 'text': ['tagline']}
 interp.explain(model, X_test, y_test, X_train, y_train, groups=groups)
 ```
 
-{func}`lazy.interp.groups_by_encoder` gives a group per encoder instead:
+`groups_by(model, X_test, by="encoder")` gives a group per encoder instead:
 the columns that one encoder reads, the same class with the same parameters,
 named by its modality, class and the parameters that set what it computes,
 such as `"text: Pretrained(bge-small-en-v1.5)"`. The members of an ensemble

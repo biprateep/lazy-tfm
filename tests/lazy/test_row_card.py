@@ -284,6 +284,7 @@ def test_a_series_opened_into_patches_draws_each_patch_over_its_positions():
         None,
         levels=("column", "column", "patch", "patch"),
         sources=("year", "runtime", "views", "views"),
+        element_grids={"views": ((8,), (4,))},
         modalities={"views": "time"},
         columns=dataclasses.replace(
             columns,

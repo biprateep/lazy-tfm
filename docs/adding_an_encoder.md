@@ -149,7 +149,7 @@ file costs more than a few arithmetic operations.
 
 ## Labels
 
-`lazy.interp.groups_by_encoder` names each group of columns by its encoder:
+`lazy.interp.groups_by(model, X, by="encoder")` names each group of columns by its encoder:
 the modality, the class and the parameters that are not at their defaults. An
 encoder whose main parameter should read as a bare value, as the `model` of a
 pretrained encoder does (`image: Pretrained(dinov2-large)`), names it in

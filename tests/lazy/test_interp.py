@@ -473,7 +473,10 @@ def test_the_plot_names_an_ensemble_and_a_heat_maps_border_left_out(cropped):
         sources=("img",) * 9,
         columns=columns,
         n_members=2,
+        element_grids={"img": ((3, 3), None)},
     )
+    with pytest.raises(ValueError, match="element_grids must give"):
+        dataclasses.replace(explanation, element_grids=None).plot()
     drawn = explanation.plot()
     plt.close(drawn.figure)
     assert drawn.figure.get_suptitle().endswith(
@@ -584,6 +587,40 @@ def test_plot_sums_a_gradients_pixels_into_the_patches_asked_for():
         dataclasses.replace(explanation, method="permutation").plot(patch=2)
     with pytest.raises(ValueError, match="item_values hold none"):
         dataclasses.replace(explanation, item_values=None).plot(patch=2)
+
+
+def test_patches_replace_an_images_column_and_sum_to_it():
+    pixels = np.random.default_rng(0).normal(size=(1, 3, 4, 6, 2))
+    values = np.concatenate(
+        [np.ones((1, 3, 1)), pixels.sum(axis=(2, 3, 4))[..., None]], axis=-1
+    )
+    explanation = interp.Explanation(
+        "gradient",
+        interp._check_metric("crps"),
+        ("year", "poster"),
+        values,
+        values.sum(axis=-1),
+        np.zeros((1, 3)),
+        item_values={"poster": pixels},
+    )
+    patched = explanation.patches((2, 3))
+    assert patched.feature_names == (
+        "year",
+        "poster[0:2, 0:3]",
+        "poster[0:2, 3:6]",
+        "poster[2:4, 0:3]",
+        "poster[2:4, 3:6]",
+    )
+    assert patched.levels == ("column",) + ("patch",) * 4
+    assert patched.element_grids == {"poster": ((4, 6, 2), (2, 3))}
+    assert patched.columns is explanation
+    np.testing.assert_allclose(patched.sum_error, 0.0, atol=1e-12)
+    one = patched.row(1)
+    np.testing.assert_array_equal(one.values, patched.values[:, 1:2])
+    np.testing.assert_array_equal(one.columns.values, values[:, 1:2])
+    np.testing.assert_array_equal(one.item_values["poster"], pixels[:, 1:2])
+    with pytest.raises(ValueError, match="row must be a row of the 3"):
+        patched.row(3)
 
 
 def test_plot_draws_its_own_fonts_whatever_the_style():
@@ -1672,6 +1709,7 @@ def _opened_explanation(n_rows=30):
         levels=("column",) + ("element",) * 9 + ("embedding",) * 4,
         sources=sources,
         columns=columns,
+        element_grids={"img": ((3, 3), None)},
     )
 
 

@@ -33,6 +33,8 @@ PATCHES = (
     "poster[2:4, 2:4]",
 )
 """The patches of 2 by 2 pixels of a 4 by 4 image."""
+PATCH_GRID = ((4, 4, 1), (2, 2))
+"""The element grid of ``PATCHES``: a 4 by 4 image's, in patches of 2."""
 SOURCES = ("year", "runtime", "poster", "tagline", "views")
 
 
@@ -152,8 +154,27 @@ def test_expand_opens_a_column_at_a_stage_that_holds_it(films, method):
         assert set(names) - set(opened) == set(_features_at(at)) - {"poster"}
         levels = explanation.levels[start : start + len(opened)]
         assert levels == (level,) * len(opened)
+        assert explanation.element_grids == (
+            {"poster": PATCH_GRID} if level == "patch" else None
+        )
         if method == "shapley":
             np.testing.assert_allclose(explanation.sum_error, 0.0, atol=1e-9)
+
+
+def test_a_column_whose_patches_are_partly_grouped_plots_the_rest(films):
+    explanation = _explain(
+        _pipeline(),
+        films,
+        "permutation",
+        expand={"poster": ("elements", 2)},
+        groups={"top": list(PATCHES[:2])},
+    )
+    drawn = explanation.plot()
+    plt.close(drawn.figure)
+    # The bottom patches, the top ones being a group of their own.
+    (image,) = drawn.rows["poster"][0].images
+    expected = explanation.importance().loc[list(PATCHES[2:]), "cde_loss"]
+    np.testing.assert_allclose(image.get_array(), [expected.to_numpy()])
 
 
 def test_shuffling_every_patch_together_shuffles_the_image(films):
@@ -185,21 +206,31 @@ def test_a_left_out_element_takes_its_fill_and_its_place():
 
 
 def test_patches_name_their_bounds_and_hold_each_element_once():
-    names, patch_of = _granularity.element_features("s", (5,), 2)
+    names, patch_of, grid = _granularity.element_features("s", (5,), 2)
     assert names == ["s[0:2]", "s[2:4]", "s[4:5]"]
+    assert _granularity.element_bounds(*grid).tolist() == [
+        [[0, 2]],
+        [[2, 4]],
+        [[4, 5]],
+    ]
     np.testing.assert_array_equal(patch_of, [0, 0, 1, 1, 2])
-    names, patch_of = _granularity.element_features("i", (2, 3, 2), (1,))
+    names, patch_of, grid = _granularity.element_features("i", (2, 3, 2), (1,))
     assert names == ["i[0:1]", "i[1:2]"]
+    assert grid == ((2, 3, 2), (1,))
     np.testing.assert_array_equal(patch_of, [0] * 6 + [1] * 6)
-    names, _ = _granularity.element_features("i", (1, 2), None)
+    names, _, grid = _granularity.element_features("i", (1, 2), None)
     assert names == ["i[0, 0]", "i[0, 1]"]
+    assert _granularity.element_bounds(*grid).tolist() == [
+        [[0, 1], [0, 1]],
+        [[0, 1], [1, 2]],
+    ]
 
 
 def test_an_integer_patch_of_items_of_two_axes_asks_for_a_tuple():
     # A grayscale image and a series of channels both have two axes.
     with pytest.raises(ValueError, match=r"such as \(16, 16\)"):
         _granularity.element_features("i", (32, 32), 16)
-    names, _ = _granularity.element_features("i", (32, 32), (16, 16))
+    names, _, _ = _granularity.element_features("i", (32, 32), (16, 16))
     assert len(names) == 4
 
 
@@ -255,7 +286,7 @@ def test_modalities_group_unnamed_columns_by_their_names_as_features():
     tab = lazy.Tabularizer({1: lazy.image.Pixels(size=2, n_channels=1)})
     model = lazy.make_pipeline(tab, standins.HistogramStandIn())
     X = pd.DataFrame({0: [1.0], 1: pd.Series([np.zeros((2, 2))])})
-    assert interp.groups_by_modality(model, X) == {
+    assert interp.groups_by(model, X) == {
         "tabular": ["x0"],
         "image": ["x1"],
     }
@@ -263,7 +294,7 @@ def test_modalities_group_unnamed_columns_by_their_names_as_features():
 
 def test_modalities_are_groups_of_source_columns_at_any_stage(films):
     model = _pipeline()
-    groups = interp.groups_by_modality(model, films[2])
+    groups = interp.groups_by(model, films[2])
     assert groups == {
         "tabular": ["year", "runtime"],
         "image": ["poster"],
@@ -271,7 +302,7 @@ def test_modalities_are_groups_of_source_columns_at_any_stage(films):
         "time": ["views"],
     }
     ensembled = lazy.LazyEnsembleModel([model, model])
-    assert interp.groups_by_modality(ensembled, films[2]) == groups
+    assert interp.groups_by(ensembled, films[2]) == groups
     for at in ("input", "tabularizer[*]"):
         explanation = _explain(model, films, "loco", at=at, groups=groups)
         assert set(explanation.feature_names) == set(groups)
@@ -297,7 +328,7 @@ def test_encoders_group_the_columns_they_read_alike(films):
         lazy.Tabularizer(encoders, n_columns=4),
         standins.HistogramStandIn(n_estimators=2, progress=False),
     )
-    groups = interp.groups_by_encoder(model, X)
+    groups = interp.groups_by(model, X, by="encoder")
     # A batch size does not change what an encoder computes.
     assert groups == {
         "tabular": ["year", "runtime"],
@@ -306,15 +337,36 @@ def test_encoders_group_the_columns_they_read_alike(films):
         "time: Statistics": ["views"],
         "text: Hashing(n_features=8)": ["blurb"],
     }
-    assert (
-        interp.groups_by_encoder(
-            lazy.LazyEnsembleModel([model, sklearn_base.clone(model)]), X
-        )
-        == groups
-    )
+    ensembled = lazy.LazyEnsembleModel([model, sklearn_base.clone(model)])
+    assert interp.groups_by(ensembled, X, by="encoder") == groups
     other = _pipeline(size=4)
     with pytest.raises(ValueError, match="column 'poster' with different"):
-        interp.groups_by_encoder(lazy.LazyEnsembleModel([model, other]), X)
+        interp.groups_by(
+            lazy.LazyEnsembleModel([model, other]), X, by="encoder"
+        )
+    with pytest.raises(ValueError, match="by must be"):
+        interp.groups_by(model, X, by="encoders")
+
+
+def test_encoders_of_an_ensemble_of_pipelines_at_a_pipelines_end_are_read(
+    films,
+):
+    model = lazy.make_pipeline(
+        preprocessing.FunctionTransformer(),
+        lazy.LazyEnsembleModel([_pipeline(), _pipeline()]),
+    )
+    assert interp.groups_by(model, films[2], by="encoder") == {
+        "tabular": ["year", "runtime"],
+        "image: Pixels(n_channels=1, size=2)": ["poster"],
+        "text: Hashing(n_features=4)": ["tagline"],
+        "time: Statistics": ["views"],
+    }
+    other = lazy.make_pipeline(
+        preprocessing.FunctionTransformer(),
+        lazy.LazyEnsembleModel([_pipeline(), _pipeline(size=4)]),
+    )
+    with pytest.raises(ValueError, match="column 'poster' with different"):
+        interp.groups_by(other, films[2], by="encoder")
 
 
 def test_the_plot_title_names_the_levels(films):
@@ -551,6 +603,12 @@ class TestGradients:
         )
         assert patches.feature_names[:4] == PATCHES
         assert patches.levels[:4] == ("patch",) * 4
+        assert patches.element_grids == {"poster": PATCH_GRID}
+        summed = whole.patches(2)
+        assert summed.element_grids == {"poster": PATCH_GRID}
+        np.testing.assert_allclose(
+            summed.table().loc[:, list(PATCHES)], patches.values[0, :, :4]
+        )
         pixels = patches.item_values["poster"]
         np.testing.assert_allclose(
             patches.values[..., 0], pixels[:, :, :2, :2].sum(axis=(2, 3, 4))
@@ -660,7 +718,7 @@ class TestGradients:
                 expand={"poster": "column"},
                 **options,
             )
-        groups = interp.groups_by_modality(model, films[2])
+        groups = interp.groups_by(model, films[2])
         # The tabular group names columns that the table mixes.
         with pytest.raises(ValueError, match="'year', which is not a feat"):
             _explain(

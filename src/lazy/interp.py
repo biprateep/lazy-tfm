@@ -53,7 +53,7 @@ predicts their targets whatever the features.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import dataclasses
 import inspect
 import itertools
@@ -106,8 +106,7 @@ __all__ = [
     "buildup",
     "explain",
     "explain_context",
-    "groups_by_encoder",
-    "groups_by_modality",
+    "groups_by",
     "stages",
 ]
 
@@ -402,12 +401,22 @@ class Explanation:
         modalities: The modality of each column of items that an encoder
             of a :class:`~lazy.encoders.Tabularizer` of the model reads,
             such as ``"image"``, ``"text"`` or ``"time"``, by the column's
-            name, as :func:`groups_by_modality` reads it; a source column
-            not in it is tabular. ``None`` for an explanation made by
-            hand or pickled before it was kept.
+            name, as :func:`groups_by` reads it; a source column not in
+            it is tabular. ``None`` for an explanation made by hand or
+            pickled before it was kept.
         y: The explained rows' true targets, shape (n_rows,), in the
             target's units; ``None`` for an explanation made by hand or
             pickled before they were kept.
+        element_grids: How each source column that ``expand`` opens into
+            elements or patches opens, by the column's name: a tuple
+            (shape, patch) of its items' shape and the size of a patch
+            along each leading axis, or ``None`` for elements, such as
+            ``((32, 32, 3), (16, 16))``. Its features, in order, are named
+            ``<column>[i, j, k]`` for an element and
+            ``<column>[0:16, 16:32]`` for a patch, and the plots place each
+            on the items by its grid. ``None`` when no column is opened so;
+            an explanation made by hand needs it to plot elements or
+            patches.
     """
 
     method: str
@@ -428,6 +437,7 @@ class Explanation:
     n_members: int | None = None
     modalities: Mapping[str, str] | None = None
     y: _typing.FloatArray | None = None
+    element_grids: Mapping[str, _granularity.ElementGrid] | None = None
 
     @property
     def sum_error(self) -> _typing.FloatArray | None:
@@ -449,6 +459,143 @@ class Explanation:
             return None
         gained = self.full_values - self.base_values
         return np.asarray(self.values.sum(axis=-1) - gained)
+
+    def row(self, row: int) -> Explanation:
+        """The attributions of one explained row, its column level included.
+
+        Args:
+            row: The position of an explained row.
+
+        Returns:
+            An explanation of that row alone, as its one explained row,
+            every array of the rows cut to it. Its ``draws`` are ``None``,
+            since one row has no spread to draw.
+
+        Raises:
+            ValueError: If ``row`` is not the position of an explained row.
+        """
+        _inputs.check_row("row", row, self.values.shape[1])
+        keep = slice(int(row), int(row) + 1)
+
+        def cut(array: _typing.FloatArray | None) -> _typing.FloatArray | None:
+            """The row of an array whose second axis is the rows."""
+            return None if array is None else array[:, keep]
+
+        return dataclasses.replace(
+            self,
+            values=self.values[:, keep],
+            full_values=self.full_values[:, keep],
+            base_values=cut(self.base_values),
+            smoothing_gap=cut(self.smoothing_gap),
+            draws=None,
+            item_values=None
+            if self.item_values is None
+            else {name: one[:, keep] for name, one in self.item_values.items()},
+            columns=None if self.columns is None else self.columns.row(row),
+            y=None if self.y is None else self.y[keep],
+        )
+
+    def patches(self, patch: int | tuple[int, int]) -> Explanation:
+        """The attributions with each image's pixels summed into patches.
+
+        For a gradient method, each column of ``item_values`` whose items
+        have two axes or more and whose modality, in ``modalities``, is
+        ``"image"`` (or unknown) gives way to its patches:
+        a row's attribution to a patch is the sum of its ``item_values``
+        over the patch's pixels and their channels. The patches replace
+        the features of their source column, at its place, as
+        ``explain(expand={column: ("elements", patch)})`` names them, at
+        the level ``"patch"``; they sum to the column's attribution, so
+        :attr:`sum_error` is kept. A removal method has no such sums,
+        since removing a patch is not removing its pixels one by one.
+
+        Args:
+            patch: The size of a patch, in rows and columns of the
+                images: an integer for a square, or a pair.
+
+        Returns:
+            The explanation with the patches as features, its ``columns``
+            the column level, and ``draws`` ``None``, since the pixels'
+            attributions have no draws: its :meth:`importance` takes
+            ``uncertainty="bootstrap"``, not ``"method"``.
+
+        Raises:
+            ValueError: If the explanation is not of a gradient method, or
+                no image of its ``item_values`` is the source of a
+                feature.
+        """
+        sizes = _granularity.check_patch(patch, "patch")
+        if len(sizes) == 1:
+            sizes *= 2
+        if len(sizes) != 2:
+            raise ValueError(
+                f"patch must be a positive integer or a pair of them: {patch=}"
+            )
+        if self.method not in _GRADIENT_METHODS:
+            raise ValueError(
+                f"patches sum a gradient method's attributions to pixels; for"
+                f" {self.method!r}, the patch defines the features, which"
+                " are removed whole, so give it to explain(expand={column:"
+                " ('elements', patch)})"
+            )
+        sources = self.sources or self.feature_names
+        modalities = self.modalities or {}
+        images = {
+            source: held
+            for source, held in (self.item_values or {}).items()
+            if held.ndim >= 4
+            and source in sources
+            and modalities.get(source, "image") == "image"
+        }
+        if not images:
+            raise ValueError(
+                "patches need the attributions to an image's pixels, of a"
+                " source column of the features, and this explanation's"
+                " item_values hold none"
+            )
+        grids = dict(self.element_grids or {})
+        blocks = {}
+        for source, held in images.items():
+            patch_names, patch_of, grids[source] = (
+                _granularity.element_features(source, held.shape[2:], sizes)
+            )
+            sums = _granularity.patch_sums(
+                held.reshape(-1, *held.shape[2:]), patch_of, len(patch_names)
+            )
+            blocks[source] = (patch_names, sums.reshape(*held.shape[:2], -1))
+        levels = self.levels or ("column",) * len(sources)
+        names, kept_levels, kept_sources, parts = [], [], [], []
+        kept: list[int] = []
+        for k, (name, source) in enumerate(
+            zip(self.feature_names, sources, strict=True)
+        ):
+            if source not in images:
+                names.append(name)
+                kept_levels.append(levels[k])
+                kept_sources.append(source)
+                kept.append(k)
+                continue
+            # A source's patches take the place of its first feature.
+            block = blocks.pop(source, None)
+            if block is None:
+                continue
+            patch_names, sums = block
+            parts += [self.values[..., kept], sums]
+            kept = []
+            names += patch_names
+            kept_levels += ["patch"] * len(patch_names)
+            kept_sources += [source] * len(patch_names)
+        parts.append(self.values[..., kept])
+        return dataclasses.replace(
+            self,
+            feature_names=tuple(names),
+            values=np.concatenate(parts, axis=-1),
+            levels=tuple(kept_levels),
+            sources=tuple(kept_sources),
+            columns=self if self.columns is None else self.columns,
+            draws=None,
+            element_grids=grids,
+        )
 
     def table(self, metric: str | None = None) -> pd.DataFrame:
         """One metric's attributions, per explained row.
@@ -1215,7 +1362,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         groups: Features to treat as one feature each, as
             ``{feature name: feature names}``, at the granularity that
             ``expand`` gives: all the tabular columns, say, or the source
-            columns of one modality (:func:`groups_by_modality`). A feature
+            columns of one modality (:func:`groups_by`). A feature
             in no group stays a feature of its own. ``None`` for no groups.
         expand: ``None``, for a feature per source column, or
             ``{source column: how}``, with ``how`` ``"elements"``,
@@ -1636,6 +1783,7 @@ def _explain(
         exact=prepared.exact,
         sources=origins,
         draws=draws,
+        element_grids=_grids(described),
     )
     if not (top and rerun):
         return explanation
@@ -1649,6 +1797,22 @@ def _explain(
         top=False,
     )
     return dataclasses.replace(explanation, columns=columns)
+
+
+def _grids(
+    described: Iterable[_granularity.Described],
+) -> dict[str, _granularity.ElementGrid] | None:
+    """How each source column opened into elements or patches opens.
+
+    Args:
+        described: A stage's columns, described.
+
+    Returns:
+        ``{source: grid}`` of each source column with elements or patches
+        among ``described``; ``None`` for none.
+    """
+    found = {one.source: one.grid for one in described if one.grid is not None}
+    return found or None
 
 
 def _column_run(
@@ -2252,59 +2416,54 @@ def stages(model: Any) -> tuple[str, ...]:
     return _paths.stages(model)
 
 
-def groups_by_modality(model: Any, X: Any) -> dict[str, list[str]]:  # noqa: GS030 - scikit-learn's X.
-    """The source columns of each modality, as :func:`explain`'s ``groups``.
+def groups_by(  # noqa: GS030 - scikit-learn's X.
+    model: Any, X: Any, *, by: str = "modality"
+) -> dict[str, list[str]]:
+    """The source columns of each modality, or encoder, as ``groups``.
 
-    A column of items of a :class:`~lazy.encoders.Tabularizer` of the
-    model has its encoder's modality, such as ``"image"``, ``"text"`` or
-    ``"time"``; every other column is ``"tabular"``. Each modality is then
-    one feature, at any stage whose features are the source columns.
+    The groups are those that :func:`explain` takes as ``groups``. Every
+    column that is not a column of items of a
+    :class:`~lazy.encoders.Tabularizer` of the model is ``"tabular"``.
+    A column of items is grouped by:
 
-    Args:
-        model: A backend, ``LazyModel``, ``LazyPipeline`` or
-            ``LazyEnsembleModel``, fitted or not; an ensemble's first
-            member names the modalities.
-        X: A table with the model's input columns, such as the rows to
-            explain.
+    * ``by="modality"``: its encoder's modality, such as ``"image"``,
+      ``"text"`` or ``"time"``; an ensemble's first member names them.
+    * ``by="encoder"``: its encoder, the same class with the same
+      parameters, named by the encoder's modality, class and the
+      parameters that set what it computes: the network of a pretrained
+      encoder, then those not at their defaults, such as
+      ``"text: Pretrained(bge-small-en-v1.5)"`` or ``"image: Statistics"``.
+      The members of an ensemble, the Tabularizers before it included,
+      must read each column with the same encoder, batch sizes, caches,
+      devices and seeds aside.
 
-    Returns:
-        ``{modality: source columns}``, the modalities in the order of
-        their first column, each holding at least one column.
-    """
-    return _grouped(X, _modalities_of(model))
-
-
-def groups_by_encoder(model: Any, X: Any) -> dict[str, list[str]]:  # noqa: GS030 - scikit-learn's X.
-    """The source columns of each encoder, as :func:`explain`'s ``groups``.
-
-    Columns of items of a :class:`~lazy.encoders.Tabularizer` of the model
-    that one encoder reads, the same class with the same parameters, are
-    one group, named by the encoder's modality, class and the parameters
-    that set what it computes: the network of a pretrained encoder, then
-    those not at their defaults, such as
-    ``"text: Pretrained(bge-small-en-v1.5)"`` or ``"image: Statistics"``.
-    Every other column is ``"tabular"``. Each group is then one feature,
-    at any stage whose features are the source columns.
+    Each group is then one feature, at any stage whose features are the
+    source columns.
 
     Args:
         model: A backend, ``LazyModel``, ``LazyPipeline`` or
-            ``LazyEnsembleModel``, fitted or not. The members of an
-            ensemble must read each column with the same encoder, batch
-            sizes, caches, devices and seeds aside.
+            ``LazyEnsembleModel``, or a pipeline that ends in one, fitted
+            or not.
         X: A table with the model's input columns, such as the rows to
             explain.
+        by: ``"modality"`` or ``"encoder"``.
 
     Returns:
-        ``{encoder: source columns}``, the encoders in the order of their
+        ``{group: source columns}``, the groups in the order of their
         first column, each holding at least one column.
 
     Raises:
-        ValueError: If two members of an ensemble read a column with
-            different encoders.
+        ValueError: If ``by`` is neither ``"modality"`` nor
+            ``"encoder"``, or, with ``by="encoder"``, if two members of an
+            ensemble read a column with different encoders.
     """
+    if by == "modality":
+        return _grouped(X, _modalities_of(model))
+    if by != "encoder":
+        raise ValueError(f"by must be 'modality' or 'encoder': {by=}")
     members = [
-        (name, _new_encoders(_tabularizers(member)))
-        for name, member in _members(model)
+        (name, _new_encoders(tabs))
+        for name, tabs in _member_tabularizers(model)
     ]
     (first, encoder_of), *others = members
     for name, other in others:
@@ -2315,7 +2474,7 @@ def groups_by_encoder(model: Any, X: Any) -> dict[str, list[str]]:  # noqa: GS03
                     f"members {first!r} and {name!r} read column {column!r}"
                     f" with different encoders, {_label(one)} and"
                     f" {_label(another)}, so it has no one encoder; use"
-                    " groups_by_modality"
+                    " by='modality'"
                 )
     # Columns are grouped by what their encoder computes; the label names
     # each group, made unique where two encoders print alike.
@@ -2384,6 +2543,31 @@ def _tabularizers(model: Any) -> list[tabularizer_lib.Tabularizer]:
     ]
 
 
+def _member_tabularizers(
+    model: Any,
+) -> list[tuple[str, list[tabularizer_lib.Tabularizer]]]:
+    """The Tabularizers that each member of an ensemble reads through.
+
+    Args:
+        model: As :func:`_item_encoders` takes it.
+
+    Returns:
+        For each member of the ensemble at the model's end, nested
+        ensembles opened, its name and the Tabularizers before the
+        ensemble and in it, in order; for a model with no ensemble, one
+        entry for the model itself.
+    """
+    end = (
+        _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
+        if isinstance(model, pipeline.LazyPipeline)
+        else model
+    )
+    before = _tabularizers(model)
+    return [
+        (name, before + _tabularizers(member)) for name, member in _members(end)
+    ]
+
+
 def _item_tabularizers(model: Any) -> list[tabularizer_lib.Tabularizer]:
     """Each ``Tabularizer`` of any model, an ensemble's first member's too.
 
@@ -2393,12 +2577,7 @@ def _item_tabularizers(model: Any) -> list[tabularizer_lib.Tabularizer]:
     Returns:
         The Tabularizers before the ensemble and in its first member.
     """
-    end = (
-        _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
-        if isinstance(model, pipeline.LazyPipeline)
-        else model
-    )
-    return _tabularizers(model) + _tabularizers(_members(end)[0][1])
+    return _member_tabularizers(model)[0][1]
 
 
 def _item_encoders(model: Any) -> dict[str, Any]:
@@ -2540,10 +2719,10 @@ def _open_elements(  # noqa: GS030 - scikit-learn's X.
         shape = _granularity.item_shape(
             [table[column] for table in tables], one.source, where
         )
-        features, feature_of = _granularity.element_features(
+        features, feature_of, grid = _granularity.element_features(
             one.source, shape, expansion.patch
         )
-        names, _ = _granularity.element_features(str(column), shape, None)
+        names, _, _ = _granularity.element_features(str(column), shape, None)
         flat = [_flattened(X[column])]
         flat.append(
             flat[0] if X_context is None else _flattened(X_context[column])
@@ -2561,7 +2740,7 @@ def _open_elements(  # noqa: GS030 - scikit-learn's X.
         if X_context is not None:
             X_context = _inputs.spread(X_context, position, names, flat[1])
         described[position : position + 1] = [
-            _granularity.Described(features[k], one.source, "elements")
+            _granularity.Described(features[k], one.source, "elements", grid)
             for k in feature_of
         ]
     if not steps:
@@ -3935,6 +4114,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         levels,
         sources=sources,
         draws=halves(one_hot),
+        element_grids=_grids(described.values()),
     )
     if column_features is None or column_features[0] == names:
         return explanation
@@ -3947,6 +4127,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         levels=column_levels,
         sources=column_sources,
         draws=halves(column_hot),
+        element_grids=None,
     )
     return dataclasses.replace(explanation, columns=column_level)
 
@@ -4182,11 +4363,11 @@ def _layout(
             f"expand[{source!r}]='elements' cannot be given {where}: {reason};"
             " expand it to 'embedding' at its embedding's stage instead"
         )
-    names, element_of = _granularity.element_features(
+    names, element_of, grid = _granularity.element_features(
         source, leaf.queries.shape[1:], expansion.patch
     )
     described = [
-        _granularity.Described(name, source, "elements") for name in names
+        _granularity.Described(name, source, "elements", grid) for name in names
     ]
     return names, described, element_of
 

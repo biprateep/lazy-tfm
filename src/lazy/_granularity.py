@@ -37,7 +37,7 @@ from collections.abc import Hashable, Mapping, Sequence
 import dataclasses
 import itertools
 import numbers
-from typing import Any
+from typing import Any, TypeAlias
 
 import numpy as np
 import numpy.typing as npt
@@ -53,6 +53,7 @@ __all__ = [
     "EXPANSIONS",
     "Assembled",
     "Described",
+    "ElementGrid",
     "as_columns",
     "check_patch",
     "column_features",
@@ -60,16 +61,23 @@ __all__ = [
     "describe",
     "difference",
     "described_as",
+    "element_bounds",
     "element_features",
     "features",
     "inside_tabularizer",
     "item_shape",
     "mixed_sources",
+    "patch_sums",
     "structure",
 ]
 
 EXPANSIONS: tuple[str, ...] = ("column", "elements", "embedding", "components")
 """The accepted values of ``expand``'s entries."""
+
+ElementGrid: TypeAlias = tuple[tuple[int, ...], tuple[int, ...] | None]
+"""How items open into features: a tuple (shape, patch), the items' shape
+and the size of a patch along each leading axis, the axes after them whole,
+or ``None`` for a feature per element."""
 
 # The kinds of a stage's columns. "mixed" is a reduced column that mixes
 # sources, as an adaptive reducer's and the table's components do.
@@ -97,11 +105,15 @@ class Described:
             ``"components"`` (a reduced column of one source),
             ``"mixed"`` (a reduced column that mixes sources) or
             ``"elements"`` (an element, or a patch, of items).
+        grid: For an element or a patch, how its source's items open into
+            features (:data:`ElementGrid`), one tuple shared by them all;
+            ``None`` for any other kind.
     """
 
     name: str
     source: str
     kind: str
+    grid: ElementGrid | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -696,9 +708,34 @@ def item_shape(
     return shape
 
 
+def element_bounds(
+    shape: tuple[int, ...], patch: tuple[int, ...] | None
+) -> _typing.IntArray:
+    """The bounds of the features of :func:`element_features`, in order.
+
+    Args:
+        shape: The items' shape.
+        patch: The size of a patch along each leading axis, the axes after
+            them whole; ``None`` for a feature per element.
+
+    Returns:
+        Each feature's (start, stop) index along each axis that it spans,
+        every axis for an element and the patched axes for a patch, shape
+        (n_features, n_axes, 2).
+    """
+    if patch is None:
+        starts = np.indices(shape).reshape(len(shape), -1).T
+        return np.stack([starts, starts + 1], axis=-1)
+    sizes = np.array(patch)
+    lengths = np.array(shape[: len(sizes)])
+    counts = -(-lengths // sizes)
+    starts = np.indices(counts).reshape(len(counts), -1).T * sizes
+    return np.stack([starts, np.minimum(starts + sizes, lengths)], axis=-1)
+
+
 def element_features(
     source: str, shape: tuple[int, ...], patch: tuple[int, ...] | int | None
-) -> tuple[list[str], _typing.IntArray]:
+) -> tuple[list[str], _typing.IntArray, ElementGrid]:
     """The features of the elements of items of one shape.
 
     Args:
@@ -712,20 +749,23 @@ def element_features(
             channels.
 
     Returns:
-        A tuple (names, feature_of): each feature's name,
+        A tuple (names, feature_of, grid): each feature's name,
         ``<source>[i, j, k]`` for an element and ``<source>[0:16, 16:32]``
-        for a patch; and the feature of each element, in C order, shape
-        (prod(shape),).
+        for a patch, from its :func:`element_bounds`; the feature of each
+        element, in C order, shape (prod(shape),); and the
+        :data:`ElementGrid` (shape, patch), ``patch`` as a size per
+        patched axis.
 
     Raises:
         ValueError: If ``patch`` is an integer and the items have two axes.
     """
     if patch is None:
+        grid: ElementGrid = (tuple(shape), None)
         names = [
-            f"{source}[{', '.join(map(str, index))}]"
-            for index in np.ndindex(*shape)
+            f"{source}[{', '.join(map(str, starts))}]"
+            for starts in element_bounds(*grid)[..., 0].tolist()
         ]
-        return names, np.arange(len(names), dtype=np.intp)
+        return names, np.arange(len(names), dtype=np.intp), grid
     if not isinstance(patch, tuple) and len(shape) == 2:
         raise ValueError(
             f"expand[{source!r}] has an integer patch, but its items have"
@@ -736,26 +776,49 @@ def element_features(
     sizes = (
         patch if isinstance(patch, tuple) else (patch,) * max(len(shape) - 1, 1)
     )[: len(shape)]
+    grid = (tuple(shape), tuple(int(size) for size in sizes))
     counts = [-(-length // size) for length, size in zip(shape, sizes)]
     grids = np.meshgrid(
         *(np.arange(length) // size for length, size in zip(shape, sizes)),
         indexing="ij",
     )
     patch_of = np.zeros(shape[: len(sizes)], dtype=np.intp)
-    for grid, count in zip(grids, counts, strict=True):
-        patch_of = patch_of * count + grid
+    for axis, count in zip(grids, counts, strict=True):
+        patch_of = patch_of * count + axis
     patch_of = np.broadcast_to(
         patch_of.reshape(*patch_of.shape, *[1] * (len(shape) - len(sizes))),
         shape,
     ).ravel()
-    names = []
-    for index in np.ndindex(*counts):
-        bounds = ", ".join(
-            f"{i * size}:{min((i + 1) * size, length)}"
-            for i, size, length in zip(index, sizes, shape)
-        )
-        names.append(f"{source}[{bounds}]")
-    return names, patch_of
+    names = [
+        f"{source}[{', '.join(f'{start}:{stop}' for start, stop in one)}]"
+        for one in element_bounds(*grid).tolist()
+    ]
+    return names, patch_of, grid
+
+
+def patch_sums(
+    values: _typing.FloatArray,
+    patch_of: _typing.IntArray,
+    n_patches: int,
+) -> _typing.FloatArray:
+    """Attributions to items' elements, summed into patches.
+
+    Args:
+        values: The attributions to each item's elements, shape
+            (n_items, ...), the trailing axes the items' shape.
+        patch_of: Each element's patch, in C order, shape (prod(shape),),
+            as :func:`element_features` gives it.
+        n_patches: The number of patches.
+
+    Returns:
+        Each item's sum over each patch, shape (n_items, n_patches).
+    """
+    n_items = len(values)
+    index = (np.arange(n_items)[:, None] * n_patches + patch_of.ravel()).ravel()
+    sums = np.bincount(
+        index, weights=values.ravel(), minlength=n_items * n_patches
+    )
+    return sums.reshape(n_items, n_patches)
 
 
 class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
