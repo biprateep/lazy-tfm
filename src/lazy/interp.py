@@ -2312,8 +2312,9 @@ def _label(encoder: Any) -> str:
         encoder: An encoder, or ``None`` for a tabular column.
 
     Returns:
-        ``"<modality>: <class>(<network>, <name>=<value>, ...)"``, the
-        network for a pretrained encoder, then each parameter that
+        ``"<modality>: <class>(<value>, <name>=<value>, ...)"``, the
+        values of the parameters in the encoder's ``_LABEL_LEAD``, such as
+        the network of a pretrained encoder, then each parameter that
         :func:`lazy._granularity.structure` keeps and that is not at its
         default; ``"tabular"`` for ``None``.
     """
@@ -2321,11 +2322,12 @@ def _label(encoder: Any) -> str:
         return "tabular"
     params = encoder.get_params(deep=False)
     defaults = inspect.signature(type(encoder)).parameters
-    parts = [str(params["model"])] if "model" in params else []
+    leads = getattr(encoder, "_LABEL_LEAD", ())
+    parts = [str(params[key]) for key in leads]
     parts += [
         f"{key}={params[key]!r}"
         for key in _granularity.structure(encoder)[1]
-        if key != "model"
+        if key not in leads
         and _granularity.structure(params[key])
         != _granularity.structure(defaults[key].default)
     ]
