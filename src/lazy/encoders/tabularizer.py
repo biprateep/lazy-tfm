@@ -59,6 +59,9 @@ _FITTED = (
     "network_",
     "history_",
     "best_step_",
+    "modalities_",
+    "embedding_names_",
+    "table_block_",
     "_positions",
     "_rest_names",
     "_n_reduced",
@@ -176,6 +179,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         weights_: The factor of each source, the table last if there is
             one, whose square multiplies the variance of its components
             when they are ranked, shape (n_sources,).
+        table_block_: The table's place among the sources, as
+            ``weights_`` and ``blocks_`` number them: after the columns of
+            items, ``len(encoders_)``.
         components_: The components kept, each zero outside its own
             source, over the embeddings side by side and then the table,
             shape (n_columns_kept, n_embedding_columns + n_tabular), or
@@ -199,6 +205,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             is finite.
         remainder_: The fitted transformer of the other columns, or
             ``remainder`` itself for ``"passthrough"`` and ``"drop"``.
+        modalities_: The modality of each column of items, such as
+            ``"image"``, by the column's name, in the order of ``columns``.
+        embedding_names_: The columns of each column's embedding,
+            ``<column>__<name>`` with its encoder's names, a list by the
+            column's name, in the order of ``columns``.
+
+    A fitted Tabularizer also gives :attr:`sources_`, what each output
+    column reads.
     """
 
     # Set by fit; declared for the type checker only.
@@ -277,6 +291,37 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             f" AdaptiveReducer: {reducer=}"
         )
 
+    @property
+    def sources_(self) -> list[tuple[str | None, Any]]:
+        """What each output column reads, a pair per column.
+
+        The pairs are in the order of :meth:`get_feature_names_out`:
+        ``("items", column)`` for one column of items, ``column`` as
+        ``columns`` names it; ``("table", name)`` for a column of the table
+        that passes unchanged, ``name`` as ``remainder`` gives it;
+        ``("table", None)`` for a reduced column of the table, which reads
+        all its columns; and ``(None, None)`` for a module's column, which
+        reads every source.
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If it is not fitted.
+        """
+        validation.check_is_fitted(self, "encoders_")
+        if self.components_ is not None:
+            columns = list(self.encoders_)
+            return [
+                ("table", None)
+                if block == self.table_block_
+                else ("items", columns[block])
+                for block in self.blocks_
+            ]
+        if self.network_ is not None:
+            return [(None, None)] * self._n_reduced
+        found: list[tuple[str | None, Any]] = []
+        for column, names in self.embedding_names_.items():
+            found.extend([("items", column)] * len(names))
+        return found + [("table", name) for name in self._rest_names]
+
     def fit(self, X: Any, y: Any = None) -> Tabularizer:  # noqa: GS030 - scikit-learn's X, y.
         """Builds the encoders, and fits the reduction on the context.
 
@@ -342,10 +387,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         return self._fit_table(X)
 
     def _fit_table(self, X: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X.
-        """Fits as :meth:`fit_transform` does, ``columns`` maybe empty.
+        """Fits as :meth:`fit_transform` does, on the columns it is given.
 
-        With no column of items, the table is the one source, reduced as
-        it is beside embeddings.
+        The columns of items fitted are those of :meth:`_given`. With none,
+        the table is the one source, reduced as it is beside embeddings.
 
         Args:
             X: The table, as :meth:`fit` takes it.
@@ -359,56 +404,29 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ValueError: As :meth:`fit` raises it.
         """
         self._reset()
-        if self.categorical_encoder is not None and not (
-            hasattr(self.categorical_encoder, "fit")
-            and hasattr(self.categorical_encoder, "transform")
-        ):
-            raise ValueError(
-                "categorical_encoder must be None or a transformer with fit"
-                f" and transform: {self.categorical_encoder!r}"
-            )
-        if self.n_columns is not None:
-            _base.positive_integer("n_columns", self.n_columns)
-        if self.random_state is not None:
-            validation.check_scalar(
-                self.random_state, "random_state", numbers.Integral, min_val=0
-            )
-        plain = isinstance(self.remainder, str) and self.remainder in (
-            "passthrough",
-            "drop",
+        self._check_parameters()
+        packed, given = self._given(X)
+        frame = _frame(packed)
+        positions = [_position(frame, column) for _, column, _ in given]
+        encoders, augmentations, blocks = self._fit_items(
+            frame, given, positions
         )
-        if not plain and not hasattr(self.remainder, "fit_transform"):
-            raise ValueError(
-                "remainder must be 'passthrough', 'drop' or a transformer:"
-                f" {self.remainder=}"
-            )
-        frame = _frame(X)
-        positions = [_position(frame, column) for column in self.columns]
-        encoders, augmentations = {}, {}
-        blocks = []
-        for index, (column, spec) in enumerate(self.columns.items()):
-            steps, encoders[column] = _steps_of(
-                column, spec, self.random_state, index
-            )
-            items = _read(
-                encoders[column], steps, frame.iloc[:, positions[index]]
-            )
-            for step in steps:
-                items = step.fit_transform(items)
-            augmentations[column] = steps
-            blocks.append(encoders[column].fit_transform(items))
         rest = frame.drop(columns=frame.columns[positions])
         remainder = self.remainder
-        if not plain:
+        if not isinstance(remainder, str):
             # A transformer has nothing to fit when no column is left.
             remainder = (
                 sklearn_base.clone(self.remainder).fit(rest)
                 if rest.shape[1]
                 else "drop"
             )
-        validation.validate_data(self, X, skip_check_array=True)
+        validation.validate_data(self, packed, skip_check_array=True)
         self.encoders_ = encoders
         self.augmentations_ = augmentations
+        self.modalities_ = {
+            column: encoder.modality for column, encoder in encoders.items()
+        }
+        self.embedding_names_ = _embedding_names(encoders)
         self.remainder_ = remainder
         self._positions = positions
         try:
@@ -440,7 +458,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     " name of the source of the other columns; rename it, or"
                     " set remainder='drop'"
                 )
-            self.__dict__.update(self._fit_reduction(blocks, others))
+            self.__dict__.update(
+                self._fit_reduction(blocks, others, self._weights_of(given))
+            )
             self._rest_names = self._names_of(rest)
             reduced = self._reduced(blocks, others)
             self._n_reduced = int(reduced.shape[1])
@@ -458,6 +478,132 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             # For _fit_through, which then encodes no item of X again.
             self._context = (X, blocks, rest)
         return table
+
+    def _check_parameters(self) -> None:
+        """Checks the parameters that a fit reads before the columns.
+
+        Raises:
+            ValueError: If ``categorical_encoder``, ``n_columns``,
+                ``random_state`` or ``remainder`` is not valid.
+        """
+        if self.categorical_encoder is not None and not (
+            hasattr(self.categorical_encoder, "fit")
+            and hasattr(self.categorical_encoder, "transform")
+        ):
+            raise ValueError(
+                "categorical_encoder must be None or a transformer with fit"
+                f" and transform: {self.categorical_encoder!r}"
+            )
+        if self.n_columns is not None:
+            _base.positive_integer("n_columns", self.n_columns)
+        if self.random_state is not None:
+            validation.check_scalar(
+                self.random_state, "random_state", numbers.Integral, min_val=0
+            )
+        plain = isinstance(self.remainder, str) and self.remainder in (
+            "passthrough",
+            "drop",
+        )
+        if not plain and not hasattr(self.remainder, "fit_transform"):
+            raise ValueError(
+                "remainder must be 'passthrough', 'drop' or a transformer:"
+                f" {self.remainder=}"
+            )
+
+    def _given(self, X: Any) -> tuple[Any, list[tuple[int, Hashable, Any]]]:  # noqa: GS030 - scikit-learn's X.
+        """The table that a fit reads, and the columns of items it fits.
+
+        Args:
+            X: The table, as :meth:`fit` takes it.
+
+        Returns:
+            A tuple (table, given): the table as :meth:`_packed` gives it;
+            and each column of items to fit, as (its position in
+            ``columns``, its name, what encodes it), in that order.
+        """
+        return self._packed(X), [
+            (index, column, spec)
+            for index, (column, spec) in enumerate(self.columns.items())
+        ]
+
+    def _packed(self, X: Any) -> Any:  # noqa: GS030 - scikit-learn's X.
+        """A table as the encoders read it: here, ``X`` itself.
+
+        Args:
+            X: A table, as :meth:`fit` or :meth:`transform` takes it.
+
+        Returns:
+            ``X``.
+        """
+        return X
+
+    def _fit_items(
+        self,
+        frame: pd.DataFrame,
+        given: Sequence[tuple[int, Hashable, Any]],
+        positions: Sequence[int],
+    ) -> tuple[
+        dict[Hashable, _base.BaseEncoder],
+        dict[Hashable, list[Any]],
+        list[_typing.FloatArray],
+    ]:
+        """Fits some columns' augmentations and encoders, and encodes them.
+
+        Augmentation ``j`` of the entry at ``index`` of ``columns`` is
+        seeded from ``SeedSequence([random_state, index, j])``, whichever
+        columns are fitted.
+
+        Args:
+            frame: The table.
+            given: The columns, each as (its position in ``columns``, its
+                name, what encodes it).
+            positions: Each column's position in ``frame``.
+
+        Returns:
+            A tuple (encoders, augmentations, blocks): the fitted encoder
+            and the fitted augmentations of each column, by its name; and
+            its embeddings of ``frame``'s rows, each of shape (n_rows,
+            width), in the order of ``given``.
+        """
+        encoders, augmentations, blocks = {}, {}, []
+        for (index, column, spec), position in zip(
+            given, positions, strict=True
+        ):
+            steps, encoders[column] = _steps_of(
+                column, spec, self.random_state, index
+            )
+            items = _read(encoders[column], steps, frame.iloc[:, position])
+            for step in steps:
+                items = step.fit_transform(items)
+            augmentations[column] = steps
+            blocks.append(encoders[column].fit_transform(items))
+        return encoders, augmentations, blocks
+
+    def _weights_of(
+        self, given: Sequence[tuple[int, Hashable, Any]]
+    ) -> str | Sequence[float] | None:
+        """``weights`` of the columns of items fitted, and of the table.
+
+        Args:
+            given: The columns fitted, as :meth:`_given` gives them.
+
+        Returns:
+            ``weights``: every column of ``columns`` is fitted.
+        """
+        del given  # Unused: every column is fitted.
+        return self.weights
+
+    def _reads_items(self, column: Hashable) -> bool:
+        """Whether a path of gradients can reach a column's items.
+
+        Args:
+            column: A column of items.
+
+        Returns:
+            True: :meth:`_leaves` then decides by its encoder and items.
+        """
+        del column  # Unused: every column holds items.
+        return True
 
     def _reset(self) -> None:
         """Removes what a fit set: a failed fit leaves it unfitted."""
@@ -479,6 +625,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self,
         blocks: list[_typing.FloatArray],
         others: _typing.FloatArray,
+        weights: str | Sequence[float] | None,
     ) -> dict[str, Any]:
         """The fitted standardization, the components kept and the network.
 
@@ -494,12 +641,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             blocks: Each column's embeddings of the context, shape
                 (n_rows, width), a missing item's row all ``NaN``.
             others: The columns of the table, shape (n_rows, n_tabular).
+            weights: ``weights``, of the columns of ``blocks``.
 
         Returns:
             The fitted attributes ``mean_``, ``scale_``,
             ``remainder_mean_``, ``remainder_scale_``, ``weights_``,
-            ``components_``, ``offset_``, ``blocks_`` and ``network_``, by
-            name.
+            ``table_block_``, ``components_``, ``offset_``, ``blocks_``
+            and ``network_``, by name.
 
         Raises:
             ValueError: If ``weights`` or ``reducer`` is not valid, or an
@@ -530,7 +678,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         ]
         if n_tabular:
             varying.append(table_varying)
-        factors = _factors(self.weights, varying, len(blocks))
+        factors = _factors(weights, varying, len(blocks))
         fitted: dict[str, Any] = {
             "mean_": np.concatenate(
                 [
@@ -553,6 +701,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             "remainder_mean_": table_mean,
             "remainder_scale_": table_scale,
             "weights_": factors,
+            "table_block_": len(blocks),
             "components_": None,
             "offset_": None,
             "blocks_": None,
@@ -654,6 +803,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ValueError: If the columns of ``X`` are not those of ``fit``.
         """
         validation.check_is_fitted(self, "encoders_")
+        X = self._packed(X)
         validation.validate_data(self, X, reset=False, skip_check_array=True)
         blocks, rest = self._encoded(X)
         # Sources that pass unchanged read no table as numbers.
@@ -666,7 +816,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """Each column's embeddings of a table, and its other columns.
 
         Args:
-            X: A table with the columns of the one given to ``fit``.
+            X: A table with the columns of the one given to ``fit``, as
+                :meth:`_packed` gives it.
 
         Returns:
             A tuple (blocks, rest): the embeddings of each column of items,
@@ -816,7 +967,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             # The trained loadings, each within its own source.
             support = _constant((self.components_ != 0).astype(float), scaled)
             components = _constant(network["components"], scaled) * support
-        # The table, the last source, is never missing.
+        # The table, the source after the columns of items (table_block_),
+        # is never missing.
         never = xp.zeros_like(joined[:, :1], dtype=xp.bool)
         gone = xp.concat([absent, never], axis=1)[:, self.blocks_]
         reduced = xp.where(
@@ -875,7 +1027,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         if context is not None and context[0] is X:
             blocks, rest = context[1:]
         else:
-            blocks, rest = self._encoded(X)
+            blocks, rest = self._encoded(self._packed(X))
         del context
         tensors = [torch.as_tensor(block) for block in blocks]
         others = torch.as_tensor(
@@ -1002,39 +1154,36 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         items: bool,
         name: str,
         context_rows: bool = True,
-        embedded: Sequence[Hashable] = (),
     ) -> tuple[list[_steps.Leaf], list[bool], list[_steps.Barrier]]:
         """What a gradient method differentiates of two tables.
 
-        A column of items is a leaf of its own: the items themselves if
-        ``items`` is set, the column is not in ``embedded``, its encoder has a
-        forward and the items have one shape, and its embedding otherwise.
-        The other columns, which must be numeric, are one last leaf, unless
-        ``remainder`` drops them.
+        For lazy's own use: :mod:`lazy._paths` starts a path of gradients
+        here. A column of items is a leaf of its own: the items themselves
+        if ``items`` is set, its encoder has a forward and the items have
+        one shape, and its embedding otherwise. The other columns, which
+        must be numeric, are one last leaf, unless ``remainder`` drops
+        them.
 
         Args:
             X: The rows to explain, with the columns of ``fit``.
-            X_context: The context rows.
+            X_context: The context rows, likewise.
             items: Whether to go through the encoders to the items.
             name: The name of this step in its pipeline, for the barriers.
             context_rows: Whether the context rows are differentiated too.
                 If not, a leaf of items holds no context, and its baselines
                 are those of the rows to explain.
-            embedded: The columns of items whose leaves are their
-                embeddings, which are then no barriers.
 
         Returns:
-            A tuple (leaves, through, barriers): the leaves; whether each
-            leaf goes through its encoder, in the order of ``columns``,
-            and then whether the last leaf goes through the transformer
-            of the other columns; and each encoder (if ``items`` is set)
-            or transformer that the gradient cannot cross, with the
-            reason.
+            The leaves; whether each leaf goes through its encoder, in the
+            order of ``columns``, and then whether the last leaf goes
+            through the transformer of the other columns; and each encoder
+            (if ``items`` is set) or transformer that the gradient cannot
+            cross, with the reason; as a tuple (leaves, through, barriers).
 
         Raises:
             ValueError: If a column that passes through is not numeric.
         """
-        frames = [_frame(X), _frame(X_context)]
+        frames = [_frame(self._packed(table)) for table in (X, X_context)]
         leaves, through, barriers = [], [], []
         for (column, encoder), position in zip(
             self.encoders_.items(), self._positions, strict=True
@@ -1044,7 +1193,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             found = _steps.barrier(label, encoder)
             for step in self.augmentations_[column]:
                 found = found or _steps.barrier(label, step)
-            reaches = items and column not in embedded
+            reaches = items and self._reads_items(column)
             if reaches and found is None:
                 leaf = self._item_leaf(column, given, context_rows)
                 if isinstance(leaf, str):
@@ -1058,10 +1207,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 barriers.append(found)
             leaves.append(
                 _steps.Leaf(
-                    tuple(
-                        f"{column}__{feature}"
-                        for feature in encoder.get_feature_names_out()
-                    ),
+                    tuple(self.embedding_names_[column]),
                     encoder.transform(self._augmented(column, given[0])),
                     encoder.transform(self._augmented(column, given[1])),
                 )
@@ -1166,6 +1312,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self, tensors: Sequence[Any], through: Sequence[bool]
     ) -> Any:
         """The output columns of some rows, from their leaves, on the graph.
+
+        For lazy's own use, with :meth:`_leaves`.
 
         Args:
             tensors: One torch tensor per leaf of :meth:`_leaves`.
@@ -1331,10 +1479,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 dtype=object,
             )
         names = []
-        for column, encoder in self.encoders_.items():
-            names.extend(
-                f"{column}__{name}" for name in encoder.get_feature_names_out()
-            )
+        for kept in self.embedding_names_.values():
+            names.extend(kept)
         return np.array([*names, *self._remainder_names()], dtype=object)
 
     def _remainder_names(self) -> list[str]:
@@ -1352,6 +1498,28 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             return list(self.remainder_.get_feature_names_out())
         kept = self._kept(rest)
         return [] if kept is None else list(kept.columns)
+
+
+def _embedding_names(
+    encoders: Mapping[Hashable, _base.BaseEncoder],
+) -> dict[Hashable, list[str]]:
+    """The columns of each column's embedding, as ``embedding_names_``.
+
+    Args:
+        encoders: The fitted encoder of each column of items, by its name.
+
+    Returns:
+        ``<column>__<name>`` with each encoder's names, by the column's
+        name, in the order of ``encoders``.
+    """
+    return {
+        column: _names(column, encoder) for column, encoder in encoders.items()
+    }
+
+
+def _names(column: Hashable, encoder: _base.BaseEncoder) -> list[str]:
+    """The columns of a column's embedding, ``<column>__<name>``."""
+    return [f"{column}__{name}" for name in encoder.get_feature_names_out()]
 
 
 # How many context items :func:`_context_mean` stacks at once.

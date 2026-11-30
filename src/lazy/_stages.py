@@ -14,7 +14,7 @@ so:
   (``<step>[<column>]``) or all (``<step>[*]``), the stage's table is the
   Tabularizer's input with the columns of each embedding,
   ``<column>__<name>``, in place of the items, and the rest starts with
-  the Tabularizer reading the embeddings (:class:`Embedded`);
+  the Tabularizer reading the embeddings (``lazy.encoders._reading``);
 * at a stage of a :class:`~lazy.models.ensemble.LazyEnsembleModel`, whose
   members are alike up to it, the stage's table holds each member's, its
   columns named ``<member>__<column>``, and the rest is the ensemble of
@@ -25,8 +25,8 @@ so:
 its kind, and its name as a feature of its own, the same in every member.
 
 For a method that refits, each ``Tabularizer`` of the rest reads only the
-columns it is given (:class:`Embedded`), so that a coalition can leave out
-a column of items.
+columns it is given (``_reading.reading``), so that a coalition can
+leave out a column of items.
 
 Typical usage example:
 
@@ -37,12 +37,12 @@ Typical usage example:
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Hashable
 import copy
+import numbers
 from typing import Any
 
 import numpy as np
-import numpy.typing as npt
 import pandas as pd
 from sklearn import base as sklearn_base
 from sklearn import utils as sklearn_utils
@@ -51,13 +51,12 @@ from sklearn.utils import validation
 from lazy import _granularity
 from lazy import _inputs
 from lazy import _paths
-from lazy import _typing
 from lazy import pipeline
-from lazy.encoders import _base
+from lazy.encoders import _reading
 from lazy.encoders import tabularizer as tabularizer_lib
 from lazy.models import ensemble
 
-__all__ = ["Embedded", "cut"]
+__all__ = ["cut"]
 
 
 def cut(  # noqa: GS030 - scikit-learn's X, y.
@@ -92,20 +91,35 @@ def cut(  # noqa: GS030 - scikit-learn's X, y.
     """
     if isinstance(model, ensemble.LazyEnsembleModel):
         return _cut_members(model, at, X, X_context, y_context, refit)
+    queries, context, described, embedded = _stage(
+        model, at, X, X_context, y_context, refit
+    )
+    return _rest(model, at, embedded, refit), queries, context, described
+
+
+def _stage(  # noqa: GS030 - scikit-learn's X, y.
+    model: Any,
+    at: str | None,
+    X: Any,
+    X_context: Any,
+    y_context: Any,
+    refit: bool,
+) -> tuple[Any, Any, list[_granularity.Described], dict[Hashable, Any]]:
+    """The tables of a model that is no ensemble at a stage; see :func:`cut`.
+
+    Returns:
+        A tuple (X, X_context, described, embedded): the rows and the
+        context at the stage, each column of its table described, and,
+        at an embedding, the columns of each column of items' embedding
+        in the table (``embedding_names_``), else an empty dict.
+    """
     raw = _paths._columns(X)  # noqa: SLF001 - one naming of the columns.
     if at is None:
         described = [_granularity.Described(c, c, "column") for c in raw]
-    if not isinstance(model, pipeline.LazyPipeline):
-        return model, X, X_context, described
-    steps, end = _paths._flattened(model)  # noqa: SLF001 - one reading of a pipeline's steps.
-    last = (model.steps[-1][0], end)
-    if at is None:
-        opens = any(_paths._opens(step) for _, step in steps)  # noqa: SLF001 - one test of a step of items.
-        if not (refit and opens):
-            return model, X, X_context, described
-        return _piped([*steps, last], refit), X, X_context, described
+        return X, X_context, described, {}
     if not refit:
         validation.check_is_fitted(model)
+    steps, _ = _paths._flattened(model)  # noqa: SLF001 - one reading of a pipeline's steps.
     index, columns = _paths.locate(steps, at)
     if columns is None:
         queries, context, head = _head(
@@ -115,31 +129,17 @@ def cut(  # noqa: GS030 - scikit-learn's X, y.
             _granularity.describe(head, raw),
             _paths._columns(queries),  # noqa: SLF001 - as above.
         )
-        rest = _piped([*steps[index + 1 :], last], refit)
-        return rest, queries, context, described
+        return queries, context, described, {}
     queries, context, head = _head(
         model, steps, index, X, X_context, y_context, refit
     )
     tab = steps[index][1]
     if refit:
-        seeded = _seeded(tab)
         # The columns' own augmentations and encoders, fitted on the
-        # context.
-        tab = sklearn_base.clone(seeded).set_params(
-            columns={column: seeded.columns[column] for column in columns},
-            n_columns=None,
-            weights=None,
-            reducer="pca",
-            remainder="drop",
-        )
-        tab.fit(context)
-        embedded = {column: _names(tab, column) for column in columns}
-        rest = Embedded(seeded, embedded)
-        context = _embedding(tab, columns, context)
-    else:
-        rest = _fitted(tab, columns)
-    later = [(steps[index][0], rest), *steps[index + 1 :], last]
-    queries = _embedding(tab, columns, queries)
+        # context, which they encode once.
+        tab = sklearn_base.clone(tab)
+        context = _reading.fit_embed(tab, columns, context)
+    queries = _reading.embed(tab, columns, queries)
     sources, kinds = _granularity.inside_tabularizer(
         tab, _granularity.describe(head, raw), list(queries.columns), False
     )
@@ -149,223 +149,44 @@ def cut(  # noqa: GS030 - scikit-learn's X, y.
             queries.columns, sources, kinds, strict=True
         )
     ]
-    return _piped(later, refit), queries, context, described
+    embedded = {column: tab.embedding_names_[column] for column in columns}
+    return queries, context, described, embedded
 
 
-class Embedded(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
-    """A ``Tabularizer`` of the columns it is given, some as embeddings.
+def _rest(
+    model: Any, at: str | None, embedded: dict[Hashable, Any], refit: bool
+) -> Any:
+    """What predicts from a stage of a model that is no ensemble.
 
-    It takes some of the input columns of ``tabularizer``, each column of
-    items of ``embedded`` given as some of its embedding's columns in
-    place of its items. ``fit`` fits a Tabularizer of the same settings
-    on the columns of items that it gets, each of ``embedded`` read by an
-    encoder that passes the embedding's columns on as they are, and keeps
-    the weights of those columns and of the table if ``weights`` is a
-    list. With no column of items, the table is reduced as the
-    Tabularizer reduces it, and a column of standard normal noise stands
-    in if there is no table, ``remainder`` is ``"drop"``, or the table has
-    no column.
+    Args:
+        model: The model, as :func:`cut` takes it.
+        at: The stage, or ``None`` for the input.
+        embedded: At an embedding, the columns of each column of items'
+            embedding in the stage's table, as :func:`_stage` gives them.
+        refit: As :func:`cut` takes it.
 
-    A trained reducer is trained through the model as the Tabularizer's
-    is (``trains_through_model``).
-
-    Attributes:
-        tabularizer: The Tabularizer's settings, every augmentation seeded.
-        embedded: Each column of items given as its embedding -> the
-            embedding's columns, ``<column>__<name>``, in order.
-        tabularizer_: The fitted Tabularizer, or ``None`` with no column of
-            items and no table, or ``remainder="drop"``.
+    Returns:
+        The rest, as :func:`cut` gives it.
     """
-
-    def __init__(
-        self,
-        tabularizer: tabularizer_lib.Tabularizer,
-        embedded: Mapping[Hashable, Sequence[str]] | None = None,
-    ) -> None:
-        self.tabularizer = tabularizer
-        self.embedded = embedded
-
-    @property
-    def trains_through_model(self) -> bool:
-        """Whether a pipeline trains this step through its model."""
-        return self.tabularizer.trains_through_model
-
-    def fit(self, X: pd.DataFrame, y: Any = None) -> Embedded:  # noqa: GS030 - scikit-learn's X, y.
-        """Fits as :meth:`fit_transform` does.
-
-        Args:
-            X: The columns, as the class docstring says.
-            y: Ignored; scikit-learn passes it.
-
-        Returns:
-            The step itself.
-        """
-        self.fit_transform(X, y)
-        # Only a pipeline's training uses it.
-        self.__dict__.pop("_last", None)
-        return self
-
-    def fit_transform(self, X: pd.DataFrame, y: Any = None) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
-        """Fits a Tabularizer on the columns given, and gives its table.
-
-        Args:
-            X: The columns, as the class docstring says.
-            y: Ignored; scikit-learn passes it.
-
-        Returns:
-            The fitted Tabularizer's table of ``X``.
-        """
-        del y  # Unused: a Tabularizer is fitted without the target.
-        frame, present = self._packed(X)
-        if self.trains_through_model:
-            # For _fit_through, whose Tabularizer then encodes nothing.
-            self._last = (X, frame)
-        given = self.tabularizer.columns
-        columns = {
-            name: _Embedding(_stripped(name, present[name]))
-            if name in present
-            else spec
-            for name, spec in given.items()
-            if name in frame.columns
-        }
-        self._rng = np.random.default_rng(0)
-        remainder = self.tabularizer.remainder
-        if not columns and (frame.shape[1] == 0 or remainder == "drop"):
-            self.tabularizer_ = None
-            return _noise(self._rng, frame.index)
-        weights = self.tabularizer.weights
-        if not (weights is None or isinstance(weights, str)):
-            # The columns' weights that are given, then the table's.
-            weights = [
-                *(
-                    weight
-                    for name, weight in zip(given, weights, strict=False)
-                    if name in columns
-                ),
-                *list(weights)[len(given) :],
-            ]
-        self.tabularizer_ = sklearn_base.clone(self.tabularizer).set_params(
-            columns=columns, weights=weights
-        )
-        # The Tabularizer's own fit, which takes no column of items too.
-        table = self.tabularizer_._fit_table(frame)  # noqa: SLF001 - its fit.
-        return table if table.shape[1] else _noise(self._rng, frame.index)
-
-    def transform(self, X: pd.DataFrame) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
-        """The fitted Tabularizer's table of some rows.
-
-        Args:
-            X: The columns of ``fit``.
-
-        Returns:
-            The table.
-        """
-        validation.check_is_fitted(self, "tabularizer_")
-        frame, _ = self._packed(X)
-        if self.tabularizer_ is None:
-            return _noise(self._rng, frame.index)
-        table = self.tabularizer_.transform(frame)
-        return table if table.shape[1] else _noise(self._rng, frame.index)
-
-    def _fit_through(  # noqa: GS030 - scikit-learn's X, y.
-        self, X: pd.DataFrame, y: Any, later: Sequence[Any], model: Any
-    ) -> pd.DataFrame:
-        """Trains the reducer as the Tabularizer's ``_fit_through`` does.
-
-        The table that ``fit_transform`` was given is read as it read it,
-        the same frame, so that the Tabularizer trains on the embeddings
-        that its fit kept.
-        """
-        last = self.__dict__.pop("_last", None)
-        if self.tabularizer_ is None:
-            return self.transform(X)
-        frame = last[1] if last is not None and last[0] is X else None
-        if frame is None:
-            frame, _ = self._packed(X)
-        return self.tabularizer_._fit_through(frame, y, later, model)  # noqa: SLF001 - the hook of such a step.
-
-    def _packed(  # noqa: GS030 - scikit-learn's X.
-        self, X: pd.DataFrame
-    ) -> tuple[pd.DataFrame, dict[Hashable, list[str]]]:
-        """The table with each embedding's columns as a column of vectors.
-
-        Args:
-            X: The columns, as the class docstring says.
-
-        Returns:
-            A tuple (frame, present): the table with each embedding's
-            columns that it has replaced, where the first of them was, by
-            its column of items, of the vectors of their values, ``None``
-            for a row that lacks one; and those columns' names, in order,
-            by the column of items, for each that has any.
-        """
-        frame, present = X, {}
-        for column, names in (self.embedded or {}).items():
-            kept = [name for name in names if name in frame.columns]
-            if not kept:
-                continue
-            present[column] = kept
-            values = frame[kept].to_numpy(dtype=np.float64)
-            position = list(frame.columns).index(kept[0])
-            frame = frame.drop(columns=kept)
-            frame.insert(
-                position,
-                column,
-                pd.Series(
-                    [
-                        None if missing else row
-                        for row, missing in zip(
-                            values, np.isnan(values).any(axis=1), strict=True
-                        )
-                    ],
-                    index=X.index,
-                    dtype=object,
-                ),
-            )
-        return frame, present
-
-
-class _Embedding(_base.BaseEncoder):
-    """An encoder of items that are embeddings already: vectors of floats.
-
-    It passes each vector on as it is, and names its columns ``names``.
-    """
-
-    modality = "embedding"
-
-    def __init__(
-        self,
-        names: Sequence[str] = (),
-        *,
-        batch_size: int = _base.BASE_DEFAULTS["batch_size"],
-        cache: bool = False,
-    ) -> None:
-        self.names = names
-        self.batch_size = batch_size
-        self.cache = cache
-
-    def _width(self) -> int:
-        """The number of names."""
-        return len(self.names)
-
-    def _encode(self, items: list[Any]) -> _typing.FloatArray:
-        """The vectors, stacked."""
-        return np.stack([np.asarray(item, dtype=np.float64) for item in items])
-
-    def get_feature_names_out(
-        self, input_features: npt.ArrayLike | None = None
-    ) -> npt.NDArray[np.object_]:
-        """The names of the output columns, ``names`` as they are.
-
-        Args:
-            input_features: Ignored; scikit-learn passes it.
-
-        Returns:
-            The names, shape (n_features_out,).
-        """
-        del input_features  # Unused: the names are given.
-        validation.check_is_fitted(self, "_n_features_out")
-        return np.array(self.names, dtype=object)
+    if not isinstance(model, pipeline.LazyPipeline):
+        return model
+    steps, end = _paths._flattened(model)  # noqa: SLF001 - one reading of a pipeline's steps.
+    last = (model.steps[-1][0], end)
+    if at is None:
+        opens = any(_paths._opens(step) for _, step in steps)  # noqa: SLF001 - one test of a step of items.
+        if not (refit and opens):
+            return model
+        return _piped([*steps, last], refit)
+    index, columns = _paths.locate(steps, at)
+    if columns is None:
+        return _piped([*steps[index + 1 :], last], refit)
+    name, tab = steps[index]
+    first = (
+        _reading.reading(tab, embedded)
+        if refit
+        else _reading.fitted_reading(tab, columns)
+    )
+    return _piped([(name, first), *steps[index + 1 :], last], refit)
 
 
 class _Selected(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
@@ -407,7 +228,7 @@ class _Selected(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         validation.check_is_fitted(self, "rng_")
         own = [name for name in X.columns if str(name).startswith(self.prefix)]
         if not own:
-            return _noise(self.rng_, X.index)
+            return _inputs.noise(self.rng_, X.index)
         return X[own].set_axis(
             [str(name)[len(self.prefix) :] for name in own], axis=1
         )
@@ -424,7 +245,9 @@ def _cut_members(  # noqa: GS030 - scikit-learn's X, y.
     """An ensemble cut at a stage that its members share; see :func:`cut`.
 
     Each column of the stage's table is described as its member describes
-    it, so that the same column of every member is one feature.
+    it, so that the same column of every member is one feature. For a
+    refit, the members' tables are made once if no seed reaches them
+    (:func:`_seeds`), since they are then the same.
     """
     if refit:
         members = [
@@ -442,8 +265,23 @@ def _cut_members(  # noqa: GS030 - scikit-learn's X, y.
     else:
         validation.check_is_fitted(model)
         members = list(model.named_estimators_.items())
+    stages: list[tuple[Any, Any, Any, dict[Hashable, Any]]] = []
+    first = _seeds(members[0][1], at) if refit and at is not None else None
+    for _, member in members:
+        shared = (
+            at is not None
+            and first is not None
+            and bool(stages)
+            and _alike(_seeds(member, at), first)
+        )
+        stages.append(
+            stages[0]
+            if shared
+            else _stage(member, at, X, X_context, y_context, refit)
+        )
     parts = [
-        cut(member, at, X, X_context, y_context, refit) for _, member in members
+        (_rest(member, at, stage[3], refit), *stage[:3])
+        for (_, member), stage in zip(members, stages, strict=True)
     ]
     if at is None:
         described = parts[0][3]
@@ -557,15 +395,17 @@ def _piped(steps: list[tuple[str, Any]], refit: bool) -> pipeline.LazyPipeline:
 
     A step of a pipeline inside a pipeline, named ``<pipeline>__<step>``,
     is renamed ``<pipeline>-<step>``, as a pipeline's names must be. For a
-    refit, a ``Tabularizer`` becomes an :class:`Embedded` of no column,
-    which reads only the columns it is given.
+    refit, a ``Tabularizer`` reads only the columns it is given
+    (``_reading.reading``), unless it reads some as embeddings already.
     """
     piped = pipeline.LazyPipeline(
         [
             (
                 name.replace("__", "-"),
-                Embedded(_seeded(step))
-                if refit and _paths._opens(step)  # noqa: SLF001 - as above.
+                _reading.reading(step, {})
+                if refit
+                and _paths._opens(step)  # noqa: SLF001 - as above.
+                and not isinstance(step, _reading.Reading)
                 else step,
             )
             for name, step in steps
@@ -574,89 +414,73 @@ def _piped(steps: list[tuple[str, Any]], refit: bool) -> pipeline.LazyPipeline:
     return sklearn_base.clone(piped) if refit else piped
 
 
-def _seeded(
-    tab: tabularizer_lib.Tabularizer,
-) -> tabularizer_lib.Tabularizer:
-    """A clone of a Tabularizer, each augmentation seeded as its fit seeds it.
+def _seeds(member: Any, at: str) -> list[tuple[str, Any]] | None:
+    """What makes a member's table at a stage, if a refit makes it alike.
 
-    A Tabularizer seeds an augmentation by the position of its column, so
-    one fitted on some of the columns would seed others otherwise.
-    """
-    if not isinstance(tab.columns, Mapping):
-        # Its fit says why.
-        return sklearn_base.clone(tab)
-    columns = {}
-    for index, (column, spec) in enumerate(tab.columns.items()):
-        steps, encoder = tabularizer_lib._steps_of(  # noqa: SLF001 - the Tabularizer's own seeding.
-            column, spec, tab.random_state, index
-        )
-        columns[column] = [*steps, encoder] if steps else encoder
-    return sklearn_base.clone(tab).set_params(columns=columns)
-
-
-def _names(tab: tabularizer_lib.Tabularizer, column: Hashable) -> list[str]:
-    """The columns of a column's embedding, ``<column>__<name>``."""
-    return [
-        f"{column}__{name}"
-        for name in tab.encoders_[column].get_feature_names_out()
-    ]
-
-
-def _stripped(column: Hashable, names: Sequence[str]) -> tuple[str, ...]:
-    """The encoder's own names of some of a column's embedding columns."""
-    return tuple(name.removeprefix(f"{column}__") for name in names)
-
-
-def _embedding(
-    tab: tabularizer_lib.Tabularizer,
-    columns: Sequence[Hashable],
-    table: Any,
-) -> pd.DataFrame:
-    """A table with columns of items replaced by their embeddings' columns.
+    They are the ``random_state`` of each step up to the stage's, and of
+    the estimators in its parameters, and the parameters of each encoder
+    of a ``Tabularizer``; the ``Tabularizer``'s own seeds only its
+    augmentations, which it then has none of.
 
     Args:
-        tab: A fitted Tabularizer that encodes ``columns``.
-        columns: The columns of items.
-        table: The Tabularizer's input.
+        member: A pipeline.
+        at: One of its stages, but the input.
 
     Returns:
-        The table, each embedding's columns (:func:`_names`) where its
-        items were.
+        Each seed and encoder parameter, named by its step and parameter,
+        in order; ``None`` if a ``Tabularizer`` up to the stage has
+        augmentations, whose own seeds its parameters do not show, or a
+        seed is not an integer, such as ``None``, which draws afresh in
+        each member.
     """
-    frame = tabularizer_lib._frame(table)  # noqa: SLF001 - the Tabularizer's reading.
-    for column in columns:
-        position = tabularizer_lib._position(frame, column)  # noqa: SLF001 - as above.
-        block = tab.encoders_[column].transform(
-            tab._augmented(column, frame.iloc[:, position])  # noqa: SLF001 - as above.
+    steps = _paths._flattened(member)[0]  # noqa: SLF001 - as cut reads them.
+    index, _ = _paths.locate(steps, at)
+    found: list[tuple[str, Any]] = []
+    for name, step in steps[: index + 1]:
+        params = step.get_params(deep=True)
+        if isinstance(step, tabularizer_lib.Tabularizer):
+            if any(
+                isinstance(spec, (list, tuple))
+                for spec in step.columns.values()
+            ):
+                return None
+            params.pop("random_state")
+            for column, encoder in _reading.new_encoders(step).items():
+                found.extend(
+                    (f"{name}[{column!r}]__{key}", value)
+                    for key, value in encoder.get_params(deep=True).items()
+                )
+        found.extend(
+            (f"{name}__{key}", value)
+            for key, value in params.items()
+            if key.split("__")[-1] == "random_state"
         )
-        frame = spread(frame, position, _names(tab, column), block)
-    return frame
+    seeds = [value for key, value in found if key.endswith("random_state")]
+    if not all(isinstance(seed, numbers.Integral) for seed in seeds):
+        return None
+    return found
 
 
-def _fitted(
-    tab: tabularizer_lib.Tabularizer, columns: Sequence[Hashable]
-) -> Embedded:
-    """A fitted Tabularizer as an :class:`Embedded` of some columns.
+def _alike(first: Any, second: Any) -> bool:
+    """Whether two values of :func:`_seeds` are surely the same.
 
-    The copy reads each column's embedding with an encoder that passes it
-    on, so that its table is the Tabularizer's own.
+    Strings, numbers and ``None`` compare by value, and tuples and lists
+    of them item by item; any other value only as the same object, so that
+    a value without an exact equality, such as an array, counts as
+    different.
     """
-    embedded = {column: _names(tab, column) for column in columns}
-    step = Embedded(tab, embedded)
-    inner = copy.copy(tab)
-    inner.encoders_ = {
-        **tab.encoders_,
-        **{
-            column: _Embedding(_stripped(column, names)).fit([])
-            for column, names in embedded.items()
-        },
-    }
-    inner.augmentations_ = {
-        **tab.augmentations_,
-        **dict.fromkeys(columns, []),
-    }
-    step.tabularizer_ = inner
-    return step
+    if first is second:
+        return True
+    if isinstance(first, (list, tuple)) and type(first) is type(second):
+        return len(first) == len(second) and all(
+            _alike(one, other) for one, other in zip(first, second, strict=True)
+        )
+    plain = (str, bytes, numbers.Number)
+    return (
+        isinstance(first, plain)
+        and type(first) is type(second)
+        and first == second
+    )
 
 
 def _joined(names: list[str], tables: list[Any]) -> pd.DataFrame:
@@ -671,32 +495,3 @@ def _joined(names: list[str], tables: list[Any]) -> pd.DataFrame:
             frame.columns = _inputs._default_names(frame.shape[1])  # noqa: SLF001 - the shared placeholder names.
         frames.append(frame.add_prefix(f"{name}__"))
     return pd.concat(frames, axis=1)
-
-
-def _noise(rng: np.random.Generator, index: pd.Index) -> pd.DataFrame:
-    """A column of standard normal noise, which stands in for no columns."""
-    return pd.DataFrame({"noise": rng.standard_normal(len(index))}, index=index)
-
-
-def spread(
-    table: pd.DataFrame,
-    position: int,
-    names: Sequence[str],
-    block: _typing.FloatArray,
-) -> pd.DataFrame:
-    """A table with one column replaced by a block of columns.
-
-    Args:
-        table: The table.
-        position: The column's position.
-        names: The block's columns' names.
-        block: The block's values, shape (n_rows, len(names)).
-
-    Returns:
-        The table, the block's columns where the column was.
-    """
-    columns = pd.DataFrame(block, index=table.index, columns=list(names))
-    return pd.concat(
-        [table.iloc[:, :position], columns, table.iloc[:, position + 1 :]],
-        axis=1,
-    )

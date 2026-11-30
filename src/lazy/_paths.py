@@ -46,6 +46,7 @@ from lazy import _steps
 from lazy import _typing
 from lazy import grid as grid_lib
 from lazy import pipeline
+from lazy.encoders import _reading
 from lazy.models import _differentiable as differentiable
 from lazy.models import ensemble
 
@@ -633,13 +634,15 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
     tail = [step for _, step in steps[start:]]
     if tail and _opens(tail[0]):
         first = tail.pop(0)
-        leaves, through, closed = first._leaves(  # noqa: SLF001 - lazy's own step.
-            queries,
-            context,
-            items,
-            steps[start][0],
-            context_rows,
-            embedded or (),
+        if embedded:
+            # The stage's table, which a copy of the step reads.
+            queries, context = (
+                _reading.embed(first, embedded, part)
+                for part in (queries, context)
+            )
+            first = _reading.fitted_reading(first, embedded)
+        leaves, through, closed = first._leaves(  # noqa: SLF001 - the step's hook, as _fit_through is.
+            queries, context, items, steps[start][0], context_rows
         )
         described = _granularity.describe(head, _columns(X))
         leaves = [
@@ -663,7 +666,7 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
 
         def enter(tensors: Sequence[Any]) -> Any:
             """The Tabularizer's columns, from its leaves."""
-            return first._forward_leaves(tensors, through)  # noqa: SLF001 - lazy's own step.
+            return first._forward_leaves(tensors, through)  # noqa: SLF001 - as above.
     else:
         (queries, named), (context, _) = (
             _inputs.to_frame(part) for part in (queries, context)

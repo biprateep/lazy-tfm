@@ -182,8 +182,8 @@ def describe(
     """The columns after some fitted steps of a pipeline, described.
 
     A column of the input is its own source. A ``Tabularizer`` maps each
-    of its output columns to the column of items it comes from, by its
-    name (:func:`_through_tabularizer`), a reduced column of its table to
+    of its output columns to the column of items it comes from, as it
+    records it (:func:`_through_tabularizer`), a reduced column of its table to
     no single source, and a column of the table that passes unchanged to
     the input column it keeps. A step of scikit-learn's ``OneToOneFeatureMixin``
     keeps each column's description; any other step's output columns are
@@ -259,7 +259,7 @@ def mixed_sources(steps: Sequence[Any], columns: Sequence[str]) -> set[str]:
     for index, step in enumerate(steps):
         if not isinstance(step, tabularizer_lib.Tabularizer):
             continue
-        table = bool(_of_table(step).any())
+        table = ("table", None) in step.sources_
         if not (step.mixes_columns or table):
             continue
         described = describe(steps[:index], columns)
@@ -284,18 +284,6 @@ def mixed_sources(steps: Sequence[Any], columns: Sequence[str]) -> set[str]:
             read = read + [name for name in own if name not in known]
         mixed.update(source_of.get(column, column) for column in read)
     return mixed
-
-
-def _of_table(tab: tabularizer_lib.Tabularizer) -> npt.NDArray[np.bool_]:
-    """Whether each reduced column of a fitted Tabularizer is the table's.
-
-    Returns:
-        One entry per kept component, true for a component of the table;
-        empty when its sources pass unchanged or a module reduces them.
-    """
-    if tab.blocks_ is None:
-        return np.zeros(0, dtype=bool)
-    return np.asarray(tab.blocks_ == len(tab.encoders_))
 
 
 def described_as(
@@ -343,17 +331,6 @@ def _sources(
     return {} if described is None else {one.name: one for one in described}
 
 
-def _owner(tab: tabularizer_lib.Tabularizer, name: str) -> str | None:
-    """The column of items whose ``<column>__`` prefixes ``name``, if any.
-
-    The longest such column wins, so that ``a__b`` is not read as ``a``'s.
-    """
-    columns = sorted((str(column) for column in tab.encoders_), key=len)
-    return next(
-        (c for c in reversed(columns) if name.startswith(f"{c}__")), None
-    )
-
-
 def _through_tabularizer(
     tab: tabularizer_lib.Tabularizer,
     described: list[Described] | None,
@@ -361,14 +338,13 @@ def _through_tabularizer(
 ) -> list[Described]:
     """The descriptions of a fitted Tabularizer's output columns.
 
-    A column named ``<column>__<name>`` comes from the column of items
-    ``column``: a reduced column of it, ``"components"``, or, from an
-    adaptive reducer, whose network reads every input column, ``"mixed"``.
-    A reduced column of the table mixes its columns, ``"mixed"`` under the
-    source ``"table"``. A module's ``embedding__z<i>`` mixes every column,
-    under the source ``"embedding"``. ``remainder__<name>``, a column of
-    the table that passes unchanged, is the input column ``name``, or a
-    column of its own.
+    Each reads what the Tabularizer records (``sources_``). A column of
+    one column of items is a reduced column of it, ``"components"``, or,
+    from an adaptive reducer, whose network reads every input column,
+    ``"mixed"``. A reduced column of the table mixes its columns,
+    ``"mixed"`` under the source ``"table"``. A module's columns mix every
+    column, under the source ``"embedding"``. A column of the table that
+    passes unchanged is its input column, or a column of its own.
 
     Args:
         tab: The fitted Tabularizer.
@@ -380,26 +356,20 @@ def _through_tabularizer(
     """
     by_name = _sources(described)
     kind = "mixed" if tab.mixes_columns else "components"
-    table = _of_table(tab)
     found = []
-    for position, name in enumerate(names):
-        if position < len(table) and table[position]:
-            found.append(Described(name, "table", "mixed"))
+    for name, (of, column) in zip(names, tab.sources_, strict=True):
+        if column is None:
+            source = "embedding" if of is None else "table"
+            found.append(Described(name, source, "mixed"))
             continue
-        if tab.blocks_ is None and name.startswith("remainder__"):
-            kept = name.removeprefix("remainder__")
-            known = by_name.get(kept)
-            found.append(
-                Described(name, known.source if known else kept, "column")
+        known = by_name.get(str(column))
+        found.append(
+            Described(
+                name,
+                known.source if known else str(column),
+                kind if of == "items" else "column",
             )
-            continue
-        owner = _owner(tab, name)
-        if owner is None:
-            # A module's columns, which read every embedding.
-            found.append(Described(name, "embedding", "mixed"))
-            continue
-        known = by_name.get(owner)
-        found.append(Described(name, known.source if known else owner, kind))
+        )
     return found
 
 
@@ -415,23 +385,26 @@ def inside_tabularizer(
         tab: The fitted Tabularizer.
         described: Its input's columns, or ``None`` if unknown.
         names: Columns of a leaf of its own: a column of items, its
-            embedding's columns ``<column>__<name>``, or input columns.
+            embedding's columns (``embedding_names_``), or input columns.
         items: Whether the leaf is a column of items.
 
     Returns:
         A tuple (sources, kinds), one per name.
     """
     by_name = _sources(described)
+    owner = {}
+    for column, embedded in tab.embedding_names_.items():
+        owner.update(dict.fromkeys(embedded, str(column)))
     sources, kinds = [], []
     for name in names:
-        owner = _owner(tab, name)
-        if items or owner is None:
+        column = owner.get(name)
+        if items or column is None:
             known = by_name.get(name)
             sources.append(known.source if known else name)
             kinds.append("items" if items else "column")
             continue
-        known = by_name.get(owner)
-        sources.append(known.source if known else owner)
+        known = by_name.get(column)
+        sources.append(known.source if known else column)
         kinds.append("embedding")
     return tuple(sources), tuple(kinds)
 

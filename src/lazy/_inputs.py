@@ -34,6 +34,7 @@ Typical usage example:
   target = _inputs.as_target(table["z"])
 """
 
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -51,7 +52,9 @@ __all__ = [
     "categorical_mask",
     "check_target",
     "fit_categories",
+    "noise",
     "numeric_frame",
+    "spread",
     "to_frame",
 ]
 
@@ -438,6 +441,43 @@ def check_rows(rows: npt.ArrayLike, n: int, *, name: str) -> _typing.IntArray:
     if np.unique(rows).size != rows.size:
         raise ValueError(f"{name} repeats rows; give each row once")
     return rows.astype(np.int64)
+
+
+def noise(rng: np.random.Generator, index: pd.Index) -> pd.DataFrame:
+    """A column of standard normal noise, which stands in for no columns.
+
+    Args:
+        rng: The generator to draw from.
+        index: The rows' index.
+
+    Returns:
+        One column, ``"noise"``, with that index.
+    """
+    return pd.DataFrame({"noise": rng.standard_normal(len(index))}, index=index)
+
+
+def spread(
+    table: pd.DataFrame,
+    position: int,
+    names: Sequence[str],
+    block: _typing.FloatArray,
+) -> pd.DataFrame:
+    """A table with one column replaced by a block of columns.
+
+    Args:
+        table: The table.
+        position: The column's position.
+        names: The block's columns' names.
+        block: The block's values, shape (n_rows, len(names)).
+
+    Returns:
+        The table, the block's columns where the column was.
+    """
+    columns = pd.DataFrame(block, index=table.index, columns=list(names))
+    return pd.concat(
+        [table.iloc[:, :position], columns, table.iloc[:, position + 1 :]],
+        axis=1,
+    )
 
 
 def _to_frame(features: Any) -> tuple[pd.DataFrame, bool]:
