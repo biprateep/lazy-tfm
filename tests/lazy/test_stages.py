@@ -14,6 +14,7 @@ import standins
 import lazy
 from lazy import _stages
 from lazy import interp
+from lazy.encoders import _reading
 
 N_CONTEXT, N_ROWS = 40, 9
 CUTOUT = (
@@ -53,7 +54,7 @@ def _tab(**options):
         "cutout": lazy.image.Pixels(size=2, n_channels=1),
         "notes": lazy.text.Hashing(n_features=4),
         "curve": lazy.time.Statistics(),
-    }
+    } | options.pop("columns", {})
     return lazy.Tabularizer(columns, **{"n_columns": 4} | options)
 
 
@@ -194,29 +195,39 @@ def test_a_columns_embedding_taken_as_one_feature_is_the_column(
 
 def test_an_embedding_with_no_items_left_reduces_the_table_or_is_noise():
     X = pd.DataFrame({"number": np.arange(5.0)})
-    kept = _stages.Embedded(_tab(), {"cutout": CUTOUT}).fit_transform(X)
+    kept = _reading.reading(_tab(), {"cutout": CUTOUT}).fit_transform(X)
     pd.testing.assert_frame_equal(kept, X.add_prefix("remainder__"))
     # A table wider than n_columns is reduced as the Tabularizer reduces
     # it: its principal components, of the standardized columns.
     wide = pd.DataFrame(
         np.random.default_rng(0).normal(size=(20, 3)), columns=["a", "b", "c"]
     )
-    reduced = _stages.Embedded(_tab(n_columns=2)).fit_transform(wide)
+    reduced = _reading.reading(_tab(n_columns=2), {}).fit_transform(wide)
     assert list(reduced.columns) == ["table__pc0", "table__pc1"]
     expected = decomposition.PCA(2, svd_solver="full").fit_transform(
         preprocessing.StandardScaler().fit_transform(wide)
     )
     np.testing.assert_allclose(reduced, expected, atol=1e-12)
-    dropped = _stages.Embedded(_tab(remainder="drop"), {"cutout": CUTOUT})
+    dropped = _reading.reading(_tab(remainder="drop"), {"cutout": CUTOUT})
     noise = dropped.fit_transform(X)
     assert list(noise.columns) == ["noise"]
     # The rows to predict get draws of their own, not the context's.
     assert not np.allclose(dropped.transform(X), noise)
     # A transformer that leaves no column leaves noise too.
     empty = compose.ColumnTransformer([], remainder="drop")
-    none = _stages.Embedded(_tab(remainder=empty), {"cutout": CUTOUT})
+    none = _reading.reading(_tab(remainder=empty), {"cutout": CUTOUT})
     assert list(none.fit_transform(X).columns) == ["noise"]
     assert list(none.transform(X).columns) == ["noise"]
+
+
+def test_a_clone_of_a_reading_tabularizer_keeps_what_it_reads():
+    reading = _reading.reading(_tab(n_columns=2), {"cutout": CUTOUT})
+    clone = sklearn_base.clone(reading)
+    assert type(clone) is _reading.Reading
+    params = clone.get_params(deep=False)
+    assert params.keys() == reading.get_params(deep=False).keys()
+    assert params["embedded"] == {"cutout": CUTOUT}
+    assert params["n_columns"] == 2
 
 
 @pytest.mark.filterwarnings("ignore::lazy.EnsembleSizeWarning")
@@ -247,3 +258,113 @@ def test_an_ensemble_explains_at_the_stages_up_to_which_its_members_agree(
         assert opened.n_members == opened.columns.n_members == 2
     with pytest.raises(ValueError, match="tab.n_columns is 4 and 2"):
         _explain(model, items, method, at="tab", y_grid=grid)
+
+
+def _counted(monkeypatch):
+    """Counts the images that Pixels encodes, over every call."""
+    counted = []
+    encode = lazy.image.Pixels._encode
+
+    def counting(self, items):
+        counted.append(len(items))
+        return encode(self, items)
+
+    monkeypatch.setattr(lazy.image.Pixels, "_encode", counting)
+    return counted
+
+
+def test_a_refit_at_an_embedding_encodes_each_item_once(items, monkeypatch):
+    X_context, y_context, X, _ = items
+    counted = _counted(monkeypatch)
+    _stages.cut(_pipeline(), "tab['cutout']", X, X_context, y_context, True)
+    assert sum(counted) == N_CONTEXT + N_ROWS
+    # Members that no seed tells apart up to the stage share its tables.
+    counted.clear()
+    model = lazy.LazyEnsembleModel([_pipeline(), _pipeline(n_columns=2)])
+    _stages.cut(model, "tab['cutout']", X, X_context, y_context, True)
+    assert sum(counted) == N_CONTEXT + N_ROWS
+    # Seeded augmentations differ by member, so each encodes its own.
+    counted.clear()
+    augmented = _pipeline(
+        columns={
+            "cutout": [
+                lazy.augment.Dihedral(),
+                lazy.image.Pixels(size=2, n_channels=1),
+            ]
+        }
+    )
+    model = lazy.LazyEnsembleModel([augmented, augmented])
+    _stages.cut(model, "tab['cutout']", X, X_context, y_context, True)
+    assert sum(counted) == 2 * (N_CONTEXT + N_ROWS)
+    # So do unseeded ones, which draw afresh in each member.
+    counted.clear()
+    model = lazy.LazyEnsembleModel([augmented, augmented], random_state=None)
+    _stages.cut(model, "tab['cutout']", X, X_context, y_context, True)
+    assert sum(counted) == 2 * (N_CONTEXT + N_ROWS)
+    # So do members whose augmentations' own seeds differ.
+    counted.clear()
+    model = lazy.LazyEnsembleModel(
+        [
+            _pipeline(
+                columns={
+                    "cutout": [
+                        lazy.augment.Dihedral(random_state=seed),
+                        lazy.image.Pixels(size=2, n_channels=1),
+                    ]
+                },
+                random_state=7,
+            )
+            for seed in (1, 2)
+        ]
+    )
+    _stages.cut(model, "tab['cutout']", X, X_context, y_context, True)
+    assert sum(counted) == 2 * (N_CONTEXT + N_ROWS)
+    # And members whose encoders differ, even in their batch size.
+    counted.clear()
+    model = lazy.LazyEnsembleModel(
+        [
+            _pipeline(
+                columns={
+                    "cutout": lazy.image.Pixels(
+                        size=2, n_channels=1, batch_size=size
+                    )
+                }
+            )
+            for size in (8, 16)
+        ]
+    )
+    _stages.cut(model, "tab['cutout']", X, X_context, y_context, True)
+    assert sum(counted) == 2 * (N_CONTEXT + N_ROWS)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"n_columns": None},
+        {"n_columns": None, "remainder": "drop"},
+        {"reducer": "mlp"},
+        {"n_columns": 2},
+    ],
+)
+def test_a_tabularizer_records_what_each_output_column_reads(items, options):
+    X_context = items[0]
+    tab = _tab(**options).fit(X_context)
+    names = tab.get_feature_names_out()
+    owner = {}
+    for column, embedded in tab.embedding_names_.items():
+        owner.update(dict.fromkeys(embedded, column))
+    for name, (of, column) in zip(names, tab.sources_, strict=True):
+        prefix, _ = name.split("__", 1)
+        if prefix == "table":
+            assert (of, column) == ("table", None)
+        elif prefix == "remainder":
+            assert (of, column) == ("table", name.removeprefix("remainder__"))
+        else:
+            assert (of, column) == ("items", prefix)
+    assert set(owner.values()) == set(tab.columns)
+    assert tab.modalities_ == {
+        column: encoder.modality
+        for column, encoder in _reading.new_encoders(tab).items()
+    }
+    assert tab.table_block_ == len(tab.columns)

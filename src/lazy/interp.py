@@ -81,6 +81,7 @@ from lazy import base
 from lazy import grid as grid_lib
 from lazy import metrics
 from lazy import pipeline
+from lazy.encoders import _reading
 from lazy.encoders import tabularizer as tabularizer_lib
 from lazy.models import _differentiable as differentiable
 from lazy.models import ensemble
@@ -2166,7 +2167,10 @@ def groups_by_encoder(model: Any, X: Any) -> dict[str, list[str]]:  # noqa: GS03
         ValueError: If two members of an ensemble read a column with
             different encoders.
     """
-    members = [(name, _encoders(member)) for name, member in _members(model)]
+    members = [
+        (name, _new_encoders(_tabularizers(member)))
+        for name, member in _members(model)
+    ]
     (first, encoder_of), *others = members
     for name, other in others:
         for column in dict.fromkeys([*encoder_of, *other]):
@@ -2217,26 +2221,49 @@ def _members(model: Any, name: str = "") -> list[tuple[str, Any]]:
     return found
 
 
-def _encoders(model: Any) -> dict[str, Any]:
-    """The encoder of each column of items of a model that is no ensemble.
+def _new_encoders(tabs: list[tabularizer_lib.Tabularizer]) -> dict[str, Any]:
+    """``{column: encoder}``, unfitted, of each column of items of some."""
+    encoder_of = {}
+    for tab in tabs:
+        for column, encoder in _reading.new_encoders(tab).items():
+            encoder_of[str(column)] = encoder
+    return encoder_of
+
+
+def _tabularizers(model: Any) -> list[tabularizer_lib.Tabularizer]:
+    """Each ``Tabularizer`` of a model that is no ensemble, in order.
 
     Args:
         model: A backend, ``LazyModel`` or ``LazyPipeline``.
 
     Returns:
-        ``{column: encoder}``, unfitted, for each column of items of each
-        ``Tabularizer`` of a pipeline; empty for any other model.
+        The Tabularizers among the steps of a pipeline; none for any other
+        model.
     """
-    encoder_of = {}
-    if isinstance(model, pipeline.LazyPipeline):
-        for _, step in _paths._flattened(model)[0]:  # noqa: SLF001 - one reading of a pipeline's steps.
-            if isinstance(step, tabularizer_lib.Tabularizer):
-                for column, spec in step.columns.items():
-                    _, encoder = tabularizer_lib._steps_of(  # noqa: SLF001 - the Tabularizer's own reading.
-                        column, spec, None, 0
-                    )
-                    encoder_of[str(column)] = encoder
-    return encoder_of
+    if not isinstance(model, pipeline.LazyPipeline):
+        return []
+    return [
+        step
+        for _, step in _paths._flattened(model)[0]  # noqa: SLF001 - one reading of a pipeline's steps.
+        if isinstance(step, tabularizer_lib.Tabularizer)
+    ]
+
+
+def _item_tabularizers(model: Any) -> list[tabularizer_lib.Tabularizer]:
+    """Each ``Tabularizer`` of any model, an ensemble's first member's too.
+
+    Args:
+        model: As :func:`_item_encoders` takes it.
+
+    Returns:
+        The Tabularizers before the ensemble and in its first member.
+    """
+    end = (
+        _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
+        if isinstance(model, pipeline.LazyPipeline)
+        else model
+    )
+    return _tabularizers(model) + _tabularizers(_members(end)[0][1])
 
 
 def _item_encoders(model: Any) -> dict[str, Any]:
@@ -2252,13 +2279,7 @@ def _item_encoders(model: Any) -> dict[str, Any]:
         ``Tabularizer`` before the ensemble and in its first member; empty
         for none.
     """
-    encoder_of = _encoders(model)
-    end = (
-        _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
-        if isinstance(model, pipeline.LazyPipeline)
-        else model
-    )
-    return encoder_of | _encoders(_members(end)[0][1])
+    return _new_encoders(_item_tabularizers(model))
 
 
 def _modalities_of(model: Any) -> dict[str, str]:
@@ -2269,10 +2290,19 @@ def _modalities_of(model: Any) -> dict[str, str]:
 
     Returns:
         ``{column: modality}``, such as ``"image"``, for each column of
-        items of each ``Tabularizer`` of the model; empty for none.
+        items of each ``Tabularizer`` of the model, as a fitted one
+        records it (``modalities_``); empty for none.
     """
-    encoder_of = _item_encoders(model)
-    return {column: one.modality for column, one in encoder_of.items()}
+    found: dict[str, str] = {}
+    for tab in _item_tabularizers(model):
+        modalities = getattr(tab, "modalities_", None)
+        if modalities is None:
+            modalities = {
+                column: encoder.modality
+                for column, encoder in _reading.new_encoders(tab).items()
+            }
+        found |= {str(column): one for column, one in modalities.items()}
+    return found
 
 
 def _label(encoder: Any) -> str:
@@ -2390,9 +2420,9 @@ def _open_elements(  # noqa: GS030 - scikit-learn's X.
                 list(X.columns[:position]),
             )
         )
-        X = _stages.spread(X, position, names, flat[0])
+        X = _inputs.spread(X, position, names, flat[0])
         if X_context is not None:
-            X_context = _stages.spread(X_context, position, names, flat[1])
+            X_context = _inputs.spread(X_context, position, names, flat[1])
         described[position : position + 1] = [
             _granularity.Described(features[k], one.source, "elements")
             for k in feature_of
@@ -2972,8 +3002,8 @@ def _refit_distributions(  # noqa: GS030 - scikit-learn's X, y.
     Returns:
         The distribution function.
     """
-    noise_context = pd.DataFrame({"noise": rng.standard_normal(len(X_context))})
-    noise_queries = pd.DataFrame({"noise": rng.standard_normal(len(X))})
+    noise_context = _inputs.noise(rng, X_context.index)
+    noise_queries = _inputs.noise(rng, X.index)
     if rows is not None:
         X, noise_queries = X.iloc[rows], noise_queries.iloc[rows]
     params = model.get_params()
@@ -3062,10 +3092,7 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
             model: ``X_context`` is then not its context. The whole
             coalition is fitted first, so this fails before other fits.
     """
-    noise = [
-        pd.DataFrame({"noise": rng.standard_normal(len(table))})
-        for table in (X_context, X)
-    ]
+    noise = [_inputs.noise(rng, table.index) for table in (X_context, X)]
     if rows is not None:
         X, noise[1] = X.iloc[rows], noise[1].iloc[rows]
     steps, end = _paths._flattened(model)  # noqa: SLF001 - one reading of a pipeline's steps.

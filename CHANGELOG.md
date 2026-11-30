@@ -516,7 +516,11 @@ change the API.
   of items named `"table"` is refused beside a reduced table, whose names
   it would take. It returns a DataFrame whose columns carry their names,
   such as `notes__pc0` and `table__pc0`. It reduces with LAPACK's `gesvd`
-  driver when `gesdd`, the default, fails to converge.
+  driver when `gesdd`, the default, fails to converge. A fitted
+  `Tabularizer` records the modality of each column of items
+  (`modalities_`), the columns of each embedding (`embedding_names_`),
+  what each output column reads (`sources_`) and the table's place among
+  the sources (`table_block_`).
   `lazy.encoders.get_encoder` also takes a modality, `"image"`, `"text"` or
   `"time"`, for its default encoder.
 - An adaptive reducer for `lazy.Tabularizer`, opt-in since it trains
