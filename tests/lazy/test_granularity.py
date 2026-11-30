@@ -773,3 +773,23 @@ def test_items_padded_or_read_as_vectors_have_no_fixed_elements(
     expand = _granularity.check_expand({"notes": "elements"})
     with pytest.raises(ValueError, match=message):
         interp._layout(leaf, expand, None)
+
+
+# 25 leaves a last block of 2 rows of the 6, whose 4 rows a block holds.
+@pytest.mark.parametrize("block", [6, 13, 25, 1 << 20])
+@pytest.mark.parametrize(
+    "index", [[0, 1, 2, 3, 4, 5], [2, 0, 2, 1, 0, 2], [0, 0, 0, 0, 0, 0]]
+)
+def test_summing_into_bins_agrees_with_a_one_hot_product(
+    index, block, monkeypatch
+):
+    monkeypatch.setattr(_granularity, "_SUM_BLOCK", block)
+    rng = np.random.default_rng(0)
+    values = rng.normal(size=(2, 3, 6))
+    index = np.array(index)
+    n = index.max() + 1
+    np.testing.assert_allclose(
+        _granularity.summed(values, index, n),
+        values @ (index[:, None] == np.arange(n)),
+        rtol=1e-15,
+    )

@@ -775,6 +775,37 @@ def test_integrated_gradients_sum_to_what_the_features_add(
     assert errors[1] < 0.02 * np.abs(gap).max()
 
 
+def test_two_columns_of_one_name_add_up_in_their_feature(monkeypatch):
+    pytest.importorskip("torch")
+    rng = np.random.default_rng(2)
+    data = rng.normal(size=(30, 3))
+    y = data[:, 0] + data[:, 2]
+    make = fakes.install("tabpfn", monkeypatch)
+    explained = []
+    for columns in (["a", "b", "c"], ["a", "b", "b"]):
+        X = pd.DataFrame(data, columns=columns)
+        model = make(
+            n_estimators=2,
+            device="cpu",
+            progress=False,
+            transforms=("none",),
+            outlier_threshold=None,
+            version="v3",
+        ).fit(X[:20], y[:20])
+        explained.append(
+            interp.explain(
+                model, X[20:], y[20:], X[:20], y[:20], method="gradient"
+            )
+        )
+    apart, together = explained
+    assert together.feature_names == ("a", "b")
+    np.testing.assert_allclose(
+        together.values[..., 1],
+        apart.values[..., 1] + apart.values[..., 2],
+        rtol=1e-10,
+    )
+
+
 def test_integrated_gradients_of_ranks_sum_to_the_smoothed_gain(
     ranking, monkeypatch
 ):
@@ -2044,13 +2075,17 @@ def test_the_order_defaults_to_the_bar_plots_ranking_and_can_be_the_rows(
     plt.close(drawn.figure)
     population = interp.buildup(*arguments, row=5, explanation=explanation)
     assert list(added(population)) == _labels(drawn.axes[0])
+    loco = interp.explain(*arguments, method="loco")
+    # Row 6's own attributions rank signal over noise; the mean's do not.
+    ranked = interp.buildup(*arguments, row=6)
+    order = np.argsort(-np.abs(loco.values[0].mean(axis=0)), kind="stable")
+    assert added(ranked) == tuple(loco.feature_names[i] for i in order)
     row = interp.buildup(
         *arguments, row=5, explanation=explanation, order="row"
     )
     order = np.argsort(-np.abs(values[0, 5]), kind="stable")
     assert added(row) == tuple(explanation.feature_names[i] for i in order)
     # The row's own order needs only the row explained.
-    loco = interp.explain(*arguments, method="loco")
     alone = interp.buildup(*arguments, row=5, order="row")
     order = np.argsort(-np.abs(loco.values[0, 5]), kind="stable")
     assert added(alone) == tuple(loco.feature_names[i] for i in order)

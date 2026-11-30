@@ -918,9 +918,9 @@ def _image(
         patch_of = (np.arange(height) // patch)[
             :, None
         ] * n_columns + np.arange(width) // patch
-        sums = _granularity.patch_sums(
-            pixels[np.newaxis], patch_of, -(-height // patch) * n_columns
-        )[0]
+        sums = _granularity.summed(
+            pixels.ravel(), patch_of.ravel(), -(-height // patch) * n_columns
+        )
         grid = sums.reshape(-1, n_columns)
         spread = sums[patch_of]
     cropped = _figures.heat_map(ax, grid, spread, source, signed, item)
