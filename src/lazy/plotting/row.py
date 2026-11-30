@@ -33,6 +33,8 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
+from lazy import _granularity
+from lazy import _inputs
 from lazy import interp
 from lazy.plotting import _figures
 from lazy.plotting import _interp_style
@@ -110,7 +112,7 @@ class _Panel:
             features drawn, from the top bar down, shape (n_bars,); absolute
             values without ``signed``; ``None`` if there are none.
         bounds: The bounds along each axis of each feature that ``expand``
-            opened the column into, as :func:`_figures.bounds` reads
+            opened the column into, as :func:`_figures.bounds` gives
             them, whose attributions ``values`` then holds, one per
             feature; ``None`` for elements of ``item_values``.
         item: The row's item from ``X``; ``None`` without it.
@@ -128,7 +130,7 @@ class _Panel:
     index: list[int]
     source: str | None = None
     values: npt.NDArray[np.float64] | None = None
-    bounds: list[list[tuple[int, int]]] | None = None
+    bounds: npt.NDArray[np.intp] | None = None
     item: typing.Any = None
     pieces: list[str] | None = None
     slots: list[tuple[float, float]] = dataclasses.field(default_factory=list)
@@ -230,7 +232,7 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
             not fit its attributions.
     """
     n_rows = explanation.values.shape[1]
-    _figures.check_row("row", row, n_rows)
+    _inputs.check_row("row", row, n_rows)
     position = interp._metric_index(explanation.metrics, metric)  # noqa: SLF001 - as importance chooses it.
     chosen = explanation.metrics[position]
     if max_features is None:
@@ -651,9 +653,7 @@ def _fill(
             values = values.reshape(len(values), -1).sum(axis=1)
         panel.values = values
     elif below:
-        panel.bounds = [
-            _figures.bounds(explanation.feature_names[k], source) for k in below
-        ]
+        panel.bounds = _figures.bounds(explanation, below)
         panel.values = explanation.values[position, row, list(below)]
     if panel.values is not None and not signed:
         panel.values = np.abs(panel.values)
@@ -782,10 +782,8 @@ def _image_shape(panel: _Panel) -> tuple[int, int]:
         item; (1, 1) with none.
     """
     if panel.bounds is not None:
-        return (
-            max(one[0][1] for one in panel.bounds),
-            max(one[1][1] for one in panel.bounds),
-        )
+        rows, columns = panel.bounds[:, :2, 1].max(axis=0)
+        return int(rows), int(columns)
     held: typing.Any
     for held in (panel.values, panel.item):
         if np.ndim(held) >= 2:
@@ -913,12 +911,14 @@ def _image(
     pixels = values.reshape(*values.shape[:2], -1).sum(axis=-1)
     grid, spread = pixels, pixels
     if patch is not None:
+        # By arithmetic, not element_features: naming every patch of a
+        # large image costs ten times the drawing.
         height, width = pixels.shape
         n_columns = -(-width // patch)
         patch_of = (np.arange(height) // patch)[
             :, None
         ] * n_columns + np.arange(width) // patch
-        sums = _figures.patch_sums(
+        sums = _granularity.patch_sums(
             pixels[np.newaxis], patch_of, -(-height // patch) * n_columns
         )[0]
         grid = sums.reshape(-1, n_columns)
@@ -953,8 +953,9 @@ def _per_position(panel: _Panel, length: int) -> npt.NDArray[np.float64]:
         # A series longer than its encoder reads keeps its last positions.
         return np.pad(values, (max(length - len(values), 0), 0))[-length:]
     found = np.zeros(length)
-    for one, value in zip(panel.bounds, values, strict=True):
-        start, stop = one[0]
+    for (start, stop), value in zip(
+        panel.bounds[:, 0].tolist(), values, strict=True
+    ):
         found[start:stop] = value
     return found
 
@@ -973,7 +974,7 @@ def _series(ax: mpl_axes.Axes, panel: _Panel, signed: bool) -> str:
     if panel.item is None:
         values = typing.cast(npt.NDArray[np.float64], panel.values)
         if panel.bounds is not None:
-            length = max(one[0][1] for one in panel.bounds)
+            length = int(panel.bounds[:, 0, 1].max())
             values = _per_position(panel, length)
         ax.bar(np.arange(len(values)), values, color=_interp_style.NEUTRAL)
         _figures.quiet_columns(ax, "position")

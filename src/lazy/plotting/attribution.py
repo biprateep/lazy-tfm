@@ -49,7 +49,7 @@ import numpy.typing as npt
 import pandas as pd
 from scipy import stats
 
-from lazy import _granularity
+from lazy import _inputs
 from lazy import interp
 from lazy.plotting import _figures
 from lazy.plotting import _interp_style
@@ -284,8 +284,10 @@ def plot_importance(
             features, or an array of shape (n_rows, n_features) with one
             column per top-row feature, in their order.
         patch: For a gradient method, the patch of an image's pixels, in
-            rows and columns, that its heat maps draw: an integer for a
-            square, or a pair; ``None`` for the features of ``expand``.
+            rows and columns, that its heat maps draw, as
+            :meth:`~lazy.interp.Explanation.patches` sums them: an integer
+            for a square, or a pair; ``None`` for the features of
+            ``expand``.
         ax: The axes to draw into: one axes for one metric, or one per
             metric; new axes if ``None``. Only the top row is drawn.
         fig: The figure to lay the panels out in, if ``ax`` is ``None``; a
@@ -312,9 +314,10 @@ def plot_importance(
     if scale not in _SCALES:
         raise ValueError(f"scale must be one of {_SCALES}: {scale=}")
     _check_colour(kind, color_by, X)
-    sizes = _check_patch(explanation, patch)
-    if sizes is not None and ax is not None:
-        raise ValueError("patch draws rows that ax leaves out: pass no ax")
+    if patch is not None:
+        if ax is not None:
+            raise ValueError("patch draws rows that ax leaves out: pass no ax")
+        explanation = explanation.patches(patch)
     if kind != "bar" and uncertainty is not None:
         raise ValueError(
             f"uncertainty draws error bars, which kind={kind!r} does not"
@@ -323,7 +326,7 @@ def plot_importance(
     if highlight is not None:
         if example is not None:
             raise ValueError("pass example or highlight, not both")
-        _figures.check_row("highlight", highlight, explanation.values.shape[1])
+        _inputs.check_row("highlight", highlight, explanation.values.shape[1])
     if example is not None:
         if kind != "bar":
             raise ValueError(
@@ -332,7 +335,8 @@ def plot_importance(
             )
         if uncertainty is not None:
             raise ValueError("example draws one row: pass no uncertainty")
-        explanation = _one_row(explanation, example)
+        _inputs.check_row("example", example, explanation.values.shape[1])
+        explanation = explanation.row(example)
     if ax is not None and fig is not None:
         raise ValueError("pass ax or fig, not both")
     _figures.check_most("max_features", max_features)
@@ -370,20 +374,6 @@ def plot_importance(
     frame = frame.loc[shown]
     created = not axes
     opened = _opened(explanation, top, order) if created else []
-    patches = (
-        {}
-        if sizes is None
-        else _patches(explanation, sizes, chosen, signed=signed)
-    )
-    if patches:
-        rank = {name: k for k, name in enumerate(order)}
-        opened = sorted(
-            [
-                *((source, "patch") for source in patches),
-                *(one for one in opened if one[0] not in patches),
-            ],
-            key=lambda one: rank.get(one[0], len(rank)),
-        )
     caps = {
         source: (
             max_expanded.get(source, max_features)
@@ -392,7 +382,7 @@ def plot_importance(
             if max_expanded is None
             else max_expanded
         )
-        for source, _ in opened
+        for source in (opening.source for opening in opened)
     }
     rows: dict[str, tuple[mpl_axes.Axes, ...]] = {}
     if created:
@@ -404,16 +394,8 @@ def plot_importance(
         top_height = figure.bbox.height / figure.dpi
         panel = width / len(chosen)
         heights = [
-            _row_height(
-                explanation,
-                source,
-                level,
-                panel,
-                caps[source],
-                kind,
-                None if source not in patches else list(patches[source].index),
-            )
-            for source, level in opened
+            _row_height(opening, panel, caps[opening.source], kind)
+            for opening in opened
         ]
         if fig is None:
             figure.set_figheight(top_height + sum(heights))
@@ -429,13 +411,13 @@ def plot_importance(
             source: tuple(
                 figure.add_subplot(grid[1 + r, k]) for k in range(len(chosen))
             )
-            for r, (source, _) in enumerate(opened)
+            for r, source in enumerate(opening.source for opening in opened)
         }
         stage = frame.attrs["stage"] or "the input"
         label = _figures.METHOD_LABELS.get(
             frame.attrs["method"], frame.attrs["method"]
         )
-        levels = [*frame.attrs["levels"], *(level for _, level in opened)]
+        levels = [*frame.attrs["levels"], *(one.level for one in opened)]
         _figures.suptitle(
             figure,
             f"{label} at {stage}{_level(levels)}",
@@ -491,7 +473,6 @@ def plot_importance(
         items=items or {},
         example=example,
         most=caps,
-        patches=patches,
         kind=kind,
         highlight=highlight,
         grey=shades is not None,
@@ -514,43 +495,6 @@ def plot_importance(
     return ImportancePlot(axes[0].figure, tuple(axes), frame, caption, rows)
 
 
-def _one_row(explanation: interp.Explanation, row: int) -> interp.Explanation:
-    """The attributions of one explained row, its column level included.
-
-    Args:
-        explanation: The attributions.
-        row: The position of the explained row.
-
-    Returns:
-        The explanation of that row alone, as one explained row.
-
-    Raises:
-        ValueError: If ``row`` is not an explained row.
-    """
-    _figures.check_row("example", row, explanation.values.shape[1])
-    keep = slice(row, row + 1)
-
-    def cut(array: typing.Any) -> typing.Any:
-        """The row of an array whose second axis is the rows."""
-        return None if array is None else array[:, keep]
-
-    columns = explanation.columns
-    return dataclasses.replace(
-        explanation,
-        values=explanation.values[:, keep],
-        full_values=cut(explanation.full_values),
-        base_values=cut(explanation.base_values),
-        smoothing_gap=cut(explanation.smoothing_gap),
-        # Error bars are refused for one row, so its draws are not kept.
-        draws=None,
-        item_values=None
-        if explanation.item_values is None
-        else {name: cut(one) for name, one in explanation.item_values.items()},
-        columns=None if columns is None else _one_row(columns, row),
-        y=None if explanation.y is None else explanation.y[keep],
-    )
-
-
 # What each method that keeps its draws draws, for the caption.
 _DRAWS = {
     "permutation": "shuffles",
@@ -561,99 +505,35 @@ _DRAWS = {
 }
 
 
-def _check_patch(
-    explanation: interp.Explanation, patch: int | tuple[int, int] | None
-) -> tuple[int, int] | None:
-    """``patch`` of :func:`plot_importance`, checked.
+@dataclasses.dataclass(frozen=True)
+class _Opened:
+    """A source column that ``expand`` opened, as its row draws it.
 
-    Args:
-        explanation: The attributions.
-        patch: ``None``, a positive integer or a pair of them.
-
-    Returns:
-        The patch's rows and columns, or ``None``.
-
-    Raises:
-        ValueError: If ``patch`` is not ``None``, a positive integer or a
-            pair of them, or the explanation is not of a gradient method
-            or holds no image in its ``item_values``.
+    Attributes:
+        source: The source column.
+        level: Its features' level.
+        positions: Their positions among the explanation's features.
+        bounds: Their bounds, as :func:`_figures.bounds` gives them;
+            ``None`` for features that are no elements or patches.
+        shape: What its row draws: ``"image"`` for elements, or patches,
+            of items of two or more axes; ``"series"`` for those of one
+            axis; ``"embedding"`` or ``"component"`` otherwise, by
+            ``level``.
     """
-    from lazy import interp as interp_lib  # noqa: PLC0415 - a cycle.
 
-    if patch is None:
-        return None
-    sizes = _granularity.check_patch(patch, "patch")
-    if len(sizes) == 1:
-        sizes *= 2
-    if len(sizes) != 2:
-        raise ValueError(
-            f"patch must be a positive integer or a pair of them: {patch=}"
-        )
-    if explanation.method not in interp_lib._GRADIENT_METHODS:  # noqa: SLF001 - the methods' own list.
-        raise ValueError(
-            f"patch sums a gradient method's attributions to pixels; for"
-            f" {explanation.method!r}, the patch defines the features, which"
-            " are removed whole, so give it to explain(expand={column:"
-            " ('elements', patch)})"
-        )
-    if not any(
-        one.ndim >= 4 for one in (explanation.item_values or {}).values()
-    ):
-        raise ValueError(
-            "patch needs the attributions to an image's pixels, and this"
-            " explanation's item_values hold none"
-        )
-    return int(sizes[0]), int(sizes[1])
-
-
-def _patches(
-    explanation: interp.Explanation,
-    sizes: tuple[int, int],
-    chosen: Sequence[interp.Metric],
-    *,
-    signed: bool,
-) -> dict[str, pd.DataFrame]:
-    """The importances of the patches of each image of ``item_values``.
-
-    A row's attribution to a patch is the sum over its pixels and
-    channels; a patch's importance is its mean over the rows, or that of
-    its absolute value.
-
-    Args:
-        explanation: The attributions of a gradient method.
-        sizes: The patch's rows and columns.
-        chosen: The metrics, one per panel.
-        signed: Whether the importances are signed.
-
-    Returns:
-        For each column of items with two or more axes, such as images,
-        a table with a row per patch, named ``<column>[0:8, 0:8]``, and a
-        column of importances per metric.
-    """
-    names = [one.name for one in explanation.metrics]
-    found = {}
-    for source, held in (explanation.item_values or {}).items():
-        if held.ndim < 4:
-            continue
-        patch_names, patch_of = _granularity.element_features(
-            source, held.shape[2:], sizes
-        )
-        columns = {}
-        for one in chosen:
-            sums = _figures.patch_sums(
-                held[names.index(one.name)], patch_of, len(patch_names)
-            )
-            columns[one.name] = (sums if signed else np.abs(sums)).mean(axis=0)
-        found[source] = pd.DataFrame(columns, index=patch_names)
-    return found
+    source: str
+    level: str
+    positions: list[int]
+    bounds: npt.NDArray[np.intp] | None
+    shape: str
 
 
 def _opened(
     explanation: interp.Explanation,
     top: interp.Explanation,
     order: Sequence[str],
-) -> list[tuple[str, str]]:
-    """The source columns that ``expand`` opened, and their features' level.
+) -> list[_Opened]:
+    """The source columns that ``expand`` opened, with their features.
 
     Args:
         explanation: The attributions, at the granularity of ``expand``.
@@ -661,27 +541,45 @@ def _opened(
         order: The top row's features, from the top bar down.
 
     Returns:
-        One (source, level) per opened source column, in the order of
-        ``order``, those outside it last.
+        Each opened source column, in the order of ``order``, those
+        outside it last.
+
+    Raises:
+        ValueError: If the features of an opened column are elements or
+            patches and the explanation has no ``element_grids`` of it.
     """
     if top is explanation or not explanation.sources:
         return []
-    found: dict[str, str] = {}
-    for name, source, level in zip(
-        explanation.feature_names,
-        _figures.sources(explanation),
-        _figures.levels(explanation),
-        strict=True,
-    ):
-        if name not in top.feature_names:
-            found.setdefault(source, level)
+    levels = _figures.levels(explanation)
+    positions: dict[str, list[int]] = {}
+    for k, source in enumerate(_figures.sources(explanation)):
+        positions.setdefault(source, []).append(k)
+    found = []
+    for source, mine in positions.items():
+        opened = [
+            k
+            for k in mine
+            if explanation.feature_names[k] not in top.feature_names
+        ]
+        if not opened:
+            continue
+        level = levels[opened[0]]
+        bounds = _figures.bounds(explanation, mine)
+        shape = (
+            ("image" if bounds.shape[1] >= 2 else "series")
+            if bounds is not None
+            else "embedding"
+            if level == "embedding"
+            else "component"
+        )
+        found.append(_Opened(source, level, mine, bounds, shape))
     rank = {name: k for k, name in enumerate(order)}
-    return sorted(found.items(), key=lambda one: rank.get(one[0], len(rank)))
+    return sorted(found, key=lambda one: rank.get(one.source, len(rank)))
 
 
 def _draw_rows(
     explanation: interp.Explanation,
-    opened: Sequence[tuple[str, str]],
+    opened: Sequence[_Opened],
     rows: Mapping[str, Sequence[mpl_axes.Axes]],
     chosen: Sequence[interp.Metric],
     *,
@@ -689,7 +587,6 @@ def _draw_rows(
     items: Mapping[str, Sequence[npt.ArrayLike]],
     example: int | None,
     most: Mapping[str, int | None],
-    patches: Mapping[str, pd.DataFrame],
     kind: str,
     highlight: int | None,
     grey: bool,
@@ -698,7 +595,7 @@ def _draw_rows(
 
     Args:
         explanation: The attributions, at the granularity of ``expand``.
-        opened: Each opened column and its features' level, from the top.
+        opened: Each opened column, from the top.
         rows: The axes of each opened column's row, one per metric.
         chosen: The metrics, one per panel.
         signed: ``signed`` of :func:`plot_importance`.
@@ -706,8 +603,6 @@ def _draw_rows(
         example: ``example`` of :func:`plot_importance`.
         most: The most features to draw of each opened column; ``None``
             for all.
-        patches: The importances of the patches of the columns that
-            ``patch`` sums, which their rows draw.
         kind: ``kind`` of :func:`plot_importance`.
         highlight: ``highlight`` of :func:`plot_importance`.
         grey: Whether a beeswarm's dots are grey, as ``color_by`` makes
@@ -726,20 +621,13 @@ def _draw_rows(
     if not opened:
         return [], False
     frame = explanation.importance([one.name for one in chosen], signed=signed)
-    sources = np.array(_figures.sources(explanation))
     shapes = []
     cropped = False
-    for source, level in opened:
-        mine = (
-            patches[source]
-            if source in patches
-            else frame.loc[
-                np.array(explanation.feature_names)[sources == source]
-            ]
-        )
-        names = list(mine.index)
-        index = np.flatnonzero(sources == source)
-        shape = _shape(level, names, source)
+    for opening in opened:
+        source, level, shape = opening.source, opening.level, opening.shape
+        index = opening.positions
+        mine = frame.iloc[index]
+        bounds = typing.cast(npt.NDArray[np.intp], opening.bounds)
         shapes.append(shape)
         unit = "pixel" if shape == "image" and level == "element" else None
         # One order of an embedding's dimensions, or a reduction's
@@ -760,7 +648,6 @@ def _draw_rows(
                         )
                     # By position, as the explained rows are numbered.
                     item = np.asarray(list(items[source])[example])
-                bounds = [_figures.bounds(name, source) for name in names]
                 cropped |= _figures.heat(
                     axis, bounds, values, source, signed, item
                 )
@@ -768,7 +655,7 @@ def _draw_rows(
                 own = None
                 if highlight is not None:
                     own = _per_row(explanation, one, index, signed)[highlight]
-                _series(axis, names, values, source, one, own)
+                _series(axis, bounds, values, one, own)
             else:
                 prefix = "dim" if shape == "embedding" else "pc"
                 _ranked(
@@ -798,30 +685,10 @@ def _draw_rows(
     return shapes, cropped
 
 
-def _shape(level: str, names: Sequence[str], source: str) -> str:
-    """How a row draws an opened column's features.
-
-    Args:
-        level: The features' level.
-        names: Their names.
-        source: Their source column.
-
-    Returns:
-        ``"image"`` for elements, or patches, of items of two or more
-        axes; ``"series"`` for those of one axis; ``"embedding"`` or
-        ``"component"`` otherwise, by ``level``.
-    """
-    if level in ("element", "patch"):
-        n_axes = len(_figures.bounds(names[0], source))
-        return "image" if n_axes >= 2 else "series"
-    return "embedding" if level == "embedding" else "component"
-
-
 def _series(
     ax: mpl_axes.Axes,
-    names: Sequence[str],
+    bounds: npt.NDArray[np.intp],
     values: npt.NDArray[np.float64],
-    source: str,
     metric: interp.Metric,
     own: npt.NDArray[np.float64] | None,
 ) -> None:
@@ -829,27 +696,27 @@ def _series(
 
     Args:
         ax: The axes to draw into.
-        names: The features' names.
+        bounds: The features' bounds, as :func:`_figures.bounds` gives
+            them.
         values: Their importances, shape (n_features,).
-        source: Their source column.
         metric: The metric of this panel.
         own: The highlighted row's attributions, shape (n_features,),
             drawn as hollow bars; ``None`` for none.
     """
-    bounds = np.array([_figures.bounds(name, source)[0] for name in names])
+    starts, stops = bounds[:, 0].T
     ax.bar(
-        bounds[:, 0],
+        starts,
         values,
-        width=bounds[:, 1] - bounds[:, 0],
+        width=stops - starts,
         align="edge",
         color=_interp_style.METRIC_COLORS[metric.name],
         linewidth=0,
     )
     if own is not None:
         ax.bar(
-            bounds[:, 0],
+            starts,
             own,
-            width=bounds[:, 1] - bounds[:, 0],
+            width=stops - starts,
             align="edge",
             fill=False,
             edgecolor=_interp_style.INK,
@@ -1051,13 +918,7 @@ def _figure(n_panels: int, n_features: int, kind: str) -> mpl_figure.Figure:
 
 
 def _row_height(
-    explanation: interp.Explanation,
-    source: str,
-    level: str,
-    panel: float,
-    most: int | None,
-    kind: str,
-    names: Sequence[str] | None = None,
+    opening: _Opened, panel: float, most: int | None, kind: str
 ) -> float:
     """The height of an opened column's row, in inches.
 
@@ -1067,36 +928,22 @@ def _row_height(
     other row is :data:`_ROW_HEIGHT`.
 
     Args:
-        explanation: The attributions, at the granularity of ``expand``.
-        source: The opened column.
-        level: Its features' level.
+        opening: The opened column.
         panel: The width of a panel, in inches.
         most: The most of its features to draw; ``None`` for all.
         kind: ``kind`` of :func:`plot_importance`.
-        names: Its features' names; ``None`` for those of the
-            explanation.
 
     Returns:
         The height.
     """
-    if names is None:
-        names = [
-            name
-            for name, one in zip(
-                explanation.feature_names,
-                _figures.sources(explanation),
-                strict=True,
-            )
-            if one == source
-        ]
-    shape = _shape(level, names, source)
-    if shape in ("embedding", "component"):
-        n_drawn = min(len(names), most or len(names))
+    if opening.shape in ("embedding", "component"):
+        n_features = len(opening.positions)
+        n_drawn = min(n_features, most or n_features)
         return 0.7 + _FEATURE_HEIGHT[kind] * n_drawn
-    if shape != "image":
+    if opening.shape != "image":
         return _ROW_HEIGHT
-    bounds = [_figures.bounds(name, source) for name in names]
-    rows, columns = (max(one[axis][1] for one in bounds) for axis in (0, 1))
+    bounds = typing.cast(npt.NDArray[np.intp], opening.bounds)
+    rows, columns = (int(stop) for stop in bounds[:, :2, 1].max(axis=0))
     low, high = _IMAGE_HEIGHT
     return float(np.clip(0.8 * panel * rows / columns, low, high))
 
@@ -2361,7 +2208,7 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
             " ContextExplanation was made by hand or pickled before"
         )
     n_rows = explanation.values.shape[1]
-    _figures.check_row("row", row, n_rows)
+    _inputs.check_row("row", row, n_rows)
     if len(X) != n_rows:
         raise ValueError(
             f"X must hold the {n_rows} explained rows: got {len(X)} rows"

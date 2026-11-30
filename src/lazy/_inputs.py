@@ -35,6 +35,7 @@ Typical usage example:
 """
 
 from collections.abc import Sequence
+import numbers
 from typing import Any
 
 import numpy as np
@@ -409,6 +410,25 @@ def check_coverage(coverage: float, *, name: str) -> float:
     if not 0.0 < coverage < 1.0:
         raise ValueError(f"{name} must lie in (0, 1): {name}={coverage!r}")
     return coverage
+
+
+def check_row(name: str, row: Any, n_rows: int) -> None:
+    """Checks the position of an explained row.
+
+    Args:
+        name: The argument, for the error.
+        row: Its value.
+        n_rows: The number of explained rows.
+
+    Raises:
+        ValueError: If ``row`` is not an integer in [0, ``n_rows``).
+    """
+    if not (
+        isinstance(row, numbers.Integral)
+        and not isinstance(row, bool)
+        and 0 <= int(row) < n_rows
+    ):
+        raise ValueError(f"{name} must be a row of the {n_rows}: {row=}")
 
 
 def check_rows(rows: npt.ArrayLike, n: int, *, name: str) -> _typing.IntArray:

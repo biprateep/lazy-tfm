@@ -155,7 +155,7 @@ class BaseEncoder(
     _UNKEYED: ClassVar[tuple[str, ...]] = BASE_PARAMS
 
     # The parameters that name the encoder in a grouping label, shown as
-    # bare values ahead of the others (see lazy.interp.groups_by_encoder).
+    # bare values ahead of the others (see lazy.interp.groups_by).
     _LABEL_LEAD: ClassVar[tuple[str, ...]] = ()
 
     # Parameters left out of the identity of the cache at these values

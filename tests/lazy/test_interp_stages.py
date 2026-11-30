@@ -796,7 +796,7 @@ def _builds_up_from_shapleys_ends(model, data, **options):
 
 def test_a_buildup_by_modality_adds_each_group_whole(backend, series):
     model = _three_items(backend).fit(*series[:2])
-    groups = interp.groups_by_modality(model, series[2])
+    groups = interp.groups_by(model, series[2])
     built = _builds_up_from_shapleys_ends(model, series, groups=groups)
     assert set(built.feature_names) == {"tabular", "image", "text", "time"}
     assert len(built.steps) == 5
@@ -847,7 +847,7 @@ def test_a_frozen_coalition_drops_the_columns_its_absences_make_constant(
         return fit(self, X, y)
 
     monkeypatch.setattr(end, "fit", strict)
-    groups = interp.groups_by_modality(model, series[2])
+    groups = interp.groups_by(model, series[2])
     explanation = interp.explain(
         *(model, series[2], series[3], *series[:2]),
         method="shapley",

@@ -163,7 +163,9 @@ change the API.
   columns of a `Tabularizer`; and `"column"`, the default. A request that
   the stage cannot satisfy, such as the elements of texts, raises an error
   that says why. A removal method sets a left-out element to its mean over
-  the context's items.
+  the context's items. `Explanation.element_grids` holds, for each column
+  opened into elements or patches, its items' shape and its patch, from
+  which the plots place each feature.
 - `Explanation.levels`: the granularity of each feature (`"column"`,
   `"element"`, `"patch"`, `"embedding"`, `"component"`, `"mixed"` or
   `"group"`), which `importance()` records in its `attrs` and the title of
@@ -220,14 +222,20 @@ change the API.
 - `Explanation.n_members`: the number of members of the `LazyEnsembleModel`
   at the end of the model that `explain` explained, or `None`. The title of
   `plot_importance` then names the ensemble, as `(ensemble of 2)`.
-- `lazy.interp.groups_by_modality(model, X)`: the source columns of each
-  modality, `"tabular"` and each encoder's, such as `"image"`, as
-  `explain`'s `groups`.
-- `lazy.interp.groups_by_encoder(model, X)`: the source columns of each
-  encoder, the same class with the same parameters, named such as
-  `"text: Pretrained(bge-small-en-v1.5)"`, and `"tabular"`, as `explain`'s
-  `groups`. The members of an ensemble that read a column with different
-  encoders raise an error.
+- `Explanation.row(row)`: the explanation of one explained row, its column
+  level included.
+- `Explanation.patches(patch)`: for a gradient method, each image column's
+  features replaced by its patches, the sums of `item_values` over each
+  patch's pixels and channels, at the level `"patch"`, so that
+  `importance()` and its bootstrap interval apply to the patches; the
+  pixels' sums have no draws, so `uncertainty="method"` does not.
+- `lazy.interp.groups_by(model, X, by="modality")`: the source columns of
+  each modality, `"tabular"` and each encoder's, such as `"image"`, as
+  `explain`'s `groups`; with `by="encoder"`, of each encoder, the same class
+  with the same parameters, named such as
+  `"text: Pretrained(bge-small-en-v1.5)"`. With `by="encoder"`, the members
+  of an ensemble, also one at the end of a pipeline, that read a column
+  with different encoders raise an error.
 - `lazy.plotting.plot_importance(explanation, metric=None, ...)`, and
   `Explanation.plot(metric=None, kind="bar", ...)`, which calls it: the
   numbers of `importance()` as horizontal bars, one panel per metric, in
@@ -257,7 +265,8 @@ change the API.
   the pixels outside a pretrained encoder's crop have, its caption says
   that they get none. `patch=`, for a gradient method, sums the
   attributions to an image's pixels in `Explanation.item_values` into
-  patches as it draws, a heat map row per image column. A removal method
+  patches as it draws (`Explanation.patches`), a heat map row per image
+  column. A removal method
   raises an error, since the patch defines its features: give it to
   `explain` as `expand={column: ("elements", patch)}`.
 - `kind=`, `highlight=`, `color_by=` and `X=` on `plot_importance` and

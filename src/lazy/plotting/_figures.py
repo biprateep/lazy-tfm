@@ -31,6 +31,7 @@ import numpy.typing as npt
 import pandas as pd
 from PIL import Image
 
+from lazy import _granularity
 from lazy import image as image_lib
 from lazy import interp
 from lazy.plotting import _interp_style
@@ -88,25 +89,6 @@ _IMAGE_SUFFIXES = frozenset(
 )
 
 
-def check_row(name: str, row: typing.Any, n_rows: int) -> None:
-    """Checks the position of an explained row.
-
-    Args:
-        name: The argument, for the error.
-        row: Its value.
-        n_rows: The number of explained rows.
-
-    Raises:
-        ValueError: If ``row`` is not an integer in [0, ``n_rows``).
-    """
-    if not (
-        isinstance(row, numbers.Integral)
-        and not isinstance(row, bool)
-        and 0 <= int(row) < n_rows
-    ):
-        raise ValueError(f"{name} must be a row of the {n_rows}: {row=}")
-
-
 def check_most(name: str, most: typing.Any) -> None:
     """Checks a most number of features to draw.
 
@@ -152,21 +134,43 @@ def levels(explanation: interp.Explanation) -> tuple[str, ...]:
     return explanation.levels or ("embedding",) * len(explanation.feature_names)
 
 
-def bounds(name: str, source: str) -> list[tuple[int, int]]:
-    """The bounds of an element's, or a patch's, index along each axis.
+def bounds(
+    explanation: interp.Explanation, positions: Sequence[int]
+) -> npt.NDArray[np.intp] | None:
+    """The bounds of an opened source column's elements, or patches.
 
     Args:
-        name: Its name, ``<source>[i, j, k]`` or ``<source>[0:16, 16:32]``.
-        source: Its source column.
+        explanation: The attributions.
+        positions: The positions of features of one source column, all of
+            its elements or patches or those that no group holds.
 
     Returns:
-        One (start, stop) per axis that the name gives.
+        Each feature's (start, stop) index along each axis that it spans,
+        from the explanation's ``element_grids``, shape (n_features,
+        n_axes, 2); ``None`` if the features are not at the level
+        ``"element"`` or ``"patch"``.
+
+    Raises:
+        ValueError: If the features are elements or patches and the
+            explanation's ``element_grids`` do not give them.
     """
-    bounds = []
-    for part in name[len(source) + 1 : -1].split(", "):
-        start, _, stop = part.partition(":")
-        bounds.append((int(start), int(stop) if stop else int(start) + 1))
-    return bounds
+    if levels(explanation)[positions[0]] not in ("element", "patch"):
+        return None
+    source = sources(explanation)[positions[0]]
+    grid = (explanation.element_grids or {}).get(source)
+    names = (
+        [] if grid is None else _granularity.element_features(source, *grid)[0]
+    )
+    index = {name: k for k, name in enumerate(names)}
+    wanted = [explanation.feature_names[k] for k in positions]
+    if grid is None or not all(name in index for name in wanted):
+        raise ValueError(
+            f"the features of {source!r} are elements or patches, and the"
+            f" explanation's element_grids must give their items' shape"
+            f" and patch, as {{{source!r}: (shape, patch)}}: {grid=}"
+        )
+    found = _granularity.element_bounds(*grid)
+    return found[[index[name] for name in wanted]]
 
 
 def item_kinds(X: pd.DataFrame | None) -> dict[str, str]:
@@ -645,34 +649,9 @@ def show_image(
     bare(ax)
 
 
-def patch_sums(
-    values: npt.NDArray[np.float64],
-    patch_of: npt.NDArray[np.intp],
-    n_patches: int,
-) -> npt.NDArray[np.float64]:
-    """Each row's attributions to an item's elements, summed into patches.
-
-    Args:
-        values: Each row's attributions to the elements, shape (n_rows,
-            height, width, ...).
-        patch_of: Each element's patch, shape (height, width, ...), as
-            :func:`lazy._granularity.element_features` gives it.
-        n_patches: The number of patches.
-
-    Returns:
-        Each row's sum over each patch, shape (n_rows, n_patches).
-    """
-    n_rows = len(values)
-    index = (np.arange(n_rows)[:, None] * n_patches + patch_of.ravel()).ravel()
-    sums = np.bincount(
-        index, weights=values.ravel(), minlength=n_rows * n_patches
-    )
-    return sums.reshape(n_rows, n_patches)
-
-
 def heat(
     ax: mpl_axes.Axes,
-    bounds: Sequence[Sequence[tuple[int, int]]],
+    bounds: npt.NDArray[np.intp],
     values: npt.NDArray[np.float64],
     source: str,
     signed: bool,
@@ -685,8 +664,8 @@ def heat(
 
     Args:
         ax: The axes to draw into.
-        bounds: Each feature's bounds along each axis, as :func:`bounds`
-            reads them from its name.
+        bounds: Each feature's (start, stop) along each axis, as
+            :func:`bounds` gives them, shape (n_features, n_axes, 2).
         values: Their importances, shape (n_features,).
         source: Their source column.
         signed: Whether the importances are signed.
@@ -700,10 +679,11 @@ def heat(
     Raises:
         ValueError: If ``item`` does not fit the pixels.
     """
-    starts = [sorted({one[axis][0] for one in bounds}) for axis in (0, 1)]
+    listed = bounds.tolist()
+    starts = [sorted({one[axis][0] for one in listed}) for axis in (0, 1)]
     grid = np.zeros([len(one) for one in starts])
-    pixels = np.zeros([max(one[axis][1] for one in bounds) for axis in (0, 1)])
-    for one, value in zip(bounds, values, strict=True):
+    pixels = np.zeros([max(one[axis][1] for one in listed) for axis in (0, 1)])
+    for one, value in zip(listed, values, strict=True):
         (r0, r1), (c0, c1) = one[:2]
         grid[starts[0].index(r0), starts[1].index(c0)] += value
         pixels[r0:r1, c0:c1] += value

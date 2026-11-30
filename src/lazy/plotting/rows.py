@@ -39,6 +39,7 @@ import numpy.typing as npt
 import pandas as pd
 from PIL import Image
 
+from lazy import _inputs
 from lazy import interp
 from lazy.encoders import _base as encoders_base
 from lazy.plotting import _figures
@@ -219,7 +220,7 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
     if not positions:
         raise ValueError("rows must hold at least one position: []")
     for position in positions:
-        _figures.check_row("rows", position, len(X))
+        _inputs.check_row("rows", position, len(X))
     _figures.check_most("max_text", max_text)
     found = (
         _figures.item_kinds(X)
@@ -245,7 +246,7 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
         )
     n = len(positions)
     if emphasize is not None:
-        _figures.check_row("emphasize", emphasize, n)
+        _inputs.check_row("emphasize", emphasize, n)
     value = _per_row("values", values, n)
     target = _per_row("targets", targets, n)
     names = [f"row {k}" for k in positions] if labels is None else labels
@@ -1034,7 +1035,7 @@ def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
     """
     context = context_explanation
     n_rows = context.values.shape[1]
-    _figures.check_row("row", row, n_rows)
+    _inputs.check_row("row", row, n_rows)
     position = interp._metric_index(context.metrics, metric)  # noqa: SLF001 - the metric lookup explain uses.
     chosen = context.metrics[position]
     if max_neighbors is None:
