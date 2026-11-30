@@ -256,6 +256,10 @@ plt.show()
 # and `set_params` as `<member>__<parameter>`, so `clone` and scikit-learn's
 # search objects can tune them, e.g., `GridSearchCV(pool,
 # {"tabfm__n_estimators": [4, 8]})`.
+#
+# The weights are equal by default; `lazy.LazyEnsembleModel(MEMBERS,
+# weights=[2, 1, 1])` gives TabPFN half of the pool. [Ensembles of
+# models](../guide/ensembles.md) gives how each pool uses the weights.
 
 # %%
 print(pool.name_)

@@ -431,7 +431,11 @@ pass the gradient to each value of a series, those of `lazy.text.Pretrained`
 to each token of a text, and every network of `lazy.image.Pretrained` to each
 pixel of an image of one size. For an image that is not 8-bit, the gradient
 reaches its stretched values ({doc}`encoders`); behind augmentations, whose
-forwards would run before the stretch, such a column is a barrier. A
+forwards would run before the stretch, such a column is a barrier. Behind
+augmentations, a column whose items are padded or lack some values is a
+barrier too, since the augmentations' forwards do not read the `NaN` that
+marks them: series of different lengths or with missing values. A text
+augmentation is a barrier in its own right, since words have no gradient. A
 scikit-learn transformer that lazy does not know is a barrier too, although it
 still predicts as before.
 
@@ -500,7 +504,10 @@ devices are not compared, so seeded copies of one pipeline are alike.
 members are alike. A stage that every member has, but up to which two members
 differ, raises an error that names the two members and the parameter. At a
 stage, a column of every member is one feature: a removal method removes or
-permutes it in every member at once.
+permutes it in every member at once. `explanation.n_members` records the
+number of members, which the plots name in their titles, such as
+`(ensemble of 2)`, for a model that ends in a
+{class}`~lazy.models.ensemble.LazyEnsembleModel`, and is `None` otherwise.
 
 ## Granularity
 
@@ -687,7 +694,10 @@ built = interp.buildup(
 built.plot()  # Ridges from no features (top) to all; changes per metric.
 ```
 
-It costs one fit and one prediction of the row per step. The default order
+`built.plot()` ({func}`lazy.plotting.plot_buildup`) draws the steps'
+densities as ridges, from no feature at the top to all, beside a panel per
+metric of each step's change. It costs one fit and one prediction of the row
+per step. The default order
 costs leave-one-covariate-out over every row of `X` besides, one fit per
 feature plus one; `order="row"` explains the row alone, and an `explanation`
 that is already computed costs nothing.

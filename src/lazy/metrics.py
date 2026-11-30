@@ -63,9 +63,9 @@ trapezoid-normalized. To score densities that are constant across each bin on
 edges ``e``, pass ``lazy.Grid.from_edges(e, normalization="histogram")``.
 
 The ``bin_edges`` argument, shape (g + 1,), which marks bare centers as a
-histogram grid, is deprecated and is removed in lazy 0.7.0. Passing it warns
-with a ``FutureWarning``. It means the same as the histogram Grid above, with
-centers at the midpoints of the edges. Edges passed with a Grid must be its
+histogram grid, is deprecated and will be removed in lazy 0.7.0. Passing it
+warns with a ``FutureWarning``. It means the same as the histogram Grid above,
+with centers at the midpoints of the edges. Edges passed with a Grid must be its
 own, or ``ValueError`` is raised.
 
 Typical usage example::

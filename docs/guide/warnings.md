@@ -13,13 +13,13 @@ Every class below can be imported from `lazy`.
 
 | Class | Base | Issued when |
 | ----- | ---- | ----------- |
-| {class}`~lazy.LazyWarning` | `UserWarning` | A `bag_size` gives each member fewer than 10 context rows. Prediction features have column names and the fit's did not, or the reverse, so the columns are used by position. TabFM's context targets lie outside the range of its `y_grid` and are clipped to its ends. A cached benchmark file has the wrong size and is fetched again. {func}`~lazy.plotting.style.verify_style` finds that the serif font fell back to DejaVu. |
+| {class}`~lazy.LazyWarning` | `UserWarning` | A `bag_size` gives each member fewer than 10 context rows. Prediction features have column names and the fit's did not, or the reverse, so the columns are used by position. TabFM's context targets lie outside the range of its `y_grid` and are clipped to its ends. A cached benchmark file has the wrong size and is fetched again. {func}`~lazy.plotting.style.verify_style` finds that the serif font fell back to DejaVu. {func}`~lazy.interp.explain` would fit the model more than 2,048 times. A gradient method of {mod}`lazy.interp` stops at a barrier, a step that the gradient cannot cross (see [How far a gradient reaches](interpretability.md#how-far-a-gradient-reaches)). {func}`~lazy.interp.explain`'s gradient methods smooth the ranks of a model that ranks its inputs, such as TabPFN v3.5, and one value fills at least a tenth of the context rows of a column of the model's input. {func}`~lazy.interp.explain_context`'s gradient goes through such a model's exact ranks, and misses what they carry. A {class}`~lazy.Tabularizer` has too few rows for `n_columns` components and keeps fewer columns. No step of an adaptive reducer has a finite validation NLL, so the reducer stays as it started. |
 | {class}`ContextSizeWarning <lazy.models.ContextSizeWarning>` | `LazyWarning` | At `fit`, a member's context is larger than the model handles well: 20,000 rows for LimiX-2 and 60,000 for Kumo Tabular (see {doc}`scaling`). |
 | {class}`PerformanceWarning <lazy.models.PerformanceWarning>` | `LazyWarning` | At `fit`, `device="auto"` finds no GPU for a model that is slow on a CPU, or finds a GPU that the model cannot use with its settings and runs it on the CPU, such as TabPFN's `kv_cache="fp8"` on an Apple GPU (see {doc}`hardware`). LimiX-2 predicts some members without their key/value cache, because the device lacks the memory or the checkpoint does not support it. |
 | {class}`~lazy.models.tabfm.TabFMPerformanceWarning` | `PerformanceWarning` | At `fit`, the installed `tabfm` lacks the API of TabFM's streaming path, so every chunk of queries processes the context again (see {doc}`../installation`). `kv_cache=False` asks for that path and silences it. |
 | {class}`GridCoverageWarning <lazy.models.GridCoverageWarning>` | `LazyWarning` | On the native grid of an unbagged TabICL or Kumo Tabular model, rows put more than 1% of their probability outside the grid, and their densities are renormalized. A wider `y_grid` avoids it (see {doc}`limits`). |
 | {class}`~lazy.models.ensemble.EnsembleSizeWarning` | `LazyWarning` | At `fit`, a pool of two or more members gets fewer than 3,000 context rows (see {doc}`ensembles`). |
-| {class}`LicenseWarning <lazy.models.LicenseWarning>` | `LazyWarning` | Before LAZY first downloads a model's weights. It names their license, which using them accepts, and the model's page, which lists the works to cite as well as LAZY. |
+| {class}`LicenseWarning <lazy.models.LicenseWarning>` | `LazyWarning` | Before LAZY first downloads the weights of a model or of an encoder's network. It names their license, which using them accepts, and the model's page, which lists the works to cite as well as LAZY. |
 | {class}`LimiXSourceWarning <lazy.models.LimiXSourceWarning>` | `LazyWarning` | LimiX's source is not at the commit that LAZY was validated on, or `LAZY_LIMIX_SRC` names another source than the one the process loaded. |
 | {class}`~lazy.ImportNameWarning` | `LazyWarning` | At `import lazy`, the unrelated PyPI package `lazy` is installed in the same environment, and the two overwrite each other's files. |
 
@@ -27,8 +27,8 @@ LAZY also issues warnings of other classes:
 
 | Class | Issued when |
 | ----- | ----------- |
-| `FutureWarning` | A deprecated name, argument or input is used. |
-| `RuntimeWarning` | A cached checkpoint, loaded with downloads disabled, cannot be confirmed complete. {func}`~lazy.models.tabpfn.bucket_masses` gets no regressor and some float32 bucket borders coincide. |
+| `FutureWarning` | A deprecated name, argument or input is used. `method=`, `point=` or `normalization=` is left out where its default changes in 0.8.0: the point estimate from `"mode"` to `"median"`, and a `Grid`'s normalization from `"trapezoid"` to `"histogram"`. |
+| `RuntimeWarning` | A cached checkpoint, loaded with downloads disabled, cannot be confirmed complete. The embedding cache of an encoder cannot be written, so the embeddings are computed without it. {func}`~lazy.models.tabpfn.bucket_masses` gets no regressor and some float32 bucket borders coincide. |
 | {class}`sklearn.exceptions.DataConversionWarning` | The target has shape `(n_samples, 1)` and is flattened, as in scikit-learn. |
 
 The upstream packages issue warnings of their own, which LAZY does not
