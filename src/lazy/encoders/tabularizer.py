@@ -14,11 +14,14 @@ step before the model in a pipeline::
 
 from __future__ import annotations
 
+import abc
 from collections.abc import Hashable, Mapping, Sequence
 import copy
+import dataclasses
+import itertools
 import math
 import numbers
-from typing import Any
+from typing import Any, ClassVar
 
 import array_api_compat
 import numpy as np
@@ -52,11 +55,7 @@ _FITTED = (
     "scale_",
     "remainder_mean_",
     "remainder_scale_",
-    "components_",
-    "offset_",
-    "blocks_",
     "weights_",
-    "network_",
     "history_",
     "best_step_",
     "modalities_",
@@ -64,7 +63,7 @@ _FITTED = (
     "table_block_",
     "_positions",
     "_rest_names",
-    "_n_reduced",
+    "_map",
     "_context",
     "n_features_in_",
     "feature_names_in_",
@@ -182,20 +181,6 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         table_block_: The table's place among the sources, as
             ``weights_`` and ``blocks_`` number them: after the columns of
             items, ``len(encoders_)``.
-        components_: The components kept, each zero outside its own
-            source, over the embeddings side by side and then the table,
-            shape (n_columns_kept, n_embedding_columns + n_tabular), or
-            ``None`` when the sources pass unchanged.
-        offset_: What is subtracted from the projection, shape
-            (n_columns_kept,), or ``None``.
-        blocks_: The source of each kept component, shape
-            (n_columns_kept,): its column's position in ``columns``, or
-            ``len(columns)`` for the table; ``None`` when the sources pass
-            unchanged.
-        network_: The adaptive reducer's network: for ``"mlp"``, float64
-            arrays by name (``"components"``, ``"hidden_weight"``,
-            ``"hidden_bias"``, ``"output_weight"`` and ``"output_bias"``);
-            for a module, a trained copy of it; ``None`` for ``"pca"``.
         history_: Set when a pipeline trains the reducer: the mean NLL, in
             nats, of the training queries (``"train_nll"``) and of the
             validation queries (``"validation_nll"``) before each step's
@@ -211,12 +196,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ``<column>__<name>`` with its encoder's names, a list by the
             column's name, in the order of ``columns``.
 
-    A fitted Tabularizer also gives :attr:`sources_`, what each output
-    column reads.
+    A fitted Tabularizer also gives :attr:`components_`,
+    :attr:`offset_`, :attr:`blocks_` and :attr:`network_`, the reduction,
+    and :attr:`sources_`, what each output column reads.
     """
 
-    # Set by fit; declared for the type checker only.
-    network_: Any
+    # Set by fit, declared for the type checker: the reduction, a
+    # _Components, a _Module or a _Passthrough.
+    _map: Any
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
@@ -292,6 +279,48 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         )
 
     @property
+    def components_(self) -> _typing.FloatArray | None:
+        """The principal components kept, ``None`` if there are none.
+
+        Each is zero outside its own source, over the embeddings side by
+        side and then the table, shape (n_columns_kept,
+        n_embedding_columns + n_tabular); ``None`` when the sources pass
+        unchanged or a module reduces them.
+        """
+        validation.check_is_fitted(self, "encoders_")
+        return self._map.components
+
+    @property
+    def offset_(self) -> _typing.FloatArray | None:
+        """What is subtracted from the projection, shape (n_columns_kept,).
+
+        ``None`` with :attr:`components_`.
+        """
+        validation.check_is_fitted(self, "encoders_")
+        return self._map.offset
+
+    @property
+    def blocks_(self) -> _typing.IntArray | None:
+        """The source of each component kept, shape (n_columns_kept,).
+
+        Its column's position in ``columns``, or ``len(columns)`` for the
+        table; ``None`` with :attr:`components_`.
+        """
+        validation.check_is_fitted(self, "encoders_")
+        return self._map.blocks
+
+    @property
+    def network_(self) -> Any:
+        """The adaptive reducer's network; ``None`` for ``"pca"``.
+
+        For ``"mlp"``, float64 arrays by name (``"components"``,
+        ``"hidden_weight"``, ``"hidden_bias"``, ``"output_weight"`` and
+        ``"output_bias"``); for a module, a trained copy of it.
+        """
+        validation.check_is_fitted(self, "encoders_")
+        return self._map.network
+
+    @property
     def sources_(self) -> list[tuple[str | None, Any]]:
         """What each output column reads, a pair per column.
 
@@ -307,20 +336,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             sklearn.exceptions.NotFittedError: If it is not fitted.
         """
         validation.check_is_fitted(self, "encoders_")
-        if self.components_ is not None:
-            columns = list(self.encoders_)
-            return [
-                ("table", None)
-                if block == self.table_block_
-                else ("items", columns[block])
-                for block in self.blocks_
-            ]
-        if self.network_ is not None:
-            return [(None, None)] * self._n_reduced
-        found: list[tuple[str | None, Any]] = []
-        for column, names in self.embedding_names_.items():
-            found.extend([("items", column)] * len(names))
-        return found + [("table", name) for name in self._rest_names]
+        return self._map.sources(list(self.encoders_))
 
     def fit(self, X: Any, y: Any = None) -> Tabularizer:  # noqa: GS030 - scikit-learn's X, y.
         """Builds the encoders, and fits the reduction on the context.
@@ -449,28 +465,18 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 if reducing
                 else []
             )
-            others = (
-                self._others(rest) if reducing else np.empty((len(rest), 0))
-            )
+            others = self._others(rest)
             if others.shape[1] and "table" in map(str, encoders):
                 raise ValueError(
                     "columns names a column of items 'table', which is the"
                     " name of the source of the other columns; rename it, or"
                     " set remainder='drop'"
                 )
+            self._rest_names = self._names_of(rest)
             self.__dict__.update(
                 self._fit_reduction(blocks, others, self._weights_of(given))
             )
-            self._rest_names = self._names_of(rest)
-            reduced = self._reduced(blocks, others)
-            self._n_reduced = int(reduced.shape[1])
-            if self.n_columns is not None and self._n_reduced > self.n_columns:
-                raise ValueError(
-                    f"the reducer's module gives {self._n_reduced} columns,"
-                    f" more than n_columns={self.n_columns}; set"
-                    " n_columns=None, or a larger one"
-                )
-            table = self._table(reduced, rest)
+            table = self._table(self._reduced(blocks, others), rest)
         except Exception:
             self._reset()
             raise
@@ -645,13 +651,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         Returns:
             The fitted attributes ``mean_``, ``scale_``,
-            ``remainder_mean_``, ``remainder_scale_``, ``weights_``,
-            ``table_block_``, ``components_``, ``offset_``, ``blocks_``
-            and ``network_``, by name.
+            ``remainder_mean_``, ``remainder_scale_``, ``weights_`` and
+            ``table_block_``, and the reduction, ``_map``, by name.
 
         Raises:
-            ValueError: If ``weights`` or ``reducer`` is not valid, or an
-                embedding to reduce has fewer than two rows with an item.
+            ValueError: If ``weights`` or ``reducer`` is not valid, an
+                embedding to reduce has fewer than two rows with an item,
+                or a module gives more than ``n_columns`` columns.
         """
         present = [~np.isnan(block).any(axis=1) for block in blocks]
         widths = [block.shape[1] for block in blocks]
@@ -702,20 +708,31 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             "remainder_scale_": table_scale,
             "weights_": factors,
             "table_block_": len(blocks),
-            "components_": None,
-            "offset_": None,
-            "blocks_": None,
-            "network_": None,
         }
         adaptive = self._settings()
         if adaptive is not None:
             adaptive.check()
             if _adaptive.is_module(adaptive.network):
-                fitted["network_"] = copy.deepcopy(adaptive.network).eval()
+                fitted["_map"] = self._module_map(
+                    adaptive.network, blocks, others, fitted
+                )
                 return fitted
         total = sum(widths) + n_tabular
         target = total if self.n_columns is None else self.n_columns
         if adaptive is None and total <= target:
+            fitted["_map"] = _Passthrough(
+                [
+                    *itertools.chain(*self.embedding_names_.values()),
+                    *self._remainder_names(),
+                ],
+                [
+                    *itertools.chain.from_iterable(
+                        [("items", column)] * len(names)
+                        for column, names in self.embedding_names_.items()
+                    ),
+                    *(("table", name) for name in self._rest_names),
+                ],
+            )
             return fitted
         sources = []
         for index, (block, rows) in enumerate(
@@ -777,16 +794,61 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             mean, components = fits[index]
             rows_of[row, starts[index] : starts[index + 1]] = components[number]
             offsets[row] = mean @ components[number]
-        fitted["components_"] = rows_of
-        fitted["offset_"] = offsets
-        fitted["blocks_"] = blocks_kept
-        if adaptive is not None:
-            fitted["network_"] = adaptive.initial(
-                fitted["components_"],
+        network = (
+            None
+            if adaptive is None
+            else adaptive.initial(
+                rows_of,
                 starts[-1] + len(blocks),
                 np.random.default_rng(adaptive.random_state),
             )
+        )
+        fitted["_map"] = _Components(
+            rows_of, offsets, blocks_kept, starts, network
+        )
         return fitted
+
+    def _module_map(
+        self,
+        module: Any,
+        blocks: list[_typing.FloatArray],
+        others: _typing.FloatArray,
+        fitted: Mapping[str, Any],
+    ) -> _Module:
+        """A module as the reduction, which states its width.
+
+        Args:
+            module: The module, of which the reduction holds a copy.
+            blocks: Each column's embeddings of the context, as
+                :meth:`_fit_reduction` takes them.
+            others: The columns of the table, likewise.
+            fitted: The standardization, as :meth:`_fit_reduction` fits it.
+
+        Returns:
+            The reduction, whose width is that of the module's output on
+            the context's first row, in evaluation mode.
+
+        Raises:
+            ValueError: If the module gives more than ``n_columns``
+                columns.
+        """
+        joined, absent = _standardized(
+            [block[:1] for block in blocks],
+            others[:1],
+            fitted["mean_"],
+            fitted["scale_"],
+            fitted["remainder_mean_"],
+            fitted["remainder_scale_"],
+        )
+        copied = _Module(module, 0).snapshot()
+        width = int(copied(joined, absent).shape[1])
+        if self.n_columns is not None and width > self.n_columns:
+            raise ValueError(
+                f"the reducer's module gives {width} columns, more than"
+                f" n_columns={self.n_columns}; set n_columns=None, or a"
+                " larger one"
+            )
+        return dataclasses.replace(copied, width=width)
 
     def transform(self, X: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
         """The reduced columns of the embeddings and the table.
@@ -806,11 +868,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         X = self._packed(X)
         validation.validate_data(self, X, reset=False, skip_check_array=True)
         blocks, rest = self._encoded(X)
-        # Sources that pass unchanged read no table as numbers.
-        others = (
-            self._others(rest) if self._reduces() else np.empty((len(rest), 0))
-        )
-        return self._table(self._reduced(blocks, others), rest)
+        return self._table(self._reduced(blocks, self._others(rest)), rest)
 
     def _encoded(self, X: Any) -> tuple[list[_typing.FloatArray], pd.DataFrame]:  # noqa: GS030 - scikit-learn's X.
         """Each column's embeddings of a table, and its other columns.
@@ -847,11 +905,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """The reduced columns of some rows' embeddings and table.
 
         One implementation for numpy arrays and for torch tensors, which
-        keep their gradients. Each column of components belongs to one
-        source, and a column of an embedding is ``NaN`` in a row whose
-        item is missing there. An adaptive network reads the standardized
-        embeddings, the standardized table and a mask of which items a
-        row has.
+        keep their gradients.
 
         Args:
             blocks: Each column's embeddings, in the order of ``columns``,
@@ -861,129 +915,22 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         Returns:
             The embeddings side by side if the sources pass unchanged,
-            without the table, else the components, or what the fitted
-            network makes of the sources, of that kind and shape (n_rows,
+            without the table, else what the reduction makes of the
+            standardized sources, of that kind and shape (n_rows,
             n_reduced).
         """
         if others is None:
             others = blocks[0][:, :0]
-        wide = _side_by_side(blocks, others)
-        if self.components_ is None and self.network_ is None:
-            return wide
-        scaled, absent = self._scaled(blocks, wide)
-        others = (others - _constant(self.remainder_mean_, wide)) / _constant(
-            self.remainder_scale_, wide
-        )
-        return self._mapped(
-            scaled, absent, others, _owners(blocks), self.network_
-        )
+        return self._map.reduce(blocks, others, self._moments())
 
-    def _scaled(self, blocks: Sequence[Any], wide: Any) -> tuple[Any, Any]:
-        """Some rows' embeddings less ``mean_`` and over ``scale_``.
-
-        Args:
-            blocks: As :meth:`_reduced` takes them.
-            wide: The same embeddings side by side, shape (n_rows,
-                n_embedding_columns).
-
-        Returns:
-            A tuple (scaled, absent): the scaled embeddings, of the kind
-            and shape of ``wide``; and which items a row lacks, bool of
-            that kind and of shape (n_rows, n_item_columns).
-        """
-        xp = array_api_compat.array_namespace(wide)
-        absent = (
-            xp.stack(
-                [xp.any(xp.isnan(block), axis=1) for block in blocks], axis=1
-            )
-            if blocks
-            else xp.isnan(wide[:, :0])
+    def _moments(self) -> Moments:
+        """The fitted standardization, as the reductions take it."""
+        return (
+            self.mean_,
+            self.scale_,
+            self.remainder_mean_,
+            self.remainder_scale_,
         )
-        scaled = (wide - _constant(self.mean_, wide)) / _constant(
-            self.scale_, wide
-        )
-        return scaled, absent
-
-    def _mapped(
-        self,
-        scaled: Any,
-        absent: Any,
-        others: Any,
-        owner: _typing.IntArray,
-        network: Any,
-        dropped: Any = None,
-    ) -> Any:
-        """The reduced columns of some rows' scaled sources.
-
-        The part of :meth:`_reduced` after the scaling, which each step of
-        training repeats on the context's sources, scaled once.
-
-        Args:
-            scaled: The embeddings side by side, less ``mean_`` and over
-                ``scale_``, a numpy array or a torch tensor of shape
-                (n_rows, n_embedding_columns).
-            absent: Which items a row lacks, bool of that kind and of shape
-                (n_rows, n_item_columns).
-            others: The columns of the table less ``remainder_mean_`` and
-                over ``remainder_scale_``, of that kind and of shape
-                (n_rows, n_tabular); a value that is not finite is read as
-                0, the mean.
-            owner: The column of items of each embedding column, shape
-                (n_embedding_columns,).
-            network: The adaptive network to map with, of that kind, or
-                ``None`` for the components alone.
-            dropped: For training, which items to treat as missing, bool
-                of shape (n_rows, n_item_columns). A missing item's
-                columns are then 0, their mean, since a differentiable
-                pass takes no ``NaN``; ``None`` leaves them ``NaN``.
-
-        Returns:
-            The components, or what the network makes of the sources, of
-            the kind of ``scaled`` and of shape (n_rows, n_reduced). A
-            missing or infinite value of ``others`` is 0, its mean, in the
-            sources that the components and the network read.
-        """
-        xp = array_api_compat.array_namespace(scaled)
-        if dropped is not None:
-            absent = absent | dropped
-        zero, one = (
-            _constant(np.zeros(()), scaled),
-            _constant(np.ones(()), scaled),
-        )
-        joined = xp.concat(
-            [
-                xp.where(absent[:, owner], zero, scaled),
-                xp.where(xp.isfinite(others), others, zero),
-            ],
-            axis=1,
-        )
-        if network is not None:
-            mask = xp.where(absent, zero, one)
-            inputs = xp.concat([joined, mask], axis=1)
-        if _adaptive.is_module(network):
-            return _through_module(network, inputs)
-        components = _constant(self.components_, scaled)
-        if network is not None:
-            # The trained loadings, each within its own source.
-            support = _constant((self.components_ != 0).astype(float), scaled)
-            components = _constant(network["components"], scaled) * support
-        # The table, the source after the columns of items (table_block_),
-        # is never missing.
-        never = xp.zeros_like(joined[:, :1], dtype=xp.bool)
-        gone = xp.concat([absent, never], axis=1)[:, self.blocks_]
-        reduced = xp.where(
-            gone, zero, joined @ components.T - _constant(self.offset_, scaled)
-        )
-        if network is not None:
-            weights = {
-                name: _constant(value, scaled)
-                for name, value in network.items()
-            }
-            reduced = _adaptive.residual(weights, reduced, inputs, xp)
-        fill = (
-            _constant(np.full((), np.nan), scaled) if dropped is None else zero
-        )
-        return xp.where(gone, fill, reduced)
 
     def _fit_through(  # noqa: GS030 - scikit-learn's X, y.
         self, X: Any, y: Any, later: Sequence[Any], model: Any
@@ -997,8 +944,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         encoded. A clone of ``model`` is fitted on the support rows, and
         Adam lowers the NLL of the training queries through the forward of
         each later step and the clone's differentiable pass
-        (:class:`~lazy.encoders.AdaptiveReducer`). It sets ``network_``,
-        ``history_`` and ``best_step_``.
+        (:class:`~lazy.encoders.AdaptiveReducer`). It sets the reduction,
+        ``_map``, and through it ``network_``, then ``history_`` and
+        ``best_step_``.
 
         Args:
             X: The context as this step takes it, with the columns of
@@ -1029,84 +977,59 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         else:
             blocks, rest = self._encoded(self._packed(X))
         del context
-        tensors = [torch.as_tensor(block) for block in blocks]
-        others = torch.as_tensor(
-            (self._others(rest) - self.remainder_mean_) / self.remainder_scale_
+        others = self._others(rest)
+        n_blocks = len(blocks)
+        # The column of items of each input column; the table's, n_blocks,
+        # is never dropped.
+        owner = np.concatenate(
+            [_owners(blocks), np.full(others.shape[1], n_blocks)]
         )
-        # A missing value of the table reads as its mean, 0, as in fit.
-        others = torch.where(torch.isfinite(others), others, 0.0)
+        # Laid out once: a step changes only the dropped items and the
+        # network.
+        joined, native = _standardized(
+            [torch.as_tensor(block) for block in blocks],
+            torch.as_tensor(others),
+            *self._moments(),
+        )
+        del blocks, others
         rng = np.random.default_rng(reducer.random_state)
         parts = reducer.split(len(y), rng)
-        if _adaptive.is_module(self.network_):
-            network = self.network_
-            weights = list(network.parameters())
-
-            def snapshot() -> Any:
-                """A copy of the module's weights."""
-                return copy.deepcopy(network.state_dict())
-
-            def restore(kept_network: Any) -> None:
-                """Sets the module's weights to a snapshot."""
-                network.load_state_dict(kept_network)
-        else:
-            network = {
-                name: torch.tensor(value, requires_grad=True)
-                for name, value in self.network_.items()
-            }
-            weights = list(network.values())
-
-            def snapshot() -> Any:
-                """The network's weights, as float64 arrays."""
-                return {
-                    name: value.detach().numpy().copy()
-                    for name, value in network.items()
-                }
-
-            def restore(kept_network: Any) -> None:
-                """Keeps a snapshot as the fitted network."""
-                self.network_ = kept_network
-
+        training, weights = self._map.trainable()
         generator = torch.Generator().manual_seed(int(rng.integers(2**31 - 1)))
-        n_blocks = len(blocks)
-        # Scaled once: a step changes only the dropped items and the network.
-        scaled, native = self._scaled(tensors, _side_by_side(tensors, others))
-        owner = _owners(blocks)
-        del blocks, tensors
         drops = n_blocks > 1 and reducer.block_dropout > 0
-        # Without dropout or a module, the plain features are the training
-        # pass's, which train asks for next at the same weights.
-        stochastic = drops or _adaptive.is_module(network)
-        last: list[Any] = []
 
-        def features(drop: bool) -> Any:
-            """Every row's features as the model reads them, on the graph.
+        def features(drop: bool, rows: _typing.IntArray) -> Any:
+            """Some rows' features as the model reads them, on the graph.
 
             With ``drop``, each item is treated as missing with the
             probability ``block_dropout``; a row that would lose every
             item it has loses none. A module is in training mode only
-            then.
+            then. A missing item's columns are 0, their mean, since a
+            differentiable pass takes no ``NaN``.
             """
-            if last and not drop:
-                return last.pop().detach()
-            if _adaptive.is_module(network):
-                network.train(drop)
-            dropped = torch.zeros((len(y), n_blocks), dtype=torch.bool)
+            training.train(drop)
+            # A reduction whose rows depend on each other, such as a
+            # module with batch normalization, maps every row.
+            mapped = rows if training.rowwise else np.arange(len(y))
+            inputs, absent = joined[mapped], native[mapped]
             if drop and drops:
+                # Drawn for every row, so that the draws do not depend on
+                # the rows asked for.
                 draws = torch.rand((len(y), n_blocks), generator=generator)
-                dropped = draws < reducer.block_dropout
-                dropped[(dropped | native).all(dim=1)] = False
-            columns = self._mapped(
-                scaled, native, others, owner, network, dropped
-            )
+                dropped = draws[mapped] < reducer.block_dropout
+                dropped[(dropped | absent).all(dim=1)] = False
+                absent = absent | dropped
+                never = torch.zeros((len(mapped), 1), dtype=torch.bool)
+                gone = torch.cat([dropped, never], dim=1)[:, owner]
+                inputs = torch.where(gone, 0.0, inputs)
+            columns = training(inputs, absent, 0.0)
             for step in later:
                 columns = _steps.forward(step, columns)
-            if drop and not stochastic:
-                last[:] = [columns]
-            return columns
+            return columns if training.rowwise else columns[rows]
 
         label = _adaptive.LABEL
         with torch.no_grad():
-            start = features(False).numpy()
+            start = features(False, np.arange(len(y))).numpy()
         if not np.isfinite(start).all():
             raise ValueError(
                 f"{label} needs finite features, and the model's features"
@@ -1115,19 +1038,17 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         support = parts[0]
         try:
             fitted = sklearn_base.clone(model).fit(start[support], y[support])
-            kept_network, history, self.best_step_ = _adaptive.train(
+            self._map, history, self.best_step_ = _adaptive.train(
                 reducer,
                 weights,
                 features,
                 y,
                 parts,
                 differentiable.backend(fitted, label),
-                snapshot,
+                training.snapshot,
             )
         finally:
-            if _adaptive.is_module(self.network_):
-                self.network_.eval()
-        restore(kept_network)
+            training.train(False)
         self.history_ = pd.DataFrame(
             history, columns=["train_nll", "validation_nll"]
         ).rename_axis("step")
@@ -1142,9 +1063,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 " another random_state splits the rows differently",
                 _warnings.LazyWarning,
             )
-        last.clear()
         with torch.no_grad():
-            reduced = self._mapped(scaled, native, others, owner, self.network_)
+            reduced = self._map(joined, native)
         return self._table(reduced.numpy(), rest)
 
     def _leaves(  # noqa: GS030 - scikit-learn's X.
@@ -1342,7 +1262,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 _steps.forward(self.remainder_, kept) if through[-1] else kept
             )
         reduced = self._reduced(blocks, others)
-        if others is None or self._reduces():
+        if others is None or not self._map.table_passes:
             return reduced
         return torch.cat([reduced, others], dim=1)
 
@@ -1364,15 +1284,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         table = pd.DataFrame(
             reduced, index=rest.index, columns=names[: reduced.shape[1]]
         )
-        kept = None if self._reduces() else self._kept(rest)
+        kept = self._kept(rest) if self._map.table_passes else None
         if kept is None:
             return table
         kept = kept.set_axis(names[reduced.shape[1] :], axis=1)
         return pd.concat([table, kept], axis=1)
-
-    def _reduces(self) -> bool:
-        """Whether the fitted sources are reduced, not passed unchanged."""
-        return self.components_ is not None or self.network_ is not None
 
     def _others(self, rest: pd.DataFrame) -> _typing.FloatArray:
         """The columns of the table, as numbers, which the reduction reads.
@@ -1388,6 +1304,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Returns:
             The table as numbers, float64, shape (n_rows, n_tabular).
         """
+        # A table that passes unchanged is not read as numbers.
+        if not (self.table_numeric_ or self.table_encoders_):
+            return np.empty((len(rest), 0))
         kept = self._kept(rest)
         if kept is None:
             return np.empty((len(rest), 0))
@@ -1464,24 +1383,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         del input_features  # Unused: the fitted table names the columns.
         validation.check_is_fitted(self, "encoders_")
-        if self.components_ is not None:
-            kind = "pc" if self.network_ is None else "z"
-            columns = [*map(str, self.encoders_), "table"]
-            counts = dict.fromkeys(range(len(columns)), 0)
-            names = []
-            for block in self.blocks_:
-                names.append(f"{columns[block]}__{kind}{counts[block]}")
-                counts[block] += 1
-            return np.array(names, dtype=object)
-        if self.network_ is not None:
-            return np.array(
-                [f"embedding__z{i}" for i in range(self._n_reduced)],
-                dtype=object,
-            )
-        names = []
-        for kept in self.embedding_names_.values():
-            names.extend(kept)
-        return np.array([*names, *self._remainder_names()], dtype=object)
+        return np.array(self._map.names(list(self.encoders_)), dtype=object)
 
     def _remainder_names(self) -> list[str]:
         """``remainder__<column>`` for each column kept, in order."""
@@ -1936,3 +1838,381 @@ def _through_module(module: Any, standardized: Any) -> Any:
     with torch.no_grad():
         out = module(torch.as_tensor(standardized, dtype=dtype))
     return out.double().numpy()
+
+
+def _standardized(
+    blocks: Sequence[Any],
+    others: Any,
+    mean: _typing.FloatArray,
+    scale: _typing.FloatArray,
+    table_mean: _typing.FloatArray,
+    table_scale: _typing.FloatArray,
+) -> tuple[Any, Any]:
+    """Some rows' sources as a reduction reads them.
+
+    Args:
+        blocks: Each column's embeddings, in the order of ``columns``,
+            numpy arrays or torch tensors of shape (n_rows, width).
+        others: The columns of the table, of that kind and of shape
+            (n_rows, n_tabular).
+        mean: ``mean_``.
+        scale: ``scale_``.
+        table_mean: ``remainder_mean_``.
+        table_scale: ``remainder_scale_``.
+
+    Returns:
+        A tuple (joined, absent): the embeddings less ``mean`` and over
+        ``scale``, side by side, then the table less ``table_mean`` and
+        over ``table_scale``, a missing item's columns and a value of the
+        table that is not finite 0, their mean, of the kind of ``others``
+        and of shape (n_rows, n_embedding_columns + n_tabular); and which
+        items a row lacks, bool of that kind and of shape (n_rows,
+        n_item_columns).
+    """
+    wide = _side_by_side(blocks, others)
+    xp = array_api_compat.array_namespace(wide)
+    absent = (
+        xp.stack([xp.any(xp.isnan(block), axis=1) for block in blocks], axis=1)
+        if blocks
+        else xp.isnan(wide[:, :0])
+    )
+    zero = _constant(np.zeros(()), wide)
+    scaled = (wide - _constant(mean, wide)) / _constant(scale, wide)
+    table = (others - _constant(table_mean, wide)) / _constant(
+        table_scale, wide
+    )
+    joined = xp.concat(
+        [
+            xp.where(absent[:, _owners(blocks)], zero, scaled),
+            xp.where(xp.isfinite(table), table, zero),
+        ],
+        axis=1,
+    )
+    return joined, absent
+
+
+def _inputs(joined: Any, absent: Any) -> Any:
+    """What a network reads: the sources, then the mask of the items.
+
+    Args:
+        joined: The sources, as :func:`_standardized` gives them.
+        absent: Which items a row lacks, as :func:`_standardized` gives
+            them.
+
+    Returns:
+        The sources, then 1 for each item a row has and 0 for each it
+        lacks, of the kind of ``joined`` and of shape (n_rows,
+        n_embedding_columns + n_tabular + n_item_columns).
+    """
+    xp = array_api_compat.array_namespace(joined)
+    return xp.concat([joined, xp.astype(~absent, joined.dtype)], axis=1)
+
+
+Moments = tuple[
+    _typing.FloatArray,
+    _typing.FloatArray,
+    _typing.FloatArray,
+    _typing.FloatArray,
+]
+"""``mean_``, ``scale_``, ``remainder_mean_`` and ``remainder_scale_``."""
+
+
+class _Standardizing(abc.ABC):
+    """A reduction that reads the standardized sources.
+
+    Attributes:
+        rowwise: Whether a row's output columns depend on that row alone,
+            in training mode too, so that training can map only the rows
+            it reads.
+    """
+
+    rowwise: ClassVar[bool]
+
+    def reduce(
+        self, blocks: Sequence[Any], others: Any, moments: Moments
+    ) -> Any:
+        """Some rows' output columns, of their standardized sources.
+
+        Args:
+            blocks: Each column's embeddings, numpy arrays or torch
+                tensors of shape (n_rows, width).
+            others: The columns of the table, of that kind and of shape
+                (n_rows, n_tabular).
+            moments: The standardization.
+
+        Returns:
+            The columns, of that kind and of shape (n_rows, n_columns).
+        """
+        return self(*_standardized(blocks, others, *moments))
+
+    @abc.abstractmethod
+    def __call__(self, joined: Any, absent: Any, fill: float = np.nan) -> Any:
+        """The output columns of some rows, of their sources.
+
+        Args:
+            joined: The sources, as :func:`_standardized` gives them, a
+                numpy array or a torch tensor, which keeps its gradient.
+            absent: Which items a row lacks, as :func:`_standardized`
+                gives them.
+            fill: The value of a column whose item is missing: ``NaN``,
+                which the model reads as missing, or 0 in training, since
+                a differentiable pass takes no ``NaN``.
+
+        Returns:
+            The columns, of the kind of ``joined`` and of shape (n_rows,
+            n_columns).
+        """
+
+
+@dataclasses.dataclass
+class _Components(_Standardizing):
+    """A reduction by the components kept, each within its own source.
+
+    The reductions share one contract: ``reduce`` gives some rows' output
+    columns from their embeddings and table; ``names`` and ``sources``
+    say what each column is; ``table_passes`` whether the table's columns
+    follow unchanged; ``components``, ``offset``, ``blocks`` and
+    ``network`` are the Tabularizer's attributes of those names. A
+    reduction that trains is a :class:`_Standardizing`, and has
+    ``trainable``, ``snapshot`` and ``train``.
+
+    Attributes:
+        components: The principal components kept, each zero outside its
+            own source, shape (n_kept, n_embedding_columns + n_tabular).
+        offset: What is subtracted from each projection, shape (n_kept,).
+        blocks: The source of each component, non-decreasing, shape
+            (n_kept,).
+        starts: The first column of each source in the sources, then
+            their width, shape (n_sources + 1,).
+        network: The ``"mlp"`` network's weights by name, whose
+            ``"components"`` stand for ``components``, numpy arrays, or
+            torch tensors that train; ``None`` for the components alone.
+        spans: The rows of ``components`` and the columns of the sources
+            of each source that keeps a component, as slices.
+        table_passes: Whether the table's columns follow unchanged.
+    """
+
+    components: _typing.FloatArray
+    offset: _typing.FloatArray
+    blocks: _typing.IntArray
+    starts: _typing.IntArray
+    network: dict[str, Any] | None = None
+    spans: list[tuple[slice, slice]] = dataclasses.field(init=False, repr=False)
+    table_passes: ClassVar[bool] = False
+    rowwise: ClassVar[bool] = True
+
+    def __post_init__(self) -> None:
+        """Finds each source's block of components."""
+        starts = self.starts.tolist()
+        bounds = np.searchsorted(self.blocks, range(len(starts))).tolist()
+        # Each source's components are rows in a block, since blocks is
+        # non-decreasing.
+        self.spans = [
+            (slice(bounds[k], bounds[k + 1]), slice(starts[k], starts[k + 1]))
+            for k in range(len(starts) - 1)
+            if bounds[k] < bounds[k + 1]
+        ]
+
+    def __call__(self, joined: Any, absent: Any, fill: float = np.nan) -> Any:
+        """The output columns of some rows, as the base class says."""
+        xp = array_api_compat.array_namespace(joined)
+        loadings = _constant(
+            self.components
+            if self.network is None
+            else self.network["components"],
+            joined,
+        )
+        # Each product reads one source's columns alone.
+        projected = xp.concat(
+            [
+                joined[:, columns] @ loadings[rows, columns].T
+                for rows, columns in self.spans
+            ],
+            axis=1,
+        )
+        # The table, the source after the columns of items, is never
+        # missing.
+        never = xp.zeros_like(joined[:, :1], dtype=xp.bool)
+        gone = xp.concat([absent, never], axis=1)[:, self.blocks]
+        zero = _constant(np.zeros(()), joined)
+        reduced = xp.where(
+            gone, zero, projected - _constant(self.offset, joined)
+        )
+        if self.network is not None:
+            weights = {
+                name: _constant(value, joined)
+                for name, value in self.network.items()
+            }
+            reduced = _adaptive.residual(
+                weights, reduced, _inputs(joined, absent), xp
+            )
+        return xp.where(gone, _constant(np.full((), fill), joined), reduced)
+
+    def names(self, columns: Sequence[Hashable]) -> list[str]:
+        """``<column>__pc0`` onwards per source, ``__z0`` with a network.
+
+        Args:
+            columns: The columns of items, in order; the table is
+                ``"table"``.
+
+        Returns:
+            The name of each output column.
+        """
+        labels = [*map(str, columns), "table"]
+        kind = "pc" if self.network is None else "z"
+        counts = dict.fromkeys(range(len(labels)), 0)
+        names = []
+        for block in self.blocks:
+            names.append(f"{labels[block]}__{kind}{counts[block]}")
+            counts[block] += 1
+        return names
+
+    def sources(self, columns: Sequence[Hashable]) -> list[tuple[str, Any]]:
+        """What each output column reads, as ``sources_`` gives it.
+
+        Args:
+            columns: The columns of items, in order.
+
+        Returns:
+            ``("items", column)`` or ``("table", None)`` per column.
+        """
+        return [
+            ("table", None)
+            if block == len(columns)
+            else ("items", columns[block])
+            for block in self.blocks
+        ]
+
+    def train(self, mode: bool) -> None:
+        """Sets training mode, which changes nothing here."""
+        del mode  # Unused: the network draws nothing at random.
+
+    def trainable(self) -> tuple[_Components, list[Any]]:
+        """A copy whose network trains, and its weights.
+
+        Returns:
+            A tuple (training, weights): the copy, whose network is torch
+            tensors that require gradients, and those tensors.
+        """
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        network = {
+            name: torch.tensor(value, requires_grad=True)
+            for name, value in self._network().items()
+        }
+        return dataclasses.replace(self, network=network), list(
+            network.values()
+        )
+
+    def snapshot(self) -> _Components:
+        """The reduction of a training copy at its current weights."""
+        return dataclasses.replace(
+            self,
+            network={
+                name: value.detach().numpy().copy()
+                for name, value in self._network().items()
+            },
+        )
+
+    def _network(self) -> dict[str, Any]:
+        """The network, which training needs.
+
+        Raises:
+            ValueError: If there is none: the components alone train
+                nothing.
+        """
+        if self.network is None:
+            raise ValueError("principal components alone train nothing")
+        return self.network
+
+
+@dataclasses.dataclass
+class _Module(_Standardizing):
+    """A reduction by a torch module, with the contract of :class:`_Components`.
+
+    Attributes:
+        network: The module, which maps what :func:`_inputs` gives to
+            every output column.
+        width: The number of output columns.
+    """
+
+    network: Any
+    width: int
+    components: ClassVar[None] = None
+    offset: ClassVar[None] = None
+    blocks: ClassVar[None] = None
+    table_passes: ClassVar[bool] = False
+    # A module's rows can depend on each other, as batch normalization's do.
+    rowwise: ClassVar[bool] = False
+
+    def __call__(self, joined: Any, absent: Any, fill: float = np.nan) -> Any:
+        """The output columns of some rows, as :class:`_Components` gives.
+
+        ``fill`` is unused: every column reads every source.
+        """
+        del fill  # Unused: no column belongs to one item.
+        return _through_module(self.network, _inputs(joined, absent))
+
+    def names(self, columns: Sequence[Hashable]) -> list[str]:
+        """``embedding__z0`` onwards: each column reads every source."""
+        del columns  # Unused: no column belongs to one source.
+        return [f"embedding__z{i}" for i in range(self.width)]
+
+    def sources(self, columns: Sequence[Hashable]) -> list[tuple[None, None]]:
+        """``(None, None)`` per column: each reads every source."""
+        del columns  # Unused: no column belongs to one source.
+        return [(None, None)] * self.width
+
+    def train(self, mode: bool) -> None:
+        """Puts the module in training mode, or in evaluation mode."""
+        self.network.train(mode)
+
+    def trainable(self) -> tuple[_Module, list[Any]]:
+        """Itself, which trains in place, and the module's weights."""
+        return self, list(self.network.parameters())
+
+    def snapshot(self) -> _Module:
+        """A copy of the reduction, its module in evaluation mode."""
+        return _Module(copy.deepcopy(self.network).eval(), self.width)
+
+
+@dataclasses.dataclass
+class _Passthrough:
+    """The reduction of sources that pass unchanged, as :class:`_Components`.
+
+    The embeddings pass side by side, and the table's columns follow, as
+    ``remainder`` gives them.
+
+    Attributes:
+        feature_names: The name of each output column.
+        feature_sources: What each output column reads, as ``sources_``
+            gives it.
+    """
+
+    feature_names: list[str]
+    feature_sources: list[tuple[str, Any]]
+    components: ClassVar[None] = None
+    offset: ClassVar[None] = None
+    blocks: ClassVar[None] = None
+    network: ClassVar[None] = None
+    table_passes: ClassVar[bool] = True
+
+    def reduce(
+        self, blocks: Sequence[Any], others: Any, moments: Moments
+    ) -> Any:
+        """The embeddings side by side, without the table.
+
+        ``moments`` is unused: nothing is standardized.
+        """
+        del moments  # Unused: the embeddings pass as they are.
+        return _side_by_side(blocks, others)
+
+    def names(self, columns: Sequence[Hashable]) -> list[str]:
+        """The names of the embeddings', then the table's, columns."""
+        del columns  # Unused: the names are fitted.
+        return list(self.feature_names)
+
+    def sources(self, columns: Sequence[Hashable]) -> list[tuple[str, Any]]:
+        """``("items", column)`` per embedding column, then the table's."""
+        del columns  # Unused: the sources are fitted.
+        return list(self.feature_sources)

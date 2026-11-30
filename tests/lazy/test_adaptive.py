@@ -19,6 +19,7 @@ import lazy
 from lazy import _stages
 from lazy import encoders
 from lazy import interp
+from lazy.encoders import tabularizer
 
 torch = pytest.importorskip("torch")
 
@@ -403,9 +404,10 @@ def test_the_network_reads_a_mask_and_a_missing_item_stays_nan(model, data):
     left = [name for name in out.columns if name.startswith("left__")]
     right = [name for name in out.columns if name.startswith("right__")]
     assert out.loc[0, left].isna().all() and not out.loc[0, right].isna().any()
-    # Each trained loading stays inside its own embedding.
-    loadings = fitted[0].network_["components"] * (fitted[0].components_ != 0)
-    np.testing.assert_array_equal((loadings != 0), (fitted[0].components_ != 0))
+    # Each trained loading stays inside its own embedding's columns.
+    owner = np.repeat([0, 1], 3)
+    outside = owner != fitted[0].blocks_[:, None]
+    assert not fitted[0].network_["components"][outside].any()
     # The other item's columns depend on the mask of the missing one.
     whole = X_test.copy()
     whole.loc[0, "left"] = X.loc[0, "left"]
@@ -491,16 +493,17 @@ def test_block_dropout_leaves_a_row_an_item_that_it_has(
     model, data, monkeypatch
 ):
     X, _ = _two_items(data)
+    # Every row has the right item, and half lack the left one.
     X.loc[range(0, 120, 2), "left"] = None
     seen = []
-    mapped = lazy.Tabularizer._mapped
+    reduce = tabularizer._Components.__call__
 
-    def spy(self, scaled, absent, others, owner, network, dropped=None):
-        if dropped is not None:
-            seen.append((absent | dropped).all(dim=1) & ~absent.all(dim=1))
-        return mapped(self, scaled, absent, others, owner, network, dropped)
+    def spy(self, joined, absent, fill=np.nan):
+        if fill == 0:
+            seen.append(absent.all(dim=1))
+        return reduce(self, joined, absent, fill)
 
-    monkeypatch.setattr(lazy.Tabularizer, "_mapped", spy)
+    monkeypatch.setattr(tabularizer._Components, "__call__", spy)
     pixels = lazy.image.Pixels(size=1, n_channels=3)
     tab = lazy.Tabularizer(
         {"left": pixels, "right": pixels},
@@ -509,6 +512,33 @@ def test_block_dropout_leaves_a_row_an_item_that_it_has(
     )
     lazy.make_pipeline(tab, sklearn_base.clone(model)).fit(X, data[1])
     assert seen and not any(bool(rows.any()) for rows in seen)
+
+
+def test_a_module_whose_rows_depend_on_each_other_trains_on_every_row(
+    model, data
+):
+    X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
+    torch.manual_seed(0)
+    # Batch normalization reads the batch: a pass on fewer rows differs.
+    module = torch.nn.Sequential(
+        torch.nn.Linear(8, 3), torch.nn.BatchNorm1d(3)
+    ).double()
+    tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=None,
+        reducer=encoders.AdaptiveReducer(module, n_steps=3, learning_rate=1e-2),
+    )
+    fitted = lazy.make_pipeline(tab, model).fit(X, y)
+    # Recorded with every row mapped in each pass of training; mapping
+    # only the rows a pass reads moves them by about 1e-2. Machines differ
+    # by about 1e-8, through float rounding over the training steps.
+    pinned = [
+        [-0.1921642901872429, -0.4956605064179443, 0.5475099666686221],
+        [-0.1921866772356888, 0.21204747402363758, -0.311179466172248],
+    ]
+    np.testing.assert_allclose(
+        fitted[0].transform(X_test[:2]).iloc[:, :3], pinned, rtol=1e-5
+    )
 
 
 def test_training_never_copies_a_weight_off_the_graph(model, data, monkeypatch):
