@@ -121,10 +121,10 @@ change the API.
   encoder can give such a baseline for its items, and `element_ndim`
   declares an element that is a vector.
 - `at=` on `lazy.interp.explain`, for every method, and on
-  `explain_context`: one of the model's stages, whose columns are the
-  features. `lazy.interp.stages(model)` lists them: `"input"`, the name of
-  each step of a `LazyPipeline` before its model, the user's own steps
-  included, and, for each column of items of a `Tabularizer`,
+  `explain_context(method="gradient")`: one of the model's stages, whose
+  columns are the features. `lazy.interp.stages(model)` lists them:
+  `"input"`, the name of each step of a `LazyPipeline` before its model, the
+  user's own steps included, and, for each column of items of a `Tabularizer`,
   `"<step>['<column>']"`: the Tabularizer's input with that column's
   embedding, before the reduction, in place of its items, its columns
   named `<column>__<name>`; and `"<step>[*]"`, the encodings: every
@@ -217,8 +217,8 @@ change the API.
   `importance(uncertainty="method")` and its plot's error bars give half
   their gap, the Richardson estimate of the Riemann sum's error, not a
   sampling error.
-- `Explanation.n_members`: the number of members of a `LazyEnsembleModel`
-  that `explain` explained, `None` for any other model. The title of
+- `Explanation.n_members`: the number of members of the `LazyEnsembleModel`
+  at the end of the model that `explain` explained, or `None`. The title of
   `plot_importance` then names the ensemble, as `(ensemble of 2)`.
 - `lazy.interp.groups_by_modality(model, X)`: the source columns of each
   modality, `"tabular"` and each encoder's, such as `"image"`, as
@@ -427,19 +427,18 @@ change the API.
   `lazy.text.Pretrained`, `lazy.image.Pretrained` and `lazy.time.Pretrained`.
   Each runs one of several frozen networks, which `model` names: E5-small-v2
   (the default), BGE-small-en-v1.5, all-MiniLM-L6-v2, GTE-ModernBERT-base
-  and Qwen3-Embedding-0.6B (`model="Qwen3-Embedding-0.6B"`) for text;
+  and Qwen3-Embedding-0.6B for text;
   DINOv2-small with registers (the default), DINOv2-large, SigLIP 2 base,
-  CLIP ViT-B/16 and Zoobot ConvNeXt-Nano, for images of galaxies
-  (`model="zoobot-encoder-convnext_nano"`), for images; Chronos-T5-tiny
-  (the default), Chronos-T5-mini, Chronos-T5-small, Chronos-Bolt-small,
-  Chronos-2 (`model="chronos-2"`), TimesFM-2.5-200M
-  (`model="timesfm-2.5-200m"`), TimesFM-2.0-500M
-  (`model="timesfm-2.0-500m"`), TimesFM-3.0 (`model="timesfm-3.0"`) and
-  TiRex (`model="tirex"`) for time series. Published evaluations chose them; the "Encoders" page of
-  the user guide gives the evidence. Each network's weights are pinned to
-  a commit on the Hugging Face Hub in `lazy.encoders.CHECKPOINTS`; they
-  need the new `encoders` extra, which installs `transformers`,
-  `chronos-forecasting`, `timm` (for Zoobot) and `timesfm`, download on
+  CLIP ViT-B/16 and Zoobot ConvNeXt-Nano (for images of galaxies) for
+  images; Chronos-T5-tiny (the default), Chronos-T5-mini, Chronos-T5-small,
+  Chronos-Bolt-small, Chronos-2, TimesFM-2.5-200M, TimesFM-2.0-500M,
+  TimesFM-3.0 and TiRex for time series. `lazy.list_versions` with the
+  modality lists their `model=` names. Published evaluations chose them;
+  the "Encoders" page of the user guide gives the evidence. Each network's
+  weights are pinned to a commit on the Hugging Face Hub in
+  `lazy.encoders.CHECKPOINTS`; they need the new `encoders` extra, which
+  installs `transformers`, `chronos-forecasting`, `timm` (for Zoobot) and
+  `timesfm`, download on
   first use with a `LicenseWarning`, and cache their embeddings by
   default. `lazy.get_checkpoint`, `lazy.download_checkpoint`,
   `lazy.list_versions`, `lazy download` and `lazy models` take a modality

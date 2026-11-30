@@ -74,7 +74,7 @@ golden files, which needs Biprateep's approval, run the workflow by hand with
 re-recording TabPFN takes a run on each. With `record` naming `encoders`, the
 workflow records the embeddings of the networks that `encoders.npz` lacks or
 that are pinned to another revision, and keeps the others; to record them
-all again, delete the file and run `tests/lazy/record_golden.py encoders`.
+all again, delete `encoders.npz` on a branch and run the workflow there.
 
 On every pull request, CI runs the tests on Python 3.12 to 3.14 against the
 lockfile, on Linux with CPU-only PyTorch added, so that the code that needs

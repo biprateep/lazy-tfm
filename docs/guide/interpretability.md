@@ -434,8 +434,8 @@ reaches its stretched values ({doc}`encoders`); behind augmentations, whose
 forwards would run before the stretch, such a column is a barrier. Behind
 augmentations, a column whose items are padded or lack some values is a
 barrier too, since the augmentations' forwards do not read the `NaN` that
-marks them: series of different lengths or with missing values, or texts of
-different numbers of tokens. A
+marks them: series of different lengths or with missing values. A text
+augmentation is a barrier in its own right, since words have no gradient. A
 scikit-learn transformer that lazy does not know is a barrier too, although it
 still predicts as before.
 
@@ -506,7 +506,8 @@ differ, raises an error that names the two members and the parameter. At a
 stage, a column of every member is one feature: a removal method removes or
 permutes it in every member at once. `explanation.n_members` records the
 number of members, which the plots name in their titles, such as
-`(ensemble of 2)`; it is `None` for any other model.
+`(ensemble of 2)`, for a model that ends in a
+{class}`~lazy.models.ensemble.LazyEnsembleModel`, and is `None` otherwise.
 
 ## Granularity
 
