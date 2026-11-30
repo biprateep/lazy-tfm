@@ -20,9 +20,6 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import dataclasses
 import math
-import numbers
-import os
-import pathlib
 import typing
 
 import matplotlib as mpl
@@ -31,26 +28,18 @@ from matplotlib import cm
 from matplotlib import collections as mpl_collections
 from matplotlib import figure as mpl_figure
 from matplotlib import font_manager
-from matplotlib.backends import backend_agg
 import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
-from PIL import Image
 
-from lazy import image as image_lib
 from lazy import interp
+from lazy.plotting import _figures
 from lazy.plotting import _interp_style
-from lazy.plotting import attribution
 from lazy.plotting import style
 
 __all__ = ["RowPlot", "plot_row"]
 
-# The modalities whose columns hold items that a panel draws, in the
-# order of their panels.
-_ITEMS = ("image", "time", "text")
-# The hatch of a negative bar.
-_HATCH = "////"
 # The share of an image's pixels whose share of its absolute attribution a
 # panel's second title line gives.
 _TOP_SHARE = 0.1
@@ -76,12 +65,6 @@ _SHOWN_SPACE = str.maketrans({"\n": "\\n", "\r": "\\r", "\t": "\\t"})
 # it, in inches.
 _TITLE_HEIGHT = 0.5
 _BAR_ROOM = 0.45
-# The longest text a bar's label shows of a value.
-_LONGEST_VALUE = 16
-# The suffixes of the image files that a column of paths holds.
-_IMAGE_SUFFIXES = frozenset(
-    suffix.lower() for suffix in Image.registered_extensions()
-)
 
 
 @dataclasses.dataclass
@@ -127,7 +110,7 @@ class _Panel:
             features drawn, from the top bar down, shape (n_bars,); absolute
             values without ``signed``; ``None`` if there are none.
         bounds: The bounds along each axis of each feature that ``expand``
-            opened the column into, as :func:`attribution._bounds` reads
+            opened the column into, as :func:`_figures.bounds` reads
             them, whose attributions ``values`` then holds, one per
             feature; ``None`` for elements of ``item_values``.
         item: The row's item from ``X``; ``None`` without it.
@@ -247,13 +230,13 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
             not fit its attributions.
     """
     n_rows = explanation.values.shape[1]
-    attribution._check_row("row", row, n_rows)  # noqa: SLF001 - one check.
+    _figures.check_row("row", row, n_rows)
     position = interp._metric_index(explanation.metrics, metric)  # noqa: SLF001 - as importance chooses it.
     chosen = explanation.metrics[position]
     if max_features is None:
         raise ValueError("max_features must be a positive integer: None")
-    attribution._check_most("max_features", max_features)  # noqa: SLF001 - one check.
-    attribution._check_most("patch", patch)  # noqa: SLF001 - one check.
+    _figures.check_most("max_features", max_features)
+    _figures.check_most("patch", patch)
     if ax is not None and fig is not None:
         raise ValueError("pass ax or fig, not both")
     if X is not None and not (isinstance(X, pd.DataFrame) and len(X) == n_rows):
@@ -263,14 +246,14 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
         )
     top = explanation if explanation.columns is None else explanation.columns
     values = top.values[position, row]
-    sources = attribution._sources(top)  # noqa: SLF001 - one reading.
+    sources = _figures.sources(top)
     modalities = dict(explanation.modalities or {})
     members = _groups(groups, top.feature_names, sources, modalities)
     summary = _summary(members, values)
     colour = _interp_style.METRIC_COLORS.get(
         chosen.name, _interp_style.CATEGORICAL[0]
     )
-    words = attribution._MOVES[chosen.directed]  # noqa: SLF001 - one wording.
+    words = _figures.MOVES[chosen.directed]
     labels = {
         str(group): f"{group} ({count} column{'s' if count > 1 else ''})"
         for group, count in summary["n_columns"].items()
@@ -325,15 +308,13 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
         panel = figure.add_subplot(cells[k // 2][0, k % 2])
         panels[one.key] = panel
         cropped |= _draw(panel, one, chosen, colour, signed, patch)
-    method = attribution._METHOD_LABELS.get(  # noqa: SLF001 - shared labels.
-        explanation.method, explanation.method
-    )
+    method = _figures.METHOD_LABELS.get(explanation.method, explanation.method)
     truth = (
         ""
         if explanation.y is None
         else f" (true value {explanation.y[row]:.3g})"
     )
-    attribution._suptitle(  # noqa: SLF001 - one title for the figures.
+    _figures.suptitle(
         figure,
         f"{method} at {explanation.stage or 'the input'}",
         explanation.n_members,
@@ -342,50 +323,6 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
     caption = _caption(chosen, signed, log, words, planned, X is not None)
     caption += _groups_caption(groups, cropped)
     return RowPlot(figure, axes, panels, summary, caption)
-
-
-def _item_kinds(X: pd.DataFrame | None) -> dict[str, str]:
-    """The modality of each column of items of a table, from its first row.
-
-    Args:
-        X: The table, or ``None``.
-
-    Returns:
-        ``{column: modality}`` for each column whose first value is an
-        item: ``"image"`` for a numeric array of two or more axes, a
-        Pillow image, a path or a string that names an image file;
-        ``"text"`` for any other string of two or more words, so that a
-        single word, such as a category, is a tabular value; ``"time"``
-        for any other numeric array or list.
-    """
-    found = {}
-    for name, first in ({} if X is None else X.iloc[0]).items():
-        if isinstance(first, Image.Image | os.PathLike) or (
-            isinstance(first, str)
-            and pathlib.PurePath(first).suffix.lower() in _IMAGE_SUFFIXES
-        ):
-            found[str(name)] = "image"
-        elif isinstance(first, str) and len(first.split()) > 1:
-            found[str(name)] = "text"
-        elif (
-            isinstance(first, np.ndarray | list)
-            and np.asarray(first).dtype.kind in "biuf"
-        ):
-            found[str(name)] = "image" if np.ndim(first) >= 2 else "time"
-    return found
-
-
-def _pixels(item: typing.Any) -> npt.NDArray[typing.Any]:
-    """An image item's pixels, in their own type.
-
-    Args:
-        item: An array, a Pillow image, or the path of an image file.
-
-    Returns:
-        Its pixels, shape (height, width, ...), a file or a Pillow image
-        read as 8-bit RGB unless it is one band of more than 8 bits.
-    """
-    return np.asarray(image_lib._read(item, image_lib._rgb))  # noqa: SLF001 - one reading of an image.
 
 
 def _groups(
@@ -470,37 +407,6 @@ def _summary(
     return frame.sort_values("absolute", ascending=False, kind="stable")
 
 
-def _split_bars(
-    ax: mpl_axes.Axes,
-    positions: npt.NDArray[np.float64],
-    positive: npt.NDArray[np.float64],
-    negative: npt.NDArray[np.float64] | None,
-    colour: str,
-) -> None:
-    """Draws solid bars to the right of zero and hatched ones to the left.
-
-    Args:
-        ax: The axes to draw into.
-        positions: Each bar's row, shape (n,).
-        positive: The solid bars, shape (n,).
-        negative: The hatched bars, shape (n,); ``None`` for none.
-        colour: The metric's colour.
-    """
-    height = attribution._BAR_HEIGHT  # noqa: SLF001 - one look for the figures.
-    ax.barh(positions, positive, height=height, color=colour, lw=0)
-    if negative is not None:
-        ax.barh(
-            positions,
-            negative,
-            height=height,
-            facecolor="white",
-            edgecolor=colour,
-            hatch=_HATCH,
-            linewidth=0.8,
-            gid="negative",
-        )
-
-
 def _bar_rows(
     ax: mpl_axes.Axes,
     positive: npt.NDArray[np.float64],
@@ -524,12 +430,12 @@ def _bar_rows(
         Whether the panel is on a symmetric log scale.
     """
     positions = np.arange(len(labels))[::-1].astype(float)
-    _split_bars(ax, positions, positive, negative, colour)
+    _figures.split_bars(ax, positions, positive, negative, colour)
     if negative is None:
         negative = np.zeros_like(positive)
     ax.set_yticks(positions, labels)
     reach = np.maximum(positive, -negative)
-    log, linthresh = attribution._log_scale(reach, "bar", "auto")  # noqa: SLF001 - one scale for the figures.
+    log, linthresh = _figures.log_scale(reach, "bar", "auto")
     if log:
         ax.set_xscale("symlog", linthresh=linthresh, linscale=1.0)
     if min(negative.min(), 0.0) >= 0:
@@ -537,9 +443,9 @@ def _bar_rows(
     elif max(positive.max(), 0.0) <= 0:
         ax.set_xlim(right=0.0)
     ax.axvline(0.0, color=_interp_style.BASELINE, lw=0.8, zorder=2.5)
-    attribution._quiet_axes(ax)  # noqa: SLF001 - one look for the figures.
+    _figures.quiet_axes(ax)
     if log:
-        attribution._decade_ticks(ax, linthresh)  # noqa: SLF001 - see above.
+        _figures.decade_ticks(ax, linthresh)
     ax.set_xlabel(
         units + ("\n(symlog)" if log else ""),
         color=_interp_style.INK_SECONDARY,
@@ -645,14 +551,14 @@ def _plan(
         The panels.
     """
     values = top.values[position, row]
-    sources = attribution._sources(top)  # noqa: SLF001 - one reading.
+    sources = _figures.sources(top)
     # The features below the column level, by source column.
     below: dict[str, list[int]] = {}
     if explanation.columns is not None:
         for k, (source, level) in enumerate(
             zip(
-                attribution._sources(explanation),  # noqa: SLF001 - one reading.
-                attribution._levels(explanation),  # noqa: SLF001 - see above.
+                _figures.sources(explanation),
+                _figures.levels(explanation),
                 strict=True,
             )
         ):
@@ -666,7 +572,7 @@ def _plan(
         kinds = {modalities.get(column, "tabular") for column in columns}
         kind = kinds.pop() if len(kinds) == 1 else "tabular"
         title = f"{labels[group]}   net {net[group]:+.3g}"
-        if kind not in _ITEMS:
+        if kind not in _figures.ITEMS:
             own = values[index]
             order = np.argsort(-np.abs(own), kind="stable")[:max_features]
             bars.append(
@@ -705,7 +611,7 @@ def _plan(
                 signed,
             )
             items.append(one)
-    items.sort(key=lambda one: _ITEMS.index(one.kind))
+    items.sort(key=lambda one: _figures.ITEMS.index(one.kind))
     return items + bars
 
 
@@ -737,7 +643,7 @@ def _fill(
     if X is not None and source in X.columns:
         panel.item = X[source].iloc[row]
         if panel.kind == "image" and panel.item is not None:
-            panel.item = _pixels(panel.item)
+            panel.item = _figures.read_pixels(panel.item)
     held = (explanation.item_values or {}).get(source)
     if held is not None:
         values = np.asarray(held[position, row], dtype=float)
@@ -746,8 +652,7 @@ def _fill(
         panel.values = values
     elif below:
         panel.bounds = [
-            attribution._bounds(explanation.feature_names[k], source)  # noqa: SLF001 - one reading of a feature's name.
-            for k in below
+            _figures.bounds(explanation.feature_names[k], source) for k in below
         ]
         panel.values = explanation.values[position, row, list(below)]
     if panel.values is not None and not signed:
@@ -772,26 +677,6 @@ def _fill(
         panel.values = panel.values[: len(spans)][kept]
 
 
-def _measure(text: str, font: font_manager.FontProperties) -> float:
-    """The width of a line of text as the figures draw it, in points.
-
-    The text is measured by Agg at the figures' dpi, with its hinting,
-    which can widen a line by a few percent over its outlines.
-
-    Args:
-        text: The text.
-        font: Its font.
-
-    Returns:
-        The width.
-    """
-    dpi = float(mpl.rcParams["figure.dpi"])
-    width, _, _ = backend_agg.RendererAgg(
-        1, 1, dpi
-    ).get_text_width_height_descent(text, font, ismath=False)
-    return float(width) * 72.0 / dpi
-
-
 def _slots(panel: _Panel) -> list[tuple[float, float]]:
     """The width of each piece's text and of the room it takes, in points.
 
@@ -810,8 +695,10 @@ def _slots(panel: _Panel) -> list[tuple[float, float]]:
     value_font = font_manager.FontProperties(size="x-small")
     found = []
     for piece, value in zip(pieces, values, strict=True):
-        text = _measure(piece, piece_font)
-        room = max(text + 2 * _PIECE_PAD, _measure(f"{value:+.2g}", value_font))
+        text = _figures.measure(piece, piece_font)
+        room = max(
+            text + 2 * _PIECE_PAD, _figures.measure(f"{value:+.2g}", value_font)
+        )
         found.append((text, room))
     return found
 
@@ -855,7 +742,7 @@ def _text_width(pair: Sequence[_Panel], width: float) -> float:
     """
     font = font_manager.FontProperties(size="small")
     labels = [
-        max(_measure(label, font) for label in one.labels) + 12.0
+        max(_figures.measure(label, font) for label in one.labels) + 12.0
         for one in pair
         if one.labels
     ]
@@ -925,10 +812,7 @@ def _bar_under(
         pad=0.02,
         aspect=40,
     )
-    top = float(typing.cast(float, mappable.norm.vmax))
-    bar.set_ticks([-top, 0.0, top] if signed else [0.0, top])
-    bar.ax.xaxis.set_major_formatter(mpl.ticker.FormatStrFormatter("%.2g"))
-    attribution._quiet_colorbar(bar, "x-small")  # noqa: SLF001 - one look.
+    _figures.scale_bar(bar, signed)
 
 
 def _draw(
@@ -987,10 +871,10 @@ def _plain(ax: mpl_axes.Axes, panel: _Panel) -> None:
     """
     item = panel.item
     if panel.kind == "image" and np.ndim(item) >= 2:
-        _show_image(ax, item, grey=True)
+        _figures.show_image(ax, item, grey=True)
     elif panel.kind == "time" and item is not None:
         ax.plot(np.asarray(item, dtype=float), color=_interp_style.NEUTRAL)
-        attribution._quiet_columns(ax, "position in the series")  # noqa: SLF001 - one look.
+        _figures.quiet_columns(ax, "position in the series")
     else:
         ax.set_axis_off()
         if isinstance(item, str):
@@ -1003,36 +887,6 @@ def _plain(ax: mpl_axes.Axes, panel: _Panel) -> None:
                 transform=ax.transAxes,
                 parse_math=False,
             )
-
-
-def _show_image(
-    ax: mpl_axes.Axes, pixels: npt.NDArray[typing.Any], grey: bool
-) -> None:
-    """Draws an image's pixels, with no ticks or spines.
-
-    Args:
-        ax: The axes to draw into.
-        pixels: The pixels, shape (height, width, ...), in their own type.
-        grey: Whether to draw the mean over the axes after the first two
-            in grey, on the range of its values (``True``), or an image of
-            3 or 4 channels in colour, on the range of its type: [0, 255]
-            or [0, 65535] for 8- or 16-bit integers, [0, 255] for wider
-            ones, as numpy makes them of Python's, and [0, 1] for any
-            other, clipped.
-    """
-    array = np.asarray(pixels)
-    if grey or array.ndim != 3 or array.shape[2] not in (3, 4):
-        attribution._grey_image(ax, array.astype(float))  # noqa: SLF001 - one look.
-        return
-    scale = 1.0
-    if array.dtype.kind in "iu":
-        scale = np.iinfo(array.dtype).max if array.dtype.itemsize <= 2 else 255
-    shown = np.clip(array.astype(float) / scale, 0.0, 1.0)
-    ax.imshow(shown, interpolation="nearest")
-    ax.set_xticks([])
-    ax.set_yticks([])
-    for spine in ax.spines.values():
-        spine.set_visible(False)
 
 
 def _image(
@@ -1054,23 +908,22 @@ def _image(
     values = typing.cast(npt.NDArray[np.float64], panel.values)
     item = None if np.ndim(panel.item) < 2 else np.asarray(panel.item, float)
     if panel.bounds is not None:
-        cropped = attribution._heat(  # noqa: SLF001 - one heat map.
-            ax, panel.bounds, values, source, signed, item
-        )
+        cropped = _figures.heat(ax, panel.bounds, values, source, signed, item)
         return "", cropped
     pixels = values.reshape(*values.shape[:2], -1).sum(axis=-1)
     grid, spread = pixels, pixels
     if patch is not None:
         height, width = pixels.shape
         n_columns = -(-width // patch)
-        patch_of = (
-            (np.arange(height) // patch)[:, None] * n_columns
-            + np.arange(width) // patch
-        ).ravel()
-        sums = np.bincount(patch_of, weights=pixels.ravel())
+        patch_of = (np.arange(height) // patch)[
+            :, None
+        ] * n_columns + np.arange(width) // patch
+        sums = _figures.patch_sums(
+            pixels[np.newaxis], patch_of, -(-height // patch) * n_columns
+        )[0]
         grid = sums.reshape(-1, n_columns)
-        spread = sums[patch_of].reshape(height, width)
-    cropped = attribution._heat_map(ax, grid, spread, source, signed, item)  # noqa: SLF001 - one heat map.
+        spread = sums[patch_of]
+    cropped = _figures.heat_map(ax, grid, spread, source, signed, item)
     sizes = np.abs(pixels).ravel()
     total = sizes.sum()
     n_top = max(1, math.ceil(_TOP_SHARE * sizes.size))
@@ -1123,11 +976,11 @@ def _series(ax: mpl_axes.Axes, panel: _Panel, signed: bool) -> str:
             length = max(one[0][1] for one in panel.bounds)
             values = _per_position(panel, length)
         ax.bar(np.arange(len(values)), values, color=_interp_style.NEUTRAL)
-        attribution._quiet_columns(ax, "position")  # noqa: SLF001 - one look.
+        _figures.quiet_columns(ax, "position")
         return "attributions by position; the series was not given"
     series = np.asarray(panel.item, dtype=float).ravel()
     own = _per_position(panel, len(series))
-    norm, cmap = attribution._norm(own, signed)  # noqa: SLF001 - one scale.
+    norm, cmap = _figures.colour_norm(own, signed)
     x = np.arange(len(series))
     ax.plot(x, series, color=_interp_style.GRID, lw=5, zorder=1)
     points = np.column_stack([x, series])[:, None, :]
@@ -1140,8 +993,8 @@ def _series(ax: mpl_axes.Axes, panel: _Panel, signed: bool) -> str:
     if len(series) == 1:
         ax.scatter(x, series, c=own, cmap=cmap, norm=norm, zorder=3)
     ax.autoscale_view()
-    # Not _quiet_columns: its zero line would stretch the axis to zero.
-    attribution._quiet_frame(ax, "position in the series")  # noqa: SLF001 - one look.
+    # Not _figures.quiet_columns: its zero line would stretch the axis to zero.
+    _figures.quiet_frame(ax, "position in the series")
     _bar_under(ax, lines, signed)
     return ""
 
@@ -1167,9 +1020,9 @@ def _text(ax: mpl_axes.Axes, panel: _Panel, signed: bool) -> str:
         kept = np.flatnonzero(values)
         values = values[: (kept[-1] + 1) if kept.size else 0]
         ax.bar(np.arange(len(values)), values, color=_interp_style.NEUTRAL)
-        attribution._quiet_columns(ax, "token position")  # noqa: SLF001 - one look.
+        _figures.quiet_columns(ax, "token position")
         return "by token position; model and X give the pieces"
-    norm, cmap = attribution._norm(values, signed)  # noqa: SLF001 - one scale.
+    norm, cmap = _figures.colour_norm(values, signed)
     ax.set_axis_off()
     for n, line in enumerate(panel.lines):
         top = -_PIECE_PAD - n * _LINE_HEIGHT
@@ -1262,48 +1115,8 @@ def _labelled(name: str, X: pd.DataFrame | None, row: int) -> str:
     """
     if X is None or name not in X.columns:
         return name
-    shown = _shown(X[name].iloc[row])
+    shown = _figures.shown(X[name].iloc[row])
     return name if shown is None else f"{name} = {shown}"
-
-
-def _shown(value: typing.Any) -> str | None:
-    """A tabular value as text.
-
-    Args:
-        value: The value.
-
-    Returns:
-        An integer as it is, a real number as an integer if it is one
-        below a million, else to 3 significant figures, a string cut to
-        :data:`_LONGEST_VALUE` characters with an ellipsis; ``None`` for
-        any other value, such as an item.
-    """
-    if isinstance(value, numbers.Integral | np.bool_):
-        return f"{value}"
-    if isinstance(value, numbers.Real):
-        number = float(value)
-        if number.is_integer() and abs(number) < 1e6:
-            return f"{int(number)}"
-        return f"{number:.3g}"
-    if isinstance(value, str):
-        return _cut(value, _LONGEST_VALUE)
-    return None
-
-
-def _cut(text: str, most: int) -> str:
-    """A text cut to its first characters, with an ellipsis.
-
-    Args:
-        text: The text.
-        most: The most characters it keeps, the ellipsis included.
-
-    Returns:
-        The text if it is short enough, else its first ``most - 1``
-        characters, without trailing spaces, and an ellipsis.
-    """
-    if len(text) <= most:
-        return text
-    return text[: most - 1].rstrip() + "\N{HORIZONTAL ELLIPSIS}"
 
 
 def _caption(
@@ -1342,7 +1155,7 @@ def _caption(
             " columns."
         )
     if log:
-        caption += attribution._symlog_caption("bar")  # noqa: SLF001 - one sentence.
+        caption += _figures.symlog_caption("bar")
     if not planned:
         return caption
     caption += (

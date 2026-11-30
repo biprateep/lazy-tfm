@@ -32,6 +32,7 @@ import matplotlib as mpl
 from matplotlib import axes as mpl_axes
 from matplotlib import figure as mpl_figure
 from matplotlib import font_manager
+from matplotlib import gridspec
 import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
@@ -40,9 +41,8 @@ from PIL import Image
 
 from lazy import interp
 from lazy.encoders import _base as encoders_base
+from lazy.plotting import _figures
 from lazy.plotting import _interp_style
-from lazy.plotting import attribution
-from lazy.plotting import row as row_lib
 
 __all__ = ["RowsPlot", "plot_neighbors", "plot_rows"]
 
@@ -97,10 +97,13 @@ class RowsPlot:
 
     Attributes:
         figure: The figure, or the subfigure, of the axes.
-        axes: The cells' axes, shape (1 + n_rows, n_cells): the header,
-            then a strip per row in the order drawn; the cells are the
-            label, the target and the value when given, then a cell per
-            column.
+        axes: The axes of each cell that draws data (a thumbnail, a
+            sparkline or a value's bar), shape (1 + n_rows, n_cells): the
+            header, then a strip per row in the order drawn; the cells are
+            the label, the target and the value when given, then a cell
+            per column. ``None`` for a cell that writes text or draws
+            nothing, the header's included: the texts are written on one
+            axes laid over the cells, without a frame.
         rules: The axes of each group's rule, by group, in the order
             drawn; empty without ``groups``.
         table: What each strip shows, a row per strip in the order drawn,
@@ -195,8 +198,8 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
             for a new figure, sized to the cells.
 
     Returns:
-        The figure, the cells' and the rules' axes, what each strip shows
-        and a caption.
+        The figure, the axes of the cells that draw data and of the rules,
+        what each strip shows and a caption.
 
     Raises:
         ValueError: If ``X`` is not a table, ``rows`` is empty or holds a
@@ -216,14 +219,14 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
     if not positions:
         raise ValueError("rows must hold at least one position: []")
     for position in positions:
-        attribution._check_row("rows", position, len(X))  # noqa: SLF001 - one check.
-    attribution._check_most("max_text", max_text)  # noqa: SLF001 - one check.
+        _figures.check_row("rows", position, len(X))
+    _figures.check_most("max_text", max_text)
     found = (
-        row_lib._item_kinds(X)  # noqa: SLF001 - one inference.
+        _figures.item_kinds(X)
         if modalities is None
         else {str(name): kind for name, kind in modalities.items()}
     )
-    unknown = set(found.values()) - set(row_lib._ITEMS)  # noqa: SLF001 - the item modalities.
+    unknown = set(found.values()) - set(_figures.ITEMS)
     if unknown:
         raise ValueError(
             f"modalities must be 'image', 'time' or 'text': {sorted(unknown)}"
@@ -242,7 +245,7 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
         )
     n = len(positions)
     if emphasize is not None:
-        attribution._check_row("emphasize", emphasize, n)  # noqa: SLF001 - one check.
+        _figures.check_row("emphasize", emphasize, n)
     value = _per_row("values", values, n)
     target = _per_row("targets", targets, n)
     names = [f"row {k}" for k in positions] if labels is None else labels
@@ -338,43 +341,66 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
         near = _near(frame, shown, kinds, emphasize)
     finite = np.array([]) if value is None else value[np.isfinite(value)]
     reach = float(np.abs(finite).max(initial=0.0)) or 1.0
+    # Only a cell that draws data has axes: the texts are written on one
+    # axes over the whole grid, each at its cell's left and middle. The
+    # grid fills the figure, so its positions are the axes' coordinates.
+    texts = figure.add_subplot(grid[:, :])
+    texts.set_axis_off()
+    # matplotlib's stub asks for a figure; a subfigure has what it reads.
+    bottoms, tops, lefts, _ = grid.get_grid_positions(
+        typing.cast(mpl_figure.Figure, figure)
+    )
+    middles = bottoms + 0.5 * (tops - bottoms)
     axes = np.empty((1 + n, len(widths)), dtype=object)
     rules: dict[str, mpl_axes.Axes] = {}
+    # The cells of a strip: the label, the target, the value, the columns.
+    value_cell = 1 + (target is not None)
+    first = value_cell + (value is not None)
+
+    def cell(strip: int, line: int, c: int) -> mpl_axes.Axes:
+        """Makes the axes of a strip's cell that draws data."""
+        axes[strip, c] = figure.add_subplot(grid[line, c])
+        return axes[strip, c]
+
     strip = 0
     for line, (kind, key) in enumerate(layout):
         if kind == "rule":
             rules[key] = _rule(figure.add_subplot(grid[line, :]), key)
             continue
-        drawn = [figure.add_subplot(grid[line, c]) for c in range(len(widths))]
-        for one in drawn:
-            one.set_axis_off()
+        places = [(left, middles[line]) for left in lefts]
         if kind == "header":
-            for one, head in zip(drawn, heads, strict=True):
-                _write(one, head, "small", _interp_style.INK_SECONDARY, True)
-            axes[0] = drawn
+            for place, head in zip(places, heads, strict=True):
+                _write(
+                    texts,
+                    place,
+                    head,
+                    ink=_interp_style.INK_SECONDARY,
+                    bold=True,
+                )
             continue
         strip += 1
-        axes[strip] = drawn
-        cell = iter(drawn)
-        reference_row = key == emphasize
-        _write(
-            next(cell), names[key], "small", _interp_style.INK, reference_row
-        )
+        _write(texts, places[0], names[key], bold=key == emphasize)
         if target is not None:
-            _write(next(cell), shown_targets[key], "small", _interp_style.INK)
+            _write(texts, places[1], shown_targets[key])
         if value is not None:
-            _value(next(cell), float(value[key]), reach, colour)
-        for name, one in zip(shown, cell, strict=True):
+            number = float(value[key])
+            if math.isinf(number):
+                _write(texts, places[value_cell], _signed(number), "x-small")
+            elif not math.isnan(number):
+                _value(cell(strip, line, value_cell), number, reach, colour)
+        for c, name in enumerate(shown, start=first):
             item = frame[name].iloc[key]
             if kinds[name] == "image" and pixels[name][key] is not None:
-                row_lib._show_image(one, pixels[name][key], grey=False)  # noqa: SLF001 - one look for images.
+                one = cell(strip, line, c)
+                _figures.show_image(one, pixels[name][key], grey=False)
                 one.set_anchor("W")
-                one.set_axis_on()
             elif kinds[name] == "time" and not _is_missing(item):
+                one = cell(strip, line, c)
+                one.set_axis_off()
                 _sparkline(one, item)
             elif kinds[name] == "text":
                 text = "\n".join(lines[name][key])
-                _write(one, text, "x-small", _interp_style.INK)
+                _write(texts, places[c], text, "x-small")
             elif kinds[name] == "tabular":
                 ink, bold = _interp_style.INK, False
                 if emphasize is not None:
@@ -383,7 +409,7 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
                         bold = True
                     elif not near[name][key]:
                         ink = _interp_style.INK_SECONDARY
-                _write(one, cells[name][key], "small", ink, bold)
+                _write(texts, places[c], cells[name][key], ink=ink, bold=bold)
 
     table = pd.DataFrame(
         {"row": [positions[k] for k in order]},
@@ -478,7 +504,7 @@ def _items(X: pd.DataFrame, modalities: Mapping[str, str]) -> list[str]:  # noqa
         The columns, in the order of ``X`` within a modality.
     """
     items = [name for name in X.columns if name in modalities]
-    items.sort(key=lambda name: row_lib._ITEMS.index(modalities[name]))  # noqa: SLF001 - the order of the items.
+    items.sort(key=lambda name: _figures.ITEMS.index(modalities[name]))
     return items
 
 
@@ -666,7 +692,7 @@ def _cell_texts(items: pd.Series, kind: str, max_text: int | None) -> list[str]:
     if kind in ("image", "time"):
         return [kind] * len(items)
     if kind == "tabular":
-        shown = map(row_lib._shown, items)  # noqa: SLF001 - one look for values.
+        shown = map(_figures.shown, items)
         return [
             str(item) if text is None else text
             for item, text in zip(items, shown, strict=True)
@@ -674,7 +700,7 @@ def _cell_texts(items: pd.Series, kind: str, max_text: int | None) -> list[str]:
     texts = ["" if _is_missing(item) else str(item) for item in items]
     if max_text is None:
         return texts
-    return [row_lib._cut(text, max_text) for text in texts]  # noqa: SLF001 - one cut of a text.
+    return [_figures.cut(text, max_text) for text in texts]
 
 
 def _ruler(size: str, weight: str = "normal") -> _Ruler:
@@ -689,7 +715,7 @@ def _ruler(size: str, weight: str = "normal") -> _Ruler:
         space's width, in inches.
     """
     font = font_manager.FontProperties(size=size, weight=weight)
-    word = functools.cache(lambda text: row_lib._measure(text, font) / 72.0)  # noqa: SLF001 - one measure of text.
+    word = functools.cache(lambda text: _figures.measure(text, font) / 72.0)
     return word, word(" ")
 
 
@@ -755,7 +781,7 @@ def _thumbnail(item: typing.Any) -> npt.NDArray[typing.Any]:
         )
         with opened as image:
             image.thumbnail((_THUMBNAIL_PIXELS, _THUMBNAIL_PIXELS))
-            return row_lib._pixels(image)  # noqa: SLF001 - one reading of an image.
+            return _figures.read_pixels(image)
     array = np.asarray(item)
     step = -(-max(array.shape[:2]) // _THUMBNAIL_PIXELS)
     return array[::step, ::step]
@@ -791,20 +817,25 @@ def _wrapped(text: str, width: float, ruler: _Ruler) -> list[str]:
 
 
 def _write(
-    ax: mpl_axes.Axes, text: str, size: str, ink: str, bold: bool = False
+    ax: mpl_axes.Axes,
+    place: tuple[float, float],
+    text: str,
+    size: str = "small",
+    ink: str = _interp_style.INK,
+    bold: bool = False,
 ) -> None:
-    """Writes a cell's text at its left, centred vertically.
+    """Writes a cell's text from a place, centred vertically.
 
     Args:
-        ax: The cell's axes.
+        ax: The axes of the texts.
+        place: The cell's left and middle, in the axes' coordinates.
         text: The text.
         size: Its font size.
         ink: Its colour.
         bold: Whether it is bold.
     """
     ax.text(
-        0.0,
-        0.5,
+        *place,
         text,
         va="center",
         ha="left",
@@ -822,18 +853,11 @@ def _value(ax: mpl_axes.Axes, value: float, reach: float, colour: str) -> None:
 
     Args:
         ax: The cell's axes.
-        value: The value; NaN leaves the cell empty, and an infinite
-            value is written with no bar.
+        value: The value, finite.
         reach: The largest absolute finite value of the cells.
         colour: The bars' colour.
     """
-    if math.isnan(value):
-        return
-    if math.isinf(value):
-        _write(ax, _signed(value), "x-small", _interp_style.INK)
-        return
-    ax.set_axis_on()
-    row_lib._split_bars(  # noqa: SLF001 - one look for signed bars.
+    _figures.split_bars(
         ax,
         np.zeros(1),
         np.array([max(value, 0.0)]),
@@ -843,10 +867,7 @@ def _value(ax: mpl_axes.Axes, value: float, reach: float, colour: str) -> None:
     ax.axvline(0.0, color=_interp_style.BASELINE, lw=0.6)
     ax.set_xlim(-_VALUE_REACH * reach, _VALUE_REACH * reach)
     ax.set_ylim(-0.9, 0.9)
-    ax.set_xticks([])
-    ax.set_yticks([])
-    for spine in ax.spines.values():
-        spine.set_visible(False)
+    _figures.bare(ax)
     gap = _VALUE_GAP * reach
     ax.text(
         value + (gap if value >= 0 else -gap),
@@ -999,8 +1020,9 @@ def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
             :func:`plot_rows` takes it.
 
     Returns:
-        The figure, its axes, what each strip shows, with the influence
-        under ``influence``, and a caption.
+        The figure, the axes of the cells that draw data and of the rules,
+        what each strip shows, with the influence under ``influence``, and
+        a caption.
 
     Raises:
         ValueError: If ``row`` is not an explained row, ``metric`` names no
@@ -1012,12 +1034,12 @@ def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
     """
     context = context_explanation
     n_rows = context.values.shape[1]
-    attribution._check_row("row", row, n_rows)  # noqa: SLF001 - one check.
+    _figures.check_row("row", row, n_rows)
     position = interp._metric_index(context.metrics, metric)  # noqa: SLF001 - the metric lookup explain uses.
     chosen = context.metrics[position]
     if max_neighbors is None:
         raise ValueError("max_neighbors must be a positive integer: None")
-    attribution._check_most("max_neighbors", max_neighbors)  # noqa: SLF001 - one check.
+    _figures.check_most("max_neighbors", max_neighbors)
     if X is None:
         raise ValueError("X must hold the explained rows: None")
     X, _ = interp._frame(X)  # noqa: SLF001 - the names explain_context gives.
@@ -1032,7 +1054,7 @@ def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
             f" {explanation.values.shape[1]} rows"
         )
     modalities = (
-        row_lib._item_kinds(X)  # noqa: SLF001 - one inference.
+        _figures.item_kinds(X)
         if context.modalities is None
         else dict(context.modalities)
     )
@@ -1062,7 +1084,7 @@ def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
     targets = None
     if context.y_context is not None and context.y is not None:
         targets = [context.y[row], *context.y_context[chosen_rows]]
-    words = attribution._MOVES[chosen.directed]  # noqa: SLF001 - one wording.
+    words = _figures.MOVES[chosen.directed]
     cut = 1 + len(picked[0])
     drawn = plot_rows(
         frame,
@@ -1084,19 +1106,19 @@ def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
     figure = typing.cast(mpl_figure.Figure, drawn.figure)
     height = figure.get_figheight()
     figure.set_figheight(height + _TITLE_HEIGHT)
-    drawn.axes[0, 0].get_gridspec().update(
-        top=height / (height + _TITLE_HEIGHT)
-    )
-    method = attribution._METHOD_LABELS[context.method]  # noqa: SLF001 - shared labels.
+    # Every axes of plot_rows is on its one grid.
+    grid = typing.cast(gridspec.GridSpec, figure.axes[0].get_gridspec())
+    grid.update(top=height / (height + _TITLE_HEIGHT))
+    method = _figures.METHOD_LABELS[context.method]
     verbs = [word[:-1] for word in words]
-    attribution._suptitle(  # noqa: SLF001 - one look for titles.
+    _figures.suptitle(
         figure,
         f"Explained row {row}",
         context.n_members,
         f"the context rows that most {verbs[0]} and {verbs[1]} its"
         f" {chosen.label}\n({method.lower()})",
     )
-    influence_is = attribution._INFLUENCE[context.method].format(  # noqa: SLF001 - one sentence.
+    influence_is = _figures.INFLUENCE[context.method].format(
         "the explained row's"
     )
     caption = (
@@ -1109,7 +1131,7 @@ def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
         tabular = [name for name in shown if name not in modalities]
         how = f"the first {len(tabular)} tabular columns"
         if explanation is not None:
-            label = attribution._METHOD_LABELS.get(  # noqa: SLF001 - shared labels.
+            label = _figures.METHOD_LABELS.get(
                 explanation.method, explanation.method
             )
             how = (

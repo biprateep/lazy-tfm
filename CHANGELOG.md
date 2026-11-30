@@ -288,7 +288,10 @@ change the API.
   of their column's interquartile range over the rows drawn) are in dark
   ink and other values grey, and from whose target each other target's
   difference is printed, and labelled groups of strips. A header wider
-  than its cells breaks at an underscore onto two lines.
+  than its cells breaks at an underscore onto two lines. `RowsPlot.axes`
+  holds the axes of each cell that draws data (a thumbnail, a sparkline or
+  a value's bar) and `None` for a cell of text, whose texts are written on
+  one axes laid over the cells.
 - `lazy.interp.buildup`: how one row's predicted density and scores change
   as features are added one at a time, from none (the model's marginal
   estimate) to all, with the features and removal of `explain`. By default
