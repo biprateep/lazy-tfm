@@ -101,4 +101,7 @@ of integrated gradients is another input with a draw of its own, so behind
 is exact. A gradient method of {mod}`lazy.interp` therefore
 passes them ({doc}`interpretability`): through a rotation or a crop, the
 attribution of a pixel goes back to where the pixel was, and a masked value
-gets none.
+gets none. Two columns stay a barrier behind augmentations: images that the
+encoder stretches, and items that are padded or lack values, such as series
+of different lengths
+([How far a gradient reaches](interpretability.md#how-far-a-gradient-reaches)).

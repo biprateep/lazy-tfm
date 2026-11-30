@@ -255,12 +255,15 @@ plt.show()
 # The values of a row add up to the metric at the row minus that at the
 # baseline, up to the error of the sum over the steps.
 #
-# The gradient is taken in the columns as the model receives them, so a
-# feature built by a pipeline step, such as an encoder, gets the credit, not
-# the column it came from. The forward pass is differentiable only when
-# nothing between the columns and the network lacks a gradient. TabICL's own
-# recipe applies a power transform to half of its members and clips outliers,
-# so we fit a second model without them: `transforms=("none",)` and
+# Behind a pipeline, the gradient goes back through each step that has a
+# forward on torch tensors, such as a scaler, PCA or an encoder, down to the
+# raw columns or the items. A step without one is a barrier: the attribution
+# stops at its output, as
+# [How far a gradient reaches](https://lazy-tfm.readthedocs.io/en/latest/guide/interpretability.html#how-far-a-gradient-reaches)
+# describes. The model itself needs a differentiable forward pass, so its own
+# package must apply no feature transform or clip. TabICL's own recipe
+# applies a power transform to half of its members and clips outliers, so we
+# fit a second model without them: `transforms=("none",)` and
 # `outlier_threshold=None`. TabICL still standardizes every column. The
 # gradient methods also check that their forward pass gives the same means as
 # `predict`. On a GPU, TabICL computes in float16 by default, whose rounding
@@ -391,7 +394,8 @@ pd.concat([top, neighbours], axis=1).round(2)
 # values by refit, the default when a context is given, remove a feature the
 # same way on every backend.
 # Integrated gradients needs no refit and gives a cheap per-row attribution,
-# but needs a fit with a differentiable forward pass, and attributes to the
-# columns as the model receives them. `interp.explain_context` asks the same
-# question of the context rows. Every method explains rows outside the
-# context, which the model would otherwise recall.
+# but needs a fit with a differentiable forward pass, and reaches back
+# through each step of a pipeline that has a forward.
+# `interp.explain_context` asks the same question of the context rows. Every
+# method explains rows outside the context, which the model would otherwise
+# recall.

@@ -576,6 +576,8 @@ class Pretrained(_pretrained.PretrainedEncoder):
 
         Raises:
             TypeError: If ``text`` is not a ``str``.
+            ValueError: If ``values`` is not 1-D or holds fewer values than
+                the text has tokens.
             UnknownNameError: If ``model`` is not one of ``recipes``.
             ImportError: If the extra of ``model`` is not installed.
             RuntimeError: If ``device`` names an accelerator that is not

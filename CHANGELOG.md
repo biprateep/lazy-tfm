@@ -9,6 +9,276 @@ change the API.
 
 ### Added
 
+- `lazy.interp.explain`: which features a model's predicted distributions
+  rely on. It attributes a metric of each row's predicted distribution to
+  the features, or to groups of columns, by Shapley values, by leaving one
+  feature out, by permutation, or by gradients. `metric` names one metric
+  or a list of them (`lazy.interp.METRICS`): by default the CDE loss, the
+  score that `score` reports, and on request the CRPS, the negative log
+  likelihood or the predicted mean. The scores come from the registry that
+  `score` and `evaluate` use, and are attributed as minus the score, so
+  that a positive value means that the feature improves the prediction;
+  the mean has no direction. `Explanation.metrics` records each metric's
+  name, units and whether it has a direction, and `table`, `importance`
+  and `plot` take a metric's name. Shapley values and `"loco"` remove a
+  feature by refitting the model without its column. With
+  `method="auto"`, the default, it leaves one feature out (`"loco"`,
+  `p + 1` fits) when a context is given, and permutes without one;
+  Shapley values, and the options and error bars that only they have,
+  such as `n_permutations`, are asked for by `method="shapley"`. Every
+  method scores, by default, on the fitted model's grid: `grid_` of the
+  model, or of a pipeline's last step. A model that is not fitted, which
+  `exact=True` refits, takes a grid over the targets of the rows and of
+  the context. `explain` warns when Shapley values or leave one out would
+  fit the model more than 2,048 times. The user guide has a page on it,
+  "Interpretability".
+- `lazy.interp.explain(method="gradient")` and
+  `method="integrated_gradients"`: attributions from gradients of each
+  row's metrics through a fitted model's differentiable forward pass,
+  with no refit. The first multiplies the gradient by the row's offset from
+  a baseline; the second averages the gradient along the path from the
+  baseline, in `n_steps` steps (32 by default), so that the attributions
+  sum to the statistic at the row minus that at the baseline. `baseline`
+  defaults to the mean of `X_context`. The model is a backend, a
+  `LazyPipeline` that ends in one, or a `LazyEnsembleModel` that pools
+  densities, fitted on numeric columns with no feature transform or clip
+  that the backend's own package applies. The transforms that lazy applies
+  itself qualify: on a backend that does not implement a transform
+  natively, `"power"`, `"quantile"`, `"quantile_uniform"`,
+  `"quantile_rtdl"` and `"robust"`, each with or without `"+original"`,
+  and the soft clip of `outlier_threshold` on a backend without a clip of
+  its own. `transforms=("none",)` and `outlier_threshold=None` always
+  qualify.
+- The gradient methods on a model that ranks each query value among the
+  context's values, TabPFN v3.5 (`"v3.5"` and `"v3.5-fast"`). The rank is
+  a step function of the query, whose gradient is zero, so the gradient
+  methods attribute a smoothed model, whose ranks of the query values
+  replace each step by a normal CDF. The CDF's width is set by each row's
+  own path and narrows as `n_steps` grows, so `sum_error` falls with
+  `n_steps`, also behind a step before the model, such as a pretrained
+  encoder or a nonlinear transform in a `LazyPipeline`: on the test fake
+  of a text encoder, `sum_error` is 2.1%, 1.2% and 0.54% of the largest
+  gain at 128, 512 and 2,048 steps. `Explanation.smoothing_gap` holds each
+  statistic of the smoothed model minus the model's own, at each row, and
+  is `None` for other models. `explain` warns when one value fills at
+  least a tenth of a column's context rows, where the two differ most.
+  `explain_context`'s gradient goes through the exact ranks, and warns
+  that it misses what they carry. `predict` keeps the exact ranks.
+- Gradients from end to end. The gradient methods of `lazy.interp.explain`
+  and `explain_context` run on a backend, a `LazyPipeline` and a
+  `LazyEnsembleModel` that pools densities. A gradient passes each step
+  that has a forward on torch tensors: the fitted scikit-learn scalers,
+  `PowerTransformer`, `QuantileTransformer`, `PCA`, `TruncatedSVD`,
+  `SimpleImputer`, `FunctionTransformer` with a numpy function, and
+  `Pipeline` and `ColumnTransformer` of these; the `Tabularizer`'s
+  reduction; and the classical encoders of images and time series, down
+  to the pixels of an image or the values of a series.
+  `Explanation.item_values` holds the attribution of each element of such
+  an item. A step that a gradient cannot cross is a barrier: attribution
+  ends at its output, `explain` warns with the reason, and
+  `Explanation.barriers` lists them. Through an ensemble, one backward
+  pass from the pooled density gives each member its share. The gradient
+  methods read the context through each step's `transform`, and the
+  encoders' with their cache, since the context takes no gradient; only
+  the explained rows' items are stacked, so a column of items in
+  `item_values` is padded to the longest of the explained rows. Through an
+  ensemble whose members' encoders read a column of items differently,
+  the column keeps an entry of `item_values` per member,
+  `<member>__<column>`.
+- A `forward` on the classical encoders of images and time series
+  (`lazy.image.Pixels`, `lazy.image.Statistics`, `lazy.time.Statistics` and
+  `lazy.time.Spectrum`): their embedding of stacked items as a torch tensor,
+  on the autograd graph. Every encoder declares a `gradient_kind`, a barrier
+  by default, and may say why in `barrier_reason`.
+- Gradients through the pretrained encoders of time series. Every network of
+  `lazy.time.Pretrained` but Chronos-T5 has a forward on torch's autograd
+  graph, which skips the cache, so `explain` on a pipeline with such an
+  encoder attributes to each value of a series. Chronos-T5 reads each value
+  as one of a set of tokens, so it is a barrier. Series of other lengths,
+  or with missing values, are padded on the left with `NaN`, which the
+  forward reads as missing: `Explanation.item_values` then has the length
+  of the longest series, and a padded or missing value gets 0. Integrated
+  gradients keep a missing value missing along the whole path, and the
+  baseline is the mean of the values that the context has. Behind
+  augmentations, a column whose items are padded or lack values is a
+  barrier.
+- Gradients through the pretrained encoders of images. Every network of
+  `lazy.image.Pretrained` has a forward on torch's autograd graph, which
+  skips the cache, so `explain` on a pipeline with such an encoder
+  attributes to each pixel of an image of 8 bits, and to the stretched
+  values of an image that is stretched. It runs in passes of at most
+  `batch_size` images. A column whose images are stretched is a barrier
+  behind augmentations.
+- Gradients through the pretrained encoders of text. Every network of
+  `lazy.text.Pretrained` has a forward on torch's autograd graph that takes
+  the input embeddings of the tokens it reads of each text, padded on the
+  right with `NaN`, so `explain` on a pipeline with such an encoder
+  attributes to each token. `Explanation.item_values` holds one value per
+  token, summed over its input embedding, in the order of `token_spans`,
+  which locates each token in the text; `word_values` sums them by word.
+  The baseline of a text is its own tokens replaced by the padding token,
+  with its special tokens and prefix kept, which therefore get 0. An
+  encoder can give such a baseline for its items, and `element_ndim`
+  declares an element that is a vector.
+- `at=` on `lazy.interp.explain`, for every method, and on
+  `explain_context`: one of the model's stages, whose columns are the
+  features. `lazy.interp.stages(model)` lists them: `"input"`, the name of
+  each step of a `LazyPipeline` before its model, the user's own steps
+  included, and, for each column of items of a `Tabularizer`,
+  `"<step>['<column>']"`: the Tabularizer's input with that column's
+  embedding, before the reduction, in place of its items, its columns
+  named `<column>__<name>`; and `"<step>[*]"`, the encodings: every
+  column of items at its embedding, right after the encoders, and the
+  tabular columns raw. Shapley values, `"loco"` and `"permutation"` run
+  the pipeline to that stage, remove or permute its columns, and run the
+  rest. A removal method also takes a step of a pipeline at the end of a
+  pipeline, `<pipeline>__<step>`. An ensemble has the input, and the
+  stages that all its members have and up to which they are alike: the
+  same classes and parameters, seeds aside, and none after a step that
+  each member trains through its model, such as an adaptive reducer. At
+  another stage that every member has, `explain` raises an error that
+  names the two members and the parameter that differ. An `at` that is
+  not a stage raises a `ValueError` that lists `interp.stages(model)`.
+  `Explanation.stage` records the stage. `explain_context` stops at the
+  outputs of a `Tabularizer`'s encoders unless `through_encoders=True`.
+- `lazy.interp.explain` makes each source column, a column of the raw
+  input, one feature at every stage, whatever its type. At an embedding's
+  stage, a column's embedding columns are one feature, named after the
+  column; at a `Tabularizer`'s output, so are the reduced columns of each
+  column, and a kept column is named after itself; after a step of
+  scikit-learn's one-to-one kind, such as a scaler, each column keeps its
+  source's name. A gradient method sums an encoder's embedding into its
+  column when the gradient stops there. The columns of an adaptive reducer
+  mix every input column, the tabular ones included, so each is a feature
+  of its own, and `groups` that name a source column there raise an error
+  that says no column there belongs to one source, and to group at the
+  input or the encodings. At an ensemble's stage, a column of every member
+  is one feature. `groups` names features.
+- `expand=` on `lazy.interp.explain`, for every method: opens chosen source
+  columns into finer features where the stage holds them: `"elements"`, the
+  elements of items that are arrays of numbers of one shape, such as the
+  pixels of images of one size, or `("elements", patch)`, their patches
+  (a tuple of sizes for items of two axes, such as grayscale images);
+  `"embedding"`, the columns of an embedding; `"components"`, the reduced
+  columns of a `Tabularizer`; and `"column"`, the default. A request that
+  the stage cannot satisfy, such as the elements of texts, raises an error
+  that says why. A removal method sets a left-out element to its mean over
+  the context's items.
+- `Explanation.levels`: the granularity of each feature (`"column"`,
+  `"element"`, `"patch"`, `"embedding"`, `"component"`, `"mixed"` or
+  `"group"`), which `importance()` records in its `attrs` and the title of
+  `plot_importance` names.
+- `Explanation.sources`, the source column of each feature, or a group's
+  name; and `Explanation.columns`, the attributions at the column level
+  when `expand` opens a column, each source column one feature. For the
+  gradient methods it sums each source column's features; for Shapley
+  values, leave one out and permutation it is a second run without
+  `expand`, which doubles the cost.
+- `exact=` on `lazy.interp.explain`, for `"shapley"` and `"loco"`, and
+  `Explanation.exact`, which records it and which the caption of
+  `plot_importance` states. `exact=False`, the default on a `LazyPipeline`
+  at the input, keeps the fitted steps and refits only the model at the
+  end on their output, once per coalition: an absent feature's columns
+  there are dropped, and a column that an adaptive reducer
+  (`reducer="mlp"` or a module) reads goes in as missing, as missing items
+  or a tabular column of `NaN`, so no reducer trains. A column that varies
+  over the context, but that a coalition's absent features leave
+  constant, is left out of that coalition's fit. Each refit takes the
+  fitted model's seed. The pipeline must be fitted on `X_context`. This
+  default holds where every step keeps each output column on one source
+  column: a `Tabularizer` whose `remainder` is not a transformer
+  (`Tabularizer.keeps_sources`), scikit-learn's scalers and
+  `OrdinalEncoder`, and any step with a `keeps_sources` attribute that is
+  true. `exact=True` refits the whole pipeline per coalition, and is the
+  default behind any other step and on a pipeline that is not fitted, and
+  the only mode at a later stage, on a model with no steps and behind an
+  ensemble of pipelines with steps. A coalition without a column of items
+  refits the `Tabularizer` without that column; one with no column of
+  items left reduces the table to `n_columns`, as a Tabularizer with items
+  does. `Tabularizer.mixes_columns` says whether its reduced columns mix
+  its input columns.
+- `lazy.interp.Explanation.sum_error`: how far each row's Shapley values or
+  integrated gradients are from summing to `full_values - base_values`.
+- `lazy.interp.Explanation.importance(metric=None, signed=True,
+  uncertainty=None, n_resamples=2000, seed=0, interval=(0.16, 0.84))`: each
+  feature's mean attribution over the explained rows, or with `signed=False`
+  its mean absolute attribution, for every metric alike.
+  `uncertainty="bootstrap"` adds a percentile interval over resamples of the
+  explained rows, in the columns `<metric>_lower` and `<metric>_upper`; the
+  table's `attrs` record the metrics, the sign, the interval's source and
+  `"n_draws"`. `uncertainty="method"` gives a normal interval with the
+  jackknife standard error over `Explanation.draws`, the error of the
+  method's own sampling; a method without draws raises an error.
+- `Explanation.draws`: each shuffle's attributions for `"permutation"`,
+  each antithetic pair's for sampled Shapley values, `n_repeats` or
+  `n_permutations / 2` times the memory of `values`, and, for integrated
+  gradients of an even `n_steps`, the two interleaved half-step Riemann
+  sums, of the odd and of the even steps, at no extra pass. For these,
+  `importance(uncertainty="method")` and its plot's error bars give half
+  their gap, the Richardson estimate of the Riemann sum's error, not a
+  sampling error.
+- `Explanation.n_members`: the number of members of a `LazyEnsembleModel`
+  that `explain` explained, `None` for any other model. The title of
+  `plot_importance` then names the ensemble, as `(ensemble of 2)`.
+- `lazy.interp.groups_by_modality(model, X)`: the source columns of each
+  modality, `"tabular"` and each encoder's, such as `"image"`, as
+  `explain`'s `groups`.
+- `lazy.interp.groups_by_encoder(model, X)`: the source columns of each
+  encoder, the same class with the same parameters, named such as
+  `"text: Pretrained(bge-small-en-v1.5)"`, and `"tabular"`, as `explain`'s
+  `groups`. The members of an ensemble that read a column with different
+  encoders raise an error.
+- `lazy.plotting.plot_importance(explanation, metric=None, ...)`, and
+  `Explanation.plot(metric=None, kind="bar", ...)`, which calls it: the
+  numbers of `importance()` as horizontal bars, one panel per metric, in
+  one order of the features, with error bars when `uncertainty` is set.
+  The title names the method, the stage, the levels and the sign, each
+  panel its metric, and each axis the units. It returns a
+  `lazy.plotting.ImportancePlot`: the figure, its axes, the numbers drawn
+  and a caption that states what the bars and the error bars are. Each
+  metric has its own colour in every figure, from a colour-blind-safe
+  palette anchored on the logo's blue, and the axes recede: a hairline
+  grid on the values, no frame, and thin error bars without caps. Its text
+  is in matplotlib's sans-serif font at its default sizes, whether or not
+  `plotting.use_style()` set the serif paper fonts. The panels sit in one
+  row, the features labelled once on the left; the defaults are
+  `max_features=15`, `hide_zeros=True` and `scale="auto"`, a symmetric log
+  scale when one bar is over ten times the next. A symlog axis leaves out a
+  decade tick too close to the last one, so that their labels do not
+  overlap.
+- `plot_importance` draws an explanation with `expand` as a top row of the
+  column level and a row per opened column below it, in the order of the
+  top row: a heat map of an image's pixels or patches, at the image's
+  aspect, bars along a series, or ranked bars of the components or
+  dimensions of largest importance, at most `max_expanded`. With
+  `example=`, a heat map draws that row's attributions over its own image
+  from `items=`. `ImportancePlot.rows` holds the rows' axes. When a heat
+  map has a first or last row or column of exactly zero attribution, as
+  the pixels outside a pretrained encoder's crop have, its caption says
+  that they get none. `patch=`, for a gradient method, sums the
+  attributions to an image's pixels in `Explanation.item_values` into
+  patches as it draws, a heat map row per image column. A removal method
+  raises an error, since the patch defines its features: give it to
+  `explain` as `expand={column: ("elements", patch)}`.
+- `kind=`, `highlight=`, `color_by=` and `X=` on `plot_importance` and
+  `Explanation.plot`. `kind="bar"` is the default. `kind="violin"` draws
+  each feature's attributions over the explained rows as a density,
+  estimated in the axis's coordinates so that it is true on a symlog axis,
+  with their middle half and their mean; `kind="beeswarm"` draws a dot per
+  row. Both apply to the top row and to the rows of an embedding's
+  dimensions and a reduction's components; image rows are heat maps of the
+  mean. `highlight=` marks one explained row in every kind. With
+  `kind="beeswarm"`, `color_by="value"` and `X=` colour each dot by the
+  rank of its row's value among the explained rows.
+- `lazy.plotting.plot_row` (and `Explanation.plot_row`): a card of one
+  explained row's attributions. It sums them over each modality, or each
+  given group of columns, into solid bars of what helps, hatched bars of
+  what hurts and a tick at the net. Below, a panel per group draws the
+  row's image under a heat map, its series as a coloured line, its text's
+  tokenizer pieces in shaded boxes and its tabular columns as bars. An
+  image column may hold arrays, file paths or Pillow images. `Explanation`
+  has `modalities`, each column's encoder modality, and `y`, the explained
+  rows' targets, which `explain` fills.
 - `lazy.plotting.plot_rows`: a preview of rows of a table, one strip per
   row and one compact cell per column (an image as a thumbnail, a series as
   a sparkline, a text wrapped or cut at `max_text`, a tabular value as
@@ -19,52 +289,6 @@ change the API.
   ink and other values grey, and from whose target each other target's
   difference is printed, and labelled groups of strips. A header wider
   than its cells breaks at an underscore onto two lines.
-  `lazy.plotting.plot_neighbors` (and
-  `ContextExplanation.plot_neighbors`) draws through it an explained row
-  and the context rows that most help and hurt its score, with their
-  targets and influence; its default columns are the columns of items and
-  the explained row's 4 tabular columns of largest attribution in
-  `explanation=`. `plot_row` now reads an image column of file paths or
-  Pillow images.
-- `ContextExplanation.modalities` holds the modality of each column of
-  items that the model's encoders read, as `Explanation.modalities` does.
-- `ContextExplanation.top(sign=...)`: `"positive"` ranks only the context
-  rows of positive attribution, from the largest, and `"negative"` only
-  those of negative attribution, from the most negative; `"absolute"`, the
-  default, ranks by absolute attribution as before.
-- `ContextExplanation.plot` draws a `ContextExplanation` with
-  `lazy.plotting.plot_importance`, its context rows as the features, named
-  `context <r> (y=<target>)`: bars, violins or a beeswarm of each context
-  row's influence on the explained rows, `max_features` the most
-  influential, and `highlight=` an explained row; its titles say
-  "influence", as "mean influence". `ContextExplanation` gains
-  `importance` (with `uncertainty="bootstrap"`) and `as_explanation`, the
-  `Explanation` that both read.
-- `lazy.plotting.plot_context_density` (and
-  `ContextExplanation.plot_density`): one explained row's predicted density
-  and its true target, over two lanes of ticks at the targets of the context
-  rows that help and hurt it, coloured and sized by influence, the 60 of
-  largest influence by default (`max_context=None` for all).
-  `ContextExplanation` gains `y_context` and `y`, which `explain_context`
-  fills, and `exact`; all are `None` in an explanation pickled before.
-- `ContextExplanation.n_members`: the number of members of an ensemble,
-  which `explain_context` records, `as_explanation` passes on and the
-  three context plots name in their titles, as `Explanation.n_members`
-  does. It is `None` in an explanation pickled before.
-- Integrated gradients of an even `n_steps` keep `Explanation.draws`: the
-  two interleaved half-step Riemann sums, of the odd and of the even
-  steps, at no extra pass. `importance(uncertainty="method")` and its
-  plot's error bars give half their gap, the Richardson estimate of the
-  Riemann sum's error, not a sampling error.
-- `lazy.plotting.plot_row` (and `Explanation.plot_row`): a card of one
-  explained row's attributions. It sums them over each modality, or each
-  given group of columns, into solid bars of what helps, hatched bars of
-  what hurts and a tick at the net. Below, a panel per group draws the
-  row's image under a heat map, its series as a coloured line, its text's
-  tokenizer pieces in shaded boxes and its tabular columns as bars.
-  `Explanation` gains `modalities`, each column's encoder modality, and
-  `y`, the explained rows' targets, which `explain` fills; both are `None`
-  in an explanation pickled before.
 - `lazy.interp.buildup`: how one row's predicted density and scores change
   as features are added one at a time, from none (the model's marginal
   estimate) to all, with the features and removal of `explain`. By default
@@ -72,298 +296,81 @@ change the API.
   values: the absolute value of their mean over the rows.
   `lazy.plotting.plot_buildup` (and `Buildup.plot`) draws it as a
   ridgeline beside a panel per metric of each step's change in the score.
-- `framing=` on `lazy.image.Pretrained`: how an image fills the network's
-  square input. `"crop"`, the default, is the network's own preprocessing,
-  with unchanged embeddings and cache. `"pad"` resizes the longer side to
-  the square and pads the rest with the mean colour; `"native"` keeps the
-  aspect ratio and runs the network at the image's own shape, with its
-  position embeddings interpolated. Both keep every pixel, and a gradient
-  reaches each of them.
-- `lazy.interp.stages(model)`: the stages at which `explain` can attribute,
-  which `at=` now names for every method of `explain`, and for
-  `explain_context(method="gradient")`. They are `"input"`, the name of
-  each step of a `LazyPipeline` before its model, the user's own steps
-  included, and, for each column of items of a `Tabularizer`,
-  `"<step>['<column>']"`: the Tabularizer's input with that column's
-  embedding, before the reduction, in place of its items, its columns
-  named `<column>__<name>`; and `"<step>[*]"`, the encodings: every
-  column of items at its embedding, right after the encoders, and the
-  tabular columns raw. An ensemble has the input, and the stages that all
-  its members have and up to which they are alike: the same classes and
-  parameters, seeds aside, and none after a step that each member trains
-  through its model, such as an adaptive reducer. At another stage that
-  every member has,
-  `explain` raises an error that names the two members and the parameter
-  that differ. No output changes.
-- `expand=` on `lazy.interp.explain`, for every method: opens chosen source
-  columns into finer features where the stage holds them: `"elements"`, the
-  elements of items that are arrays of numbers of one shape, such as the
-  pixels of images of one size, or `("elements", patch)`, their patches
-  (a tuple of sizes for items of two axes, such as grayscale images);
-  `"embedding"`, the columns of an embedding; `"components"`, the reduced
-  columns of a `Tabularizer`; and `"column"`, the default. A request that
-  the stage cannot satisfy, such as the elements of texts, raises an error
-  that says why. A removal method sets a left-out element to its mean over
-  the context's items. `explain` warns when Shapley values or leave one out
-  would fit the model more than 2,048 times.
-- `Explanation.levels`: the granularity of each feature (`"column"`,
-  `"element"`, `"patch"`, `"embedding"`, `"component"`, `"mixed"` or
-  `"group"`),
-  which `importance()` records in its `attrs` and the title of
-  `plot_importance` names.
-- `Explanation.sources`, the source column of each feature, or a group's
-  name; and `Explanation.columns`, the attributions at the column level
-  when `expand` opens a column, each source column one feature. For the
-  gradient methods it sums each source column's features; for Shapley
-  values, leave one out and permutation it is a second run without
-  `expand`, which doubles the cost.
-- `plot_importance` draws an explanation with `expand` as a top row of the
-  column level and a row per opened column below it, in the order of the
-  top row: a heat map of an image's pixels or patches, at the image's
-  aspect, bars along a series, or ranked bars of the components or
-  dimensions of largest importance, at most `max_expanded`. With
-  `example=`, a heat map draws that row's attributions over its own image
-  from `items=`. `ImportancePlot.rows` holds the rows' axes. The panels sit
-  in one row, the features labelled once on the left; `max_features=15`,
-  `hide_zeros=True` and `scale="auto"` (a symmetric log scale when one bar
-  is over ten times the next) are the new defaults.
-- `Explanation.n_members`: the number of members of a `LazyEnsembleModel`
-  that `explain` explained, `None` for any other model. The title of
-  `plot_importance` then names the ensemble, as `(ensemble of 2)`. When a
-  heat map has a first or last row or column of exactly zero attribution,
-  as the pixels outside a pretrained encoder's crop have, its caption says
-  that they get none.
-- `lazy.interp.groups_by_modality(model, X)`: the source columns of each
-  modality, `"tabular"` and each encoder's, such as `"image"`, as
-  `explain`'s `groups`.
-- `lazy.interp.groups_by_encoder(model, X)`: the source columns of each
-  encoder, the same class with the same parameters, named such as
-  `"text: Pretrained(bge-small-en-v1.5)"`, and `"tabular"`, as `explain`'s
-  `groups`. The members of an ensemble that read a column with different
-  encoders raise an error.
-- `Explanation.draws`: each shuffle's attributions for `"permutation"`, and
-  each antithetic pair's for sampled Shapley values, `n_repeats` or
-  `n_permutations / 2` times the memory of `values`.
-  `importance(uncertainty="method")` now gives a normal interval with the
-  jackknife standard error over the draws, the error of the method's own
-  sampling, and `plot_importance` draws it with a caption that says so.
-  Other methods still raise an error. `importance()` records `"n_draws"`
-  in its `attrs`. No output changes.
-- `patch=` on `plot_importance`: for a gradient method, sums the
-  attributions to an image's pixels in `Explanation.item_values` into
-  patches as it draws, a heat map row per image column. A removal method
-  raises an error, since the patch defines its features: give it to
-  `explain` as `expand={column: ("elements", patch)}`.
-- `kind=`, `highlight=`, `color_by=` and `X=` on `plot_importance` and
-  `Explanation.plot`. `kind="violin"` draws each feature's attributions over
-  the explained rows as a density, estimated in the axis's coordinates so
-  that it is true on a symlog axis, with their middle half and their mean;
-  `kind="beeswarm"` draws a dot per row. Both apply to the top row and to
-  the rows of an embedding's dimensions and a reduction's components;
-  image rows stay heat maps of the mean. `highlight=` marks one explained
-  row in every kind. With `kind="beeswarm"`, `color_by="value"` and
-  `X=` colour each dot by the rank of its row's value, on the new colour
-  map `lazy.plotting._interp_style.RANK`. The default, `kind="bar"`, draws
-  as before, except that a symlog axis leaves out a decade tick too close
-  to the last one, so that their labels do not overlap.
-- `Explanation.smoothing_gap`: for a gradient method on a model that ranks
-  each query value among the context's values (TabPFN v3.5), each
-  statistic of the smoothed model that the values attribute minus the
-  model's own, at each row. It is `None` for other models.
-- `native_feature_shuffle`, a class attribute of `ContextEnsembleEstimator`
-  for authors of a backend: a model that sets it shuffles the columns of a
-  member that runs on its own, which the base class otherwise permutes.
-  LimiX-2 sets it. No output changes.
-- `weights=` on `LazyEnsembleModel`: one finite, non-negative weight per
-  member, normalized at `fit`. The geometric pool raises each member's
-  density to its weight, the linear pool mixes the members with these
-  weights, and the quantile pool takes the weighted average of their
-  quantile functions. The default, `None`, keeps equal weights, and its
-  outputs are unchanged. `weights_` and `provenance_` record the weights.
-  The weights of `MixtureDistribution` and `QuantileDistribution.average`
-  share its check, so input that is not numeric now raises `ValueError`
-  there, not `TypeError`.
-- Gradients from end to end. The gradient methods of `lazy.interp.explain`
-  and `explain_context` now run on a `LazyPipeline` and on a
-  `LazyEnsembleModel` that pools densities, and no longer only on a backend.
-  A gradient passes each step that has a forward on torch tensors: the fitted
-  scikit-learn scalers, `PowerTransformer`, `QuantileTransformer`, `PCA`,
-  `TruncatedSVD`, `SimpleImputer`, `FunctionTransformer` with a numpy
-  function, and `Pipeline` and `ColumnTransformer` of these; the
-  `Tabularizer`'s reduction; and the classical encoders of images and time
-  series, down to the pixels of an image or the values of a series.
-  `Explanation.item_values` holds the attribution of each element of such an
-  item. A step that a gradient cannot cross is a barrier: attribution ends at
-  its output, `explain` warns with the reason, and `Explanation.barriers`
-  lists them. Through an ensemble, one backward pass from the pooled density
-  gives each member its share.
-- Gradients through the pretrained encoders of time series. Every network of
-  `lazy.time.Pretrained` but Chronos-T5 has a forward on torch's autograd
-  graph, which skips the cache, so a gradient method of `lazy.interp`
-  reaches each value of a series. Chronos-T5 reads each value as one of a set
-  of tokens, so it stays a barrier. Since query-side gradients go through the
-  encoders, `explain` on a pipeline with such an encoder now attributes to
-  the values of each series, not to the columns of its embedding. Series of
-  other lengths, or with missing values, are padded on the left with `NaN`,
-  which the forward reads as missing: `Explanation.item_values` then has the
-  length of the longest series, and a padded or missing value gets 0.
-  Integrated gradients keep a missing value missing along the whole path, and
-  the baseline is the mean of the values that the context has. The
-  embeddings do not change.
-- Gradients through the pretrained encoders of images. Every network of
-  `lazy.image.Pretrained` has a forward on torch's autograd graph, which
-  skips the cache, so a gradient method of `lazy.interp` reaches each pixel
-  of an image of 8 bits, and the stretched values of an image that is
-  stretched. It runs in passes of at most `batch_size` images.
-- Gradients through the pretrained encoders of text. Every network of
-  `lazy.text.Pretrained` has a forward on torch's autograd graph that takes
-  the input embeddings of the tokens it reads of each text, padded on the
-  right with `NaN`, so a gradient method of `lazy.interp` reaches each token.
-  Since query-side gradients go through the encoders, `explain` on a pipeline
-  with such an encoder now attributes to the tokens of each text, not to the
-  columns of its embedding. `Explanation.item_values` holds one value per
-  token, summed over its input embedding, in the order of the new
-  `token_spans`, which locates each token in the text; the new `word_values`
-  sums them by word. The baseline of a text is its own tokens replaced by the
-  padding token, with its special tokens and prefix kept, which therefore
-  get 0. An encoder can now give such a baseline for its items, and
-  `element_ndim` declares an element that is a vector. The embeddings do not
-  change.
-- `explain`'s gradient methods read the context through each step's
-  `transform`, and the encoders' with their cache, since the context takes
-  no gradient; only the explained rows' items are stacked. A column of items
-  in `item_values` is therefore padded to the longest of the explained rows,
-  no longer to the longest of the rows and the context. Through an ensemble
-  whose members' encoders read a column of items differently, the column is
-  a feature per member, `<member>__<column>`.
-- `at=` on `lazy.interp.explain`, for every method, and on
-  `explain_context`: the name of a step of a `LazyPipeline` whose output
-  columns are the features. Shapley values, `"loco"` and `"permutation"` run
-  the pipeline to that stage, remove or permute its columns, and run the
-  rest. `Explanation.stage` records it. `explain_context` stops at the
-  outputs of a `Tabularizer`'s encoders unless `through_encoders=True`.
-- A `forward` on the classical encoders of images and time series
-  (`lazy.image.Pixels`, `lazy.image.Statistics`, `lazy.time.Statistics` and
-  `lazy.time.Spectrum`): their embedding of stacked items as a torch tensor,
-  on the autograd graph. Every encoder declares a `gradient_kind`, a barrier
-  by default, and may say why in `barrier_reason`. No embedding changes.
-- The gradient methods of `lazy.interp` (`"gradient"` and
-  `"integrated_gradients"` of `explain`, `"gradient"` of `explain_context`)
-  now run on a model fitted with the transforms that lazy applies itself: on
-  a backend that does not implement a transform natively, `"power"`,
-  `"quantile"`, `"quantile_uniform"`, `"quantile_rtdl"` and `"robust"`, each
-  with or without `"+original"`, and the soft clip of `outlier_threshold` on a
-  backend without a clip of its own. A transform or a clip that the model's
-  own package applies is still refused.
-- TimesFM-3.0 and TiRex as pretrained networks for time series
-  (`lazy.time.Pretrained(model="timesfm-3.0")` and `model="tirex"`). A
-  pretrained encoder may now run a network whose licence restricts commercial
-  use, as a backend may: TimesFM-3.0's licence is non-commercial, and TiRex's
-  (the NXAI Community License) requires a commercial licence from NXAI above
-  an annual revenue of €100 million. Their first download warns with a
-  `LicenseWarning` that asks you to read the licence, and the table of
-  networks in the docs states whether each allows commercial use. The default
-  networks do not change, and each allows commercial use. The `encoders`
-  extra now installs `timesfm`. TiRex needs the new `tirex` extra, which
-  installs `tirex-ts`: its code is under the NXAI Community License too, so
-  neither `encoders` nor `all` installs it.
-- TimesFM-2.5-200M and TimesFM-2.0-500M as pretrained networks for time
-  series (`lazy.time.Pretrained(model="timesfm-2.5-200m")` and
-  `model="timesfm-2.0-500m"`), the first from a family other than Chronos.
-  They load with `transformers`, which the `encoders` extra already installs.
-  The default does not change.
-- Three more pretrained networks: Qwen3-Embedding-0.6B for text
-  (`lazy.text.Pretrained(model="Qwen3-Embedding-0.6B")`), Zoobot
-  ConvNeXt-Nano for images of galaxies
-  (`lazy.image.Pretrained(model="zoobot-encoder-convnext_nano")`) and
-  Chronos-2 for time series (`lazy.time.Pretrained(model="chronos-2")`). The
-  defaults do not change. The `encoders` extra now installs `timm`, which
-  runs Zoobot's network.
-- An adaptive reducer for `lazy.Tabularizer`, opt-in since it trains
-  weights: `reducer="mlp"`, a `torch.nn.Module`, or a
-  `lazy.encoders.AdaptiveReducer`, which holds the settings. The network
-  reads the whole standardized embeddings, the standardized columns of
-  the table and a mask of the items a row has. It gives every column the
-  model reads, `n_columns` at most: the `"mlp"` network gives the
-  principal components kept, of the embeddings and of the table, each
-  plus a residual MLP whose output layer starts at zero, so that step 0
-  is PCA; a module gives `embedding__z0` onwards. Training drops items at
-  random (`block_dropout`), so that it maps a row that lacks an item.
-  `LazyPipeline.fit` trains it through the model that follows: Adam lowers
-  the NLL of training queries given support rows, both mapped, through the
-  forward of each later step and the model's differentiable forward pass.
-  The step with the lowest validation NLL is kept, step 0 (PCA) included,
-  and recorded in the Tabularizer's `history_` and `best_step_`. A step of
-  any class can ask `LazyPipeline.fit` to train it this way, by declaring
-  `trains_through_model` and implementing `_fit_through`. The "Adaptive
-  reducer" page of the user guide gives the equations.
-- `lazy.interp.Explanation.sum_error`: how far each row's Shapley values or
-  integrated gradients are from summing to `full_values - base_values`.
-  `ContextExplanation.top` takes `X_context`, and then shows each context
-  row's features beside its attribution.
-- `lazy.interp.Explanation.importance(metric=None, signed=True,
-  uncertainty=None, n_resamples=2000, seed=0, interval=(0.16, 0.84))`: each
-  feature's mean attribution over the explained rows, or with `signed=False`
-  its mean absolute attribution, for every metric alike.
-  `uncertainty="bootstrap"` adds a percentile interval over resamples of the
-  explained rows, in the columns `<metric>_lower` and `<metric>_upper`; the
-  table's `attrs` record the metrics, the sign and the interval's source.
-  `uncertainty="method"` raises an error, since no method keeps an error of
-  its own yet.
-- `lazy.plotting.plot_importance(explanation, metric=None, ...)`, and
-  `Explanation.plot(metric=None, kind="bar", ...)`, which calls it: the
-  numbers of `importance()` as horizontal bars, one panel per metric, in one
-  order of the features, with error bars when `uncertainty` is set. The
-  title names the method, the stage, the levels and the sign, each panel
-  its metric, and each axis the units. It returns an
-  `lazy.plotting.ImportancePlot`: the figure, its axes, the numbers drawn and
-  a caption that states what the bars and the error bars are. Each metric
-  has its own colour in every figure, from a colour-blind-safe palette
-  anchored on the logo's blue, and the axes recede: a hairline grid on the
-  values, no frame, and thin error bars without caps.
-- `lazy.text.Pretrained(max_batch_tokens=32768)`: the most tokens, padding
-  included, in one forward pass. A batch that would exceed it is split into
-  passes, so that a few long texts do not exhaust a GPU's memory. Embeddings
-  are unchanged, up to float rounding where a batch is split. At the default
-  `batch_size=64`, no batch of the networks that read 512 tokens is split;
-  a batch of `gte-modernbert-base` or `Qwen3-Embedding-0.6B` with texts
-  longer than 512 tokens now is, so its embeddings move by float rounding.
-- `lazy.interp.explain_context`: attributes each row's predicted distribution
-  to the rows of the context, as a `ContextExplanation`, whose `top(k)` lists
-  each row's `k` most influential context rows. `method="gradient"`, the
-  default, sums gradient times input over each context row's features, in
-  one backward pass per metric and explained row, with no refit;
-  `method="loo"` refits the model without each context row, or without each
-  of the rows that `rows` picks.
-- `lazy.interp.explain(method="gradient")` and
-  `method="integrated_gradients"`: attributions from gradients of each
-  row's metrics through a fitted model's differentiable forward pass,
-  with no refit. The first multiplies the gradient by the row's offset from
-  a baseline; the second averages the gradient along the path from the
-  baseline, in `n_steps` steps (32 by default), so that the attributions
-  sum to the statistic at the row minus that at the baseline. `baseline`
-  defaults to the mean of `X_context`. The model must be fitted with
-  `transforms=("none",)` and `outlier_threshold=None`, on numeric columns.
+- `lazy.interp.explain_context`: attributes each row's predicted
+  distribution to the rows of the context, as a `ContextExplanation`,
+  whose `top(k)` lists each row's `k` most influential context rows, and
+  with `X_context` each context row's features beside its attribution. It
+  takes the same `metric` as `explain`. `method="gradient"`, the default,
+  sums gradient times input over each context row's features, in one
+  backward pass per metric and explained row, with no refit;
+  `method="loo"` refits the model without each context row, or without
+  each of the rows that `rows` picks. `"loo"` takes `exact`, as `explain`
+  does: on a fitted `LazyPipeline`, the default `exact=False` keeps the
+  fitted steps and refits only the model at the end without each context
+  row, and a step that mixes columns can stay as fitted, since a row left
+  out leaves every column. An unfitted pipeline refits whole, as
+  `exact=True` does. `ContextExplanation` records `exact`, `y_context`,
+  `y`, `n_members` (the number of members of an ensemble, which the three
+  context plots name in their titles) and `modalities` (the modality of
+  each column of items that the model's encoders read).
+- `ContextExplanation.top(sign=...)`: `"absolute"`, the default, ranks the
+  context rows by absolute attribution, `"positive"` ranks only those of
+  positive attribution, from the largest, and `"negative"` only those of
+  negative attribution, from the most negative.
+- `ContextExplanation.plot` draws a `ContextExplanation` with
+  `lazy.plotting.plot_importance`, its context rows as the features, named
+  `context <r> (y=<target>)`: bars, violins or a beeswarm of each context
+  row's influence on the explained rows, `max_features` the most
+  influential, and `highlight=` an explained row; its titles say
+  "influence", as "mean influence". `ContextExplanation` has `importance`
+  (with `uncertainty="bootstrap"`) and `as_explanation`, the
+  `Explanation` that both read.
+- `lazy.plotting.plot_context_density` (and
+  `ContextExplanation.plot_density`): one explained row's predicted density
+  and its true target, over two lanes of ticks at the targets of the context
+  rows that help and hurt it, coloured and sized by influence, the 60 of
+  largest influence by default (`max_context=None` for all).
+- `lazy.plotting.plot_neighbors` (and `ContextExplanation.plot_neighbors`)
+  draws through `plot_rows` an explained row and the context rows that
+  most help and hurt its score, with their targets and influence; its
+  default columns are the columns of items and the explained row's 4
+  tabular columns of largest attribution in `explanation=`.
 - `lazy.augment`: augmentations as scikit-learn steps, which train nothing
   and have no averaging mode. `Rescale` and `Noise` for any numbers,
   `Dihedral`, `Crop` and `Mask` for images and time series, `TokenDropout`
   and `Truncate` for text, and `ColumnDropout` for tables, which can drop a
   whole data type. A column of a `Tabularizer` takes a list of augmentations
   before its encoder, as `{"cutout": [augment.Dihedral(), "image"]}`, and
-  the Tabularizer's new `random_state` seeds them. Averaging over views is an
-  ensemble of copies of one pipeline: `LazyEnsembleModel` now seeds step `j`
+  the Tabularizer's `random_state` seeds them. Averaging over views is an
+  ensemble of copies of one pipeline: `LazyEnsembleModel` seeds step `j`
   of member `i`, if its `random_state` is still its default, from
-  `SeedSequence([random_state, i, j])`. Each augmentation declares its gradient
-  kind, so the gradient methods of `lazy.interp` pass all but those of text.
-  The "Augmentation" page of the user guide describes them.
+  `SeedSequence([random_state, i, j])`. Each augmentation declares its
+  gradient kind, so the gradient methods of `lazy.interp` pass all but
+  those of text. The "Augmentation" page of the user guide describes them.
+- `lazy.LazyPipeline` and `lazy.make_pipeline`: a scikit-learn `Pipeline`
+  whose last step is a model and which has every prediction method of the
+  model. It has `predict_pdf`, `predict_cdf`, `predict_quantiles`,
+  `predict_interval`, `predict_pit`, `predict_distribution` and
+  `evaluate`, and its `predict`, `predict_proba` and `score` take `method`
+  and `y_grid` as the model's do. It refuses an `X` with no rows, a bad
+  `quantiles` or a bad `coverage` before any of its steps runs. Under
+  scikit-learn's metadata routing, its methods that predict take no
+  metadata, so a search or `cross_validate` given metadata for a
+  transformer routes it to `fit` alone.
+- `LazyPipeline.name_` and `LazyPipeline.provenance_`: the step names
+  joined to the model's `name_` (`"tabularizer+tabpfn:v3.5"`), and the step
+  names with the model's `provenance_`.
 - `LazyEnsembleModel` accepts a `LazyPipeline` that ends in a model as a
   member, so that one pool combines models that see different views of the
   same table, such as two encoders of a column of items. A pipeline gets the
   table as the ensemble received it, items included; every other member gets
-  numbers as before.
-- `LazyPipeline.name_` and `LazyPipeline.provenance_`: the step names
-  joined to the model's `name_` (`"tabularizer+tabpfn:v3.5"`), and the step
-  names with the model's `provenance_`.
+  numbers.
+- `weights=` on `LazyEnsembleModel`: one finite, non-negative weight per
+  member, normalized at `fit`. The geometric pool raises each member's
+  density to its weight, the linear pool mixes the members with these
+  weights, and the quantile pool takes the weighted average of their
+  quantile functions. The default, `None`, keeps equal weights, and its
+  outputs are unchanged. `weights_` and `provenance_` record the weights.
 - `max_features`, a parameter of every backend: each ensemble member sees
   its own random subset of the feature columns, the random-subspace method
   of scikit-learn's `BaggingRegressor`. An int is a count and a float a
@@ -372,41 +379,33 @@ change the API.
   with a subset runs alone, its transform fitted on its own columns, and
   its categorical columns follow it. `provenance_` records the number of
   columns each member keeps as `feature_columns`, `None` for all of them.
-- `load_dataset("plasticc_ddf")`: PLAsTiCC's simulated LSST light curves of
-  the 32,699 extragalactic objects in the Deep Drilling Fields, with the true
-  redshift as the target. Each band's fluxes are a column of time series,
-  which `Dataset.modalities` maps to `"time"` for `lazy.Tabularizer`. The
-  parsed table is cached, so only the first load parses the files.
-- `lazy.LazyPipeline` and `lazy.make_pipeline`: a scikit-learn `Pipeline`
-  whose last step is a model and which has every prediction method of the
-  model. It has
-  `predict_pdf`, `predict_cdf`, `predict_quantiles`, `predict_interval`,
-  `predict_pit`, `predict_distribution` and `evaluate`, and its `predict`,
-  `predict_proba` and `score` take `method` and `y_grid` as the model's do.
+- `native_feature_shuffle`, a class attribute of `ContextEnsembleEstimator`
+  for authors of a backend: a model that sets it shuffles the columns of a
+  member that runs on its own, which the base class otherwise permutes.
+  LimiX-2 sets it. No output changes.
+- Categorical columns. Every model takes `categorical_features`, as
+  scikit-learn's `HistGradientBoostingRegressor` does: `"from_dtype"`, the
+  default, marks the columns of pandas' `category` type that are not
+  ordered, and column names, positions or a boolean mask mark others. A
+  column of pandas' ordered `category` type that is not marked is read as
+  the codes of its categories, numbers in their order. A fitted model
+  records `is_categorical_` and `categories_`, and a category that the
+  context did not hold is read as missing. TabPFN and Kumo Tabular encode
+  the marked columns as they were trained to; TabICL, TabFM and LimiX-2
+  read their codes as numbers, and declare so in the backend attribute
+  `native_categorical`. TabFM's own encoding scored worse than its codes
+  on 25 of 38 datasets, by a median of 0.44% in CRPS. A table with a
+  column of text categories fits. `lazy.interp` keeps each column's type
+  through its refits.
+- TabPFN's `provenance_` records `MAX_UNIQUE_FOR_CATEGORICAL_FEATURES` in
+  its `inference_config`: 30 up to v3 and 1,000,000 on v3.5, as each
+  checkpoint stores it. Up to v3, a categorical column with more categories
+  is read as numbers.
 - `lazy.metrics.density_scorer`: a scikit-learn scorer for the CDE loss, the
   CRPS or the NLL of the predicted densities, for `GridSearchCV`,
-  `cross_val_score` and `permutation_importance`.
-- The user guide opens with a page of design principles: frozen
-  pretrained models, scikit-learn's API and tools first, and methods that
-  need no training before any that do.
-- `lazy.interp.explain`: which features a model's predicted distributions
-  rely on. It attributes a metric of each row's predicted distribution to
-  the features, or to groups of columns, by Shapley values, by leaving one
-  feature out, or by permutation. `metric` names one metric or a list of
-  them (`lazy.interp.METRICS`): by default the CDE loss, the score that
-  `score` reports, and on request the CRPS, the negative log likelihood or
-  the predicted mean. The scores come from the registry that `score` and
-  `evaluate` use, and are attributed as minus the score, so that a positive
-  value means that the feature improves the prediction; the mean has no
-  direction. `Explanation.metrics` records each metric's name, units and
-  whether it has a direction, and `table`, `importance` and `plot` take a
-  metric's name. `explain_context` takes the same `metric`. The first two
-  remove a feature by refitting the model without its column. With
-  `method="auto"`, the default, it leaves one feature out (`"loco"`, `p +
-  1` fits) when a context is given, and permutes without one; Shapley
-  values, and the options and error bars that only they have, such as
-  `n_permutations`, are asked for by `method="shapley"`. The user guide
-  has a page on it, "Interpretability".
+  `cross_val_score` and `permutation_importance`. It computes only the
+  score it returns, and needs a lazy model or a `LazyPipeline`: any other
+  estimator raises `TypeError`.
 - `lazy.base.default_grid`: the grid a model without a native grid answers
   on, for targets between two values.
 - `lazy.encoders`: the contract for encoders, the transformers that turn a
@@ -423,24 +422,58 @@ change the API.
   `lazy.text.Statistics` and `lazy.text.Hashing` for text.
   `lazy.encoders.get_encoder` builds each by name, such as
   `"time_statistics"`. The user guide has a page on them, "Encoders".
-  `pillow`, which `matplotlib` already installs, is now a declared
-  dependency.
+  `pillow`, which `matplotlib` already installs, is a declared dependency.
 - Pretrained encoders, the defaults of their modalities:
   `lazy.text.Pretrained`, `lazy.image.Pretrained` and `lazy.time.Pretrained`.
   Each runs one of several frozen networks, which `model` names: E5-small-v2
-  (the default), BGE-small-en-v1.5, all-MiniLM-L6-v2 and GTE-ModernBERT-base
-  for text; DINOv2-small with registers (the default), DINOv2-large, SigLIP 2
-  base and CLIP ViT-B/16 for images; Chronos-T5-tiny (the default),
-  Chronos-T5-mini, Chronos-T5-small and Chronos-Bolt-small for time series.
-  Published evaluations chose them; the "Encoders" page of the user guide
-  gives the evidence. Each network's weights are pinned to a commit on the
-  Hugging Face Hub in `lazy.encoders.CHECKPOINTS`; they need the new
-  `encoders` extra, download on first use with a `LicenseWarning`, and cache
-  their embeddings by default. `lazy.get_checkpoint`,
-  `lazy.download_checkpoint`, `lazy.list_versions`, `lazy download` and
-  `lazy models` take a modality and a network, such as `"text"` or
-  `"image:dinov2-large"`. `lazy.models.Checkpoint` gains `page`, the docs page
-  that its download notice points to.
+  (the default), BGE-small-en-v1.5, all-MiniLM-L6-v2, GTE-ModernBERT-base
+  and Qwen3-Embedding-0.6B (`model="Qwen3-Embedding-0.6B"`) for text;
+  DINOv2-small with registers (the default), DINOv2-large, SigLIP 2 base,
+  CLIP ViT-B/16 and Zoobot ConvNeXt-Nano, for images of galaxies
+  (`model="zoobot-encoder-convnext_nano"`), for images; Chronos-T5-tiny
+  (the default), Chronos-T5-mini, Chronos-T5-small, Chronos-Bolt-small,
+  Chronos-2 (`model="chronos-2"`), TimesFM-2.5-200M
+  (`model="timesfm-2.5-200m"`), TimesFM-2.0-500M
+  (`model="timesfm-2.0-500m"`), TimesFM-3.0 (`model="timesfm-3.0"`) and
+  TiRex (`model="tirex"`) for time series. Published evaluations chose them; the "Encoders" page of
+  the user guide gives the evidence. Each network's weights are pinned to
+  a commit on the Hugging Face Hub in `lazy.encoders.CHECKPOINTS`; they
+  need the new `encoders` extra, which installs `transformers`,
+  `chronos-forecasting`, `timm` (for Zoobot) and `timesfm`, download on
+  first use with a `LicenseWarning`, and cache their embeddings by
+  default. `lazy.get_checkpoint`, `lazy.download_checkpoint`,
+  `lazy.list_versions`, `lazy download` and `lazy models` take a modality
+  and a network, such as `"text"` or `"image:dinov2-large"`.
+  `lazy.models.Checkpoint` has `page`, the docs page that its download
+  notice points to.
+- A pretrained encoder may run a network whose licence restricts
+  commercial use, as a backend may: TimesFM-3.0's licence is
+  non-commercial, and TiRex's (the NXAI Community License) requires a
+  commercial licence from NXAI above an annual revenue of €100 million.
+  Their first download warns with a `LicenseWarning` that asks you to read
+  the licence, and the table of networks in the docs states whether each
+  allows commercial use. Each default network allows commercial use. TiRex
+  needs the `tirex` extra, which installs `tirex-ts`: its code is under
+  the NXAI Community License too, so neither `encoders` nor `all` installs
+  it.
+- `lazy.image.Pretrained` runs its preprocessing in torch, in float64, with
+  the settings of each network's processor pinned in lazy: Pillow's
+  resampling weights, the crop, the scale and the normalization. It rounds
+  neither the resized image nor the stretch of an image that is not 8-bit
+  to 8 bits.
+- `framing=` on `lazy.image.Pretrained`: how an image fills the network's
+  square input. `"crop"`, the default, is the network's own preprocessing.
+  `"pad"` resizes the longer side to the square and pads the rest with the
+  mean colour; `"native"` keeps the aspect ratio and runs the network at
+  the image's own shape, with its position embeddings interpolated. Both
+  keep every pixel, and a gradient reaches each of them.
+- `lazy.text.Pretrained(max_batch_tokens=32768)`: the most tokens, padding
+  included, in one forward pass. A batch that would exceed it is split into
+  passes, so that a few long texts do not exhaust a GPU's memory; the
+  embeddings of a split batch agree with those of one pass up to float
+  rounding. At the default `batch_size=64`, no batch of the networks that
+  read 512 tokens is split; a batch of `gte-modernbert-base` or
+  `Qwen3-Embedding-0.6B` with texts longer than 512 tokens may be.
 - MulTaBench's 40 regression datasets, tables with columns of text or
   images, load by name through `lazy.datasets.load_dataset`, as
   `"multabench_<name>"`, each pinned to a commit on the Hugging Face Hub.
@@ -449,145 +482,68 @@ change the API.
   `Dataset.modalities` names the columns of text and images, ready for
   `lazy.Tabularizer`. They need the new `multabench` extra, which installs
   pyarrow.
+- `load_dataset("plasticc_ddf")`: PLAsTiCC's simulated LSST light curves of
+  the 32,699 extragalactic objects in the Deep Drilling Fields, with the true
+  redshift as the target. Each band's fluxes are a column of time series,
+  which `Dataset.modalities` maps to `"time"` for `lazy.Tabularizer`. The
+  parsed table is cached, so only the first load parses the files.
 - `lazy.Tabularizer`: the step before a model for a table with columns of
   images, texts or time series. It encodes each such column with the
-  encoder that a modality, a name or an object gives. The embeddings then
-  share one budget of `n_columns` columns (default 120), whatever the number
-  of columns of items: each embedding gets principal components of its own,
-  fitted on the context, and the components that explain the most weighted
-  variance are kept, every embedding its first at least. `weights="equal"`
-  (the default) counts every embedding the same, `None` counts every
-  standardized column the same, and a list gives each embedding its total
-  variance. Each reduced column belongs to one column of items, so a missing
-  item is `NaN` in its own columns alone. The other columns form one more
-  source, the table, which shares the budget. It returns a DataFrame whose
-  columns carry their names, such as `notes__pc0` and `table__pc0`.
+  encoder that a modality, a name or an object gives. The embeddings and
+  the other columns, which form one more source, the table, share one
+  budget of `n_columns` columns (default 120), the width of the whole
+  output, whatever the number of columns of items. Each source gets
+  principal components of its own, fitted on the context, and the
+  components that explain the most weighted variance are kept, every
+  embedding its first at least, and the table its first if there is room.
+  `weights="equal"` (the default) counts every source the same, `None`
+  counts every standardized column the same, and a list gives each
+  embedding, then the table, its total variance. Each reduced column
+  belongs to one source, so a missing item is `NaN` in its own columns
+  alone. The table's columns, as `remainder` gives them, are standardized
+  with the mean and standard deviation of their finite values, a missing
+  or infinite value read as the mean. A column of the table that is not
+  numeric, such as a category, joins the table through
+  `categorical_encoder`, by default a one-hot encoder fitted per column
+  that groups the categories of less than 1% of the rows, and unseen ones,
+  as one; its `k > 1` columns are each scaled by `1 / sqrt(k - 1)` after
+  standardizing, so that it counts as one column. Sources with no more
+  than `n_columns` columns between them, or `n_columns=None`, pass
+  unchanged, a category included, for the model to read as one. A table
+  with no column that varies takes no column of the budget, and a column
+  of items named `"table"` is refused beside a reduced table, whose names
+  it would take. It returns a DataFrame whose columns carry their names,
+  such as `notes__pc0` and `table__pc0`. It reduces with LAPACK's `gesvd`
+  driver when `gesdd`, the default, fails to converge.
   `lazy.encoders.get_encoder` also takes a modality, `"image"`, `"text"` or
   `"time"`, for its default encoder.
-- Categorical columns. Every model takes `categorical_features`, as
-  scikit-learn's `HistGradientBoostingRegressor` does: `"from_dtype"`, the
-  default, marks the columns of pandas' `category` type that are not ordered,
-  and column names, positions or a boolean mask mark others. A column of pandas'
-  ordered `category` type that is not marked is read as the codes of its
-  categories, numbers in their order. A fitted model records `is_categorical_`
-  and `categories_`, and a category that the context did not hold is read as
-  missing. TabPFN and Kumo Tabular encode the marked columns as they were
-  trained to; TabICL, TabFM and LimiX-2 read their codes as numbers, and declare
-  so in the new backend attribute `native_categorical`. TabFM's own encoding
-  scored worse than its codes on 25 of 38 datasets, by a median of 0.44% in
-  CRPS. A table with a column of text categories, which every model refused, now
-  fits. `lazy.interp` keeps each column's type through its refits.
-- TabPFN's `provenance_` records `MAX_UNIQUE_FOR_CATEGORICAL_FEATURES` in
-  its `inference_config`: 30 up to v3 and 1,000,000 on v3.5, as each
-  checkpoint stores it. Up to v3, a categorical column with more categories
-  is read as numbers.
+- An adaptive reducer for `lazy.Tabularizer`, opt-in since it trains
+  weights: `reducer="mlp"`, a `torch.nn.Module`, or a
+  `lazy.encoders.AdaptiveReducer`, which holds the settings. The network
+  reads the whole standardized embeddings, the standardized columns of
+  the table and a mask of the items a row has. It gives every column the
+  model reads, `n_columns` at most: the `"mlp"` network gives the
+  principal components kept, of the embeddings and of the table, each
+  plus a residual MLP whose output layer starts at zero, so that step 0
+  is PCA; a module gives `embedding__z0` onwards. Training drops items at
+  random (`block_dropout`), so that it maps a row that lacks an item.
+  `LazyPipeline.fit` trains it through the model that follows: Adam lowers
+  the NLL of training queries given support rows, both mapped, through the
+  forward of each later step and the model's differentiable forward pass.
+  The step with the lowest validation NLL is kept, step 0 (PCA) included,
+  and recorded in the Tabularizer's `history_` and `best_step_`. Such a fit
+  checks `y` before any training, encodes each item of the context once,
+  and, unless it is given fit parameters, fits the model once, after the
+  training. A step of any class can ask `LazyPipeline.fit` to train it
+  this way, by declaring `trains_through_model` and implementing
+  `_fit_through`. The "Adaptive reducer" page of the user guide gives the
+  equations.
+- The user guide opens with a page of design principles: frozen
+  pretrained models, scikit-learn's API and tools first, and methods that
+  need no training before any that do.
 
 ### Changed
 
-- `explain_context(method="loo")` takes `exact`, as `explain` does. On a
-  fitted `LazyPipeline`, the default is now `exact=False`: the fitted steps
-  stay as they are, and only the model at the end refits without each
-  context row. This changes its values on a pipeline whose steps learn from
-  the context. A step that mixes columns can stay as fitted, since a row
-  left out leaves every column. An unfitted pipeline still refits whole,
-  and `exact=True` gives the previous values.
-- `lazy.Tabularizer`: `n_columns` is now the width of the whole output,
-  for `reducer="pca"` and for an adaptive reducer. The other columns, as
-  `remainder` gives them, no longer pass through: they form one more
-  source, the table, standardized with the mean and standard deviation of
-  their finite values, a missing or infinite value read as the mean. The table gets
-  principal components of its own, `table__pc0` onwards, which compete in
-  the same ranking as the embeddings' and keep at least one column if
-  there is room. A list of `weights` takes one more entry, last, for the
-  table. A column of the table that is not numeric, such as a category,
-  joins the table through `categorical_encoder`, by default a one-hot
-  encoder fitted per column that groups the categories of less than 1% of
-  the rows, and unseen ones, as one; its `k > 1` columns are each scaled by
-  `1 / sqrt(k - 1)` after standardizing, so that it counts as one column.
-  Sources with no more than `n_columns` columns between them, or
-  `n_columns=None`, still pass unchanged, a category included, for the
-  model to read as one. A table with no column that varies takes no
-  column of the budget, and a column of items named `"table"` is refused
-  beside a reduced table, whose names it would take. This changes the
-  Tabularizer's output for both reducers. `explain` with `exact=True`
-  refits a Tabularizer that a coalition leaves with no column of items as
-  it would fit one with items: the table is reduced to `n_columns`, not
-  passed on whole.
-- `plot_importance` draws its text in matplotlib's sans-serif font at its
-  default sizes, whether or not `plotting.use_style()` set the serif paper
-  fonts, so its figures look the same either way.
-- `groups` that name a source column at the output of an adaptive reducer,
-  whose columns mix every source, raise an error that says no column there
-  belongs to one source, and to group at the input or the encodings.
-- `exact=` on `lazy.interp.explain`, for `"shapley"` and `"loco"`, and
-  `Explanation.exact`, which records it and which the caption of
-  `plot_importance` states. `exact=False`, the new default on a
-  `LazyPipeline` at the input, keeps the fitted steps and refits only the
-  model at the end on their output, once per coalition: an absent
-  feature's columns there are dropped, and a column that an adaptive
-  reducer (`reducer="mlp"` or a module) reads goes in as missing, as
-  missing items or a tabular column of `NaN`, so no reducer trains. The
-  pipeline must then be fitted on `X_context`. This default holds where
-  every step keeps each output column on one source column: a `Tabularizer`
-  whose `remainder` is not a transformer (`Tabularizer.keeps_sources`),
-  scikit-learn's scalers and `OrdinalEncoder`, and any step with a
-  `keeps_sources` attribute that is true. `exact=True` refits the whole
-  pipeline per coalition, the previous behaviour, and stays the default
-  behind any other step, on a pipeline that is not fitted, and the only
-  mode at a later stage, on a model with no steps and behind an ensemble of
-  pipelines with steps. `Tabularizer.mixes_columns` says whether its
-  reduced columns mix its input columns. This changes the default output
-  of Shapley values and leave one covariate out on such pipelines.
-- `lazy.interp.explain` scores every method, by default, on the fitted
-  model's grid: `grid_` of the model, or of a pipeline's last step.
-  `"permutation"` on a `LazyPipeline` no longer needs `y_grid`. A model
-  that is not fitted, which `exact=True` refits, still takes a grid over
-  the targets of the rows and of the context. This changes the default
-  output of Shapley values, leave one covariate out and the gradient
-  methods on a fitted model.
-- `lazy.interp.explain` makes each source column, a column of the raw
-  input, one feature at every stage, whatever its type. At an embedding's
-  stage, a column's embedding columns are one feature, named after the
-  column; at a `Tabularizer`'s output, so are the reduced columns of each
-  column, and a kept column is named after itself, not
-  `remainder__<column>`; after a step of scikit-learn's one-to-one kind,
-  such as a scaler, each column keeps its source's name, not `x0` onwards.
-  A gradient method sums an encoder's embedding into its column when the
-  gradient stops there. The columns of an adaptive reducer mix every input
-  column, the tabular ones included, so each stays a feature of its own. At an
-  ensemble's stage, a column of every member is one feature, no longer one
-  per member. `expand` gives the former features back, and `groups` now
-  names features, not a stage's columns. The values per column are
-  unchanged; the features and their number change at a stage other than
-  the input, and at the input for a gradient method whose gradient stops
-  at an encoder's embedding.
-- `explain` and `explain_context` refuse an `at` that is not a stage with a
-  `ValueError` that lists `interp.stages(model)`; it named a pipeline's
-  steps before. A removal method also takes a step of a pipeline at the
-  end of a pipeline, `<pipeline>__<step>`, as the gradient methods did.
-- `explain` on a pipeline with `lazy.image.Pretrained` attributes to the
-  pixels of each image, through the network, and no longer to the columns
-  of its embedding: its `feature_names`, `values` and `item_values` change.
-  A column whose images are stretched, behind augmentations, stays a barrier.
-- The image embeddings of `lazy.image.Pretrained` change, for every network.
-  Its preprocessing now runs in torch, in float64, with the settings of each
-  network's processor pinned in lazy: Pillow's resampling weights, the crop,
-  the scale and the normalization. Pillow, which transformers' processor
-  ran, rounded the resized image to 8 bits after each of its two passes,
-  and the stretch of an image that is not 8-bit rounded to 8 bits; lazy
-  rounds neither. On the golden items, on a CPU, an 8-bit RGB image's
-  embedding moved by at most 3e-3 (Zoobot) to 1.0e-1 (DINOv2-small with
-  registers), 0.1% to 2% of its length, and the stretched image of fluxes,
-  which is mostly near 0, by 1.0e-1 (Zoobot) to 1.2 (DINOv2-small with
-  registers), 3% to 30% of its length.
-- `lazy.metrics.density_scorer` computes only the score it returns, not
-  the whole table of `evaluate`. Its values are unchanged. On a stand-in
-  model with 20,000 rows and a grid of 500 bins, on a CPU, the CDE-loss
-  scorer took 1.1 to 1.3 s instead of 2.2 to 2.9 s, and the NLL scorer
-  0.9 s instead of 2.4 s; the CRPS scorer, whose own score is most of the
-  cost, did not change measurably. It now needs a lazy model or a
-  `LazyPipeline`, and raises `TypeError` for any other estimator, which it
-  scored before through that estimator's `evaluate`.
 - A row of a `HistogramDistribution` with no mass is a uniform density over
   its buckets, as `Grid.normalize` makes a row with no mass: each bucket's
   probability is its share of the total width. It was uniform in
@@ -597,16 +553,13 @@ change the API.
   `predict_quantiles`, `predict_interval`, `predict_pit` and
   `predict_distribution` raise `ValueError` for an `X` with no rows, before
   they run the model, as `fit`, `score` and `evaluate` do. They warned with a
-  `FutureWarning` and returned empty results in 0.6. A `LazyPipeline`
-  refuses it before any of its steps runs.
+  `FutureWarning` and returned empty results in 0.6.
 - LimiX-2 without `triton` on a CUDA device raises a `ValueError`, as the
   other backends do for a device they cannot use, not a `RuntimeError`. The
   check runs when the device is resolved, at fit and at unpickling, before
   any weights load. Under `device="auto"`, it moves the model to the CPU
   with a `PerformanceWarning`, as it does for them. A model pickled with
   an explicit CUDA device no longer loads on a machine without `triton`.
-- The embedding cache of `lazy.encoders` reads a cached embedding about 6
-  times faster and writes one about twice as fast. Its files are unchanged.
 - `LazyEnsembleModel` pools a member whose histogram lies on the pooling grid,
   such as a nested `LazyEnsembleModel` with the same `pool_bins`, from that
   histogram's own masses, without the cumulative sums of its CDF. Its pooled
@@ -626,12 +579,9 @@ change the API.
 - `lazy.models.registry.register` refuses a backend whose constructor has a
   parameter without a default, since `cls()` could not build it. The five
   backends that ship are unaffected.
-- `LazyPipeline.fit` with a step that trains through the model, such as a
-  `Tabularizer` with an adaptive reducer, checks `y` before any training,
-  encodes each item of the context once, not twice, and, unless it is given
-  fit parameters, fits the model once, after the training, not also before
-  it. Outputs are unchanged, bit for bit; such a fit takes about 0.7 of
-  the time it took before.
+- The weights of `MixtureDistribution` and `QuantileDistribution.average`
+  share the check of `LazyEnsembleModel`'s `weights`, so input that is not
+  numeric raises `ValueError` there, not `TypeError`.
 - `array-api-compat` 1.14 or later is a new dependency. The densities on a
   grid, the means and the grid metrics run one implementation for numpy
   arrays and torch tensors, so that a gradient can pass through them. Their
@@ -639,8 +589,7 @@ change the API.
 - The "Feature importance" tutorial uses `lazy.interp`: permutation
   importance, Shapley values by refit, integrated gradients and the context
   rows behind a prediction, for the CRPS, the NLL and the mean, which it asks
-  for with `metric`. It no longer
-  needs the `shap` package.
+  for with `metric`. It no longer needs the `shap` package.
 
 ### Deprecated
 
@@ -648,9 +597,9 @@ change the API.
   when its argument is left out. The warning names the argument and how to
   keep today's behaviour. Passing the argument gives no warning.
   - The point estimate changes from `"mode"` to `"median"`. This covers
-    `predict(method=)` of every model and of `LazyPipeline`,
-    `evaluate(method=)`, `metrics.summarize(point=)` and
-    `metrics.evaluate_grid_pdfs(point=)`. Pass `method="mode"` (or
+    `predict(method=)` of every model, `evaluate(method=)`,
+    `metrics.summarize(point=)`, `metrics.evaluate_grid_pdfs(point=)` and
+    `lazy.plotting.diagnostic_panel(point=)`. Pass `method="mode"` (or
     `point="mode"`) to keep the mode. scikit-learn's own tools, such as
     `cross_val_predict`, call `predict(X)` and cannot pass `method`.
   - `Grid(...)`, `Grid.linear` and `Grid.from_edges` change their default
@@ -683,59 +632,13 @@ change the API.
 
 ### Fixed
 
-- `explain` with `exact=False` on a pipeline whose model has
-  `random_state=None` refused the model's own context, since each refit of
-  the model drew a seed of its own. Each refit now takes the fitted model's
-  seed, and the error suggests `exact=True`.
-- `explain` with `exact=False` no longer hands the model only constant
-  columns. A column that varies over the context, but that a coalition's
-  absent features leave constant, such as a reduced component of the table
-  with no tabular column present, is left out of that coalition's fit.
-  TabPFN failed on such a coalition, and other models' attributions on a
-  pipeline whose `Tabularizer` reduces its table can change.
-- Shapley values and `"loco"` on a pipeline with a `Tabularizer`: a
-  coalition without a column of items refitted a Tabularizer that named
-  the missing column, and failed. It now refits the Tabularizer without
-  it, and with no column of items, passes the other columns on as its
-  `remainder` leaves them, or a column of noise if none is left.
-- The gradient methods of `lazy.interp.explain` on TabPFN v3.5 (`"v3.5"`
-  and `"v3.5-fast"`). Its network ranks each cell among the context's
-  values, a step function of the query whose gradient is zero, so
-  integrated gradients missed 9% to 36% of the gain at any `n_steps`, and
-  more on tied data. The gradient methods now attribute a smoothed model,
-  whose ranks of the query values replace each step by a normal CDF; their
-  values, `full_values`, `base_values` and `sum_error` change, and
-  `sum_error` now falls with `n_steps`. The CDF's width is set by each
-  row's own path and narrows as `n_steps` grows, so this holds also behind
-  a step before the model, such as a pretrained encoder or a nonlinear
-  transform in a `LazyPipeline`: on the test fake of a text encoder,
-  `sum_error` is 2.1%, 1.2% and 0.54% of the largest gain at 128, 512 and
-  2,048 steps. `Explanation.smoothing_gap` reports how far the smoothed
-  model is from the model itself, and `explain` warns when one value fills
-  at least a tenth of a column's context rows, where the two differ most.
-  `explain_context`'s gradient still goes through the exact ranks, and
-  warns that it misses what they carry. `predict` and the golden densities
-  are unchanged.
-- `lazy.interp.explain` with `method="gradient"` or
-  `"integrated_gradients"` works on a `Tabularizer` whose table holds only
-  item columns. Before, it raised `ValueError` from a reshape of the empty
-  remainder.
-- `predict_quantiles`, on a model and on a `LazyPipeline`, checks
-  `quantiles` before it runs anything, and its `ValueError` names
-  `quantiles`. Before, the check ran after the first chunk's forward pass and
-  named `levels`. The same check, now shared by `Distribution.ppf` and
-  `metrics.pinball_loss`, refuses `NaN`. `LazyPipeline.predict_interval`
-  likewise checks `coverage` before any step runs.
+- `predict_quantiles` checks `quantiles` before it runs anything, and its
+  `ValueError` names `quantiles`. Before, the check ran after the first
+  chunk's forward pass and named `levels`. The same check, now shared by
+  `Distribution.ppf` and `metrics.pinball_loss`, refuses `NaN`.
 - A `Grid` that is copied, cloned or unpickled keeps its edges read-only, as
   a `Grid` that the constructor builds does. Pickles hold the same data as
   before, and pickles of earlier releases load read-only.
-- `Tabularizer` reduces an embedding with LAPACK's `gesvd` driver when
-  `gesdd`, the default, fails to converge, as it did on one embedding on
-  aarch64. Where `gesdd` converges, the result does not change.
-- Under scikit-learn's metadata routing, `LazyPipeline` states that its
-  methods that predict take no metadata. A search or `cross_validate` given
-  metadata for a transformer now routes it to `fit` alone, and scores the
-  pipeline; before, every score was NaN.
 - A model pickled before a backend parameter existed takes its default when
   loaded, so `get_params` and `clone` work on it.
 - A negative `random_state` works with `bag_size`, where numpy refused it.

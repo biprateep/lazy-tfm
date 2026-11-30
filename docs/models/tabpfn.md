@@ -76,7 +76,11 @@ shuffles the columns and soft-clips outliers. Inside the network, missing and
 infinite values get indicator features and are imputed with the context mean,
 and every feature is z-scored on the context and clipped at 100 standard
 deviations. TabPFN-3.5 also adds each value's empirical rank within the
-context as an extra input. LAZY keeps all of these.
+context as an extra input. LAZY keeps all of these. A rank is a step function
+of the value, so the gradient methods of {mod}`lazy.interp` attribute a
+smoothed model, and `Explanation.smoothing_gap` reports how far it is from
+TabPFN's own
+([Models that rank their inputs](../guide/interpretability.md#models-that-rank-their-inputs)).
 
 ## Where LAZY differs
 

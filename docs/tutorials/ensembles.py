@@ -256,6 +256,13 @@ plt.show()
 # and `set_params` as `<member>__<parameter>`, so `clone` and scikit-learn's
 # search objects can tune them, e.g., `GridSearchCV(pool,
 # {"tabfm__n_estimators": [4, 8]})`.
+#
+# The weights are equal by default. `weights=` gives one finite, non-negative
+# weight per member, in the order of the members, which `fit` divides by
+# their sum: `lazy.LazyEnsembleModel(MEMBERS, weights=[2, 1, 1])` gives TabPFN
+# half of the pool. The geometric pool raises each member's density to its
+# weight, the linear pool mixes them with these weights, and the quantile pool
+# takes the weighted average of their quantile functions.
 
 # %%
 print(pool.name_)
