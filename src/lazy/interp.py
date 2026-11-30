@@ -559,10 +559,10 @@ class Explanation:
             patch_names, patch_of, grids[source] = (
                 _granularity.element_features(source, held.shape[2:], sizes)
             )
-            sums = _granularity.patch_sums(
-                held.reshape(-1, *held.shape[2:]), patch_of, len(patch_names)
+            sums = _granularity.summed(
+                held.reshape(*held.shape[:2], -1), patch_of, len(patch_names)
             )
-            blocks[source] = (patch_names, sums.reshape(*held.shape[:2], -1))
+            blocks[source] = (patch_names, sums)
         levels = self.levels or ("column",) * len(sources)
         names, kept_levels, kept_sources, parts = [], [], [], []
         kept: list[int] = []
@@ -1744,19 +1744,7 @@ def _explain(
                 distribution_of, y, grid, run.attributed
             )
             if method == "loco":
-                coalitions = np.vstack(
-                    [
-                        np.ones(n_features, dtype=bool),
-                        ~np.eye(n_features, dtype=bool),
-                    ]
-                )
-                table = value_function(coalitions)
-                return (
-                    np.moveaxis(table[0] - table[1:], 0, -1),
-                    table[0],
-                    None,
-                    None,
-                )
+                return *_loco(value_function, n_features), None, None
             if run.n_permutations is None and n_features <= EXACT_MAX_FEATURES:
                 return *_exact_shapley(value_function, n_features), None
             n_permutations = _count(
@@ -2153,9 +2141,11 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     It costs one fit of the model, or of the model at the end of the
     pipeline with ``exact=False``, and one prediction of the row per step:
     at most ``max_features + 2`` steps, or the number of features plus
-    one. Without ``explanation``, a ranking costs ``explain(method="loco")``
-    besides: one fit per feature, plus one, each predicting every row of
-    ``X`` for ``order="population"``, and the row alone for ``"row"``.
+    one. Without ``explanation``, a ranking costs the fits of
+    ``explain(method="loco")`` besides: one per feature, plus one, each
+    predicting every row of ``X``, for ``order="population"``; one per
+    feature, each predicting the row alone, for ``"row"``, whose whole
+    coalition is the last step's.
 
     Args:
         model: A model; fitted on ``X_context`` and ``y_context`` when
@@ -2232,24 +2222,43 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         "buildup",
         rows,
     )
+    # The last step and a ranking of the row's own share the whole
+    # coalition's fit.
+    whole: list[Any] = []
+
+    def of_row(coalition: npt.NDArray[np.bool_]) -> Any:
+        """The row's distribution, for one coalition."""
+        if not coalition.all():
+            return distribution_of(coalition)
+        if not whole:
+            whole.append(distribution_of(coalition))
+        return whole[0]
+
     order_by = order if isinstance(order, str) and order in _RANKINGS else None
     # The row's own ranking needs only the row explained.
     one_row = order_by == "row" and explanation is None
     if order_by is not None and explanation is None:
-        explanation = explain(
-            model,
-            _row_of(X, int(row)) if one_row else X,
-            y[rows] if one_row else y,
-            X_context,
-            y_context,
-            metric=metric,
-            method="loco",
-            groups=groups,
-            expand=expand,
-            y_grid=grid,
-            at=prepared.at,
-            exact=prepared.exact,
-            random_state=random_state,
+        # The ranking of explain(method="loco") with the same features.
+        _warn_of_fits("loco", len(names), None)
+        ranked_of = (
+            of_row
+            if one_row
+            else _removal(
+                prepared,
+                *context,
+                groups,
+                np.random.default_rng(random_state),
+                "buildup",
+            )[-1]
+        )
+        values, full = _loco(
+            _value_function(
+                ranked_of, y[rows] if one_row else y, grid, attributed
+            ),
+            len(names),
+        )
+        explanation = Explanation(
+            "loco", attributed, names, values, full, None, prepared.at
         )
     order = _buildup_order(
         order,
@@ -2267,7 +2276,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     densities, scores = [], []
     for features in added:
         present[[names.index(name) for name in features]] = True
-        distribution = distribution_of(present)
+        distribution = of_row(present)
         densities.append(distribution.on_grid(grid)[0])
         scores.append(
             np.stack(
@@ -2360,22 +2369,6 @@ def _buildup_order(
     )
     ranking = np.argsort(-size, kind="stable")
     return tuple(names[index] for index in ranking)
-
-
-def _row_of(X: Any, row: int) -> Any:  # noqa: GS030 - scikit-learn's X.
-    """Row ``row`` of a table, as a table of one row of the same type.
-
-    Args:
-        X: A table, as :func:`explain` takes it.
-        row: A position in it.
-
-    Returns:
-        The row, as a ``DataFrame`` for a ``DataFrame``, else an array of
-        shape (1, ...).
-    """
-    if isinstance(X, pd.DataFrame):
-        return X.iloc[[row]]
-    return np.asarray(X)[[row]]
 
 
 def stages(model: Any) -> tuple[str, ...]:
@@ -3737,6 +3730,28 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
     return values, full
 
 
+def _loco(
+    value_function: _ValueFunction, n_features: int
+) -> tuple[_typing.FloatArray, _typing.FloatArray]:
+    """Each feature's leave-one-covariate-out loss, from ``p + 1`` coalitions.
+
+    Args:
+        value_function: From coalitions, shape (m, p), to values, shape
+            (m, n_metrics, n_rows).
+        n_features: The number of features, p.
+
+    Returns:
+        A tuple (values, full): each feature's loss when left out, shape
+        (n_metrics, n_rows, p); and the value of the full coalition,
+        shape (n_metrics, n_rows).
+    """
+    coalitions = np.vstack(
+        [np.ones(n_features, dtype=bool), ~np.eye(n_features, dtype=bool)]
+    )
+    table = value_function(coalitions)
+    return np.moveaxis(table[0] - table[1:], 0, -1), table[0]
+
+
 def _exact_shapley(
     value_function: _ValueFunction, n_features: int
 ) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
@@ -3985,16 +4000,19 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     # Each step's weight in the values and, for an even n_steps, in half
     # the gap between the sums of the odd and of the even steps, each a
     # Riemann sum of half the steps on the same points.
+    halved = method == "integrated_gradients" and n_steps % 2 == 0
     weights = np.ones((1, n_steps))
-    if method == "integrated_gradients" and n_steps % 2 == 0:
+    if halved:
         signs = np.where(np.arange(1, n_steps + 1) % 2, 1.0, -1.0)
         weights = np.vstack([weights, signs])
     gradients = [
-        np.zeros(
-            (len(weights), n_metrics, *delta.shape[: delta.ndim - len(axes)])
-        )
+        np.zeros((n_metrics, *delta.shape[: delta.ndim - len(axes)]))
         for delta, axes in zip(deltas, element_axes, strict=True)
     ]
+    keys = list(described)
+    # Half the gap, summed into the columns batch by batch, so that no
+    # second gradient of every element is kept.
+    gap = np.zeros((n_metrics, len(y), len(keys)) if halved else 0)
     full = np.empty((n_metrics, len(y)))
     base = np.empty_like(full)
     distribution = model.predict_distribution(_table(X, named))
@@ -4028,6 +4046,11 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                     n_points * count, *delta.shape[1:]
                 )
                 points.append(torch.from_numpy(line).requires_grad_())
+            # A missing element, NaN on the line, gets 0.
+            filled = [np.nan_to_num(delta[rows]) for delta in deltas]
+            gap_parts = (
+                [np.zeros_like(h[:, rows]) for h in gradients] if halved else []
+            )
             density = path.density(path.table(points), context)
             values = _distribution_metrics(
                 density, np.tile(y[rows], n_points), grid, attributed
@@ -4054,57 +4077,65 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                     retain_graph=index < n_metrics - 1,
                     allow_unused=True,
                 )
-                for gradient, delta, held, axes in zip(
-                    found, deltas, gradients, element_axes, strict=True
+                for position, (gradient, offset, held, axes) in enumerate(
+                    zip(found, filled, gradients, element_axes, strict=True)
                 ):
                     if gradient is not None:
                         along = gradient.numpy().reshape(
-                            n_points, count, *delta.shape[1:]
+                            n_points, *offset.shape
                         )[n_baseline:]
-                        # A missing element, NaN on the line, gets 0.
-                        summed = np.tensordot(
-                            weights, along, axes=1
-                        ) * np.nan_to_num(delta[rows])
-                        held[:, index, rows] = (
-                            summed.sum(axis=tuple(a + 1 for a in axes))
-                            if axes
-                            else summed
-                        )
+                        summed = np.tensordot(weights, along, axes=1) * offset
+                        if axes:
+                            summed = summed.sum(axis=tuple(a + 1 for a in axes))
+                        held[index, rows] = summed[0]
+                        if halved:
+                            gap_parts[position][index] = summed[1]
+            if halved:
+                gap[:, rows] = _by_column(
+                    path.leaves,
+                    layouts,
+                    keys,
+                    [part / n_steps for part in gap_parts],
+                )
     for held in gradients:
         held /= n_steps
-    by_column, item_values = _by_feature(
-        path.leaves, layouts, list(described), [one[0] for one in gradients]
-    )
-    gap = None
-    if len(weights) > 1:
-        gap = _by_feature(
-            path.leaves, layouts, list(described), [one[1] for one in gradients]
-        )[0]
+    by_column = _by_column(path.leaves, layouts, keys, gradients)
+    item_values: dict[str, _typing.FloatArray] = {}
+    for leaf, held in zip(path.leaves, gradients, strict=True):
+        if not leaf.per_column:
+            name = leaf.names[0]
+            item_values[name] = (
+                item_values[name] + held if name in item_values else held
+            )
 
-    def halves(hot: npt.NDArray[np.bool_]) -> _typing.FloatArray | None:
+    def halves(
+        values: _typing.FloatArray, index: _typing.IntArray, n: int
+    ) -> _typing.FloatArray | None:
         """The two half-step sums of some features, as draws.
 
         Args:
-            hot: Whether each column is in each feature, shape
-                (n_columns, n_features).
+            values: The features' attributions, shape
+                (n_metrics, n_rows, n).
+            index: The feature of each column, shape (n_columns,).
+            n: The number of features.
 
         Returns:
             The sums of the odd and of the even steps, shape
-            (n_metrics, n_rows, n_features, 2); ``None`` for no gap.
+            (n_metrics, n_rows, n, 2); ``None`` for no gap.
         """
-        if gap is None:
+        if not halved:
             return None
-        values, half = by_column @ hot, gap @ hot
+        half = _granularity.summed(gap, index, n)
         return np.stack([values + half, values - half], axis=-1)
 
     # A feature's attribution is the sum of its columns', by completeness;
     # so is a source column's, at the column level.
-    one_hot = feature_of[:, None] == np.arange(len(names))
+    by_feature = _granularity.summed(by_column, feature_of, len(names))
     explanation = Explanation(
         method,
         attributed,
         names,
-        by_column @ one_hot,
+        by_feature,
         full,
         base if method == "integrated_gradients" else None,
         path.stage,
@@ -4113,20 +4144,20 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         None if exact is None else full - exact,
         levels,
         sources=sources,
-        draws=halves(one_hot),
+        draws=halves(by_feature, feature_of, len(names)),
         element_grids=_grids(described.values()),
     )
     if column_features is None or column_features[0] == names:
         return explanation
     column_names, column_levels, column_of, column_sources = column_features
-    column_hot = column_of[:, None] == np.arange(len(column_names))
+    column_values = _granularity.summed(by_column, column_of, len(column_names))
     column_level = dataclasses.replace(
         explanation,
         feature_names=column_names,
-        values=by_column @ column_hot,
+        values=column_values,
         levels=column_levels,
         sources=column_sources,
-        draws=halves(column_hot),
+        draws=halves(column_values, column_of, len(column_names)),
         element_grids=None,
     )
     return dataclasses.replace(explanation, columns=column_level)
@@ -4372,12 +4403,12 @@ def _layout(
     return names, described, element_of
 
 
-def _by_feature(
+def _by_column(
     leaves: Sequence[_steps.Leaf],
     layouts: Sequence[_Layout],
     keys: Sequence[str],
     values: Sequence[_typing.FloatArray],
-) -> tuple[_typing.FloatArray, dict[str, _typing.FloatArray]]:
+) -> _typing.FloatArray:
     """Each leaf's attributions, summed into its columns (:func:`_layout`).
 
     Leaves whose columns share a key, as the members of an ensemble do,
@@ -4391,13 +4422,10 @@ def _by_feature(
             with the leaf's trailing shape, an element's axes summed.
 
     Returns:
-        A tuple (values, item_values): the columns' attributions, shape
-        (n_metrics, n_rows, n_columns); and the attributions of each
-        column of items, by name, with the items' shape.
+        The columns' attributions, shape (n_metrics, n_rows, n_columns).
     """
     index = {key: position for position, key in enumerate(keys)}
     columns = np.zeros((*values[0].shape[:2], len(keys)))
-    item_values: dict[str, _typing.FloatArray] = {}
     for leaf, (names, _, element_of), held in zip(
         leaves, layouts, values, strict=True
     ):
@@ -4408,15 +4436,13 @@ def _by_feature(
             parts = (
                 flat.sum(axis=-1, keepdims=True)
                 if element_of is None
-                else flat @ (element_of[:, None] == np.arange(len(names)))
+                else _granularity.summed(flat, element_of, len(names))
             )
-            name = leaf.names[0]
-            item_values[name] = (
-                item_values[name] + held if name in item_values else held
-            )
+        # One by one: a fancy-indexed add would keep one of two columns
+        # with the same name.
         for k, key in enumerate(names):
             columns[..., index[key]] += parts[..., k]
-    return columns, item_values
+    return columns
 
 
 def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.

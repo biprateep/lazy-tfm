@@ -67,8 +67,8 @@ __all__ = [
     "inside_tabularizer",
     "item_shape",
     "mixed_sources",
-    "patch_sums",
     "structure",
+    "summed",
 ]
 
 EXPANSIONS: tuple[str, ...] = ("column", "elements", "embedding", "components")
@@ -85,6 +85,9 @@ _REDUCED = ("components", "mixed")
 
 # How the errors name the input stage.
 _AT_INPUT = "at the input"
+
+# The most indices that summed() builds at once: 8 MiB of them.
+_SUM_BLOCK = 1 << 20
 
 # Parameters that change how an estimator runs, not what it computes, or
 # that seed copies of one pipeline apart; structure() leaves them out.
@@ -796,29 +799,40 @@ def element_features(
     return names, patch_of, grid
 
 
-def patch_sums(
-    values: _typing.FloatArray,
-    patch_of: _typing.IntArray,
-    n_patches: int,
+def summed(
+    values: _typing.FloatArray, index: _typing.IntArray, n: int
 ) -> _typing.FloatArray:
-    """Attributions to items' elements, summed into patches.
+    """Sums the last axis of an array into bins, such as elements into patches.
+
+    Each row's sums run over its positions in order, and a block of rows at
+    a time bounds the extra memory to that of about ``_SUM_BLOCK`` indices.
 
     Args:
-        values: The attributions to each item's elements, shape
-            (n_items, ...), the trailing axes the items' shape.
-        patch_of: Each element's patch, in C order, shape (prod(shape),),
-            as :func:`element_features` gives it.
-        n_patches: The number of patches.
+        values: The array, shape (..., m).
+        index: The bin of each position of the last axis, shape (m,), each
+            in ``range(n)``.
+        n: The number of bins.
 
     Returns:
-        Each item's sum over each patch, shape (n_items, n_patches).
+        The sums, shape (..., n): ``values`` itself, not a copy, when each
+        bin holds one position, its own; callers only read it.
     """
-    n_items = len(values)
-    index = (np.arange(n_items)[:, None] * n_patches + patch_of.ravel()).ravel()
-    sums = np.bincount(
-        index, weights=values.ravel(), minlength=n_items * n_patches
-    )
-    return sums.reshape(n_items, n_patches)
+    m = len(index)
+    if m == n and (index == np.arange(n)).all():
+        return values
+    if not m:
+        return np.zeros((*values.shape[:-1], n))
+    flat = values.reshape(-1, m)
+    sums = np.empty((len(flat), n))
+    block = max(1, _SUM_BLOCK // m)
+    offsets = np.arange(block)[:, None] * n
+    for start in range(0, len(flat), block):
+        rows = flat[start : start + block]
+        bins = (offsets[: len(rows)] + index).ravel()
+        sums[start : start + len(rows)] = np.bincount(
+            bins, weights=rows.ravel(), minlength=len(rows) * n
+        ).reshape(len(rows), n)
+    return sums.reshape(*values.shape[:-1], n)
 
 
 class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
