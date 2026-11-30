@@ -51,6 +51,7 @@ from scipy import stats
 
 from lazy import _granularity
 from lazy import interp
+from lazy.plotting import _figures
 from lazy.plotting import _interp_style
 from lazy.plotting import style
 
@@ -63,38 +64,9 @@ __all__ = [
     "plot_importance",
 ]
 
-_METHOD_LABELS = {
-    "shapley": "Shapley values",
-    "loco": "Leave one covariate out",
-    "permutation": "Permutation importance",
-    "gradient": "Gradient times input",
-    "integrated_gradients": "Integrated gradients",
-    "loo": "Leave one out",
-}
-# What a context row's influence on explained rows is, by method, with
-# whose score it is to fill in.
-_INFLUENCE = {
-    "loo": "{} metric with the whole context minus that without the row",
-    "gradient": (
-        "the gradient of {} metric in the context row's features times"
-        " their offsets from the baseline"
-    ),
-}
 
-# The words for a positive and a negative attribution, by whether the
-# metric has a direction: a score that a row helps or hurts, else a value
-# that it raises or lowers.
-_MOVES = {True: ("helps", "hurts"), False: ("raises", "lowers")}
-
-# The ratio of the largest feature's reach to the next above which "auto"
-# draws a panel on a symmetric log scale: of the largest bar to the next, or
-# of the largest absolute attribution over the rows to the next.
-_DOMINANCE = 10.0
 _SCALES = ("auto", "linear", "symlog")
 _KINDS = ("bar", "violin", "beeswarm")
-# The thickness of a bar, as a fraction of a row: the rest is air between
-# the bars.
-_BAR_HEIGHT = 0.62
 # The half-height of a violin, and of a beeswarm's band, as a fraction of a
 # row.
 _HALF = 0.4
@@ -112,9 +84,6 @@ _DENSITY_POINTS = 128
 # The height of a row of the top panels, and of an expanded column's
 # ranked features, per feature, in inches, by kind.
 _FEATURE_HEIGHT = {"bar": 0.2, "violin": 0.3, "beeswarm": 0.3}
-# The least space between the ticks of a symlog axis, in inches, so that
-# labels such as "-10^-2" and "0" do not overlap.
-_TICK_GAP = 0.55
 # The noun of each kind's marks, for a caption.
 _MARKS = {"bar": "Bars", "violin": "Violins", "beeswarm": "Dots"}
 # The height of a row of an expanded column's features, in inches.
@@ -122,6 +91,8 @@ _ROW_HEIGHT = 1.7
 # The bounds, in inches, of the height of a row of image heat maps, which
 # otherwise follows the image's aspect ratio.
 _IMAGE_HEIGHT = (1.7, 3.6)
+# The words for a level that is not its own name.
+_LEVEL_WORDS = {"mixed": "mixed reduced column"}
 # The levels of features drawn in their native form, and what a row of each
 # is "by".
 _UNITS = {
@@ -352,7 +323,7 @@ def plot_importance(
     if highlight is not None:
         if example is not None:
             raise ValueError("pass example or highlight, not both")
-        _check_row("highlight", highlight, explanation.values.shape[1])
+        _figures.check_row("highlight", highlight, explanation.values.shape[1])
     if example is not None:
         if kind != "bar":
             raise ValueError(
@@ -364,12 +335,12 @@ def plot_importance(
         explanation = _one_row(explanation, example)
     if ax is not None and fig is not None:
         raise ValueError("pass ax or fig, not both")
-    _check_most("max_features", max_features)
+    _figures.check_most("max_features", max_features)
     if isinstance(max_expanded, Mapping):
         for name, most in max_expanded.items():
-            _check_most(f"max_expanded[{name!r}]", most)
+            _figures.check_most(f"max_expanded[{name!r}]", most)
     else:
-        _check_most("max_expanded", max_expanded)
+        _figures.check_most("max_expanded", max_expanded)
     top = explanation if explanation.columns is None else explanation.columns
     _check_order(order, top.feature_names)
     shades = None if X is None else _shades(X, top)
@@ -461,9 +432,11 @@ def plot_importance(
             for r, (source, _) in enumerate(opened)
         }
         stage = frame.attrs["stage"] or "the input"
-        label = _METHOD_LABELS.get(frame.attrs["method"], frame.attrs["method"])
+        label = _figures.METHOD_LABELS.get(
+            frame.attrs["method"], frame.attrs["method"]
+        )
         levels = [*frame.attrs["levels"], *(level for _, level in opened)]
-        _suptitle(
+        _figures.suptitle(
             figure,
             f"{label} at {stage}{_level(levels)}",
             explanation.n_members,
@@ -554,7 +527,7 @@ def _one_row(explanation: interp.Explanation, row: int) -> interp.Explanation:
     Raises:
         ValueError: If ``row`` is not an explained row.
     """
-    _check_row("example", row, explanation.values.shape[1])
+    _figures.check_row("example", row, explanation.values.shape[1])
     keep = slice(row, row + 1)
 
     def cut(array: typing.Any) -> typing.Any:
@@ -662,47 +635,17 @@ def _patches(
     for source, held in (explanation.item_values or {}).items():
         if held.ndim < 4:
             continue
-        n_rows = held.shape[1]
         patch_names, patch_of = _granularity.element_features(
             source, held.shape[2:], sizes
         )
-        n_patches = len(patch_names)
-        index = (np.arange(n_rows)[:, None] * n_patches + patch_of).ravel()
         columns = {}
         for one in chosen:
-            flat = held[names.index(one.name)].reshape(n_rows, -1)
-            sums = np.bincount(
-                index, weights=flat.ravel(), minlength=n_rows * n_patches
-            ).reshape(n_rows, n_patches)
+            sums = _figures.patch_sums(
+                held[names.index(one.name)], patch_of, len(patch_names)
+            )
             columns[one.name] = (sums if signed else np.abs(sums)).mean(axis=0)
         found[source] = pd.DataFrame(columns, index=patch_names)
     return found
-
-
-def _sources(explanation: interp.Explanation) -> tuple[str, ...]:
-    """Each feature's source column.
-
-    Args:
-        explanation: The attributions.
-
-    Returns:
-        Its ``sources``, or, for an explanation made by hand without them,
-        each feature as its own source; :func:`_opened` then opens none.
-    """
-    return explanation.sources or explanation.feature_names
-
-
-def _levels(explanation: interp.Explanation) -> tuple[str, ...]:
-    """Each feature's level.
-
-    Args:
-        explanation: The attributions.
-
-    Returns:
-        Its ``levels``, or ``"embedding"`` for each feature of an
-        explanation made by hand without them.
-    """
-    return explanation.levels or ("embedding",) * len(explanation.feature_names)
 
 
 def _opened(
@@ -726,8 +669,8 @@ def _opened(
     found: dict[str, str] = {}
     for name, source, level in zip(
         explanation.feature_names,
-        _sources(explanation),
-        _levels(explanation),
+        _figures.sources(explanation),
+        _figures.levels(explanation),
         strict=True,
     ):
         if name not in top.feature_names:
@@ -774,7 +717,7 @@ def _draw_rows(
         A tuple (shapes, cropped): what each row draws, ``"image"``,
         ``"series"``, ``"embedding"`` or ``"component"``, from the top;
         and whether a heat map has a border of no attribution, as
-        :func:`_heat` returns it.
+        :func:`_figures.heat` returns it.
 
     Raises:
         ValueError: If ``example`` is not a row of ``items``, or its item
@@ -783,7 +726,7 @@ def _draw_rows(
     if not opened:
         return [], False
     frame = explanation.importance([one.name for one in chosen], signed=signed)
-    sources = np.array(_sources(explanation))
+    sources = np.array(_figures.sources(explanation))
     shapes = []
     cropped = False
     for source, level in opened:
@@ -817,8 +760,10 @@ def _draw_rows(
                         )
                     # By position, as the explained rows are numbered.
                     item = np.asarray(list(items[source])[example])
-                bounds = [_bounds(name, source) for name in names]
-                cropped |= _heat(axis, bounds, values, source, signed, item)
+                bounds = [_figures.bounds(name, source) for name in names]
+                cropped |= _figures.heat(
+                    axis, bounds, values, source, signed, item
+                )
             elif shape == "series":
                 own = None
                 if highlight is not None:
@@ -867,170 +812,9 @@ def _shape(level: str, names: Sequence[str], source: str) -> str:
         ``"component"`` otherwise, by ``level``.
     """
     if level in ("element", "patch"):
-        n_axes = len(_bounds(names[0], source))
+        n_axes = len(_figures.bounds(names[0], source))
         return "image" if n_axes >= 2 else "series"
     return "embedding" if level == "embedding" else "component"
-
-
-def _bounds(name: str, source: str) -> list[tuple[int, int]]:
-    """The bounds of an element's, or a patch's, index along each axis.
-
-    Args:
-        name: Its name, ``<source>[i, j, k]`` or ``<source>[0:16, 16:32]``.
-        source: Its source column.
-
-    Returns:
-        One (start, stop) per axis that the name gives.
-    """
-    bounds = []
-    for part in name[len(source) + 1 : -1].split(", "):
-        start, _, stop = part.partition(":")
-        bounds.append((int(start), int(stop) if stop else int(start) + 1))
-    return bounds
-
-
-def _heat(
-    ax: mpl_axes.Axes,
-    bounds: Sequence[Sequence[tuple[int, int]]],
-    values: npt.NDArray[np.float64],
-    source: str,
-    signed: bool,
-    item: npt.NDArray[typing.Any] | None,
-) -> bool:
-    """Draws the importances of an image's elements, or patches, as a map.
-
-    The axes after the first two are summed, such as an image's channels.
-    Over an item, drawn in grey, the map is on its pixels, translucent.
-
-    Args:
-        ax: The axes to draw into.
-        bounds: Each feature's bounds along each axis, as :func:`_bounds`
-            reads them from its name.
-        values: Their importances, shape (n_features,).
-        source: Their source column.
-        signed: Whether the importances are signed.
-        item: The item to draw under the map, or ``None``.
-
-    Returns:
-        Whether the map, not all zero, has a first or last row or column
-        of exactly zero: pixels that, as outside a pretrained encoder's
-        crop, never reach the network.
-
-    Raises:
-        ValueError: If ``item`` does not fit the pixels.
-    """
-    starts = [sorted({one[axis][0] for one in bounds}) for axis in (0, 1)]
-    grid = np.zeros([len(one) for one in starts])
-    pixels = np.zeros([max(one[axis][1] for one in bounds) for axis in (0, 1)])
-    for one, value in zip(bounds, values, strict=True):
-        (r0, r1), (c0, c1) = one[:2]
-        grid[starts[0].index(r0), starts[1].index(c0)] += value
-        pixels[r0:r1, c0:c1] += value
-    return _heat_map(ax, grid, pixels, source, signed, item)
-
-
-def _heat_map(
-    ax: mpl_axes.Axes,
-    grid: npt.NDArray[np.float64],
-    pixels: npt.NDArray[np.float64],
-    source: str,
-    signed: bool,
-    item: npt.NDArray[typing.Any] | None,
-) -> bool:
-    """Draws a map of an image's patches, with its colour bar under it.
-
-    Args:
-        ax: The axes to draw into.
-        grid: Each patch's value, on the grid of the patches, shape
-            (n_patch_rows, n_patch_columns).
-        pixels: Each pixel's patch's value, shape (height, width).
-        source: The source column, for an error.
-        signed: Whether the values are signed.
-        item: The item to draw in grey under ``pixels``, or ``None`` to
-            draw ``grid`` alone.
-
-    Returns:
-        Whether the map, not all zero, has a first or last row or column
-        of exactly zero, as :func:`_heat` returns it.
-
-    Raises:
-        ValueError: If ``item`` does not fit the pixels.
-    """
-    norm, cmap = _norm(grid, signed)
-    top = float(typing.cast(float, norm.vmax))
-    shown = grid
-    if item is not None:
-        if item.shape[:2] != pixels.shape:
-            raise ValueError(
-                f"the item of {source!r} must have {pixels.shape} pixels"
-                f" along its first two axes: {item.shape=}"
-            )
-        _grey_image(ax, item)
-        shown = pixels
-    image = ax.imshow(
-        shown,
-        cmap=cmap,
-        norm=norm,
-        alpha=0.55 if item is not None else 1.0,
-        interpolation="nearest",
-        aspect="equal",
-    )
-    ax.set_xticks([])
-    ax.set_yticks([])
-    for spine in ax.spines.values():
-        spine.set_visible(False)
-    # In axes coordinates, which an equal aspect fits to the image, so the
-    # bar is exactly as wide as the map.
-    bar = ax.figure.colorbar(
-        image,
-        cax=ax.inset_axes((0.0, -0.08, 1.0, 0.035)),
-        orientation="horizontal",
-    )
-    if bar.solids is not None:
-        bar.solids.set_alpha(1.0)
-    bar.set_ticks([-top, 0.0, top] if signed else [0.0, top])
-    bar.ax.xaxis.set_major_formatter(ticker.FormatStrFormatter("%.2g"))
-    _quiet_colorbar(bar, "x-small")
-    edges = (pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1])
-    return bool(pixels.any()) and any(not edge.any() for edge in edges)
-
-
-def _norm(
-    values: npt.NDArray[np.float64], signed: bool
-) -> tuple[colors.Normalize, colors.Colormap]:
-    """The norm and colour map of a panel's own colour scale.
-
-    Args:
-        values: The values the panel shades, of any shape.
-        signed: Whether they are signed.
-
-    Returns:
-        A norm centred at zero with a diverging map for signed values,
-        else one from zero with a sequential map, each to the largest
-        absolute value, 1 for none or all zero.
-    """
-    top = (float(np.abs(values).max()) if np.size(values) else 0.0) or 1.0
-    if signed:
-        return colors.CenteredNorm(0.0, top), _interp_style.DIVERGING
-    return colors.Normalize(0.0, top), _interp_style.SEQUENTIAL
-
-
-def _grey_image(ax: mpl_axes.Axes, item: npt.NDArray[typing.Any]) -> None:
-    """Draws an image in grey, its channels averaged, with no ticks or frame.
-
-    Args:
-        ax: The axes to draw into.
-        item: The image, shape (height, width, ...).
-    """
-    ax.imshow(
-        item.mean(axis=tuple(range(2, item.ndim))),
-        cmap="gray",
-        interpolation="nearest",
-    )
-    ax.set_xticks([])
-    ax.set_yticks([])
-    for spine in ax.spines.values():
-        spine.set_visible(False)
 
 
 def _series(
@@ -1052,7 +836,7 @@ def _series(
         own: The highlighted row's attributions, shape (n_features,),
             drawn as hollow bars; ``None`` for none.
     """
-    bounds = np.array([_bounds(name, source)[0] for name in names])
+    bounds = np.array([_figures.bounds(name, source)[0] for name in names])
     ax.bar(
         bounds[:, 0],
         values,
@@ -1072,7 +856,7 @@ def _series(
             linewidth=1.2,
             gid="highlight",
         )
-    _quiet_columns(ax, "position in the series")
+    _figures.quiet_columns(ax, "position in the series")
 
 
 def _ranked(
@@ -1123,7 +907,7 @@ def _ranked(
     )
     ax.axvline(0.0, color=_interp_style.BASELINE, lw=0.8, zorder=2.5)
     ax.set_yticks(positions, [f"{prefix} {k}" for k in top] if labelled else [])
-    _quiet_axes(ax)
+    _figures.quiet_axes(ax)
     ax.tick_params(axis="y", labelsize="small")
     ax.tick_params(axis="x", labelsize="small")
     ax.xaxis.set_major_locator(ticker.MaxNLocator(nbins=4))
@@ -1137,68 +921,6 @@ def _ranked(
     )
 
 
-def _quiet_columns(ax: mpl_axes.Axes, label: str) -> None:
-    """Makes a panel of vertical bars recede behind them, with a zero line.
-
-    Args:
-        ax: The axes of the panel.
-        label: The label of its horizontal axis.
-    """
-    ax.axhline(0.0, color=_interp_style.BASELINE, lw=0.8, zorder=2.5)
-    ax.grid(axis="y", color=_interp_style.GRID, linewidth=0.6)
-    ax.grid(axis="x", visible=False)
-    ax.set_axisbelow(True)
-    _quiet_frame(ax, label)
-
-
-def _quiet_frame(ax: mpl_axes.Axes, label: str) -> None:
-    """Thins a panel's left and bottom axes, hides the others, greys ticks.
-
-    Args:
-        ax: The axes of the panel.
-        label: The label of its horizontal axis.
-    """
-    for side in ("top", "right"):
-        ax.spines[side].set_visible(False)
-    for side in ("bottom", "left"):
-        ax.spines[side].set(color=_interp_style.BASELINE, linewidth=0.6)
-    ax.tick_params(
-        which="both",
-        top=False,
-        right=False,
-        length=2,
-        width=0.6,
-        color=_interp_style.BASELINE,
-        labelcolor=_interp_style.INK_SECONDARY,
-        labelsize="x-small",
-    )
-    ax.set_xlabel(label, color=_interp_style.INK_SECONDARY, fontsize="x-small")
-
-
-def _suptitle(
-    figure: mpl_figure.Figure | mpl_figure.SubFigure,
-    head: str,
-    n_members: int | None,
-    tail: str,
-) -> None:
-    """Titles an attribution figure: what, where, the ensemble, and how.
-
-    Args:
-        figure: The figure.
-        head: The method, the stage and the level.
-        n_members: The ensemble's number of members; ``None`` for none.
-        tail: What the figure shows.
-    """
-    pooled = "" if n_members is None else f" (ensemble of {n_members})"
-    figure.suptitle(
-        f"{head}{pooled}: {tail}",
-        color=_interp_style.INK,
-        x=0.0,
-        ha="left",
-        fontweight="bold",
-    )
-
-
 def _level(levels: Sequence[str]) -> str:
     """The granularity of an explanation's features, for a title.
 
@@ -1206,34 +928,54 @@ def _level(levels: Sequence[str]) -> str:
         levels: Each feature's level, as ``Explanation.levels`` gives it.
 
     Returns:
-        ``", by column"``, or ``", by column and patch"`` for several
-        levels, in the order they first appear; empty with no levels.
+        ``", by column"``; for several levels, in the order they first
+        appear, ``", by column and patch"`` or ``", by column, element and
+        patch"``. Empty with no levels.
     """
-    words = {"mixed": "mixed reduced column"}
-    distinct = list(dict.fromkeys(words.get(one, one) for one in levels))
-    if not distinct:
+    parts = [_LEVEL_WORDS.get(one, one) for one in dict.fromkeys(levels)]
+    if not parts:
         return ""
-    if len(distinct) == 1:
-        return f", by {distinct[0]}"
-    return f", by {', '.join(distinct[:-1])} and {distinct[-1]}"
+    if len(parts) == 1:
+        return f", by {parts[0]}"
+    return f", by {', '.join(parts[:-1])} and {parts[-1]}"
 
 
-def _check_most(name: str, most: typing.Any) -> None:
-    """Checks a most number of features to draw.
+def _level_detail(
+    levels: Sequence[str], sources: Sequence[str], names: Sequence[str]
+) -> str:
+    """The granularity of an explanation's features, for a caption.
 
     Args:
-        name: The argument, for the error.
-        most: Its value.
+        levels: Each feature's level, as ``Explanation.levels`` gives it.
+        sources: Each feature's source column.
+        names: Each feature's name.
 
-    Raises:
-        ValueError: If ``most`` is neither ``None`` nor a positive integer.
+    Returns:
+        As :func:`_level`, but a group of modalities is a ``"modality
+        group"`` and a native level names its columns, the parts joined by
+        "and", as in ``", by embedding dimension of poster and column"``.
     """
-    if most is not None and (
-        not isinstance(most, numbers.Integral)
-        or isinstance(most, bool)
-        or most < 1
-    ):
-        raise ValueError(f"{name} must be a positive integer: {most=}")
+    groups = {
+        name
+        for name, level in zip(names, levels, strict=True)
+        if level == "group"
+    }
+    words = dict(_LEVEL_WORDS)
+    if groups <= set(_interp_style.MODALITY_COLORS):
+        words["group"] = "modality group"
+    parts = []
+    for level in dict.fromkeys(levels):
+        if level not in _UNITS:
+            parts.append(words.get(level, level))
+            continue
+        opened = dict.fromkeys(
+            source
+            for source, one in zip(sources, levels, strict=True)
+            if one == level
+        )
+        parts.append(f"{_UNITS[level]} of {', '.join(opened)}")
+    # The parts can hold commas of their own.
+    return f", by {' and '.join(parts)}" if parts else ""
 
 
 def _check_order(order: Sequence[str] | None, features: Sequence[str]) -> None:
@@ -1341,7 +1083,9 @@ def _row_height(
         names = [
             name
             for name, one in zip(
-                explanation.feature_names, _sources(explanation), strict=True
+                explanation.feature_names,
+                _figures.sources(explanation),
+                strict=True,
             )
             if one == source
         ]
@@ -1351,7 +1095,7 @@ def _row_height(
         return 0.7 + _FEATURE_HEIGHT[kind] * n_drawn
     if shape != "image":
         return _ROW_HEIGHT
-    bounds = [_bounds(name, source) for name in names]
+    bounds = [_figures.bounds(name, source) for name in names]
     rows, columns = (max(one[axis][1] for one in bounds) for axis in (0, 1))
     low, high = _IMAGE_HEIGHT
     return float(np.clip(0.8 * panel * rows / columns, low, high))
@@ -1412,7 +1156,7 @@ def _bars(
         return False
     # How far each feature's marks reach from zero: its bar, or its rows.
     reach = np.abs(values) if kind == "bar" else np.abs(samples).max(axis=0)
-    log, linthresh = _log_scale(reach, kind, scale)
+    log, linthresh = _figures.log_scale(reach, kind, scale)
     if log:
         # Before the marks, which a violin or a swarm places on the axis's
         # scale.
@@ -1445,53 +1189,14 @@ def _bars(
             ax.set_xlim(right=0.0)
     ax.axvline(0.0, color=_interp_style.BASELINE, lw=0.8, zorder=2.5)
     ax.set_yticks(np.arange(len(frame))[::-1], labels)
-    _quiet_axes(ax)
+    _figures.quiet_axes(ax)
     if log:
-        _decade_ticks(ax, linthresh)
+        _figures.decade_ticks(ax, linthresh)
     ax.set_xlabel(
         metric.units + ("\n(symlog)" if log else ""),
         color=_interp_style.INK_SECONDARY,
     )
     return log
-
-
-def _log_scale(
-    reach: npt.NDArray[np.float64], kind: str, scale: str
-) -> tuple[bool, float]:
-    """Whether a panel is on a symmetric log scale, and its linear range.
-
-    Args:
-        reach: How far each feature's marks reach from zero, shape
-            (n_features,).
-        kind: ``kind`` of :func:`plot_importance`.
-        scale: ``scale`` of :func:`plot_importance`.
-
-    Returns:
-        Whether the panel is on a symmetric log scale, and the half-width
-        of the linear range that such a scale would have, as a tuple
-        (log, linthresh).
-    """
-    sizes = np.sort(reach)[::-1]
-    # A bar panel compares its largest bar with the next. A distribution
-    # compares its widest feature with a typical one, the median of the
-    # features that reach past zero: several wide features can each be
-    # far wider than the rest without one being ten times the next.
-    # The widest is left out of the median, which it would pull up: with
-    # two features, the median is the other one.
-    reaching = sizes[1:][sizes[1:] > 0]
-    typical = (
-        (sizes[1] if len(sizes) > 1 else 0.0)
-        if kind == "bar"
-        else (float(np.median(reaching)) if len(reaching) else 0.0)
-    )
-    log = scale == "symlog" or (
-        scale == "auto"
-        and len(sizes) > 1
-        and typical > 0
-        and sizes[0] > _DOMINANCE * typical
-    )
-    second = typical if typical > 0 else (sizes[0] if sizes.size else 0.0)
-    return bool(log), float(second or 1.0)
 
 
 def _marks(
@@ -1535,7 +1240,7 @@ def _marks(
         ax.barh(
             positions,
             means,
-            height=_BAR_HEIGHT,
+            height=_figures.BAR_HEIGHT,
             color=color,
             linewidth=0,
             xerr=error,
@@ -1549,7 +1254,7 @@ def _marks(
             ax.barh(
                 positions,
                 samples[highlight],
-                height=_BAR_HEIGHT,
+                height=_figures.BAR_HEIGHT,
                 fill=False,
                 edgecolor=_interp_style.INK,
                 linewidth=1.2,
@@ -1557,7 +1262,7 @@ def _marks(
             )
         return
     ax.set_ylim(-0.6, n_features - 0.4)
-    forward, inverse = _scale_maps(ax)
+    forward, inverse = _figures.scale_maps(ax)
     if kind == "violin":
         for y, values in zip(positions, samples.T, strict=True):
             _violin(ax, values, y, color, forward, inverse)
@@ -1724,7 +1429,7 @@ class _Spread(mpl_artist.Artist):
         """
         del renderer
         ax = self._ax
-        forward, _ = _scale_maps(ax)
+        forward, _ = _figures.scale_maps(ax)
         low, high = forward(np.array(ax.get_xlim()))
         bottom, top = ax.get_ylim()
         # Points of the axes per unit of the scale and per row.
@@ -1769,38 +1474,6 @@ def _faces(
                 known = ~np.isnan(shade)
                 faces[known, k] = _interp_style.RANK(shade[known])
     return faces
-
-
-def _scale_maps(
-    ax: mpl_axes.Axes,
-) -> tuple[
-    Callable[[npt.ArrayLike], npt.NDArray[np.float64]],
-    Callable[[npt.ArrayLike], npt.NDArray[np.float64]],
-]:
-    """The maps of a panel's values to its axis's coordinates and back.
-
-    Args:
-        ax: The axes of a panel, on a linear or a symmetric log scale.
-
-    Returns:
-        The forward map and its inverse, each of an array of any shape.
-    """
-    if ax.get_xscale() == "linear":
-        return np.asarray, np.asarray
-    transform = ax.xaxis.get_transform()
-    inverted = transform.inverted()
-
-    def forward(values: npt.ArrayLike) -> npt.NDArray[np.float64]:
-        """The values in the axis's coordinates."""
-        shape = np.shape(values)
-        return transform.transform(np.ravel(values)).reshape(shape)
-
-    def inverse(values: npt.ArrayLike) -> npt.NDArray[np.float64]:
-        """The axis's coordinates as values."""
-        shape = np.shape(values)
-        return inverted.transform(np.ravel(values)).reshape(shape)
-
-    return forward, inverse
 
 
 def _violin(
@@ -1912,95 +1585,6 @@ def _nearest_free(
     return float(nearest[np.argmin(np.abs(nearest))])
 
 
-def _decade_ticks(ax: mpl_axes.Axes, linthresh: float) -> None:
-    """Ticks a symlog axis at zero and at the decades past its linear range.
-
-    Matplotlib's default ticks of a symlog axis crowd its linear range,
-    where their labels overlap; :class:`_DecadeLocator` places them as
-    the axis is drawn.
-
-    Args:
-        ax: The axes of a panel on a symmetric log scale.
-        linthresh: The half-width of its linear range.
-    """
-    ax.xaxis.set_major_locator(_DecadeLocator(ax, linthresh))
-    ax.xaxis.set_minor_locator(ticker.NullLocator())
-
-
-class _DecadeLocator(ticker.Locator):
-    """Zero, and the decades past a linear range, spaced to be read.
-
-    The ticks are chosen when the axis is drawn, at the panel's final
-    width. Outwards from zero, on each side, the outermost decade is kept
-    first, so that the far end is labelled, then each decade inwards that
-    is :data:`_TICK_GAP` from every tick kept.
-    """
-
-    def __init__(self, ax: mpl_axes.Axes, linthresh: float) -> None:
-        """Stores the axes and the half-width of its linear range."""
-        self.ax = ax
-        self.linthresh = linthresh
-
-    def __call__(self) -> list[float]:
-        """The ticks of the axis as it is now."""
-        ax = self.ax
-        low, high = ax.get_xlim()
-        top = max(abs(low), abs(high))
-        first = math.ceil(math.log10(self.linthresh))
-        decades = 10.0 ** np.arange(first, math.floor(math.log10(top)) + 1)
-        if not decades.size:
-            decades = np.array([10.0**first])
-        forward, _ = _scale_maps(ax)
-        span = np.ptp(forward(np.array([low, high])))
-        gap = _TICK_GAP * span * ax.figure.dpi / max(ax.bbox.width, 1.0)
-        kept = [0.0]
-        places = [float(forward(np.array([0.0]))[0])]
-        for sign in (1.0, -1.0):
-            for decade in sign * decades[::-1]:
-                place = float(forward(np.array([decade]))[0])
-                if low <= decade <= high and all(
-                    abs(place - one) >= gap for one in places
-                ):
-                    kept.append(float(decade))
-                    places.append(place)
-        return sorted(kept)
-
-
-def _quiet_axes(ax: mpl_axes.Axes) -> None:
-    """Makes the axes recede behind the bars.
-
-    A hairline grid marks the values, the features' axis has no line and no
-    ticks, and the values' axis keeps a thin line and short ticks.
-
-    Args:
-        ax: The axes of a panel.
-    """
-    for side in ("top", "right", "left"):
-        ax.spines[side].set_visible(False)
-    ax.spines["bottom"].set(color=_interp_style.BASELINE, linewidth=0.6)
-    ax.grid(axis="x", color=_interp_style.GRID, linewidth=0.6)
-    ax.grid(axis="y", visible=False)
-    ax.set_axisbelow(True)
-    ax.tick_params(
-        axis="x",
-        which="both",
-        top=False,
-        direction="out",
-        length=3,
-        width=0.6,
-        color=_interp_style.BASELINE,
-        labelcolor=_interp_style.INK_SECONDARY,
-    )
-    ax.tick_params(
-        axis="y",
-        which="both",
-        left=False,
-        right=False,
-        pad=3,
-        labelcolor=_interp_style.INK,
-    )
-
-
 def _caption(
     attrs: Mapping[typing.Any, typing.Any],
     what: str,
@@ -2032,7 +1616,9 @@ def _caption(
     # Each fit of a context row's influence leaves one row out.
     if what.endswith("influence"):
         noun, fit = "context row", "fit without a row"
-        influence = _INFLUENCE[attrs["method"]].format("the explained rows'")
+        influence = _figures.INFLUENCE[attrs["method"]].format(
+            "the explained rows'"
+        )
         meaning = f" A context row's influence: {influence}."
     else:
         noun, fit, meaning = "feature", "coalition", ""
@@ -2093,32 +1679,8 @@ def _caption(
         caption += f" Not shown: {' and '.join(parts)}."
     if log:
         word = "influence" if noun == "context row" else "attribution"
-        caption += _symlog_caption(kind, noun, word)
+        caption += _figures.symlog_caption(kind, noun, word)
     return caption
-
-
-def _symlog_caption(
-    kind: str, noun: str = "feature", word: str = "attribution"
-) -> str:
-    """The sentence of a caption that explains a symlog axis.
-
-    Args:
-        kind: ``kind`` of :func:`plot_importance`.
-        noun: What the panel's rows are, such as ``"context row"``.
-        word: What their values are, such as ``"influence"``.
-
-    Returns:
-        The sentence, after a space.
-    """
-    reach = (
-        "second-largest bar"
-        if kind == "bar"
-        else f"median {noun}'s largest absolute {word} over the rows"
-    )
-    return (
-        f" A symlog axis is linear up to the panel's {reach} and"
-        " logarithmic beyond."
-    )
 
 
 def _rows_caption(
@@ -2209,25 +1771,6 @@ def _highlight_caption(
         f" {marks[kind]}{', and outlined along a series' if series else ''}:"
         f" explained row {highlight}'s own {what}."
     )
-
-
-def _check_row(name: str, row: typing.Any, n_rows: int) -> None:
-    """Checks the position of an explained row.
-
-    Args:
-        name: The argument, for the error.
-        row: Its value.
-        n_rows: The number of explained rows.
-
-    Raises:
-        ValueError: If ``row`` is not an integer in [0, ``n_rows``).
-    """
-    if not (
-        isinstance(row, numbers.Integral)
-        and not isinstance(row, bool)
-        and 0 <= int(row) < n_rows
-    ):
-        raise ValueError(f"{name} must be a row of the {n_rows}: {row=}")
 
 
 def _check_colour(kind: str, color_by: str | None, X: typing.Any) -> None:
@@ -2339,14 +1882,6 @@ def _per_row(
     return values if signed else np.abs(values)
 
 
-def _quiet_colorbar(bar: typing.Any, size: str) -> None:
-    """Hides a colour bar's frame and greys its small ticks."""
-    bar.outline.set_visible(False)
-    bar.ax.tick_params(
-        labelsize=size, length=2, labelcolor=_interp_style.INK_SECONDARY
-    )
-
-
 def _rank_bar(axes: Sequence[mpl_axes.Axes]) -> None:
     """Adds the colour bar of the ranks of values beside the top row.
 
@@ -2358,7 +1893,7 @@ def _rank_bar(axes: Sequence[mpl_axes.Axes]) -> None:
         mappable, ax=list(axes), location="right", shrink=0.6, aspect=25
     )
     bar.set_ticks([0.0, 1.0], labels=["low", "high"])
-    _quiet_colorbar(bar, "small")
+    _figures.quiet_colorbar(bar, "small")
     bar.set_label(
         "rank within the explained rows",
         color=_interp_style.INK_SECONDARY,
@@ -2512,7 +2047,7 @@ def plot_buildup(
         logs.append(log)
     # A title would replace one that the caller set.
     if ax is None:
-        _suptitle(
+        _figures.suptitle(
             ridges.figure,
             f"Density build-up at {buildup.stage or 'the input'}"
             f"{_level(buildup.levels)}",
@@ -2572,7 +2107,7 @@ def _ridges(
     _truth_in_view([ax], x, densities, buildup.y, zorder=3 + 3 * n_steps)
     ax.set_yticks(bases, labels)
     ax.set_ylim(-0.25, n_steps + overlap)
-    _quiet_axes(ax)
+    _figures.quiet_axes(ax)
     ax.grid(axis="x", visible=False)
     ax.set_xlabel("target", color=_interp_style.INK_SECONDARY)
 
@@ -2641,7 +2176,7 @@ def _sidebar(
         symmetric log scale, as a tuple (changes, log).
     """
     changes = np.diff(scores)
-    log, linthresh = _log_scale(np.abs(changes), "bar", scale)
+    log, linthresh = _figures.log_scale(np.abs(changes), "bar", scale)
     if log:
         ax.set_xscale("symlog", linthresh=linthresh, linscale=1.0)
     ax.barh(
@@ -2684,10 +2219,10 @@ def _sidebar(
             color=_interp_style.INK_SECONDARY,
             gid=word,
         )
-    _quiet_axes(ax)
+    _figures.quiet_axes(ax)
     ax.tick_params(axis="y", labelleft=False)
     if log:
-        _decade_ticks(ax, linthresh)
+        _figures.decade_ticks(ax, linthresh)
     # The units go on a line of their own, since a sidebar is narrow.
     ax.set_xlabel(
         f"change\n({metric.units})" + ("\n(symlog)" if log else ""),
@@ -2697,45 +2232,6 @@ def _sidebar(
         metric.label, color=_interp_style.INK, loc="left", fontsize="medium"
     )
     return changes, log
-
-
-def _buildup_level(buildup: interp.Buildup) -> str:
-    """The granularity of a build-up's features, for a caption.
-
-    Args:
-        buildup: The build-up.
-
-    Returns:
-        ``", by column"``, ``", by modality group"``, ``", by embedding
-        dimension of poster"`` and the like; empty with no levels.
-    """
-    groups = {
-        name
-        for name, level in zip(
-            buildup.feature_names, buildup.levels, strict=False
-        )
-        if level == "group"
-    }
-    words = {
-        "mixed": "mixed reduced column",
-        "group": "modality group"
-        if groups <= set(_interp_style.MODALITY_COLORS)
-        else "group",
-    }
-    parts = []
-    for level in dict.fromkeys(buildup.levels):
-        if level not in _UNITS:
-            parts.append(words.get(level, level))
-            continue
-        opened = dict.fromkeys(
-            source
-            for source, one in zip(
-                buildup.sources, buildup.levels, strict=False
-            )
-            if one == level
-        )
-        parts.append(f"{_UNITS[level]} of {', '.join(opened)}")
-    return f", by {' and '.join(parts)}" if parts else ""
 
 
 def _buildup_caption(buildup: interp.Buildup, log: bool) -> str:
@@ -2749,9 +2245,12 @@ def _buildup_caption(buildup: interp.Buildup, log: bool) -> str:
         A caption of a few sentences.
     """
     stage = buildup.stage or "the input"
+    level = _level_detail(
+        buildup.levels, buildup.sources, buildup.feature_names
+    )
     parts = [
         f"Ridges: the predicted density of explained row {buildup.row} after"
-        f" adding the features at {stage}{_buildup_level(buildup)} in order,"
+        f" adding the features at {stage}{level} in order,"
         " from none at the top (the model's estimate of the target's"
         " marginal distribution) to all at the bottom.",
         "Dashed line: the true value.",
@@ -2772,7 +2271,7 @@ def _buildup_caption(buildup: interp.Buildup, log: bool) -> str:
         else "Each step refit the final model alone; the pipeline's steps"
         " stayed as fitted."
     )
-    return " ".join(parts) + (_symlog_caption("bar") if log else "")
+    return " ".join(parts) + (_figures.symlog_caption("bar") if log else "")
 
 
 # The lanes of the context rows' ticks, as (bottom, top) on their axes:
@@ -2862,12 +2361,12 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
             " ContextExplanation was made by hand or pickled before"
         )
     n_rows = explanation.values.shape[1]
-    _check_row("row", row, n_rows)
+    _figures.check_row("row", row, n_rows)
     if len(X) != n_rows:
         raise ValueError(
             f"X must hold the {n_rows} explained rows: got {len(X)} rows"
         )
-    _check_most("max_context", max_context)
+    _figures.check_most("max_context", max_context)
     position = interp._metric_index(  # noqa: SLF001 - the metric lookup explain uses.
         explanation.metrics, metric
     )
@@ -2910,15 +2409,15 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     top.plot(x, density, color=ink, lw=1.2)
     _truth_in_view([top, lanes], x, density, truth, *targets)
     top.set_ylim(0.0, 1.05 * (float(density.max()) or 1.0))
-    _quiet_axes(top)
+    _figures.quiet_axes(top)
     top.tick_params(axis="x", labelbottom=False)
     top.tick_params(axis="y", labelcolor=_interp_style.INK_SECONDARY)
     top.set_ylabel(
         "density\n(inverse target units)", color=_interp_style.INK_SECONDARY
     )
 
-    norm, cmap = _norm(table["influence"].to_numpy(), True)
-    words = _MOVES[chosen.directed]
+    norm, cmap = _figures.colour_norm(table["influence"].to_numpy(), True)
+    words = _figures.MOVES[chosen.directed]
     verbs = [word[:-1] for word in words]
     for lane, word in zip(_LANES, words, strict=True):
         part = table[table["lane"] == lane]
@@ -2941,7 +2440,7 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
     lanes.set_yticks(
         [sum(_LANES["up"]) / 2, sum(_LANES["down"]) / 2], labels=list(words)
     )
-    _quiet_axes(lanes)
+    _figures.quiet_axes(lanes)
     lanes.grid(axis="x", visible=False)
     lanes.set_xlabel("target", color=_interp_style.INK_SECONDARY)
     bar = figure.colorbar(
@@ -2951,13 +2450,13 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         shrink=0.6,
         aspect=25,
     )
-    _quiet_colorbar(bar, "small")
+    _figures.quiet_colorbar(bar, "small")
     bar.set_label(
         f"influence ({chosen.units})",
         color=_interp_style.INK_SECONDARY,
         fontsize="small",
     )
-    _suptitle(
+    _figures.suptitle(
         figure,
         f"Explained row {row}",
         explanation.n_members,
@@ -2973,7 +2472,7 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         " Colour: the influence, blue for positive and warm for negative,"
         " centred at zero; width grows with its size. A context row's"
         " influence: "
-        + _INFLUENCE[explanation.method].format("the row's")
+        + _figures.INFLUENCE[explanation.method].format("the row's")
         + "."
     )
     parts = [f"{n_zero:,} with no influence"] if n_zero else []

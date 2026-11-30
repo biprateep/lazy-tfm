@@ -17,8 +17,8 @@ import standins
 import lazy
 from lazy import interp
 from lazy import plotting
+from lazy.plotting import _figures
 from lazy.plotting import _interp_style
-from lazy.plotting import row as row_lib
 
 mpl.use("Agg")
 
@@ -376,22 +376,45 @@ def test_modalities_are_read_inside_an_ensemble_at_a_pipelines_end():
 
 
 def _texts(ax):
-    """The texts of a cell's axes."""
+    """The texts of an axes."""
     return [one.get_text() for one in ax.texts]
+
+
+def _cells(drawn):
+    """The text written in each cell of plot_rows, or None, as its axes.
+
+    The texts are on the figure's first axes, each at its cell's left and
+    middle; the header writes one in every column.
+    """
+    texts = drawn.figure.axes[0].texts
+    xs = sorted({one.get_position()[0] for one in texts})
+    ys = sorted({one.get_position()[1] for one in texts}, reverse=True)
+    cells = np.empty(drawn.axes.shape, dtype=object)
+    for one in texts:
+        x, y = one.get_position()
+        cells[ys.index(y), xs.index(x)] = one
+    return cells
 
 
 def test_plot_rows_draws_a_strip_per_row_with_a_cell_per_column_and_a_header():
     drawn = plotting.plot_rows(_films(), [2, 0], max_text=4)
     heads = ["row", "poster", "views", "tagline", "year", "runtime"]
-    assert drawn.axes.shape == (3, len(heads))
-    assert [_texts(ax)[0] for ax in drawn.axes[0]] == heads
+    cells = _cells(drawn)
+    assert drawn.axes.shape == cells.shape == (3, len(heads))
+    assert [one.get_text() for one in cells[0]] == heads
     assert list(drawn.table.index) == ["row 2", "row 0"]
     assert list(drawn.table["row"]) == [2, 0]
+    # Only the thumbnails and the sparklines have axes.
+    drawing = [[ax is not None for ax in strip] for strip in drawn.axes]
+    assert (
+        drawing
+        == [[False] * 6] + [[False, True, True, False, False, False]] * 2
+    )
     for strip in drawn.axes[1:]:
         assert len(strip[1].get_images()) == 1
         assert len(strip[2].lines) == 1
-    assert _texts(drawn.axes[1, 3]) == ["dar\N{HORIZONTAL ELLIPSIS}"]
-    assert _texts(drawn.axes[2, 4]) == ["1999"]
+    assert cells[1, 3].get_text() == "dar\N{HORIZONTAL ELLIPSIS}"
+    assert cells[2, 4].get_text() == "1999"
 
 
 def test_plot_rows_prints_each_value_beside_its_bar_on_one_shared_scale():
@@ -415,19 +438,14 @@ def test_plot_rows_prints_each_value_beside_its_bar_on_one_shared_scale():
 def test_plot_rows_bolds_the_reference_rows_label_and_the_values_it_shares():
     X = _films().assign(year=[1999.0, 2004.0, 2004.0])
     drawn = plotting.plot_rows(X, [0, 1, 2], columns=["year"], emphasize=1)
-    weights = [
-        [one.texts[0].get_fontweight() for one in strip]
-        for strip in drawn.axes[1:]
-    ]
+    cells = _cells(drawn)
+    weights = [[one.get_fontweight() for one in strip] for strip in cells[1:]]
     assert weights == [
         ["normal", "normal"],
         ["bold", "bold"],
         ["normal", "bold"],
     ]
-    assert (
-        drawn.axes[1, 1].texts[0].get_color()
-        != drawn.axes[3, 1].texts[0].get_color()
-    )
+    assert cells[1, 1].get_color() != cells[3, 1].get_color()
 
 
 def test_plot_rows_draws_a_number_near_the_reference_in_dark_ink():
@@ -437,12 +455,13 @@ def test_plot_rows_draws_a_number_near_the_reference_in_dark_ink():
         {"x": [0.0, 0.2, 5.0, 10.0], "flag": [True, False, True, True]}
     )
     drawn = plotting.plot_rows(X, [0, 1, 2, 3], emphasize=0)
-    texts = [strip[1].texts[0] for strip in drawn.axes[1:]]
+    cells = _cells(drawn)
+    texts = cells[1:, 1]
     assert [one.get_fontweight() for one in texts] == ["bold"] + ["normal"] * 3
     ink, grey = _interp_style.INK, _interp_style.INK_SECONDARY
     assert [one.get_color() for one in texts] == [ink, ink, grey, grey]
     # A boolean is never near another: unequal ones are grey.
-    assert drawn.axes[2, 2].texts[0].get_color() == grey
+    assert cells[2, 2].get_color() == grey
     assert "in dark ink, a number within 5% of its column's" in drawn.caption
 
 
@@ -454,15 +473,15 @@ def test_plot_rows_prints_each_targets_difference_from_the_reference():
         targets=[2.85, 2.58, np.nan],
         emphasize=0,
     )
-    assert [_texts(strip[1]) for strip in drawn.axes[1:]] == [
-        ["2.85"],
-        ["2.58 (\N{MINUS SIGN}0.27)"],
-        [""],
+    assert [one.get_text() for one in _cells(drawn)[1:, 1]] == [
+        "2.85",
+        "2.58 (\N{MINUS SIGN}0.27)",
+        "",
     ]
     np.testing.assert_array_equal(drawn.table["target"], [2.85, 2.58, np.nan])
     assert "with its difference from the reference row's" in drawn.caption
     plain = plotting.plot_rows(_films(), [0, 1], targets=[2.85, 2.58])
-    assert _texts(plain.axes[2, 1]) == ["2.58"]
+    assert _cells(plain)[2, 1].get_text() == "2.58"
 
 
 def test_plot_rows_breaks_a_wide_header_at_its_middle_underscore():
@@ -470,9 +489,9 @@ def test_plot_rows_breaks_a_wide_header_at_its_middle_underscore():
         {"a_long_column_name": [1.0], "short_name": ["a_wider_category"]}
     )
     drawn = plotting.plot_rows(X, [0])
-    assert [_texts(ax) for ax in drawn.axes[0, 1:]] == [
-        ["a_long_\ncolumn_name"],
-        ["short_name"],
+    assert [one.get_text() for one in _cells(drawn)[0, 1:]] == [
+        "a_long_\ncolumn_name",
+        "short_name",
     ]
     assert list(drawn.table.columns) == ["row", *X.columns]
     one_line = plotting.plot_rows(X[["short_name"]], [0])
@@ -489,9 +508,10 @@ def test_plot_rows_draws_a_rule_before_each_group_in_the_order_given():
     for group, ax in drawn.rules.items():
         assert [one.get_gid() for one in ax.lines] == ["rule"]
         assert _texts(ax) == [group]
-    tops = [drawn.rules["b"].get_position().y0]
-    tops += [drawn.axes[2, 0].get_position().y1]
-    assert tops[0] > tops[1]
+    # The rule ends above the top of the first strip of its group.
+    ax = drawn.rules["b"]
+    _, tops, _, _ = ax.get_gridspec().get_grid_positions(drawn.figure)
+    assert ax.get_position().y0 >= tops[ax.get_subplotspec().rowspan.stop]
 
 
 def test_plot_rows_of_tabular_columns_alone_is_shorter_than_with_images():
@@ -545,10 +565,11 @@ def test_plot_neighbors_picks_the_rows_that_help_and_hurt_most_in_order(
     np.testing.assert_array_equal(
         drawn.table["target"], [1.0, *(5.0 - np.array(helps + hurts))]
     )
-    assert drawn.axes[1, 0].texts[0].get_fontweight() == "bold"
+    cells = _cells(drawn)
+    assert cells[1, 0].get_fontweight() == "bold"
     # Context row 5's target is 0, and the explained row's is 1.
-    assert _texts(drawn.axes[1, 1]) == ["1"]
-    assert _texts(drawn.axes[2, 1]) == ["0 (\N{MINUS SIGN}1)"]
+    assert cells[1, 1].get_text() == "1"
+    assert cells[2, 1].get_text() == "0 (\N{MINUS SIGN}1)"
     assert drawn.figure.get_suptitle().startswith(
         "Explained row 1: the context rows that most help and hurt"
     )
@@ -563,7 +584,7 @@ def test_plot_neighbors_leaves_room_for_its_title_above_the_header():
     renderer = figure.canvas.get_renderer()
     (title,) = figure.texts
     title = title.get_window_extent(renderer)
-    header = max(ax.get_window_extent(renderer).y1 for ax in drawn.axes[0])
+    header = max(one.get_window_extent(renderer).y1 for one in _cells(drawn)[0])
     assert title.y0 > header
 
 
@@ -629,7 +650,7 @@ def test_plot_neighbors_default_columns_follow_the_explanations_ranking():
 def test_plot_rows_names_columns_that_are_not_strings_by_their_str():
     X = pd.DataFrame({0: [np.zeros((4, 4, 3))] * 2, 1: [1.0, 2.0]})
     drawn = plotting.plot_rows(X, [0, 1], modalities={0: "image"})
-    assert [_texts(ax)[0] for ax in drawn.axes[0]] == ["row", "0", "1"]
+    assert [one.get_text() for one in _cells(drawn)[0]] == ["row", "0", "1"]
     assert len(drawn.axes[1, 1].get_images()) == 1
     assert list(drawn.table["1"]) == ["1", "2"]
 
@@ -672,18 +693,18 @@ def test_inferred_items_leave_single_words_and_lists_of_words_tabular():
             "views": [[1, 2, 3], [4, 5]],
         }
     )
-    assert row_lib._item_kinds(X) == {"review": "text", "views": "time"}
+    assert _figures.item_kinds(X) == {"review": "text", "views": "time"}
 
 
 def test_plot_rows_writes_an_infinite_value_without_a_bar():
     drawn = plotting.plot_rows(
         _films(), [0, 1, 2], columns=["year"], values=[0.5, -np.inf, np.nan]
     )
-    cells = drawn.axes[1:, 1]
-    assert cells[0].get_xlim() == (-1.05, 1.05)
-    assert _texts(cells[1]) == ["\N{MINUS SIGN}inf"]
-    assert not cells[1].patches
-    assert not cells[2].texts
+    assert drawn.axes[1, 1].get_xlim() == (-1.05, 1.05)
+    assert drawn.axes[2, 1] is None
+    assert _cells(drawn)[2, 1].get_text() == "\N{MINUS SIGN}inf"
+    assert drawn.axes[3, 1] is None
+    assert _cells(drawn)[3, 1] is None
 
 
 @pytest.mark.parametrize(
@@ -724,33 +745,36 @@ def test_plot_rows_cells_are_as_wide_as_their_headers(monkeypatch):
     )
     drawn = plotting.plot_rows(X, [0])
     renderer = drawn.figure.canvas.get_renderer()
-    assert drawn.axes[0, -1].texts[0].get_text().count("\n") == 1
-    for ax in drawn.axes[0, 1:]:
-        (text,) = ax.texts
-        right = text.get_window_extent(renderer).x1
-        assert right <= ax.get_window_extent(renderer).x1
+    heads = _cells(drawn)[0]
+    assert heads[-1].get_text().count("\n") == 1
+    # Each cell ends where the next begins, the last at the figure's edge.
+    ends = [one.get_position()[0] for one in heads[1:]] + [1.0]
+    texts = drawn.figure.axes[0]
+    for head, end in zip(heads[1:], ends[1:], strict=True):
+        right = head.get_window_extent(renderer).x1
+        assert right <= texts.transAxes.transform((end, 0.0))[0]
 
 
 def test_plot_rows_takes_no_difference_of_an_infinite_target():
     infinite = plotting.plot_rows(
         _films(), [0, 1], targets=[np.inf, np.inf], emphasize=1
     )
-    assert [_texts(strip[1]) for strip in infinite.axes[1:]] == [
-        ["inf"],
-        ["inf"],
+    assert [one.get_text() for one in _cells(infinite)[1:, 1]] == [
+        "inf",
+        "inf",
     ]
     assert "difference" not in infinite.caption
     one = plotting.plot_rows(
         _films(), [0, 1], targets=[1.0, np.inf], emphasize=0
     )
-    assert _texts(one.axes[2, 1]) == ["inf"]
+    assert _cells(one)[2, 1].get_text() == "inf"
 
 
 def test_plot_rows_compares_integers_in_their_own_column():
     # Read across a row with a float column, these two would be one float.
     X = pd.DataFrame({"id": [2**53 + 1, 2**53], "b": [0.5, 1.5]})
     drawn = plotting.plot_rows(X, [0, 1], emphasize=0)
-    weights = [strip[1].texts[0].get_fontweight() for strip in drawn.axes[1:]]
+    weights = [one.get_fontweight() for one in _cells(drawn)[1:, 1]]
     assert weights == ["bold", "normal"]
 
 
@@ -759,6 +783,6 @@ def test_plot_rows_reads_near_numbers_over_the_finite_ones():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         drawn = plotting.plot_rows(X, range(5), emphasize=0)
-    colours = [strip[1].texts[0].get_color() for strip in drawn.axes[1:]]
+    colours = [one.get_color() for one in _cells(drawn)[1:, 1]]
     ink, grey = _interp_style.INK, _interp_style.INK_SECONDARY
     assert colours == [ink, grey, ink, grey, grey]
