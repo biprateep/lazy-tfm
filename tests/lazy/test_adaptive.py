@@ -530,13 +530,14 @@ def test_a_module_whose_rows_depend_on_each_other_trains_on_every_row(
     )
     fitted = lazy.make_pipeline(tab, model).fit(X, y)
     # Recorded with every row mapped in each pass of training; mapping
-    # only the rows a pass reads moves them by about 1e-2.
+    # only the rows a pass reads moves them by about 1e-2. Machines differ
+    # by about 1e-8, through float rounding over the training steps.
     pinned = [
         [-0.1921642901872429, -0.4956605064179443, 0.5475099666686221],
         [-0.1921866772356888, 0.21204747402363758, -0.311179466172248],
     ]
     np.testing.assert_allclose(
-        fitted[0].transform(X_test[:2]).iloc[:, :3], pinned, rtol=1e-9
+        fitted[0].transform(X_test[:2]).iloc[:, :3], pinned, rtol=1e-5
     )
 
 
