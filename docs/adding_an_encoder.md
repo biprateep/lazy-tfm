@@ -147,6 +147,14 @@ after such a change.
 An encoder that is cheap to run should default to `cache=False`: reading a
 file costs more than a few arithmetic operations.
 
+## Labels
+
+`lazy.interp.groups_by_encoder` names each group of columns by its encoder:
+the modality, the class and the parameters that are not at their defaults. An
+encoder whose main parameter should read as a bare value, as the `model` of a
+pretrained encoder does (`image: Pretrained(dinov2-large)`), names it in
+`_LABEL_LEAD`, a tuple that is empty by default.
+
 ## Gradients
 
 A step declares how a gradient passes it ({mod}`lazy._steps`). An encoder is a
