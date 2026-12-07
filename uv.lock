@@ -2098,7 +2098,7 @@ requires-dist = [
     { name = "safetensors", marker = "extra == 'tabfm'", specifier = ">=0.4.3" },
     { name = "scikit-learn", specifier = ">=1.6" },
     { name = "scipy", specifier = ">=1.13" },
-    { name = "structured-data-models", marker = "extra == 'kumo'", specifier = ">=0.2.1" },
+    { name = "structured-data-models", marker = "extra == 'kumo'", specifier = ">=0.2.1,<0.3" },
     { name = "tabfm", extras = ["pytorch"], marker = "extra == 'tabfm'", git = "https://github.com/google-research/tabfm?rev=fbb665569425fd2f490c6576b3af967876fe11ff" },
     { name = "tabicl", marker = "extra == 'tabicl'", specifier = ">=2.2.0" },
     { name = "tabpfn", marker = "extra == 'tabpfn'", specifier = ">=9.0.0" },

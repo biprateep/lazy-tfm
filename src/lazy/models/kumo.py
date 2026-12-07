@@ -82,10 +82,11 @@ REPOSITORY_COMMIT = "2b76468cb5b4ac1f4bc59f7f07f0506a4a2e8298"
 """The structured-data-models commit LAZY's recipe was read from and tested on.
 """
 
-_REQUIREMENT = "structured-data-models>=0.2.1"
+_REQUIREMENT = "structured-data-models>=0.2.1,<0.3"
 """The ``kumo`` extra's requirement. Release 0.2.1 is the first with Kumo
 Tabular, and its ``sdm/models/kumo/tabular`` is the code at
-:data:`REPOSITORY_COMMIT`.
+:data:`REPOSITORY_COMMIT`. Release 0.3.0 removes ``ClipSoft``, which the
+pinned recipe uses.
 """
 
 _VALIDATED_RELEASE = "structured-data-models==0.2.1"
