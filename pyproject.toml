@@ -71,7 +71,7 @@ tabpfn = [
     "tabpfn>=9.0.0", # TabPFN-3; its checkpoint is fetched from Hugging Face on first use
 ]
 kumo = [
-    "structured-data-models>=0.2.1", # NVIDIA's package holding Kumo Tabular
+    "structured-data-models>=0.2.1,<0.3", # NVIDIA's package holding Kumo Tabular; see kumo._REQUIREMENT
 ]
 limix = [
     # LimiX itself is not on PyPI, and PyPI refuses metadata with direct URLs,

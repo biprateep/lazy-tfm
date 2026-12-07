@@ -7,6 +7,12 @@ change the API.
 
 ## [Unreleased]
 
+### Fixed
+
+- Kumo Tabular fits again on a fresh install. `structured-data-models`
+  0.3.0 removed `ClipSoft`, which Kumo's recipe uses, so `lazy-tfm[kumo]`
+  now requires a version below 0.3.
+
 ## [0.6.2] - 2026-11-15
 
 A release that decides from the macOS version whether Kumo Tabular runs on
