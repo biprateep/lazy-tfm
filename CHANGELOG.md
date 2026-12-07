@@ -671,6 +671,9 @@ change the API.
 - A model pickled before a backend parameter existed takes its default when
   loaded, so `get_params` and `clone` work on it.
 - A negative `random_state` works with `bag_size`, where numpy refused it.
+- Kumo Tabular fits again on a fresh install. `structured-data-models`
+  0.3.0 removed `ClipSoft`, which Kumo's recipe uses, so `lazy-tfm[kumo]`
+  now requires a version below 0.3.
 
 ## [0.6.2] - 2026-11-15
 
