@@ -671,6 +671,14 @@ change the API.
 - A model pickled before a backend parameter existed takes its default when
   loaded, so `get_params` and `clone` work on it.
 - A negative `random_state` works with `bag_size`, where numpy refused it.
+
+## [0.6.3] - 2026-12-07
+
+A release that restores Kumo Tabular on a fresh install. Outputs are
+unchanged.
+
+### Fixed
+
 - Kumo Tabular fits again on a fresh install. `structured-data-models`
   0.3.0 removed `ClipSoft`, which Kumo's recipe uses, so `lazy-tfm[kumo]`
   now requires a version below 0.3.
@@ -1827,7 +1835,8 @@ The first release. Everything below is new.
   its documentation now says so. The chunking test checks that chunks are really
   formed.
 
-[Unreleased]: https://github.com/biprateep/lazy-tfm/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/biprateep/lazy-tfm/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/biprateep/lazy-tfm/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/biprateep/lazy-tfm/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/biprateep/lazy-tfm/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/biprateep/lazy-tfm/compare/v0.5.1...v0.6.0
