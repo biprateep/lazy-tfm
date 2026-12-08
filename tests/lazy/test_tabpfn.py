@@ -205,6 +205,8 @@ def test_the_oldest_recipes_are_what_upstream_ships_for_them(version):
 
 
 _NOT_PINNED = {
+    "APPEND_GROUP_AGGREGATES": "acts only with group_col, which lazy sets None",
+    "AVERAGE_BEFORE_SOFTMAX": "lazy passes average_before_softmax=False",
     "CLASS_SHIFT_METHOD": "acts on classification only",
     "MAX_CPU_SAMPLES": "a size limit that raises; changes no prediction",
     "MAX_NUMBER_OF_CLASSES": "acts on classification only",
@@ -216,6 +218,7 @@ _NOT_PINNED = {
         " turns off"
     ),
     "N_ESTIMATORS": "lazy hands n_estimators to upstream itself",
+    "POOL_GROUP_PREDICTIONS": "acts only with group_col, which lazy sets None",
     "TEXT_N_COMPONENTS": "acts only with TRANSFORM_TEXT",
     "TRANSFORM_DATES": "lazy gives numeric columns, no dates",
     "TRANSFORM_TEXT": "lazy gives numeric columns, no text",
@@ -316,35 +319,6 @@ def test_no_regressor_argument_is_left_to_upstream(monkeypatch, kv_cache):
     ).fit(X, X[:, 0])
     accepted = inspect.signature(fake_tabpfn.Regressor.upstream).parameters
     assert set(est.regressor_.kwargs) == set(accepted)
-
-
-def test_an_argument_a_later_tabpfn_adds_is_pinned(monkeypatch):
-    """Tabpfn 9.2 adds enable_torch_compile; its default is not left to it."""
-    rng = np.random.default_rng(0)
-    X = rng.normal(size=(40, 3))
-    estimator = fakes.install("tabpfn", monkeypatch)
-    signature = inspect.signature(fake_tabpfn.Regressor.upstream)
-    if "enable_torch_compile" not in signature.parameters:
-        compile_arg = inspect.Parameter(
-            "enable_torch_compile",
-            inspect.Parameter.KEYWORD_ONLY,
-            default=False,
-        )
-        signature = signature.replace(
-            parameters=[*signature.parameters.values(), compile_arg]
-        )
-
-    def later_upstream(**kwargs):
-        signature.bind(**kwargs)
-
-    later_upstream.__signature__ = signature
-    monkeypatch.setattr(
-        fake_tabpfn.Regressor, "upstream", staticmethod(later_upstream)
-    )
-    monkeypatch.setattr(fake_tabpfn.Regressor, "__signature__", signature)
-    est = estimator(n_estimators=1, device="cpu", progress=False)
-    est.fit(X, X[:, 0])
-    assert est.regressor_.kwargs["enable_torch_compile"] is False
 
 
 def test_an_unpickled_models_regressors_run_on_its_device(monkeypatch):
@@ -737,7 +711,9 @@ def test_an_explicit_recipe_reaches_upstream_bare(small, outlier_threshold):
         assert member.preprocess_config.global_transformer_name is None
         assert member.add_fingerprint_feature is False
         assert member.polynomial_features == "no"
-        assert member.target_transform is None
+        # The identity: upstream's own standardization of the target alone.
+        steps = [name for name, _ in member.target_transform.steps]
+        assert steps == ["standardize_target"]
         assert member.outlier_removal_std == expected
 
 

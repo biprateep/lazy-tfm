@@ -73,7 +73,7 @@ tabicl = [
     "tabicl>=2.2.1,<2.3", # TabICLv2; its checkpoint is fetched from Hugging Face on first use
 ]
 tabpfn = [
-    "tabpfn>=9.2.0,<9.3", # TabPFN-3; its checkpoint is fetched from Hugging Face on first use
+    "tabpfn>=10.3.0,<10.4", # TabPFN-3; its checkpoint is fetched from Hugging Face on first use
 ]
 kumo = [
     "structured-data-models>=0.3.0,<0.4", # NVIDIA's package holding Kumo Tabular

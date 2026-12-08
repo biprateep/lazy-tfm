@@ -637,7 +637,7 @@ change the API.
   for with `metric`. It no longer needs the `shap` package.
 - Each package that computes a prediction now requires the release that
   lazy tests, below its next minor release, so an install runs what CI
-  ran: `tabpfn>=9.2.0,<9.3`, `tabicl>=2.2.1,<2.3`,
+  ran: `tabpfn>=10.3.0,<10.4`, `tabicl>=2.2.1,<2.3`,
   `tabfm[pytorch]>=1.0.1,<1.1` and, for LimiX-2, `kditransform>=1.2.0,<1.3`.
   The encoders' networks are bounded the same way. tabpfn 9.0 and 9.1,
   allowed before, rank values outside the context's range unlike 9.2.
@@ -651,6 +651,18 @@ change the API.
   `Clip(-3, 3, method="saturate")`, and the outlier clip is
   `ClipSigma(method="log")`, since 0.3 made a hard clip the default.
   Outputs are unchanged.
+- TabPFN runs on tabpfn 10.3 (`tabpfn>=10.3.0,<10.4`), which changes the
+  densities of every version whose recipe uses `safepower` (all but v2.6).
+  Its `safepower` target transform now standardizes the target before the
+  Yeo-Johnson transform, and from tabpfn 10.3 `safepower` no longer turns a
+  column far from zero, such as a year, into a constant. On six datasets,
+  v3.5 and v3.5-fast move a density by at most 1% of its peak, and v2 by as
+  much as its peak, with a CRPS 8% lower on California housing; v2.6 is
+  unchanged. The recipe pins the four new settings that can change a
+  prediction, as the checkpoints store them: `REGRESSION_TARGET_SIGN_FLIP`
+  and each preprocessor's `random_sign_flip_numericals` off,
+  `REGRESSION_READOUT="default"` and `SAMPLE_WEIGHT_MODE=None`, and
+  `provenance_["inference_config"]` records them.
 
 ### Deprecated
 

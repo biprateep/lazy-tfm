@@ -236,7 +236,6 @@ def tabpfn_load(monkeypatch):
 
 
 def test_tabpfn_refits_reuse_the_network(tabpfn_load):
-    from tabpfn import base  # noqa: PLC0415 - optional extra.
     import torch  # noqa: PLC0415 - optional extra.
 
     first = _tabpfn()._network()
@@ -247,16 +246,11 @@ def test_tabpfn_refits_reuse_the_network(tabpfn_load):
     )
     assert call.pop("which") == "regressor"
     # What keys upstream's own cache, which must not hand two of lazy's
-    # keys one network: the devices and dtype from tabpfn 9.2, and before
-    # it the fit mode that skips the cache.
-    accepted = inspect.signature(base.initialize_tabpfn_model).parameters
-    if "fit_mode" in accepted:
-        assert call == {"fit_mode": "fit_with_cache"}
-    else:
-        assert call == {
-            "devices": (torch.device("cpu"),),
-            "force_inference_dtype": torch.float32,
-        }
+    # keys one network: the devices and dtype.
+    assert call == {
+        "devices": (torch.device("cpu"),),
+        "force_inference_dtype": torch.float32,
+    }
 
 
 @pytest.mark.parametrize(

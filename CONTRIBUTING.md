@@ -193,7 +193,7 @@ Edit `pyproject.toml`, then run `uv lock` and commit both files. CI runs
 A package whose code computes a prediction (a backend's package, an
 encoder's network, or LimiX's preprocessing) requires the version in
 `uv.lock` and caps below its next minor release, such as
-`tabpfn>=9.2.0,<9.3`. So moving it in the lockfile means moving its bounds
+`tabpfn>=10.3.0,<10.4`. So moving it in the lockfile means moving its bounds
 too, and `test_packaging.py` fails until they agree. A package of an extra
 that computes no prediction joins `OTHER_PACKAGES` in that test instead.
 

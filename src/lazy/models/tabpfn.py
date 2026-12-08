@@ -47,7 +47,6 @@ import contextlib
 import contextvars
 import copy
 import functools
-import inspect
 import io
 import itertools
 import os
@@ -112,6 +111,7 @@ def _preprocessor(
         "global_transformer_name": svd,
         "max_onehot_cardinality": None,
         "differentiable": False,
+        "random_sign_flip_numericals": False,
     }
 
 
@@ -123,6 +123,9 @@ _SHARED_RECIPE: dict[str, Any] = {
     "FIX_NAN_BORDERS_AFTER_TARGET_TRANSFORM": True,
     "PASSTHROUGH_INF": False,
     "MAX_UNIQUE_FOR_CATEGORICAL_FEATURES": 30,
+    "REGRESSION_TARGET_SIGN_FLIP": False,
+    "REGRESSION_READOUT": "default",
+    "SAMPLE_WEIGHT_MODE": None,
 }
 """Settings every version's own recipe shares."""
 
@@ -350,14 +353,6 @@ def _recipe_slot(
     return pairs[index - per_pair * len(pairs)]
 
 
-_LATER_ARGUMENTS: dict[str, Any] = {"enable_torch_compile": False}
-"""Arguments that tabpfn releases after 9.0 add, at their defaults there.
-
-Each is passed only where the installed ``TabPFNRegressor`` accepts it, so
-that a later default cannot change a prediction.
-"""
-
-
 def _cache_options(kv_cache: bool | str) -> dict[str, Any]:
     """TabPFN's fit mode and cache precision for a ``kv_cache`` value.
 
@@ -546,18 +541,14 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
 
         TabPFN holds the last checkpoint it read in memory, beside the network
         built from it, and, when ``$TABPFN_MODEL_CACHE_SIZE`` asks, the built
-        networks too. Both are private, so each is emptied only if it is
-        there.
+        networks too. Neither is touched before tabpfn is imported.
         """
         model_loading = sys.modules.get("tabpfn.model_loading")
         if model_loading is None:
             return
-        raw = getattr(model_loading, "_load_checkpoint_cached", None)
-        if raw is not None and hasattr(raw, "cache_clear"):
-            raw.cache_clear()
-        built = getattr(model_loading, "clear_built_model_cache", None)
-        if built is not None:
-            built()
+        cached = model_loading._load_checkpoint_cached  # noqa: SLF001 - upstream's.
+        cached.cache_clear()
+        model_loading.clear_built_model_cache()
 
     def _check_backend_params(self) -> None:
         if not isinstance(self.ignore_pretraining_limits, bool):
@@ -598,7 +589,6 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         # auto_scale_n_estimators acts only on n_estimators="auto", and
         # n_jobs does nothing; both are deprecated upstream.
         tabpfn = self._import_backend()
-        accepted = inspect.signature(tabpfn.TabPFNRegressor).parameters
         regressor = tabpfn.TabPFNRegressor(
             n_estimators=group.n_members,
             model_path=self._model_specs(tabpfn),
@@ -608,6 +598,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
                 np.flatnonzero(self._categorical_columns(group)).tolist()
                 or None
             ),
+            group_col=None,
             softmax_temperature=self._temperature(),
             average_before_softmax=False,
             tuning_config=None,
@@ -615,15 +606,17 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
             show_progress_bar=False,
             inference_precision=self._inference_precision(),
             inference_config=self._inference_config(group),
+            presets=None,
             memory_saving_mode="auto",
+            enable_torch_compile=False,
             keep_cache_on_device=True,
+            kv_cache_on_host=None,
             n_preprocessing_jobs=1,
             n_jobs=None,
             auto_scale_n_estimators=True,
             differentiable_input=False,
             eval_metric=None,
             **_cache_options(self.kv_cache),
-            **{k: v for k, v in _LATER_ARGUMENTS.items() if k in accepted},
         )
         try:
             regressor.fit(X, y)
@@ -662,11 +655,9 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         """
         models, architectures, bardist, config = self._network()
         (model,) = models
-        # tabpfn 9.2 replaced RegressorModelSpecs with one ModelSpecs class.
-        specs = getattr(tabpfn.base, "RegressorModelSpecs", None)
-        if specs is None:
-            specs = tabpfn.base.ModelSpecs
-        return specs(model, *copy.deepcopy((architectures[0], config, bardist)))
+        return tabpfn.base.ModelSpecs(
+            model, *copy.deepcopy((architectures[0], config, bardist))
+        )
 
     def _network_loader(self) -> tuple[Any, Callable[..., Any]]:
         """The regressors' precision and upstream's loader.
@@ -684,32 +675,24 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
 
         Upstream's built-model cache (``$TABPFN_MODEL_CACHE_SIZE``) shares a
         network by reference, and a regressor moves and casts it in place,
-        so each of lazy's keys must get a network of its own. From tabpfn
-        9.2 the cache is keyed by the devices and forced dtype, passed here
-        as the regressor computes them; before, by the checkpoint alone,
-        and it is skipped under ``fit_mode="fit_with_cache"``, which every
-        architecture otherwise ignores.
+        so each of lazy's keys must get a network of its own. The cache is
+        keyed by the devices and forced dtype, passed here as the regressor
+        computes them.
 
         Returns:
             Upstream's models, architecture configs, bar distribution and
             inference config.
         """
         tabpfn = self._import_backend()
-        accepted = inspect.signature(load).parameters
-        options: dict[str, Any] = {}
-        if "fit_mode" in accepted:
-            options["fit_mode"] = "fit_with_cache"
-        if "devices" in accepted:
-            precision = self._inference_precision()
-            options |= {
-                "devices": tabpfn.utils.infer_devices(self.device_),
-                # As upstream's determine_precision: autocast forces none.
-                "force_inference_dtype": (
-                    None if precision == "autocast" else precision
-                ),
-            }
+        precision = self._inference_precision()
         loaded = load(
-            model_path=path_for_tabpfn(checkpoint), which="regressor", **options
+            model_path=path_for_tabpfn(checkpoint),
+            which="regressor",
+            devices=tabpfn.utils.infer_devices(self.device_),
+            # As upstream's determine_precision: autocast forces none.
+            force_inference_dtype=None
+            if precision == "autocast"
+            else precision,
         )
         for model in loaded[0]:
             model.to(self.device_)
@@ -960,12 +943,11 @@ def _ranked(upstream: Callable[..., Any], cells: Any, ecdf_context: Any) -> Any:
 
     Inside the context's range, upstream's exact count is the rows below
     plus half those equal, as ``_differentiable.soft_rank_offsets``
-    assumes. Beyond the range it is 0 and the row count,
-    or, from tabpfn 9.2, held at the midrank of the nearest extreme. So
-    the smoothed rank adds the offsets to the count without that hold, 0
-    below the range and the row count above it, then holds the sum
-    between upstream's own ranks beyond both ends: continuous, with a
-    kink at a held extreme.
+    assumes. Beyond the range it is held at the midrank of the nearest
+    extreme. So the smoothed rank adds the offsets to the count without
+    that hold, 0 below the range and the row count above it, then holds
+    the sum between upstream's own ranks beyond both ends: continuous,
+    with a kink at a held extreme.
 
     Args:
         upstream: Upstream's ``_in_context_ecdf``.
