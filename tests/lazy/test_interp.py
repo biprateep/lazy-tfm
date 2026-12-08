@@ -1095,14 +1095,22 @@ def test_integrated_gradients_find_tabpfns_signal():
     assert importance.loc["x0", "mean"] > 5 * importance["mean"][1:].max()
 
 
+def _lognormal_problem():
+    """206 rows of 4 lognormal columns and a linear target, seeded.
+
+    The first 200 are the context and the last 6 the rows to explain.
+    """
+    rng = np.random.default_rng(0)
+    X = rng.lognormal(size=(206, 4))
+    return X, X @ np.array([1.0, 0.5, -0.3, 0.0]) + 0.1 * rng.normal(size=206)
+
+
 @pytest.mark.checkpoint
 def test_integrated_gradients_sum_to_the_gain_through_tabpfns_ranks():
     pytest.importorskip("torch")
     # TabPFN v3.5 ranks each cell among the context's values, a step whose
     # gradient is zero, which explain smooths.
-    rng = np.random.default_rng(0)
-    X = rng.lognormal(size=(206, 4))
-    y = X @ np.array([1.0, 0.5, -0.3, 0.0]) + 0.1 * rng.normal(size=206)
+    X, y = _lognormal_problem()
     model = lazy.TabPFNBarDistribution(
         n_estimators=1,
         device="cpu",
@@ -1128,6 +1136,36 @@ def test_integrated_gradients_sum_to_the_gain_through_tabpfns_ranks():
     # against 2.9% to 4.4% unsmoothed, and gaps below 0.05%.
     assert (error < 0.02 * gain).all()
     assert (gap < 0.005 * gain).all()
+
+
+@pytest.mark.checkpoint
+def test_integrated_gradients_of_a_quantile_model_sum_to_the_gain():
+    pytest.importorskip("torch")
+    pytest.importorskip("tabicl")
+    X, y = _lognormal_problem()
+    model = lazy.TabICLQuantile(
+        n_estimators=1,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    ).fit(X[:200], y[:200])
+    # Not the NLL: from the context mean, the truth lies outside TabICL's
+    # support, so the NLL is clipped at its floor, which has no gradient.
+    explanation = interp.explain(
+        model,
+        X[200:],
+        y[200:],
+        X[:200],
+        y[:200],
+        metric=("crps", "mean"),
+        method="integrated_gradients",
+        n_steps=128,
+    )
+    gain = np.abs(explanation.full_values - explanation.base_values).sum(1)
+    error = np.abs(explanation.sum_error).sum(1)
+    # Measured on a CPU: 0.8% of the gain for the CRPS, 0.04% for the mean.
+    assert (error < 0.02 * gain).all()
 
 
 # -- the context rows ---------------------------------------------------------
