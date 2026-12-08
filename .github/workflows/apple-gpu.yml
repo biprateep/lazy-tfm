@@ -1,0 +1,53 @@
+# On request, run the checkpoint tests on the GPU of a maintainer's Apple
+# silicon Mac, registered as a self-hosted runner with the label apple-gpu for
+# one job. .github/scripts/run-apple-gpu-checks.sh does both on the Mac;
+# CONTRIBUTING.md ("Checks") says why hosted Macs are not used.
+
+name: Apple GPU tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      select:
+        description: "pytest -k expression"
+        required: false
+        default: apple_gpu
+
+permissions:
+  contents: read
+
+jobs:
+  apple-gpu:
+    runs-on: apple-gpu
+    timeout-minutes: 90
+    env:
+      LAZY_RUN_CHECKPOINT_TESTS: "1"
+      SELECT: ${{ inputs.select }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Install uv
+      uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+    - name: Install the locked backend packages
+      run: uv sync --locked --all-extras --python 3.12
+    # The Apple GPU test skips without MPS, which would pass with nothing
+    # tested.
+    - name: Report the machine, and fail without MPS
+      run: |
+        chip="$(sysctl -n machdep.cpu.brand_string) ($(sysctl -n hw.model))"
+        cores=$(system_profiler SPDisplaysDataType \
+          | awk -F': ' '/Total Number of Cores/ {print $2; exit}')
+        memory=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+        echo "::notice title=Machine::${chip}, ${cores:-unknown} GPU cores," \
+          "${memory} GB, macOS $(sw_vers -productVersion)"
+        uv run --no-sync python -c "
+        import sys, torch
+        mps = torch.backends.mps.is_available()
+        print(f'torch {torch.__version__}, MPS available: {mps}')
+        sys.exit(not mps)"
+    - name: Run the checkpoint tests
+      run: uv run --no-sync python -m pytest -m checkpoint -rs -k "$SELECT"
