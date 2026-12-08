@@ -460,7 +460,8 @@ class Explanation:
         Shapley values, and to the error of the Riemann sum for integrated
         gradients, which more ``n_steps`` lower. For a smoothed model,
         both are the smoothed model's; :attr:`smoothing_gap` is how far it
-        is from the model's own.
+        is from the model's own. :doc:`/guide/interpretability` lists
+        the models and metrics for which it stays large.
 
         Returns:
             ``values.sum(axis=-1) - (full_values - base_values)``, shape

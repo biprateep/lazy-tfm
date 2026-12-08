@@ -252,6 +252,40 @@ independent samples, so their spread estimates the quadrature error, not a
 sampling error. On a model that ranks its inputs, both sums are of the same
 smoothed model.
 
+### When the sum error stays large
+
+`explanation.sum_error` is the check of every attribution by integrated
+gradients. On the real weights of each backend (200 context rows of 4
+lognormal columns, 6 rows explained from the context mean, on a CPU, as
+[#398](https://github.com/biprateep/lazy-tfm/issues/398#issuecomment-7525503647)
+records), the error summed over the rows was at most 1.4% of the gain at 128
+steps, for the CRPS, the NLL and the mean, on TabPFN and LimiX-2. Three cases
+converge more slowly, or not at all.
+
+- **The NLL of a distribution with bounded support.** The quantile
+  distributions of TabICL and Kumo Tabular have no density outside their
+  knots and one spacing of tail. Where the truth lies outside, the NLL is
+  clipped at $-\log 10^{-12} \approx 27.63$
+  (`lazy.metrics.NLL_DENSITY_FLOOR`), a constant without a gradient. Where
+  the support reaches the truth along the path, $-\log p$ falls steeply, and
+  a Riemann sum misses that fall at any `n_steps`. From the context mean,
+  which predicts a narrow distribution, the NLL missed 57% to 95% of the gain,
+  from 32 to 512 steps. A `base_values` of 27.63 for the NLL shows that the
+  baseline scores the floor. The CRPS and the mean converge on these models:
+  at 128 steps, 0.8% and 0.04% on TabICL, and 1.6% to 3.4% and 0.01% on Kumo
+  Tabular.
+- **Steep transitions.** TabFM's prediction can change within a small part
+  of the path: in one row, the predicted mean rose from 2.24 to 6.33 within a
+  tenth of it. The gradient is right, but 32 steps miss most of the turn: the
+  CRPS error of TabFM v1.0 was 85% of the gain at 32 steps, 10% at 128 and
+  0.6% at 512; that of v1.1 was 12% at 128.
+  Give TabFM several hundred steps.
+- **Sorted quantiles.** Kumo Tabular sorts its quantiles, and the order of
+  its raw quantiles changes many times along a path. The CRPS then has a
+  gradient that changes at each swap, and its error falls slowly and
+  unevenly with `n_steps`. The mean barely depends on the order, and
+  converges.
+
 ### Models that rank their inputs
 
 TabPFN v3.5 (`version="v3.5"` and `"v3.5-fast"`) feeds its network, beside
