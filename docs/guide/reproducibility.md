@@ -58,7 +58,8 @@ model.fit(X_train, y_train).provenance_
 #  'repo_id': 'Prior-Labs/tabpfn_2_5',
 #  'filename': 'tabpfn-v2.5-regressor-v2.5_default.ckpt',
 #  'revision': '6c45f3a6d0d07c6c5f62572e04a0c2929de91b8b',
-#  'package': 'tabpfn 9.0.0', 'lazy': 'lazy-tfm 0.1.0', 'device': 'cuda',
+#  'package': 'tabpfn 9.0.0', 'plugin': None, 'lazy': 'lazy-tfm 0.1.0',
+#  'device': 'cuda',
 #  'n_estimators': 8, 'transforms': ['auto', ...], 'kv_cache': True, ...}
 ```
 

@@ -252,7 +252,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
 
     Attributes:
         display_name: The model's name in progress bars and warnings.
-        extra: The pip extra that installs the model.
+        extra: The pip extra of lazy-tfm that installs the model; empty for
+            a backend from another package.
         native_output: ``"histogram"`` or ``"quantiles"``.
         native_transforms: Uniform transform names the model implements,
             mapped to its own tokens.
@@ -316,6 +317,13 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             as ``"tabicl"``.
         recipes: Each version's own recipe, every upstream setting the
             backend pins for it, by name (:meth:`_pinned_recipe`).
+        checkpoints: The pinned weights of a backend from another package,
+            one :class:`~lazy.models.Checkpoint` per version, which
+            :func:`~lazy.models.registry.register` adds to
+            :data:`~lazy.models._hub.CHECKPOINTS`. lazy's own backends pin
+            theirs in :mod:`lazy.models._hub` and leave it empty.
+        default_version: The version of ``checkpoints`` that the backend
+            loads when none is asked for.
         softmax_temperature_key: The recipe setting that
             ``softmax_temperature="auto"`` resolves to, or None for none.
         outlier_threshold_key: The recipe setting that
@@ -348,6 +356,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     method_note: ClassVar[str] = ""
     upstream_package: ClassVar[str] = ""
     recipes: ClassVar[Mapping[str, Mapping[str, Any]]] = {}
+    checkpoints: ClassVar[tuple[_hub.Checkpoint, ...]] = ()
+    default_version: ClassVar[str] = ""
     softmax_temperature_key: ClassVar[str | None] = None
     outlier_threshold_key: ClassVar[str | None] = None
 
@@ -818,8 +828,8 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         leaving to the installed package: what ``transforms="auto"`` runs,
         and the settings it passes under any ``transforms``. A recipe is read
         from upstream for one checkpoint, so a version gains one only when
-        someone has checked it; tests/lazy/test_backend_completeness.py
-        reports a pinned checkpoint without one.
+        someone has checked it; registering the backend refuses a pinned
+        checkpoint without one.
 
         Args:
             version: A model version with a pinned checkpoint.
@@ -1817,7 +1827,8 @@ def import_extra(
     Args:
         module: The package to import, such as ``"tabicl"``.
         needed_by: The class that needs it, for the message.
-        extra: The pip extra of lazy-tfm that installs it.
+        extra: The pip extra of lazy-tfm that installs it; empty for a
+            backend from another package.
 
     Returns:
         The imported package.
@@ -1832,9 +1843,9 @@ def import_extra(
     except ImportError as error:
         if (error.name or "").partition(".")[0] != module.partition(".")[0]:
             raise
+        install = f"pip install 'lazy-tfm[{extra}]'" if extra else "install it"
         raise ImportError(
-            f"{needed_by} needs the {module} backend: "
-            f"pip install 'lazy-tfm[{extra}]'"
+            f"{needed_by} needs the {module} backend: {install}"
         ) from error
     return sys.modules[module]
 

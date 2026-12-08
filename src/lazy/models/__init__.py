@@ -47,6 +47,7 @@ from lazy.models.limix import LimiXBarDistribution
 from lazy.models.registry import ESTIMATORS
 from lazy.models.registry import get_estimator
 from lazy.models.registry import list_estimators
+from lazy.models.registry import register
 from lazy.models.seldon import SeldonQuantile
 from lazy.models.tabfm import TabFMHistogram
 from lazy.models.tabfm import TabFMPerformanceWarning
@@ -84,5 +85,6 @@ __all__ = [
     "list_estimators",
     "list_versions",
     "model_cache_enabled",
+    "register",
     "set_model_cache",
 ]
