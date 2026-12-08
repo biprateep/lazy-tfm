@@ -54,6 +54,28 @@ tab, optionally with a `pytest -k` expression and a macOS or Windows runner,
 or by adding the label `checkpoints` to a pull request, which runs on Linux;
 removing the label and adding it back runs it again.
 
+The Apple-GPU workflow runs them on the GPU (MPS) of a maintainer's Apple
+silicon Mac, on request. By default it runs
+`test_auto_on_an_apple_gpu_answers_as_the_cpu_does`, which compares each
+backend's quantiles on the GPU with the CPU, and it fails if MPS is not
+available. Hosted Macs, such as GitHub's, are virtual machines, where MPS
+computes some linear layers wrongly
+([pytorch#192934](https://github.com/pytorch/pytorch/issues/192934)), so the
+job runs on a Mac of ours, as a self-hosted runner for that one job. To run
+it, on the Mac, from a checkout, with `gh` logged in to an account that
+administers the repository:
+
+```bash
+.github/scripts/run-apple-gpu-checks.sh <branch> [pytest -k expression]
+```
+
+The script starts the workflow on the branch, registers the Mac as a runner,
+runs the job, removes the runner when the job ends, and exits with the job's
+status. The job runs as your user, so it reuses your caches of uv and of
+Hugging Face. A pull request from a fork can name the runner's label too, so
+the runner is online only while the script runs. A `-k` expression should
+leave out the golden-density tests, whose files match only Linux.
+
 The docs-checks workflow checks, on request, what the docs build does not.
 Run it from the Actions tab ("Docs checks" -> Run workflow), or by adding the
 label `docs-checks` to a pull request; removing the label and adding it back
@@ -176,9 +198,8 @@ too, and `test_packaging.py` fails until they agree. A package of an extra
 that computes no prediction joins `OTHER_PACKAGES` in that test instead.
 
 An upgrade of a backend's package changes code that runs on every device.
-Run the checkpoint tests for it on a CUDA machine and on an Apple silicon
-Mac, where `test_auto_on_an_apple_gpu_answers_as_the_cpu_does` compares the
-Apple GPU with the CPU; CI has no GPU.
+Run the checkpoint tests for it on a CUDA machine, and the Apple-GPU
+workflow on its branch. CI has no CUDA GPU.
 
 The published metadata cannot contain direct URLs, since PyPI rejects them.
 To use a development build of a dependency, add it under `[tool.uv.sources]`,

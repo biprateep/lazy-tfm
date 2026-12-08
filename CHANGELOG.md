@@ -704,6 +704,11 @@ change the API.
 
 ### Fixed
 
+- `lazy.interp.explain` with a removal method and `exact=True` on a
+  pipeline with a step that selects columns by name raises an error that
+  names the cause and the remedies (`method="permutation"`, or a callable
+  column selector), in place of scikit-learn's
+  "Some column names are not columns of the dataframe".
 - `predict_quantiles` checks `quantiles` before it runs anything, and its
   `ValueError` names `quantiles`. Before, the check ran after the first
   chunk's forward pass and named `levels`. The same check, now shared by

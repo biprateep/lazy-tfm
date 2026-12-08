@@ -204,6 +204,54 @@ def test_the_oldest_recipes_are_what_upstream_ships_for_them(version):
     assert {k: shipped[k] for k in recipe} == recipe
 
 
+_NOT_PINNED = {
+    "CLASS_SHIFT_METHOD": "acts on classification only",
+    "MAX_CPU_SAMPLES": "a size limit that raises; changes no prediction",
+    "MAX_NUMBER_OF_CLASSES": "acts on classification only",
+    "MAX_NUMBER_OF_FEATURES": "a size limit that warns; changes no prediction",
+    "MAX_NUMBER_OF_SAMPLES": "a size limit that warns; changes no prediction",
+    "MIN_CARDINALITY_FOR_TEXT": "lazy gives numeric columns, no text",
+    "MIN_NUMBER_SAMPLES_FOR_CATEGORICAL_INFERENCE": (
+        "only guesses categories, which MIN_UNIQUE_FOR_NUMERICAL_FEATURES=1"
+        " turns off"
+    ),
+    "N_ESTIMATORS": "lazy hands n_estimators to upstream itself",
+    "TEXT_N_COMPONENTS": "acts only with TRANSFORM_TEXT",
+    "TRANSFORM_DATES": "lazy gives numeric columns, no dates",
+    "TRANSFORM_TEXT": "lazy gives numeric columns, no text",
+    "USE_SKLEARN_16_DECIMAL_PRECISION": "classification output only",
+    "_CLASSIFICATION_DEFAULT_OUTLIER_REMOVAL_STD": "acts on classification",
+    "_REGRESSION_DEFAULT_OUTLIER_REMOVAL_STD": (
+        "OUTLIER_REMOVAL_STD is pinned, so no default resolves"
+    ),
+}
+"""``InferenceConfig`` fields lazy leaves to upstream, each with its reason.
+
+A field of the installed tabpfn that is neither pinned nor here fails the
+test below: decide whether it changes a regression prediction, then pin it
+in ``_RECIPES`` or add it here with the reason.
+"""
+
+
+def test_every_upstream_setting_is_pinned_or_named_as_left_to_upstream():
+    inference_config = pytest.importorskip("tabpfn.inference_config")
+    handed = set().union(*tabpfn._RECIPES.values())
+    for version in VERSIONS:
+        for group in (_group(), _group("none")):
+            handed |= set(_settings(version, group, None))
+    upstream = {
+        f.name for f in dataclasses.fields(inference_config.InferenceConfig)
+    }
+    assert upstream - handed == set(_NOT_PINNED), "a new field of tabpfn"
+    assert not handed - upstream, "a field lazy sets that tabpfn dropped"
+
+
+def test_each_preprocessor_names_every_upstream_field():
+    configs = pytest.importorskip("tabpfn.preprocessing.configs")
+    upstream = {f.name for f in dataclasses.fields(configs.PreprocessorConfig)}
+    assert set(tabpfn._preprocessor("", "", False, 1, None)) == upstream
+
+
 @pytest.mark.checkpoint
 @pytest.mark.parametrize("version", VERSIONS)
 def test_the_pinned_recipes_are_what_the_checkpoints_store(version):

@@ -208,8 +208,9 @@ keep it there:
 Outputs that are finite do not show that a device is right: Kumo Tabular
 once gave finite, wrong answers on MPS. The checkpoint test
 `test_auto_on_an_apple_gpu_answers_as_the_cpu_does` compares every backend
-in `golden_data.RECORDED_PARAMS` on MPS with the CPU. CI has no GPU, so it
-runs only on a Mac with `LAZY_RUN_CHECKPOINT_TESTS=1`.
+in `golden_data.RECORDED_PARAMS` on MPS with the CPU. It runs on a Mac with
+`LAZY_RUN_CHECKPOINT_TESTS=1`, by hand or through the Apple-GPU workflow
+(see `CONTRIBUTING.md`).
 
 An estimator unpickled under `device="auto"` resolves `device_` and
 `mixed_precision_` again on the machine at hand, so a model fitted on a GPU
@@ -399,7 +400,7 @@ start.
 | Small CPU settings for the checkpoint tests | `tests/lazy/backend_settings.py` | `test_backend_completeness.py`, `test_conformance_backends.py` |
 | A fake upstream, with `install` and `SETTINGS` | `tests/lazy/fakes/<name>.py` | `test_backend_completeness.py`, `test_conformance.py`, `test_bagging.py` |
 | A real-weights entry in the shared-network test | `_REAL` in `tests/lazy/test_weights_cache.py` | `test_backend_completeness.py` |
-| A checkpoint run on an Apple silicon Mac, where MPS agrees with the CPU, and a row in its table | `docs/guide/hardware.md` | `test_golden.py` on a Mac, review |
+| A checkpoint run on an Apple silicon Mac, where MPS agrees with the CPU, and a row in its table | `docs/guide/hardware.md` | `test_golden.py` on a Mac or in the Apple-GPU workflow, review |
 | A row in the hand-written model list | `docs/installation.md` | review |
 | A line in the changelog | `CHANGELOG.md`, under `[Unreleased]` | review |
 
