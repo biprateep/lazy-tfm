@@ -263,6 +263,7 @@ def test_upstream_is_handed_the_cuda_device_with_its_index(monkeypatch, data):
     # Upstream's allocator cap on an integrated GPU refuses a bare "cuda".
     torch = pytest.importorskip("torch")
     monkeypatch.setattr(_device, "resolve_device", lambda device: "cuda")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
     X, y, _ = data
     model = fakes.Backend("tabicl", monkeypatch)(device="cuda").fit(X, y)

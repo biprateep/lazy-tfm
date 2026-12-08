@@ -52,6 +52,7 @@ from sklearn import preprocessing
 from lazy import _typing
 from lazy import distributions
 from lazy import grid as grid_lib
+from lazy.models import _device
 from lazy.models import _differentiable
 from lazy.models import _ensemble
 from lazy.models import _locks
@@ -437,7 +438,7 @@ class TabICLQuantile(
             # `CHECKPOINTS` is the authority on which weights answer.
             model_path=str(self.checkpoint_),
             checkpoint_version=self.checkpoint_.name,
-            device=_indexed(self.device_),
+            device=_device.indexed(self.device_),
             # Upstream's "auto" switches float16 on only for contexts of
             # 1,024 rows or 60 features; mixed precision means it always.
             use_amp=self.mixed_precision_,
@@ -716,7 +717,7 @@ class TabICLQuantile(
         # is in provenance_.
         state.pop("_persistence_metadata", None)
         regressor.__dict__.update(state)
-        regressor.device = _indexed(self.device_)
+        regressor.device = _device.indexed(self.device_)
         regressor.use_amp = self.mixed_precision_
         # Upstream's own steps of unpickling, in its order.
         regressor._resolve_device()  # noqa: SLF001 - upstream's.
@@ -810,27 +811,6 @@ def _load_network(
     """
     load(regressor)
     return regressor.model_, regressor.model_config_, regressor.model_path_
-
-
-def _indexed(device: str) -> str:
-    """The device as upstream takes it: a CUDA device with its index.
-
-    On a GPU that shares memory with the host, upstream caps PyTorch's
-    allocator for each inference, through calls that refuse a CUDA device
-    without an index. ``"cuda"`` is the current CUDA device, so naming its
-    index changes nothing else.
-
-    Args:
-        device: A resolved device, such as ``"cuda"`` or ``"cpu"``.
-
-    Returns:
-        ``device``, with the current CUDA device's index when it has none.
-    """
-    if device != "cuda":
-        return device
-    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
-
-    return f"cuda:{torch.cuda.current_device()}"
 
 
 def _standardized(
