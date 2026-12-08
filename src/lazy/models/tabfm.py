@@ -128,7 +128,7 @@ MAX_GRID_BINS = MAX_CLASSES * MAX_CLASSES
 groups of ten.
 """
 
-# TabFM v1.0's own recipe, ``transforms="auto"``, written out here so that the
+# TabFM's own recipe, ``transforms="auto"``, written out here so that the
 # installed upstream version cannot change it: the values TabFMClassifier
 # defaults to, each passed explicitly.
 
@@ -183,6 +183,9 @@ _RECIPES: dict[str, dict[str, Any]] = {
 """The recipe above, by the versions it was read from upstream for. A new
 version joins once its recipe is checked against upstream's.
 """
+# v1.1 is a smaller network in the same architecture, for the same
+# TabFMClassifier: upstream gives no setting of its own for it.
+_RECIPES["v1.1"] = _RECIPES["v1.0"]
 
 
 REPOSITORY_BUILD = (
@@ -390,10 +393,10 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
             changes by float rounding, and in bfloat16 on CUDA by the
             rounding ``kv_cache`` describes.
         softmax_temperature: Divides the member-averaged logits before the
-            softmax. ``"auto"`` is TabFM v1.0's calibrated 0.9, deliberately
+            softmax. ``"auto"`` is TabFM's calibrated 0.9, deliberately
             not 1.0.
         mixed_precision: On CUDA, TabFM in bfloat16, the precision it was
-            designed for (its float32 weights cast at load).
+            designed for (its weights cast at load); otherwise float32.
         outlier_threshold: TabFM's own two-pass soft clip of each
             standardized column
             (:class:`lazy.models._transforms.SoftClip`). ``"auto"`` is 4.0
@@ -1298,13 +1301,16 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
     def _network_loader(self) -> tuple[Any, Callable[..., Any]]:
         """The backbone's precision and upstream's loader.
 
-        The checkpoint is several gigabytes, so the backbone loads on the
-        first prediction, once per process and precision (see
+        The checkpoint is up to several gigabytes, so the backbone loads on
+        the first prediction, once per process and precision (see
         :meth:`_network`): it holds nothing between calls, the classifiers
-        and their caches being built per prediction. The weights are stored
-        in float32 and TabFM is designed to compute in bfloat16, which it
-        does here only under ``mixed_precision`` on CUDA; otherwise, the CPU
-        included, the float32 weights are kept.
+        and their caches being built per prediction. Upstream's v1.0.0
+        loader reads the architecture from the checkpoint's config.json, so
+        it loads every version: it builds the network in float32 and loads
+        the stored weights into it (float32 for v1.0, bfloat16 for v1.1).
+        TabFM is designed to compute in bfloat16, which it does here only
+        under ``mixed_precision`` on CUDA; otherwise, the CPU included, it
+        computes in float32.
         """
         from tabfm import (  # noqa: PLC0415 - optional backend, imported at use.
             tabfm_v1_0_0_pytorch as tabfm_v1,
@@ -1329,7 +1335,7 @@ class TabFMHistogram(_ensemble.ContextEnsembleEstimator):
             model_type="classification",
             device=self.device_,
             checkpoint_path=str(checkpoint),
-            # None keeps the stored float32 weights.
+            # None keeps upstream's float32 network.
             dtype=torch.bfloat16 if self.mixed_precision_ else None,
             use_cache=False,
         )

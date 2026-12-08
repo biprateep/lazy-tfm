@@ -570,6 +570,13 @@ change the API.
 - The user guide opens with a page of design principles: frozen
   pretrained models, scikit-learn's API and tools first, and methods that
   need no training before any that do.
+- TabFM v1.1 (`TabFMHistogram(version="v1.1")`, or
+  `LazyModel("tabfm", version="v1.1")`): Google's
+  `google/tabfm-1.1.0-pytorch` checkpoint, the same architecture as v1.0 at
+  half the embedding width, with 410 million parameters rather than 1.64
+  billion, stored in bfloat16 (about 820 MB to download). Its weights are
+  under the TabFM Non-Commercial License v1.0, as v1.0's are. It runs with
+  v1.0's settings. v1.0 stays the default.
 
 ### Changed
 

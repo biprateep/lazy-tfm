@@ -45,7 +45,7 @@ Run the checks that `CONTRIBUTING.md` lists before every push.
 - `predict` returns the mode of each row's density when `method=` is left out, with a `FutureWarning`: from 0.8.0 the default is the median. `predict(method=...)` picks a point estimate without the warning.
 - `predict_proba` returns densities on a grid, not class probabilities; `predict_pdf` is an alias.
 - `score` returns the negative CDE loss, not R².
-- The 12 checkpoints and their default versions are pinned in `models/_hub.py`, and each backend pins its recipe per checkpoint version.
+- The 13 checkpoints and their default versions are pinned in `models/_hub.py`, and each backend pins its recipe per checkpoint version.
 
 ### Code
 

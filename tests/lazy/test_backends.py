@@ -354,6 +354,32 @@ class TestTabFM:
         np.testing.assert_allclose(masses.sum(axis=1), 1.0)
 
     @pytest.mark.checkpoint
+    @pytest.mark.parametrize("version", lazy.list_versions("tabfm"))
+    def test_every_pinned_version_loads_and_answers(self, version):
+        """A wrong revision, or a config the loader misreads, fails here."""
+        generator = np.random.default_rng(0)
+        X = generator.normal(size=(130, 2))
+        z = X[:, 0] + 0.1 * generator.normal(size=130)
+        est = tabfm.TabFMHistogram(
+            version=version,
+            n_coarse_bins=4,
+            n_fine_bins=4,
+            n_estimators=1,
+            device="cpu",
+            progress=False,
+        ).fit(X[:120], z[:120])
+        masses = est.predict_distribution(X[120:]).masses
+        assert np.isfinite(masses).all()
+        np.testing.assert_allclose(masses.sum(axis=1), 1.0)
+        assert est.provenance_["version"] == version
+        # _hub counts every tensor of the checkpoint, buffers included.
+        network = est._network()
+        tensors = [*network.parameters(), *network.buffers()]
+        assert sum(t.numel() for t in tensors) == (
+            _hub.get_checkpoint("tabfm", version).parameters
+        )
+
+    @pytest.mark.checkpoint
     @pytest.mark.parametrize("bins", ["auto", 10])
     def test_cuda_rounding_stays_within_the_measured_bounds(self, bins):
         """bfloat16 on CUDA: neither chunking nor the cache is exact there.
