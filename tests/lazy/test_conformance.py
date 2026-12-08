@@ -680,6 +680,7 @@ def _tabicl_caches(model):
 
 
 _CACHES = {
+    "causilo": lambda model: [handle.regressor for handle in model.handles_],
     "kumo": lambda model: [handle.cache for handle in model.handles_],
     "limix": _limix_caches,
     "tabicl": _tabicl_caches,

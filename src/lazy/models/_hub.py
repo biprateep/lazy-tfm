@@ -435,9 +435,65 @@ _KUMO_LICENSE = (
     "https://huggingface.co/nvidia/Kumo-Tabular."
 )
 
+# The files of a Causilo repository that hold its regressor; the classifier
+# beside it is not fetched.
+_CAUSILO_FILES = (
+    "LICENSE",
+    "regressor/config.json",
+    "regressor/model.safetensors",
+)
+
 CHECKPOINTS: dict[str, Checkpoint] = {
     checkpoint.key: checkpoint
     for checkpoint in (
+        # The revisions the causilo package itself pins. Each repository's
+        # later commits change only its README, benchmarks and logo.
+        Checkpoint(
+            backend="causilo",
+            version="v1.0",
+            repo_id="nums-ai/causilo",
+            package="causilo",
+            commercial_use=False,
+            allow_patterns=_CAUSILO_FILES,
+            revision="94f2bd91db0737d4da59f347910662905ecb5a09",
+            license_note=(
+                "Causilo 1.0 weights are released by Nums AI under the "
+                "Causilo License v1.0, which allows only research, testing "
+                "and evaluation: commercial or production use of the model "
+                "or its outputs needs a separate license. Read it at "
+                "https://huggingface.co/nums-ai/causilo before use."
+            ),
+            size_note="~150 MB.",
+            display_name="Causilo 1.0",
+            parameters=37_083_799,
+            size_bytes=148_425_339,
+            license_name="Causilo License v1.0, non-commercial",
+            gpu="optional",
+            cpu="yes",
+        ),
+        Checkpoint(
+            backend="causilo",
+            version="v1.5",
+            repo_id="nums-ai/causilo-1.5",
+            package="causilo",
+            commercial_use=False,
+            allow_patterns=_CAUSILO_FILES,
+            revision="4ca2275bae85014a19422e8c18fcf8f24c5c14e1",
+            license_note=(
+                "Causilo 1.5 weights are released by Nums AI under the Nums "
+                "AI Model License, which allows only research, testing and "
+                "evaluation: commercial or production use of the model or "
+                "its outputs needs a separate license. Read it at "
+                "https://huggingface.co/nums-ai/causilo-1.5 before use."
+            ),
+            size_note="~1.1 GB.",
+            display_name="Causilo 1.5",
+            parameters=277_052_923,
+            size_bytes=1_108_340_062,
+            license_name="Nums AI Model License, non-commercial",
+            gpu="recommended",
+            cpu="≤1,000 rows",
+        ),
         # Kumo Tabular's three sizes live in one repository, tagged v1.0.1 at
         # this commit; each has a classifier and a regressor.
         Checkpoint(
@@ -732,6 +788,7 @@ points at.
 """
 
 DEFAULT_VERSIONS: dict[str, str] = {
+    "causilo": "v1.5",
     "kumo": "v1-large",
     "limix": "v2",
     "tabfm": "v1.0",
@@ -1177,9 +1234,10 @@ def download_checkpoint(name: str, version: str | None = None) -> pathlib.Path:
 
     Examples:
         >>> sorted(CHECKPOINTS)  # doctest: +NORMALIZE_WHITESPACE
-        ['kumo:v1-large', 'kumo:v1-medium', 'kumo:v1-small', 'limix:v2',
-         'tabfm:v1.0', 'tabfm:v1.1', 'tabicl:v2', 'tabpfn:v2', 'tabpfn:v2.5',
-         'tabpfn:v2.6', 'tabpfn:v3', 'tabpfn:v3.5', 'tabpfn:v3.5-fast']
+        ['causilo:v1.0', 'causilo:v1.5', 'kumo:v1-large', 'kumo:v1-medium',
+         'kumo:v1-small', 'limix:v2', 'tabfm:v1.0', 'tabfm:v1.1', 'tabicl:v2',
+         'tabpfn:v2', 'tabpfn:v2.5', 'tabpfn:v2.6', 'tabpfn:v3', 'tabpfn:v3.5',
+         'tabpfn:v3.5-fast']
     """
     checkpoint = get_checkpoint(name, version)
     _prefetch(checkpoint, download=True)

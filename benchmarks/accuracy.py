@@ -73,6 +73,7 @@ MODELS = (
     "tabfm:v1.0",
     "limix:v2",
     "kumo:v1-large",
+    "causilo:v1.5",
 )
 """Each backend at its default version."""
 

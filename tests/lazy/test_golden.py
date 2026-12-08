@@ -15,6 +15,7 @@ import pytest
 import lazy
 
 RTOL = {
+    "causilo": 1e-3,
     "kumo": 1e-3,
     "tabpfn": 1e-4,
     "tabicl": 1e-3,
@@ -30,6 +31,7 @@ by the checkpoint workflow on a GitHub runner of that vendor.
 """
 
 ATOL = {
+    "causilo": 3e-6,
     "kumo": 3e-6,
     "tabpfn": 1e-5,
     "tabicl": 3e-6,

@@ -11,6 +11,7 @@ pip install 'lazy-tfm[tabicl]'    # + the TabICLv2 backend
 pip install 'lazy-tfm[tabfm]'     # + the TabFM backend
 pip install 'lazy-tfm[limix]'     # + the LimiX-2 backend's dependencies
 pip install 'lazy-tfm[kumo]'      # + the Kumo Tabular backend's dependencies
+pip install 'lazy-tfm[causilo]'   # + the Causilo backend
 pip install 'lazy-tfm[encoders]'  # + the pretrained encoders of images, text and time series
 pip install 'lazy-tfm[tirex]'     # + the encoders and TiRex, whose package's licence restricts commercial use
 pip install 'lazy-tfm[multabench]' # + MulTaBench's datasets of text and images
@@ -78,6 +79,9 @@ lazy setup
   CPU it runs on Linux, macOS and Windows.
 - **Kumo Tabular.** The extra installs NVIDIA's `structured-data-models`
   package from PyPI; see {doc}`models/kumo`.
+- **Causilo.** The extra installs Nums AI's `causilo` package from PyPI.
+  LAZY fetches the weights from the pinned revisions itself; see
+  {doc}`models/causilo`.
 
 ## Listing and downloading checkpoints
 

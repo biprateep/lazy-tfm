@@ -15,7 +15,8 @@ registry: see the "Tables of the models" section there. -->
 {class}`~lazy.models.limix.LimiXBarDistribution`,
 {class}`~lazy.models.tabicl.TabICLQuantile`,
 {class}`~lazy.models.tabfm.TabFMHistogram`,
-{class}`~lazy.models.kumo.KumoQuantile`) are the same models. The table
+{class}`~lazy.models.kumo.KumoQuantile`,
+{class}`~lazy.models.causilo.CausiloQuantile`) are the same models. The table
 below gives what each shared parameter means, and each class page gives what
 it does on that model and the model's own parameters. We recommend
 `LazyModel` when the backend is a configuration value, as in a benchmark
@@ -66,17 +67,17 @@ the cost of a prediction.
 The table below shows how each model provides these parameters;
 "scaffolded" means that LAZY builds the feature itself.
 
-| Parameter             | TabPFN                                   | LimiX-2                                   | TabICL                                | TabFM                                     | Kumo Tabular                       |
-| --------------------- | ---------------------------------------- | ----------------------------------------- | ------------------------------------- | ----------------------------------------- | ---------------------------------- |
-| `kv_cache`            | its fit-time cache, at full precision    | ported                                    | its key/value cache                   | its streaming prefill/decode              | its fitted context cache           |
-| `feature_shuffle`     | `FEATURE_SHIFT_METHOD="shuffle"`         | its column shuffler                       | Latin-square shuffles                 | `feat_shuffle_method="random"`            | Latin-square shuffles              |
-| `transforms`          | `none` native, the rest scaffolded       | `none`, `quantile_uniform` native         | `none` native, the rest scaffolded    | `none`, `power` native                    | `none` native, the rest scaffolded |
-| `max_features`        | scaffolded: one regressor per subset     | scaffolded: one member per subset, shuffled by its shuffler | scaffolded: one regressor per subset | scaffolded: one member per subset | scaffolded: one member per subset |
-| `bag_size`            | scaffolded: one regressor per bag        | scaffolded: one member per bag            | scaffolded: one regressor per bag     | its members, given `lazy`'s bags          | scaffolded: one member per bag     |
-| `softmax_temperature` | its own; `"auto"` 0.9, v3.5 and fast 1.0 | its own; `"auto"` 0.9                     | no softmax: only `"auto"`             | its own; `"auto"` 0.9                     | no softmax: only `"auto"`          |
-| `mixed_precision`     | float16 autocast                         | float16 autocast                          | `use_amp=True`                        | bfloat16 weights                          | float16 autocast                   |
-| `outlier_threshold`   | `OUTLIER_REMOVAL_STD`                    | scaffolded (`lazy`'s clip)                | its `outlier_threshold`               | its `outlier_threshold`                   | its two-pass soft clip             |
-| members combined      | averaged buckets / mixture               | averaged buckets / mixture                | weighted average of quantiles         | logits averaged; dithers and groups mixed | 20% trimmed mean of quantiles      |
+| Parameter             | TabPFN                                   | LimiX-2                                   | TabICL                                | TabFM                                     | Kumo Tabular                       | Causilo                            |
+| --------------------- | ---------------------------------------- | ----------------------------------------- | ------------------------------------- | ----------------------------------------- | ---------------------------------- | ---------------------------------- |
+| `kv_cache`            | its fit-time cache, at full precision    | ported                                    | its key/value cache                   | its streaming prefill/decode              | its fitted context cache           | its key/value cache                |
+| `feature_shuffle`     | `FEATURE_SHIFT_METHOD="shuffle"`         | its column shuffler                       | Latin-square shuffles                 | `feat_shuffle_method="random"`            | Latin-square shuffles              | none to switch: see its page       |
+| `transforms`          | `none` native, the rest scaffolded       | `none`, `quantile_uniform` native         | `none` native, the rest scaffolded    | `none`, `power` native                    | `none` native, the rest scaffolded | `none` native, the rest scaffolded |
+| `max_features`        | scaffolded: one regressor per subset     | scaffolded: one member per subset, shuffled by its shuffler | scaffolded: one regressor per subset | scaffolded: one member per subset | scaffolded: one member per subset | scaffolded: one member per subset  |
+| `bag_size`            | scaffolded: one regressor per bag        | scaffolded: one member per bag            | scaffolded: one regressor per bag     | its members, given `lazy`'s bags          | scaffolded: one member per bag     | scaffolded: one member per bag     |
+| `softmax_temperature` | its own; `"auto"` 0.9, v3.5 and fast 1.0 | its own; `"auto"` 0.9                     | no softmax: only `"auto"`             | its own; `"auto"` 0.9                     | no softmax: only `"auto"`          | no softmax: only `"auto"`          |
+| `mixed_precision`     | float16 autocast                         | float16 autocast                          | `use_amp=True`                        | bfloat16 weights                          | float16 autocast                   | float16 autocast, always on CUDA   |
+| `outlier_threshold`   | `OUTLIER_REMOVAL_STD`                    | scaffolded (`lazy`'s clip)                | its `outlier_threshold`               | its `outlier_threshold`                   | its two-pass soft clip             | scaffolded (`lazy`'s clip)         |
+| members combined      | averaged buckets / mixture               | averaged buckets / mixture                | weighted average of quantiles         | logits averaged; dithers and groups mixed | 20% trimmed mean of quantiles      | 1.5: 25% trimmed mean of quantiles; 1.0: mean |
 
 This contract is enforced: {func}`lazy.models.registry.register` refuses a
 backend that lacks any of these parameters or their shared defaults. A new
@@ -86,7 +87,8 @@ model joins by subclassing {class}`~lazy.models.ContextEnsembleEstimator`.
 
 Each model is run as an ensemble of `n_estimators` members, and exactly that
 many run on every model, including where a model's own default is a
-different count. The members differ in their feature transform, taken from
+different count, except where Causilo 1.5 has fewer distinct members to run
+({doc}`../models/causilo`). The members differ in their feature transform, taken from
 `transforms` in round-robin order, and with `feature_shuffle=True` each also
 sees the feature columns in a different order. Their answers are combined as in
 the last row of the table above. With `bag_size` set, each member also sees its
@@ -170,6 +172,7 @@ transform such as `robust` changes nothing on them.
 | TabICL  | fills missing values with the context mean; drops constant columns; z-scores, clipped at ±100; standardizes the target |
 | TabFM   | fills missing values with the context mean; drops constant columns; z-scores, clipped at ±100              |
 | Kumo Tabular | passes missing values to the network, which embeds them; drops constant columns; z-scores, clipped at ±100; flips the sign of a random half of the columns and of the target for each member; keeps at most 500 columns; standardizes the target |
+| Causilo | passes missing values to the network, which embeds them; drops constant columns; standardizes the target; in 1.5, flips the sign of the columns and of the target per member, standardizes each column and compresses it with an arcsinh beyond ±4 |
 
 `"limix"` is LimiX-2's two pipelines written in the shared vocabulary,
 `("quantile_uniform+original", "power")`, and it can be used on any model. It

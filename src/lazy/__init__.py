@@ -21,14 +21,14 @@ hence lazy::
     model.score(X_test, y_test)                        # negative CDE loss
 
 The API is scikit-learn's, with ``predict_proba`` returning a density on a
-grid of the target rather than class probabilities. Five backends ship --
-``tabpfn`` and ``limix`` predict bucket masses natively, ``tabicl`` and
-``kumo`` quantiles, ``tabfm`` a hierarchy of in-context classifiers -- behind
-one set of parameters, and all of them write onto whatever
-:class:`~lazy.grid.Grid` you pass, at prediction time, without refitting. The
-package grew out of photometric redshifts, and its benchmark tools (the DC1
-catalog, the HSC selection function, the Data Challenge metrics) are
-photo-z's.
+grid of the target rather than class probabilities. Six backends ship --
+``tabpfn`` and ``limix`` predict bucket masses natively, ``tabicl``,
+``kumo`` and ``causilo`` quantiles, ``tabfm`` a hierarchy of in-context
+classifiers -- behind one set of parameters, and all of them write onto
+whatever :class:`~lazy.grid.Grid` you pass, at prediction time, without
+refitting. The package grew out of photometric redshifts, and its benchmark
+tools (the DC1 catalog, the HSC selection function, the Data Challenge
+metrics) are photo-z's.
 
 The package is laid out as follows.
 
@@ -102,6 +102,7 @@ from lazy.base import POINT_ESTIMATORS
 from lazy.encoders import Tabularizer
 from lazy.grid import as_grid
 from lazy.grid import Grid
+from lazy.models import CausiloQuantile
 from lazy.models import Checkpoint
 from lazy.models import CHECKPOINTS
 from lazy.models import clear_model_cache
@@ -143,6 +144,7 @@ _namespace.warn_if_shared()  # noqa: GS026 - the check must run at import.
 __all__ = [
     "BaseDensityRegressor",
     "CHECKPOINTS",
+    "CausiloQuantile",
     "Checkpoint",
     "ContextSizeWarning",
     "DEFAULT_VERSIONS",

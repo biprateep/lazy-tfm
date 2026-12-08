@@ -38,6 +38,7 @@ from lazy.models._quantile_head import GridCoverageWarning
 from lazy.models._weights import clear_model_cache
 from lazy.models._weights import model_cache_enabled
 from lazy.models._weights import set_model_cache
+from lazy.models.causilo import CausiloQuantile
 from lazy.models.ensemble import EnsembleSizeWarning
 from lazy.models.ensemble import LazyEnsembleModel
 from lazy.models.kumo import KumoQuantile
@@ -53,6 +54,7 @@ from lazy.models.tabpfn import TabPFNBarDistribution
 
 __all__ = [
     "CHECKPOINTS",
+    "CausiloQuantile",
     "Checkpoint",
     "ContextEnsembleEstimator",
     "ContextSizeWarning",

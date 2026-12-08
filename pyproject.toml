@@ -78,6 +78,9 @@ tabpfn = [
 kumo = [
     "structured-data-models>=0.3.0,<0.4", # NVIDIA's package holding Kumo Tabular
 ]
+causilo = [
+    "causilo>=1.5.1,<1.6", # Nums AI's package holding Causilo
+]
 limix = [
     # LimiX's code is downloaded at a pinned commit, not installed (see
     # lazy.models._limix_source). These are the dependencies of the two
@@ -116,7 +119,7 @@ qp = [
 # joins this list too (tests/lazy/test_packaging.py checks it), except tirex,
 # whose package's own licence restricts commercial use.
 all = [
-    "lazy-tfm[encoders,kumo,limix,multabench,qp,tabfm,tabicl,tabpfn]",
+    "lazy-tfm[causilo,encoders,kumo,limix,multabench,qp,tabfm,tabicl,tabpfn]",
 ]
 
 # PEP 735 groups: development tooling, never published in the wheel metadata.
@@ -295,7 +298,7 @@ disable_error_code = ["import-untyped"]
 # The optional backends and encoders: CI type-checks without the extras installed, so these
 # may be absent. Where they are installed, mypy still reads their types.
 [[tool.mypy.overrides]]
-module = ["chronos", "chronos.*", "pyarrow", "pyarrow.*", "qp", "qp.*", "sdm", "sdm.*", "tabfm", "tabfm.*", "tabicl", "tabicl.*", "tabpfn", "tabpfn.*", "timesfm3", "timesfm3.*", "tirex", "tirex.*", "torch", "torch.*", "transformers", "transformers.*"]
+module = ["causilo", "causilo.*", "chronos", "chronos.*", "pyarrow", "pyarrow.*", "qp", "qp.*", "sdm", "sdm.*", "tabfm", "tabfm.*", "tabicl", "tabicl.*", "tabpfn", "tabpfn.*", "timesfm3", "timesfm3.*", "tirex", "tirex.*", "torch", "torch.*", "transformers", "transformers.*"]
 ignore_missing_imports = true
 
 [tool.coverage.run]
