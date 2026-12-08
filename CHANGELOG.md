@@ -639,6 +639,12 @@ change the API.
   predictions are unchanged, bit for bit. On a GPU that shares memory with
   the host, tabicl 2.2.1 limits PyTorch's memory during inference; lazy
   hands it the CUDA device with its index, which that limit needs.
+- Kumo Tabular runs on `structured-data-models` 0.3, and the `kumo` extra
+  requires `structured-data-models>=0.3.0,<0.4`. The recipe names the
+  clips that 0.3 renamed: the robust transform's soft clip at 3 is
+  `Clip(-3, 3, method="saturate")`, and the outlier clip is
+  `ClipSigma(method="log")`, since 0.3 made a hard clip the default.
+  Outputs are unchanged.
 
 ### Deprecated
 

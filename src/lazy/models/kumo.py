@@ -90,11 +90,11 @@ __all__ = [
     "KumoQuantile",
 ]
 
-REPOSITORY_COMMIT = "2b76468cb5b4ac1f4bc59f7f07f0506a4a2e8298"
+REPOSITORY_COMMIT = "c4e648505c09bbd54768618223b0b8f91b296313"
 """The structured-data-models commit LAZY's recipe was read from and tested on.
 """
 
-_VALIDATED_RELEASE = "structured-data-models==0.2.1"
+_VALIDATED_RELEASE = "structured-data-models==0.3.0"
 """What the deprecated ``lazy setup kumo`` installs: the validated release."""
 
 _MPS_MACOS = (26, 6, 2)
@@ -881,7 +881,7 @@ def _member_features(
             return context[:, kept], query[:, kept]
         if kind is sp.Standardize and step.eps > 0:
             return _differentiable.standardized(context, query, step.eps)
-        if kind is sp.Clip:
+        if kind is sp.Clip and step.method == "hard":
             low, high = step.min_value, step.max_value
             return context.clamp(low, high), query.clamp(low, high)
         if kind is sp.Choice:
@@ -911,9 +911,9 @@ def _member_features(
 @functools.cache
 def _keep_graph() -> type:
     """A callback that has upstream's model keep the graph of its inputs."""
-    from sdm.models import callback  # noqa: PLC0415 - optional extra.
+    from sdm import models  # noqa: PLC0415 - optional extra.
 
-    class KeepGraph(callback.Callback):
+    class KeepGraph(models.Callback):
         """Asks upstream's model for gradients; changes nothing."""
 
         requires_grad = True
@@ -1078,7 +1078,9 @@ def _numerical(
         ),
     ]
     if outlier_threshold is not None:
-        steps.append(sp.ClipSigma(threshold=outlier_threshold))
+        # The log bounds of upstream's recipe; the class defaults to
+        # a hard clip.
+        steps.append(sp.ClipSigma(threshold=outlier_threshold, method="log"))
     return sp.Sequential(*steps)
 
 
@@ -1089,9 +1091,10 @@ def _transform(sp: types.ModuleType, token: str) -> Any:
     if token == "power":
         return sp.PowerTransform()
     if token == "robust":
+        bound = _PINNED_RECIPE["robust_soft_clip"]
         return [
             sp.RobustScale(),
-            sp.ClipSoft(_PINNED_RECIPE["robust_soft_clip"]),
+            sp.Clip(-bound, bound, method="saturate"),
         ]
     if token == "rank_gaussian":
         return sp.RankGaussian(max_knots=_PINNED_RECIPE["rank_gaussian_knots"])

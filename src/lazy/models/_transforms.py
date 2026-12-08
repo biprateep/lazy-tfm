@@ -299,8 +299,8 @@ class SoftClip:
     rows), passes through unchanged.
 
     This is TabICL's and TabFM's ``OutlierRemover``, TabPFN's
-    ``TorchSoftClipOutliers`` and Kumo Tabular's ``ClipSigma`` (the standard
-    deviation with ``ddof=1``, floored at 1e-6); it is what
+    ``TorchSoftClipOutliers`` and Kumo Tabular's ``ClipSigma(method="log")``
+    (the standard deviation with ``ddof=1``, floored at 1e-6); it is what
     ``outlier_threshold`` means on every backend. They differ only on a
     column this clip passes through for want of a standard deviation:
     ``ClipSigma`` bounds it within ``threshold * 1e-6`` of its one observed

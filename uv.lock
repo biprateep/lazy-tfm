@@ -2181,7 +2181,7 @@ requires-dist = [
     { name = "safetensors", marker = "extra == 'tabfm'", specifier = ">=0.4.3" },
     { name = "scikit-learn", specifier = ">=1.6" },
     { name = "scipy", specifier = ">=1.13" },
-    { name = "structured-data-models", marker = "extra == 'kumo'", specifier = ">=0.2.1,<0.3" },
+    { name = "structured-data-models", marker = "extra == 'kumo'", specifier = ">=0.3.0,<0.4" },
     { name = "tabfm", extras = ["pytorch"], marker = "extra == 'tabfm'", git = "https://github.com/google-research/tabfm?rev=dc64ff2caf6c01685fb94fee0e10175615c74628" },
     { name = "tabicl", marker = "extra == 'tabicl'", specifier = ">=2.2.1,<2.3" },
     { name = "tabpfn", marker = "extra == 'tabpfn'", specifier = ">=9.2.0,<9.3" },
@@ -4701,7 +4701,7 @@ wheels = [
 
 [[package]]
 name = "structured-data-models"
-version = "0.2.1"
+version = "0.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "huggingface-hub" },
@@ -4711,9 +4711,9 @@ dependencies = [
     { name = "torch" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/97/33/cb15b007fc67fe53c9bff242e1ca9b7d57229ac39f82e3081db828405d1b/structured_data_models-0.2.1.tar.gz", hash = "sha256:035ead2627dff755987287fd13f7864b3a7be2c4b0bdc060a94add8d93c29a26", size = 2220106, upload-time = "2026-10-14T17:12:56.009Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9f/5f/fb9831e5940bc5cc7fbb6cd1516b655567faf6472c84f140d673d716f81c/structured_data_models-0.3.0.tar.gz", hash = "sha256:3f514e760ce55171631e010e83a3c02e3a684d5908f8853fb5057a00a389d3a4", size = 4611081, upload-time = "2026-11-20T16:01:20.518Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8f/0e/cf1f2d36c52deb723b3d2e26f655c5adc28648853e62c1dec67e94d84de4/structured_data_models-0.2.1-py3-none-any.whl", hash = "sha256:4fa9a422dc3c55033cdb14096cae024b743b543ef2a8feb4b7cffb21c966f3da", size = 283697, upload-time = "2026-10-14T17:12:54.1Z" },
+    { url = "https://files.pythonhosted.org/packages/be/d3/3cb8754bae8b7b49a519725eb00a6bad72287f6f38c9a4ac03fc58f55db0/structured_data_models-0.3.0-py3-none-any.whl", hash = "sha256:f7e397fd312be980dfcd4a6c7b30bd99ab588171e1f0b0bd4c7d74b5645e291c", size = 483906, upload-time = "2026-11-20T16:01:18.867Z" },
 ]
 
 [[package]]
