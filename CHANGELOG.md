@@ -9,6 +9,13 @@ change the API.
 
 ### Added
 
+- A sixth backend, Causilo from Nums AI (`LazyModel("causilo")`,
+  `lazy.CausiloQuantile`), whose regressor predicts 999 quantiles. It loads
+  Causilo 1.5 (`version="v1.5"`, the default) or Causilo 1.0
+  (`version="v1.0"`, CPU-friendly), pinned at the revisions causilo 1.5.1
+  pins, through the new `causilo` extra, which `all` includes. Both
+  releases' weights are non-commercial, as the license notice on first
+  download says.
 - `lazy.interp.explain`: which features a model's predicted distributions
   rely on. It attributes a metric of each row's predicted distribution to
   the features, or to groups of columns, by Shapley values, by leaving one

@@ -5,14 +5,16 @@
 Each check needs the upstream package, so it runs in the backends job. The
 fakes of TabFM and Kumo patch or subclass upstream's own classes, which fails
 as soon as a name they use goes away, and LimiX's source is not on PyPI; so
-the stand-in classes of TabPFN and TabICL are the ones checked here. The
-TabPFN fake also binds its constructor's arguments to upstream's signature.
+the stand-in classes of TabPFN, TabICL and Causilo are the ones checked here.
+The TabPFN and Causilo fakes also bind their constructors' arguments to
+upstream's signatures.
 """
 
 import importlib
 import inspect
 
 import fakes
+from fakes import causilo as fake_causilo
 from fakes import encoders as fake_encoders
 from fakes import tabicl as fake_tabicl
 from fakes import tabpfn as fake_tabpfn
@@ -21,6 +23,7 @@ import pytest
 import lazy
 
 STAND_INS = {
+    "causilo.CausiloRegressor": fake_causilo.Regressor,
     "tabpfn.TabPFNRegressor": fake_tabpfn.Regressor,
     "tabpfn.inference.InferenceEngine": fake_tabpfn.Executor,
     "tabicl.TabICLRegressor": fake_tabicl.Regressor,

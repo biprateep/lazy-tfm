@@ -25,6 +25,7 @@ import threads
 from lazy.models import _hub
 from lazy.models import _limix_stream
 from lazy.models import _weights
+from lazy.models import causilo
 from lazy.models import kumo
 from lazy.models import limix
 from lazy.models import tabfm
@@ -423,6 +424,13 @@ def data():
 
 
 _REAL = [
+    pytest.param(
+        causilo.CausiloQuantile,
+        {"version": "v1.0"},
+        marks=pytest.mark.skipif(
+            importlib.util.find_spec("causilo") is None, reason="needs causilo"
+        ),
+    ),
     pytest.param(
         kumo.KumoQuantile,
         {"version": "v1-small"},

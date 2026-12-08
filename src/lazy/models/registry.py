@@ -26,6 +26,7 @@ from typing import Any
 from lazy import base
 from lazy.models import _conformance
 from lazy.models import _hub
+from lazy.models import causilo
 from lazy.models import kumo
 from lazy.models import limix
 from lazy.models import tabfm
@@ -64,6 +65,7 @@ def register(name: str, cls: type[base.BaseDensityRegressor]) -> None:
     ESTIMATORS[name] = cls
 
 
+register("causilo", causilo.CausiloQuantile)
 register("kumo", kumo.KumoQuantile)
 register("limix", limix.LimiXBarDistribution)
 register("tabfm", tabfm.TabFMHistogram)
@@ -76,7 +78,7 @@ def list_estimators() -> list[str]:
 
     Examples:
         >>> list_estimators()
-        ['kumo', 'limix', 'tabfm', 'tabicl', 'tabpfn']
+        ['causilo', 'kumo', 'limix', 'tabfm', 'tabicl', 'tabpfn']
     """
     return sorted(ESTIMATORS)
 

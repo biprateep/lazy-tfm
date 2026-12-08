@@ -64,6 +64,7 @@ SETTINGS = backend_settings.BACKEND_SETTINGS
 """Small enough for CPU, with the settings each backend's own tests use."""
 
 EXPECTED = {
+    "causilo": ("40/40", "row", "quantiles="),
     "kumo": ("40/40", "row", "quantiles="),
     "limix": ("40/40", "row", "buckets="),
     "tabpfn": ("40/40", "row", "buckets="),

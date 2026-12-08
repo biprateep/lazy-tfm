@@ -11,6 +11,7 @@ switching between them is a string change rather than an import change::
     model = LazyModel("tabpfn", n_estimators=8)
     model = LazyModel("limix", n_estimators=8)
     model = LazyModel("kumo", n_estimators=8)
+    model = LazyModel("causilo", n_estimators=8)
 
     model.fit(X_train, y_train)
     pdfs = model.predict_proba(X_test, y_grid)
@@ -20,7 +21,8 @@ The concrete classes (:class:`lazy.models.tabfm.TabFMHistogram`,
 :class:`lazy.models.tabicl.TabICLQuantile`,
 :class:`lazy.models.tabpfn.TabPFNBarDistribution`,
 :class:`lazy.models.limix.LimiXBarDistribution`,
-:class:`lazy.models.kumo.KumoQuantile`) remain importable and behave
+:class:`lazy.models.kumo.KumoQuantile`,
+:class:`lazy.models.causilo.CausiloQuantile`) remain importable and behave
 identically -- a fitted ``LazyModel`` holds one as ``estimator_`` and delegates
 to it. Use the concrete class when you want its parameters documented at your
 fingertips; use ``LazyModel`` when the backend is a configuration value, which
@@ -69,9 +71,10 @@ class LazyModel(base.BaseDensityRegressor):
             CUDA or MPS device, ``device="auto"`` falls back to the CPU and
             ``fit`` warns unless the backend is CPU-friendly (``"tabicl"``)
             or runs a CPU-friendly version (``"kumo"`` at
-            ``version="v1-small"``, ``"tabpfn"`` at ``version="v3.5-fast"``).
-            ``"tabfm"`` builds the density from a hierarchy of in-context
-            classifiers, ``"tabicl"`` and ``"kumo"`` from a quantile
+            ``version="v1-small"``, ``"tabpfn"`` at ``version="v3.5-fast"``,
+            ``"causilo"`` at ``version="v1.0"``). ``"tabfm"`` builds the
+            density from a hierarchy of in-context classifiers,
+            ``"tabicl"``, ``"kumo"`` and ``"causilo"`` from a quantile
             regression head, ``"tabpfn"`` and ``"limix"`` from the bucket
             masses TabPFN and LimiX-2 predict natively.
         y_grid: Default output grid for this model: a
@@ -83,10 +86,11 @@ class LazyModel(base.BaseDensityRegressor):
             :class:`lazy.models.tabfm.TabFMHistogram`,
             :class:`lazy.models.tabicl.TabICLQuantile`,
             :class:`lazy.models.tabpfn.TabPFNBarDistribution`,
-            :class:`lazy.models.limix.LimiXBarDistribution` and
-            :class:`lazy.models.kumo.KumoQuantile` for what each accepts; a
-            name the backend does not take raises ``TypeError`` at
-            ``fit``, naming the class.
+            :class:`lazy.models.limix.LimiXBarDistribution`,
+            :class:`lazy.models.kumo.KumoQuantile` and
+            :class:`lazy.models.causilo.CausiloQuantile` for what each
+            accepts; a name the backend does not take raises ``TypeError``
+            at ``fit``, naming the class.
 
     Attributes:
         estimator_: The fitted backend every prediction is delegated to, a

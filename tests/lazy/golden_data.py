@@ -37,6 +37,13 @@ GRID = datasets.DC1_GRID
 """The grid every golden density is tabulated on."""
 
 RECORDED_PARAMS: dict[str, dict[str, Any]] = {
+    "causilo": {
+        "version": "v1.0",
+        "n_estimators": 4,
+        "random_state": 42,
+        "device": "cpu",
+        "progress": False,
+    },
     "kumo": {
         "version": "v1-small",
         "n_estimators": 5,
@@ -84,7 +91,8 @@ paths of the first recording (no key/value cache on TabPFN and TabICL, seed 42
 there and 1 on TabFM, whose bins span the DC1 grid). LimiX joined later, with
 its defaults but for two members (one of each of its recipe's pipelines), and
 Kumo Tabular later still, at its small size with five members, the fewest its
-trimmed mean drops one from each tail of.
+trimmed mean drops one from each tail of, and Causilo at its CPU-friendly
+version 1.0 with four members, one per normalization its ensemble cycles.
 """
 
 THREADS = 4
