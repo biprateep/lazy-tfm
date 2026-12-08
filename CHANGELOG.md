@@ -573,6 +573,9 @@ change the API.
 
 ### Changed
 
+- `lazy setup`, and a uv checkout, install TabFM's repository build at
+  commit dc64ff2 instead of fbb6655. The commits between them change only
+  upstream's README, so predictions do not change.
 - A row of a `HistogramDistribution` with no mass is a uniform density over
   its buckets, as `Grid.normalize` makes a row with no mass: each bucket's
   probability is its share of the total width. It was uniform in
