@@ -124,6 +124,8 @@ _SHARED_RECIPE: dict[str, Any] = {
     "PASSTHROUGH_INF": False,
     "MAX_UNIQUE_FOR_CATEGORICAL_FEATURES": 30,
     "REGRESSION_TARGET_SIGN_FLIP": False,
+    "REGRESSION_READOUT": "default",
+    "SAMPLE_WEIGHT_MODE": None,
 }
 """Settings every version's own recipe shares."""
 

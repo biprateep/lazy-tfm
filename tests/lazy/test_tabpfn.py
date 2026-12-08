@@ -205,6 +205,8 @@ def test_the_oldest_recipes_are_what_upstream_ships_for_them(version):
 
 
 _NOT_PINNED = {
+    "APPEND_GROUP_AGGREGATES": "acts only with group_col, which lazy sets None",
+    "AVERAGE_BEFORE_SOFTMAX": "lazy passes average_before_softmax=False",
     "CLASS_SHIFT_METHOD": "acts on classification only",
     "MAX_CPU_SAMPLES": "a size limit that raises; changes no prediction",
     "MAX_NUMBER_OF_CLASSES": "acts on classification only",
@@ -216,6 +218,7 @@ _NOT_PINNED = {
         " turns off"
     ),
     "N_ESTIMATORS": "lazy hands n_estimators to upstream itself",
+    "POOL_GROUP_PREDICTIONS": "acts only with group_col, which lazy sets None",
     "TEXT_N_COMPONENTS": "acts only with TRANSFORM_TEXT",
     "TRANSFORM_DATES": "lazy gives numeric columns, no dates",
     "TRANSFORM_TEXT": "lazy gives numeric columns, no text",

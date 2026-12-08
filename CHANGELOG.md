@@ -658,9 +658,10 @@ change the API.
   column far from zero, such as a year, into a constant. On six datasets,
   v3.5 and v3.5-fast move a density by at most 1% of its peak, and v2 by as
   much as its peak, with a CRPS 8% lower on California housing; v2.6 is
-  unchanged. The recipe pins the two new settings that change a prediction,
-  `REGRESSION_TARGET_SIGN_FLIP` and each preprocessor's
-  `random_sign_flip_numericals`, both off as the checkpoints store them, and
+  unchanged. The recipe pins the four new settings that can change a
+  prediction, as the checkpoints store them: `REGRESSION_TARGET_SIGN_FLIP`
+  and each preprocessor's `random_sign_flip_numericals` off,
+  `REGRESSION_READOUT="default"` and `SAMPLE_WEIGHT_MODE=None`, and
   `provenance_["inference_config"]` records them.
 
 ### Deprecated
