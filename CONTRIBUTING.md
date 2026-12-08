@@ -118,6 +118,20 @@ handling of categorical columns with their codes read as numbers. Each prints
 the commit, machine, GPU and versions first, and writes a row of scores per
 dataset and setting; its docstring gives the command.
 
+`benchmarks/accuracy.py` judges a change that moves a pin, such as an
+upgrade of a backend's package. It scores each named `backend:version` on
+lazy's general regression datasets over several seeds: the CDE loss, CRPS,
+NLL and PIT statistics, the seconds and the peak memory. With `--against`,
+it runs the other commit too, each side in the environment of its own
+`uv.lock`, and prints each dataset's change of the scores, the largest
+change of a density relative to its row's peak, and the ratio of the
+seconds:
+
+```bash
+uv run python benchmarks/accuracy.py --models tabpfn:v3.5 tabicl:v2 \
+    --against origin/main --out upgrade.csv
+```
+
 ## How changes are reviewed
 
 Changes reach `main` through pull requests; a fix of a few lines of prose or
