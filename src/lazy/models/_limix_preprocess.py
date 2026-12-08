@@ -5,23 +5,22 @@
 Upstream's ``LimiXPredictor`` builds each ensemble member a pipeline --
 drop constant columns, rebalance the feature distributions (a power or
 quantile transform, optionally with the original columns and SVD components
-appended), encode categoricals, shuffle the columns -- and runs it on the
-context and query rows stacked together. The rebalancing is fitted on the
-context rows only, but the rest sees the queries too: the column filter
-(constant on context and queries together, or missing throughout either),
-the detection of categorical columns (fewer than four distinct values) and
-their ordinal encoding. Here every step is fitted on the context alone and
-then applied to any rows, so a query's features never depend on which other
-queries share its chunk. The distribution and shuffle steps are upstream's
-own classes, seeded exactly as upstream seeds them; the column filter is
-upstream's rule restricted to the context, with missing values ignored;
-there is no categorical detection or encoding, as every feature is numeric.
+appended), encode categoricals, shuffle the columns -- fits it on the
+context rows, and applies it to the context and the queries. Here every step
+is fitted on the context alone too and then applied to any rows, so a
+query's features never depend on which other queries share its chunk. The
+distribution and shuffle steps are upstream's own classes, seeded exactly as
+upstream seeds them; the column filter is upstream's rule with missing
+values ignored; there is no categorical detection or encoding, as every
+feature is numeric.
 
 Each member is described by a *token* naming its rebalancing step (see
-:data:`PIPELINES`). :data:`RECIPE` pins upstream's recommended regression
-recipe, ``config/reg_default_noretrieval_v2.json``, and the predictor
-settings around it, written out so that the installed LimiX cannot change
-them.
+:data:`PIPELINES`). :data:`RECIPE` pins LimiX-2's first regression recipe,
+upstream's default until its commit 8f03878 made a recipe of 32 members the
+default and kept this one as
+``ldm_limix/config/reg_default_noretrieval_v2_lagacy.json``, and the
+predictor settings around it, written out so that the installed LimiX cannot
+change them.
 
 Typical usage example:
 
@@ -61,9 +60,9 @@ class Recipe:
     Every setting of upstream's ``LimiXPredictor`` that shapes a regression
     prediction under ``transforms="auto"``, copied from LimiX at
     :data:`lazy.models._limix_source.LIMIX_COMMIT`: the ensemble from
-    ``config/reg_default_noretrieval_v2.json`` and the rest from
-    ``inference/v2_0/predictor.py``. A different upstream release changes
-    nothing here.
+    ``ldm_limix/config/reg_default_noretrieval_v2_lagacy.json`` and the rest
+    from ``ldm_limix/inference/v2_0/predictor.py``. A different upstream
+    release changes nothing here.
 
     Attributes:
         pipelines: Each member pipeline's ``RebalanceFeatureDistribution``
@@ -121,7 +120,7 @@ RECIPE = Recipe(
     softmax_temperature=0.9,
     target_ddof=1,
 )
-"""The pinned recipe; see :class:`Recipe`. Upstream at commit 516bf39."""
+"""The pinned recipe; see :class:`Recipe`. Upstream's default before 8f03878."""
 
 PIPELINES: dict[str, Mapping[str, Any]] = {
     "none": {"worker_tags": [None], "original_flag": False, "svd_tag": None},
@@ -258,12 +257,13 @@ class MemberPipeline:
         """
         preprocess = _limix_source.load().preprocess
         # Upstream's rule -- drop a constant column, and an all-missing one
-        # -- on the context alone, with missing values ignored: the network
-        # fills them with the context mean, so a column constant apart from
-        # them is constant on the context, and the network would decide its
-        # validity over the context and queries together (rescaling every
-        # column of its group by how many are valid), making a query's input
-        # depend on the other queries in its chunk.
+        # -- on the context, with missing values ignored: the network fills
+        # them with the context mean, so a column constant apart from them is
+        # constant on the context. A LimiX source before commit a917fa0
+        # decides such a column's validity over the context and queries
+        # together (rescaling every column of its group by how many are
+        # valid), which would make a query's input depend on the other
+        # queries in its chunk.
         missing = np.isnan(context)
         lowest = np.where(missing, np.inf, context).min(axis=0)
         highest = np.where(missing, -np.inf, context).max(axis=0)

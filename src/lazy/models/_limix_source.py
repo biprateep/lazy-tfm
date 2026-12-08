@@ -2,20 +2,26 @@
 # Copyright (c) 2025 Biprateep Dey
 """Finding LimiX's source and loading the parts of it the backend runs.
 
-LimiX is not on PyPI: its code is a research repository that installs, when it
-is installed at all, as the top-level packages ``model``, ``inference``,
-``utils`` and ``config`` -- names that collide with anything else so generic.
-So nothing here imports it by those names. Two self-contained subtrees are
-loaded from wherever the source lives, under private aliases:
+LimiX's code is a research repository. From commit 6ca65de on, it installs as
+the package ``ldm_limix`` (``ldm-limix`` on PyPI), whose ``__init__`` imports
+the whole predictor; before it, it installed as the top-level packages
+``model``, ``inference``, ``utils`` and ``config`` -- names that collide with
+anything else so generic. So nothing here imports it by name. Two
+self-contained subtrees are loaded from wherever the source lives, under
+private aliases:
 
-* ``model/v2_0`` (the network) as ``lazy.models._limix_ext.model``;
-* ``inference/v2_0`` (its preprocessing steps) as
+* ``ldm_limix/model/v2_0`` (the network) as ``lazy.models._limix_ext.model``;
+* ``ldm_limix/inference/v2_0`` (its preprocessing steps) as
   ``lazy.models._limix_ext.inference``.
+
+A source from before commit 6ca65de holds them at the top level, as
+``model/v2_0`` and ``inference/v2_0``.
 
 No ``sys.path`` edits, no copies of LimiX's code in this package. The source
 is found, in order, from ``$LAZY_LIMIX_SRC``, ``$LIMIX_SRC``, an installed
-``LimiX`` distribution (``pip install "LimiX @ git+<REPOSITORY>@<commit>"``),
-or :func:`cache_dir`. When none of them has it, the archive of
+``ldm-limix`` or ``LimiX`` distribution
+(``pip install "ldm-limix @ git+<REPOSITORY>@<commit>"``), or
+:func:`cache_dir`. When none of them has it, the archive of
 :data:`LIMIX_COMMIT` is downloaded from GitHub into :func:`cache_dir`, once,
 like a checkpoint: nothing is installed, so the generic names never reach the
 environment. That cached copy may be shared, so its files are checked against
@@ -70,7 +76,7 @@ __all__ = [
     "missing_dependency",
 ]
 
-LIMIX_COMMIT = "516bf396333feb3198cf7aff8a6c10421f218e24"
+LIMIX_COMMIT = "2fb28fb727859f3f3e558e6632c068491e9097b8"
 """The LimiX commit the backend was validated against."""
 REPOSITORY = "https://github.com/limix-ldm-ai/LimiX"
 """Where LimiX's source is published."""
@@ -79,7 +85,7 @@ ENV_VARS = ("LAZY_LIMIX_SRC", "LIMIX_SRC")
 ARCHIVE = f"{REPOSITORY}/archive/{LIMIX_COMMIT}.tar.gz"
 """GitHub's archive of :data:`LIMIX_COMMIT`, which :func:`fetch` downloads."""
 LIMIX_MANIFEST = (
-    "ea70acc484a170cc4986cd0d8da2dcebb4742565676b4058a0b03df26b2f3704"
+    "0c480c41f70d6d39a7670d7f533e0e89e9bd35a3911b6edaa887ae0a76da7b24"
 )
 """The hash of the two subtrees the backend runs, at :data:`LIMIX_COMMIT`: the
 SHA-256 of one ``<path>\\t<file SHA-256>`` line per file, sorted by path,
@@ -90,6 +96,12 @@ CACHE_ORIGIN = "lazy's cache"
 
 _ALIAS = "lazy.models._limix_ext"
 _SUBTREES = {"model": ("model", "v2_0"), "inference": ("inference", "v2_0")}
+# Where a source holds the subtrees: under ldm_limix/ from commit 6ca65de on,
+# at its top level before it.
+_PREFIXES = (("ldm_limix",), ())
+# The names LimiX's distribution has had: ldm-limix from commit 6ca65de on.
+_DISTRIBUTIONS = ("ldm-limix", "LimiX")
+_LAYOUT = "model/v2_0 and inference/v2_0, under ldm_limix/ or at the top level"
 # Loaded subtrees, keyed by source root: loading twice would give two copies
 # of every class, which breaks isinstance checks inside LimiX's own code. The
 # first source loaded is the one the process keeps.
@@ -101,8 +113,8 @@ _ignored: set[pathlib.Path] = set()
 _load_lock = threading.Lock()
 
 _INSTALL_HINT = (
-    "LimiXBarDistribution needs LimiX's source, which is not on PyPI. lazy "
-    f"downloads it from {ARCHIVE} on first use; on a machine without a "
+    "LimiXBarDistribution needs LimiX's source. lazy downloads it from "
+    f"{ARCHIVE} on first use; on a machine without a "
     'network, run lazy.download_checkpoint("limix") on one with a network '
     "first, or point $LAZY_LIMIX_SRC at a checkout. Its dependencies come "
     "with pip install 'lazy-tfm[limix]'."
@@ -123,10 +135,12 @@ class Source:
     """Where LimiX's source was found.
 
     Attributes:
-        root: The directory holding ``model/`` and ``inference/``.
+        root: The directory holding ``ldm_limix/``, or ``model/`` and
+            ``inference/`` before LimiX's commit 6ca65de.
         commit: Its git commit, or None when it cannot be told.
         origin: How it was found: an environment variable's name,
-            ``"installed LimiX <version>"``, or :data:`CACHE_ORIGIN`.
+            ``"installed <distribution> <version>"``, or
+            :data:`CACHE_ORIGIN`.
     """
 
     root: pathlib.Path
@@ -137,9 +151,10 @@ class Source:
     def package(self) -> str:
         """The ``"package"`` label of a provenance: where LimiX came from.
 
-        ``"LimiX <version>"`` for an installed LimiX, ``"LimiX (source
-        checkout at <commit>)"`` for a checkout an environment variable
-        names, and ``"LimiX (source archive at <commit>)"`` for the cache.
+        ``"<distribution> <version>"`` for an installed LimiX, such as
+        ``"ldm-limix 2.0.0"``, ``"LimiX (source checkout at <commit>)"`` for
+        a checkout an environment variable names, and ``"LimiX (source
+        archive at <commit>)"`` for the cache.
         """
         if self.origin.startswith("installed "):
             return self.origin.removeprefix("installed ")
@@ -166,17 +181,16 @@ def locate(*, download: bool = True) -> Source:
         value = os.environ.get(name)
         if value:
             root = pathlib.Path(value).expanduser().resolve()
-            if not _has_subtrees(root):
+            if not _subtrees(root):
                 raise ImportError(
-                    f"${name}={value} does not hold LimiX's model/v2_0 and "
-                    f"inference/v2_0. {_INSTALL_HINT}"
+                    f"${name}={value} does not hold LimiX's {_LAYOUT}. "
+                    f"{_INSTALL_HINT}"
                 )
             return Source(root, _git_commit(root), f"${name}")
-    try:
-        distribution = metadata.distribution("LimiX")
-    except metadata.PackageNotFoundError:
+    distribution = _installed()
+    if distribution is None:
         root = cache_dir()
-        if not _has_subtrees(root):
+        if not _subtrees(root):
             if not download or _offline():
                 raise ImportError(
                     f"LimiX's source is not in {root}, and downloading it is "
@@ -185,16 +199,26 @@ def locate(*, download: bool = True) -> Source:
             fetch()
         return Source(root, LIMIX_COMMIT, CACHE_ORIGIN)
     root = pathlib.Path(str(distribution.locate_file("")))
-    if not _has_subtrees(root):
+    if not _subtrees(root):
         raise ImportError(
-            f"the installed LimiX at {root} lacks model/v2_0 or "
-            f"inference/v2_0. {_INSTALL_HINT}"
+            f"the installed LimiX at {root} lacks its {_LAYOUT}. "
+            f"{_INSTALL_HINT}"
         )
     return Source(
         root,
         _installed_commit(distribution),
-        f"installed LimiX {distribution.version}",
+        f"installed {distribution.metadata['Name']} {distribution.version}",
     )
+
+
+def _installed() -> metadata.Distribution | None:
+    """The installed LimiX distribution, under either of its names."""
+    for name in _DISTRIBUTIONS:
+        try:
+            return metadata.distribution(name)
+        except metadata.PackageNotFoundError:
+            continue
+    return None
 
 
 def cache_dir() -> pathlib.Path:
@@ -224,7 +248,7 @@ def fetch() -> pathlib.Path:
             LimiX's v2 code.
     """
     root = cache_dir()
-    if _has_subtrees(root):
+    if _subtrees(root):
         return root
     root.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root.parent) as scratch:
@@ -245,10 +269,9 @@ def fetch() -> pathlib.Path:
             tar.extractall(unpacked, filter="data")
         # GitHub's archive holds one directory, LimiX-<commit>.
         tops = list(unpacked.iterdir())
-        if len(tops) != 1 or not _has_subtrees(tops[0]):
+        if len(tops) != 1 or not _subtrees(tops[0]):
             raise ImportError(
-                f"the archive {ARCHIVE} does not hold LimiX's model/v2_0 and "
-                "inference/v2_0."
+                f"the archive {ARCHIVE} does not hold LimiX's {_LAYOUT}."
             )
         if _manifest(_files(tops[0])) != LIMIX_MANIFEST:
             raise ImportError(
@@ -258,7 +281,7 @@ def fetch() -> pathlib.Path:
         try:
             tops[0].rename(root)
         except OSError:
-            if not _has_subtrees(root):  # Not another process's download.
+            if not _subtrees(root):  # Not another process's download.
                 raise
     return root
 
@@ -313,8 +336,8 @@ def load() -> types.SimpleNamespace:
         )
         try:
             with _triton():
-                for name, parts in _SUBTREES.items():
-                    _load_package(f"{_ALIAS}.{name}", root.joinpath(*parts))
+                for name, directory in _subtrees(root).items():
+                    _load_package(f"{_ALIAS}.{name}", directory)
                 namespace = types.SimpleNamespace(
                     loading=importlib.import_module(f"{_ALIAS}.model.loading"),
                     preprocess=importlib.import_module(
@@ -442,8 +465,8 @@ def _files(root: pathlib.Path) -> list[tuple[str, bytes]]:
         ``/`` separators, sorted by path.
     """
     found = []
-    for parts in _SUBTREES.values():
-        for path in root.joinpath(*parts).rglob("*"):
+    for directory in _subtrees(root).values():
+        for path in directory.rglob("*"):
             name = path.relative_to(root)
             if path.is_file() and "__pycache__" not in name.parts:
                 found.append((name.as_posix(), path.read_bytes()))
@@ -503,12 +526,22 @@ def _checked_copy(root: pathlib.Path) -> pathlib.Path:
     return copy
 
 
-def _has_subtrees(root: pathlib.Path) -> bool:
-    """Whether ``root`` holds both subtrees the backend loads."""
-    return all(
-        root.joinpath(*parts, "__init__.py").is_file()
-        for parts in _SUBTREES.values()
-    )
+def _subtrees(root: pathlib.Path) -> dict[str, pathlib.Path]:
+    """The two subtrees the backend loads, by alias, under ``root``.
+
+    Returns:
+        Each subtree's directory, keyed by its alias in :data:`_SUBTREES`,
+        under the first of :data:`_PREFIXES` that holds both; empty when
+        none does.
+    """
+    for prefix in _PREFIXES:
+        found = {
+            name: root.joinpath(*prefix, *parts)
+            for name, parts in _SUBTREES.items()
+        }
+        if all((path / "__init__.py").is_file() for path in found.values()):
+            return found
+    return {}
 
 
 def _load_package(alias: str, directory: pathlib.Path) -> None:

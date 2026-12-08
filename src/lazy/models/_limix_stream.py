@@ -17,9 +17,10 @@ Two further differences from upstream's ``LimiXPredictor`` remove a
 dependence on how the queries are chunked:
 
 * the feature positional embedding -- a random draw -- comes from a dedicated
-  ``torch.Generator`` seeded per member, not from the global generator, which
-  upstream's encoder advances by an amount set by the chunk's size before
-  drawing it (a draw of noise for masked cells, discarded at inference);
+  ``torch.Generator`` seeded per member, not from the global generator,
+  which the encoder of a LimiX source before commit a917fa0 advances by an
+  amount set by the chunk's size before drawing it (a draw of noise for
+  masked cells, discarded at inference);
 * the features arrive already preprocessed on the context alone
   (:mod:`lazy.models._limix_preprocess`).
 
