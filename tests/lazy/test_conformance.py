@@ -22,6 +22,7 @@ import threading
 import warnings
 
 import fakes
+from fakes import kumo as fake_kumo
 import numpy as np
 import pandas as pd
 import pytest
@@ -683,6 +684,7 @@ _CACHES = {
     "causilo": lambda model: [handle.regressor for handle in model.handles_],
     "kumo": lambda model: [handle.cache for handle in model.handles_],
     "limix": _limix_caches,
+    "seldon": lambda model: [handle.estimator for handle in model.handles_],
     "tabicl": _tabicl_caches,
 }
 """Each backend's key/value caches in a fitted model, by name. TabPFN's
@@ -1249,7 +1251,7 @@ def _table(sdm, torch, features):
 
 def test_soft_clip_is_kumos_clip():
     """Kumo applies its own; the uniform clip must be the same one."""
-    sdm = pytest.importorskip("sdm")
+    sdm = fake_kumo.import_sdm()
     torch = pytest.importorskip("torch")
     rng = np.random.default_rng(1)
     context = rng.standard_t(2, size=(400, 4))
