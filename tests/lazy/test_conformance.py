@@ -1257,7 +1257,7 @@ def test_soft_clip_is_kumos_clip():
     context[::7, 1] = np.nan
     queries[::5, 2] = np.nan
     ours = _transforms.SoftClip(4.0).fit(context).transform(queries)
-    clip = sdm.processing.ClipSigma(threshold=4.0)
+    clip = sdm.processing.ClipSigma(threshold=4.0, method="log")
     clip.fit(_table(sdm, torch, context))
     theirs = clip.transform(_table(sdm, torch, queries)).numerical.numpy()
     np.testing.assert_allclose(ours, theirs, rtol=1e-12)

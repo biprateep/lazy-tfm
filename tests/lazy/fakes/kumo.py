@@ -39,6 +39,7 @@ def _network_class(sdm, torch):
         supported_feature_stypes = frozenset({sdm.Stype.numerical})
         supported_target_stypes = frozenset({sdm.Stype.numerical})
         supports_multi_target = False
+        supports_context_only_columns = False
         supports_related_tables = False
 
         recorder = None
@@ -78,6 +79,7 @@ def _network_class(sdm, torch):
             x_context,
             y_context,
             x_query,
+            x_context_only,
             related_context_tables,
             related_query_tables,
             cache,
@@ -86,7 +88,8 @@ def _network_class(sdm, torch):
             categorical_mask,
             **kwargs,
         ):
-            del y_context, related_context_tables, related_query_tables
+            del y_context, x_context_only, related_context_tables
+            del related_query_tables
             del generator, kwargs  # Unused.
             names = (x_query if x_context is None else x_context).columns[
                 sdm.Stype.numerical

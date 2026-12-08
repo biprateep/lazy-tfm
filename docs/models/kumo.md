@@ -42,10 +42,8 @@ Kumo Tabular is part of NVIDIA's `structured-data-models` package (imported as
 pip install 'lazy-tfm[kumo]'
 ```
 
-LAZY was validated on the package's commit
-[2b76468](https://github.com/NVIDIA/structured-data-models/commit/2b76468cb5b4ac1f4bc59f7f07f0506a4a2e8298).
-Its Kumo Tabular code is identical to that of release 0.2.1, the extra's
-lowest version.
+LAZY was validated on release 0.3.0, the extra's lowest version, at commit
+[c4e6485](https://github.com/NVIDIA/structured-data-models/commit/c4e648505c09bbd54768618223b0b8f91b296313).
 
 ## Defaults
 
