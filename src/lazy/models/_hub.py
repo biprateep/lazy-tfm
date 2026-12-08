@@ -518,6 +518,32 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             cpu="no",
         ),
         Checkpoint(
+            backend="tabfm",
+            version="v1.1",
+            repo_id="google/tabfm-1.1.0-pytorch",
+            package="tabfm",
+            commercial_use=False,
+            revision="d7cfd3b8d184d7c8fed4210aeba9e1c967d45f2a",
+            allow_patterns=(
+                "classification/**",
+                "config.json",
+                "LICENSE",
+                "README.md",
+            ),
+            license_note=(
+                "TabFM weights are released by Google under the TabFM "
+                "Non-Commercial License v1.0; read it at "
+                "https://huggingface.co/google/tabfm-1.1.0-pytorch before use."
+            ),
+            size_note="~820 MB for the classification checkpoint.",
+            display_name="TabFM v1.1",
+            parameters=410_220_666,
+            size_bytes=820_564_572,
+            license_name="Google, non-commercial",
+            gpu="yes",
+            cpu="no",
+        ),
+        Checkpoint(
             backend="limix",
             version="v2",
             repo_id="stable-ai/LimiX-2",
@@ -1152,8 +1178,8 @@ def download_checkpoint(name: str, version: str | None = None) -> pathlib.Path:
     Examples:
         >>> sorted(CHECKPOINTS)  # doctest: +NORMALIZE_WHITESPACE
         ['kumo:v1-large', 'kumo:v1-medium', 'kumo:v1-small', 'limix:v2',
-         'tabfm:v1.0', 'tabicl:v2', 'tabpfn:v2', 'tabpfn:v2.5', 'tabpfn:v2.6',
-         'tabpfn:v3', 'tabpfn:v3.5', 'tabpfn:v3.5-fast']
+         'tabfm:v1.0', 'tabfm:v1.1', 'tabicl:v2', 'tabpfn:v2', 'tabpfn:v2.5',
+         'tabpfn:v2.6', 'tabpfn:v3', 'tabpfn:v3.5', 'tabpfn:v3.5-fast']
     """
     checkpoint = get_checkpoint(name, version)
     _prefetch(checkpoint, download=True)

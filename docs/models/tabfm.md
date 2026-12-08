@@ -10,21 +10,25 @@ predicts at most ten classes: a classifier first predicts which of
 `n_coarse_bins` equal-mass bins of the target a row falls in, and one
 classifier per coarse bin then predicts which of `n_fine_bins` sub-bins.
 This gives a histogram over at most 100 bins, which is 10 by 10 for a context
-of 500 rows or more. TabFM is the largest model in LAZY and needs a GPU to be
-practical.
+of 500 rows or more. TabFM v1.0, the default, is the largest model in LAZY
+and needs a GPU to be practical. TabFM v1.1 has the same architecture at half
+the embedding width (128 rather than 256): 410 million parameters rather than
+1.64 billion, stored in bfloat16. LAZY runs both with the same settings.
 
 ```python
-model = lazy.LazyModel("tabfm")
+model = lazy.LazyModel("tabfm")                  # v1.0
+model = lazy.LazyModel("tabfm", version="v1.1")  # the smaller v1.1
 ```
 
 **Paper:** [Kong et al. 2026](https://arxiv.org/abs/2609.37959). **Code:**
 [google-research/tabfm](https://github.com/google-research/tabfm). **Blog
 post:** [Introducing
 TabFM](https://research.google/blog/introducing-tabfm-a-zero-shot-foundation-model-for-tabular-data/).
-**Weights:** [google/tabfm-1.0.0-pytorch on Hugging
-Face](https://huggingface.co/google/tabfm-1.0.0-pytorch), under a
-non-commercial license. For more than a few thousand query rows, run
-`lazy setup` to install TabFM's repository build (see {doc}`../installation`).
+**Weights:** [google/tabfm-1.0.0-pytorch](https://huggingface.co/google/tabfm-1.0.0-pytorch)
+and [google/tabfm-1.1.0-pytorch](https://huggingface.co/google/tabfm-1.1.0-pytorch)
+on Hugging Face, under the TabFM Non-Commercial License v1.0. For more than
+a few thousand query rows, run `lazy setup` to install TabFM's repository
+build (see {doc}`../installation`).
 
 ## Defaults
 
