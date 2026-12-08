@@ -154,6 +154,13 @@ must meet, gives a skeleton, and explains the cache of embeddings.
 Edit `pyproject.toml`, then run `uv lock` and commit both files. CI runs
 `uv sync --locked`, which fails if the lockfile is out of date.
 
+A package whose code computes a prediction (a backend's package, an
+encoder's network, or LimiX's preprocessing) requires the version in
+`uv.lock` and caps below its next minor release, such as
+`tabpfn>=9.2.0,<9.3`. So moving it in the lockfile means moving its bounds
+too, and `test_packaging.py` fails until they agree. A package of an extra
+that computes no prediction joins `OTHER_PACKAGES` in that test instead.
+
 An upgrade of a backend's package changes code that runs on every device.
 Run the checkpoint tests for it on a CUDA machine and on an Apple silicon
 Mac, where `test_auto_on_an_apple_gpu_answers_as_the_cpu_does` compares the

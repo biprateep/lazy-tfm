@@ -52,6 +52,7 @@ lazy = "lazy._cli:main"
 # Each backend is optional: `pip install lazy-tfm` on its own gives you the
 # grid, metrics, plotting and dataset machinery with no deep-learning stack.
 [project.optional-dependencies]
+# Bounds: see "Changing dependencies" in CONTRIBUTING.md.
 # PyPI refuses packages whose metadata holds direct URLs, so the published
 # requirement is the release. The release lacks the KV-cache API
 # (`TabFM.prefill` / `TabFM.decode`) that `lazy.models._icl_stream` needs, and
@@ -61,7 +62,7 @@ lazy = "lazy._cli:main"
 # install the repository build. A uv checkout gets that build automatically,
 # from [tool.uv.sources] below.
 tabfm = [
-    "tabfm[pytorch]>=1.0.1",
+    "tabfm[pytorch]>=1.0.1,<1.1",
     # huggingface_hub loads the checkpoint through `_load_as_safetensor`, which
     # touches `safetensors.__version__` but only imports the module when it is
     # installed -- and neither hub nor tabfm declares it. Without this the load
@@ -69,13 +70,13 @@ tabfm = [
     "safetensors>=0.4.3",
 ]
 tabicl = [
-    "tabicl>=2.2.0", # TabICLv2; its checkpoint is fetched from Hugging Face on first use
+    "tabicl>=2.2.0,<2.3", # TabICLv2; its checkpoint is fetched from Hugging Face on first use
 ]
 tabpfn = [
-    "tabpfn>=9.0.0", # TabPFN-3; its checkpoint is fetched from Hugging Face on first use
+    "tabpfn>=9.2.0,<9.3", # TabPFN-3; its checkpoint is fetched from Hugging Face on first use
 ]
 kumo = [
-    "structured-data-models>=0.2.1,<0.3", # NVIDIA's package holding Kumo Tabular; see kumo._REQUIREMENT
+    "structured-data-models>=0.2.1,<0.3", # NVIDIA's package holding Kumo Tabular
 ]
 limix = [
     # LimiX itself is not on PyPI, and PyPI refuses metadata with direct URLs,
@@ -85,23 +86,23 @@ limix = [
     # without it, lazy gives the import a stand-in (_limix_source._triton).
     "torch>=2.9.1",
     "einops>=0.8",
-    "kditransform>=1.0",
+    "kditransform>=1.2.0,<1.3",
     "nvtx>=0.2",
 ]
 encoders = [
     # The pretrained encoders of lazy.text, lazy.image and lazy.time; their
     # weights are fetched from Hugging Face on first use.
     "torch>=2.9.1",
-    "transformers>=5.24", # the version tested; TimesFM-2.5 needs 5.3 or later
-    "chronos-forecasting>=2.2",
-    "timm>=1.0.23", # Zoobot's network, through transformers' timm wrapper
-    "timesfm[torch]>=3.0.2", # TimesFM-3.0's network
+    "transformers>=5.24.0,<5.25",
+    "chronos-forecasting>=2.3.2,<2.4",
+    "timm>=1.0.31,<1.1", # Zoobot's network, through transformers' timm wrapper
+    "timesfm[torch]>=3.0.2,<3.1", # TimesFM-3.0's network
 ]
 tirex = [
     # TiRex's network, whose package is itself under the NXAI Community
     # License, not an open-source one, so the encoders extra leaves it out.
     "lazy-tfm[encoders]",
-    "tirex-ts>=1.4.2",
+    "tirex-ts>=1.4.2,<1.5",
 ]
 multabench = [
     # Reads the parquet tables of MulTaBench's datasets; 16 is the first
