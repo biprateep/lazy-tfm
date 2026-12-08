@@ -187,7 +187,7 @@ version joins once its recipe is checked against upstream's.
 
 REPOSITORY_BUILD = (
     "tabfm[pytorch] @ git+https://github.com/google-research/tabfm"
-    "@fbb665569425fd2f490c6576b3af967876fe11ff"
+    "@dc64ff2caf6c01685fb94fee0e10175615c74628"
 )
 """The repository build of TabFM, with the KV-cache API, at the commit lazy was
 validated on. PyPI refuses direct URLs in an extra, so ``lazy setup`` installs

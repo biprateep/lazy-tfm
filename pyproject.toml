@@ -149,7 +149,7 @@ docs = [
 # 1.0.1, so only the commit distinguishes it from the release. `lazy setup`
 # installs the same commit (tests/lazy/test_packaging.py checks it).
 [tool.uv.sources]
-tabfm = { git = "https://github.com/google-research/tabfm", rev = "fbb665569425fd2f490c6576b3af967876fe11ff" }
+tabfm = { git = "https://github.com/google-research/tabfm", rev = "dc64ff2caf6c01685fb94fee0e10175615c74628" }
 
 [build-system]
 requires = ["uv_build>=0.12.9,<0.13.0"]

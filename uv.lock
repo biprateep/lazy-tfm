@@ -2182,7 +2182,7 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.6" },
     { name = "scipy", specifier = ">=1.13" },
     { name = "structured-data-models", marker = "extra == 'kumo'", specifier = ">=0.2.1,<0.3" },
-    { name = "tabfm", extras = ["pytorch"], marker = "extra == 'tabfm'", git = "https://github.com/google-research/tabfm?rev=fbb665569425fd2f490c6576b3af967876fe11ff" },
+    { name = "tabfm", extras = ["pytorch"], marker = "extra == 'tabfm'", git = "https://github.com/google-research/tabfm?rev=dc64ff2caf6c01685fb94fee0e10175615c74628" },
     { name = "tabicl", marker = "extra == 'tabicl'", specifier = ">=2.2.1,<2.3" },
     { name = "tabpfn", marker = "extra == 'tabpfn'", specifier = ">=9.2.0,<9.3" },
     { name = "timesfm", extras = ["torch"], marker = "extra == 'encoders'", specifier = ">=3.0.2,<3.1" },
@@ -4731,7 +4731,7 @@ wheels = [
 [[package]]
 name = "tabfm"
 version = "1.0.1"
-source = { git = "https://github.com/google-research/tabfm?rev=fbb665569425fd2f490c6576b3af967876fe11ff#fbb665569425fd2f490c6576b3af967876fe11ff" }
+source = { git = "https://github.com/google-research/tabfm?rev=dc64ff2caf6c01685fb94fee0e10175615c74628#dc64ff2caf6c01685fb94fee0e10175615c74628" }
 dependencies = [
     { name = "absl-py" },
     { name = "huggingface-hub" },
