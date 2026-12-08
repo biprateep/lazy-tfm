@@ -1270,9 +1270,10 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     column is dropped only when every source column it reads is absent. No
     reducer trains, and the model is the one the caller fitted, so
     ``model`` must be fitted on ``X_context``. ``exact=True`` fits a clone
-    of the whole pipeline on the columns present. With no feature present,
-    the model fits on a column of standard normal noise, drawn for each
-    row from ``random_state`` and the row's position alone.
+    of the whole pipeline on the columns present, so a step that selects
+    columns by name or position cannot refit, and an error says so. With no
+    feature present, the model fits on a column of standard normal noise,
+    drawn for each row from ``random_state`` and the row's position alone.
 
     ``"shapley"`` fits the model once per coalition, ``2**p`` times when it
     is exact and at most ``n_permutations * (p - 1) + 2`` times when it is
@@ -3369,7 +3370,9 @@ def _refit_distributions(  # noqa: GS030 - scikit-learn's X, y.
         random_state: The seed of the column of noise (:func:`_noise`).
 
     Returns:
-        The distribution function.
+        The distribution function. On a coalition that drops some columns,
+        it adds the remedy for a step that selects columns to a ValueError
+        of the fit.
     """
     noise_context, noise_queries = _noise(random_state, X_context, X)
     is_categorical = _categorical_mask(model, X_context, named)
@@ -3385,7 +3388,16 @@ def _refit_distributions(  # noqa: GS030 - scikit-learn's X, y.
         params = (
             {} if is_categorical is None else {"categorical_features": marked}
         )
-        return _fit_predict(model, params, context, y_context, queries)
+        if coalition.all() or not coalition.any():
+            return _fit_predict(model, params, context, y_context, queries)
+        try:
+            return _fit_predict(model, params, context, y_context, queries)
+        except ValueError as error:
+            raise ValueError(
+                f"{error} (exact=True refits on the columns a coalition"
+                " keeps; if a step selects columns by name or position, use"
+                " method='permutation' or a callable column selector)"
+            ) from error
 
     return distribution_of
 
