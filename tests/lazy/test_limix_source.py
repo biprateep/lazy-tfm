@@ -23,17 +23,28 @@ from lazy.models import _limix_source
 _ALIAS = "lazy.models._limix_ext"
 
 
-def _fake_source(root: pathlib.Path) -> pathlib.Path:
-    """A directory shaped like LimiX's source, with stand-in modules."""
-    for parts in (("model", "v2_0"), ("inference", "v2_0")):
-        package = root.joinpath(*parts)
+# The subtrees' places in LimiX's source, which holds them under ldm_limix/.
+_MODEL = ("ldm_limix", "model", "v2_0")
+_INFERENCE = ("ldm_limix", "inference", "v2_0")
+
+
+def _fake_source(
+    root: pathlib.Path, *, top_level: bool = False
+) -> pathlib.Path:
+    """A directory shaped like LimiX's source, with stand-in modules.
+
+    With ``top_level``, the subtrees sit at the root, as in LimiX's source
+    before it moved them under ``ldm_limix/``.
+    """
+    prefix = () if top_level else ("ldm_limix",)
+    model = root.joinpath(*prefix, "model", "v2_0")
+    inference = root.joinpath(*prefix, "inference", "v2_0")
+    for package in (model, inference):
         package.mkdir(parents=True)
         (package / "__init__.py").write_text("")
-    (root / "model" / "v2_0" / "helper.py").write_text("VALUE = 7\n")
-    (root / "model" / "v2_0" / "loading.py").write_text(
-        "from .helper import VALUE\n"
-    )
-    (root / "inference" / "v2_0" / "preprocess.py").write_text("STEP = 1\n")
+    (model / "helper.py").write_text("VALUE = 7\n")
+    (model / "loading.py").write_text("from .helper import VALUE\n")
+    (inference / "preprocess.py").write_text("STEP = 1\n")
     return root
 
 
@@ -173,14 +184,44 @@ def test_load_uses_private_names_and_warns_on_another_commit(
     assert _limix_source.load() is limix  # loaded once
 
 
+def test_a_source_from_before_ldm_limix_still_loads(clean_env, tmp_path):
+    root = _fake_source(tmp_path / "L", top_level=True)
+    clean_env.setenv("LAZY_LIMIX_SRC", str(root))
+    with pytest.warns(_limix_source.LimiXSourceWarning, match="unknown"):
+        limix = _limix_source.load()
+    assert limix.loading.VALUE == 7
+    assert limix.loading.__name__ == f"{_ALIAS}.model.loading"
+
+
+@pytest.mark.parametrize("name", ["ldm-limix", "LimiX"])
+def test_an_installed_limix_is_found_under_either_name(
+    clean_env, tmp_path, name
+):
+    root = _fake_source(tmp_path / "site-packages", top_level=name == "LimiX")
+    installed = types.SimpleNamespace(
+        metadata={"Name": name},
+        version="2.0.0",
+        locate_file=lambda path: root / path,
+        read_text=lambda filename: None,  # no direct_url.json: no commit
+    )
+
+    def distribution(asked):
+        if asked != name:
+            raise metadata.PackageNotFoundError(asked)
+        return installed
+
+    clean_env.setattr(_limix_source.metadata, "distribution", distribution)
+    source = _limix_source.locate(download=False)
+    assert source.root == root
+    assert source.package == f"{name} 2.0.0"
+
+
 @pytest.mark.parametrize("module", ["kditransform", "einops"])
 def test_a_missing_dependency_says_how_to_install_it(
     clean_env, tmp_path, module
 ):
     root = _fake_source(tmp_path / "L")
-    (root / "inference" / "v2_0" / "preprocess.py").write_text(
-        f"import {module}\n"
-    )
+    root.joinpath(*_INFERENCE, "preprocess.py").write_text(f"import {module}\n")
     clean_env.setenv("LAZY_LIMIX_SRC", str(root))
     clean_env.setitem(sys.modules, module, None)  # as if not installed
     with (
@@ -212,7 +253,7 @@ def test_limix_imports_triton_whether_or_not_it_is_installed(
     clean_env, tmp_path, installed
 ):
     root = _fake_source(tmp_path / "L")
-    (root / "model" / "v2_0" / "loading.py").write_text(_TRITON_USER)
+    root.joinpath(*_MODEL, "loading.py").write_text(_TRITON_USER)
     clean_env.setenv("LAZY_LIMIX_SRC", str(root))
     tl = types.ModuleType("triton.language")
     tl.constexpr = int
@@ -238,7 +279,7 @@ def test_limix_imports_triton_whether_or_not_it_is_installed(
 
 def test_other_missing_modules_are_not_reworded(clean_env, tmp_path):
     root = _fake_source(tmp_path / "L")
-    (root / "model" / "v2_0" / "loading.py").write_text(
+    root.joinpath(*_MODEL, "loading.py").write_text(
         "import lazy_no_such_module\n"
     )
     clean_env.setenv("LAZY_LIMIX_SRC", str(root))
@@ -311,7 +352,7 @@ def test_an_archive_with_other_code_is_refused(clean_env, tmp_path):
 
 def test_a_changed_cached_source_is_refused_before_it_runs(clean_env, tmp_path):
     root = _cached_source(clean_env, tmp_path)
-    (root / "model" / "v2_0" / "helper.py").write_text(
+    root.joinpath(*_MODEL, "helper.py").write_text(
         "import sys\nsys.lazy_planted = True\nVALUE = 7\n"
     )
     with pytest.raises(ImportError, match="changed after download"):
@@ -322,7 +363,7 @@ def test_a_changed_cached_source_is_refused_before_it_runs(clean_env, tmp_path):
 def test_the_cached_source_runs_from_a_private_copy(clean_env, tmp_path):
     """Bytecode planted beside the cached sources is never imported."""
     root = _cached_source(clean_env, tmp_path)
-    helper = root / "model" / "v2_0" / "helper.py"
+    helper = root.joinpath(*_MODEL, "helper.py")
     # Bytecode that Python would take for helper.py's own: it records the
     # source's size and modification time.
     planted = compile(

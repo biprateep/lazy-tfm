@@ -583,6 +583,12 @@ change the API.
 - `lazy setup`, and a uv checkout, install TabFM's repository build at
   commit dc64ff2 instead of fbb6655. The commits between them change only
   upstream's README, so predictions do not change.
+- LimiX-2 runs LimiX's source at commit 2fb28fb, which lazy downloads in
+  place of commit 516bf39, and `provenance_["source_commit"]` records it.
+  The densities are the same, bit for bit, on a CPU and on a CUDA GPU.
+  lazy finds LimiX's code under `ldm_limix/`, where LimiX now keeps it, or
+  at the top level of an older checkout, and finds an installed
+  distribution under LimiX's new name, `ldm-limix`, as well as `LimiX`.
 - A row of a `HistogramDistribution` with no mass is a uniform density over
   its buckets, as `Grid.normalize` makes a row with no mass: each bucket's
   probability is its share of the total width. It was uniform in

@@ -12,15 +12,14 @@ there and is thrown away one line before the return.
 :class:`~lazy.distributions.HistogramDistribution` over those buckets, and
 its native grid is the buckets themselves.
 
-LimiX is not on PyPI. Its code is loaded from a checkout or a ``pip install``
-of the repository (:mod:`lazy.models._limix_source`), and three parts of its
-inference path are rebuilt here so that a query's answer depends only on the
-context and never on the other queries in its chunk:
+LimiX's code is loaded from a checkout, an installed copy or a downloaded
+archive of the repository (:mod:`lazy.models._limix_source`), and three parts
+of its inference path are rebuilt here so that a query's answer depends only
+on the context and the seed, never on the other queries in its chunk:
 
 * each member's feature preprocessing is fitted on the context alone
   (:mod:`lazy.models._limix_preprocess`), with upstream's own classes and
-  seeds, where upstream's column filter and categorical detection and
-  encoding also see the queries;
+  seeds, and without categorical detection or encoding;
 * the feature positional embedding is drawn from a dedicated CPU generator;
 * the key/value cache (``kv_cache``, default on) is a port: the context goes
   through the network once, at fit, and each chunk of queries attends to it
@@ -81,8 +80,9 @@ _RECIPES: dict[str, dict[str, Any]] = {
     },
 }
 """:data:`lazy.models._limix_preprocess.RECIPE`, by the versions it was read
-from upstream for. A new version joins once its recipe is checked against
-upstream's.
+from upstream for: LimiX-2's first recipe. Upstream's default since its
+commit 8f03878, a recipe of 32 members, is not ported. A new version joins
+once its recipe is checked against upstream's.
 """
 
 

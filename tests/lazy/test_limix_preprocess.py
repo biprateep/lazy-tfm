@@ -65,10 +65,13 @@ def test_the_recipe_and_the_native_names_are_pipelines():
 
 @needs_limix
 def test_the_pinned_recipe_is_upstreams_config():
+    # LimiX-2's first regression recipe, which commit 8f03878 kept under
+    # this name when it made another one the default.
     root = _limix_source.locate().root
-    config = root / "config" / "reg_default_noretrieval_v2.json"
+    package = _limix_source._subtrees(root)["model"].parents[1]
+    config = package / "config" / "reg_default_noretrieval_v2_lagacy.json"
     if not config.exists():
-        pytest.skip("this LimiX install has no config/")
+        pytest.skip("this LimiX source has no ldm_limix/config/")
     pipelines = json.loads(config.read_text())["pipelines"]
     recipe = _limix_preprocess.RECIPE
     assert len(pipelines) == len(recipe.block)
@@ -88,7 +91,8 @@ def test_the_pinned_recipe_is_upstreams_config():
 
 def _upstream_predictor_defaults(root):
     """LimiXPredictor's keyword defaults and ``self.x = constant`` lines."""
-    source = (root / "inference" / "v2_0" / "predictor.py").read_text()
+    inference = _limix_source._subtrees(root)["inference"]
+    source = (inference / "predictor.py").read_text()
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.ClassDef) and node.name == "LimiXPredictor":
             init = next(
@@ -233,10 +237,10 @@ def test_a_column_constant_apart_from_missing_values_is_dropped():
     """Else a query's input to the network depends on its chunk.
 
     The network fills a missing value with the context mean, so the column is
-    constant on the context; upstream's ``ValidFeatureEncoder`` decides which
-    columns are valid over the context and queries together and rescales
-    them by how many are, so a query (and the cached context) would see other
-    queries in the chunk.
+    constant on the context. Before LimiX's commit a917fa0, its
+    ``ValidFeatureEncoder`` decides which columns are valid over the context
+    and queries together and rescales them by how many are, so a query (and
+    the cached context) would see other queries in the chunk.
     """
     torch = pytest.importorskip("torch")
     _limix_source.load()

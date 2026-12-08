@@ -67,10 +67,10 @@ lazy setup
   build `uv sync` would undo, and it exits with an error until the command
   is run. In any other environment, including one used from inside a uv
   project's directory, it installs the build.
-- **LimiX-2.** The code of LimiX is not on PyPI, so `lazy` downloads it
-  (~10 MB) at the validated commit on first use, into its cache, without
-  installing it. `lazy setup` or `lazy.download_checkpoint("limix")` does
-  this ahead of time, for a machine without a network (see
+- **LimiX-2.** `lazy` downloads the code of LimiX (~10 MB) at the
+  validated commit on first use, into its cache, without installing it.
+  `lazy setup` or `lazy.download_checkpoint("limix")` does this ahead of
+  time, for a machine without a network (see
   {doc}`guide/clusters`). `lazy` checks the cached code against a hash of
   that commit before running it. To use your own checkout instead, set
   `LAZY_LIMIX_SRC` to it; `lazy` runs a checkout as it is. On a CUDA
