@@ -78,6 +78,10 @@ class LicenseWarning(_warnings.LazyWarning):
     """
 
 
+class _GatedError(PermissionError):
+    """The Hub refused gated weights to this machine's login, if any."""
+
+
 class UnknownNameError(KeyError, ValueError):
     """A backend name or model version that lazy does not know.
 
@@ -224,6 +228,8 @@ class Checkpoint:
         Raises:
             FileNotFoundError: If the weights are not cached and
                 ``local_files_only`` is true or the Hub cannot be reached.
+            PermissionError: If the weights are gated and this machine has
+                no access to them; the message says how to get it.
         """
         if self.revision is None:
             return self._fetch(local_files_only=local_files_only)
@@ -252,6 +258,8 @@ class Checkpoint:
             )
         try:
             path = self._fetch(local_files_only=False)
+        except _GatedError:
+            raise  # The Hub answered, and what is cached is partial.
         except Exception:
             if cached is None:
                 raise
@@ -263,26 +271,43 @@ class Checkpoint:
         return path
 
     def _fetch(self, *, local_files_only: bool) -> pathlib.Path:
-        """One ``huggingface_hub`` download call; see :meth:`download`."""
-        import huggingface_hub  # noqa: PLC0415 - kept out of `import lazy`.
+        """One ``huggingface_hub`` download call; see :meth:`download`.
 
-        if self.filename is not None:
+        Raises:
+            PermissionError: If the repository is gated and this machine's
+                Hugging Face login, if any, has no access to it; the message
+                says how to get it.
+        """
+        import huggingface_hub  # noqa: PLC0415 - kept out of `import lazy`.
+        from huggingface_hub import utils  # noqa: PLC0415
+
+        try:
+            if self.filename is not None:
+                return pathlib.Path(
+                    huggingface_hub.hf_hub_download(
+                        repo_id=self.repo_id,
+                        filename=self.filename,
+                        revision=self.revision,
+                        local_files_only=local_files_only,
+                    )
+                )
             return pathlib.Path(
-                huggingface_hub.hf_hub_download(
+                huggingface_hub.snapshot_download(
                     repo_id=self.repo_id,
-                    filename=self.filename,
                     revision=self.revision,
+                    allow_patterns=self._patterns(),
                     local_files_only=local_files_only,
                 )
             )
-        return pathlib.Path(
-            huggingface_hub.snapshot_download(
-                repo_id=self.repo_id,
-                revision=self.revision,
-                allow_patterns=self._patterns(),
-                local_files_only=local_files_only,
-            )
-        )
+        except utils.GatedRepoError as error:
+            page = f"https://huggingface.co/{self.repo_id}"
+            raise _GatedError(
+                f"The {self.display_name or self.repo_id} weights are gated on "
+                f"Hugging Face, and this machine has no access to them. To "
+                f"get it, accept their license at {page} while logged in to "
+                "Hugging Face, then log in here with `hf auth login`, or set "
+                "the environment variable HF_TOKEN to a token of that account."
+            ) from error
 
     def _complete(self, path: pathlib.Path) -> bool:
         """Whether the cached weights at ``path`` are all there.
@@ -493,6 +518,72 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="Nums AI Model License, non-commercial",
             gpu="recommended",
             cpu="≤1,000 rows",
+        ),
+        # Each repository's head. Its weights and config.json are those of
+        # its commit for neuralk-oss 0.3 (290b8e3 for seldon); the later
+        # commits change only the model card.
+        Checkpoint(
+            backend="seldon",
+            version="seldon",
+            repo_id="Neuralk-AI/seldon",
+            package="neuralk-oss",
+            commercial_use=False,
+            allow_patterns=(
+                "LICENSE.md",
+                "config.json",
+                "seldon-regressor.safetensors",
+            ),
+            revision="54c8cf78e235df90f179d6d58c83297a0545f51b",
+            license_note=(
+                "Seldon weights are released by Neuralk-AI under the Seldon "
+                "Research and Evaluation License, which allows only "
+                "non-commercial research and internal evaluation: commercial "
+                "use of the model or its outputs needs a separate license, "
+                "the outputs may not be used to train or improve another "
+                "model, and a research publication about it must reach "
+                "Neuralk-AI 15 days before it appears. The weights are gated: "
+                "accept the license at https://huggingface.co/Neuralk-AI/"
+                "seldon, and log in to Hugging Face, before use."
+            ),
+            size_note="~860 MB.",
+            display_name="Seldon",
+            parameters=215_479_063,
+            size_bytes=861_978_750,
+            license_name="Seldon Research and Evaluation, non-commercial",
+            gpu="recommended",
+            cpu="≤1,000 rows",
+        ),
+        Checkpoint(
+            backend="seldon",
+            version="seldon-mini",
+            repo_id="Neuralk-AI/seldon-mini",
+            package="neuralk-oss",
+            commercial_use=True,
+            allow_patterns=(
+                "LICENSE.md",
+                "config.json",
+                "seldon-mini-regressor.safetensors",
+            ),
+            revision="9d917b8184d61b70f7f7352a6cc57c25d33e9936",
+            license_note=(
+                "Seldon-Mini weights are released by Neuralk-AI under the "
+                "Seldon Model License Agreement, which allows use for the "
+                "licensee's own internal purposes, commercial ones included, "
+                "and nothing else: the model and its outputs may not be "
+                "offered to anyone else, the outputs may not be used to train "
+                "or improve another model, and anything published about it, "
+                "benchmark results included, needs Neuralk-AI's written "
+                "consent first. The weights are gated: accept the license at "
+                "https://huggingface.co/Neuralk-AI/seldon-mini, and log in to "
+                "Hugging Face, before use."
+            ),
+            size_note="~110 MB.",
+            display_name="Seldon-Mini",
+            parameters=28_412_519,
+            size_bytes=113_697_159,
+            license_name="Seldon Model License, internal use only",
+            gpu="optional",
+            cpu="yes",
         ),
         # Kumo Tabular's three sizes live in one repository, tagged v1.0.1 at
         # this commit; each has a classifier and a regressor.
@@ -791,6 +882,7 @@ DEFAULT_VERSIONS: dict[str, str] = {
     "causilo": "v1.5",
     "kumo": "v1-large",
     "limix": "v2",
+    "seldon": "seldon",
     "tabfm": "v1.0",
     "tabicl": "v2",
     "tabpfn": "v3.5",
@@ -1229,15 +1321,17 @@ def download_checkpoint(name: str, version: str | None = None) -> pathlib.Path:
     Raises:
         UnknownNameError: If there is no pinned checkpoint for ``name`` at
             ``version``.
+        PermissionError: If the weights are gated and this machine has no
+            access to them; the message says how to get it.
         ImportError: If what the backend needs beside its weights cannot be
             found or downloaded.
 
     Examples:
         >>> sorted(CHECKPOINTS)  # doctest: +NORMALIZE_WHITESPACE
         ['causilo:v1.0', 'causilo:v1.5', 'kumo:v1-large', 'kumo:v1-medium',
-         'kumo:v1-small', 'limix:v2', 'tabfm:v1.0', 'tabfm:v1.1', 'tabicl:v2',
-         'tabpfn:v2', 'tabpfn:v2.5', 'tabpfn:v2.6', 'tabpfn:v3', 'tabpfn:v3.5',
-         'tabpfn:v3.5-fast']
+         'kumo:v1-small', 'limix:v2', 'seldon:seldon', 'seldon:seldon-mini',
+         'tabfm:v1.0', 'tabfm:v1.1', 'tabicl:v2', 'tabpfn:v2', 'tabpfn:v2.5',
+         'tabpfn:v2.6', 'tabpfn:v3', 'tabpfn:v3.5', 'tabpfn:v3.5-fast']
     """
     checkpoint = get_checkpoint(name, version)
     _prefetch(checkpoint, download=True)

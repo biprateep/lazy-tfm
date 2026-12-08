@@ -16,6 +16,14 @@ change the API.
   pins, through the new `causilo` extra, which `all` includes. Both
   releases' weights are non-commercial, as the license notice on first
   download says.
+- A seventh backend, Seldon from Neuralk-AI (`LazyModel("seldon")`,
+  `lazy.SeldonQuantile`), supported on an experimental basis, whose
+  regressor predicts 999 quantiles. It loads Seldon (`version="seldon"`, the
+  default) or Seldon-Mini (`version="seldon-mini"`, CPU-friendly) through
+  the new `seldon` extra. The extra conflicts with the `kumo` extra, so
+  `all` leaves it out, and its gated weights need a Hugging Face login with
+  Neuralk's license accepted. Seldon's weights are non-commercial;
+  Seldon-Mini's allow internal commercial use.
 - `lazy.interp.explain`: which features a model's predicted distributions
   rely on. It attributes a metric of each row's predicted distribution to
   the features, or to groups of columns, by Shapley values, by leaving one
@@ -587,6 +595,12 @@ change the API.
 
 ### Changed
 
+- Downloading gated weights without access raises `PermissionError`, which
+  says how to get access, in place of Hugging Face's `GatedRepoError` (both
+  are an `OSError`), also when part of the snapshot is cached.
+- Kumo Tabular refuses a `structured-data-models` older than 0.3, such as
+  the 0.2.1 that the `seldon` extra installs, with an `ImportError` that
+  names the conflict.
 - `lazy setup`, and a uv checkout, install TabFM's repository build at
   commit dc64ff2 instead of fbb6655. The commits between them change only
   upstream's README, so predictions do not change.

@@ -29,6 +29,7 @@ from lazy.models import _hub
 from lazy.models import causilo
 from lazy.models import kumo
 from lazy.models import limix
+from lazy.models import seldon
 from lazy.models import tabfm
 from lazy.models import tabicl
 from lazy.models import tabpfn
@@ -68,6 +69,7 @@ def register(name: str, cls: type[base.BaseDensityRegressor]) -> None:
 register("causilo", causilo.CausiloQuantile)
 register("kumo", kumo.KumoQuantile)
 register("limix", limix.LimiXBarDistribution)
+register("seldon", seldon.SeldonQuantile)
 register("tabfm", tabfm.TabFMHistogram)
 register("tabicl", tabicl.TabICLQuantile)
 register("tabpfn", tabpfn.TabPFNBarDistribution)
@@ -78,7 +80,7 @@ def list_estimators() -> list[str]:
 
     Examples:
         >>> list_estimators()
-        ['causilo', 'kumo', 'limix', 'tabfm', 'tabicl', 'tabpfn']
+        ['causilo', 'kumo', 'limix', 'seldon', 'tabfm', 'tabicl', 'tabpfn']
     """
     return sorted(ESTIMATORS)
 

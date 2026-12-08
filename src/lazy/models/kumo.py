@@ -59,6 +59,7 @@ import functools
 from importlib import util
 import pathlib
 import platform
+import re
 import types
 import typing
 from typing import Any, TypeAlias
@@ -350,6 +351,15 @@ class KumoQuantile(
                 f"but the 'sdm' installed at {getattr(sdm, '__file__', '?')} "
                 "has no models.KumoTabular; uninstall the package that "
                 "provides it, then pip install 'lazy-tfm[kumo]'"
+            )
+        oldest = _VALIDATED_RELEASE.partition("==")[2]
+        installed = _minor(sdm.__version__)
+        if installed and installed < _minor(oldest):
+            raise ImportError(
+                f"{type(self).__name__} needs structured-data-models {oldest} "
+                f"or later, but {sdm.__version__} is installed; the seldon "
+                "extra installs that release, and conflicts with the kumo "
+                "extra, so pip install 'lazy-tfm[kumo]' in another environment"
             )
         return sdm
 
@@ -978,6 +988,20 @@ def _macos_version() -> tuple[int, ...]:
         return tuple(int(part) for part in platform.mac_ver()[0].split("."))
     except ValueError:
         return ()
+
+
+def _minor(release: str) -> tuple[int, ...]:
+    """The major and minor numbers of a release, such as ``(0, 3)``.
+
+    Args:
+        release: A version such as ``"0.3.0"`` or ``"0.3.1.dev2"``.
+
+    Returns:
+        Its first two numbers, or ``()`` for a version without them, such
+        as the ``"0+unknown"`` of a source checkout.
+    """
+    match = re.match(r"(\d+)\.(\d+)", release)
+    return (int(match[1]), int(match[2])) if match else ()
 
 
 def _recipe(
