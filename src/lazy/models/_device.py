@@ -6,7 +6,13 @@ from __future__ import annotations
 
 import re
 
-__all__ = ["free_memory", "is_auto", "release_memory", "resolve_device"]
+__all__ = [
+    "free_memory",
+    "indexed",
+    "is_auto",
+    "release_memory",
+    "resolve_device",
+]
 
 _DEVICE_PATTERN = re.compile(r"cpu|mps|cuda(:\d+)?")
 """The device strings accepted besides ``"auto"``, case-insensitively."""
@@ -88,6 +94,28 @@ def release_memory(device: object) -> None:
         torch.cuda.empty_cache()
     elif kind == "mps":
         torch.mps.empty_cache()
+
+
+def indexed(device: str) -> str:
+    """The device with its index, when it is the current CUDA device.
+
+    ``"cuda"`` names the current CUDA device, so naming its index changes
+    nothing but lets calls that refuse a bare ``"cuda"`` take it.
+
+    Args:
+        device: A resolved device, such as ``"cuda"`` or ``"cpu"``.
+
+    Returns:
+        ``"cuda:<index>"`` for ``"cuda"`` when CUDA is available, and
+        ``device`` otherwise.
+    """
+    if device != "cuda":
+        return device
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    if not torch.cuda.is_available():
+        return device
+    return f"cuda:{torch.cuda.current_device()}"
 
 
 def free_memory(device: object) -> int | None:

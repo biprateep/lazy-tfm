@@ -52,6 +52,7 @@ from sklearn import preprocessing
 from lazy import _typing
 from lazy import distributions
 from lazy import grid as grid_lib
+from lazy.models import _device
 from lazy.models import _differentiable
 from lazy.models import _ensemble
 from lazy.models import _locks
@@ -87,7 +88,7 @@ TabICL's quantile outputs sit at, an array of shape ``(n_quantiles,)``.
 
 # TabICLv2's own recipe, ``transforms="auto"``, written out here so that the
 # installed upstream version cannot change it: the values TabICLRegressor
-# 2.2.0 defaults to, each passed explicitly.
+# 2.2.1 defaults to, each passed explicitly.
 
 AUTO_NORM_METHODS: tuple[str, ...] = ("none", "power")
 """The norm methods members cycle through under ``transforms="auto"``."""
@@ -437,7 +438,7 @@ class TabICLQuantile(
             # `CHECKPOINTS` is the authority on which weights answer.
             model_path=str(self.checkpoint_),
             checkpoint_version=self.checkpoint_.name,
-            device=self.device_,
+            device=_device.indexed(self.device_),
             # Upstream's "auto" switches float16 on only for contexts of
             # 1,024 rows or 60 features; mixed precision means it always.
             use_amp=self.mixed_precision_,
@@ -716,7 +717,7 @@ class TabICLQuantile(
         # is in provenance_.
         state.pop("_persistence_metadata", None)
         regressor.__dict__.update(state)
-        regressor.device = self.device_
+        regressor.device = _device.indexed(self.device_)
         regressor.use_amp = self.mixed_precision_
         # Upstream's own steps of unpickling, in its order.
         regressor._resolve_device()  # noqa: SLF001 - upstream's.

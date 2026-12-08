@@ -259,6 +259,19 @@ def test_an_unpickled_models_regressors_run_on_its_device(monkeypatch, data):
         assert regressor.use_amp is False
 
 
+def test_upstream_is_handed_the_cuda_device_with_its_index(monkeypatch, data):
+    # Upstream's allocator cap on an integrated GPU refuses a bare "cuda".
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(_device, "resolve_device", lambda device: "cuda")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    X, y, _ = data
+    model = fakes.Backend("tabicl", monkeypatch)(device="cuda").fit(X, y)
+    restored = pickle.loads(pickle.dumps(model))
+    for regressor in [*_regressors(model), *_regressors(restored)]:
+        assert regressor.device == "cuda:3"
+
+
 @pytest.mark.checkpoint
 def test_a_pickle_predicts_bit_for_bit_on_a_cpu():
     torch = pytest.importorskip("torch")
