@@ -265,10 +265,10 @@ H(z) = \begin{cases} 0 & z < 0 \\ 1/2 & z = 0 \\ 1 & z > 0, \end{cases}
 $$
 
 where $e_k$ are the distinct context values of the column, $m_k$ the number of
-context rows at each, and $n$ the number of context rows. From tabpfn 9.2, a
-value outside the context's range is held at the midrank of the nearest
-extreme, $r_{\min} = m_1/(2n)$ and $r_{\max} = 1 - m_K/(2n)$ for the lowest
-and the highest distinct values; before, $r_{\min} = 0$ and $r_{\max} = 1$.
+context rows at each, and $n$ the number of context rows. A value outside
+the context's range is held at the midrank of the nearest extreme,
+$r_{\min} = m_1/(2n)$ and $r_{\max} = 1 - m_K/(2n)$ for the lowest and the
+highest distinct values.
 The rank is a step function of the query: its gradient is zero between the
 context values, and it jumps at each of them. A gradient misses those jumps,
 and so does every step of integrated gradients. On TabPFN v3.5, integrated
