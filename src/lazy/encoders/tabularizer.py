@@ -1655,7 +1655,8 @@ def _finite_moments(
     Returns:
         A tuple (mean, scale, varies), each of shape (n_columns,): 0 and
         1 for a column with no finite value, and a scale of 1 for a
-        constant one, a scale of at most ``10 * eps * |mean|`` included; and whether each column varies.
+        constant one, a scale of at most ``10 * eps * |mean|`` included;
+        and whether each column varies.
     """
     finite = np.isfinite(values)
     count = np.maximum(finite.sum(axis=0), 1)
