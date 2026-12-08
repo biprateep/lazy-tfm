@@ -17,6 +17,7 @@ import pytest
 from scipy import special
 from scipy import stats
 from sklearn import base as sklearn_base
+from sklearn import compose
 from sklearn import decomposition
 from sklearn import dummy
 from sklearn import exceptions
@@ -1571,6 +1572,25 @@ def test_frozen_steps_that_learn_each_column_alone_agree_with_a_refit(
     assert (frozen.exact, exact.exact) == (False, True)
     np.testing.assert_array_equal(frozen.values, exact.values)
     np.testing.assert_array_equal(frozen.full_values, exact.full_values)
+
+
+def test_a_refit_through_a_named_column_selector_names_the_remedy(data, model):
+    X_context, y_context, X, y = data
+    pipe = lazy.make_pipeline(
+        compose.ColumnTransformer(
+            [("s", preprocessing.StandardScaler(), ["signal", "noise"])],
+            remainder="passthrough",
+        ),
+        model,
+    ).fit(X_context, y_context)
+    with pytest.raises(ValueError, match="permutation"):
+        interp.explain(
+            pipe, X, y, X_context, y_context, method="loco", exact=True
+        )
+    permuted = interp.explain(
+        pipe, X, y, X_context, y_context, method="permutation"
+    )
+    assert np.isfinite(permuted.values).all()
 
 
 def test_a_model_without_steps_refits_whole_and_says_so(data, model):
