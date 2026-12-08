@@ -3,8 +3,8 @@
 """What the benchmarks of a backend share.
 
 :func:`setup` records what a run ran on, as "Measurements" in CLAUDE.md
-asks; :func:`sample` and :func:`days` prepare the rows, and :func:`score`
-scores a fitted model from one prediction. The benchmarks import
+asks; :func:`sample`, :func:`tabular` and :func:`days` prepare the rows, and
+:func:`score` scores a fitted model from one prediction. The benchmarks import
 this module from their own folder::
 
     import _common
@@ -12,8 +12,11 @@ this module from their own folder::
     print(_common.setup("tabpfn"))
 """
 
+from collections.abc import Iterator
+import contextlib
 from importlib import metadata
 import os
+import pathlib
 import platform
 import subprocess
 from typing import Any
@@ -59,7 +62,8 @@ def setup(backend: str) -> dict[str, str]:
         check=False,
     ).stdout.strip()
     gpu = torch.cuda.get_device_name() if torch.cuda.is_available() else "none"
-    upstream = lazy.ESTIMATORS[backend].upstream_package
+    module = lazy.ESTIMATORS[backend].upstream_package
+    upstream = metadata.packages_distributions().get(module, [])
     return {
         "commit": commit,
         "machine": _cpu(),
@@ -69,7 +73,7 @@ def setup(backend: str) -> dict[str, str]:
         "torch_threads": str(torch.get_num_threads()),
         **{name: os.environ.get(name, "unset") for name in _THREADS},
         "python": platform.python_version(),
-        **{name: _version(name) for name in (*_PACKAGES, upstream)},
+        **{name: _version(name) for name in (*_PACKAGES, *upstream)},
     }
 
 
@@ -115,6 +119,60 @@ def score(model: Any, X: pd.DataFrame, y: np.ndarray) -> dict[str, float]:
         "nll": float(np.mean(nll)),
         "rmse": float(np.sqrt(np.mean((mean - y) ** 2))),
     }
+
+
+def tabular(X: pd.DataFrame, modalities: dict[str, str]) -> pd.DataFrame:
+    """The columns of numbers, categories and dates, dates as days.
+
+    Args:
+        X: A dataset's features.
+        modalities: Its columns of text, images or series, by name, which
+            are dropped.
+
+    Returns:
+        The other columns of numbers, categories and dates.
+    """
+    keep = [
+        column
+        for column in X
+        if column not in modalities
+        and (
+            isinstance(X[column].dtype, pd.CategoricalDtype)
+            or pd.api.types.is_numeric_dtype(X[column])
+            or pd.api.types.is_datetime64_any_dtype(X[column])
+        )
+    ]
+    return days(X[keep])
+
+
+@contextlib.contextmanager
+def checkouts(
+    root: pathlib.Path, against: str | None, scratch: pathlib.Path
+) -> Iterator[dict[str, pathlib.Path]]:
+    """The checkouts a benchmark compares, by side.
+
+    Args:
+        root: This checkout, the ``"head"`` side.
+        against: Another commit, checked out as the ``"base"`` side for the
+            duration; ``None`` for the head alone.
+        scratch: The folder to check the base out in.
+
+    Yields:
+        ``{"base": ..., "head": root}``, or ``{"head": root}`` alone.
+    """
+    if against is None:
+        yield {"head": root}
+        return
+    base = scratch / "base"
+    add = ["worktree", "add", "--detach", str(base), against]
+    subprocess.run(["git", *add], check=True, cwd=root)
+    try:
+        yield {"base": base, "head": root}
+    finally:
+        # Not checked, so a failed removal cannot hide the real error; git
+        # prunes the record once the directory is gone.
+        remove = ["worktree", "remove", "--force", str(base)]
+        subprocess.run(["git", *remove], check=False, cwd=root)
 
 
 def days(X: pd.DataFrame) -> pd.DataFrame:

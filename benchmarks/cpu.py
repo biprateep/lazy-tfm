@@ -43,6 +43,7 @@ import threadpoolctl
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests" / "lazy"))
 
+import _common  # noqa: E402 - after the path is set, as for the rest.
 import standins  # noqa: E402 - found through the path set just above.
 
 from lazy import distributions  # noqa: E402 - after the path is set.
@@ -301,29 +302,13 @@ def main() -> int:
         parser.error("--repeats must be at least 1")
     setup = _setup()
     print(json.dumps(setup, indent=1))
-    with tempfile.TemporaryDirectory() as scratch:
-        trees = {"head": ROOT}
-        if args.against:
-            trees = {"base": pathlib.Path(scratch) / "base", **trees}
-        try:
-            if args.against:
-                add = [
-                    "worktree",
-                    "add",
-                    "--detach",
-                    trees["base"],
-                    args.against,
-                ]
-                subprocess.run(["git", *add], check=True, cwd=ROOT)
-            commits = {name: _commit(tree) for name, tree in trees.items()}
-            print(json.dumps(commits, indent=1))
-            results = _run(trees, args.repeats)
-        finally:
-            if args.against:
-                # Not checked, so a failed removal cannot hide the real error;
-                # git prunes the record once the directory is gone.
-                remove = ["worktree", "remove", "--force", trees["base"]]
-                subprocess.run(["git", *remove], check=False, cwd=ROOT)
+    with (
+        tempfile.TemporaryDirectory() as scratch,
+        _common.checkouts(ROOT, args.against, pathlib.Path(scratch)) as trees,
+    ):
+        commits = {name: _commit(tree) for name, tree in trees.items()}
+        print(json.dumps(commits, indent=1))
+        results = _run(trees, args.repeats)
     if args.json:
         record = {"setup": setup, "commits": commits, "results": results}
         args.json.write_text(json.dumps(record, indent=1))

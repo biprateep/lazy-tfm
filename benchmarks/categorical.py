@@ -43,21 +43,6 @@ DATASETS = (
 categorical columns are ordered, so every arm reads them as codes."""
 
 
-def _tabular(X: pd.DataFrame, modalities: dict[str, str]) -> pd.DataFrame:
-    """The columns of numbers, categories and dates, dates as days."""
-    keep = [
-        column
-        for column in X
-        if column not in modalities
-        and (
-            isinstance(X[column].dtype, pd.CategoricalDtype)
-            or pd.api.types.is_numeric_dtype(X[column])
-            or pd.api.types.is_datetime64_any_dtype(X[column])
-        )
-    ]
-    return _common.days(X[keep])
-
-
 def _codes(X: pd.DataFrame) -> pd.DataFrame:
     """Each categorical column as its integer codes, missing as NaN."""
     X = X.copy()
@@ -75,13 +60,13 @@ def _parts(name: str, data_home: str | None) -> tuple:
             name, split=True, data_home=data_home, images=False
         )
         return (
-            _tabular(train.X, train.modalities),
+            _common.tabular(train.X, train.modalities),
             train.y,
-            _tabular(test.X, test.modalities),
+            _common.tabular(test.X, test.modalities),
             test.y,
         )
     dataset = datasets.load_dataset(name, data_home=data_home)
-    X = _tabular(pd.DataFrame(dataset.X), dataset.modalities)
+    X = _common.tabular(pd.DataFrame(dataset.X), dataset.modalities)
     rows = np.random.default_rng(42).permutation(len(X))
     cut = int(0.7 * len(X))
     y = np.asarray(dataset.y)
