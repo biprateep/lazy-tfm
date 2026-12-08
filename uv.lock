@@ -2164,11 +2164,11 @@ docs = [
 [package.metadata]
 requires-dist = [
     { name = "array-api-compat", specifier = ">=1.14" },
-    { name = "chronos-forecasting", marker = "extra == 'encoders'", specifier = ">=2.2" },
+    { name = "chronos-forecasting", marker = "extra == 'encoders'", specifier = ">=2.3.2,<2.4" },
     { name = "einops", marker = "extra == 'limix'", specifier = ">=0.8" },
     { name = "h5py", specifier = ">=3.11" },
     { name = "huggingface-hub", specifier = ">=0.24" },
-    { name = "kditransform", marker = "extra == 'limix'", specifier = ">=1.0" },
+    { name = "kditransform", marker = "extra == 'limix'", specifier = ">=1.2.0,<1.3" },
     { name = "lazy-tfm", extras = ["encoders"], marker = "extra == 'tirex'" },
     { name = "lazy-tfm", extras = ["encoders", "kumo", "limix", "multabench", "qp", "tabfm", "tabicl", "tabpfn"], marker = "extra == 'all'" },
     { name = "matplotlib", specifier = ">=3.8.4" },
@@ -2183,15 +2183,15 @@ requires-dist = [
     { name = "scipy", specifier = ">=1.13" },
     { name = "structured-data-models", marker = "extra == 'kumo'", specifier = ">=0.2.1,<0.3" },
     { name = "tabfm", extras = ["pytorch"], marker = "extra == 'tabfm'", git = "https://github.com/google-research/tabfm?rev=fbb665569425fd2f490c6576b3af967876fe11ff" },
-    { name = "tabicl", marker = "extra == 'tabicl'", specifier = ">=2.2.0" },
-    { name = "tabpfn", marker = "extra == 'tabpfn'", specifier = ">=9.0.0" },
-    { name = "timesfm", extras = ["torch"], marker = "extra == 'encoders'", specifier = ">=3.0.2" },
-    { name = "timm", marker = "extra == 'encoders'", specifier = ">=1.0.23" },
-    { name = "tirex-ts", marker = "extra == 'tirex'", specifier = ">=1.4.2" },
+    { name = "tabicl", marker = "extra == 'tabicl'", specifier = ">=2.2.0,<2.3" },
+    { name = "tabpfn", marker = "extra == 'tabpfn'", specifier = ">=9.2.0,<9.3" },
+    { name = "timesfm", extras = ["torch"], marker = "extra == 'encoders'", specifier = ">=3.0.2,<3.1" },
+    { name = "timm", marker = "extra == 'encoders'", specifier = ">=1.0.31,<1.1" },
+    { name = "tirex-ts", marker = "extra == 'tirex'", specifier = ">=1.4.2,<1.5" },
     { name = "torch", marker = "extra == 'encoders'", specifier = ">=2.9.1" },
     { name = "torch", marker = "extra == 'limix'", specifier = ">=2.9.1" },
     { name = "tqdm", specifier = ">=4.66" },
-    { name = "transformers", marker = "extra == 'encoders'", specifier = ">=5.24" },
+    { name = "transformers", marker = "extra == 'encoders'", specifier = ">=5.24.0,<5.25" },
 ]
 provides-extras = ["tabfm", "tabicl", "tabpfn", "kumo", "limix", "encoders", "tirex", "multabench", "qp", "all"]
 

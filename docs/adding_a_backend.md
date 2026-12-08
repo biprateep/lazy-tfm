@@ -390,7 +390,7 @@ start.
 | ---- | ----- | ---------- |
 | A pinned checkpoint, with a full commit hash, for every version | `CHECKPOINTS` and `DEFAULT_VERSIONS` in `src/lazy/models/_hub.py` | `register`, `test_backend_completeness.py`, `test_registry.py` |
 | A pinned recipe for every version | the backend's `recipes` | `test_backend_completeness.py` |
-| A pip extra, also named in the `all` extra | `[project.optional-dependencies]` in `pyproject.toml` | `test_backend_completeness.py`, `test_packaging.py` |
+| A pip extra, also named in the `all` extra, that requires the locked release of the upstream package and caps below its next minor release | `[project.optional-dependencies]` in `pyproject.toml` | `test_backend_completeness.py`, `test_packaging.py` |
 | The upstream package among the optional modules mypy may miss | `[[tool.mypy.overrides]]` in `pyproject.toml` | mypy, without the extras installed |
 | A description of every checkpoint for the docs' tables | the fields above, in `CHECKPOINTS` in `src/lazy/models/_hub.py` | `test_backend_completeness.py` |
 | A one-sentence account of the method for the docs' tables | the backend's `method_note` | `test_backend_completeness.py` |

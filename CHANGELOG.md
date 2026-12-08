@@ -619,6 +619,12 @@ change the API.
   importance, Shapley values by refit, integrated gradients and the context
   rows behind a prediction, for the CRPS, the NLL and the mean, which it asks
   for with `metric`. It no longer needs the `shap` package.
+- Each package that computes a prediction now requires the release that
+  lazy tests, below its next minor release, so an install runs what CI
+  ran: `tabpfn>=9.2.0,<9.3`, `tabicl>=2.2.0,<2.3`,
+  `tabfm[pytorch]>=1.0.1,<1.1` and, for LimiX-2, `kditransform>=1.2.0,<1.3`.
+  The encoders' networks are bounded the same way. tabpfn 9.0 and 9.1,
+  allowed before, rank values outside the context's range unlike 9.2.
 
 ### Deprecated
 
