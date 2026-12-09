@@ -612,6 +612,11 @@ change the API.
 
 ### Changed
 
+- Every backend passes its checkpoint tests on the GPU of an Apple silicon
+  Mac with macOS 27.2.1, Kumo Tabular on the GPU included, and the hardware
+  guide's Apple table is measured again there with this release's packages,
+  with rows for Causilo and Seldon. On that GPU, TabPFN's repeated
+  predictions differ by up to 2e-9 of a row's range.
 - Three deprecations of 0.6 are now errors, as scikit-learn raises them:
   `lazy.is_cached` raises `lazy.UnknownNameError` for an unknown backend or
   version, features given as an array or list of strings that hold numbers
