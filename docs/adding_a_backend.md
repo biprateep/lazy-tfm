@@ -468,6 +468,11 @@ class MyModelHistogram(lazy.models.ContextEnsembleEstimator):
     # ...the rest as in the skeleton above.
 ```
 
+A model that predicts quantiles mixes in {class}`lazy.models.QuantileHead`,
+as lazy's own quantile backends do; its docstring says what the backend then
+implements, with {func}`lazy.models.quantile_levels` and
+{func}`lazy.models.target_scaling`.
+
 The package names the class, under its backend name, in the entry point
 group `lazy_tfm.backends` of its `pyproject.toml`:
 
