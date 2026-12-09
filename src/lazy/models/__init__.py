@@ -35,6 +35,9 @@ from lazy.models._hub import list_versions
 from lazy.models._hub import UnknownNameError
 from lazy.models._limix_source import LimiXSourceWarning
 from lazy.models._quantile_head import GridCoverageWarning
+from lazy.models._quantile_head import quantile_levels
+from lazy.models._quantile_head import QuantileHead
+from lazy.models._quantile_head import target_scaling
 from lazy.models._weights import clear_model_cache
 from lazy.models._weights import model_cache_enabled
 from lazy.models._weights import set_model_cache
@@ -71,6 +74,7 @@ __all__ = [
     "LimiXBarDistribution",
     "LimiXSourceWarning",
     "PerformanceWarning",
+    "QuantileHead",
     "SeldonQuantile",
     "TabFMHistogram",
     "TabFMPerformanceWarning",
@@ -85,6 +89,8 @@ __all__ = [
     "list_estimators",
     "list_versions",
     "model_cache_enabled",
+    "quantile_levels",
     "register",
     "set_model_cache",
+    "target_scaling",
 ]

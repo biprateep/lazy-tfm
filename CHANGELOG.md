@@ -36,6 +36,9 @@ change the API.
   registration, scikit-learn's rules for a constructor, the common API, the
   uniform features and gradients through `lazy.interp.explain`. The section
   "A backend in its own package" of the guide to adding a backend shows how.
+- `lazy.models.QuantileHead`, `lazy.models.quantile_levels` and
+  `lazy.models.target_scaling` are public, for a backend in another package
+  whose model predicts quantiles.
 - `provenance_` and `Checkpoint.provenance()` record a new key, `plugin`:
   what registered a backend from another package, or `None` for lazy's own.
 - `lazy.interp.explain`: which features a model's predicted distributions
