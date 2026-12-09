@@ -197,8 +197,8 @@ def test_shared_code_reaches_a_backend_through_its_hooks(monkeypatch):
             calls.append(("clear_upstream_caches",))
 
         @classmethod
-        def setup(cls, *, dry_run, requested=False):
-            calls.append(("setup", dry_run, requested))
+        def setup(cls, *, dry_run):
+            calls.append(("setup", dry_run))
             return False
 
     monkeypatch.setattr(registry, "ESTIMATORS", {"tabicl": Hooked})
@@ -211,7 +211,7 @@ def test_shared_code_reaches_a_backend_through_its_hooks(monkeypatch):
         ("prefetch", "v2", True),
         ("prefetch", "v2", False),
         ("clear_upstream_caches",),
-        ("setup", True, False),
+        ("setup", True),
     ]
 
 
@@ -278,11 +278,9 @@ def test_unknown_name_error_is_both_a_key_error_and_a_value_error():
 @pytest.mark.parametrize(
     ("name", "version"), [("tabpf", None), ("tabpfn", "v9")]
 )
-def test_is_cached_is_false_with_a_warning_for_an_unknown_name(name, version):
-    with pytest.warns(FutureWarning, match="raises lazy.UnknownNameError") as w:
-        assert not lazy.is_cached(name, version)
-    assert len(w) == 1
-    assert "known: [" in str(w[0].message)
+def test_is_cached_refuses_an_unknown_name(name, version):
+    with pytest.raises(lazy.UnknownNameError, match="known: \\["):
+        lazy.is_cached(name, version)
 
 
 def test_is_cached_is_false_for_a_known_checkpoint_that_is_not_cached(

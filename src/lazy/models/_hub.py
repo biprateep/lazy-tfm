@@ -1362,20 +1362,13 @@ def is_cached(name: str, version: str | None = None) -> bool:
     Returns:
         ``True`` if the weights, and whatever else the backend fetches
         beside them, can be loaded without a network connection. A snapshot
-        an interrupted download left behind is not cached. ``False`` also
-        for a backend or version with no pinned checkpoint, with a
-        ``FutureWarning``: from lazy 0.7.0 that raises
-        :class:`UnknownNameError`.
+        an interrupted download left behind is not cached.
+
+    Raises:
+        UnknownNameError: If no checkpoint is pinned for the backend or
+            version.
     """
-    try:
-        checkpoint = get_checkpoint(name, version)
-    except UnknownNameError as error:
-        _warnings.warn(
-            f"{error}. lazy.is_cached returns False for it; from lazy 0.7.0 "
-            "it raises lazy.UnknownNameError.",
-            FutureWarning,
-        )
-        return False
+    checkpoint = get_checkpoint(name, version)
     try:
         _prefetch(checkpoint, download=False)
         # This module's own class: the local lookup, without the warning

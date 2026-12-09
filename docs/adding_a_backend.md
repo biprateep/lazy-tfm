@@ -248,9 +248,7 @@ checkpoint it read in memory). `setup` completes an install that the pip extra
 cannot, and `lazy setup` runs it for every backend, or for those named on its
 command line: it prints a line saying what it did, skips a backend whose extra
 is not installed, and returns whether the backend is complete (TabFM installs
-its repository build, and LimiX downloads its source). The hook is told by
-`requested=True` that the backend was named; this argument is deprecated and
-is removed in 0.7.0.
+its repository build, and LimiX downloads its source).
 
 ## A skeleton
 

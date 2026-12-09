@@ -175,9 +175,7 @@ grids such as {data}`~lazy.datasets.DC1_GRID` it uses the Data Challenge's
 trapezoid rule, so that the numbers are the challenge's, byte for byte. Bin
 centers alone also work, and are read as a trapezoid grid. To score
 densities that are constant across each bin on edges `e`, pass
-`lazy.Grid.from_edges(e, normalization="histogram")`. The `bin_edges=`
-argument is deprecated: passing it warns with a `FutureWarning`, and it will
-be removed in 0.7.0.
+`lazy.Grid.from_edges(e, normalization="histogram")`.
 
 The PDF metrics apply to any target. The conditional density estimate (CDE)
 loss, {func}`~lazy.metrics.cde_loss`, is the mean over objects of the integral
