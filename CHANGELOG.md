@@ -7,6 +7,20 @@ change the API.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-09
+
+A release that explains predictions, reads tables with columns of images,
+text and time series, and adds backends. `lazy.interp` attributes a
+predicted distribution to features, to source columns and to context rows.
+`lazy.Tabularizer` turns columns that are not numbers into features with
+frozen pretrained encoders, and `lazy.LazyPipeline` keeps the density methods
+at the end of a scikit-learn pipeline. Causilo joins as a backend and Seldon
+as an experimental one, and a backend can live in a package of its own.
+Every backend passes its checkpoint tests on the GPU of an Apple silicon Mac.
+Outputs are unchanged except where an entry under Changed or Fixed says
+otherwise, as for TabPFN on tabpfn 10.3. What 0.6 deprecated is removed,
+and two defaults that change in 0.8.0 warn now.
+
 ### Added
 
 - A sixth backend, Causilo from Nums AI (`LazyModel("causilo")`,
@@ -1945,7 +1959,8 @@ The first release. Everything below is new.
   its documentation now says so. The chunking test checks that chunks are really
   formed.
 
-[Unreleased]: https://github.com/biprateep/lazy-tfm/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/biprateep/lazy-tfm/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/biprateep/lazy-tfm/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/biprateep/lazy-tfm/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/biprateep/lazy-tfm/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/biprateep/lazy-tfm/compare/v0.6.0...v0.6.1
