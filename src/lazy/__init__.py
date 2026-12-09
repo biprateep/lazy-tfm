@@ -63,6 +63,10 @@ The package is laid out as follows.
 :mod:`lazy.interp`
     :func:`~lazy.interp.explain`: which features a model's predicted
     distributions rely on, by Shapley values, leave-one-out or permutation.
+:mod:`lazy.testing`
+    The checks a backend meets with its real weights, for a backend in a
+    package of its own. Not imported with :mod:`lazy`: ``from lazy import
+    testing``.
 :mod:`lazy.plotting`
     The publication style, and the standard diagnostic figures.
 :mod:`lazy.datasets`

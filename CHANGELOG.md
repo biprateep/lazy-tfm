@@ -24,6 +24,20 @@ change the API.
   `all` leaves it out, and its gated weights need a Hugging Face login with
   Neuralk's license accepted. Seldon's weights are non-commercial;
   Seldon-Mini's allow internal commercial use.
+- A backend can live in a package of its own. The package names the
+  backend class in the entry point group `lazy_tfm.backends`, and the class
+  declares its pinned weights in the new class attributes `checkpoints` and
+  `default_version`; `import lazy` then registers it. A package that fails
+  to load or to register is left out with a `LazyWarning`. The new
+  `lazy.models.register` registers a backend class from a script or a
+  notebook. The new module `lazy.testing` exports the checks that lazy runs
+  on its own backends with their real weights, which `backend_checks`
+  gives one by one, for pytest. They check the
+  registration, scikit-learn's rules for a constructor, the common API, the
+  uniform features and gradients through `lazy.interp.explain`. The section
+  "A backend in its own package" of the guide to adding a backend shows how.
+- `provenance_` and `Checkpoint.provenance()` record a new key, `plugin`:
+  what registered a backend from another package, or `None` for lazy's own.
 - `lazy.interp.explain`: which features a model's predicted distributions
   rely on. It attributes a metric of each row's predicted distribution to
   the features, or to groups of columns, by Shapley values, by leaving one

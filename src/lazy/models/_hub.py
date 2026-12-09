@@ -58,10 +58,12 @@ PROVENANCE_KEYS: tuple[str, ...] = (
     "filename",
     "revision",
     "package",
+    "plugin",
     "lazy",
     "device",
 )
 """The keys of every :meth:`Checkpoint.provenance` record, in its order."""
+
 
 _DOCS = "https://lazy-tfm.readthedocs.io/en/stable"
 """The released documentation, whose page for each backend lists its
@@ -167,6 +169,11 @@ class Checkpoint:
             backend, ``models/<backend>.html``.
         extra: The extra of lazy-tfm that installs ``package``, when it is
             not the one its backend or modality names; ``""`` for that one.
+        plugin: What registered a backend from another package: the
+            distribution and version of an entry point's package
+            (``"lazy-mymodel 1.0"``), or the module of a class passed to
+            :func:`lazy.models.register`. Set by the registry; None for
+            lazy's own.
 
     The six fields from ``display_name`` to ``cpu`` write the
     documentation's table of the models (docs/models/index.md), so they
@@ -191,6 +198,7 @@ class Checkpoint:
     cpu: str = ""
     page: str = ""
     extra: str = ""
+    plugin: str | None = None
 
     @property
     def key(self) -> str:
@@ -421,7 +429,8 @@ class Checkpoint:
         Returns:
             A JSON-serialisable record with the keys ``backend``, ``version``,
             ``repo_id``, ``filename``, ``revision``, ``package`` (the
-            backend's distribution and installed version), ``lazy`` (this
+            backend's distribution and installed version), ``plugin``
+            (:attr:`plugin`), ``lazy`` (this
             package's) and ``device``: ``PROVENANCE_KEYS``.
 
         Examples:
@@ -438,6 +447,7 @@ class Checkpoint:
             "filename": self.filename,
             "revision": self.revision,
             "package": _package_version(self.package),
+            "plugin": self.plugin,
             "lazy": _package_version("lazy-tfm"),
             "device": device,
         }

@@ -12,7 +12,9 @@ methods. This page
 describes the contract those methods must meet, gives a skeleton module, and
 lists everything else a new backend needs, all of which the test suite
 checks. {doc}`adding_a_backend_kumo` follows one backend, NVIDIA's Kumo
-Tabular, through every step.
+Tabular, through every step. A backend can also live in a package of its
+own, outside lazy-tfm, as [the last section](#a-backend-in-its-own-package)
+describes.
 
 ## The contract
 
@@ -367,10 +369,12 @@ class MyModelHistogram(_ensemble.ContextEnsembleEstimator):
         )
 ```
 
-The module is registered at the end of `src/lazy/models/registry.py`, with
-`register("mymodel", mymodel.MyModelHistogram)`, and its checkpoint is pinned
-in `src/lazy/models/_hub.py`, as an entry in `CHECKPOINTS` with a full commit
-hash as its `revision` and an entry in `DEFAULT_VERSIONS`. Registering is what
+The class joins the tuple of lazy's own backends in
+`src/lazy/models/registry.py`, and its checkpoint is pinned in
+`src/lazy/models/_hub.py`, as an entry in `CHECKPOINTS` with a full commit
+hash as its `revision` and an entry in `DEFAULT_VERSIONS`. Registering checks
+the class against the contract, and refuses a version without a full commit
+hash or a recipe. Registering is what
 puts the backend in `LazyModel`, `LazyEnsembleModel`, `list_estimators` and
 both conformance suites. It also puts the backend in the tables of the models
 on {doc}`models/index` and {doc}`guide/interface`, which `docs/conf.py` writes
@@ -389,8 +393,8 @@ start.
 
 | What | Where | Checked by |
 | ---- | ----- | ---------- |
-| A pinned checkpoint, with a full commit hash, for every version | `CHECKPOINTS` and `DEFAULT_VERSIONS` in `src/lazy/models/_hub.py` | `register`, `test_backend_completeness.py`, `test_registry.py` |
-| A pinned recipe for every version | the backend's `recipes` | `test_backend_completeness.py` |
+| A pinned checkpoint, with a full commit hash, for every version | `CHECKPOINTS` and `DEFAULT_VERSIONS` in `src/lazy/models/_hub.py` | `register`, `test_registry.py` |
+| A pinned recipe for every version | the backend's `recipes` | `register` |
 | A pip extra, also named in the `all` extra, that requires the locked release of the upstream package and caps below its next minor release | `[project.optional-dependencies]` in `pyproject.toml` | `test_backend_completeness.py`, `test_packaging.py` |
 | The upstream package among the optional modules mypy may miss | `[[tool.mypy.overrides]]` in `pyproject.toml` | mypy, without the extras installed |
 | A description of every checkpoint for the docs' tables | the fields above, in `CHECKPOINTS` in `src/lazy/models/_hub.py` | `test_backend_completeness.py` |
@@ -425,3 +429,90 @@ runner with the checkpoint workflow's `record` input (see the contributing
 guide), so that CI can check it. The tests that load a checkpoint run
 only with `LAZY_RUN_CHECKPOINT_TESTS=1`, so a new backend is finished when
 both the default suite and that run pass, on a CUDA machine and on a Mac.
+
+## A backend in its own package
+
+A backend can live in a package of its own, which lazy finds when it is
+imported. Its class meets the same contract, with three differences: it
+declares its own checkpoints, its package names it in an entry point, and
+its tests use the checks that {mod}`lazy.testing` exports. Nothing in the
+table above applies to it, since that table lists what lazy's repository
+needs.
+
+The class declares its pinned weights in `checkpoints`, one
+{class}`~lazy.models.Checkpoint` per version, and the version it loads by
+default in `default_version`. It leaves `extra` empty, so a missing upstream
+package raises an `ImportError` that says to install it:
+
+```python
+import lazy
+
+
+class MyModelHistogram(lazy.models.ContextEnsembleEstimator):
+    backend = "mymodel"
+    display_name = "MyModel"
+    upstream_package = "mymodel"
+    checkpoints = (
+        lazy.Checkpoint(
+            backend="mymodel",
+            version="v1",
+            repo_id="org/mymodel",
+            package="mymodel",
+            commercial_use=False,
+            revision="0123456789abcdef0123456789abcdef01234567",
+            license_note="Non-commercial research use only.",
+        ),
+    )
+    default_version = "v1"
+    recipes = {"v1": {"softmax_temperature": 0.9, "n_buckets": 1000}}
+    # ...the rest as in the skeleton above.
+```
+
+The package names the class, under its backend name, in the entry point
+group `lazy_tfm.backends` of its `pyproject.toml`:
+
+```toml
+[project.entry-points."lazy_tfm.backends"]
+mymodel = "lazy_mymodel:MyModelHistogram"
+```
+
+Once the package is installed, `import lazy` registers the backend, so
+`lazy.LazyModel("mymodel")`, {func}`lazy.list_estimators` and
+{func}`lazy.get_checkpoint` know it. A package that fails to import or to
+register, or that takes a name already registered, is left out with a
+{class}`~lazy.LazyWarning` that says why, so that it cannot stop `import
+lazy`. No package can take the name of one of lazy's own backends. In a
+script or a notebook, {func}`lazy.models.register` registers a class without
+a package:
+
+```python
+lazy.models.register("mymodel", MyModelHistogram)
+```
+
+The `plugin` entry of the model's `provenance_` names what registered it: the
+package and its version, such as `"lazy-mymodel 1.0"`, or the module of a
+class passed to `register`. It is `None` for lazy's own backends.
+
+{mod}`lazy.testing` holds the checks that lazy runs on its own backends with
+their real weights: the registration and scikit-learn's rules for a
+constructor, the common API, the uniform features (the cache, chunking,
+bagging, the transforms, missing values) and, for a backend with a
+differentiable forward pass, gradients through {func}`lazy.interp.explain`. A
+backend without that pass skips the last two. In the package's tests:
+
+```python
+import pytest
+
+from lazy import testing
+
+CHECKS = testing.backend_checks("mymodel", n_estimators=2)
+
+
+@pytest.mark.parametrize("check", CHECKS.values(), ids=CHECKS.keys())
+def test_mymodel_meets_the_contract(check):
+    check()
+```
+
+Until lazy-tfm 1.0, a minor release may change the backend contract, as the
+changelog states, so the package requires lazy-tfm below its next minor
+release, such as `lazy-tfm>=0.7,<0.8`.
