@@ -76,8 +76,11 @@ The script starts the workflow on the branch, registers the Mac as a runner,
 runs the job, removes the runner when the job ends, and exits with the job's
 status. The job runs as your user, so it reuses your caches of uv and of
 Hugging Face. A pull request from a fork can name the runner's label too, so
-the runner is online only while the script runs. A `-k` expression should
-leave out the golden-density tests, whose files match only Linux.
+the runner is online only while the script runs. The job's log names the Mac
+and your user's paths, so the script keeps it in
+`~/.cache/lazy-apple-gpu-runner/logs` and deletes it from GitHub; the run
+keeps its result, and an annotation gives pytest's counts. The golden-density
+tests run there too, and skip TabPFN, whose files are per processor.
 
 The docs-checks workflow checks, on request, what the docs build does not.
 Run it from the Actions tab ("Docs checks" -> Run workflow), or by adding the
