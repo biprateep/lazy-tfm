@@ -612,6 +612,11 @@ change the API.
 
 ### Changed
 
+- Three deprecations of 0.6 are now errors, as scikit-learn raises them:
+  `lazy.is_cached` raises `lazy.UnknownNameError` for an unknown backend or
+  version, features given as an array or list of strings that hold numbers
+  raise `ValueError`, and column names that mix strings with other types
+  raise `TypeError`.
 - Downloading gated weights without access raises `PermissionError`, which
   says how to get access, in place of Hugging Face's `GatedRepoError` (both
   are an `OSError`), also when part of the snapshot is cached.
@@ -723,6 +728,19 @@ change the API.
 
 ### Removed
 
+- What 0.6 deprecated for removal in 0.7.0 is gone:
+  - `lazy setup kumo`, with the `requested` argument of the backends'
+    `setup` hook and `lazy.models.kumo.REPOSITORY_BUILD`. The `kumo` extra
+    installs `structured-data-models`, and `lazy setup kumo` now does
+    nothing, as for any backend with nothing to finish.
+  - `Grid.rebin` and `Grid.from_quantiles`.
+    `HistogramDistribution(edges, probs).on_grid(grid)` and
+    `QuantileDistribution(levels, values).on_grid(grid)` replace them.
+  - The `bin_edges` argument of the `lazy.metrics` functions. Pass
+    `lazy.Grid.from_edges(bin_edges, normalization="histogram")` as the
+    grid. The plots of `lazy.plotting` keep their `bin_edges`.
+  - `lazy.plotting.style.better_step`, `stacked_hist`, `running_median`,
+    `side_colorbar` and `grid_figsize`, with `lazy.plotting.grid_figsize`.
 - `TabFMHistogram` no longer takes `prior_shift`, and `lazy.models.tabfm`
   no longer exports `prior_shift_em` or sets the fitted attribute
   `bin_prior_`. The label-shift correction ran on TabFM alone, and it made

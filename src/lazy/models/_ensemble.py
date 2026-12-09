@@ -877,7 +877,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         return
 
     @classmethod
-    def setup(cls, *, dry_run: bool, requested: bool = False) -> bool:
+    def setup(cls, *, dry_run: bool) -> bool:
         """Finishes installing the model where its pip extra cannot.
 
         ``lazy setup`` calls it on every registered backend, or on those
@@ -889,15 +889,12 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
 
         Args:
             dry_run: Say what would be done, and change nothing.
-            requested: Whether the backend was named on the command line.
-                Deprecated: only ``lazy setup kumo`` uses it, and it goes
-                with that command in 0.7.0.
 
         Returns:
             Whether the model is complete, or would be after a dry run;
             True for a model whose extra is not installed.
         """
-        del dry_run, requested  # Unused: nothing to do.
+        del dry_run  # Unused: nothing to do.
         return True
 
     # -- fitting -----------------------------------------------------------

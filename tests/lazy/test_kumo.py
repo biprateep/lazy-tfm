@@ -467,14 +467,6 @@ def test_a_numeric_fit_hands_upstream_plain_tensors(monkeypatch, data):
     assert not any(model._network().categorical)
 
 
-def test_the_deprecated_repository_build_still_names_the_commit():
-    with pytest.warns(FutureWarning, match="removed in 0.7.0"):
-        build = kumo.REPOSITORY_BUILD
-    assert build.endswith(f"@{kumo.REPOSITORY_COMMIT}")
-    with pytest.raises(AttributeError):
-        _ = kumo.REPOSITORY_BUILDS
-
-
 def test_another_package_called_sdm_is_refused(monkeypatch):
     monkeypatch.setitem(sys.modules, "sdm", types.ModuleType("sdm"))
     with pytest.raises(ImportError, match="has no models.KumoTabular"):
