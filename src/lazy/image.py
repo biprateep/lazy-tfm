@@ -754,8 +754,10 @@ class Pretrained(_pretrained.PretrainedEncoder):
     images of one size on torch's autograd graph, without the cache, so
     that an attribution reaches each pixel. It reaches the values of an
     image that is stretched through the stretch, which ``forward``
-    computes. Under ``"crop"``, the pixels cut away get no gradient; the
-    padding of ``"pad"`` is not of the image, and gets none.
+    computes; at ``"context"``, the fitted bounds are constants, which get
+    no gradient. Under ``"crop"``, the pixels cut away get no gradient,
+    but for an image stretched at ``"item"``, whose bounds come from every
+    pixel; the padding of ``"pad"`` is not of the image, and gets none.
 
     Attributes:
         model: The network; ``"dinov2-with-registers-small"`` by default.
@@ -898,17 +900,19 @@ class Pretrained(_pretrained.PretrainedEncoder):
                 f"stretch must be one of {', '.join(map(repr, _STRETCHES))}:"
                 f" stretch={self.stretch!r}"
             )
-        super().fit(X, y)
+        # Before the base's fit, which marks the encoder fitted.
         items = (
             item
             for item in _base._as_items(X)  # noqa: SLF001 - the encoders' reading.
             if not _base._is_missing(item)  # noqa: SLF001 - as above.
         )
         first = next(items, None)
-        self.stretched_ = first is not None and _raw(first)[1]
-        self.bounds_ = None
+        stretched = first is not None and _raw(first)[1]
+        bounds = None
         if self.stretch == "context" and first is not None:
-            self.bounds_ = _context_bounds([first, *items])
+            bounds = _context_bounds([first, *items])
+        super().fit(X, y)
+        self.stretched_, self.bounds_ = stretched, bounds
         return self
 
     def _width(self) -> int:
@@ -953,9 +957,12 @@ class Pretrained(_pretrained.PretrainedEncoder):
         Returns:
             The (start, stop) of the rows and of the columns whose pixels
             any output pixel's resampling weighs; ``None`` at another
-            framing, or when they are every pixel.
+            framing, for images that ``stretch="item"`` stretches by the
+            percentiles of every pixel, or when they are every pixel.
         """
-        if self.framing != "crop":
+        # An unfitted encoder does not know whether its images are stretched.
+        stretched = getattr(self, "stretched_", False)
+        if self.framing != "crop" or self._bounded() and stretched:
             return None
         recipe = self._recipe()
         height, width = shape[:2]

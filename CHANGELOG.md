@@ -37,6 +37,9 @@ change the API.
   `lazy.augment.Crop` or `Mask` now passes the gradient instead of being a
   barrier. A column of 8-bit images that an augmentation makes float stays a
   barrier.
+- A model saved with 0.7.0 whose pipeline encodes a column with
+  `lazy.image.Pretrained`, `lazy.time.Spectrum` or `lazy.text.Hashing` must
+  be fitted again, since those embeddings have new columns.
 
 ## [0.7.0] - 2026-12-09
 

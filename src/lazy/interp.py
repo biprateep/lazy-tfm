@@ -2674,6 +2674,8 @@ def _crops_of(
             for name, (augmentations, encoder) in _reading.new_steps(
                 tab, named
             ).items():
+                # The fitted encoder, if any, knows the kind of its items.
+                encoder = getattr(tab, "encoders_", {}).get(name, encoder)
                 # An augmentation that moves the elements, or that does not
                 # say how a gradient passes it, moves the window.
                 moved = any(

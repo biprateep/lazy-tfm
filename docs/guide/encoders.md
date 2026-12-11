@@ -28,7 +28,9 @@ removes: {class}`lazy.time.Pretrained` and {class}`lazy.time.Spectrum` give
 a series' `mean` and `scale`, {class}`lazy.image.Pretrained` the bounds of the
 stretch of an image ([Images that are not
 8-bit](#images-that-are-not-8-bit)), and {class}`lazy.text.Hashing` the
-`norm` of a text's n-grams.
+`norm` of a text's n-grams. A network's own normalization of its output,
+such as the unit length of a text network's embedding, is part of the
+embedding as its authors define it, and stays.
 {func}`lazy.encoders.list_encoders` lists the encoders by name, and
 {func}`lazy.encoders.get_encoder` builds one from its name.
 

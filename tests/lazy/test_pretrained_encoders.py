@@ -22,6 +22,7 @@ import pandas as pd
 from PIL import Image
 import pytest
 from sklearn import base as sklearn_base
+from sklearn import exceptions
 
 import lazy
 from lazy import _steps as steps
@@ -454,6 +455,26 @@ def test_the_context_stretch_takes_the_percentiles_of_the_contexts_pixels(
     # Another context gives other bounds, so other embeddings.
     other = sklearn_base.clone(encoder).fit(items[1:])
     assert other._cache_identity() != encoder._cache_identity()
+
+
+@pytest.mark.parametrize(
+    ("stretch", "cropped"), [("item", False), ("context", True)]
+)
+def test_a_crop_records_no_window_when_every_pixel_sets_the_stretch(
+    fakes, stretch, cropped
+):
+    """At "item", a stretched image's bounds come from every pixel."""
+    flux = np.random.default_rng(2).lognormal(size=(24, 16, 3))
+    encoder = _encoder("image:dinov2-with-registers-small", stretch=stretch)
+    assert (encoder.fit([flux])._crop(flux.shape) is not None) == cropped
+
+
+def test_a_failed_context_fit_leaves_the_encoder_unfitted(fakes):
+    encoder = _encoder("image:dinov2-with-registers-small", stretch="context")
+    with pytest.raises(ValueError, match="one number of bands"):
+        encoder.fit([np.ones((4, 4)), np.ones((4, 4, 3))])
+    with pytest.raises(exceptions.NotFittedError):
+        encoder.transform([np.ones((4, 4))])
 
 
 @pytest.mark.parametrize(
