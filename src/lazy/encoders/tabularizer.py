@@ -1190,18 +1190,6 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 "its items are padded, or lack some elements, which its"
                 " augmentations' forwards do not read"
             )
-        # The items that a forward reads; the context's go through
-        # transform when they take no gradient.
-        read = pd.concat(given, ignore_index=True) if context_rows else given[0]
-        if self.augmentations_[column] and not all(
-            encoder._keeps_values(item)  # noqa: SLF001 - the encoders' contract.
-            for item in self._augmented(column, read)
-        ):
-            return (
-                "its encoder reads some of its augmented items through a"
-                " function of all their values, such as a stretch, which its"
-                " augmentations' forwards cannot come before"
-            )
         side = 1 if context_rows else 0
         baselines = encoder._baseline(given[side], parts[side])  # noqa: SLF001 - the encoders' contract.
         if baselines is None and not context_rows:

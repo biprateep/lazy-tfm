@@ -230,10 +230,11 @@ def test_an_encoder_that_is_a_barrier_gives_its_columns_as_features(
     assert opened.feature_names == (
         "cutout",
         *(f"notes__text_hashing_{i}" for i in range(4)),
+        "notes__text_hashing_norm",
         "number",
     )
     np.testing.assert_allclose(
-        opened.values[..., 1:5].sum(axis=-1), explanation.values[..., 1]
+        opened.values[..., 1:6].sum(axis=-1), explanation.values[..., 1]
     )
     # At the Tabularizer's output, its columns keep their sources.
     staged = _explain(model, items, method="gradient", at="tabularizer")

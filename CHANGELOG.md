@@ -7,6 +7,40 @@ change the API.
 
 ## [Unreleased]
 
+### Added
+
+- `lazy.image.Pretrained(stretch="context")` stretches every image that is
+  not 8-bit with one set of bounds per band, the 1st and 99th percentiles of
+  all the pixels of the images that `fit` gets. Brightness and colour then
+  compare across images. The default, `stretch="item"`, stretches each image
+  by its own percentiles, as before.
+
+### Changed
+
+- An encoder that scales an item by the item's own statistics now ends its
+  embedding with that scale, so that the model still reads what the scaling
+  removes. The columns it had before are unchanged, but a `Tabularizer`
+  reduces the new columns with them, so the predictions of a pipeline with
+  such a column change:
+  - `lazy.image.Pretrained`, at `stretch="item"`, ends each embedding with
+    the bounds of the stretch of each band, `low0` to `high2` (six columns):
+    an image's brightness and colour. An 8-bit image has the bounds 0 and
+    255. The golden embeddings of the image networks are recorded again.
+  - `lazy.time.Spectrum` ends each row with the series' `mean` and `scale`,
+    which its shares of the variance leave out (`n_octaves + 3` columns).
+  - `lazy.text.Hashing` ends each row with `norm`, the length of the row of
+    hashed n-grams before it is scaled to unit length (`n_features + 1`
+    columns).
+- `lazy.image.Pretrained.forward` takes an image that is not 8-bit as it is
+  given, and stretches it on the autograd graph, so a gradient method of
+  `lazy.interp` reaches the raw values, such as fluxes. Such a column behind
+  `lazy.augment.Crop` or `Mask` now passes the gradient instead of being a
+  barrier. A column of 8-bit images that an augmentation makes float stays a
+  barrier.
+- A model saved with 0.7.0 whose pipeline encodes a column with
+  `lazy.image.Pretrained`, `lazy.time.Spectrum` or `lazy.text.Hashing` must
+  be fitted again, since those embeddings have new columns.
+
 ## [0.7.0] - 2026-12-09
 
 A release that explains predictions, reads tables with columns of images,
