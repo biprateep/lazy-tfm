@@ -7,6 +7,19 @@ change the API.
 
 ## [Unreleased]
 
+### Changed
+
+- An encoder that scales an item by the item's own statistics now ends its
+  embedding with that scale, so that the model still reads what the scaling
+  removes. The columns it had before are unchanged, but a `Tabularizer`
+  reduces the new columns with them, so the predictions of a pipeline with
+  such a column change:
+  - `lazy.time.Spectrum` ends each row with the series' `mean` and `scale`,
+    which its shares of the variance leave out (`n_octaves + 3` columns).
+  - `lazy.text.Hashing` ends each row with `norm`, the length of the row of
+    hashed n-grams before it is scaled to unit length (`n_features + 1`
+    columns).
+
 ## [0.7.0] - 2026-12-09
 
 A release that explains predictions, reads tables with columns of images,

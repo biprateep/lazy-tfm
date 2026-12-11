@@ -33,11 +33,11 @@ pretrained encoder, as `LazyModel()` picks TabPFN.
 | `"image_pretrained"` (`"image"`) | {class}`lazy.image.Pretrained` | by `model` |
 | `"time_pretrained"` (`"time"`) | {class}`lazy.time.Pretrained` | by `model` |
 | `"time_statistics"` | {class}`lazy.time.Statistics` | 13 |
-| `"time_spectrum"` | {class}`lazy.time.Spectrum` | `n_octaves + 1` (9) |
+| `"time_spectrum"` | {class}`lazy.time.Spectrum` | `n_octaves + 3` (11) |
 | `"image_statistics"` | {class}`lazy.image.Statistics` | `8 * n_channels` (24) |
 | `"image_pixels"` | {class}`lazy.image.Pixels` | `size**2 * n_channels` (192) |
 | `"text_statistics"` | {class}`lazy.text.Statistics` | 8 |
-| `"text_hashing"` | {class}`lazy.text.Hashing` | `n_features` (128) |
+| `"text_hashing"` | {class}`lazy.text.Hashing` | `n_features + 1` (129) |
 
 The count in parentheses is that of the default parameters. The models read
 at most a few hundred features well ({doc}`limits`), so keep the total small.
@@ -417,9 +417,11 @@ $$
 $$
 
 and the last octave holds every frequency below. The columns are each octave's
-share of the variance, from `octave0` (the fastest variations) downwards, and
-`peak`, the frequency of the largest $P_k$. The octaves do not depend on
-$n$, so series of different lengths compare. A constant series gives zeros.
+share of the variance, from `octave0` (the fastest variations) downwards;
+`peak`, the frequency of the largest $P_k$; and `mean` and `scale`, $m$ and
+$s$, which the shares leave out. The octaves do not depend on $n$, so series
+of different lengths compare. A constant series gives zeros but for its
+`mean`.
 
 ### Images
 
@@ -455,7 +457,8 @@ between whitespace.
 {class}`lazy.text.Hashing` is scikit-learn's
 {class}`~sklearn.feature_extraction.text.HashingVectorizer`. Each n-gram of a
 lower-cased text adds or subtracts 1 in the column that its hash names, and
-each row is scaled to unit length. By default the n-grams are of 2 to 4
+each row is scaled to unit length. A last column, `norm`, keeps the length
+the row had, which grows with the text's number of n-grams. By default the n-grams are of 2 to 4
 characters inside each word, which suits short texts and tolerates spelling
 variants; `analyzer="word"` hashes words. Hashing keeps no vocabulary, so the
 encoder stays frozen. A method that learns its vocabulary from the data, such
