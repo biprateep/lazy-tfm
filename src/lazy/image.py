@@ -1174,13 +1174,17 @@ def _context_bounds(items: list[Any]) -> _typing.FloatArray | None:
             "stretch='context' needs the images that are not 8-bit to"
             " have one number of bands; got both grey and RGB"
         )
-    return np.percentile(np.concatenate(pixels), (_LOW, _HIGH), axis=0)
+    pooled = np.concatenate(pixels)
+    pixels.clear()  # One copy of the pixels at a time.
+    return np.percentile(pooled, (_LOW, _HIGH), axis=0, overwrite_input=True)
 
 
 def _percentiles(values: Any, percentiles: tuple[float, ...]) -> Any:
     """Percentiles along the second axis, as numpy's linear method gives.
 
-    A sort and not ``torch.quantile``, which refuses a large input.
+    Each by the two order statistics it lies between, which
+    ``torch.kthvalue`` finds without a sort; ``torch.quantile`` would
+    refuse a large input.
 
     Args:
         values: A float torch tensor of shape (n, m, k).
@@ -1192,13 +1196,14 @@ def _percentiles(values: Any, percentiles: tuple[float, ...]) -> Any:
     """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
 
-    ordered = values.sort(dim=1).values
     position = np.array(percentiles) / 100 * (values.shape[1] - 1)
     below = np.floor(position).astype(int)
     above = np.minimum(below + 1, values.shape[1] - 1)
     weight = _arrays.constant((position - below)[:, None], values)
     low, high = (
-        ordered[:, torch.as_tensor(index, device=values.device)]
-        for index in (below, above)
+        torch.stack(
+            [values.kthvalue(int(k) + 1, dim=1).values for k in ranks], dim=1
+        )
+        for ranks in (below, above)
     )
     return low + weight * (high - low)

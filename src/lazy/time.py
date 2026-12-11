@@ -327,7 +327,7 @@ class Spectrum(_SeriesEncoder):
             1, bins, power / total
         )
         shares = torch.where(constant, 0.0, shares)
-        variance = centred.square().mean(dim=1, keepdim=True)
+        variance = items.var(dim=1, correction=0, keepdim=True)
         scale = _arrays.deviation(torch.where(constant, 0.0, variance), 0.0)
         return torch.cat([shares, encoded[:, -3:-2], mean, scale], dim=1)
 

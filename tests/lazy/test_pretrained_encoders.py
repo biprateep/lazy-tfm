@@ -431,10 +431,9 @@ def test_brightness_and_colour_reach_the_embedding_under_each_stretch(
         redder[width:], plain[width:] * [2, 1, 1, 2, 1, 1]
     )
     np.testing.assert_allclose(brighter[width:], 3 * plain[width:])
+    bounds = ("low0", "low1", "low2", "high0", "high1", "high2")
     assert list(encoder.get_feature_names_out()[width:]) == [
-        f"image_pretrained_{bound}{band}"
-        for bound in ("low", "high")
-        for band in range(3)
+        f"image_pretrained_{bound}" for bound in bounds
     ]
 
 
