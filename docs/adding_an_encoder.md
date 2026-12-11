@@ -175,9 +175,9 @@ things.
    its `_array` gives `NaN` for a missing element, and `_stacked` pads each
    array with `NaN` on that side to the longest along the first axis, as
    `lazy.time.Pretrained` does on the left. An encoder whose `_array` maps an
-   item through a function of all its values, as `lazy.image.Pretrained`
-   stretches an image that is not 8-bit, returns `False` from
-   `_keeps_values(item)` for such an item: behind augmentations, whose
+   item through a function of all its values, such as a stretch by the
+   item's percentiles, returns `False` from `_keeps_values(item)` for such
+   an item: behind augmentations, whose
    forwards run on the arrays, its column is then a barrier. Unless it sets
    `element_ndim` or `pads_items`, each number of its `_array` must sit at
    the place of the item's own element, as an image's pixels do: through an

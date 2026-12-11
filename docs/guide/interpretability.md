@@ -471,8 +471,10 @@ series as one of a set of tokens. The other networks of `lazy.time.Pretrained`
 pass the gradient to each value of a series, those of `lazy.text.Pretrained`
 to each token of a text, and every network of `lazy.image.Pretrained` to each
 pixel of an image of one size. For an image that is not 8-bit, the gradient
-reaches its stretched values ({doc}`encoders`); behind augmentations, whose
-forwards would run before the stretch, such a column is a barrier. Behind
+reaches its raw values through the stretch ({doc}`encoders`), behind
+augmentations too. A column of 8-bit images that an augmentation makes
+float, such as `Rescale`, is a barrier, since its items as they are given are
+not read as the encoder reads them. Behind
 augmentations, a column whose items are padded or lack some values is a
 barrier too, since the augmentations' forwards do not read the `NaN` that
 marks them: series of different lengths or with missing values. A text

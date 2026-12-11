@@ -78,7 +78,11 @@ class BaseEncoder(
     features, and is never passed to a subclass.
 
     An encoder is frozen: an item's embedding does not depend on the items
-    that the encoder was fitted on, and ``fit`` only validates.
+    that the encoder was fitted on, and ``fit`` only validates, unless a
+    parameter of a subclass asks otherwise, as ``stretch="context"`` of
+    :class:`lazy.image.Pretrained` does. An encoder that scales an item by
+    the item's own statistics ends its embedding with that scale, so that
+    the model still reads what the scaling removes.
 
     The contract a subclass meets is the following. Its constructor takes
     every name in ``BASE_PARAMS`` as a keyword, stores each verbatim, gives
