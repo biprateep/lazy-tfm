@@ -203,7 +203,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         Returns:
             A tuple (support, queries, held_out) of sorted row positions,
             apart from each other: the first episode's support rows and
-            training queries, as many as every episode has, and the
+            training queries, as many as every later episode has, and the
             validation queries.
 
         Raises:
@@ -297,7 +297,7 @@ def residual(
     return base + hidden @ network["output_weight"].T + network["output_bias"]
 
 
-def _episode(  # noqa: GS030 - scikit-learn's y.
+def _episode(
     pool: _typing.IntArray,
     n_support: int,
     n_queries: int,
@@ -311,8 +311,9 @@ def _episode(  # noqa: GS030 - scikit-learn's y.
         n_support: The support rows to draw.
         n_queries: The most training queries to draw.
         rng: The generator that draws them.
-        askable: Whether each row may be a query, shape (n_rows,);
-            ``None`` for every row.
+        askable: Whether each row is preferred as a query, shape
+            (n_rows,); the other rows are queries only when too few are
+            preferred. ``None`` prefers every row.
 
     Returns:
         A tuple (support, queries) of sorted row positions of ``pool``.
@@ -320,7 +321,7 @@ def _episode(  # noqa: GS030 - scikit-learn's y.
     order = rng.permutation(pool)
     support, rest = order[:n_support], order[n_support:]
     if askable is not None:
-        rest = rest[askable[rest]]
+        rest = rest[np.argsort(~askable[rest], kind="stable")]
     return np.sort(support), np.sort(rest[:n_queries])
 
 
@@ -337,8 +338,8 @@ def train(  # noqa: GS030 - scikit-learn's y.
 ) -> tuple[Any, list[tuple[float, float]], int]:
     """Trains a network's weights by Adam, through a frozen backend.
 
-    Each step draws its support rows and at most as many training queries
-    as ``parts`` has, from the rows that are not validation queries, and maps
+    Each step draws as many support rows and training queries as ``parts``
+    has, from the rows that are not validation queries, and maps
     them alone; then, for the validation NLL, the support rows of ``parts``
     and the validation queries, before the training pass holds its graph.
     The validation queries are read in chunks of as many rows as an
@@ -360,7 +361,7 @@ def train(  # noqa: GS030 - scikit-learn's y.
             differentiable forward pass.
         snapshot: Gives a copy of the network at its current weights.
         rng: The generator that draws the episodes.
-        askable: Whether each row may be a training query, shape
+        askable: Whether each row is preferred as a training query, shape
             (n_rows,): a row whose target is outside the model's buckets
             has no density there, and no gradient.
 

@@ -1038,7 +1038,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         support = parts[0]
         try:
             fitted = sklearn_base.clone(model).fit(start[support], y[support])
-            grid = fitted.grid_
+            # The model's buckets, which the output grid need not span.
+            buckets = fitted.native_grid
             self._map, history, self.best_step_ = _adaptive.train(
                 reducer,
                 weights,
@@ -1048,7 +1049,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 differentiable.backend(fitted, label),
                 training.snapshot,
                 rng,
-                (y >= grid.y_min) & (y <= grid.y_max),
+                (y >= buckets.y_min) & (y <= buckets.y_max),
             )
         finally:
             training.train(False)
