@@ -7,6 +7,7 @@ marked ``checkpoint`` load one, on the CPU, and run only with
 ``LAZY_RUN_CHECKPOINT_TESTS=1``.
 """
 
+import contextlib
 import dataclasses
 import inspect
 import json
@@ -907,3 +908,101 @@ def test_soft_ranks_are_continuous_across_the_contexts_tied_extremes():
     values = np.array([-1.0, 0.0, 0.5, 2.5, 4.0, 5.0])
     exact, soft = _upstream_ranks(np.tile(values, 10**6), context, 10**6)
     np.testing.assert_allclose(soft, exact, atol=1e-5)
+
+
+class _CachingNetwork:
+    """Upstream's cache, in small: a query row reads the context's mean."""
+
+    def __init__(self):
+        self.builds = 0
+
+    def forward(
+        self,
+        x,
+        y,
+        *,
+        kv_cache=None,
+        return_kv_cache=False,
+        x_is_test_only=False,
+    ):
+        if kv_cache is not None:
+            assert x_is_test_only
+            return x * kv_cache
+        self.builds += 1
+        mean = x[: y.shape[0]].mean(0)
+        out = x[y.shape[0] :] * mean
+        return (out, mean) if return_kv_cache else out
+
+
+def test_a_cached_context_gives_the_queries_and_their_gradients_of_a_whole_pass(
+    monkeypatch,
+):
+    torch = pytest.importorskip("torch")
+    network, y = _CachingNetwork(), torch.zeros(4)
+    context = torch.randn(4, 2, 3)
+    queries = torch.randn(7, 2, 3, requires_grad=True)
+    whole = network.forward(torch.cat([context, queries]), y)
+    (expected,) = torch.autograd.grad(whole.sum(), queries)
+    with tabpfn._cached_context([network]):
+        cached = network.forward(torch.cat([context, queries]), y)
+        (gradient,) = torch.autograd.grad(cached.sum(), queries)
+        # Without autograd, the queries go in chunks against one cache.
+        monkeypatch.setattr(tabpfn, "_CACHED_QUERY_CHUNK", 3)
+        builds = network.builds
+        with torch.no_grad():
+            chunked = network.forward(torch.cat([context, queries]), y)
+        assert network.builds == builds + 1
+    torch.testing.assert_close(cached, whole)
+    torch.testing.assert_close(gradient, expected)
+    torch.testing.assert_close(chunked, whole.detach())
+    # The network's own forward is back after the block.
+    assert "forward" not in vars(network)
+
+
+def test_a_network_without_a_cache_runs_whole_in_a_cached_context():
+    class Plain:
+        def forward(self, x, y):
+            return x
+
+    network = Plain()
+    with tabpfn._cached_context([network]):
+        assert "forward" not in vars(network)
+
+
+@pytest.mark.checkpoint
+def test_tabpfn_with_a_constant_context_gives_the_densities_of_a_whole_pass():
+    torch = pytest.importorskip("torch")
+    from lazy.models import _differentiable  # noqa: PLC0415 - one test.
+
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(240, 5))
+    y = X[:, 0] - 0.5 * X[:, 1] ** 2 + 0.1 * rng.normal(size=240)
+    model = lazy.LazyModel(
+        "tabpfn",
+        version="v3.5-fast",
+        n_estimators=2,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    ).fit(X[:200], y[:200])
+    backend = _differentiable.backend(model, "test")
+    context = torch.tensor(X[:200], dtype=torch.float32)
+    results = []
+    for constant in (False, True):
+        query = torch.tensor(X[200:], dtype=torch.float32, requires_grad=True)
+        block = (
+            _differentiable.constant_context()
+            if constant
+            else contextlib.nullcontext()
+        )
+        with torch.enable_grad(), block:
+            density = backend._differentiable_density(
+                query, context, y[:200], context_moves=True
+            )
+            log_prob = density.log_prob(y[200:])
+            (gradient,) = torch.autograd.grad(log_prob.sum(), query)
+        results.append((log_prob.detach(), gradient))
+    # Float32 attention in another order: about 1e-5 apart.
+    torch.testing.assert_close(*(r[0] for r in results), rtol=0, atol=1e-4)
+    torch.testing.assert_close(*(r[1] for r in results), rtol=1e-3, atol=1e-4)

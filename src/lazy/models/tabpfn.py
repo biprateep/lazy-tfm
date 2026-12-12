@@ -866,9 +866,19 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
             if n_points is None or not self._ranks_queries()
             else (len(X), len(query), n_points)
         )
+        constant = (
+            _differentiable.caches_constant_context()
+            and smoothing is None
+            and not (torch.is_grad_enabled() and X.requires_grad)
+        )
         # use_inference_mode picks upstream's standard path; with
         # differentiable_input it keeps the graph.
-        with _soft_query_ranks(smoothing):
+        with (
+            _soft_query_ranks(smoothing),
+            _cached_context(regressor.models_)
+            if constant
+            else contextlib.nullcontext(),
+        ):
             _, outputs, _ = regressor.forward(
                 query.to(device, torch.float32), use_inference_mode=True
             )
@@ -921,6 +931,78 @@ def _soft_query_ranks(smoothing: tuple[int, int, int] | None) -> Iterator[None]:
         yield
     finally:
         _SOFT_RANKS.reset(token)
+
+
+_CACHED_QUERY_CHUNK = 1024
+"""Query rows of a pass without autograd against a cached context."""
+
+
+@contextlib.contextmanager
+def _cached_context(networks: list[Any]) -> Iterator[None]:
+    """Makes each network encode its context rows once, as a cache.
+
+    Inside, a network with upstream's cache of keys and values encodes the
+    context rows under ``torch.no_grad()``, then reads the query rows
+    alone against them, so that autograd holds the query rows only.
+    Without autograd, the query rows go in chunks of
+    ``_CACHED_QUERY_CHUNK``, each read against the one cache. Upstream's
+    pass needs a query row, so the cache is built with the first. A
+    network without the cache runs as it is.
+
+    Args:
+        networks: The fitted regressor's networks, ``models_``.
+
+    Yields:
+        Nothing; the networks run whole again when the block ends.
+    """
+    import inspect  # noqa: PLC0415 - only this wrapper needs it.
+
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    wrapped = []
+    for network in networks:
+        forward = network.forward
+        if "return_kv_cache" not in inspect.signature(forward).parameters:
+            continue
+
+        # Upstream reads the signature, so the wrapper keeps the forward's.
+        @functools.wraps(forward)
+        def cached(
+            x: Any, y: Any, *args: Any, _forward: Any = forward, **kwargs: Any
+        ) -> Any:
+            if not isinstance(x, torch.Tensor):
+                return _forward(x, y, *args, **kwargs)
+            n_context = y.shape[0]
+            with torch.no_grad():
+                _, cache = _forward(
+                    x[: n_context + 1], y, *args, return_kv_cache=True, **kwargs
+                )
+            queries = x[n_context:]
+            chunk = len(queries)
+            if not torch.is_grad_enabled():
+                chunk = _CACHED_QUERY_CHUNK
+            outputs = [
+                _forward(
+                    part,
+                    y,
+                    *args,
+                    kv_cache=cache,
+                    x_is_test_only=True,
+                    **kwargs,
+                )
+                for part in torch.split(queries, chunk)
+            ]
+            if len(outputs) == 1:
+                return outputs[0]
+            return torch.cat(outputs)
+
+        network.forward = cached
+        wrapped.append(network)
+    try:
+        yield
+    finally:
+        for network in wrapped:
+            del network.forward
 
 
 @functools.cache
