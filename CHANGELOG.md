@@ -23,8 +23,7 @@ change the API.
   rows that are not validation queries, and the validation queries are read
   in chunks. A step's GPU memory no longer grows with the context, and the
   network no longer fits one fixed split. `reducer="mlp"` gives other columns
-  for the same seed; `support_size=None, query_size=None` reads one split at
-  every step, as before
+  for the same seed
   ([#553](https://github.com/biprateep/lazy-tfm/issues/553)).
 - An encoder that scales an item by the item's own statistics now ends its
   embedding with that scale, so that the model still reads what the scaling

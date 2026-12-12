@@ -91,11 +91,12 @@ Each step sets the network a new task, so it cannot fit one split, and the
 memory of a step follows $|S| + |Q|$ rather than the size of the context.
 
 Each size is capped by the rows: $|Q|$ by `query_fraction` of them, and $|S|$
-by the rest of those that are not validation queries. A context of fewer than
-about 1,600 rows therefore trains on all of them at every step, and a step
-differs from another only in which rows are queries. With
-`support_size=None` and `query_size=None`, the rows are split once and every
-step reads that split.
+by the rest of those that are not validation queries; `None` sets no other
+cap. A context of fewer than about 1,600 rows therefore trains on all of them
+at every step, and a step differs from another only in which rows are queries.
+A training query is a row whose target is inside the buckets of the model
+fitted for the training. A step whose loss is still infinite, since each
+support moves the buckets a little, makes no update.
 The gradient of $L_Q$ passes through the forward of each step between the
 Tabularizer and the model, and through the model's differentiable forward
 pass, which {doc}`interpretability` also uses, to $\theta$ alone. Each of the
@@ -106,8 +107,8 @@ each item of each row as missing with the probability `block_dropout` (0.1 by
 default); a row that would lose every item it has loses none. A missing or dropped item's own
 columns are 0 during training, since the model's differentiable pass takes no
 `NaN`; at prediction they are `NaN`. The validation NLL drops nothing. It reads
-one support of `support_size` rows, drawn once, on which the model is fitted
-for the training, and the validation queries in chunks of $|Q|$.
+one support of $|S|$ rows, the first episode's, on which the model is fitted
+for the training, and the validation queries in chunks of $|S| + |Q|$ rows.
 
 The reducer keeps the step with the lowest validation NLL $L_V(\theta_t)$,
 over $t = 0, \ldots,$ `n_steps`. Step 0 is a candidate, so the reducer falls
