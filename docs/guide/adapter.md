@@ -117,7 +117,7 @@ Validation runs at step 0, every `validate_every` steps (10 by default) and at
 the last step. The reducer keeps the validated step with the lowest validation
 NLL $L_V(\theta_t)$. Step 0 is a candidate, so the reducer falls back to PCA
 when training does not help. Training stops early after `patience` validations
-in a row (5 by default) without a lower $L_V$, so `n_steps` is a cap. If the
+in a row (10 by default) without a lower $L_V$, so `n_steps` is a cap. If the
 kept step is the last of `n_steps`, $L_V$ was still falling, and `fit` warns
 that the training may not have converged. `history_` holds $L_Q$ at each step
 run and $L_V$ where it ran (`NaN` elsewhere), and `best_step_` the step kept.

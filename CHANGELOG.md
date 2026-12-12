@@ -27,7 +27,7 @@ change the API.
   values, which gives the same densities to float rounding. A step's GPU
   memory is then about a prediction's on the same context, and the network
   no longer fits one fixed split. Validation runs every `validate_every`
-  steps (10), training stops after `patience` validations (5) without a
+  steps (10), training stops after `patience` validations (10) without a
   lower validation NLL, and `fit` warns when the validation NLL was still
   falling at the last step. `reducer="mlp"` gives other columns for the same
   seed ([#553](https://github.com/biprateep/lazy-tfm/issues/553)).

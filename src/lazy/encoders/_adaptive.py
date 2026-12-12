@@ -129,7 +129,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         n_steps: int = 200,
         learning_rate: float = 1e-3,
         validate_every: int = 10,
-        patience: int | None = 5,
+        patience: int | None = 10,
         validation_fraction: float = 0.2,
         query_fraction: float = 0.2,
         support_size: int | None = None,
