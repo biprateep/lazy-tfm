@@ -866,9 +866,21 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
             if n_points is None or not self._ranks_queries()
             else (len(X), len(query), n_points)
         )
+        cached = (
+            _differentiable.caches_constant_context()
+            and self.kv_cache is not False
+            and smoothing is None
+            and not (torch.is_grad_enabled() and X.requires_grad)
+        )
         # use_inference_mode picks upstream's standard path; with
         # differentiable_input it keeps the graph.
-        with _soft_query_ranks(smoothing):
+        with (
+            _soft_query_ranks(smoothing),
+            _cached_context(
+                regressor.models_,
+                int(self.chunk_size) or max(len(query), 1) if cached else None,
+            ),
+        ):
             _, outputs, _ = regressor.forward(
                 query.to(device, torch.float32), use_inference_mode=True
             )
@@ -921,6 +933,96 @@ def _soft_query_ranks(smoothing: tuple[int, int, int] | None) -> Iterator[None]:
         yield
     finally:
         _SOFT_RANKS.reset(token)
+
+
+# The query rows of each chunk of a forward pass against a cached context,
+# in this context, or None to run the pass whole.
+_CACHED_CHUNK: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "lazy_tabpfn_cached_chunk", default=None
+)
+
+
+@contextlib.contextmanager
+def _cached_context(networks: list[Any], chunk: int | None) -> Iterator[None]:
+    """Makes the networks encode the context rows once inside the block.
+
+    Args:
+        networks: The fitted regressor's networks, ``models_``.
+        chunk: The query rows of each chunk read against the cache, or
+            None to run the networks whole.
+
+    Yields:
+        Nothing.
+    """
+    if chunk is not None:
+        for network in networks:
+            _install_cache(network.__class__)
+    token = _CACHED_CHUNK.set(chunk)
+    try:
+        yield
+    finally:
+        _CACHED_CHUNK.reset(token)
+
+
+@functools.cache
+def _install_cache(architecture: Any) -> None:
+    """Wraps an architecture's forward to read a cached context, once.
+
+    Inside a context that set :data:`_CACHED_CHUNK`, the wrapper encodes
+    the context rows into upstream's cache of keys and values under
+    ``torch.no_grad()``, then reads the query rows against it, a chunk at
+    a time, so that autograd holds the query rows only. Upstream's pass
+    needs a query row, so the cache is built with the first. Elsewhere,
+    and for an architecture without the cache, upstream's forward runs.
+
+    Args:
+        architecture: The class of an upstream network.
+    """
+    import inspect  # noqa: PLC0415 - only this wrapper needs it.
+
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    forward = architecture.forward
+    if "return_kv_cache" not in inspect.signature(forward).parameters:
+        return
+    # An inherited forward is wrapped, once, where it is defined.
+    owner = next(c for c in architecture.__mro__ if "forward" in vars(c))
+    if owner is not architecture:
+        _install_cache(owner)
+        return
+
+    # Upstream reads the signature, so the wrapper keeps the forward's.
+    @functools.wraps(forward)
+    def cached(network: Any, x: Any, y: Any, *args: Any, **kwargs: Any) -> Any:
+        chunk = _CACHED_CHUNK.get()
+        if chunk is None or not isinstance(x, torch.Tensor):
+            return forward(network, x, y, *args, **kwargs)
+        n_context = y.shape[0]
+        with torch.no_grad():
+            _, cache = forward(
+                network,
+                x[: n_context + 1],
+                y,
+                *args,
+                return_kv_cache=True,
+                **kwargs,
+            )
+        return torch.cat(
+            [
+                forward(
+                    network,
+                    part,
+                    y,
+                    *args,
+                    kv_cache=cache,
+                    x_is_test_only=True,
+                    **kwargs,
+                )
+                for part in torch.split(x[n_context:], chunk)
+            ]
+        )
+
+    architecture.forward = cached
 
 
 @functools.cache

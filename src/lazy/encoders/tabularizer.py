@@ -184,7 +184,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         history_: Set when a pipeline trains the reducer: the mean NLL, in
             nats, of the training queries (``"train_nll"``) and of the
             validation queries (``"validation_nll"``) before each step's
-            update, one row per step from 0.
+            update, one row per step from 0 to the last step run;
+            ``"validation_nll"`` is ``NaN`` at a step that ran no
+            validation.
         best_step_: Set with ``history_``: the kept step, the row of
             ``history_`` with the lowest ``"validation_nll"``; 0 if none
             is finite.
@@ -1038,6 +1040,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         support = parts[0]
         try:
             fitted = sklearn_base.clone(model).fit(start[support], y[support])
+            # The model's buckets, which the output grid need not span.
+            buckets = fitted.native_grid
             self._map, history, self.best_step_ = _adaptive.train(
                 reducer,
                 weights,
@@ -1046,6 +1050,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 parts,
                 differentiable.backend(fitted, label),
                 training.snapshot,
+                rng,
+                (y >= buckets.y_min) & (y <= buckets.y_max),
             )
         finally:
             training.train(False)
@@ -1061,6 +1067,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 " as it started: a validation query's target is outside the"
                 " model's buckets, which the support rows' targets set;"
                 " another random_state splits the rows differently",
+                _warnings.LazyWarning,
+            )
+        elif reducer.n_steps and self.best_step_ == reducer.n_steps:
+            _warnings.warn(
+                f"the reducer's validation NLL was still falling at its last"
+                f" step, {reducer.n_steps}, so the training may not have"
+                " converged; more n_steps or a higher learning_rate may"
+                " lower it further",
                 _warnings.LazyWarning,
             )
         with torch.no_grad():

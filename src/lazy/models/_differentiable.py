@@ -249,6 +249,39 @@ def rank_smoothing() -> int | None:
     return _RANK_SMOOTHING.get()
 
 
+# Whether the passes in this context may encode a context that needs no
+# gradient once; a context variable, so that each thread sets its own.
+_CONSTANT_CONTEXT: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "lazy_constant_context", default=False
+)
+
+
+@contextlib.contextmanager
+def constant_context() -> Iterator[None]:
+    """Lets the passes inside hold a context that needs no gradient once.
+
+    A backend whose network can encode the context rows apart from the
+    query rows, through a cache of their attention keys and values, then
+    runs them once without autograd, and the query rows against
+    them, so that the graph of a pass holds the query rows alone. A pass
+    whose context needs a gradient, or a backend without such a cache,
+    runs as outside the block. The densities agree to float rounding.
+
+    Yields:
+        Nothing; the caching ends when the block does.
+    """
+    token = _CONSTANT_CONTEXT.set(True)
+    try:
+        yield
+    finally:
+        _CONSTANT_CONTEXT.reset(token)
+
+
+def caches_constant_context() -> bool:
+    """Whether the passes run now may hold a constant context once."""
+    return _CONSTANT_CONTEXT.get()
+
+
 def soft_rank_offsets(
     values: Any, edges: Any, below: Any, at_most: Any, n_points: int
 ) -> Any:
