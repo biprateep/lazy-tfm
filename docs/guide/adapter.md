@@ -73,11 +73,13 @@ the one given is left as it is.
 
 ## Training
 
-`fit` splits the context once, with `random_state`, into three parts: the
-validation queries $V$ (`validation_fraction` of the rows), the training
-queries $Q$ (`query_fraction`) and the support rows $S$ (the rest). The loss is
-the mean negative log-likelihood (NLL) of the training queries under the model
-given the support rows, both mapped by the network:
+`fit` sets aside the validation queries $V$ (`validation_fraction` of the
+rows), with `random_state`. Training is episodic, as a network is trained in
+mini-batches: each step draws its own support rows $S$ (`support_size`, 1024 by
+default) and training queries $Q$ (`query_size`, 256 by default), apart from
+each other, from the other rows. The loss of a step is the mean negative
+log-likelihood (NLL) of its training queries under the model given its support
+rows, both mapped by the network:
 
 $$
 L_Q(\theta) = -\frac{1}{|Q|} \sum_{q \in Q}
@@ -85,6 +87,15 @@ L_Q(\theta) = -\frac{1}{|Q|} \sum_{q \in Q}
 $$
 
 where $\theta = (W, A, a, B, b)$ and $p$ is the model's predicted density.
+Each step sets the network a new task, so it cannot fit one split, and the
+memory of a step follows $|S| + |Q|$ rather than the size of the context.
+
+Each size is capped by the rows: $|Q|$ by `query_fraction` of them, and $|S|$
+by the rest of those that are not validation queries. A context of fewer than
+about 1,600 rows therefore trains on all of them at every step, and a step
+differs from another only in which rows are queries. With
+`support_size=None` and `query_size=None`, the rows are split once and every
+step reads that split.
 The gradient of $L_Q$ passes through the forward of each step between the
 Tabularizer and the model, and through the model's differentiable forward
 pass, which {doc}`interpretability` also uses, to $\theta$ alone. Each of the
@@ -94,7 +105,9 @@ So that the network learns to map a row that lacks an item, each step treats
 each item of each row as missing with the probability `block_dropout` (0.1 by
 default); a row that would lose every item it has loses none. A missing or dropped item's own
 columns are 0 during training, since the model's differentiable pass takes no
-`NaN`; at prediction they are `NaN`. The validation NLL drops nothing.
+`NaN`; at prediction they are `NaN`. The validation NLL drops nothing. It reads
+one support of `support_size` rows, drawn once, on which the model is fitted
+for the training, and the validation queries in chunks of $|Q|$.
 
 The reducer keeps the step with the lowest validation NLL $L_V(\theta_t)$,
 over $t = 0, \ldots,$ `n_steps`. Step 0 is a candidate, so the reducer falls
@@ -105,7 +118,12 @@ each step, and `best_step_` the step kept.
 
 - Each step runs the model's forward pass twice: on the training queries, with
   the autograd graph of the support rows and the queries held in memory, and
-  on the validation queries, without one. `fit` also fits the model twice: on
+  on the validation queries, without one. The graph's memory grows with the
+  rows of a step, the columns and the model's members: with TabPFN v3.5 in
+  float32, about 40 kB for each row, column and member, so a step of the
+  default sizes at 120 columns and 2 members needs about 12 GB. Lower
+  `support_size` and `query_size`, as one lowers a batch size, to fit a smaller
+  device. `fit` also fits the model twice: on
   the support rows, for the forward pass, and on the whole context, mapped by
   the kept network. Given parameters, as metadata routing passes them, it
   also fits the model with them on the whole context before the training.
