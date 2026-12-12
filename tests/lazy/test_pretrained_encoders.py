@@ -49,6 +49,13 @@ def _needing_its_package(key):
 MODELS = [_needing_its_package(key) for key in sorted(encoders.CHECKPOINTS)]
 """Every pinned model, as ``"<modality>:<model>"``."""
 
+GOLDEN_ATOL = {"image:dinov2-large": 5e-5}
+"""Absolute tolerance of a model's golden embeddings, where not 1e-5.
+
+``dinov2-large``, recorded on an AMD runner, moves by up to 2.1e-5 on an
+Intel one (#564).
+"""
+
 PRETRAINED = {
     name: cls
     for name, cls in encoders.ENCODERS.items()
@@ -683,7 +690,7 @@ def test_the_real_weights_give_the_golden_embeddings(key):
             golden_data.embed(key),
             golden[key.replace(":", "__")],
             rtol=1e-4,
-            atol=1e-5,
+            atol=GOLDEN_ATOL.get(key, 1e-5),
         )
 
 
