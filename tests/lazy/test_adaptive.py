@@ -105,7 +105,10 @@ def test_training_keeps_the_step_with_the_lowest_validation_nll(model, data):
 
 def test_a_training_that_only_worsens_keeps_the_start(model, data):
     X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
-    worse = _pipeline(model, n_steps=1, learning_rate=10.0).fit(X, y)
+    # One split, on which this step is known to worsen the validation NLL.
+    worse = _pipeline(
+        model, n_steps=1, learning_rate=10.0, support_size=None, query_size=None
+    ).fit(X, y)
     nll = worse[0].history_["validation_nll"]
     assert nll[1] > nll[0]
     assert worse[0].best_step_ == 0
@@ -526,7 +529,14 @@ def test_a_module_whose_rows_depend_on_each_other_trains_on_every_row(
     tab = lazy.Tabularizer(
         {"curve": lazy.image.Pixels(size=1, n_channels=6)},
         n_columns=None,
-        reducer=encoders.AdaptiveReducer(module, n_steps=3, learning_rate=1e-2),
+        # The pinned values are of training on one split.
+        reducer=encoders.AdaptiveReducer(
+            module,
+            n_steps=3,
+            learning_rate=1e-2,
+            support_size=None,
+            query_size=None,
+        ),
     )
     fitted = lazy.make_pipeline(tab, model).fit(X, y)
     # Recorded with every row mapped in each pass of training; mapping
@@ -567,3 +577,134 @@ def test_a_missing_tabular_value_trains_as_its_mean(model, data):
     # as its mean, 0 once standardized, at training as at prediction.
     fitted = lazy.make_pipeline(tab, model).fit(X, y)
     assert np.isfinite(fitted[0].transform(X).to_numpy()).all()
+
+
+def _recorded_passes(monkeypatch):
+    """Records the context targets and query count of each model pass."""
+    passes = []
+    density = encoders._adaptive.differentiable.density
+
+    def recorded(backend, label, query, context, y_context, **kwargs):
+        passes.append(
+            (
+                torch.is_grad_enabled(),
+                tuple(np.round(y_context, 12)),
+                len(query),
+            )
+        )
+        return density(backend, label, query, context, y_context, **kwargs)
+
+    monkeypatch.setattr(encoders._adaptive.differentiable, "density", recorded)
+    return passes
+
+
+def test_episodic_training_draws_each_step_a_fresh_support_and_queries(
+    model, data, monkeypatch
+):
+    X, y = _as_images(data[0]), data[1]
+    passes = _recorded_passes(monkeypatch)
+    fitted = _pipeline(model, n_steps=4, support_size=60, query_size=10).fit(
+        X, y
+    )
+    training = [p for p in passes if p[0]]
+    checking = [p for p in passes if not p[0]]
+    assert len(training) == 5
+    # Each step: 60 support rows and 10 queries, a new draw every step.
+    assert all(len(c) == 60 and n == 10 for _, c, n in training)
+    assert len({c for _, c, _ in training}) == 5
+    # Validation reads one support of the same size and the 24 held-out
+    # rows in chunks of a step's queries: 10, 10 and 4 at each step.
+    assert len({c for _, c, _ in checking}) == 1
+    assert all(len(c) == 60 for _, c, _ in checking)
+    assert [n for _, _, n in checking] == [10, 10, 4] * 5
+    # The validation queries never enter an episode.
+    held = set(np.round(y, 12)) - set().union(*(c for _, c, _ in training))
+    assert len(held) >= 24
+    assert len(fitted[0].history_) == 5
+
+
+def test_training_without_episode_sizes_reads_one_split_at_every_step(
+    model, data, monkeypatch
+):
+    X, y = _as_images(data[0]), data[1]
+    passes = _recorded_passes(monkeypatch)
+    _pipeline(model, n_steps=3, support_size=None, query_size=None).fit(X, y)
+    training = [p for p in passes if p[0]]
+    # 120 rows: 24 validation queries, 24 training queries, 72 support rows.
+    assert len({c for _, c, _ in training}) == 1
+    assert all(len(c) == 72 and n == 24 for _, c, n in training)
+
+
+def test_the_chunked_validation_nll_is_the_nll_of_all_held_out_rows(
+    model, data
+):
+    X, y = _as_images(data[0]), data[1]
+    one, chunked = (
+        _pipeline(
+            model, n_steps=2, support_size=60, query_size=size, random_state=3
+        ).fit(X, y)[0]
+        for size in (24, 5)
+    )
+    # The same episodes' support, the same held-out rows: chunks of 24
+    # (one pass) and of 5 differ only by float rounding in the validation.
+    np.testing.assert_allclose(
+        one.history_["validation_nll"][0],
+        chunked.history_["validation_nll"][0],
+        rtol=1e-6,
+    )
+
+
+def test_episodic_training_lowers_the_validation_nll(model, data):
+    X, y = _as_images(data[0]), data[1]
+    fitted = _pipeline(
+        model, n_steps=30, learning_rate=1e-2, support_size=64, query_size=24
+    ).fit(X, y)
+    nll = fitted[0].history_["validation_nll"]
+    assert fitted[0].best_step_ == nll.idxmin()
+    assert nll[fitted[0].best_step_] < nll[0] - 0.3
+
+
+def test_episodic_training_with_one_seed_repeats_and_another_differs(
+    model, data
+):
+    X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
+    fits = [
+        _pipeline(
+            model, n_steps=3, support_size=60, query_size=10, random_state=seed
+        ).fit(X, y)[0]
+        for seed in (0, 0, 1)
+    ]
+    np.testing.assert_array_equal(
+        fits[0].transform(X_test), fits[1].transform(X_test)
+    )
+    assert not np.allclose(fits[0].transform(X_test), fits[2].transform(X_test))
+
+
+def test_episode_sizes_are_capped_by_the_rows_of_the_split(
+    model, data, monkeypatch
+):
+    X, y = _as_images(data[0]), data[1]
+    passes = _recorded_passes(monkeypatch)
+    # The defaults, 1024 and 256, on 120 rows: 24 validation queries, then
+    # 24 training queries (query_fraction) and the other 72 as support.
+    _pipeline(model, n_steps=3).fit(X, y)
+    training = [p for p in passes if p[0]]
+    assert all(len(c) == 72 and n == 24 for _, c, n in training)
+    # Every row that is not a validation query is in each step, so a step
+    # differs from another in which rows are queries.
+    assert len({c for _, c, _ in training}) == 4
+
+
+@pytest.mark.parametrize(
+    ("setting", "error"),
+    [
+        ({"support_size": 0}, ValueError),
+        ({"query_size": -3}, ValueError),
+        ({"support_size": 2.5}, TypeError),
+    ],
+)
+def test_an_episode_size_that_is_not_a_positive_integer_is_refused(
+    setting, error
+):
+    with pytest.raises(error):
+        encoders.AdaptiveReducer(**setting).check()

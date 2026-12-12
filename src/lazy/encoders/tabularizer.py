@@ -997,6 +997,15 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         training, weights = self._map.trainable()
         generator = torch.Generator().manual_seed(int(rng.integers(2**31 - 1)))
         drops = n_blocks > 1 and reducer.block_dropout > 0
+        episodic = reducer.episodic()
+        if episodic:
+            sizes = reducer.episode_sizes(parts)
+            pool = np.sort(np.concatenate(parts[:2]))
+            episodes = np.random.default_rng(int(rng.integers(2**63 - 1)))
+            # The support that the model is fitted on and that the
+            # validation queries read, as large as each step's.
+            support = episodes.choice(pool, sizes[0], replace=False)
+            parts = (np.sort(support), *parts[1:])
 
         def features(drop: bool, rows: _typing.IntArray) -> Any:
             """Some rows' features as the model reads them, on the graph.
@@ -1038,6 +1047,17 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         support = parts[0]
         try:
             fitted = sklearn_base.clone(model).fit(start[support], y[support])
+            draw = None
+            if episodic:
+                # A query outside the fitted model's grid has no density,
+                # and its infinite loss would leave NaN in the weights.
+                grid = fitted.grid_
+                inside = (y[pool] >= grid.y_min) & (y[pool] <= grid.y_max)
+                eligible = pool[inside] if inside.any() else pool
+
+                def draw() -> tuple[_typing.IntArray, _typing.IntArray]:
+                    return _adaptive.draw(pool, sizes, episodes, eligible)
+
             self._map, history, self.best_step_ = _adaptive.train(
                 reducer,
                 weights,
@@ -1046,6 +1066,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 parts,
                 differentiable.backend(fitted, label),
                 training.snapshot,
+                draw,
             )
         finally:
             training.train(False)
