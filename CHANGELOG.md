@@ -18,13 +18,19 @@ change the API.
 ### Changed
 
 - The adaptive reducer trains episodically, as a network trains in
-  mini-batches: each step draws its own support rows and training queries,
-  `AdaptiveReducer(support_size=1024, query_size=256)` by default, from the
-  rows that are not validation queries, and the validation queries are read
-  in chunks. A step's GPU memory no longer grows with the context, and the
-  network no longer fits one fixed split. `reducer="mlp"` gives other columns
-  for the same seed
-  ([#553](https://github.com/biprateep/lazy-tfm/issues/553)).
+  mini-batches: each step draws its own training queries,
+  `AdaptiveReducer(query_size=256)` by default, and reads them against the
+  other rows, the whole context but the validation queries by default
+  (`support_size=None`). The support is a constant of each step, so the
+  gradient reaches the network through the queries alone; TabPFN encodes it
+  once without autograd, through upstream's cache of attention keys and
+  values, which gives the same densities to float rounding. A step's GPU
+  memory is then about a prediction's on the same context, and the network
+  no longer fits one fixed split. Validation runs every `validate_every`
+  steps (10), training stops after `patience` validations (5) without a
+  lower validation NLL, and `fit` warns when the validation NLL was still
+  falling at the last step. `reducer="mlp"` gives other columns for the same
+  seed ([#553](https://github.com/biprateep/lazy-tfm/issues/553)).
 - An encoder that scales an item by the item's own statistics now ends its
   embedding with that scale, so that the model still reads what the scaling
   removes. The columns it had before are unchanged, but a `Tabularizer`

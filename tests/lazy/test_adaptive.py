@@ -528,15 +528,17 @@ def test_a_module_whose_rows_depend_on_each_other_trains_on_every_row(
     tab = lazy.Tabularizer(
         {"curve": lazy.image.Pixels(size=1, n_channels=6)},
         n_columns=None,
-        reducer=encoders.AdaptiveReducer(module, n_steps=3, learning_rate=1e-2),
+        reducer=encoders.AdaptiveReducer(
+            module, n_steps=3, learning_rate=1e-2, validate_every=1
+        ),
     )
     fitted = lazy.make_pipeline(tab, model).fit(X, y)
     # Recorded with every row mapped in each pass of training; mapping
     # only the rows a pass reads moves them by about 1e-2. Machines differ
     # by about 1e-8, through float rounding over the training steps.
     pinned = [
-        [-0.14905410421938597, -0.4220775574056253, 0.5191841989675919],
-        [-0.1609956410851187, 0.2791597407638536, -0.15977637186180776],
+        [-0.14721366611853426, -0.4420775503241127, 0.5087053001240148],
+        [-0.14495791363654875, 0.2591597473791045, -0.15681050782230327],
     ]
     np.testing.assert_allclose(
         fitted[0].transform(X_test[:2]).iloc[:, :3], pinned, rtol=1e-5
@@ -604,33 +606,12 @@ def test_episodic_training_draws_each_step_a_fresh_support_and_queries(
     assert all(len(c) == 10 and 0 < n <= 4 for _, c, n in training)
     assert len({c for _, c, _ in training}) == 5
     # Validation reads one support of the same size and the 24 held-out
-    # rows in chunks of an episode's 14 rows: 14 and 10 at each step.
+    # rows at each step.
     assert len({c for _, c, _ in checking}) == 1
-    assert all(len(c) == 10 for _, c, _ in checking)
-    assert [n for _, _, n in checking] == [14, 10] * 5
+    assert all(len(c) == 10 and n == 24 for _, c, n in checking)
     # The validation queries never enter an episode.
     held = set(np.round(y, 12)) - set().union(*(c for _, c, _ in training))
     assert len(held) >= 24
-
-
-def test_the_chunked_validation_nll_is_the_nll_of_all_held_out_rows(
-    model, data
-):
-    X, y = _as_images(data[0]), data[1]
-    one, chunked = (
-        _pipeline(
-            model, n_steps=2, support_size=10, query_size=size, random_state=3
-        ).fit(X, y)[0]
-        for size in (20, 2)
-    )
-    # The same support, the same held-out rows: chunks of 30 (one pass)
-    # and of 12 differ only by float rounding in the validation NLL.
-    assert np.isfinite(one.history_["validation_nll"][0])
-    np.testing.assert_allclose(
-        one.history_["validation_nll"][0],
-        chunked.history_["validation_nll"][0],
-        rtol=1e-6,
-    )
 
 
 def test_episode_sizes_are_capped_by_the_rows_of_the_split(
@@ -653,9 +634,11 @@ def test_episode_sizes_are_capped_by_the_rows_of_the_split(
     [
         ({"support_size": 0}, ValueError),
         ({"query_size": 2.5}, TypeError),
+        ({"validate_every": 0}, ValueError),
+        ({"patience": 0}, ValueError),
     ],
 )
-def test_an_episode_size_that_is_not_a_positive_integer_is_refused(
+def test_a_size_or_count_that_is_not_a_positive_integer_is_refused(
     setting, error
 ):
     with pytest.raises(error):
@@ -706,3 +689,40 @@ def test_an_episode_has_its_queries_when_too_few_rows_are_preferred():
     assert not np.intersect1d(support, queries).size
     # The preferred rows that the support leaves are queries.
     assert set(np.setdiff1d([3, 7], support)) <= set(queries)
+
+
+def test_validation_runs_every_few_steps_and_at_the_last(model, data):
+    X, y = _as_images(data[0]), data[1]
+    fitted = _pipeline(model, n_steps=7, validate_every=3, patience=None).fit(
+        X, y
+    )
+    validated = fitted[0].history_["validation_nll"].notna()
+    assert list(validated[validated].index) == [0, 3, 6, 7]
+    assert validated[fitted[0].best_step_]
+
+
+def test_training_stops_after_patience_validations_without_a_lower_nll(
+    model, data
+):
+    X, y = _as_images(data[0]), data[1]
+    # A step this large only worsens the validation NLL.
+    worse = _pipeline(
+        model, n_steps=30, learning_rate=10.0, validate_every=1, patience=2
+    ).fit(X, y)
+    assert worse[0].best_step_ == 0
+    assert len(worse[0].history_) == 3
+
+
+def test_a_reducer_still_improving_at_its_last_step_warns(
+    model, data, monkeypatch
+):
+    X, y = _as_images(data[0]), data[1]
+    train = encoders._adaptive.train
+
+    def improving(reducer, *args, **kwargs):
+        kept, history, _ = train(reducer, *args, **kwargs)
+        return kept, history, reducer.n_steps
+
+    monkeypatch.setattr(encoders._adaptive, "train", improving)
+    with pytest.warns(lazy.LazyWarning, match="still falling at its last"):
+        _pipeline(model, n_steps=2).fit(X, y)

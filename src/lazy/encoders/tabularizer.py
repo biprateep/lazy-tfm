@@ -1067,6 +1067,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 " another random_state splits the rows differently",
                 _warnings.LazyWarning,
             )
+        elif reducer.n_steps and self.best_step_ == reducer.n_steps:
+            _warnings.warn(
+                f"the reducer's validation NLL was still falling at its last"
+                f" step, {reducer.n_steps}, so the training may not have"
+                " converged; more n_steps or a higher learning_rate may"
+                " lower it further",
+                _warnings.LazyWarning,
+            )
         with torch.no_grad():
             reduced = self._map(joined, native)
         return self._table(reduced.numpy(), rest)
