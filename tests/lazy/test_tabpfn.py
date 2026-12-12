@@ -913,8 +913,7 @@ def test_soft_ranks_are_continuous_across_the_contexts_tied_extremes():
 class _CachingNetwork:
     """Upstream's cache, in small: a query row reads the context's mean."""
 
-    def __init__(self):
-        self.builds = 0
+    builds = 0
 
     def forward(
         self,
@@ -928,45 +927,43 @@ class _CachingNetwork:
         if kv_cache is not None:
             assert x_is_test_only
             return x * kv_cache
-        self.builds += 1
+        type(self).builds += 1
         mean = x[: y.shape[0]].mean(0)
         out = x[y.shape[0] :] * mean
         return (out, mean) if return_kv_cache else out
 
 
-def test_a_cached_context_gives_the_queries_and_their_gradients_of_a_whole_pass(
-    monkeypatch,
-):
+class _PlainNetwork:
+    """A network without upstream's cache."""
+
+    def forward(self, x, y):
+        return x[y.shape[0] :]
+
+
+def test_a_cached_context_gives_the_queries_and_gradients_of_a_whole_pass():
     torch = pytest.importorskip("torch")
-    network, y = _CachingNetwork(), torch.zeros(4)
-    context = torch.randn(4, 2, 3)
-    queries = torch.randn(7, 2, 3, requires_grad=True)
-    whole = network.forward(torch.cat([context, queries]), y)
-    (expected,) = torch.autograd.grad(whole.sum(), queries)
-    with tabpfn._cached_context([network]):
-        cached = network.forward(torch.cat([context, queries]), y)
-        (gradient,) = torch.autograd.grad(cached.sum(), queries)
-        # Without autograd, the queries go in chunks against one cache.
-        monkeypatch.setattr(tabpfn, "_CACHED_QUERY_CHUNK", 3)
-        builds = network.builds
-        with torch.no_grad():
-            chunked = network.forward(torch.cat([context, queries]), y)
-        assert network.builds == builds + 1
+    network, plain, y = _CachingNetwork(), _PlainNetwork(), torch.zeros(4)
+    x = torch.cat([torch.randn(4, 2, 3), torch.randn(7, 2, 3)])
+    x.requires_grad_()
+    whole = network.forward(x, y)
+    (expected,) = torch.autograd.grad(whole.sum(), x)
+    # Chunks of 3 queries, each read against the one cache.
+    with tabpfn._cached_context([network, plain], 3):
+        builds = _CachingNetwork.builds
+        cached = network.forward(x, y)
+        assert _CachingNetwork.builds == builds + 1
+        (gradient,) = torch.autograd.grad(cached.sum(), x)
+        torch.testing.assert_close(plain.forward(x, y), x[4:])
     torch.testing.assert_close(cached, whole)
-    torch.testing.assert_close(gradient, expected)
-    torch.testing.assert_close(chunked, whole.detach())
-    # The network's own forward is back after the block.
-    assert "forward" not in vars(network)
-
-
-def test_a_network_without_a_cache_runs_whole_in_a_cached_context():
-    class Plain:
-        def forward(self, x, y):
-            return x
-
-    network = Plain()
-    with tabpfn._cached_context([network]):
-        assert "forward" not in vars(network)
+    # The context is a constant of the cached pass: no gradient reaches it.
+    torch.testing.assert_close(gradient[4:], expected[4:])
+    assert not gradient[:4].any()
+    # Outside the block, or without a chunk, the network runs whole.
+    for block in (contextlib.nullcontext(), tabpfn._cached_context([], None)):
+        with block:
+            builds = _CachingNetwork.builds
+            network.forward(x, y)
+            assert _CachingNetwork.builds == builds + 1
 
 
 @pytest.mark.checkpoint
@@ -985,6 +982,8 @@ def test_tabpfn_with_a_constant_context_gives_the_densities_of_a_whole_pass():
         progress=False,
         transforms=("none",),
         outlier_threshold=None,
+        # Three chunks of the 40 queries against one cache.
+        chunk_size=16,
     ).fit(X[:200], y[:200])
     backend = _differentiable.backend(model, "test")
     context = torch.tensor(X[:200], dtype=torch.float32)
