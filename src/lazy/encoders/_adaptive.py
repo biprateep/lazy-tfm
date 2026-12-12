@@ -64,8 +64,8 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
     validation queries. The support is held as a constant: the gradient
     reaches the network through the queries alone, so the autograd graph of
     a step holds its queries only, and a model that can encode the support
-    once without autograd (TabPFN, through upstream's cache) does. A step's
-    memory is then about a prediction's on the same context. The model is
+    once without autograd does. A step's memory is then about a
+    prediction's on the same context. The model is
     fitted on, and the validation queries read, the support of the first
     episode.
 
@@ -101,8 +101,11 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             are the support rows.
         support_size: The most support rows of a step, a positive integer,
             or ``None`` for every row that the step's queries leave, as
-            the model reads the whole context when it predicts. A step's
-            memory grows with it, the columns and the model's members.
+            the model reads the whole context when it predicts. A backend
+            that can encode the support once holds a step's memory near a
+            prediction's; another holds the support's autograd graph too,
+            which grows with it, the columns and the model's members, so
+            set a cap for it on a large context.
         query_size: The training queries of each step, the batch, a
             positive integer, or ``None`` for the number that
             ``query_fraction`` gives, which also caps it. The autograd
@@ -358,7 +361,7 @@ def train(  # noqa: GS030 - scikit-learn's y.
     the validation queries, before the training pass holds its graph. The
     support's columns are constants of each pass, inside
     :func:`lazy.models._differentiable.constant_context`, so a backend
-    that can encodes them once without autograd. A step whose training NLL
+    that can encode them once without autograd does. A step whose training NLL
     is not finite makes no update. Validation runs every
     ``validate_every`` steps and at the last, and training stops after
     ``patience`` validations in a row without a lower validation NLL.
@@ -417,7 +420,7 @@ def train(  # noqa: GS030 - scikit-learn's y.
         return -density.log_prob(y[rows]).mean()
 
     optimizer = torch.optim.Adam(weights, lr=reducer.learning_rate)
-    kept, best, best_step, waited = snapshot(), math.inf, 0, 0
+    kept, best, best_step = snapshot(), math.inf, 0
     history = []
     checking = np.concatenate([support, held_out])
     # Inside torch.no_grad() too, which would build no graph.
@@ -427,11 +430,8 @@ def train(  # noqa: GS030 - scikit-learn's y.
             columns = features(True, np.concatenate(episode))
             if not bool(columns.isfinite().all()):
                 break
-            validates = (
-                step % reducer.validate_every == 0 or step == reducer.n_steps
-            )
             held = math.nan
-            if validates:
+            if step % reducer.validate_every == 0 or step == reducer.n_steps:
                 with torch.no_grad():
                     checked = features(False, checking)
                     if not bool(checked.isfinite().all()):
@@ -441,11 +441,12 @@ def train(  # noqa: GS030 - scikit-learn's y.
             history.append((float(loss.detach()), held))
             if held < best:
                 kept, best, best_step = snapshot(), held, step
-                waited = 0
-            elif validates:
-                waited += 1
-                if reducer.patience is not None and waited >= reducer.patience:
-                    break
+            # Validation runs every validate_every steps, so this counts
+            # the validations since the kept step's.
+            elif reducer.patience is not None and (
+                step - best_step >= reducer.patience * reducer.validate_every
+            ):
+                break
             if step < reducer.n_steps and bool(loss.isfinite()):
                 optimizer.zero_grad()
                 loss.backward()

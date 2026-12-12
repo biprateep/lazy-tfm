@@ -184,7 +184,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         history_: Set when a pipeline trains the reducer: the mean NLL, in
             nats, of the training queries (``"train_nll"``) and of the
             validation queries (``"validation_nll"``) before each step's
-            update, one row per step from 0.
+            update, one row per step from 0 to the last step run;
+            ``"validation_nll"`` is ``NaN`` at a step that ran no
+            validation.
         best_step_: Set with ``history_``: the kept step, the row of
             ``history_`` with the lowest ``"validation_nll"``; 0 if none
             is finite.
