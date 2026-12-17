@@ -1268,17 +1268,35 @@ def test_network_cache_keys_modules_with_config_objects_and_script_classes(
     items = [np.ones((2, 2, 1))]
     monkeypatch.setattr(_MainScopeModule, "__module__", "__main__")
     holders = [
-        _MainScopeModule(),
-        _AttrHolderModule(types.SimpleNamespace(scale=1.0)),
-        _AttrHolderModule(functools.partial(torch.flatten, start_dim=1)),
-        _AttrHolderModule(lambda x: x),
-        _AttrHolderModule({"config": [1, {2}]}),
+        (_MainScopeModule(), _MainScopeModule()),
+        (
+            _AttrHolderModule(types.SimpleNamespace(scale=1.0)),
+            _AttrHolderModule(types.SimpleNamespace(scale=1.0)),
+        ),
+        (
+            _AttrHolderModule(functools.partial(torch.flatten, start_dim=1)),
+            _AttrHolderModule(functools.partial(torch.flatten, start_dim=1)),
+        ),
+        (_AttrHolderModule(lambda x: x), _AttrHolderModule(lambda x: x)),
+        (
+            _AttrHolderModule({"config": [1, {2}]}),
+            _AttrHolderModule({"config": [1, {2}]}),
+        ),
     ]
-    for module in holders:
-        first = lazy.encoders.Network(module, device="cpu", cache=tmp_path)
+
+    def fail(self, batch):
+        raise AssertionError("encoded again")
+
+    for index, (module, other) in enumerate(holders):
+        cache_dir = tmp_path / str(index)
+        first = lazy.encoders.Network(module, device="cpu", cache=cache_dir)
         rows = first.fit(items).transform(items)
-        again = lazy.encoders.Network(module, device="cpu", cache=tmp_path)
-        np.testing.assert_array_equal(again.fit(items).transform(items), rows)
+        again = lazy.encoders.Network(other, device="cpu", cache=cache_dir)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(_network.Network, "_encode", fail)
+            cached_rows = again.fit(items).transform(items)
+        assert again._cache_identity() == first._cache_identity()
+        np.testing.assert_array_equal(cached_rows, rows)
 
 
 def test_network_cache_reads_a_compiled_module_as_the_module_it_wraps(

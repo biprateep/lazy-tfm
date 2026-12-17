@@ -1410,8 +1410,8 @@ lazy.Tabularizer({"cutout": encoder})
   must then be functions of a module. Forward hooks and other attributes, such
   as config objects, are not keyed. With a cache, a submodule class defined in
   a function, or a `forward` set on an instance, raises `TypeError` at the first `transform`; pass
-  `cache=False` for such a module. An edit of a function that keeps its name
-  keeps the key, so `cache` is off by default.
+  `cache=False` for such a module. An edit of a class or function that keeps
+  its name keeps the key, so `cache` is off by default.
 
 ### Training it on the context
 

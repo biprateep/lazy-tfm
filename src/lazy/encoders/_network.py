@@ -137,8 +137,8 @@ class Network(_base.BaseEncoder):
     ``transform`` raises ``TypeError``; pass ``cache=False`` for such a
     module. ``preprocess`` and ``output`` must be functions of a module, not
     lambdas, local functions or functions of a script, whose names may not
-    tell them apart. An edit of a function that keeps its name keeps the key,
-    so ``cache`` is off by default; clear the cache
+    tell them apart. An edit of a class or function that keeps its name keeps
+    the key, so ``cache`` is off by default; clear the cache
     (:func:`lazy.encoders.clear_embedding_cache`) after such an edit.
 
     Attributes:
