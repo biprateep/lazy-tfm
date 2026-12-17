@@ -1754,12 +1754,10 @@ def _class_rows(
     p = np.array(probabilities, dtype=np.float64)
     if p.ndim != 2:
         raise ValueError(f"probabilities must have shape (n, K): {p.shape=}")
-    if not np.isfinite(p).all() or (p < 0).any():
-        raise ValueError("probabilities must be finite and non-negative")
-    p, totals = _arrays.row_totals(p)
-    if (totals <= 0).any():
-        raise ValueError("every row of probabilities needs a positive sum")
-    p /= totals
+    p = _arrays.normalize_probability_rows(
+        p,
+        zero_total_message="every row of probabilities needs a positive sum",
+    )
     labels = np.arange(p.shape[1]) if classes is None else np.asarray(classes)
     if labels.shape != (p.shape[1],):
         raise ValueError(

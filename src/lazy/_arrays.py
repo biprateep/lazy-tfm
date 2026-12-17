@@ -280,3 +280,31 @@ def row_totals(values: Any) -> tuple[Any, Any]:
     peak = xp.max(values, axis=1, keepdims=True)
     values = values / xp.where(overflow, peak, 1.0)
     return values, xp.sum(values, axis=1, keepdims=True)
+
+
+def normalize_probability_rows(
+    probabilities: _typing.FloatArray,
+    *,
+    zero_total_message: str = "every row needs a positive total probability",
+) -> _typing.FloatArray:
+    """Validates non-negative finite 2-D weights and row-normalizes them.
+
+    Args:
+        probabilities: Class weights or probabilities,
+            shape (n_rows, n_classes).
+        zero_total_message: Error message raised if any row has a non-positive
+            total.
+
+    Returns:
+        Row-normalized float64 probabilities, shape (n_rows, n_classes).
+
+    Raises:
+        ValueError: If any entry is non-finite or negative, or if any row has
+            a non-positive sum.
+    """
+    if not np.isfinite(probabilities).all() or (probabilities < 0.0).any():
+        raise ValueError("probabilities must be finite and non-negative")
+    scaled, totals = row_totals(probabilities)
+    if (totals <= 0.0).any():
+        raise ValueError(zero_total_message)
+    return np.asarray(scaled / totals, dtype=np.float64)

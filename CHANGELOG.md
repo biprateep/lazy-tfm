@@ -949,17 +949,17 @@ change the API.
 - `CategoricalDistribution.credible_set` no longer includes a class whose
   preceding mass already reaches `coverage`: the mass above a class is now
   the sum of the classes before it, not a cumulative sum less the class's own
-  mass, which could round to just below `coverage` and add a class that the
-  exact sum leaves out (`[0.90, 0.06, 0.04]` at `0.90` gave the first two
+  mass, which could round below `coverage` and add a class at a sum
+  that equals coverage (`[0.90, 0.06, 0.04]` at `0.90` gave the first two
   classes, and now gives the first). The set differs only at such an exact
   boundary ([#729](https://github.com/biprateep/lazy-tfm/issues/729)).
 - Rows of weights whose sum overflows, such as two of `1e308`, are now
-  normalized to their exact shares rather than to zeros with a
+  normalized to their shares rather than to zeros with a
   `RuntimeWarning`, in `HistogramDistribution.probabilities`,
-  `CategoricalDistribution` and the class scores of `lazy.metrics`
-  (`brier_score`, `log_loss`, `summarize_classes` and the rest). A row whose
-  sum is finite is normalized as before, bit for bit; a row of zeros keeps
-  its fallback or its error
+  `CategoricalDistribution`, `lazy.calibration` and the class scores of
+  `lazy.metrics` (`brier_score`, `log_loss`, `summarize_classes` and the
+  rest). A row whose sum is finite is normalized as before, bit for bit; a row
+  of zeros keeps its fallback or its error
   ([#731](https://github.com/biprateep/lazy-tfm/issues/731)).
 - `LazyPipeline.fit` now resolves the final model's task once, and passes the
   converted target to every earlier step of a pipeline that ends in a

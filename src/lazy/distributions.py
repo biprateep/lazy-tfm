@@ -1594,14 +1594,8 @@ class CategoricalDistribution:
             )
         if not _class_index(classes).is_unique:
             raise ValueError("classes must be distinct")
-        if not np.isfinite(probabilities).all() or (probabilities < 0).any():
-            raise ValueError("probabilities must be finite and non-negative")
-        probabilities, totals = _arrays.row_totals(probabilities)
-        if (totals <= 0).any():
-            raise ValueError("every row needs a positive total probability")
-        object.__setattr__(
-            self, "probabilities", _freeze(probabilities / totals)
-        )
+        normalized = _arrays.normalize_probability_rows(probabilities)
+        object.__setattr__(self, "probabilities", _freeze(normalized))
         classes = classes.copy()
         classes.flags.writeable = False
         object.__setattr__(self, "classes", classes)
@@ -1718,8 +1712,8 @@ class CategoricalDistribution:
         ranked = np.take_along_axis(self.probabilities, order, axis=1)
         cumulative = np.cumsum(ranked, axis=1)
         # The mass above each class, summed without the class itself: a
-        # cumulative sum less the class's own mass can round to a value
-        # past the coverage that the exact sum does not reach.
+        # cumulative sum less the class's own mass can round below a
+        # coverage that the mass above the class already reaches.
         before = np.concatenate(
             [np.zeros((self.npdf, 1)), cumulative[:, :-1]], axis=1
         )
