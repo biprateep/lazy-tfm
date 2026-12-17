@@ -1728,6 +1728,69 @@ def _direct_moments(values: Any) -> tuple[Any, Any, Any, Any]:
     return present, center, deviation, scale
 
 
+@functools.cache
+def _scaled_moments_function() -> Any:
+    """The autograd function of :func:`_scaled_moments`, built once."""
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    class ScaledMoments(torch.autograd.Function):
+        """The scaled moments, whose gradient stays in the values' units.
+
+        The forward is upstream's arithmetic, in units of a power of two.
+        Autograd through it would pass the gradient of each value through
+        that unit twice, once up and once down, and the first factor
+        overflows float64 where the values are near its largest. The
+        gradient here is the derivative in the values' own units.
+        """
+
+        @staticmethod  # noqa: GS011 - torch's autograd API.
+        def forward(ctx: Any, values: Any, kept: Any) -> Any:
+            count = kept.sum(dim=0).clamp(min=1)
+            magnitude = torch.where(kept, values, 0.0).abs().amax(dim=0)
+            unit = torch.ldexp(
+                torch.ones_like(magnitude), torch.frexp(magnitude).exponent - 1
+            )
+            bound = magnitude / unit
+            scaled = torch.where(kept, values, 0.0) / unit
+            mean = scaled.sum(dim=0) / count
+            center = mean.clamp(-bound, bound) * unit
+            deviation = torch.where(kept, scaled - center / unit, 0.0)
+            residual = deviation.sum(dim=0) / count
+            variance = (
+                torch.where(kept, deviation - residual, 0.0).square().sum(dim=0)
+                / count
+            )
+            root = _arrays.deviation(variance, 0.0)
+            scale = root.clamp(max=bound) * unit + 1e-6
+            ctx.save_for_backward(kept, count, deviation, residual, root)
+            return center, scale, residual * unit
+
+        @staticmethod  # noqa: GS011 - torch's autograd API.
+        def backward(
+            ctx: Any, grad_center: Any, grad_scale: Any, grad_shift: Any
+        ) -> tuple[Any, None]:
+            del grad_shift  # The shift, mean less center, moves by 0.
+            kept, count, deviation, residual, root = ctx.saved_tensors
+            # The clips of the center and the scale only repair rounding:
+            # the mean and the deviation never exceed their bounds, which
+            # move with the values. So the center is the mean, which each
+            # value moves by 1 / n. The variance is about the mean wherever
+            # the center is, so a value moves the deviation by
+            # (x - mean) / (n s).
+            live = root > 0
+            weight = torch.where(
+                kept & live,
+                (deviation - residual) / (count * torch.where(live, root, 1.0)),
+                0.0,
+            )
+            grad = torch.where(
+                kept, grad_center / count + grad_scale * weight, 0.0
+            )
+            return grad, None
+
+    return ScaledMoments
+
+
 def _scaled_moments(values: Any, kept: Any) -> tuple[Any, Any, Any]:
     """Causilo 1.5's moments of columns in units of a power of two.
 
@@ -1737,7 +1800,10 @@ def _scaled_moments(values: Any, kept: Any) -> tuple[Any, Any, Any]:
     mean of the scaled values, clipped to ``b``, times ``u``; the residual
     ``r`` is the mean of their deviations from it, and the scale is their
     population standard deviation about ``r``, at most ``b``, times ``u``,
-    plus 1e-6. ``u`` and ``b`` take no gradient.
+    plus 1e-6. ``u`` and ``b`` take no gradient. The gradient is exact in
+    the values' own units (:func:`_scaled_moments_function`), so it is
+    finite where ``r u`` over a scale of 1e-6 is not a finite multiple of
+    the values.
 
     Args:
         values: A float64 torch tensor of shape (n_rows, n_features).
@@ -1748,25 +1814,8 @@ def _scaled_moments(values: Any, kept: Any) -> tuple[Any, Any, Any]:
         A tuple (center, scale, offset) of each column's center, scale and
         ``r u`` over the scale, each of shape (n_features,).
     """
-    import torch  # noqa: PLC0415 - torch comes with the extra.
-
-    count = kept.sum(dim=0).clamp(min=1)
-    magnitude = torch.where(kept, values, 0.0).detach().abs().amax(dim=0)
-    unit = torch.ldexp(
-        torch.ones_like(magnitude), torch.frexp(magnitude).exponent - 1
-    )
-    bound = magnitude / unit
-    scaled = torch.where(kept, values, 0.0) / unit
-    mean = scaled.sum(dim=0) / count
-    center = mean.clamp(-bound, bound) * unit
-    deviation = torch.where(kept, scaled - center / unit, 0.0)
-    residual = deviation.sum(dim=0) / count
-    variance = (
-        torch.where(kept, deviation - residual, 0.0).square().sum(dim=0) / count
-    )
-    root = _arrays.deviation(variance, 0.0).clamp(max=bound)
-    scale = root * unit + 1e-6
-    return center, scale, residual * unit / scale
+    center, scale, shift = _scaled_moments_function().apply(values, kept)
+    return center, scale, shift / scale
 
 
 def _bounded(
@@ -1961,7 +2010,8 @@ def _rank_view(context: Any, query: Any, fitted: Any = None) -> tuple[Any, Any]:
     midranks, the standardization and the bounds. The query's view is
     computed on the graph: its interpolation moves with the query value
     and with the two context values on either side of it, and the fill of
-    a missing context value with its column's mean.
+    a missing context value with its column's mean (a mean of halves, which
+    does not overflow where the sum of the values does).
 
     Args:
         context: Context features, a float64 torch tensor of shape
@@ -1980,9 +2030,13 @@ def _rank_view(context: Any, query: Any, fitted: Any = None) -> tuple[Any, Any]:
     values = context.detach().cpu().numpy()
     if fitted is None:
         fitted = normalization.Normalizer.fit(values, "rank2gaussian")
-    present, _, mean = _differentiable.observed_mean(context)
+    present = ~context.isnan()
+    count = present.sum(dim=0).clamp(min=1)
+    # The mean of halves, which cannot overflow where the sum of the values
+    # does; twice it less itself is 0, with the gradient of the mean.
+    half = (torch.where(present, context, 0.0) * 0.5 / count).sum(dim=0)
     # Upstream's fill, which it sums exactly, with the mean's gradient.
-    fill = torch.as_tensor(fitted.fill) + (mean - mean.detach())
+    fill = torch.as_tensor(fitted.fill) + 2.0 * (half - half.detach())
     filled = torch.where(present, context, fill)
     query_present = ~query.isnan()
     query_filled = torch.where(query_present, query, fill)
@@ -2016,8 +2070,10 @@ def _interpolated(values: Any, context: Any, knots: Any) -> Any:
     ``p_j`` itself at ``v = x_j``, or ``s (v - x_{j+1}) + p_{j+1}`` where
     the first is ``NaN``, as where ``v - x_j`` overflows. The distinct
     values are the context's, on the graph, so the gradient reaches both
-    of them. Near the float64 limit, where ``v - x_j`` is about 1e308, the
-    gradient of ``s`` overflows, and the gradients can be ``NaN``.
+    of them. Where a context spans float64's largest value, as from -1.5e308
+    to 1.5e308, so that ``v - x_j`` is about 1e308, the gradient of ``s``
+    overflows, and the gradients of the context can be ``NaN``; a column near
+    1e307 has finite ones.
 
     Args:
         values: The query values of one column, a float64 torch tensor of

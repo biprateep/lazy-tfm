@@ -946,6 +946,14 @@ change the API.
 
 ### Fixed
 
+- Causilo 1.5's differentiable pass is finite on a column of values near
+  float64's largest, with a gap, such as a constant column of 1e307: the
+  context gradient of the identity view, `NaN` in 59 of 60 entries of the
+  column, is now the exact derivative of upstream's standardization, and the
+  Gaussian-rank view no longer raises `RuntimeError` there, since its fill of
+  the gap with the column's mean no longer overflows. The forward values are
+  unchanged, equal to upstream's in float32
+  ([#648](https://github.com/biprateep/lazy-tfm/issues/648)).
 - A failed `calibrate` or `adapt` now leaves probabilities, prediction sets,
   fitted attributes and `provenance_` as they were; after a failed first
   calibration the model stays uncalibrated
