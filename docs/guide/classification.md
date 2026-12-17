@@ -148,8 +148,8 @@ scores = model_selection.cross_val_score(
 `classes_` and the columns of `predict_proba` keep a pandas categorical's
 category order, including ordinal targets such as `["c", "b", "a"]` or
 `[3, 1, 2]`. scikit-learn's `"neg_log_loss"` scorer and
-{func}`sklearn.metrics.log_loss` assume columns follow lexicographically
-sorted label order (even `labels=model.classes_` warns and scores sorted), so
+{func}`sklearn.metrics.log_loss` assume columns follow sorted label order (even passing `labels=model.classes_` warns in
+scikit-learn and still scores columns in sorted order), so
 they score non-sorted categories against the wrong columns. Use
 `metrics.density_scorer("nll")` (or `"cde_loss"`, or `"crps"` for ordinal RPS)
 in cross-validation and grid search, call

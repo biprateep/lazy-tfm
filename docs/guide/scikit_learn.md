@@ -108,7 +108,7 @@ scores = model_selection.cross_val_score(
 Keep `density_scorer("nll")` instead of scikit-learn's `"neg_log_loss"` when
 `y` is an ordered or non-sorted pandas categorical: LAZY preserves the
 category order in `classes_` and `predict_proba`, whereas `"neg_log_loss"` and
-{func}`sklearn.metrics.log_loss` assume lexicographically sorted columns. To
+{func}`sklearn.metrics.log_loss` assume sorted columns. To
 call external metrics directly, pass
 `order = np.argsort(classifier.classes_)`, `proba[:, order]`, and
 `labels=classifier.classes_[order]`.
