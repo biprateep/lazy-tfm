@@ -946,18 +946,22 @@ change the API.
 
 ### Fixed
 
-- `LazyPipeline.fit` now resolves the final model's task once before
-  supervised preprocessing runs, passing `float64` targets for regression
-  (including numeric-text targets under `task="regression"` or `task="auto"`,
-  and boolean targets on models without a class head while preserving their
-  `FutureWarning`) and class targets (wrapping non-class-typed labels such as
-  integers under `task="classification"` as `pandas.Categorical` while
-  preserving original labels and `ordered=True` on ordered categoricals) for
-  classification across both fixed and adaptive `Tabularizer` pipelines
-  ([#724](https://github.com/biprateep/lazy-tfm/issues/724)). Under regression
-  with numeric-text targets, `Tabularizer` feature selection and downstream
-  predictions now match numeric float targets rather than treating strings as
-  distinct nominal classes.
+- `LazyPipeline.fit` now resolves the final model's task once, and passes the
+  converted target to every earlier step of a pipeline that ends in a
+  density model, with or without a `Tabularizer`. A regression target
+  reaches them as a `float64` array (including numeric-text targets under
+  `task="regression"` or `task="auto"`, and boolean targets on models
+  without a class head, whose `FutureWarning` is kept), so a
+  `pandas.Series` loses its index and name; integer labels under
+  `task="classification"` reach them as a `pandas.Categorical`, which keeps
+  the original labels and `ordered=True` on an ordered categorical, across
+  fixed and adaptive `Tabularizer` pipelines
+  ([#724](https://github.com/biprateep/lazy-tfm/issues/724)). Under
+  regression with numeric-text targets, `Tabularizer` feature selection and
+  downstream predictions now match numeric float targets rather than
+  treating strings as distinct nominal classes. scikit-learn transformers
+  give the outputs they gave, whereas a custom transformer that reads
+  `y.index`, `y.name` or the integer labels now sees the converted target.
 - A failed `calibrate` or `adapt` now leaves probabilities, prediction sets,
   fitted attributes and `provenance_` as they were; after a failed first
   calibration the model stays uncalibrated
