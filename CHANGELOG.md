@@ -955,6 +955,10 @@ change the API.
   `np.argsort(model.classes_)` column alignment for external scorers such as
   scikit-learn's `"neg_log_loss"`, while preserving ordinal `classes_` order
   ([#728](https://github.com/biprateep/lazy-tfm/issues/728)).
+- The packaging tests now run from the unpacked source distribution, which
+  does not ship `uv.lock`. The test that compares each extra's pins with
+  `uv.lock` moved to `tests/lazy/test_lockfile.py`, which the sdist leaves out
+  ([#730](https://github.com/biprateep/lazy-tfm/issues/730)).
 - `CategoricalDistribution.credible_set` no longer includes a class whose
   preceding mass already reaches `coverage`: the mass above a class is now
   the sum of the classes before it, not a cumulative sum less the class's own
