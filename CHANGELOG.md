@@ -9,6 +9,10 @@ change the API.
 
 ### Changed
 
+- A `Network` with a cache now raises `TypeError` for a module with a
+  submodule class defined in a function, or a `forward` set on an instance,
+  since its key could not tell it from another module. Pass `cache=False` to
+  use such a module ([#725](https://github.com/biprateep/lazy-tfm/issues/725)).
 - With the default `method` and `conformal`, two-argument
   `CalibratedClassifier.calibrate(X, y)` now raises `ValueError`; callers must
   pass a separate conformal holdout (`X_conformal`, `y_conformal`), while
@@ -951,6 +955,12 @@ change the API.
   `np.argsort(model.classes_)` column alignment for external scorers such as
   scikit-learn's `"neg_log_loss"`, while preserving ordinal `classes_` order
   ([#728](https://github.com/biprateep/lazy-tfm/issues/728)).
+- The embedding cache of `lazy.encoders.Network` keeps the embeddings of
+  modules that differ in structure or settings apart, such as `ReLU` and
+  `Sigmoid`, or `LeakyReLU(0.01)` and `LeakyReLU(0.2)`, which it read as one
+  when their weights matched
+  ([#725](https://github.com/biprateep/lazy-tfm/issues/725)). Embeddings
+  filed by an earlier version are not read.
 - `LazyPipeline.fit` now resolves the final model's task once, and passes the
   converted target to every earlier step of a pipeline that ends in a
   density model, with or without a `Tabularizer`. A regression target
