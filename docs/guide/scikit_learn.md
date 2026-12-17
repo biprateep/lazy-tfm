@@ -35,7 +35,7 @@ The table lists what each tool does with a LAZY model.
 | {class}`~sklearn.pipeline.Pipeline` | Works, with a caveat | `fit`, `predict`, `predict_proba` and `score` pass through. A pipeline has none of a model's other methods, takes `y_grid` and `method` by name only, and its `score` drops `y_grid`. Use {class}`~lazy.pipeline.LazyPipeline` instead (see [Pipelines](#pipelines)). |
 | {class}`~sklearn.compose.ColumnTransformer` | Works | As a pipeline step before the model. |
 | {class}`~sklearn.model_selection.GridSearchCV`, {func}`~sklearn.model_selection.cross_val_score`, default scoring | Works | They maximize `score`, the negative CDE loss, so they prefer the better densities. Each candidate is scored on its default grid; a `y_grid` in the constructor scores every candidate on one grid. |
-| The same, with `scoring=` | Works, with a caveat | A point scorer, such as `"neg_mean_absolute_error"`, scores `predict`, which is the mode now, with a `FutureWarning`, and the median from 0.8.0. {func}`~lazy.metrics.density_scorer` scores the densities instead (see [Scorers](#scorers)). |
+| The same, with `scoring=` | Works, with a caveat | A point scorer, such as `"neg_mean_absolute_error"`, scores `predict`, which is the mode now, with a `FutureWarning`, and the median from 0.8.0. {func}`~lazy.metrics.density_scorer` scores the densities instead and indexes classifier probabilities by `classes_` (see [Scorers](#scorers) and [classification](classification.md#with-scikit-learn)). |
 | The same, with metadata routing | Works, with a caveat | `y_grid` is an option, not metadata, so routing never passes it on: a grid passed through a router raises `TypeError`. Set the grid in the constructor, `y_grid=...`, instead. `predict`'s `method` can still be requested with `set_predict_request`. |
 | The same, with `n_jobs` | Works | Each job runs in a process of its own (see [Parallel jobs](scaling.md#parallel-jobs)). |
 | {func}`~sklearn.model_selection.cross_val_predict` | Works, with a caveat | `method="predict"` returns the modes, with a `FutureWarning`, and the medians from 0.8.0. `method="predict_proba"` does not work: scikit-learn treats it as a classifier's method and raises `AttributeError`. Loop over the folds instead. |
@@ -92,3 +92,6 @@ result = inspection.permutation_importance(
 Without a grid, each estimator is scored on its default grid. Pass one grid,
 `metrics.density_scorer("crps", grid)`, to compare estimators whose default
 grids differ.
+
+On a classifier, `density_scorer` indexes by `classes_`; for ordered
+categoricals, see [With scikit-learn](classification.md#with-scikit-learn).

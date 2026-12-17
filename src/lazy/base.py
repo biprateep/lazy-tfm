@@ -478,7 +478,8 @@ class BaseDensityRegressor(
             A classifier (``task_ == "classification"``) gives instead each
             row's probability of each class, in the order of ``classes_``,
             shape (n_samples, ``n_classes_``), as scikit-learn's
-            classifiers do; it takes no ``y_grid``.
+            classifiers do; it takes no ``y_grid``. For non-sorted categorical
+            labels, see :doc:`/guide/classification`.
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.

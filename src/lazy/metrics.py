@@ -1202,9 +1202,10 @@ def density_scorer(
         )
 
     Each call of the scorer predicts ``X`` once, and computes only its own
-    score. The estimator must be a model or a
-    :class:`~lazy.pipeline.LazyPipeline`, not a scikit-learn ``Pipeline``
-    or a search object around one.
+    score; for a classifier it indexes ``predict_proba`` by
+    ``estimator.classes_`` (see :doc:`/guide/classification`). The estimator
+    must be a model or a :class:`~lazy.pipeline.LazyPipeline`, not a
+    scikit-learn ``Pipeline`` or a search object around one.
 
     Args:
         score: One of :data:`DENSITY_SCORES`: ``"cde_loss"``
