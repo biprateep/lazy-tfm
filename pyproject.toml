@@ -172,6 +172,8 @@ source-include = [
     "CHANGELOG.md",
     "CITATION.cff",
 ]
+# uv.lock is not in the sdist, so the test that reads it stays out too.
+source-exclude = ["tests/lazy/test_lockfile.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "src"]

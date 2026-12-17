@@ -946,6 +946,10 @@ change the API.
 
 ### Fixed
 
+- The packaging tests now run from the unpacked source distribution, which
+  does not ship `uv.lock`. The test that compares each extra's pins with
+  `uv.lock` moved to `tests/lazy/test_lockfile.py`, which the sdist leaves out
+  ([#730](https://github.com/biprateep/lazy-tfm/issues/730)).
 - A failed `calibrate` or `adapt` now leaves probabilities, prediction sets,
   fitted attributes and `provenance_` as they were; after a failed first
   calibration the model stays uncalibrated
