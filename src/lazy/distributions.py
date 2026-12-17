@@ -652,6 +652,12 @@ class _Base:
         """
         raise NotImplementedError
 
+    def _cdf_left(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        """Each row's left-limit CDF ``F(y-)`` at ``values``."""
+        cdf = self.cdf(values)
+        atoms = self._atoms(values)
+        return cdf if atoms is None else _unit(cdf - atoms)
+
     def pit(self, values: npt.ArrayLike) -> _typing.FloatArray:
         """The probability integral transform: each row's CDF at its value.
 
@@ -774,23 +780,28 @@ class _Base:
             (n_rows, n_buckets), and the probability below ``edges[0]``
             plus that above ``edges[-1]``, shape (n_rows,).
         """
-        cdf = self.cdf(edges)
-        atoms = self._atoms(edges[:-1])
         widths = np.diff(edges)
-        if not np.any(widths == 0):
-            return _masses_from(cdf, atoms)
         zero = widths == 0
-        # Keep the right limit F(x) after each zero-width bucket so [x, x]
-        # captures the jump and adjacent positive-width buckets take only
-        # continuous mass; leading and single edges keep the left limit F(x-).
-        left_limit = np.concatenate([[True], widths[:-1] > 0])
-        if atoms is not None:
-            cdf[:, :-1] -= np.where(left_limit, atoms, 0.0)
-            cdf = _unit(cdf)
+        has_zero_edges = bool(zero.any())
+        atoms = self._atoms(edges[:-1])
+        if atoms is None:
+            masses, outside = _masses_from(self.cdf(edges), None)
+            if has_zero_edges:
+                masses[:, zero] = 0.0
+            return masses, outside
+        # Evaluate left limits F(x-) directly at leading/single edges and F(x)
+        # after zero-width bins and at the last edge to avoid F - atom
+        # cancellation on discrete gaps.
+        left_limit = np.concatenate([[True], widths[:-1] > 0, [False]])
+        cdf = np.empty((self.npdf, edges.size))
+        if left_limit.any():
+            cdf[:, left_limit] = self._cdf_left(edges[left_limit])
+        if (~left_limit).any():
+            cdf[:, ~left_limit] = self.cdf(edges[~left_limit])
         masses = _arrays.clip(cdf[:, 1:] - cdf[:, :-1], 0.0)
-        masses[:, zero] = 0.0
-        if atoms is not None:
-            first_zero = zero & left_limit
+        if has_zero_edges:
+            masses[:, zero] = 0.0
+            first_zero = zero & left_limit[:-1]
             masses[:, first_zero] = atoms[:, first_zero]
         return masses, cdf[:, 0] + (1.0 - cdf[:, -1])
 
@@ -950,43 +961,8 @@ class HistogramDistribution(_Base):
     def _atoms(self, values: _typing.FloatArray) -> _typing.FloatArray | None:
         return _histogram_atoms(self.bins, self.probabilities, values)
 
-    def _masses(
-        self, edges: _typing.FloatArray
-    ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
-        widths = np.diff(edges)
-        has_zero_edges = bool(np.any(widths == 0))
-        if not np.any(self.widths == 0):
-            cdf = self.cdf(edges)
-            masses = _arrays.clip(cdf[:, 1:] - cdf[:, :-1], 0.0)
-            if has_zero_edges:
-                masses[:, widths == 0] = 0.0
-            return masses, cdf[:, 0] + (1.0 - cdf[:, -1])
-        # Evaluate left limits F(x-) directly at leading/single edges and F(x)
-        # after zero-width bins and at the last edge to avoid F - atom
-        # cancellation on discrete gaps.
-        probs = self.probabilities
-        left_limit = np.concatenate([[True], widths[:-1] > 0, [False]])
-        cdf = np.empty((self.npdf, edges.size))
-        if left_limit.any():
-            cdf[:, left_limit] = _histogram_cdf(
-                self.bins, probs, edges[left_limit], left=True
-            )
-        if (~left_limit).any():
-            cdf[:, ~left_limit] = _histogram_cdf(
-                self.bins, probs, edges[~left_limit], left=False
-            )
-        masses = _arrays.clip(cdf[:, 1:] - cdf[:, :-1], 0.0)
-        if has_zero_edges:
-            zero = widths == 0
-            masses[:, zero] = 0.0
-            first_zero = zero & left_limit[:-1]
-            if first_zero.any():
-                atoms = _histogram_atoms(
-                    self.bins, probs, edges[:-1][first_zero]
-                )
-                if atoms is not None:
-                    masses[:, first_zero] = atoms
-        return masses, cdf[:, 0] + (1.0 - cdf[:, -1])
+    def _cdf_left(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        return _histogram_cdf(self.bins, self.probabilities, values, left=True)
 
     def _ppf_rows(self, levels: _typing.FloatArray) -> _typing.FloatArray:
         probabilities = self.probabilities
@@ -995,7 +971,7 @@ class HistogramDistribution(_Base):
         carries = probabilities > 0
         first = np.argmax(carries, axis=1)
         last = n_buckets - 1 - np.argmax(carries[:, ::-1], axis=1)
-        cumulative = np.minimum(np.cumsum(probabilities, axis=1), 1.0)
+        cumulative = np.cumsum(probabilities, axis=1)
         # Exactly one from the last bucket with mass on, so that a level
         # near one is not pushed past a sum rounded to just below it.
         cumulative[np.arange(n_buckets)[None, :] >= last[:, None]] = 1.0
@@ -1521,20 +1497,13 @@ class MixtureDistribution(_Base):
         zero = np.zeros((self.npdf, values.size))
         return self._weighted(zero if a is None else a for a in atoms)
 
-    def _masses(
-        self, edges: _typing.FloatArray
-    ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
-        first_masses, first_outside = self.components[0]._masses(edges)  # noqa: SLF001 - same module.
-        weight0 = self.weights[0]
-        masses = weight0 * first_masses
-        outside = weight0 * first_outside
-        for weight, component in zip(
-            self.weights[1:], self.components[1:], strict=True
-        ):
-            comp_masses, comp_outside = component._masses(edges)  # noqa: SLF001 - same module.
-            masses += weight * comp_masses
-            outside += weight * comp_outside
-        return masses, outside
+    def _cdf_left(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        return _unit(
+            self._weighted(
+                c._cdf_left(values)  # noqa: SLF001 - same module.
+                for c in self.components
+            )
+        )
 
     def _ppf_rows(self, levels: _typing.FloatArray) -> _typing.FloatArray:
         # The union histogram is the same distribution, so its inverse is

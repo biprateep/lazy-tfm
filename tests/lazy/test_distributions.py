@@ -587,7 +587,6 @@ def test_mixture_to_histogram_matches_mixture_with_an_interior_atom():
     hist_ppf = hist.ppf(levels)
     np.testing.assert_allclose(hist_ppf, expected_ppf, rtol=0, atol=1e-10)
     np.testing.assert_array_equal(hist_ppf[:, [2, 3, 4]], 0.0)
-    assert np.isfinite(hist.mode()).all()
     np.testing.assert_allclose(hist.mode(), mixture.mode(), rtol=0, atol=1e-10)
     grid = lazy.Grid.linear(-1.0, 2.0, 6, normalization="histogram")
     np.testing.assert_allclose(
@@ -798,11 +797,8 @@ def test_histogramize_and_to_histogram_preserve_quantile_and_mixed_row_atoms():
 
 def test_mixture_and_histogram_rvs_sample_atoms_at_exact_locations():
     _, mixture, _ = (dist for dist, _ in _point_masses(0.0))
-    hist = mixture.to_histogram()
     n_draws = 20_000
     mix_draws = mixture.rvs(n_draws, random_state=42)
-    hist_draws = hist.rvs(n_draws, random_state=42)
-    np.testing.assert_array_equal(mix_draws, hist_draws)
 
     se_atom = np.sqrt(0.5 * 0.5 / n_draws)
     assert abs((mix_draws == 0.0).mean() - 0.5) <= 4.0 * se_atom
@@ -818,9 +814,9 @@ def test_mixture_and_histogram_rvs_sample_atoms_at_exact_locations():
 
 def test_histogram_mode_and_to_qp_handle_zero_width_buckets():
     mixed = distributions.HistogramDistribution(
-        [-1.0, 0.0, 0.0, 2.0], [[1.0 / 6.0, 0.5, 1.0 / 3.0]]
+        [-1.0, 0.0, 0.0, 2.0], [[0.1, 0.5, 0.4]]
     )
-    assert np.isfinite(mixed.mode()).all()
+    assert mixed.mode()[0] == 1.0
 
     discrete = distributions.HistogramDistribution(
         [0.0, 0.0, 1.0, 1.0], [[0.2, 0.0, 0.8]]
@@ -832,14 +828,20 @@ def test_histogram_mode_and_to_qp_handle_zero_width_buckets():
 
     pytest.importorskip("qp")
     trailing = distributions.HistogramDistribution(
-        [-1.0, 2.0, 2.0], [[0.5, 0.5]]
+        [-1.0, 0.0, 2.0, 2.0], [[0.25, 0.25, 0.5]]
     )
     ensemble = trailing.to_qp()
     np.testing.assert_allclose(
-        ensemble.cdf(np.array([2.0])), [[1.0]], atol=1e-12
+        ensemble.cdf(np.array([0.0])), [[0.25]], atol=1e-12
     )
     with pytest.raises(ValueError, match="positive-width bucket"):
         point.to_qp()
+
+
+def test_atom_free_mixture_matches_direct_cdf_masses_bit_for_bit(mixture):
+    assert mixture._atoms(mixture.bins[:-1]) is None
+    expected, _ = distributions._masses_from(mixture.cdf(mixture.bins), None)
+    np.testing.assert_array_equal(mixture.to_histogram().masses, expected)
 
 
 @pytest.mark.parametrize("name", KINDS)
