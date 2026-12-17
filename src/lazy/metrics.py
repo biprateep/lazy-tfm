@@ -1202,9 +1202,17 @@ def density_scorer(
         )
 
     Each call of the scorer predicts ``X`` once, and computes only its own
-    score. The estimator must be a model or a
-    :class:`~lazy.pipeline.LazyPipeline`, not a scikit-learn ``Pipeline``
-    or a search object around one.
+    score. For a classifier, it indexes ``predict_proba`` by
+    ``estimator.classes_`` rather than assuming lexicographically sorted
+    labels, so use ``density_scorer("nll")`` instead of scikit-learn's
+    ``"neg_log_loss"`` when ``y`` has non-sorted or ordinal categories::
+
+        model_selection.cross_val_score(
+            classifier, X, y, scoring=metrics.density_scorer("nll")
+        )
+
+    The estimator must be a model or a :class:`~lazy.pipeline.LazyPipeline`,
+    not a scikit-learn ``Pipeline`` or a search object around one.
 
     Args:
         score: One of :data:`DENSITY_SCORES`: ``"cde_loss"``

@@ -946,6 +946,11 @@ change the API.
 
 ### Fixed
 
+- Cross-validation examples and docs now pair ordered classifiers with
+  `metrics.density_scorer("nll")` and document explicit
+  `np.argsort(model.classes_)` column alignment for external scorers such as
+  scikit-learn's `"neg_log_loss"`, while preserving ordinal `classes_` order
+  ([#728](https://github.com/biprateep/lazy-tfm/issues/728)).
 - `LazyPipeline.fit` now resolves the final model's task once, and passes the
   converted target to every earlier step of a pipeline that ends in a
   density model, with or without a `Tabularizer`. A regression target

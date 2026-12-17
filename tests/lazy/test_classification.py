@@ -9,6 +9,7 @@ target of classes before any weights load.
 
 import inspect
 import pickle
+from typing import Any
 import unittest
 import warnings
 
@@ -1010,6 +1011,114 @@ def test_cross_val_score_splits_a_lazy_classifier_by_class(
     counts = np.bincount(np.searchsorted(["hi", "lo", "mid"], y))
     for fold in seen:
         np.testing.assert_allclose(fold, counts * 2 / 3, atol=1)
+
+
+def _ordered_classification_data(
+    categories: list[Any], *, as_series: bool = False
+) -> tuple[np.ndarray, Any]:
+    """Builds 3-class features and an ordered categorical in category order."""
+    rng = np.random.default_rng(0)
+    features = np.vstack(
+        [
+            rng.normal(-3.0, 0.5, (20, 2)),
+            rng.normal(0.0, 0.5, (20, 2)),
+            rng.normal(3.0, 0.5, (20, 2)),
+        ]
+    )
+    raw: list[Any] = []
+    for label in categories:
+        raw.extend([label] * 20)
+    target: Any = pd.Categorical(raw, categories=categories, ordered=True)
+    if as_series:
+        target = pd.Series(target)
+    return features, target
+
+
+def _direct_nll(estimator: Any, features: np.ndarray, target: Any) -> float:
+    """Mean log probability at the true labels' columns in ``classes_``."""
+    proba = estimator.predict_proba(features)
+    cols = _inputs.label_codes(target, estimator.classes_, n_rows=len(features))
+    picked = proba[np.arange(len(features)), cols]
+    floored = np.maximum(picked, metrics.NLL_DENSITY_FLOOR)
+    return float(np.mean(np.log(floored)))
+
+
+@pytest.mark.parametrize("categories", [["c", "b", "a"], [3, 1, 2]])
+@pytest.mark.parametrize("as_series", [False, True])
+def test_density_scorer_nll_matches_indexed_log_probs_on_ordered_folds(
+    categories, as_series, monkeypatch
+):
+    from sklearn import preprocessing  # noqa: PLC0415 - only here.
+
+    monkeypatch.setitem(
+        registry.ESTIMATORS, "standin", standins.HistogramStandIn
+    )
+    X, y = _ordered_classification_data(categories, as_series=as_series)
+    scorer = metrics.density_scorer("nll")
+
+    for estimator in (
+        lazy.LazyClassifier("standin", n_estimators=1, progress=False),
+        lazy.make_pipeline(
+            preprocessing.StandardScaler(),
+            lazy.LazyClassifier("standin", n_estimators=1, progress=False),
+        ),
+    ):
+        fitted = sklearn_base.clone(estimator).fit(X, y)
+        assert list(fitted.classes_) == categories
+        final = fitted[-1] if hasattr(fitted, "__getitem__") else fitted
+        assert final.ordered_ is True
+        expected = _direct_nll(fitted, X, y)
+        np.testing.assert_allclose(
+            scorer(fitted, X, y), expected, rtol=1e-12, atol=1e-12
+        )
+        order = np.argsort(fitted.classes_)
+        reordered = -sklearn_metrics.log_loss(
+            y,
+            fitted.predict_proba(X)[:, order],
+            labels=fitted.classes_[order],
+        )
+        np.testing.assert_allclose(reordered, expected, rtol=1e-12, atol=1e-12)
+
+        cv = model_selection.StratifiedKFold(
+            n_splits=3, shuffle=True, random_state=0
+        )
+        fold_scores = model_selection.cross_val_score(
+            estimator, X, y, cv=cv, scoring=scorer
+        )
+        expected_folds = []
+        for train_idx, test_idx in cv.split(X, y):
+            y_train = y.iloc[train_idx] if as_series else y[train_idx]
+            y_test = y.iloc[test_idx] if as_series else y[test_idx]
+            fold_est = sklearn_base.clone(estimator).fit(X[train_idx], y_train)
+            assert list(fold_est.classes_) == categories
+            expected_folds.append(_direct_nll(fold_est, X[test_idx], y_test))
+        np.testing.assert_allclose(
+            fold_scores, expected_folds, rtol=1e-12, atol=1e-12
+        )
+
+
+def test_sklearn_neg_log_loss_misaligns_ordered_classes_until_sorted(
+    monkeypatch,
+):
+    monkeypatch.setitem(
+        registry.ESTIMATORS, "standin", standins.HistogramStandIn
+    )
+    categories = ["c", "b", "a"]
+    X, y = _ordered_classification_data(categories)
+    model = lazy.LazyClassifier("standin", n_estimators=1, progress=False)
+    model.fit(X, y)
+    assert list(model.classes_) == categories
+
+    nll_score = metrics.density_scorer("nll")(model, X, y)
+    neg_log_loss = sklearn_metrics.get_scorer("neg_log_loss")(model, X, y)
+    assert nll_score > -0.2
+    assert neg_log_loss < -1.5
+
+    order = np.argsort(model.classes_)
+    aligned = -sklearn_metrics.log_loss(
+        y, model.predict_proba(X)[:, order], labels=model.classes_[order]
+    )
+    np.testing.assert_allclose(aligned, nll_score, rtol=1e-12, atol=1e-12)
 
 
 # -- checkpoints -----------------------------------------------------------
