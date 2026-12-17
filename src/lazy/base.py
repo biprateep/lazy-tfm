@@ -478,11 +478,8 @@ class BaseDensityRegressor(
             A classifier (``task_ == "classification"``) gives instead each
             row's probability of each class, in the order of ``classes_``,
             shape (n_samples, ``n_classes_``), as scikit-learn's
-            classifiers do; it takes no ``y_grid``. For a pandas categorical,
-            ``classes_`` keeps category order rather than sorting, so use
-            :func:`lazy.metrics.density_scorer` in cross-validation or reorder
-            columns with ``np.argsort(self.classes_)`` before calling external
-            metrics that assume sorted labels.
+            classifiers do; it takes no ``y_grid``. For non-sorted categorical
+            labels, see :doc:`/guide/classification`.
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.

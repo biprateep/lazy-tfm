@@ -458,11 +458,8 @@ class LazyClassifier(sklearn_base.ClassifierMixin, LazyModel):
     :meth:`~lazy.base.BaseDensityRegressor.predict_proba` each class's
     probability in that order, and :meth:`score` minus the class CDE loss
     (:func:`lazy.metrics.class_cde_loss`), as a regressor's is minus its
-    CDE loss; not the accuracy of scikit-learn's classifiers. Because
-    ``classes_`` keeps a pandas categorical's category order, use
-    :func:`lazy.metrics.density_scorer` (``"nll"``) in cross-validation or
-    reorder columns with ``np.argsort(model.classes_)`` before calling external
-    metrics that assume sorted labels.
+    CDE loss; not the accuracy of scikit-learn's classifiers. For
+    non-sorted or ordinal categoricals, see :doc:`/guide/classification`.
 
     Args:
         model: Which backend to use, as in :class:`LazyModel`. Each

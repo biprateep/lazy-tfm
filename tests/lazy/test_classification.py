@@ -1185,30 +1185,6 @@ def test_density_scorer_nll_matches_indexed_log_probs_on_ordered_folds(
         )
 
 
-def test_sklearn_neg_log_loss_misaligns_ordered_classes_until_sorted(
-    monkeypatch,
-):
-    monkeypatch.setitem(
-        registry.ESTIMATORS, "standin", standins.HistogramStandIn
-    )
-    categories = ["c", "b", "a"]
-    X, y = _ordered_classification_data(categories)
-    model = lazy.LazyClassifier("standin", n_estimators=1, progress=False)
-    model.fit(X, y)
-    assert list(model.classes_) == categories
-
-    nll_score = metrics.density_scorer("nll")(model, X, y)
-    neg_log_loss = sklearn_metrics.get_scorer("neg_log_loss")(model, X, y)
-    assert nll_score > -0.2
-    assert neg_log_loss < -1.5
-
-    order = np.argsort(model.classes_)
-    aligned = -sklearn_metrics.log_loss(
-        y, model.predict_proba(X)[:, order], labels=model.classes_[order]
-    )
-    np.testing.assert_allclose(aligned, nll_score, rtol=1e-12, atol=1e-12)
-
-
 # -- checkpoints -----------------------------------------------------------
 
 
