@@ -605,8 +605,10 @@ def test_a_constant_column_at_the_float64_limit_has_the_exact_gradient():
     assert context_t.grad[3, 0] == 0.0
 
 
-# The finite difference stays relative: the unit multiplies inside the
-# standardization, and 1e307 is within a factor of 2 of float64's largest.
+# Guards for the custom backward of _scaled_moments (these spread cases also
+# pass on main; #648 is covered by the constant-column exact-gradient test,
+# far_query[extreme-0]/[extreme-2], and each_15_view[extreme]). The finite
+# difference stays relative because unit multiplies inside standardization.
 @pytest.mark.parametrize(
     "name", ["mixed signs", "one sign", "a spread of 1e-3"]
 )
