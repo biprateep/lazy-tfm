@@ -14,6 +14,7 @@ from scipy import linalg
 from scipy import stats
 from sklearn import base as sklearn_base
 from sklearn import preprocessing
+import standins
 
 import lazy
 from lazy import _steps
@@ -776,6 +777,36 @@ def test_corr_of_classes_fits_in_pipelines_with_a_classifier():
         # LazyPipeline's predict is a density model's; the classifier's is
         # its last step's.
         assert set(pipe[-1].predict(pipe[:-1].transform(X))) <= set(names)
+
+
+def test_corr_in_a_regression_pipeline_reads_numeric_text_as_numbers():
+    rng = np.random.default_rng(1)
+    y = np.arange(60, dtype=float)
+    X = _with_curves(
+        pd.DataFrame({"noise": rng.normal(size=len(y)), "signal": y})
+    )
+    by_float = lazy.make_pipeline(
+        lazy.Tabularizer(_ASIDE, n_columns=1),
+        standins.HistogramStandIn(
+            task="regression", n_estimators=2, progress=False
+        ),
+    ).fit(X, y)
+    by_text = lazy.make_pipeline(
+        lazy.Tabularizer(_ASIDE, n_columns=1),
+        standins.HistogramStandIn(
+            task="regression", n_estimators=2, progress=False
+        ),
+    ).fit(X, y.astype(str))
+    assert by_float[0].selected_ == {("table", None): ["remainder__signal"]}
+    assert by_text[0].selected_ == by_float[0].selected_
+    np.testing.assert_array_equal(
+        by_text.predict(X.iloc[:10], method="median"),
+        by_float.predict(X.iloc[:10], method="median"),
+    )
+    np.testing.assert_array_equal(
+        by_text.predict_proba(X.iloc[:10]),
+        by_float.predict_proba(X.iloc[:10]),
+    )
 
 
 def test_pls_refuses_classes_that_corr_reads():

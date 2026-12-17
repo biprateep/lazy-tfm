@@ -155,8 +155,11 @@ members). `"geometric"` (the default) pools member probabilities directly in
 log space and `"linear"` averages them on the class simplex without any
 grid; `"quantile"` is refused (for ordered classes, averaging class CDFs
 equals `"linear"`). `LazyPipeline` preserves classification end-to-end,
-forwarding `random_state` in `predict_pit`, keeping integer targets compatible
-with {class}`~lazy.Tabularizer` feature selection, training adaptive reducers
+forwarding `random_state` in `predict_pit`, resolving the final model's task
+before {class}`~lazy.Tabularizer` feature selection (preserving class labels,
+ordered categories, and integer targets under `task="classification"`, while
+converting numeric-text targets to numbers under regression or `task="auto"`),
+training adaptive reducers
 ({class}`~lazy.encoders.AdaptiveReducer`) through classifiers with stratified
 splits and `"log_loss"`, `"brier"`, or ordinal `"rps"` objectives, and
 supporting {class}`~lazy.encoders.Network` trainers such as

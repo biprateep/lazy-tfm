@@ -940,6 +940,18 @@ change the API.
 
 ### Fixed
 
+- `LazyPipeline.fit` now resolves the final model's task once before
+  supervised preprocessing runs, passing `float64` targets for regression
+  (including numeric-text targets under `task="regression"` or `task="auto"`,
+  and boolean targets on models without a class head while preserving their
+  `FutureWarning`) and class targets (wrapping non-class-typed labels such as
+  integers under `task="classification"` as `pandas.Categorical` while
+  preserving original labels and `ordered=True` on ordered categoricals) for
+  classification across both fixed and adaptive `Tabularizer` pipelines
+  ([#724](https://github.com/biprateep/lazy-tfm/issues/724)). Under regression
+  with numeric-text targets, `Tabularizer` feature selection and downstream
+  predictions now match numeric float targets rather than treating strings as
+  distinct nominal classes.
 - `Tabularizer` skips categorical table columns that have no finite values in
   `fit` (such as sparse columns that are all `NaN` in a sample split), emitting
   a `LazyWarning` and encoding them to zero columns rather than crashing inside
