@@ -3,6 +3,7 @@
 """Exactness of the distribution algebra, and agreement with the grid code."""
 
 import dataclasses
+import warnings
 
 import numpy as np
 import pytest
@@ -88,6 +89,37 @@ def test_an_empty_row_is_a_uniform_density_even_on_huge_buckets():
     dist = distributions.HistogramDistribution(bins, [[0.0, 0.0, 0.0]])
     density = dist.probabilities[0] / np.diff(np.asarray(bins) / 1e308)
     np.testing.assert_allclose(density, density[0])
+
+
+def test_masses_that_overflow_when_summed_give_their_exact_shares():
+    bins = [0.0, 1.0, 2.0]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        huge = distributions.HistogramDistribution(
+            bins, [[1e308, 1e308], [0.2, 0.8], [0.0, 0.0], [1e308, 0.0]]
+        )
+        probabilities = huge.probabilities
+    ordinary = distributions.HistogramDistribution(
+        bins, [[1.0, 1.0], [0.2, 0.8], [0.0, 0.0], [1.0, 0.0]]
+    )
+    np.testing.assert_array_equal(probabilities, ordinary.probabilities)
+    np.testing.assert_array_equal(probabilities[0], [0.5, 0.5])
+    # The empty row keeps its uniform density.
+    np.testing.assert_array_equal(probabilities[2], [0.5, 0.5])
+
+
+def test_overflowing_masses_keep_a_finite_torch_gradient():
+    torch = pytest.importorskip("torch")
+    masses = torch.tensor([[1e308, 1e308]], dtype=torch.float64)
+    masses.requires_grad_(True)
+    probabilities = distributions._probabilities(masses, np.ones(2))
+    probabilities[0, 0].backward()
+    # d p_0 / d m_j is +-1 / (4e308) for the two equal masses; a factor 1e308
+    # brings it to the scale of the gradient at masses of one.
+    assert torch.isfinite(masses.grad).all()
+    np.testing.assert_allclose(
+        masses.grad.numpy() * 1e308, [[0.25, -0.25]], rtol=1e-3
+    )
 
 
 @pytest.mark.parametrize("n_bins", [3, 40])

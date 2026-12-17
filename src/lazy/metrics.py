@@ -1756,7 +1756,7 @@ def _class_rows(
         raise ValueError(f"probabilities must have shape (n, K): {p.shape=}")
     if not np.isfinite(p).all() or (p < 0).any():
         raise ValueError("probabilities must be finite and non-negative")
-    totals = p.sum(axis=1, keepdims=True)
+    p, totals = _arrays.row_totals(p)
     if (totals <= 0).any():
         raise ValueError("every row of probabilities needs a positive sum")
     p /= totals

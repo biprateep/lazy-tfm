@@ -442,7 +442,7 @@ def _probabilities(masses: Any, widths: _typing.FloatArray) -> Any:
         A new array of ``masses``'s kind and shape.
     """
     xp = array_api_compat.array_namespace(masses)
-    total = xp.sum(masses, axis=1, keepdims=True)
+    masses, total = _arrays.row_totals(masses)
     full = total > 0
     probabilities = masses / xp.where(full, total, 1.0)
     if bool(xp.all(full)):
@@ -1596,7 +1596,7 @@ class CategoricalDistribution:
             raise ValueError("classes must be distinct")
         if not np.isfinite(probabilities).all() or (probabilities < 0).any():
             raise ValueError("probabilities must be finite and non-negative")
-        totals = probabilities.sum(axis=1, keepdims=True)
+        probabilities, totals = _arrays.row_totals(probabilities)
         if (totals <= 0).any():
             raise ValueError("every row needs a positive total probability")
         object.__setattr__(
@@ -1716,7 +1716,13 @@ class CategoricalDistribution:
         _inputs.check_coverage(coverage, name="coverage")
         order = np.argsort(-self.probabilities, axis=1, kind="stable")
         ranked = np.take_along_axis(self.probabilities, order, axis=1)
-        before = np.cumsum(ranked, axis=1) - ranked
+        cumulative = np.cumsum(ranked, axis=1)
+        # The mass above each class, summed without the class itself: a
+        # cumulative sum less the class's own mass can round to a value
+        # past the coverage that the exact sum does not reach.
+        before = np.concatenate(
+            [np.zeros((self.npdf, 1)), cumulative[:, :-1]], axis=1
+        )
         inside = np.zeros(self.probabilities.shape, dtype=bool)
         np.put_along_axis(inside, order, before < coverage, axis=1)
         return inside

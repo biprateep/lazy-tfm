@@ -251,3 +251,32 @@ def clip(array: Any, low: float, high: float | None = None) -> Any:
     if _writable(array):
         return np.clip(array, low, high, out=array)
     return array_api_compat.array_namespace(array).clip(array, low, high)
+
+
+def row_totals(values: Any) -> tuple[Any, Any]:
+    """The rows of ``values`` and their sums, rescaled where a sum overflows.
+
+    A row whose sum is not finite, such as two weights of ``1e308``, is
+    divided by its largest entry first, so that its sum is finite and its
+    shares are what they are in exact arithmetic. Every other row is left
+    as it is, bit for bit, so that a caller's normalization of an ordinary
+    row does not change.
+
+    Args:
+        values: Non-negative values, shape (n_rows, n_columns): a numpy
+            array or a torch tensor, which keeps its graph.
+
+    Returns:
+        A tuple (values, totals): ``values``, or a new array with the
+        overflowing rows rescaled, shape (n_rows, n_columns), and each
+        row's sum, shape (n_rows, 1).
+    """
+    xp = array_api_compat.array_namespace(values)
+    with np.errstate(over="ignore"):
+        totals = xp.sum(values, axis=1, keepdims=True)
+    overflow = ~xp.isfinite(totals)
+    if not bool(xp.any(overflow)):
+        return values, totals
+    peak = xp.max(values, axis=1, keepdims=True)
+    values = values / xp.where(overflow, peak, 1.0)
+    return values, xp.sum(values, axis=1, keepdims=True)
