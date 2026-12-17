@@ -8,6 +8,7 @@ import copy
 import itertools
 import math
 import pickle
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -20,6 +21,7 @@ from sklearn import preprocessing
 import standins
 
 import lazy
+from lazy import _calibration
 from lazy import calibration
 from lazy import interp
 from lazy import metrics
@@ -952,3 +954,22 @@ def test_failed_initial_calibration_leaves_calibration_attributes_none():
     assert clf.provenance_ == initial_provenance
     assert clf.provenance_["calibration"]["fitted"] is False
     assert clf.provenance_["calibration"]["adapted"] is False
+
+
+def test_check_probabilities_and_reweight_normalize_overflowing_rows():
+    overflow = np.array([[1e308, 1e308], [5e307, 1.5e308]], dtype=np.float64)
+    ordinary = np.array([[1.0, 3.0], [0.2, 0.8]], dtype=np.float64)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        checked = _calibration.check_probabilities(overflow)
+        reweighted = calibration.reweight_prior([[1e308, 1e308]], [1.0, 1.0])
+        ordinary_checked = _calibration.check_probabilities(ordinary)
+    runtime_warnings = [
+        w for w in caught if issubclass(w.category, RuntimeWarning)
+    ]
+    assert not runtime_warnings
+    np.testing.assert_array_equal(checked, [[0.5, 0.5], [0.25, 0.75]])
+    np.testing.assert_array_equal(reweighted, [[0.5, 0.5]])
+    np.testing.assert_array_equal(
+        ordinary_checked, ordinary / ordinary.sum(axis=1, keepdims=True)
+    )

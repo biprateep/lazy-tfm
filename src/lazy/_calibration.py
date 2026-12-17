@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from lazy import _arrays
 from lazy import _typing
 
 __all__ = [
@@ -190,12 +191,10 @@ def check_probabilities(probabilities: npt.ArrayLike) -> _typing.FloatArray:
             "probabilities must be a non-empty 2-D array of shape (n, K), "
             f"got {probs.shape}"
         )
-    if not np.isfinite(probs).all() or (probs < 0.0).any():
-        raise ValueError("probabilities must be finite and non-negative")
-    totals = probs.sum(axis=1, keepdims=True)
-    if (totals <= 0.0).any():
-        raise ValueError("every row of probabilities must have positive sum")
-    return np.asarray(probs / totals, dtype=np.float64)
+    return _arrays.normalize_probability_rows(
+        probs,
+        zero_total_message="every row of probabilities must have positive sum",
+    )
 
 
 def mapping_prior(
