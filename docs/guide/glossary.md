@@ -107,9 +107,10 @@ PIT
   See {doc}`distributions`.
 
 point estimate
-  One value per row that `predict` reduces a density to: the `mode`,
-  `peak_mean`, `mean` or `median`. Left out, `method=` is the `mode`, with a
-  `FutureWarning`; from 0.8.0 it is the `median`. See {doc}`distributions`.
+  One value per row that `predict` reduces a forecast to: the `median` (the
+  regression default), `mean`, `mode` or `peak_mean`. Without a `y_grid`, the
+  first three come directly from the native distribution. See
+  {doc}`distributions`.
 
 pool
   A {class}`~lazy.models.ensemble.LazyEnsembleModel`: several models fitted

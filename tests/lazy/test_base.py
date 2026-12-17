@@ -16,9 +16,13 @@ from sklearn import base as sklearn_base
 from sklearn import ensemble
 from sklearn import exceptions
 from sklearn import inspection
+from sklearn import model_selection
+from sklearn import preprocessing
 import standins
 
 import lazy
+from lazy import distributions
+from lazy.models import registry
 
 GaussianDummy = standins.GaussianDummy
 
@@ -103,8 +107,6 @@ def test_score_is_negated_cde_loss_so_higher_is_better(data):
     assert sharp > blunt
 
 
-# scikit-learn calls predict(X), which cannot pass method.
-@pytest.mark.filterwarnings("ignore:method was not passed:FutureWarning")
 def test_regressor_meta_estimators_accept_a_model(data):
     X, y = data
     stack = ensemble.StackingRegressor([("dummy", GaussianDummy())], cv=2)
@@ -290,9 +292,15 @@ def test_quantiles_agree_with_the_grid_median(data):
     X, y = data
     est = GaussianDummy().fit(X, y)
     median = est.predict_quantiles(X, [0.5])[:, 0]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        omitted = est.predict(X)
+    np.testing.assert_array_equal(omitted, est.predict(X, method="median"))
+    np.testing.assert_array_equal(omitted, est.predict_distribution(X).median())
+    np.testing.assert_array_equal(median, omitted)
     np.testing.assert_allclose(
         median,
-        est.predict(X, method="median"),
+        est.predict(X, method="median", y_grid=est.grid_),
         atol=_default_grid(y).widths[0],
     )
     low, mid, high = est.predict_quantiles(X).T
@@ -532,12 +540,16 @@ def test_blocked_scoring_matches_the_whole_array_on_a_trapezoid_grid(
     grid = _default_grid(y)
     monkeypatch.setattr(lazy.base, "_BLOCK_BYTES", 10 * 8 * grid.n_bins)
     np.testing.assert_array_equal(
-        est.predict(X, method="median"),
+        est.predict(X),
+        est.predict_distribution(X).median(),
+    )
+    np.testing.assert_array_equal(
+        est.predict(X, method="median", y_grid=grid),
         lazy.metrics.grid_point_estimates(grid, pdfs)["median"],
     )
     assert est.score(X, y) == -lazy.metrics.cde_loss(y, grid, pdfs)
     pd.testing.assert_frame_equal(
-        est.evaluate(X, y, method="mode"),
+        est.evaluate(X, y, method="mode", y_grid=grid),
         lazy.metrics.summarize(y, grid, pdfs, label=est.name_, point="mode"),
     )
 
@@ -577,21 +589,23 @@ def test_every_warning_class_lazy_exports_is_a_lazy_warning():
     ],
     ids=["predict", "evaluate"],
 )
-def test_a_point_estimate_left_out_warns_once_and_stays_the_mode(data, call):
+def test_omitted_point_estimate_uses_median_without_warning(data, call):
     X, y = data
     model = GaussianDummy().fit(X, y)
-    with pytest.warns(FutureWarning, match="lazy 0.8.0") as record:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
         result = call(model, X, y)
-    assert len(record) == 1
-    assert "method was not passed" in str(record[0].message)
-    assert "'mode' to 'median'" in str(record[0].message)
-    assert "method='mode' to keep" in str(record[0].message)
-    assert record[0].filename == __file__
-    expected = model.predict(X, method="mode")
+    expected = model.predict(X, method="median")
     if hasattr(result, "columns"):
-        assert result["point_estimate"].iloc[0] == "mode"
+        assert result["point_estimate"].iloc[0] == "median"
     else:
         np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(
+        expected, model.predict_distribution(X).median()
+    )
+    assert (
+        model.evaluate(X, y, method="mode")["point_estimate"].iloc[0] == "mode"
+    )
 
 
 @pytest.mark.parametrize("method", lazy.base.POINT_ESTIMATORS)
@@ -603,3 +617,219 @@ def test_a_point_estimate_passed_does_not_warn(data, method):
         model.predict(X, method=method)
         model.evaluate(X, y, method=method)
         lazy.metrics.density_scorer("crps")(model, X, y)
+
+
+class _AtomMixtureDummy(lazy.base.BaseDensityRegressor):
+    """Forecasts fixed atom-plus-continuous mixtures, native without a grid."""
+
+    _BINS = np.array([0.0, 0.0, 1.0, 2.0, 2.0, 4.0])
+
+    def __init__(self, y_grid=None):
+        self.y_grid = y_grid
+
+    def _fit(self, X, y):
+        self.n_rows_ = len(y)
+        self.y_range_ = (0.0, 4.0)
+
+    def _predict_pdf(self, X, grid):
+        return self._predict_distribution(X).on_grid(grid)
+
+    def _predict_distribution(self, X):
+        atom_weights = np.array(
+            [
+                [0.5, 0.5, 0.0, 0.0, 0.0],
+                [0.2, 0.2, 0.3, 0.2, 0.1],
+            ],
+            dtype=np.float64,
+        )
+        rows = atom_weights[np.arange(len(X)) % 2]
+        left = distributions.HistogramDistribution(self._BINS, rows)
+        cont = distributions.HistogramDistribution(
+            np.array([0.0, 1.0, 4.0]),
+            np.tile([0.8, 0.2], (len(X), 1)),
+        )
+        return distributions.MixtureDistribution(
+            (left, cont), np.array([0.8, 0.2])
+        )
+
+
+class _GridMismatchDummy(lazy.base.BaseDensityRegressor):
+    """Skewed quantile model whose grid median differs from native median."""
+
+    def __init__(self, y_grid=None):
+        self.y_grid = y_grid
+
+    def _fit(self, X, y):
+        self.y_range_ = (float(np.min(y)), float(np.max(y)))
+
+    def _predict_pdf(self, X, grid):
+        return self._predict_distribution(X).on_grid(grid)
+
+    def _predict_distribution(self, X):
+        quants = np.array([0.1, 0.5, 0.9])
+        offsets = np.asarray(X.iloc[:, 0], dtype=np.float64)[:, None]
+        locs = offsets + np.array([[0.0, 0.05, 5.0]])
+        return distributions.QuantileDistribution(quants, locs)
+
+
+class _PureAtomDummy(lazy.base.BaseDensityRegressor):
+    """Exact #723 mixture: 0.5 point mass at 0 plus 0.5 Uniform(0, 1)."""
+
+    def __init__(self, y_grid=None):
+        self.y_grid = y_grid
+
+    def _fit(self, X, y):
+        self.y_range_ = (0.0, 1.0)
+
+    def _predict_pdf(self, X, grid):
+        return self._predict_distribution(X).on_grid(grid)
+
+    def _predict_distribution(self, X):
+        return distributions.HistogramDistribution(
+            np.array([0.0, 0.0, 1.0]),
+            np.tile([0.5, 0.5], (len(X), 1)),
+        )
+
+
+def test_native_summaries_match_predict_distribution_including_atoms(data):
+    X, y = data
+    for est in (
+        GaussianDummy().fit(X, y),
+        standins.HistogramStandIn(n_estimators=2, progress=False).fit(X, y),
+        standins.QuantileStandIn(n_estimators=2, progress=False).fit(X, y),
+        _PureAtomDummy().fit(X, y),
+        _AtomMixtureDummy().fit(X, y),
+    ):
+        dist = est.predict_distribution(X)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            median_default = est.predict(X)
+            median_explicit = est.predict(X, method="median")
+            mean_est = est.predict(X, method="mean")
+            mode_est = est.predict(X, method="mode")
+        np.testing.assert_array_equal(median_default, median_explicit)
+        np.testing.assert_array_equal(median_default, dist.median())
+        np.testing.assert_array_equal(
+            median_default, est.predict_quantiles(X, [0.5])[:, 0]
+        )
+        np.testing.assert_array_equal(mean_est, dist.mean())
+        np.testing.assert_array_equal(mode_est, dist.mode())
+
+    pure = _PureAtomDummy().fit(X, y)
+    np.testing.assert_array_equal(pure.predict(X), 0.0)
+    np.testing.assert_array_equal(pure.predict(X, method="mean"), 0.25)
+
+    coarse = np.linspace(-2.0, 8.0, 5)
+    skewed = _GridMismatchDummy(y_grid=coarse).fit(X, y)
+    native = skewed.predict(X)
+    gridded = skewed.predict(X, y_grid=coarse)
+    np.testing.assert_array_equal(
+        native, skewed.predict_distribution(X).median()
+    )
+    assert not np.allclose(native, gridded)
+
+
+def test_clone_and_cross_val_predict_match_per_fold_median(data, monkeypatch):
+    monkeypatch.setitem(registry.ESTIMATORS, "tabicl", standins.QuantileStandIn)
+    X, y = data
+    cv = model_selection.KFold(n_splits=3, shuffle=True, random_state=2)
+    estimators = (
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+        lazy.LazyModel("tabicl", n_estimators=2, progress=False),
+        lazy.make_pipeline(
+            preprocessing.StandardScaler(),
+            lazy.LazyModel("tabicl", n_estimators=2, progress=False),
+        ),
+    )
+    for template in estimators:
+        expected = np.empty(len(y), dtype=np.float64)
+        for train_idx, test_idx in cv.split(X, y):
+            fold = sklearn_base.clone(template).fit(
+                X.iloc[train_idx], y[train_idx]
+            )
+            expected[test_idx] = fold.predict_distribution(
+                X.iloc[test_idx]
+            ).median()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            got = model_selection.cross_val_predict(template, X, y, cv=cv)
+        np.testing.assert_array_equal(got, expected)
+
+
+def test_scalar_table_and_chunked_predict_without_hidden_cache(
+    data, monkeypatch
+):
+    monkeypatch.setitem(registry.ESTIMATORS, "tabicl", standins.QuantileStandIn)
+    X, y = data
+    wrapped = lazy.LazyModel("tabicl", chunk_size=7, progress=False).fit(X, y)
+    piped = lazy.make_pipeline(
+        preprocessing.StandardScaler(),
+        lazy.LazyModel("tabicl", chunk_size=7, progress=False),
+    ).fit(X, y)
+    scaled = piped[0].transform(X)
+
+    for method in (None, *lazy.POINT_ESTIMATORS):
+        kwargs = {} if method is None else {"method": method}
+        pd.testing.assert_frame_equal(
+            wrapped.evaluate(X, y, **kwargs).drop(columns=["model"]),
+            wrapped.estimator_.evaluate(X, y, **kwargs).drop(columns=["model"]),
+        )
+        pd.testing.assert_frame_equal(
+            piped.evaluate(X, y, **kwargs),
+            piped[-1].evaluate(scaled, y, **kwargs),
+        )
+
+    default_table = wrapped.evaluate(X, y)
+    assert default_table["model"].iloc[0] == wrapped.name_
+    assert default_table["point_estimate"].iloc[0] == "median"
+    assert default_table["bias"].iloc[0] == pytest.approx(
+        float(np.median(wrapped.predict(X) - y))
+    )
+
+    dist = wrapped.predict_distribution(X)
+    expected_native_grid_table = wrapped.estimator_.evaluate(
+        X, y, y_grid=wrapped.native_grid_
+    )
+    pd.testing.assert_frame_equal(
+        wrapped.evaluate(X, y)[["cde_loss", "crps", "nll", "pit_ks"]],
+        expected_native_grid_table[["cde_loss", "crps", "nll", "pit_ks"]],
+    )
+
+    monkeypatch.setattr(
+        standins.QuantileStandIn,
+        "_predict_distribution",
+        standins.refuse_every_row,
+    )
+    monkeypatch.setattr(
+        lazy.LazyModel, "_predict_distribution", standins.refuse_every_row
+    )
+    monkeypatch.setattr(
+        lazy.base, "_BLOCK_BYTES", 7 * 8 * wrapped.native_grid_.n_bins
+    )
+
+    calls = 0
+    original = standins.QuantileStandIn._distribution_chunks
+
+    def counting(self, features, size=None):
+        nonlocal calls
+        calls += 1
+        yield from original(self, features, size)
+
+    monkeypatch.setattr(
+        standins.QuantileStandIn, "_distribution_chunks", counting
+    )
+    np.testing.assert_array_equal(wrapped.predict(X), dist.median())
+    np.testing.assert_array_equal(
+        wrapped.predict(X, method="mean"), dist.mean()
+    )
+    np.testing.assert_array_equal(
+        wrapped.predict(X, method="mode"), dist.mode()
+    )
+    assert calls == 3
+
+    chunked_table = wrapped.evaluate(X, y)
+    assert calls == 4
+    pd.testing.assert_frame_equal(chunked_table, default_table)
+    # Repeated call on the same X re-runs chunked inference (no hidden cache).
+    np.testing.assert_array_equal(wrapped.predict(X), dist.median())
+    assert calls == 5

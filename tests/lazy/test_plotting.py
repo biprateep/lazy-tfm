@@ -178,18 +178,25 @@ def test_bin_edges_stand_in_for_the_grid(native):
     )
 
 
-def test_a_point_estimate_left_out_of_the_panel_warns_once(predictions):
+def test_a_point_estimate_left_out_of_the_panel_uses_median_without_warning(
+    predictions,
+):
     y_true, pdfs, _ = predictions
     centers = lazy.datasets.DC1_GRID.centers
-    with pytest.warns(FutureWarning, match="lazy 0.8.0") as record:
-        plotting.diagnostic_panel(y_true, centers, pdfs)
-    # Older matplotlib releases add warnings of their own.
-    ours = [w for w in record if "point was not passed" in str(w.message)]
-    assert len(ours) == 1
-    assert ours[0].filename == __file__
     with warnings.catch_warnings():
         warnings.simplefilter("error", FutureWarning)
-        plotting.diagnostic_panel(y_true, centers, pdfs, point="mode")
+        default_fig = plotting.diagnostic_panel(y_true, centers, pdfs)
+        median_fig = plotting.diagnostic_panel(
+            y_true, centers, pdfs, point="median"
+        )
+        mode_fig = plotting.diagnostic_panel(
+            y_true, centers, pdfs, point="mode"
+        )
+    np.testing.assert_array_equal(
+        default_fig.axes[0].collections[0].get_offsets(),
+        median_fig.axes[0].collections[0].get_offsets(),
+    )
+    assert len(mode_fig.axes) == 4
 
 
 def test_bin_edges_score_the_callers_centres_without_a_warning():

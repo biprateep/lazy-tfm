@@ -81,8 +81,6 @@ class _Default(str):
     """
 
 
-POINT_DEFAULT = _Default("mode")
-"""The default of the point-estimate argument, until it becomes the median."""
 # Any: the Normalization Literal does not accept a str subclass.
 NORMALIZATION_DEFAULT: Any = _Default("trapezoid")
 """The default of ``Grid.normalization``, until it becomes the histogram."""

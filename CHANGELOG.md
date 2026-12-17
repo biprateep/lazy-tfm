@@ -9,6 +9,14 @@ change the API.
 
 ### Changed
 
+- Regression `predict`, `evaluate`, `metrics.evaluate_grid_pdfs`,
+  `metrics.summarize`, `metrics.summarize_scores`, and
+  `plotting.diagnostic_panel` now default to `"median"` rather than `"mode"`,
+  with no `FutureWarning`. When `y_grid=None`, regressor `predict` (for
+  `"median"`, `"mean"`, and `"mode"`) and `evaluate` derive point estimates
+  directly from each row's native forecast (`predict_distribution`) instead of
+  tabulating onto a grid first; explicit `method="mode"`, `point="mode"`, and
+  explicit `y_grid` remain supported ([#733](https://github.com/biprateep/lazy-tfm/issues/733)).
 - A `Network` with a cache now raises `TypeError` for a module with a
   submodule class defined in a function, or a `forward` set on an instance,
   since its key could not tell it from another module. Pass `cache=False` to

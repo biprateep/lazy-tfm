@@ -15,7 +15,7 @@ switching between them is a string change rather than an import change::
 
     model.fit(X_train, y_train)
     pdfs = model.predict_proba(X_test, y_grid)
-    y_pred = model.predict(X_test, method="mode")
+    y_pred = model.predict(X_test, method="median")
 
 The concrete classes (:class:`lazy.models.tabfm.TabFMHistogram`,
 :class:`lazy.models.tabicl.TabICLQuantile`,
@@ -241,6 +241,12 @@ class LazyModel(base.BaseDensityRegressor):
     ) -> Iterator[tuple[slice, _typing.FloatArray]]:
         """The backend's densities a block at a time, under its one bar."""
         return self.estimator_._density_blocks(X, grid)  # noqa: SLF001 - delegate.
+
+    def _native_density_blocks(
+        self, X: pd.DataFrame, grid: grid_lib.Grid
+    ) -> Iterator[tuple[slice, _typing.FloatArray, distributions.Distribution]]:
+        """The backend's densities paired with native distributions."""
+        return self.estimator_._native_density_blocks(X, grid)  # noqa: SLF001 - delegate.
 
     def _predict_distribution(
         self, X: pd.DataFrame

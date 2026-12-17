@@ -2345,6 +2345,21 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     ) -> _typing.FloatArray:
         return self._tabulate(self._distribution_chunks(X), grid)
 
+    def _native_density_blocks(
+        self, X: pd.DataFrame, grid: grid_lib.Grid
+    ) -> Iterator[tuple[slice, _typing.FloatArray, distributions.Distribution]]:
+        """Densities on ``grid`` paired with chunked distributions."""
+        size = self._block_size(grid)
+        chunk = (
+            (int(self.chunk_size) or size) if self.chunks_queries else len(X)
+        )
+        yield from self._yield_native_blocks(
+            self._distribution_chunks(X, chunk),
+            grid,
+            size,
+            lambda part: self._tabulate((part,), grid),
+        )
+
     def _pdf_blocks(
         self, X: pd.DataFrame, grid: grid_lib.Grid, size: int
     ) -> Iterator[tuple[slice, _typing.FloatArray]]:
