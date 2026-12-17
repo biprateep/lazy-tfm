@@ -954,6 +954,22 @@ change the API.
   the gap with the column's mean no longer overflows. The forward values are
   unchanged, equal to upstream's in float32
   ([#648](https://github.com/biprateep/lazy-tfm/issues/648)).
+- `LazyPipeline.fit` now resolves the final model's task once, and passes the
+  converted target to every earlier step of a pipeline that ends in a
+  density model, with or without a `Tabularizer`. A regression target
+  reaches them as a `float64` array (including numeric-text targets under
+  `task="regression"` or `task="auto"`, and boolean targets on models
+  without a class head, whose `FutureWarning` is kept), so a
+  `pandas.Series` loses its index and name; integer labels under
+  `task="classification"` reach them as a `pandas.Categorical`, which keeps
+  the original labels and `ordered=True` on an ordered categorical, across
+  fixed and adaptive `Tabularizer` pipelines
+  ([#724](https://github.com/biprateep/lazy-tfm/issues/724)). Under
+  regression with numeric-text targets, `Tabularizer` feature selection and
+  downstream predictions now match numeric float targets rather than
+  treating strings as distinct nominal classes. scikit-learn transformers
+  give the outputs they gave, whereas a custom transformer that reads
+  `y.index`, `y.name` or the integer labels now sees the converted target.
 - `lazy.metrics.summarize_scores` now validates that `y_true` is a non-empty 1D
   array and that `y_pred`, `cde_terms`, `pit`, and optional `crps_terms` and
   `nll_terms` all share `y_true`'s `(n,)` shape before aggregating, raising a
