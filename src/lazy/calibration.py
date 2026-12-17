@@ -870,12 +870,24 @@ class CalibratedClassifier(
     calibrates its probabilities on labeled holdout rows without refitting
     (:meth:`calibrate`), optionally estimates target class priors on
     unlabeled deployment features (:meth:`adapt`), and overrides
-    :meth:`predict_set` with finite-sample split-conformal sets.
+    :meth:`predict_set` with split-conformal prediction sets.
+
+    When both probability recalibration (``method``) and conformal scoring
+    (``conformal``) are enabled, :meth:`calibrate` requires separate labeled
+    splits ``(X, y)`` for fitting the recalibrator and
+    ``(X_conformal, y_conformal)`` for evaluating conformal nonconformity
+    scores so the recalibrator does not overfit the conformal quantiles.
+    After :meth:`adapt`, :meth:`predict_set` computes weighted split-conformal
+    sets using the EM-estimated importance weights under pure label shift
+    ``P_target(X | Y) = P_source(X | Y)`` rather than exact unweighted
+    exchangeability.
 
     Typical usage example::
 
         model = CalibratedClassifier(classifier).fit(X_train, y_train)
-        model.calibrate(X_cal, y_cal).adapt(X_target)
+        model.calibrate(
+            X_scale, y_scale, X_conformal=X_conf, y_conformal=y_conf
+        ).adapt(X_target)
         sets = model.predict_set(X_test, coverage=0.95)
 
     Args:
@@ -906,10 +918,15 @@ class CalibratedClassifier(
         estimator_: The fitted wrapped classifier.
         calibrator_: The fitted :class:`TemperatureScaling` or
             :class:`VectorScaling` transform, or ``None``.
-        cal_source_prior_: Mean calibrated probability on the calibration
-            set, shape ``(n_classes_,)``, or ``None``.
-        conformal_scores_: Calibration nonconformity scores, shape
-            ``(n_cal,)``, or ``None``.
+        cal_source_prior_: Mean calibrated probability on the scaling holdout
+            ``X``, shape ``(n_classes_,)``, or ``None``.
+        class_prior_weights_: Per-class Bayes weights applied at prediction
+            time, shape ``(n_classes_,)``, or ``None``.
+        conformal_scores_: Nonconformity scores on the conformal holdout,
+            shape ``(n_conformal,)``, or ``None``.
+        conformal_weights_: Target importance weights used for weighted
+            split-conformal thresholds after :meth:`adapt`, shape
+            ``(n_classes_,)``, or ``None``.
         label_shift_: Result of the most recent :meth:`adapt` call, or
             ``None``.
     """
@@ -1281,26 +1298,52 @@ class CalibratedClassifier(
     ) -> CalibratedClassifier:
         """Fits probability recalibration and conformal scores on heldout rows.
 
+        Requires a separate conformal holdout ``(X_conformal, y_conformal)``
+        whenever both ``method`` and ``conformal`` are enabled, so the
+        fitted recalibrator is evaluated out-of-sample when scoring conformal
+        quantiles. Two-argument ``calibrate(X, y)`` is permitted when
+        ``method is None`` (fixed unlearned scores) or ``conformal is None``
+        (probability scaling only). Updates all calibration attributes
+        atomically and leaves prior state unchanged if any check fails.
+
         Args:
-            X: Labeled holdout features, shape ``(n_cal, n_features)``.
-            y: True holdout labels, shape ``(n_cal,)``.
-            X_conformal: Optional separate features for conformal quantiles.
-            y_conformal: Optional separate labels for conformal quantiles.
+            X: Labeled scaling holdout features, shape
+                ``(n_scale, n_features)``.
+            y: True labels for ``X``, shape ``(n_scale,)``.
+            X_conformal: Separate labeled features for split-conformal
+                quantiles, shape ``(n_conformal, n_features)``, or ``None``.
+                Required when both ``method`` and ``conformal`` are set.
+            y_conformal: Separate true labels for ``X_conformal``, shape
+                ``(n_conformal,)``, or ``None``. Required when both
+                ``method`` and ``conformal`` are set.
 
         Returns:
-            ``self`` after recording ``calibrator_``, ``cal_source_prior_``,
-            and ``conformal_scores_``.
+            ``self`` after atomically recording ``calibrator_``,
+            ``cal_source_prior_``, ``class_prior_weights_``, and conformal
+            attributes.
 
         Raises:
             sklearn.exceptions.NotFittedError: If ``self`` is not fitted.
-            ValueError: If only one of ``X_conformal``/``y_conformal`` is
-                passed, or inputs/options are invalid.
+            ValueError: If ``X_conformal`` and ``y_conformal`` are omitted
+                while both ``method`` and ``conformal`` are enabled, if only
+                one of ``X_conformal``/``y_conformal`` is passed, or if inputs
+                or options are invalid.
         """
         validation.check_is_fitted(self)
         self._validate_params()
         if (X_conformal is None) != (y_conformal is None):
             raise ValueError(
                 "pass both X_conformal and y_conformal, or neither"
+            )
+        if (
+            self.method is not None
+            and self.conformal is not None
+            and X_conformal is None
+        ):
+            raise ValueError(
+                "X_conformal and y_conformal are required when both method "
+                "and conformal are set; pass an independent conformal holdout "
+                "or set method=None or conformal=None"
             )
         frame = self._check_features(X)
         raw = self._raw_proba(frame)
@@ -1319,7 +1362,6 @@ class CalibratedClassifier(
             )
         else:
             calibrator = vector_scale(raw, y, self.classes_, l2=self.l2)
-        self.calibrator_ = calibrator
 
         cal_proba = (
             raw
@@ -1328,11 +1370,9 @@ class CalibratedClassifier(
         )
         cal_source = np.mean(cal_proba, axis=0)
         cal_source = np.asarray(cal_source / cal_source.sum(), dtype=np.float64)
-        self.cal_source_prior_ = cal_source
-        self.label_shift_ = None
-        self.conformal_weights_ = None
+        class_prior_weights: _typing.FloatArray | None
         if _calibration.is_context_prior(self.class_prior):
-            self.class_prior_weights_ = None
+            class_prior_weights = None
         else:
             if calibrator is None and hasattr(self, "context_prior_"):
                 denom_prior = self.context_prior_
@@ -1341,18 +1381,22 @@ class CalibratedClassifier(
                 denom_prior = np.asarray(
                     floored / floored.sum(), dtype=np.float64
                 )
-            self.class_prior_weights_ = _calibration.prior_weights(
+            class_prior_weights = _calibration.prior_weights(
                 denom_prior, self.class_prior, self.classes_
             )
 
-        if self.conformal is None:
-            self.conformal_scores_ = None
-            self.conformal_proba_ = None
-            self.conformal_codes_ = None
-        else:
+        new_conformal_scores: _typing.FloatArray | None = None
+        new_conformal_proba: _typing.FloatArray | None = None
+        new_conformal_codes: _typing.IntArray | None = None
+        if self.conformal is not None:
             if X_conformal is not None:
                 conf_frame = self._check_features(X_conformal)
-                conf_cal_proba = self._calibrated_proba(conf_frame)
+                conf_raw = self._raw_proba(conf_frame)
+                conf_cal_proba = (
+                    conf_raw
+                    if calibrator is None or self.n_classes_ == 1
+                    else calibrator.transform(conf_raw)
+                )
                 conf_y = y_conformal
             else:
                 conf_cal_proba = cal_proba
@@ -1360,21 +1404,31 @@ class CalibratedClassifier(
             conf_codes, _ = metrics._class_rows(  # noqa: SLF001 - package-internal validator.
                 conf_y, conf_cal_proba, self.classes_, unseen="raise"
             )
-            self.conformal_proba_ = conf_cal_proba
-            self.conformal_codes_ = conf_codes
-            weights = getattr(self, "class_prior_weights_", None)
             conf_probs = (
                 conf_cal_proba
-                if (weights is None or self.n_classes_ <= 1)
-                else _calibration.reweight_prior(conf_cal_proba, weights)
+                if (class_prior_weights is None or self.n_classes_ <= 1)
+                else _calibration.reweight_prior(
+                    conf_cal_proba, class_prior_weights
+                )
             )
-            self.conformal_scores_ = conformal_scores(
+            new_conformal_scores = conformal_scores(
                 conf_probs,
                 conf_codes,
                 method=self.conformal,
                 randomized=self.randomized,
                 random_state=self._rng_for(0),
             )
+            new_conformal_proba = conf_cal_proba
+            new_conformal_codes = conf_codes
+
+        self.calibrator_ = calibrator
+        self.cal_source_prior_ = cal_source
+        self.label_shift_ = None
+        self.conformal_weights_ = None
+        self.class_prior_weights_ = class_prior_weights
+        self.conformal_proba_ = new_conformal_proba
+        self.conformal_codes_ = new_conformal_codes
+        self.conformal_scores_ = new_conformal_scores
         self._refresh_provenance()
         return self
 
@@ -1392,6 +1446,13 @@ class CalibratedClassifier(
         Stores fixed per-class Bayes weights in ``class_prior_weights_``
         and the estimation summary in ``label_shift_`` so all subsequent
         predictions are applied row by row and stay invariant to chunking.
+        When conformal scores were stored by :meth:`calibrate`, also
+        updates ``conformal_weights_`` and recomputes ``conformal_scores_``
+        for weighted split-conformal prediction sets in :meth:`predict_set`,
+        which assumes pure label shift
+        ``P_target(X | Y) = P_source(X | Y)`` with EM-estimated importance
+        weights rather than exact unweighted exchangeability. Updates state
+        atomically and leaves prior attributes unchanged if any check fails.
 
         Args:
             X: Unlabeled target query features, shape
@@ -1405,8 +1466,8 @@ class CalibratedClassifier(
             tol: Convergence tolerance on the L-infinity step size.
 
         Returns:
-            ``self`` after storing ``label_shift_`` and updating
-            ``class_prior_weights_``.
+            ``self`` after atomically storing ``label_shift_`` and updating
+            ``class_prior_weights_`` and conformal weights/scores.
 
         Raises:
             sklearn.exceptions.NotFittedError: If ``self`` is not fitted.
@@ -1444,28 +1505,36 @@ class CalibratedClassifier(
             max_iter=max_iter,
             tol=tol,
         )
-        self.label_shift_ = result
-        self.class_prior_weights_ = result.weights
         conf_proba = getattr(self, "conformal_proba_", None)
         conf_codes = getattr(self, "conformal_codes_", None)
+        new_conf_weights: _typing.FloatArray | None = getattr(
+            self, "conformal_weights_", None
+        )
+        new_conf_scores: _typing.FloatArray | None = getattr(
+            self, "conformal_scores_", None
+        )
         if (
             self.conformal is not None
             and conf_proba is not None
             and conf_codes is not None
         ):
-            self.conformal_weights_ = result.weights
+            new_conf_weights = result.weights
             adapted_conf = (
                 conf_proba
                 if self.n_classes_ <= 1
                 else _calibration.reweight_prior(conf_proba, result.weights)
             )
-            self.conformal_scores_ = conformal_scores(
+            new_conf_scores = conformal_scores(
                 adapted_conf,
                 conf_codes,
                 method=self.conformal,
                 randomized=self.randomized,
                 random_state=self._rng_for(0),
             )
+        self.label_shift_ = result
+        self.class_prior_weights_ = result.weights
+        self.conformal_weights_ = new_conf_weights
+        self.conformal_scores_ = new_conf_scores
         self._refresh_provenance()
         return self
 

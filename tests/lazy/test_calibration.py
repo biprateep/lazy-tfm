@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import copy
+import itertools
 import math
 import pickle
 
@@ -11,6 +13,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from sklearn import base as sklearn_base
+from sklearn import dummy
 from sklearn import linear_model
 from sklearn import naive_bayes
 from sklearn import preprocessing
@@ -334,6 +337,7 @@ def test_calibrated_classifier_workflow_chunk_invariance_and_ordinal():
     target_prior = np.array([0.15, 0.35, 0.50])
     X_tr, y_tr = _make_gaussian_classes(1, 240, source_prior)
     X_cal, y_cal = _make_gaussian_classes(2, 180, source_prior)
+    X_conf, y_conf = _make_gaussian_classes(6, 180, source_prior)
     X_tgt, y_tgt = _make_gaussian_classes(3, 300, target_prior)
     X_te, y_te = _make_gaussian_classes(4, 90, target_prior)
 
@@ -353,7 +357,7 @@ def test_calibrated_classifier_workflow_chunk_invariance_and_ordinal():
         cal.predict_distribution(X_te).credible_set(0.85),
     )
 
-    cal.calibrate(X_cal, y_cal)
+    cal.calibrate(X_cal, y_cal, X_conformal=X_conf, y_conformal=y_conf)
     assert cal.calibrator_ is not None
     assert cal.conformal_scores_ is not None
     assert cal.calibrator_.nll_after <= cal.calibrator_.nll_before + 1e-12
@@ -410,7 +414,12 @@ def test_calibrated_classifier_workflow_chunk_invariance_and_ordinal():
     ).fit(X_ord, y_ord_tr)
     assert list(sk_cal.classes_) == ["lo", "mid", "hi"]
     assert sk_cal.ordered_ is True
-    sk_cal.calibrate(X_ord, y_ord_tr)
+    sk_cal.calibrate(
+        X_ord.iloc[:90],
+        y_ord_tr.iloc[:90],
+        X_conformal=X_ord.iloc[90:],
+        y_conformal=y_ord_tr.iloc[90:],
+    )
     probs_ord = sk_cal.predict_proba(X_ord.iloc[:12])
     expected_aligned = sk_cal.calibrator_.transform(
         sk_cal.estimator_.predict_proba(X_ord.iloc[:12])[
@@ -568,7 +577,12 @@ def test_calibration_edge_cases_and_weighted_conformal_under_label_shift(
     nb_cal = (
         lazy.CalibratedClassifier(naive_bayes.GaussianNB())
         .fit(X_tr, y_tr)
-        .calibrate(X_cal, y_cal)
+        .calibrate(
+            X_cal.iloc[:90],
+            y_cal[:90],
+            X_conformal=X_cal.iloc[90:],
+            y_conformal=y_cal[90:],
+        )
     )
     assert nb_cal.predict_proba(X_te).shape == (len(X_te), 3)
 
@@ -578,7 +592,12 @@ def test_calibration_edge_cases_and_weighted_conformal_under_label_shift(
     wrapped_nb = calibration.CalibratedClassifier.from_fitted(
         sk_fitted, method="bcts"
     )
-    wrapped_nb.set_params(class_prior="uniform").calibrate(X_cal, y_cal)
+    wrapped_nb.set_params(class_prior="uniform").calibrate(
+        X_cal.iloc[:90],
+        y_cal[:90],
+        X_conformal=X_cal.iloc[90:],
+        y_conformal=y_cal[90:],
+    )
     assert wrapped_nb.predict_proba(X_te).shape == (len(X_te), 3)
 
     # Shifted calibration holdout uses cal_source_prior_ for class_prior.
@@ -592,7 +611,12 @@ def test_calibration_edge_cases_and_weighted_conformal_under_label_shift(
             class_prior="uniform",
         )
         .fit(X_tr, y_tr)
-        .calibrate(X_shifted_cal, y_shifted_cal)
+        .calibrate(
+            X_shifted_cal.iloc[:90],
+            y_shifted_cal[:90],
+            X_conformal=X_shifted_cal.iloc[90:],
+            y_conformal=y_shifted_cal[90:],
+        )
     )
     floored = np.maximum(cal_sh.cal_source_prior_, metrics.NLL_DENSITY_FLOOR)
     floored /= floored.sum()
@@ -636,6 +660,8 @@ def test_calibration_edge_cases_and_weighted_conformal_under_label_shift(
     src_prior = np.array([0.70, 0.20, 0.10])
     tgt_prior = np.array([0.10, 0.25, 0.65])
     X_cal_ls, y_cal_ls = _make_gaussian_classes(41, 400, src_prior)
+    # Under ESS ~ 0.23, >=1000 conformal rows keeps n_eff > 230.
+    X_conf_ls, y_conf_ls = _make_gaussian_classes(44, 1000, src_prior)
     X_tgt_ls, _ = _make_gaussian_classes(42, 600, tgt_prior)
     X_te_ls, y_te_ls = _make_gaussian_classes(43, 400, tgt_prior)
     ls_clf = lazy.CalibratedClassifier(
@@ -644,7 +670,12 @@ def test_calibration_edge_cases_and_weighted_conformal_under_label_shift(
         conformal="aps",
         random_state=17,
     ).fit(X_tr, y_tr)
-    ls_clf.calibrate(X_cal_ls, y_cal_ls)
+    ls_clf.calibrate(
+        X_cal_ls,
+        y_cal_ls,
+        X_conformal=X_conf_ls,
+        y_conformal=y_conf_ls,
+    )
     old_scores = ls_clf.conformal_scores_.copy()
     ls_clf.adapt(X_tgt_ls)
     assert ls_clf.conformal_weights_ is not None
@@ -653,3 +684,290 @@ def test_calibration_edge_cases_and_weighted_conformal_under_label_shift(
     te_codes = np.array([list(ls_clf.classes_).index(v) for v in y_te_ls])
     empirical = float(np.mean(shifted_sets[np.arange(len(y_te_ls)), te_codes]))
     assert empirical >= 0.85
+
+
+def _assert_calibration_state_equal(model, snapshot):
+    """Asserts every calibration output and attribute matches ``snapshot``."""
+    np.testing.assert_array_equal(
+        model.predict_proba(snapshot["X"]), snapshot["probs"]
+    )
+    np.testing.assert_array_equal(
+        model.predict_set(snapshot["X"], coverage=0.9), snapshot["sets"]
+    )
+    assert model.calibrator_ == snapshot["calibrator"]
+    np.testing.assert_array_equal(
+        model.cal_source_prior_, snapshot["cal_source_prior"]
+    )
+    if snapshot["class_prior_weights"] is None:
+        assert model.class_prior_weights_ is None
+    else:
+        np.testing.assert_array_equal(
+            model.class_prior_weights_, snapshot["class_prior_weights"]
+        )
+    np.testing.assert_array_equal(
+        model.conformal_scores_, snapshot["conformal_scores"]
+    )
+    np.testing.assert_array_equal(
+        model.conformal_proba_, snapshot["conformal_proba"]
+    )
+    np.testing.assert_array_equal(
+        model.conformal_codes_, snapshot["conformal_codes"]
+    )
+    if snapshot["conformal_weights"] is None:
+        assert model.conformal_weights_ is None
+    else:
+        np.testing.assert_array_equal(
+            model.conformal_weights_, snapshot["conformal_weights"]
+        )
+    assert model.label_shift_ == snapshot["label_shift"]
+    assert model.provenance_ == snapshot["provenance"]
+
+
+def _snapshot_calibration_state(model, X):
+    """Captures exact bit-level calibration outputs and attributes."""
+    return {
+        "X": X,
+        "probs": model.predict_proba(X).copy(),
+        "sets": model.predict_set(X, coverage=0.9).copy(),
+        "calibrator": model.calibrator_,
+        "cal_source_prior": model.cal_source_prior_.copy(),
+        "class_prior_weights": (
+            None
+            if model.class_prior_weights_ is None
+            else model.class_prior_weights_.copy()
+        ),
+        "conformal_scores": model.conformal_scores_.copy(),
+        "conformal_proba": model.conformal_proba_.copy(),
+        "conformal_codes": model.conformal_codes_.copy(),
+        "conformal_weights": (
+            None
+            if model.conformal_weights_ is None
+            else model.conformal_weights_.copy()
+        ),
+        "label_shift": model.label_shift_,
+        "provenance": copy.deepcopy(model.provenance_),
+    }
+
+
+def test_calibrate_requires_conformal_split_when_both_enabled():
+    X_tr = pd.DataFrame(np.zeros((6, 2)), columns=["f0", "f1"])
+    y_tr = np.array([0, 0, 1, 1, 2, 2])
+    X_one = pd.DataFrame(np.zeros((1, 2)), columns=["f0", "f1"])
+    y_one = np.array([0])
+
+    for method, conformal in (
+        ("bcts", "lac"),
+        ("bcts", "aps"),
+        ("temperature", "lac"),
+        ("vector", "aps"),
+    ):
+        clf = lazy.CalibratedClassifier(
+            dummy.DummyClassifier(strategy="uniform"),
+            method=method,
+            conformal=conformal,
+            random_state=0,
+        ).fit(X_tr, y_tr)
+        with pytest.raises(
+            ValueError,
+            match="X_conformal.*y_conformal.*method=None.*conformal=None",
+        ):
+            clf.calibrate(X_one, y_one)
+        assert clf.calibrator_ is None
+        assert clf.conformal_scores_ is None
+
+    clf = lazy.CalibratedClassifier(
+        dummy.DummyClassifier(strategy="uniform"),
+        method="bcts",
+        conformal="lac",
+    ).fit(X_tr, y_tr)
+    with pytest.raises(ValueError, match="X_conformal.*y_conformal"):
+        clf.calibrate(X_one, y_one, X_conformal=X_one)
+    with pytest.raises(ValueError, match="X_conformal.*y_conformal"):
+        clf.calibrate(X_one, y_one, y_conformal=y_one)
+
+
+def test_calibrate_allows_two_arguments_when_scaling_or_conformal_disabled():
+    X_tr, y_tr = _make_gaussian_classes(51, 90, np.array([0.4, 0.3, 0.3]))
+    X_cal, y_cal = _make_gaussian_classes(52, 60, np.array([0.4, 0.3, 0.3]))
+    X_te, _ = _make_gaussian_classes(53, 15, np.array([0.4, 0.3, 0.3]))
+
+    # Fixed unlearned probabilities (method=None): two-arg calibrate allowed.
+    for conformal in ("lac", "aps"):
+        fixed = lazy.CalibratedClassifier(
+            naive_bayes.GaussianNB(),
+            method=None,
+            conformal=conformal,
+            random_state=3,
+        ).fit(X_tr, y_tr)
+        fixed.calibrate(X_cal, y_cal)
+        assert fixed.calibrator_ is None
+        assert fixed.conformal_scores_ is not None
+        assert len(fixed.conformal_scores_) == len(y_cal)
+        assert fixed.predict_set(X_te, coverage=0.8).shape == (len(X_te), 3)
+
+    # Scaling only (conformal=None): two-arg calibrate allowed.
+    for method in ("temperature", "bcts", "vector"):
+        scaled_only = lazy.CalibratedClassifier(
+            naive_bayes.GaussianNB(),
+            method=method,
+            conformal=None,
+        ).fit(X_tr, y_tr)
+        scaled_only.calibrate(X_cal, y_cal)
+        assert scaled_only.calibrator_ is not None
+        assert scaled_only.conformal_scores_ is None
+        np.testing.assert_array_equal(
+            scaled_only.predict_set(X_te, coverage=0.8),
+            scaled_only.predict_distribution(X_te).credible_set(0.8),
+        )
+
+    # Object identity (X_conformal is X, y_conformal is y) is permitted.
+    X_const = pd.DataFrame(np.zeros((1, 2)), columns=["f0", "f1"])
+    y_const = np.array([1])
+    diag_clf = lazy.CalibratedClassifier(
+        dummy.DummyClassifier(strategy="uniform"),
+        method="bcts",
+        conformal="lac",
+    ).fit(
+        pd.DataFrame(np.zeros((6, 2)), columns=["f0", "f1"]),
+        np.array([0, 0, 1, 1, 2, 2]),
+    )
+    diag_clf.calibrate(
+        X_const, y_const, X_conformal=X_const, y_conformal=y_const
+    )
+    assert diag_clf.conformal_scores_.shape == (1,)
+
+
+def test_independent_conformal_split_achieves_coverage_on_three_class_dummy():
+    X_tr = pd.DataFrame(np.zeros((6, 2)), columns=["f0", "f1"])
+    y_tr = np.array([0, 0, 1, 1, 2, 2])
+    X_pool = pd.DataFrame(np.zeros((2, 2)), columns=["f0", "f1"])
+    X_te = pd.DataFrame(np.zeros((1, 2)), columns=["f0", "f1"])
+    scale_idx = np.array([0])
+    conf_idx = np.array([1])
+    assert np.intersect1d(scale_idx, conf_idx).size == 0
+
+    for y_scale in (0, 1, 2):
+        covered_half = 0
+        covered_sixty = 0
+        for y_conf, y_test in itertools.product((0, 1, 2), (0, 1, 2)):
+            clf = lazy.CalibratedClassifier(
+                dummy.DummyClassifier(strategy="uniform"),
+                method="bcts",
+                conformal="lac",
+            ).fit(X_tr, y_tr)
+            clf.calibrate(
+                X_pool.iloc[scale_idx],
+                np.array([y_scale]),
+                X_conformal=X_pool.iloc[conf_idx],
+                y_conformal=np.array([y_conf]),
+            )
+            p_conf = clf.predict_proba(X_pool.iloc[conf_idx])[0, y_conf]
+            expected_score = 1.0 - p_conf
+            np.testing.assert_allclose(
+                clf.conformal_scores_, [expected_score], atol=1e-12
+            )
+
+            # Finite-sample rank: ceil((1 + 1) * 0.5) = 1 -> 1st smallest score.
+            assert math.ceil((len(clf.conformal_scores_) + 1) * 0.5) == 1
+            q_half = calibration.conformal_threshold(
+                clf.conformal_scores_, coverage=0.5
+            )
+            assert q_half == clf.conformal_scores_[0]
+
+            pred_half = clf.predict_set(X_te, coverage=0.5)[0]
+            if y_conf == y_scale:
+                expected_mask = np.array([k == y_scale for k in range(3)])
+            else:
+                expected_mask = np.array([True, True, True])
+            np.testing.assert_array_equal(pred_half, expected_mask)
+            covered_half += int(bool(pred_half[y_test]))
+
+            # Above 0.5: ceil((1 + 1) * 0.6) = 2 > 1 -> inf threshold -> all 3.
+            q_sixty = calibration.conformal_threshold(
+                clf.conformal_scores_, coverage=0.6
+            )
+            assert math.isinf(q_sixty)
+            pred_sixty = clf.predict_set(X_te, coverage=0.6)[0]
+            assert pred_sixty.all()
+            covered_sixty += int(bool(pred_sixty[y_test]))
+
+        assert covered_half == 7
+        assert covered_half / 9.0 >= 0.5
+        assert covered_sixty == 9
+
+
+def test_failed_recalibration_leaves_prior_state_bit_identical():
+    x = np.linspace(-2.0, 2.0, 60)
+    X = x[:, None]
+    y = (x > 0).astype(int)
+
+    clf = lazy.CalibratedClassifier(
+        linear_model.LogisticRegression(),
+        method="temperature",
+        conformal="lac",
+    ).fit(X, y)
+    clf.calibrate(X[::2], y[::2], X_conformal=X[1::2], y_conformal=y[1::2])
+    snap = _snapshot_calibration_state(clf, X)
+
+    with pytest.raises(ValueError, match="outside the classes"):
+        clf.calibrate(X, 1 - y, X_conformal=X, y_conformal=y + 2)
+    _assert_calibration_state_equal(clf, snap)
+
+    # Also protect adapted state (class_prior_weights_, label_shift_, etc.).
+    adapted_clf = lazy.CalibratedClassifier(
+        linear_model.LogisticRegression(),
+        method="temperature",
+        conformal="lac",
+        class_prior="uniform",
+    ).fit(X, y)
+    adapted_clf.calibrate(
+        X[::2], y[::2], X_conformal=X[1::2], y_conformal=y[1::2]
+    ).adapt(X)
+    adapted_snap = _snapshot_calibration_state(adapted_clf, X)
+
+    with pytest.raises(ValueError, match="outside the classes"):
+        adapted_clf.calibrate(X, 1 - y, X_conformal=X, y_conformal=y + 2)
+    _assert_calibration_state_equal(adapted_clf, adapted_snap)
+
+    # Bad conformal feature shape after valid calibration must also be atomic.
+    with pytest.raises(ValueError, match="features"):
+        adapted_clf.calibrate(
+            X,
+            1 - y,
+            X_conformal=np.zeros((len(X), 3)),
+            y_conformal=y,
+        )
+    _assert_calibration_state_equal(adapted_clf, adapted_snap)
+
+    # Failed adapt() must leave prior adapted state untouched.
+    with pytest.raises(ValueError, match="source_prior"):
+        adapted_clf.adapt(X, source_prior=[1.0, 2.0, 3.0])
+    _assert_calibration_state_equal(adapted_clf, adapted_snap)
+
+
+def test_failed_initial_calibration_leaves_calibration_attributes_none():
+    x = np.linspace(-2.0, 2.0, 60)
+    X = x[:, None]
+    y = (x > 0).astype(int)
+
+    clf = lazy.CalibratedClassifier(
+        linear_model.LogisticRegression(),
+        method="temperature",
+        conformal="lac",
+    ).fit(X, y)
+    initial_provenance = copy.deepcopy(clf.provenance_)
+
+    with pytest.raises(ValueError, match="outside the classes"):
+        clf.calibrate(X, 1 - y, X_conformal=X, y_conformal=y + 2)
+
+    assert clf.calibrator_ is None
+    assert clf.cal_source_prior_ is None
+    assert clf.class_prior_weights_ is None
+    assert clf.conformal_scores_ is None
+    assert clf.conformal_proba_ is None
+    assert clf.conformal_codes_ is None
+    assert clf.conformal_weights_ is None
+    assert clf.label_shift_ is None
+    assert clf.provenance_ == initial_provenance
+    assert clf.provenance_["calibration"]["fitted"] is False
+    assert clf.provenance_["calibration"]["adapted"] is False

@@ -179,16 +179,28 @@ and split-conformal prediction sets:
   {meth}`~lazy.calibration.CalibratedClassifier.from_fitted`) wraps a
   classifier (keep `class_prior="context"` on the wrapped estimator so
   recalibration precedes prior reweighting).
-* `calibrate(X_cal, y_cal)` fits temperature scaling (`"temperature"`),
-  bias-corrected temperature scaling (`"bcts"`), or diagonal vector scaling
-  (`"vector"`) by convex cross-entropy, and stores split-conformal scores
-  (`"aps"` or `"lac"`).
+* `calibrate(X_scale, y_scale, X_conformal=X_conf, y_conformal=y_conf)` fits
+  temperature scaling (`"temperature"`), bias-corrected temperature scaling
+  (`"bcts"`), or diagonal vector scaling (`"vector"`) by convex cross-entropy
+  on `(X_scale, y_scale)`, and evaluates split-conformal nonconformity scores
+  (`"aps"` or `"lac"`) on the separate labeled holdout
+  `(X_conformal, y_conformal)`. Keeping those splits separate ensures the
+  fitted recalibrator does not overfit the conformal quantiles. Two-argument
+  `calibrate(X_cal, y_cal)` is allowed only when scaling is off (`method=None`,
+  scoring fixed unlearned probabilities) or conformal sets are off
+  (`conformal=None`, scaling only).
 * `adapt(X_target)` runs Saerens-Latinne-Decaestecker MLLS EM on calibrated
   source posteriors to store fixed per-class Bayes weights, keeping later
-  row predictions independent of query chunking.
+  row predictions independent of query chunking, and reweights any stored
+  conformal scores.
 * `predict_set(X_test, coverage=0.95)` computes finite-sample split-conformal
   sets (`conformal_threshold`, `conformal_set`) when calibrated, or falls back
-  to model credible sets otherwise.
+  to model credible sets otherwise. Before `adapt()`, unweighted conformal
+  sets rely on exchangeability between `(X_conformal, y_conformal)` and
+  `X_test`. After `adapt()`, weighted split-conformal sets instead assume pure
+  label shift $P_{\text{target}}(X \mid Y) = P_{\text{source}}(X \mid Y)$ and
+  rely on the EM-estimated prior weights rather than exact unweighted
+  exchangeability.
 
 ## Interpretability for classifiers
 
