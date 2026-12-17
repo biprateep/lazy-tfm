@@ -975,6 +975,18 @@ class _LstmPool(torch.nn.Module):
         return out[:, -1, :]
 
 
+class _ScriptedLinear(torch.nn.Module):
+    """Module-level network that ``torch.jit.script`` can compile."""
+
+    def __init__(self, scale: float):
+        super().__init__()
+        self.scale = scale
+        self.linear = torch.nn.Linear(2, 2)
+
+    def forward(self, images: torch.Tensor) -> torch.Tensor:
+        return self.linear(images) * self.scale
+
+
 class _MainScopeModule(torch.nn.Module):
     """Helper class for monkeypatching __module__ to '__main__'."""
 
@@ -1230,9 +1242,7 @@ def test_network_cache_ignores_legacy_v1_network_cache_entries(tmp_path):
     np.testing.assert_array_equal(cached.transform(items), 0.0)
 
 
-def test_network_cache_refuses_opaque_modules_and_allows_cache_false(
-    tmp_path, monkeypatch
-):
+def test_network_cache_refuses_local_classes_and_instance_forward(tmp_path):
     items = [np.ones((2, 2, 1))]
 
     class _LocalModule(torch.nn.Module):
@@ -1241,32 +1251,84 @@ def test_network_cache_refuses_opaque_modules_and_allows_cache_false(
 
     patched_lambda = _ScaledIdentity(1.0)
     patched_lambda.forward = lambda images: images.flatten(1)
+    patched_function = _ScaledIdentity(1.0)
+    patched_function.forward = _module_forward
 
-    patched_mod_fn = _ScaledIdentity(1.0)
-    patched_mod_fn.forward = _module_forward
+    for module in (_LocalModule(), patched_lambda, patched_function):
+        cold = lazy.encoders.Network(module, device="cpu", cache=False)
+        assert cold.fit(items).transform(items).shape == (1, 4)
+        cached = lazy.encoders.Network(module, device="cpu", cache=tmp_path)
+        with pytest.raises(TypeError, match="cache=False"):
+            cached.fit(items).transform(items)
 
+
+def test_network_cache_keys_modules_with_config_objects_and_script_classes(
+    tmp_path, monkeypatch
+):
+    items = [np.ones((2, 2, 1))]
     monkeypatch.setattr(_MainScopeModule, "__module__", "__main__")
-
-    opaque_modules = [
-        _LocalModule(),
+    holders = [
         _MainScopeModule(),
-        patched_lambda,
-        patched_mod_fn,
-        _AttrHolderModule(lambda x: x),
-        _AttrHolderModule(functools.partial(torch.flatten, start_dim=1)),
-        _AttrHolderModule("abc".upper),
-        _AttrHolderModule(staticmethod(lambda x: x)),
         _AttrHolderModule(types.SimpleNamespace(scale=1.0)),
+        _AttrHolderModule(functools.partial(torch.flatten, start_dim=1)),
+        _AttrHolderModule(lambda x: x),
+        _AttrHolderModule({"config": [1, {2}]}),
     ]
+    for module in holders:
+        first = lazy.encoders.Network(module, device="cpu", cache=tmp_path)
+        rows = first.fit(items).transform(items)
+        again = lazy.encoders.Network(module, device="cpu", cache=tmp_path)
+        np.testing.assert_array_equal(again.fit(items).transform(items), rows)
 
-    for mod in opaque_modules:
-        cold = lazy.encoders.Network(mod, device="cpu", cache=False).fit(items)
-        assert cold.transform(items).shape == (1, 4)
 
-        cached = lazy.encoders.Network(mod, device="cpu", cache=tmp_path).fit(
-            items
-        )
-        with pytest.raises(
-            TypeError, match="may not identify.*pass cache=False"
-        ):
-            cached.transform(items)
+def test_network_cache_reads_a_compiled_module_as_the_module_it_wraps(
+    tmp_path,
+):
+    items = [np.ones((2, 2, 1))]
+    compiled = torch.compile(_ScaledIdentity(2.0), backend="eager")
+    first = lazy.encoders.Network(compiled, device="cpu", cache=tmp_path)
+    rows = first.fit(items).transform(items)
+    np.testing.assert_allclose(rows, 2.0)
+    other = torch.compile(_ScaledIdentity(3.0), backend="eager")
+    second = lazy.encoders.Network(other, device="cpu", cache=tmp_path)
+    np.testing.assert_allclose(second.fit(items).transform(items), 3.0)
+    assert first._cache_identity() != second._cache_identity()
+    again = torch.compile(_ScaledIdentity(2.0), backend="eager")
+    assert _network._digest(again) == _network._digest(compiled)
+
+
+def test_a_scripted_module_digests_without_a_forward_refusal():
+    def scripted(seed):
+        torch.manual_seed(seed)
+        return _network._digest(torch.jit.script(_ScriptedLinear(1.0)))
+
+    assert scripted(0) == scripted(0)
+    assert scripted(0) != scripted(1)
+
+
+class _TensorAttr(torch.nn.Module):
+    """Module-level network that scales by a plain tensor attribute."""
+
+    def __init__(self, scale):
+        super().__init__()
+        self.scale = torch.tensor(scale)
+        self.gain = np.float32(scale)
+
+    def forward(self, images):
+        return images.flatten(1) * self.scale * self.gain
+
+
+def test_network_cache_keys_plain_tensor_and_numpy_scalar_attributes():
+    def identity(scale):
+        encoder = lazy.encoders.Network(_TensorAttr(scale), device="cpu")
+        return encoder.fit([np.ones((2, 2, 1))])._cache_identity()
+
+    assert identity(2.0) == identity(2.0)
+    assert identity(2.0) != identity(3.0)
+
+
+def test_network_cache_skips_sparse_and_meta_tensor_attributes():
+    module = _TensorAttr(2.0)
+    module.sparse = torch.sparse_coo_tensor([[0]], [1.0], (2,))
+    module.meta = torch.empty(2, device="meta")
+    assert len(_network._digest(module)) == 64

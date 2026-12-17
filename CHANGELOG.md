@@ -9,6 +9,10 @@ change the API.
 
 ### Changed
 
+- A `Network` with a cache now raises `TypeError` for a module with a
+  submodule class defined in a function, or a `forward` set on an instance,
+  since its key could not tell it from another module. Pass `cache=False` to
+  use such a module ([#725](https://github.com/biprateep/lazy-tfm/issues/725)).
 - With the default `method` and `conformal`, two-argument
   `CalibratedClassifier.calibrate(X, y)` now raises `ValueError`; callers must
   pass a separate conformal holdout (`X_conformal`, `y_conformal`), while
@@ -946,16 +950,12 @@ change the API.
 
 ### Fixed
 
-- `lazy.encoders.Network` embedding cache keys now include `"network:v2"` in
-  `_identity_head()` and digest the full submodule structure, layer
-  configuration (`extra_repr()`), canonical module attributes, weights, and
-  buffers (including non-persistent buffers), instead of `state_dict()` bytes
-  alone ([#725](https://github.com/biprateep/lazy-tfm/issues/725)). Legacy
-  `v1` `Network` cache entries are not reused, and caching (`cache != False`)
-  now raises `TypeError` for modules or attributes that cannot be uniquely
-  identified across runs (`<locals>` or `__main__` modules, patched instance
-  `forward`, or opaque callable/object attributes), while `cache=False` remains
-  unrestricted.
+- The embedding cache of `lazy.encoders.Network` keeps the embeddings of
+  modules that differ in structure or settings apart, such as `ReLU` and
+  `Sigmoid`, or `LeakyReLU(0.01)` and `LeakyReLU(0.2)`, which it read as one
+  when their weights matched
+  ([#725](https://github.com/biprateep/lazy-tfm/issues/725)). Embeddings
+  filed by an earlier version are not read.
 - A failed `calibrate` or `adapt` now leaves probabilities, prediction sets,
   fitted attributes and `provenance_` as they were; after a failed first
   calibration the model stays uncalibrated

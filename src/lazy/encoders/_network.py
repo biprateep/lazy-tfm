@@ -15,14 +15,11 @@ Typical usage example:
 
 from __future__ import annotations
 
-import collections
 from collections.abc import Callable, Iterator
 import contextlib
 import copy
 import enum
 import hashlib
-import math
-import struct
 import types
 from typing import Any, ClassVar
 
@@ -126,18 +123,23 @@ class Network(_base.BaseEncoder):
     finite values beside it, so its gradient goes to them, and a gap has
     none.
 
-    The cache keys an embedding by a digest of the module's full submodule
-    structure, layer configuration and attributes, weights and buffers
-    (after any training), and the qualified names of ``preprocess`` and
-    ``output``. A module trained in ``fit`` has new weights at each fit, so
-    its embeddings are read from the cache only within that fit's encoder.
-    With a cache, every submodule, callable, ``preprocess`` and ``output``
-    must be defined at module scope with serializable configuration: no
-    ``<locals>`` or ``__main__`` modules, monkeypatched ``forward``,
-    lambdas, or opaque callable or object attributes (pass ``cache=False``
-    for those). An edit of a class or function that keeps its name and
-    configuration keeps the key, so ``cache`` is off by default; clear the
-    cache (:func:`lazy.encoders.clear_embedding_cache`) after such an edit.
+    The cache keys an embedding by a digest of the module, the qualified
+    names of ``preprocess`` and ``output``, and the module's class. The
+    digest covers each submodule's path, class, ``extra_repr()`` and
+    attributes that are ``None``, numbers, strings, tensors, arrays, torch
+    types, enums, tuples or lists of these, or classes and functions of a
+    module; and every weight and buffer, after any training. Forward hooks,
+    and attributes of any other kind, such as config objects, are not keyed.
+    A module trained in ``fit`` has new weights at each fit, so its
+    embeddings are read from the cache only within that fit's encoder. With
+    a cache, a submodule's class must not be defined in a function, and no
+    submodule's ``forward`` may be set on the instance, or the first
+    ``transform`` raises ``TypeError``; pass ``cache=False`` for such a
+    module. ``preprocess`` and ``output`` must be functions of a module, not
+    lambdas, local functions or functions of a script, whose names may not
+    tell them apart. An edit of a function that keeps its name keeps the key,
+    so ``cache`` is off by default; clear the cache
+    (:func:`lazy.encoders.clear_embedding_cache`) after such an edit.
 
     Attributes:
         module: The torch module.
@@ -571,11 +573,10 @@ class Network(_base.BaseEncoder):
         """The module by its class and digest, a function by its name.
 
         Raises:
-            TypeError: If ``value`` is another object the base refuses, or a
-                module or callable whose identity cannot be determined across
-                runs: ``<locals>`` or ``__main__`` classes/functions,
-                monkeypatched ``forward``, lambdas, or opaque callable/object
-                attributes.
+            TypeError: If ``value`` is another object the base refuses, or
+                a callable whose name may not identify it: a lambda, a
+                function defined in a function or in a script
+                (``__main__``), or an object, such as a tokenizer.
         """
         if value is self.module:
             if self.digest_ is None:
@@ -585,7 +586,19 @@ class Network(_base.BaseEncoder):
             # The digest of the trained weights keys what it did.
             return _qualname(value)
         if callable(value):
-            return _callable_name(value)
+            name = _qualname(value)
+            # An object, such as a tokenizer, is named by its class alone.
+            if (
+                "<" in name
+                or name.startswith("__main__.")
+                or not hasattr(value, "__qualname__")
+            ):
+                raise TypeError(
+                    f"a Network with a cache keys preprocess and output by"
+                    f" name, and {name} may not identify its function:"
+                    " define a function in a module, or pass cache=False"
+                )
+            return name
         return super()._unkeyed_parameter(value)
 
     # -- the module's pass ---------------------------------------------------
@@ -845,6 +858,9 @@ def _to_device(inputs: Any, device: Any) -> Any:
     return inputs.to(device) if hasattr(inputs, "to") else inputs
 
 
+_MAX_ATTR_DEPTH = 8
+"""How many tuples and lists deep an attribute is keyed."""
+
 _MODULE_INTERNALS: frozenset[str] = frozenset(
     {
         "training",
@@ -868,314 +884,125 @@ _MODULE_INTERNALS: frozenset[str] = frozenset(
 )
 
 
-def _callable_name(value: Any) -> str:
-    """Returns a module-scoped name for ``value`` or raises ``TypeError``."""
-    name = _qualname(value)
-    module_name = getattr(value, "__module__", "")
-    bound = getattr(value, "__self__", None)
-    is_bound_instance = bound is not None and not isinstance(
-        bound, (type, types.ModuleType)
-    )
-    if (
-        not hasattr(value, "__qualname__")
-        or "<" in name
-        or module_name == "__main__"
-        or name.startswith("__main__.")
-        or is_bound_instance
-    ):
-        raise TypeError(
-            f"a Network with a cache may not identify {name}: define the"
-            " module and its callables at module scope, or pass cache=False"
-        )
-    return name
-
-
-def _update_tagged(digest: Any, tag: bytes, payload: bytes) -> None:
-    """Appends a type-tagged, length-prefixed field to ``digest``."""
-    digest.update(tag)
-    digest.update(b":")
-    digest.update(len(payload).to_bytes(8, "little"))
-    digest.update(payload)
-
-
-def _hash_tensor(
-    digest: Any, tag: bytes, name: str, tensor: Any, torch: Any
-) -> None:
-    """Appends a tensor's name, dtype, shape, and raw CPU bytes."""
+def _hash_tensor(digest: Any, name: str, tensor: Any, torch: Any) -> None:
+    """Appends a tensor's name, dtype, shape and raw CPU bytes."""
     cpu = tensor.detach().cpu().contiguous()
-    header = f"{name}:{cpu.dtype}:{tuple(cpu.shape)}".encode()
-    _update_tagged(digest, tag, header)
-    raw = memoryview(cpu.reshape(-1).view(torch.uint8).numpy())
-    digest.update(len(raw).to_bytes(8, "little"))
-    digest.update(raw)
+    digest.update(f"{name}:{cpu.dtype}:{tuple(cpu.shape)}:".encode())
+    # Its bytes, whatever its type, as numpy has no bfloat16.
+    digest.update(memoryview(cpu.reshape(-1).view(torch.uint8).numpy()))
 
 
-def _hash_scalar(digest: Any, value: Any, torch: Any) -> bool:
-    """Hashes primitive scalar or numpy scalar values; returns if handled."""
-    if value is None:
-        _update_tagged(digest, b"none", b"")
-    elif isinstance(value, bool):
-        _update_tagged(digest, b"bool", b"\x01" if value else b"\x00")
-    elif isinstance(value, int):
-        _update_tagged(digest, b"int", str(value).encode("ascii"))
-    elif isinstance(value, float):
-        canonical = (
-            float("nan")
-            if math.isnan(value)
-            else (0.0 if value == 0.0 else value)
+def _encode_attr(value: Any, torch: Any, depth: int = 0) -> bytes | None:
+    """The text of a simple attribute of a module, or ``None`` to skip it.
+
+    Args:
+        value: The attribute.
+        torch: The torch module.
+        depth: How deep in tuples and lists ``value`` is.
+
+    Returns:
+        Bytes that two values share only if they are equal: a ``None``,
+        number, string, tensor, numeric array or scalar, torch dtype or
+        device, enum, tuple or list of
+        these, or a class or function of a module. ``None`` for any other
+        value, such as a config object, which the key leaves out.
+    """
+    if isinstance(value, enum.Enum):
+        name = _qualname(type(value))
+        if "<" in name:
+            return None
+        return f"enum:{name}.{value.name}".encode()
+    if value is None or isinstance(value, (bool, int, str)):
+        return f"{type(value).__name__}:{value!r}".encode()
+    if isinstance(value, float):
+        return f"float:{value + 0.0!r}".encode()  # -0.0 is 0.0.
+    if isinstance(value, torch.Tensor):
+        if value.layout is not torch.strided or value.device.type == "meta":
+            return None
+        cpu = value.detach().cpu().contiguous()
+        raw = cpu.reshape(-1).view(torch.uint8).numpy().tobytes()
+        return f"tensor:{cpu.dtype}:{tuple(cpu.shape)}:".encode() + raw
+    if (
+        isinstance(value, (np.ndarray, np.generic))
+        and value.dtype.kind in "biufc"
+    ):
+        array = np.ascontiguousarray(value)
+        return (
+            f"array:{array.dtype.str}:{array.shape}:".encode() + array.tobytes()
         )
-        _update_tagged(digest, b"float", struct.pack("!d", canonical))
-    elif isinstance(value, str):
-        _update_tagged(
-            digest, b"str", value.encode("utf-8", errors="surrogatepass")
-        )
-    elif isinstance(value, bytes):
-        _update_tagged(digest, b"bytes", value)
-    elif isinstance(value, np.generic):
-        if value.dtype.hasobject:
-            raise TypeError(
-                f"a Network with a cache may not identify object scalar"
-                f" {_qualname(type(value))}: pass cache=False"
-            )
-        if isinstance(value, np.bool_):
-            _update_tagged(digest, b"np.bool", b"\x01" if value else b"\x00")
-        elif isinstance(value, np.str_):
-            _update_tagged(
-                digest,
-                f"np.str:{value.dtype.str}".encode("ascii"),
-                str(value).encode("utf-8", errors="surrogatepass"),
-            )
-        else:
-            _update_tagged(
-                digest,
-                f"np.scalar:{value.dtype.str}".encode("ascii"),
-                np.ascontiguousarray(value).tobytes(),
-            )
-    elif isinstance(value, torch.dtype):
-        _update_tagged(digest, b"torch.dtype", str(value).encode("ascii"))
-    elif isinstance(value, torch.device):
-        _update_tagged(
-            digest,
-            b"torch.device",
-            f"{value.type}:{value.index}".encode("ascii"),
-        )
-    else:
-        return False
-    return True
-
-
-def _hash_sequence_or_mapping(
-    digest: Any, value: Any, active: set[int], torch: Any
-) -> bool:
-    """Hashes containers canonically; returns whether ``value`` matched."""
-    if isinstance(value, torch.Size):
-        _update_tagged(digest, b"torch.Size", str(len(value)).encode("ascii"))
-        for dim in value:
-            _hash_value(digest, dim, active, torch)
-        return True
+    if isinstance(value, (torch.dtype, torch.device)):
+        return f"{type(value).__name__}:{value}".encode()
     if isinstance(value, (tuple, list)):
-        tag = (
-            b"tuple"
-            if type(value) is tuple
-            else (
-                b"list"
-                if type(value) is list
-                else f"seq:{_callable_name(type(value))}".encode()
-            )
-        )
-        _update_tagged(digest, tag, str(len(value)).encode("ascii"))
-        for item in value:
-            _hash_value(digest, item, active, torch)
-        return True
-    if isinstance(value, dict):
-        if isinstance(value, collections.OrderedDict):
-            _update_tagged(digest, b"odict", str(len(value)).encode("ascii"))
-            for key, item in value.items():
-                _hash_value(digest, key, active, torch)
-                _hash_value(digest, item, active, torch)
-            return True
-        tag = (
-            b"dict"
-            if type(value) is dict
-            else f"dict:{_callable_name(type(value))}".encode()
-        )
-        pairs: list[tuple[bytes, bytes]] = []
-        for key, item in value.items():
-            key_hash = hashlib.sha256()
-            _hash_value(key_hash, key, active, torch)
-            val_hash = hashlib.sha256()
-            _hash_value(val_hash, item, active, torch)
-            pairs.append((key_hash.digest(), val_hash.digest()))
-        pairs.sort()
-        _update_tagged(digest, tag, str(len(pairs)).encode("ascii"))
-        for key_bytes, val_bytes in pairs:
-            _update_tagged(digest, b"k", key_bytes)
-            _update_tagged(digest, b"v", val_bytes)
-        return True
-    if isinstance(value, (set, frozenset)):
-        tag = b"set" if isinstance(value, set) else b"frozenset"
-        hashed_items: list[bytes] = []
-        for item in value:
-            item_hash = hashlib.sha256()
-            _hash_value(item_hash, item, active, torch)
-            hashed_items.append(item_hash.digest())
-        hashed_items.sort()
-        _update_tagged(digest, tag, str(len(hashed_items)).encode("ascii"))
-        for item_bytes in hashed_items:
-            _update_tagged(digest, b"e", item_bytes)
-        return True
-    return False
-
-
-def _hash_value(digest: Any, value: Any, active: set[int], torch: Any) -> None:
-    """Appends a canonical encoding of a module attribute to ``digest``."""
-    obj_id = id(value)
-    if obj_id in active:
-        raise TypeError(
-            "a Network with a cache may not identify cyclic attributes:"
-            " pass cache=False"
-        )
-    active.add(obj_id)
-    try:
-        if isinstance(value, enum.Enum):
-            enum_name = _callable_name(type(value))
-            _update_tagged(
-                digest, b"enum", f"{enum_name}:{value.name}".encode()
-            )
-            _hash_value(digest, value.value, active, torch)
-            return
-        if _hash_scalar(digest, value, torch):
-            return
-        if isinstance(value, torch.Tensor):
-            _hash_tensor(digest, b"torch.Tensor", "", value, torch)
-            return
-        if isinstance(value, np.ndarray):
-            if type(value) is not np.ndarray or value.dtype.hasobject:
-                raise TypeError(
-                    f"a Network with a cache may not identify array of type"
-                    f" {_qualname(type(value))}: pass cache=False"
-                )
-            header = f"{value.dtype.str}:{value.shape}".encode("ascii")
-            _update_tagged(digest, b"np.ndarray", header)
-            raw = np.ascontiguousarray(value).tobytes()
-            digest.update(len(raw).to_bytes(8, "little"))
-            digest.update(raw)
-            return
-        if isinstance(value, (slice, range)):
-            tag = b"slice" if isinstance(value, slice) else b"range"
-            _update_tagged(digest, tag, b"3")
-            for part in (value.start, value.stop, value.step):
-                _hash_value(digest, part, active, torch)
-            return
-        if isinstance(value, (staticmethod, classmethod)):
-            tag = (
-                b"staticmethod"
-                if isinstance(value, staticmethod)
-                else b"classmethod"
-            )
-            _update_tagged(digest, tag, b"")
-            _hash_value(digest, value.__func__, active, torch)
-            return
-        if _hash_sequence_or_mapping(digest, value, active, torch):
-            return
-        if callable(value):
-            _update_tagged(
-                digest, b"callable", _callable_name(value).encode("utf-8")
-            )
-            return
-        raise TypeError(
-            f"a Network with a cache may not identify attribute of type"
-            f" {_qualname(type(value))}: define configuration at module"
-            " scope or pass cache=False"
-        )
-    finally:
-        active.remove(obj_id)
-
-
-def _module_attributes(sub: Any, torch: Any) -> dict[str, Any]:
-    """Returns user configuration attributes on a ``torch.nn.Module``."""
-    attrs: dict[str, Any] = {}
-    try:
-        instance_attrs = object.__getattribute__(sub, "__dict__")
-    except AttributeError:
-        instance_attrs = {}
-    for key, value in instance_attrs.items():
-        if key in _MODULE_INTERNALS:
-            continue
-        if isinstance(sub, torch.nn.RNNBase) and key == "_flat_weight_refs":
-            continue
-        attrs[key] = value
-    for cls in type(sub).__mro__:
-        slots = cls.__dict__.get("__slots__", ())
-        if isinstance(slots, str):
-            slots = (slots,)
-        for slot in slots:
-            if slot in ("__dict__", "__weakref__") or slot in _MODULE_INTERNALS:
-                continue
-            if (
-                isinstance(sub, torch.nn.RNNBase)
-                and slot == "_flat_weight_refs"
-            ):
-                continue
-            try:
-                attrs[slot] = object.__getattribute__(sub, slot)
-            except AttributeError:
-                pass
-    return attrs
+        if depth >= _MAX_ATTR_DEPTH:
+            return None
+        parts = [_encode_attr(item, torch, depth + 1) for item in value]
+        if any(part is None for part in parts):
+            return None
+        joined = b",".join(parts)  # type: ignore[arg-type]
+        return f"{type(value).__name__}[".encode() + joined + b"]"
+    if isinstance(value, (type, types.FunctionType, types.BuiltinFunctionType)):
+        name = _qualname(value)
+        return None if "<" in name else f"callable:{name}".encode()
+    return None
 
 
 def _digest(module: Any) -> str:
-    """Digests a module's structure, config, attributes, weights and buffers.
+    """A digest of a module's structure, simple attributes, weights, buffers.
+
+    For each submodule: its path, class, ``extra_repr()`` and the simple
+    attributes of ``_encode_attr``; then every weight and buffer, by name,
+    type and value. A compiled module is read as the module it wraps. Forward
+    hooks and other attributes are not keyed.
 
     Args:
         module: A torch module.
 
     Returns:
-        The SHA-256 of its structure, configuration and state, in
-        hexadecimal.
+        The SHA-256 of what is above, in hexadecimal.
 
     Raises:
-        TypeError: If any submodule class is defined in ``<locals>`` or
-            ``__main__``, has a patched instance ``forward``, or carries an
-            opaque callable or unserializable attribute.
+        TypeError: If a submodule's class is defined in a function, or its
+            ``forward`` is set on the instance: its name or its source may
+            not tell it from another's.
     """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
 
+    while hasattr(module, "_orig_mod"):
+        module = module._orig_mod  # noqa: SLF001 - torch.compile's wrapper.
     digest = hashlib.sha256()
-    active: set[int] = set()
-    modules = list(module.named_modules())
-    _update_tagged(digest, b"n_modules", str(len(modules)).encode("ascii"))
-    for path, sub in modules:
-        _update_tagged(digest, b"path", path.encode("utf-8"))
-        sub_name = _callable_name(type(sub))
-        _update_tagged(digest, b"type", sub_name.encode("utf-8"))
-        _update_tagged(digest, b"extra_repr", sub.extra_repr().encode("utf-8"))
-        attrs = _module_attributes(sub, torch)
-        if "forward" in attrs:
+    for path, wrapped in module.named_modules():
+        sub = wrapped
+        while hasattr(sub, "_orig_mod"):
+            sub = sub._orig_mod  # noqa: SLF001 - as above.
+        name = _qualname(type(sub))
+        try:
+            attrs = object.__getattribute__(sub, "__dict__")
+        except AttributeError:
+            attrs = {}
+        scripted = isinstance(
+            sub, torch.jit.ScriptModule
+        )  # Has its own forward.
+        if "<" in name or ("forward" in attrs and not scripted):
             raise TypeError(
-                f"a Network with a cache may not identify {sub_name} with a"
-                " patched forward method: define the module at module scope,"
-                " or pass cache=False"
+                f"a Network with a cache cannot key {name}: it is defined in a"
+                " function, or its forward is set on the instance. Define the"
+                " class in a module, or pass cache=False"
             )
-        _update_tagged(digest, b"n_attrs", str(len(attrs)).encode("ascii"))
+        digest.update(f"{path}|{name}|{sub.extra_repr()}|".encode())
         for key in sorted(attrs):
-            _update_tagged(digest, b"attr", key.encode("utf-8"))
-            _hash_value(digest, attrs[key], active, torch)
-
+            if key in _MODULE_INTERNALS or (
+                isinstance(sub, torch.nn.RNNBase) and key == "_flat_weight_refs"
+            ):
+                continue
+            encoded = _encode_attr(attrs[key], torch)
+            if encoded is not None:
+                digest.update(f"{key}=".encode() + encoded + b";")
     state = module.state_dict()
-    _update_tagged(digest, b"n_state", str(len(state)).encode("ascii"))
     for name, value in state.items():
-        _hash_tensor(digest, b"state", name, value, torch)
-
-    extra_buffers = [
-        (name, buf) for name, buf in module.named_buffers() if name not in state
-    ]
-    _update_tagged(
-        digest, b"n_extra_buf", str(len(extra_buffers)).encode("ascii")
-    )
-    for name, buf in extra_buffers:
-        _hash_tensor(digest, b"non_persistent_buffer", name, buf, torch)
-
+        _hash_tensor(digest, name, value, torch)
+    for name, buffer in module.named_buffers():
+        if name not in state:  # A buffer that is not persistent.
+            _hash_tensor(digest, f"buffer:{name}", buffer, torch)
     return digest.hexdigest()
 
 
