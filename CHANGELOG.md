@@ -962,6 +962,11 @@ change the API.
   treating strings as distinct nominal classes. scikit-learn transformers
   give the outputs they gave, whereas a custom transformer that reads
   `y.index`, `y.name` or the integer labels now sees the converted target.
+- `lazy.metrics.summarize_scores` now validates that `y_true` is a non-empty 1D
+  array and that `y_pred`, `cde_terms`, `pit`, and optional `crps_terms` and
+  `nll_terms` all share `y_true`'s `(n,)` shape before aggregating, raising a
+  `ValueError` naming the mismatched vector and expected shape
+  ([#727](https://github.com/biprateep/lazy-tfm/issues/727)).
 - `MixtureDistribution.bins`, `to_histogram()`, `histogramize()`, quantiles
   (`ppf()`, `median()`), and `rvs()` now preserve zero-width point-mass buckets
   `[x, x]` instead of collapsing them into adjacent positive-width bins

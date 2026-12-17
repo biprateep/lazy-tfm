@@ -1895,9 +1895,7 @@ def pit_statistics(pit: npt.ArrayLike, n_bins: int = 20) -> dict[str, float]:
         ``pit_ks_pvalue``, ``pit_cvm``, ``pit_ad1``, ``pit_ad2``,
         ``pit_rmse``, ``pit_kl``, ``pit_outlier_rate``).
     """
-    values = np.asarray(pit, dtype=float)
-    if values.ndim != 1 or values.size == 0:
-        raise ValueError("pit must be a non-empty 1D array")
+    values = _check_nonempty_1d(pit, "pit")
     ks = stats.kstest(values, "uniform")
     cvm = stats.cramervonmises(values, "uniform")
     ordered = np.sort(values)
@@ -1951,25 +1949,59 @@ def _pdf_metrics_from(
     nll_terms: _typing.FloatArray | None,
 ) -> PDFMetrics:
     """The PDF metric bundle from the per-object scores; NaN for a None."""
+    pit_values = _check_nonempty_1d(pit, "pit")
+    n = pit_values.size
+    cde_values = _check_vector(cde_terms, n, "cde_terms")
     return PDFMetrics(
-        n=int(pit.size),
-        cde_loss=float(np.mean(cde_terms)),
-        **pit_statistics(pit),
-        crps=_mean_or_nan(crps_terms, pit.size, "crps_terms"),
-        nll=_mean_or_nan(nll_terms, pit.size, "nll_terms"),
+        n=n,
+        cde_loss=float(np.mean(cde_values)),
+        **pit_statistics(pit_values),
+        crps=_mean_or_nan(crps_terms, n, "crps_terms"),
+        nll=_mean_or_nan(nll_terms, n, "nll_terms"),
     )
+
+
+def _check_nonempty_1d(values: npt.ArrayLike, name: str) -> _typing.FloatArray:
+    """Returns ``values`` as a non-empty 1-D float array of shape ``(n,)``."""
+    array = np.asarray(values, dtype=float)
+    if array.ndim != 1 or array.size == 0:
+        raise ValueError(
+            f"{name} must be a non-empty 1D array, got shape {array.shape}"
+        )
+    return array
+
+
+def _check_vector(
+    values: npt.ArrayLike, n: int, name: str
+) -> _typing.FloatArray:
+    """Validates one per-object score vector against shape ``(n,)``.
+
+    Args:
+        values: Array-like per-object values, shape ``(n,)``.
+        n: Expected number of objects.
+        name: Argument name included in shape mismatch errors.
+
+    Returns:
+        Float array of shape ``(n,)``.
+
+    Raises:
+        ValueError: If ``values`` does not have shape ``(n,)``.
+    """
+    array = np.asarray(values, dtype=float)
+    if array.shape != (n,):
+        expected = (n,)
+        raise ValueError(
+            f"{name} must have one value per object: "
+            f"expected shape {expected}, got {array.shape}"
+        )
+    return array
 
 
 def _mean_or_nan(terms: npt.ArrayLike | None, n: int, name: str) -> float:
     """The mean of ``n`` per-object terms, or NaN when there are none."""
     if terms is None:
         return float("nan")
-    values = np.asarray(terms, dtype=float)
-    if values.shape != (n,):
-        raise ValueError(
-            f"{name} must have one value per object: {values.shape=}, {n=}"
-        )
-    return float(np.mean(values))
+    return float(np.mean(_check_vector(terms, n, name)))
 
 
 def evaluate_grid_pdfs(
@@ -2091,8 +2123,8 @@ def summarize_scores(
     on the whole array; a score left out gives a NaN column.
 
     Args:
-        y_true: Finite true values, shape (n,).
-        y_pred: The point estimates, shape (n,).
+        y_true: Finite true values, non-empty, shape (n,).
+        y_pred: Finite point estimates, shape (n,).
         cde_terms: Each object's CDE-loss term, shape (n,).
         pit: Each object's PIT value, shape (n,).
         point: The name of the point estimate, for the table.
@@ -2107,14 +2139,28 @@ def summarize_scores(
 
     Returns:
         The one-row table :func:`summarize` describes.
+
+    Raises:
+        ValueError: If ``y_true`` is not a non-empty 1D array, ``scale`` is
+            not in :data:`SCALES`, any supplied score vector does not have
+            shape ``(n,)``, or ``y_true`` or ``y_pred`` has non-finite
+            values.
     """
-    point_metrics_ = point_metrics(y_true, y_pred, scale=scale)
-    pdf_metrics_ = _pdf_metrics_from(
-        np.asarray(cde_terms, dtype=float),
-        np.asarray(pit, dtype=float),
-        None if crps_terms is None else np.asarray(crps_terms, dtype=float),
-        None if nll_terms is None else np.asarray(nll_terms, dtype=float),
+    truth = _check_nonempty_1d(y_true, "y_true")
+    n = truth.size
+    pred = _check_vector(y_pred, n, "y_pred")
+    cde = _check_vector(cde_terms, n, "cde_terms")
+    pit_values = _check_vector(pit, n, "pit")
+    crps_values = (
+        None
+        if crps_terms is None
+        else _check_vector(crps_terms, n, "crps_terms")
     )
+    nll_values = (
+        None if nll_terms is None else _check_vector(nll_terms, n, "nll_terms")
+    )
+    point_metrics_ = point_metrics(truth, pred, scale=scale)
+    pdf_metrics_ = _pdf_metrics_from(cde, pit_values, crps_values, nll_values)
     row: dict[str, object] = {}
     if label is not None:
         row["model"] = label
