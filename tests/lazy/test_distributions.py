@@ -525,6 +525,323 @@ def test_a_point_mass_falls_in_the_bin_that_bin_index_gives(at, normalization):
         )
 
 
+def test_mixture_preserves_an_interior_atom_across_cdf_moments_and_quantiles():
+    _, mixture, _ = (dist for dist, _ in _point_masses(0.0))
+    np.testing.assert_array_equal(mixture.bins, [-1.0, 0.0, 0.0, 2.0])
+
+    probe = np.array([-1e-12, 0.0, 1e-12])
+    expected_probe = np.array(
+        [[(1.0 - 1e-12) / 6.0, 2.0 / 3.0, 2.0 / 3.0 + 1e-12 / 6.0]]
+    )
+    np.testing.assert_allclose(
+        mixture.cdf(probe), expected_probe, rtol=0, atol=1e-10
+    )
+    np.testing.assert_allclose(mixture.cdf([-1e-12]), [[1.0 / 6.0]], atol=1e-10)
+    np.testing.assert_allclose(mixture.cdf([0.0]), [[2.0 / 3.0]], atol=1e-15)
+    np.testing.assert_allclose(mixture.cdf([1e-12]), [[2.0 / 3.0]], atol=1e-10)
+
+    np.testing.assert_allclose(mixture.mean(), [0.25], rtol=0, atol=1e-10)
+    np.testing.assert_allclose(mixture.var(), [0.4375], rtol=0, atol=1e-10)
+    assert mixture.median()[0] == 0.0
+
+    levels = np.array(
+        [
+            0.0,
+            0.16,
+            1.0 / 6.0 - 1e-12,
+            1.0 / 6.0,
+            1.0 / 6.0 + 1e-12,
+            0.5,
+            2.0 / 3.0 - 1e-12,
+            2.0 / 3.0,
+            2.0 / 3.0 + 1e-12,
+            0.75,
+            1.0,
+        ]
+    )
+    expected_ppf = np.array(
+        [[-1.0, -0.04, -6e-12, 0.0, 0.0, 0.0, 0.0, 0.0, 6e-12, 0.5, 2.0]]
+    )
+    ppf = mixture.ppf(levels)
+    np.testing.assert_allclose(ppf, expected_ppf, rtol=0, atol=1e-10)
+    np.testing.assert_array_equal(ppf[:, [3, 4, 5, 6, 7]], 0.0)
+
+
+def test_mixture_to_histogram_matches_mixture_with_an_interior_atom():
+    reference, mixture, _ = (dist for dist, _ in _point_masses(0.0))
+    levels = np.array([0.0, 0.16, 1.0 / 6.0, 0.5, 2.0 / 3.0, 0.75, 1.0])
+    expected_ppf = np.array([[-1.0, -0.04, 0.0, 0.0, 0.0, 0.5, 2.0]])
+    hist = mixture.to_histogram()
+    np.testing.assert_array_equal(hist.bins, [-1.0, 0.0, 0.0, 2.0])
+    np.testing.assert_allclose(
+        hist.masses, [[1.0 / 6.0, 0.5, 1.0 / 3.0]], rtol=0, atol=1e-10
+    )
+    z = np.array([-1.5, -1.0, -1e-12, 0.0, 1e-12, 1.0, 2.0, 2.5])
+    np.testing.assert_allclose(hist.cdf(z), mixture.cdf(z), rtol=0, atol=1e-10)
+    np.testing.assert_allclose(
+        hist.cdf(z), reference.cdf(z), rtol=0, atol=1e-10
+    )
+    np.testing.assert_allclose(hist.mean(), mixture.mean(), rtol=0, atol=1e-10)
+    np.testing.assert_allclose(hist.var(), mixture.var(), rtol=0, atol=1e-10)
+    assert hist.median()[0] == 0.0
+    hist_ppf = hist.ppf(levels)
+    np.testing.assert_allclose(hist_ppf, expected_ppf, rtol=0, atol=1e-10)
+    np.testing.assert_array_equal(hist_ppf[:, [2, 3, 4]], 0.0)
+    assert np.isfinite(hist.mode()).all()
+    np.testing.assert_allclose(hist.mode(), mixture.mode(), rtol=0, atol=1e-10)
+    grid = lazy.Grid.linear(-1.0, 2.0, 6, normalization="histogram")
+    np.testing.assert_allclose(
+        hist.on_grid(grid), mixture.on_grid(grid), rtol=0, atol=1e-10
+    )
+
+
+def test_mixture_deduplicates_repeated_atoms_and_keeps_distinct_atoms():
+    point_zero_a = distributions.HistogramDistribution([0.0, 0.0], [[1.0]])
+    point_zero_b = distributions.HistogramDistribution([0.0, 0.0], [[1.0]])
+    uniform = distributions.HistogramDistribution([-1.0, 2.0], [[1.0]])
+    repeated = distributions.MixtureDistribution(
+        (point_zero_a, point_zero_b, uniform), [0.2, 0.3, 0.5]
+    )
+    np.testing.assert_array_equal(repeated.bins, [-1.0, 0.0, 0.0, 2.0])
+    rep_hist = repeated.to_histogram()
+    np.testing.assert_allclose(
+        rep_hist.masses, [[1.0 / 6.0, 0.5, 1.0 / 3.0]], rtol=0, atol=1e-10
+    )
+    np.testing.assert_allclose(rep_hist.mean(), [0.25], rtol=0, atol=1e-10)
+    assert repeated.median()[0] == 0.0
+    assert rep_hist.median()[0] == 0.0
+
+    point_neg = distributions.HistogramDistribution([-0.5, -0.5], [[1.0]])
+    point_pos = distributions.HistogramDistribution([1.0, 1.0], [[1.0]])
+    multi = distributions.MixtureDistribution(
+        (point_neg, point_pos, uniform), [0.2, 0.3, 0.5]
+    )
+    np.testing.assert_array_equal(multi.bins, [-1.0, -0.5, -0.5, 1.0, 1.0, 2.0])
+    multi_hist = multi.to_histogram()
+    expected_masses = [[1.0 / 12.0, 0.2, 1.5 / 6.0, 0.3, 1.0 / 6.0]]
+    np.testing.assert_allclose(
+        multi_hist.masses, expected_masses, rtol=0, atol=1e-10
+    )
+    z = np.array([-0.5 - 1e-12, -0.5, 0.25, 1.0 - 1e-12, 1.0, 1.0 + 1e-12])
+    np.testing.assert_allclose(
+        multi_hist.cdf(z), multi.cdf(z), rtol=0, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        multi_hist.mean(), multi.mean(), rtol=0, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        multi_hist.var(), multi.var(), rtol=0, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        multi_hist.ppf(LEVELS), multi.ppf(LEVELS), rtol=0, atol=1e-10
+    )
+
+
+def test_mixture_handles_endpoint_and_outside_atoms():
+    uniform = distributions.HistogramDistribution([-1.0, 2.0], [[1.0]])
+
+    left = distributions.MixtureDistribution.equal(
+        [distributions.HistogramDistribution([-1.0, -1.0], [[1.0]]), uniform]
+    )
+    np.testing.assert_array_equal(left.bins, [-1.0, -1.0, 2.0])
+    left_hist = left.to_histogram()
+    np.testing.assert_allclose(left_hist.masses, [[0.5, 0.5]], atol=1e-10)
+    np.testing.assert_allclose(left_hist.mean(), [-0.25], atol=1e-10)
+    np.testing.assert_allclose(left_hist.var(), left.var(), atol=1e-10)
+    assert left.median()[0] == -1.0
+    assert left_hist.median()[0] == -1.0
+
+    right = distributions.MixtureDistribution.equal(
+        [distributions.HistogramDistribution([2.0, 2.0], [[1.0]]), uniform]
+    )
+    np.testing.assert_array_equal(right.bins, [-1.0, 2.0, 2.0])
+    right_hist = right.to_histogram()
+    np.testing.assert_allclose(right_hist.masses, [[0.5, 0.5]], atol=1e-10)
+    np.testing.assert_allclose(right_hist.mean(), [1.25], atol=1e-10)
+    np.testing.assert_allclose(right_hist.var(), right.var(), atol=1e-10)
+    assert right.median()[0] == 2.0
+    assert right_hist.median()[0] == 2.0
+
+    outside = distributions.MixtureDistribution(
+        (
+            distributions.HistogramDistribution([-5.0, -5.0], [[1.0]]),
+            uniform,
+            distributions.HistogramDistribution([5.0, 5.0], [[1.0]]),
+        ),
+        [0.25, 0.5, 0.25],
+    )
+    np.testing.assert_array_equal(
+        outside.bins, [-5.0, -5.0, -1.0, 2.0, 5.0, 5.0]
+    )
+    out_hist = outside.to_histogram()
+    np.testing.assert_allclose(
+        out_hist.masses, [[0.25, 0.0, 0.5, 0.0, 0.25]], atol=1e-10
+    )
+    np.testing.assert_allclose(out_hist.mean(), [0.25], atol=1e-10)
+    np.testing.assert_allclose(out_hist.var(), outside.var(), atol=1e-10)
+    np.testing.assert_allclose(out_hist.median(), [0.5], atol=1e-10)
+    np.testing.assert_allclose(outside.median(), [0.5], atol=1e-10)
+
+
+def test_mixture_handles_purely_discrete_atoms():
+    discrete = distributions.MixtureDistribution(
+        (
+            distributions.HistogramDistribution([0.0, 0.0], [[1.0]]),
+            distributions.HistogramDistribution([1.0, 1.0], [[1.0]]),
+        ),
+        [0.3, 0.7],
+    )
+    np.testing.assert_array_equal(discrete.bins, [0.0, 0.0, 1.0, 1.0])
+    disc_hist = discrete.to_histogram()
+    np.testing.assert_allclose(disc_hist.masses, [[0.3, 0.0, 0.7]], atol=1e-10)
+    np.testing.assert_allclose(
+        disc_hist.cdf([-0.1, 0.0, 0.5, 1.0]), [[0.0, 0.3, 0.3, 1.0]], atol=1e-10
+    )
+    np.testing.assert_allclose(disc_hist.mean(), [0.7], atol=1e-10)
+    np.testing.assert_allclose(disc_hist.var(), [0.21], atol=1e-10)
+    np.testing.assert_array_equal(
+        discrete.ppf([0.0, 0.3, 0.31, 1.0]), [[0.0, 0.0, 1.0, 1.0]]
+    )
+    assert discrete.mode()[0] == 1.0
+
+    single = distributions.MixtureDistribution.equal(
+        [
+            distributions.HistogramDistribution([0.0, 0.0], [[1.0]]),
+            distributions.HistogramDistribution([0.0, 0.0], [[1.0]]),
+        ]
+    )
+    np.testing.assert_array_equal(single.bins, [0.0, 0.0])
+    single_hist = single.to_histogram()
+    np.testing.assert_allclose(single_hist.masses, [[1.0]], atol=1e-10)
+    assert single_hist.mean()[0] == 0.0
+    assert single_hist.var()[0] == 0.0
+    assert single_hist.median()[0] == 0.0
+    assert single_hist.mode()[0] == 0.0
+
+
+def test_histogramize_allocates_atoms_to_zero_width_or_adjacent_bins():
+    reference, mixture, _ = (dist for dist, _ in _point_masses(0.0))
+    for dist in (reference, mixture):
+        with_atom = dist.histogramize([-1.0, 0.0, 0.0, 2.0])
+        np.testing.assert_allclose(
+            with_atom.masses, [[1.0 / 6.0, 0.5, 1.0 / 3.0]], atol=1e-10
+        )
+        np.testing.assert_allclose(with_atom.masses.sum(), 1.0, atol=1e-12)
+
+        left_atom = dist.histogramize([0.0, 0.0, 2.0])
+        np.testing.assert_allclose(
+            left_atom.masses, [[0.5, 1.0 / 3.0]], atol=1e-10
+        )
+
+        dup_atom = dist.histogramize([-1.0, 0.0, 0.0, 0.0, 2.0])
+        np.testing.assert_allclose(
+            dup_atom.masses, [[1.0 / 6.0, 0.5, 0.0, 1.0 / 3.0]], atol=1e-10
+        )
+        np.testing.assert_allclose(dup_atom.masses.sum(), 1.0, atol=1e-12)
+
+        without_atom = dist.histogramize([-1.0, 0.0, 2.0])
+        np.testing.assert_allclose(
+            without_atom.masses, [[1.0 / 6.0, 5.0 / 6.0]], atol=1e-10
+        )
+
+    right_atom_dist = distributions.HistogramDistribution(
+        [-1.0, 2.0, 2.0], [[0.5, 0.5]]
+    )
+    np.testing.assert_allclose(
+        right_atom_dist.histogramize([-1.0, 2.0, 2.0]).masses,
+        [[0.5, 0.5]],
+        atol=1e-10,
+    )
+    np.testing.assert_allclose(
+        right_atom_dist.histogramize([-1.0, 2.0]).masses, [[1.0]], atol=1e-10
+    )
+
+
+def test_histogramize_and_to_histogram_preserve_quantile_and_mixed_row_atoms():
+    quant = distributions.QuantileDistribution(
+        [0.0, 0.2, 0.8, 1.0], [[-1.0, 0.0, 0.0, 2.0]]
+    )
+    np.testing.assert_allclose(
+        quant.histogramize([-1.0, 0.0, 0.0, 2.0]).masses,
+        [[0.2, 0.6, 0.2]],
+        atol=1e-10,
+    )
+
+    tiny = distributions.HistogramDistribution(
+        [-1.0, 0.0, 0.0, 2.0], [[0.5, 1e-18, 0.5]]
+    )
+    assert tiny.histogramize([-1.0, 0.0, 0.0, 2.0]).masses[0, 1] > 0.0
+
+    mixed_rows = distributions.MixtureDistribution.equal(
+        [
+            distributions.HistogramDistribution(
+                [0.0, 0.0, 1.0], [[1.0, 0.0], [0.0, 1.0]]
+            ),
+            distributions.HistogramDistribution([-1.0, 2.0], [[1.0], [1.0]]),
+        ]
+    )
+    mixed_hist = mixed_rows.to_histogram()
+    np.testing.assert_allclose(
+        mixed_hist.masses,
+        [
+            [1.0 / 6.0, 0.5, 1.0 / 6.0, 1.0 / 6.0],
+            [1.0 / 6.0, 0.0, 2.0 / 3.0, 1.0 / 6.0],
+        ],
+        atol=1e-10,
+    )
+    np.testing.assert_allclose(mixed_hist.mean(), mixed_rows.mean(), atol=1e-10)
+    np.testing.assert_allclose(mixed_hist.var(), mixed_rows.var(), atol=1e-10)
+    assert mixed_rows.median()[0] == 0.0
+    np.testing.assert_allclose(mixed_rows.median(), [0.0, 0.5], atol=1e-12)
+    assert mixed_rows[:0].to_histogram().masses.shape == (0, 4)
+
+
+def test_mixture_and_histogram_rvs_sample_atoms_at_exact_locations():
+    _, mixture, _ = (dist for dist, _ in _point_masses(0.0))
+    hist = mixture.to_histogram()
+    n_draws = 20_000
+    mix_draws = mixture.rvs(n_draws, random_state=42)
+    hist_draws = hist.rvs(n_draws, random_state=42)
+    np.testing.assert_array_equal(mix_draws, hist_draws)
+
+    se_atom = np.sqrt(0.5 * 0.5 / n_draws)
+    assert abs((mix_draws == 0.0).mean() - 0.5) <= 4.0 * se_atom
+    se_left = np.sqrt((1.0 / 6.0) * (5.0 / 6.0) / n_draws)
+    assert (
+        abs(((mix_draws >= -1.0) & (mix_draws < 0.0)).mean() - 1.0 / 6.0)
+        <= 4.0 * se_left
+    )
+    se_right = np.sqrt((1.0 / 3.0) * (2.0 / 3.0) / n_draws)
+    assert abs((mix_draws > 0.0).mean() - 1.0 / 3.0) <= 4.0 * se_right
+    assert np.all((mix_draws >= -1.0) & (mix_draws <= 2.0))
+
+
+def test_histogram_mode_and_to_qp_handle_zero_width_buckets():
+    mixed = distributions.HistogramDistribution(
+        [-1.0, 0.0, 0.0, 2.0], [[1.0 / 6.0, 0.5, 1.0 / 3.0]]
+    )
+    assert np.isfinite(mixed.mode()).all()
+
+    discrete = distributions.HistogramDistribution(
+        [0.0, 0.0, 1.0, 1.0], [[0.2, 0.0, 0.8]]
+    )
+    assert discrete.mode()[0] == 1.0
+
+    point = distributions.HistogramDistribution([0.0, 0.0], [[1.0]])
+    assert point.mode()[0] == 0.0
+
+    pytest.importorskip("qp")
+    trailing = distributions.HistogramDistribution(
+        [-1.0, 2.0, 2.0], [[0.5, 0.5]]
+    )
+    ensemble = trailing.to_qp()
+    np.testing.assert_allclose(
+        ensemble.cdf(np.array([2.0])), [[1.0]], atol=1e-12
+    )
+    with pytest.raises(ValueError, match="positive-width bucket"):
+        point.to_qp()
+
+
 @pytest.mark.parametrize("name", KINDS)
 def test_pit_is_the_diagonal_of_the_cdf(request, name):
     dist = request.getfixturevalue(name)

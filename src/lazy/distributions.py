@@ -47,7 +47,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 import dataclasses
 import operator
-from typing import Any, overload, TypeAlias
+from typing import Any, Literal, overload, TypeAlias
 
 import array_api_compat
 import numpy as np
@@ -92,6 +92,16 @@ def _freeze(array: npt.ArrayLike) -> _typing.FloatArray:
     out = np.array(array, dtype=np.float64)
     out.flags.writeable = False
     return out
+
+
+def _validate_bins(bins: npt.ArrayLike) -> _typing.FloatArray:
+    """Validates bucket edges as a finite, non-decreasing 1-D float64 array."""
+    edges = np.asarray(bins, dtype=np.float64)
+    if edges.ndim != 1 or edges.size < 2 or not np.isfinite(edges).all():
+        raise ValueError("bins must be a finite 1-D array of >= 2 edges")
+    if np.any(np.diff(edges) < 0):
+        raise ValueError("bins must be non-decreasing")
+    return edges
 
 
 def _check_ancil(ancil: Ancil | None, n_rows: int) -> dict[str, Any] | None:
@@ -445,7 +455,9 @@ def _probabilities(masses: Any, widths: _typing.FloatArray) -> Any:
 
 
 def _locate(
-    bins: _typing.FloatArray, values: _typing.FloatArray
+    bins: _typing.FloatArray,
+    values: _typing.FloatArray,
+    side: Literal["left", "right"] = "right",
 ) -> tuple[_typing.IntArray, _typing.FloatArray]:
     """Returns a tuple (bucket, fraction of it below each value).
 
@@ -455,7 +467,7 @@ def _locate(
     """
     widths = np.diff(bins)
     index = np.clip(
-        np.searchsorted(bins, values, side="right") - 1, 0, widths.size - 1
+        np.searchsorted(bins, values, side=side) - 1, 0, widths.size - 1
     )
     with np.errstate(divide="ignore", invalid="ignore"):
         fraction = np.where(
@@ -465,7 +477,11 @@ def _locate(
 
 
 def _histogram_cdf(
-    bins: _typing.FloatArray, probabilities: Any, values: _typing.FloatArray
+    bins: _typing.FloatArray,
+    probabilities: Any,
+    values: _typing.FloatArray,
+    *,
+    left: bool = False,
 ) -> Any:
     """Histogram rows' CDF at ``values``; exact.
 
@@ -474,18 +490,22 @@ def _histogram_cdf(
         probabilities: Each row's renormalized masses, shape (n_rows,
             n_buckets), a numpy array or a torch tensor.
         values: Where to evaluate, shape (n_values,).
+        left: When True, evaluate the left limit ``F(y-)`` instead of ``F(y)``.
 
     Returns:
         The cumulative probabilities, of ``probabilities``'s kind and shape
         (n_rows, n_values).
     """
     xp = array_api_compat.array_namespace(probabilities)
-    index, fraction = _locate(bins, values)
+    index, fraction = _locate(bins, values, side="left" if left else "right")
     below = _mass_below(probabilities, slice(None), index)
     value = _arrays.update(
         probabilities[:, index], operator.mul, xp.asarray(fraction)
     )
     value = _arrays.update(value, operator.add, below)
+    if left:
+        value = _arrays.put(value, values <= bins[0], 0.0)
+        return _unit(_arrays.put(value, values > bins[-1], 1.0))
     value = _arrays.put(value, values < bins[0], 0.0)
     return _unit(_arrays.put(value, values >= bins[-1], 1.0))
 
@@ -717,10 +737,14 @@ class _Base:
     def histogramize(self, bins: npt.ArrayLike) -> HistogramDistribution:
         """The masses this distribution puts in ``bins``, exactly.
 
-        Each bucket holds ``bins[i] <= y < bins[i + 1]``, and the last also
-        its upper edge, as :meth:`lazy.grid.Grid.bin_index` assigns values;
-        a point mass on an edge goes to the bucket above it. Probability
-        outside ``bins`` is dropped and each row renormalized.
+        A zero-width bucket ``[x, x]`` holds the point mass at ``x`` (with any
+        repeated ``[x, x]`` receiving none), and positive-width buckets
+        adjacent to it hold only continuous mass. Otherwise each bucket holds
+        ``bins[i] <= y < bins[i + 1]``, and the last also its upper edge, as
+        :meth:`lazy.grid.Grid.bin_index` assigns values; a point mass on an
+        edge goes to the bucket above it (or the last bucket at the upper
+        edge). Probability outside ``bins`` is dropped and each row
+        renormalized.
 
         Args:
             bins: The bucket edges, shape (n_buckets + 1,), non-decreasing.
@@ -728,7 +752,7 @@ class _Base:
         Returns:
             The distribution's masses in those buckets, with its ``ancil``.
         """
-        target = np.asarray(bins, dtype=np.float64)
+        target = _validate_bins(bins)
         masses, _ = self._masses(target)
         return HistogramDistribution(target, masses, self.ancil)
 
@@ -737,8 +761,10 @@ class _Base:
     ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
         """The mass in each bucket of ``edges``, as :meth:`histogramize`'s.
 
-        The CDF at the last edge, and its left limit at every other one, so
-        that a point mass on an edge counts in the bucket above it.
+        The CDF at the last edge and after each zero-width bucket, and its left
+        limit at every other edge, so that a zero-width bucket receives only the
+        point mass at its location and remaining edge point masses count in the
+        positive-width bucket above (or the last bucket at ``edges[-1]``).
 
         Args:
             edges: Non-decreasing bucket edges, shape (n_buckets + 1,).
@@ -748,7 +774,25 @@ class _Base:
             (n_rows, n_buckets), and the probability below ``edges[0]``
             plus that above ``edges[-1]``, shape (n_rows,).
         """
-        return _masses_from(self.cdf(edges), self._atoms(edges[:-1]))
+        cdf = self.cdf(edges)
+        atoms = self._atoms(edges[:-1])
+        widths = np.diff(edges)
+        if not np.any(widths == 0):
+            return _masses_from(cdf, atoms)
+        zero = widths == 0
+        # Keep the right limit F(x) after each zero-width bucket so [x, x]
+        # captures the jump and adjacent positive-width buckets take only
+        # continuous mass; leading and single edges keep the left limit F(x-).
+        left_limit = np.concatenate([[True], widths[:-1] > 0])
+        if atoms is not None:
+            cdf[:, :-1] -= np.where(left_limit, atoms, 0.0)
+            cdf = _unit(cdf)
+        masses = _arrays.clip(cdf[:, 1:] - cdf[:, :-1], 0.0)
+        masses[:, zero] = 0.0
+        if atoms is not None:
+            first_zero = zero & left_limit
+            masses[:, first_zero] = atoms[:, first_zero]
+        return masses, cdf[:, 0] + (1.0 - cdf[:, -1])
 
     def _bin_densities(self, grid: grid_lib.Grid) -> _typing.FloatArray:
         """The mass in each bin of ``grid`` over its width, unnormalized."""
@@ -781,9 +825,10 @@ class HistogramDistribution(_Base):
     This is a bar distribution (TabPFN, LimiX) or a histogram over bins
     (TabFM). Buckets may be of any widths. The mass of a zero-width bucket
     is a point mass at its edge: the CDF steps there, and the quantiles, the
-    moments and :meth:`on_grid` (in the bin above the edge) include it, but
-    :meth:`pdf`, :meth:`mode` and :meth:`to_qp` do not, since it has no
-    density.
+    moments and :meth:`on_grid` (in the bin above the edge) include it, while
+    :meth:`pdf`, :meth:`mode` (when positive-width buckets carry mass) and
+    :meth:`to_qp` (which merges zero-width buckets away) do not, since it has
+    no density.
 
     Attributes:
         bins: Bucket edges, shape (n_buckets + 1,), non-decreasing, finite.
@@ -800,12 +845,8 @@ class HistogramDistribution(_Base):
     ancil: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
-        bins = np.asarray(self.bins, dtype=np.float64)
+        bins = _validate_bins(self.bins)
         masses = np.atleast_2d(np.asarray(self.masses, dtype=np.float64))
-        if bins.ndim != 1 or bins.size < 2 or not np.isfinite(bins).all():
-            raise ValueError("bins must be a finite 1-D array of >= 2 edges")
-        if np.any(np.diff(bins) < 0):
-            raise ValueError("bins must be non-decreasing")
         if masses.shape[1] != bins.size - 1:
             raise ValueError(
                 f"masses have {masses.shape[1]} buckets for {bins.size} edges"
@@ -909,6 +950,44 @@ class HistogramDistribution(_Base):
     def _atoms(self, values: _typing.FloatArray) -> _typing.FloatArray | None:
         return _histogram_atoms(self.bins, self.probabilities, values)
 
+    def _masses(
+        self, edges: _typing.FloatArray
+    ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
+        widths = np.diff(edges)
+        has_zero_edges = bool(np.any(widths == 0))
+        if not np.any(self.widths == 0):
+            cdf = self.cdf(edges)
+            masses = _arrays.clip(cdf[:, 1:] - cdf[:, :-1], 0.0)
+            if has_zero_edges:
+                masses[:, widths == 0] = 0.0
+            return masses, cdf[:, 0] + (1.0 - cdf[:, -1])
+        # Evaluate left limits F(x-) directly at leading/single edges and F(x)
+        # after zero-width bins and at the last edge to avoid F - atom
+        # cancellation on discrete gaps.
+        probs = self.probabilities
+        left_limit = np.concatenate([[True], widths[:-1] > 0, [False]])
+        cdf = np.empty((self.npdf, edges.size))
+        if left_limit.any():
+            cdf[:, left_limit] = _histogram_cdf(
+                self.bins, probs, edges[left_limit], left=True
+            )
+        if (~left_limit).any():
+            cdf[:, ~left_limit] = _histogram_cdf(
+                self.bins, probs, edges[~left_limit], left=False
+            )
+        masses = _arrays.clip(cdf[:, 1:] - cdf[:, :-1], 0.0)
+        if has_zero_edges:
+            zero = widths == 0
+            masses[:, zero] = 0.0
+            first_zero = zero & left_limit[:-1]
+            if first_zero.any():
+                atoms = _histogram_atoms(
+                    self.bins, probs, edges[:-1][first_zero]
+                )
+                if atoms is not None:
+                    masses[:, first_zero] = atoms
+        return masses, cdf[:, 0] + (1.0 - cdf[:, -1])
+
     def _ppf_rows(self, levels: _typing.FloatArray) -> _typing.FloatArray:
         probabilities = self.probabilities
         n_buckets = probabilities.shape[1]
@@ -916,7 +995,7 @@ class HistogramDistribution(_Base):
         carries = probabilities > 0
         first = np.argmax(carries, axis=1)
         last = n_buckets - 1 - np.argmax(carries[:, ::-1], axis=1)
-        cumulative = np.cumsum(probabilities, axis=1)
+        cumulative = np.minimum(np.cumsum(probabilities, axis=1), 1.0)
         # Exactly one from the last bucket with mass on, so that a level
         # near one is not pushed past a sum rounded to just below it.
         cumulative[np.arange(n_buckets)[None, :] >= last[:, None]] = 1.0
@@ -959,30 +1038,50 @@ class HistogramDistribution(_Base):
         return np.einsum("ij,ij->i", probabilities, offset) + spread
 
     def mode(self) -> _typing.FloatArray:
-        """The center of each row's densest bucket, shape (n_rows,)."""
+        """The center of each row's densest bucket, shape (n_rows,).
+
+        Zero-width buckets have no density and are skipped unless every
+        positive-width bucket in the row has zero mass, in which case the
+        heaviest zero-width bucket is returned.
+        """
+        probabilities = self.probabilities
         widths = self.widths
         with np.errstate(divide="ignore", invalid="ignore"):
-            density = np.where(widths > 0, self.probabilities / widths, -np.inf)
-        best = np.argmax(density, axis=1)
+            density = np.where(widths > 0, probabilities / widths, -np.inf)
+        best = np.where(
+            np.any(density > 0, axis=1),
+            np.argmax(density, axis=1),
+            np.argmax(probabilities, axis=1),
+        )
         return 0.5 * (self.bins[best] + self.bins[best + 1])
 
     def to_qp(self) -> Any:
         """This distribution as a ``qp.Ensemble`` (``hist``); needs qp.
 
-        Zero-width buckets are merged away, since qp requires strictly
-        increasing bins.
+        Zero-width buckets are merged away into the positive-width bin above
+        each edge (or the last bin at the upper edge), since qp requires
+        strictly increasing bins.
 
         Raises:
             ImportError: If qp is not installed.
+            ValueError: If every bucket has zero width.
         """
         qp = _import_qp()
         keep = np.concatenate([[True], np.diff(self.bins) > 0])
         bins = self.bins[keep]
+        if bins.size < 2:
+            raise ValueError(
+                "to_qp requires at least one positive-width bucket; "
+                "a pure point mass has no density"
+            )
         cumulative = np.concatenate(
             [np.zeros((self.npdf, 1)), np.cumsum(self.probabilities, axis=1)],
             axis=1,
-        )[:, keep]
-        pdfs = np.diff(cumulative, axis=1) / np.diff(bins)
+        )
+        kept = cumulative[:, keep]
+        if not keep[-1]:
+            kept[:, -1] = cumulative[:, -1]
+        pdfs = np.diff(kept, axis=1) / np.diff(bins)
         ensemble = qp.Ensemble(qp.hist, data={"bins": bins, "pdfs": pdfs})
         if self.ancil is not None:
             ensemble.set_ancil(dict(self.ancil))
@@ -1302,8 +1401,21 @@ class MixtureDistribution(_Base):
 
     @property
     def bins(self) -> _typing.FloatArray:
-        """The union of the components' edges, shape (n_edges,)."""
-        return np.unique(np.concatenate([c.bins for c in self.components]))
+        """The union of the components' edges, shape (n_edges,).
+
+        Each atom location where any component has a zero-width bucket
+        ``[x, x]`` is included twice so repeated identical atoms merge into a
+        single zero-width bucket in the union.
+        """
+        edges = np.unique(np.concatenate([c.bins for c in self.components]))
+        atoms = np.unique(
+            np.concatenate(
+                [c.bins[:-1][np.diff(c.bins) == 0] for c in self.components]
+            )
+        )
+        if atoms.size:
+            return np.sort(np.concatenate([edges, atoms]))
+        return edges
 
     def __getitem__(self, rows: Any) -> MixtureDistribution:
         return self._with_components(
@@ -1408,6 +1520,21 @@ class MixtureDistribution(_Base):
             return None
         zero = np.zeros((self.npdf, values.size))
         return self._weighted(zero if a is None else a for a in atoms)
+
+    def _masses(
+        self, edges: _typing.FloatArray
+    ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
+        first_masses, first_outside = self.components[0]._masses(edges)  # noqa: SLF001 - same module.
+        weight0 = self.weights[0]
+        masses = weight0 * first_masses
+        outside = weight0 * first_outside
+        for weight, component in zip(
+            self.weights[1:], self.components[1:], strict=True
+        ):
+            comp_masses, comp_outside = component._masses(edges)  # noqa: SLF001 - same module.
+            masses += weight * comp_masses
+            outside += weight * comp_outside
+        return masses, outside
 
     def _ppf_rows(self, levels: _typing.FloatArray) -> _typing.FloatArray:
         # The union histogram is the same distribution, so its inverse is

@@ -940,6 +940,20 @@ change the API.
 
 ### Fixed
 
+- `MixtureDistribution.bins`, `to_histogram()`, `histogramize()`, quantiles
+  (`ppf()`, `median()`), and `rvs()` now preserve zero-width point-mass buckets
+  `[x, x]` instead of collapsing them into adjacent positive-width bins
+  ([#723](https://github.com/biprateep/lazy-tfm/issues/723)). Repeated atom
+  locations across components deduplicate to a single `[x, x]` bucket,
+  `histogramize(bins)` isolates exact point masses in `[x, x]` when present
+  and allocates edge atoms without double-counting across endpoints, interior
+  edges, and purely discrete distributions, `HistogramDistribution.mode()` falls
+  back to the heaviest atom when positive-width buckets carry zero mass, and
+  `HistogramDistribution.to_qp()` preserves trailing endpoint point masses when
+  merging zero-width buckets away (raising `ValueError` when every bucket has
+  zero width). This changes `MixtureDistribution` union bins, converted
+  histograms, quantiles, and draws whenever any component carries a zero-width
+  bucket.
 - `Tabularizer` skips categorical table columns that have no finite values in
   `fit` (such as sparse columns that are all `NaN` in a sample split), emitting
   a `LazyWarning` and encoding them to zero columns rather than crashing inside
