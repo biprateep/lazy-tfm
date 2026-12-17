@@ -130,6 +130,9 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
     def fit(self, X: _Features, y: Any = None, **params: Any) -> LazyPipeline:  # noqa: GS030 - scikit-learn's X, y.
         """Fits every step, then each step that trains through the model.
 
+        When the final estimator is a density model, its task is resolved
+        once before earlier steps fit so supervised preprocessing receives
+        float64 targets for regression and class labels for classification.
         If a step trains through the model, ``y`` is checked first, and,
         unless ``params`` are given, the model is fitted once, after the
         training, on what the trained step gives of the rows it leaves the
@@ -157,21 +160,11 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             for index, (_, step) in enumerate(self.steps[:-1])
             if getattr(step, "trains_through_model", False)
         ]
+        fit_y, targets = _resolved_targets(
+            self.steps[-1][1], X, y, require_valid=bool(trained)
+        )
         if not trained:
-            y = _aligned_targets(self.steps, X, y)
-            return super().fit(X, y, **params)
-        classifies = _resolves_to_classes(self.steps[-1][1], y)
-        if classifies:
-            encoded = _inputs.encode_classes(y, len(X))
-            targets: Any = pd.Categorical.from_codes(
-                encoded.codes,
-                categories=pd.Index(encoded.classes),
-                ordered=encoded.ordered,
-            )
-            fit_y: Any = targets
-        else:
-            targets = _inputs.check_target(y, len(X))
-            fit_y = y
+            return super().fit(X, fit_y, **params)
         model = self.steps[-1]
         try:
             if not params:
@@ -593,60 +586,109 @@ def _final_model(estimator: Any) -> Any:
     return estimator
 
 
-def _resolves_to_classes(estimator: Any, y: Any) -> bool:
-    """Whether ``estimator`` would fit ``y`` as classes, without warning."""
-    end = _final_model(estimator)
-    if not isinstance(end, base.BaseDensityRegressor) or y is None:
-        return False
-    requested = end._requested_task()  # noqa: SLF001 - package-internal contract.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", (_warnings.LazyWarning, FutureWarning))
-        resolved = _inputs.resolve_task(
-            requested,
-            y,
-            takes_task=end._takes_task(),  # noqa: SLF001 - package-internal contract.
-        )
-    if requested == "auto" and _inputs.is_boolean(y):
-        return bool(end._has_class_head())  # noqa: SLF001 - package-internal contract.
-    return resolved == "classification"
+def _resolve_model_task(
+    end: base.BaseDensityRegressor,
+    y: Any,  # noqa: GS030 - scikit-learn's X, y.
+) -> tuple[str, bool]:
+    """Resolves ``end``'s task on ``y`` and whether boolean regression warns.
 
-
-def _aligned_targets(  # noqa: GS030 - scikit-learn's X, y.
-    steps: Sequence[tuple[str, Any]], X: _Features, y: Any
-) -> Any:
-    """Marks explicit-classifier integer targets as categorical for Tabularizer.
-
-    When the final model sets ``task="classification"`` (such as
-    ``LazyClassifier``) and an earlier step is a ``Tabularizer`` (which reads
-    integers as numbers unless wrapped), encoding valid 1-D targets as a pandas
-    ``Categorical`` preserves exact class labels while making ``table="corr"``
-    use categorical association rather than rank correlation.
+    When ``task="auto"`` meets a boolean target on a model with a class
+    head, the model itself keeps boolean targets and issues its
+    ``FutureWarning``; without a class head, ``y`` becomes numeric before
+    preprocessing, so the caller invokes ``end._boolean_task()`` once.
     """
-    if y is None or _inputs.are_classes(y):
-        return y
-    has_tabularizer = any(
-        hasattr(step, "_table_owners")
-        for _, step in steps[:-1]
-        if step is not None and step != "passthrough"
+    requested = end._requested_task()  # noqa: SLF001 - package contract.
+    resolved = _inputs.resolve_task(
+        requested,
+        y,
+        takes_task=end._takes_task(),  # noqa: SLF001 - package contract.
     )
-    if not has_tabularizer:
-        return y
-    end = _final_model(steps[-1][1])
-    if (
-        not isinstance(end, base.BaseDensityRegressor)
-        or end._requested_task() != "classification"  # noqa: SLF001 - package-internal contract.
-    ):
-        return y
-    try:
-        n_rows = len(X)
-        encoded = _inputs.encode_classes(y, n_rows, warn=False)
-    except (ValueError, TypeError):
-        return y
-    return pd.Categorical.from_codes(
+    if requested == "auto" and _inputs.is_boolean(y):
+        if end._has_class_head():  # noqa: SLF001 - package contract.
+            return "classification", False
+        return "regression", True
+    return resolved, False
+
+
+def _convert_targets(  # noqa: GS030 - scikit-learn's X, y.
+    task: str, y: Any, n_rows: int, require_valid: bool
+) -> tuple[Any, Any]:
+    """Converts ``y`` to float64 for regression or class labels otherwise."""
+    if task == "regression":
+        targets = _inputs.check_target(y, n_rows)
+        return targets, targets
+    already_classes = _inputs.are_classes(y)
+    # Keep original class targets in fit_y unless training through the model,
+    # preserving dtypes, ordered categories, and single-source warnings.
+    encoded = _inputs.encode_classes(
+        y, n_rows, warn=require_valid or not already_classes
+    )
+    categorical = pd.Categorical.from_codes(
         encoded.codes,
         categories=pd.Index(encoded.classes),
         ordered=encoded.ordered,
     )
+    fit_y = categorical if require_valid or not already_classes else y
+    return fit_y, categorical
+
+
+def _emit_caught(caught: Sequence[warnings.WarningMessage]) -> None:
+    """Re-emits captured warnings under the caller's active filters."""
+    for item in caught:
+        _warnings.warn(str(item.message), item.category)
+
+
+def _resolved_targets(  # noqa: GS030 - scikit-learn's X, y.
+    estimator: Any, X: _Features, y: Any, *, require_valid: bool
+) -> tuple[Any, Any]:
+    """Resolves ``estimator``'s task once and aligns ``y`` for preprocessing.
+
+    Args:
+        estimator: The pipeline's final step.
+        X: Features passed to ``fit``.
+        y: Raw targets passed to ``fit``, or ``None``.
+        require_valid: Whether invalid or missing targets must raise here, as
+            when a step trains through the model.
+
+    Returns:
+        A pair ``(fit_y, model_y)``: ``fit_y`` for earlier steps and
+        ``super().fit``, and ``model_y`` for ``_fit_through`` and the final
+        model's ``fit``.
+    """
+    end = _final_model(estimator)
+    if not isinstance(end, base.BaseDensityRegressor):
+        if require_valid:
+            targets = _inputs.check_target(y, len(X))
+            return targets, targets
+        return y, y
+    if y is None:
+        if require_valid:
+            _inputs.check_target(y, len(X))
+        return y, y
+    try:
+        n_rows = len(X)
+    except TypeError:
+        if require_valid:
+            raise
+        return y, y
+    if n_rows == 0 and not require_valid:
+        return y, y
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        task, boolean_regression = _resolve_model_task(end, y)
+        try:
+            fit_y, model_y = _convert_targets(task, y, n_rows, require_valid)
+        except (ValueError, TypeError):
+            if require_valid:
+                if n_rows > 0:
+                    _emit_caught(caught)
+                raise
+            return y, y
+    if n_rows > 0:
+        _emit_caught(caught)
+        if boolean_regression:
+            end._boolean_task()  # noqa: SLF001 - package contract.
+    return fit_y, model_y
 
 
 def make_pipeline(

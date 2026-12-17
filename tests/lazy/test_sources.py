@@ -14,10 +14,12 @@ from scipy import linalg
 from scipy import stats
 from sklearn import base as sklearn_base
 from sklearn import preprocessing
+import standins
 
 import lazy
 from lazy import _steps
 from lazy.encoders import tabularizer
+from lazy.models import registry
 
 N_ROWS = 60
 
@@ -776,6 +778,122 @@ def test_corr_of_classes_fits_in_pipelines_with_a_classifier():
         # LazyPipeline's predict is a density model's; the classifier's is
         # its last step's.
         assert set(pipe[-1].predict(pipe[:-1].transform(X))) <= set(names)
+
+
+def _peaked_classes(n_rows=90, seed=4):
+    """Rows where a weak monotone column competes with a class-1 peak.
+
+    The classes are balanced, so a peak at the middle class has no rank
+    correlation with them.
+
+    Returns:
+        A tuple (X, classes): the table, with the series column ``curve``
+        last, and the classes, 0 to 2, shape (n_rows,). Read as numbers, the
+        classes rank ``weak_linear`` first; read as classes, ``class_peak``.
+    """
+    classes = np.arange(n_rows) % 3
+    rng = np.random.default_rng(seed)
+    X = pd.DataFrame(
+        {
+            "weak_linear": 0.5 * classes + rng.normal(size=n_rows),
+            "class_peak": np.where(classes == 1, 4.0, 0.0)
+            + 0.2 * rng.normal(size=n_rows),
+        }
+    )
+    return _with_curves(X), classes
+
+
+def _histogram_pipeline(task):
+    """A fixed corr Tabularizer before a stand-in model of ``task``."""
+    return lazy.make_pipeline(
+        lazy.Tabularizer(_ASIDE, n_columns=1),
+        standins.HistogramStandIn(task=task, n_estimators=2, progress=False),
+    )
+
+
+@pytest.mark.parametrize("task", ["regression", "auto"])
+def test_corr_in_a_regression_pipeline_reads_numeric_text_as_numbers(task):
+    rng = np.random.default_rng(1)
+    y = np.arange(60, dtype=float)
+    X = _with_curves(
+        pd.DataFrame({"noise": rng.normal(size=len(y)), "signal": y})
+    )
+    by_float = _histogram_pipeline(task).fit(X, y)
+    by_text = _histogram_pipeline(task)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        by_text.fit(X, y.astype(str))
+    parsed = [w for w in caught if "parses as numbers" in str(w.message)]
+    # The model's own warning, once, from the caller's line; none when the
+    # task is explicit.
+    assert len(parsed) == (task == "auto")
+    assert all(w.filename == __file__ for w in parsed)
+    assert by_float[0].selected_ == {("table", None): ["remainder__signal"]}
+    assert by_text[0].selected_ == by_float[0].selected_
+    np.testing.assert_array_equal(
+        by_text.predict(X.iloc[:10], method="median"),
+        by_float.predict(X.iloc[:10], method="median"),
+    )
+    np.testing.assert_array_equal(
+        by_text.predict_proba(X.iloc[:10]),
+        by_float.predict_proba(X.iloc[:10]),
+    )
+
+
+def _classification_wrapper(name):
+    """An unfitted classifier of one kind of wrapper."""
+    kwargs = {"n_estimators": 2, "progress": False}
+    if name == "model":
+        return standins.HistogramStandIn(task="classification", **kwargs)
+    if name == "classifier":
+        return lazy.LazyClassifier("standin", **kwargs)
+    return lazy.LazyEnsembleModel(
+        [lazy.LazyModel("standin", **kwargs) for _ in range(2)],
+        task="classification",
+    )
+
+
+@pytest.mark.parametrize("wrapper", ["model", "classifier", "ensemble"])
+def test_corr_in_a_classification_pipeline_reads_integer_labels_as_classes(
+    wrapper, monkeypatch
+):
+    monkeypatch.setitem(
+        registry.ESTIMATORS, "standin", standins.HistogramStandIn
+    )
+    X, classes = _peaked_classes()
+    pipe = lazy.make_pipeline(
+        lazy.Tabularizer(_ASIDE, n_columns=1), _classification_wrapper(wrapper)
+    ).fit(X, classes)
+    assert pipe[0].selected_ == {("table", None): ["remainder__class_peak"]}
+    assert pipe[-1].task_ == "classification"
+    assert pipe[-1].ordered_ is False
+    np.testing.assert_array_equal(pipe[-1].classes_, [0, 1, 2])
+
+
+@pytest.mark.parametrize("kind", ["names", "numeric text"])
+def test_corr_in_a_classification_pipeline_keeps_text_labels_as_classes(kind):
+    X, classes = _peaked_classes()
+    if kind == "names":
+        labels = np.array(["lo", "mid", "hi"])[classes]
+    else:
+        labels = classes.astype(str)
+    pipe = _histogram_pipeline("classification").fit(X, labels)
+    assert pipe[0].selected_ == {("table", None): ["remainder__class_peak"]}
+    assert pipe[-1].ordered_ is False
+    assert list(pipe[-1].classes_) == sorted(set(labels))
+
+
+def test_corr_in_an_auto_pipeline_keeps_ordered_labels_in_their_order():
+    X, classes = _peaked_classes()
+    order = ["hi", "mid", "lo"]
+    labels = pd.Categorical(
+        np.array(["lo", "mid", "hi"])[classes], categories=order, ordered=True
+    )
+    pipe = _histogram_pipeline("auto").fit(X, labels)
+    assert pipe[0].selected_ == {("table", None): ["remainder__class_peak"]}
+    assert pipe[-1].ordered_ is True
+    assert list(pipe[-1].classes_) == order
+    assert set(pipe.predict(X.iloc[:5], method="median")) <= set(order)
 
 
 def test_pls_refuses_classes_that_corr_reads():
