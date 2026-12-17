@@ -5,6 +5,7 @@
 import inspect
 import warnings
 
+import fakes
 import numpy as np
 import pandas as pd
 import pytest
@@ -14,6 +15,7 @@ from sklearn import linear_model
 from sklearn import model_selection
 from sklearn import preprocessing
 import standins
+import test_sources
 
 import lazy
 from lazy import encoders
@@ -333,3 +335,221 @@ def test_predict_pit_forwards_without_random_state_for_custom_estimators(
         preprocessing.StandardScaler(), _LegacyPitEstimator()
     ).fit(X, y)
     np.testing.assert_array_equal(piped.predict_pit(X[:4], y[:4]), 0.5)
+
+
+def _adaptive_corr_pipe(model):
+    """An adaptive Tabularizer with table='corr' before ``model``."""
+    return lazy.make_pipeline(
+        lazy.Tabularizer(
+            {
+                "curve": lazy.Source(
+                    lazy.image.Pixels(size=1, n_channels=8), columns=1
+                )
+            },
+            n_columns=2,
+            table=lazy.Source(method="corr", columns=1),
+            reducer=encoders.AdaptiveReducer(
+                n_steps=2, validate_first=2, random_state=0
+            ),
+            statistics=False,
+        ),
+        model,
+    )
+
+
+def _tabpfn_regressor(task):
+    """Unfitted differentiable TabPFN model of ``task`` for fake tests."""
+    return lazy.LazyModel(
+        "tabpfn",
+        task=task,
+        n_estimators=2,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    )
+
+
+@pytest.mark.parametrize("task", ["regression", "auto"])
+def test_adaptive_regression_pipeline_matches_float_and_numeric_text_targets(
+    task, monkeypatch
+):
+    pytest.importorskip("torch")
+    fakes.install("tabpfn", monkeypatch)
+    rng = np.random.default_rng(1)
+    y = np.arange(60, dtype=float)
+    X_img = pd.DataFrame(
+        {
+            "noise": rng.normal(size=len(y)),
+            "signal": y,
+            "curve": [c.reshape(1, 1, 8) for c in rng.normal(size=(len(y), 8))],
+        }
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        warnings.simplefilter("ignore", DeprecationWarning)
+        ad_float = _adaptive_corr_pipe(_tabpfn_regressor(task)).fit(X_img, y)
+    ad_text = _adaptive_corr_pipe(_tabpfn_regressor(task))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ad_text.fit(X_img, y.astype(str))
+    parsed = [w for w in caught if "parses as numbers" in str(w.message)]
+    # The model's own warning, once, from the caller's line; none when the
+    # task is explicit.
+    assert len(parsed) == (task == "auto")
+    assert all(w.filename == __file__ for w in parsed)
+    assert ad_float[0].selected_ == {("table", None): ["remainder__signal"]}
+    assert ad_text[0].selected_ == ad_float[0].selected_
+    np.testing.assert_array_equal(
+        ad_text.predict(X_img.iloc[:8], method="median"),
+        ad_float.predict(X_img.iloc[:8], method="median"),
+    )
+
+
+def test_adaptive_pipeline_keeps_ordered_labels_in_their_order(monkeypatch):
+    pytest.importorskip("torch")
+    from lazy.encoders import _adaptive  # noqa: PLC0415 - optional torch.
+
+    X, classes = test_sources._peaked_classes()
+    order = ["hi", "mid", "lo"]
+    labels = pd.Categorical(
+        np.array(["lo", "mid", "hi"])[classes], categories=order, ordered=True
+    )
+    X_img = X.assign(curve=[c.reshape(1, 1, 8) for c in X["curve"]])
+    monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        piped = _adaptive_corr_pipe(
+            standins.SoftKNNStandIn(n_estimators=2, progress=False)
+        ).fit(X_img, labels)
+    assert piped[0].kept_ == "default"
+    assert piped[0].selected_ == {("table", None): ["remainder__class_peak"]}
+    assert piped[-1].ordered_ is True
+    assert list(piped[-1].classes_) == order
+
+
+def test_auto_pipeline_preserves_boolean_warning_without_class_head(
+    monkeypatch,
+):
+    pytest.importorskip("torch")
+    from lazy.models import tabpfn  # noqa: PLC0415 - only here.
+
+    monkeypatch.delitem(tabpfn._CLASS_RECIPES, "v3")
+    fakes.install("tabpfn", monkeypatch)
+    rng = np.random.default_rng(2)
+    y_bool = rng.random(60) > 0.5
+    X = pd.DataFrame(
+        {
+            "noise": rng.normal(size=len(y_bool)),
+            "signal": y_bool.astype(float) + 0.1 * rng.normal(size=len(y_bool)),
+            "curve": list(rng.normal(size=(len(y_bool), 8))),
+        }
+    )
+    settings = {
+        **fakes.settings("tabpfn"),
+        "version": "v3",
+        "device": "cpu",
+        "progress": False,
+        "transforms": ("none",),
+        "outlier_threshold": None,
+    }
+    for table_method in ("corr", "pls"):
+        pipe = lazy.make_pipeline(
+            lazy.Tabularizer(
+                test_sources._ASIDE, n_columns=1, table=table_method
+            ),
+            lazy.LazyModel("tabpfn", **settings),
+        )
+        with pytest.warns(
+            FutureWarning, match="reads it as a regression on 0 and 1"
+        ) as caught:
+            pipe.fit(X, y_bool)
+        matched = [w for w in caught if "y is boolean" in str(w.message)]
+        assert len(matched) == 1
+        assert matched[0].filename == __file__
+        assert pipe[-1].task_ == "regression"
+
+
+def test_adaptive_auto_pipeline_preserves_boolean_warning_without_class_head(
+    monkeypatch,
+):
+    pytest.importorskip("torch")
+    from lazy.models import tabpfn  # noqa: PLC0415 - only here.
+
+    monkeypatch.delitem(tabpfn._CLASS_RECIPES, "v3")
+    fakes.install("tabpfn", monkeypatch)
+    rng = np.random.default_rng(2)
+    y_bool = rng.random(60) > 0.5
+    X_img = pd.DataFrame(
+        {
+            "noise": rng.normal(size=len(y_bool)),
+            "signal": y_bool.astype(float) + 0.1 * rng.normal(size=len(y_bool)),
+            "curve": [
+                c.reshape(1, 1, 8) for c in rng.normal(size=(len(y_bool), 8))
+            ],
+        }
+    )
+    settings = {
+        **fakes.settings("tabpfn"),
+        "version": "v3",
+        "device": "cpu",
+        "progress": False,
+        "transforms": ("none",),
+        "outlier_threshold": None,
+    }
+    ad_pipe = _adaptive_corr_pipe(lazy.LazyModel("tabpfn", **settings))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ad_pipe.fit(X_img, y_bool)
+    bool_warns = [w for w in caught if "y is boolean" in str(w.message)]
+    assert len(bool_warns) == 1
+    assert issubclass(bool_warns[0].category, FutureWarning)
+    assert ad_pipe[-1].task_ == "regression"
+
+
+def test_auto_pipeline_with_class_head_warns_once_on_booleans():
+    rng = np.random.default_rng(5)
+    y_bool = rng.random(60) > 0.5
+    X = pd.DataFrame(
+        {
+            "noise": rng.normal(size=len(y_bool)),
+            "signal": y_bool.astype(float) + 0.1 * rng.normal(size=len(y_bool)),
+            "curve": list(rng.normal(size=(len(y_bool), 8))),
+        }
+    )
+    pipe = lazy.make_pipeline(
+        lazy.Tabularizer(test_sources._ASIDE, n_columns=1),
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+    )
+    with pytest.warns(FutureWarning, match="read as two classes") as caught:
+        pipe.fit(X, y_bool)
+    matched = [w for w in caught if "y is boolean" in str(w.message)]
+    assert len(matched) == 1
+    assert matched[0].filename == __file__
+    assert pipe[-1].task_ == "classification"
+    assert pipe.classes_.dtype == bool
+    np.testing.assert_array_equal(pipe.classes_, [False, True])
+
+
+def test_pipeline_leaves_missing_and_invalid_targets_for_validation():
+    rng = np.random.default_rng(6)
+    X = pd.DataFrame(
+        {
+            "x0": rng.normal(size=30),
+            "x1": rng.normal(size=30),
+            "curve": list(rng.normal(size=(30, 8))),
+        }
+    )
+    pipe = lazy.make_pipeline(
+        lazy.Tabularizer(test_sources._ASIDE, n_columns=1),
+        standins.HistogramStandIn(
+            task="regression", n_estimators=2, progress=False
+        ),
+    )
+    with pytest.warns(lazy.LazyWarning, match="reduced by 'pca'"):
+        with pytest.raises(ValueError, match="target y is None"):
+            pipe.fit(X, None)
+    with pytest.raises(ValueError, match="could not convert string to float"):
+        pipe.fit(X, np.array(["bad"] * 30))
+    with pytest.raises(ValueError, match="non-finite"):
+        pipe.fit(X, np.array(["1.0"] * 29 + ["nan"]))

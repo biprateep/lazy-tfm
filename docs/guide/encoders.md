@@ -705,7 +705,11 @@ shortcut for one:
    each source, and `selected_` the columns that each selection keeps, from
    the first chosen.
 
-`"corr"` reads the targets, which a pipeline gives the Tabularizer. A `fit`
+`"corr"` reads the targets, which a pipeline gives the Tabularizer. In a
+{class}`~lazy.pipeline.LazyPipeline`, the final model's task is resolved before
+preprocessing so numeric targets passed as text or booleans under regression
+reach `"corr"` and `"pls"` as numbers, while class targets (including integer
+labels under `task="classification"`) reach `"corr"` as classes. A `fit`
 without them, outside a pipeline, reduces those sources by `"pca"` instead,
 with a warning that names `table='corr'` and the ways out: pass `y`, or set
 `table="reduce"`.
