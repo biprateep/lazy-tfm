@@ -347,6 +347,94 @@ def test_the_credible_set_takes_the_most_probable_classes_to_coverage(
     )
 
 
+def _categorical(rows, n_classes=None):
+    rows = np.atleast_2d(np.asarray(rows, dtype=float))
+    return distributions.CategoricalDistribution(
+        rows, np.arange(rows.shape[1] if n_classes is None else n_classes)
+    )
+
+
+def test_a_class_exactly_at_the_coverage_is_left_out_of_the_set():
+    dist = _categorical([0.90, 0.06, 0.04])
+    np.testing.assert_array_equal(
+        dist.credible_set(0.90), [[True, False, False]]
+    )
+    np.testing.assert_array_equal(
+        dist.credible_set(np.nextafter(0.90, 1.0)), [[True, True, False]]
+    )
+
+
+def test_tied_classes_enter_the_set_in_column_order():
+    dist = _categorical([0.5, 0.5, 0.0])
+    np.testing.assert_array_equal(
+        dist.credible_set(0.5), [[True, False, False]]
+    )
+    np.testing.assert_array_equal(
+        dist.credible_set(np.nextafter(0.5, 1.0)), [[True, True, False]]
+    )
+
+
+@pytest.mark.parametrize(
+    ("row", "coverage", "expected"),
+    [
+        ([1.0, 0.0, 0.0], 0.9, [True, False, False]),
+        ([0.6, 0.4, 0.0], 0.5, [True, False, False]),
+        ([0.6, 0.4, 0.0], 0.9, [True, True, False]),
+    ],
+)
+def test_a_class_without_mass_is_never_in_the_set(row, coverage, expected):
+    np.testing.assert_array_equal(
+        _categorical(row).credible_set(coverage), [expected]
+    )
+
+
+def test_the_credible_set_of_no_rows_and_of_one_class():
+    assert _categorical(np.zeros((0, 3)), n_classes=3).credible_set(
+        0.5
+    ).shape == (0, 3)
+    np.testing.assert_array_equal(
+        _categorical([[1.0]]).credible_set(0.5), [[True]]
+    )
+
+
+def test_class_probabilities_of_overflowing_weights_are_their_shares():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        huge = _categorical([[1e308, 1e308], [0.2, 0.8], [1e308, 0.0]])
+    np.testing.assert_array_equal(
+        huge.probabilities, [[0.5, 0.5], [0.2, 0.8], [1.0, 0.0]]
+    )
+    ordinary = _categorical([[1.0, 1.0], [0.2, 0.8], [1.0, 0.0]])
+    np.testing.assert_array_equal(huge.probabilities, ordinary.probabilities)
+    with pytest.raises(ValueError, match="positive total"):
+        _categorical([[1e308, 1e308], [0.0, 0.0]])
+
+
+def test_the_class_scores_of_overflowing_weights_are_those_of_their_shares():
+    y = np.array([0, 1, 0, 1])
+    huge = np.array([[1e308, 1e308], [1e308, 1e308], [0.2, 0.8], [0.3, 0.7]])
+    shares = np.array([[1.0, 1.0], [1.0, 1.0], [0.2, 0.8], [0.3, 0.7]])
+    before = huge.copy()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for score in (
+            metrics.class_cde_loss,
+            metrics.brier_score,
+            metrics.log_loss,
+            metrics.ranked_probability_score,
+            metrics.accuracy,
+            metrics.balanced_accuracy,
+            metrics.expected_calibration_error,
+        ):
+            assert score(y, huge) == score(y, shares), score.__name__
+        pd.testing.assert_frame_equal(
+            metrics.summarize_classes(y, huge, ordered=True),
+            metrics.summarize_classes(y, shares, ordered=True),
+        )
+    assert metrics.brier_score([0], [[1e308, 1e308]]) == 0.5
+    np.testing.assert_array_equal(huge, before)
+
+
 def test_an_ordinal_cdf_and_ppf_invert_each_other(categorical):
     np.testing.assert_allclose(
         categorical.cdf(["a", "b"]),
