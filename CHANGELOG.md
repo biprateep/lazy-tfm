@@ -965,6 +965,14 @@ change the API.
   rest). A row whose sum is finite is normalized as before, bit for bit; a row
   of zeros keeps its fallback or its error
   ([#731](https://github.com/biprateep/lazy-tfm/issues/731)).
+- Causilo 1.5's differentiable pass is finite on a column of values of one
+  sign near 1e307, with a gap, such as a constant column of 1e307: the
+  context gradient of the identity view, `NaN` in 59 of 60 entries of the
+  column, is now the exact derivative of upstream's standardization, and the
+  Gaussian-rank view no longer raises `RuntimeError` there, since its fill of
+  the gap with the column's mean no longer overflows. The forward values are
+  unchanged, equal to upstream's in float32
+  ([#648](https://github.com/biprateep/lazy-tfm/issues/648)).
 - The embedding cache of `lazy.encoders.Network` keeps the embeddings of
   modules that differ in structure or settings apart, such as `ReLU` and
   `Sigmoid`, or `LeakyReLU(0.01)` and `LeakyReLU(0.2)`, which it read as one
@@ -1113,10 +1121,7 @@ change the API.
   bound, equal to upstream's in float32. In the tests, 1e306 and -1e306 in
   a column of a standard deviation of 2.1e-3 give 713.99 and -714.13. The
   context gradients of the standardized and robust views at such a query
-  are finite, where they were `NaN`, except in a constant column with a
-  gap whose sum overflows float64: there the standardized view's context
-  gradient is `NaN` with or without a far query
-  ([#648](https://github.com/biprateep/lazy-tfm/issues/648))
+  are finite, where they were `NaN`
   ([#640](https://github.com/biprateep/lazy-tfm/issues/640)).
 - The gradient of a fitted Yeo-Johnson power in the differentiable passes
   of TabICL's and TabFM's `"power"` members is now right where a context
