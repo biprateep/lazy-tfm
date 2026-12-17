@@ -9,6 +9,11 @@ change the API.
 
 ### Changed
 
+- With the default `method` and `conformal`, two-argument
+  `CalibratedClassifier.calibrate(X, y)` now raises `ValueError`; callers must
+  pass a separate conformal holdout (`X_conformal`, `y_conformal`), while
+  two-argument `calibrate(X, y)` remains supported when `method=None` or
+  `conformal=None` ([#721](https://github.com/biprateep/lazy-tfm/issues/721)).
 - `lazy.Tabularizer` with default `statistics=True` now adds summary
   statistics blocks for both `"image"` and `"spectrum"` columns
   ([#765](https://github.com/biprateep/lazy-tfm/issues/765)). Columns already
@@ -946,6 +951,10 @@ change the API.
   `nll_terms` all share `y_true`'s `(n,)` shape before aggregating, raising a
   `ValueError` naming the mismatched vector and expected shape
   ([#727](https://github.com/biprateep/lazy-tfm/issues/727)).
+- A failed `calibrate` or `adapt` now leaves probabilities, prediction sets,
+  fitted attributes and `provenance_` as they were; after a failed first
+  calibration the model stays uncalibrated
+  ([#722](https://github.com/biprateep/lazy-tfm/issues/722)).
 - `Tabularizer` skips categorical table columns that have no finite values in
   `fit` (such as sparse columns that are all `NaN` in a sample split), emitting
   a `LazyWarning` and encoding them to zero columns rather than crashing inside

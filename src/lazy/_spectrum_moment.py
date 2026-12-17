@@ -80,6 +80,8 @@ def _moment_pos_cls() -> type[Any]:
     class _MomentPosEmbed(torch.nn.Module):
         """Fixed sinusoidal positional embedding for MOMENT patches."""
 
+        pe: Any
+
         def __init__(self, d_model: int, max_len: int = 5000) -> None:
             super().__init__()
             encoding = torch.zeros(max_len, d_model, dtype=torch.float32)
