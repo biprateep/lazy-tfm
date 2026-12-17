@@ -941,6 +941,16 @@ change the API.
 
 ### Fixed
 
+- `lazy.encoders.Network` embedding cache keys now include `"network:v2"` in
+  `_identity_head()` and digest the full submodule structure, layer
+  configuration (`extra_repr()`), canonical module attributes, weights, and
+  buffers (including non-persistent buffers), instead of `state_dict()` bytes
+  alone ([#725](https://github.com/biprateep/lazy-tfm/issues/725)). Legacy
+  `v1` `Network` cache entries are not reused, and caching (`cache != False`)
+  now raises `TypeError` for modules or attributes that cannot be uniquely
+  identified across runs (`<locals>` or `__main__` modules, patched instance
+  `forward`, or opaque callable/object attributes), while `cache=False` remains
+  unrestricted.
 - `Tabularizer` skips categorical table columns that have no finite values in
   `fit` (such as sparse columns that are all `NaN` in a sample split), emitting
   a `LazyWarning` and encoding them to zero columns rather than crashing inside

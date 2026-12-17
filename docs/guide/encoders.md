@@ -1403,10 +1403,14 @@ lazy.Tabularizer({"cutout": encoder})
   torch, a gradient reaches the pixels or the values of a series, and
   {func}`lazy.interp.explain` attributes them. Otherwise the encoder is a
   barrier.
-- **Cache.** The key holds the module's class, a digest of its weights, and
-  the names of `preprocess` and `output`, which must then be functions of a
-  module. An edit of a function that keeps its name keeps the key, so `cache`
-  is off by default.
+- **Cache.** The key holds a digest of the module's full submodule
+  structure, layer configuration and attributes, weights and buffers, plus
+  the names of `preprocess` and `output`. With a cache, submodules, module
+  attributes, `preprocess`, and `output` must be defined at module scope with
+  serializable configuration (pass `cache=False` for `<locals>` or `__main__`
+  modules, patched `forward`, lambdas, or opaque callable/object attributes).
+  An edit of a class or function that keeps its name and configuration keeps
+  the key, so `cache` is off by default.
 
 ### Training it on the context
 

@@ -2,8 +2,11 @@
 
 import collections
 import dataclasses
+import enum
 import functools
+import hashlib
 import json
+import types
 
 import fakes as backend_fakes
 import numpy as np
@@ -14,6 +17,7 @@ import standins
 
 import lazy
 from lazy import _steps
+from lazy.encoders import _cache
 from lazy.encoders import _network
 from lazy.models import registry
 
@@ -885,3 +889,384 @@ def test_network_supports_spectrum_modality_and_missing_interpolation():
     )
     with pytest.raises(ValueError, match="missing='refuse'"):
         refused.fit_transform(spectra[:1])
+
+
+class _ScaleMode(enum.Enum):
+    """Module-level enum for testing canonical attribute hashing."""
+
+    ADD = "add"
+    MUL = "mul"
+
+
+def _module_forward(images):
+    """Module-level function used to test monkeypatched instance forward."""
+    return images.flatten(1)
+
+
+class _ScaledIdentity(torch.nn.Module):
+    """Module-level network whose output depends only on ``_scale``."""
+
+    def __init__(self, scale):
+        super().__init__()
+        self._scale = scale
+
+    def forward(self, images):
+        return images.flatten(1) * self._scale
+
+
+class _ConfigurableAttrNet(torch.nn.Module):
+    """Module-level network holding diverse serializable attributes."""
+
+    def __init__(
+        self,
+        *,
+        flag=True,
+        act=torch.nn.functional.relu,
+        mode=_ScaleMode.ADD,
+        tags=None,
+        mapping=None,
+        non_persistent=1.0,
+    ):
+        super().__init__()
+        self.none_val = None
+        self.flag = flag
+        self.count = 1
+        self.gain = 1.5
+        self.label = "cfg"
+        self.raw = b"\x00\x01"
+        self.np_scalar = np.float32(0.25)
+        self.target_dtype = torch.float32
+        self.target_device = torch.device("cpu")
+        self.target_size = torch.Size([2, 2])
+        self.pair = (1, "a")
+        self.seq = [1, 2]
+        self.mapping = {"b": 2, "a": 1} if mapping is None else mapping
+        self.tags = {"x", "y"} if tags is None else tags
+        self.frozen = frozenset({"k", 3})
+        self.tensor_attr = torch.tensor([1.0, 2.0])
+        self.array_attr = np.array([3.0, 4.0], dtype=np.float64)
+        self.window = slice(0, 4, 1)
+        self.steps = range(0, 4, 2)
+        self.mode = mode
+        self.act = act
+        self.static_act = staticmethod(torch.tanh)
+        self.register_buffer(
+            "non_persistent_scale",
+            torch.tensor(non_persistent, dtype=torch.float32),
+            persistent=False,
+        )
+
+    def forward(self, images):
+        out = self.act(images.flatten(1))
+        if self.mode is _ScaleMode.ADD:
+            return out + self.non_persistent_scale
+        return out * self.non_persistent_scale
+
+
+class _LstmPool(torch.nn.Module):
+    """Module-level wrapper around ``nn.LSTM`` returning the last state."""
+
+    def __init__(self, hidden_size=2):
+        super().__init__()
+        self.rnn = torch.nn.LSTM(4, hidden_size, batch_first=True)
+
+    def forward(self, series):
+        out, _ = self.rnn(series)
+        return out[:, -1, :]
+
+
+class _MainScopeModule(torch.nn.Module):
+    """Helper class for monkeypatching __module__ to '__main__'."""
+
+    def forward(self, images):
+        return images.flatten(1)
+
+
+class _AttrHolderModule(torch.nn.Module):
+    """Module-level class carrying a caller-supplied attribute."""
+
+    def __init__(self, payload):
+        super().__init__()
+        self.payload = payload
+
+    def forward(self, images):
+        return images.flatten(1)
+
+
+def test_network_cache_separates_relu_and_sigmoid_in_both_orders(tmp_path):
+    items = [np.zeros((4, 4, 3))]
+    cold_relu = (
+        lazy.encoders.Network(
+            torch.nn.Sequential(torch.nn.Flatten(), torch.nn.ReLU()),
+            device="cpu",
+        )
+        .fit(items)
+        .transform(items)
+    )
+    cold_sig = (
+        lazy.encoders.Network(
+            torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Sigmoid()),
+            device="cpu",
+        )
+        .fit(items)
+        .transform(items)
+    )
+    np.testing.assert_allclose(cold_relu, 0.0)
+    np.testing.assert_allclose(cold_sig, 0.5)
+
+    relu_first = tmp_path / "relu_first"
+    e_relu_1 = lazy.encoders.Network(
+        torch.nn.Sequential(torch.nn.Flatten(), torch.nn.ReLU()),
+        device="cpu",
+        cache=relu_first,
+    ).fit(items)
+    e_sig_1 = lazy.encoders.Network(
+        torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Sigmoid()),
+        device="cpu",
+        cache=relu_first,
+    ).fit(items)
+    np.testing.assert_array_equal(e_relu_1.transform(items), cold_relu)
+    np.testing.assert_array_equal(e_sig_1.transform(items), cold_sig)
+    assert e_relu_1._cache_identity() != e_sig_1._cache_identity()
+
+    sig_first = tmp_path / "sig_first"
+    e_sig_2 = lazy.encoders.Network(
+        torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Sigmoid()),
+        device="cpu",
+        cache=sig_first,
+    ).fit(items)
+    e_relu_2 = lazy.encoders.Network(
+        torch.nn.Sequential(torch.nn.Flatten(), torch.nn.ReLU()),
+        device="cpu",
+        cache=sig_first,
+    ).fit(items)
+    np.testing.assert_array_equal(e_sig_2.transform(items), cold_sig)
+    np.testing.assert_array_equal(e_relu_2.transform(items), cold_relu)
+
+    # Second run of Sigmoid on relu_first cache hits disk without re-encoding.
+    e_sig_hit = lazy.encoders.Network(
+        torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Sigmoid()),
+        device="cpu",
+        cache=relu_first,
+    ).fit(items)
+    assert e_sig_hit._cache_identity() == e_sig_1._cache_identity()
+
+    # RNN/LSTM layers carry internal _flat_weight_refs weakrefs and cache too.
+    series = [np.ones((5, 4), dtype=np.float32)]
+    torch.manual_seed(0)
+    lstm_a = _LstmPool(hidden_size=2)
+    torch.manual_seed(0)
+    lstm_b = _LstmPool(hidden_size=2)
+    lstm_c = _LstmPool(hidden_size=3)
+    e_lstm_a = lazy.encoders.Network(
+        lstm_a, modality="time", device="cpu", cache=tmp_path / "lstm"
+    ).fit(series)
+    e_lstm_b = lazy.encoders.Network(
+        lstm_b, modality="time", device="cpu", cache=tmp_path / "lstm"
+    ).fit(series)
+    e_lstm_c = lazy.encoders.Network(
+        lstm_c, modality="time", device="cpu", cache=tmp_path / "lstm"
+    ).fit(series)
+    assert e_lstm_a._cache_identity() == e_lstm_b._cache_identity()
+    assert e_lstm_a._cache_identity() != e_lstm_c._cache_identity()
+    np.testing.assert_array_equal(
+        e_lstm_a.transform(series), e_lstm_b.transform(series)
+    )
+
+
+def test_network_cache_distinguishes_layer_options_and_attributes(tmp_path):
+    neg_img = [np.full((4, 4, 1), -1.0)]
+    grad_img = [np.arange(16.0).reshape(4, 4, 1)]
+
+    # LeakyReLU(0.01) vs LeakyReLU(0.2).
+    leaky_a = lazy.encoders.Network(
+        torch.nn.Sequential(torch.nn.Flatten(), torch.nn.LeakyReLU(0.01)),
+        device="cpu",
+        cache=tmp_path / "leaky",
+    ).fit(neg_img)
+    leaky_b = lazy.encoders.Network(
+        torch.nn.Sequential(torch.nn.Flatten(), torch.nn.LeakyReLU(0.2)),
+        device="cpu",
+        cache=tmp_path / "leaky",
+    ).fit(neg_img)
+    cold_leaky_b = (
+        lazy.encoders.Network(
+            torch.nn.Sequential(torch.nn.Flatten(), torch.nn.LeakyReLU(0.2)),
+            device="cpu",
+        )
+        .fit(neg_img)
+        .transform(neg_img)
+    )
+    np.testing.assert_allclose(leaky_a.transform(neg_img), -0.01, rtol=1e-6)
+    np.testing.assert_array_equal(leaky_b.transform(neg_img), cold_leaky_b)
+    np.testing.assert_allclose(cold_leaky_b, -0.2, rtol=1e-6)
+    assert leaky_a._cache_identity() != leaky_b._cache_identity()
+
+    # AvgPool2d(2) vs AvgPool2d(4).
+    pool_a = lazy.encoders.Network(
+        torch.nn.AvgPool2d(2), device="cpu", cache=tmp_path / "pool"
+    ).fit(grad_img)
+    pool_b = lazy.encoders.Network(
+        torch.nn.AvgPool2d(4), device="cpu", cache=tmp_path / "pool"
+    ).fit(grad_img)
+    cold_pool_b = (
+        lazy.encoders.Network(torch.nn.AvgPool2d(4), device="cpu")
+        .fit(grad_img)
+        .transform(grad_img)
+    )
+    assert pool_a.transform(grad_img).shape == (1, 4)
+    np.testing.assert_array_equal(pool_b.transform(grad_img), cold_pool_b)
+    assert pool_a._cache_identity() != pool_b._cache_identity()
+
+    # Custom module-level subclass with empty extra_repr and scalar attribute.
+    pos_img = [np.ones((2, 2, 1))]
+    scaled_2 = lazy.encoders.Network(
+        _ScaledIdentity(2.0), device="cpu", cache=tmp_path / "scaled"
+    ).fit(pos_img)
+    scaled_3 = lazy.encoders.Network(
+        _ScaledIdentity(3.0), device="cpu", cache=tmp_path / "scaled"
+    ).fit(pos_img)
+    np.testing.assert_allclose(scaled_2.transform(pos_img), 2.0)
+    np.testing.assert_allclose(scaled_3.transform(pos_img), 3.0)
+    assert scaled_2._cache_identity() != scaled_3._cache_identity()
+
+    # Rich canonical attributes: order-invariant dict/set, bool vs int, buffer.
+    cfg_base = lazy.encoders.Network(
+        _ConfigurableAttrNet(
+            flag=True,
+            mapping={"a": 1, "b": 2},
+            tags={"y", "x"},
+        ),
+        device="cpu",
+        cache=tmp_path / "cfg",
+    ).fit(pos_img)
+    cfg_reordered = lazy.encoders.Network(
+        _ConfigurableAttrNet(
+            flag=True,
+            mapping={"b": 2, "a": 1},
+            tags={"x", "y"},
+        ),
+        device="cpu",
+        cache=tmp_path / "cfg",
+    ).fit(pos_img)
+    assert cfg_base._cache_identity() == cfg_reordered._cache_identity()
+
+    cfg_int_flag = lazy.encoders.Network(
+        _ConfigurableAttrNet(flag=1),
+        device="cpu",
+        cache=tmp_path / "cfg",
+    ).fit(pos_img)
+    cfg_diff_buf = lazy.encoders.Network(
+        _ConfigurableAttrNet(non_persistent=2.0),
+        device="cpu",
+        cache=tmp_path / "cfg",
+    ).fit(pos_img)
+    assert cfg_int_flag._cache_identity() != cfg_base._cache_identity()
+    assert cfg_diff_buf._cache_identity() != cfg_base._cache_identity()
+    np.testing.assert_allclose(cfg_base.transform(pos_img), 2.0)
+    np.testing.assert_allclose(cfg_diff_buf.transform(pos_img), 3.0)
+
+
+def test_network_cache_separates_identical_weights_with_different_structure(
+    tmp_path,
+):
+    items = [np.array([[-1.0, 1.0], [-2.0, 2.0]])[..., None]]
+    torch.manual_seed(0)
+    lin_a = torch.nn.Linear(4, 2)
+    lin_b = torch.nn.Linear(4, 2)
+    lin_b.load_state_dict(lin_a.state_dict())
+
+    mod_relu = torch.nn.Sequential(torch.nn.Flatten(), lin_a, torch.nn.ReLU())
+    mod_sig = torch.nn.Sequential(torch.nn.Flatten(), lin_b, torch.nn.Sigmoid())
+
+    cold_sig = (
+        lazy.encoders.Network(mod_sig, device="cpu").fit(items).transform(items)
+    )
+    enc_relu = lazy.encoders.Network(
+        mod_relu, device="cpu", cache=tmp_path
+    ).fit(items)
+    enc_sig = lazy.encoders.Network(mod_sig, device="cpu", cache=tmp_path).fit(
+        items
+    )
+    assert enc_relu._cache_identity() != enc_sig._cache_identity()
+    assert not np.allclose(enc_relu.transform(items), cold_sig)
+    np.testing.assert_array_equal(enc_sig.transform(items), cold_sig)
+
+
+def test_network_cache_ignores_legacy_v1_network_cache_entries(tmp_path):
+    items = [np.zeros((4, 4, 3))]
+    module = torch.nn.Sequential(torch.nn.Flatten(), torch.nn.ReLU())
+    empty_state_digest = hashlib.sha256().hexdigest()
+    legacy_identity = json.dumps(
+        [
+            lazy.__version__,
+            "lazy.encoders._network",
+            "Network",
+            {
+                "modality": "image",
+                "module": (
+                    f"{_network._qualname(type(module))} {empty_state_digest}"
+                ),
+                "output": None,
+                "preprocess": None,
+                "train": None,
+            },
+        ],
+        sort_keys=True,
+    )
+    legacy_store = _cache.Store(tmp_path, legacy_identity, 48)
+    probe = lazy.encoders.Network(module, device="cpu").fit(items)
+    item_key = _cache.digest(probe._item_bytes(items[0]))
+    legacy_store.save(
+        np.array([item_key], dtype=object), np.full((1, 48), 999.0)
+    )
+
+    cached = lazy.encoders.Network(module, device="cpu", cache=tmp_path).fit(
+        items
+    )
+    new_store = _cache.Store(tmp_path, cached._cache_identity(), 48)
+    assert cached._cache_identity() != legacy_identity
+    assert new_store.directory != legacy_store.directory
+    np.testing.assert_array_equal(cached.transform(items), 0.0)
+
+
+def test_network_cache_refuses_opaque_modules_and_allows_cache_false(
+    tmp_path, monkeypatch
+):
+    items = [np.ones((2, 2, 1))]
+
+    class _LocalModule(torch.nn.Module):
+        def forward(self, images):
+            return images.flatten(1)
+
+    patched_lambda = _ScaledIdentity(1.0)
+    patched_lambda.forward = lambda images: images.flatten(1)
+
+    patched_mod_fn = _ScaledIdentity(1.0)
+    patched_mod_fn.forward = _module_forward
+
+    monkeypatch.setattr(_MainScopeModule, "__module__", "__main__")
+
+    opaque_modules = [
+        _LocalModule(),
+        _MainScopeModule(),
+        patched_lambda,
+        patched_mod_fn,
+        _AttrHolderModule(lambda x: x),
+        _AttrHolderModule(functools.partial(torch.flatten, start_dim=1)),
+        _AttrHolderModule("abc".upper),
+        _AttrHolderModule(staticmethod(lambda x: x)),
+        _AttrHolderModule(types.SimpleNamespace(scale=1.0)),
+    ]
+
+    for mod in opaque_modules:
+        cold = lazy.encoders.Network(mod, device="cpu", cache=False).fit(items)
+        assert cold.transform(items).shape == (1, 4)
+
+        cached = lazy.encoders.Network(mod, device="cpu", cache=tmp_path).fit(
+            items
+        )
+        with pytest.raises(
+            TypeError, match="may not identify.*pass cache=False"
+        ):
+            cached.transform(items)
