@@ -26,6 +26,7 @@ import pytest
 import tiny_classifiers
 
 import lazy
+from lazy import _compat
 from lazy import _warnings
 from lazy import testing
 from lazy.models import _differentiable
@@ -1318,6 +1319,10 @@ def test_limix_matches_upstream_limix_predictor_on_shifted_features(
     try:
         predictor_mod = importlib.import_module(
             "ldm_limix.inference.v2_0.predictor"
+        )
+        # As lazy's loader does, so upstream's QTx fits on scikit-learn 1.10.
+        _compat.patch_quantile_transformers(
+            importlib.import_module("ldm_limix.inference.v2_0.preprocess")
         )
         loaded = _limix_stream.load_network(limix_network, "cpu")
         monkeypatch.setattr(
