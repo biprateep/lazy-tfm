@@ -184,11 +184,13 @@ and split-conformal prediction sets:
   (`"bcts"`), or diagonal vector scaling (`"vector"`) by convex cross-entropy
   on `(X_scale, y_scale)`, and evaluates split-conformal nonconformity scores
   (`"aps"` or `"lac"`) on the separate labeled holdout
-  `(X_conformal, y_conformal)`. Keeping those splits separate ensures the
-  fitted recalibrator does not overfit the conformal quantiles. Two-argument
-  `calibrate(X_cal, y_cal)` is allowed only when scaling is off (`method=None`,
-  scoring fixed unlearned probabilities) or conformal sets are off
-  (`conformal=None`, scaling only).
+  `(X_conformal, y_conformal)`. The conformal rows must be disjoint from
+  `(X_scale, y_scale)` and exchangeable with the test rows so the fitted
+  recalibrator does not overfit the conformal quantiles; keeping those splits
+  disjoint is the caller's responsibility because overlap cannot be detected.
+  Two-argument `calibrate(X_cal, y_cal)` is allowed only when scaling is off
+  (`method=None`, scoring fixed unlearned probabilities) or conformal sets are
+  off (`conformal=None`, scaling only).
 * `adapt(X_target)` runs Saerens-Latinne-Decaestecker MLLS EM on calibrated
   source posteriors to store fixed per-class Bayes weights, keeping later
   row predictions independent of query chunking, and reweights any stored

@@ -1276,13 +1276,30 @@ class CalibratedClassifier(
             raw = raw[:, index]
         return _calibration.check_probabilities(raw)
 
-    def _calibrated_proba(self, frame: pd.DataFrame) -> _typing.FloatArray:
-        """Applies recalibrator (without ``class_prior_weights_``) to rows."""
-        raw = self._raw_proba(frame)
-        calibrator = getattr(self, "calibrator_", None)
+    def _apply_calibrator(
+        self,
+        raw: _typing.FloatArray,
+        calibrator: TemperatureScaling | VectorScaling | None,
+    ) -> _typing.FloatArray:
+        """Applies ``calibrator`` to raw probabilities when active.
+
+        Args:
+            raw: Uncalibrated class probabilities, shape
+                ``(n_samples, n_classes_)``.
+            calibrator: Fitted recalibrator, or ``None``.
+
+        Returns:
+            Recalibrated probabilities, shape ``(n_samples, n_classes_)``.
+        """
         if calibrator is None or self.n_classes_ == 1:
             return raw
         return calibrator.transform(raw)
+
+    def _calibrated_proba(self, frame: pd.DataFrame) -> _typing.FloatArray:
+        """Applies recalibrator (without ``class_prior_weights_``) to rows."""
+        return self._apply_calibrator(
+            self._raw_proba(frame), getattr(self, "calibrator_", None)
+        )
 
     def _predict_class_proba(self, X: pd.DataFrame) -> _typing.FloatArray:
         """Returns calibrated probabilities before Bayes prior reweighting."""
@@ -1301,10 +1318,13 @@ class CalibratedClassifier(
         Requires a separate conformal holdout ``(X_conformal, y_conformal)``
         whenever both ``method`` and ``conformal`` are enabled, so the
         fitted recalibrator is evaluated out-of-sample when scoring conformal
-        quantiles. Two-argument ``calibrate(X, y)`` is permitted when
-        ``method is None`` (fixed unlearned scores) or ``conformal is None``
-        (probability scaling only). Updates all calibration attributes
-        atomically and leaves prior state unchanged if any check fails.
+        quantiles. Conformal rows must be disjoint from ``(X, y)`` and
+        exchangeable with the test rows; enforcing disjointness is the caller's
+        responsibility because overlap cannot be detected reliably. Two-argument
+        ``calibrate(X, y)`` is permitted when ``method is None`` (fixed
+        unlearned scores) or ``conformal is None`` (probability scaling only).
+        Updates all calibration attributes atomically and leaves prior state
+        unchanged if any check fails.
 
         Args:
             X: Labeled scaling holdout features, shape
@@ -1312,7 +1332,9 @@ class CalibratedClassifier(
             y: True labels for ``X``, shape ``(n_scale,)``.
             X_conformal: Separate labeled features for split-conformal
                 quantiles, shape ``(n_conformal, n_features)``, or ``None``.
-                Required when both ``method`` and ``conformal`` are set.
+                Required when both ``method`` and ``conformal`` are set; must
+                be disjoint from ``(X, y)`` and exchangeable with the test
+                rows (caller responsibility, as overlap cannot be detected).
             y_conformal: Separate true labels for ``X_conformal``, shape
                 ``(n_conformal,)``, or ``None``. Required when both
                 ``method`` and ``conformal`` are set.
@@ -1363,11 +1385,7 @@ class CalibratedClassifier(
         else:
             calibrator = vector_scale(raw, y, self.classes_, l2=self.l2)
 
-        cal_proba = (
-            raw
-            if calibrator is None or self.n_classes_ == 1
-            else calibrator.transform(raw)
-        )
+        cal_proba = self._apply_calibrator(raw, calibrator)
         cal_source = np.mean(cal_proba, axis=0)
         cal_source = np.asarray(cal_source / cal_source.sum(), dtype=np.float64)
         class_prior_weights: _typing.FloatArray | None
@@ -1392,11 +1410,7 @@ class CalibratedClassifier(
             if X_conformal is not None:
                 conf_frame = self._check_features(X_conformal)
                 conf_raw = self._raw_proba(conf_frame)
-                conf_cal_proba = (
-                    conf_raw
-                    if calibrator is None or self.n_classes_ == 1
-                    else calibrator.transform(conf_raw)
-                )
+                conf_cal_proba = self._apply_calibrator(conf_raw, calibrator)
                 conf_y = y_conformal
             else:
                 conf_cal_proba = cal_proba

@@ -820,22 +820,6 @@ def test_calibrate_allows_two_arguments_when_scaling_or_conformal_disabled():
             scaled_only.predict_distribution(X_te).credible_set(0.8),
         )
 
-    # Object identity (X_conformal is X, y_conformal is y) is permitted.
-    X_const = pd.DataFrame(np.zeros((1, 2)), columns=["f0", "f1"])
-    y_const = np.array([1])
-    diag_clf = lazy.CalibratedClassifier(
-        dummy.DummyClassifier(strategy="uniform"),
-        method="bcts",
-        conformal="lac",
-    ).fit(
-        pd.DataFrame(np.zeros((6, 2)), columns=["f0", "f1"]),
-        np.array([0, 0, 1, 1, 2, 2]),
-    )
-    diag_clf.calibrate(
-        X_const, y_const, X_conformal=X_const, y_conformal=y_const
-    )
-    assert diag_clf.conformal_scores_.shape == (1,)
-
 
 def test_independent_conformal_split_achieves_coverage_on_three_class_dummy():
     X_tr = pd.DataFrame(np.zeros((6, 2)), columns=["f0", "f1"])
@@ -844,7 +828,6 @@ def test_independent_conformal_split_achieves_coverage_on_three_class_dummy():
     X_te = pd.DataFrame(np.zeros((1, 2)), columns=["f0", "f1"])
     scale_idx = np.array([0])
     conf_idx = np.array([1])
-    assert np.intersect1d(scale_idx, conf_idx).size == 0
 
     for y_scale in (0, 1, 2):
         covered_half = 0
@@ -868,7 +851,6 @@ def test_independent_conformal_split_achieves_coverage_on_three_class_dummy():
             )
 
             # Finite-sample rank: ceil((1 + 1) * 0.5) = 1 -> 1st smallest score.
-            assert math.ceil((len(clf.conformal_scores_) + 1) * 0.5) == 1
             q_half = calibration.conformal_threshold(
                 clf.conformal_scores_, coverage=0.5
             )
@@ -892,7 +874,6 @@ def test_independent_conformal_split_achieves_coverage_on_three_class_dummy():
             covered_sixty += int(bool(pred_sixty[y_test]))
 
         assert covered_half == 7
-        assert covered_half / 9.0 >= 0.5
         assert covered_sixty == 9
 
 
