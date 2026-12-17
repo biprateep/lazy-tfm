@@ -941,6 +941,11 @@ change the API.
 
 ### Fixed
 
+- `lazy.metrics.summarize_scores` now validates that `y_true` is a non-empty 1D
+  array and that `y_pred`, `cde_terms`, `pit`, and optional `crps_terms` and
+  `nll_terms` all share `y_true`'s `(n,)` shape before aggregating, raising a
+  `ValueError` naming the mismatched vector and expected shape
+  ([#727](https://github.com/biprateep/lazy-tfm/issues/727)).
 - `Tabularizer` skips categorical table columns that have no finite values in
   `fit` (such as sparse columns that are all `NaN` in a sample split), emitting
   a `LazyWarning` and encoding them to zero columns rather than crashing inside
