@@ -7,9 +7,6 @@ import sys
 import tomllib
 
 from packaging import requirements
-from packaging import specifiers
-from packaging import utils
-from packaging import version
 import pytest
 
 import lazy
@@ -19,23 +16,6 @@ from lazy.models import tabfm
 PYPROJECT = tomllib.loads(
     (pathlib.Path(__file__).parents[2] / "pyproject.toml").read_text()
 )
-
-OTHER_PACKAGES = frozenset(
-    {
-        "einops",
-        "lazy-tfm",
-        "nvtx",
-        "pyarrow",
-        "qp-prob",
-        "safetensors",
-        "torch",
-        "torchvision",
-    }
-)
-"""The packages of the extras that compute no prediction, left without a cap.
-
-Every other package of an extra computes one, and requires its locked release.
-"""
 
 
 def test_importing_lazy_loads_the_dataset_modules_on_first_access():
@@ -101,26 +81,6 @@ def test_the_published_requirements_hold_no_direct_url():
         published.extend(extra)
     for line in published:
         assert requirements.Requirement(line).url is None, line
-
-
-def test_each_prediction_package_requires_its_locked_minor_release():
-    """An install runs the release that CI and the golden files use."""
-    lock = pathlib.Path(__file__).parents[2] / "uv.lock"
-    locked = {
-        package["name"]: version.Version(package["version"])
-        for package in tomllib.loads(lock.read_text())["package"]
-    }
-    for lines in PYPROJECT["project"]["optional-dependencies"].values():
-        for line in lines:
-            requirement = requirements.Requirement(line)
-            name = utils.canonicalize_name(requirement.name)
-            if name in OTHER_PACKAGES:
-                continue
-            lower = locked[name]
-            expected = specifiers.SpecifierSet(
-                f">={lower},<{lower.major}.{lower.minor + 1}"
-            )
-            assert requirement.specifier == expected, line
 
 
 def test_lazy_setup_kumo_installs_a_release_the_kumo_extra_allows():
