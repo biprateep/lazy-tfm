@@ -1102,3 +1102,119 @@ def test_ensemble_rejects_member_limit_and_missing_head_before_fitting(
             pooling="linear",
         ).fit(X, y_3)
     assert fit_calls == 0
+
+
+class _AtomMember(base.BaseDensityRegressor):
+    """Member producing a point mass at 0 plus Uniform(0, 1) on grid None."""
+
+    def __init__(self, mass_at_zero=0.5, y_grid=None):
+        self.mass_at_zero = mass_at_zero
+        self.y_grid = y_grid
+
+    def _fit(self, X, y):
+        self.y_range_ = (0.0, 1.0)
+
+    def _predict_pdf(self, X, grid):
+        return self._predict_distribution(X).on_grid(grid)
+
+    def _predict_distribution(self, X):
+        probs = np.tile(
+            [self.mass_at_zero, 1.0 - self.mass_at_zero], (len(X), 1)
+        )
+        return distributions.HistogramDistribution(
+            np.array([0.0, 0.0, 1.0]), probs
+        )
+
+
+@pytest.mark.parametrize("pooling", ["linear", "quantile", "geometric"])
+def test_pooled_predict_and_evaluate_match_native_distribution(
+    standin_backends, data, pooling, monkeypatch
+):
+    X, y = data
+    unchunked = lazy.LazyEnsembleModel(
+        ["tabpfn", "tabicl"], pooling=pooling, chunk_size=0
+    ).fit(X, y)
+    unchunked_dist = unchunked.predict_distribution(X)
+    np.testing.assert_array_equal(unchunked.predict(X), unchunked_dist.median())
+    np.testing.assert_array_equal(
+        unchunked.predict(X, method="mean"), unchunked_dist.mean()
+    )
+
+    template = lazy.LazyEnsembleModel(
+        ["tabpfn", "tabicl"], pooling=pooling, chunk_size=7
+    )
+    cv = model_selection.KFold(n_splits=2, shuffle=True, random_state=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        cv_pred = model_selection.cross_val_predict(template, X, y, cv=cv)
+    expected_cv = np.empty(len(y), dtype=np.float64)
+    for train_idx, test_idx in cv.split(X, y):
+        fold = sklearn_base.clone(template).fit(X[train_idx], y[train_idx])
+        expected_cv[test_idx] = fold.predict_distribution(X[test_idx]).median()
+    np.testing.assert_allclose(cv_pred, expected_cv, rtol=1e-12)
+
+    model = template.fit(X, y)
+    dist = model.predict_distribution(X)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        omitted = model.predict(X)
+        explicit_med = model.predict(X, method="median")
+        mean_pred = model.predict(X, method="mean")
+        mode_pred = model.predict(X, method="mode")
+        table = model.evaluate(X, y)
+    np.testing.assert_array_equal(omitted, explicit_med)
+    # Chunked BLAS reductions can differ from whole-array sums in the last bit.
+    np.testing.assert_allclose(omitted, dist.median(), rtol=1e-12)
+    np.testing.assert_allclose(mean_pred, dist.mean(), rtol=1e-12)
+    np.testing.assert_array_equal(
+        mode_pred,
+        lazy.metrics.grid_point_estimate(
+            model.grid_, model.predict_proba(X), "mode"
+        ),
+    )
+    assert table["cde_loss"].iloc[0] == -model.score(X, y)
+    assert table["point_estimate"].iloc[0] == "median"
+    assert table["bias"].iloc[0] == pytest.approx(float(np.median(omitted - y)))
+
+    monkeypatch.setattr(
+        lazy.LazyEnsembleModel,
+        "_predict_distribution",
+        standins.refuse_every_row,
+    )
+    monkeypatch.setattr(
+        lazy.base, "_BLOCK_BYTES", 7 * 8 * model.native_grid_.n_bins
+    )
+    calls = 0
+    original = lazy.LazyEnsembleModel._distribution_chunks
+
+    def counting(self, features):
+        nonlocal calls
+        calls += 1
+        yield from original(self, features)
+
+    monkeypatch.setattr(
+        lazy.LazyEnsembleModel, "_distribution_chunks", counting
+    )
+    np.testing.assert_allclose(model.predict(X), dist.median(), rtol=1e-12)
+    chunked_table = model.evaluate(X, y)
+    assert calls == 1 + len(range(0, len(X), 7))
+    pd.testing.assert_frame_equal(chunked_table, table)
+
+
+@pytest.mark.parametrize("pooling", ["linear", "quantile"])
+def test_pooled_atom_mixtures_preserve_native_median_and_mean(data, pooling):
+    X, y = data
+    pool = lazy.LazyEnsembleModel(
+        [_AtomMember(0.8), _AtomMember(0.2)], pooling=pooling
+    ).fit(X, y)
+    dist = pool.predict_distribution(X[:4])
+    np.testing.assert_array_equal(pool.predict(X[:4]), dist.median())
+    np.testing.assert_array_equal(
+        pool.predict(X[:4], method="mean"), dist.mean()
+    )
+    np.testing.assert_array_equal(
+        pool.predict(X[:4], method="mode"),
+        lazy.metrics.grid_point_estimate(
+            pool.grid_, pool.predict_proba(X[:4]), "mode"
+        ),
+    )

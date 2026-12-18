@@ -1403,3 +1403,34 @@ def test_categorical_order_and_task_overrides_agree_across_entry_points(
     assert reg_model.task_ == "regression"
     assert reg_ens.task_ == "regression"
     assert reg_pipe[-1].task_ == "regression"
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+def test_classifier_and_pipeline_keep_mode_default_without_warning(
+    labelled, ordered
+):
+    from sklearn import preprocessing  # noqa: PLC0415 - only here.
+
+    X, y, X_test, y_test = labelled
+    if ordered:
+        cats = ["lo", "mid", "hi"]
+        y = pd.Categorical(y, categories=cats, ordered=True)
+        y_test = pd.Categorical(y_test, categories=cats, ordered=True)
+    for template in (
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+        lazy.make_pipeline(
+            preprocessing.StandardScaler(),
+            standins.HistogramStandIn(n_estimators=2, progress=False),
+        ),
+    ):
+        est = template.fit(X, y)
+        dist = est.predict_distribution(X_test)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            pred = est.predict(X_test)
+            table = est.evaluate(X_test, y_test)
+        np.testing.assert_array_equal(pred, dist.mode())
+        np.testing.assert_array_equal(pred, est.predict(X_test, method="mode"))
+        assert "cde_loss" in table.columns
+        with pytest.raises(ValueError, match="'mode'"):
+            est.evaluate(X_test, y_test, method="median")

@@ -288,18 +288,19 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
     def predict(  # noqa: GS030 - scikit-learn's X, y.
         self,
         X: _Features,
-        method: str = _warnings.POINT_DEFAULT,
+        method: str | None = None,
         y_grid: grid_lib.GridLike = None,
     ) -> npt.NDArray[Any]:
-        """One value per row, reducing each density by ``method``.
+        """One value per row, reducing each prediction by ``method``.
 
         Args:
             X: Features as the first step takes them, n_samples rows.
-            method: One of :data:`~lazy.base.POINT_ESTIMATORS`. The default
-                is ``"mode"`` until lazy 0.8.0, which changes it to
-                ``"median"``; leaving it out warns.
-            y_grid: The grid to evaluate on; ``None`` for the model's
-                default.
+            method: One of :data:`~lazy.base.POINT_ESTIMATORS`. ``None`` (the
+                default) uses ``"median"`` for regression and ``"mode"`` for
+                classification.
+            y_grid: The grid to evaluate on; ``None`` reduces the native
+                distribution for ``"median"`` and ``"mean"``, or uses the
+                model's default grid for ``"mode"`` and ``"peak_mean"``.
 
         Returns:
             Point estimates, shape (n_samples,). A classifier returns labels
@@ -318,8 +319,10 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
 
         Args:
             X: Features as the first step takes them, n_samples rows.
-            y_grid: The grid to evaluate on; ``None`` for the model's
-                default. A classifier takes only ``None``.
+            y_grid: The grid to evaluate on; ``None`` uses native point
+                estimates for ``"median"`` and ``"mean"`` and the model's
+                default grid for density scores, ``"mode"`` and
+                ``"peak_mean"``. A classifier takes only ``None``.
 
         Returns:
             Normalized densities, shape (n_samples, n_bins); a
@@ -373,8 +376,10 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
 
         Args:
             X: Features as the first step takes them, n_samples rows.
-            y_grid: The grid to evaluate on; ``None`` for the model's
-                default.
+            y_grid: The grid to evaluate on; ``None`` uses native point
+                estimates for ``"median"`` and ``"mean"`` and the model's
+                default grid for density scores, ``"mode"`` and
+                ``"peak_mean"``.
 
         Returns:
             Normalized densities, shape (n_samples, n_bins).
@@ -500,7 +505,7 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         self,
         X: _Features,
         y: npt.ArrayLike,
-        method: str = _warnings.POINT_DEFAULT,
+        method: str | None = None,
         y_grid: grid_lib.GridLike = None,
         *,
         scale: metrics.Scale = "none",
@@ -512,11 +517,13 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             X: Features as the first step takes them, n_samples rows.
             y: Finite true target values, shape (n_samples,).
             method: The point estimate to score, one of
-                :data:`~lazy.base.POINT_ESTIMATORS`. The default is
-                ``"mode"`` until lazy 0.8.0, which changes it to
-                ``"median"``; leaving it out warns.
-            y_grid: The grid to evaluate on; ``None`` for the model's
-                default.
+                :data:`~lazy.base.POINT_ESTIMATORS`. ``None`` (the default)
+                uses ``"median"`` for regression and ``"mode"`` for
+                classification.
+            y_grid: The grid to evaluate on; ``None`` uses native point
+                estimates for ``"median"`` and ``"mean"`` and the model's
+                default grid for density scores, ``"mode"`` and
+                ``"peak_mean"``.
             scale: How the point metrics scale residuals; see
                 :func:`lazy.metrics.point_metrics`.
             unseen: What a classifier does with a label outside its
