@@ -9,6 +9,10 @@ change the API.
 
 ### Changed
 
+- Raised the `transformers` pin to `transformers>=5.27.1,<5.28` (locked at
+  `5.27.1`; floor raised from `5.24.0`) for pretrained encoders; all golden
+  embeddings and outputs are unchanged
+  ([#782](https://github.com/biprateep/lazy-tfm/issues/782)).
 - Clarified TabPFN context-limit error remedies to list `bag_size`,
   `n_estimators`, `ignore_pretraining_limits=True` (noting extrapolation beyond
   the limit), and GPU `device='cuda'` ([#739](https://github.com/biprateep/lazy-tfm/issues/739)).
