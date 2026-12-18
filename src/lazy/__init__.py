@@ -55,10 +55,9 @@ The package is laid out as follows.
     and :class:`~lazy.encoders.Tabularizer`, which encodes a table's columns of
     items, and :class:`~lazy.encoders.Source`, the settings of each source.
 :mod:`lazy.image`, :mod:`lazy.spectrum`, :mod:`lazy.text`, :mod:`lazy.time`
-    The encoders of each kind of item: a pretrained network, whose weights
-    are never trained (an image's encoder can fit its stretch to the
-    context), and summary statistics and simple transforms that need no
-    download.
+    The encoders of each kind of item: a frozen pretrained network (an
+    image's encoder can fit its stretch to the context), and summary
+    statistics and simple transforms that need no download.
 :mod:`lazy.augment`
     Augmentations: steps that transform a table, or the items of a column,
     such as a rotation of every image; an ensemble of seeded copies of one

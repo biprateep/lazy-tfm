@@ -82,9 +82,9 @@ warning.
 - **Ensembles.** `LazyEnsembleModel` fits several models on one context and
   pools their distributions.
 - **Encoders.** `lazy.Tabularizer` turns columns of images, spectra, texts or
-  time series into table columns, through pretrained networks, whose weights
-  are never trained, or classical encoders that need no download.
-  `lazy.encoders.Network` makes an encoder of any torch module.
+  time series into table columns, through frozen pretrained networks or
+  classical encoders that need no download. `lazy.encoders.Network` makes an
+  encoder of any torch module, and can train it in `fit`.
 - **Reducers.** The `Tabularizer` reduces the embeddings and the other
   columns together, by PCA by default. An adaptive reducer
   (`reducer="mlp"` or `lazy.encoders.AdaptiveReducer`) is a small network
