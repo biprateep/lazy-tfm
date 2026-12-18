@@ -42,9 +42,9 @@ embedding as its authors define it, and stays.
 {func}`lazy.encoders.get_encoder` builds one from its name, and
 {func}`lazy.encoders.capabilities` returns a frozen
 {class}`~lazy.encoders.EncoderCapabilities` record describing the modality,
-pretrained checkpoint metadata, padding/element shape, and gradient support
-(`gradient_kind`, `differentiable`, `barrier_reason`) without downloading or
-loading weights.
+pretrained checkpoint metadata (`None` for classical encoders), padding and
+element shape, precision, and gradient support (`gradient_kind`,
+`differentiable`, `barrier_reason`) without downloading or loading weights.
 
 Each modality has a *pretrained* encoder, a frozen network whose weights are
 pinned to a commit on the Hugging Face Hub, and *classical* encoders, fixed

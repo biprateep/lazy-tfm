@@ -18,22 +18,16 @@ from lazy import spectrum
 from lazy import text
 from lazy import time
 from lazy.encoders import _base
-from lazy.encoders import _capabilities
 from lazy.encoders import _conformance
 from lazy.models import _hub
 
 __all__ = [
     "DEFAULT_ENCODERS",
     "ENCODERS",
-    "EncoderCapabilities",
-    "capabilities",
     "get_encoder",
     "list_encoders",
     "register",
 ]
-
-EncoderCapabilities = _capabilities.EncoderCapabilities
-capabilities = _capabilities.capabilities
 
 ENCODERS: dict[str, type[_base.BaseEncoder]] = {}
 """Short name -> encoder class. Filled only through :func:`register`."""
@@ -107,6 +101,27 @@ def list_encoders(modality: str | None = None) -> list[str]:
     )
 
 
+def _resolve(name: str) -> tuple[str, type[_base.BaseEncoder]]:
+    """Resolves an encoder name or modality, warning on deprecated aliases."""
+    if not isinstance(name, str):
+        raise TypeError(f"name must be a str; got {type(name).__name__}")
+    if name in _DEPRECATED_ENCODERS:
+        replacement = _DEPRECATED_ENCODERS[name]
+        _warnings.warn(
+            f"encoder name {name!r} was renamed to {replacement!r};"
+            f" {name!r} will be removed in lazy 0.9.0",
+            FutureWarning,
+        )
+        name = replacement
+    canonical = DEFAULT_ENCODERS.get(name, name)
+    try:
+        cls = ENCODERS[canonical]
+    except KeyError:
+        known = [*DEFAULT_ENCODERS, *list_encoders()]
+        raise _hub.unknown_name("encoder", name, known) from None
+    return canonical, cls
+
+
 def get_encoder(name: str, **params: Any) -> _base.BaseEncoder:
     """Constructs the encoder registered under ``name``.
 
@@ -119,20 +134,9 @@ def get_encoder(name: str, **params: Any) -> _base.BaseEncoder:
         The unfitted encoder.
 
     Raises:
+        TypeError: If ``name`` is not a string.
         UnknownNameError: If ``name`` is neither a modality nor the name of
             a registered encoder.
     """
-    if name in _DEPRECATED_ENCODERS:
-        replacement = _DEPRECATED_ENCODERS[name]
-        _warnings.warn(
-            f"encoder name {name!r} was renamed to {replacement!r};"
-            f" {name!r} will be removed in lazy 0.9.0",
-            FutureWarning,
-        )
-        name = replacement
-    try:
-        cls = ENCODERS[DEFAULT_ENCODERS.get(name, name)]
-    except KeyError:
-        known = [*DEFAULT_ENCODERS, *list_encoders()]
-        raise _hub.unknown_name("encoder", name, known) from None
+    _, cls = _resolve(name)
     return cls(**params)

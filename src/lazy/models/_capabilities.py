@@ -5,10 +5,10 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import Any
 
 from lazy.models import _conformance
 from lazy.models import _hub
+from lazy.models import registry
 
 __all__ = ["ModelCapabilities", "capabilities"]
 
@@ -19,23 +19,23 @@ class ModelCapabilities:
 
     Constructed via :func:`capabilities` from registered backend classes and
     pinned checkpoint metadata without importing optional upstream packages
-    or downloading or loading model weights.
+    or downloading or loading model weights. Every registered backend accepts
+    ``NaN`` missing values in ``fit`` and ``predict``; use
+    ``differentiable_missing`` to check direct ``NaN`` support on the
+    differentiable pass.
 
     Attributes:
-        requested_name: Raw ``name`` argument passed to :func:`capabilities`.
-        requested_version: Raw ``version`` argument passed to
-            :func:`capabilities`, or ``None`` if omitted.
         name: Canonical registered backend name.
         version: Resolved pinned version string.
         default_version: Default version for this backend.
         versions: All registered version strings for this backend, sorted.
-        display_name: Human-readable backend name.
-        extra: Optional pip extra installing this backend, or ``""``.
         plugin: External plugin distributor or module name, or ``None`` for
             built-in backends.
-        builtin: Whether the backend belongs to lazy's built-in backends.
         checkpoint: Primary (regression or ``"both"``) pinned
-            :class:`~lazy.models.Checkpoint` for ``(name, version)``.
+            :class:`~lazy.models.Checkpoint` for ``(name, version)``. Its
+            ``gpu`` and ``cpu`` attributes are free-text hardware guidance
+            notes (for example ``"≤1,000 rows"``), not enum tokens, and
+            ``extra`` names the optional pip extra.
         classifier_checkpoint: Dedicated classifier
             :class:`~lazy.models.Checkpoint` if one exists separately, else
             ``None``.
@@ -43,55 +43,37 @@ class ModelCapabilities:
             ``("regression", "classification")``.
         max_classes: Native maximum class count for ``version``, or ``None``
             when classification is unsupported.
-        many_classes: Overflow multi-class strategy (``"ecoc"`` or
-            ``"hierarchical"``), or ``None``.
+        many_classes: Native multi-class extension strategy of the model's own
+            package (``"ecoc"`` or ``"hierarchical"``), or ``None``. Lazy's
+            own ``class_extension="ecoc"`` is available for every classifying
+            backend independently of this field.
         unconfirmed_classes: Whether ``max_classes`` is provisional pending
             separate classifier checkpoint pinning.
         recommended_max_context: Suggested context-row ceiling before warning
             about degradation or pretraining limits, or ``None``.
-        gpu: GPU requirement label (``"yes"``, ``"recommended"``,
-            ``"optional"``, or ``""``).
-        cpu: CPU usability label (``"yes"``, ``"no"``, or row-limit note).
         cpu_friendly: Whether this ``(name, version)`` runs interactively on a
             CPU without a slow-CPU warning.
-        native_output: Native density family (``"histogram"`` or
-            ``"quantiles"``).
-        member_combination: Pooling rule across members (``"mixture"``,
-            ``"quantile_average"``, or ``"quantile_trimmed_average"``).
-        supports_native_bagging: Whether members can run heterogeneous bags in
-            one forward call.
-        kv_cache_modes: Accepted values for the ``kv_cache`` parameter.
-        chunks_queries: Whether the base wrapper chunks large query batches.
         native_categorical: Whether the model encodes non-ordered categoricals
             natively (``True``), reads codes numerically (``False``), or is
             unset (``None``).
-        native_outlier_clipping: Whether the upstream package clips outliers
-            internally under ``transforms="auto"``.
-        native_feature_shuffle: Whether the upstream package shuffles features
-            for isolated members under ``feature_shuffle=True``.
-        has_softmax: Whether ``softmax_temperature`` affects output logits.
-        native_transforms: Accepted native transform tokens, sorted.
-        mixed_precision_dtype: Reduced-precision dtype used on CUDA.
         differentiable: Whether at least one task supports a differentiable
             forward pass for this version.
         differentiable_tasks: Tasks supporting a differentiable forward pass
-            (subset of ``("regression", "classification")``).
+            (subset of ``("regression", "classification")``). Classification
+            applies to native classification heads; lazy's opt-in ECOC
+            (``class_extension="ecoc"`` beyond ``max_classes``) does not yet
+            have a differentiable pass (``#695``).
         differentiable_missing: Whether the differentiable pass handles ``NaN``
             inputs directly with zero gradient.
         smoothed_ranks: Whether ``ranking_versions`` requires rank smoothing
             during differentiable passes for ``version``.
     """
 
-    requested_name: str
-    requested_version: str | None
     name: str
     version: str
     default_version: str
     versions: tuple[str, ...]
-    display_name: str
-    extra: str
     plugin: str | None
-    builtin: bool
     checkpoint: _hub.Checkpoint
     classifier_checkpoint: _hub.Checkpoint | None
     tasks: tuple[str, ...]
@@ -99,48 +81,12 @@ class ModelCapabilities:
     many_classes: str | None
     unconfirmed_classes: bool
     recommended_max_context: int | None
-    gpu: str
-    cpu: str
     cpu_friendly: bool
-    native_output: str
-    member_combination: str
-    supports_native_bagging: bool
-    kv_cache_modes: tuple[bool | str, ...]
-    chunks_queries: bool
     native_categorical: bool | None
-    native_outlier_clipping: bool
-    native_feature_shuffle: bool
-    has_softmax: bool
-    native_transforms: tuple[str, ...]
-    mixed_precision_dtype: str
     differentiable: bool
     differentiable_tasks: tuple[str, ...]
     differentiable_missing: bool
     smoothed_ranks: bool
-
-
-def _differentiable_tasks(
-    cls: type[Any],
-    version: str,
-    tasks: tuple[str, ...],
-) -> tuple[str, ...]:
-    """Determines which tasks expose a differentiable forward pass."""
-    versions = cls.differentiable_versions
-    if versions is not None and version not in versions:
-        return ()
-    if cls.member_combination == "quantile_trimmed_average":
-        reg_diff = _conformance.overrides(cls, "_forward_members")
-    else:
-        reg_diff = _conformance.overrides(cls, "_forward_group")
-    cls_diff = "classification" in tasks and _conformance.overrides(
-        cls, "_forward_class_group"
-    )
-    supported = []
-    if reg_diff:
-        supported.append("regression")
-    if cls_diff:
-        supported.append("classification")
-    return tuple(supported)
 
 
 def capabilities(name: str, version: str | None = None) -> ModelCapabilities:
@@ -161,13 +107,18 @@ def capabilities(name: str, version: str | None = None) -> ModelCapabilities:
         backend and version.
 
     Raises:
+        TypeError: If ``name`` is not a string or ``version`` is neither a
+            string nor ``None``.
         UnknownNameError: If the backend is not registered or has no pinned
             checkpoint for ``version``.
     """
-    from lazy.models import registry  # noqa: PLC0415 - avoids registry cycle.
+    if not isinstance(name, str):
+        raise TypeError(f"name must be a str; got {type(name).__name__}")
+    if version is not None and not isinstance(version, str):
+        raise TypeError(
+            f"version must be a str or None; got {type(version).__name__}"
+        )
 
-    requested_name = name
-    requested_version = version
     base_name, sep, spelled = name.partition(":")
     resolved_version: str | None = (
         version if version is not None else (spelled if sep else None)
@@ -196,28 +147,21 @@ def capabilities(name: str, version: str | None = None) -> ModelCapabilities:
     classifier_checkpoint = _hub.CHECKPOINTS.get(
         f"{base_name}:{resolved_version}:classifier"
     )
-    has_classify = (
-        _conformance.overrides(cls, "_fit_class_group")
-        and _conformance.overrides(cls, "_predict_class_group")
-        and resolved_version in cls.max_classes
-    )
+    has_classify = bool(cls._supports_classification(resolved_version))
     tasks: tuple[str, ...] = (
         ("regression", "classification") if has_classify else ("regression",)
     )
-    diff_tasks = _differentiable_tasks(cls, resolved_version, tasks)
+    diff_tasks = tuple(
+        cls._differentiable_tasks(resolved_version, classifies=has_classify)
+    )
     differentiable = bool(diff_tasks)
 
     return ModelCapabilities(
-        requested_name=requested_name,
-        requested_version=requested_version,
         name=base_name,
         version=resolved_version,
         default_version=default_version,
         versions=tuple(sorted(pins)),
-        display_name=cls.display_name,
-        extra=checkpoint.extra or cls.extra,
         plugin=checkpoint.plugin,
-        builtin=base_name in registry.BUILTIN,
         checkpoint=checkpoint,
         classifier_checkpoint=classifier_checkpoint,
         tasks=tasks,
@@ -231,26 +175,12 @@ def capabilities(name: str, version: str | None = None) -> ModelCapabilities:
             has_classify and resolved_version in cls.unconfirmed_classes
         ),
         recommended_max_context=cls.recommended_max_context,
-        gpu=checkpoint.gpu,
-        cpu=checkpoint.cpu,
-        cpu_friendly=bool(
-            cls.cpu_friendly or resolved_version in cls.cpu_friendly_versions
-        ),
-        native_output=cls.native_output,
-        member_combination=cls.member_combination,
-        supports_native_bagging=cls.supports_native_bagging,
-        kv_cache_modes=tuple(cls.kv_cache_modes),
-        chunks_queries=cls.chunks_queries,
+        cpu_friendly=bool(cls._is_cpu_friendly(resolved_version)),
         native_categorical=cls.native_categorical,
-        native_outlier_clipping=cls.native_outlier_clipping,
-        native_feature_shuffle=cls.native_feature_shuffle,
-        has_softmax=cls.has_softmax,
-        native_transforms=tuple(sorted(cls.native_transforms)),
-        mixed_precision_dtype=cls.mixed_precision_dtype,
         differentiable=differentiable,
         differentiable_tasks=diff_tasks,
         differentiable_missing=bool(
-            cls.differentiable_missing and differentiable
+            differentiable and cls.differentiable_missing
         ),
         smoothed_ranks=bool(
             differentiable and resolved_version in cls.ranking_versions

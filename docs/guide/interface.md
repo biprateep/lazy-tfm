@@ -256,17 +256,7 @@ caps.cpu_friendly          # True
 ```
 
 The returned {class}`~lazy.models.ModelCapabilities` record is frozen and
-hashable, exposing resolved identity (`name`, `version`, `default_version`,
-`versions`, `builtin`, `plugin`), pinned {class}`~lazy.models.Checkpoint`
-metadata (`checkpoint`, `classifier_checkpoint`, `extra`, `gpu`, `cpu`,
-`cpu_friendly`), task and class-count limits (`tasks`, `max_classes`,
-`many_classes`, `unconfirmed_classes`, `recommended_max_context`), runtime flags
-(`native_output`, `member_combination`, `supports_native_bagging`,
-`kv_cache_modes`, `chunks_queries`, `native_categorical`,
-`native_outlier_clipping`, `native_feature_shuffle`, `has_softmax`,
-`native_transforms`, `mixed_precision_dtype`), and gradient capabilities
-(`differentiable`, `differentiable_tasks`, `differentiable_missing`,
-`smoothed_ranks`).
+hashable; see its API reference for all fields.
 
 ## scikit-learn compatibility
 

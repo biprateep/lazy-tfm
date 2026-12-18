@@ -14,6 +14,7 @@ import fakes as backend_fakes
 import pytest
 
 import lazy
+from lazy import testing
 from lazy.encoders import _capabilities as enc_caps
 from lazy.encoders import _pretrained
 from lazy.encoders import registry as enc_registry
@@ -109,24 +110,34 @@ class _DummyPredictor(_ensemble.ContextEnsembleEstimator):
         return lazy.Grid.linear(0.0, 1.0, 3)
 
 
-def test_model_capabilities_covers_all_backends_without_downloads(monkeypatch):
+def test_model_capabilities_matches_instance_hooks_without_downloads(
+    monkeypatch,
+):
     monkeypatch.setattr(_hub.Checkpoint, "download", backend_fakes.no_download)
     loaded_before = dict(_weights._NETWORKS)
 
     for name in lazy.list_estimators():
+        cls = model_registry.ESTIMATORS[name]
         for version in lazy.list_versions(name):
             cap = lazy.models.capabilities(name, version)
+            has_classify = bool(
+                cls(version=version)._has_class_head()
+                and version in cls.max_classes
+            )
             assert isinstance(cap, lazy.models.ModelCapabilities)
-            assert cap.requested_name == name
-            assert cap.requested_version == version
             assert cap.name == name
             assert cap.version == version
             assert version in cap.versions
-            assert cap.builtin is True
             assert cap.plugin is None
             assert isinstance(cap.checkpoint, _hub.Checkpoint)
-            assert cap.tasks == ("regression", "classification")
-            assert cap.max_classes is not None
+            assert ("classification" in cap.tasks) == has_classify
+            assert cap.max_classes == (
+                cls.max_classes.get(version) if has_classify else None
+            )
+            assert cap.differentiable_tasks == cls._differentiable_tasks(
+                version, classifies=has_classify
+            )
+            assert cap.cpu_friendly == cls._is_cpu_friendly(version)
             assert hash(cap)
             assert pickle.loads(pickle.dumps(cap)) == cap
             with pytest.raises(dataclasses.FrozenInstanceError):
@@ -138,14 +149,10 @@ def test_model_capabilities_covers_all_backends_without_downloads(monkeypatch):
 def test_model_capabilities_supports_shorthand_and_explicit_override():
     default_cap = lazy.models.capabilities("tabpfn")
     assert default_cap.version == default_cap.default_version
-    assert default_cap.requested_name == "tabpfn"
-    assert default_cap.requested_version is None
 
     shorthand = lazy.models.capabilities("tabpfn:v3.5-fast")
     assert shorthand.name == "tabpfn"
     assert shorthand.version == "v3.5-fast"
-    assert shorthand.requested_name == "tabpfn:v3.5-fast"
-    assert shorthand.requested_version is None
     assert shorthand.cpu_friendly is True
     assert shorthand.smoothed_ranks is True
 
@@ -161,7 +168,6 @@ def test_model_capabilities_supports_shorthand_and_explicit_override():
 
 def test_model_capabilities_reflects_trimmed_kumo_and_limits():
     kumo_cap = lazy.models.capabilities("kumo", "v1-small")
-    assert kumo_cap.member_combination == "quantile_trimmed_average"
     assert kumo_cap.differentiable is True
     assert kumo_cap.differentiable_tasks == ("regression", "classification")
     assert kumo_cap.cpu_friendly is True
@@ -174,28 +180,31 @@ def test_model_capabilities_reflects_trimmed_kumo_and_limits():
     assert tabicl_cap.differentiable_missing is True
 
 
-def test_model_capabilities_supports_custom_registered_backend(monkeypatch):
+def test_model_capabilities_supports_custom_backend_and_testing_check(
+    monkeypatch,
+):
     monkeypatch.setattr(
         model_registry, "ESTIMATORS", dict(model_registry.ESTIMATORS)
     )
     monkeypatch.setattr(_hub, "CHECKPOINTS", dict(_hub.CHECKPOINTS))
     monkeypatch.setattr(_hub, "DEFAULT_VERSIONS", dict(_hub.DEFAULT_VERSIONS))
-    monkeypatch.setattr(model_registry, "BUILTIN", model_registry.BUILTIN)
 
     lazy.models.register("dummy_ext", _DummyPredictor)
     cap = lazy.models.capabilities("dummy_ext")
 
-    assert cap.builtin is False
     assert cap.plugin == _DummyPredictor.__module__
     assert cap.tasks == ("regression",)
     assert cap.max_classes is None
     assert cap.many_classes is None
+    assert cap.unconfirmed_classes is False
     assert cap.differentiable is False
     assert cap.differentiable_tasks == ()
     assert cap.differentiable_missing is False
+    assert cap.smoothed_ranks is False
     assert cap.recommended_max_context == 512
     assert cap.cpu_friendly is True
     assert cap.classifier_checkpoint is None
+    testing.backend_checks("dummy_ext")["capabilities"]()
 
 
 def test_model_capabilities_guards_unimplemented_classification_and_ranks(
@@ -218,7 +227,6 @@ def test_model_capabilities_guards_unimplemented_classification_and_ranks(
     )
     monkeypatch.setattr(_hub, "CHECKPOINTS", dict(_hub.CHECKPOINTS))
     monkeypatch.setattr(_hub, "DEFAULT_VERSIONS", dict(_hub.DEFAULT_VERSIONS))
-    monkeypatch.setattr(model_registry, "BUILTIN", model_registry.BUILTIN)
 
     lazy.models.register("dummy_reg_only", _RegOnlyWithMetadata)
     cap = lazy.models.capabilities("dummy_reg_only")
@@ -231,11 +239,26 @@ def test_model_capabilities_guards_unimplemented_classification_and_ranks(
     assert cap.smoothed_ranks is False
 
 
-def test_model_capabilities_rejects_unknown_backend_or_version():
+def test_capabilities_validate_argument_types_and_unknown_names():
+    with pytest.raises(TypeError, match="name"):
+        lazy.models.capabilities(123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="version"):
+        lazy.models.capabilities("tabpfn", version=1)  # type: ignore[arg-type]
     with pytest.raises(lazy.UnknownNameError, match="backend"):
         lazy.models.capabilities("unknown_backend")
     with pytest.raises(lazy.UnknownNameError, match="version"):
         lazy.models.capabilities("tabpfn", version="v999")
+
+    with pytest.raises(TypeError, match="name"):
+        lazy.encoders.capabilities(123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="model"):
+        lazy.encoders.capabilities("text", model=1)  # type: ignore[arg-type]
+    with pytest.raises(lazy.UnknownNameError, match="encoder"):
+        lazy.encoders.capabilities("unknown_encoder")
+    with pytest.raises(lazy.UnknownNameError, match="model"):
+        lazy.encoders.capabilities("image_pretrained", model="missing-model")
+    with pytest.raises(ValueError, match="not pretrained"):
+        lazy.encoders.capabilities("text_hashing", model="e5-small-v2")
 
 
 def test_encoder_capabilities_covers_all_encoders_without_downloads(
@@ -269,7 +292,6 @@ def test_encoder_capabilities_covers_all_encoders_without_downloads(
             assert cap.default_model is None
             assert cap.models == ()
             assert cap.checkpoint is None
-            assert cap.extra == ""
             assert hash(cap)
             assert pickle.loads(pickle.dumps(cap)) == cap
 
@@ -302,29 +324,26 @@ def test_encoder_capabilities_resolves_modality_shorthand_and_gradients():
     assert alias.differentiable is True
 
 
-def test_encoder_capabilities_rejects_bad_names_and_classical_model_arg():
-    with pytest.raises(lazy.UnknownNameError, match="encoder"):
-        lazy.encoders.capabilities("unknown_encoder")
-    with pytest.raises(lazy.UnknownNameError, match="model"):
-        lazy.encoders.capabilities("image_pretrained", model="missing-model")
-    with pytest.raises(ValueError, match="not pretrained"):
-        lazy.encoders.capabilities("text_hashing", model="e5-small-v2")
-
-
-def test_capabilities_modules_import_cleanly_in_fresh_process():
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import lazy.models._capabilities as mc, "
-                "lazy.encoders._capabilities as ec; "
-                "assert mc.capabilities('tabpfn').version; "
-                "assert ec.capabilities('text_hashing').name == 'text_hashing'"
-            ),
-        ],
-        check=True,
+def test_capabilities_import_and_build_without_optional_heavy_packages():
+    code = (
+        "import sys, lazy\n"
+        "for name in lazy.list_estimators():\n"
+        "    for version in lazy.list_versions(name):\n"
+        "        lazy.models.capabilities(name, version)\n"
+        "for name in lazy.encoders.list_encoders():\n"
+        "    cap = lazy.encoders.capabilities(name)\n"
+        "    if cap.pretrained:\n"
+        "        for model in cap.models:\n"
+        "            lazy.encoders.capabilities(name, model)\n"
+        "heavy = {\n"
+        "    'torch', 'huggingface_hub', 'transformers',\n"
+        "    'tabpfn', 'tabicl', 'structured_data_models',\n"
+        "    'causilo', 'tabfm',\n"
+        "}\n"
+        "loaded = heavy & set(sys.modules)\n"
+        "assert not loaded, sorted(loaded)\n"
     )
+    subprocess.run([sys.executable, "-c", code], check=True)
     assert lazy.models.capabilities is model_caps.capabilities
     assert lazy.models.ModelCapabilities is model_caps.ModelCapabilities
     assert lazy.encoders.capabilities is enc_caps.capabilities

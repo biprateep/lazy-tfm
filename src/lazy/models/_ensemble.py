@@ -1106,6 +1106,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 column, native bagging, or a constant target; or, for a
                 context that moves, a transform or a clip of lazy's.
         """
+        diff_tasks = self._differentiable_tasks(
+            self.version, classifies=self._classifies()
+        )
         versions = self.differentiable_versions
         if versions is not None and self.version not in versions:
             raise NotImplementedError(
@@ -1113,8 +1116,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 f"forward pass; its versions with one: {', '.join(versions)}"
             )
         if self._classifies():
-            cls_hook = ContextEnsembleEstimator._forward_class_group
-            if type(self)._forward_class_group is cls_hook:  # noqa: SLF001
+            if "classification" not in diff_tasks:
                 raise NotImplementedError(
                     f"{type(self).__name__} has no differentiable "
                     "classification pass"
@@ -1670,6 +1672,54 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         hook = type(self)._fit_class_group  # noqa: SLF001 - its own hook.
         return hook is not ContextEnsembleEstimator._fit_class_group
 
+    @classmethod
+    def _is_cpu_friendly(cls, version: str) -> bool:
+        """Whether ``version`` runs at a usable speed on CPU."""
+        return bool(cls.cpu_friendly or version in cls.cpu_friendly_versions)
+
+    @classmethod
+    def _supports_classification(cls, version: str) -> bool:
+        """Whether ``version`` has a class head and pinned ``max_classes``."""
+        return bool(
+            version in cls.max_classes
+            and cls(version=version)._has_class_head()  # noqa: SLF001 - its own hook.
+        )
+
+    @classmethod
+    def _differentiable_tasks(
+        cls, version: str, *, classifies: bool | None = None
+    ) -> tuple[str, ...]:
+        """Tasks that expose a differentiable forward pass for ``version``."""
+        versions = cls.differentiable_versions
+        if versions is not None and version not in versions:
+            return ()
+        if cls.member_combination == "quantile_trimmed_average":
+            reg_diff = (
+                cls._forward_members
+                is not ContextEnsembleEstimator._forward_members
+            )
+        else:
+            reg_diff = (
+                cls._forward_group
+                is not ContextEnsembleEstimator._forward_group
+            )
+        can_classify = (
+            cls._supports_classification(version)
+            if classifies is None
+            else classifies
+        )
+        cls_diff = (
+            can_classify
+            and cls._forward_class_group
+            is not ContextEnsembleEstimator._forward_class_group
+        )
+        supported: list[str] = []
+        if reg_diff:
+            supported.append("regression")
+        if cls_diff:
+            supported.append("classification")
+        return tuple(supported)
+
     def _uses_lazy_ecoc(self) -> bool:
         """Whether this classification fit runs LAZY's opt-in ECOC."""
         if not self._classifies() or self.class_extension != "ecoc":
@@ -1886,19 +1936,20 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         from lazy.models import registry  # noqa: PLC0415
 
         auto = _device.is_auto(self.device)
-        friendly_here = (
-            self.cpu_friendly or self.version in self.cpu_friendly_versions
-        )
+        friendly_here = self._is_cpu_friendly(self.version)
         if friendly_here or not auto or self.device_ != "cpu":
             return
         friendly = []
         for name, cls in sorted(registry.ESTIMATORS.items()):
+            is_friendly = getattr(cls, "_is_cpu_friendly", None)
             if getattr(cls, "cpu_friendly", False):
                 friendly.append(f"LazyModel({name!r})")
-            friendly.extend(
-                f"LazyModel({name!r}, version={version!r})"
-                for version in getattr(cls, "cpu_friendly_versions", ())
-            )
+            elif callable(is_friendly):
+                friendly.extend(
+                    f"LazyModel({name!r}, version={version!r})"
+                    for version in _hub.list_versions(name)
+                    if is_friendly(version)
+                )
         models = " or ".join(friendly)
         suggestion = (
             f"For CPU work prefer a CPU-friendly model: {models}. "
@@ -2737,13 +2788,11 @@ def _class_alternatives(
         unconfirmed: frozenset[str] = getattr(
             cls, "unconfirmed_classes", frozenset()
         )
-        hook = ContextEnsembleEstimator._fit_class_group  # noqa: SLF001 - its hook.
-        heads = cls._fit_class_group is not hook
-        # Each version classifies, or will, on its own.
         now = {
             v
             for v in limits
-            if heads and cls(version=v)._has_class_head()  # noqa: SLF001 - its own hook.
+            if callable(getattr(cls, "_supports_classification", None))
+            and cls._supports_classification(v)
         }
         for classifies in (True, False):
             versions = {

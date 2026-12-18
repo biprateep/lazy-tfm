@@ -21,6 +21,8 @@ the first prediction and cached from then on (:func:`download_checkpoint`).
 # This file's imports re-export the public API by name; that is its purpose.
 # ruff: noqa: GS001
 
+from lazy.models._capabilities import capabilities
+from lazy.models._capabilities import ModelCapabilities
 from lazy.models._ensemble import ContextEnsembleEstimator
 from lazy.models._ensemble import ContextSizeWarning
 from lazy.models._ensemble import PerformanceWarning
@@ -49,11 +51,9 @@ from lazy.models.kumo import KumoQuantile
 from lazy.models.lazy_model import LazyClassifier
 from lazy.models.lazy_model import LazyModel
 from lazy.models.limix import LimiXBarDistribution
-from lazy.models.registry import capabilities
 from lazy.models.registry import ESTIMATORS
 from lazy.models.registry import get_estimator
 from lazy.models.registry import list_estimators
-from lazy.models.registry import ModelCapabilities
 from lazy.models.registry import register
 from lazy.models.tabfm import TabFMHistogram
 from lazy.models.tabfm import TabFMPerformanceWarning

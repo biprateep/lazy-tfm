@@ -21,13 +21,13 @@ from lazy.encoders._adaptive import AdaptiveReducer
 from lazy.encoders._base import BaseEncoder
 from lazy.encoders._base import MODALITIES
 from lazy.encoders._cache import clear_embedding_cache
+from lazy.encoders._capabilities import capabilities
+from lazy.encoders._capabilities import EncoderCapabilities
 from lazy.encoders._network import Network
 from lazy.encoders._schema import ColumnSchema
 from lazy.encoders._schema import Schema
 from lazy.encoders._training import Supervised
-from lazy.encoders.registry import capabilities
 from lazy.encoders.registry import DEFAULT_ENCODERS
-from lazy.encoders.registry import EncoderCapabilities
 from lazy.encoders.registry import ENCODERS
 from lazy.encoders.registry import get_encoder
 from lazy.encoders.registry import list_encoders

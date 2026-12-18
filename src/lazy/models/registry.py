@@ -29,7 +29,6 @@ from typing import Any
 
 from lazy import _warnings
 from lazy import base
-from lazy.models import _capabilities
 from lazy.models import _conformance
 from lazy.models import _ensemble
 from lazy.models import _hub
@@ -44,15 +43,10 @@ __all__ = [
     "BUILTIN",
     "ENTRY_POINT_GROUP",
     "ESTIMATORS",
-    "ModelCapabilities",
-    "capabilities",
     "get_estimator",
     "list_estimators",
     "register",
 ]
-
-ModelCapabilities = _capabilities.ModelCapabilities
-capabilities = _capabilities.capabilities
 
 ENTRY_POINT_GROUP = "lazy_tfm.backends"
 """The entry point group in which a package names its backend classes, each

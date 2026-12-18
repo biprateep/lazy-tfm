@@ -97,8 +97,10 @@ change the API.
 
 - Added frozen `ModelCapabilities` (`lazy.models.capabilities`) and
   `EncoderCapabilities` (`lazy.encoders.capabilities`) records for inspecting
-  supported tasks, limits, hardware hints, checkpoint metadata, and gradient
-  capabilities without downloading or loading weights
+  supported tasks, limits, hardware guidance, checkpoint metadata, padding and
+  element shape, missing-value support, native categorical support, and
+  gradient capabilities without downloading or loading weights, plus a
+  matching `capabilities` check in `lazy.testing.backend_checks`
   ([#740](https://github.com/biprateep/lazy-tfm/issues/740)).
 - Added a read-only `schema_` property (`lazy.Schema` holding `ColumnSchema`
   entries) on fitted `Tabularizer` instances, recording each input column's
