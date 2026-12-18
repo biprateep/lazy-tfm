@@ -2007,7 +2007,7 @@ def evaluate_grid_pdfs(
     y_true: npt.ArrayLike,
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
-    point: str = _warnings.POINT_DEFAULT,
+    point: str = "median",
     *,
     scale: Scale = "none",
 ) -> tuple[PointMetrics, PDFMetrics, _typing.FloatArray]:
@@ -2020,9 +2020,7 @@ def evaluate_grid_pdfs(
         pdfs: Densities at those centers, shape (n, g); normalized here.
         point: The reduction to score as the point estimate: a key of
             :func:`grid_point_estimates` (``"mode"``, ``"peak_mean"``,
-            ``"mean"`` or ``"median"``). The default is ``"mode"`` until
-            lazy 0.8.0, which changes it to ``"median"``; leaving it out
-            warns.
+            ``"mean"`` or ``"median"``). Defaults to ``"median"``.
         scale: How the point metrics scale residuals: ``"none"`` (the
             default) or ``"1+y"`` (DC1's); see :func:`point_metrics`.
 
@@ -2031,7 +2029,6 @@ def evaluate_grid_pdfs(
         the chosen reduction, the PDF metric bundle and the per-object PIT
         values, shape (n,).
     """
-    point = _warnings.resolve_default(point, "point", "median")
     estimate = _checked_point_estimate(y_grid, pdfs, point)
     distribution, pit = pdf_metrics(y_true, y_grid, pdfs)
     return (
@@ -2045,7 +2042,7 @@ def summarize(
     y_true: npt.ArrayLike,
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
-    point: str = _warnings.POINT_DEFAULT,
+    point: str = "median",
     label: str | None = None,
     *,
     scale: Scale = "none",
@@ -2061,7 +2058,7 @@ def summarize(
             :class:`~lazy.grid.Grid` itself (see the module docstring).
         pdfs: Densities at those centers, shape (n, g); normalized here.
         point: The point-estimate reduction, as in
-            :func:`evaluate_grid_pdfs`, with the same default and warning.
+            :func:`evaluate_grid_pdfs` (defaults to ``"median"``).
         label: Model name for a leading ``model`` column; no such column
             when ``None``.
         scale: How the point metrics scale residuals: ``"none"`` (the
@@ -2078,13 +2075,12 @@ def summarize(
         >>> y = np.array([0.5, 1.0])
         >>> grid = np.linspace(0.005, 1.995, 200)
         >>> pdfs = np.ones((2, 200))
-        >>> table = summarize(y, grid, pdfs, point="mode", label="uniform")
+        >>> table = summarize(y, grid, pdfs, label="uniform")
         >>> table["model"].tolist()
         ['uniform']
     """
     if scale not in SCALES:
         raise ValueError(f"scale must be one of {SCALES}: {scale=}")
-    point = _warnings.resolve_default(point, "point", "median")
     estimate = _checked_point_estimate(y_grid, pdfs, point)
     cde_terms, pit, crps_terms, nll_terms = per_object_metrics(
         y_true, y_grid, pdfs
@@ -2107,7 +2103,7 @@ def summarize_scores(
     y_pred: npt.ArrayLike,
     cde_terms: npt.ArrayLike,
     pit: npt.ArrayLike,
-    point: str = "mode",
+    point: str = "median",
     label: str | None = None,
     *,
     scale: Scale = "none",

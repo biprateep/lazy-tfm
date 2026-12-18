@@ -1275,3 +1275,34 @@ def test_the_class_api_check_fails_a_backend_that_ignores_class_shuffle(
     monkeypatch.setattr(standins.HistogramStandIn, "_fit_classes", forget)
     with pytest.raises(AssertionError, match="class_shuffle"):
         testing.backend_checks("standin", n_estimators=2)["class_api"]()
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+def test_classifier_and_pipeline_keep_mode_default_without_warning(
+    labelled, ordered
+):
+    from sklearn import preprocessing  # noqa: PLC0415 - only here.
+
+    X, y, X_test, y_test = labelled
+    if ordered:
+        cats = ["lo", "mid", "hi"]
+        y = pd.Categorical(y, categories=cats, ordered=True)
+        y_test = pd.Categorical(y_test, categories=cats, ordered=True)
+    for template in (
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+        lazy.make_pipeline(
+            preprocessing.StandardScaler(),
+            standins.HistogramStandIn(n_estimators=2, progress=False),
+        ),
+    ):
+        est = template.fit(X, y)
+        dist = est.predict_distribution(X_test)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            pred = est.predict(X_test)
+            table = est.evaluate(X_test, y_test)
+        np.testing.assert_array_equal(pred, dist.mode())
+        np.testing.assert_array_equal(pred, est.predict(X_test, method="mode"))
+        assert "cde_loss" in table.columns
+        with pytest.raises(ValueError, match="'mode'"):
+            est.evaluate(X_test, y_test, method="median")

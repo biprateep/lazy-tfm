@@ -433,15 +433,24 @@ def test_the_summary_table_adds_crps_and_nll():
             y_pred,
             cde_terms,
             pit,
+            point="mode",
             crps_terms=metrics.per_object_crps(y_true, grid, pdfs),
             nll_terms=metrics.per_object_nll(y_true, grid, pdfs),
         ),
         table,
     )
     # Without the per-object terms the columns are there, as NaN.
-    partial = metrics.summarize_scores(y_true, y_pred, cde_terms, pit)
+    partial = metrics.summarize_scores(
+        y_true, y_pred, cde_terms, pit, point="mode"
+    )
     assert partial.columns.tolist() == table.columns.tolist()
     assert partial[["crps", "nll"]].isna().all(axis=None)
+    assert (
+        metrics.summarize_scores(y_true, y_pred, cde_terms, pit)[
+            "point_estimate"
+        ].iloc[0]
+        == "median"
+    )
     with pytest.raises(ValueError, match="one value per object"):
         metrics.summarize_scores(
             y_true, y_pred, cde_terms, pit, crps_terms=np.zeros(3)
@@ -659,15 +668,21 @@ def test_a_density_scorer_names_an_estimator_it_cannot_score():
 @pytest.mark.parametrize(
     "function", [metrics.summarize, metrics.evaluate_grid_pdfs]
 )
-def test_a_point_estimate_left_out_of_a_summary_warns_once(function):
+def test_a_point_estimate_left_out_of_a_summary_uses_median_without_warning(
+    function,
+):
     grid, pdfs, y_true = _histogram_case()
-    with pytest.warns(FutureWarning, match="lazy 0.8.0") as record:
-        function(y_true, grid, pdfs)
-    assert len(record) == 1
-    assert "point was not passed" in str(record[0].message)
-    assert "'mode' to 'median'" in str(record[0].message)
-    assert "point='mode' to keep" in str(record[0].message)
-    assert record[0].filename == __file__
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        function(y_true, grid, pdfs, point="mode")
+        default = function(y_true, grid, pdfs)
+        explicit = function(y_true, grid, pdfs, point="median")
+        mode_res = function(y_true, grid, pdfs, point="mode")
+    if isinstance(default, tuple):
+        assert default[0] == explicit[0]
+        assert default[1] == explicit[1]
+        np.testing.assert_array_equal(default[2], explicit[2])
+        assert mode_res[0] != default[0]
+    else:
+        pd.testing.assert_frame_equal(default, explicit)
+        assert default["point_estimate"].iloc[0] == "median"
+        assert mode_res["point_estimate"].iloc[0] == "mode"
