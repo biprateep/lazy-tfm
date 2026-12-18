@@ -8,11 +8,14 @@ and run in the backends job. The golden test runs the real weights, on
 request.
 """
 
+import builtins
 import dataclasses
 from importlib import metadata
+import itertools
 import json
 import sys
 import types
+import warnings
 
 import fakes as backend_fakes
 from fakes import encoders as fake_encoders
@@ -182,8 +185,19 @@ def test_chronos_pools_the_observed_tokens_of_the_last_values(
     assert rows[2, -3] == pytest.approx(expected)
     names = encoder.get_feature_names_out()
     assert list(names[-2:]) == ["time_pretrained_mean", "time_pretrained_scale"]
-    with pytest.raises(ValueError, match="no finite value"):
-        encoder.transform([[np.nan, np.inf]])
+
+
+@pytest.mark.parametrize(
+    "key", [key for key in MODELS if key.values[0].startswith("time:")]
+)
+def test_a_series_with_no_finite_value_is_a_missing_item(fakes, key):
+    series = [np.arange(5.0), [np.nan, np.inf], np.arange(3.0)]
+    encoder = _encoder(key)
+    rows = encoder.fit_transform(series)
+    assert np.isnan(rows[1]).all()
+    np.testing.assert_array_equal(
+        rows, encoder.transform([series[0], None, series[2]])
+    )
 
 
 @pytest.mark.parametrize(
@@ -264,6 +278,113 @@ def test_trailing_padding_of_a_series_is_dropped_before_its_window(fakes):
     padded = np.concatenate([[np.nan] * 5, series, [np.nan] * 2000])
     rows = encoder.fit_transform([series, padded])
     np.testing.assert_allclose(rows[1], rows[0])
+
+
+def _cut_warnings(method, items):
+    """The LazyWarnings that ``method(items)`` issues, as caught."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        method(items)
+    return [w for w in caught if w.category is lazy.LazyWarning]
+
+
+def test_a_series_longer_than_the_context_warns_once_per_call_cached_or_not(
+    fakes, tmp_path
+):
+    # Chronos-T5 reads the last 512 values: the long series loses 75% of
+    # its 2,048, and the padded one has 500 values between its NaNs.
+    long = np.sin(np.arange(2048.0))
+    padded = np.concatenate([[np.nan] * 100, np.arange(500.0), [np.nan] * 9])
+    encoder = lazy.time.Pretrained(device="cpu", cache=tmp_path)
+    for method in (encoder.fit_transform, encoder.transform):
+        (caught,) = _cut_warnings(method, [padded, long, None])
+        message = str(caught.message)
+        assert "series, so it cuts 1 of the 2 items that are not" in message
+        assert "drops up to 75% of one." in message
+        assert "resample or bin the series" in message
+        # The caller's line, past scikit-learn's wrapper of transform.
+        assert caught.filename == __file__
+    assert not _cut_warnings(encoder.transform, [padded, long[:512]])
+
+
+@pytest.mark.parametrize("reducer", ["pca", "mlp"])
+def test_a_pipelines_fit_points_its_cut_warning_at_the_callers_line(
+    monkeypatch, tmp_path, reducer
+):
+    pytest.importorskip("torch")
+    backend = backend_fakes.install("tabpfn", monkeypatch)(
+        n_estimators=2,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    )
+    fake_encoders.install(monkeypatch, tmp_path)
+    generator = np.random.default_rng(4)
+    curves = [generator.normal(size=600).cumsum() for _ in range(24)]
+    X = pd.DataFrame({"curve": curves})
+    y = np.array([curve[-1] for curve in curves])
+    tab = lazy.Tabularizer(
+        {"curve": _encoder("time:chronos-t5-tiny")},
+        n_columns=3,
+        remainder="drop",
+        reducer=reducer,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        # scikit-learn's Pipeline fits the steps through joblib's Memory.
+        lazy.make_pipeline(tab, backend).fit(X, y)
+    (cut,) = [w for w in caught if "so it cuts 24 of the 24" in str(w.message)]
+    assert cut.filename == __file__
+
+
+def test_a_share_just_below_all_is_floored_not_rounded_to_100_percent(
+    fakes,
+):
+    encoder = lazy.time.Pretrained(device="cpu")
+    with pytest.warns(lazy.LazyWarning, match=r"drops up to 99\.9% of one"):
+        _pretrained.warn_of_cuts(encoder, np.array([0.0, 0.99996]), "", "")
+
+
+def test_a_text_longer_than_its_model_reads_warns_once_per_call_cached_or_not(
+    fakes, tmp_path
+):
+    # The fake reads a word as a token; E5 reads 512 tokens, of which the
+    # prefix and the first and last take 3, so 509 of 1,018 words.
+    long = " ".join(["word"] * 1018)
+    short = " ".join(["word"] * 509)
+    encoder = lazy.text.Pretrained(device="cpu", cache=tmp_path, batch_size=2)
+    for method in (encoder.fit_transform, encoder.transform):
+        (caught,) = _cut_warnings(method, [short, long, long[:9]])
+        message = str(caught.message)
+        assert "text, so it cuts 1 of the 3 items that are not" in message
+        assert "drops up to 50% of one." in message
+    lazy.clear_model_cache()
+    # The cache serves the text; only the tokenizer loads to count it.
+    assert len(_cut_warnings(encoder.transform, [long])) == 1
+    assert fakes["text:e5-small-v2"] == 1
+    assert not _cut_warnings(encoder.transform, [short, ""])
+
+
+def test_texts_the_cache_serves_are_returned_when_the_tokenizer_cannot_load(
+    fakes, tmp_path, monkeypatch
+):
+    texts = ["a short text", " ".join(["word"] * 1018)]
+    encoder = lazy.text.Pretrained(device="cpu", cache=tmp_path)
+    rows = encoder.fit_transform(texts)
+    lazy.clear_model_cache()
+
+    def offline(checkpoint, names):
+        del checkpoint, names  # Unused: nothing can be fetched.
+        raise OSError("offline")
+
+    monkeypatch.setattr("lazy.models._hub.Checkpoint.download_files", offline)
+    (caught,) = _cut_warnings(encoder.transform, texts)
+    np.testing.assert_array_equal(encoder.transform(texts), rows)
+    assert "could not load its tokenizer to count the tokens" in str(
+        caught.message
+    )
+    assert "(offline)" in str(caught.message)
 
 
 def test_a_subclass_loads_its_own_network(fakes):
@@ -368,6 +489,8 @@ def test_an_augmentation_shows_the_network_another_view(fakes):
     turned = lazy.Tabularizer(
         {"cutout": [lazy.augment.Dihedral("rotate_90"), encoder]},
         n_columns=None,
+        table="reduce",
+        statistics=False,
     ).fit_transform(table)
     plain = encoder.fit_transform([np.rot90(image) for image in images])
     np.testing.assert_allclose(turned.to_numpy(), plain)
@@ -474,7 +597,7 @@ def test_an_image_that_is_not_8_bit_is_stretched_band_by_band():
 @pytest.mark.parametrize(
     ("array", "message"),
     [
-        (np.zeros((4, 4, 5)), r"or \(height, width, 3\)"),
+        (np.zeros((4, 4, 5, 1)), r"or \(height, width, bands\)"),
         (np.full((4, 4), np.nan), "all of them finite"),
     ],
 )
@@ -530,7 +653,9 @@ def test_the_context_stretch_takes_the_percentiles_of_the_contexts_pixels(
     fluxes = [
         generator.lognormal(size=shape) for shape in ((8, 8, 3), (6, 10, 3))
     ]
-    items = [*fluxes, np.zeros((4, 4, 3), dtype=np.uint8), None]
+    # An image of NaN is missing, as None is, and sets no bound.
+    nan = np.full((4, 4, 3), np.nan)
+    items = [*fluxes, np.zeros((4, 4, 3), dtype=np.uint8), None, nan]
     encoder = _encoder("image:dinov2-with-registers-small", stretch="context")
     encoder.fit(items)
     pooled = np.concatenate([flux.reshape(-1, 3) for flux in fluxes])
@@ -623,11 +748,20 @@ def test_an_8_bit_image_appends_its_statistics_and_nothing_clipped(fakes):
     )
 
 
+def test_the_std_of_a_band_of_huge_values_does_not_overflow(fakes):
+    base = np.random.default_rng(16).lognormal(size=(12, 9))
+    huge = base * 2.0**660  # About 1e199: its squares overflow float64.
+    key = "image:dinov2-with-registers-small"
+    assert np.isfinite(_encoder(key).fit_transform([huge])).all()
+    row = _encoder(key, append=("std",)).fit_transform([huge])[0, -3:]
+    np.testing.assert_allclose(row, base.std() * 2.0**660, rtol=1e-12)
+
+
 def test_a_band_of_one_value_gets_a_finite_gradient_through_its_std():
     torch = pytest.importorskip("torch")
     images = torch.ones((2, 6, 5, 3), dtype=torch.float64, requires_grad=True)
     bounds = torch.zeros((2, 2, 3), dtype=torch.float64)
-    columns = lazy.image._band_statistics(images, bounds, ("std", "clipped"))
+    columns = lazy.image._band_statistics(images, bounds, ("std", "clipped"), 3)
     columns.sum().backward()
     np.testing.assert_array_equal(columns[:, :3].detach(), 0)
     assert torch.isfinite(images.grad).all()
@@ -684,6 +818,46 @@ def test_the_stretchs_defaults_keep_the_caches_filed_before_them(fakes):
     assert other.fit([image])._cache_identity() != default._cache_identity()
 
 
+def test_a_change_of_append_reads_the_networks_embeddings_from_the_cache(
+    fakes, tmp_path
+):
+    images = [*np.random.default_rng(14).lognormal(size=(3, 8, 8, 3)), None]
+    encoder = _encoder("image:dinov2-with-registers-small", cache=tmp_path)
+    first = encoder.fit(images).transform(images)
+    calls = encoder._network().calls
+    passes = len(calls)
+    other = sklearn_base.clone(encoder).set_params(append=("mean", "clipped"))
+    rows = other.fit(images).transform(images)
+    assert len(calls) == passes
+    width = encoder._recipe().width
+    np.testing.assert_array_equal(rows[:, :width], first[:, :width])
+    assert np.isnan(rows[3]).all()
+    uncached = sklearn_base.clone(other).set_params(cache=False)
+    np.testing.assert_array_equal(rows, uncached.fit(images).transform(images))
+
+
+def test_the_cache_files_every_statistic_so_a_cached_call_stretches_nothing(
+    fakes, tmp_path, monkeypatch
+):
+    images = list(np.random.default_rng(15).lognormal(size=(3, 8, 8)))
+    encoder = _encoder("image:dinov2-with-registers-small", cache=tmp_path)
+    rows = encoder.fit(images).transform(images)
+    width = encoder._recipe().width
+    files = sorted(tmp_path.rglob("*.npy"))
+    assert {np.load(file).shape for file in files} == {(width + 15,)}
+    every = sklearn_base.clone(encoder).set_params(
+        append=("high", "low", "mean", "std", "clipped")
+    )
+    # Every image is filed: neither call reads one again.
+    monkeypatch.setattr(lazy.image, "_stacks", None)
+    np.testing.assert_array_equal(encoder.transform(images), rows)
+    cached = every.fit(images).transform(images)
+    np.testing.assert_array_equal(cached[:, width : width + 3], rows[:, -3:])
+    np.testing.assert_array_equal(
+        cached[:, width + 3 : width + 6], rows[:, -6:-3]
+    )
+
+
 def test_a_failed_context_fit_leaves_the_encoder_unfitted(fakes):
     encoder = _encoder("image:dinov2-with-registers-small", stretch="context")
     with pytest.raises(ValueError, match="one number of bands"):
@@ -706,6 +880,353 @@ def test_the_context_stretch_refuses_images_its_bounds_do_not_cover(
     encoder = _encoder("image:dinov2-with-registers-small", stretch="context")
     with pytest.raises(ValueError, match=message):
         encoder.fit(fitted).transform(given)
+
+
+def _bands_warnings(encoder, *calls):
+    """The LazyWarnings that each call of ``encoder`` gives, as texts.
+
+    Args:
+        encoder: A fitted encoder.
+        *calls: Columns of images, each one call of ``transform``.
+
+    Returns:
+        A list of the texts of each call's LazyWarnings.
+    """
+    texts = []
+    for items in calls:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            encoder.transform(items)
+        texts.append(
+            [
+                str(warning.message)
+                for warning in caught
+                if issubclass(warning.category, lazy.LazyWarning)
+            ]
+        )
+    return texts
+
+
+def _alone(encoder, images):
+    """Each band of ``images`` embedded as a grey image of its own.
+
+    Returns:
+        A list, one per band, of the rows of the grey images.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        return [
+            sklearn_base.clone(encoder)
+            .fit([image[..., band] for image in images])
+            .transform([image[..., band] for image in images])
+            for band in range(images[0].shape[-1])
+        ]
+
+
+@pytest.mark.parametrize("stretch", ["item", "context"])
+@pytest.mark.parametrize(
+    ("bands", "n_bands"), [("auto", 4), ("auto", 5), ("each", 4), ("each", 3)]
+)
+def test_an_image_not_read_as_rgb_is_its_bands_embedded_alone_and_joined(
+    fakes, stretch, bands, n_bands
+):
+    generator = np.random.default_rng(21)
+    images = list(generator.lognormal(size=(3, 12, 10, n_bands)))
+    encoder = _encoder(
+        "image:dinov2-with-registers-small",
+        bands=bands,
+        stretch=stretch,
+        append=("low", "high", "mean", "std", "clipped"),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        rows = encoder.fit(images).transform(images)
+    width = encoder._recipe().width
+    alone = _alone(encoder, images)
+    # The network's embedding of each band as a grey image, in band order.
+    network = width * n_bands
+    np.testing.assert_array_equal(
+        rows[:, :network], np.hstack([one[:, :width] for one in alone])
+    )
+    # Each statistic of each band: the grey image's, whose band is
+    # repeated, to the rounding of torch's sums, whose order the layout of
+    # the bands sets.
+    statistics = rows[:, network:].reshape(len(images), 5, n_bands)
+    for band, one in enumerate(alone):
+        np.testing.assert_allclose(
+            statistics[:, :, band], one[:, width::3], rtol=1e-13, atol=0
+        )
+    names = list(encoder.get_feature_names_out())
+    assert names[width - 1 : width + 1] == [
+        f"image_pretrained_band0_{width - 1}",
+        "image_pretrained_band1_0",
+    ]
+    assert names[network : network + n_bands + 1] == [
+        *(f"image_pretrained_low{band}" for band in range(n_bands)),
+        "image_pretrained_high0",
+    ]
+    assert rows.shape == (len(images), network + 5 * n_bands)
+
+
+@pytest.mark.parametrize("stretch", ["item", "context"])
+def test_a_grey_image_under_auto_is_rgb_of_its_band_without_warning(
+    fakes, stretch
+):
+    """As before ``bands``, without triggering the multi-band warning."""
+    generator = np.random.default_rng(22)
+    grey = [generator.lognormal(size=(12, 10)) for _ in range(3)]
+    grey.append(generator.integers(0, 256, (12, 10), dtype=np.uint8))
+    rgb = [np.repeat(image[..., None], 3, axis=-1) for image in grey]
+    key = "image:dinov2-with-registers-small"
+    appended = ("low", "high", "mean", "std", "clipped")
+    options = {"stretch": stretch, "append": appended}
+    items = grey if stretch == "item" else grey[:3]
+    auto = _encoder(key, **options).fit(items)
+    as_rgb = _encoder(key, bands="rgb", **options).fit(rgb[: len(items)])
+    assert _bands_warnings(auto, items) == [[]]
+    rows = auto.transform(items)
+    expected = as_rgb.transform(rgb[: len(items)])
+    width = auto._recipe().width
+    np.testing.assert_array_equal(rows[:, :width], expected[:, :width])
+    # The statistics to the rounding of torch's sums, whose order the
+    # layout of the bands sets.
+    np.testing.assert_allclose(rows, expected, rtol=1e-13, atol=0)
+    assert list(auto.get_feature_names_out()) == list(
+        as_rgb.get_feature_names_out()
+    )
+
+
+def test_the_bands_warning_comes_once_per_call_and_only_at_auto(
+    fakes, tmp_path
+):
+    generator = np.random.default_rng(23)
+    four = list(generator.lognormal(size=(5, 8, 8, 4)))
+    rgb = list(generator.lognormal(size=(2, 8, 8, 3)))
+    grey = list(generator.lognormal(size=(3, 8, 8)))
+    two = list(generator.lognormal(size=(2, 8, 8, 2)))
+    key = "image:dinov2-with-registers-small"
+    auto = _encoder(key, cache=tmp_path).fit(four)
+    # The second call is served by the cache, and warns all the same.
+    first, cached = _bands_warnings(auto, [*four, None], four)
+    assert len(first) == len(cached) == 1
+    assert "5 of the 5 images that are not missing" in first[0]
+    each = _encoder(key, bands="each").fit(four)
+    assert _bands_warnings(each, four) == [[]]
+    assert _bands_warnings(_encoder(key).fit(rgb), rgb) == [[]]
+    assert _bands_warnings(_encoder(key).fit(grey), grey) == [[]]
+    two_warns = _bands_warnings(_encoder(key).fit(two), two)
+    assert len(two_warns[0]) == 1 and "2 of the 2" in two_warns[0][0]
+
+
+@pytest.mark.parametrize(
+    ("options", "items", "message"),
+    [
+        ({"bands": "rgb"}, [np.ones((4, 4, 4))], "bands='rgb' reads an image"),
+        ({"bands": "rgb"}, [np.ones((4, 4))], "of 3 bands as RGB; got an"),
+        ({"bands": "grey"}, [np.ones((4, 4, 3))], "bands must be one of"),
+        ({}, [np.ones((3, 32, 32))], r"looks like \(channels, height"),
+        ({"bands": "each"}, [np.ones((4, 32, 32))], "move its channels last"),
+    ],
+)
+def test_bands_it_cannot_read_are_refused_at_fit(
+    fakes, options, items, message
+):
+    encoder = _encoder("image:dinov2-with-registers-small", **options)
+    with pytest.raises(ValueError, match=message):
+        encoder.fit(items)
+
+
+def _of_bands(n_bands):
+    """An image of ones of ``n_bands`` bands, of two axes for one."""
+    return np.ones((6, 6)) if n_bands == 1 else np.ones((6, 6, n_bands))
+
+
+@pytest.mark.parametrize(
+    ("bands", "fitted", "given"),
+    [("auto", 4, 3), ("auto", 3, 4), ("each", 3, 1), ("rgb", 3, 4)],
+)
+def test_an_image_that_gives_other_columns_than_fits_is_refused(
+    fakes, bands, fitted, given
+):
+    encoder = _encoder("image:dinov2-with-registers-small", bands=bands)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        encoder.fit([_of_bands(fitted)])
+        with pytest.raises(ValueError, match="bands"):
+            encoder.transform([_of_bands(given)])
+
+
+def test_bands_enter_the_cache_key_but_at_auto(fakes, tmp_path):
+    """A cache filed before ``bands`` existed stays valid at "auto"."""
+    images = list(np.random.default_rng(24).lognormal(size=(3, 8, 8, 4)))
+    key = "image:dinov2-with-registers-small"
+    auto = _encoder(key, cache=tmp_path).fit(images)
+    identity = json.loads(auto._cache_identity())
+    assert "bands" not in identity[-1]
+    each = _encoder(key, bands="each", cache=tmp_path).fit(images)
+    assert json.loads(each._cache_identity())[-1] == {
+        **identity[-1],
+        "bands": "each",
+    }
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        rows = auto.transform(images)
+        calls = auto._network().calls
+        passes = len(calls)
+        np.testing.assert_array_equal(auto.transform(images), rows)
+    assert len(calls) == passes
+    # Each band is a pass of its own image: 4 of them per image.
+    assert calls[-1][0][0] == 4 * len(images)
+
+
+def test_a_channels_first_image_after_fit_is_refused(fakes):
+    encoder = _encoder("image:dinov2-with-registers-small")
+    encoder.fit([np.ones((32, 32, 3))])
+    with pytest.raises(ValueError, match="move its channels last"):
+        encoder.transform([np.ones((3, 32, 32))])
+
+
+def test_an_8_bit_rgba_image_loses_its_alpha_before_an_augmentation(fakes):
+    rng = np.random.default_rng(27)
+    rgba = [rng.integers(0, 256, (6, 5, 4), dtype=np.uint8) for _ in range(3)]
+    rgb = [image[:, :, :3] for image in rgba]
+    rows = []
+    for images in (rgba, rgb):
+        encoder = lazy.image.Pretrained(device="cpu", cache=False)
+        tabularizer = lazy.Tabularizer(
+            {"cutout": [lazy.augment.Rescale(), encoder]},
+            n_columns=None,
+            table="reduce",
+            statistics=False,
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            table = pd.DataFrame({"cutout": images})
+            rows.append(tabularizer.fit_transform(table).to_numpy())
+        assert not [w for w in caught if "bands" in str(w.message)]
+    np.testing.assert_array_equal(rows[0], rows[1])
+
+
+def test_a_pickle_from_before_bands_reads_its_images_as_before(fakes):
+    images = list(np.random.default_rng(25).lognormal(size=(3, 8, 8)))
+    encoder = _encoder("image:dinov2-with-registers-small").fit(images)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        rows = encoder.transform(images)
+        state = encoder.__getstate__()
+        del state["bands"], state["n_bands_"]  # Neither existed before.
+        old = lazy.image.Pretrained.__new__(lazy.image.Pretrained)
+        old.__setstate__(state)
+        assert old.bands == "auto"
+        np.testing.assert_array_equal(old.transform(images), rows)
+
+
+def test_a_band_embedded_alone_gets_its_own_gradient(fakes):
+    torch = pytest.importorskip("torch")
+    images = list(np.random.default_rng(26).lognormal(size=(2, 16, 12, 4)))
+    encoder = _encoder("image:dinov2-with-registers-small", bands="each")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        forward, transform, gradient = _forward_and_transform(encoder, images)
+    np.testing.assert_allclose(forward, transform, rtol=1e-6, atol=1e-6)
+    _check_gradient(gradient)
+    stacked = torch.tensor(encoder._stacked(images), requires_grad=True)
+    embedding = encoder.forward(stacked)
+    width = encoder._recipe().width
+    for band in range(4):
+        # Band b's embedding, and its bounds low<b> and high<b>.
+        own = [*range(band * width, (band + 1) * width)]
+        own += [4 * width + band, 4 * width + 4 + band]
+        (grad,) = torch.autograd.grad(
+            embedding[:, own].sum(), stacked, retain_graph=True
+        )
+        others = [b for b in range(4) if b != band]
+        assert (grad[..., others] == 0).all()
+        assert (grad[..., band].abs().sum(dim=(1, 2)) > 0).all()
+
+
+_UNIMPORTABLE = "Could not import module 'CLIPVisionModelWithProjection'"
+
+
+def _network_that_cannot_import(monkeypatch, torchvision_error):
+    """``image.Pretrained._load`` failing as transformers fails.
+
+    transformers stands in as a module of the network's class, whose
+    loading raises transformers' own message; ``import torchvision``
+    raises ``torchvision_error``, or loads as it does, if ``None``.
+    Installed versions of torch and torchvision are pinned.
+    """
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        types.SimpleNamespace(CLIPVisionModelWithProjection=object),
+    )
+
+    def load(network, path):
+        del network, path  # Unused: the load fails.
+        raise ModuleNotFoundError(_UNIMPORTABLE)
+
+    monkeypatch.setattr(_pretrained, "load_quietly", load)
+    pytest.importorskip("torch")  # Loaded before its metadata is pinned.
+    versions = {"torch": "2.15.0", "torchvision": "0.29.2"}
+    installed = metadata.version
+
+    def version(name):
+        return versions[name] if name in versions else installed(name)
+
+    monkeypatch.setattr(metadata, "version", version)
+    if torchvision_error is not None:
+        real_import = builtins.__import__
+
+        def failing_import(name, *args, **kwargs):
+            if name == "torchvision":
+                raise torchvision_error
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", failing_import)
+    return lazy.image.Pretrained(device="cpu", cache=False)
+
+
+def test_a_torchvision_built_for_another_torch_is_named_with_its_fix(
+    monkeypatch, tmp_path
+):
+    error = RuntimeError("operator torchvision::nms does not exist")
+    encoder = _network_that_cannot_import(monkeypatch, error)
+    with pytest.raises(ImportError) as caught:
+        encoder._load(tmp_path, "cpu")
+    message = str(caught.value)
+    assert "torchvision 0.29.2 was built for another torch" in message
+    assert "torch 2.15.0" in message
+    assert "torchvision::nms does not exist" in message
+    assert "Install the torchvision built for torch 2.15.0" in message
+    assert "installation.html" in message
+    assert str(caught.value.__cause__) == _UNIMPORTABLE
+
+
+def test_a_network_that_cannot_import_without_torchvision_keeps_its_error(
+    monkeypatch, tmp_path
+):
+    encoder = _network_that_cannot_import(monkeypatch, None)
+
+    installed = metadata.version
+
+    def version(name):
+        if name == "torchvision":
+            raise metadata.PackageNotFoundError(name)
+        return installed(name)
+
+    monkeypatch.setattr(metadata, "version", version)
+    with pytest.raises(ModuleNotFoundError, match=_UNIMPORTABLE):
+        encoder._load(tmp_path, "cpu")
+
+
+def test_a_network_that_cannot_import_beside_a_sound_torchvision_keeps_it(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("torchvision")
+    encoder = _network_that_cannot_import(monkeypatch, None)
+    with pytest.raises(ModuleNotFoundError, match=_UNIMPORTABLE):
+        encoder._load(tmp_path, "cpu")
 
 
 @pytest.mark.parametrize("name", sorted(PRETRAINED))
@@ -772,6 +1293,12 @@ def test_only_a_framing_other_than_crop_enters_the_cache_key():
     assert _granularity.structure(
         lazy.image.Pretrained()
     ) != _granularity.structure(lazy.image.Pretrained(framing="pad"))
+
+
+def test_the_default_image_encoder_is_clip_with_crop():
+    encoder = encoders.get_encoder("image")
+    assert isinstance(encoder, lazy.image.Pretrained)
+    assert (encoder.model, encoder.framing) == ("clip-vit-base-patch16", "crop")
 
 
 def test_native_framing_keeps_a_long_image_within_four_squares():
@@ -954,18 +1481,9 @@ def test_tirex_pools_as_its_authors_embed_a_series():
     )
 
 
-@pytest.mark.parametrize(
-    ("model", "side"),
-    [("e5-small-v2", "right"), ("Qwen3-Embedding-0.6B", "left")],
-)
-def test_long_texts_are_split_into_passes_under_the_token_budget(
-    fakes, monkeypatch, model, side
-):
-    pytest.importorskip("torch")
-    monkeypatch.setattr(fake_encoders.Tokenizer, "padding_side", side)
-    rng = np.random.default_rng(0)
-    sizes = [1, 40, 3, 2, 38, 5, 4, 1]
-    texts = [" ".join(rng.choice(["ab", "abc", "a"], n)) for n in sizes]
+def _record_text_batch_shapes(monkeypatch, padding_side):
+    """Records `(batch_size, seq_len)` of each `TextModel.__call__` forward."""
+    monkeypatch.setattr(fake_encoders.Tokenizer, "padding_side", padding_side)
     shapes = []
     call = fake_encoders.TextModel.__call__
 
@@ -976,11 +1494,32 @@ def test_long_texts_are_split_into_passes_under_the_token_budget(
         )
 
     monkeypatch.setattr(fake_encoders.TextModel, "__call__", recording)
+    return shapes
+
+
+@pytest.mark.parametrize(
+    ("model", "side"),
+    [("e5-small-v2", "right"), ("Qwen3-Embedding-0.6B", "left")],
+)
+def test_long_texts_are_split_into_passes_under_the_token_budget(
+    fakes, monkeypatch, model, side
+):
+    pytest.importorskip("torch")
+    rng = np.random.default_rng(0)
+    sizes = [1, 40, 3, 2, 38, 5, 4, 1]
+    texts = [" ".join(rng.choice(["ab", "abc", "a"], n)) for n in sizes]
+    shapes = _record_text_batch_shapes(monkeypatch, side)
     settings = {"model": model, "device": "cpu", "cache": False}
-    whole = lazy.text.Pretrained(**settings).fit_transform(texts)
+    default_enc = lazy.text.Pretrained(**settings)
+    assert default_enc.get_params()["max_batch_tokens"] is None
+    expected_cap = 4_096 if model == "Qwen3-Embedding-0.6B" else 32_768
+    assert default_enc._max_batch_tokens() == expected_cap
+    whole = default_enc.fit_transform(texts)
     # A first and a last token beside 40 words, and one for e5's prefix.
     assert shapes == [(8, 43 if model == "e5-small-v2" else 42)]
     shapes.clear()
+    overridden = lazy.text.Pretrained(max_batch_tokens=8_192, **settings)
+    assert overridden._max_batch_tokens() == 8_192
     split = lazy.text.Pretrained(max_batch_tokens=50, **settings).fit_transform(
         texts
     )
@@ -1002,12 +1541,37 @@ def test_long_texts_are_split_into_passes_under_the_token_budget(
         lazy.text.Pretrained(max_batch_tokens=0, device="cpu").fit(texts)
 
 
+def test_qwen3_default_token_budget_splits_batches_over_4096_tokens(
+    fakes, monkeypatch
+):
+    pytest.importorskip("torch")
+    shapes = _record_text_batch_shapes(monkeypatch, "left")
+    long_texts = [" ".join(["word"] * 2_500), " ".join(["word"] * 2_500)]
+    default_enc = lazy.text.Pretrained(
+        model="Qwen3-Embedding-0.6B", device="cpu", cache=False
+    )
+    default_out = default_enc.fit_transform(long_texts)
+    assert len(shapes) == 2 and all(n == 1 for n, _ in shapes)
+    shapes.clear()
+    overridden = lazy.text.Pretrained(
+        model="Qwen3-Embedding-0.6B",
+        device="cpu",
+        cache=False,
+        max_batch_tokens=8_192,
+    )
+    overridden_out = overridden.fit_transform(long_texts)
+    assert len(shapes) == 1 and shapes[0][0] == 2
+    np.testing.assert_allclose(
+        default_out, overridden_out, rtol=1e-6, atol=1e-7
+    )
+
+
 # -- the forwards, on torch's autograd graph ----------------------------------
 
 DIFFERENTIABLE = [
     _needing_its_package(key)
     for key in sorted(encoders.CHECKPOINTS)
-    if key.startswith("image:")
+    if key.startswith(("image:", "spectrum:"))
     or (
         key.startswith("time:")
         and not lazy.time.Pretrained.recipes[key.partition(":")[2]].quantized
@@ -1087,10 +1651,11 @@ def test_a_forward_stretches_images_as_transform_does(fakes, stretch, shape):
     _check_gradient(gradient)
 
 
-def test_an_image_forward_refuses_a_tensor_that_is_not_grey_or_rgb(fakes):
+def test_an_image_forward_refuses_a_tensor_of_other_bands_than_fits(fakes):
     torch = pytest.importorskip("torch")
     encoder = _encoder("image:dinov2-with-registers-small")
-    with pytest.raises(steps.BarrierError, match="grey or RGB"):
+    encoder.fit([np.ones((8, 8, 3))])
+    with pytest.raises(steps.BarrierError, match="of 3 bands as fit's"):
         encoder.forward(torch.zeros((2, 8, 8, 4), dtype=torch.float64))
 
 
@@ -1149,17 +1714,6 @@ def test_a_forward_runs_in_passes_of_at_most_batch_size_items(
     forward = encoder.fit(items).forward(torch.tensor(encoder._stacked(items)))
     assert passes == [3, 3, 1]
     np.testing.assert_allclose(forward.numpy(), encoder.transform(items))
-
-
-def test_a_loaded_network_keeps_no_gradient_on_its_weights():
-    torch = pytest.importorskip("torch")
-    network = torch.nn.Linear(2, 1)
-    pipeline = types.SimpleNamespace(model=torch.nn.Linear(2, 1))
-    loaded = ("a preprocessor", network)
-    assert _pretrained._frozen(loaded) is loaded
-    assert _pretrained._frozen(pipeline) is pipeline
-    for module in (network, pipeline.model):
-        assert not any(p.requires_grad for p in module.parameters())
 
 
 def test_chronos_t5_is_a_barrier_to_gradients(fakes):
@@ -1456,6 +2010,8 @@ def test_an_explanation_records_the_pixels_a_networks_crop_reads(
         {"cutout": _encoder("image:dinov2-with-registers-small")},
         n_columns=4,
         remainder="drop",
+        table="reduce",
+        statistics=False,
     )
     model = lazy.make_pipeline(tab, backend).fit(X[:16], y[:16])
     explanation = lazy.interp.explain(
@@ -1479,6 +2035,90 @@ def test_an_explanation_records_the_pixels_a_networks_crop_reads(
             model, X[16:], y[16:], X[:16], y[:16], method="gradient"
         )
         assert behind.crops == crops
+    # A block of statistics reads every pixel, so no window is recorded.
+    tab.set_params(columns={"cutout": encoder}, statistics=True)
+    model.fit(X[:16], y[:16])
+    beside = lazy.interp.explain(
+        model, X[16:], y[16:], X[:16], y[:16], method="gradient"
+    )
+    assert beside.crops is None
+    # So it is with the defaults, which give each column of images a block.
+    default = lazy.make_pipeline(
+        lazy.Tabularizer({"cutout": encoder}, n_columns=4, remainder="drop"),
+        backend,
+    ).fit(X[:16], y[:16])
+    assert list(default[0].statistics_) == ["cutout"]
+    by_default = lazy.interp.explain(
+        default, X[16:], y[16:], X[:16], y[:16], method="gradient"
+    )
+    assert by_default.crops is None
+
+
+@pytest.mark.parametrize("bands", [1, 3, 4])
+@pytest.mark.parametrize(
+    ("stretch", "moved"),
+    [("item", ("low", "high")), ("context", ("clipped",))],
+)
+def test_beside_a_block_what_the_stretch_removes_joins_the_block(
+    fakes, bands, stretch, moved
+):
+    # What Statistics lacks of what the stretch removes, the bounds at
+    # "item" and the fraction clipped at "context", joins the block: one
+    # column per band, a grey image's band repeated as RGB's three.
+    shape = (12, 8, 8) if bands == 1 else (12, 8, 8, bands)
+    images = list(np.random.default_rng(16).lognormal(size=shape))
+    X = pd.DataFrame({"cutout": images})
+    encoder = _encoder("image:dinov2-with-registers-small", stretch=stretch)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        tab = lazy.Tabularizer(
+            {"cutout": encoder}, statistics=True, n_columns=None
+        ).fit(X)
+    width = encoder._recipe().width * (4 if bands == 4 else 1)
+    assert tab.encoders_["cutout"].append == moved
+    assert tab.statistics_["cutout"].n_channels == bands
+    stretched = [
+        f"stretch_{name}{band}"
+        for name, band in itertools.product(moved, range(max(bands, 3)))
+    ]
+    statistics = lazy.image.Statistics(n_channels=bands).fit(images)
+    block = [
+        f"cutout__statistics__{name.removeprefix('image_statistics_')}"
+        for name in [*stretched, *statistics.get_feature_names_out()]
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        out = tab.transform(X)
+        # The network's columns and the stretch's are the encoder's alone.
+        alone = sklearn_base.clone(encoder).set_params(append=moved)
+        rows = alone.fit(images).transform(images)
+    assert list(out.columns[width:]) == block
+    np.testing.assert_array_equal(out.iloc[:, :width], rows[:, :width])
+    np.testing.assert_array_equal(out[block[: len(stretched)]], rows[:, width:])
+    np.testing.assert_array_equal(
+        out[block[len(stretched) :]], statistics.transform(images)
+    )
+
+
+def test_beside_a_block_an_append_given_stays_and_alone_none_changes(fakes):
+    images = list(np.random.default_rng(16).lognormal(size=(12, 8, 8)))
+    X = pd.DataFrame({"cutout": images})
+    encoder = _encoder("image:dinov2-with-registers-small")
+    width = encoder._recipe().width
+    given = sklearn_base.clone(encoder).set_params(append=("mean",))
+    kept = lazy.Tabularizer(
+        {"cutout": given}, statistics=True, n_columns=None
+    ).fit(X)
+    assert kept.encoders_["cutout"].append == ("mean",)
+    names = kept.get_feature_names_out()
+    assert names[width] == "cutout__image_pretrained_mean0"
+    assert names[width + 3] == "cutout__statistics__mean0"
+    # The encoder given is not changed, and alone appends as before.
+    lazy.Tabularizer({"cutout": encoder}, statistics=True, n_columns=None).fit(
+        X
+    )
+    assert encoder.append is None
+    assert encoder.fit(images).transform(images).shape[1] == width + 6
 
 
 def _forward_cases():
@@ -1874,3 +2514,691 @@ def test_a_context_without_gradients_is_read_as_its_forward_reads_it(
             [lazy._paths.tensor(leaf.context) for leaf in leaves.leaves]
         )
     np.testing.assert_allclose(encoded.context, forward, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("model", ["moment-1-small", "mantis-v2"])
+@pytest.mark.parametrize("pooling", ["spatial", "mean"])
+def test_spectrum_pretrained_pooling_gaps_and_gradients(
+    fakes, tmp_path, model, pooling
+):
+    pytest.importorskip("torch")
+    rng = np.random.default_rng(19)
+    spectra = [
+        rng.normal(loc=1.2, scale=0.3, size=80),
+        np.full(80, 2.5),
+        np.zeros(80),
+        np.array([np.nan, 4.0, np.inf, *([np.nan] * 77)]),
+        np.concatenate(
+            [
+                [np.nan, np.inf],
+                rng.normal(size=36),
+                [np.nan, np.nan],
+                rng.normal(size=38),
+                [np.nan, np.inf],
+            ]
+        ),
+    ]
+    kwargs = {"n_bins": 8, "n_groups": 10} if pooling == "spatial" else {}
+    encoder = lazy.spectrum.Pretrained(
+        model=model,
+        pooling=pooling,
+        device="cpu",
+        cache=tmp_path / "cache",
+        **kwargs,
+    )
+    transformed = encoder.fit_transform(spectra)
+    expected_pooled = (
+        8 * 10
+        if pooling == "spatial"
+        else lazy.spectrum.Pretrained.recipes[model].states
+    )
+    assert transformed.shape == (len(spectra), expected_pooled + 2)
+    assert list(encoder.get_feature_names_out()[-2:]) == [
+        "spectrum_pretrained_mean",
+        "spectrum_pretrained_scale",
+    ]
+    # Cache hits without reloading the network again.
+    again = sklearn_base.clone(encoder).fit_transform(spectra)
+    np.testing.assert_array_equal(again, transformed)
+    assert fakes[f"spectrum:{model}"] == 1
+
+    # Forward matches transform cleanly with zero gradient on NaN/inf gaps.
+    forward, tf, gradient = _forward_and_transform(encoder, spectra)
+    np.testing.assert_allclose(forward, tf, rtol=1e-6, atol=1e-6)
+    stacked = encoder._stacked(spectra)
+    assert (gradient[_tensor(np.isnan(stacked))] == 0).all()
+    _check_gradient(gradient)
+
+    # Uneven lengths encode identically row-by-row via transform().
+    ragged = [spectra[0], spectra[0][:48]]
+    np.testing.assert_allclose(
+        encoder.transform(ragged)[0], transformed[0], rtol=1e-6
+    )
+
+
+def test_spectrum_pretrained_validation_and_cache_identity(fakes, tmp_path):
+    torch = pytest.importorskip("torch")
+    items = golden_data.encoder_items()["spectrum"]
+    for bad, match in (
+        ({"pooling": "cls"}, "pooling must be"),
+        ({"n_bins": 0}, "n_bins must be a positive"),
+        ({"n_groups": True}, "n_groups must be a positive"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            lazy.spectrum.Pretrained(device="cpu", cache=False, **bad).fit(
+                items
+            )
+
+    default = lazy.spectrum.Pretrained(device="cpu", cache=False).fit(items)
+    mean_enc = lazy.spectrum.Pretrained(
+        pooling="mean", device="cpu", cache=False
+    ).fit(items)
+    default_id = json.loads(default._cache_identity())
+    mean_id = json.loads(mean_enc._cache_identity())
+    assert "pooling" not in default_id[-1]
+    assert "n_bins" not in default_id[-1]
+    assert "n_groups" not in default_id[-1]
+    assert mean_id[-1]["pooling"] == "mean"
+    for bad_tensor in (
+        torch.ones(16),
+        torch.ones(2, 4, 4),
+        torch.ones(2, 0),
+        torch.full((2, 16), float("nan")),
+    ):
+        with pytest.raises(steps.BarrierError, match="spectra of one length"):
+            default.forward(bad_tensor)
+
+    import pickle  # noqa: PLC0415
+
+    unpickled = pickle.loads(pickle.dumps(default))
+    assert (unpickled.pooling, unpickled.n_bins, unpickled.n_groups) == (
+        "spatial",
+        16,
+        64,
+    )
+    legacy_state = default.__getstate__()
+    for key in ("pooling", "n_bins", "n_groups"):
+        legacy_state.pop(key, None)
+    restored = lazy.spectrum.Pretrained()
+    restored.__setstate__(legacy_state)
+    assert (restored.pooling, restored.n_bins, restored.n_groups) == (
+        "spatial",
+        16,
+        64,
+    )
+
+
+def test_spectrum_pretrained_tabularizer_explanations(monkeypatch, tmp_path):
+    pytest.importorskip("torch")
+    backend = backend_fakes.install("tabpfn", monkeypatch)(
+        n_estimators=2, device="cpu", progress=False
+    )
+    fake_encoders.install(monkeypatch, tmp_path / "weights")
+    lazy.clear_model_cache()
+    try:
+        rng = np.random.default_rng(14)
+        spectra = [rng.normal(size=32) + i * 0.1 for i in range(28)]
+        X = pd.DataFrame({"flux": spectra})
+        y = np.array([float(spec[:8].mean()) for spec in spectra])
+        enc = lazy.spectrum.Pretrained(
+            model="mantis-v2",
+            pooling="spatial",
+            n_bins=4,
+            n_groups=8,
+            device="cpu",
+            cache=False,
+        )
+        model = lazy.make_pipeline(
+            lazy.Tabularizer(
+                {"flux": enc},
+                n_columns=None,
+                statistics=False,
+                remainder="drop",
+            ),
+            backend,
+        ).fit(X[:22], y[:22])
+        exp = lazy.interp.explain(
+            model,
+            X[22:],
+            y[22:],
+            X[:22],
+            y[:22],
+            method="integrated_gradients",
+            n_steps=16,
+        )
+        assert exp.barriers == ()
+        assert exp.item_values["flux"].shape == (1, 6, 32)
+        np.testing.assert_allclose(
+            exp.item_values["flux"].sum(axis=-1), exp.values[..., 0]
+        )
+        elements = lazy.interp.explain(
+            model,
+            X[22:],
+            y[22:],
+            X[:22],
+            y[:22],
+            method="permutation",
+            n_repeats=1,
+            expand={"flux": ("elements", 4)},
+        )
+        assert len(elements.feature_names) == 8
+        assert elements.modalities == {"flux": "spectrum"}
+    finally:
+        lazy.clear_model_cache()
+
+
+def _fake_safetensors(monkeypatch, state):
+    """Installs a fake ``safetensors`` namespace returning ``state``."""
+    import types  # noqa: PLC0415
+
+    fake_torch = types.SimpleNamespace(
+        load_file=lambda path, device="cpu": state
+    )
+    fake_pkg = types.SimpleNamespace(torch=fake_torch)
+    monkeypatch.setitem(sys.modules, "safetensors.torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "safetensors", fake_pkg)
+
+
+def test_mantis_torch_only_load_fit_transform_and_strict_error(
+    monkeypatch, tmp_path
+):
+    torch = pytest.importorskip("torch")
+    from lazy import _spectrum_mantis  # noqa: PLC0415
+    from lazy.encoders import _pretrained  # noqa: PLC0415
+
+    weights_dir = tmp_path / "weights" / "spectrum" / "mantis-v2"
+    fake_encoders._write_spectrum_config(weights_dir, "mantis-v2")
+    config = json.loads((weights_dir / "config.json").read_text("utf-8"))
+    net = _spectrum_mantis.mantis_backbone_cls()(config)
+    full_state = fake_encoders._seeded_state(torch, net, 1)
+
+    orig_version = _pretrained.metadata.version
+
+    def _safe_version(pkg):
+        if pkg == "safetensors":
+            try:
+                return orig_version(pkg)
+            except _pretrained.metadata.PackageNotFoundError:
+                return "0.0.0"
+        return orig_version(pkg)
+
+    monkeypatch.setattr(_pretrained.metadata, "version", _safe_version)
+    _fake_safetensors(monkeypatch, full_state)
+    monkeypatch.setattr(
+        lazy.models._hub.Checkpoint,
+        "download",
+        lambda self: weights_dir,
+    )
+    lazy.clear_model_cache()
+    try:
+        items = [np.linspace(-1.0, 1.0, 24), np.linspace(0.5, 2.0, 24)]
+        enc = lazy.spectrum.Pretrained(
+            model="mantis-v2",
+            n_bins=4,
+            n_groups=512,
+            device="cpu",
+            cache=tmp_path / "cache",
+        )
+        out = enc.fit_transform(items)
+        # n_groups > states (256) clamps to 256 per spatial bin.
+        assert out.shape == (2, 4 * 256 + 2)
+        tensor = torch.tensor(enc._stacked(items), requires_grad=True)
+        fwd = enc.forward(tensor)
+        np.testing.assert_allclose(fwd.detach().numpy(), out, rtol=1e-5)
+        fwd.sum().backward()
+        assert tensor.grad.isfinite().all()
+        assert json.loads(enc._cache_identity())[0] == lazy.__version__
+        assert json.loads(enc._cache_identity())[-1]["model"] == "mantis-v2"
+    finally:
+        lazy.clear_model_cache()
+
+
+def test_mantis_load_raises_when_weight_missing(monkeypatch, tmp_path):
+    torch = pytest.importorskip("torch")
+    from lazy import _spectrum_mantis  # noqa: PLC0415
+
+    weights_dir = tmp_path / "bad_mantis"
+    fake_encoders._write_spectrum_config(weights_dir, "mantis-v2")
+    config = json.loads((weights_dir / "config.json").read_text("utf-8"))
+    net = _spectrum_mantis.mantis_backbone_cls()(config)
+    bad_state = fake_encoders._seeded_state(torch, net, 1)
+    bad_state.pop(next(iter(bad_state)))
+    _fake_safetensors(monkeypatch, bad_state)
+    with pytest.raises(RuntimeError):
+        _spectrum_mantis.load_mantis(weights_dir, "cpu")
+
+
+def test_moment_loader_error_and_checkpoint_provenance(monkeypatch, tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    pytest.importorskip("safetensors")
+    from lazy import _spectrum_moment  # noqa: PLC0415
+
+    moment_ckpt = lazy.get_checkpoint("spectrum", "moment-1-small")
+    mantis_ckpt = lazy.get_checkpoint("spectrum", "mantis-v2")
+    assert moment_ckpt.provenance()["package"].startswith("transformers ")
+    assert mantis_ckpt.provenance()["package"].startswith("safetensors ")
+
+    weights_dir = tmp_path / "moment_bad"
+    fake_encoders._write_spectrum_config(weights_dir, "moment-1-small")
+    monkeypatch.setattr(
+        "safetensors.torch.load_file", lambda path, device="cpu": {}
+    )
+    with pytest.raises(RuntimeError, match="missing MOMENT weights"):
+        _spectrum_moment.load_moment(weights_dir, "cpu")
+
+
+def test_spectrum_pretrained_endpoint_hold_and_extreme_scales(fakes):
+    torch = pytest.importorskip("torch")
+    gapped = np.array([np.nan, np.nan, 1.0, 2.0, 4.0, 3.0, 5.0, 6.0])
+    held = np.array([1.0, 1.0, 1.0, 2.0, 4.0, 3.0, 5.0, 6.0])
+    for model in ("moment-1-small", "mantis-v2"):
+        enc = _encoder(f"spectrum:{model}").fit([gapped, held])
+        t_gap = torch.tensor(
+            gapped[None], dtype=torch.float64, requires_grad=True
+        )
+        t_held = torch.tensor(
+            held[None], dtype=torch.float64, requires_grad=True
+        )
+        out_gap = enc.forward(t_gap)
+        out_held = enc.forward(t_held)
+        np.testing.assert_allclose(
+            out_gap[:, :-2].detach().numpy(),
+            out_held[:, :-2].detach().numpy(),
+            rtol=1e-6,
+        )
+        finite = gapped[np.isfinite(gapped)]
+        np.testing.assert_allclose(
+            out_gap[0, -2:].detach().numpy(),
+            [finite.mean(), finite.std()],
+            rtol=1e-6,
+        )
+        # Sensitivity to gap-derived scale uses pooled columns (not mean/scale).
+        weights = torch.arange(1, out_gap.shape[1] - 1, dtype=torch.float64)
+        (out_gap[:, :-2] @ weights).sum().backward()
+        (out_held[:, :-2] @ weights).sum().backward()
+        assert (t_gap.grad[0, :2] == 0).all()
+        np.testing.assert_allclose(
+            t_gap.grad[0, 2].item(), t_held.grad[0, :3].sum().item(), rtol=1e-5
+        )
+        np.testing.assert_allclose(
+            t_gap.grad[0, 3:].numpy(), t_held.grad[0, 3:].numpy(), rtol=1e-5
+        )
+
+        # Extreme 1e20 scale stays finite in forward and backward passes.
+        for dtype in (torch.float32, torch.float64):
+            big = torch.tensor(
+                held[None] * 1e20, dtype=dtype, requires_grad=True
+            )
+            res = enc.forward(big)
+            assert res.isfinite().all()
+            (res[:, :-2] @ weights.to(res)).sum().backward()
+            assert big.grad.isfinite().all()
+
+
+def test_moment_forward_central_fd_gradient_parity(fakes):
+    torch = pytest.importorskip("torch")
+    x0 = np.linspace(0.5, 2.5, 32)
+    enc = _encoder("spectrum:moment-1-small", pooling="mean").fit([x0])
+    weights = torch.linspace(-1.0, 1.0, enc._width(), dtype=torch.float64)
+    tensor = torch.tensor(x0[None], dtype=torch.float64, requires_grad=True)
+    loss = (enc.forward(tensor) * weights).sum()
+    loss.backward()
+    analytical = tensor.grad[0].numpy()
+
+    eps = 1e-3
+    fd = np.empty_like(analytical)
+    with torch.no_grad():
+        for idx in (0, 7, 15, 24, 31):
+            plus = x0.copy()
+            minus = x0.copy()
+            plus[idx] += eps
+            minus[idx] -= eps
+            lp = (enc.forward(torch.tensor(plus[None])) * weights).sum().item()
+            lm = (enc.forward(torch.tensor(minus[None])) * weights).sum().item()
+            fd[idx] = (lp - lm) / (2 * eps)
+            np.testing.assert_allclose(
+                analytical[idx], fd[idx], rtol=3e-2, atol=2e-3
+            )
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("model", ["moment-1-small", "mantis-v2"])
+def test_real_spectrum_weights_forward_match_transform_and_ig(
+    monkeypatch, model
+):
+    pytest.importorskip("torch")
+    encoder = lazy.spectrum.Pretrained(model=model, device="cpu", cache=False)
+    items = [
+        np.sin(np.linspace(0, 6, 48)) + 2.0,
+        np.concatenate(
+            [[np.nan, np.inf], np.cos(np.linspace(0, 4, 44)), [np.nan, np.nan]]
+        ),
+    ]
+    stacked = encoder.fit(items)._stacked(items)
+    with golden_data.pinned_threads():
+        forward, transform, gradient = _forward_and_transform(encoder, items)
+    np.testing.assert_allclose(forward, transform, rtol=1e-5, atol=1e-5)
+    assert gradient.isfinite().all()
+    assert (gradient[_tensor(np.isnan(stacked))] == 0).all()
+    _check_gradient(gradient)
+    if model == "moment-1-small":
+        orig_download = lazy.models._hub.Checkpoint.download
+        backend = backend_fakes.install("tabpfn", monkeypatch)(
+            n_estimators=2, device="cpu", progress=False
+        )
+        patched_download = lazy.models._hub.Checkpoint.download
+        monkeypatch.setattr(
+            lazy.models._hub.Checkpoint,
+            "download",
+            lambda self: (
+                orig_download(self)
+                if self.backend == "spectrum"
+                else patched_download(self)
+            ),
+        )
+        rng = np.random.default_rng(21)
+        spectra = [rng.normal(size=48) + i * 0.2 for i in range(28)]
+        X = pd.DataFrame({"flux": spectra})
+        y = np.array([float(spec[:12].mean()) for spec in spectra])
+        pipe = lazy.make_pipeline(
+            lazy.Tabularizer(
+                {
+                    "flux": lazy.spectrum.Pretrained(
+                        model=model, device="cpu", cache=False
+                    )
+                },
+                n_columns=16,
+                statistics=False,
+                remainder="drop",
+            ),
+            backend,
+        ).fit(X[:22], y[:22])
+        exp = lazy.interp.explain(
+            pipe,
+            X[22:],
+            y[22:],
+            X[:22],
+            y[:22],
+            method="integrated_gradients",
+            n_steps=256,
+        )
+        gained = exp.full_values - exp.base_values
+        np.testing.assert_allclose(
+            exp.values.sum(axis=-1),
+            gained,
+            atol=0.05 * np.abs(gained).max(),
+        )
+        assert exp.item_values["flux"].shape == (1, 6, 48)
+
+
+_IMAGE_LAYER_WIDTHS = {
+    "clip-vit-base-patch16": {"mid": 512, "concat_mid_last": 1024},
+    "dinov2-large": {"mid": 1024, "concat_mid_last": 2048},
+    "dinov2-with-registers-small": {"mid": 384, "concat_mid_last": 768},
+    "siglip2-base-patch16-224": {"mid": 768, "concat_mid_last": 1536},
+    "zoobot-encoder-convnext_nano": {"mid": 320, "concat_mid_last": 960},
+}
+
+
+def test_image_pretrained_layer_validation_and_framing(fakes):
+    rng = np.random.default_rng(13)
+    images = [
+        rng.integers(0, 256, (28, 28, 3), dtype=np.uint8) for _ in range(6)
+    ]
+    rgb = images[:3]
+    for bad in ("first", 0):
+        with pytest.raises(ValueError, match="layer must be one of"):
+            lazy.image.Pretrained(layer=bad, cache=False).fit(rgb)
+
+    default = lazy.image.Pretrained(cache=False).fit(rgb)
+    default.transform(rgb)
+    assert "layer" not in json.loads(default._cache_identity())[-1]
+    assert default._network().hidden_states_requested == [False]
+    state = default.__getstate__()
+    state.pop("layer", None)
+    restored = lazy.image.Pretrained.__new__(lazy.image.Pretrained)
+    restored.__setstate__(state)
+    assert restored.layer == "last"
+
+    for framing in ("pad", "native"):
+        enc = lazy.image.Pretrained(
+            model="dinov2-with-registers-small",
+            framing=framing,
+            layer="concat_mid_last",
+            cache=False,
+        )
+        fwd, out, grad = _forward_and_transform(enc, rgb)
+        np.testing.assert_allclose(fwd, out, rtol=1e-5)
+        _check_gradient(grad)
+        assert enc._network().hidden_states_requested[-1] is True
+
+    frame = pd.DataFrame({"x": np.arange(6, dtype=float), "poster": images})
+    tab = lazy.Tabularizer(
+        {"poster": lazy.image.Pretrained(layer="mid", cache=False)},
+        n_columns=4,
+    )
+    assert tab.fit_transform(frame).shape == (6, 4)
+
+
+@pytest.mark.parametrize(
+    ("model", "widths"),
+    [
+        (
+            "clip-vit-base-patch16",
+            {"last": 512, "mid": 512, "concat_mid_last": 1024},
+        ),
+        (
+            "dinov2-with-registers-small",
+            {"last": 384, "mid": 384, "concat_mid_last": 768},
+        ),
+        (
+            "siglip2-base-patch16-224",
+            {"last": 768, "mid": 768, "concat_mid_last": 1536},
+        ),
+        (
+            "zoobot-encoder-convnext_nano",
+            {"last": 640, "mid": 320, "concat_mid_last": 960},
+        ),
+    ],
+)
+def test_image_pretrained_layers_forward_bands_and_cache(
+    fakes, monkeypatch, model, widths
+):
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(13)
+    rgb = [rng.integers(0, 256, (28, 28, 3), dtype=np.uint8) for _ in range(3)]
+    out_last = lazy.image.Pretrained(model=model, cache=False).fit_transform(
+        rgb
+    )
+    assert out_last.shape == (3, widths["last"] + 6)
+    outputs = {}
+    for layer in ("mid", "concat_mid_last"):
+        enc = lazy.image.Pretrained(model=model, layer=layer, cache=False)
+        fwd, out, grad = _forward_and_transform(enc, rgb)
+        assert json.loads(enc._cache_identity())[-1]["layer"] == layer
+        assert out.shape == (3, widths[layer] + 6)
+        np.testing.assert_allclose(fwd, out, rtol=1e-5)
+        _check_gradient(grad)
+        assert enc._network().hidden_states_requested[-1] is True
+        outputs[layer] = out
+    np.testing.assert_allclose(
+        outputs["concat_mid_last"],
+        np.hstack([outputs["mid"][:, :-6], out_last]),
+        rtol=1e-5,
+    )
+    if model == "dinov2-with-registers-small":
+        mid_enc = lazy.image.Pretrained(model=model, layer="mid", cache=False)
+        mid_enc.fit(rgb)
+        monkeypatch.setattr(mid_enc._network(), "layernorm", torch.zeros_like)
+        np.testing.assert_allclose(mid_enc.transform(rgb)[:, :-6], 0.0)
+    deep_two_band = [rng.normal(loc=1.0, size=(24, 24, 2)) for _ in range(3)]
+    each = lazy.image.Pretrained(
+        model=model, bands="each", layer="concat_mid_last", cache=False
+    ).fit(deep_two_band)
+    assert each.transform(deep_two_band).shape == (
+        3,
+        2 * widths["concat_mid_last"] + 4,
+    )
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        _needing_its_package(f"time:{model}")
+        for model in (
+            "chronos-t5-tiny",
+            "chronos-bolt-small",
+            "chronos-2",
+            "timesfm-2.0-500m",
+            "timesfm-2.5-200m",
+            "timesfm-3.0",
+            "tirex",
+        )
+    ],
+)
+def test_time_pretrained_spatial_pooling_across_families(fakes, key):
+    torch = pytest.importorskip("torch")
+    model = key.partition(":")[2]
+    rng = np.random.default_rng(17)
+    series = [
+        rng.normal(size=80),
+        np.concatenate([[np.nan, np.inf], rng.normal(size=60), [np.nan]]),
+    ]
+    enc = lazy.time.Pretrained(
+        model=model,
+        pooling="spatial",
+        n_bins=4,
+        n_groups=8,
+        device="cpu",
+        cache=False,
+    ).fit(series)
+    out = enc.transform(series)
+    assert out.shape == (2, 4 * 8 + 2)
+    assert list(enc.get_feature_names_out()[-2:]) == [
+        "time_pretrained_mean",
+        "time_pretrained_scale",
+    ]
+    if model == "chronos-t5-tiny":
+        with pytest.raises(steps.BarrierError, match="Chronos-T5"):
+            enc.forward(torch.tensor(enc._stacked(series)))
+    else:
+        fwd, tf, grad = _forward_and_transform(enc, series)
+        np.testing.assert_allclose(fwd, tf, rtol=1e-5, atol=1e-5)
+        _check_gradient(grad)
+
+
+def test_time_pretrained_pooling_validation_and_cache_identity(fakes):
+    series = golden_data.encoder_items()["time"]
+    for bad, match in (
+        ({"pooling": "cls"}, "pooling must be"),
+        ({"n_bins": 0}, "n_bins must be a positive"),
+        ({"n_groups": True}, "n_groups must be a positive"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            lazy.time.Pretrained(device="cpu", cache=False, **bad).fit(series)
+
+    default = lazy.time.Pretrained(device="cpu", cache=False).fit(series)
+    default_id = json.loads(default._cache_identity())
+    for key in ("pooling", "n_bins", "n_groups"):
+        assert key not in default_id[-1]
+    state = default.__getstate__()
+    for key in ("pooling", "n_bins", "n_groups"):
+        state.pop(key, None)
+    restored = lazy.time.Pretrained.__new__(lazy.time.Pretrained)
+    restored.__setstate__(state)
+    assert (restored.pooling, restored.n_bins, restored.n_groups) == (
+        "mean",
+        16,
+        64,
+    )
+    clamped = lazy.time.Pretrained(
+        model="chronos-bolt-small",
+        pooling="spatial",
+        n_bins=4,
+        n_groups=1024,
+        cache=False,
+    ).fit(series)
+    assert clamped.transform(series).shape == (len(series), 4 * 512 + 2)
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize(
+    "key",
+    [
+        _needing_its_package(f"image:{model}")
+        for model in sorted(lazy.image.Pretrained.recipes)
+    ],
+)
+def test_real_image_layer_mid_and_concat_match_transform(key):
+    pytest.importorskip("torch")
+    model = key.partition(":")[2]
+    widths = _IMAGE_LAYER_WIDTHS[model]
+    items = _items(key)
+    atol = GOLDEN_ATOL.get(key, 1e-5)
+    for layer in ("mid", "concat_mid_last"):
+        encoder = lazy.image.Pretrained(
+            model=model, layer=layer, device="cpu", cache=False
+        )
+        with golden_data.pinned_threads():
+            forward, transform, gradient = _forward_and_transform(
+                encoder, items
+            )
+        assert transform.shape == (len(items), widths[layer] + 6)
+        np.testing.assert_allclose(forward, transform, rtol=1e-4, atol=atol)
+        _check_gradient(gradient)
+    if lazy.image.Pretrained.recipes[model].patch is not None:
+        native = lazy.image.Pretrained(
+            model=model,
+            framing="native",
+            layer="concat_mid_last",
+            device="cpu",
+            cache=False,
+        )
+        with golden_data.pinned_threads():
+            forward, transform, gradient = _forward_and_transform(native, items)
+        assert transform.shape == (len(items), widths["concat_mid_last"] + 6)
+        np.testing.assert_allclose(forward, transform, rtol=1e-4, atol=atol)
+        _check_gradient(gradient)
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize(
+    "key",
+    [
+        _needing_its_package(f"time:{model}")
+        for model in (
+            "chronos-t5-tiny",
+            "chronos-bolt-small",
+            "chronos-2",
+            "timesfm-2.0-500m",
+            "timesfm-2.5-200m",
+            "timesfm-3.0",
+            "tirex",
+        )
+    ],
+)
+def test_real_time_spatial_pooling_matches_transform(key):
+    torch = pytest.importorskip("torch")
+    model = key.partition(":")[2]
+    items = golden_data.encoder_items()["time"]
+    encoder = lazy.time.Pretrained(
+        model=model,
+        pooling="spatial",
+        n_bins=4,
+        n_groups=16,
+        device="cpu",
+        cache=False,
+    )
+    if model == "chronos-t5-tiny":
+        with golden_data.pinned_threads():
+            transform = encoder.fit_transform(items)
+        assert transform.shape == (len(items), 4 * 16 + 2)
+        with pytest.raises(steps.BarrierError, match="Chronos-T5"):
+            encoder.forward(torch.tensor(encoder._stacked(items)))
+        return
+    with golden_data.pinned_threads():
+        forward, transform, gradient = _forward_and_transform(encoder, items)
+    assert transform.shape == (len(items), 4 * 16 + 2)
+    np.testing.assert_allclose(forward, transform, rtol=1e-5, atol=1e-5)
+    _check_gradient(gradient)

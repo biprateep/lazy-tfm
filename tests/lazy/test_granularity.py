@@ -15,6 +15,7 @@ import lazy
 from lazy import _granularity
 from lazy import _steps
 from lazy import interp
+from lazy.encoders import tabularizer as tabularizer_lib
 
 mpl.use("Agg")
 
@@ -75,7 +76,8 @@ def _encoders(size=2):
 
 def _pipeline(model=None, size=2, **options):
     """A Tabularizer of the films' items, and a model."""
-    tab = lazy.Tabularizer(_encoders(size), **{"n_columns": 4} | options)
+    options = {"columns": _encoders(size), "n_columns": 4} | options
+    tab = lazy.Tabularizer(**options)
     model = model or standins.HistogramStandIn(n_estimators=2, progress=False)
     return lazy.make_pipeline(tab, model)
 
@@ -89,6 +91,13 @@ def _features_at(at):
     if at == "tabularizer":
         return dict.fromkeys(SOURCES[2:], "column") | {"table__pc0": "mixed"}
     return dict.fromkeys(SOURCES, "column")
+
+
+def _context_of(model, films):
+    """``films`` with the context rows that a trained reducer's model reads."""
+    X_context, y_context, X, y = films
+    rows = model[0].context_rows_
+    return X_context.iloc[rows], np.asarray(y_context)[rows], X, y
 
 
 def _explain(model, films, method, **options):
@@ -115,7 +124,7 @@ def _explain(model, films, method, **options):
 
 @pytest.mark.parametrize("method", ["shapley", "loco", "permutation"])
 def test_each_source_column_is_one_feature_at_every_stage(films, method):
-    model = _pipeline()
+    model = _pipeline(table="reduce", statistics=False)
     assert interp.stages(model) == (
         "input",
         "tabularizer['poster']",
@@ -131,9 +140,41 @@ def test_each_source_column_is_one_feature_at_every_stage(films, method):
         ) == _features_at(at)
 
 
+@pytest.mark.parametrize("method", ["shapley", "loco"])
+def test_a_budget_per_source_holds_in_every_refit_at_every_stage(
+    films, method, monkeypatch
+):
+    # The views' 13 statistics keep 2 components in every refit; the
+    # tagline's 5 columns pass, outside the budget; the poster and the table
+    # share the 2 left of 4.
+    columns = _encoders()
+    columns["views"] = lazy.Source(columns["views"], columns=2)
+    columns["tagline"] = lazy.Source(columns["tagline"], columns=None)
+    model = _pipeline(columns=columns, table="reduce", statistics=False)
+    fit = tabularizer_lib.Tabularizer._fit_table
+    widths = []
+
+    def counted(self, X, y):
+        """The fit, which records the views' width in its output."""
+        out = fit(self, X, y)
+        widths.append(sum(name.startswith("views__") for name in out))
+        return out
+
+    monkeypatch.setattr(tabularizer_lib.Tabularizer, "_fit_table", counted)
+    for at in interp.stages(model):
+        explanation = _explain(model, films, method, at=at, n_permutations=2)
+        expected = (
+            {"poster", "tagline", "views", "table__pc0"}
+            if at == "tabularizer"
+            else set(SOURCES)
+        )
+        assert set(explanation.feature_names) == expected
+    assert set(widths) == {0, 2}
+
+
 @pytest.mark.parametrize("method", ["shapley", "loco", "permutation"])
 def test_expand_opens_a_column_at_a_stage_that_holds_it(films, method):
-    model = _pipeline()
+    model = _pipeline(table="reduce", statistics=False)
     for at, how, opened, level in [
         (None, ("elements", 2), PATCHES, "patch"),
         ("tabularizer['poster']", "embedding", POSTER, "embedding"),
@@ -303,7 +344,7 @@ def test_modalities_group_unnamed_columns_by_their_names_as_features():
 
 
 def test_modalities_are_groups_of_source_columns_at_any_stage(films):
-    model = _pipeline()
+    model = _pipeline(table="reduce", statistics=False)
     groups = interp.groups_by(model, films[2])
     assert groups == {
         "tabular": ["year", "runtime"],
@@ -595,12 +636,39 @@ class TestGradients:
     def test_each_source_column_is_one_feature_at_every_stage(
         self, backend, films, method
     ):
-        model = _pipeline(backend()).fit(*films[:2])
+        model = _pipeline(backend(), table="reduce", statistics=False).fit(
+            *films[:2]
+        )
         for at in interp.stages(model):
             explanation = _explain(model, films, method, at=at)
             assert dict(
                 zip(explanation.feature_names, explanation.levels)
             ) == _features_at(at)
+
+    @pytest.mark.filterwarnings(
+        "ignore:.*barrier to gradients:lazy.LazyWarning"
+    )
+    @pytest.mark.parametrize("method", ["gradient", "shapley", "loco"])
+    def test_a_separate_networks_columns_each_belong_to_their_source(
+        self, backend, films, method, beaten
+    ):
+        reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
+        model = _pipeline(
+            backend(), reducer=reducer, table="reduce", statistics=False
+        ).fit(*films[:2])
+        assert model[0].kept_ == "network" and not model[0].mixes_columns
+        films = _context_of(model, films)
+        options = {"n_permutations": 2} if method == "shapley" else {}
+        for at in ("tabularizer", "tabularizer[*]"):
+            explanation = _explain(model, films, method, at=at, **options)
+            # As principal components: each item's columns are one feature.
+            expected = _features_at(at)
+            if "table__pc0" in expected:
+                expected["table__z0"] = expected.pop("table__pc0")
+            assert (
+                dict(zip(explanation.feature_names, explanation.levels))
+                == expected
+            )
 
     @pytest.mark.filterwarnings(
         "ignore:.*barrier to gradients:lazy.LazyWarning"
@@ -702,23 +770,22 @@ class TestGradients:
 
     @pytest.mark.parametrize("method", ["shapley", "gradient"])
     def test_an_adaptive_reducers_columns_mix_sources_so_each_is_a_feature(
-        self, backend, films, method
+        self, backend, films, method, beaten
     ):
-        reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
+        reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
         model = _pipeline(backend(), n_columns=4, reducer=reducer)
         model.fit(*films[:2])
+        films = _context_of(model, films)
         options = {"n_permutations": 2} if method == "shapley" else {}
         explanation = _explain(
             model, films, method, at="tabularizer", **options
         )
         # The network reads every column, so each output column mixes.
-        assert explanation.feature_names == (
-            "poster__z0",
-            "tagline__z0",
-            "views__z0",
-            "table__z0",
+        assert explanation.feature_names == tuple(
+            f"embedding__z{i}" for i in range(4)
         )
         assert explanation.levels == ("mixed",) * 4
+        # No column is the poster's.
         with pytest.raises(ValueError, match="mix every input column"):
             _explain(
                 model,
@@ -742,6 +809,101 @@ class TestGradients:
         # Before the reducer, each source column is one feature.
         staged = _explain(model, films, method, at="tabularizer[*]", **options)
         assert set(staged.feature_names) == set(SOURCES)
+
+    @pytest.mark.filterwarnings(
+        "ignore:.*barrier to gradients:lazy.LazyWarning"
+    )
+    @pytest.mark.parametrize("method", ["gradient", "shapley"])
+    def test_a_kept_tables_columns_are_features_of_their_own_at_every_stage(
+        self, backend, films, method
+    ):
+        model = _pipeline(backend(), table="keep").fit(*films[:2])
+        assert list(model[0].get_feature_names_out()[-2:]) == [
+            "remainder__year",
+            "remainder__runtime",
+        ]
+        options = {"n_permutations": 2} if method == "shapley" else {}
+        for at in interp.stages(model):
+            explanation = _explain(model, films, method, at=at, **options)
+            assert dict(
+                zip(explanation.feature_names, explanation.levels)
+            ) == dict.fromkeys(SOURCES, "column")
+        # The context's gradients reach the items and the table's columns.
+        X_context, y_context, X, y = films
+        context = interp.explain_context(
+            model, X[:2], y[:2], X_context, y_context, through_encoders=True
+        )
+        assert np.isfinite(context.values).all()
+
+    @pytest.mark.parametrize(
+        "budget",
+        [{"table": "keep"}, {"table": lazy.Source(columns=None)}],
+        ids=["keep", "source-of-no-budget"],
+    )
+    @pytest.mark.parametrize("method", ["shapley", "gradient"])
+    def test_an_adaptive_reducer_beside_a_kept_table_mixes_only_the_items(
+        self, backend, films, method, budget, beaten
+    ):
+        reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
+        model = _pipeline(backend(), reducer=reducer, **budget)
+        model.fit(*films[:2])
+        films = _context_of(model, films)
+        options = {"n_permutations": 2} if method == "shapley" else {}
+        explanation = _explain(
+            model, films, method, at="tabularizer", **options
+        )
+        # The budget of 4 goes to the items alone, beside the table's 2.
+        mixed = tuple(model[0].get_feature_names_out()[:-2])
+        assert len(mixed) == 4
+        assert explanation.feature_names == (*mixed, "year", "runtime")
+        assert explanation.levels == ("mixed",) * 4 + ("column",) * 2
+        # The network reads no column of the table, so a removal leaves out
+        # its columns for the items alone, and the tabular group names
+        # features of their own.
+        described = _granularity.describe([model[0]], SOURCES)
+        assert [one.reads for one in described] == [
+            frozenset({"poster", "tagline", "views"})
+        ] * 4 + [None] * 2
+        groups = {"tabular": ["year", "runtime"]}
+        grouped = _explain(
+            model, films, method, at="tabularizer", groups=groups, **options
+        )
+        assert grouped.feature_names[-1] == "tabular"
+        # A refit that leaves out every column of items trains nothing.
+        staged = _explain(model, films, method, at="tabularizer[*]", **options)
+        assert set(staged.feature_names) == set(SOURCES)
+
+    @pytest.mark.parametrize("method", ["shapley", "loco"])
+    def test_a_module_beside_a_kept_table_refits_without_its_items(
+        self, backend, films, method
+    ):
+        import torch  # noqa: PLC0415 - beside the class's torch check.
+
+        # The module reads the poster's 4 standardized pixels and its mask.
+        # A refit without the poster has no item for it, and passes the
+        # table, whatever the module's width.
+        reducer = lazy.encoders.AdaptiveReducer(
+            n_steps=1, network=torch.nn.Linear(5, 2).double()
+        )
+        model = lazy.make_pipeline(
+            lazy.Tabularizer(
+                {"poster": lazy.image.Pixels(size=2, n_channels=1)},
+                n_columns=2,
+                reducer=reducer,
+                table="keep",
+                statistics=False,
+            ),
+            backend(),
+        )
+        # The tables' year and poster, and the targets.
+        data = tuple(
+            part[["year", "poster"]] if k % 2 == 0 else part
+            for k, part in enumerate(films)
+        )
+        options = {"n_permutations": 2} if method == "shapley" else {}
+        for at in (None, "tabularizer[*]"):
+            explanation = _explain(model, data, method, at=at, **options)
+            assert explanation.feature_names == ("year", "poster")
 
     @pytest.mark.filterwarnings("ignore::lazy.EnsembleSizeWarning")
     @pytest.mark.filterwarnings(

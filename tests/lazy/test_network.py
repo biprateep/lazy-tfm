@@ -1,14 +1,25 @@
 """Tests of lazy.encoders.Network, an encoder from a user's torch module."""
 
+import collections
+import dataclasses
+import enum
 import functools
+import hashlib
+import json
+import types
 
+import fakes as backend_fakes
 import numpy as np
+import pandas as pd
 import pytest
 from sklearn import base as sklearn_base
+import standins
 
 import lazy
 from lazy import _steps
+from lazy.encoders import _cache
 from lazy.encoders import _network
+from lazy.models import registry
 
 torch = pytest.importorskip("torch")
 
@@ -65,6 +76,38 @@ def test_a_conv_network_round_trips_through_fit_transform_and_the_cache(
 def test_fit_leaves_the_callers_module_as_it_was():
     module = _cnn().train()
     lazy.encoders.Network(module, device="cpu").fit(_cutouts())
+    assert module.training
+    assert all(parameter.requires_grad for parameter in module.parameters())
+
+
+def test_fit_copies_a_module_with_staticmethod_and_classmethod_attributes():
+    @dataclasses.dataclass(slots=True)
+    class _SlottedHelper:
+        fn: staticmethod
+
+    class _WithDescriptors(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.net = _cnn()
+            self.helper = staticmethod(lambda x: x)
+            self.cls_helper = classmethod(lambda cls, x: x)
+            self.ordered = collections.OrderedDict(
+                [("nested", staticmethod(lambda x: x))]
+            )
+            self.slotted = _SlottedHelper(staticmethod(lambda x: x))
+            self.frozen = frozenset([classmethod(lambda cls, x: x)])
+
+        def forward(self, images):
+            return self.net(self.helper.__func__(images))
+
+    module = _WithDescriptors().train()
+    images = _cutouts()
+    encoder = lazy.encoders.Network(module, device="cpu").fit(images)
+    embeddings = encoder.transform(images)
+    assert embeddings.shape == (len(images), 4)
+    np.testing.assert_allclose(
+        embeddings, _by_hand(module.net, images), rtol=1e-6
+    )
     assert module.training
     assert all(parameter.requires_grad for parameter in module.parameters())
 
@@ -233,13 +276,263 @@ def test_a_module_whose_output_is_a_tuple_takes_output():
         ({"output": 3}, [np.ones((4, 4))], TypeError, "callable"),
         ({}, [None, None], ValueError, "every item that fit got"),
         ({}, [np.ones(4)], ValueError, r"2 or 3 axes"),
-        ({}, [np.full((4, 4), np.nan)], ValueError, "finite values"),
+        ({}, [np.where(np.eye(4), np.nan, 1.0)], ValueError, "finite values"),
+        # An image with no finite value is missing, as None is.
+        ({}, [np.full((4, 4), np.nan)], ValueError, "every item that fit got"),
     ],
 )
 def test_what_a_network_cannot_read_is_refused(options, items, error, message):
     options = {"module": _cnn(bands=1), "device": "cpu", **options}
     with pytest.raises(error, match=message):
         lazy.encoders.Network(**options).fit(items)
+
+
+class _Float64Identity(torch.nn.Module):
+    """The series itself, in float64, which its buffer sets."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("one", torch.ones((), dtype=torch.float64))
+
+    def forward(self, series):
+        return series * self.one
+
+
+def _gappy():
+    """Series of one length with gaps inside, at both ends and inf."""
+    series = np.random.default_rng(5).normal(size=(3, 12)).cumsum(axis=1)
+    series[0, [3, 4, 5, 9]] = np.nan
+    series[1, [0, 1, 11]] = np.nan
+    series[1, 6] = np.inf
+    series[2, 7] = -np.inf
+    return list(series)
+
+
+def _unobserved():
+    """A series of two channels, the second with no finite value."""
+    return np.stack([np.arange(5.0), np.full(5, np.nan)], axis=1)
+
+
+def _interp(series):
+    """Each channel of a series with its gaps filled by numpy.interp."""
+    columns = series.reshape(len(series), -1)
+    t = np.arange(len(series))
+    filled = [
+        np.interp(t, t[np.isfinite(c)], c[np.isfinite(c)]) for c in columns.T
+    ]
+    return np.stack(filled, axis=1).reshape(series.shape)
+
+
+def test_a_series_gap_is_filled_as_numpy_interp_fills_it():
+    gappy = _gappy()
+    # A series of two channels, each with gaps of its own.
+    two = np.stack([gappy[0], gappy[1]], axis=1)
+    for items in (gappy, [two, two[::-1]]):
+        encoder = lazy.encoders.Network(
+            _Float64Identity(), modality="time", device="cpu"
+        )
+        rows = encoder.fit_transform(items)
+        expected = np.stack([_interp(item).ravel() for item in items])
+        np.testing.assert_allclose(rows, expected, rtol=1e-14, atol=1e-14)
+        # The finite values are kept as they are.
+        finite = np.isfinite(np.stack([item.ravel() for item in items]))
+        np.testing.assert_array_equal(rows[finite], expected[finite])
+
+
+def test_the_gradient_of_a_filled_value_goes_to_its_finite_neighbours():
+    gappy = _gappy()
+    module = torch.nn.Linear(12, 3).double()
+    encoder = lazy.encoders.Network(module, modality="time", device="cpu")
+    encoder.fit(gappy)
+    stacked = encoder._stacked(gappy)
+    gaps = ~np.isfinite(np.stack(gappy))
+    # The gaps are NaN in the gradient's input, infinite values included.
+    np.testing.assert_array_equal(np.isnan(stacked), gaps)
+    tensor = torch.tensor(stacked, requires_grad=True)
+    forward = encoder.forward(tensor)
+    np.testing.assert_allclose(
+        forward.detach().numpy(), encoder.transform(gappy), rtol=1e-13
+    )
+    weights = torch.tensor([0.3, -1.2, 2.0], dtype=torch.float64)
+    (forward * weights).sum().backward()
+    gradient = tensor.grad.numpy()
+    assert np.isfinite(gradient).all()
+    assert (gradient[gaps] == 0).all()
+
+    # Central differences in the finite values, through transform.
+    def objective(series):
+        return encoder.transform(series) @ weights.numpy()
+
+    step = 1e-4
+    for row, column in zip(*np.nonzero(~gaps), strict=True):
+        up, down = np.stack(gappy), np.stack(gappy)
+        up[row, column] += step
+        down[row, column] -= step
+        difference = (objective(up)[row] - objective(down)[row]) / (2 * step)
+        np.testing.assert_allclose(
+            gradient[row, column], difference, rtol=1e-8, atol=1e-10
+        )
+
+
+def test_a_trainer_gets_the_series_with_its_gaps_filled():
+    seen = []
+
+    def record(network, items, y, random_state):
+        seen.extend(items)
+
+    gappy = _gappy()
+    lazy.encoders.Network(
+        _Float64Identity(), modality="time", device="cpu", train=record
+    ).fit(gappy, [0.0, 1.0, 2.0])
+    np.testing.assert_allclose(
+        np.stack(seen), np.stack([_interp(item) for item in gappy]), rtol=1e-14
+    )
+
+
+def test_supervised_training_reads_series_with_gaps():
+    gappy = _gappy() * 4
+    y = np.random.default_rng(6).normal(size=len(gappy))
+    encoder = lazy.encoders.Network(
+        torch.nn.Linear(12, 2).double(),
+        modality="time",
+        device="cpu",
+        train=lazy.encoders.Supervised(epochs=2),
+        random_state=0,
+    )
+    assert np.isfinite(encoder.fit_transform(gappy, y)).all()
+
+
+@pytest.mark.parametrize(
+    ("options", "items", "message"),
+    [
+        ({"missing": "refuse"}, _gappy(), "missing='refuse' reads finite"),
+        ({"missing": "drop"}, _gappy(), "missing must be one of"),
+        # A series with a channel of no finite value is missing, so fit
+        # finds no item to set the width; under "refuse", it is refused.
+        ({}, [_unobserved()], "with a channel of no finite value"),
+        ({"missing": "refuse"}, [_unobserved()], "missing='refuse' reads"),
+    ],
+)
+def test_a_series_network_refuses_gaps_it_cannot_or_may_not_fill(
+    options, items, message
+):
+    encoder = lazy.encoders.Network(
+        _Float64Identity(), modality="time", device="cpu", **options
+    )
+    with pytest.raises(ValueError, match=message):
+        encoder.fit(items)
+
+
+def test_a_series_with_an_unobserved_channel_is_missing_with_a_warning():
+    observed = [np.stack([np.arange(5.0), -np.arange(5.0)], axis=1)] * 2
+    items = [_unobserved(), observed[0], _unobserved(), observed[1]]
+    seen = []
+
+    def record(network, items, y, random_state):
+        del network, y, random_state  # Unused: it records the items.
+        seen.extend(items)
+
+    encoder = lazy.encoders.Network(
+        _Float64Identity(), modality="time", device="cpu", train=record
+    )
+    with pytest.warns(lazy.LazyWarning) as caught:
+        rows = encoder.fit(items, [0.0, 1.0, 2.0, 3.0]).transform(items)
+    assert len(caught) == 1
+    assert "to 2 of 4 series" in str(caught[0].message)
+    assert "missing='refuse'" in str(caught[0].message)
+    assert encoder.width_ == 10  # From the first observed series.
+    assert len(seen) == 2  # The trainer gets the observed ones alone.
+    assert np.isnan(rows[[0, 2]]).all()
+    np.testing.assert_array_equal(rows[[1, 3]], encoder.transform(observed))
+
+
+def test_a_series_with_an_unobserved_channel_is_refused_by_the_fill():
+    """forward, called directly, cannot gather from a channel of no value."""
+    with pytest.raises(ValueError, match="a channel of a series has none"):
+        _network._interpolated(torch.from_numpy(_unobserved()[None]))
+    encoder = lazy.encoders.Network(
+        _Float64Identity(), modality="time", device="cpu"
+    ).fit([np.ones((5, 2))])
+    with pytest.raises(ValueError, match="a channel of a series has none"):
+        encoder.forward(torch.from_numpy(_unobserved()[None]))
+
+
+def test_a_pickle_from_before_missing_reads_its_series_as_before():
+    series = [np.arange(12.0), np.arange(12.0) ** 2]
+    encoder = lazy.encoders.Network(
+        _Float64Identity(), modality="time", device="cpu"
+    ).fit(series)
+    state = encoder.__getstate__()
+    del state["missing"]  # It did not exist before.
+    old = lazy.encoders.Network.__new__(lazy.encoders.Network)
+    old.__setstate__(state)
+    assert old.missing == "interpolate"
+    np.testing.assert_array_equal(
+        old.transform(series), encoder.transform(series)
+    )
+
+
+def test_missing_enters_the_cache_key_but_at_interpolate():
+    """A cache filed before ``missing`` existed stays valid by default."""
+    series = [np.arange(12.0)]
+
+    def identity(**options):
+        encoder = lazy.encoders.Network(
+            _Float64Identity(), modality="time", device="cpu", **options
+        )
+        return json.loads(encoder.fit(series)._cache_identity())
+
+    default = identity()
+    assert "missing" not in default[-1]
+    assert identity(missing="refuse")[-1] == {
+        **default[-1],
+        "missing": "refuse",
+    }
+
+
+def test_integrated_gradients_give_a_series_gap_nothing_and_add_up(
+    monkeypatch,
+):
+    generator = np.random.default_rng(8)
+    curves = generator.normal(size=(30, 16)).cumsum(axis=1)
+    curves[::3, 4] = np.nan
+    curves[1::3, [0, 15]] = np.nan
+    X = pd.DataFrame({"curve": list(curves)})
+    y = np.nanmean(curves, axis=1)
+    backend = backend_fakes.install("tabpfn", monkeypatch)(
+        n_estimators=2,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    )
+    encoder = lazy.encoders.Network(
+        torch.nn.Linear(16, 3).double(), modality="time", device="cpu"
+    )
+    tab = lazy.Tabularizer({"curve": encoder}, n_columns=3, remainder="drop")
+    model = lazy.make_pipeline(tab, backend).fit(X[:24], y[:24])
+    explanation = lazy.interp.explain(
+        model,
+        X[24:],
+        y[24:],
+        X[:24],
+        y[:24],
+        method="integrated_gradients",
+        n_steps=128,
+    )
+    assert explanation.barriers == ()
+    values = explanation.item_values["curve"]
+    assert values.shape == (1, 6, 16)
+    assert (values[:, np.isnan(curves[24:])] == 0).all()
+    assert np.isfinite(values).all()
+    # Completeness: a right Riemann sum of 128 steps is within 5% of the
+    # largest gain.
+    gained = explanation.full_values - explanation.base_values
+    np.testing.assert_allclose(
+        explanation.values.sum(axis=-1),
+        gained,
+        atol=0.05 * np.abs(gained).max(),
+    )
 
 
 def test_a_clone_shares_the_module_which_fit_copies():
@@ -320,6 +613,37 @@ def test_targets_that_do_not_fit_the_items_are_refused():
         encoder.fit(_cutouts(), [1.0, 2.0, 3.0])
     with pytest.raises(ValueError, match="two items at least"):
         encoder.fit(_cutouts(), [1.0, np.nan, np.nan, np.nan])
+
+
+@pytest.mark.parametrize("bad_targets", [True, False])
+def test_a_failed_refit_preserves_the_fitted_network(tmp_path, bad_targets):
+    """Keep fitted weights, cache identity, and width after either failure."""
+    fail = False
+
+    def train(network, items, y, random_state):
+        _shifted(network, items, y, random_state)
+        if fail:
+            with torch.no_grad():
+                network.module[-1].bias.zero_()
+            raise RuntimeError("trainer failed")
+
+    images = _cutouts()
+    encoder = lazy.encoders.Network(
+        _cnn(), device="cpu", train=train, cache=tmp_path
+    ).fit(images, np.arange(4.0))
+    expected = encoder.transform(images)
+    module, digest, width = encoder.module_, encoder.digest_, encoder.width_
+    fail = not bad_targets
+    if bad_targets:
+        with pytest.raises(ValueError, match="3 targets for 4 items"):
+            encoder.fit(images, np.arange(3.0))
+    else:
+        with pytest.raises(RuntimeError, match="trainer failed"):
+            encoder.fit(images, np.arange(4.0))
+    assert encoder.module_ is module
+    assert encoder.digest_ == digest
+    assert encoder.width_ == width
+    np.testing.assert_array_equal(encoder.transform(images), expected)
 
 
 def test_without_targets_train_gets_none_and_supervised_refuses():
@@ -443,3 +767,589 @@ def test_a_trained_network_is_cached_by_its_trained_weights(tmp_path):
     ).fit(images)
     assert trained._cache_identity() != plain._cache_identity()
     assert not np.allclose(trained.transform(images), plain.transform(images))
+
+
+def test_network_train_handles_class_targets_and_skips_missing():
+    images = _cutouts(n=6)
+    seen = {}
+
+    def record(network, items, y, random_state):
+        seen["y"] = y
+        seen["random_state"] = random_state
+
+    net = lazy.encoders.Network(_cnn(), device="cpu", train=record)
+
+    y_cat = pd.Categorical(["a", "b", None, "a", "b", "c"], ordered=True)
+    net.fit(images, y_cat)
+    assert isinstance(seen["y"], pd.Categorical)
+    assert list(seen["y"]) == ["a", "b", "a", "b", "c"]
+    assert seen["y"].ordered is True
+
+    y_bool = np.array([True, False, True, False, True, False])
+    net.fit(images, y_bool)
+    assert seen["y"].dtype == np.bool_
+
+    with pytest.raises(ValueError, match="got 4 targets for 6 items"):
+        net.fit(images, np.array(["a", "b", "c", "a"]))
+    with pytest.raises(ValueError, match="two items at least"):
+        net.fit(images, pd.Categorical(["a", None, None, None, None, None]))
+
+
+def _bright_classes(n, seed):
+    rng = np.random.default_rng(seed)
+    images = rng.normal(size=(n, 8, 8, 2))
+    shift = rng.choice([-2.5, 0.0, 2.5], size=n)
+    images[..., 0] += shift[:, None, None]
+    labels = np.where(shift > 1.0, "hi", np.where(shift < -1.0, "lo", "mid"))
+    return list(images), labels
+
+
+def test_supervised_training_on_class_targets_and_imbalanced_holdout():
+    images, y_cls = _bright_classes(150, seed=0)
+    tests, y_test = _bright_classes(90, seed=1)
+    y_test_codes = np.searchsorted(["hi", "lo", "mid"], y_test).astype(float)
+    module = _cnn(bands=2, width=4, seed=2)
+    with torch.no_grad():
+        module[0].weight[:, 0] = 0.0
+    before = lazy.encoders.Network(module, device="cpu").fit(images)
+    trainer = lazy.encoders.Supervised(epochs=20, batch_size=32)
+    after = lazy.encoders.Network(
+        module, device="cpu", train=trainer, random_state=0
+    ).fit(images, y_cls)
+    assert _linear_fit(before.transform(tests), y_test_codes) < 0.2
+    assert _linear_fit(after.transform(tests), y_test_codes) > 0.7
+
+    after_again = lazy.encoders.Network(
+        module, device="cpu", train=trainer, random_state=0
+    ).fit(images, y_cls)
+    np.testing.assert_array_equal(
+        after.transform(tests), after_again.transform(tests)
+    )
+
+    # Singleton class in imbalanced labels stays out of validation safely.
+    y_singleton = y_cls[:25].copy()
+    y_singleton[y_singleton == "lo"] = "mid"
+    y_singleton[0] = "lo"
+    singleton_net = lazy.encoders.Network(
+        _cnn(bands=2, width=4, seed=3),
+        device="cpu",
+        train=lazy.encoders.Supervised(epochs=2, batch_size=8),
+        random_state=0,
+    ).fit(images[:25], y_singleton)
+    assert np.isfinite(singleton_net.transform(images[:5])).all()
+
+
+def test_supervised_tabularizer_pipeline_with_integer_lazy_classifier(
+    monkeypatch,
+):
+    monkeypatch.setitem(registry.ESTIMATORS, "tabpfn", standins.SoftKNNStandIn)
+    images, y_str = _bright_classes(60, seed=4)
+    y_int = np.searchsorted(["hi", "lo", "mid"], y_str)
+    table = pd.DataFrame({"cutout": images})
+    encoder = lazy.encoders.Network(
+        _cnn(bands=2, width=4, seed=1),
+        device="cpu",
+        train=lazy.encoders.Supervised(epochs=6, batch_size=16),
+    )
+    piped = lazy.make_pipeline(
+        lazy.Tabularizer({"cutout": encoder}, n_columns=None, random_state=0),
+        lazy.LazyClassifier("tabpfn", n_estimators=2, progress=False),
+    ).fit(table, y_int)
+    np.testing.assert_array_equal(piped[-1].classes_, [0, 1, 2])
+    probs = piped.predict_proba(table.iloc[:8])
+    assert probs.shape == (8, 3)
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-12)
+
+
+def test_network_supports_spectrum_modality_and_missing_interpolation():
+    spectra = [
+        np.array([1.0, np.nan, 3.0, 5.0]),
+        np.array([2.0, 4.0, np.inf, 8.0]),
+    ]
+    module = torch.nn.Linear(4, 2).double()
+    enc = lazy.encoders.Network(module, modality="spectrum", device="cpu").fit(
+        spectra
+    )
+    transformed = enc.transform(spectra)
+    expected = module(
+        torch.tensor(
+            [[1.0, 2.0, 3.0, 5.0], [2.0, 4.0, 6.0, 8.0]], dtype=torch.float64
+        )
+    )
+    np.testing.assert_allclose(transformed, expected.detach().numpy())
+    tensor = torch.tensor(enc._stacked(spectra), requires_grad=True)
+    forward = enc.forward(tensor)
+    forward.sum().backward()
+    np.testing.assert_allclose(forward.detach().numpy(), transformed)
+    assert tensor.grad.isfinite().all()
+    assert (tensor.grad[torch.isnan(tensor)] == 0).all()
+
+    refused = lazy.encoders.Network(
+        module, modality="spectrum", missing="refuse", device="cpu"
+    )
+    with pytest.raises(ValueError, match="missing='refuse'"):
+        refused.fit_transform(spectra[:1])
+
+
+class _ScaleMode(enum.Enum):
+    """Module-level enum for testing canonical attribute hashing."""
+
+    ADD = "add"
+    MUL = "mul"
+
+
+def _module_forward(images):
+    """Module-level function used to test monkeypatched instance forward."""
+    return images.flatten(1)
+
+
+class _ScaledIdentity(torch.nn.Module):
+    """Module-level network whose output depends only on ``_scale``."""
+
+    def __init__(self, scale):
+        super().__init__()
+        self._scale = scale
+
+    def forward(self, images):
+        return images.flatten(1) * self._scale
+
+
+class _ConfigurableAttrNet(torch.nn.Module):
+    """Module-level network holding diverse serializable attributes."""
+
+    def __init__(
+        self,
+        *,
+        flag=True,
+        act=torch.nn.functional.relu,
+        mode=_ScaleMode.ADD,
+        tags=None,
+        mapping=None,
+        non_persistent=1.0,
+    ):
+        super().__init__()
+        self.none_val = None
+        self.flag = flag
+        self.count = 1
+        self.gain = 1.5
+        self.label = "cfg"
+        self.raw = b"\x00\x01"
+        self.np_scalar = np.float32(0.25)
+        self.target_dtype = torch.float32
+        self.target_device = torch.device("cpu")
+        self.target_size = torch.Size([2, 2])
+        self.pair = (1, "a")
+        self.seq = [1, 2]
+        self.mapping = {"b": 2, "a": 1} if mapping is None else mapping
+        self.tags = {"x", "y"} if tags is None else tags
+        self.frozen = frozenset({"k", 3})
+        self.tensor_attr = torch.tensor([1.0, 2.0])
+        self.array_attr = np.array([3.0, 4.0], dtype=np.float64)
+        self.window = slice(0, 4, 1)
+        self.steps = range(0, 4, 2)
+        self.mode = mode
+        self.act = act
+        self.static_act = staticmethod(torch.tanh)
+        self.register_buffer(
+            "non_persistent_scale",
+            torch.tensor(non_persistent, dtype=torch.float32),
+            persistent=False,
+        )
+
+    def forward(self, images):
+        out = self.act(images.flatten(1))
+        if self.mode is _ScaleMode.ADD:
+            return out + self.non_persistent_scale
+        return out * self.non_persistent_scale
+
+
+class _LstmPool(torch.nn.Module):
+    """Module-level wrapper around ``nn.LSTM`` returning the last state."""
+
+    def __init__(self, hidden_size=2):
+        super().__init__()
+        self.rnn = torch.nn.LSTM(4, hidden_size, batch_first=True)
+
+    def forward(self, series):
+        out, _ = self.rnn(series)
+        return out[:, -1, :]
+
+
+class _ScriptedLinear(torch.nn.Module):
+    """Module-level network that ``torch.jit.script`` can compile."""
+
+    def __init__(self, scale: float):
+        super().__init__()
+        self.scale = scale
+        self.linear = torch.nn.Linear(2, 2)
+
+    def forward(self, images: torch.Tensor) -> torch.Tensor:
+        return self.linear(images) * self.scale
+
+
+class _MainScopeModule(torch.nn.Module):
+    """Helper class for monkeypatching __module__ to '__main__'."""
+
+    def forward(self, images):
+        return images.flatten(1)
+
+
+class _AttrHolderModule(torch.nn.Module):
+    """Module-level class carrying a caller-supplied attribute."""
+
+    def __init__(self, payload):
+        super().__init__()
+        self.payload = payload
+
+    def forward(self, images):
+        return images.flatten(1)
+
+
+def test_network_cache_separates_relu_and_sigmoid_in_both_orders(tmp_path):
+    items = [np.zeros((4, 4, 3))]
+    cold_relu = (
+        lazy.encoders.Network(
+            torch.nn.Sequential(torch.nn.Flatten(), torch.nn.ReLU()),
+            device="cpu",
+        )
+        .fit(items)
+        .transform(items)
+    )
+    cold_sig = (
+        lazy.encoders.Network(
+            torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Sigmoid()),
+            device="cpu",
+        )
+        .fit(items)
+        .transform(items)
+    )
+    np.testing.assert_allclose(cold_relu, 0.0)
+    np.testing.assert_allclose(cold_sig, 0.5)
+
+    relu_first = tmp_path / "relu_first"
+    e_relu_1 = lazy.encoders.Network(
+        torch.nn.Sequential(torch.nn.Flatten(), torch.nn.ReLU()),
+        device="cpu",
+        cache=relu_first,
+    ).fit(items)
+    e_sig_1 = lazy.encoders.Network(
+        torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Sigmoid()),
+        device="cpu",
+        cache=relu_first,
+    ).fit(items)
+    np.testing.assert_array_equal(e_relu_1.transform(items), cold_relu)
+    np.testing.assert_array_equal(e_sig_1.transform(items), cold_sig)
+    assert e_relu_1._cache_identity() != e_sig_1._cache_identity()
+
+    sig_first = tmp_path / "sig_first"
+    e_sig_2 = lazy.encoders.Network(
+        torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Sigmoid()),
+        device="cpu",
+        cache=sig_first,
+    ).fit(items)
+    e_relu_2 = lazy.encoders.Network(
+        torch.nn.Sequential(torch.nn.Flatten(), torch.nn.ReLU()),
+        device="cpu",
+        cache=sig_first,
+    ).fit(items)
+    np.testing.assert_array_equal(e_sig_2.transform(items), cold_sig)
+    np.testing.assert_array_equal(e_relu_2.transform(items), cold_relu)
+
+    # Second run of Sigmoid on relu_first cache hits disk without re-encoding.
+    e_sig_hit = lazy.encoders.Network(
+        torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Sigmoid()),
+        device="cpu",
+        cache=relu_first,
+    ).fit(items)
+    assert e_sig_hit._cache_identity() == e_sig_1._cache_identity()
+
+    # RNN/LSTM layers carry internal _flat_weight_refs weakrefs and cache too.
+    series = [np.ones((5, 4), dtype=np.float32)]
+    torch.manual_seed(0)
+    lstm_a = _LstmPool(hidden_size=2)
+    torch.manual_seed(0)
+    lstm_b = _LstmPool(hidden_size=2)
+    lstm_c = _LstmPool(hidden_size=3)
+    e_lstm_a = lazy.encoders.Network(
+        lstm_a, modality="time", device="cpu", cache=tmp_path / "lstm"
+    ).fit(series)
+    e_lstm_b = lazy.encoders.Network(
+        lstm_b, modality="time", device="cpu", cache=tmp_path / "lstm"
+    ).fit(series)
+    e_lstm_c = lazy.encoders.Network(
+        lstm_c, modality="time", device="cpu", cache=tmp_path / "lstm"
+    ).fit(series)
+    assert e_lstm_a._cache_identity() == e_lstm_b._cache_identity()
+    assert e_lstm_a._cache_identity() != e_lstm_c._cache_identity()
+    np.testing.assert_array_equal(
+        e_lstm_a.transform(series), e_lstm_b.transform(series)
+    )
+
+
+def test_network_cache_distinguishes_layer_options_and_attributes(tmp_path):
+    neg_img = [np.full((4, 4, 1), -1.0)]
+    grad_img = [np.arange(16.0).reshape(4, 4, 1)]
+
+    # LeakyReLU(0.01) vs LeakyReLU(0.2).
+    leaky_a = lazy.encoders.Network(
+        torch.nn.Sequential(torch.nn.Flatten(), torch.nn.LeakyReLU(0.01)),
+        device="cpu",
+        cache=tmp_path / "leaky",
+    ).fit(neg_img)
+    leaky_b = lazy.encoders.Network(
+        torch.nn.Sequential(torch.nn.Flatten(), torch.nn.LeakyReLU(0.2)),
+        device="cpu",
+        cache=tmp_path / "leaky",
+    ).fit(neg_img)
+    cold_leaky_b = (
+        lazy.encoders.Network(
+            torch.nn.Sequential(torch.nn.Flatten(), torch.nn.LeakyReLU(0.2)),
+            device="cpu",
+        )
+        .fit(neg_img)
+        .transform(neg_img)
+    )
+    np.testing.assert_allclose(leaky_a.transform(neg_img), -0.01, rtol=1e-6)
+    np.testing.assert_array_equal(leaky_b.transform(neg_img), cold_leaky_b)
+    np.testing.assert_allclose(cold_leaky_b, -0.2, rtol=1e-6)
+    assert leaky_a._cache_identity() != leaky_b._cache_identity()
+
+    # AvgPool2d(2) vs AvgPool2d(4).
+    pool_a = lazy.encoders.Network(
+        torch.nn.AvgPool2d(2), device="cpu", cache=tmp_path / "pool"
+    ).fit(grad_img)
+    pool_b = lazy.encoders.Network(
+        torch.nn.AvgPool2d(4), device="cpu", cache=tmp_path / "pool"
+    ).fit(grad_img)
+    cold_pool_b = (
+        lazy.encoders.Network(torch.nn.AvgPool2d(4), device="cpu")
+        .fit(grad_img)
+        .transform(grad_img)
+    )
+    assert pool_a.transform(grad_img).shape == (1, 4)
+    np.testing.assert_array_equal(pool_b.transform(grad_img), cold_pool_b)
+    assert pool_a._cache_identity() != pool_b._cache_identity()
+
+    # Custom module-level subclass with empty extra_repr and scalar attribute.
+    pos_img = [np.ones((2, 2, 1))]
+    scaled_2 = lazy.encoders.Network(
+        _ScaledIdentity(2.0), device="cpu", cache=tmp_path / "scaled"
+    ).fit(pos_img)
+    scaled_3 = lazy.encoders.Network(
+        _ScaledIdentity(3.0), device="cpu", cache=tmp_path / "scaled"
+    ).fit(pos_img)
+    np.testing.assert_allclose(scaled_2.transform(pos_img), 2.0)
+    np.testing.assert_allclose(scaled_3.transform(pos_img), 3.0)
+    assert scaled_2._cache_identity() != scaled_3._cache_identity()
+
+    # Rich canonical attributes: order-invariant dict/set, bool vs int, buffer.
+    cfg_base = lazy.encoders.Network(
+        _ConfigurableAttrNet(
+            flag=True,
+            mapping={"a": 1, "b": 2},
+            tags={"y", "x"},
+        ),
+        device="cpu",
+        cache=tmp_path / "cfg",
+    ).fit(pos_img)
+    cfg_reordered = lazy.encoders.Network(
+        _ConfigurableAttrNet(
+            flag=True,
+            mapping={"b": 2, "a": 1},
+            tags={"x", "y"},
+        ),
+        device="cpu",
+        cache=tmp_path / "cfg",
+    ).fit(pos_img)
+    assert cfg_base._cache_identity() == cfg_reordered._cache_identity()
+
+    cfg_int_flag = lazy.encoders.Network(
+        _ConfigurableAttrNet(flag=1),
+        device="cpu",
+        cache=tmp_path / "cfg",
+    ).fit(pos_img)
+    cfg_diff_buf = lazy.encoders.Network(
+        _ConfigurableAttrNet(non_persistent=2.0),
+        device="cpu",
+        cache=tmp_path / "cfg",
+    ).fit(pos_img)
+    assert cfg_int_flag._cache_identity() != cfg_base._cache_identity()
+    assert cfg_diff_buf._cache_identity() != cfg_base._cache_identity()
+    np.testing.assert_allclose(cfg_base.transform(pos_img), 2.0)
+    np.testing.assert_allclose(cfg_diff_buf.transform(pos_img), 3.0)
+
+
+def test_network_cache_separates_identical_weights_with_different_structure(
+    tmp_path,
+):
+    items = [np.array([[-1.0, 1.0], [-2.0, 2.0]])[..., None]]
+    torch.manual_seed(0)
+    lin_a = torch.nn.Linear(4, 2)
+    lin_b = torch.nn.Linear(4, 2)
+    lin_b.load_state_dict(lin_a.state_dict())
+
+    mod_relu = torch.nn.Sequential(torch.nn.Flatten(), lin_a, torch.nn.ReLU())
+    mod_sig = torch.nn.Sequential(torch.nn.Flatten(), lin_b, torch.nn.Sigmoid())
+
+    cold_sig = (
+        lazy.encoders.Network(mod_sig, device="cpu").fit(items).transform(items)
+    )
+    enc_relu = lazy.encoders.Network(
+        mod_relu, device="cpu", cache=tmp_path
+    ).fit(items)
+    enc_sig = lazy.encoders.Network(mod_sig, device="cpu", cache=tmp_path).fit(
+        items
+    )
+    assert enc_relu._cache_identity() != enc_sig._cache_identity()
+    assert not np.allclose(enc_relu.transform(items), cold_sig)
+    np.testing.assert_array_equal(enc_sig.transform(items), cold_sig)
+
+
+def test_network_cache_ignores_legacy_v1_network_cache_entries(tmp_path):
+    items = [np.zeros((4, 4, 3))]
+    module = torch.nn.Sequential(torch.nn.Flatten(), torch.nn.ReLU())
+    empty_state_digest = hashlib.sha256().hexdigest()
+    legacy_identity = json.dumps(
+        [
+            lazy.__version__,
+            "lazy.encoders._network",
+            "Network",
+            {
+                "modality": "image",
+                "module": (
+                    f"{_network._qualname(type(module))} {empty_state_digest}"
+                ),
+                "output": None,
+                "preprocess": None,
+                "train": None,
+            },
+        ],
+        sort_keys=True,
+    )
+    legacy_store = _cache.Store(tmp_path, legacy_identity, 48)
+    probe = lazy.encoders.Network(module, device="cpu").fit(items)
+    item_key = _cache.digest(probe._item_bytes(items[0]))
+    legacy_store.save(
+        np.array([item_key], dtype=object), np.full((1, 48), 999.0)
+    )
+
+    cached = lazy.encoders.Network(module, device="cpu", cache=tmp_path).fit(
+        items
+    )
+    new_store = _cache.Store(tmp_path, cached._cache_identity(), 48)
+    assert cached._cache_identity() != legacy_identity
+    assert new_store.directory != legacy_store.directory
+    np.testing.assert_array_equal(cached.transform(items), 0.0)
+
+
+def test_network_cache_refuses_local_classes_and_instance_forward(tmp_path):
+    items = [np.ones((2, 2, 1))]
+
+    class _LocalModule(torch.nn.Module):
+        def forward(self, images):
+            return images.flatten(1)
+
+    patched_lambda = _ScaledIdentity(1.0)
+    patched_lambda.forward = lambda images: images.flatten(1)
+    patched_function = _ScaledIdentity(1.0)
+    patched_function.forward = _module_forward
+
+    for module in (_LocalModule(), patched_lambda, patched_function):
+        cold = lazy.encoders.Network(module, device="cpu", cache=False)
+        assert cold.fit(items).transform(items).shape == (1, 4)
+        cached = lazy.encoders.Network(module, device="cpu", cache=tmp_path)
+        with pytest.raises(TypeError, match="cache=False"):
+            cached.fit(items).transform(items)
+
+
+def test_network_cache_keys_modules_with_config_objects_and_script_classes(
+    tmp_path, monkeypatch
+):
+    items = [np.ones((2, 2, 1))]
+    monkeypatch.setattr(_MainScopeModule, "__module__", "__main__")
+    holders = [
+        (_MainScopeModule(), _MainScopeModule()),
+        (
+            _AttrHolderModule(types.SimpleNamespace(scale=1.0)),
+            _AttrHolderModule(types.SimpleNamespace(scale=1.0)),
+        ),
+        (
+            _AttrHolderModule(functools.partial(torch.flatten, start_dim=1)),
+            _AttrHolderModule(functools.partial(torch.flatten, start_dim=1)),
+        ),
+        (_AttrHolderModule(lambda x: x), _AttrHolderModule(lambda x: x)),
+        (
+            _AttrHolderModule({"config": [1, {2}]}),
+            _AttrHolderModule({"config": [1, {2}]}),
+        ),
+    ]
+
+    def fail(self, batch):
+        raise AssertionError("encoded again")
+
+    for index, (module, other) in enumerate(holders):
+        cache_dir = tmp_path / str(index)
+        first = lazy.encoders.Network(module, device="cpu", cache=cache_dir)
+        rows = first.fit(items).transform(items)
+        again = lazy.encoders.Network(other, device="cpu", cache=cache_dir)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(_network.Network, "_encode", fail)
+            cached_rows = again.fit(items).transform(items)
+        assert again._cache_identity() == first._cache_identity()
+        np.testing.assert_array_equal(cached_rows, rows)
+
+
+def test_network_cache_reads_a_compiled_module_as_the_module_it_wraps(
+    tmp_path,
+):
+    items = [np.ones((2, 2, 1))]
+    compiled = torch.compile(_ScaledIdentity(2.0), backend="eager")
+    first = lazy.encoders.Network(compiled, device="cpu", cache=tmp_path)
+    rows = first.fit(items).transform(items)
+    np.testing.assert_allclose(rows, 2.0)
+    other = torch.compile(_ScaledIdentity(3.0), backend="eager")
+    second = lazy.encoders.Network(other, device="cpu", cache=tmp_path)
+    np.testing.assert_allclose(second.fit(items).transform(items), 3.0)
+    assert first._cache_identity() != second._cache_identity()
+    again = torch.compile(_ScaledIdentity(2.0), backend="eager")
+    assert _network._digest(again) == _network._digest(compiled)
+
+
+def test_a_scripted_module_digests_without_a_forward_refusal():
+    if not hasattr(torch.jit, "script"):
+        pytest.skip("torch.jit.script is unavailable in this PyTorch version")
+
+    def scripted(seed):
+        torch.manual_seed(seed)
+        return _network._digest(torch.jit.script(_ScriptedLinear(1.0)))
+
+    assert scripted(0) == scripted(0)
+    assert scripted(0) != scripted(1)
+
+
+class _TensorAttr(torch.nn.Module):
+    """Module-level network that scales by a plain tensor attribute."""
+
+    def __init__(self, scale):
+        super().__init__()
+        self.scale = torch.tensor(scale)
+        self.gain = np.float32(scale)
+
+    def forward(self, images):
+        return images.flatten(1) * self.scale * self.gain
+
+
+def test_network_cache_keys_plain_tensor_and_numpy_scalar_attributes():
+    def identity(scale):
+        encoder = lazy.encoders.Network(_TensorAttr(scale), device="cpu")
+        return encoder.fit([np.ones((2, 2, 1))])._cache_identity()
+
+    assert identity(2.0) == identity(2.0)
+    assert identity(2.0) != identity(3.0)
+
+
+def test_network_cache_skips_sparse_and_meta_tensor_attributes():
+    module = _TensorAttr(2.0)
+    module.sparse = torch.sparse_coo_tensor([[0]], [1.0], (2,))
+    module.meta = torch.empty(2, device="meta")
+    assert len(_network._digest(module)) == 64

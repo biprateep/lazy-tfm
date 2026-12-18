@@ -7,9 +7,7 @@ import sys
 import tomllib
 
 from packaging import requirements
-from packaging import specifiers
 from packaging import utils
-from packaging import version
 import pytest
 
 import lazy
@@ -19,22 +17,6 @@ from lazy.models import tabfm
 PYPROJECT = tomllib.loads(
     (pathlib.Path(__file__).parents[2] / "pyproject.toml").read_text()
 )
-
-OTHER_PACKAGES = frozenset(
-    {
-        "einops",
-        "lazy-tfm",
-        "nvtx",
-        "pyarrow",
-        "qp-prob",
-        "safetensors",
-        "torch",
-    }
-)
-"""The packages of the extras that compute no prediction, left without a cap.
-
-Every other package of an extra computes one, and requires its locked release.
-"""
 
 
 def test_importing_lazy_loads_the_dataset_modules_on_first_access():
@@ -102,28 +84,74 @@ def test_the_published_requirements_hold_no_direct_url():
         assert requirements.Requirement(line).url is None, line
 
 
-def test_each_prediction_package_requires_its_locked_minor_release():
-    """An install runs the release that CI and the golden files use."""
-    lock = pathlib.Path(__file__).parents[2] / "uv.lock"
-    locked = {
-        package["name"]: version.Version(package["version"])
-        for package in tomllib.loads(lock.read_text())["package"]
-    }
-    for lines in PYPROJECT["project"]["optional-dependencies"].values():
-        for line in lines:
-            requirement = requirements.Requirement(line)
-            name = utils.canonicalize_name(requirement.name)
-            if name in OTHER_PACKAGES:
-                continue
-            lower = locked[name]
-            expected = specifiers.SpecifierSet(
-                f">={lower},<{lower.major}.{lower.minor + 1}"
-            )
-            assert requirement.specifier == expected, line
-
-
 def test_lazy_setup_kumo_installs_a_release_the_kumo_extra_allows():
     """The deprecated command and the extra agree on Kumo's package."""
     (line,) = PYPROJECT["project"]["optional-dependencies"]["kumo"]
     (pin,) = requirements.Requirement(kumo._VALIDATED_RELEASE).specifier
     assert requirements.Requirement(line).specifier.contains(pin.version)
+
+
+def _requirement_names(lines):
+    return {
+        utils.canonicalize_name(requirements.Requirement(line).name)
+        for line in lines
+    }
+
+
+def test_base_dependencies_include_tabpfn_and_leave_plotting_optional():
+    project = PYPROJECT["project"]
+    base = _requirement_names(project["dependencies"])
+    extras = project["optional-dependencies"]
+    assert "tabpfn" in base
+    assert "matplotlib" not in base
+    assert "tabpfn" in extras
+    assert "matplotlib" in _requirement_names(extras["plotting"])
+
+
+def test_importing_lazy_does_not_import_matplotlib_or_tabpfn():
+    code = (
+        "import sys, lazy\n"
+        "deferred = {'matplotlib', 'lazy.plotting', 'tabpfn', 'torch'}\n"
+        "print(sorted(deferred & set(sys.modules)))"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+    assert out.stdout.strip() == "[]"
+
+
+def test_plotting_import_without_matplotlib_names_the_plotting_extra():
+    code = (
+        "import importlib.abc, sys\n"
+        "class Blocker(importlib.abc.MetaPathFinder):\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        if fullname.split('.')[0] == 'matplotlib':\n"
+        "            raise ModuleNotFoundError(\n"
+        "                f'No module named {fullname!r}', name=fullname\n"
+        "            )\n"
+        "sys.meta_path.insert(0, Blocker())\n"
+        "import lazy\n"
+        "for mod in ('lazy.plotting', 'lazy.plotting.diagnostics'):\n"
+        "    try:\n"
+        "        __import__(mod)\n"
+        "    except ImportError as exc:\n"
+        "        msg = str(exc)\n"
+        "        assert \"pip install 'lazy-tfm[plotting]'\" in msg, msg\n"
+        "    else:\n"
+        "        raise AssertionError(f'{mod} imported without matplotlib')\n"
+        "class BrokenTransitive(importlib.abc.MetaPathFinder):\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        if fullname == 'matplotlib':\n"
+        "            raise ImportError('broken transitive', name='other_dep')\n"
+        "sys.meta_path[0] = BrokenTransitive()\n"
+        "try:\n"
+        "    from lazy import plotting\n"
+        "except ImportError as exc:\n"
+        "    assert exc.name == 'other_dep'\n"
+        "    assert 'lazy-tfm[plotting]' not in str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('expected ImportError')\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )

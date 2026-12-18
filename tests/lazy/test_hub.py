@@ -7,6 +7,9 @@ The Hugging Face Hub is replaced by a stand-in over a cache directory in
 """
 
 import dataclasses
+import traceback
+import types
+import warnings
 
 import huggingface_hub
 from huggingface_hub import utils
@@ -267,3 +270,196 @@ def test_an_encoders_weights_are_found_and_fetched_by_modality(hub):
         lazy.get_checkpoint("text", "large")
     with pytest.warns(lazy.LicenseWarning):
         assert lazy.download_checkpoint("time") == hub.snapshot
+
+
+def test_named_files_come_from_the_cache_else_the_hub_at_the_pin(
+    monkeypatch, tmp_path
+):
+    spec = _hub.get_checkpoint("text", "e5-small-v2")
+    snapshot = tmp_path / "snapshots" / spec.revision
+    cached, calls = {"config.json"}, []
+
+    def hf_hub_download(repo_id, filename, *, revision, local_files_only=False):
+        calls.append((repo_id, filename, revision, local_files_only))
+        if not local_files_only:
+            cached.add(filename)
+        if filename not in cached:
+            raise utils.LocalEntryNotFoundError("absent")
+        return str(snapshot / filename)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", hf_hub_download)
+    assert spec.download_files(["config.json", "vocab.txt"]) == snapshot
+    # Each file is looked up in the cache first, and only the one missing
+    # there is fetched, both at the pinned revision.
+    repo, revision = spec.repo_id, spec.revision
+    assert calls == [
+        (repo, "config.json", revision, True),
+        (repo, "vocab.txt", revision, True),
+        (repo, "vocab.txt", revision, False),
+    ]
+    with pytest.raises(ValueError, match="no file of intfloat/e5-small-v2"):
+        spec.download_files([])
+
+
+@pytest.mark.filterwarnings("ignore::lazy.LicenseWarning")
+def test_sibling_snapshots_of_one_repo_keep_separate_markers(
+    tmp_path, monkeypatch
+):
+    """Regressor and classifier snapshots of one Causilo repo do not clash."""
+    spec_reg = _hub.get_checkpoint("causilo", "v1.0")
+    spec_clf = _hub.get_checkpoint("causilo", "v1.0:classifier")
+    snapshot = (
+        tmp_path / "models--nums-ai--causilo" / "snapshots" / spec_reg.revision
+    )
+    files = {
+        "LICENSE": b"lic",
+        "regressor/config.json": b"{}",
+        "regressor/model.safetensors": b"reg",
+        "classifier/config.json": b"{}",
+        "classifier/model.safetensors": b"clf",
+    }
+
+    def snapshot_download(**kwargs):
+        for name in huggingface_hub.utils.filter_repo_objects(
+            files, allow_patterns=kwargs["allow_patterns"]
+        ):
+            dest = snapshot / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(files[name])
+        return str(snapshot)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+    monkeypatch.setattr(
+        huggingface_hub.HfApi,
+        "list_repo_files",
+        lambda api, repo_id, revision=None: list(files),
+    )
+    spec_reg.download()
+    spec_clf.download()
+    assert lazy.is_cached("causilo", "v1.0")
+    assert lazy.is_cached("causilo", "v1.0:classifier")
+
+
+def test_tabpfn_downloads_once_with_warning_then_reuses_offline(
+    monkeypatch, tmp_path
+):
+    weights, calls = _single_file_hub(monkeypatch, tmp_path, cached=False)
+    spec = _hub.get_checkpoint("tabpfn", "v3.5-fast")
+    with pytest.warns(lazy.LicenseWarning):
+        assert spec.download() == weights
+    assert calls == [True, False]
+
+    calls.clear()
+
+    def offline(**kwargs):
+        if kwargs["local_files_only"]:
+            return str(weights)
+        raise AssertionError("cached file should not reach network")
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", offline)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", lazy.LicenseWarning)
+        assert spec.download() == weights
+
+
+def _denied_error(kind, secret):
+    request = types.SimpleNamespace(
+        headers={"Authorization": f"Bearer {secret}"}
+    )
+    if kind == "gated":
+        err = _Gated()
+        err.args = (f"403 gated with {secret}",)
+        return err
+    if kind == "token":
+        return utils.LocalTokenNotFoundError(f"missing token {secret}")
+    status = 401 if kind == "401" else 403
+    response = types.SimpleNamespace(
+        status_code=status, headers={}, request=request, json=lambda: {}
+    )
+    return utils.HfHubHTTPError(
+        f"HTTP {status} with token {secret}", response=response
+    )
+
+
+@pytest.mark.filterwarnings("ignore::lazy.LicenseWarning")
+@pytest.mark.parametrize("kind", ["gated", "token", "401", "403"])
+@pytest.mark.parametrize("via", ["download", "download_files"])
+def test_denied_hub_access_raises_guidance_without_exposing_token(
+    monkeypatch, kind, via
+):
+    secret = "hf_secret_do_not_leak_98765"
+    monkeypatch.setenv("HF_TOKEN", secret)
+
+    def fail(*args, **kwargs):
+        del args
+        if kwargs.get("local_files_only"):
+            raise utils.LocalEntryNotFoundError("absent")
+        raise _denied_error(kind, secret)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fail)
+    spec = _hub.get_checkpoint("tabpfn", "v3.5-fast")
+    with pytest.raises(PermissionError) as exc_info:
+        if via == "download":
+            spec.download()
+        else:
+            spec.download_files(["config.json"])
+
+    exc = exc_info.value
+    rendered = "".join(
+        traceback.format_exception(type(exc), exc, exc.__traceback__)
+    )
+    assert exc.__cause__ is None
+    assert "Prior-Labs/tabpfn_3_5" in str(exc)
+    assert "hf auth login" in str(exc)
+    assert "HF_TOKEN" in str(exc)
+    assert secret not in rendered
+    assert secret not in repr(exc)
+
+
+@pytest.mark.filterwarnings("ignore::lazy.LicenseWarning")
+def test_non_auth_hub_http_error_propagates(monkeypatch):
+    response = types.SimpleNamespace(
+        status_code=500,
+        headers={},
+        request=types.SimpleNamespace(headers={}),
+        json=lambda: {},
+    )
+    server_error = utils.HfHubHTTPError("server error", response=response)
+
+    def fail(*args, **kwargs):
+        del args
+        if kwargs.get("local_files_only"):
+            raise utils.LocalEntryNotFoundError("absent")
+        raise server_error
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fail)
+    with pytest.raises(utils.HfHubHTTPError, match="server error"):
+        _hub.get_checkpoint("tabpfn", "v3.5-fast").download()
+
+
+@pytest.mark.filterwarnings("ignore::lazy.LicenseWarning")
+@pytest.mark.parametrize("via", ["download", "local_only", "download_files"])
+def test_offline_missing_checkpoint_names_weights_and_download_step(
+    monkeypatch, via
+):
+    def missing(*args, **kwargs):
+        del args, kwargs
+        raise utils.LocalEntryNotFoundError("not cached offline")
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", missing)
+    spec = _hub.get_checkpoint("tabpfn", "v3.5")
+    with pytest.raises(FileNotFoundError) as exc_info:
+        if via == "download":
+            spec.download()
+        elif via == "local_only":
+            spec.download(local_files_only=True)
+        else:
+            spec.download_files(["config.json"])
+
+    exc = exc_info.value
+    assert exc.__cause__ is None
+    message = str(exc)
+    assert "TabPFN-3.5" in message
+    assert "Prior-Labs/tabpfn_3_5" in message
+    assert "lazy download tabpfn" in message
+    assert "online" in message

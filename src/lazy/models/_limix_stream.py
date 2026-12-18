@@ -42,7 +42,7 @@ Typical usage example:
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 import contextlib
 import dataclasses
 import functools
@@ -53,6 +53,7 @@ import threading
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 
 from lazy import _typing
 from lazy.models import _limix_source
@@ -76,13 +77,16 @@ class Member:
 
     Attributes:
         x: Preprocessed context features, shape (n_rows, n_features).
-        y: Standardized context targets, shape (n_rows,).
+        y: Standardized regression targets or permuted class codes, shape
+            (n_rows,).
         seed: Seed of the feature positional embedding's generator.
+        task: ``"regression"`` or ``"classification"``.
     """
 
     x: _typing.FloatArray
     y: _typing.FloatArray
     seed: int
+    task: str = "regression"
 
 
 # Mutable global state by design: ``sys.stdout`` is one per process, so the
@@ -195,7 +199,7 @@ def decode(
     *,
     mixed_precision: bool,
 ) -> _typing.FloatArray:
-    """The query rows' bucket logits, attending to a prefilled context.
+    """The query rows' bucket or class logits, attending to a prefilled context.
 
     Args:
         network: The loaded network.
@@ -205,13 +209,18 @@ def decode(
         mixed_precision: Run under autocast (CUDA only).
 
     Returns:
-        Logits over the network's buckets, shape (n_queries, n_buckets).
+        Logits over buckets or classes, shape (n_queries, width).
     """
     device = _device_of(network)
     with _inference(device, mixed_precision=mixed_precision):
         tokens = _encode(network, member, x_query)
         return _numpy(
-            _decoded(network, *_query_rows(len(member.y), *tokens), cache)
+            _decoded(
+                network,
+                *_query_rows(len(member.y), *tokens),
+                cache,
+                task=member.task,
+            )
         )
 
 
@@ -222,7 +231,7 @@ def forward(
     *,
     mixed_precision: bool,
 ) -> _typing.FloatArray:
-    """The query rows' bucket logits from upstream's own forward pass.
+    """The query rows' bucket or class logits from upstream's forward pass.
 
     Args:
         network: The loaded network.
@@ -231,7 +240,7 @@ def forward(
         mixed_precision: Run under autocast (CUDA only).
 
     Returns:
-        Logits over the network's buckets, shape (n_queries, n_buckets).
+        Logits over buckets or classes, shape (n_queries, width).
     """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
 
@@ -239,11 +248,12 @@ def forward(
     x = np.concatenate([member.x, x_query]).astype(np.float32)
     with _inference(device, mixed_precision=mixed_precision):
         return _numpy(
-            _reg_output(
+            _task_output(
                 network,
                 torch.from_numpy(x).to(device),
                 _tensor(member.y, device),
                 member.seed,
+                task=member.task,
             )
         )
 
@@ -251,113 +261,236 @@ def forward(
 def forward_graph(
     network: Any,
     x_context: Any,
-    y: _typing.FloatArray,
+    y: npt.NDArray[np.floating[Any]],
     x_query: Any,
     *,
     seed: int,
     mixed_precision: bool,
+    task: str = "regression",
 ) -> Any:
     """:func:`forward`, on torch's autograd graph.
+
+    The network's activations are recomputed in the backward pass rather
+    than kept, so that a caller looping over members holds one member's
+    at a time. The recomputation draws the same feature positional
+    embedding, from a generator seeded afresh.
 
     Args:
         network: The loaded network.
         x_context: Preprocessed context features, a torch tensor of shape
             (n_rows, n_features).
-        y: The context's standardized targets, shape (n_rows,).
+        y: The context's standardized targets or class codes, shape
+            (n_rows,).
         x_query: Preprocessed query features, a torch tensor of shape
             (n_queries, n_features).
         seed: The member's seed.
         mixed_precision: Run under autocast (CUDA only).
+        task: ``"regression"`` or ``"classification"``.
 
     Returns:
-        Logits over the network's buckets, a torch tensor of shape
-        (n_queries, n_buckets) that keeps the features' gradients.
+        Logits over the network's buckets or classes, a torch tensor of
+        shape (n_queries, width) that keeps the features' gradients.
     """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
+    from torch.utils import checkpoint  # noqa: PLC0415 - as torch.
 
     device = _device_of(network)
     x = torch.cat([x_context, x_query]).to(device, torch.float32)
+    targets = _tensor(y, device)
+
+    def logits(rows: Any) -> Any:
+        """The queries' logits, from the context and queries stacked."""
+        return _task_output(network, rows, targets, seed, task=task)[0]
+
     with _autocast(device, mixed_precision=mixed_precision):
-        return _reg_output(network, x, _tensor(y, device), seed)[0]
+        return checkpoint.checkpoint(logits, x, use_reentrant=False)
 
 
 def forward_graph_cached(
     network: Any,
     x_context: Any,
-    y: _typing.FloatArray,
+    y: npt.NDArray[np.floating[Any]],
     x_query: Any,
     *,
     seed: int,
     mixed_precision: bool,
+    cache: list[Any] | None = None,
+    task: str = "regression",
 ) -> Any:
     """:func:`forward_graph`, the context prefilled once without autograd.
 
     As :func:`prefill` and :func:`decode`, but the queries stay on torch's
     graph, and no gradient reaches the context. The whole pass is recomputed
     in the backward pass rather than kept, so that a caller looping over
-    members holds one member's cache at a time; the encoder, which reads
-    context and queries together, runs over both. The network must pass
-    :func:`cache_supported`.
+    members holds nothing of one member's between its forward and backward
+    passes; the encoder, which reads context and queries together, runs
+    over both. Within that recomputation the encoder and each layer are
+    recomputed again rather than kept, so that the backward pass holds the
+    context's cache and one layer's activations: a layer's attention keeps
+    its keys and values of the whole context, about twice the layer's
+    cache. A cache that :func:`prefill` made of the same context is read
+    instead, which leaves the cache out of the pass's memory. The network
+    must pass :func:`cache_supported`.
 
     Args:
         network: The loaded network.
         x_context: Preprocessed context features, a torch tensor of shape
             (n_rows, n_features).
-        y: The context's standardized targets, shape (n_rows,).
+        y: The context's standardized targets or class codes, shape
+            (n_rows,).
         x_query: Preprocessed query features, a torch tensor of shape
             (n_queries, n_features).
         seed: The member's seed.
         mixed_precision: Run under autocast (CUDA only).
+        cache: What :func:`prefill` returned for this context, targets and
+            seed, or None to build it.
+        task: ``"regression"`` or ``"classification"``.
 
     Returns:
-        Logits over the network's buckets, a torch tensor of shape
-        (n_queries, n_buckets) that keeps the queries' gradients.
+        Logits over the network's buckets or classes, a torch tensor of
+        shape (n_queries, width) that keeps the queries' gradients.
     """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
     from torch.utils import checkpoint  # noqa: PLC0415 - as torch.
 
     device = _device_of(network)
-    n_context = len(y)
     x = torch.cat([x_context.detach(), x_query.to(x_context.device)]).to(
         device, torch.float32
     )
     targets = _tensor(y, device)
+    encoded = functools.partial(
+        _query_tokens, network, targets, seed, task=task
+    )
+    forward_pass = [True]
 
     def logits(rows: Any) -> Any:
         """The queries' logits against a cache of the context."""
-        with torch.no_grad():
-            cache = _context_cache(
-                network,
-                *_encode_rows(network, rows[:n_context], targets, seed),
+        built = _LazyCache(
+            functools.partial(
+                _prefilled, network, targets, seed, rows, task=task
             )
-        tokens = _encode_rows(network, rows, targets, seed)
-        return _decoded(network, *_query_rows(n_context, *tokens), cache)[0]
+        )
+        # Tensors pass positionally, which the outer checkpoint discards.
+        hidden, feature_mask, y_type = checkpoint.checkpoint(
+            encoded, rows, use_reentrant=False
+        )
+        output = _decoded(
+            network,
+            hidden,
+            feature_mask,
+            y_type,
+            built if cache is None else cache,
+            checkpointed=True,
+            task=task,
+        )[0]
+        if forward_pass[0]:
+            # The recomputation keeps its cache for the layers' own.
+            built.drop()
+        return output
 
     with _autocast(device, mixed_precision=mixed_precision):
-        return checkpoint.checkpoint(logits, x, use_reentrant=False)
+        output = checkpoint.checkpoint(logits, x, use_reentrant=False)
+    forward_pass[0] = False
+    return output
 
 
-def _reg_output(network: Any, x: Any, y: Any, seed: int) -> Any:
-    """Upstream's regression output for a context and its queries.
+def _query_tokens(
+    network: Any,
+    targets: Any,
+    seed: int,
+    rows: Any,
+    *,
+    task: str = "regression",
+) -> tuple[Any, Any, Any]:
+    """The query rows of :func:`_encode_rows`, the context's rows first."""
+    return _query_rows(
+        len(targets),
+        *_encode_rows(network, rows, targets, seed, task=task),
+    )
+
+
+def _prefilled(
+    network: Any,
+    targets: Any,
+    seed: int,
+    rows: Any,
+    *,
+    task: str = "regression",
+) -> list[Any]:
+    """:func:`_context_cache` of the context's rows, without autograd."""
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+    with torch.no_grad():
+        return _context_cache(
+            network,
+            *_encode_rows(
+                network, rows[: len(targets)], targets, seed, task=task
+            ),
+        )
+
+
+class _LazyCache:
+    """A context's cache, built when a layer first reads it."""
+
+    def __init__(self, build: Callable[[], list[Any]]) -> None:
+        """Takes the function that builds the cache."""
+        self._build = build
+        self._layers: list[Any] | None = None
+
+    def __getitem__(self, index: int) -> Any:
+        """The context input to one layer's attention."""
+        if self._layers is None:
+            self._layers = self._build()
+        return self._layers[index]
+
+    def drop(self) -> None:
+        """Lets the cache go; a later read builds it again."""
+        self._layers = None
+
+
+def _task_output(
+    network: Any, x: Any, y: Any, seed: int, *, task: str = "regression"
+) -> Any:
+    """Upstream's regression or classification output for stacked rows.
 
     Args:
         network: The loaded network.
-        x: The context rows, then the query rows, float32, shape (n_rows +
-            n_queries, n_features).
-        y: The context's standardized targets, float32, shape (n_rows,).
+        x: Context rows then query rows, float32, shape (n_rows + n_queries,
+            n_features).
+        y: Context targets or class codes, float32, shape (n_rows,).
         seed: The member's seed, for its feature positional embedding.
+        task: ``"regression"`` or ``"classification"``.
 
     Returns:
-        The logits, shape (1, n_queries, n_buckets).
+        Logits, shape (1, n_queries, width).
     """
+    task_name = "Classification" if task == "classification" else "Regression"
     output = network(
         x=x[None],
         y=y[None],
         eval_pos=len(y),
-        task_type="Regression",
+        task_type=task_name,
         feature_positional_embedding_generator=_generator(seed),
     )
+    if task == "classification":
+        return _decode_cls_output(network, output)
     return output["reg_output"][0]
+
+
+def _reg_output(network: Any, x: Any, y: Any, seed: int) -> Any:
+    """Upstream's regression output for a context and its queries."""
+    return _task_output(network, x, y, seed, task="regression")
+
+
+def _decode_cls_output(network: Any, output: Any) -> Any:
+    """Extracts class logits and reverses ``cls_random_mapping`` if enabled."""
+    logits = output["cls_output"]
+    if network.config_dict.get("cls_random_mapping", False):
+        mapping = output["cls_process_config"]["cls_head_mapping"]
+        logits = logits.gather(
+            dim=-1, index=mapping.expand(*logits.shape[:-1], -1)
+        )
+    return logits
 
 
 def _encode(
@@ -372,12 +505,21 @@ def _encode(
     device = _device_of(network)
     x = member.x if x_query is None else np.concatenate([member.x, x_query])
     return _encode_rows(
-        network, _tensor(x, device), _tensor(member.y, device), member.seed
+        network,
+        _tensor(x, device),
+        _tensor(member.y, device),
+        member.seed,
+        task=member.task,
     )
 
 
 def _encode_rows(
-    network: Any, x: Any, y: Any, seed: int
+    network: Any,
+    x: Any,
+    y: Any,
+    seed: int,
+    *,
+    task: str = "regression",
 ) -> tuple[Any, Any, Any]:
     """Upstream's encoder over context rows, then any query rows.
 
@@ -385,8 +527,10 @@ def _encode_rows(
         network: The loaded network.
         x: The rows, float32 on the network's device, shape (n_rows,
             n_features); the first ``len(y)`` are the context.
-        y: The context's standardized targets, float32, shape (n_context,).
+        y: The context's standardized targets or class codes, float32, shape
+            (n_context,).
         seed: The member's seed, for its feature positional embedding.
+        task: ``"regression"`` or ``"classification"``.
 
     Returns:
         The tokens (1, n_rows, n_tokens, embed_dim), the feature mask (or
@@ -394,6 +538,7 @@ def _encode_rows(
     """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
 
+    task_name = "Classification" if task == "classification" else "Regression"
     features = {"data": x[None], "mask": torch.isnan(x[None]).to(torch.int32)}
     # With no queries upstream prints a warning that this is self-attention;
     # it is, by design.
@@ -405,7 +550,7 @@ def _encode_rows(
             None,
             None,
             None,
-            "Regression",
+            task_name,
             _generator(seed),
         )
     return tokens, feature_mask, y_type
@@ -458,7 +603,14 @@ def _query_rows(
 
 
 def _decoded(
-    network: Any, hidden: Any, feature_mask: Any, y_type: Any, cache: list[Any]
+    network: Any,
+    hidden: Any,
+    feature_mask: Any,
+    y_type: Any,
+    cache: Sequence[Any] | _LazyCache,
+    *,
+    checkpointed: bool = False,
+    task: str = "regression",
 ) -> Any:
     """The query rows' logits, attending to a context's cache.
 
@@ -467,23 +619,48 @@ def _decoded(
         hidden: The queries' tokens, from :func:`_query_rows`.
         feature_mask: Their feature mask, or None.
         y_type: Their task types.
-        cache: The context's, from :func:`_context_cache`.
+        cache: The context's, from :func:`_context_cache`, or a
+            :class:`_LazyCache`.
+        checkpointed: Recompute each layer in the backward pass, reading
+            its cache when it runs, rather than keep it.
+        task: ``"regression"`` or ``"classification"``.
 
     Returns:
-        Logits over the network's buckets, shape (1, n_queries, n_buckets).
+        Logits over buckets or classes, shape (1, n_queries, width).
     """
+    from torch.utils import checkpoint  # noqa: PLC0415 - an optional extra.
+
     stack = network.transformer_encoder
+    emb_layer = (
+        getattr(stack, "cls_y_emb_layer", stack.reg_y_emb_layer)
+        if task == "classification"
+        else stack.reg_y_emb_layer
+    )
     target_tokens = None
-    for index, (layer, context) in enumerate(
-        zip(stack.layers, cache, strict=True)
-    ):
-        hidden = _run_layer(
-            layer, hidden, feature_mask, y_type, context=context
+    for index, layer in enumerate(stack.layers):
+
+        def run(hidden: Any, layer: Any = layer, index: int = index) -> Any:
+            """One layer, attending to its cache."""
+            return _run_layer(
+                layer, hidden, feature_mask, y_type, context=cache[index]
+            )
+
+        hidden = (
+            checkpoint.checkpoint(run, hidden, use_reentrant=False)
+            if checkpointed
+            else run(hidden)
         )
-        if index == stack.reg_y_emb_layer:
+        if index == emb_layer:
             target_tokens = hidden[:, :, -network.y_token_k :].clone()
     if target_tokens is None:  # the embedding is the last layer's
         target_tokens = hidden[:, :, -network.y_token_k :]
+    if task == "classification":
+        target_tokens = network.cls_y_encoder_out_norm(target_tokens)
+        target_tokens = network.flatten_y_tokens(target_tokens)
+        output = network.decoder_for_clasification_task(
+            target_tokens, 0, y_type, None
+        )
+        return _decode_cls_output(network, output)
     target_tokens = network.reg_y_encoder_out_norm(target_tokens)
     target_tokens = network.flatten_y_tokens(target_tokens)
     output = network.decoder_for_regression_task(target_tokens, 0, y_type, None)
@@ -602,7 +779,7 @@ def _add_embeddings(project: Any, x: Any, *, generator: Any = None) -> Any:
     return x
 
 
-def _tensor(values: _typing.FloatArray, device: Any) -> Any:
+def _tensor(values: npt.NDArray[np.floating[Any]], device: Any) -> Any:
     """A float32 tensor on ``device``."""
     import torch  # noqa: PLC0415 - an optional, heavy extra.
 

@@ -19,7 +19,7 @@ returns:
 | `predict_quantiles(X, quantiles)`   | `(n_samples, n_quantiles)` values, exact.                   |
 | `predict_interval(X, coverage)`     | `(n_samples, 2)` bounds of the central interval, exact.     |
 | `predict_pit(X, y)`                 | `(n_samples,)` PIT values (CDF at the true value), exact.   |
-| `predict(X, method="mode")`         | One value per row: `mode`, `peak_mean`, `mean` or `median`. |
+| `predict(X, method="median")`       | One value per row: `median`, `mean`, `mode` or `peak_mean`. |
 | `score(X, y)`                       | Negative CDE loss, so higher is better.                     |
 | `evaluate(X, y)`                    | A one-row table of every diagnostic metric.                 |
 
@@ -78,6 +78,7 @@ from lazy import Grid
 from lazy.datasets import DC1_GRID
 
 model.predict_proba(X_test)                     # the model's native grid
+model.predict_proba(X_test, Grid.linear(0.0, 3.0, 300))  # histogram grid
 model.predict_proba(
     X_test, Grid.linear(0.0, 3.0, 300, normalization="trapezoid")
 )
@@ -120,36 +121,93 @@ before the renormalization is `dist.histogramize(grid.edges).masses`.
 ## Two normalizations
 
 A density on a grid can be normalized in two ways, and a
-{class}`~lazy.grid.Grid` records which one it uses. The default,
-**`"trapezoid"`**, is the DC1 convention, with unit trapezoid mass over the bin
-centers, `np.trapezoid(pdf, grid.centers) == 1`.
-It is the default of `Grid`, `Grid.linear` and `Grid.from_edges` until lazy
-0.8.0, which changes it to `"histogram"`; a grid built without `normalization`
-warns. `from_centers` always builds a trapezoid grid, and
-{data}`~lazy.datasets.DC1_GRID` is one, so they keep the trapezoid rule after
-0.8.0 and the numbers computed on them are directly comparable with the Data
-Challenge. Under
-**`"histogram"`**, the density is constant across each bin,
-`(pdf * grid.widths).sum() == 1`. The native grids use this normalization,
-because their bins are far from uniform and the trapezoid rule would misplace
-mass. In either case, multiplying by `grid.widths` gives the probability mass
-in each bin.
+{class}`~lazy.grid.Grid` records which one it uses. Under
+**`"histogram"`** (the default of `Grid`, `Grid.linear` and `Grid.from_edges`),
+the density is constant across each bin, `(pdf * grid.widths).sum() == 1`. Native
+grids and non-uniform binnings require this normalization, because the trapezoid
+rule misplaces mass when bin widths vary and gives end bins only half the weight
+of adjacent interior spacings. Under **`"trapezoid"`**, unit mass is integrated
+over the bin centers by the trapezoid rule, `np.trapezoid(pdf, grid.centers) == 1`.
+This is the DC1 and `qp` convention: `Grid.from_centers`, bare bin-center
+arrays passed via `y_grid`, {func}`~lazy.base.default_grid`, and
+{data}`~lazy.datasets.DC1_GRID` keep `"trapezoid"`, and passing
+`normalization="trapezoid"` explicitly selects it on `Grid`, `Grid.linear`, and
+`Grid.from_edges` so numbers remain directly comparable with the Data
+Challenge. On a histogram grid, multiplying by `grid.widths` gives the exact
+probability mass in each bin (and approximates it on a uniform trapezoid grid).
+
+### Migrating from 0.7 (`trapezoid` to `histogram`)
+
+In LAZY 0.7, `Grid`, `Grid.linear` and `Grid.from_edges` defaulted to
+`"trapezoid"` with a `FutureWarning`. From 0.8.0 onward, those constructors
+default to `"histogram"` with no warning, while `Grid.from_centers`, array
+`y_grid` inputs, {func}`~lazy.base.default_grid`, and {data}`~lazy.datasets.DC1_GRID`
+stay `"trapezoid"`. Pass `normalization="trapezoid"` explicitly where Data
+Challenge / `qp` trapezoidal normalization is required:
+
+```python
+from lazy import Grid
+
+hist_grid = Grid.linear(0.0, 2.0, 200)                           # "histogram"
+dc1_style = Grid.linear(0.0, 2.0, 200, normalization="trapezoid")  # 0.7 / DC1
+```
 
 ## Point estimates
 
-`predict` reduces each density to one value in one of four ways. The `mode`
-is the center of the highest bin (DC1's `z_PEAK`), and `peak_mean` is the
-probability-weighted mean over the main peak (DC1's `z_WEIGHT`), where the
-main peak is the contiguous run of bins around the mode in which the density
-stays above 5% of its peak value. The `mean` and the `median` are those of the
-whole density. The four definitions disagree exactly when a density is
-multimodal: `mean` lands between two peaks, where there is no probability,
-while `mode` and `peak_mean` pick one of them. To obtain several of them, we
-recommend calling `predict_proba` once and reducing its output with
+`predict` and `evaluate` default to the predictive `median` for regression
+and the most probable class (`mode`) for classification, with no
+`FutureWarning`. On a regressor without an explicit `y_grid`, `"median"` and
+`"mean"` are derived directly from each row's native distribution
+(`predict_distribution`) rather than discretized onto a grid first, matching
+`dist.median()` and `dist.mean()` verbatim. Explicit `method="mode"`,
+`method="peak_mean"`, or any explicit `y_grid` (including `y_grid=model.grid_`)
+evaluates and reduces tabulated densities on that grid instead. Note that
+`"median"` and `"mean"` are native in `predict` and `evaluate` (when
+`y_grid=None`), whereas {func}`~lazy.metrics.summarize`,
+{func}`~lazy.metrics.evaluate_grid_pdfs` and {func}`~lazy.plotting.diagnostic_panel`
+compute point summaries on the grid PDFs passed to them. The four definitions
+disagree when a distribution is skewed or multimodal: `mode` is the highest
+peak (DC1's `z_PEAK`), `peak_mean` is the probability-weighted mean over the
+contiguous main peak within 5% of that peak (DC1's `z_WEIGHT`), `mean` lands
+between separated peaks where probability may be low, and `median` splits
+probability mass in half. To obtain several grid-based definitions at once,
+call `predict_proba` once and pass the result to
 {meth}`~lazy.base.BaseDensityRegressor.point_estimates` or
-{func}`lazy.metrics.grid_point_estimates`, rather than rerunning the model for
-each definition. The `median` is also `predict_quantiles(X, [0.5])`, which
-is computed without a grid.
+{func}`lazy.metrics.grid_point_estimates` rather than rerunning the model.
+For exact native quantiles including the median, `predict_quantiles(X, [0.5])`
+and `predict(X)` both evaluate on the native forecast without a grid.
+
+### Migrating from 0.7 (`mode` to `median`)
+
+In LAZY 0.7, omitting `method=` in `predict` / `evaluate` or `point=` in
+{func}`~lazy.metrics.evaluate_grid_pdfs`, {func}`~lazy.metrics.summarize` and
+{func}`~lazy.plotting.diagnostic_panel` returned the grid `"mode"` with a
+`FutureWarning`. From 0.8.0 onward:
+
+- Omitting `method` / `point` defaults to `"median"` with no warning.
+- Passing `method="mode"` (with `y_grid=None`) or `point="mode"` keeps the 0.7
+  default-grid mode unchanged, matching 0.7's warning promise.
+- Explicit `method="median"` or `method="mean"` with `y_grid=None` now also
+  compute native summaries from `predict_distribution` rather than the grid
+  (pass `y_grid=model.grid_` to recover the default-grid `"median"` or
+  `"mean"`):
+
+```python
+from lazy import metrics, plotting
+
+# 0.8.0 default: native median, equal to model.predict_distribution(X).median()
+y_median = model.predict(X_test)
+table_median = model.evaluate(X_test, y_test)
+
+# Explicit 0.7 behavior: default-grid mode on predict/evaluate and grid summaries
+y_mode = model.predict(X_test, method="mode")
+table_mode = model.evaluate(X_test, y_test, method="mode")
+summary = metrics.summarize(y_test, grid, pdfs, point="mode", label="TabPFN")
+fig = plotting.diagnostic_panel(y_test, grid, pdfs, point="mode")
+
+# Grid-based median/mean matching metrics.summarize(y_test, model.grid_, pdfs):
+y_grid_median = model.predict(X_test, method="median", y_grid=model.grid_)
+```
 
 ```{figure} ../figures/figs/point_estimates.svg
 :class: lazy-figure
@@ -174,7 +232,7 @@ grids such as {data}`~lazy.datasets.DC1_GRID` it uses the Data Challenge's
 trapezoid rule, so that the numbers are the challenge's, byte for byte. Bin
 centers alone also work, and are read as a trapezoid grid. To score
 densities that are constant across each bin on edges `e`, pass
-`lazy.Grid.from_edges(e, normalization="histogram")`.
+`lazy.Grid.from_edges(e)` (histogram-normalized by default).
 
 The PDF metrics apply to any target. The conditional density estimate (CDE)
 loss, {func}`~lazy.metrics.cde_loss`, is the mean over objects of the integral
@@ -215,15 +273,16 @@ numbers.
 {func}`~lazy.metrics.summarize` scores densities that the user already has,
 from any method, and returns every metric as a one-row table, with `crps` and
 `nll` columns beside the CDE loss and the PIT statistics. For one fitted model,
-`model.evaluate(X, y, method="mode")` returns the same table:
+`model.evaluate(X, y)` returns the same native-density metrics alongside the
+native `median` point summary:
 
 ```python
 import pandas as pd
 from lazy.metrics import summarize
 
 table = pd.concat([
-    summarize(y_true, grid, pdfs_a, point="mode", label="TabPFN"),
-    summarize(y_true, grid, pdfs_b, point="mode", label="TabICL"),
+    summarize(y_true, grid, pdfs_a, label="TabPFN"),
+    summarize(y_true, grid, pdfs_b, label="TabICL"),
 ])
 ```
 
@@ -234,6 +293,6 @@ comparisons between methods hold up by eye:
 ```python
 from lazy.plotting import diagnostic_panel
 
-fig = diagnostic_panel(y_true, grid, pdfs, point="mode", label="TabPFN")
+fig = diagnostic_panel(y_true, grid, pdfs, label="TabPFN")
 fig = diagnostic_panel(y_true, grid, pdfs, point="mode", scale="1+y")
 ```

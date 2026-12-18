@@ -52,6 +52,10 @@ differs between backends, because the checkpoints do.
 | `device`              | `"auto"` (CUDA, then MPS, if available), `"cuda"`, `"cuda:1"`, `"mps"`, `"cpu"`, or a `torch.device`.                        | `"auto"`  |
 | `progress`            | A progress bar, over the query rows (TabFM: over its in-context stages): `"auto"` shows it on a terminal or in a notebook, `True` always, `False` never. | `"auto"`  |
 | `verbose`             | Print log messages to stdout.                                                                                                        | `False`   |
+| `task`                | `"auto"` reads a target of strings, booleans or a categorical as classes and numbers as numbers; `"regression"` or `"classification"` decides (see {doc}`classification`). | `"auto"`  |
+| `class_shuffle`       | Each member sees the classes in a different order, as the model's own classifier permutes them; recorded in `provenance_`.         | `True`    |
+| `class_prior`         | Target class prior for classifiers: `"context"`, `"uniform"`, a mapping `{label: weight}`, or weights matching `classes_`; applied post-fit by Bayes' rule (see {doc}`classification`). | `"context"` |
+| `class_extension`     | How a classifier extends past `max_classes`: `"auto"` uses upstream's extension or refuses, and `"ecoc"` runs LAZY's error-correcting output codes (see {doc}`classification`). | `"auto"`  |
 | `version`             | Which pinned checkpoint (see {func}`lazy.list_versions`); `provenance_` records which one answered.                                  | per model |
 
 The `softmax_temperature`, `mixed_precision` and `outlier_threshold` actually
@@ -155,8 +159,9 @@ fitted on the context rows, before the model sees the features.
 LAZY for every version rather than read from the installed package, so
 upgrading TabPFN or TabICL cannot change what it runs. It includes each
 model's extras: TabPFN's fingerprint feature, SVD components, target
-transforms, polynomial features (v2.6) and 12-sigma clip (v3.5); TabICL's and
-TabFM's 4-sigma clip; LimiX-2's eight pipelines, half of them
+transforms, polynomial features (v2.6) and 12-sigma clip (v3.5 and v2, v2.5,
+v3 classifiers); TabICL's and TabFM's 4-sigma clip; LimiX-2's eight
+pipelines, half of them
 quantile-uniform with the originals and SVD components and half power; and
 Kumo Tabular's four transforms in turn (none, a power transform, a robust
 scaling with a soft clip at 3, and a Gaussian rank transform), its 4-sigma clip
@@ -192,8 +197,8 @@ many standard deviations of the context, and then recomputed without the
 values beyond the first bounds. A value past a bound is pulled back to the
 bound plus the logarithm of its magnitude, so extreme values keep their order
 but lose their leverage. Under `transforms="auto"`, `"auto"` is the model's
-own clip (4 on TabICL, TabFM and Kumo Tabular, 12 on TabPFN-3.5, none on the
-others), and
+own clip (4 on TabICL, TabFM and Kumo Tabular, 12 on TabPFN-3.5 and
+the v2, v2.5 and v3 classifiers, none on the others), and
 under an explicit recipe it means no clip. A number clips at that many
 standard deviations on every model (LimiX-2 has no clip of its own, so LAZY
 applies it there), and `None` turns clipping off everywhere.
@@ -220,7 +225,7 @@ A categorical column reaches the model as the codes of its categories, 0 to
 k - 1, where its categories are those the context holds, in the order of its
 pandas type, or sorted for a column marked another way. A missing value, or a
 category that the context did not hold, is missing. A model that encodes
-categories itself (TabPFN, Kumo Tabular) is told which columns they are;
+categories itself (TabPFN, Kumo Tabular, Causilo) is told which columns they are;
 TabICL, TabFM and LimiX-2 read the codes as numbers (see
 [Categorical columns](limits.md#categorical-columns)). A column of pandas'
 ordered `category` type, such as a quality from poor to good, is not

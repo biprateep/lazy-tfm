@@ -29,10 +29,12 @@ and are re-exported from the top-level :mod:`lazy`.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import dataclasses
+import functools
 from importlib import metadata
 import pathlib
+from typing import Any, Literal
 
 from lazy import _warnings
 
@@ -82,6 +84,16 @@ class LicenseWarning(_warnings.LazyWarning):
 
 class _GatedError(PermissionError):
     """The Hub refused gated weights to this machine's login, if any."""
+
+
+def _is_denied_http_error(error: Exception, utils: Any) -> bool:
+    """Whether ``error`` is a Hub HTTP 401/403 or missing-token refusal."""
+    if isinstance(error, utils.LocalTokenNotFoundError):
+        return True
+    if isinstance(error, utils.HfHubHTTPError):
+        response = getattr(error, "response", None)
+        return getattr(response, "status_code", None) in (401, 403)
+    return False
 
 
 class UnknownNameError(KeyError, ValueError):
@@ -174,6 +186,11 @@ class Checkpoint:
             (``"lazy-mymodel 1.0"``), or the module of a class passed to
             :func:`lazy.models.register`. Set by the registry; None for
             lazy's own.
+        task: Which heads the weights hold: ``"regression"``,
+            ``"classification"``, or ``"both"`` for one file that serves
+            either. A classifier of its own is filed under
+            ``"<backend>:<version>:classifier"``, so that it never takes
+            the key of its regressor.
 
     The six fields from ``display_name`` to ``cpu`` write the
     documentation's table of the models (docs/models/index.md), so they
@@ -199,16 +216,21 @@ class Checkpoint:
     page: str = ""
     extra: str = ""
     plugin: str | None = None
+    task: Literal["regression", "classification", "both"] = "regression"
 
     @property
     def key(self) -> str:
         """The ``"<backend>:<version>"`` key this checkpoint is filed under.
 
+        A checkpoint that holds only a classifier is filed under
+        ``"<backend>:<version>:classifier"``.
+
         Examples:
             >>> get_checkpoint("tabpfn").key
             'tabpfn:v3.5'
         """
-        return f"{self.backend}:{self.version}"
+        suffix = ":classifier" if self.task == "classification" else ""
+        return f"{self.backend}:{self.version}{suffix}"
 
     def download(self, *, local_files_only: bool = False) -> pathlib.Path:
         """Fetches (or locates) the weights and returns the path they live at.
@@ -278,44 +300,143 @@ class Checkpoint:
             self._warn_unconfirmed(path)
         return path
 
-    def _fetch(self, *, local_files_only: bool) -> pathlib.Path:
-        """One ``huggingface_hub`` download call; see :meth:`download`.
+    def download_files(self, names: Sequence[str]) -> pathlib.Path:
+        """Fetches (or locates) some files of a snapshot, such as a tokenizer's.
+
+        Each file is taken from the local cache if it is there, at the
+        pinned revision, and from the Hub otherwise; no other file of the
+        snapshot, such as the weights, is fetched.
+
+        Args:
+            names: The files, by their names at the root of ``repo_id``.
+
+        Returns:
+            The snapshot directory, which holds them.
 
         Raises:
-            PermissionError: If the repository is gated and this machine's
-                Hugging Face login, if any, has no access to it; the message
-                says how to get it.
+            ValueError: If ``names`` is empty.
+            PermissionError: If the repository denies access; the message says
+                how to authenticate without exposing tokens.
+            OSError: If a file is not cached and the Hub cannot be reached,
+                as ``huggingface_hub`` raises it.
         """
         import huggingface_hub  # noqa: PLC0415 - kept out of `import lazy`.
         from huggingface_hub import utils  # noqa: PLC0415
 
-        try:
-            if self.filename is not None:
-                return pathlib.Path(
+        if not names:
+            raise ValueError(f"no file of {self.repo_id} was named to download")
+
+        paths = []
+        for name in names:
+            try:
+                path = pathlib.Path(
                     huggingface_hub.hf_hub_download(
-                        repo_id=self.repo_id,
-                        filename=self.filename,
+                        self.repo_id,
+                        name,
                         revision=self.revision,
-                        local_files_only=local_files_only,
+                        local_files_only=True,
                     )
                 )
-            return pathlib.Path(
-                huggingface_hub.snapshot_download(
-                    repo_id=self.repo_id,
-                    revision=self.revision,
-                    allow_patterns=self._patterns(),
-                    local_files_only=local_files_only,
+            except FileNotFoundError:
+                path = self._call_hub(
+                    functools.partial(
+                        huggingface_hub.hf_hub_download,
+                        self.repo_id,
+                        name,
+                        revision=self.revision,
+                    ),
+                    utils,
                 )
+            paths.append(path)
+        return paths[0].parent
+
+    def _denied_access(self, *, gated: bool) -> _GatedError:
+        """Clear access guidance without forwarding upstream error text."""
+        page = f"https://huggingface.co/{self.repo_id}"
+        name = self.display_name or self.repo_id
+        if gated:
+            return _GatedError(
+                f"The {name} weights are gated on Hugging Face, and this "
+                f"machine has no access to them. To get it, accept their "
+                f"license at {page} while logged in to Hugging Face, then "
+                "log in here with `hf auth login`, or set the environment "
+                "variable HF_TOKEN to a token of that account."
             )
-        except utils.GatedRepoError as error:
-            page = f"https://huggingface.co/{self.repo_id}"
-            raise _GatedError(
-                f"The {self.display_name or self.repo_id} weights are gated on "
-                f"Hugging Face, and this machine has no access to them. To "
-                f"get it, accept their license at {page} while logged in to "
-                "Hugging Face, then log in here with `hf auth login`, or set "
-                "the environment variable HF_TOKEN to a token of that account."
-            ) from error
+        return _GatedError(
+            f"Hugging Face denied access to the {name} weights. Accept their "
+            f"license at {page} if required, then log in here with `hf auth "
+            "login`, or set the environment variable HF_TOKEN to a valid token "
+            "of that account."
+        )
+
+    def _missing_offline(self) -> FileNotFoundError:
+        """Clear offline error naming missing weights and how to cache them."""
+        name = self.display_name or self.repo_id
+        if self.backend:
+            cmd = f"lazy download {self.backend}"
+            if self.key != self.backend:
+                cmd += f"` (or `lazy download {self.key}"
+            step = (
+                f"go online or run `{cmd}` while online to download them into "
+                "the local Hugging Face cache"
+            )
+        else:
+            step = (
+                "go online to download them into the local Hugging Face cache"
+            )
+        return FileNotFoundError(
+            f"The {name} weights ({self.repo_id}) are not in the local "
+            f"Hugging Face cache; {step}."
+        )
+
+    def _call_hub(
+        self, fetch: Callable[[], str | pathlib.Path], utils: Any
+    ) -> pathlib.Path:
+        """Runs a ``huggingface_hub`` download, translating Hub errors."""
+        try:
+            return pathlib.Path(fetch())
+        except utils.GatedRepoError:
+            raise self._denied_access(gated=True) from None
+        except utils.LocalEntryNotFoundError:
+            raise self._missing_offline() from None
+        except (utils.LocalTokenNotFoundError, utils.HfHubHTTPError) as error:
+            if _is_denied_http_error(error, utils):
+                raise self._denied_access(gated=False) from None
+            raise
+
+    def _fetch(self, *, local_files_only: bool) -> pathlib.Path:
+        """One ``huggingface_hub`` download call; see :meth:`download`.
+
+        Raises:
+            FileNotFoundError: If weights are missing from the local cache and
+                offline.
+            PermissionError: If the repository denies access; the message says
+                how to authenticate without exposing tokens.
+        """
+        import huggingface_hub  # noqa: PLC0415 - kept out of `import lazy`.
+        from huggingface_hub import utils  # noqa: PLC0415
+
+        if self.filename is not None:
+            return self._call_hub(
+                functools.partial(
+                    huggingface_hub.hf_hub_download,
+                    repo_id=self.repo_id,
+                    filename=self.filename,
+                    revision=self.revision,
+                    local_files_only=local_files_only,
+                ),
+                utils,
+            )
+        return self._call_hub(
+            functools.partial(
+                huggingface_hub.snapshot_download,
+                repo_id=self.repo_id,
+                revision=self.revision,
+                allow_patterns=self._patterns(),
+                local_files_only=local_files_only,
+            ),
+            utils,
+        )
 
     def _complete(self, path: pathlib.Path) -> bool:
         """Whether the cached weights at ``path`` are all there.
@@ -380,8 +501,9 @@ class Checkpoint:
         """Warns that a cached snapshot may be missing files."""
         _warnings.warn(
             f"the cached snapshot of {self.repo_id} at {path} could not be "
-            "confirmed complete, and may be what an interrupted download "
-            "left behind. Run lazy.download_checkpoint("
+            "confirmed complete: it may hold only some of its files, such as "
+            "what an interrupted download left behind, or a tokenizer "
+            "fetched alone to count tokens. Run lazy.download_checkpoint("
             f"{self.key!r}) with a network connection to complete it.",
             RuntimeWarning,
         )
@@ -395,9 +517,11 @@ class Checkpoint:
 
         Beside the snapshots in the repository's cache entry
         (``<entry>/snapshots/<revision>``), so deleting the model from the
-        cache takes it too.
+        cache takes it too. Separate classifier snapshots of the same
+        repository carry a suffix so their completion markers never collide.
         """
-        return path.parent.parent / "lazy-complete" / path.name
+        suffix = "-classifier" if self.task == "classification" else ""
+        return path.parent.parent / "lazy-complete" / f"{path.name}{suffix}"
 
     def _marker_text(self) -> str:
         """What a marker holds: the patterns the snapshot was fetched with."""
@@ -470,12 +594,17 @@ _KUMO_LICENSE = (
     "https://huggingface.co/nvidia/Kumo-Tabular."
 )
 
-# The files of a Causilo repository that hold its regressor; the classifier
-# beside it is not fetched.
+# The files of a Causilo repository that hold its regressor and its classifier;
+# each snapshot entry fetches one head's weights beside LICENSE.
 _CAUSILO_FILES = (
     "LICENSE",
     "regressor/config.json",
     "regressor/model.safetensors",
+)
+_CAUSILO_CLASSIFIER_FILES = (
+    "LICENSE",
+    "classifier/config.json",
+    "classifier/model.safetensors",
 )
 
 CHECKPOINTS: dict[str, Checkpoint] = {
@@ -506,6 +635,33 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             gpu="optional",
             cpu="yes",
         ),
+        # Causilo 1.0's classifier: its own directory in the same snapshot
+        # (classifier/model.safetensors sha256
+        # 2fe50487b33ef6b4ed65d1dab1e48888b86f9ed604317a4b596fea4dd462b7f6).
+        Checkpoint(
+            backend="causilo",
+            version="v1.0",
+            repo_id="nums-ai/causilo",
+            package="causilo",
+            commercial_use=False,
+            allow_patterns=_CAUSILO_CLASSIFIER_FILES,
+            revision="94f2bd91db0737d4da59f347910662905ecb5a09",
+            license_note=(
+                "Causilo 1.0 weights are released by Nums AI under the "
+                "Causilo License v1.0, which allows only research, testing "
+                "and evaluation: commercial or production use of the model "
+                "or its outputs needs a separate license. Read it at "
+                "https://huggingface.co/nums-ai/causilo before use."
+            ),
+            size_note="~140 MB.",
+            display_name="Causilo 1.0",
+            parameters=36_075_834,
+            size_bytes=144_393_474,
+            license_name="Causilo License v1.0, non-commercial",
+            gpu="optional",
+            cpu="yes",
+            task="classification",
+        ),
         Checkpoint(
             backend="causilo",
             version="v1.5",
@@ -529,6 +685,33 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             gpu="recommended",
             cpu="≤1,000 rows",
         ),
+        # Causilo 1.5's classifier: its own directory in the same snapshot
+        # (classifier/model.safetensors sha256
+        # b378d856b0d4cf894426b5d2023db186c44b5e0d1b9261046ccb1f433bc99bf2).
+        Checkpoint(
+            backend="causilo",
+            version="v1.5",
+            repo_id="nums-ai/causilo-1.5",
+            package="causilo",
+            commercial_use=False,
+            allow_patterns=_CAUSILO_CLASSIFIER_FILES,
+            revision="4ca2275bae85014a19422e8c18fcf8f24c5c14e1",
+            license_note=(
+                "Causilo 1.5 weights are released by Nums AI under the Nums "
+                "AI Model License, which allows only research, testing and "
+                "evaluation: commercial or production use of the model or "
+                "its outputs needs a separate license. Read it at "
+                "https://huggingface.co/nums-ai/causilo-1.5 before use."
+            ),
+            size_note="~1.1 GB.",
+            display_name="Causilo 1.5",
+            parameters=275_037_982,
+            size_bytes=1_100_280_303,
+            license_name="Nums AI Model License, non-commercial",
+            gpu="recommended",
+            cpu="≤1,000 rows",
+            task="classification",
+        ),
         # Kumo Tabular's three sizes live in one repository, tagged v1.0.1 at
         # this commit; each has a classifier and a regressor.
         Checkpoint(
@@ -548,6 +731,26 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             gpu="recommended",
             cpu="no",
         ),
+        # Kumo Large classifier (sha256
+        # cc21484316949641cc3d65a7bb6c36cdea854cc569435755ff23b850018ec613).
+        Checkpoint(
+            backend="kumo",
+            version="v1-large",
+            repo_id="nvidia/Kumo-Tabular",
+            package="structured-data-models",
+            commercial_use=True,
+            filename="large/classifier.pt",
+            revision="3c3e10bbdb590ace29e7026847f92db3c603096d",
+            license_note=_KUMO_LICENSE,
+            size_note="~850 MB. Pretrained on tables of up to 60,000 rows.",
+            display_name="Kumo Tabular Large",
+            parameters=213_668_602,
+            size_bytes=854_850_034,
+            license_name="OpenMDW-1.1",
+            gpu="recommended",
+            cpu="no",
+            task="classification",
+        ),
         Checkpoint(
             backend="kumo",
             version="v1-medium",
@@ -565,6 +768,26 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             gpu="recommended",
             cpu="no",
         ),
+        # Kumo Medium classifier (sha256
+        # 70d6aee8fd13416300afead71a5145a40edb790952e2417d87f27b3f7e57793d).
+        Checkpoint(
+            backend="kumo",
+            version="v1-medium",
+            repo_id="nvidia/Kumo-Tabular",
+            package="structured-data-models",
+            commercial_use=True,
+            filename="medium/classifier.pt",
+            revision="3c3e10bbdb590ace29e7026847f92db3c603096d",
+            license_note=_KUMO_LICENSE,
+            size_note="~250 MB. Pretrained on tables of up to 60,000 rows.",
+            display_name="Kumo Tabular Medium",
+            parameters=61_485_626,
+            size_bytes=246_117_940,
+            license_name="OpenMDW-1.1",
+            gpu="recommended",
+            cpu="no",
+            task="classification",
+        ),
         Checkpoint(
             backend="kumo",
             version="v1-small",
@@ -581,6 +804,26 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="OpenMDW-1.1",
             gpu="optional",
             cpu="yes",
+        ),
+        # Kumo Small classifier (sha256
+        # 1ff91f484e19021aaf7d9eff6cc07e6d95a60b4aaad73e83e2ab2c3bfd2b617).
+        Checkpoint(
+            backend="kumo",
+            version="v1-small",
+            repo_id="nvidia/Kumo-Tabular",
+            package="structured-data-models",
+            commercial_use=True,
+            filename="small/classifier.pt",
+            revision="3c3e10bbdb590ace29e7026847f92db3c603096d",
+            license_note=_KUMO_LICENSE,
+            size_note="~110 MB. Pretrained on tables of up to 60,000 rows.",
+            display_name="Kumo Tabular Small",
+            parameters=27_458_378,
+            size_bytes=109_936_978,
+            license_name="OpenMDW-1.1",
+            gpu="optional",
+            cpu="yes",
+            task="classification",
         ),
         Checkpoint(
             backend="tabfm",
@@ -607,6 +850,7 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="Google, non-commercial",
             gpu="yes",
             cpu="no",
+            task="both",
         ),
         Checkpoint(
             backend="tabfm",
@@ -633,6 +877,7 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="Google, non-commercial",
             gpu="yes",
             cpu="no",
+            task="both",
         ),
         Checkpoint(
             backend="limix",
@@ -657,6 +902,7 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="StableAI LimiX, non-commercial",
             gpu="yes",
             cpu="no",
+            task="both",
         ),
         Checkpoint(
             backend="tabicl",
@@ -677,6 +923,30 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="BSD-3-Clause",
             gpu="optional",
             cpu="yes",
+        ),
+        # TabICL's classifier: a file of its own beside the regressor, at the
+        # same revision (sha256 bdc7dbd5e4ff21f8f0456fcf90c6b7cd
+        # f72dbea960f2d05b19bec19f9b3d4ed0).
+        Checkpoint(
+            backend="tabicl",
+            version="v2",
+            repo_id="jingang/TabICL",
+            package="tabicl",
+            commercial_use=True,
+            filename="tabicl-classifier-v2-20260212.ckpt",
+            revision="4dcd344ece2c00be9e831fdd35bed57b5ad83e19",
+            license_note=(
+                "TabICL is released under BSD-3-Clause; see "
+                "https://huggingface.co/jingang/TabICL."
+            ),
+            size_note="~110 MB. Ten classes natively, more by a hierarchy.",
+            display_name="TabICLv2",
+            parameters=27_552_258,
+            size_bytes=110_368_038,
+            license_name="BSD-3-Clause",
+            gpu="optional",
+            cpu="yes",
+            task="classification",
         ),
         # The TabPFN family. Every filename below names "the default" of its
         # release, which is a moving name -- the repository is free to replace
@@ -705,6 +975,33 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             gpu="optional",
             cpu="≤1,000 rows",
         ),
+        # TabPFN v2's classifier lives in its own repository at the same
+        # license (sha256
+        # cf8c519c01eaf1613ee91239006d57b1c806ff5f23ac1aeb1315ba1015210e49).
+        Checkpoint(
+            backend="tabpfn",
+            version="v2",
+            repo_id="Prior-Labs/TabPFN-v2-clf",
+            package="tabpfn",
+            commercial_use=True,
+            filename="tabpfn-v2-classifier-finetuned-zk73skhh.ckpt",
+            revision="275f19d2add9c2c0de38f9ebaded3856599fa2e7",
+            license_note=(
+                "TabPFN v2 weights are released by Prior Labs under the Prior "
+                "Labs License v1.1, which is Apache-2.0 with an added "
+                "attribution clause -- the only TabPFN version here that is "
+                "not non-commercial. See "
+                "https://huggingface.co/Prior-Labs/TabPFN-v2-clf."
+            ),
+            size_note="~29 MB. Pretrained for at most 10,000 context rows.",
+            display_name="TabPFN-2",
+            parameters=7_244_554,
+            size_bytes=29_009_539,
+            license_name="Apache-2.0 + attribution",
+            gpu="optional",
+            cpu="≤1,000 rows",
+            task="classification",
+        ),
         Checkpoint(
             backend="tabpfn",
             version="v2.5",
@@ -725,6 +1022,30 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="Prior Labs, non-commercial",
             gpu="optional",
             cpu="≤1,000 rows",
+        ),
+        # TabPFN-2.5's classifier: its own file in the same snapshot (sha256
+        # 5d7170e2d3af01f9c501bb09ec3bd12e9944f8604de18002c647873c6ec04a12).
+        Checkpoint(
+            backend="tabpfn",
+            version="v2.5",
+            repo_id="Prior-Labs/tabpfn_2_5",
+            package="tabpfn",
+            commercial_use=False,
+            filename="tabpfn-v2.5-classifier-v2.5_default.ckpt",
+            revision="6c45f3a6d0d07c6c5f62572e04a0c2929de91b8b",
+            license_note=(
+                "TabPFN-2.5 weights are released by Prior Labs under the "
+                "TABPFN-2.5 Non-Commercial License; read it at "
+                "https://huggingface.co/Prior-Labs/tabpfn_2_5 before use."
+            ),
+            size_note="~43 MB. Pretrained for at most 50,000 context rows.",
+            display_name="TabPFN-2.5",
+            parameters=10_718_218,
+            size_bytes=42_935_499,
+            license_name="Prior Labs, non-commercial",
+            gpu="optional",
+            cpu="≤1,000 rows",
+            task="classification",
         ),
         Checkpoint(
             backend="tabpfn",
@@ -747,6 +1068,30 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             gpu="optional",
             cpu="≤1,000 rows",
         ),
+        # TabPFN-2.6's classifier: its own file in the same snapshot (sha256
+        # 0578fa56f97e11024e31735aaec2c4e7332584b7730242fbaf6c0bbd0299206a).
+        Checkpoint(
+            backend="tabpfn",
+            version="v2.6",
+            repo_id="Prior-Labs/tabpfn_2_6",
+            package="tabpfn",
+            commercial_use=False,
+            filename="tabpfn-v2.6-classifier-v2.6_default.ckpt",
+            revision="24148873a9a5992b429833d07363690dcffd02a8",
+            license_note=(
+                "TabPFN-2.6 weights are released by Prior Labs under the "
+                "TABPFN-2.6 Non-Commercial License; read it at "
+                "https://huggingface.co/Prior-Labs/tabpfn_2_6 before use."
+            ),
+            size_note="~43 MB.",
+            display_name="TabPFN-2.6",
+            parameters=10_732_042,
+            size_bytes=43_044_699,
+            license_name="Prior Labs, non-commercial",
+            gpu="optional",
+            cpu="≤1,000 rows",
+            task="classification",
+        ),
         Checkpoint(
             backend="tabpfn",
             version="v3",
@@ -767,6 +1112,30 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="Prior Labs, non-commercial",
             gpu="recommended",
             cpu="no",
+        ),
+        # TabPFN-3's classifier: its own file in the same snapshot (sha256
+        # d0d865d54dfbc524f5703104be90620182dca7e5fb2c16de72e9959ea18f3988).
+        Checkpoint(
+            backend="tabpfn",
+            version="v3",
+            repo_id="Prior-Labs/tabpfn_3",
+            package="tabpfn",
+            commercial_use=False,
+            filename="tabpfn-v3-classifier-v3_default.ckpt",
+            revision="24a16a89d245878b846555110985634aa2e656d7",
+            license_note=(
+                "TabPFN-3 weights are released by Prior Labs under the "
+                "TABPFN-3 Non-Commercial License; read it at "
+                "https://huggingface.co/Prior-Labs/tabpfn_3 before use."
+            ),
+            size_note="~213 MB.",
+            display_name="TabPFN-3",
+            parameters=53_158_145,
+            size_bytes=212_804_803,
+            license_name="Prior Labs, non-commercial",
+            gpu="recommended",
+            cpu="no",
+            task="classification",
         ),
         # From v3.5 on one checkpoint carries both a classification and a
         # regression head, so these two files are not regressor-specific.
@@ -790,6 +1159,7 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="Prior Labs, non-commercial",
             gpu="recommended",
             cpu="no",
+            task="both",
         ),
         Checkpoint(
             backend="tabpfn",
@@ -813,6 +1183,7 @@ CHECKPOINTS: dict[str, Checkpoint] = {
             license_name="Prior Labs, non-commercial",
             gpu="optional",
             cpu="≤5,000 rows",
+            task="both",
         ),
     )
 }
@@ -1149,6 +1520,32 @@ ENCODER_CHECKPOINTS: dict[str, Checkpoint] = {
             # encoders extra nor all installs it.
             extra="tirex",
         ),
+        _encoder(
+            "spectrum",
+            "moment-1-small",
+            repo_id="AutonLab/MOMENT-1-small",
+            revision="411e288267f82cce86296dbe4d6c8bc533cc162f",
+            files=("config.json", "model.safetensors"),
+            size_bytes=151_616_275,
+            parameters=37_901_512,
+            display_name="MOMENT-1-small",
+            license_name="MIT",
+            package="transformers",
+            commercial_use=True,
+        ),
+        _encoder(
+            "spectrum",
+            "mantis-v2",
+            repo_id="paris-noah/MantisV2",
+            revision="8f6ca35cb54ab14b120618943c6fca5ddf5a76a6",
+            files=("config.json", "model.safetensors"),
+            size_bytes=16_772_023,
+            parameters=4_188_690,
+            display_name="MantisV2",
+            license_name="Apache-2.0",
+            package="safetensors",
+            commercial_use=True,
+        ),
     )
 }
 """The pinned weights of every pretrained encoder, keyed
@@ -1156,7 +1553,8 @@ ENCODER_CHECKPOINTS: dict[str, Checkpoint] = {
 """
 
 DEFAULT_ENCODER_MODELS: dict[str, str] = {
-    "image": "dinov2-with-registers-small",
+    "image": "clip-vit-base-patch16",
+    "spectrum": "moment-1-small",
     "text": "e5-small-v2",
     "time": "chronos-t5-tiny",
 }
@@ -1183,8 +1581,8 @@ def get_checkpoint(name: str, version: str | None = None) -> Checkpoint:
     """Returns the pinned checkpoint for a backend, at a version.
 
     An encoder's weights are found the same way: ``name`` is its modality
-    (``"text"``, ``"image"`` or ``"time"``), the version is its model, and
-    the defaults are :data:`lazy.encoders.DEFAULT_MODELS`.
+    (``"text"``, ``"image"``, ``"spectrum"`` or ``"time"``), the version is its
+    model, and the defaults are :data:`lazy.encoders.DEFAULT_MODELS`.
 
     Args:
         name: A backend name, which takes that backend's default version, or
@@ -1240,7 +1638,9 @@ def list_versions(name: str) -> list[str]:
     """
     checkpoints, _ = tables(name)
     return sorted(
-        spec.version for spec in checkpoints.values() if spec.backend == name
+        spec.version
+        for spec in checkpoints.values()
+        if spec.backend == name and spec.task != "classification"
     )
 
 
@@ -1271,10 +1671,15 @@ def download_checkpoint(name: str, version: str | None = None) -> pathlib.Path:
 
     Examples:
         >>> sorted(CHECKPOINTS)  # doctest: +NORMALIZE_WHITESPACE
-        ['causilo:v1.0', 'causilo:v1.5', 'kumo:v1-large', 'kumo:v1-medium',
-         'kumo:v1-small', 'limix:v2', 'tabfm:v1.0', 'tabfm:v1.1', 'tabicl:v2',
-         'tabpfn:v2', 'tabpfn:v2.5', 'tabpfn:v2.6', 'tabpfn:v3', 'tabpfn:v3.5',
-         'tabpfn:v3.5-fast']
+        ['causilo:v1.0', 'causilo:v1.0:classifier', 'causilo:v1.5',
+         'causilo:v1.5:classifier', 'kumo:v1-large',
+         'kumo:v1-large:classifier', 'kumo:v1-medium',
+         'kumo:v1-medium:classifier', 'kumo:v1-small',
+         'kumo:v1-small:classifier', 'limix:v2', 'tabfm:v1.0', 'tabfm:v1.1',
+         'tabicl:v2', 'tabicl:v2:classifier', 'tabpfn:v2',
+         'tabpfn:v2.5', 'tabpfn:v2.5:classifier', 'tabpfn:v2.6',
+         'tabpfn:v2.6:classifier', 'tabpfn:v2:classifier', 'tabpfn:v3',
+         'tabpfn:v3.5', 'tabpfn:v3.5-fast', 'tabpfn:v3:classifier']
     """
     checkpoint = get_checkpoint(name, version)
     _prefetch(checkpoint, download=True)

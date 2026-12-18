@@ -26,6 +26,31 @@ The rows to explain should not be rows of the context. A model recognizes its
 context rows and predicts their targets whatever the features, so every
 feature would look less important than it is.
 
+A pipeline whose `Tabularizer` kept a trained adaptive network (see
+{doc}`adapter`) fitted its model on the rows of the context that
+`context_rows_` lists, by position, not on the training queries. A method
+that keeps the fitted pipeline, a gradient method or one with `exact=False`,
+needs the context its model was fitted on, so give it those rows:
+
+```python
+rows = model[0].context_rows_
+interp.explain(
+    model, X_test, y_test, X_train.iloc[rows], np.asarray(y_train)[rows],
+    method="gradient",
+)
+```
+
+A method that refits the pipeline takes the whole context: its refit trains
+the network again and fits the rest on the rows that the new network leaves.
+An ensemble's members whose reducers have other `random_state`s split the
+rows otherwise, and their models read other rows. A refit at a stage
+(`at="tabularizer"`) then fits each member's rest on the rows that every
+member leaves, fewer than any one leaves, and warns with their share; and no
+one context is every fitted member's, so a method that keeps the fitted
+ensemble has no context to take, and its error says so. Leave the reducers'
+`random_state` at its default, or give every member the same, for the
+members to read the same rows.
+
 ## What is attributed
 
 A point prediction hides the features that change only the spread of a
@@ -54,6 +79,20 @@ every feature set: the fitted model's grid by default, or `y_grid`
 ({doc}`distributions` defines the scores). The mean has no direction: a positive attribution raises the
 prediction. `explanation.metrics` records each metric's name, units and whether
 it has a direction.
+
+For classifiers, `metric` takes names from {data}`lazy.interp.CLASS_METRICS`
+(`"cde_loss"`, `"brier"`, `"log_loss"`, and `"rps"` for ordered classes) or
+predicted probabilities from {data}`lazy.interp.CLASS_PREDICTIONS`
+(`"p_true"`, or `"p:<label>"` for a single class). Removal methods
+(`"shapley"`, `"loco"`, `"permutation"`), {func}`~lazy.interp.buildup`,
+{func}`~lazy.interp.explain_context` (`"loo"` and `"gradient"`), and the
+gradient methods (`"gradient"`, `"integrated_gradients"`) all support
+classifiers across all six classifying backends, `LazyClassifier`,
+`LazyEnsembleModel` (`"linear"` and `"geometric"` pooling), and `LazyPipeline`.
+Multi-class extensions without a differentiable class pass (TabICL
+hierarchical past 10 classes, Causilo upstream ECOC past 10 classes, and
+`class_extension="ecoc"` past `max_classes`) raise `NotImplementedError` (see
+{doc}`classification`).
 
 `explanation.importance()` averages the attributions over the explained rows,
 one column per metric. `signed=False` averages their absolute values instead,
@@ -149,15 +188,17 @@ trains through the model. By default (`exact=None`, which resolves to
 `"loco"` keep the pipeline's fitted steps and refit only the model at its
 end, on the steps' output, so nothing trains per feature set. A column of the
 steps' output is dropped when every source column it reads is absent: one
-source column for a scaler's column or a principal component of one
-embedding, and every column of the table for a principal component of the
-table. A source column opened into elements is absent when all its elements
-are. A column that an adaptive reducer reads goes in as missing instead, in
-the context and the queries, since each of its columns mixes every input
-column: a column of items as missing items, a tabular column as `NaN`. A
+source column for a scaler's column or a reduced column of one embedding,
+and every column of the table for a reduced column of the table. A source
+column opened into elements is absent when all its elements are. A column
+that an adaptive reducer whose columns mix the sources reads goes in as
+missing instead, in the context and the queries, since each of its columns
+mixes every input column: a column of items as missing items, a tabular
+column as `NaN`. A
 reduced column stays while a source column it reads is present, even where
 the absent ones leave it the same in every row. The pipeline must then be
-fitted on `X_context`. This default holds where each step keeps every output
+fitted on `X_context` (the rows of `context_rows_` behind a trained adaptive
+network). This default holds where each step keeps every output
 column on one source column: a `Tabularizer` whose `remainder` is not a
 transformer, and scikit-learn's scalers and `OrdinalEncoder`. A step of your
 own opts in with a `keeps_sources` attribute that is `True`, a promise that
@@ -215,7 +256,8 @@ correlated.
 The two gradient methods keep the fitted model, and take the derivatives of a
 metric $s$ of row $x$ in its features through the model's forward pass.
 Neither refits; both need the context the model was fitted on, as `X_context`
-and `y_context`. They check it: the pass's means must match `predict`'s to
+and `y_context` (the rows of `context_rows_` behind a trained adaptive
+network). They check it: the pass's means must match `predict`'s to
 1e-3 of the targets' scale (their standard deviation plus their absolute
 mean). For a model in mixed precision on a GPU, its pass and `predict` round
 along different paths, and the check allows 8 unit roundoffs of its type:
@@ -229,9 +271,8 @@ reads it. A missing value of the row has no gradient, so its attribution is 0.
 Integrated gradients keep it missing along the whole path, so the values of
 the row still sum to what the path adds. A gradient cannot credit the fact
 that a value is missing; a removal method, such as permutation or leave one
-covariate out, can. The differentiable passes of TabPFN, TabICL, TabFM, LimiX
-and Kumo read a missing value; that of Causilo 1.0 does not yet, and Causilo
-1.5 has none.
+covariate out, can. The differentiable passes of TabPFN, TabICL, TabFM, LimiX,
+Kumo and Causilo read a missing value.
 TabPFN v3.5 fills a missing value with its column's mean before it ranks the
 column, so many missing values tie many context rows at the mean. The default
 baseline is near that mean, and there the smoothed ranks depart most from the
@@ -266,9 +307,9 @@ and `explanation.sum_error` their difference from the sum, which shows whether
 
 The context takes no gradient in either method, so every backend encodes the
 context once, without autograd, and the graph of a pass holds the points of
-the rows explained alone: TabPFN, TabICL and Kumo through upstream's cache of
-attention keys and values, TabFM through upstream's prefill and decode, and
-LimiX through lazy's own cache of its layers. `kv_cache=False` turns this off.
+the rows explained alone: TabPFN, TabICL, Kumo and Causilo through upstream's
+cache of attention keys and values, TabFM through upstream's prefill and
+decode, and LimiX through lazy's own cache of its layers. `kv_cache=False` turns this off.
 On a 16 GB GPU, one row's `method="gradient"` through a `Tabularizer` of
 images and text then TabPFN v3.5 peaks at 4.3 GiB of GPU memory against 250
 context rows, 7.3 GiB against 1,000 and 10.0 GiB against 3,000; without the
@@ -276,8 +317,9 @@ cache, 2,000 context rows did not fit in 59 GiB. TabICL peaks at 6.9 GiB
 against 1,000 context rows and 13.4 GiB against 3,000; without the cache,
 1,000 did not fit in the GPU's memory. On a table of 10 numeric columns, with
 GPU memory capped at 13.5 GiB, one row's gradient against 3,000 context rows
-peaks at 8.3 GiB with TabFM in float32, 8.6 GiB with LimiX, 6.5 GiB of it the
-cache its fit keeps, and 1.7 GiB with Kumo; without the cache, 1,000 rows did
+peaks at 8.3 GiB with TabFM in float32, 1.7 GiB with Kumo, and 5.8 GiB with
+LimiX-2, 5.1 GiB of it the model and the caches its fit keeps (4.3 and 4.0
+GiB under `transforms=("none",)`); without the cache, 1,000 rows did
 not fit with TabFM or Kumo, nor 250 with LimiX. `explain_context`
 differentiates with respect to the context, so it holds the context on the
 graph.
@@ -346,7 +388,11 @@ where $e_k$ are the distinct context values of the column, $m_k$ the number of
 context rows at each, and $n$ the number of context rows. A value outside
 the context's range is held at the midrank of the nearest extreme,
 $r_{\min} = m_1/(2n)$ and $r_{\max} = 1 - m_K/(2n)$ for the lowest and the
-highest distinct values.
+highest distinct values. Causilo 1.5 (`version="v1.5"`) ranks each value of
+its view the same way, but holds none: its rank is 0 below the context's range
+and 1 above it, $r_{\min} = 0$ and $r_{\max} = 1$. It ranks a value among
+the present context values of its column only, so there $n$ is their number,
+and a missing value has no rank.
 The rank is a step function of the query: its gradient is zero between the
 context values, and it jumps at each of them. A gradient misses those jumps,
 and so does every step of integrated gradients. On TabPFN v3.5, integrated
@@ -446,7 +492,34 @@ recipe, its default, qualifies, and so does its own soft clip at any
 its clip as `predict` does. A `"power"` member's Yeo-Johnson powers are the
 fit's; for a context that moves, as in `explain_context` and the adaptive
 reducer, they are fitted again, with the gradient of their fit from the
-implicit function theorem.
+implicit function theorem. On TabFM, its own recipe, its default,
+qualifies, and so does its own soft clip at any `outlier_threshold`: the pass
+fits each classifier of the hierarchy on the context it is given, and runs
+its `"none"` and `"power"` members, its clip and its members' subsets of the
+columns as `predict` does, the powers with the gradient of their fit. On
+Causilo 1.5, its own recipe, its default,
+qualifies: the pass computes its three views of the columns on the graph,
+flips the signs of each member's columns and target, and trims and averages
+the members' quantiles as `predict` does. Its Gaussian ranks of the context
+take no gradient, as they are steps; those of a query interpolate linearly
+between the context's values, which the gradient reaches. On Kumo Tabular,
+its own recipe, its default, qualifies, and so does its soft clip at any
+`outlier_threshold`: the pass runs each member's transform (none, a power
+transform, a robust scaling and a Gaussian rank transform) and the clip as
+`predict` does, and trims and averages the members' quantiles. A `"power"`
+member's Yeo-Johnson powers take the gradient of their fit, from the implicit
+function theorem. A Gaussian rank is linear between its knots, as on
+Causilo 1.5; rows of the context tied on a knot share its gradient equally,
+and past 8,192 distinct values a context value that is not a knot is ranked
+as a query value is. On LimiX-2, its
+own recipe, its default, qualifies: the pass fits each member's pipeline
+again on the context it is given and computes its quantile, power and SVD
+steps on the graph, with upstream's values. On Causilo 1.0,
+its own recipe qualifies too: the pass computes its four views of the
+columns on the graph, gives each member its own order of the columns, and
+averages the members' quantiles as `predict` does. A Yeo-Johnson power of
+its power view takes the gradient of its fit, from the implicit function
+theorem.
 
 The columns must be numeric. `explain` refuses any other fit, and names what stands in the way.
 
@@ -460,12 +533,14 @@ The fitted parameters are constants: the gradient does not see how they
 depend on the context.
 
 A {class}`~lazy.Tabularizer` is entered column by column. Its reduction is
-differentiable, and so are the classical encoders of images and time series
-(`image_pixels`, `image_statistics`, `time_statistics`, `time_spectrum`), so
-the gradient reaches the pixels of an image or the values of a series when
-the items of a column have one shape. The value of such a column is the sum
-over its elements, and `explanation.item_values` keeps the value of each
-element, such as a map over the pixels:
+differentiable, and so are {class}`lazy.spectrum.Pretrained` (over fixed
+spectral grids, with missing values filled linearly on the graph) and the
+classical encoders of images and time series (`image_pixels`,
+`image_statistics`, `time_statistics`, `time_power_spectrum`). The gradient
+therefore reaches the pixels of an image or the values of a series or spectrum
+when the items of a column have one shape. The value of such a column is the sum over its elements, and
+`explanation.item_values` keeps the value of each element, such as a map over
+the pixels:
 
 ```python
 model = lazy.make_pipeline(
@@ -496,6 +571,19 @@ baseline of a column of items is the mean of the context's items, value by
 value, over the values that the context has. `explain` takes no gradient in
 the context: it reads the context through the encoders' `transform`, with
 their cache, and holds the items of the explained rows alone.
+
+A network reads a bounded part of an item: the last values of a series, or
+the first tokens of a text (see
+[Pretrained encoders](encoders.md#pretrained-encoders)). A value before the
+part read gets 0, because the network does not read it, not because it does
+not matter; TimesFM alone reads the last finite value before the part, to
+fill a missing value at its start. The tokens of a text after the part read
+are not among those that get a value. The encoder's `transform` warns when it
+cuts an item, and `explain` runs it on the context and on the explained rows
+whenever it predicts them, so one call can warn several times: a gradient
+method twice, a permutation once per prediction. Python's default filter
+shows a warning repeated from one line once. The encoder's `forward`, which
+takes the gradient in the explained rows, does not warn.
 
 A token of a text has no gradient, but the vector that a network looks it up
 as, its input embedding $e_j$, does. Every network of `lazy.text.Pretrained`
@@ -528,21 +616,22 @@ words, sums = encoder.word_values(X_test["note"].iloc[row], values[0, row])
 A step that is a barrier ends the attribution: its output columns become the
 features. `explain` warns with the step's name and the reason, and lists them
 in `explanation.barriers`. The classical encoders of text are barriers, since
-characters have no gradient, and so is Chronos-T5, which reads each value of a
-series as one of a set of tokens. The other networks of `lazy.time.Pretrained`
-pass the gradient to each value of a series, those of `lazy.text.Pretrained`
-to each token of a text, and every network of `lazy.image.Pretrained` to each
-pixel of an image of one size. For an image that is not 8-bit, the gradient
-reaches its raw values through the stretch ({doc}`encoders`), behind
-augmentations too. A column of 8-bit images that an augmentation makes
-float, such as `Rescale`, is a barrier, since its items as they are given are
-not read as the encoder reads them. Behind
-augmentations, a column whose items are padded or lack some values is a
-barrier too, since the augmentations' forwards do not read the `NaN` that
-marks them: series of different lengths or with missing values. A text
-augmentation is a barrier in its own right, since words have no gradient. A
-scikit-learn transformer that lazy does not know is a barrier too, although it
-still predicts as before.
+characters have no gradient, as are {class}`lazy.spectrum.Statistics` (order
+statistics and peak positions) and Chronos-T5, which reads each value of a
+series as one of a set of tokens.
+The other networks of `lazy.time.Pretrained` pass the gradient to each value of
+a series, those of `lazy.spectrum.Pretrained` to each value of a spectrum, those
+of `lazy.text.Pretrained` to each token of a text, and every network of
+`lazy.image.Pretrained` to each pixel of an image of one size. For an image that
+is not 8-bit, the gradient reaches its raw values through the stretch
+({doc}`encoders`), behind augmentations too. A column of 8-bit images that an
+augmentation makes float, such as `Rescale`, is a barrier, since its items as
+they are given are not read as the encoder reads them. Behind augmentations, a
+column whose items are padded or lack some values is a barrier too, since the
+augmentations' forwards do not read the `NaN` that marks them: series of
+different lengths or with missing values. A text augmentation is a barrier in
+its own right, since words have no gradient. A scikit-learn transformer that lazy
+does not know is a barrier too, although it still predicts as before.
 
 ### Stages
 
@@ -555,7 +644,7 @@ A *stage* is a table whose columns can be the features. `at` names one, and
 | a step's name, as `"scale"` | The output of that step of a {class}`~lazy.LazyPipeline`, the user's own steps included, named as the table it returns names them (`x0` onwards for a step that returns an array). A step of a pipeline at the end of a pipeline is `<pipeline>__<step>`. |
 | `"<step>['<column>']"`, as `"tabularizer['poster']"` | The input of a {class}`~lazy.Tabularizer`, with the embedding of that column of items, before any reduction, in place of the items: its columns are `<column>__<name>`, as `poster__image_pixels_y0x0c0`. The other columns stay as the Tabularizer takes them. |
 | `"<step>[*]"`, as `"tabularizer[*]"` | The encodings: the input of a Tabularizer with every column of items at its embedding, right after the encoders and before any reduction. The tabular columns stay raw. |
-| the Tabularizer's own name, as `"tabularizer"` | The Tabularizer's output, which the model reads: the reduced embeddings and table, by the fixed or the trained reducer. A reduced column of the table mixes the tabular columns, so it is a feature of its own. |
+| the Tabularizer's own name, as `"tabularizer"` | The Tabularizer's output, which the model reads: the reduced embeddings, and the table's columns selected raw, `remainder__<column>`, by default. A column of the table reduced by a projection, as `table="reduce"` gives it, mixes the tabular columns, so it is a feature of its own. |
 
 ```python
 interp.stages(model)
@@ -572,9 +661,10 @@ and `"loco"` refit the later steps and the model on the stage's columns, and
 Tabularizer, which reduces the embedding's columns that are present, refitted
 for a removal method, or trained again through the model for a trained
 reducer. A Tabularizer that a coalition leaves without a column of items
-refits without it; with no column of items at all, it reduces the table as
-it would beside embeddings, and a column of noise stands in if there is no
-table.
+refits without it, each source it fits keeping its own
+{class}`~lazy.Source`, its budget too; with no column of items at all, it reduces the table as it would
+beside embeddings, or passes it unchanged where the table passes, and a
+column of noise stands in if there is no table.
 
 A gradient method takes the gradient in the stage's columns, so every later
 step needs a forward; at an embedding, the Tabularizer's other columns of
@@ -673,18 +763,22 @@ so does the cost of Shapley values and leave one out. `explain` warns when
 they would fit the model more than 2,048 times, the fits of exact values of 11
 features. A gradient method sums each element's attribution into its patch.
 
-The columns of an adaptive reducer (`reducer="mlp"`, or a module) mix every
-input column: the network reads all the embeddings and the tabular columns at
-once. At that Tabularizer's output each column is a feature of its own by
-default, the tabular ones included,
-and `expand={column: "column"}` raises an error; attribute at
-`"tabularizer[*]"` for a feature per source column. The fixed reduction
-(`"pca"`) keeps each reduced column within one column's embedding, so the
-default holds there.
+The columns of a module, and of an `"mlp"` network of the designs
+`"shared"`, `"joint"` or `"linear"` ({doc}`adapter`), mix every input column:
+the network reads all the embeddings and the tabular columns at once. When the
+table passes unchanged, with `table="keep"`, it reads the embeddings alone,
+and each tabular column passes beside it as its own feature. At that
+Tabularizer's output each column of the network is a feature of its own by
+default, the tabular ones included where the network reads them, and
+`expand={column: "column"}` raises an error; attribute at `"tabularizer[*]"`
+for a feature per source column. The fixed reduction (`"pca"`) keeps each
+reduced column within one column's embedding, so the default holds there, and
+so do the default design of `"mlp"`, `"separate"`, whose columns each read one
+source, and a Tabularizer that kept its default reduction.
 
 `Explanation.levels` records each feature's granularity: `"column"`,
 `"element"`, `"patch"`, `"embedding"`, `"component"`, `"mixed"` (a column
-of an adaptive reducer, which reads every source; its bar reads
+of an adaptive reducer that reads every source; its bar reads
 "(mixed)") or `"group"`, and
 `Explanation.sources` each feature's source column. When `expand` opens a
 column, `Explanation.columns` holds the column level too, each source column
@@ -710,7 +804,9 @@ outside none of the attribution: `explanation.crops` records the rows and
 columns that it reads, and the captions of `plot_importance` and `plot_row`
 name them. A column behind an augmentation that moves its pixels, such as a
 crop or a turn, gets no window, nor does an entry of `item_values` kept per
-member of an ensemble.
+member of an ensemble. Nor does a column with a block of statistics, the
+default for images, as the block reads every pixel; `statistics=False`
+restores the window.
 {meth}`~lazy.interp.Explanation.patches` gives those patches as an
 `Explanation` of their own, whose `importance()` and bootstrap interval
 apply to each patch. A removal
@@ -750,9 +846,11 @@ named by its modality, class and the parameters that set what it computes,
 such as `"text: Pretrained(bge-small-en-v1.5)"`. The members of an ensemble
 must read each column with the same encoder, or it raises an error.
 
-At the output of an adaptive reducer, whose columns mix every source, no
+At the output of an adaptive reducer whose columns mix every source, no
 column belongs to one source column, so a group of source columns raises an
-error there: group at the input or at `"tabularizer[*]"`.
+error there: group at the input or at `"tabularizer[*]"`. When the table
+passes unchanged, its columns pass beside the network, so a group of them
+works there too.
 
 Groups also lower the cost, which depends on the number of features and not
 of columns. The gradient methods take the gradient of every column at once,
@@ -766,11 +864,11 @@ explained row's attributions as a card. Its top panel sums the row's
 attributions over each group of source columns, by default each modality
 of the columns' encoders, the largest group on top: a solid bar for the sum
 of the positive attributions, a hatched bar for the sum of the negative
-ones, and a tick at their net sum. Below it, a panel per group draws the
-columns' inputs from `X`, each with its own colour scale centred at zero:
-an image under a heat map of its pixels' attributions summed into square
-patches of `patch` pixels, a series as a line coloured point by point, a
-text's tokenizer pieces in shaded boxes, and the tabular columns as bars.
+ones, and a tick at their net sum. Below it, a panel per group draws the item
+of each column in the group. An image renders under a heat map of its pixel
+attributions summed into square patches of `patch` pixels. A spectrum or time
+series renders as a line coloured point by point. Text renders as tokenizer
+pieces in shaded boxes, and tabular columns render as bars.
 A gradient method gives values below the column in `item_values`, and
 `expand` gives them for any method; a column without them draws its item
 alone. The text panel needs `model`, whose encoder splits the text into

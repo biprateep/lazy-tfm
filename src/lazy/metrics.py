@@ -60,7 +60,8 @@ convention then comes with it, so densities from a model's
 histogram-normalized native grid are scored exactly rather than by the
 trapezoid rule over their centers. With bare centers, the densities are
 trapezoid-normalized. To score densities that are constant across each bin on
-edges ``e``, pass ``lazy.Grid.from_edges(e, normalization="histogram")``.
+edges ``e``, pass ``lazy.Grid.from_edges(e)`` (which uses ``"histogram"``
+normalization by default).
 
 Typical usage example::
 
@@ -1202,9 +1203,10 @@ def density_scorer(
         )
 
     Each call of the scorer predicts ``X`` once, and computes only its own
-    score. The estimator must be a model or a
-    :class:`~lazy.pipeline.LazyPipeline`, not a scikit-learn ``Pipeline``
-    or a search object around one.
+    score; for a classifier it indexes ``predict_proba`` by
+    ``estimator.classes_`` (see :doc:`/guide/classification`). The estimator
+    must be a model or a :class:`~lazy.pipeline.LazyPipeline`, not a
+    scikit-learn ``Pipeline`` or a search object around one.
 
     Args:
         score: One of :data:`DENSITY_SCORES`: ``"cde_loss"``
@@ -1246,6 +1248,548 @@ def _negative_score(
         )
     rows = estimator._row_scores(X, y, y_grid, (score,))  # noqa: SLF001 - lazy's own estimators.
     return _negated_mean(rows.terms[score])
+
+
+# --------------------------------------------------------------------------
+# Class probabilities
+# --------------------------------------------------------------------------
+
+Unseen: TypeAlias = Literal["raise", "floor"]
+"""What the class scores do with a true label outside the classes."""
+
+UNSEEN: tuple[str, ...] = ("raise", "floor")
+"""The accepted values of ``unseen``: ``"raise"`` refuses such a label, and
+``"floor"`` scores it as a class of probability 0, with a warning (the log
+loss at :data:`NLL_DENSITY_FLOOR`; the RPS, which needs the label's rank
+among the classes, is NaN). A missing label (None or NaN) is refused
+either way."""
+
+CLASS_SCORES: tuple[str, ...] = ("cde_loss", "brier", "log_loss", "rps")
+"""The proper scores of class probabilities, each lower-is-better.
+
+``cde_loss`` is :func:`class_cde_loss`, ``brier`` :func:`brier_score`,
+``log_loss`` :func:`log_loss`, and ``rps`` :func:`ranked_probability_score`,
+for ordinal classes only.
+"""
+
+CLASS_COUNTERPARTS: dict[str, str] = {
+    "cde_loss": "cde_loss",
+    "nll": "log_loss",
+    "crps": "rps",
+}
+"""The class score that stands for each of :data:`DENSITY_SCORES`.
+
+Each is the density score under the counting measure on the classes: the
+CDE loss is ``sum_k p_k^2 - 2 p_y``, the NLL is the log loss, and the CRPS
+of the class CDF over ordered classes one unit apart is the RPS. A
+classifier's ``score`` and :func:`density_scorer` score by these.
+"""
+
+ECE_BINS = 15
+"""The equal-count bins :func:`expected_calibration_error` uses by default."""
+
+
+def class_cde_loss(
+    y_true: npt.ArrayLike,
+    probabilities: npt.ArrayLike,
+    classes: npt.ArrayLike | None = None,
+    *,
+    unseen: Unseen = "raise",
+) -> float:
+    """The CDE loss of class probabilities; lower is better.
+
+    The CDE loss of :func:`cde_loss` under the counting measure:
+    ``mean_i [sum_k p_ik^2 - 2 p_i(y_i)]``, which is exactly the Brier
+    score minus 1 (:func:`brier_score`). A classifier's ``score`` is minus
+    this, as a regressor's is minus :func:`cde_loss`.
+
+    Args:
+        y_true: The true labels, shape (n,): labels of ``classes``.
+        probabilities: Each row's probability of each class, shape (n, K);
+            each row is normalized here.
+        classes: The label of each column, shape (K,), as a model's
+            ``classes_``; None for the codes 0 to K - 1.
+        unseen: What to do with a label outside ``classes``; see
+            :data:`UNSEEN`.
+
+    Returns:
+        The loss, averaged over objects, in [-1, 1].
+
+    Raises:
+        ValueError: If a label is outside ``classes`` under
+            ``unseen="raise"``, or the shapes disagree.
+    """
+    return _mean_class_score(
+        "cde_loss", y_true, probabilities, classes, unseen=unseen
+    )
+
+
+def brier_score(
+    y_true: npt.ArrayLike,
+    probabilities: npt.ArrayLike,
+    classes: npt.ArrayLike | None = None,
+    *,
+    unseen: Unseen = "raise",
+) -> float:
+    """The Brier score of class probabilities; lower is better.
+
+    ``mean_i sum_k (p_ik - 1{y_i = k})^2``, over all K classes (Brier
+    1950), in [0, 2]. It is scikit-learn's
+    ``brier_score_loss(..., scale_by_half=False)``; on two classes,
+    scikit-learn's default halves it.
+
+    Args:
+        y_true: The true labels, shape (n,): labels of ``classes``.
+        probabilities: Each row's probability of each class, shape (n, K);
+            each row is normalized here.
+        classes: The label of each column, shape (K,); None for the codes
+            0 to K - 1.
+        unseen: What to do with a label outside ``classes``; see
+            :data:`UNSEEN`.
+
+    Returns:
+        The score, averaged over objects.
+
+    Raises:
+        ValueError: If a label is outside ``classes`` under
+            ``unseen="raise"``, or the shapes disagree.
+    """
+    return _mean_class_score(
+        "brier", y_true, probabilities, classes, unseen=unseen
+    )
+
+
+def log_loss(
+    y_true: npt.ArrayLike,
+    probabilities: npt.ArrayLike,
+    classes: npt.ArrayLike | None = None,
+    *,
+    floor: float = NLL_DENSITY_FLOOR,
+    unseen: Unseen = "raise",
+) -> float:
+    """The mean negative log-probability of the true class; lower is better.
+
+    The class counterpart of :func:`nll`: ``-log max(p_i(y_i), floor)``,
+    averaged over objects. It is scikit-learn's ``log_loss`` wherever no
+    true class has a probability below ``floor``.
+
+    Args:
+        y_true: The true labels, shape (n,): labels of ``classes``.
+        probabilities: Each row's probability of each class, shape (n, K);
+            each row is normalized here.
+        classes: The label of each column, shape (K,); None for the codes
+            0 to K - 1.
+        floor: Positive probability below which that of the true class is
+            clipped.
+        unseen: What to do with a label outside ``classes``; see
+            :data:`UNSEEN`.
+
+    Returns:
+        The score, averaged over objects, in nats.
+
+    Raises:
+        ValueError: If a label is outside ``classes`` under
+            ``unseen="raise"``, or the shapes disagree.
+    """
+    return _mean_class_score(
+        "log_loss", y_true, probabilities, classes, floor=floor, unseen=unseen
+    )
+
+
+def ranked_probability_score(
+    y_true: npt.ArrayLike,
+    probabilities: npt.ArrayLike,
+    classes: npt.ArrayLike | None = None,
+) -> float:
+    """The ranked probability score of ordered classes; lower is better.
+
+    ``mean_i sum_{k < K} (F_ik - 1{y_i <= k})^2``, with ``F_ik`` the
+    probability of class ``k`` or a lower one (Epstein 1969), unnormalized:
+    the CRPS (:func:`crps`) of the class CDF over classes one unit apart.
+    The columns are taken to be in the classes' order.
+
+    Args:
+        y_true: The true labels, shape (n,): labels of ``classes``.
+        probabilities: Each row's probability of each class, shape (n, K),
+            the classes in increasing order; each row is normalized here.
+        classes: The label of each column, shape (K,); None for the codes
+            0 to K - 1.
+
+    Returns:
+        The score, averaged over objects.
+
+    Raises:
+        ValueError: If a label is outside ``classes``, or the shapes
+            disagree.
+    """
+    return _mean_class_score("rps", y_true, probabilities, classes)
+
+
+def per_object_class_scores(
+    y_true: npt.ArrayLike,
+    probabilities: npt.ArrayLike,
+    classes: npt.ArrayLike | None = None,
+    *,
+    ordered: bool = False,
+    floor: float = NLL_DENSITY_FLOOR,
+    unseen: Unseen = "raise",
+) -> dict[str, _typing.FloatArray]:
+    """Each object's term of every proper class score.
+
+    Args:
+        y_true: The true labels, shape (n,): labels of ``classes``.
+        probabilities: Each row's probability of each class, shape (n, K);
+            each row is normalized here.
+        classes: The label of each column, shape (K,); None for the codes
+            0 to K - 1.
+        ordered: Whether the classes are ordinal, in the order given,
+            which adds the RPS.
+        floor: The log loss's probability floor, as in :func:`log_loss`.
+        unseen: What to do with a label outside ``classes``; see
+            :data:`UNSEEN`. The RPS refuses one either way.
+
+    Returns:
+        The terms of each name in :data:`CLASS_SCORES` (``rps`` only when
+        ``ordered``), each of shape (n,).
+
+    Raises:
+        ValueError: If a label is outside ``classes`` and may not be, or
+            the shapes disagree.
+    """
+    names = CLASS_SCORES if ordered else CLASS_SCORES[:-1]
+    codes, probabilities = _class_rows(
+        y_true, probabilities, classes, unseen, floor
+    )
+    return _class_terms(probabilities, codes, names, floor=floor)
+
+
+def accuracy(
+    y_true: npt.ArrayLike,
+    probabilities: npt.ArrayLike,
+    classes: npt.ArrayLike | None = None,
+    *,
+    unseen: Unseen = "raise",
+) -> float:
+    """The share of objects whose most probable class is the true one.
+
+    The first class of a tie is the one predicted, as a model's
+    ``predict`` takes it.
+
+    Args:
+        y_true: The true labels, shape (n,): labels of ``classes``.
+        probabilities: Each row's probability of each class, shape (n, K).
+        classes: The label of each column, shape (K,); None for the codes
+            0 to K - 1.
+        unseen: What to do with a label outside ``classes``; see
+            :data:`UNSEEN`.
+
+    Returns:
+        The accuracy, in [0, 1]; higher is better.
+
+    Raises:
+        ValueError: If a label is outside ``classes`` under
+            ``unseen="raise"``, or the shapes disagree.
+    """
+    codes, checked = _class_rows(y_true, probabilities, classes, unseen)
+    return float(np.mean(_correct(checked, codes)))
+
+
+def balanced_accuracy(
+    y_true: npt.ArrayLike,
+    probabilities: npt.ArrayLike,
+    classes: npt.ArrayLike | None = None,
+    *,
+    unseen: Unseen = "raise",
+) -> float:
+    """The mean over the true classes of the share predicted correctly.
+
+    The recall of each label in ``y_true``, averaged with equal weight, as
+    scikit-learn's ``balanced_accuracy_score`` takes it, so that a rare
+    class counts as much as a common one. A label outside ``classes`` is
+    never predicted, so its recall is 0.
+
+    Args:
+        y_true: The true labels, shape (n,): labels of ``classes``.
+        probabilities: Each row's probability of each class, shape (n, K).
+        classes: The label of each column, shape (K,); None for the codes
+            0 to K - 1.
+        unseen: What to do with a label outside ``classes``; see
+            :data:`UNSEEN`.
+
+    Returns:
+        The balanced accuracy, in [0, 1]; higher is better.
+
+    Raises:
+        ValueError: If a label is outside ``classes`` under
+            ``unseen="raise"``, or the shapes disagree.
+    """
+    codes, checked = _class_rows(y_true, probabilities, classes, unseen)
+    return _balanced_accuracy(_correct(checked, codes), y_true)
+
+
+def expected_calibration_error(
+    y_true: npt.ArrayLike,
+    probabilities: npt.ArrayLike,
+    classes: npt.ArrayLike | None = None,
+    *,
+    n_bins: int = ECE_BINS,
+    unseen: Unseen = "raise",
+) -> float:
+    """How far the top class's probability is from its accuracy; lower wins.
+
+    The objects are sorted by the probability of their most probable class
+    and split into at most ``n_bins`` bins of about equal count: each edge
+    of :func:`numpy.array_split`'s equal split moves down to the first
+    object of its probability, so that objects of equal probability share
+    a bin, and the error does not depend on the order of the rows. In
+    each bin the mean of that probability is compared with the share of
+    its objects whose most probable class is the true one:
+    ``sum_b (n_b / n) |accuracy_b - confidence_b|``.
+
+    Args:
+        y_true: The true labels, shape (n,): labels of ``classes``.
+        probabilities: Each row's probability of each class, shape (n, K);
+            each row is normalized here.
+        classes: The label of each column, shape (K,); None for the codes
+            0 to K - 1.
+        n_bins: The number of bins, a positive int; fewer objects give
+            one bin each.
+        unseen: What to do with a label outside ``classes``; see
+            :data:`UNSEEN`.
+
+    Returns:
+        The calibration error, in [0, 1].
+
+    Raises:
+        ValueError: If ``n_bins`` is not a positive int, a label is
+            outside ``classes`` under ``unseen="raise"``, or the shapes
+            disagree.
+    """
+    if isinstance(n_bins, bool) or not isinstance(n_bins, int) or n_bins < 1:
+        raise ValueError(f"n_bins must be a positive int: {n_bins=}")
+    codes, checked = _class_rows(y_true, probabilities, classes, unseen)
+    return _calibration_error(checked, codes, n_bins)
+
+
+def summarize_classes(
+    y_true: npt.ArrayLike,
+    probabilities: npt.ArrayLike,
+    classes: npt.ArrayLike | None = None,
+    *,
+    ordered: bool = False,
+    label: str | None = None,
+    unseen: Unseen = "raise",
+) -> pd.DataFrame:
+    """Every class score of class probabilities, as a one-row table.
+
+    The columns are ``n``, ``n_classes``, the means of each of
+    :data:`CLASS_SCORES` (``rps`` NaN unless ``ordered``), ``accuracy``,
+    ``balanced_accuracy`` and ``ece`` (:func:`expected_calibration_error`).
+    A classifier's ``evaluate`` gives this table.
+
+    Args:
+        y_true: The true labels, shape (n,): labels of ``classes``.
+        probabilities: Each row's probability of each class, shape (n, K);
+            each row is normalized here.
+        classes: The label of each column, shape (K,); None for the codes
+            0 to K - 1.
+        ordered: Whether the classes are ordinal, in the order given.
+        label: Model name for a leading ``model`` column; no such column
+            when ``None``.
+        unseen: What to do with a label outside ``classes``; see
+            :data:`UNSEEN`. One warning covers the table.
+
+    Returns:
+        The one-row table.
+
+    Raises:
+        ValueError: If a label is outside ``classes`` under
+            ``unseen="raise"``, or the shapes disagree.
+    """
+    codes, checked = _class_rows(y_true, probabilities, classes, unseen)
+    names = CLASS_SCORES if ordered else CLASS_SCORES[:-1]
+    terms = _class_terms(checked, codes, names)
+    correct = _correct(checked, codes)
+    row: dict[str, object] = {}
+    if label is not None:
+        row["model"] = label
+    row["n"] = len(codes)
+    row["n_classes"] = checked.shape[1]
+    for name in CLASS_SCORES:
+        row[name] = float(np.mean(terms[name])) if name in terms else np.nan
+    row["accuracy"] = float(np.mean(correct))
+    row["balanced_accuracy"] = _balanced_accuracy(correct, y_true)
+    row["ece"] = _calibration_error(checked, codes, ECE_BINS)
+    return pd.DataFrame([row])
+
+
+def _correct(
+    probabilities: _typing.FloatArray, codes: _typing.IntArray
+) -> npt.NDArray[np.bool_]:
+    """Whether each row's most probable class, the first of ties, is true."""
+    return np.argmax(probabilities, axis=1) == codes
+
+
+def _balanced_accuracy(
+    correct: npt.NDArray[np.bool_], y_true: npt.ArrayLike
+) -> float:
+    """The mean over the labels of ``y_true`` of the share ``correct``."""
+    groups, _ = pd.factorize(np.asarray(_inputs.class_values(y_true)))
+    recall = np.bincount(groups, weights=correct) / np.bincount(groups)
+    return float(np.mean(recall))
+
+
+def _calibration_error(
+    probabilities: _typing.FloatArray, codes: _typing.IntArray, n_bins: int
+) -> float:
+    """:func:`expected_calibration_error` of checked rows."""
+    top = np.argmax(probabilities, axis=1)
+    confidence = probabilities[np.arange(len(top)), top]
+    correct = (top == codes).astype(np.float64)
+    order = np.argsort(confidence, kind="stable")
+    ranked = confidence[order]
+    n_rows = len(order)
+    # array_split's edges, each moved to the start of its run of ties.
+    size, extra = divmod(n_rows, min(n_bins, n_rows))
+    edges = np.arange(1, min(n_bins, n_rows)) * size + np.minimum(
+        np.arange(1, min(n_bins, n_rows)), extra
+    )
+    edges = np.unique(np.searchsorted(ranked, ranked[edges], side="left"))
+    error = 0.0
+    for rows in np.split(order, edges[edges > 0]):
+        error += len(rows) * abs(correct[rows].mean() - confidence[rows].mean())
+    return error / n_rows
+
+
+def _class_terms(
+    probabilities: Any,
+    codes: _typing.IntArray,
+    names: Sequence[str],
+    *,
+    floor: float = NLL_DENSITY_FLOOR,
+) -> dict[str, Any]:
+    """The named class scores' terms, for numpy's arrays or torch's.
+
+    Args:
+        probabilities: Normalized probabilities, shape (n, K): a numpy
+            array, or a torch tensor whose autograd graph the terms keep.
+        codes: Each row's true class, in [0, K), or -1 for one outside
+            the classes, shape (n,).
+        names: Names of :data:`CLASS_SCORES`; ``rps`` is NaN for a code
+            of -1.
+        floor: The log loss's probability floor.
+
+    Returns:
+        Each named score's terms by name, of ``probabilities``' kind and
+        shape (n,).
+    """
+    xp = array_api_compat.array_namespace(probabilities)
+    seen = codes >= 0
+    onehot = np.zeros(tuple(probabilities.shape))
+    onehot[np.flatnonzero(seen), codes[seen]] = 1.0
+    truth = _arrays.constant(onehot, probabilities)
+    p_true = xp.sum(probabilities * truth, axis=1)
+    terms: dict[str, Any] = {}
+    for name in names:
+        if name == "cde_loss":
+            terms[name] = xp.sum(probabilities**2, axis=1) - 2.0 * p_true
+        elif name == "brier":
+            # An unseen label's own column, absent here, adds (0 - 1)^2.
+            unseen = _arrays.constant((~seen).astype(np.float64), p_true)
+            terms[name] = xp.sum((probabilities - truth) ** 2, axis=1) + unseen
+        elif name == "log_loss":
+            terms[name] = -xp.log(_arrays.clip(p_true, floor))
+        elif name == "rps":
+            below = xp.cumulative_sum(probabilities - truth, axis=1)
+            # An unseen label has no rank among the classes: NaN.
+            rankless = _arrays.constant(np.where(seen, 0.0, np.nan), p_true)
+            terms[name] = xp.sum(below[:, :-1] ** 2, axis=1) + rankless
+        else:
+            raise ValueError(f"unknown class score {name!r}")
+    return terms
+
+
+def _mean_class_score(
+    name: str,
+    y_true: npt.ArrayLike,
+    probabilities: npt.ArrayLike,
+    classes: npt.ArrayLike | None,
+    *,
+    floor: float = NLL_DENSITY_FLOOR,
+    unseen: Unseen = "raise",
+) -> float:
+    """The mean of one class score's terms."""
+    codes, checked = _class_rows(y_true, probabilities, classes, unseen, floor)
+    terms = _class_terms(checked, codes, [name], floor=floor)
+    return float(np.mean(terms[name]))
+
+
+def _class_rows(
+    y_true: npt.ArrayLike,
+    probabilities: npt.ArrayLike,
+    classes: npt.ArrayLike | None,
+    unseen: str,
+    floor: float = NLL_DENSITY_FLOOR,
+) -> tuple[_typing.IntArray, _typing.FloatArray]:
+    """The class of each row, and the probabilities checked and normalized.
+
+    Args:
+        y_true: The true labels, shape (n,).
+        probabilities: The probabilities, shape (n, K).
+        classes: The labels of the columns, shape (K,), or None for codes.
+        unseen: One of :data:`UNSEEN`.
+        floor: The log loss's probability floor, checked here.
+
+    Returns:
+        A tuple (codes, probabilities): each row's column, -1 for a label
+        outside ``classes`` (under ``"floor"``, with a warning), shape (n,),
+        and the probabilities as float64 rows that sum to one, (n, K).
+
+    Raises:
+        ValueError: If ``unseen`` or ``floor`` is not valid, the shapes
+            disagree, a probability is negative or not finite, a row sums
+            to 0, or a label is outside ``classes`` under ``"raise"``.
+    """
+    if unseen not in UNSEEN:
+        raise ValueError(f"unseen must be one of {UNSEEN}: {unseen=}")
+    _check_floor(floor)
+    p = np.array(probabilities, dtype=np.float64)
+    if p.ndim != 2:
+        raise ValueError(f"probabilities must have shape (n, K): {p.shape=}")
+    p = _arrays.normalize_probability_rows(
+        p,
+        zero_total_message="every row of probabilities needs a positive sum",
+    )
+    labels = np.arange(p.shape[1]) if classes is None else np.asarray(classes)
+    if labels.shape != (p.shape[1],):
+        raise ValueError(
+            f"classes must label the {p.shape[1]} columns: {labels.shape=}"
+        )
+    values = np.asarray(_inputs.class_values(y_true, len(p)))
+    if pd.isna(values).any():
+        raise ValueError(
+            "y contains missing labels (None or NaN); a label must be one "
+            "of the classes"
+        )
+    codes = pd.Index(labels, dtype=object).get_indexer(
+        pd.Index(values, dtype=object)
+    )
+    outside = codes < 0
+    if outside.any():
+        found = list(dict.fromkeys(values[outside].tolist()))
+        if unseen == "raise":
+            raise ValueError(
+                f"y has labels {found} outside the classes {labels.tolist()};"
+                " pass unseen='floor' to score them as classes of probability"
+                " 0"
+            )
+        _warnings.warn(
+            f"{int(outside.sum())} rows have labels {found} outside the "
+            f"classes {labels.tolist()}; they are scored as classes of "
+            "probability 0",
+            _warnings.LazyWarning,
+        )
+    return codes.astype(np.intp), p
 
 
 # --------------------------------------------------------------------------
@@ -1351,9 +1895,7 @@ def pit_statistics(pit: npt.ArrayLike, n_bins: int = 20) -> dict[str, float]:
         ``pit_ks_pvalue``, ``pit_cvm``, ``pit_ad1``, ``pit_ad2``,
         ``pit_rmse``, ``pit_kl``, ``pit_outlier_rate``).
     """
-    values = np.asarray(pit, dtype=float)
-    if values.ndim != 1 or values.size == 0:
-        raise ValueError("pit must be a non-empty 1D array")
+    values = _check_nonempty_1d(pit, "pit")
     ks = stats.kstest(values, "uniform")
     cvm = stats.cramervonmises(values, "uniform")
     ordered = np.sort(values)
@@ -1407,32 +1949,66 @@ def _pdf_metrics_from(
     nll_terms: _typing.FloatArray | None,
 ) -> PDFMetrics:
     """The PDF metric bundle from the per-object scores; NaN for a None."""
+    pit_values = _check_nonempty_1d(pit, "pit")
+    n = pit_values.size
+    cde_values = _check_vector(cde_terms, n, "cde_terms")
     return PDFMetrics(
-        n=int(pit.size),
-        cde_loss=float(np.mean(cde_terms)),
-        **pit_statistics(pit),
-        crps=_mean_or_nan(crps_terms, pit.size, "crps_terms"),
-        nll=_mean_or_nan(nll_terms, pit.size, "nll_terms"),
+        n=n,
+        cde_loss=float(np.mean(cde_values)),
+        **pit_statistics(pit_values),
+        crps=_mean_or_nan(crps_terms, n, "crps_terms"),
+        nll=_mean_or_nan(nll_terms, n, "nll_terms"),
     )
+
+
+def _check_nonempty_1d(values: npt.ArrayLike, name: str) -> _typing.FloatArray:
+    """Returns ``values`` as a non-empty 1-D float array of shape ``(n,)``."""
+    array = np.asarray(values, dtype=float)
+    if array.ndim != 1 or array.size == 0:
+        raise ValueError(
+            f"{name} must be a non-empty 1D array, got shape {array.shape}"
+        )
+    return array
+
+
+def _check_vector(
+    values: npt.ArrayLike, n: int, name: str
+) -> _typing.FloatArray:
+    """Validates one per-object score vector against shape ``(n,)``.
+
+    Args:
+        values: Array-like per-object values, shape ``(n,)``.
+        n: Expected number of objects.
+        name: Argument name included in shape mismatch errors.
+
+    Returns:
+        Float array of shape ``(n,)``.
+
+    Raises:
+        ValueError: If ``values`` does not have shape ``(n,)``.
+    """
+    array = np.asarray(values, dtype=float)
+    if array.shape != (n,):
+        expected = (n,)
+        raise ValueError(
+            f"{name} must have one value per object: "
+            f"expected shape {expected}, got {array.shape}"
+        )
+    return array
 
 
 def _mean_or_nan(terms: npt.ArrayLike | None, n: int, name: str) -> float:
     """The mean of ``n`` per-object terms, or NaN when there are none."""
     if terms is None:
         return float("nan")
-    values = np.asarray(terms, dtype=float)
-    if values.shape != (n,):
-        raise ValueError(
-            f"{name} must have one value per object: {values.shape=}, {n=}"
-        )
-    return float(np.mean(values))
+    return float(np.mean(_check_vector(terms, n, name)))
 
 
 def evaluate_grid_pdfs(
     y_true: npt.ArrayLike,
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
-    point: str = _warnings.POINT_DEFAULT,
+    point: str = "median",
     *,
     scale: Scale = "none",
 ) -> tuple[PointMetrics, PDFMetrics, _typing.FloatArray]:
@@ -1445,9 +2021,7 @@ def evaluate_grid_pdfs(
         pdfs: Densities at those centers, shape (n, g); normalized here.
         point: The reduction to score as the point estimate: a key of
             :func:`grid_point_estimates` (``"mode"``, ``"peak_mean"``,
-            ``"mean"`` or ``"median"``). The default is ``"mode"`` until
-            lazy 0.8.0, which changes it to ``"median"``; leaving it out
-            warns.
+            ``"mean"`` or ``"median"``). Defaults to ``"median"``.
         scale: How the point metrics scale residuals: ``"none"`` (the
             default) or ``"1+y"`` (DC1's); see :func:`point_metrics`.
 
@@ -1456,7 +2030,6 @@ def evaluate_grid_pdfs(
         the chosen reduction, the PDF metric bundle and the per-object PIT
         values, shape (n,).
     """
-    point = _warnings.resolve_default(point, "point", "median")
     estimate = _checked_point_estimate(y_grid, pdfs, point)
     distribution, pit = pdf_metrics(y_true, y_grid, pdfs)
     return (
@@ -1470,7 +2043,7 @@ def summarize(
     y_true: npt.ArrayLike,
     y_grid: grid_lib.Grid | npt.ArrayLike,
     pdfs: npt.ArrayLike,
-    point: str = _warnings.POINT_DEFAULT,
+    point: str = "median",
     label: str | None = None,
     *,
     scale: Scale = "none",
@@ -1486,7 +2059,7 @@ def summarize(
             :class:`~lazy.grid.Grid` itself (see the module docstring).
         pdfs: Densities at those centers, shape (n, g); normalized here.
         point: The point-estimate reduction, as in
-            :func:`evaluate_grid_pdfs`, with the same default and warning.
+            :func:`evaluate_grid_pdfs` (defaults to ``"median"``).
         label: Model name for a leading ``model`` column; no such column
             when ``None``.
         scale: How the point metrics scale residuals: ``"none"`` (the
@@ -1503,13 +2076,12 @@ def summarize(
         >>> y = np.array([0.5, 1.0])
         >>> grid = np.linspace(0.005, 1.995, 200)
         >>> pdfs = np.ones((2, 200))
-        >>> table = summarize(y, grid, pdfs, point="mode", label="uniform")
+        >>> table = summarize(y, grid, pdfs, label="uniform")
         >>> table["model"].tolist()
         ['uniform']
     """
     if scale not in SCALES:
         raise ValueError(f"scale must be one of {SCALES}: {scale=}")
-    point = _warnings.resolve_default(point, "point", "median")
     estimate = _checked_point_estimate(y_grid, pdfs, point)
     cde_terms, pit, crps_terms, nll_terms = per_object_metrics(
         y_true, y_grid, pdfs
@@ -1532,7 +2104,7 @@ def summarize_scores(
     y_pred: npt.ArrayLike,
     cde_terms: npt.ArrayLike,
     pit: npt.ArrayLike,
-    point: str = "mode",
+    point: str = "median",
     label: str | None = None,
     *,
     scale: Scale = "none",
@@ -1547,8 +2119,8 @@ def summarize_scores(
     on the whole array; a score left out gives a NaN column.
 
     Args:
-        y_true: Finite true values, shape (n,).
-        y_pred: The point estimates, shape (n,).
+        y_true: Finite true values, non-empty, shape (n,).
+        y_pred: Finite point estimates, shape (n,).
         cde_terms: Each object's CDE-loss term, shape (n,).
         pit: Each object's PIT value, shape (n,).
         point: The name of the point estimate, for the table.
@@ -1563,14 +2135,28 @@ def summarize_scores(
 
     Returns:
         The one-row table :func:`summarize` describes.
+
+    Raises:
+        ValueError: If ``y_true`` is not a non-empty 1D array, ``scale`` is
+            not in :data:`SCALES`, any supplied score vector does not have
+            shape ``(n,)``, or ``y_true`` or ``y_pred`` has non-finite
+            values.
     """
-    point_metrics_ = point_metrics(y_true, y_pred, scale=scale)
-    pdf_metrics_ = _pdf_metrics_from(
-        np.asarray(cde_terms, dtype=float),
-        np.asarray(pit, dtype=float),
-        None if crps_terms is None else np.asarray(crps_terms, dtype=float),
-        None if nll_terms is None else np.asarray(nll_terms, dtype=float),
+    truth = _check_nonempty_1d(y_true, "y_true")
+    n = truth.size
+    pred = _check_vector(y_pred, n, "y_pred")
+    cde = _check_vector(cde_terms, n, "cde_terms")
+    pit_values = _check_vector(pit, n, "pit")
+    crps_values = (
+        None
+        if crps_terms is None
+        else _check_vector(crps_terms, n, "crps_terms")
     )
+    nll_values = (
+        None if nll_terms is None else _check_vector(nll_terms, n, "nll_terms")
+    )
+    point_metrics_ = point_metrics(truth, pred, scale=scale)
+    pdf_metrics_ = _pdf_metrics_from(cde, pit_values, crps_values, nll_values)
     row: dict[str, object] = {}
     if label is not None:
         row["model"] = label

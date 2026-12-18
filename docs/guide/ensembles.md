@@ -51,6 +51,12 @@ model = lazy.LazyEnsembleModel(
 model.fit(X_train, y_train)  # the raw table, items included
 ```
 
+By default each column of images gets a block of statistics beside its
+embedding, so the pretrained member also reads the image's statistics, which
+are the classical member's view of it; the classical member gets no second
+block, as its encoder is already the statistics. For members whose views of
+the image share nothing, give the pretrained Tabularizer `statistics=False`.
+
 A pipeline gets the table as it was given, while every other member gets it
 as numbers, as before, so a pool that mixes them fails on a column of items
 before any member fits. A pipeline is named after the model at its end, and labeled with its
@@ -113,6 +119,13 @@ averages the members' quantiles at the 1,001 levels 0, 0.001, ..., 1, each
 clipped to the pooling grid (since the ends of a
 bar distribution reach far into the tails), and answers with a
 {class}`~lazy.distributions.QuantileDistribution` that lies within the grid.
+
+On classes (`task="classification"` or class targets), members must agree on
+the class labels `classes_` and their ordering. No pooling grid is used:
+`"geometric"` pools normalized class probabilities in log space (floored at
+$10^{-10} / K$) and `"linear"` averages them on the simplex, while
+`"quantile"` is refused (for ordered classes, averaging CDFs equals
+`"linear"`). `class_prior` applies post-pooling by Bayes' rule.
 
 ## Results on DC1
 

@@ -1,7 +1,8 @@
 # Adding an encoder
 
-An encoder turns one item that is not a table cell (an image, a text, a time
-series) into a vector of fixed length, its embedding. A column of $n$ items
+An encoder turns one item that is not a table cell (an image, a spectrum, a
+text, a time series) into a vector of fixed length, its embedding. A column of
+$n$ items
 becomes $n$ rows of numeric columns, which the models take as features.
 {doc}`guide/encoders` lists the encoders that ship. An
 encoder is a subclass of {class}`~lazy.encoders.BaseEncoder`, which already
@@ -34,7 +35,7 @@ A subclass does the following.
 - Its constructor takes `batch_size` (default 64) and `cache` as keywords,
   with its own parameters, stores each one verbatim, gives every parameter
   a default and takes no `**kwargs`, so that `cls()` builds a working encoder.
-- It sets `modality` to `"image"`, `"text"` or `"time"`.
+- It sets `modality` to `"image"`, `"spectrum"`, `"text"` or `"time"`.
 - It implements `_width`, the length of an embedding, and `_encode`, which
   returns the finite embeddings of a batch of at most `batch_size` items,
   shape `(len(items), width)`. No item of a batch is missing. `fit` calls
@@ -60,7 +61,7 @@ A subclass does the following.
 three points, and `transform` checks the shape and the values of every answer.
 
 An encoder that ships with `lazy` lives in the module of its modality
-(`lazy.image`, `lazy.text` or `lazy.time`), and `lazy/encoders/registry.py`
+(`lazy.image`, `lazy.spectrum`, `lazy.text` or `lazy.time`), and `lazy/encoders/registry.py`
 registers it under `<modality>_<name>`. `import lazy` imports these modules,
 so an encoder imports a heavy package, such as PyTorch, inside its methods.
 
@@ -149,11 +150,24 @@ An embedding is filed under two keys.
   the file.
 - The identity of the encoder: `_identity_head` (by default the version of
   `lazy`), the class and every parameter but those in `_UNKEYED` (by default
-  `batch_size` and `cache`). An encoder whose output depends on more, such as
+  `batch_size` and `cache`) and those in `_AFTER_CACHE` (described below). An
+  encoder whose output depends on more, such as
   the revision of its weights, adds it to `_identity_head`. One with a
   parameter that is not a number, text, `None`, or a list or dict of those
   names it in `_UNKEYED` and keys what it sets in `_identity_head`. Each encoder's folder holds its identity
   as text, in `identity.json`.
+
+An encoder whose output is some of the columns it caches can choose them
+after the cache. `_encode` then returns `_cached_width` columns, which the
+cache holds, and `_output_columns()` gives the positions of the output's
+columns among them, in order; `transform` takes them from each row as it reads
+or computes it. A parameter that sets only this choice goes in
+`_AFTER_CACHE`: it is left out of the identity, so a change of it reads the
+cache. Unlike one in `_UNKEYED`, it still changes what the encoder computes,
+so it shows in the encoder's label and splits its groups. A class that names
+one must implement `_output_columns`, or it cannot be defined. The encoder's
+`forward` gives the output itself. `lazy.image.Pretrained` caches every
+statistic of each band, and `append` chooses among them this way.
 
 A change to an encoder's code that changes its output, with no change of
 version or parameters, leaves stale embeddings in the cache; clear the cache

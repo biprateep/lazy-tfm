@@ -39,7 +39,18 @@ from lazy.plotting import _interp_style
 
 # The modalities whose columns hold items that a panel draws, in the
 # order of their panels.
-ITEMS = ("image", "time", "text")
+ITEMS = ("image", "spectrum", "time", "text")
+SERIES = ("spectrum", "time")
+
+
+def series_label(kind: str) -> str:
+    """Axis label for 1D series or spectral element panels."""
+    return (
+        "position in the spectrum"
+        if kind == "spectrum"
+        else "position in the series"
+    )
+
 
 METHOD_LABELS = {
     "shapley": "Shapley values",
@@ -418,6 +429,19 @@ def quiet_colorbar(bar: typing.Any, size: str) -> None:
     bar.ax.tick_params(
         labelsize=size, length=2, labelcolor=_interp_style.INK_SECONDARY
     )
+
+
+def compact_linear_ticks(ax: mpl_axes.Axes, *, nbins: int = 2) -> None:
+    """Limits linear x-ticks on narrow bar panels and uses scientific offsets.
+
+    Args:
+        ax: The axes of the panel.
+        nbins: Maximum number of intervals between ticks.
+    """
+    ax.xaxis.set_major_locator(ticker.MaxNLocator(nbins=nbins, min_n_ticks=2))
+    formatter = ticker.ScalarFormatter(useMathText=True)
+    formatter.set_powerlimits((-2, 3))
+    ax.xaxis.set_major_formatter(formatter)
 
 
 def split_bars(

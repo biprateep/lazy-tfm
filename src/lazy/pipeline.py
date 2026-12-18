@@ -24,23 +24,29 @@ with ``memory``, and the ``<step>__<parameter>`` names a search uses.
 ``fit`` adds one thing to scikit-learn's. A step that must train through
 the model after it, which a scikit-learn step never sees, declares
 ``trains_through_model`` and implements ``_fit_through(X, y, later,
-model)``. :meth:`LazyPipeline.fit` fits the steps, calls the hook on the
-context as the step takes it, then fits the later steps again and the
-model on what the trained step gives. Unless ``fit`` is given parameters,
-the model is fitted only then, not also before the training. The adaptive
-reducer of :class:`~lazy.encoders.Tabularizer` is such a step.
+model)``, which gives its table of every row of ``X`` and may set
+``context_rows_``, the positions of the rows that the model may read as its
+context. :meth:`LazyPipeline.fit` fits the steps, calls the hook on the
+context as the step takes it, then fits the later steps again and the model
+on what the trained step gives of those rows. Unless ``fit`` is given
+parameters, the model is fitted only then, not also before the training.
+The adaptive reducer of :class:`~lazy.encoders.Tabularizer` is such a
+step.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import inspect
 from typing import Any
+import warnings
 
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
 from sklearn import base as sklearn_base
 from sklearn import pipeline as sklearn_pipeline
+from sklearn import utils as sklearn_utils
 from sklearn.utils import metadata_routing
 from sklearn.utils import metaestimators
 from sklearn.utils import validation
@@ -68,6 +74,28 @@ _PREDICTING = (
 # What the steps accept as features is theirs to say: a table, or the raw
 # items (images, text) that an encoder step turns into one.
 _Features = Any
+
+
+def _context_rows(
+    steps: Sequence[Any], rows: _typing.IntArray
+) -> _typing.IntArray:
+    """The rows that a model after fitted steps reads as its context.
+
+    A step that trains through the model may leave it some rows alone,
+    those whose columns it did not fit to their own targets: the positions
+    of its fit's rows in ``context_rows_``, as a ``Tabularizer`` that kept
+    its network sets them.
+
+    Args:
+        steps: The fitted steps, each fitted on every row of the context.
+        rows: The positions of the context's rows that are left so far.
+
+    Returns:
+        Those of ``rows`` that every step leaves, sorted.
+    """
+    for step in steps:
+        rows = np.intersect1d(rows, getattr(step, "context_rows_", rows))
+    return rows
 
 
 def _last_step_has(name: str) -> Callable[[LazyPipeline], bool]:
@@ -102,9 +130,13 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
     def fit(self, X: _Features, y: Any = None, **params: Any) -> LazyPipeline:  # noqa: GS030 - scikit-learn's X, y.
         """Fits every step, then each step that trains through the model.
 
+        When the final estimator is a density model, its task is resolved
+        once before earlier steps fit so supervised preprocessing receives
+        float64 targets for regression and class labels for classification.
         If a step trains through the model, ``y`` is checked first, and,
         unless ``params`` are given, the model is fitted once, after the
-        training, on what the trained step gives.
+        training, on what the trained step gives of the rows it leaves the
+        model as its context (a Tabularizer's ``context_rows_``).
 
         Args:
             X: Features as the first step takes them, n_samples rows.
@@ -128,10 +160,11 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             for index, (_, step) in enumerate(self.steps[:-1])
             if getattr(step, "trains_through_model", False)
         ]
+        fit_y, targets = _resolved_targets(
+            self.steps[-1][1], X, y, require_valid=bool(trained)
+        )
         if not trained:
-            return super().fit(X, y, **params)
-        # As the model checks it, before any training.
-        targets = _inputs.check_target(y, len(X))
+            return super().fit(X, fit_y, **params)
         model = self.steps[-1]
         try:
             if not params:
@@ -139,21 +172,26 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 # routed to it needs it in place.
                 self.steps[-1] = (model[0], "passthrough")
             try:
-                super().fit(X, y, **params)
+                super().fit(X, fit_y, **params)
             finally:
                 self.steps[-1] = model
+            # The rows that the model reads as its context.
+            rows = np.arange(len(targets))
             for index in trained:
+                step = self.steps[index][1]
                 later = [
                     inner
                     for _, inner in self.steps[index + 1 : -1]
                     if inner is not None and inner != "passthrough"
                 ]
-                table = self.steps[index][1]._fit_through(  # noqa: SLF001 - the hook of such a step.
+                table = step._fit_through(  # noqa: SLF001 - the hook of such a step.
                     self._through(X, index), targets, later, model[1]
                 )
+                rows = _context_rows([step], rows)
+                table = sklearn_utils._safe_indexing(table, rows)  # noqa: SLF001 - scikit-learn's indexing of a table's rows.
                 for inner in later:
-                    table = inner.fit_transform(table, targets)
-            model[1].fit(table, targets)
+                    table = inner.fit_transform(table, targets[rows])
+            model[1].fit(table, targets[rows])
         except Exception:
             # A failed fit leaves the pipeline unfitted: the steps from the
             # first trained one on are replaced by unfitted copies.
@@ -199,16 +237,27 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
     def provenance_(self) -> dict[str, Any]:
         """The step names and the model's ``provenance_``, as a dict.
 
-        Its keys are ``"steps"`` and ``"model"``.
+        Its keys are ``"steps"`` and ``"model"``, and ``"trained"`` if a
+        step was trained through the model: by its name, what it kept,
+        such as a Tabularizer's ``kept_`` (``"network"`` or
+        ``"default"``).
 
         Raises:
             AttributeError: If the model has no ``provenance_``, as before
                 ``fit``.
         """
-        return {
+        found = {
             "steps": self._step_names(),
             "model": self.steps[-1][1].provenance_,
         }
+        trained = {
+            name: step.kept_
+            for name, step in self.steps[:-1]
+            if hasattr(step, "kept_")
+        }
+        if trained:
+            found["trained"] = trained
+        return found
 
     def _step_names(self) -> list[str]:
         """The names of the steps before the model."""
@@ -239,21 +288,23 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
     def predict(  # noqa: GS030 - scikit-learn's X, y.
         self,
         X: _Features,
-        method: str = _warnings.POINT_DEFAULT,
+        method: str | None = None,
         y_grid: grid_lib.GridLike = None,
-    ) -> _typing.FloatArray:
-        """One value per row, reducing each density by ``method``.
+    ) -> npt.NDArray[Any]:
+        """One value per row, reducing each prediction by ``method``.
 
         Args:
             X: Features as the first step takes them, n_samples rows.
-            method: One of :data:`~lazy.base.POINT_ESTIMATORS`. The default
-                is ``"mode"`` until lazy 0.8.0, which changes it to
-                ``"median"``; leaving it out warns.
-            y_grid: The grid to evaluate on; ``None`` for the model's
-                default.
+            method: One of :data:`~lazy.base.POINT_ESTIMATORS`. ``None`` (the
+                default) uses ``"median"`` for regression and ``"mode"`` for
+                classification.
+            y_grid: The grid to evaluate on; ``None`` reduces the native
+                distribution for ``"median"`` and ``"mean"``, or uses the
+                model's default grid for ``"mode"`` and ``"peak_mean"``.
 
         Returns:
-            Point estimates, shape (n_samples,).
+            Point estimates, shape (n_samples,). A classifier returns labels
+            of ``classes_``.
 
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
@@ -264,20 +315,58 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
     def predict_proba(  # noqa: GS030 - scikit-learn's X, y.
         self, X: _Features, y_grid: grid_lib.GridLike = None
     ) -> _typing.FloatArray:
-        """Conditional densities on ``y_grid``.
+        """Conditional densities on ``y_grid``, or class probabilities.
 
         Args:
             X: Features as the first step takes them, n_samples rows.
-            y_grid: The grid to evaluate on; ``None`` for the model's
-                default.
+            y_grid: The grid to evaluate on; ``None`` uses native point
+                estimates for ``"median"`` and ``"mean"`` and the model's
+                default grid for density scores, ``"mode"`` and
+                ``"peak_mean"``. A classifier takes only ``None``.
 
         Returns:
-            Normalized densities, shape (n_samples, n_bins).
+            Normalized densities, shape (n_samples, n_bins); a
+            classifier's class probabilities, shape (n_samples, n_classes).
 
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
         """
         return self.steps[-1][1].predict_proba(self._features(X), y_grid)
+
+    @metaestimators.available_if(_last_step_has("predict_log_proba"))
+    def predict_log_proba(self, X: _Features) -> _typing.FloatArray:  # noqa: GS030 - scikit-learn's X, y.
+        """A classifier's log class probabilities.
+
+        Args:
+            X: Features as the first step takes them, n_samples rows.
+
+        Returns:
+            The logarithms of ``predict_proba``, shape
+            (n_samples, n_classes).
+
+        Raises:
+            ValueError: If ``X`` has no rows; no step has run.
+        """
+        return self.steps[-1][1].predict_log_proba(self._features(X))
+
+    @metaestimators.available_if(_last_step_has("predict_set"))
+    def predict_set(  # noqa: GS030 - scikit-learn's X, y.
+        self, X: _Features, coverage: float = base.DEFAULT_COVERAGE
+    ) -> _typing.BoolArray:
+        """A classifier's credible set of classes for each row.
+
+        Args:
+            X: Features as the first step takes them, n_samples rows.
+            coverage: The probability the set must reach, in (0, 1).
+
+        Returns:
+            Which classes are in each row's set, shape
+            (n_samples, n_classes).
+
+        Raises:
+            ValueError: If ``X`` has no rows; no step has run.
+        """
+        return self.steps[-1][1].predict_set(self._features(X), coverage)
 
     @metaestimators.available_if(_last_step_has("predict_pdf"))
     def predict_pdf(  # noqa: GS030 - scikit-learn's X, y.
@@ -287,8 +376,10 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
 
         Args:
             X: Features as the first step takes them, n_samples rows.
-            y_grid: The grid to evaluate on; ``None`` for the model's
-                default.
+            y_grid: The grid to evaluate on; ``None`` uses native point
+                estimates for ``"median"`` and ``"mean"`` and the model's
+                default grid for density scores, ``"mode"`` and
+                ``"peak_mean"``.
 
         Returns:
             Normalized densities, shape (n_samples, n_bins).
@@ -318,7 +409,9 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         return self.steps[-1][1].predict_cdf(self._features(X), y_grid)
 
     @metaestimators.available_if(_last_step_has("predict_distribution"))
-    def predict_distribution(self, X: _Features) -> distributions.Distribution:  # noqa: GS030 - scikit-learn's X, y.
+    def predict_distribution(  # noqa: GS030 - scikit-learn's X, y.
+        self, X: _Features
+    ) -> distributions.Distribution | distributions.CategoricalDistribution:
         """The model's native per-row distributions, on no grid.
 
         Args:
@@ -337,7 +430,7 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         self,
         X: _Features,
         quantiles: npt.ArrayLike = (0.16, 0.5, 0.84),
-    ) -> _typing.FloatArray:
+    ) -> npt.NDArray[Any]:
         """Quantiles of each row's native distribution.
 
         Args:
@@ -346,7 +439,7 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 shape (k,).
 
         Returns:
-            The value at each level, shape (n_samples, k).
+            The value or label at each level, shape (n_samples, k).
 
         Raises:
             ValueError: If ``X`` has no rows, or ``quantiles`` is not a
@@ -359,7 +452,7 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
     @metaestimators.available_if(_last_step_has("predict_interval"))
     def predict_interval(  # noqa: GS030 - scikit-learn's X, y.
         self, X: _Features, coverage: float = 0.95
-    ) -> _typing.FloatArray:
+    ) -> npt.NDArray[Any]:
         """The central interval holding ``coverage`` of each row's probability.
 
         Args:
@@ -379,13 +472,19 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
 
     @metaestimators.available_if(_last_step_has("predict_pit"))
     def predict_pit(  # noqa: GS030 - scikit-learn's X, y.
-        self, X: _Features, y: npt.ArrayLike
+        self,
+        X: _Features,
+        y: npt.ArrayLike,
+        *,
+        random_state: int | np.random.Generator | None = 0,
     ) -> _typing.FloatArray:
         """Each row's probability integral transform, ``F_i(y_i)``.
 
         Args:
             X: Features as the first step takes them, n_samples rows.
-            y: Finite target values, shape (n_samples,).
+            y: Finite target values or ordinal class labels, shape
+                (n_samples,).
+            random_state: Seed or NumPy generator for ordinal discrete PIT.
 
         Returns:
             The PIT values, within [0, 1], shape (n_samples,).
@@ -393,17 +492,24 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
         """
-        return self.steps[-1][1].predict_pit(self._features(X), y)
+        last = self.steps[-1][1]
+        features = self._features(X)
+        if isinstance(last, (base.BaseDensityRegressor, LazyPipeline)) or (
+            "random_state" in inspect.signature(last.predict_pit).parameters
+        ):
+            return last.predict_pit(features, y, random_state=random_state)
+        return last.predict_pit(features, y)
 
     @metaestimators.available_if(_last_step_has("evaluate"))
     def evaluate(  # noqa: GS030 - scikit-learn's X, y.
         self,
         X: _Features,
         y: npt.ArrayLike,
-        method: str = _warnings.POINT_DEFAULT,
+        method: str | None = None,
         y_grid: grid_lib.GridLike = None,
         *,
         scale: metrics.Scale = "none",
+        unseen: metrics.Unseen = "raise",
     ) -> pd.DataFrame:
         """Scores predictions for ``X`` with the full diagnostic metric set.
 
@@ -411,13 +517,17 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             X: Features as the first step takes them, n_samples rows.
             y: Finite true target values, shape (n_samples,).
             method: The point estimate to score, one of
-                :data:`~lazy.base.POINT_ESTIMATORS`. The default is
-                ``"mode"`` until lazy 0.8.0, which changes it to
-                ``"median"``; leaving it out warns.
-            y_grid: The grid to evaluate on; ``None`` for the model's
-                default.
+                :data:`~lazy.base.POINT_ESTIMATORS`. ``None`` (the default)
+                uses ``"median"`` for regression and ``"mode"`` for
+                classification.
+            y_grid: The grid to evaluate on; ``None`` uses native point
+                estimates for ``"median"`` and ``"mean"`` and the model's
+                default grid for density scores, ``"mode"`` and
+                ``"peak_mean"``.
             scale: How the point metrics scale residuals; see
                 :func:`lazy.metrics.point_metrics`.
+            unseen: What a classifier does with a label outside its
+                classes, one of :data:`lazy.metrics.UNSEEN`.
 
         Returns:
             The one-row table of
@@ -429,27 +539,38 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             ValueError: If ``X`` has no rows; no step has run.
         """
         return self.steps[-1][1].evaluate(
-            self._features(X), y, method, y_grid, scale=scale
+            self._features(X), y, method, y_grid, scale=scale, unseen=unseen
         )
 
     @metaestimators.available_if(_last_step_has("score"))
     def score(  # noqa: GS030 - scikit-learn's X, y.
-        self, X: _Features, y: npt.ArrayLike, y_grid: grid_lib.GridLike = None
+        self,
+        X: _Features,
+        y: npt.ArrayLike,
+        y_grid: grid_lib.GridLike = None,
+        *,
+        unseen: metrics.Unseen = "raise",
     ) -> float:
         """Negative conditional-density-estimate loss; higher is better.
 
         Args:
             X: Features as the first step takes them, n_samples rows.
-            y: Finite true target values, shape (n_samples,).
+            y: Finite true target values, shape (n_samples,); a
+                classifier's true labels.
             y_grid: The grid to score on; ``None`` for the model's default.
+            unseen: What a classifier does with a label outside its
+                classes, one of :data:`lazy.metrics.UNSEEN`.
 
         Returns:
-            Minus :func:`lazy.metrics.cde_loss`.
+            Minus :func:`lazy.metrics.cde_loss`; a classifier's minus
+            :func:`lazy.metrics.class_cde_loss`.
 
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
         """
-        return self.steps[-1][1].score(self._features(X), y, y_grid)
+        return self.steps[-1][1].score(
+            self._features(X), y, y_grid, unseen=unseen
+        )
 
     @metaestimators.available_if(_last_step_has("_row_scores"))
     def _row_scores(  # noqa: GS030 - scikit-learn's X, y.
@@ -463,6 +584,125 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         return self.steps[-1][1]._row_scores(  # noqa: SLF001 - delegate.
             self._features(X), y, y_grid, names
         )
+
+
+def _final_model(estimator: Any) -> Any:
+    """The final estimator behind any nested :class:`LazyPipeline`."""
+    while isinstance(estimator, LazyPipeline):
+        estimator = estimator.steps[-1][1]
+    return estimator
+
+
+def _resolve_model_task(
+    end: base.BaseDensityRegressor,
+    y: Any,  # noqa: GS030 - scikit-learn's X, y.
+) -> tuple[str, bool]:
+    """Resolves ``end``'s task on ``y`` and whether boolean regression warns.
+
+    When ``task="auto"`` meets a boolean target on a model with a class
+    head, the model itself keeps boolean targets and issues its
+    ``FutureWarning``; without a class head, ``y`` becomes numeric before
+    preprocessing, so the caller invokes ``end._boolean_task()`` once.
+    """
+    requested = end._requested_task()  # noqa: SLF001 - package contract.
+    resolved = _inputs.resolve_task(
+        requested,
+        y,
+        takes_task=end._takes_task(),  # noqa: SLF001 - package contract.
+    )
+    if requested == "auto" and _inputs.is_boolean(y):
+        if end._has_class_head():  # noqa: SLF001 - package contract.
+            return "classification", False
+        return "regression", True
+    return resolved, False
+
+
+def _convert_targets(  # noqa: GS030 - scikit-learn's X, y.
+    task: str, y: Any, n_rows: int, require_valid: bool
+) -> tuple[Any, Any]:
+    """Converts ``y`` to float64 for regression or class labels otherwise."""
+    if task == "regression":
+        targets = _inputs.check_target(y, n_rows)
+        return targets, targets
+    already_classes = _inputs.are_classes(y)
+    # Keep original class targets in fit_y unless training through the model,
+    # preserving dtypes, ordered categories, and single-source warnings.
+    encoded = _inputs.encode_classes(
+        y, n_rows, warn=require_valid or not already_classes
+    )
+    categorical = pd.Categorical.from_codes(
+        encoded.codes,
+        categories=pd.Index(encoded.classes),
+        ordered=encoded.ordered,
+    )
+    fit_y = categorical if require_valid or not already_classes else y
+    return fit_y, categorical
+
+
+def _emit_caught(caught: Sequence[warnings.WarningMessage]) -> None:
+    """Re-emits captured warnings under the caller's active filters."""
+    for item in caught:
+        _warnings.warn(str(item.message), item.category)
+
+
+def _resolved_targets(  # noqa: GS030 - scikit-learn's X, y.
+    estimator: Any, X: _Features, y: Any, *, require_valid: bool
+) -> tuple[Any, Any]:
+    """Resolves ``estimator``'s task once and aligns ``y`` for preprocessing.
+
+    Args:
+        estimator: The pipeline's final step.
+        X: Features passed to ``fit``.
+        y: Raw targets passed to ``fit``, or ``None``.
+        require_valid: Whether invalid or missing targets must raise here, as
+            when a step trains through the model.
+
+    Returns:
+        A pair ``(fit_y, model_y)``: ``fit_y`` for earlier steps and
+        ``super().fit``, and ``model_y`` for ``_fit_through`` and the final
+        model's ``fit``.
+    """
+    end = _final_model(estimator)
+    if not isinstance(end, base.BaseDensityRegressor):
+        if require_valid:
+            targets = _inputs.check_target(y, len(X))
+            return targets, targets
+        return y, y
+    if y is None:
+        if require_valid:
+            _inputs.check_target(y, len(X))
+        return y, y
+    try:
+        n_rows = len(X)
+    except TypeError:
+        if require_valid:
+            raise
+        return y, y
+    if n_rows == 0 and not require_valid:
+        return y, y
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        task, boolean_regression = _resolve_model_task(end, y)
+        try:
+            fit_y, model_y = _convert_targets(task, y, n_rows, require_valid)
+        except (ValueError, TypeError):
+            if require_valid:
+                if n_rows > 0:
+                    _emit_caught(caught)
+                raise
+            return y, y
+    if n_rows > 0:
+        _emit_caught(caught)
+        if boolean_regression:
+            end._boolean_task()  # noqa: SLF001 - package contract.
+        n_classes = (
+            int(model_y.categories.size) if task == "classification" else None
+        )
+        ordered = bool(model_y.ordered) if task == "classification" else False
+        end._check_task_support(  # noqa: SLF001 - package contract.
+            task, n_classes, ordered=ordered
+        )
+    return fit_y, model_y
 
 
 def make_pipeline(

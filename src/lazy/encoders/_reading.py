@@ -61,8 +61,11 @@ class Reading(tabularizer.Tabularizer):
         columns: Mapping[Hashable, Any],
         *,
         n_columns: int | None,
+        table: str | tabularizer.Source,
+        statistics: Any,
         weights: str | Sequence[float] | None,
         reducer: Any,
+        noise_floor: bool,
         remainder: Any,
         categorical_encoder: Any,
         random_state: int | None,
@@ -71,8 +74,11 @@ class Reading(tabularizer.Tabularizer):
         super().__init__(
             columns,
             n_columns=n_columns,
+            table=table,
+            statistics=statistics,
             weights=weights,
             reducer=reducer,
+            noise_floor=noise_floor,
             remainder=remainder,
             categorical_encoder=categorical_encoder,
             random_state=random_state,
@@ -107,7 +113,8 @@ class Reading(tabularizer.Tabularizer):
         ):
             self._reset()
             self._check_parameters()
-            self.encoders_, self.remainder_ = {}, "drop"
+            self.encoders_: dict[Hashable, _base.BaseEncoder] = {}
+            self.remainder_ = "drop"
             table = frame.iloc[:, :0]
         else:
             table = super()._fit_table(X, y)
@@ -406,6 +413,12 @@ def fitted_reading(
         **tab.augmentations_,
         **{column: [] for column in columns},
     }
+    # The embedding read holds the block of statistics.
+    copied.statistics_ = {
+        column: encoder
+        for column, encoder in tab.statistics_.items()
+        if column not in embedded
+    }
     return copied
 
 
@@ -492,10 +505,8 @@ def embed(
     validation.check_is_fitted(tab, "encoders_")
     frame = tabularizer._frame(X)  # noqa: SLF001 - as in Reading._fit_table.
     blocks = [
-        tab.encoders_[column].transform(
-            tab._augmented(  # noqa: SLF001 - the fitted augmentations.
-                column, frame.iloc[:, _position(frame, column)]
-            )
+        tab._encoding(  # noqa: SLF001 - the fitted encoders.
+            column, frame.iloc[:, _position(frame, column)]
         )
         for column in columns
     ]
@@ -511,8 +522,9 @@ def fit_embed(
     """Fits some columns' augmentations and encoders, then embeds them.
 
     Each item is encoded once. ``tab`` is then fitted for :func:`embed` of
-    ``columns`` alone: it has ``encoders_``, ``augmentations_`` and
-    ``embedding_names_`` of those columns, and nothing else.
+    ``columns`` alone: it has ``encoders_``, ``augmentations_``,
+    ``statistics_`` and ``embedding_names_`` of those columns, and nothing
+    else.
 
     Args:
         tab: A Tabularizer, which is fitted in place.
@@ -535,10 +547,8 @@ def fit_embed(
         (order.index(column), column, tab.columns[column]) for column in columns
     ]
     positions = [_position(frame, column) for column in columns]
-    tab.encoders_, tab.augmentations_, blocks = tab._fit_items(  # noqa: SLF001 - as above.
-        frame, given, positions, y
-    )
-    tab.embedding_names_ = tabularizer._embedding_names(tab.encoders_)  # noqa: SLF001 - as above.
+    fitted, blocks = tab._fit_items(frame, given, positions, y)  # noqa: SLF001 - as above.
+    tab.__dict__.update(fitted)
     return _spread(tab, frame, columns, blocks)
 
 

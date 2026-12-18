@@ -2,6 +2,8 @@
 # Copyright (c) 2025 Biprateep Dey
 """Attributions through pipelines and ensembles, and at any stage."""
 
+import warnings
+
 import fakes
 import matplotlib.pyplot as plt
 import numpy as np
@@ -13,6 +15,7 @@ from sklearn import preprocessing
 import standins
 
 import lazy
+from lazy import _steps
 from lazy import interp
 
 torch = pytest.importorskip("torch")
@@ -184,12 +187,44 @@ def _tabularized(backend, **options):
     return lazy.make_pipeline(lazy.Tabularizer(columns, **options), backend())
 
 
-def test_gradients_reach_the_pixels_through_the_tabularizer(backend, images):
-    model = _tabularized(backend, n_columns=3).fit(*images[:2])
+@pytest.mark.parametrize("table", ["reduce", "keep"])
+@pytest.mark.parametrize("reducer", ["pca", "pls", "random"])
+def test_gradients_reach_the_pixels_through_the_tabularizer(
+    backend, images, reducer, table
+):
+    model = _tabularized(backend, n_columns=3, reducer=reducer, table=table)
+    model.fit(*images[:2])
     explanation = _integrated(model, images)
     assert explanation.feature_names == ("cutout", "number")
     pixels = explanation.item_values["cutout"]
     assert pixels.shape == (1, N_ROWS, 4, 4, 1)
+    np.testing.assert_allclose(
+        pixels.sum(axis=(2, 3, 4)), explanation.values[..., 0]
+    )
+
+
+@pytest.mark.parametrize("n_columns", [3, None])
+@pytest.mark.parametrize("table", ["reduce", "corr"])
+def test_gradients_reach_the_pixels_through_a_block_of_statistics(
+    backend, images, n_columns, table
+):
+    model = _tabularized(
+        backend,
+        n_columns=n_columns,
+        table=table,
+        statistics=lazy.image.Statistics(n_channels=1),
+    )
+    model.fit(*images[:2])
+    assert ("statistics", "cutout") in model[0].methods_
+    reduced = n_columns is not None and table == "reduce"
+    for at in interp.stages(model):
+        explanation = _integrated(model, images, at=at)
+        assert explanation.feature_names == (
+            "cutout",
+            "table__pc0" if at == "tabularizer" and reduced else "number",
+        )
+    explanation = _integrated(model, images)
+    pixels = explanation.item_values["cutout"]
     np.testing.assert_allclose(
         pixels.sum(axis=(2, 3, 4)), explanation.values[..., 0]
     )
@@ -226,6 +261,58 @@ def test_a_missing_item_or_number_gets_zero_through_the_tabularizer(
     assert gone.any(axis=0).all() and (explanation.values[:, gone] == 0).all()
     context = interp.explain_context(model, X, parts[3], *parts[:2])
     assert np.isfinite(context.values).all()
+
+
+def test_an_exact_refit_gives_a_pls_reducer_its_targets(backend, items):
+    model = _tabularized(
+        backend,
+        n_columns=2,
+        reducer="pls",
+        more={"notes": lazy.text.Hashing(n_features=4)},
+    )
+    model.fit(*items[:2])
+    explanation = _explain(model, items, method="loco", exact=True)
+    assert explanation.exact is True
+    assert np.isfinite(explanation.values).all()
+
+
+@pytest.mark.filterwarnings(
+    "ignore:reducer='pls' keeps no column:lazy.LazyWarning"
+)
+def test_opening_a_column_of_which_the_reducer_kept_none_says_so(backend):
+    rng = np.random.default_rng(0)
+    signal, noise = rng.normal(size=(60, 4)), rng.normal(size=(60, 30))
+    y = signal[:, 0] + 0.3 * rng.normal(size=60)
+    X = pd.DataFrame(
+        {
+            "signal": [row.reshape(1, 1, 4) for row in signal],
+            "noise": [row.reshape(1, 1, 30) for row in noise],
+        }
+    )
+    columns = {
+        "signal": lazy.image.Pixels(size=1, n_channels=4),
+        "noise": lazy.image.Pixels(size=1, n_channels=30),
+    }
+    tab = lazy.Tabularizer(columns, n_columns=3, reducer="pls")
+    model = lazy.make_pipeline(tab, backend()).fit(X[:40], y[:40])
+    assert not any(
+        name.startswith("noise") for name in model[0].get_feature_names_out()
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"expand names \['noise'\], of which the step 'tabularizer',"
+        r" with reducer='pls', keeps no column",
+    ):
+        interp.explain(
+            model,
+            X[40:],
+            y[40:],
+            X[:40],
+            y[:40],
+            method="loco",
+            at="tabularizer",
+            expand={"noise": "components"},
+        )
 
 
 def test_gradients_reach_the_pixels_through_a_users_network(backend, images):
@@ -380,6 +467,8 @@ def test_a_removal_method_at_a_stage_is_that_method_on_the_rest(items):
         {"cutout": lazy.image.Pixels(size=2, n_channels=1)},
         n_columns=2,
         remainder="drop",
+        table="reduce",
+        statistics=False,
     )
     model = lazy.make_pipeline(
         tab, standins.HistogramStandIn(n_estimators=2, progress=False)
@@ -431,7 +520,9 @@ def test_context_gradients_stop_at_the_embeddings_unless_asked(backend, images):
     # row's gradient times input is the same in its pixels and in its
     # embedding.
     X_context, y_context, X, y = images
-    model = _tabularized(backend, n_columns=None).fit(X_context, y_context)
+    model = _tabularized(
+        backend, n_columns=None, table="reduce", statistics=False
+    ).fit(X_context, y_context)
     args = (model, X[:3], y[:3], X_context, y_context)
     at_embeddings = interp.explain_context(*args)
     at_pixels = interp.explain_context(*args, through_encoders=True)
@@ -675,11 +766,37 @@ def _series(items):
 
 
 @pytest.mark.filterwarnings("ignore:.*a barrier to gradients:lazy.LazyWarning")
+def test_a_series_of_nan_is_explained_as_a_missing_item(backend, series):
+    X_context, y_context, X, y = series
+    model = _three_items(backend).fit(X_context, y_context)
+    explanations = []
+    for gone in (None, np.full(8, np.nan)):
+        curves = [gone, *X["curve"].iloc[1:]]
+        explanations.append(
+            interp.explain(
+                model,
+                X.assign(curve=curves),
+                y,
+                X_context,
+                y_context,
+                method="gradient",
+            )
+        )
+    missing, nan = explanations
+    # The series' values get no attribution: it stops at the embedding.
+    assert "tabularizer['curve']" in [b.step for b in nan.barriers]
+    assert nan.barriers == missing.barriers
+    np.testing.assert_array_equal(nan.values, missing.values)
+
+
+@pytest.mark.filterwarnings("ignore:.*a barrier to gradients:lazy.LazyWarning")
 @pytest.mark.parametrize("n_columns", [None, 4])
 def test_integrated_gradients_start_at_every_stage_and_sum_to_the_gain(
     backend, series, n_columns
 ):
-    model = _three_items(backend, n_columns=n_columns).fit(*series[:2])
+    model = _three_items(
+        backend, n_columns=n_columns, table="reduce", statistics=False
+    ).fit(*series[:2])
     for at in interp.stages(model):
         explanation = _integrated(model, series, at=at)
         # Each source column is one feature at every stage, but the
@@ -705,7 +822,9 @@ def test_a_linear_encoders_embedding_gets_what_its_pixels_get(backend, images):
     # Pixels averages areas, a linear map, and the baselines are means, so
     # gradient times input is the same in the pixels and in the embedding.
     X_context, y_context, X, y = images
-    model = _tabularized(backend, n_columns=3).fit(X_context, y_context)
+    model = _tabularized(
+        backend, n_columns=3, table="reduce", statistics=False
+    ).fit(X_context, y_context)
     args = (model, X, y, X_context, y_context)
     pixels = interp.explain(*args, method="gradient")
     for at in ("tabularizer['cutout']", "tabularizer[*]"):
@@ -731,8 +850,8 @@ def test_a_linear_encoders_embedding_gets_what_its_pixels_get(backend, images):
 @pytest.mark.filterwarnings("ignore::lazy.EnsembleSizeWarning")
 def test_an_ensemble_attributes_at_its_members_embedding(backend, images):
     members = [
-        _tabularized(backend, n_columns=3),
-        _tabularized(backend, n_columns=None),
+        _tabularized(backend, n_columns=3, table="reduce", statistics=False),
+        _tabularized(backend, n_columns=None, table="reduce", statistics=False),
     ]
     model = lazy.LazyEnsembleModel(members).fit(*images[:2])
     # The members are alike up to the embedding, whose columns are then
@@ -815,12 +934,70 @@ def test_a_frozen_shapley_run_never_fits_the_tabularizer(
     assert model[0].network_ is network
 
 
-def test_a_mixing_reducers_absent_column_goes_in_as_missing(backend, images):
+def test_the_whole_context_behind_a_trained_network_is_refused_naming_its_rows(
+    backend, images, beaten
+):
     X_context, y_context, X, y = images
-    reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
+    reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
     model = _tabularized(backend, n_columns=2, reducer=reducer)
     model.fit(X_context, y_context)
-    explanation = _explain(model, images, method="loco")
+    assert model[0].best_step_ > 0
+    # The model was fitted on the rows of context_rows_, not on every row.
+    with pytest.raises(ValueError, match="rows of its context_rows_"):
+        _explain(model, images, method="loco", exact=False)
+
+
+def test_a_network_kept_at_step_0_suggests_no_rows(backend, images, beaten):
+    X_context, y_context, _, _ = images
+    reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=0)
+    model = _tabularized(backend, n_columns=2, reducer=reducer)
+    model.fit(X_context, y_context)
+    # The network read no target, so the model read every row.
+    assert model[0].kept_ == "network" and model[0].best_step_ == 0
+    assert len(model[0].context_rows_) == len(y_context)
+    assert interp._rows_remedy(model) == ""
+
+
+@pytest.mark.parametrize("seeds", [(0, 0), (0, 1)])
+def test_an_ensembles_members_of_other_rows_are_told_no_context_is_theirs(
+    backend, images, beaten, seeds
+):
+    X_context, y_context, _, _ = images
+    members = [
+        _tabularized(
+            backend,
+            n_columns=2,
+            reducer=lazy.encoders.AdaptiveReducer(
+                architecture="joint", n_steps=2, random_state=seed
+            ),
+        )
+        for seed in seeds
+    ]
+    model = lazy.LazyEnsembleModel(members).fit(X_context, y_context)
+    rows = [member[0].context_rows_ for member in model.estimators_]
+    assert any(len(one) < len(y_context) for one in rows)
+    remedy = interp._rows_remedy(model)
+    if seeds[0] == seeds[1]:
+        # One split: the members' rows are one context.
+        np.testing.assert_array_equal(*rows)
+        assert "rows of its context_rows_" in remedy
+    else:
+        assert not np.array_equal(*rows)
+        assert "no one X_context is every member's" in remedy
+        assert "same random_state" in remedy
+
+
+def test_a_mixing_reducers_absent_column_goes_in_as_missing(
+    backend, images, beaten
+):
+    X_context, y_context, X, y = images
+    reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
+    model = _tabularized(backend, n_columns=2, reducer=reducer)
+    model.fit(X_context, y_context)
+    # The model reads every row but the network's training queries.
+    rows = model[0].context_rows_
+    X_context, y_context = X_context.iloc[rows], np.asarray(y_context)[rows]
+    explanation = _explain(model, (X_context, y_context, X, y), method="loco")
     assert explanation.feature_names == ("number", "cutout")
     tab = model[0]
 
@@ -848,8 +1025,24 @@ def test_a_mixing_reducers_absent_column_goes_in_as_missing(backend, images):
         )
 
 
+def test_a_refit_after_a_trained_reducer_takes_the_whole_context(
+    backend, images, beaten
+):
+    X_context, y_context, X, y = images
+    reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
+    model = _tabularized(backend, n_columns=2, reducer=reducer)
+    model.fit(X_context, y_context)
+    # The refit trains the reducer again on the whole context, and fits
+    # the rest on the rows that its network leaves the model.
+    explanation = _explain(
+        model, images, method="loco", at="tabularizer", exact=True
+    )
+    assert explanation.exact is True
+    assert np.isfinite(explanation.values).all()
+
+
 def test_a_mixing_reducer_finds_its_sources_without_column_names(
-    backend, images
+    backend, images, beaten
 ):
     X_context, y_context, X, y = (
         frame.rename(columns={"number": 7, "cutout": 9})
@@ -860,11 +1053,17 @@ def test_a_mixing_reducer_finds_its_sources_without_column_names(
     tab = lazy.Tabularizer(
         {9: lazy.image.Pixels(size=2, n_channels=1)},
         n_columns=2,
-        reducer=lazy.encoders.AdaptiveReducer(n_steps=2),
+        reducer=lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2),
     )
     model = lazy.make_pipeline(tab, backend()).fit(X_context, y_context)
+    rows = model[0].context_rows_
     explanation = interp.explain(
-        model, X, y, X_context, y_context, method="loco"
+        model,
+        X,
+        y,
+        X_context.iloc[rows],
+        np.asarray(y_context)[rows],
+        method="loco",
     )
     # Each column, named x0 and x1, is set missing when it is left out.
     assert explanation.exact is False
@@ -878,7 +1077,9 @@ def test_a_frozen_fit_keeps_the_columns_of_a_source_still_present(
     # patch, its pixels take their mean, so its column is the same in
     # every row; but the image is still present, so the column stays.
     X_context, y_context, X, y = images
-    model = _tabularized(backend, n_columns=None).fit(X_context, y_context)
+    model = _tabularized(
+        backend, n_columns=None, table="reduce", statistics=False
+    ).fit(X_context, y_context)
     widths = []
     fit = type(model[-1]).fit
 
@@ -929,7 +1130,9 @@ def test_a_buildup_by_modality_adds_each_group_whole(backend, series):
 
 
 def test_a_buildup_at_an_embedding_adds_its_dimensions(backend, images):
-    model = _tabularized(backend, n_columns=3).fit(*images[:2])
+    model = _tabularized(
+        backend, n_columns=3, table="reduce", statistics=False
+    ).fit(*images[:2])
     built = _builds_up_from_shapleys_ends(
         model, images, at="tabularizer[*]", expand={"cutout": "embedding"}
     )
@@ -940,10 +1143,47 @@ def test_a_buildup_at_an_embedding_adds_its_dimensions(backend, images):
     assert "by column and embedding dimension of cutout" in drawn.caption
 
 
-def test_a_buildup_after_a_trained_reducer_adds_its_mixed_columns(
-    backend, images
+@pytest.mark.parametrize(
+    "table", [{"remainder": "drop"}, {"table": "keep"}], ids=["drop", "keep"]
+)
+@pytest.mark.parametrize(
+    ("reducer", "label"),
+    [("pca", "pc 0"), ("pls", "pls 0"), ("random", "rp 0")],
+)
+def test_an_opened_reduced_column_is_labelled_by_its_reducer(
+    images, reducer, label, table
 ):
-    reducer = lazy.encoders.AdaptiveReducer(n_steps=2)
+    X_context, y_context, X, y = images
+    tab = lazy.Tabularizer(
+        {"cutout": lazy.image.Pixels(size=2, n_channels=1)},
+        n_columns=2,
+        reducer=reducer,
+        **table,
+    )
+    model = lazy.make_pipeline(
+        tab, standins.HistogramStandIn(n_estimators=2, progress=False)
+    ).fit(X_context, y_context)
+    explanation = interp.explain(
+        model,
+        X,
+        y,
+        method="permutation",
+        at="tabularizer",
+        y_grid=lazy.base.default_grid(
+            float(y_context.min()), float(y_context.max())
+        ),
+        expand={"cutout": "components"},
+    )
+    drawn = lazy.plotting.plot_importance(explanation)
+    plt.close(drawn.figure)
+    labels = [t.get_text() for t in drawn.figure.axes[-1].get_yticklabels()]
+    assert label in labels
+
+
+def test_a_buildup_after_a_trained_reducer_adds_its_mixed_columns(
+    backend, images, beaten
+):
+    reducer = lazy.encoders.AdaptiveReducer(architecture="joint", n_steps=2)
     model = _tabularized(backend, n_columns=2, reducer=reducer)
     model.fit(*images[:2])
     built = _builds_up_from_shapleys_ends(model, images, at="tabularizer")
@@ -999,3 +1239,188 @@ def test_refitting_a_stage_passes_the_targets_to_a_network_that_trains(
     at = "tabularizer['cutout']"
     explanation = _explain(model.fit(*images[:2]), images, method="loco", at=at)
     assert explanation.stage == at
+
+
+def _selecting(images, method):
+    """The images beside a wider table, behind a Tabularizer that selects.
+
+    The image's embedding of four columns and the table of four keep
+    two of each by ``method``.
+    """
+    rng = np.random.default_rng(5)
+    parts = list(images)
+    for k in (0, 2):
+        parts[k] = parts[k].assign(
+            **{name: rng.normal(size=len(parts[k])) for name in ("p", "q", "r")}
+        )
+    tab = lazy.Tabularizer(
+        {
+            "cutout": lazy.Source(
+                lazy.image.Pixels(size=2, n_channels=1),
+                method=method,
+                columns=2,
+            )
+        },
+        n_columns=4,
+        table=method,
+        statistics=False,
+    )
+    return tab, parts
+
+
+@pytest.mark.parametrize("method", ["corr", "qr", "leverage"])
+@pytest.mark.parametrize("at", [None, "tabularizer", "tabularizer[*]"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"method": "loco", "exact": True},
+        {"method": "shapley", "exact": True},
+        {"method": "gradient"},
+    ],
+    ids=["loco", "shapley", "gradient"],
+)
+def test_attributions_run_through_selected_sources_at_every_stage(
+    backend, images, method, at, options
+):
+    tab, parts = _selecting(images, method)
+    model = lazy.make_pipeline(tab, backend()).fit(*parts[:2])
+    assert model[0].methods_ == {
+        ("items", "cutout"): (method, 2),
+        ("table", None): (method, 2),
+    }
+    explanation = _explain(model, parts, at=at, **options)
+    assert np.isfinite(explanation.values).all()
+    if at is None:
+        assert set(explanation.feature_names) == {"cutout", *"pqr", "number"}
+    if at == "tabularizer":
+        # The embedding's columns are the cutout's, and each column of the
+        # table selected is its own.
+        table = model[0].selected_["table", None]
+        assert set(explanation.feature_names) == {
+            "cutout",
+            *(name.removeprefix("remainder__") for name in table),
+        }
+
+
+def test_micro_batched_encoder_vjp_matches_single_pass_reference(
+    backend, images, monkeypatch
+):
+    X_context, y_context, X, y = images
+    X_sub, y_sub = X.iloc[:3], y[:3]
+    pipe = _tabularized(
+        lambda: backend(random_state=0), n_columns=3, statistics=False
+    ).fit(X_context, y_context)
+    pipe_two = _tabularized(
+        lambda: backend(random_state=1), n_columns=3, statistics=False
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.EnsembleSizeWarning)
+        ens = lazy.LazyEnsembleModel([pipe, pipe_two], pooling="linear").fit(
+            X_context, y_context
+        )
+
+    image_leaf = _steps.Leaf(
+        ("cutout",), np.zeros((2, 4, 4, 1)), None, per_column=False
+    )
+    series_leaf = _steps.Leaf(
+        ("curve",), np.zeros((2, 10)), None, per_column=False
+    )
+    table_leaf = _steps.Leaf(("x",), np.zeros((2, 3)), None, per_column=True)
+    assert interp._item_sub_batch([image_leaf, table_leaf]) == 4
+    assert interp._item_sub_batch([series_leaf, table_leaf]) == 8
+    assert interp._item_sub_batch([table_leaf]) is None
+
+    encoder = pipe[0].encoders_["cutout"]
+    orig_forward = encoder.forward
+    call_sizes = []
+
+    def spy_forward(items):
+        call_sizes.append(len(items))
+        return orig_forward(items)
+
+    data_sub = (X_context, y_context, X_sub, y_sub)
+    options = {
+        "method": "integrated_gradients",
+        "n_steps": 4,
+        "metric": ["nll", "mean"],
+    }
+    for index, model in enumerate((pipe, ens)):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", lazy.LazyWarning)
+            monkeypatch.setattr(interp, "_item_sub_batch", lambda _: None)
+            ref = _explain(model, data_sub, **options)
+            call_sizes.clear()
+            if index == 0:
+                monkeypatch.setattr(encoder, "forward", spy_forward)
+            monkeypatch.setattr(interp, "_item_sub_batch", lambda _: 2)
+            batched = _explain(model, data_sub, **options)
+            if index == 0:
+                monkeypatch.setattr(encoder, "forward", orig_forward)
+                # Initial entry checks context rows (size 3); subsequent loop
+                # micro-batches path points (15 forward, 12 backward non-
+                # baseline) in sizes <= 2.
+                path_calls = call_sizes[1:]
+                assert len(path_calls) >= 14
+                assert max(path_calls) <= 2
+        np.testing.assert_allclose(
+            batched.values, ref.values, rtol=1e-5, atol=1e-6
+        )
+        np.testing.assert_allclose(
+            batched.item_values["cutout"],
+            ref.item_values["cutout"],
+            rtol=1e-5,
+            atol=1e-6,
+        )
+        np.testing.assert_allclose(
+            batched.full_values, ref.full_values, rtol=1e-5, atol=1e-6
+        )
+        np.testing.assert_allclose(
+            batched.base_values, ref.base_values, rtol=1e-5, atol=1e-6
+        )
+        np.testing.assert_allclose(
+            batched.draws, ref.draws, rtol=1e-5, atol=1e-6
+        )
+
+
+def test_categorical_remainder_gradient_error_explains_discrete_barrier(
+    backend, images
+):
+    X_context, y_context, X, y = images
+    kinds = pd.Categorical(
+        np.array(["a", "b", "c"])[np.arange(len(X_context) + len(X)) % 3]
+    )
+    X_cat_ctx = X_context.assign(kind=kinds[: len(X_context)])
+    X_cat = X.assign(kind=kinds[len(X_context) :])
+    passthrough = _tabularized(
+        lambda: backend(random_state=0), table="reduce"
+    ).fit(X_cat_ctx, y_context)
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"(?s)pass through 'tabularizer' unchanged"
+            r".*remainder=.*n_columns="
+        ),
+    ):
+        interp.explain(
+            passthrough, X_cat, y, X_cat_ctx, y_context, method="gradient"
+        )
+    reduced = _tabularized(
+        lambda: backend(random_state=0), n_columns=3, table="reduce"
+    ).fit(X_cat_ctx, y_context)
+    with pytest.raises(
+        ValueError,
+        match=r"(?s)categorical_encoder.*at='tabularizer'.*remainder=",
+    ):
+        interp.explain(
+            reduced, X_cat, y, X_cat_ctx, y_context, method="gradient"
+        )
+    after = interp.explain(
+        reduced,
+        X_cat,
+        y,
+        X_cat_ctx,
+        y_context,
+        method="gradient",
+        at="tabularizer",
+    )
+    assert "cutout" in after.feature_names

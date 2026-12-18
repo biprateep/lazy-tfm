@@ -50,6 +50,7 @@ import pandas as pd
 from scipy import stats
 
 from lazy import _inputs
+from lazy import base as lazy_base
 from lazy import interp
 from lazy.plotting import _figures
 from lazy.plotting import _interp_style
@@ -661,7 +662,13 @@ def _draw_rows(
                     own = _per_row(explanation, one, index, signed)[highlight]
                 _series(axis, bounds, values, one, own)
             else:
-                prefix = "dim" if shape == "embedding" else "pc"
+                prefix = (
+                    "dim"
+                    if shape == "embedding"
+                    else _component_prefix(
+                        [explanation.feature_names[k] for k in index]
+                    )
+                )
                 _ranked(
                     axis,
                     values,
@@ -689,6 +696,33 @@ def _draw_rows(
     return shapes, images
 
 
+def _component_prefix(names: Sequence[str]) -> str:
+    """What labels a reduction's components, by the reducer that made them.
+
+    A Tabularizer names a reduced column ``<column>__<kind><n>``: ``pc``
+    for ``"pca"``, ``pls`` for ``"pls"``, ``rp`` for ``"random"`` and
+    ``z`` for an adaptive reducer, and a later step may add a prefix of its
+    own before ``__``.
+
+    Args:
+        names: The components' feature names, as the explanation has them.
+
+    Returns:
+        The ``<kind>`` that every name ends with, letters before the
+        digits of its last part; ``"component"`` if the names have no
+        such kind, or several.
+    """
+    kinds = set()
+    for name in names:
+        _, named, last = str(name).rpartition("__")
+        kind = last.rstrip("0123456789")
+        valid = named and kind.isalpha() and kind != last
+        kinds.add(kind if valid else "")
+    if len(kinds) == 1 and "" not in kinds:
+        return kinds.pop()
+    return "component"
+
+
 def _series(
     ax: mpl_axes.Axes,
     bounds: npt.NDArray[np.intp],
@@ -713,7 +747,7 @@ def _series(
         values,
         width=stops - starts,
         align="edge",
-        color=_interp_style.METRIC_COLORS[metric.name],
+        color=_interp_style.metric_color(metric.name),
         linewidth=0,
     )
     if own is not None:
@@ -758,8 +792,9 @@ def _ranked(
             importances average them, shape (n_rows, n_features).
         top: The features to draw, in order, shape (k,).
         metric: The metric of this panel.
-        prefix: What a label puts before a feature's index, such as
-            ``"dim"`` or ``"pc"``.
+        prefix: What a label puts before a feature's index: ``"dim"``
+            for an embedding's dimensions, and for a reduction's
+            components what :func:`_component_prefix` gives.
         labelled: Whether to label the features, on the first panel.
         kind: ``kind`` of :func:`plot_importance`.
         highlight: ``highlight`` of :func:`plot_importance`.
@@ -771,7 +806,7 @@ def _ranked(
         ax,
         values[top],
         samples[:, top],
-        _interp_style.METRIC_COLORS[metric.name],
+        _interp_style.metric_color(metric.name),
         kind=kind,
         highlight=highlight,
         shades=[None] * len(top) if grey else None,
@@ -1016,7 +1051,7 @@ def _bars(
         ax,
         values,
         samples,
-        _interp_style.METRIC_COLORS[metric.name],
+        _interp_style.metric_color(metric.name),
         kind=kind,
         highlight=highlight,
         error=error,
@@ -1843,6 +1878,12 @@ def plot_buildup(
             is not one of its values, or ``ax`` does not hold one axes
             more than the metrics.
     """
+    if buildup.grid is None:
+        raise TypeError(
+            "plot_buildup draws continuous densities on a grid, which "
+            "classifiers do not have; class probabilities per step are in "
+            "buildup.densities and buildup.classes"
+        )
     # The metrics are chosen as Explanation.importance chooses them.
     positions = interp._metric_positions(  # noqa: SLF001 - see above.
         buildup.metrics, metric
@@ -1931,6 +1972,8 @@ def _ridges(
         labels: The label of each step.
         overlap: ``overlap`` of :func:`plot_buildup`.
     """
+    if buildup.grid is None:
+        raise TypeError("plot_buildup needs a continuous grid")
     x = buildup.grid.centers
     densities = buildup.densities
     peak = float(densities.max()) or 1.0
@@ -2031,7 +2074,7 @@ def _sidebar(
         bases[1:],
         changes,
         height=_STEP_BAR,
-        color=_interp_style.METRIC_COLORS[metric.name],
+        color=_interp_style.metric_color(metric.name),
         zorder=3,
     )
     ax.axvline(0.0, color=_interp_style.BASELINE, lw=0.8, zorder=2.5)
@@ -2071,6 +2114,8 @@ def _sidebar(
     ax.tick_params(axis="y", labelleft=False)
     if log:
         _figures.decade_ticks(ax, linthresh)
+    else:
+        _figures.compact_linear_ticks(ax, nbins=2)
     # The units go on a line of their own, since a sidebar is narrow.
     ax.set_xlabel(
         f"change\n({metric.units})" + ("\n(symlog)" if log else ""),
@@ -2226,6 +2271,30 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         if isinstance(X, pd.DataFrame)
         else np.asarray(X)[row : row + 1]
     )
+    final = explanation.y is not None and _inputs.are_classes(explanation.y)
+    class_metric = any(
+        one.name in ("brier", "log_loss", "rps", "p_true")
+        or one.name.startswith("p:")
+        for one in explanation.metrics
+    )
+    end = model
+    while hasattr(end, "steps"):
+        end = end.steps[-1][1]
+    requested = (
+        end._requested_task() == "classification"  # noqa: SLF001 - package-internal task check.
+        if isinstance(end, lazy_base.BaseDensityRegressor)
+        else False
+    )
+    if explanation.grid is None and (
+        final
+        or class_metric
+        or requested
+        or getattr(end, "task_", None) == "classification"
+    ):
+        raise TypeError(
+            "plot_context_density draws continuous densities on a grid, which "
+            "classifiers do not have; use explanation.as_explanation().plot()"
+        )
     truth = float(explanation.y[row])
     grid = explanation.grid
     if grid is None:

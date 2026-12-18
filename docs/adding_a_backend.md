@@ -94,17 +94,41 @@ in a single call.
 
 A backend may also implement `_forward_group`, its prediction on torch's
 autograd graph, for gradient attributions and adapters; its docstring states
-the contract. TabPFN's builds on upstream's `differentiable_input`; TabICL's
-writes upstream's preprocessing in torch and runs its network's training
-forward, which gives the inference forward's quantiles; LimiX-2's refits
-each member's pipeline on the context passed, which under `"none"` only
-selects and shuffles columns, and runs its network outside inference mode;
-TabFM's fits each level's classifier on the detached context, for its column
-orders and class shifts, and runs the backbone on features it makes again in
-torch. A model that trims over its members implements `_forward_members`
+the contract. It takes a keyword `context_moves`, true when the context may
+hold other values than the fit's, as while an adaptive reducer trains, and
+passed only then, so a pass written before it still serves the gradient
+methods; an adaptive reducer refuses a backend whose hook does not take it.
+When it is true, every step that the backend's package fitted on the fit's
+context is fitted again on the context passed, as a fit on it would fit it:
+`lazy.testing`'s `the_gradient_pass_follows_a_context_that_moves` checks that
+the pass on a context moved nonlinearly gives the means of `predict` of the
+model fitted on it. It also takes a keyword `members`, the positions in the
+group of the members to run, passed only when some but not all of the
+group's members run, as at an adaptive reducer's training step
+(`members_per_step`); the pass then runs those members alone and combines
+them as it combines the group's, each member counted once. An adaptive
+reducer refuses, before it fits anything, a backend whose hook does not take
+it, if some group holds more than one member, unless
+`members_per_step=None`. A member keeps its own randomness, such as its
+column order or its seed: `lazy.models._differentiable.member_runs` maps
+members to the runs of a package that runs fewer members than the group
+serves. `lazy.testing`'s `the_gradient_pass_runs_the_members_it_is_given`
+checks that two single members of a group give different passes, and,
+unless the backend sets `members_pool_as_groups = False` (TabFM, whose
+members average their logits), that the pass of both is the two combined as
+`member_combination` combines groups. TabPFN's builds on upstream's
+`differentiable_input`;
+TabICL's writes upstream's preprocessing in torch, fitting upstream's encoder
+and ensemble generator again on a context that moves, and runs its network's
+training forward, which gives the inference forward's quantiles; LimiX-2's refits
+each member's pipeline on the context passed and runs its network outside
+inference mode;
+TabFM's fits each level's classifier on the detached context, for its
+preprocessing, column orders and class shifts, and runs the backbone on
+features it makes again in torch. A model that trims over its members implements `_forward_members`
 instead, as it implements `_predict_members`; Kumo Tabular's fits upstream's
-recipe for its draws and makes its features again in torch, since the recipe
-changes its tensors in place.
+recipe for its draws and fitted statistics and makes its features again in
+torch, since the recipe changes its tensors in place.
 
 A pass that runs the transforms and the clip of its own package returns
 True from `_differentiates_own_recipe` for the fits it covers, and
@@ -115,16 +139,37 @@ upstream's `predict` does, before upstream's differentiable input. TabICL's
 covers its `"none"` and `"power"` members and its clip: it writes them in
 torch, and fits a `"power"` member's Yeo-Johnson powers again for a context
 that moves, with the gradient of their fit
-(`_differentiable.yeo_johnson_lambda`).
+(`_differentiable.yeo_johnson_lambda`). TabFM's covers the same members and
+clip, which TabFM shares with TabICL (`_differentiable.ensemble_views`), and
+its members' subsets of the columns; it fits every level's classifier on the
+context at hand, and takes the views' values from upstream's fit, with the
+gradient of the torch steps (`_differentiable.pinned`), so that the network
+reads what `predict` hands it, to the bit. Causilo's covers the recipes of
+both versions: it writes their views in torch and runs every member of
+upstream's plan, which, on a context that moves, upstream's own preparation
+of a fit's context makes again on it (the columns retained, their order and
+ties, and each member's signs). The Gaussian ranks of the context are steps, so it takes
+them, and the constants fitted from them, from upstream's own fit on the
+context at hand. Its other statistics take their values from upstream's fit
+too, with the gradient of the same arithmetic in torch, so each view is
+upstream's to the bit. Kumo
+Tabular's covers its recipe and its clip: each fitted statistic (a power, a
+median, a bound, a rank knot) takes upstream's value, read from the recipe
+fitted on the context at hand, with the gradient of the same statistic
+computed in torch (`_differentiable.pinned`), so each member's features are
+upstream's bit for bit. LimiX-2's
+covers every pipeline of its recipe: it takes each view's values from
+upstream's pipeline refitted on the context, and their gradient from the same
+steps written in torch (`_differentiable.pinned`).
 
 A backend whose pass covers some of its versions only lists them in
 `differentiable_versions`; the pass of another version raises
 `NotImplementedError`, and the gradient checks of `lazy.testing` skip it.
 
 A network that ranks each query cell among the context's values of its
-column, as TabPFN v3.5 does, has a zero gradient in the query between those
-values. Its backend lists those versions in `ranking_versions`, and its
-`_forward_group` smooths the query rows' ranks while
+column, as TabPFN v3.5 and Causilo 1.5 do, has a zero gradient in the query
+between those values. Its backend lists those versions in `ranking_versions`,
+and its `_forward_group` smooths the query rows' ranks while
 `_differentiable.rank_smoothing()` returns an `n_points`, adding
 `_differentiable.soft_rank_offsets` to the exact counts. Its query rows
 are then `n_points` blocks of the same rows, one point of each row's path per
@@ -285,6 +330,34 @@ command line: it prints a line saying what it did, skips a backend whose extra
 is not installed, and returns whether the backend is complete (TabFM installs
 its repository build, and LimiX downloads its source).
 
+## Classes
+
+A backend classifies once it implements `_fit_class_group` and
+`_predict_class_group`, the class counterparts of `_fit_group` and
+`_predict_group` (see {doc}`guide/classification`). Let
+`width = self._group_n_classes()` (equal to `self.n_classes_` outside
+opt-in ECOC). `_fit_class_group` gets the group's prepared context and its
+classes as codes in `[0, width)`, and returns a handle; `_predict_class_group`
+returns each query's log-probability of each class, shape `(n_queries, width)`,
+`-inf` for a class its context lacked. The shared layer reads the labels,
+stratifies the bags by class, and averages the groups' probabilities by their
+members' weights. `class_shuffle` asks the model to present the classes in its
+own order to each member, as its classifier does.
+
+Every version the backend classifies with is listed in the class attribute
+`max_classes`, mapped to the number of classes its model takes; a version
+whose package goes further lists in `many_classes` how, `"hierarchical"` or
+`"ecoc"`. A target with more classes than a version takes refuses before any
+weights load unless `many_classes` covers it or the caller passes
+`class_extension="ecoc"` to run LAZY's shared base-`M` ECOC reduction.
+A backend without the two class hooks refuses classes with
+`NotImplementedError`, also before loading. Implementing `_forward_class_group`
+to return a {class}`~lazy.models._differentiable.TorchCategorical` enables
+gradient attributions and adaptive reducer training for classifiers;
+{mod}`lazy.testing` checks class predictions and gradients via
+`the_class_gradient_pass_matches_predict`, and verifies that a single-class
+context loads no weights.
+
 ## A skeleton
 
 The module below is a starting point for a model called MyModel, whose
@@ -354,6 +427,9 @@ class MyModelHistogram(_ensemble.ContextEnsembleEstimator):
         outlier_threshold: float | str | None = "auto",
         progress: _progress.Progress = "auto",
         verbose: bool = False,
+        task: str = "auto",
+        class_shuffle: bool = True,
+        class_prior: Any = "context",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -372,6 +448,9 @@ class MyModelHistogram(_ensemble.ContextEnsembleEstimator):
         self.outlier_threshold = outlier_threshold
         self.progress = progress
         self.verbose = verbose
+        self.task = task
+        self.class_shuffle = class_shuffle
+        self.class_prior = class_prior
 
     def _fit_group(
         self,
@@ -428,7 +507,7 @@ start.
 | ---- | ----- | ---------- |
 | A pinned checkpoint, with a full commit hash, for every version | `CHECKPOINTS` and `DEFAULT_VERSIONS` in `src/lazy/models/_hub.py` | `register`, `test_registry.py` |
 | A pinned recipe for every version | the backend's `recipes` | `register` |
-| A pip extra, also named in the `all` extra, that requires the locked release of the upstream package and caps below its next minor release | `[project.optional-dependencies]` in `pyproject.toml` | `test_backend_completeness.py`, `test_packaging.py` |
+| A pip extra, also named in the `all` extra, that requires the locked release of the upstream package and caps below its next minor release | `[project.optional-dependencies]` in `pyproject.toml` | `test_backend_completeness.py`, `test_lockfile.py` |
 | The upstream package among the optional modules mypy may miss | `[[tool.mypy.overrides]]` in `pyproject.toml` | mypy, without the extras installed |
 | A description of every checkpoint for the docs' tables | the fields above, in `CHECKPOINTS` in `src/lazy/models/_hub.py` | `test_backend_completeness.py` |
 | A one-sentence account of the method for the docs' tables | the backend's `method_note` | `test_backend_completeness.py` |

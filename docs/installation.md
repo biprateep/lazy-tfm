@@ -1,27 +1,29 @@
 # Installation
 
-`lazy-tfm` needs Python 3.12 or newer. The core package has no deep-learning
-dependencies, and each foundation-model backend is installed as an optional
-extra:
+`lazy-tfm` needs Python 3.12 or newer. A plain install includes the grid,
+metrics, datasets and the default TabPFN backend (on PyTorch), while
+`matplotlib` plotting helpers and the other foundation-model backends and
+encoders are optional extras:
 
 ```console
-pip install lazy-tfm              # the grid, metrics, plots and datasets
-pip install 'lazy-tfm[tabpfn]'    # + the TabPFN backend (v2 to v3.5)
-pip install 'lazy-tfm[tabicl]'    # + the TabICLv2 backend
-pip install 'lazy-tfm[tabfm]'     # + the TabFM backend
-pip install 'lazy-tfm[limix]'     # + the LimiX-2 backend's dependencies
-pip install 'lazy-tfm[kumo]'      # + the Kumo Tabular backend's dependencies
-pip install 'lazy-tfm[causilo]'   # + the Causilo backend
-pip install 'lazy-tfm[encoders]'  # + the pretrained encoders of images, text and time series
-pip install 'lazy-tfm[tirex]'     # + the encoders and TiRex, whose package's licence restricts commercial use
+pip install lazy-tfm               # grid, metrics, datasets and the default TabPFN backend
+pip install 'lazy-tfm[plotting]'   # + matplotlib for diagnostic and attribution figures
+pip install 'lazy-tfm[tabicl]'     # + the TabICLv2 backend
+pip install 'lazy-tfm[tabfm]'      # + the TabFM backend
+pip install 'lazy-tfm[limix]'      # + the LimiX-2 backend's dependencies
+pip install 'lazy-tfm[kumo]'       # + the Kumo Tabular backend's dependencies
+pip install 'lazy-tfm[causilo]'    # + the Causilo backend
+pip install 'lazy-tfm[encoders]'   # + the pretrained encoders of images, spectra, text and time series
+pip install 'lazy-tfm[tirex]'      # + the encoders and TiRex, whose package's licence restricts commercial use
 pip install 'lazy-tfm[multabench]' # + MulTaBench's datasets of text and images
-pip install 'lazy-tfm[qp]'        # + qp interoperability (to_qp / from_qp, for RAIL)
-pip install 'lazy-tfm[all]'       # + everything above but tirex
+pip install 'lazy-tfm[qp]'         # + qp interoperability (to_qp / from_qp, for RAIL)
+pip install 'lazy-tfm[all]'        # + everything above but tirex
 ```
 
-With [uv](https://docs.astral.sh/uv/), use `uv add 'lazy-tfm[tabpfn]'` in a
-project or `uv pip install` in an environment. The wheel is pure Python, so it
-installs the same way on Linux, macOS and Windows.
+`[tabpfn]` remains as an empty compatibility alias (`pip install 'lazy-tfm[tabpfn]'`
+still resolves without error). With [uv](https://docs.astral.sh/uv/), use
+`uv add lazy-tfm` in a project or `uv pip install` in an environment. The
+wheel is pure Python, so it installs the same way on Linux, macOS and Windows.
 
 :::{note}
 The package is installed as `lazy-tfm` and imported as `lazy`. An unrelated
@@ -33,8 +35,42 @@ other, so keep it out of the environment. If both were installed, run
 
 ## PyTorch and GPUs
 
-The backends run on PyTorch, which the extras pull in. The default PyTorch
-wheel from PyPI suits most Linux machines with an NVIDIA GPU. However, make sure to check the compatibility of the PyTorch version with your system before installing.
+The default installation pulls PyTorch through `tabpfn`. On Linux, the default
+PyPI PyTorch wheel includes CUDA libraries (several GB) and suits most
+machines with an NVIDIA GPU; on CPU-only Linux machines you can install
+CPU-only PyTorch instead:
+
+```console
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install lazy-tfm
+```
+
+Or with `uv`:
+
+```console
+uv pip install --torch-backend cpu lazy-tfm
+```
+
+Make sure to check the compatibility of the PyTorch version with your system
+before installing.
+
+The `encoders` extra installs torchvision too, which transformers' image
+networks import. Each torchvision release is built for one torch release:
+
+| torch | torchvision |
+| ----- | ----------- |
+| 2.9.1 | 0.24.1 |
+| 2.10 | 0.25 |
+| 2.14 | 0.29 |
+
+A torchvision built for another torch cannot load its C++ operators, and
+`lazy.image.Pretrained` then raises an `ImportError` that names both
+versions. Install the two as a pair: if you install torch from another
+index, such as PyTorch's own for a CUDA version, install torchvision from
+it in the same command. torchvision 0.29.1 and 0.29.2 declare
+`torch>=2.14.0` rather than one release, so an installer may pair them
+with a later torch; until a torchvision is published for that torch,
+requiring `torch<2.15` in your own environment keeps the pair.
 
 Every model chooses its device when it is fitted (`device="auto"` selects
 CUDA if it is available, then an Apple silicon GPU (`"mps"`), and the CPU
@@ -95,6 +131,18 @@ with status 2, and downloads nothing, when a name or version is unknown:
 lazy models
 lazy download tabpfn:v2.5 tabicl
 ```
+
+TabPFN v2 to v3, TabICL, Causilo and Kumo Tabular classify with separate
+weights of their own, pinned with `:classifier` keys (`tabpfn:v2:classifier`,
+`tabpfn:v2.5:classifier`, `tabpfn:v2.6:classifier`, `tabpfn:v3:classifier`,
+`tabicl:v2:classifier`, `causilo:v1.0:classifier`, `causilo:v1.5:classifier`,
+`kumo:v1-small:classifier`, `kumo:v1-medium:classifier`,
+`kumo:v1-large:classifier`), which `lazy models` lists right after each
+version. `lazy download <name>` fetches both the regressor's and classifier's
+weights together so a compute node with no network can run either task; in
+Python, call {func}`lazy.download_checkpoint` with both keys if both tasks are
+needed. TabPFN v3.5 and v3.5-fast, TabFM and LimiX-2 classify with the same
+checkpoint file they use for regression.
 
 ## Installation from source
 

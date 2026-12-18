@@ -97,9 +97,11 @@ NLL
   at the true value. See {doc}`distributions`.
 
 normalization
-  How a density on a grid integrates to one: `"trapezoid"`, with unit
-  trapezoid mass over the bin centres, or `"histogram"`, constant across each
-  bin. See {doc}`distributions`.
+  How a density on a grid integrates to one: `"histogram"` (constant across each
+  bin, the default of `Grid`, `Grid.linear` and `Grid.from_edges`), or
+  `"trapezoid"` (unit trapezoid mass over the bin centres, the DC1 rule used by
+  `from_centers`, bin-centre arrays, `default_grid` and `DC1_GRID`, or when
+  passed explicitly). See {doc}`distributions`.
 
 PIT
   The probability integral transform: a row's predicted CDF at its true
@@ -107,9 +109,10 @@ PIT
   See {doc}`distributions`.
 
 point estimate
-  One value per row that `predict` reduces a density to: the `mode`,
-  `peak_mean`, `mean` or `median`. Left out, `method=` is the `mode`, with a
-  `FutureWarning`; from 0.8.0 it is the `median`. See {doc}`distributions`.
+  One value per row that `predict` reduces a forecast to: the `median` (the
+  regression default), `mean`, `mode` or `peak_mean`. Without a `y_grid`, the
+  `median` and `mean` come directly from the native distribution. See
+  {doc}`distributions`.
 
 pool
   A {class}`~lazy.models.ensemble.LazyEnsembleModel`: several models fitted

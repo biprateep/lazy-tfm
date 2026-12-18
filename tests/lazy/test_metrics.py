@@ -433,19 +433,118 @@ def test_the_summary_table_adds_crps_and_nll():
             y_pred,
             cde_terms,
             pit,
+            point="mode",
             crps_terms=metrics.per_object_crps(y_true, grid, pdfs),
             nll_terms=metrics.per_object_nll(y_true, grid, pdfs),
         ),
         table,
     )
     # Without the per-object terms the columns are there, as NaN.
-    partial = metrics.summarize_scores(y_true, y_pred, cde_terms, pit)
+    partial = metrics.summarize_scores(
+        y_true, y_pred, cde_terms, pit, point="mode"
+    )
     assert partial.columns.tolist() == table.columns.tolist()
     assert partial[["crps", "nll"]].isna().all(axis=None)
+    assert (
+        metrics.summarize_scores(y_true, y_pred, cde_terms, pit)[
+            "point_estimate"
+        ].iloc[0]
+        == "median"
+    )
     with pytest.raises(ValueError, match="one value per object"):
         metrics.summarize_scores(
             y_true, y_pred, cde_terms, pit, crps_terms=np.zeros(3)
         )
+
+
+def _streamed_inputs():
+    grid, pdfs, y_true = _histogram_case()
+    y_pred = metrics.grid_point_estimate(grid, pdfs, "median")
+    cde_terms, pit, crps_terms, nll_terms = metrics.per_object_metrics(
+        y_true, grid, pdfs
+    )
+    inputs = {
+        "y_true": y_true,
+        "y_pred": y_pred,
+        "cde_terms": cde_terms,
+        "pit": pit,
+        "crps_terms": crps_terms,
+        "nll_terms": nll_terms,
+    }
+    return grid, pdfs, inputs
+
+
+def test_summarize_scores_rejects_short_cde_and_pit_vectors():
+    with pytest.raises(ValueError, match=r"cde_terms.*expected shape \(3,\)"):
+        metrics.summarize_scores(
+            [1, 2, 3], [1, 2, 3], [2, 3], [0.1, 0.7], point="median"
+        )
+
+
+@pytest.mark.parametrize(
+    "field", ["y_pred", "cde_terms", "pit", "crps_terms", "nll_terms"]
+)
+def test_summarize_scores_rejects_a_dropped_row_in_any_vector(field):
+    _, _, inputs = _streamed_inputs()
+    expected_n = len(inputs["y_true"])
+    inputs[field] = inputs[field][:-1]
+    with pytest.raises(
+        ValueError, match=rf"{field}.*expected shape \({expected_n},\)"
+    ):
+        metrics.summarize_scores(point="median", **inputs)
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["y_true", "y_pred", "cde_terms", "pit", "crps_terms", "nll_terms"],
+)
+def test_summarize_scores_rejects_two_dimensional_vectors(field):
+    _, _, inputs = _streamed_inputs()
+    inputs[field] = inputs[field][:, None]
+    expected = (
+        r"y_true.*non-empty 1D"
+        if field == "y_true"
+        else rf"{field}.*expected shape"
+    )
+    with pytest.raises(ValueError, match=expected):
+        metrics.summarize_scores(point="median", **inputs)
+
+
+def test_summarize_scores_rejects_empty_targets():
+    empty = np.array([], dtype=float)
+    with pytest.raises(ValueError, match=r"y_true.*non-empty 1D"):
+        metrics.summarize_scores(empty, empty, empty, empty, point="median")
+
+
+def test_summarize_scores_joins_valid_blocks_to_match_summarize():
+    grid, pdfs, inputs = _streamed_inputs()
+    y_true = inputs["y_true"]
+    slices = (slice(0, 9), slice(9, 17), slice(17, len(y_true)))
+    blocks = [
+        (
+            metrics.grid_point_estimate(grid, pdfs[s], "median"),
+            *metrics.per_object_metrics(y_true[s], grid, pdfs[s]),
+        )
+        for s in slices
+    ]
+    joined = [
+        np.concatenate([block[index] for block in blocks]) for index in range(5)
+    ]
+    got = metrics.summarize_scores(
+        y_true,
+        joined[0],
+        joined[1],
+        joined[2],
+        point="median",
+        label="chunked",
+        scale="1+y",
+        crps_terms=joined[3],
+        nll_terms=joined[4],
+    )
+    expected = metrics.summarize(
+        y_true, grid, pdfs, point="median", label="chunked", scale="1+y"
+    )
+    pd.testing.assert_frame_equal(got, expected)
 
 
 @pytest.mark.parametrize("histogram", [False, True])
@@ -569,15 +668,21 @@ def test_a_density_scorer_names_an_estimator_it_cannot_score():
 @pytest.mark.parametrize(
     "function", [metrics.summarize, metrics.evaluate_grid_pdfs]
 )
-def test_a_point_estimate_left_out_of_a_summary_warns_once(function):
+def test_a_point_estimate_left_out_of_a_summary_uses_median_without_warning(
+    function,
+):
     grid, pdfs, y_true = _histogram_case()
-    with pytest.warns(FutureWarning, match="lazy 0.8.0") as record:
-        function(y_true, grid, pdfs)
-    assert len(record) == 1
-    assert "point was not passed" in str(record[0].message)
-    assert "'mode' to 'median'" in str(record[0].message)
-    assert "point='mode' to keep" in str(record[0].message)
-    assert record[0].filename == __file__
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        function(y_true, grid, pdfs, point="mode")
+        default = function(y_true, grid, pdfs)
+        explicit = function(y_true, grid, pdfs, point="median")
+        mode_res = function(y_true, grid, pdfs, point="mode")
+    if isinstance(default, tuple):
+        assert default[0] == explicit[0]
+        assert default[1] == explicit[1]
+        np.testing.assert_array_equal(default[2], explicit[2])
+        assert mode_res[0] != default[0]
+    else:
+        pd.testing.assert_frame_equal(default, explicit)
+        assert default["point_estimate"].iloc[0] == "median"
+        assert mode_res["point_estimate"].iloc[0] == "mode"

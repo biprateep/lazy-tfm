@@ -30,6 +30,18 @@ on Hugging Face, under the TabFM Non-Commercial License v1.0. For more than
 a few thousand query rows, run `lazy setup` to install TabFM's repository
 build (see {doc}`../installation`).
 
+## Classification
+
+`LazyModel("tabfm")` classifies directly through upstream's `TabFMClassifier`
+head on the same `classification` checkpoint already pinned for regression, so no
+second checkpoint downloads (`v1.0` and `v1.1`). Both versions natively classify
+up to 10 classes (targets with more raise `ValueError` before any weights load).
+Members share upstream's `class_shift=True` cyclic shifts (`class_shuffle=False`
+turns them off), average logits across members, and divide by
+`softmax_temperature` (0.9 by default) before the softmax. With `kv_cache=True`
+(the default), TabFM streams through LAZY's classification KV cache instead of
+recomputing context attention on every batch.
+
 ## Defaults
 
 The table lists the creators' defaults in their `TabFMClassifier`, the part of
@@ -81,6 +93,51 @@ a ratio of 1.6 (see [Measurement
 setup](../guide/scaling.md#measurement-setup)). The ratio grows as
 `chunk_size` shrinks against the context. Under an explicit `transforms`, LAZY turns off both the soft clip
 and the 500-feature cap.
+
+## The differentiable pass
+
+TabFM has a differentiable forward pass under its own recipe
+(`transforms="auto"`, the default), and under any explicit `transforms` of
+its own `"none"` and `"power"`, at any `outlier_threshold`. So
+`LazyModel("tabfm")` needs no change of recipe for the gradient methods of
+{func}`lazy.interp.explain`, `explain_context` or the adaptive reducer.
+Under a transform that LAZY applies itself, such as `"quantile"` or
+`"robust"`, the pass takes only the context of the fit, since LAZY's fitted
+transform would not follow a context that moves: `explain` works, and
+`explain_context` and the adaptive reducer refuse the fit. For each classifier of the hierarchy, LAZY fits
+upstream's classifier on the context it is given, for the columns it keeps,
+its fitted preprocessing, its members' column orders (500 columns each, drawn
+at random, above 500 columns) and their class shifts. It then computes each
+member's features on the graph: the mean imputation, the standardization,
+for a `"power"` member the Yeo-Johnson power and a second standardization,
+and the two-pass soft clip. The pass takes the features' values from
+upstream's own fit, so the network reads what `predict` hands it, bit for
+bit, and their gradients from the same steps on the graph; a Yeo-Johnson
+power has the gradient of its fit, from the implicit function theorem. On the
+tested tables (ties, a constant column, missing values, outliers, two rows,
+an offset of $10^6$, 520 columns), the steps on the graph give upstream's
+values within $2\times 10^{-15}$, and within $1.4\times 10^{-10}$ for the
+offset of $10^6$, where standardizing magnifies the rounding of the values;
+and their derivative along a random direction matches that of upstream's
+refit to $10^{-4}$. A missing value has a gradient of 0. The members
+run through the backbone as the streamed `predict` runs them, and their
+logits are averaged as it averages them: each member's float32 logits over
+the member count, summed in double precision.
+
+On a CPU the pass's mean equals that of `predict` to float64 rounding: with
+the v1.0 checkpoint, 8 members and 100 context rows of 3 columns, they
+differed by $6\times 10^{-16}$ of the targets' standard deviation, and by
+$3\times 10^{-16}$ with a tenth of the values missing, whether the pass put
+the context on the graph or read it from the cache. With `kv_cache=False`, `predict` runs upstream's
+`predict_proba`, which averages the members in float32, so the two differ by
+float32 rounding. The pass runs each batch of `member_batch_size` members
+under a checkpoint: the backward pass runs it again rather than keep its
+activations, so the memory does not grow in proportion to `n_estimators`:
+in that setting, with 20 query rows, the pass and the backward pass of the
+log-likelihood peaked 1.3 GiB above the loaded model with 1 member and
+2.0 GiB with 8. Upstream's backbone chunks its stages by fixed sizes (4,096
+rows, 16 columns and 8,192 tokens), never by the free memory, so a member
+run again runs as it ran first.
 
 ## Choosing the bins
 

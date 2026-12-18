@@ -9,7 +9,9 @@ from sklearn import base as sklearn_base
 from sklearn import compose
 
 import lazy
+from lazy import _granularity
 from lazy import encoders
+from lazy import interp
 from lazy.encoders import _conformance
 
 TEXTS = ["a tabular model", "", "lazy", "frozen weights", "context"]
@@ -114,6 +116,23 @@ def test_a_missing_item_gets_nan_and_never_reaches_the_encoder():
         np.isnan(embeddings[:, 0]), [0, 1, 1, 1, 1, 0]
     )
     assert encoder.batches_ == [["lazy", "context"]]
+
+
+def test_a_string_is_never_missing_but_an_empty_list_is():
+    embeddings, encoder = _encoded(["lazy", "", [], (np.nan,)])
+    np.testing.assert_array_equal(np.isnan(embeddings[:, 0]), [0, 0, 1, 1])
+    assert encoder.batches_ == [["lazy", ""]]
+
+
+def test_a_sequence_with_no_finite_value_is_a_missing_item():
+    rows = np.arange(12.0).reshape(3, 4)
+    rows[1] = np.nan
+    lists = [[np.nan, np.inf], [], (np.nan,), [1.0, 2.0]]
+    for items, missing in ((rows, [0, 1, 0]), (lists, [1, 1, 1, 0])):
+        encoder = _Series().fit(items)
+        embeddings = encoder.transform(items)
+        np.testing.assert_array_equal(np.isnan(embeddings[:, 0]), missing)
+        assert len(encoder.batches_[0]) == len(missing) - sum(missing)
 
 
 def test_a_row_does_not_depend_on_its_batch():
@@ -239,6 +258,93 @@ def test_a_damaged_cache_file_counts_as_missing(cache, damage):
     assert not list(cache.rglob("*.part"))
 
 
+class _Picked(_Counts):
+    """Each text's length, and its count of ``pick`` of the cached letters."""
+
+    _AFTER_CACHE = ("pick",)
+
+    def __init__(self, *, batch_size=64, cache=False, pick="a"):
+        super().__init__(batch_size=batch_size, cache=cache)
+        self.pick = pick
+
+    def _width(self):
+        return 2
+
+    def _cached_width(self):
+        return 3
+
+    def _encode(self, items):
+        self._record(items)
+        return np.array(
+            [[len(item), item.count("a"), item.count("e")] for item in items],
+            dtype=float,
+        )
+
+    def _output_columns(self):
+        return [0, 1 + "ae".index(self.pick)]
+
+
+def test_a_parameter_after_the_cache_changes_the_output_but_not_the_key(cache):
+    items = [*TEXTS[:3], None]
+    first = _Picked(cache=cache).fit(items)
+    rows = first.transform(items)
+    other = _Picked(cache=cache, pick="e").fit(items)
+    again = other.transform(items)
+    assert not hasattr(other, "batches_")
+    np.testing.assert_array_equal(rows[:3], [[15, 3], [0, 0], [4, 1]])
+    np.testing.assert_array_equal(again[:3], [[15, 1], [0, 0], [4, 0]])
+    assert np.isnan(again[3]).all()
+    assert other.transform([None]).shape == (1, 2)
+    assert other._cache_identity() == first._cache_identity()
+    # What the encoder computes still differs, for labels and groups.
+    assert "pick" in _granularity.structure(other)[1]
+    assert "pick='e'" in interp._label(other)
+    for file in cache.rglob("*.npy"):
+        assert np.load(file).shape == (3,)
+
+
+def test_a_class_with_parameters_after_the_cache_but_no_hook_is_refused():
+    with pytest.raises(TypeError, match="implement _output_columns"):
+
+        class _Stale(_Counts):
+            """Leaves ``letter`` out of the key; nothing follows the cache."""
+
+            _AFTER_CACHE = ("letter",)
+
+
+@pytest.mark.parametrize("position", [3, -1])
+def test_a_position_outside_the_cached_row_is_refused(monkeypatch, position):
+    encoder = _Picked().fit(TEXTS)
+    monkeypatch.setattr(_Picked, "_output_columns", lambda self: [0, position])
+    with pytest.raises(ValueError, match=f"position {position}.*from 0 to 2"):
+        encoder.transform(TEXTS)
+
+
+class _Wide(_Counts):
+    """The counts, repeated to ``width`` columns; counts calls of _width."""
+
+    def __init__(self, *, batch_size=64, cache=False, width=2):
+        super().__init__(batch_size=batch_size, cache=cache)
+        self.width = width
+
+    def _width(self):
+        self.widths_ = getattr(self, "widths_", 0) + 1
+        return self.width
+
+    def _encode(self, items):
+        rows = super()._encode(items)
+        return np.tile(rows, self.width)[:, : self.width]
+
+
+def test_a_width_changed_after_fit_is_refused_as_an_answer_of_another_shape():
+    encoder = _Wide().fit(TEXTS)
+    encoder.transform(TEXTS)
+    assert encoder.widths_ == 1
+    encoder.set_params(width=3)
+    with pytest.raises(ValueError, match=r"shape \(5, 3\).*expected \(5, 2\)"):
+        encoder.transform(TEXTS)
+
+
 def test_arrays_are_cached_by_content_shape_and_type(cache):
     series = np.arange(12.0).reshape(3, 4)
     encoder = _Series(cache=cache).fit(series)
@@ -294,6 +400,25 @@ def test_a_class_of_a_script_or_a_function_must_name_itself(cache, monkeypatch):
     encoder = _Counts(cache=cache).fit(TEXTS)
     with pytest.raises(TypeError, match="override _identity_head"):
         encoder.transform(TEXTS)
+
+
+def test_a_local_subclass_with_custom_identity_head_can_use_the_cache(cache):
+    class _LocalWithoutOverride(_Counts):
+        pass
+
+    class _LocalWithOverride(_Counts):
+        def _identity_head(self):
+            return ["local-v1"]
+
+    with pytest.raises(TypeError, match="override _identity_head"):
+        _LocalWithoutOverride(cache=cache).fit(TEXTS).transform(TEXTS)
+
+    encoder = _LocalWithOverride(cache=cache).fit(TEXTS)
+    first = encoder.transform(TEXTS)
+    second = _LocalWithOverride(cache=cache).fit(TEXTS)
+    again = second.transform(TEXTS)
+    np.testing.assert_array_equal(again, first)
+    assert not hasattr(second, "batches_")
 
 
 def test_a_cache_that_cannot_be_written_warns_and_still_encodes(tmp_path):

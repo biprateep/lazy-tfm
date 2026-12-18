@@ -15,7 +15,7 @@ switching between them is a string change rather than an import change::
 
     model.fit(X_train, y_train)
     pdfs = model.predict_proba(X_test, y_grid)
-    y_pred = model.predict(X_test, method="mode")
+    y_pred = model.predict(X_test, method="median")
 
 The concrete classes (:class:`lazy.models.tabfm.TabFMHistogram`,
 :class:`lazy.models.tabicl.TabICLQuantile`,
@@ -38,18 +38,20 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 import inspect
-from typing import Any
+from typing import Any, ClassVar
 
 import pandas as pd
+from sklearn import base as sklearn_base
 
 from lazy import _typing
 from lazy import base
 from lazy import distributions
 from lazy import grid as grid_lib
+from lazy import metrics
 from lazy.models import _hub
 from lazy.models import registry
 
-__all__ = ["LazyModel"]
+__all__ = ["LazyClassifier", "LazyModel"]
 
 
 class LazyModel(base.BaseDensityRegressor):
@@ -136,8 +138,15 @@ class LazyModel(base.BaseDensityRegressor):
         version = self.get_params().get("version")
         return f"{self.model}:{version}" if version else str(self.model)
 
+    # Parameters the repr leaves out at these values, beside the backend's
+    # defaults.
+    _repr_defaults: ClassVar[dict[str, Any]] = {}
+
     def __repr__(self) -> str:
-        defaults = _backend_defaults(self.model) or {}
+        defaults = {
+            **(_backend_defaults(self.model) or {}),
+            **self._repr_defaults,
+        }
         params = {
             k: v
             for k, v in sorted(self._params.items())
@@ -146,15 +155,65 @@ class LazyModel(base.BaseDensityRegressor):
         if self.y_grid is not None:
             params = {"y_grid": self.y_grid, **params}
         inner = ", ".join(f"{k}={v!r}" for k, v in params.items())
-        return f"LazyModel({self.model!r}{', ' + inner if inner else ''})"
+        return (
+            f"{type(self).__name__}({self.model!r}"
+            f"{', ' + inner if inner else ''})"
+        )
 
     # -- delegation --------------------------------------------------------
 
     def _fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
+        self._fit_backend(X, y, {})
+
+    def _fit_classes(self, X: pd.DataFrame, y: _typing.IntArray) -> None:
+        # The backend gets the codes, as classes whatever their type; this
+        # wrapper keeps the labels and applies any non-"context" class_prior.
+        params: dict[str, Any] = {"task": "classification"}
+        if "class_prior" in self._build().get_params(deep=False):
+            params["class_prior"] = "context"
+        self._fit_class_prior = getattr(self, "class_prior", "context")
+        self._fit_backend(X, y, params)
+
+    @property
+    def provenance_(self) -> dict[str, Any]:
+        """The fitted backend's ``provenance_``, with wrapper overrides.
+
+        Raises:
+            AttributeError: If unfitted or the backend sets no
+                ``provenance_``.
+        """
+        state = self.__dict__
+        if "estimator_" not in state or not hasattr(
+            state["estimator_"], "provenance_"
+        ):
+            raise AttributeError(
+                f"neither {type(self).__name__} nor its backend has provenance_"
+            )
+        provenance = dict(state["estimator_"].provenance_)
+        if self._classifies():
+            provenance["class_prior"] = state.get(
+                "_fit_class_prior", getattr(self, "class_prior", "context")
+            )
+        return provenance
+
+    def _fit_backend(
+        self,
+        X: pd.DataFrame,
+        y: _typing.FloatArray | _typing.IntArray,
+        params: dict[str, Any],
+    ) -> None:
+        """Builds the backend, with ``params`` over this model's, and fits it.
+
+        Args:
+            X: Validated features, shape (n_samples, n_features).
+            y: The targets, or the classes' codes, shape (n_samples,).
+            params: Parameters to set on the backend before it fits.
+        """
         estimator = self._build()
         # The backend gets this wrapper's codes, and which columns hold them.
         if "categorical_features" in estimator.get_params(deep=False):
             estimator.set_params(categorical_features=self.is_categorical_)
+        estimator.set_params(**params)
         # Unnamed features reach the backend unnamed, so that its fitted
         # attributes (and hence this wrapper's) keep scikit-learn's meaning.
         named = "feature_names_in_" in vars(self)
@@ -162,6 +221,25 @@ class LazyModel(base.BaseDensityRegressor):
         # Only once it is fitted, so that a failed fit never leaves an
         # unfitted backend to delegate to.
         self.estimator_ = estimator
+
+    def _has_class_head(self) -> bool:
+        """Whether the backend classifies."""
+        return self._build()._has_class_head()  # noqa: SLF001 - its own hook.
+
+    def _check_task_support(
+        self,
+        task: str,
+        n_classes: int | None = None,
+        *,
+        ordered: bool = False,
+    ) -> None:
+        """Delegates pre-fit task and class-limit checks to the backend."""
+        self._build()._check_task_support(  # noqa: SLF001 - delegate.
+            task, n_classes, ordered=ordered
+        )
+
+    def _predict_class_proba(self, X: pd.DataFrame) -> _typing.FloatArray:
+        return self.estimator_._predict_class_proba(X)  # noqa: SLF001 - delegate.
 
     def _predict_pdf(
         self, X: pd.DataFrame, grid: grid_lib.Grid
@@ -175,6 +253,18 @@ class LazyModel(base.BaseDensityRegressor):
     ) -> Iterator[tuple[slice, _typing.FloatArray]]:
         """The backend's densities a block at a time, under its one bar."""
         return self.estimator_._density_blocks(X, grid)  # noqa: SLF001 - delegate.
+
+    def _pdf_and_point_blocks(
+        self,
+        X: pd.DataFrame,
+        grid: grid_lib.Grid,
+        size: int,
+        point_method: str | None,
+    ) -> Iterator[tuple[slice, _typing.FloatArray, _typing.FloatArray | None]]:
+        """The backend's raw densities paired with optional native points."""
+        return self.estimator_._pdf_and_point_blocks(  # noqa: SLF001 - delegate.
+            X, grid, size, point_method
+        )
 
     def _predict_distribution(
         self, X: pd.DataFrame
@@ -376,3 +466,107 @@ def _backend_defaults(model: object) -> dict[str, Any] | None:
     if cls is None:
         return None
     return _constructor_defaults(cls)
+
+
+class LazyClassifier(sklearn_base.ClassifierMixin, LazyModel):
+    """A model addressed by backend name, that classifies.
+
+    :class:`LazyModel` with ``task="classification"``, tagged as a
+    classifier before it is fitted, so that scikit-learn's tools treat it
+    as one: :func:`sklearn.base.is_classifier` is true,
+    :func:`~sklearn.model_selection.cross_val_score` splits it with
+    stratified folds, and the meta-estimators that need a classifier take
+    it. Every label type fits: strings, booleans, integers, a pandas
+    categorical. :meth:`~lazy.base.BaseDensityRegressor.predict` returns
+    labels of ``classes_``,
+    :meth:`~lazy.base.BaseDensityRegressor.predict_proba` each class's
+    probability in that order, and :meth:`score` minus the class CDE loss
+    (:func:`lazy.metrics.class_cde_loss`), as a regressor's is minus its
+    CDE loss; not the accuracy of scikit-learn's classifiers. For
+    non-sorted or ordinal categoricals, see :doc:`/guide/classification`.
+
+    Args:
+        model: Which backend to use, as in :class:`LazyModel`. Each
+            backend states how many classes it takes, in its
+            ``max_classes``; a target with more fails before any weights
+            load.
+        y_grid: Accepted as :class:`LazyModel` accepts it; a classifier
+            answers on its classes, never on a grid.
+        **params: Passed to the backend's constructor, as in
+            :class:`LazyModel`. ``task`` is ``"classification"``, and may
+            be no other.
+
+    Attributes:
+        estimator_: The fitted backend every prediction is delegated to.
+        classes_: The labels ``fit`` saw, in the order of the columns of
+            :meth:`~lazy.base.BaseDensityRegressor.predict_proba`.
+
+    Examples:
+        >>> from sklearn import base
+        >>> base.is_classifier(LazyClassifier("tabicl"))
+        True
+        >>> LazyClassifier("tabicl").get_params()["task"]
+        'classification'
+    """
+
+    def __init__(  # noqa: D107 - arguments documented on the class.
+        self,
+        model: str = "tabpfn",
+        *,
+        y_grid: grid_lib.GridLike = None,
+        **params: Any,
+    ):
+        super().__init__(
+            model, y_grid=y_grid, **{"task": "classification", **params}
+        )
+
+    # The repr leaves out the task a classifier always has.
+    _repr_defaults: ClassVar[dict[str, Any]] = {"task": "classification"}
+
+    def __sklearn_tags__(self) -> sklearn_base.Tags:
+        """scikit-learn's tags: a classifier that accepts NaN features.
+
+        Returns:
+            A classifier's tags, with ``allow_nan``.
+        """
+        tags = super().__sklearn_tags__()
+        tags.estimator_type = "classifier"
+        tags.classifier_tags = sklearn_base.ClassifierTags()
+        tags.regressor_tags = None
+        return tags
+
+    def _requested_task(self) -> str:
+        """``"classification"``, the only task a classifier takes.
+
+        Raises:
+            ValueError: If ``task`` is another.
+        """
+        task = super()._requested_task()
+        if task != "classification":
+            raise ValueError(
+                "LazyClassifier classifies, so task must be 'classification'"
+                f", got {task!r}; LazyModel takes the other tasks"
+            )
+        return task
+
+    def score(  # noqa: GS030 - scikit-learn's X, y.
+        self,
+        X: Any,
+        y: Any,
+        y_grid: grid_lib.GridLike = None,
+        *,
+        unseen: metrics.Unseen = "raise",
+    ) -> float:
+        """Minus the class CDE loss, in place of scikit-learn's accuracy.
+
+        Args:
+            X: Features, shape (n_samples, n_features).
+            y: The true labels, shape (n_samples,).
+            y_grid: Must be None: a classifier answers on its classes.
+            unseen: What to do with a label outside ``classes_``, one of
+                :data:`lazy.metrics.UNSEEN`.
+
+        Returns:
+            Minus :func:`lazy.metrics.class_cde_loss`; higher is better.
+        """
+        return LazyModel.score(self, X, y, y_grid, unseen=unseen)

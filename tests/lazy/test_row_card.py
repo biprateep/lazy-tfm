@@ -7,6 +7,7 @@ import warnings
 
 from fakes import encoders as fake_encoders
 import matplotlib as mpl
+from matplotlib import ticker
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -199,10 +200,50 @@ def test_without_x_the_panels_draw_the_values_alone_and_the_caption_says_so():
 def test_a_column_with_no_values_below_it_draws_its_item_alone():
     explanation = _explanation(method="loco", item_values=None)
     drawn = plotting.plot_row(explanation, 0, X=_films())
-    assert "no values below the column" in drawn.panels["image"].get_title(
-        loc="left"
-    )
+    title = drawn.panels["image"].get_title(loc="left")
+    assert "no values below the column" in title
+    assert "\n" in title.partition("\n")[2]
     assert "No values below the column: poster" in drawn.caption
+    barrier = _explanation(method="integrated_gradients", item_values=None)
+    drawn_barrier = plotting.plot_row(barrier, 0, X=_films())
+    barrier_title = drawn_barrier.panels["image"].get_title(loc="left")
+    assert barrier_title.endswith(
+        "no values below the column\n(gradient barrier)"
+    )
+    assert "stop at a gradient barrier." in drawn_barrier.caption
+    assert "use a gradient method" not in barrier_title
+
+
+def test_narrow_bar_panel_limits_linear_ticks_and_avoids_overlap():
+    small = _explanation()
+    small.values[0, 0, :2] = [-0.00014, 0.00012]
+    long_exp = dataclasses.replace(
+        small,
+        feature_names=("very_long_feature_name_x", *FEATURES[1:]),
+        sources=("very_long_feature_name_x", *FEATURES[1:]),
+    )
+    drawn = plotting.plot_row(long_exp, 0, X=_films())
+    ax = drawn.panels["tabular"]
+    locator = ax.xaxis.get_major_locator()
+    assert type(locator) is ticker.MaxNLocator
+    drawn.figure.canvas.draw()
+    renderer = drawn.figure.canvas.get_renderer()
+    low, high = ax.get_xlim()
+    boxes = [
+        tick.label1.get_window_extent(renderer)
+        for tick in ax.xaxis.get_major_ticks()
+        if low <= tick.get_loc() <= high and tick.label1.get_text()
+    ]
+    assert 2 <= len(boxes) <= 3
+    for left, right in zip(boxes, boxes[1:], strict=False):
+        assert left.x1 < right.x0
+    symlog_exp = _explanation()
+    symlog_exp.values[0, 0, 0] = 1e4
+    drawn_symlog = plotting.plot_row(symlog_exp, 0, X=_films())
+    assert not isinstance(
+        drawn_symlog.panels["tabular"].xaxis.get_major_locator(),
+        ticker.MaxNLocator,
+    )
 
 
 def test_a_mapping_of_groups_is_accepted_and_leaves_the_rest_alone():
@@ -787,3 +828,34 @@ def test_plot_rows_reads_near_numbers_over_the_finite_ones():
     colours = [one.get_color() for one in _cells(drawn)[1:, 1]]
     ink, grey = _interp_style.INK, _interp_style.INK_SECONDARY
     assert colours == [ink, grey, ink, grey, grey]
+
+
+def test_spectrum_modality_plots_with_rose_color_and_axis_label():
+    assert _interp_style.MODALITY_COLORS["spectrum"] == "#bf5887"
+    rng = np.random.default_rng(21)
+    X = pd.DataFrame({"flux": [rng.normal(size=12) for _ in range(3)]})
+    modalities = {"flux": "spectrum"}
+    drawn_rows = plotting.plot_rows(X, [0, 1], modalities=modalities)
+    assert drawn_rows.figure is not None
+
+    explanation = interp.Explanation(
+        "gradient",
+        interp._check_metric("cde_loss"),
+        ("flux",),
+        rng.normal(size=(1, 3, 1)),
+        rng.normal(size=(1, 3)),
+        None,
+        item_values={"flux": rng.normal(size=(1, 3, 12))},
+        levels=("column",),
+        sources=("flux",),
+        modalities=modalities,
+        y=np.arange(3, dtype=float),
+    )
+    drawn = plotting.plot_row(explanation, 0, X=X)
+    assert drawn.panels["spectrum"].get_xlabel() == "position in the spectrum"
+    plain_exp = dataclasses.replace(explanation, item_values={})
+    drawn_plain = plotting.plot_row(plain_exp, 0, X=X)
+    assert (
+        drawn_plain.panels["spectrum"].get_xlabel()
+        == "position in the spectrum"
+    )

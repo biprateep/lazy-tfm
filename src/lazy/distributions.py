@@ -47,11 +47,12 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 import dataclasses
 import operator
-from typing import Any, TypeAlias
+from typing import Any, Literal, overload, TypeAlias
 
 import array_api_compat
 import numpy as np
 import numpy.typing as npt
+import pandas as pd
 
 from lazy import _arrays
 from lazy import _inputs
@@ -59,6 +60,7 @@ from lazy import _typing
 from lazy import grid as grid_lib
 
 __all__ = [
+    "CategoricalDistribution",
     "Distribution",
     "HistogramDistribution",
     "MixtureDistribution",
@@ -90,6 +92,16 @@ def _freeze(array: npt.ArrayLike) -> _typing.FloatArray:
     out = np.array(array, dtype=np.float64)
     out.flags.writeable = False
     return out
+
+
+def _validate_bins(bins: npt.ArrayLike) -> _typing.FloatArray:
+    """Validates bucket edges as a finite, non-decreasing 1-D float64 array."""
+    edges = np.asarray(bins, dtype=np.float64)
+    if edges.ndim != 1 or edges.size < 2 or not np.isfinite(edges).all():
+        raise ValueError("bins must be a finite 1-D array of >= 2 edges")
+    if np.any(np.diff(edges) < 0):
+        raise ValueError("bins must be non-decreasing")
+    return edges
 
 
 def _check_ancil(ancil: Ancil | None, n_rows: int) -> dict[str, Any] | None:
@@ -430,7 +442,7 @@ def _probabilities(masses: Any, widths: _typing.FloatArray) -> Any:
         A new array of ``masses``'s kind and shape.
     """
     xp = array_api_compat.array_namespace(masses)
-    total = xp.sum(masses, axis=1, keepdims=True)
+    masses, total = _arrays.row_totals(masses)
     full = total > 0
     probabilities = masses / xp.where(full, total, 1.0)
     if bool(xp.all(full)):
@@ -443,7 +455,9 @@ def _probabilities(masses: Any, widths: _typing.FloatArray) -> Any:
 
 
 def _locate(
-    bins: _typing.FloatArray, values: _typing.FloatArray
+    bins: _typing.FloatArray,
+    values: _typing.FloatArray,
+    side: Literal["left", "right"] = "right",
 ) -> tuple[_typing.IntArray, _typing.FloatArray]:
     """Returns a tuple (bucket, fraction of it below each value).
 
@@ -453,7 +467,7 @@ def _locate(
     """
     widths = np.diff(bins)
     index = np.clip(
-        np.searchsorted(bins, values, side="right") - 1, 0, widths.size - 1
+        np.searchsorted(bins, values, side=side) - 1, 0, widths.size - 1
     )
     with np.errstate(divide="ignore", invalid="ignore"):
         fraction = np.where(
@@ -463,7 +477,11 @@ def _locate(
 
 
 def _histogram_cdf(
-    bins: _typing.FloatArray, probabilities: Any, values: _typing.FloatArray
+    bins: _typing.FloatArray,
+    probabilities: Any,
+    values: _typing.FloatArray,
+    *,
+    left: bool = False,
 ) -> Any:
     """Histogram rows' CDF at ``values``; exact.
 
@@ -472,18 +490,22 @@ def _histogram_cdf(
         probabilities: Each row's renormalized masses, shape (n_rows,
             n_buckets), a numpy array or a torch tensor.
         values: Where to evaluate, shape (n_values,).
+        left: When True, evaluate the left limit ``F(y-)`` instead of ``F(y)``.
 
     Returns:
         The cumulative probabilities, of ``probabilities``'s kind and shape
         (n_rows, n_values).
     """
     xp = array_api_compat.array_namespace(probabilities)
-    index, fraction = _locate(bins, values)
+    index, fraction = _locate(bins, values, side="left" if left else "right")
     below = _mass_below(probabilities, slice(None), index)
     value = _arrays.update(
         probabilities[:, index], operator.mul, xp.asarray(fraction)
     )
     value = _arrays.update(value, operator.add, below)
+    if left:
+        value = _arrays.put(value, values <= bins[0], 0.0)
+        return _unit(_arrays.put(value, values > bins[-1], 1.0))
     value = _arrays.put(value, values < bins[0], 0.0)
     return _unit(_arrays.put(value, values >= bins[-1], 1.0))
 
@@ -630,6 +652,12 @@ class _Base:
         """
         raise NotImplementedError
 
+    def _cdf_left(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        """Each row's left-limit CDF ``F(y-)`` at ``values``."""
+        cdf = self.cdf(values)
+        atoms = self._atoms(values)
+        return cdf if atoms is None else _unit(cdf - atoms)
+
     def pit(self, values: npt.ArrayLike) -> _typing.FloatArray:
         """The probability integral transform: each row's CDF at its value.
 
@@ -715,10 +743,14 @@ class _Base:
     def histogramize(self, bins: npt.ArrayLike) -> HistogramDistribution:
         """The masses this distribution puts in ``bins``, exactly.
 
-        Each bucket holds ``bins[i] <= y < bins[i + 1]``, and the last also
-        its upper edge, as :meth:`lazy.grid.Grid.bin_index` assigns values;
-        a point mass on an edge goes to the bucket above it. Probability
-        outside ``bins`` is dropped and each row renormalized.
+        A zero-width bucket ``[x, x]`` holds the point mass at ``x`` (with any
+        repeated ``[x, x]`` receiving none), and positive-width buckets
+        adjacent to it hold only continuous mass. Otherwise each bucket holds
+        ``bins[i] <= y < bins[i + 1]``, and the last also its upper edge, as
+        :meth:`lazy.grid.Grid.bin_index` assigns values; a point mass on an
+        edge goes to the bucket above it (or the last bucket at the upper
+        edge). Probability outside ``bins`` is dropped and each row
+        renormalized.
 
         Args:
             bins: The bucket edges, shape (n_buckets + 1,), non-decreasing.
@@ -726,7 +758,7 @@ class _Base:
         Returns:
             The distribution's masses in those buckets, with its ``ancil``.
         """
-        target = np.asarray(bins, dtype=np.float64)
+        target = _validate_bins(bins)
         masses, _ = self._masses(target)
         return HistogramDistribution(target, masses, self.ancil)
 
@@ -735,8 +767,10 @@ class _Base:
     ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
         """The mass in each bucket of ``edges``, as :meth:`histogramize`'s.
 
-        The CDF at the last edge, and its left limit at every other one, so
-        that a point mass on an edge counts in the bucket above it.
+        The CDF at the last edge and after each zero-width bucket, and its left
+        limit at every other edge, so that a zero-width bucket receives only the
+        point mass at its location and remaining edge point masses count in the
+        positive-width bucket above (or the last bucket at ``edges[-1]``).
 
         Args:
             edges: Non-decreasing bucket edges, shape (n_buckets + 1,).
@@ -746,7 +780,30 @@ class _Base:
             (n_rows, n_buckets), and the probability below ``edges[0]``
             plus that above ``edges[-1]``, shape (n_rows,).
         """
-        return _masses_from(self.cdf(edges), self._atoms(edges[:-1]))
+        widths = np.diff(edges)
+        zero = widths == 0
+        has_zero_edges = bool(zero.any())
+        atoms = self._atoms(edges[:-1])
+        if atoms is None:
+            masses, outside = _masses_from(self.cdf(edges), None)
+            if has_zero_edges:
+                masses[:, zero] = 0.0
+            return masses, outside
+        # Evaluate left limits F(x-) directly at leading/single edges and F(x)
+        # after zero-width bins and at the last edge to avoid F - atom
+        # cancellation on discrete gaps.
+        left_limit = np.concatenate([[True], widths[:-1] > 0, [False]])
+        cdf = np.empty((self.npdf, edges.size))
+        if left_limit.any():
+            cdf[:, left_limit] = self._cdf_left(edges[left_limit])
+        if (~left_limit).any():
+            cdf[:, ~left_limit] = self.cdf(edges[~left_limit])
+        masses = _arrays.clip(cdf[:, 1:] - cdf[:, :-1], 0.0)
+        if has_zero_edges:
+            masses[:, zero] = 0.0
+            first_zero = zero & left_limit[:-1]
+            masses[:, first_zero] = atoms[:, first_zero]
+        return masses, cdf[:, 0] + (1.0 - cdf[:, -1])
 
     def _bin_densities(self, grid: grid_lib.Grid) -> _typing.FloatArray:
         """The mass in each bin of ``grid`` over its width, unnormalized."""
@@ -779,9 +836,10 @@ class HistogramDistribution(_Base):
     This is a bar distribution (TabPFN, LimiX) or a histogram over bins
     (TabFM). Buckets may be of any widths. The mass of a zero-width bucket
     is a point mass at its edge: the CDF steps there, and the quantiles, the
-    moments and :meth:`on_grid` (in the bin above the edge) include it, but
-    :meth:`pdf`, :meth:`mode` and :meth:`to_qp` do not, since it has no
-    density.
+    moments and :meth:`on_grid` (in the bin above the edge) include it, while
+    :meth:`pdf`, :meth:`mode` (when positive-width buckets carry mass) and
+    :meth:`to_qp` (which merges zero-width buckets away) do not, since it has
+    no density.
 
     Attributes:
         bins: Bucket edges, shape (n_buckets + 1,), non-decreasing, finite.
@@ -798,12 +856,8 @@ class HistogramDistribution(_Base):
     ancil: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
-        bins = np.asarray(self.bins, dtype=np.float64)
+        bins = _validate_bins(self.bins)
         masses = np.atleast_2d(np.asarray(self.masses, dtype=np.float64))
-        if bins.ndim != 1 or bins.size < 2 or not np.isfinite(bins).all():
-            raise ValueError("bins must be a finite 1-D array of >= 2 edges")
-        if np.any(np.diff(bins) < 0):
-            raise ValueError("bins must be non-decreasing")
         if masses.shape[1] != bins.size - 1:
             raise ValueError(
                 f"masses have {masses.shape[1]} buckets for {bins.size} edges"
@@ -907,6 +961,9 @@ class HistogramDistribution(_Base):
     def _atoms(self, values: _typing.FloatArray) -> _typing.FloatArray | None:
         return _histogram_atoms(self.bins, self.probabilities, values)
 
+    def _cdf_left(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        return _histogram_cdf(self.bins, self.probabilities, values, left=True)
+
     def _ppf_rows(self, levels: _typing.FloatArray) -> _typing.FloatArray:
         probabilities = self.probabilities
         n_buckets = probabilities.shape[1]
@@ -957,30 +1014,50 @@ class HistogramDistribution(_Base):
         return np.einsum("ij,ij->i", probabilities, offset) + spread
 
     def mode(self) -> _typing.FloatArray:
-        """The center of each row's densest bucket, shape (n_rows,)."""
+        """The center of each row's densest bucket, shape (n_rows,).
+
+        Zero-width buckets have no density and are skipped unless every
+        positive-width bucket in the row has zero mass, in which case the
+        heaviest zero-width bucket is returned.
+        """
+        probabilities = self.probabilities
         widths = self.widths
         with np.errstate(divide="ignore", invalid="ignore"):
-            density = np.where(widths > 0, self.probabilities / widths, -np.inf)
-        best = np.argmax(density, axis=1)
+            density = np.where(widths > 0, probabilities / widths, -np.inf)
+        best = np.where(
+            np.any(density > 0, axis=1),
+            np.argmax(density, axis=1),
+            np.argmax(probabilities, axis=1),
+        )
         return 0.5 * (self.bins[best] + self.bins[best + 1])
 
     def to_qp(self) -> Any:
         """This distribution as a ``qp.Ensemble`` (``hist``); needs qp.
 
-        Zero-width buckets are merged away, since qp requires strictly
-        increasing bins.
+        Zero-width buckets are merged away into the positive-width bin above
+        each edge (or the last bin at the upper edge), since qp requires
+        strictly increasing bins.
 
         Raises:
             ImportError: If qp is not installed.
+            ValueError: If every bucket has zero width.
         """
         qp = _import_qp()
         keep = np.concatenate([[True], np.diff(self.bins) > 0])
         bins = self.bins[keep]
+        if bins.size < 2:
+            raise ValueError(
+                "to_qp requires at least one positive-width bucket; "
+                "a pure point mass has no density"
+            )
         cumulative = np.concatenate(
             [np.zeros((self.npdf, 1)), np.cumsum(self.probabilities, axis=1)],
             axis=1,
-        )[:, keep]
-        pdfs = np.diff(cumulative, axis=1) / np.diff(bins)
+        )
+        kept = cumulative[:, keep]
+        if not keep[-1]:
+            kept[:, -1] = cumulative[:, -1]
+        pdfs = np.diff(kept, axis=1) / np.diff(bins)
         ensemble = qp.Ensemble(qp.hist, data={"bins": bins, "pdfs": pdfs})
         if self.ancil is not None:
             ensemble.set_ancil(dict(self.ancil))
@@ -1300,8 +1377,21 @@ class MixtureDistribution(_Base):
 
     @property
     def bins(self) -> _typing.FloatArray:
-        """The union of the components' edges, shape (n_edges,)."""
-        return np.unique(np.concatenate([c.bins for c in self.components]))
+        """The union of the components' edges, shape (n_edges,).
+
+        Each atom location where any component has a zero-width bucket
+        ``[x, x]`` is included twice so repeated identical atoms merge into a
+        single zero-width bucket in the union.
+        """
+        edges = np.unique(np.concatenate([c.bins for c in self.components]))
+        atoms = np.unique(
+            np.concatenate(
+                [c.bins[:-1][np.diff(c.bins) == 0] for c in self.components]
+            )
+        )
+        if atoms.size:
+            return np.sort(np.concatenate([edges, atoms]))
+        return edges
 
     def __getitem__(self, rows: Any) -> MixtureDistribution:
         return self._with_components(
@@ -1407,6 +1497,14 @@ class MixtureDistribution(_Base):
         zero = np.zeros((self.npdf, values.size))
         return self._weighted(zero if a is None else a for a in atoms)
 
+    def _cdf_left(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        return _unit(
+            self._weighted(
+                c._cdf_left(values)  # noqa: SLF001 - same module.
+                for c in self.components
+            )
+        )
+
     def _ppf_rows(self, levels: _typing.FloatArray) -> _typing.FloatArray:
         # The union histogram is the same distribution, so its inverse is
         # this one's.
@@ -1451,30 +1549,375 @@ class MixtureDistribution(_Base):
         return self.to_histogram().to_qp()
 
 
+@dataclasses.dataclass(frozen=True, eq=False)
+class CategoricalDistribution:
+    """Probabilities of a finite set of classes, one row per object.
+
+    The class counterpart of the distributions of a continuous target, as
+    a classifier's ``predict_distribution`` gives it. The columns follow
+    :attr:`classes`, a model's ``classes_``. Labels are passed and returned
+    as the classes hold them, never as codes.
+
+    The classes of an ordinal target (``ordered=True``, from a pandas
+    categorical with ordered categories) have an order, so they also have a
+    CDF, quantiles, a median and a PIT. Nominal classes do not, and those
+    methods raise :class:`TypeError`; :meth:`credible_set` is their
+    counterpart of an interval.
+
+    Attributes:
+        probabilities: Each row's probability of each class, shape (n_rows,
+            n_classes), float64, non-negative; each row is renormalized to
+            sum to one, and must have a positive sum.
+        classes: The labels of the columns, shape (n_classes,), distinct.
+        ordered: Whether the classes are ordinal, in the order given.
+        ancil: Optional per-row metadata, each value of length n_rows.
+    """
+
+    probabilities: _typing.FloatArray
+    classes: npt.NDArray[Any]
+    ordered: bool = False
+    ancil: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        probabilities = np.atleast_2d(
+            np.asarray(self.probabilities, dtype=np.float64)
+        )
+        classes = np.asarray(self.classes)
+        if probabilities.ndim != 2:
+            raise ValueError(
+                "probabilities must have shape (n_rows, n_classes)"
+            )
+        if classes.ndim != 1 or classes.size != probabilities.shape[1]:
+            raise ValueError(
+                f"classes must label the {probabilities.shape[1]} columns: "
+                f"{classes.shape=}"
+            )
+        if not _class_index(classes).is_unique:
+            raise ValueError("classes must be distinct")
+        normalized = _arrays.normalize_probability_rows(probabilities)
+        object.__setattr__(self, "probabilities", _freeze(normalized))
+        classes = classes.copy()
+        classes.flags.writeable = False
+        object.__setattr__(self, "classes", classes)
+        object.__setattr__(self, "ordered", bool(self.ordered))
+        object.__setattr__(
+            self, "ancil", _check_ancil(self.ancil, probabilities.shape[0])
+        )
+
+    def __len__(self) -> int:
+        return self.npdf
+
+    @property
+    def npdf(self) -> int:
+        """The number of rows (objects), as qp calls it."""
+        return int(self.probabilities.shape[0])
+
+    @property
+    def n_classes(self) -> int:
+        """The number of classes."""
+        return int(self.classes.size)
+
+    def __getitem__(self, rows: Any) -> CategoricalDistribution:
+        return CategoricalDistribution(
+            np.atleast_2d(self.probabilities[rows]),
+            self.classes,
+            self.ordered,
+            _slice_ancil(self.ancil, rows),
+        )
+
+    def codes(self, labels: npt.ArrayLike) -> _typing.IntArray:
+        """The column of each label.
+
+        Args:
+            labels: Labels of :attr:`classes`, shape (k,).
+
+        Returns:
+            Their columns, shape (k,).
+
+        Raises:
+            ValueError: If a label is not one of :attr:`classes`.
+        """
+        return _inputs.label_codes(labels, self.classes, warn=True)
+
+    def pmf(self, labels: npt.ArrayLike) -> _typing.FloatArray:
+        """Each row's probability of each of ``labels``.
+
+        Args:
+            labels: Labels of :attr:`classes`, a scalar or shape (k,).
+
+        Returns:
+            The probabilities, shape (n_rows, k).
+        """
+        return self.probabilities[:, self.codes(np.atleast_1d(labels))]
+
+    def log_prob(self, y: npt.ArrayLike) -> _typing.FloatArray:
+        """Each row's log-probability of its own label.
+
+        Args:
+            y: One label per row, shape (n_rows,).
+
+        Returns:
+            The log-probabilities, ``-inf`` for a class of probability 0,
+            shape (n_rows,).
+        """
+        codes = self._row_codes(y)
+        with np.errstate(divide="ignore"):
+            return np.log(self.probabilities[np.arange(self.npdf), codes])
+
+    def mode(self) -> npt.NDArray[Any]:
+        """Each row's most probable class, the first of ties, (n_rows,)."""
+        return self.classes[np.argmax(self.probabilities, axis=1)]
+
+    def entropy(self) -> _typing.FloatArray:
+        """Each row's Shannon entropy, in nats, shape (n_rows,)."""
+        p = self.probabilities
+        with np.errstate(divide="ignore", invalid="ignore"):
+            terms = np.where(p > 0, p * np.log(p), 0.0)
+        return -terms.sum(axis=1)
+
+    def rvs(
+        self, size: int, random_state: int | np.random.Generator | None = None
+    ) -> npt.NDArray[Any]:
+        """Draws labels from each row by inverse-transform sampling.
+
+        Args:
+            size: Draws per row.
+            random_state: A seed or a NumPy Generator.
+
+        Returns:
+            The labels drawn, shape (n_rows, size).
+        """
+        rng = np.random.default_rng(random_state)
+        return self.classes[
+            _code_at(self.probabilities, rng.uniform(size=(self.npdf, size)))
+        ]
+
+    def credible_set(self, coverage: float) -> _typing.BoolArray:
+        """Each row's smallest set of classes holding ``coverage``.
+
+        The classes are taken from the most probable down, the first column
+        of a tie first, until their probability, summed in that order,
+        reaches ``coverage``: the Bayes credible set, the class counterpart
+        of a central interval.
+
+        Args:
+            coverage: The probability the set must hold, in (0, 1).
+
+        Returns:
+            Whether each class is in each row's set, shape (n_rows,
+            n_classes).
+        """
+        _inputs.check_coverage(coverage, name="coverage")
+        order = np.argsort(-self.probabilities, axis=1, kind="stable")
+        ranked = np.take_along_axis(self.probabilities, order, axis=1)
+        cumulative = np.cumsum(ranked, axis=1)
+        # The mass above each class, summed without the class itself: a
+        # cumulative sum less the class's own mass can round below a
+        # coverage that the mass above the class already reaches.
+        before = np.concatenate(
+            [np.zeros((self.npdf, 1)), cumulative[:, :-1]], axis=1
+        )
+        inside = np.zeros(self.probabilities.shape, dtype=bool)
+        np.put_along_axis(inside, order, before < coverage, axis=1)
+        return inside
+
+    def cdf(self, labels: npt.ArrayLike) -> _typing.FloatArray:
+        """The probability of each label or a lower class, ordinal only.
+
+        Args:
+            labels: Labels of :attr:`classes`, a scalar or shape (k,).
+
+        Returns:
+            The CDF, shape (n_rows, k).
+
+        Raises:
+            TypeError: If the classes are not ordered.
+        """
+        self._require_order("cdf")
+        cumulative = np.cumsum(self.probabilities, axis=1)
+        return _unit(cumulative[:, self.codes(np.atleast_1d(labels))])
+
+    def ppf(self, levels: npt.ArrayLike) -> npt.NDArray[Any]:
+        """The lowest class whose CDF reaches each level, ordinal only.
+
+        Args:
+            levels: Cumulative probabilities within [0, 1], a scalar or
+                shape (k,).
+
+        Returns:
+            The labels, shape (n_rows, k).
+
+        Raises:
+            TypeError: If the classes are not ordered.
+            ValueError: If ``levels`` is not a scalar or 1-D array within
+                [0, 1].
+        """
+        self._require_order("ppf")
+        levels = _inputs.check_levels(levels, name="levels")
+        return self.classes[
+            _code_at(
+                self.probabilities,
+                np.broadcast_to(levels, (self.npdf, levels.size)),
+            )
+        ]
+
+    def median(self) -> npt.NDArray[Any]:
+        """Each row's median class, ordinal only, shape (n_rows,).
+
+        Raises:
+            TypeError: If the classes are not ordered.
+        """
+        return self.ppf([0.5])[:, 0]
+
+    def interval(self, coverage: float = 0.95) -> npt.NDArray[Any]:
+        """Equal-tailed credible interval of classes, ordinal only.
+
+        The lower and upper bounds are the discrete quantiles at
+        ``(1 - coverage) / 2`` and ``(1 + coverage) / 2`` from :meth:`ppf`.
+
+        Args:
+            coverage: The probability the interval spans, in (0, 1).
+
+        Returns:
+            The lower and upper class labels, shape (n_rows, 2).
+
+        Raises:
+            TypeError: If the classes are not ordered.
+            ValueError: If ``coverage`` is not in (0, 1).
+        """
+        self._require_order("interval")
+        _inputs.check_coverage(coverage, name="coverage")
+        half = 0.5 * (1.0 - coverage)
+        return self.ppf([half, 1.0 - half])
+
+    def pit(
+        self,
+        values: npt.ArrayLike,
+        random_state: int | np.random.Generator | None = 0,
+    ) -> _typing.FloatArray:
+        """The randomized PIT of each row at its own label, ordinal only.
+
+        A discrete CDF has steps, so its PIT is drawn uniformly within the
+        step at the label: ``F(y-) + V p(y)`` with ``V ~ U(0, 1)``, which
+        is uniform on [0, 1] for a calibrated model (Brockwell 2007).
+
+        Args:
+            values: One label per row, shape (n_rows,).
+            random_state: A seed or a NumPy Generator for ``V``.
+
+        Returns:
+            The PIT values, within [0, 1], shape (n_rows,).
+
+        Raises:
+            TypeError: If the classes are not ordered.
+        """
+        self._require_order("pit")
+        codes = self._row_codes(values)
+        rows = np.arange(self.npdf)
+        below = np.cumsum(self.probabilities, axis=1)[rows, codes]
+        mass = self.probabilities[rows, codes]
+        draws = np.random.default_rng(random_state).uniform(size=self.npdf)
+        return _unit(below - mass + draws * mass)
+
+    def _row_codes(self, y: npt.ArrayLike) -> _typing.IntArray:
+        """The column of each row's own label, checked to be one per row."""
+        codes = self.codes(y)
+        if codes.shape != (self.npdf,):
+            raise ValueError(
+                f"y must have one label per row, shape ({self.npdf},): "
+                f"{codes.shape=}"
+            )
+        return codes
+
+    def _require_order(self, method: str) -> None:
+        """Refuses a method that needs ordered classes, unless they are."""
+        if not self.ordered:
+            raise TypeError(
+                f"{method} needs ordered classes, and these are nominal; "
+                "credible_set is the counterpart of an interval"
+            )
+
+
+def _class_index(classes: npt.NDArray[Any]) -> pd.Index:
+    """``classes`` as a pandas Index, which finds a label's column."""
+    return pd.Index(classes, dtype=object)
+
+
+def _code_at(
+    probabilities: _typing.FloatArray, levels: _typing.FloatArray
+) -> _typing.IntArray:
+    """Each row's lowest column whose cumulative probability reaches a level.
+
+    Args:
+        probabilities: Each row's probabilities, shape (n_rows, n_classes).
+        levels: Levels in [0, 1] per row, shape (n_rows, k).
+
+    Returns:
+        The columns, shape (n_rows, k).
+    """
+    # Every level is reached by the last column, even where the cumulative
+    # sum rounds below 1, so it is not compared.
+    cumulative = np.cumsum(probabilities, axis=1)[:, :-1]
+    codes = np.empty(levels.shape, dtype=np.intp)
+    # Rows a block at a time, so that the comparisons hold about 2**24.
+    step = max(1, 2**24 // max(1, levels.shape[1] * cumulative.shape[1]))
+    for start in range(0, len(levels), step):
+        rows = slice(start, start + step)
+        codes[rows] = (cumulative[rows, None, :] < levels[rows, :, None]).sum(
+            axis=2
+        )
+    return codes
+
+
 Distribution: TypeAlias = (
     HistogramDistribution | QuantileDistribution | MixtureDistribution
 )
 """Any per-object distribution this module defines."""
 
 
-def concatenate(parts: Sequence[Distribution]) -> Distribution:
+@overload
+def concatenate(
+    parts: Sequence[CategoricalDistribution],
+) -> CategoricalDistribution: ...
+
+
+@overload
+def concatenate(parts: Sequence[Distribution]) -> Distribution: ...
+
+
+def concatenate(
+    parts: Sequence[Distribution] | Sequence[CategoricalDistribution],
+) -> Distribution | CategoricalDistribution:
     """Stacks the rows of distributions of the same kind and parameters.
 
     Args:
         parts: Distributions from consecutive chunks of rows: histograms
-            with the same bins, quantiles at the same levels, or mixtures
-            with the same weights and aligned components.
+            with the same bins, quantiles at the same levels, mixtures
+            with the same weights and aligned components, or class
+            probabilities of the same classes.
 
     Returns:
         One distribution holding every row, in order.
 
     Raises:
         TypeError: If the parts are of different kinds.
-        ValueError: If their bins, levels, weights or numbers of
-            components differ.
+        ValueError: If their bins, levels, weights, numbers of components
+            or classes differ.
     """
     first = parts[0]
     ancil = _concatenate_ancil([p.ancil for p in parts])
+    if isinstance(first, CategoricalDistribution):
+        pieces_c = [_same_kind(p, CategoricalDistribution) for p in parts]
+        if any(
+            not np.array_equal(p.classes, first.classes)
+            or p.ordered != first.ordered
+            for p in pieces_c
+        ):
+            raise ValueError("class distributions must share their classes")
+        probabilities = np.concatenate([p.probabilities for p in pieces_c])
+        return CategoricalDistribution(
+            probabilities, first.classes, first.ordered, ancil
+        )
     if isinstance(first, HistogramDistribution):
         pieces = [_same_kind(p, HistogramDistribution) for p in parts]
         if any(not np.array_equal(p.bins, first.bins) for p in pieces):
@@ -1506,7 +1949,9 @@ def concatenate(parts: Sequence[Distribution]) -> Distribution:
     return pieces_m[0]._with_components(components, ancil)  # noqa: SLF001 - same module.
 
 
-def _same_kind(part: Distribution, kind: type[Any]) -> Any:
+def _same_kind(
+    part: Distribution | CategoricalDistribution, kind: type[Any]
+) -> Any:
     """``part``, checked to be of the expected kind."""
     if not isinstance(part, kind):
         raise TypeError(

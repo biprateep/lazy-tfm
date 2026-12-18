@@ -7,7 +7,7 @@ channels), the path of an image file, or a Pillow image. An array keeps
 its values and may have any number of channels; a file or a Pillow image
 is read as 8-bit values with 1 (grey), 3 (RGB) or 4 (RGBA) channels,
 except an image of one channel of more than 8 bits, which keeps its
-values. Every image of a column has ``n_channels`` channels, and every
+values. Every image of a column has one number of channels, and every
 value is finite.
 
 :class:`Pretrained`
@@ -30,6 +30,7 @@ import abc
 from collections.abc import Callable, Iterator
 import dataclasses
 import functools
+from importlib import metadata
 import itertools
 import math
 import os
@@ -44,6 +45,7 @@ from PIL import Image
 from lazy import _arrays
 from lazy import _steps
 from lazy import _typing
+from lazy import _warnings
 from lazy.encoders import _base
 from lazy.encoders import _pretrained
 
@@ -77,11 +79,48 @@ class _ImageEncoder(_base.BaseEncoder):
     gradient_kind = "differentiable"
 
     # Set by each encoder's __init__; declared for the type checker only.
-    n_channels: int
+    n_channels: int | None
+
+    def fit(self, X: Any, y: Any = None) -> _ImageEncoder:  # noqa: GS030 - scikit-learn's X, y.
+        """Checks the parameters; sets the number of channels if not given.
+
+        Args:
+            X: One column of images. With ``n_channels=None``, the first
+                image that is not missing sets ``n_channels_``
+                (:func:`_inferred_channels`); 3 if every image is missing.
+            y: Ignored; scikit-learn passes it.
+
+        Returns:
+            The encoder itself.
+
+        Raises:
+            TypeError: If ``X`` is not a column of items.
+            ValueError: If a parameter is not valid, or ``X`` has more than
+                one column; with ``n_channels=None``, if the first image is
+                not a file, a Pillow image or a channels-last array.
+        """
+        channels = self.n_channels
+        if channels is None:
+            first = next(
+                (
+                    item
+                    for item in _base._as_items(X)  # noqa: SLF001 - the encoders' reading.
+                    if not _base._is_missing(item)  # noqa: SLF001 - as above.
+                ),
+                None,
+            )
+            channels = 3 if first is None else _inferred_channels(first)
+        self.n_channels_ = channels
+        super().fit(X, y)
+        return self
+
+    def _count(self) -> int | None:
+        """``n_channels``, or ``n_channels_`` once fitted."""
+        return getattr(self, "n_channels_", self.n_channels)
 
     def _width(self) -> int:
-        """The columns per channel, times ``n_channels``."""
-        channels = _base.positive_integer("n_channels", self.n_channels)
+        """The columns per channel, times the number of channels."""
+        channels = _base.positive_integer("n_channels", self._count())
         return self._per_channel() * channels
 
     @abc.abstractmethod
@@ -98,11 +137,14 @@ class _ImageEncoder(_base.BaseEncoder):
         pixels = np.asarray(self._read_item(item), dtype=float)
         if pixels.ndim == 2:
             pixels = pixels[:, :, np.newaxis]
-        if pixels.ndim != 3 or pixels.shape[2] != self.n_channels:
+        channels = self._count()
+        if pixels.ndim != 3 or pixels.shape[2] != channels:
             raise ValueError(
                 "an image must have the shape (height, width) or (height,"
-                f" width, {self.n_channels}), as n_channels says; got"
-                f" {pixels.shape}"
+                f" width, {channels}), as n_channels says, or, with"
+                " n_channels=None, the first image that fit got; got"
+                f" {pixels.shape}: set n_channels to the images' number of"
+                " channels"
             )
         return _finite(pixels)
 
@@ -129,10 +171,10 @@ class _ImageEncoder(_base.BaseEncoder):
         """
         if items.ndim == 3:
             items = items[..., None]
-        if items.ndim != 4 or items.shape[3] != self.n_channels:
+        if items.ndim != 4 or items.shape[3] != self._count():
             raise _steps.BarrierError(
                 f"{type(self).__name__} has a forward only for images of"
-                f" one size with {self.n_channels} channels; got a tensor"
+                f" one size with {self._count()} channels; got a tensor"
                 f" of shape {tuple(items.shape)}"
             )
         return items
@@ -141,24 +183,65 @@ class _ImageEncoder(_base.BaseEncoder):
         """A Pillow image in the mode of ``n_channels``.
 
         An image of one band of more than 8 bits (16-bit integers, 32-bit
-        integers or floats) keeps its values.
+        integers or floats) keeps its values. With ``n_channels=None``, any
+        other is read as RGB, whatever its mode or the other images', as
+        :class:`Pretrained` reads it.
 
         Raises:
             ValueError: If ``n_channels`` is not 1, 3 or 4, or the image has
                 more than 8 bits and ``n_channels`` is not 1.
         """
-        if self.n_channels not in _MODES:
+        channels = self.n_channels
+        if channels is None:
+            return image if _is_deep(image) else image.convert("RGB")
+        if channels not in _MODES:
             raise ValueError(
-                f"an image file has 1, 3 or 4 channels: {self.n_channels=}"
+                f"an image file has 1, 3 or 4 channels: n_channels={channels}"
             )
         if _is_deep(image):
-            if self.n_channels != 1:
+            if channels != 1:
                 raise ValueError(
                     f"an image of mode {image.mode} has one channel of more"
-                    f" than 8 bits: set n_channels=1; {self.n_channels=}"
+                    f" than 8 bits: set n_channels=1; n_channels={channels}"
                 )
             return image
-        return image.convert(_MODES[self.n_channels])
+        return image.convert(_MODES[channels])
+
+    def _as_block_beside(
+        self, encoder: _base.BaseEncoder, items: Any
+    ) -> _base.BaseEncoder:
+        """The encoder of a column's block, with the column's channels.
+
+        Args:
+            encoder: The column's encoder. Its ``n_channels``, if it has
+                one, is the block's.
+            items: The column's images: files, Pillow images or arrays of
+                shape (height, width) or (height, width, channels). Without
+                ``n_channels`` beside it, the first image not missing sets
+                the block's: 1 for an array of two dimensions or a file or
+                Pillow image of one band, the length of the last axis for
+                an array of three, and 3 for a file or Pillow image of more
+                bands, which reads as RGB.
+
+        Returns:
+            The encoder, its ``n_channels`` set; as it was if every image
+            is missing.
+
+        Raises:
+            ValueError: If an item that is not missing, a file or a Pillow
+                image is not an array of two or three dimensions, or is one
+                of three whose first axis looks like its channels: of
+                length 1, 3 or 4, before two longer than 4.
+        """
+        present = [item for item in items if not _base._is_missing(item)]  # noqa: SLF001 - the encoders' reading of a missing item.
+        for item in present:
+            _check_layout(item)
+        channels = getattr(encoder, "n_channels", None)
+        if isinstance(channels, int):
+            return self.set_params(n_channels=channels)
+        if present:
+            return self.set_params(n_channels=_channels(present[0]))
+        return self
 
     def _item_bytes(self, item: Any) -> bytes:
         """The content of an image: of the file, for a path.
@@ -169,6 +252,86 @@ class _ImageEncoder(_base.BaseEncoder):
         if isinstance(item, Image.Image):
             item = self._converted(item)
         return _image_bytes(item) or super()._item_bytes(item)
+
+
+def _check_layout(item: Any) -> None:
+    """Checks that an image is a file, a Pillow image or a channels-last array.
+
+    Args:
+        item: An image, not missing.
+
+    Raises:
+        ValueError: If it is neither a file nor a Pillow image, and not an
+            array of shape (height, width) or (height, width, channels); or
+            if it is an array of three dimensions whose first axis, of
+            length 1, 3 or 4, before two longer than 4, looks like its
+            channels.
+    """
+    if isinstance(item, (str, os.PathLike, Image.Image)):
+        return
+    shape = _shape(item)
+    if len(shape) not in (2, 3):
+        raise ValueError(
+            "an image must be a file, a Pillow image or an array of shape"
+            " (height, width) or (height, width, channels); got an item of"
+            f" type {type(item).__name__} and shape {tuple(shape)}"
+        )
+    if len(shape) == 3 and shape[0] in (1, 3, 4) and min(shape[1:]) > 4:
+        raise ValueError(
+            "an image must be an array of shape (height, width) or (height,"
+            f" width, channels); got shape {tuple(shape)}, which looks like"
+            " (channels, height, width): move its channels last"
+        )
+
+
+def _channels(item: Any) -> int:
+    """How many channels a block of statistics reads of an image."""
+    if isinstance(item, (str, os.PathLike)):
+        with Image.open(item) as image:
+            return _channels(image)
+    if isinstance(item, Image.Image):
+        return 1 if len(item.getbands()) == 1 else 3
+    shape = _shape(item)
+    return 1 if len(shape) == 2 else int(shape[-1])
+
+
+def _inferred_channels(item: Any) -> int:
+    """The channels that ``n_channels=None`` reads of an image.
+
+    Each image's own: 1 for a file or a Pillow image of one band of more
+    than 8 bits, which keeps its values, and 3 for any other, which reads
+    as RGB, as :class:`Pretrained` reads it; 1 for an array of two
+    dimensions, and the length of the last axis for an array of three.
+
+    Args:
+        item: An image, not missing.
+
+    Returns:
+        The number of channels; 3 for an array of another number of
+        dimensions, which ``transform`` refuses, saying how an image is
+        read.
+
+    Raises:
+        ValueError: If it is an array of three dimensions that looks like
+            (channels, height, width) (:func:`_check_layout`).
+    """
+    if isinstance(item, (str, os.PathLike)):
+        with Image.open(item) as image:
+            return _inferred_channels(image)
+    if isinstance(item, Image.Image):
+        return 1 if _is_deep(item) else 3
+    shape = _shape(item)
+    if len(shape) == 2:
+        return 1
+    if len(shape) == 3:
+        _check_layout(item)
+        return int(shape[-1])
+    return 3
+
+
+def _shape(item: Any) -> tuple[int, ...]:
+    """The shape of an image that is an array, a list or a tensor."""
+    return tuple(item.shape if hasattr(item, "shape") else np.shape(item))
 
 
 def _is_deep(image: Image.Image) -> bool:
@@ -234,16 +397,24 @@ class Statistics(_ImageEncoder):
     ``std0``, and so on.
 
     Attributes:
-        n_channels: The number of channels of every image.
+        n_channels: The number of channels of every image; ``None`` (the
+            default) for each image's own: 1 for an array of two
+            dimensions, the length of the last axis for an array of three,
+            1 for a file or a Pillow image of one band of more than 8 bits,
+            and 3 for any other file or Pillow image, which reads as RGB,
+            grey too. ``fit`` takes the number of the first image that is
+            not missing; 3 if every image is missing.
         batch_size: The most images encoded in one batch.
         cache: Whether, or where, to file the embeddings on disk; see
             :class:`~lazy.encoders.BaseEncoder`.
+        n_channels_: The number of channels read: ``n_channels``, or the
+            first image's.
     """
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
         *,
-        n_channels: int = 3,
+        n_channels: int | None = None,
         batch_size: int = 64,
         cache: bool | str | os.PathLike[str] = False,
     ) -> None:
@@ -257,7 +428,7 @@ class Statistics(_ImageEncoder):
 
     def _names(self) -> list[str]:
         """``mean0``, ``mean1``, ..., ``gradient<n_channels - 1>``."""
-        channels = range(self.n_channels)
+        channels = range(self._count() or 0)
         names: list[str] = []
         for statistic in STATISTICS:
             names.extend(f"{statistic}{channel}" for channel in channels)
@@ -323,17 +494,25 @@ class Pixels(_ImageEncoder):
 
     Attributes:
         size: The number of output pixels along each side.
-        n_channels: The number of channels of every image.
+        n_channels: The number of channels of every image; ``None`` (the
+            default) for each image's own: 1 for an array of two
+            dimensions, the length of the last axis for an array of three,
+            1 for a file or a Pillow image of one band of more than 8 bits,
+            and 3 for any other file or Pillow image, which reads as RGB,
+            grey too. ``fit`` takes the number of the first image that is
+            not missing; 3 if every image is missing.
         batch_size: The most images encoded in one batch.
         cache: Whether, or where, to file the embeddings on disk; see
             :class:`~lazy.encoders.BaseEncoder`.
+        n_channels_: The number of channels read: ``n_channels``, or the
+            first image's.
     """
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
         *,
         size: int = 8,
-        n_channels: int = 3,
+        n_channels: int | None = None,
         batch_size: int = 64,
         cache: bool | str | os.PathLike[str] = False,
     ) -> None:
@@ -349,7 +528,7 @@ class Pixels(_ImageEncoder):
     def _names(self) -> list[str]:
         """``y0x0c0``, ``y0x0c1``, ..., in the order of the flat array."""
         cells = itertools.product(
-            range(self.size), range(self.size), range(self.n_channels)
+            range(self.size), range(self.size), range(self._count() or 0)
         )
         return [f"y{row}x{column}c{channel}" for row, column, channel in cells]
 
@@ -531,6 +710,9 @@ class _Recipe:
             position embeddings to an input that is not its square, as
             CLIP and SigLIP are; DINOv2 always does, and a convolutional
             network has none.
+        mid_width: Width of the middle hidden stage when it differs from
+            ``width`` (such as Zoobot's ConvNeXt stage); ``None`` when
+            equal.
     """
 
     width: int
@@ -546,6 +728,16 @@ class _Recipe:
     fill: tuple[float, float, float] | None = None
     patch: int | None = None
     interpolate: bool = False
+    mid_width: int | None = None
+
+    def embedding_width(self, layer: str) -> int:
+        """The network's embedding width for ``layer``."""
+        mid = self.mid_width or self.width
+        if layer == "mid":
+            return mid
+        if layer == "concat_mid_last":
+            return mid + self.width
+        return self.width
 
     def span(self, n: int, short: int) -> tuple[float, float]:
         """The span of an axis that becomes the ``side`` pixels read.
@@ -687,10 +879,19 @@ side spans; a longer image is resized to fit."""
 # The ways Pretrained sets the bounds of the stretch.
 _STRETCHES = ("item", "context")
 
+# The ways Pretrained reads an image's bands: as RGB, or each band alone.
+_BANDS = ("auto", "rgb", "each")
+
+# The layers Pretrained can extract from a vision network.
+_LAYERS = ("last", "mid", "concat_mid_last")
+
 # The statistics of each band that Pretrained can append, and those it
 # appends by default under each stretch.
 _STATISTICS = ("low", "high", "mean", "std", "clipped")
 _APPENDED = {"item": ("low", "high"), "context": ("mean", "std", "clipped")}
+
+# What a stretch removes that Statistics does not keep, by ``stretch``.
+_BESIDE_STATISTICS = {"item": ("low", "high"), "context": ("clipped",)}
 
 # The default stretch of an image that is not 8-bit: the percentiles of each
 # band that map to 0 and 1, and the softening of the asinh that follows.
@@ -702,15 +903,17 @@ class Pretrained(_pretrained.PretrainedEncoder):
 
     ``model`` picks one of the networks of ``recipes``, each pinned to a
     commit on the Hugging Face Hub with its preprocessing (resizing,
-    cropping, normalization): ``"dinov2-with-registers-small"`` (the
-    default), ``"dinov2-large"``, ``"siglip2-base-patch16-224"``,
-    ``"clip-vit-base-patch16"`` and ``"zoobot-encoder-convnext_nano"``.
+    cropping, normalization): ``"clip-vit-base-patch16"`` (the default),
+    ``"dinov2-with-registers-small"``, ``"dinov2-large"``,
+    ``"siglip2-base-patch16-224"`` and ``"zoobot-encoder-convnext_nano"``.
     The embedding is the class token for DINOv2, the attention-pooled
     tokens for SigLIP 2, the projected class token for CLIP and the pooled
     features of the last stage for Zoobot, a network trained on galaxy
     images. Zoobot reads, at the framing ``"crop"``, the central square of
     an image, of 1/1.2 of its shorter side, at 224 by 224 pixels with
-    values in [0, 1].
+    values in [0, 1]. By default (``layer="last"``), the network returns its
+    final embedding; ``"mid"`` reads the middle block, and
+    ``"concat_mid_last"`` joins both.
     :doc:`/guide/encoders` lists the networks and gives the evidence behind
     the choice.
 
@@ -734,15 +937,31 @@ class Pretrained(_pretrained.PretrainedEncoder):
     then reads that size, with its position embeddings interpolated, so
     that an image of one shape is a pass of its own.
 
-    The networks read 8-bit RGB. A file, a Pillow image or a ``uint8``
-    array of one, three or four (RGBA, whose alpha is dropped) channels is
-    read as such. An array of another type, or a file of one band of more
-    than 8 bits, such as an image of fluxes, is stretched first, band by
-    band: with :math:`a` and :math:`b` the band's bounds and :math:`s`
-    the softening (``stretch_softening``, 20 by default), its values
-    :math:`v` map to :math:`\operatorname{asinh}(s x) /
-    \operatorname{asinh}(s)`, with :math:`x = (v - a) / (b - a)`, clipped
-    to [0, 1], then to 0 to 255. ``stretch`` sets the bounds, at the
+    The networks read RGB. ``bands`` sets how an image's bands reach
+    them. At ``"auto"``, the default, an image of 3 bands is read as RGB,
+    and an image of any other number, such as a cutout of 4 or 5 bands of
+    fluxes, has each band embedded alone, as a grey image, which the
+    network reads as RGB of that band repeated: its embeddings are joined
+    in band order, ``n_bands`` times the network's width, named
+    ``band0_0`` onwards. A grey image, of one band, is so read as RGB of
+    its band, as it always was. ``transform`` warns, once per call, of
+    images that have neither one nor three bands. ``"each"`` embeds every
+    band alone, 3 included;
+    ``"rgb"`` reads only images of 3 bands. lazy never chooses which bands
+    are red, green and blue: that is the order of the image's bands.
+    Every image of a column must give one number of columns: of one band
+    or of 3 read as RGB, or of the number of bands of the first image that
+    ``fit`` gets.
+
+    The network reads 8-bit values. A file, a Pillow image or a ``uint8`` array
+    is read as such: a file or a Pillow image as RGB, and an array of four
+    channels as RGBA, whose alpha is dropped. An array of another type, or a
+    file of one band of more than 8 bits, such as an image of fluxes, is
+    stretched first, band by band: with :math:`a` and :math:`b` the band's
+    bounds and :math:`s` the softening (``stretch_softening``, 20 by
+    default), its values :math:`v` map to :math:`\operatorname{asinh}(s x) /
+    \operatorname{asinh}(s)`, with :math:`x = (v - a) / (b - a)`, clipped to
+    [0, 1], then to 0 to 255. ``stretch`` sets the bounds, at the
     percentiles ``stretch_percentiles`` (the 1st and the 99th by default):
 
     - ``"item"``, the default: the percentiles of the image's own band.
@@ -756,10 +975,13 @@ class Pretrained(_pretrained.PretrainedEncoder):
       memory, and every image that is not 8-bit must have their number of
       bands.
 
-    What the stretch removes reaches the model as columns after the
-    embedding: statistics of each band of the image as it is read, before
-    the stretch, one column per band of RGB (a grey image's band
-    repeated), named by the statistic and the band, such as ``mean0``.
+    What the stretch removes is appended as columns after the embedding:
+    statistics of each band of the image as it is read, before the
+    stretch, one column per band (a grey image's band repeated as RGB's
+    three), named by the statistic and the band, such as ``mean0``. A
+    :class:`~lazy.Tabularizer` that reduces them with the embedding may
+    keep little of them (#669); one that gives the column a block of
+    statistics takes them into the block, as ``append`` says.
     ``append`` names them, from ``"low"`` and ``"high"``, the bounds of the
     stretch; ``"mean"`` and ``"std"``, the mean and the standard deviation
     of the band's pixels; and ``"clipped"``, the fraction of the band's
@@ -770,28 +992,43 @@ class Pretrained(_pretrained.PretrainedEncoder):
     removes. An 8-bit image, which is not stretched, has the bounds 0 and
     255, and so nothing clipped.
 
-    A gradient passes every network: ``forward`` gives the embeddings of
-    images of one size on torch's autograd graph, without the cache, so
-    that an attribution reaches each pixel. It reaches the values of an
-    image that is stretched through the stretch, which ``forward``
-    computes; at ``"context"``, the fitted bounds are constants, which get
-    no gradient, and so does the fraction clipped, through the flux above
-    the bounds. Under ``"crop"``, the pixels cut away get no gradient, but
-    for an image stretched at ``"item"``, whose bounds come from every
-    pixel, or one with a mean, a standard deviation or a fraction clipped
-    appended; the padding of ``"pad"`` is not of the image, and gets none.
+    A gradient passes every network: ``forward`` gives the embeddings of images
+    of one size on torch's autograd graph, without the cache, so that an
+    attribution reaches each pixel. It reaches the values of an image that
+    is stretched through the stretch, which ``forward`` computes; at
+    ``"context"``, the fitted bounds are constants, which get no gradient,
+    and so does the fraction clipped, through the flux above the bounds. A
+    band embedded alone has its own gradient: it reaches only its own
+    embedding and statistics. Under ``"crop"``, the pixels cut away get no
+    gradient, but for an image stretched at ``"item"``, whose bounds come
+    from every pixel, or one with a mean, a standard deviation or a fraction
+    clipped appended; the padding of ``"pad"`` is not of the image, and gets
+    none.
 
     Attributes:
-        model: The network; ``"dinov2-with-registers-small"`` by default.
+        model: The network; ``"clip-vit-base-patch16"`` by default.
+        layer: The network stage extracted: ``"last"`` (the default),
+            ``"mid"`` for the middle block, or ``"concat_mid_last"`` to join
+            both.
         framing: How an image fills the network's input: ``"crop"`` (the
             default), ``"pad"`` or ``"native"``; it changes the
             embeddings, and is part of the cache's key.
+        bands: How an image's bands reach the network: ``"auto"`` (the
+            default), ``"rgb"`` or ``"each"``, as above; part of the
+            cache's key.
         stretch: The bounds of the stretch of an image that is not 8-bit:
             ``"item"`` (the default) or ``"context"``.
         append: The statistics of each band appended to the embedding, a
             tuple of ``"low"``, ``"high"``, ``"mean"``, ``"std"`` and
             ``"clipped"``, in order; ``None`` (the default) for those of
-            ``stretch``.
+            ``stretch``. The cache holds every statistic with the network's
+            embedding, so a change of ``append`` reads the cache all the
+            same. In a :class:`~lazy.Tabularizer` that gives the column a
+            block of statistics, ``None`` keeps in the embedding none of
+            them: what the block's statistics lack joins the block, the
+            bounds ``"low"`` and ``"high"`` at ``"item"`` and
+            ``"clipped"`` at ``"context"``, named ``stretch_low0``,
+            ``stretch_high0``, ``stretch_clipped0`` and so on.
         stretch_percentiles: The percentiles of a band that the stretch
             maps to 0 and 1; ``(1, 99)`` by default.
         stretch_softening: The softening :math:`s` of the asinh; 20 by
@@ -810,19 +1047,24 @@ class Pretrained(_pretrained.PretrainedEncoder):
             ``bounds_`` is.
         stretched_: Whether the first image that ``fit`` got is not 8-bit,
             so that ``forward`` stretches the images it takes.
+        n_bands_: The number of bands of the first image that ``fit`` got
+            that is not missing, as read; ``None`` if every one was. The
+            columns are those of RGB before ``fit``.
     """
 
     modality = "image"
     package = "transformers"
     gradient_kind = "differentiable"
+    # The cache holds every statistic; append picks some (_output_columns).
+    _AFTER_CACHE: ClassVar[tuple[str, ...]] = ("append",)
     # Left out of the key at the values they had before they existed, so
-    # that the caches filed then are still read. The cache misses a row of
-    # another width, such as one of "context" filed before it appended.
+    # that the caches filed then are still read.
     _KEYED_UNLESS: ClassVar[dict[str, Any]] = {
         "framing": "crop",
-        "append": None,
+        "bands": "auto",
         "stretch_percentiles": _PERCENTILES,
         "stretch_softening": _SOFTENING,
+        "layer": "last",
     }
     # Each processor's settings, from its preprocessor_config.json at the
     # pinned commit. CLIP's omits the scale, whose default is 1 / 255.
@@ -871,39 +1113,58 @@ class Pretrained(_pretrained.PretrainedEncoder):
             requires=("timm",),
             fill=(0.5, 0.5, 0.5),
             patch=32,
+            mid_width=320,
         ),
     }
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
         *,
-        model: str = "dinov2-with-registers-small",
+        model: str = "clip-vit-base-patch16",
         framing: str = "crop",
+        bands: str = "auto",
         stretch: str = "item",
         append: tuple[str, ...] | None = None,
         stretch_percentiles: tuple[float, float] = _PERCENTILES,
         stretch_softening: float = _SOFTENING,
+        layer: str = "last",
         device: str = "auto",
         batch_size: int = 64,
         cache: bool | str | os.PathLike[str] = True,
     ) -> None:
         self.model = model
         self.framing = framing
+        self.bands = bands
         self.stretch = stretch
         self.append = append
         self.stretch_percentiles = stretch_percentiles
         self.stretch_softening = stretch_softening
+        self.layer = layer
         self.device = device
         self.batch_size = batch_size
         self.cache = cache
 
     def _load(self, path: os.PathLike[str], device: str) -> Any:
-        """The network, on ``device``."""
+        """The network, on ``device``.
+
+        Raises:
+            ImportError: If torchvision, which transformers' image networks
+                import, was built for another torch than the one installed;
+                transformers reports this only as a network it could not
+                import.
+        """
         import transformers  # noqa: PLC0415 - an optional, heavy extra.
 
-        network = getattr(transformers, self._recipe().network)
-        # A checkpoint of two towers holds the text tower's weights too.
-        return _pretrained.load_quietly(network, path).to(device)
+        try:
+            network = getattr(transformers, self._recipe().network)
+            # A checkpoint of two towers holds the text tower's weights too.
+            loaded = _pretrained.load_quietly(network, path)
+        except (ImportError, RuntimeError) as error:
+            mismatch = _torchvision_mismatch()
+            if mismatch is None:
+                raise
+            raise ImportError(mismatch) from error
+        return loaded.to(device)
 
     def fit(self, X: Any, y: Any = None) -> Pretrained:  # noqa: GS030 - scikit-learn's X, y.
         """Checks the parameters, and fits the stretch at ``"context"``.
@@ -920,10 +1181,14 @@ class Pretrained(_pretrained.PretrainedEncoder):
             TypeError: If ``X`` is not a column of items.
             ValueError: If ``framing`` is not one of ``"crop"``, ``"pad"``
                 and ``"native"``, or is ``"native"`` for a network that
-                reads only its own square; if ``stretch`` is not
-                ``"item"`` or ``"context"``; if ``append`` names another
-                statistic, or one twice; if ``stretch_percentiles`` are
-                not two percentiles in increasing order, or
+                reads only its own square; if ``bands`` is not one of
+                ``"auto"``, ``"rgb"`` and ``"each"``, or is ``"rgb"`` and
+                the first image has another number of bands than 3; if
+                ``layer`` is not one of ``"last"``, ``"mid"`` and
+                ``"concat_mid_last"``; if ``stretch`` is not ``"item"`` or
+                ``"context"``; if ``append`` names another statistic, or one
+                twice; if ``stretch_percentiles`` are not two percentiles in
+                increasing order, or
                 ``stretch_softening`` is not positive; if ``batch_size``,
                 ``cache``
                 or ``device`` is not valid; if ``X`` has more than one
@@ -935,22 +1200,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
             RuntimeError: If ``device`` names an accelerator that is not
                 there.
         """
-        if self.framing not in _FRAMINGS:
-            raise ValueError(
-                f"framing must be one of {', '.join(map(repr, _FRAMINGS))}:"
-                f" framing={self.framing!r}"
-            )
-        if self.framing == "native" and self._recipe().patch is None:
-            raise ValueError(
-                "framing='native' needs a network that reads an image of any"
-                f" size, and {self.model!r} does not; use framing='pad' to"
-                " keep the whole image"
-            )
-        if self.stretch not in _STRETCHES:
-            raise ValueError(
-                f"stretch must be one of {', '.join(map(repr, _STRETCHES))}:"
-                f" stretch={self.stretch!r}"
-            )
+        self._check_options()
         self._check_stretch()
         # Before the base's fit, which marks the encoder fitted.
         items = (
@@ -959,17 +1209,40 @@ class Pretrained(_pretrained.PretrainedEncoder):
             if not _base._is_missing(item)  # noqa: SLF001 - as above.
         )
         first = next(items, None)
-        stretched = first is not None and _native(first)[1]
+        n_bands, stretched = None, False
+        if first is not None:
+            pixels, stretched = _native(first)
+            n_bands = _n_bands(pixels)
+            del pixels  # Not held while the context's images are read.
+            self._layout(n_bands)  # Refuses what bands="rgb" cannot read.
         bounds = clipped = None
         if self.stretch == "context" and first is not None:
             bounds, clipped = _context_bounds(
                 [first, *items], tuple(self.stretch_percentiles)
             )
+        # The width depends on it, which the base's fit sets.
+        self.n_bands_ = n_bands
         super().fit(X, y)
         self.stretched_ = stretched
         self.bounds_ = bounds
         self.clipped_ = clipped
         return self
+
+    def _check_options(self) -> None:
+        """Checks framing, band, layer and stretch option names."""
+        for name, value, choices in (
+            ("framing", self.framing, _FRAMINGS),
+            ("bands", self.bands, _BANDS),
+            ("layer", self.layer, _LAYERS),
+            ("stretch", self.stretch, _STRETCHES),
+        ):
+            _base.one_of(name, value, choices)
+        if self.framing == "native" and self._recipe().patch is None:
+            raise ValueError(
+                "framing='native' needs a network that reads an image of any"
+                f" size, and {self.model!r} does not; use framing='pad' to"
+                " keep the whole image"
+            )
 
     def _check_stretch(self) -> None:
         """Checks ``append``, ``stretch_percentiles`` and the softening."""
@@ -1011,25 +1284,194 @@ class Pretrained(_pretrained.PretrainedEncoder):
                 f" stretch_softening={self.stretch_softening!r}"
             )
 
+    def _layout(self, n_bands: int | None) -> tuple[int, int]:
+        """How an image of ``n_bands`` bands is embedded, under ``bands``.
+
+        An image of 3 bands is read as RGB, unless ``bands="each"``; any
+        other has each band embedded alone, as a grey image, which the
+        network reads as RGB of that band repeated. A grey image, of one
+        band, is therefore embedded as RGB of its band, as its
+        statistics are.
+
+        Args:
+            n_bands: The number of bands of an image as it is read; ``None``
+                for no image, which is read as RGB.
+
+        Returns:
+            A tuple (n_embeddings, n_columns): the number of the network's
+            embeddings joined in the image's, and of the columns of each
+            appended statistic, one per band; 1 and 3 for an image read as
+            RGB or a grey one.
+
+        Raises:
+            ValueError: If ``bands="rgb"`` and ``n_bands`` is not 3.
+        """
+        if n_bands is None:
+            return 1, 3
+        if self.bands == "rgb" and n_bands != 3:
+            raise ValueError(
+                "bands='rgb' reads an image of 3 bands as RGB; got an image"
+                f" of {n_bands}. Use bands='auto' or bands='each' to embed"
+                " each band alone, as a grey image, or give 3-band images,"
+                " choosing which bands are red, green and blue"
+            )
+        if n_bands == 1 or (n_bands == 3 and self.bands != "each"):
+            return 1, 3
+        return n_bands, n_bands
+
+    def _fitted_bands(self) -> int | None:
+        """``n_bands_``; ``None``, which reads as RGB, before ``fit``.
+
+        A pickle from before ``n_bands_`` existed has ``None`` too.
+        """
+        return getattr(self, "n_bands_", None)
+
+    def _same_layout(self, n_bands: int) -> bool:
+        """Whether an image of ``n_bands`` bands is embedded as fit's were."""
+        try:
+            return self._layout(n_bands) == self._layout(self._fitted_bands())
+        except ValueError:
+            return False
+
+    def _check_bands(self, n_bands: int) -> None:
+        """Refuses images that are not embedded as fit's first one was.
+
+        Raises:
+            ValueError: If an image of ``n_bands`` bands gives another
+                number of columns.
+        """
+        if not self._same_layout(n_bands):
+            self._layout(n_bands)  # Says why, at bands="rgb".
+            raise ValueError(
+                f"Pretrained(bands={self.bands!r}) was fitted on images of"
+                f" {self._fitted_bands()} bands, and an image of {n_bands}"
+                " gives other columns: give a column images of one number"
+                " of bands"
+            )
+
     def _width(self) -> int:
-        """The network's width, and three columns per appended statistic."""
-        return super()._width() + 3 * len(self._appended())
+        """The network's width per embedding, and the appended columns."""
+        n_embeddings, n_columns = self._layout(self._fitted_bands())
+        layer_width = self._recipe().embedding_width(self.layer)
+        return n_embeddings * layer_width + n_columns * len(self._appended())
+
+    def _cached_width(self) -> int:
+        """The network's width per embedding, and every statistic's columns."""
+        n_embeddings, n_columns = self._layout(self._fitted_bands())
+        layer_width = self._recipe().embedding_width(self.layer)
+        return n_embeddings * layer_width + n_columns * len(_STATISTICS)
+
+    def _output_columns(self) -> list[int]:
+        """The network's columns, then those of the appended statistics.
+
+        A cached row is the network's embeddings, then each statistic of
+        ``_STATISTICS`` for each band.
+
+        Returns:
+            :meth:`_width` positions in a cached row.
+        """
+        n_embeddings, n_columns = self._layout(self._fitted_bands())
+        layer_width = self._recipe().embedding_width(self.layer)
+        width = n_embeddings * layer_width
+        columns = list(range(width))
+        for name in self._appended():
+            start = width + n_columns * _STATISTICS.index(name)
+            columns.extend(range(start, start + n_columns))
+        return columns
 
     def _names(self) -> list[str] | None:
-        """``0`` onwards for the network, then the appended columns."""
+        """The network's columns, then the appended columns.
+
+        The network's are numbered, ``0`` onwards, or, for an image whose
+        bands are embedded alone, ``band0_0`` onwards: the band, then the
+        column of its embedding.
+        """
+        n_embeddings, n_columns = self._layout(self._fitted_bands())
         appended = self._appended()
-        if not appended:
+        if n_embeddings == 1 and not appended:
             return None
-        names = [str(i) for i in range(self._recipe().width)]
+        layer_width = self._recipe().embedding_width(self.layer)
+        if n_embeddings == 1:
+            names = [str(i) for i in range(layer_width)]
+        else:
+            names = []
+            for band in range(n_embeddings):
+                names.extend(f"band{band}_{i}" for i in range(layer_width))
         for name in appended:
-            names.extend(f"{name}{band}" for band in range(3))
+            names.extend(f"{name}{band}" for band in range(n_columns))
         return names
+
+    def _beside_statistics(
+        self, items: Any
+    ) -> tuple[Pretrained, tuple[str, ...]]:
+        """The encoder beside a Tabularizer's block of statistics.
+
+        With ``append=None``, it appends what :class:`Statistics` lacks of
+        what the stretch removes, and leaves those columns to the block:
+        the bounds at ``stretch="item"``, the fraction clipped at
+        ``"context"``. An ``append`` given is kept in the embedding.
+
+        Args:
+            items: The column's images that the encoder reads; the first
+                that is not missing sets the number of bands, as at
+                ``fit``.
+
+        Returns:
+            A tuple (encoder, moved): itself, and the names in the block of
+            the columns that join it, ``stretch_low0`` onwards, one per
+            band of each statistic.
+
+        Raises:
+            ValueError: If the first image is not valid, or ``bands="rgb"``
+                cannot read it.
+        """
+        if self.append is not None:
+            return self, ()
+        first = next(
+            (
+                item
+                for item in _base._as_items(items)  # noqa: SLF001 - the encoders' reading.
+                if not _base._is_missing(item)  # noqa: SLF001 - as above.
+            ),
+            None,
+        )
+        n_bands = None if first is None else _n_bands(_native(first)[0])
+        _, n_columns = self._layout(n_bands)
+        moved = _BESIDE_STATISTICS[self.stretch]
+        bands = itertools.product(moved, range(n_columns))
+        names = tuple(f"stretch_{name}{band}" for name, band in bands)
+        return self.set_params(append=moved), names
 
     def _appended(self) -> tuple[str, ...]:
         """The statistics of each band that the embedding ends with."""
         if self.append is None:
             return _APPENDED[self.stretch]
         return tuple(self.append)
+
+    def transform(self, X: Any) -> _typing.FloatArray:  # noqa: GS030 - scikit-learn's X.
+        """The embedding of each image, then its appended statistics.
+
+        At ``bands="auto"``, it warns once per call if some images have
+        neither one nor three bands.
+
+        Args:
+            X: One column of images; see the class docstring.
+
+        Returns:
+            The embeddings, shape (n, n_features_out), with a row of NaN
+            for each missing image.
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If the encoder is not fitted.
+            TypeError: If ``X`` is not a column of items.
+            ValueError: If ``X`` has more than one column, or an image is
+                not valid or is not embedded as the first that ``fit``
+                got.
+        """
+        embeddings = super().transform(X)
+        if self.bands == "auto":
+            _warn_of_bands(self, X)
+        return embeddings
 
     def _identity_head(self) -> list[str]:
         """The base's, the preprocessing's version, the fitted bounds."""
@@ -1054,7 +1496,8 @@ class Pretrained(_pretrained.PretrainedEncoder):
         """The pixels that the framing ``"crop"`` reads, if not all.
 
         Args:
-            shape: The images' shape, (height, width) or (height, width, 3).
+            shape: The images' shape, (height, width) or (height, width,
+                bands).
 
         Returns:
             The (start, stop) of the rows and of the columns whose pixels
@@ -1083,7 +1526,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
         return spans[0], spans[1]
 
     def _embed(self, network: Any, items: list[Any]) -> _typing.FloatArray:
-        """The embedding of each image, as the recipe names it.
+        """The embedding of each image, then every statistic of each band.
 
         Consecutive images of one shape and kind are stretched and
         resampled together, on the network's device (on the CPU for Apple's
@@ -1093,8 +1536,13 @@ class Pretrained(_pretrained.PretrainedEncoder):
         float64 there. The stretch and the
         resampling take a few times that while they run. The stacks that
         the network reads at one size, all of them but at the framing
-        ``"native"``, pass it together; the base class gives this at most
-        ``batch_size`` images.
+        ``"native"``, pass it together, in passes of at most
+        ``batch_size`` images (:meth:`_passes`); the base class gives this
+        at most ``batch_size`` images.
+
+        Raises:
+            ValueError: If an image is embedded otherwise than the first
+                that ``fit`` got (:meth:`_check_bands`).
         """
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
@@ -1102,30 +1550,34 @@ class Pretrained(_pretrained.PretrainedEncoder):
         device = network.device
         if device.type == "mps":
             device = torch.device("cpu")
-        appended = self._appended()
-        columns = np.empty((len(items), 3 * len(appended)))
+        n_embeddings, n_columns = self._layout(self._fitted_bands())
+        columns = np.empty((len(items), n_columns * len(_STATISTICS)))
         groups: dict[tuple[int, ...], list[tuple[list[int], Any]]] = {}
         for rows, images, deep in _stacks(items):
+            self._check_bands(_n_bands(images[0]))
             on_device = images.to(device).double()
             stretched, bounds = self._stretched(on_device, deep)
-            if appended:
-                columns[rows] = (
-                    _band_statistics(on_device, bounds, appended).cpu().numpy()
-                )
+            columns[rows] = (
+                _band_statistics(on_device, bounds, _STATISTICS, n_columns)
+                .cpu()
+                .numpy()
+            )
             del on_device  # Not held while the stack is resampled.
             # As the network reads them (_embedded): float32.
-            read = recipe.pixels(stretched, self.framing).float()
+            grey = _each_band(stretched, n_embeddings)
+            read = recipe.pixels(grey, self.framing).float()
             groups.setdefault(tuple(read.shape[1:]), []).append((rows, read))
-        embeddings = np.empty((len(items), recipe.width), dtype=np.float32)
+        layer_width = recipe.embedding_width(self.layer)
+        embeddings = np.empty(
+            (len(items), n_embeddings * layer_width), dtype=np.float32
+        )
         for stacks in groups.values():
             rows = []
             for part, _ in stacks:
                 rows.extend(part)
             group = torch.cat([read for _, read in stacks])
-            embedded = self._embedded(network, group)
+            embedded = self._passes(network, group).reshape(len(rows), -1)
             embeddings[rows] = embedded.float().cpu().numpy()
-        if not appended:
-            return embeddings
         return np.hstack([embeddings, columns])
 
     def forward(self, items: Any) -> Any:
@@ -1134,49 +1586,84 @@ class Pretrained(_pretrained.PretrainedEncoder):
         It runs the network on its ``device``, without the cache, in
         passes of at most ``batch_size`` images.
 
+        A band embedded alone reaches only its own embedding and its own
+        statistics: each band gets its own gradient.
+
         Args:
-            items: Images of one size, grey or RGB, as they are read
-                (:meth:`_array`): 8-bit values from 0 to 255, or, if the
-                first image ``fit`` got is not 8-bit, values to stretch. A
-                float torch tensor of shape (n, height, width) or (n,
-                height, width, 3).
+            items: Images of one size, as they are read (:meth:`_array`):
+                8-bit values from 0 to 255, or, if the first image ``fit``
+                got is not 8-bit, values to stretch. A float torch tensor
+                of shape (n, height, width) or (n, height, width, bands),
+                with the bands of the images ``fit`` got.
 
         Returns:
             What ``transform`` gives, shape (n, width), of the type and on
             the device of ``items``.
 
         Raises:
-            lazy._steps.BarrierError: If ``items`` has another shape.
+            lazy._steps.BarrierError: If ``items`` has another shape, or
+                another number of bands than ``fit``'s images, so that
+                ``transform`` would refuse its images.
             ValueError: If, at ``stretch="context"``, the images have
                 another number of bands than the bounds.
         """
-        if items.ndim not in (3, 4) or items.ndim == 4 and items.shape[3] != 3:
+        n_bands = 1 if items.ndim == 3 else items.shape[-1]
+        if items.ndim not in (3, 4) or not self._same_layout(n_bands):
             raise _steps.BarrierError(
-                "Pretrained has a forward only for images of one size, grey"
-                f" or RGB; got a tensor of shape {tuple(items.shape)}"
+                "Pretrained has a forward only for images of one size, of"
+                f" {self._fitted_bands()} bands as fit's were; got a tensor of"
+                f" shape {tuple(items.shape)}"
             )
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
         network, recipe = self._network(), self._recipe()
         appended = self._appended()
+        n_embeddings, n_columns = self._layout(n_bands)
 
         def embedded(part: Any) -> Any:
             stretched, bounds = self._stretched(part, self.stretched_)
-            pixels = recipe.pixels(stretched, self.framing)
-            embeddings = self._embedded(network, pixels).to(bounds)
+            grey = _each_band(stretched, n_embeddings)
+            pixels = recipe.pixels(grey, self.framing)
+            embeddings = self._passes(network, pixels).reshape(len(part), -1)
+            embeddings = embeddings.to(bounds)
             if not appended:
                 return embeddings
-            columns = _band_statistics(part, bounds, appended)
+            columns = _band_statistics(part, bounds, appended, n_columns)
             return torch.cat([embeddings, columns.to(bounds)], dim=1)
 
         return self._in_passes(items, embedded).to(items)
+
+    def _passes(self, network: Any, pixels: Any) -> Any:
+        """The network's embeddings, in passes of at most ``batch_size``.
+
+        Args:
+            network: What :meth:`_load` returned.
+            pixels: What :meth:`_Recipe.pixels` gives, shape (m, 3, rows,
+                columns): one image per item, or one per band of each.
+
+        Returns:
+            The embeddings, a tensor of shape (m, width) on the device of
+            the network, on the autograd graph of ``pixels``.
+        """
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+        size = _base.positive_integer("batch_size", self.batch_size)
+        if len(pixels) <= size:
+            return self._embedded(network, pixels)
+        return torch.cat(
+            [
+                self._embedded(network, pixels[start : start + size])
+                for start in range(0, len(pixels), size)
+            ]
+        )
 
     def _stretched(self, images: Any, deep: bool) -> tuple[Any, Any]:
         """Images on the 8-bit scale, and the bounds of their stretch.
 
         Args:
             images: Images of one size, a float torch tensor of shape (n,
-                height, width) or (n, height, width, 3), as they are read.
+                height, width) or (n, height, width, bands), as they are
+                read.
             deep: Whether they are not 8-bit, and so stretched.
 
         Returns:
@@ -1239,14 +1726,35 @@ class Pretrained(_pretrained.PretrainedEncoder):
             if self.framing == "native" and recipe.interpolate
             else {}
         )
+        if self.layer != "last":
+            settings["output_hidden_states"] = True
         result = network(
             pixel_values=pixels.to(network.device, torch.float32), **settings
         )
-        return getattr(result, recipe.output)
+        if self.layer == "last":
+            return getattr(result, recipe.output)
+        states = result.hidden_states
+        mid = _pool_hidden_layer(network, states[len(states) // 2])
+        if self.layer == "mid":
+            return mid
+        return torch.cat([mid, getattr(result, recipe.output)], dim=1)
 
     def _read_item(self, item: Any) -> Any:
-        """A file or a Pillow image as an array: RGB, or a deep band."""
-        return _read(item, _rgb)
+        """An image as an augmentation takes it: RGB, or a deep band.
+
+        A file or a Pillow image becomes an array; an 8-bit array of four
+        channels loses its alpha, as :func:`_native` drops it, so that an
+        augmentation that makes it float does not make the alpha a band.
+        """
+        read = _read(item, _rgb)
+        shape = _shape(read)
+        if (
+            len(shape) == 3
+            and shape[2] == 4
+            and getattr(read, "dtype", None) == np.uint8
+        ):
+            return read[:, :, :3]
+        return read
 
     def _item_bytes(self, item: Any) -> bytes:
         """The content of an image: of the file for a path, else its RGB."""
@@ -1255,17 +1763,128 @@ class Pretrained(_pretrained.PretrainedEncoder):
         return _image_bytes(item) or super()._item_bytes(item)
 
 
+def _pool_hidden_layer(network: Any, state: Any) -> Any:
+    """One hidden layer's states pooled as the network's head pools the last."""
+    # Dispatch per architecture: ConvNeXt 4D stage maps (Zoobot), CLIP,
+    # SigLIP 2, then DINOv2 (or CLS fallback).
+    if state.ndim == 4:
+        import torch  # noqa: PLC0415 - optional, heavy extra.
+
+        pooled = state.mean(dim=(2, 3))
+        return torch.nn.functional.layer_norm(pooled, (pooled.shape[-1],))
+    if hasattr(network, "visual_projection") and hasattr(
+        network, "vision_model"
+    ):
+        cls_token = network.vision_model.post_layernorm(state[:, 0, :])
+        return network.visual_projection(cls_token)
+    if hasattr(network, "head") and hasattr(network, "post_layernorm"):
+        return network.head(network.post_layernorm(state))
+    if hasattr(network, "layernorm"):
+        return network.layernorm(state)[:, 0]
+    return state[:, 0]
+
+
+_INSTALLATION = "https://lazy-tfm.readthedocs.io/en/latest/installation.html"
+"""The page that lists the torchvision built for each torch."""
+
+
+def _torchvision_mismatch() -> str | None:
+    """Why torchvision cannot run beside torch, if it is installed and cannot.
+
+    A torchvision built for another torch fails on import, as its C++
+    operators, such as ``torchvision::nms``, do not load; transformers
+    then reports only that it could not import an image network. It is
+    checked only once a network has failed to load.
+
+    Returns:
+        The message of the error to raise; ``None`` if torchvision is not
+        installed or loads with its operators, so that the failure lies
+        elsewhere.
+    """
+    try:
+        version = metadata.version("torchvision")
+        torch_version = metadata.version("torch")
+    except metadata.PackageNotFoundError:
+        return None
+    try:
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+        import torchvision  # noqa: F401, PLC0415 - imported to test it loads.
+
+        torch.ops.torchvision.nms  # noqa: B018 - raises if it did not load.
+    except Exception as error:  # noqa: BLE001 - any failure is the mismatch.
+        detail = f"{type(error).__name__}: {error}"
+    else:
+        return None
+    return (
+        f"torchvision {version} was built for another torch than torch"
+        f" {torch_version}: its C++ operators did not load ({detail}), so"
+        " transformers cannot import the image network. Install the"
+        f" torchvision built for torch {torch_version}, from the index"
+        f" torch came from, as {_INSTALLATION} lists"
+    )
+
+
+def _warn_of_bands(encoder: Pretrained, X: Any) -> None:  # noqa: GS030 - scikit-learn's X.
+    """Warns once if images have neither one nor three bands, naming ``bands``.
+
+    Args:
+        encoder: The encoder, at ``bands="auto"``.
+        X: The column of images it embedded.
+    """
+    counts = [
+        _band_count(item)
+        for item in _base._as_items(X)  # noqa: SLF001 - the encoders' reading.
+        if not _base._is_missing(item)  # noqa: SLF001 - as above.
+    ]
+    non_standard = [count for count in counts if count not in (1, 3)]
+    if not non_standard:
+        return
+    other = sorted(set(non_standard))
+    n_other = len(non_standard)
+    _warnings.warn(
+        f"lazy.image.Pretrained reads an image of 3 bands as RGB, and"
+        f" {n_other} of the {len(counts)} images that are not missing have"
+        f" another number of bands ({', '.join(map(str, other))}): it"
+        " embeds each of their bands alone, as a grey image, and joins the"
+        " embeddings in band order."
+        " Set bands='each' to embed every band alone, 3-band images too,"
+        " or bands='rgb' to read only 3-band images, as RGB; either"
+        f" choice silences this warning. model={encoder.model!r}",
+        _warnings.LazyWarning,
+    )
+
+
+def _band_count(item: Any) -> int:
+    """The number of bands of an image as it is read, without its pixels.
+
+    Args:
+        item: An image, not missing, that :func:`_native` reads.
+
+    Returns:
+        The number of bands of what :func:`_native` gives.
+    """
+    if isinstance(item, (str, os.PathLike)):
+        with Image.open(item) as image:
+            return _band_count(image)
+    if isinstance(item, Image.Image):
+        return 1 if _is_deep(item) else 3
+    array = item if hasattr(item, "dtype") else np.asarray(item)
+    if array.ndim == 3 and array.shape[2] == 4 and array.dtype == np.uint8:
+        return 3  # RGBA, whose alpha is dropped.
+    return _n_bands(array)
+
+
 def _raw(item: Any) -> tuple[_typing.FloatArray, bool]:
     """One image as it is read, before any stretch, and whether it is deep.
 
     Returns:
         A tuple (pixels, deep): the image as float, shape (height, width)
-        or (height, width, 3); and whether it is not 8-bit, so that the
-        network reads it stretched.
+        or (height, width, bands); and whether it is not 8-bit, so that
+        the network reads it stretched.
 
     Raises:
-        ValueError: If an array has neither 1 nor 3 channels (nor 4, for
-            8-bit RGBA), no pixel, or a value that is not finite.
+        ValueError: If an array has neither two nor three axes, no pixel,
+            or a value that is not finite.
     """
     pixels, deep = _native(item)
     return pixels.astype(float, copy=False), deep
@@ -1274,10 +1893,13 @@ def _raw(item: Any) -> tuple[_typing.FloatArray, bool]:
 def _native(item: Any) -> tuple[npt.NDArray[Any], bool]:
     """One image as :func:`_raw` gives it, but an 8-bit one as ``uint8``.
 
+    An array of one band is read as one of two axes, and an 8-bit array
+    of four as RGBA, whose alpha is dropped, as Pillow drops a file's.
+
     Returns:
         A tuple (pixels, deep): the image, shape (height, width) or
-        (height, width, 3), as ``uint8`` if it is 8-bit and as float64
-        otherwise; and whether it is not 8-bit.
+        (height, width, bands), as ``uint8`` if it is 8-bit and as
+        float64 otherwise; and whether it is not 8-bit.
 
     Raises:
         ValueError: As :func:`_raw`.
@@ -1287,11 +1909,12 @@ def _native(item: Any) -> tuple[npt.NDArray[Any], bool]:
         array = array[:, :, 0]
     if array.ndim == 3 and array.shape[2] == 4 and array.dtype == np.uint8:
         array = array[:, :, :3]  # RGBA: the alpha goes, as Pillow drops it.
-    if array.ndim not in (2, 3) or array.ndim == 3 and array.shape[2] != 3:
+    if array.ndim not in (2, 3):
         raise ValueError(
             "an image for a pretrained network has the shape (height,"
-            f" width) or (height, width, 3); got {array.shape}"
+            f" width) or (height, width, bands); got {array.shape}"
         )
+    _check_layout(array)  # Refuses (bands, height, width).
     deep = array.dtype != np.uint8
     _finite(array)
     return array.astype(float) if deep else array, deep
@@ -1324,10 +1947,11 @@ def _context_bounds(
             pixels.append(image.reshape(image.shape[0] * image.shape[1], -1))
     if not pixels:
         return None, None
-    if len({one.shape[1] for one in pixels}) > 1:
+    counts = sorted({one.shape[1] for one in pixels})
+    if len(counts) > 1:
         raise ValueError(
             "stretch='context' needs the images that are not 8-bit to"
-            " have one number of bands; got both grey and RGB"
+            f" have one number of bands; got {counts}"
         )
     pooled = np.concatenate(pixels)
     pixels.clear()  # One copy of the pixels at a time.
@@ -1367,21 +1991,23 @@ def _clipped(pixels: Any, low: Any, high: Any, axis: int) -> Any:
 
 
 def _band_statistics(
-    images: Any, bounds: Any, statistics: tuple[str, ...]
+    images: Any, bounds: Any, statistics: tuple[str, ...], n_columns: int
 ) -> Any:
     """The appended statistics of each band of images, before the stretch.
 
     Args:
         images: Images of one size, as they are read, a float torch tensor
-            of shape (n, height, width) or (n, height, width, 3).
+            of shape (n, height, width) or (n, height, width, n_bands).
         bounds: The low and the high of each band, shape (n, 2, n_bands),
             from :meth:`Pretrained._stretched`.
         statistics: Names from ``_STATISTICS``.
+        n_columns: The columns of each statistic: ``n_bands``, or 3 for a
+            grey image, whose band is repeated as RGB.
 
     Returns:
-        The columns, shape (n, 3 * len(statistics)): each statistic of
-        each band of RGB in turn, a grey image's band repeated; on the
-        autograd graph of ``images`` and ``bounds``.
+        The columns, shape (n, n_columns * len(statistics)): each
+        statistic of each band in turn; on the autograd graph of
+        ``images`` and ``bounds``.
     """
     import torch  # noqa: PLC0415 - an optional, heavy extra.
 
@@ -1396,13 +2022,46 @@ def _band_statistics(
         if name == "mean":
             return pixels.mean(1)
         if name == "std":
-            # torch's std, unlike a root of the variance, gives a band of
-            # one value a gradient of 0, not NaN.
-            return pixels.std(1, correction=0)
+            # Of the values scaled by a power of 2 at least the band's
+            # largest magnitude, so that no square overflows; the scaling
+            # is exact, and the scale is a constant of the gradient. It is
+            # found on the CPU, a few numbers per image, so that it needs
+            # no frexp on the device. torch's std, unlike a root of the
+            # variance, gives a band of one value a gradient of 0, not NaN.
+            largest = pixels.detach().abs().amax(1, keepdim=True).cpu()
+            power = torch.ldexp(torch.ones_like(largest), largest.frexp()[1])
+            scale = power.to(pixels)
+            return (pixels / scale).std(1, correction=0) * scale[:, 0]
         return _clipped(pixels, bounds[:, None, 0], bounds[:, None, 1], axis=1)
 
-    columns = [statistic(name).expand(len(images), 3) for name in statistics]
+    columns = [
+        statistic(name).expand(len(images), n_columns) for name in statistics
+    ]
     return torch.stack(columns, dim=1).flatten(1)
+
+
+def _n_bands(pixels: Any) -> int:
+    """The number of bands of one image as read, an array or a tensor."""
+    return 1 if pixels.ndim == 2 else int(pixels.shape[2])
+
+
+def _each_band(images: Any, n_embeddings: int) -> Any:
+    """Images as the network reads them: whole, or each band alone.
+
+    Args:
+        images: Images of one size, a torch tensor of shape (n, height,
+            width) or (n, height, width, n_bands).
+        n_embeddings: How many embeddings an image gives
+            (:meth:`Pretrained._layout`).
+
+    Returns:
+        ``images`` if an image gives one embedding; else its bands as grey
+        images, shape (n * n_bands, height, width), each image's bands in
+        turn.
+    """
+    if n_embeddings == 1:
+        return images
+    return images.permute(0, 3, 1, 2).flatten(0, 1)
 
 
 _STACK_BYTES = 2**28
@@ -1421,8 +2080,8 @@ def _stacks(items: list[Any]) -> Iterator[tuple[list[int], Any, bool]]:
     Yields:
         Tuples (rows, images, deep): the positions of the images in
         ``items``; the images as they are read (:func:`_native`), a torch
-        tensor of shape (n, height, width) or (n, height, width, 3) on the
-        CPU, ``uint8`` for 8-bit images and float64 otherwise, of at most
+        tensor of shape (n, height, width) or (n, height, width, bands) on
+        the CPU, ``uint8`` for 8-bit images and float64 otherwise, of at most
         :data:`_STACK_BYTES` in float64 but for one image; and whether they
         are not 8-bit.
     """

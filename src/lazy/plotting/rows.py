@@ -186,10 +186,10 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
         max_text: The most characters a text shows, cut with an ellipsis
             beyond; ``None`` for every character. Either way the text is
             wrapped to its cell.
-        modalities: ``{column: "image", "time" or "text"}`` for the columns
-            of items; ``None`` to infer them from the first row: a numeric
-            array of two or more axes, a Pillow image, a path or a string
-            that names an image file is an image, any other string of two
+        modalities: ``{column: "image", "spectrum", "time" or "text"}`` for the
+            columns of items; ``None`` to infer them from the first row: a
+            numeric array of two or more axes, a Pillow image, a path or a
+            string that names an image file is an image, any other string of two
             or more words a text, and any other numeric array or list a
             series; a single word, such as a category, is tabular.
         value_label: The header of the values' cell.
@@ -229,9 +229,11 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
     )
     unknown = set(found.values()) - set(_figures.ITEMS)
     if unknown:
-        raise ValueError(
-            f"modalities must be 'image', 'time' or 'text': {sorted(unknown)}"
+        allowed = (
+            f"{', '.join(map(repr, _figures.ITEMS[:-1]))}"
+            f" or {_figures.ITEMS[-1]!r}"
         )
+        raise ValueError(f"modalities must be {allowed}: {sorted(unknown)}")
     asked = None if columns is None else [str(name) for name in columns]
     shown = _columns(X, asked, found)
     own = {"row"}
@@ -248,7 +250,7 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
     if emphasize is not None:
         _inputs.check_row("emphasize", emphasize, n)
     value = _per_row("values", values, n)
-    target = _per_row("targets", targets, n)
+    target, shown_targets, differenced = _target_display(targets, n, emphasize)
     names = [f"row {k}" for k in positions] if labels is None else labels
     if len(names) != n:
         raise ValueError(
@@ -268,23 +270,6 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
         if kinds[name] == "image"
     }
 
-    differenced = (
-        target is not None
-        and emphasize is not None
-        and math.isfinite(target[emphasize])
-    )
-    shown_targets = (
-        []
-        if target is None
-        else [
-            f"{_number(one)} ({_signed(one - target[emphasize])})"
-            if differenced and k != emphasize and math.isfinite(one)
-            else _number(one)
-            for k, one in enumerate(target)
-        ]
-    )
-
-    # In bold, as the headers, the reference row and its matches are.
     small, tiny = _ruler("small", "bold"), _ruler("x-small")
     heads = ["row"]
     widths = [_text_cell(["row", *names], small)]
@@ -298,7 +283,7 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
     for name in shown:
         if kinds[name] == "image":
             width = _image_width(pixels[name])
-        elif kinds[name] == "time":
+        elif kinds[name] in _figures.SERIES:
             width = _SERIES_WIDTH + _PAD
         elif kinds[name] == "text":
             width = _text_cell(cells[name], tiny, _TEXT_WIDTH)
@@ -312,7 +297,7 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
             ]
     base = (
         _ITEM_HEIGHT
-        if {"image", "time"} & set(kinds.values())
+        if {"image", *_figures.SERIES} & set(kinds.values())
         else _TABULAR_HEIGHT
     )
     heights = [
@@ -395,7 +380,7 @@ def plot_rows(  # noqa: GS030 - scikit-learn's X.
                 one = cell(strip, line, c)
                 _figures.show_image(one, pixels[name][key], grey=False)
                 one.set_anchor("W")
-            elif kinds[name] == "time" and not _is_missing(item):
+            elif kinds[name] in _figures.SERIES and not _is_missing(item):
                 one = cell(strip, line, c)
                 one.set_axis_off()
                 _sparkline(one, item)
@@ -507,6 +492,35 @@ def _items(X: pd.DataFrame, modalities: Mapping[str, str]) -> list[str]:  # noqa
     items = [name for name in X.columns if name in modalities]
     items.sort(key=lambda name: _figures.ITEMS.index(modalities[name]))
     return items
+
+
+def _target_display(
+    targets: typing.Any, n: int, emphasize: int | None
+) -> tuple[npt.NDArray[typing.Any] | None, list[str], bool]:
+    """Prepares row target arrays and display strings."""
+    if targets is None:
+        return None, [], False
+    raw = np.asarray(targets, dtype=object)
+    if raw.shape != (n,):
+        raise ValueError(
+            f"targets must have one entry per row, {n}: {raw.shape=}"
+        )
+    if _inputs.are_classes(targets) or any(
+        isinstance(one, bool | np.bool_) for one in raw
+    ):
+        return raw, [interp._format_target(one) for one in raw], False  # noqa: SLF001 - package-internal formatter.
+    try:
+        numbers_ = np.asarray(targets, dtype=float)
+    except (TypeError, ValueError):
+        return raw, [interp._format_target(one) for one in raw], False  # noqa: SLF001 - package-internal formatter.
+    differenced = emphasize is not None and math.isfinite(numbers_[emphasize])
+    texts = [
+        f"{_number(one)} ({_signed(one - numbers_[emphasize])})"
+        if differenced and k != emphasize and math.isfinite(one)
+        else _number(one)
+        for k, one in enumerate(numbers_)
+    ]
+    return numbers_, texts, differenced
 
 
 def _per_row(
@@ -690,7 +704,7 @@ def _cell_texts(items: pd.Series, kind: str, max_text: int | None) -> list[str]:
         its ``str``; the modality for an image or a series. Empty for a
         missing text.
     """
-    if kind in ("image", "time"):
+    if kind in _figures.ITEMS and kind != "text":
         return [kind] * len(items)
     if kind == "tabular":
         shown = map(_figures.shown, items)
@@ -1099,9 +1113,7 @@ def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
         max_text=max_text,
         modalities=modalities,
         value_label="influence",
-        color=_interp_style.METRIC_COLORS.get(
-            chosen.name, _interp_style.CATEGORICAL[0]
-        ),
+        color=_interp_style.metric_color(chosen.name),
     )
     # plot_rows draws into a new figure when given none.
     figure = typing.cast(mpl_figure.Figure, drawn.figure)

@@ -35,8 +35,10 @@ from sklearn.utils import extmath
 
 from lazy import _steps
 from lazy import _typing
+from lazy import _warnings
 from lazy.encoders import _base
 from lazy.encoders import _pretrained
+from lazy.models import _weights
 
 __all__ = ["STATISTICS", "Hashing", "Pretrained", "Statistics"]
 
@@ -53,6 +55,15 @@ STATISTICS: tuple[str, ...] = (
 """The columns of :class:`Statistics`, in order."""
 
 _PUNCTUATION = frozenset(string.punctuation)
+
+# What text.Pretrained asks its tokenizer for when it counts tokens: the
+# ids alone (the masks would add half again to the time), and no log of
+# each text longer than the tokenizer's own maximum.
+_COUNTING: dict[str, bool] = {
+    "verbose": False,
+    "return_attention_mask": False,
+    "return_token_type_ids": False,
+}
 
 # Why no gradient crosses an encoder of text.
 _DISCRETE = "a text is a sequence of characters, which have no gradient"
@@ -224,12 +235,15 @@ class _Recipe:
             token, ``"cls"``, or of the last, ``"last"``.
         prefix: Text put before each item, as the model's card asks.
         max_tokens: The most tokens of a text that the model reads.
+        max_batch_tokens: The default token budget of a forward pass for
+            this network when ``max_batch_tokens=None`` is passed.
     """
 
     width: int
     pooling: str
     prefix: str = ""
     max_tokens: int = 512
+    max_batch_tokens: int = 32_768
 
 
 class Pretrained(_pretrained.PretrainedEncoder):
@@ -246,7 +260,18 @@ class Pretrained(_pretrained.PretrainedEncoder):
     reads a document. :doc:`/guide/encoders` lists the networks and gives
     the evidence behind the choice.
 
-    A text longer than its model reads is cut to its first tokens.
+    A text longer than its model reads (512 tokens, 256 for
+    all-MiniLM-L6-v2 and 8,192 for gte-modernbert-base and
+    Qwen3-Embedding-0.6B, the special and prefix tokens included) is cut
+    to its first tokens, and ``transform`` warns once per call, with a
+    :class:`~lazy.LazyWarning`, if it cuts any: the warning counts the
+    texts cut, those the cache serves included, and gives the largest
+    share of one's tokens that is dropped. A token dropped gets no
+    attribution, since the network does not read it. To count the
+    tokens, ``transform`` loads a tokenizer of its own, but not the
+    network, even when the cache serves every text: it fetches only the
+    tokenizer's files if they are not cached, and if it cannot load them
+    it warns that it could not count the tokens.
 
     A forward pass holds every text of its batch padded to the longest, so
     its memory grows with the texts' count times that length. A batch
@@ -270,11 +295,14 @@ class Pretrained(_pretrained.PretrainedEncoder):
     Attributes:
         model: The network; ``"e5-small-v2"`` by default.
         max_batch_tokens: The most tokens, padding included, in one forward
-            pass; a single text longer than that is a pass of its own. The
-            default, 32,768, is 64 texts of 512 tokens, so a larger
-            ``batch_size`` needs a larger budget to take effect on long
-            texts. The cache does not key it: a split moves an embedding
-            by float rounding at most.
+            pass; a single text longer than that is a pass of its own.
+            ``None`` (the default) uses the recipe default set for
+            ``model`` (4,096 for ``"Qwen3-Embedding-0.6B"``, so a 16 GB GPU
+            does not run out of memory on long texts, and 32,768 for
+            every other model). Pass a positive integer explicitly to
+            override that limit; a larger ``batch_size`` needs a larger
+            budget to take effect on long texts. The cache does not key
+            it: a split moves an embedding by float rounding at most.
         device: ``"auto"``, or a torch device such as ``"cpu"``.
         batch_size: The most texts in one forward pass, which
             ``max_batch_tokens`` may lower.
@@ -295,15 +323,18 @@ class Pretrained(_pretrained.PretrainedEncoder):
         "all-MiniLM-L6-v2": _Recipe(384, "mean", max_tokens=256),
         "gte-modernbert-base": _Recipe(768, "cls", max_tokens=8192),
         # The card's own maximum; its tokenizer ends each text with
-        # <|endoftext|>, whose state is the embedding.
-        "Qwen3-Embedding-0.6B": _Recipe(1024, "last", max_tokens=8192),
+        # <|endoftext|>, whose state is the embedding. Capped to 4,096
+        # tokens by default so 8,192-token batches fit in 16 GB GPU memory.
+        "Qwen3-Embedding-0.6B": _Recipe(
+            1024, "last", max_tokens=8192, max_batch_tokens=4_096
+        ),
     }
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
         *,
         model: str = "e5-small-v2",
-        max_batch_tokens: int = 32_768,
+        max_batch_tokens: int | None = None,
         device: str = "auto",
         batch_size: int = 64,
         cache: bool | str | os.PathLike[str] = True,
@@ -314,14 +345,108 @@ class Pretrained(_pretrained.PretrainedEncoder):
         self.batch_size = batch_size
         self.cache = cache
 
+    def _max_batch_tokens(self) -> int:
+        """The padded token cap per forward pass, checked positive."""
+        limit = (
+            self._recipe().max_batch_tokens
+            if self.max_batch_tokens is None
+            else self.max_batch_tokens
+        )
+        return _base.positive_integer("max_batch_tokens", limit)
+
     def _width(self) -> int:
         """The width of the model's embedding; checks the parameters."""
-        _base.positive_integer("max_batch_tokens", self.max_batch_tokens)
-        return super()._width()
+        width = super()._width()
+        self._max_batch_tokens()
+        return width
 
     def _length(self, item: Any) -> int:
         """The number of characters, which the tokens grow with."""
         return len(item) if isinstance(item, str) else 0
+
+    def _warn_of_cuts(self, items: list[Any]) -> None:
+        """Warns once if a text has more tokens than the network reads.
+
+        It counts the tokens with a tokenizer of its own, apart from the
+        network's, ``batch_size`` texts at a time, and warns that it could
+        not count them if the tokenizer cannot be loaded.
+        """
+        if not items:
+            return
+        recipe = self._recipe()
+        try:
+            tokenizer = self._counter()
+        except (OSError, ValueError) as error:
+            _warnings.warn(
+                f"lazy.text.Pretrained(model={self.model!r}) could not load"
+                f" its tokenizer to count the tokens of the texts ({error});"
+                f" a text longer than {recipe.max_tokens:,} tokens, the"
+                " special and prefix tokens included, is cut to its first"
+                " ones.",
+                _warnings.LazyWarning,
+            )
+            return
+        # The prefix alone has the special tokens and the prefix's own.
+        bare = len(tokenizer([recipe.prefix], **_COUNTING)["input_ids"][0])
+        size = _base.positive_integer("batch_size", self.batch_size)
+        lengths = np.concatenate(
+            [
+                [
+                    len(ids)
+                    for ids in tokenizer(
+                        [recipe.prefix + text for text in items[i : i + size]],
+                        **_COUNTING,
+                    )["input_ids"]
+                ]
+                for i in range(0, len(items), size)
+            ]
+        )
+        read = recipe.max_tokens - bare
+        _pretrained.warn_of_cuts(
+            self,
+            1 - read / np.maximum(lengths - bare, read),
+            f"the first {recipe.max_tokens:,} tokens of a text",
+            "shorten the texts",
+        )
+
+    def _counter(self) -> Any:
+        """A tokenizer of the model that counts tokens, never the network's.
+
+        The network's tokenizer is not shared: transformers sets the
+        truncation of its tokenizer on each call, so a count on another
+        thread could undo the truncation of a batch. It is fetched alone,
+        without the weights, and loaded once per process unless the model
+        cache is off (:func:`lazy.models.model_cache_enabled`), when every
+        ``transform`` loads it again.
+
+        Raises:
+            OSError: If its files are not cached and the Hub cannot be
+                reached, or cannot be read.
+            ValueError: If ``transformers`` cannot build it from them.
+        """
+        import transformers  # noqa: PLC0415 - an optional, heavy extra.
+
+        checkpoint = self._checkpoint()
+        # Every pinned file of the model but its weights.
+        names = [
+            name
+            for name in checkpoint.allow_patterns or ()
+            if not name.endswith(".safetensors")
+        ]
+        key = _weights.key(
+            checkpoint.backend,
+            checkpoint.version,
+            checkpoint.repo_id,
+            "",
+            "",
+            "counter",
+        )
+        return _weights.network(
+            key,
+            lambda: transformers.AutoTokenizer.from_pretrained(
+                checkpoint.download_files(names)
+            ),
+        )
 
     def _load(self, path: os.PathLike[str], device: str) -> Any:
         """The tokenizer and the network, on ``device``."""
@@ -438,7 +563,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
 
         pooled = []
         for rows in _token_batches(
-            mask.sum(dim=1).tolist(), self.max_batch_tokens
+            mask.sum(dim=1).tolist(), self._max_batch_tokens()
         ):
             # The columns that hold a token of these texts: padding beyond
             # their longest is cut, on either side.

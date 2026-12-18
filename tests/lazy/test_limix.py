@@ -421,32 +421,55 @@ def _simulated_gpu(monkeypatch, free_bytes, cache_bytes):
     return held, calls
 
 
+@pytest.mark.parametrize(
+    ("free_bytes", "cached"),
+    [(14, True), (13, False)],  # 0.6 of 13.4 holds the 8 caches of 1 each.
+)
+def test_the_members_are_cached_together_or_not_at_all(
+    monkeypatch, data, free_bytes, cached
+):
+    # A member run uncached needs memory beside the caches held, so a
+    # budget that holds 7 of the 8 caches holds none.
+    X, z, _ = data
+    fakes.install("limix", monkeypatch)
+    held, calls = _simulated_gpu(monkeypatch, free_bytes, 1)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        model = _model(n_estimators=8).fit(X, z)
+    assert calls == [0]  # measured once, before the first cache
+    assert held[0] == (8 if cached else 0)
+    assert model.kv_cache_ is cached
+    uses = []
+    for handle in model.handles_:
+        uses.extend(entry["use_cache"] for entry in handle["members"])
+    assert uses == [cached] * 8
+    warned = [
+        str(w.message)
+        for w in record
+        if issubclass(w.category, lazy.PerformanceWarning)
+    ]
+    assert len(warned) == (0 if cached else 1)
+    assert all("8 of its 8 members without" in m for m in warned)
+
+
 @pytest.mark.checkpoint
-def test_the_caches_that_fit_are_kept(monkeypatch, data):
+def test_an_uncached_model_predicts_as_one_without_the_cache(monkeypatch, data):
     X, z, X_test = data
-    # 0.6 of 10 units free leaves room for 6 of the 8 members' caches.
-    held, calls = _simulated_gpu(monkeypatch, 10, 1)
+    _simulated_gpu(monkeypatch, 10, 1)  # 0.6 of 10 holds 6 of 8 caches
     with pytest.warns(lazy.PerformanceWarning) as record:
         model = _model(n_estimators=8).fit(X, z)
     assert len(record) == 1
-    assert "2 of its 8 members without" in str(record[0].message)
+    assert "8 of its 8 members without" in str(record[0].message)
     assert record[0].filename == __file__
-    assert calls == [0]  # measured once, before the first cache
-    assert held[0] == 6
-    assert model.kv_cache_ is True
-    uses = [entry["use_cache"] for entry in model.handles_[0]["members"]]
-    assert uses == [True] * 6 + [False] * 2
-    uncached = _model(n_estimators=8, kv_cache=False).fit(X, z)
-    np.testing.assert_allclose(
+    assert model.kv_cache_ is False
+    np.testing.assert_array_equal(
         model.predict_proba(X_test),
-        uncached.predict_proba(X_test),
-        rtol=limix.LimiXBarDistribution.kv_cache_rtol,
-        atol=1e-7,
+        _model(n_estimators=8, kv_cache=False).fit(X, z).predict_proba(X_test),
     )
 
 
 @pytest.mark.checkpoint
-def test_an_unpickled_model_rebuilds_only_the_caches_that_fit(
+def test_an_unpickled_model_rebuilds_its_caches_only_if_all_fit(
     monkeypatch, data
 ):
     X, z, X_test = data
@@ -454,10 +477,11 @@ def test_an_unpickled_model_rebuilds_only_the_caches_that_fit(
     before = model.predict_proba(X_test)
     restored = pickle.loads(pickle.dumps(model))
     held, calls = _simulated_gpu(monkeypatch, 5, 1)  # room for 3 of 4
-    with pytest.warns(lazy.PerformanceWarning, match="1 of its 4 members"):
+    with pytest.warns(lazy.PerformanceWarning, match="4 of its 4 members"):
         after = restored.predict_proba(X_test)
     assert calls == [0]
-    assert held[0] == 3
+    assert held[0] == 0
+    assert restored.kv_cache_ is False
     np.testing.assert_allclose(after, before, rtol=1e-4, atol=1e-7)
 
 
@@ -648,6 +672,87 @@ def test_the_differentiable_pass_matches_predict_on_the_checkpoint(
         assert tensor.grad.isfinite().all() and tensor.grad.abs().sum() > 0
 
 
+def _with_upstreams_pipelines(monkeypatch):
+    """The fake LimiX, but with upstream's own member pipelines.
+
+    Returns:
+        The backend's class, whose network is the fake's.
+    """
+    pipeline, load = limix._limix_preprocess.MemberPipeline, _limix_source.load
+    model = fakes.install("limix", monkeypatch)
+    monkeypatch.setattr(limix._limix_preprocess, "MemberPipeline", pipeline)
+    monkeypatch.setattr(_limix_source, "load", load)
+    return model
+
+
+@pytest.mark.skipif(
+    not limix_skip.source_present(), reason="needs LimiX's source"
+)
+@pytest.mark.parametrize("context_moves", [False, True])
+def test_the_pass_runs_upstreams_recipe_as_predict_does(
+    monkeypatch, data, context_moves
+):
+    torch = pytest.importorskip("torch")
+    X, z, X_test = data
+    model = _with_upstreams_pipelines(monkeypatch)(
+        n_estimators=8, device="cpu", progress=False
+    ).fit(X, z)
+    expected = model.predict_distribution(X_test)
+    tokens = [entry["pipeline"].token for entry in model.handles_[0]["members"]]
+    assert tokens == list(limix._limix_preprocess.RECIPE.block)
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    density = model._differentiable_density(
+        query, context, z, context_moves=context_moves
+    )
+    values = z[: len(X_test)]
+    log_density = density.log_prob(values)
+    # The fake's logits are float32 on both paths.
+    np.testing.assert_allclose(
+        log_density.detach().numpy(),
+        np.log(np.diag(expected.pdf(values))),
+        rtol=1e-5,
+    )
+    log_density.sum().backward()
+    fakes.assert_no_gradient_in_gaps(query.grad, X_test)
+    fakes.assert_no_gradient_in_gaps(context.grad, X)
+    # The pass changes nothing that predict reads.
+    again = model.predict_distribution(X_test)
+    np.testing.assert_array_equal(again.masses, expected.masses)
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("gaps", [True, False])
+def test_the_pass_of_upstreams_recipe_matches_predict_on_the_checkpoint(
+    data, gaps
+):
+    torch = pytest.importorskip("torch")
+    X, z, X_test = data
+    if not gaps:
+        X, X_test = np.nan_to_num(X), np.nan_to_num(X_test)
+    model = _model(n_estimators=8).fit(X, z)
+    values = z[: len(X_test)]
+    expected = model.predict_distribution(X_test)
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    log_density = model._differentiable_density(query, context, z).log_prob(
+        values
+    )
+    # predict's cache and the pass's whole forward round apart in float32,
+    # as under "none".
+    np.testing.assert_allclose(
+        np.exp(log_density.detach().numpy()),
+        np.diag(expected.pdf(values)),
+        atol=1e-5 * np.diag(expected.pdf(values)).max(),
+    )
+    log_density.sum().backward()
+    for tensor, table in ((query, X_test), (context, X)):
+        assert tensor.grad.isfinite().all() and tensor.grad.abs().sum() > 0
+        np.testing.assert_array_equal(tensor.grad[np.isnan(table)], 0.0)
+    again = model.predict_distribution(X_test)
+    np.testing.assert_array_equal(again.masses, expected.masses)
+
+
 def test_a_constant_context_takes_the_cached_pass_with_the_queries_graph(
     monkeypatch, data
 ):
@@ -674,6 +779,39 @@ def test_a_constant_context_takes_the_cached_pass_with_the_queries_graph(
     assert len(calls) == 2  # one per member
     torch.testing.assert_close(cached, whole)
     assert whole[1].abs().sum() > 0
+
+
+def test_a_constant_context_reads_fits_caches_only_when_it_is_fits_context(
+    monkeypatch, data
+):
+    pytest.importorskip("torch")
+    X, z, X_test = data
+    assert np.isnan(X).any()  # A gap equals itself here.
+    model = _fit_plain(fakes.install("limix", monkeypatch), X, z)
+    caches = []
+    cached_pass = limix._limix_stream.forward_graph_cached
+
+    def recording(*args, cache, **kwargs):
+        caches.append(cache)
+        return cached_pass(*args, cache=cache, **kwargs)
+
+    monkeypatch.setattr(limix._limix_stream, "forward_graph_cached", recording)
+    moved = X.copy()
+    row, column = np.argwhere(np.isfinite(X))[0]
+    moved[row, column] += 1.0
+    retargeted = z.copy()
+    retargeted[0] += 1.0
+    for context, target in ((X, z), (moved, z), (X, retargeted)):
+        fakes.query_pass(
+            model,
+            context,
+            target,
+            X_test,
+            lambda density: density.log_prob(z[: len(X_test)]),
+            constant=True,
+        )
+    # The fake's prefill returns "cache"; one entry per member.
+    assert caches == ["cache", "cache", None, None, None, None]
 
 
 def test_kv_cache_false_keeps_the_whole_pass_in_a_constant_context(
@@ -709,9 +847,12 @@ def test_limix_with_a_constant_context_gives_the_densities_of_a_whole_pass(
     X, X_test = np.nan_to_num(X), np.nan_to_num(X_test)
     whole, cached = _whole_and_cached(X, z, X_test)
     # The cache and the whole pass round differently in float32, as
-    # predict's cache and forward do.
+    # predict's cache and forward do. In float64 the two gradients agree
+    # to 3e-10; in float32 the whole pass alone, with its context rows in
+    # another order, moves them by up to 4e-3 relative, and each pass is
+    # up to 6e-3 from float64's (#641).
     torch.testing.assert_close(cached[0], whole[0], rtol=0, atol=1e-4)
-    torch.testing.assert_close(cached[1], whole[1], rtol=1e-3, atol=1e-4)
+    torch.testing.assert_close(cached[1], whole[1], rtol=1e-2, atol=1e-4)
 
 
 @pytest.mark.checkpoint
