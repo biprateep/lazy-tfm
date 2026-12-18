@@ -131,6 +131,12 @@ length, so TabFM runs its bagged members one at a time whatever
 `member_batch_size` says, and the native grid of TabPFN and LimiX-2 holds
 every member's buckets (see {doc}`interface`).
 
+After fitting, `model.context_` (a read-only
+{class}`~lazy.models.ContextRecord`) records each member's bag policy, seed,
+indices, `inclusion_counts`, fraction `coverage`, `uncovered_rows`, and nominal
+`member_weights` so you can check whether the bags covered the context. Device
+memory limits and cache placement never alter which context rows a member sees.
+
 ## Reusing loaded weights
 
 Every model reads its checkpoint from disk and builds the network on its

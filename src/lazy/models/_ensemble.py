@@ -1198,6 +1198,31 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             return 8 * _UNIT_ROUNDOFF[self.mixed_precision_dtype]
         return CONTEXT_ROUNDING
 
+    @property
+    def context_(self) -> _members.ContextRecord:
+        """Read-only summary of which context rows each member saw.
+
+        Computed on access from the fitted member plan and context state so
+        every array returned has ``flags.writeable == False`` across fits and
+        unpickled models alike.
+        """
+        validation.check_is_fitted(self, "n_context_")
+        if "member_groups_" not in self.__dict__:
+            return _members.full_record(
+                n_rows=self.n_context_,
+                n_members=self._n_members(),
+                seed=self.random_state_,
+            )
+        is_clf = getattr(self, "task_", "regression") == "classification"
+        stratified = is_clf and bool(getattr(self, "bagging_", False))
+        return _members.summarize(
+            self.member_groups_,
+            n_rows=self.n_context_,
+            bag_rows=self.bag_rows_,
+            seed=self.random_state_,
+            stratified=stratified,
+        )
+
     def _group_weights(self) -> _typing.FloatArray:
         """Each group's weight in the pool, its share of the members."""
         weights = np.array([g.n_members for g in self.member_groups_], float)
@@ -2618,6 +2643,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         # A pickle from before a uniform parameter existed gets its default.
         for name, default in UNIFORM_DEFAULTS.items():
             state.setdefault(name, default)
+        state.pop("context_", None)
         if "handles_" in state:
             state.setdefault("_ecoc_codebook_", None)
             state.setdefault("_ecoc_slots_", None)

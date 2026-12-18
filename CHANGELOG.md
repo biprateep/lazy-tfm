@@ -9,6 +9,9 @@ change the API.
 
 ### Changed
 
+- Clarified TabPFN context-limit error remedies to list `bag_size`,
+  `n_estimators`, `ignore_pretraining_limits=True` (noting extrapolation beyond
+  the limit), and GPU `device='cuda'` ([#739](https://github.com/biprateep/lazy-tfm/issues/739)).
 - TabPFN runs on `tabpfn` 10.5 (`tabpfn>=10.5.0,<10.6`). Its predictions are
   unchanged, bit for bit. The floor rose from `10.3.0` to `10.5.0`, so
   environments on `10.3` or `10.4` must upgrade
@@ -92,6 +95,10 @@ change the API.
 
 ### Added
 
+- Added a read-only `context_` property (`lazy.models.ContextRecord`) on fitted
+  backend ensembles exposing which context rows each member saw, coverage, and
+  uncovered rows without changing any prediction
+  ([#739](https://github.com/biprateep/lazy-tfm/issues/739)).
 - Multi-channel time-series support in `lazy.time`
   ([#515](https://github.com/biprateep/lazy-tfm/issues/515)). `Statistics`,
   `PowerSpectrum` (`Spectrum`), and `Pretrained` now accept 2-D arrays,
