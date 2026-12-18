@@ -9,6 +9,10 @@ change the API.
 
 ### Changed
 
+- Raised the `transformers` pin to `transformers>=5.27.1,<5.28` (locked at
+  `5.27.1`; floor raised from `5.24.0`) for pretrained encoders; all golden
+  embeddings and outputs are unchanged
+  ([#782](https://github.com/biprateep/lazy-tfm/issues/782)).
 - Clarified TabPFN context-limit error remedies to list `bag_size`,
   `n_estimators`, `ignore_pretraining_limits=True` (noting extrapolation beyond
   the limit), and GPU `device='cuda'` ([#739](https://github.com/biprateep/lazy-tfm/issues/739)).
@@ -111,6 +115,22 @@ change the API.
 - `Tabularizer.transform` now aligns reordered named DataFrame queries to the
   fitted column order instead of raising
   ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
+- Made `augment.Crop` and `augment.Mask` channel-aware for 2-D multi-channel
+  time series via an optional keyword-only `modality` parameter (`"image"`,
+  `"time"`, `"spectrum"`, or `None`)
+  ([#515](https://github.com/biprateep/lazy-tfm/issues/515)). Inside
+  `Tabularizer`, the column encoder sets the modality automatically so 2-D
+  `(length, n_channels)` items are augmented along axis 0 only; standalone
+  callers pass `modality="time"` on 2-D arrays or `DataFrame` items (with
+  `modality=None`, standalone 2-D items are treated as greyscale images).
+  Unsupported or conflicting modalities raise `ValueError`.
+- Added frozen `ModelCapabilities` (`lazy.models.capabilities`) and
+  `EncoderCapabilities` (`lazy.encoders.capabilities`) records for inspecting
+  supported tasks, limits, hardware guidance, checkpoint metadata,
+  missing-value support, native categorical support, and
+  gradient capabilities without downloading or loading weights, plus a
+  matching `capabilities` check in `lazy.testing.backend_checks`
+  ([#740](https://github.com/biprateep/lazy-tfm/issues/740)).
 - Added a read-only `schema_` property (`lazy.Schema` holding `ColumnSchema`
   entries) on fitted `Tabularizer` instances, recording each input column's
   resolved `role` (or `None` for legacy pickles without stored dtypes),
@@ -131,9 +151,7 @@ change the API.
   n_channels)` tensors in `forward()`, batch channel series in `Pretrained`
   at `batch_size`, and warn once when a multi-channel item has a channel with
   no finite values (setting only that channel's columns to `NaN` while
-  keeping observed channels). `augment.Crop` and `augment.Mask` raise
-  `ValueError` naming P10-02 (`#515`) on 2-D time items until channel-aware
-  augmentations land, and `augment.Dihedral` raises `ValueError` on time
+  keeping observed channels). `augment.Dihedral` raises `ValueError` on time
   columns. 1-D inputs, column names, gradient shapes, and cache keys stay
   unchanged when `n_channels=1`.
 - Added a `layer` parameter to `lazy.image.Pretrained` (`"last"` by default,
@@ -1038,6 +1056,11 @@ change the API.
 
 ### Fixed
 
+- `augment.Mask` now leaves missing (`NaN`) values as `NaN` instead of
+  replacing them with zero on floating-point inputs, preserving unobserved
+  channels and their warning in multi-channel time series (this changes
+  outputs for 1-D series containing `NaN`;
+  [#515](https://github.com/biprateep/lazy-tfm/issues/515)).
 - In constant-context differentiable passes (`_differentiable.constant_context()`),
   LimiX-2 now uses a temporary per-member cache whenever one member's cache fits
   (even if `fit` left members uncached because all members' caches exceeded the

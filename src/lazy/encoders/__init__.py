@@ -21,6 +21,8 @@ from lazy.encoders._adaptive import AdaptiveReducer
 from lazy.encoders._base import BaseEncoder
 from lazy.encoders._base import MODALITIES
 from lazy.encoders._cache import clear_embedding_cache
+from lazy.encoders._capabilities import capabilities
+from lazy.encoders._capabilities import EncoderCapabilities
 from lazy.encoders._network import Network
 from lazy.encoders._schema import ColumnSchema
 from lazy.encoders._schema import infer_schema
@@ -41,6 +43,7 @@ __all__ = [
     "DEFAULT_ENCODERS",
     "DEFAULT_MODELS",
     "ENCODERS",
+    "EncoderCapabilities",
     "MODALITIES",
     "AdaptiveReducer",
     "BaseEncoder",
@@ -50,6 +53,7 @@ __all__ = [
     "Source",
     "Supervised",
     "Tabularizer",
+    "capabilities",
     "clear_embedding_cache",
     "get_encoder",
     "infer_schema",

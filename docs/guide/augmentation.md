@@ -61,8 +61,8 @@ lazy.make_pipeline(
 | Numbers | {class}`~lazy.augment.Rescale` | $f(x / s)$, with $f$ the identity, `asinh`, `log` or `log1p` | differentiable |
 | Numbers | {class}`~lazy.augment.Noise` | adds Gaussian noise of a set scale | differentiable |
 | Images | {class}`~lazy.augment.Dihedral` | one of the eight rotations and flips of a square | index map |
-| Images, time series | {class}`~lazy.augment.Crop` | keeps a window of each axis | index map |
-| Images, time series | {class}`~lazy.augment.Mask` | sets patches to zero | mask |
+| Images, time series, spectra | {class}`~lazy.augment.Crop` | keeps a window of each spatial axis | index map |
+| Images, time series, spectra | {class}`~lazy.augment.Mask` | sets patches to zero | mask |
 | Text | {class}`~lazy.augment.TokenDropout` | drops words at random | barrier |
 | Text | {class}`~lazy.augment.Truncate` | keeps the first words | barrier |
 | Tables | {class}`~lazy.augment.ColumnDropout` | drops columns, or every column of one prefix | index map |
@@ -76,6 +76,16 @@ items, so a member loses a whole data type.
 An augmentation that only moves or zeroes values keeps their type, so an
 8-bit image stays 8-bit for a pretrained network. An image can be an array, a
 Pillow image or the path of a file.
+
+For 2-D multi-channel time series of shape `(length, n_channels)`, `Crop` and
+`Mask` inside a {class}`~lazy.Tabularizer` take the column encoder's modality
+and augment only axis 0, keeping all channels aligned (`"spectrum"` is also
+accepted for 1-D spectra). On standalone 2-D items (arrays or
+{class}`pandas.DataFrame` cells), pass `modality="time"` so axis 1 is kept as
+channels; the default `modality=None` treats standalone 2-D items as greyscale
+images and augments both axes. `Mask` leaves missing (`NaN`) values as `NaN`
+instead of overwriting them with zero. Passing `modality="image"` on a `"time"`
+column raises `ValueError`.
 
 ## A row stands alone
 
