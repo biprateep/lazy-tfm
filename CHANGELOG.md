@@ -100,6 +100,11 @@ change the API.
   supported tasks, limits, hardware hints, checkpoint metadata, and gradient
   capabilities without downloading or loading weights
   ([#740](https://github.com/biprateep/lazy-tfm/issues/740)).
+- Added a read-only `schema_` property (`lazy.Schema` holding `ColumnSchema`
+  entries) on fitted `Tabularizer` instances, recording each input column's
+  resolved `role` (or `None` for legacy pickles without stored dtypes),
+  `declared` flag, `dropped` flag, canonical encoder name, and traced
+  `output_columns` ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
 - Added a read-only `context_` property (`lazy.models.ContextRecord`) on fitted
   backend ensembles exposing which context rows each member saw, coverage, and
   uncovered rows without changing any prediction
