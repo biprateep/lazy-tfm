@@ -44,6 +44,7 @@ from lazy import _typing
 from lazy import _warnings
 from lazy.encoders import _adaptive
 from lazy.encoders import _base
+from lazy.encoders import _schema
 from lazy.encoders import registry
 from lazy.models import _differentiable as differentiable
 from lazy.models import _ensemble
@@ -296,7 +297,9 @@ _FITTED = (
     "modalities_",
     "embedding_names_",
     "table_block_",
+    "_input_dtypes",
     "_positions",
+    "_rest_columns",
     "_rest_names",
     "_map",
     "_context",
@@ -638,7 +641,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     :attr:`offset_`, :attr:`blocks_` and :attr:`network_`, the reduction,
     :attr:`sources_`, what each output column reads, :attr:`origins_`,
     the source each comes from, :attr:`methods_`, how each source was cut,
-    and :attr:`selected_`, the columns that each selection kept.
+    :attr:`selected_`, the columns that each selection kept, and
+    :attr:`schema_`, the resolved input columns and traced outputs.
     """
 
     # Set by fit, declared for the type checker: the reduction, a
@@ -785,6 +789,78 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         validation.check_is_fitted(self, "encoders_")
         return self._map.network
+
+    @property
+    def schema_(self) -> _schema.Schema:
+        """Read-only summary of every input column and its output mapping.
+
+        Every input column has one :class:`~lazy.ColumnSchema` in input
+        order, recording its resolved role, whether ``columns=`` declared it,
+        whether ``remainder="drop"`` dropped it, its encoder name if an item
+        column, and every output column name (in ``get_feature_names_out()``
+        order) that reads it: reduced table columns list every ``table__*``
+        component, columns feeding a mixing module list every module output,
+        and dropped or unselected columns hold ``()``. Pickles saved before
+        input dtypes were stored reconstruct item roles, ``declared``,
+        ``dropped``, encoders, and outputs, with ``role=None`` for table and
+        dropped columns.
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If it is not fitted.
+        """
+        validation.check_is_fitted(self, "encoders_")
+        input_dtypes = getattr(self, "_input_dtypes", None)
+        rest_columns = getattr(self, "_rest_columns", None)
+        if input_dtypes is None:
+            if hasattr(self, "feature_names_in_"):
+                names = list(self.feature_names_in_)
+            else:
+                names = list(range(self.n_features_in_))
+                if hasattr(self, "_positions"):
+                    item_pos = set(self._positions)
+                    for col, pos in zip(
+                        self.encoders_, self._positions, strict=True
+                    ):
+                        names[pos] = col
+                    rest_pos = [
+                        pos
+                        for pos in range(self.n_features_in_)
+                        if pos not in item_pos
+                    ]
+                    if (
+                        isinstance(self.remainder_, str)
+                        and self.remainder_ == "passthrough"
+                        and len(self._rest_names) == len(rest_pos)
+                    ):
+                        for pos, rest_name in zip(
+                            rest_pos, self._rest_names, strict=True
+                        ):
+                            names[pos] = rest_name
+            input_dtypes = tuple((name, None) for name in names)
+        if rest_columns is None:
+            if hasattr(self, "_positions"):
+                item_pos = set(self._positions)
+                rest_columns = tuple(
+                    name
+                    for pos, (name, _) in enumerate(input_dtypes)
+                    if pos not in item_pos
+                )
+            else:
+                item_keys = {_schema.column_key(col) for col in self.encoders_}
+                rest_columns = tuple(
+                    name
+                    for name, _ in input_dtypes
+                    if _schema.column_key(name) not in item_keys
+                )
+        return _schema.build_fitted(
+            input_dtypes,
+            self.encoders_,
+            self.remainder_,
+            rest_columns,
+            self._rest_names,
+            [str(name) for name in self.get_feature_names_out()],
+            self.sources_,
+        )
 
     @property
     def sources_(self) -> list[tuple[str | None, Any]]:
@@ -1000,6 +1076,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             for column, encoder in self.encoders_.items()
         }
         self.remainder_ = remainder
+        self._input_dtypes = tuple(
+            zip(frame.columns, frame.dtypes, strict=True)
+        )
+        self._rest_columns = tuple(rest.columns)
         self._positions = positions
         try:
             blocks = self._split(encoded)
@@ -1581,6 +1661,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         if "history_" in state:
             state.setdefault("kept_", "network")
             state.setdefault("default_loss_", math.nan)
+        state.pop("schema_", None)
         super().__setstate__(state)
 
     def _layout(self) -> list[tuple[tuple[str, Hashable], int, slice]]:
@@ -4800,8 +4881,7 @@ def _numeric_positions(frame: pd.DataFrame) -> list[int]:
     return [
         position
         for position, dtype in enumerate(frame.dtypes)
-        if pd.api.types.is_numeric_dtype(dtype)
-        or pd.api.types.is_bool_dtype(dtype)
+        if _schema.scalar_role(dtype) in {"numeric", "boolean"}
     ]
 
 
