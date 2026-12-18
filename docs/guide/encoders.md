@@ -38,8 +38,13 @@ removes: {class}`lazy.time.Pretrained`, {class}`lazy.spectrum.Pretrained` and
 `norm` of a text's n-grams. A network's own normalization of its output,
 such as the unit length of a text network's embedding, is part of the
 embedding as its authors define it, and stays.
-{func}`lazy.encoders.list_encoders` lists the encoders by name, and
-{func}`lazy.encoders.get_encoder` builds one from its name.
+{func}`lazy.encoders.list_encoders` lists the encoders by name,
+{func}`lazy.encoders.get_encoder` builds one from its name, and
+{func}`lazy.encoders.capabilities` returns a frozen
+{class}`~lazy.encoders.EncoderCapabilities` record describing the modality,
+pretrained checkpoint metadata (`None` for classical encoders), and gradient
+support (`gradient_kind`, `barrier_reason`) without downloading or loading
+weights.
 
 Each modality has a *pretrained* encoder, a frozen network whose weights are
 pinned to a commit on the Hugging Face Hub, and *classical* encoders, fixed

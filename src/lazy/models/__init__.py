@@ -21,6 +21,8 @@ the first prediction and cached from then on (:func:`download_checkpoint`).
 # This file's imports re-export the public API by name; that is its purpose.
 # ruff: noqa: GS001
 
+from lazy.models._capabilities import capabilities
+from lazy.models._capabilities import ModelCapabilities
 from lazy.models._ensemble import ContextEnsembleEstimator
 from lazy.models._ensemble import ContextSizeWarning
 from lazy.models._ensemble import PerformanceWarning
@@ -76,6 +78,7 @@ __all__ = [
     "LicenseWarning",
     "LimiXBarDistribution",
     "LimiXSourceWarning",
+    "ModelCapabilities",
     "PerformanceWarning",
     "QuantileHead",
     "TabFMHistogram",
@@ -83,6 +86,7 @@ __all__ = [
     "TabICLQuantile",
     "TabPFNBarDistribution",
     "UnknownNameError",
+    "capabilities",
     "clear_model_cache",
     "download_checkpoint",
     "get_checkpoint",
