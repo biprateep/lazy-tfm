@@ -9,6 +9,18 @@ change the API.
 
 ### Changed
 
+- Moved `tabpfn` from `[tabpfn]` into base package dependencies so a plain
+  `pip install lazy-tfm` supports both regression and classification
+  quickstarts out of the box, while keeping `[tabpfn]` as an empty
+  compatibility alias and keeping all other backends and encoders optional
+  ([#732](https://github.com/biprateep/lazy-tfm/issues/732)).
+- Moved `matplotlib` from base dependencies into a new optional `[plotting]`
+  extra (`pip install 'lazy-tfm[plotting]'`, included in `[all]`), with
+  `lazy.plotting` raising `ImportError` naming the extra when `matplotlib` is
+  missing ([#732](https://github.com/biprateep/lazy-tfm/issues/732)).
+- Hub weight downloads now translate HTTP 401/403 and missing-token refusals
+  into `PermissionError` access instructions without exposing upstream error
+  causes or tokens ([#732](https://github.com/biprateep/lazy-tfm/issues/732)).
 - A `Network` with a cache now raises `TypeError` for a module with a
   submodule class defined in a function, or a `forward` set on an instance,
   since its key could not tell it from another module. Pass `cache=False` to

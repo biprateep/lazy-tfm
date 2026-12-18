@@ -7,6 +7,9 @@ The Hugging Face Hub is replaced by a stand-in over a cache directory in
 """
 
 import dataclasses
+import traceback
+import types
+import warnings
 
 import huggingface_hub
 from huggingface_hub import utils
@@ -335,3 +338,97 @@ def test_sibling_snapshots_of_one_repo_keep_separate_markers(
     spec_clf.download()
     assert lazy.is_cached("causilo", "v1.0")
     assert lazy.is_cached("causilo", "v1.0:classifier")
+
+
+def test_tabpfn_downloads_once_with_warning_then_reuses_offline(
+    monkeypatch, tmp_path
+):
+    weights, calls = _single_file_hub(monkeypatch, tmp_path, cached=False)
+    spec = _hub.get_checkpoint("tabpfn", "v3.5-fast")
+    with pytest.warns(lazy.LicenseWarning):
+        assert spec.download() == weights
+    assert calls == [True, False]
+
+    calls.clear()
+
+    def offline(**kwargs):
+        if kwargs["local_files_only"]:
+            return str(weights)
+        raise AssertionError("cached file should not reach network")
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", offline)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", lazy.LicenseWarning)
+        assert spec.download() == weights
+
+
+def _denied_error(kind, secret):
+    request = types.SimpleNamespace(
+        headers={"Authorization": f"Bearer {secret}"}
+    )
+    if kind == "gated":
+        err = _Gated()
+        err.args = (f"403 gated with {secret}",)
+        return err
+    if kind == "token":
+        return utils.LocalTokenNotFoundError(f"missing token {secret}")
+    status = 401 if kind == "401" else 403
+    response = types.SimpleNamespace(
+        status_code=status, headers={}, request=request
+    )
+    return utils.HfHubHTTPError(
+        f"HTTP {status} with token {secret}", response=response
+    )
+
+
+@pytest.mark.filterwarnings("ignore::lazy.LicenseWarning")
+@pytest.mark.parametrize("kind", ["gated", "token", "401", "403"])
+@pytest.mark.parametrize("via", ["download", "download_files"])
+def test_denied_hub_access_raises_guidance_without_exposing_token(
+    monkeypatch, kind, via
+):
+    secret = "hf_secret_do_not_leak_98765"
+    monkeypatch.setenv("HF_TOKEN", secret)
+
+    def fail(*args, **kwargs):
+        del args
+        if kwargs.get("local_files_only"):
+            raise utils.LocalEntryNotFoundError("absent")
+        raise _denied_error(kind, secret)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fail)
+    spec = _hub.get_checkpoint("tabpfn", "v3.5-fast")
+    with pytest.raises(PermissionError) as exc_info:
+        if via == "download":
+            spec.download()
+        else:
+            spec.download_files(["config.json"])
+
+    exc = exc_info.value
+    rendered = "".join(
+        traceback.format_exception(type(exc), exc, exc.__traceback__)
+    )
+    assert exc.__cause__ is None
+    assert "Prior-Labs/tabpfn_3_5" in str(exc)
+    assert "hf auth login" in str(exc)
+    assert "HF_TOKEN" in str(exc)
+    assert secret not in rendered
+    assert secret not in repr(exc)
+
+
+@pytest.mark.filterwarnings("ignore::lazy.LicenseWarning")
+def test_non_auth_hub_http_error_propagates(monkeypatch):
+    response = types.SimpleNamespace(
+        status_code=500, headers={}, request=types.SimpleNamespace(headers={})
+    )
+    server_error = utils.HfHubHTTPError("server error", response=response)
+
+    def fail(*args, **kwargs):
+        del args
+        if kwargs.get("local_files_only"):
+            raise utils.LocalEntryNotFoundError("absent")
+        raise server_error
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fail)
+    with pytest.raises(utils.HfHubHTTPError, match="server error"):
+        _hub.get_checkpoint("tabpfn", "v3.5-fast").download()

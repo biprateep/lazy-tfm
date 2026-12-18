@@ -29,11 +29,12 @@ and are re-exported from the top-level :mod:`lazy`.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import dataclasses
+import functools
 from importlib import metadata
 import pathlib
-from typing import Literal
+from typing import Any, Literal
 
 from lazy import _warnings
 
@@ -83,6 +84,16 @@ class LicenseWarning(_warnings.LazyWarning):
 
 class _GatedError(PermissionError):
     """The Hub refused gated weights to this machine's login, if any."""
+
+
+def _is_denied_http_error(error: Exception, utils: Any) -> bool:
+    """Whether ``error`` is a Hub HTTP 401/403 or missing-token refusal."""
+    if isinstance(error, utils.LocalTokenNotFoundError):
+        return True
+    if isinstance(error, utils.HfHubHTTPError):
+        response = getattr(error, "response", None)
+        return getattr(response, "status_code", None) in (401, 403)
+    return False
 
 
 class UnknownNameError(KeyError, ValueError):
@@ -304,10 +315,13 @@ class Checkpoint:
 
         Raises:
             ValueError: If ``names`` is empty.
+            PermissionError: If the repository denies access; the message says
+                how to authenticate without exposing tokens.
             OSError: If a file is not cached and the Hub cannot be reached,
                 as ``huggingface_hub`` raises it.
         """
         import huggingface_hub  # noqa: PLC0415 - kept out of `import lazy`.
+        from huggingface_hub import utils  # noqa: PLC0415
 
         if not names:
             raise ValueError(f"no file of {self.repo_id} was named to download")
@@ -315,57 +329,90 @@ class Checkpoint:
         paths = []
         for name in names:
             try:
-                path = huggingface_hub.hf_hub_download(
-                    self.repo_id,
-                    name,
-                    revision=self.revision,
-                    local_files_only=True,
+                path = pathlib.Path(
+                    huggingface_hub.hf_hub_download(
+                        self.repo_id,
+                        name,
+                        revision=self.revision,
+                        local_files_only=True,
+                    )
                 )
             except FileNotFoundError:
-                path = huggingface_hub.hf_hub_download(
-                    self.repo_id, name, revision=self.revision
+                path = self._call_hub(
+                    functools.partial(
+                        huggingface_hub.hf_hub_download,
+                        self.repo_id,
+                        name,
+                        revision=self.revision,
+                    ),
+                    utils,
                 )
-            paths.append(pathlib.Path(path))
+            paths.append(path)
         return paths[0].parent
+
+    def _denied_access(self, *, gated: bool) -> _GatedError:
+        """Clear access guidance without forwarding upstream error text."""
+        page = f"https://huggingface.co/{self.repo_id}"
+        name = self.display_name or self.repo_id
+        if gated:
+            return _GatedError(
+                f"The {name} weights are gated on Hugging Face, and this "
+                f"machine has no access to them. To get it, accept their "
+                f"license at {page} while logged in to Hugging Face, then "
+                "log in here with `hf auth login`, or set the environment "
+                "variable HF_TOKEN to a token of that account."
+            )
+        return _GatedError(
+            f"Hugging Face denied access to the {name} weights. Accept their "
+            f"license at {page} if required, then log in here with `hf auth "
+            "login`, or set the environment variable HF_TOKEN to a valid token "
+            "of that account."
+        )
+
+    def _call_hub(
+        self, fetch: Callable[[], str | pathlib.Path], utils: Any
+    ) -> pathlib.Path:
+        """Runs a ``huggingface_hub`` download, translating denied access."""
+        try:
+            return pathlib.Path(fetch())
+        except utils.GatedRepoError:
+            raise self._denied_access(gated=True) from None
+        except (utils.LocalTokenNotFoundError, utils.HfHubHTTPError) as error:
+            if _is_denied_http_error(error, utils):
+                raise self._denied_access(gated=False) from None
+            raise
 
     def _fetch(self, *, local_files_only: bool) -> pathlib.Path:
         """One ``huggingface_hub`` download call; see :meth:`download`.
 
         Raises:
-            PermissionError: If the repository is gated and this machine's
-                Hugging Face login, if any, has no access to it; the message
-                says how to get it.
+            PermissionError: If the repository denies access; the message says
+                how to authenticate without exposing tokens.
         """
         import huggingface_hub  # noqa: PLC0415 - kept out of `import lazy`.
         from huggingface_hub import utils  # noqa: PLC0415
 
-        try:
-            if self.filename is not None:
-                return pathlib.Path(
-                    huggingface_hub.hf_hub_download(
-                        repo_id=self.repo_id,
-                        filename=self.filename,
-                        revision=self.revision,
-                        local_files_only=local_files_only,
-                    )
-                )
-            return pathlib.Path(
-                huggingface_hub.snapshot_download(
+        if self.filename is not None:
+            return self._call_hub(
+                functools.partial(
+                    huggingface_hub.hf_hub_download,
                     repo_id=self.repo_id,
+                    filename=self.filename,
                     revision=self.revision,
-                    allow_patterns=self._patterns(),
                     local_files_only=local_files_only,
-                )
+                ),
+                utils,
             )
-        except utils.GatedRepoError as error:
-            page = f"https://huggingface.co/{self.repo_id}"
-            raise _GatedError(
-                f"The {self.display_name or self.repo_id} weights are gated on "
-                f"Hugging Face, and this machine has no access to them. To "
-                f"get it, accept their license at {page} while logged in to "
-                "Hugging Face, then log in here with `hf auth login`, or set "
-                "the environment variable HF_TOKEN to a token of that account."
-            ) from error
+        return self._call_hub(
+            functools.partial(
+                huggingface_hub.snapshot_download,
+                repo_id=self.repo_id,
+                revision=self.revision,
+                allow_patterns=self._patterns(),
+                local_files_only=local_files_only,
+            ),
+            utils,
+        )
 
     def _complete(self, path: pathlib.Path) -> bool:
         """Whether the cached weights at ``path`` are all there.

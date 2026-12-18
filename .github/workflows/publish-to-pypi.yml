@@ -49,7 +49,7 @@ jobs:
     - name: Install the wheel into a clean environment and import it
       run: |
         uv venv --python 3.12 /tmp/smoke
-        VIRTUAL_ENV=/tmp/smoke uv pip install dist/*.whl
+        VIRTUAL_ENV=/tmp/smoke uv pip install --torch-backend cpu dist/*.whl
         /tmp/smoke/bin/python -c "import lazy; print('lazy', lazy.__version__)"
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       with:
@@ -67,10 +67,10 @@ jobs:
         persist-credentials: false
     - name: Install uv
       uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e  # v10.4.1
-    - name: Install the locked environment
-      run: uv sync --locked --python 3.12
+    - name: Install the locked environment with CPU-only PyTorch
+      run: .github/scripts/install-locked-cpu.sh --python 3.12 --group dev
     - name: Run unit tests with pytest
-      run: uv run --no-sync pytest
+      run: .venv/bin/python -m pytest
 
   testpypi:
     if: github.event_name == 'workflow_dispatch'
