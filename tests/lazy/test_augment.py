@@ -2,6 +2,8 @@
 # Copyright (c) 2025 Biprateep Dey
 """The augmentations: one transform of every row or item, seeded."""
 
+import pickle
+
 import numpy as np
 import pandas as pd
 from PIL import Image
@@ -313,47 +315,201 @@ def test_column_dropout_drops_a_unit_of_two(seed):
     assert len(kept) == 1
 
 
-def test_crop_and_mask_refuse_two_dimensional_time_items_naming_p10_02():
+def test_crop_and_mask_augment_time_axis_in_tabularizer():
     rng = np.random.default_rng(11)
     series_2d = [rng.normal(size=(20, 3)) for _ in range(4)]
     table_2d = pd.DataFrame({"c": series_2d})
     df_cells = [pd.DataFrame(arr, columns=["a", "b", "c"]) for arr in series_2d]
+    table_df = pd.DataFrame({"c": df_cells})
 
-    for step in (augment.Crop(0.8), augment.Mask(0.2, patch=2)):
+    for step in (
+        augment.Crop(0.8, random_state=2),
+        augment.Mask(0.4, patch=2, random_state=3),
+    ):
         for encoder in (
             "time",
             lazy.time.Statistics(),
             lazy.time.PowerSpectrum(n_octaves=3),
         ):
-            with pytest.raises(ValueError, match=r"P10-02.*#515"):
-                lazy.Tabularizer({"c": [step, encoder]}).fit(table_2d)
-        with pytest.raises(ValueError, match=r"P10-02.*#515"):
-            lazy.Tabularizer(
-                {"c": [augment.Rescale("asinh"), step, lazy.time.Statistics()]}
-            ).fit(table_2d)
-        with pytest.raises(ValueError, match=r"P10-02.*#515"):
-            sklearn_base.clone(step).fit_transform(df_cells)
+            tab = lazy.Tabularizer(
+                {"c": [step, encoder]}, n_columns=None, statistics=False
+            )
+            out_arr = tab.fit_transform(table_2d)
+            out_df = lazy.Tabularizer(
+                {"c": [step, encoder]}, n_columns=None, statistics=False
+            ).fit_transform(table_df)
+            unaugmented = lazy.Tabularizer(
+                {"c": encoder}, n_columns=None, statistics=False
+            ).fit_transform(table_2d)
+            assert list(out_arr.columns) == list(unaugmented.columns)
+            pd.testing.assert_frame_equal(out_arr, out_df)
+            assert step.modality is None
+            assert tab.augmentations_["c"][0].modality is None
+            # Each channel sees the same 1-D transform along axis 0.
+            aug_step = tab.augmentations_["c"][0]
+            aug_items = aug_step.transform(series_2d)
+            for item, raw in zip(aug_items, series_2d, strict=True):
+                assert item.shape[1] == 3
+                for ch in range(3):
+                    (expected_ch,) = (
+                        sklearn_base.clone(step)
+                        .fit([raw[:, ch]])
+                        .transform([raw[:, ch]])
+                    )
+                    np.testing.assert_array_equal(item[:, ch], expected_ch)
 
-    # 1-D time series and 2-D greyscale images keep working.
-    table_1d = pd.DataFrame({"c": [rng.normal(size=20) for _ in range(4)]})
-    out_1d = lazy.Tabularizer(
-        {"c": [augment.Crop(0.8), lazy.time.Statistics()]},
-        n_columns=None,
-        statistics=False,
-    ).fit_transform(table_1d)
-    assert out_1d.shape == (4, len(lazy.time.STATISTICS))
-
-    grey_images = _images(n=4, shape=(8, 8))
-    grey_table = pd.DataFrame({"c": grey_images})
-    for step in (augment.Crop(0.5), augment.Mask(0.2, patch=2)):
-        direct = step.fit_transform(grey_images)
-        assert len(direct) == 4
-        out_grey = lazy.Tabularizer(
-            {"c": [step, image_lib.Pixels(size=4, n_channels=1)]},
+        chained = lazy.Tabularizer(
+            {"c": [augment.Rescale("asinh"), step, lazy.time.Statistics()]},
             n_columns=None,
             statistics=False,
-        ).fit_transform(grey_table)
-        assert out_grey.shape == (4, 16)
+        ).fit_transform(table_2d)
+        assert chained.shape == (4, 3 * len(lazy.time.STATISTICS))
+
+
+def test_crop_and_mask_support_standalone_multichannel_arrays_and_dataframes():
+    rng = np.random.default_rng(17)
+    series_2d = [rng.normal(size=(20, 3)) for _ in range(4)]
+    df_cells = [pd.DataFrame(arr, columns=["a", "b", "c"]) for arr in series_2d]
+
+    for make in (
+        lambda modality: augment.Crop(0.6, random_state=2, modality=modality),
+        lambda modality: augment.Mask(
+            0.5, patch=2, random_state=3, modality=modality
+        ),
+    ):
+        arr_out = make("time").fit_transform(series_2d)
+        df_out = make(None).fit_transform(df_cells)
+        for arr_item, df_item, raw in zip(
+            arr_out, df_out, series_2d, strict=True
+        ):
+            assert arr_item.shape[1] == 3
+            np.testing.assert_array_equal(arr_item, df_item)
+            for ch in range(3):
+                (expected_ch,) = (
+                    make("time").fit([raw[:, ch]]).transform([raw[:, ch]])
+                )
+                np.testing.assert_array_equal(arr_item[:, ch], expected_ch)
+
+    mask = augment.Mask(0.5, patch=2, random_state=3, modality="time")
+    np.testing.assert_array_equal(mask._kept((20,)), mask._kept((20, 3))[:, 0])
+
+    # Default modality=None still treats 2-D arrays as greyscale images.
+    grey_images = _images(n=4, shape=(8, 8))
+    (cropped,) = augment.Crop(0.5, random_state=0).fit_transform(
+        grey_images[:1]
+    )
+    assert cropped.shape == (4, 4)
+    (masked,) = augment.Mask(0.5, patch=2, random_state=3).fit_transform(
+        grey_images[:1]
+    )
+    grid = masked.reshape(4, 2, 4, 2).transpose(0, 2, 1, 3)
+    blocks = grid.reshape(16, -1)
+    assert all((block == 0).all() or (block != 0).all() for block in blocks)
+    # 2-D masking differs across columns, unlike 1-D axis-0 masking.
+    differs_across_cols = False
+    for row in range(4):
+        first = (grid[row, 0] == 0).all()
+        for col in range(1, 4):
+            if first != (grid[row, col] == 0).all():
+                differs_across_cols = True
+    assert differs_across_cols
+
+
+def test_crop_and_mask_reject_invalid_or_conflicting_modalities():
+    series_2d = [np.ones((12, 3))]
+    df_cells = [pd.DataFrame(series_2d[0], columns=["a", "b", "c"])]
+    table_time = pd.DataFrame({"c": series_2d})
+    table_text = pd.DataFrame({"c": ["alpha beta"]})
+
+    for cls in (augment.Crop, augment.Mask):
+        with pytest.raises(ValueError, match="modality must be None or one of"):
+            cls(modality="audio").fit(series_2d)
+        with pytest.raises(ValueError, match="modality must be None or one of"):
+            lazy.Tabularizer({"c": [cls(modality="audio"), "time"]}).fit(
+                table_time
+            )
+        with pytest.raises(ValueError, match="not 'text' columns"):
+            lazy.Tabularizer({"c": [cls(), "text"]}).fit(table_text)
+        with pytest.raises(
+            ValueError, match="cannot be placed before a 'time'"
+        ):
+            lazy.Tabularizer({"c": [cls(modality="image"), "time"]}).fit(
+                table_time
+            )
+        with pytest.raises(
+            ValueError,
+            match="does not support DataFrame items for image modality",
+        ):
+            cls(modality="image").fit_transform(df_cells)
+
+
+def test_crop_and_mask_time_forward_matches_transform_and_gradients():
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(19)
+    series_2d = [rng.normal(size=(20, 3)) for _ in range(4)]
+    stacked = np.stack(series_2d)
+
+    crop = augment.Crop(0.5, random_state=2, modality="time").fit(series_2d)
+    mask = augment.Mask(0.4, patch=2, random_state=1, modality="time").fit(
+        series_2d
+    )
+
+    for step in (crop, mask):
+        transformed = np.stack(step.transform(series_2d))
+        tensor = torch.tensor(stacked, requires_grad=True)
+        forward = _steps.forward(step, tensor)
+        assert forward.shape == transformed.shape
+        np.testing.assert_allclose(forward.detach().numpy(), transformed)
+        forward.sum().backward()
+        if step is crop:
+            expected_grad = np.zeros_like(stacked)
+            offset = np.random.default_rng(2).random(2)[0]
+            window = augment._window(20, 0.5, offset)
+            expected_grad[:, window, :] = 1.0
+        else:
+            kept = np.broadcast_to(mask._kept((20, 3)), stacked.shape)
+            expected_grad = kept.astype(np.float64)
+        np.testing.assert_array_equal(tensor.grad.numpy(), expected_grad)
+
+    # End-to-end Tabularizer autograd parity on 2-D (length, n_channels) items.
+    table = pd.DataFrame({"c": series_2d})
+    for raw_step in (
+        augment.Crop(0.5, random_state=2),
+        augment.Mask(0.4, patch=2, random_state=1),
+    ):
+        tab = lazy.Tabularizer(
+            {"c": [raw_step, lazy.time.Statistics()]},
+            n_columns=None,
+            statistics=False,
+            remainder="drop",
+        ).fit(table)
+        leaves, through, barriers = tab._leaves(table, table, True, "tab")
+        assert through == [True]
+        assert not barriers
+        leaf_tensor = torch.tensor(leaves[0].queries, requires_grad=True)
+        tab_out = tab._forward_leaves([leaf_tensor], through)
+        np.testing.assert_allclose(
+            tab_out.detach().numpy(), tab.transform(table).to_numpy()
+        )
+
+
+def test_fitted_tabularizer_with_time_crop_and_mask_clones_and_pickles():
+    rng = np.random.default_rng(23)
+    table = pd.DataFrame({"c": [rng.normal(size=(20, 3)) for _ in range(4)]})
+    for step in (
+        augment.Crop(0.7, random_state=4),
+        augment.Mask(0.4, patch=2, random_state=5),
+    ):
+        tab = lazy.Tabularizer(
+            {"c": [step, lazy.time.Statistics()]},
+            n_columns=None,
+            statistics=False,
+        ).fit(table)
+        expected = tab.transform(table)
+        restored = pickle.loads(pickle.dumps(tab))
+        pd.testing.assert_frame_equal(restored.transform(table), expected)
+        cloned = sklearn_base.clone(tab).fit(table)
+        pd.testing.assert_frame_equal(cloned.transform(table), expected)
 
 
 def test_dihedral_refuses_time_columns():

@@ -89,12 +89,7 @@ and flips of a square (the dihedral group D4), the rotations
 counterclockwise, by Pillow's names."""
 
 
-def _refuse_multichannel_time(name: str) -> None:
-    """Refuses 2-D multi-channel time items until P10-02 (#515)."""
-    raise ValueError(
-        f"augment.{name} does not yet support 2-D multi-channel time"
-        " series (planned in P10-02, #515)"
-    )
+_SPATIAL_MODALITIES: tuple[str, ...] = ("image", "time", "spectrum")
 
 
 def _fraction(name: str, value: object, closed: bool = False) -> None:
@@ -222,9 +217,13 @@ class _Augmentation(
         return [
             item
             if _base._is_missing(item)  # noqa: SLF001 - the encoders' reading.
-            else self._batch(self._read(item)[np.newaxis])[0]
+            else self._augment_item(item)
             for item in _base._as_items(X)  # noqa: SLF001 - as above.
         ]
+
+    def _augment_item(self, item: Any) -> Any:
+        """Augments one non-missing item."""
+        return self._batch(self._read(item)[np.newaxis])[0]
 
     def _read(self, item: Any) -> npt.NDArray[Any]:
         """An item, or a table's values, as the array to augment."""
@@ -460,49 +459,107 @@ def _window(size: int, fraction: float, offset: float) -> slice:
     return slice(start, start + length)
 
 
-class Crop(_Augmentation):
+class _SpatialAugmentation(_Augmentation, abc.ABC):
+    """Base for augmentations that distinguish 2-D images from 2-D series."""
+
+    modality: str | None
+    _modality: str | None = None
+
+    def _resolved_modality(self) -> str | None:
+        return self._modality if self._modality is not None else self.modality
+
+    def _check_modality(self) -> None:
+        if (
+            self.modality is not None
+            and self.modality not in _SPATIAL_MODALITIES
+        ):
+            raise ValueError(
+                f"modality must be None or one of {_SPATIAL_MODALITIES}: "
+                f"{self.modality=}"
+            )
+
+    def _for_modality(self, modality: str) -> None:
+        """Records the column's modality when placed before an encoder."""
+        self._check_modality()
+        if modality not in _SPATIAL_MODALITIES:
+            raise ValueError(
+                f"augment.{type(self).__name__} applies to"
+                f" {_SPATIAL_MODALITIES}, not {modality!r} columns"
+            )
+        if self.modality is not None and self.modality != modality:
+            raise ValueError(
+                f"augment.{type(self).__name__} has modality={self.modality!r}"
+                f" and cannot be placed before a {modality!r} encoder"
+            )
+        self._modality = modality
+
+    def _spatial_axes(self, item_ndim: int, *, is_frame: bool = False) -> int:
+        if is_frame or self._resolved_modality() in ("time", "spectrum"):
+            return min(1, item_ndim)
+        return min(2, item_ndim)
+
+    @abc.abstractmethod
+    def _batch_axes(self, values: Any, *, n_axes: int) -> Any:
+        """Applies the augmentation along the first ``n_axes`` item axes."""
+
+    def _augment_item(self, item: Any) -> Any:
+        is_frame = isinstance(item, pd.DataFrame)
+        if is_frame and self._resolved_modality() == "image":
+            raise ValueError(
+                f"augment.{type(self).__name__} does not support DataFrame"
+                " items for image modality"
+            )
+        array = self._read(item)
+        n_axes = self._spatial_axes(array.ndim, is_frame=is_frame)
+        return self._batch_axes(array[np.newaxis], n_axes=n_axes)[0]
+
+    def _batch(self, values: Any) -> Any:
+        n_axes = self._spatial_axes(values.ndim - 1)
+        return self._batch_axes(values, n_axes=n_axes)
+
+
+class Crop(_SpatialAugmentation):
     """A window of every item, at the same relative place in all of them.
 
-    An image keeps ``fraction`` of its rows and of its columns, and a 1-D
-    time series ``fraction`` of its values. 2-D multi-channel time series
-    are not yet supported (planned in P10-02, ``#515``). The place of the
-    window is drawn from ``random_state``.
+    An image keeps ``fraction`` of its rows and of its columns; a 1-D or
+    2-D ``(length, n_channels)`` time series (or spectrum) keeps
+    ``fraction`` of its samples along axis 0 and preserves all channels.
+    Inside :class:`~lazy.encoders.Tabularizer`, the column's encoder sets
+    the modality automatically; on standalone 2-D arrays, pass
+    ``modality="time"`` (or ``"spectrum"``) so axis 1 is kept as channels.
+    Standalone :class:`pandas.DataFrame` items are always augmented along
+    axis 0 unless ``modality="image"`` is set. The place of the window is
+    drawn from ``random_state``.
 
     Attributes:
         fraction: The share of each axis that the window keeps, in (0, 1].
         random_state: The seed of the place, a non-negative integer.
+        modality: Optional modality override (``"image"``, ``"time"``, or
+            ``"spectrum"``); ``None`` infers from the enclosing encoder or
+            defaults to up to two axes on arrays and one axis on DataFrames.
     """
 
     gradient_kind = "index_map"
     _keeps_type = True
-    _modality: str | None = None
 
     def __init__(  # noqa: D107 - arguments documented on the class.
-        self, fraction: float = 0.8, *, random_state: int = 0
+        self,
+        fraction: float = 0.8,
+        *,
+        random_state: int = 0,
+        modality: str | None = None,
     ) -> None:
         self.fraction = fraction
         self.random_state = random_state
-
-    def _for_modality(self, modality: str) -> None:
-        """Records the column's modality for shape checks."""
-        self._modality = modality
-
-    def _read(self, item: Any) -> npt.NDArray[Any]:
-        """Refuses DataFrame time items before converting arrays."""
-        if isinstance(item, pd.DataFrame):
-            _refuse_multichannel_time(type(self).__name__)
-        return super()._read(item)
+        self.modality = modality
 
     def _check(self) -> None:
         _fraction("fraction", self.fraction, closed=True)
         _seed(self.random_state)
+        self._check_modality()
 
-    def _batch(self, values: Any) -> Any:
-        if self._modality == "time" and values.ndim >= 3:
-            _refuse_multichannel_time(type(self).__name__)
+    def _batch_axes(self, values: Any, *, n_axes: int) -> Any:
         offsets = np.random.default_rng(self.random_state).random(2)
-        # An image has two axes to crop, a series one.
-        n_axes = min(2, values.ndim - 1)
         windows = tuple(
             _window(values.shape[axis + 1], self.fraction, offsets[axis])
             for axis in range(n_axes)
@@ -510,53 +567,61 @@ class Crop(_Augmentation):
         return values[(slice(None), *windows)]
 
 
-class Mask(_Augmentation):
+class Mask(_SpatialAugmentation):
     """Patches of every item set to zero, the same for items of one shape.
 
-    An image is cut into squares of ``patch`` pixels, and a 1-D time series
-    into runs of ``patch`` values; ``fraction`` of them, drawn from
-    ``random_state`` and the item's shape, are set to zero. A masked value
-    gets no gradient. 2-D multi-channel time series are not yet supported
-    (planned in P10-02, ``#515``).
+    An image is cut into squares of ``patch`` pixels, and a 1-D or 2-D
+    ``(length, n_channels)`` time series (or spectrum) into runs of
+    ``patch`` samples along axis 0 shared across all channels; ``fraction``
+    of them, drawn from ``random_state`` and the masked axis sizes, are
+    set to zero. A masked value gets no gradient. Inside
+    :class:`~lazy.encoders.Tabularizer`, the column's encoder sets the
+    modality automatically; on standalone 2-D arrays, pass
+    ``modality="time"`` (or ``"spectrum"``) so axis 1 is kept as channels.
+    Standalone :class:`pandas.DataFrame` items are always masked along
+    axis 0 unless ``modality="image"`` is set.
 
     Attributes:
         fraction: The share of the patches that are masked, in (0, 1).
         patch: The side of a patch, in pixels or values.
         random_state: The seed of the patches, a non-negative integer.
+        modality: Optional modality override (``"image"``, ``"time"``, or
+            ``"spectrum"``); ``None`` infers from the enclosing encoder or
+            defaults to up to two axes on arrays and one axis on DataFrames.
     """
 
     gradient_kind = "mask"
     _keeps_type = True
-    _modality: str | None = None
 
     def __init__(  # noqa: D107 - arguments documented on the class.
-        self, fraction: float = 0.2, *, patch: int = 4, random_state: int = 0
+        self,
+        fraction: float = 0.2,
+        *,
+        patch: int = 4,
+        random_state: int = 0,
+        modality: str | None = None,
     ) -> None:
         self.fraction = fraction
         self.patch = patch
         self.random_state = random_state
-
-    def _for_modality(self, modality: str) -> None:
-        """Records the column's modality for shape checks."""
-        self._modality = modality
-
-    def _read(self, item: Any) -> npt.NDArray[Any]:
-        """Refuses DataFrame time items before converting arrays."""
-        if isinstance(item, pd.DataFrame):
-            _refuse_multichannel_time(type(self).__name__)
-        return super()._read(item)
+        self.modality = modality
 
     def _check(self) -> None:
         _fraction("fraction", self.fraction)
         _base.positive_integer("patch", self.patch)
         _seed(self.random_state)
+        self._check_modality()
 
-    def _kept(self, shape: tuple[int, ...]) -> npt.NDArray[np.bool_]:
-        """Which values of an item of ``shape`` stay, of that shape."""
-        n_axes = min(2, len(shape))
+    def _kept(
+        self, shape: tuple[int, ...], *, n_axes: int | None = None
+    ) -> npt.NDArray[np.bool_]:
+        """Which values of an item of ``shape`` stay, broadcastable to it."""
+        if n_axes is None:
+            n_axes = self._spatial_axes(len(shape))
         cells = tuple(-(-size // self.patch) for size in shape[:n_axes])
         # Keyed on the masked axes alone: a grey image masks alike with
-        # and without its axis of one channel.
+        # and without its axis of one channel, and a series masks alike
+        # across any number of channels.
         rng = np.random.default_rng([self.random_state, *shape[:n_axes]])
         kept = rng.random(cells) >= self.fraction
         for axis in range(n_axes):
@@ -564,12 +629,10 @@ class Mask(_Augmentation):
         kept = kept[tuple(slice(size) for size in shape[:n_axes])]
         return kept.reshape(*kept.shape, *[1] * (len(shape) - n_axes))
 
-    def _batch(self, values: Any) -> Any:
-        if self._modality == "time" and values.ndim >= 3:
-            _refuse_multichannel_time(type(self).__name__)
+    def _batch_axes(self, values: Any, *, n_axes: int) -> Any:
         xp = array_api_compat.array_namespace(values)
         kept = xp.asarray(
-            self._kept(tuple(values.shape[1:])),
+            self._kept(tuple(values.shape[1:]), n_axes=n_axes),
             device=array_api_compat.device(values),
         )
         return xp.where(kept, values, xp.zeros_like(values))

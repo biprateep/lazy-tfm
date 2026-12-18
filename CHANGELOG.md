@@ -99,6 +99,16 @@ change the API.
 
 ### Added
 
+- Made `augment.Crop` and `augment.Mask` channel-aware for 2-D multi-channel
+  time series and spectra via an optional keyword-only `modality` parameter
+  (`"image"`, `"time"`, `"spectrum"`, or `None`)
+  ([#515](https://github.com/biprateep/lazy-tfm/issues/515)). Inside
+  `Tabularizer`, the column encoder sets the modality automatically so 2-D
+  `(length, n_channels)` arrays and `pandas.DataFrame` items are cropped or
+  masked along axis 0 while preserving all channels; standalone callers can
+  pass `modality="time"` on 2-D arrays (standalone `DataFrame` items default
+  to axis 0 unless `modality="image"` is set). Conflicting or unsupported
+  modalities raise `ValueError`.
 - Added a read-only `schema_` property (`lazy.Schema` holding `ColumnSchema`
   entries) on fitted `Tabularizer` instances, recording each input column's
   resolved `role` (or `None` for legacy pickles without stored dtypes),
@@ -119,9 +129,7 @@ change the API.
   n_channels)` tensors in `forward()`, batch channel series in `Pretrained`
   at `batch_size`, and warn once when a multi-channel item has a channel with
   no finite values (setting only that channel's columns to `NaN` while
-  keeping observed channels). `augment.Crop` and `augment.Mask` raise
-  `ValueError` naming P10-02 (`#515`) on 2-D time items until channel-aware
-  augmentations land, and `augment.Dihedral` raises `ValueError` on time
+  keeping observed channels). `augment.Dihedral` raises `ValueError` on time
   columns. 1-D inputs, column names, gradient shapes, and cache keys stay
   unchanged when `n_channels=1`.
 - Added a `layer` parameter to `lazy.image.Pretrained` (`"last"` by default,
