@@ -14,7 +14,7 @@ rcParams::
     from lazy import plotting
 
     plotting.use_style()
-    fig = plotting.diagnostic_panel(y_true, est.grid_, pdfs, point="mode")
+    fig = plotting.diagnostic_panel(y_true, est.grid_, pdfs, point="median")
 
 The PDF plots take the grid the densities are on: a
 :class:`lazy.grid.Grid`, which says how they integrate (a
@@ -52,7 +52,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
 
-from lazy import _warnings
 from lazy import grid
 from lazy import metrics
 from lazy.plotting import style
@@ -717,7 +716,7 @@ def diagnostic_panel(
     y_grid: _GridLike,
     pdfs: npt.ArrayLike,
     *,
-    point: str = _warnings.POINT_DEFAULT,
+    point: str = "median",
     label: str | None = None,
     bin_edges: npt.ArrayLike | None = None,
     scale: Literal["1+y", "none"] = "none",
@@ -737,9 +736,8 @@ def diagnostic_panel(
             densities are read as constant across their bins.
         pdfs: PDFs on ``y_grid``, shape (n_objects, n_grid).
         point: Point estimate to use, a key of
-            :func:`lazy.metrics.grid_point_estimates`. The default
-            changes from ``"mode"`` to ``"median"`` in lazy 0.8.0, and
-            leaving it out warns.
+            :func:`lazy.metrics.grid_point_estimates` (defaults to
+            ``"median"``).
         label: Legend label and figure title.
         bin_edges: With bare centers, the bin edges of histogram densities,
             shape (n_grid + 1,).
@@ -754,10 +752,9 @@ def diagnostic_panel(
         ValueError: If bare centers are not uniformly spaced; pass the Grid
             or ``bin_edges``.
     """
-    point = _warnings.resolve_default(point, "point", "median")
     y_true = np.asarray(y_true, dtype=float)
     marked = _for_metrics(*_geometry(y_grid, bin_edges))
-    y_pred = metrics.grid_point_estimates(marked, pdfs)[point]
+    y_pred = metrics.grid_point_estimate(marked, pdfs, point)
     _, pit = metrics.pdf_metrics(y_true, marked, pdfs)
 
     fig, axes = plt.subplots(

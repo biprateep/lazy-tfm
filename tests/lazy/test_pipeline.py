@@ -213,19 +213,26 @@ def test_a_search_routes_metadata_to_fit_and_scores_without_it(regression):
 
 
 @pytest.mark.parametrize("name", ["predict", "evaluate"])
-def test_a_pipeline_warns_once_of_a_point_estimate_left_out(
+def test_a_pipeline_defaults_to_median_without_warning(
     fitted, regression, name
 ):
     piped, _, _ = fitted
     X, y = regression
     args = (X, y) if name == "evaluate" else (X,)
-    with pytest.warns(FutureWarning, match="lazy 0.8.0") as record:
-        getattr(piped, name)(*args)
-    assert len(record) == 1
-    assert record[0].filename == __file__
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        getattr(piped, name)(*args, method="mode")
+        warnings.simplefilter("error", FutureWarning)
+        default = getattr(piped, name)(*args)
+        explicit = getattr(piped, name)(*args, method="median")
+        mode_res = getattr(piped, name)(*args, method="mode")
+    if name == "evaluate":
+        pd.testing.assert_frame_equal(default, explicit)
+        assert default["point_estimate"].iloc[0] == "median"
+        assert mode_res["point_estimate"].iloc[0] == "mode"
+    else:
+        np.testing.assert_array_equal(default, explicit)
+        np.testing.assert_array_equal(
+            default, piped.predict_distribution(X).median()
+        )
 
 
 def test_a_classifier_pipeline_aligns_integer_targets_for_tabularizer_corr(
