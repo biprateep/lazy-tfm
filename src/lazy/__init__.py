@@ -22,9 +22,9 @@ hence lazy::
 
 The API is scikit-learn's, with ``predict_proba`` returning a density on a
 grid of the target rather than class probabilities. Six backends ship --
-``tabpfn`` and ``limix`` predict bucket masses natively, ``tabicl``,
-``kumo`` and ``causilo`` quantiles, ``tabfm`` a hierarchy of in-context
-classifiers -- behind one set of parameters, and all of them write
+``tabpfn``, ``limix`` and ``tabfm`` predict a histogram natively, the last
+from a hierarchy of in-context classifiers, and ``tabicl``, ``kumo`` and
+``causilo`` quantiles -- behind one set of parameters, and all of them write
 onto whatever :class:`~lazy.grid.Grid` you pass, at prediction time, without
 refitting. The package grew out of photometric redshifts, and its benchmark
 tools (the DC1 catalog, the HSC selection function, the Data Challenge
@@ -55,15 +55,18 @@ The package is laid out as follows.
     and :class:`~lazy.encoders.Tabularizer`, which encodes a table's columns of
     items, and :class:`~lazy.encoders.Source`, the settings of each source.
 :mod:`lazy.image`, :mod:`lazy.spectrum`, :mod:`lazy.text`, :mod:`lazy.time`
-    The encoders of each kind of item: summary statistics and simple
-    transforms that need no download.
+    The encoders of each kind of item: a frozen pretrained network (an
+    image's encoder can fit its stretch to the context), and summary
+    statistics and simple transforms that need no download.
 :mod:`lazy.augment`
     Augmentations: steps that transform a table, or the items of a column,
     such as a rotation of every image; an ensemble of seeded copies of one
     pipeline averages over them.
 :mod:`lazy.interp`
     :func:`~lazy.interp.explain`: which features a model's predicted
-    distributions rely on, by Shapley values, leave-one-out or permutation.
+    distributions rely on, by Shapley values, leave one covariate out,
+    permutation, gradients or integrated gradients; and
+    :func:`~lazy.interp.explain_context`: which context rows they rely on.
 :mod:`lazy.calibration`
     Post-fit probability recalibration, label-shift prior adaptation, and
     split-conformal sets (:class:`~lazy.calibration.CalibratedClassifier`).
@@ -74,7 +77,8 @@ The package is laid out as follows.
 :mod:`lazy.plotting`
     The publication style, and the standard diagnostic figures.
 :mod:`lazy.datasets`
-    The DC1 benchmark catalog, and :class:`~lazy.datasets.Catalog`, which
+    :func:`~lazy.datasets.load_dataset`, which loads every benchmark by
+    name. The DC1 benchmark catalog, and :class:`~lazy.datasets.Catalog`, which
     turns photometry -- DC1's or your own -- into the feature views a model
     sees. :func:`~lazy.datasets.fetch_dc1_biased` cuts the harder benchmark:
     a spectroscopically selected training set, and representative galaxies to

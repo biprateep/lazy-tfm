@@ -18,7 +18,9 @@ low, median, high = model.predict_quantiles(new_table, [0.16, 0.5, 0.84]).T
 
 An encoder is frozen: an item's row does not depend on the items that the
 encoder was fitted on, and `fit` only checks its input, unless a parameter
-asks otherwise, as `stretch="context"` of {class}`lazy.image.Pretrained` does.
+asks otherwise, as `stretch="context"` of {class}`lazy.image.Pretrained` and
+`train` of {class}`lazy.encoders.Network` do ([Your own
+network](#your-own-network)).
 A missing item gets a row of `NaN`, which the models read as missing features.
 An item is missing if it is `None`, `NaN` or `pd.NA`, or an array, list or
 tuple of any shape that is empty or has no finite value, such as a time series
@@ -197,6 +199,7 @@ and time series are not yet measured there.
   reads one value per token. Chronos-2 has the best zero-shot forecasts of
   the public pretrained networks on GIFT-Eval and fev-bench, as its card
   reports, and reads the last 8,192 values in patches of 16.
+
   TimesFM, from Google, is a network of another family, a decoder trained on
   other data: TimesFM-2.5-200M on GIFT-Eval's pretraining set, Wikipedia page
   views, Google Trends and synthetic series, as its card lists. It reads the
@@ -210,6 +213,7 @@ and time series are not yet measured there.
   GIFT-Eval, as its repository reports, and its weights are non-commercial.
   It reads the last 15,360 values, and detrends a series that a line fits
   closely, as its forecast does.
+
   TiRex, from NXAI, is a recurrent network (an xLSTM) that led GIFT-Eval and
   Chronos-ZS at its release, ahead of TimesFM 2.0 and Chronos-Bolt, as its
   paper reports. It reads the last 2,048 values in patches of 32, and masks
@@ -518,8 +522,9 @@ PCA also leaves out its components below the noise of its width and rows
 A table that a projection reduces, as with `table="reduce"`, gives columns
 named `table__pc0` onwards, so a column of items named `table` is refused at
 `fit` when the table is reduced. Each mixes the table's columns, so no output
-column is one tabular column's alone. A
-column of the table that is not numeric, such as a category, joins the table
+column is one tabular column's alone.
+
+A column of the table that is not numeric, such as a category, joins the table
 through `categorical_encoder`: by default
 {class}`~sklearn.preprocessing.OneHotEncoder`, fitted per column, which
 groups the categories of less than 1% of the rows, and unseen ones, as one.
@@ -528,12 +533,13 @@ is standardized, so each of its columns is then scaled by $1/\sqrt{k-1}$,
 and the category counts as one column. `categorical_encoder` takes any other
 encoder, such as {class}`~sklearn.preprocessing.OrdinalEncoder`, of which a
 copy is fitted per column; a transformer given as `remainder` encodes the
-columns before they reach the table. A column of the
-table is standardized with the mean and standard deviation of its finite
-values in the context, a constant column or one with no finite value with a
-standard deviation of 1. A missing or infinite value is read as its column's
-mean, 0 once standardized, in the fit and at prediction. `remainder="drop"` leaves no
-table.
+columns before they reach the table.
+
+A column of the table is standardized with the mean and standard deviation
+of its finite values in the context, a constant column or one with no finite
+value with a standard deviation of 1. A missing or infinite value is read as
+its column's mean, 0 once standardized, in the fit and at prediction.
+`remainder="drop"` leaves no table.
 
 The price of components that belong to one source is that a direction which
 two sources share takes a column in each.

@@ -86,27 +86,6 @@ keeps it unless the network beats it on held-out rows. A source passed whole,
 by `columns=None` or `table="keep"`, goes beside the network instead.
 ```
 
-## The previous design
-
-Until this release, `reducer="mlp"` started at the principal components and
-learned a correction to them: $f = h + B \tanh(A x + a) + b$, where $h$ is the
-components kept and the output layer starts at zero, so that step 0 was PCA.
-On four tables of MulTaBench (amazon_bestseller, book_price, mango_mass and
-chocolate_bar_ratings), with TabPFN v3.5 and TabICL v2, its CRPS was never
-more than 0.7% below PCA's. With TabPFN it kept the PCA start in 3 of the 4
-runs, and its fits took 38 to 161 s against PCA's 1.5 to 6.2 s, 12 to 71
-times as long (from 38/3.2 to 106/1.5)
-([#665](https://github.com/biprateep/lazy-tfm/issues/665)). That run used
-lazy at commit c867928, with the training settings of that commit
-(validation every 10 steps, `patience=10`), the pretrained encoders
-(DINOv2-small with registers for images, E5-small-v2 for text),
-`n_columns=120` with equal weights, fold 0, at most 5,000 training and 2,000
-test rows, an NVIDIA RTX 5080, `OMP_NUM_THREADS=6`, torch 2.14.0, tabpfn
-10.3.0 and tabicl 2.2.1; it is one seed, 42.
-
-A Tabularizer pickled with that design loads and transforms as it did, with
-its network. A refit, or a clone, trains the design below.
-
 ## The default it must beat
 
 `reducer="mlp"` first fits the *default reduction*: each source cut by its own
@@ -264,8 +243,9 @@ comparison with the default below, reads every member, as `predict` does.
 
 Each step reads the network's support columns as constants, so the gradient
 reaches $\theta$ through the queries' columns alone, and each step draws other
-queries. The model reads its support once without autograd: every backend
-encodes the support rows into a cache (upstream's cache of attention keys and
+queries. The model reads its support once without autograd: each backend
+encodes the support rows into a cache, with the exceptions that "Cost and
+limits" gives (upstream's cache of attention keys and
 values for TabPFN, TabICL, Kumo and Causilo, upstream's prefill for TabFM,
 and lazy's own for LimiX), then reads the queries against it, to float
 rounding. The graph
@@ -291,10 +271,10 @@ So that the network learns to map a row that lacks an item, each step treats
 each item of each row as missing with the probability `block_dropout` (0.1 by
 default), its embedding and its block of statistics together, as an item that
 a row lacks has neither; a row that would lose every item it has loses none,
-so a table of one column of items drops nothing. A missing or
-dropped item's own columns are `NaN` during training, as at prediction, for a
-model whose differentiable pass reads a missing value as its `predict` does
-(TabPFN, TabICL, TabFM, LimiX and Kumo). For another model they are 0 during
+so a table of one column of items drops nothing. A missing or dropped item's
+own columns are `NaN` during training, as at prediction, for a model whose
+differentiable pass reads a missing value as its `predict` does (TabPFN,
+TabICL, TabFM, LimiX, Causilo and Kumo). For another model they are 0 during
 training, their mean, and `NaN` at prediction. The validation loss drops
 nothing. It reads one draw of $|S|$ support rows, the same at each validation,
 on which the model is fitted for the training.
@@ -374,18 +354,17 @@ none, and its model read every row.
 ## Cost and limits
 
 - Each step runs the model's forward pass on its training queries, with their
-  autograd graph, against the support rows, which TabPFN encodes once without
-  one; a validated step also runs it on the validation queries, without a
-  graph. With the previous design, TabPFN v3.5-fast on 10,000 rows, 120
-  columns and 2 members in float32, every member run at each step, the
-  training peaked at 9.3 GB on an
-  NVIDIA RTX 5080, about the 9.1 GB of fitting and predicting on the same
-  rows, at about 7 s a step.
-  Another backend holds the graph of the support rows too, which grows with
-  them, the columns and the step's members; lower `support_size` then, as one
-  lowers a batch size. The graph of a step holds the activations of its
-  `members_per_step` members; a validated step runs every member, without a
-  graph. `fit` also fits the model twice: on
+  autograd graph, against the support rows; a validated step also runs it on
+  the validation queries, without a graph. Each backend encodes the support
+  rows once without autograd, as "Training" above describes, unless
+  `kv_cache=False`, so the graph of a step holds the activations of its
+  queries in its `members_per_step` members. TabFM does so only if the
+  installed `tabfm` has `prefill`, which its PyPI release lacks, and LimiX
+  only for a checkpoint whose layers have LimiX-2's layout. Otherwise the
+  graph holds the support rows too, which grows with them, the columns and
+  the step's members; lower `support_size` then, as one lowers a batch size.
+  A validated step runs every member, without a graph. `fit` also fits the
+  model twice: on
   the support rows, for the forward pass, mapped by the network at step 0
   (by the module as given, for a module), and on the context rows, mapped
   by the reduction kept. For `"mlp"`, it fits the default again, the later

@@ -6,6 +6,21 @@ page that explains the term.
 ```{glossary}
 :sorted:
 
+adaptive reducer
+  A small network that takes the place of the Tabularizer's PCA. It trains
+  through the frozen model on the context, and it is opt-in
+  (`reducer="mlp"`). See {doc}`adapter`.
+
+attribution
+  The part of a score of a row's predicted distribution that
+  {func}`lazy.interp.explain` gives to one feature, or that
+  {func}`lazy.interp.explain_context` gives to one context row. See
+  {doc}`interpretability`.
+
+augmentation
+  A step that shows the model another view of the data, such as a rotated
+  image. It trains nothing. See {doc}`augmentation`.
+
 backend
   One of the six models in LAZY, reached by its registered name
   (`"tabpfn"`, `"limix"`, `"tabicl"`, `"tabfm"`, `"kumo"` or `"causilo"`)
@@ -52,6 +67,19 @@ density
   A row's predicted probability density, in float64 at the bin centres of a
   grid and normalized as the grid states. `predict_proba` returns one per
   row. See {doc}`distributions`.
+
+differentiable pass
+  A backend's forward pass on torch tensors, which carries a gradient from
+  the predicted density back to the features. The gradient methods of
+  {mod}`lazy.interp` and the adaptive reducer need it. See
+  {doc}`interpretability`.
+
+embedding
+  The numeric columns that an encoder gives one item. See {doc}`encoders`.
+
+encoder
+  A transformer that turns a column of items that are not numbers, such as
+  images, texts or time series, into numeric columns. See {doc}`encoders`.
 
 ensemble
   The `n_estimators` members of one model, whose answers are combined into
@@ -135,6 +163,11 @@ recipe
 scaffolded
   Built by LAZY around a model that lacks a feature, such as a transform or
   bagging. See {doc}`interface`.
+
+Tabularizer
+  The step that names the encoder of each column of items, and reduces the
+  embeddings and the other columns together, by PCA by default. See
+  {doc}`encoders`.
 
 transform
   What a member does to the features before the model sees them, such as
