@@ -126,9 +126,16 @@ class _SeriesEncoder(_base.BaseEncoder):
             return self.n_channels_
         return 1 if hasattr(self, "_n_features_out") else None
 
+    def _width_channels(self) -> int:
+        """Validated channel count for width/names; defaults to 1 before fit."""
+        count = self._count()
+        if count is None:
+            return 1
+        return _base.positive_integer("n_channels", count)
+
     def _channel_names(self, names: Sequence[str]) -> list[str]:
         """Per-channel column names, prefixed ``channel{j}_`` when > 1."""
-        channels = _base.positive_integer("n_channels", self._count())
+        channels = self._width_channels()
         if channels == 1:
             return list(names)
         prefixed: list[str] = []
@@ -288,8 +295,7 @@ class Statistics(_SeriesEncoder):
 
     def _width(self) -> int:
         """The number of statistics per channel times channels."""
-        channels = _base.positive_integer("n_channels", self._count())
-        return len(STATISTICS) * channels
+        return len(STATISTICS) * self._width_channels()
 
     def _names(self) -> list[str]:
         """The names of the statistics, per channel."""
@@ -440,8 +446,7 @@ class PowerSpectrum(_SeriesEncoder):
     def _width(self) -> int:
         """Columns per channel times channels."""
         per_channel = _base.positive_integer("n_octaves", self.n_octaves) + 3
-        channels = _base.positive_integer("n_channels", self._count())
-        return per_channel * channels
+        return per_channel * self._width_channels()
 
     def _names(self) -> list[str]:
         """``octave0`` (the highest frequencies) onwards, per channel."""
@@ -1131,8 +1136,7 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
 
     def _width(self) -> int:
         """Embedding width per channel times the number of channels."""
-        channels = _base.positive_integer("n_channels", self._count())
-        return super()._width() * channels
+        return super()._width() * self._width_channels()
 
     def _names(self) -> list[str]:
         """Feature names per channel."""

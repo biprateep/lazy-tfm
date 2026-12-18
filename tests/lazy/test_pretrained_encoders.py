@@ -3264,7 +3264,11 @@ def test_multi_channel_pretrained_time_series_and_gradients(fakes, model):
         warnings.simplefilter("error", lazy.LazyWarning)
         t5.transform([rng.normal(size=(300, 2))])
 
-    # 1-D cache identity and legacy pickle stay intact.
+    # 1-D cache identity and legacy pickle stay intact, and unfitted _width()
+    # defaults to one channel for docs tables.
+    assert lazy.time.Pretrained(model=model)._width() == len(single_names)
+    with pytest.raises(ValueError, match="n_channels"):
+        lazy.time.Pretrained(model=model, n_channels=0)._width()
     one_d = _encoder(f"time:{model}").fit([arrays[0][:, 0]])
     assert '"n_channels"' not in one_d._cache_identity()
     state = vars(one_d).copy()

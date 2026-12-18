@@ -857,6 +857,11 @@ def test_multi_channel_time_statistics_and_spectrum_match_per_channel(
 
 
 def test_one_dimensional_time_series_keeps_names_shapes_and_cache_identity():
+    assert lazy.time.Statistics()._width() == len(lazy.time.STATISTICS)
+    assert lazy.time.PowerSpectrum(n_octaves=4)._width() == 7
+    with pytest.raises(ValueError, match="n_channels"):
+        lazy.time.Statistics(n_channels=0)._width()
+
     series = [np.linspace(0.0, 2.0, 16), np.array([1.0, 3.0, 2.0, 4.0])]
     single_col = [arr[:, None] for arr in series]
     for encoder in (
