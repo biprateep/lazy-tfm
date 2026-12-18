@@ -119,6 +119,8 @@ def _recording() -> dict[str, object]:
     """What records the files: the commit, machine, threads and versions.
 
     The commit ends in ``-dirty`` when the checkout has uncommitted changes.
+    TabPFN's CPU densities differ between processors and BLAS builds
+    (:func:`golden_data.numerics`).
     """
     import torch  # noqa: PLC0415 - pytest imports this module, without torch.
 
@@ -133,9 +135,7 @@ def _recording() -> dict[str, object]:
         "commit": commit,
         "machine": platform.platform(),
         "cpus": os.cpu_count(),
-        # TabPFN's CPU densities differ between processors.
-        "cpu_vendor": golden_data.cpu_vendor(),
-        "cpu_capability": torch.backends.cpu.get_cpu_capability(),
+        **golden_data.numerics(),
         "torch_threads": torch.get_num_threads(),
         "thread_variables": {
             name: os.environ.get(name)
@@ -143,7 +143,6 @@ def _recording() -> dict[str, object]:
         },
         "python": platform.python_version(),
         "numpy": np.__version__,
-        "torch": torch.__version__,
     }
 
 
