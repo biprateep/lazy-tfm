@@ -88,11 +88,12 @@ predicted probabilities from {data}`lazy.interp.CLASS_PREDICTIONS`
 {func}`~lazy.interp.explain_context` (`"loo"` and `"gradient"`), and the
 gradient methods (`"gradient"`, `"integrated_gradients"`) all support
 classifiers across all six classifying backends, `LazyClassifier`,
-`LazyEnsembleModel` (`"linear"` and `"geometric"` pooling), and `LazyPipeline`.
-Multi-class extensions without a differentiable class pass (TabICL
-hierarchical past 10 classes, Causilo upstream ECOC past 10 classes, and
-`class_extension="ecoc"` past `max_classes`) raise `NotImplementedError` (see
-{doc}`classification`).
+`LazyEnsembleModel` (`"linear"` and `"geometric"` pooling), and `LazyPipeline`,
+including Kumo upstream ECOC and `class_extension="ecoc"` past `max_classes`.
+Upstream multi-class extensions without a differentiable class pass (TabICL
+hierarchical past 10 classes and Causilo upstream ECOC past 10 classes) raise
+`NotImplementedError` suggesting refitting with `class_extension="ecoc"` or
+using `"permutation"`, `"loco"`, and `"shapley"` (see {doc}`classification`).
 
 `explanation.importance()` averages the attributions over the explained rows,
 one column per metric. `signed=False` averages their absolute values instead,

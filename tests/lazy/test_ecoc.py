@@ -360,3 +360,72 @@ def test_ecoc_all_neg_inf_decoded_row_warns_nothing_and_guards(monkeypatch):
     assert np.isfinite(probs).all()
     np.testing.assert_allclose(probs.sum(axis=1), 1.0, atol=1e-12)
     np.testing.assert_allclose(probs[0], [0.25, 0.25, 0.25, 0.25], atol=1e-12)
+
+
+def test_decode_torch_matches_numpy_and_differentiates():
+    torch = pytest.importorskip("torch")
+    codebook = np.array(
+        [
+            [0, 1, 2, 2, 2],
+            [2, 2, 0, 1, 2],
+            [0, 2, 1, 2, 2],
+        ],
+        dtype=np.intp,
+    )
+    rng = np.random.default_rng(19)
+    raw_np = [rng.normal(size=(4, 3)) for _ in range(3)]
+    log_np = [r - np.log(np.exp(r).sum(axis=1, keepdims=True)) for r in raw_np]
+    log_torch = [
+        torch.tensor(a, dtype=torch.float64, requires_grad=True) for a in log_np
+    ]
+
+    expected = _ecoc.decode(codebook, 3, log_np)
+    got = _ecoc.decode_torch(codebook, 3, log_torch)
+    # Column 4 is never active in codebook, so it stays -inf on both paths.
+    assert np.isneginf(expected[:, 4]).all()
+    assert torch.isneginf(got[:, 4]).all()
+    np.testing.assert_allclose(
+        got[:, :4].detach().numpy(), expected[:, :4], atol=1e-12
+    )
+
+    def _fn(*tensors):
+        return _ecoc.decode_torch(codebook, 3, tensors)[:, :4]
+
+    torch.autograd.gradcheck(
+        _fn,
+        tuple(
+            torch.tensor(a, dtype=torch.float64, requires_grad=True)
+            for a in log_np
+        ),
+        atol=1e-6,
+        rtol=1e-4,
+    )
+
+    # -inf in active and inactive columns matches NumPy and keeps finite grads.
+    inf_np = [a.copy() for a in log_np]
+    inf_np[0][0, 0] = -np.inf  # active class 0 on row 0
+    inf_np[1][2, 2] = -np.inf  # inactive catch-all column on row 2
+    inf_torch = [
+        torch.tensor(a, dtype=torch.float64, requires_grad=True) for a in inf_np
+    ]
+    exp_inf = _ecoc.decode(codebook, 3, inf_np)
+    got_inf = _ecoc.decode_torch(codebook, 3, inf_torch)
+    np.testing.assert_allclose(
+        got_inf.detach().numpy(), exp_inf, atol=1e-12, equal_nan=True
+    )
+    loss = torch.where(got_inf.isfinite(), got_inf, 0.0).sum()
+    loss.backward()
+    for t in inf_torch:
+        assert torch.isfinite(t.grad).all()
+    assert float(inf_torch[0].grad[0, 0]) == 0.0
+    assert float(inf_torch[0].grad[0, 1]) != 0.0
+
+    # Validation parity with decode().
+    with pytest.raises(ValueError, match="expected 3"):
+        _ecoc.decode_torch(codebook, 3, log_torch[:2])
+    with pytest.raises(ValueError, match="at least one task"):
+        _ecoc.decode_torch(np.empty((0, 5), dtype=np.intp), 3, [])
+    with pytest.raises(ValueError, match="expected task log-probabilities"):
+        _ecoc.decode_torch(
+            codebook, 3, [log_torch[0], log_torch[1], log_torch[2][:, :2]]
+        )

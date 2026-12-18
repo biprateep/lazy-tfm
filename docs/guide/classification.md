@@ -238,13 +238,14 @@ permutation, and gradient methods (`"shapley"`, `"loco"`, `"permutation"`,
 using {data}`~lazy.interp.CLASS_METRICS` (`"cde_loss"`, `"brier"`,
 `"log_loss"`, `"rps"`) or {data}`~lazy.interp.CLASS_PREDICTIONS`
 (`"p_true"`, `"p:<label>"`). Gradient attributions work across all six
-classifying backends, `LazyClassifier` (including `class_prior`),
-`LazyEnsembleModel` (`"linear"` and `"geometric"` pooling), and
-`LazyPipeline`, except for three multi-class extensions that raise
-`NotImplementedError` (tracked in
-[#788](https://github.com/biprateep/lazy-tfm/issues/788)):
-TabICL hierarchical classification (past 10 classes), Causilo upstream ECOC
-(past 10 classes), and LAZY's opt-in `class_extension="ecoc"` past
-`max_classes`. Plots of continuous densities on a grid
+classifying backends, Kumo upstream ECOC, LAZY's opt-in
+`class_extension="ecoc"` past `max_classes`, `LazyClassifier` (including
+`class_prior`), `LazyEnsembleModel` (`"linear"` and `"geometric"` pooling), and
+`LazyPipeline`. Two upstream multi-class extensions raise `NotImplementedError`
+(tracked in [#788](https://github.com/biprateep/lazy-tfm/issues/788)): TabICL
+hierarchical classification (past 10 classes) and Causilo upstream ECOC (past
+10 classes); their errors suggest refitting with `class_extension="ecoc"`
+for a differentiable multi-class pass or using `"permutation"`, `"loco"`, and
+`"shapley"`. Plots of continuous densities on a grid
 ({func}`~lazy.plotting.plot_buildup`,
 {func}`~lazy.plotting.plot_context_density`) still raise `TypeError`.
