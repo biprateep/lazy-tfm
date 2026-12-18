@@ -2,6 +2,9 @@
 # Copyright (c) 2025 Biprateep Dey
 """The classical encoders of time series, spectra, images and text."""
 
+import pickle
+import warnings
+
 import numpy as np
 import pandas as pd
 from PIL import Image
@@ -120,14 +123,20 @@ def test_a_masked_series_is_read_without_its_mask_so_is_not_missing():
     )
 
 
-def test_a_series_of_two_dimensions_is_refused():
-    for encoder in (
-        lazy.time.Statistics(),
-        lazy.time.PowerSpectrum(),
-        lazy.spectrum.Statistics(),
-    ):
-        with pytest.raises(ValueError, match="one-dimensional"):
+def test_a_spectrum_of_two_dimensions_is_refused():
+    with pytest.raises(ValueError, match="one-dimensional"):
+        lazy.spectrum.Statistics().fit_transform([[[1.0, 2.0]], [1.0]])
+
+
+def test_time_encoders_refuse_ragged_text_3d_and_mismatched_channels():
+    for encoder in (lazy.time.Statistics(), lazy.time.PowerSpectrum()):
+        with pytest.raises(ValueError, match="shape"):
+            encoder.fit_transform([np.ones((2, 2, 2))])
+        with pytest.raises(ValueError, match="n_channels"):
             encoder.fit_transform([[[1.0, 2.0]], [1.0]])
+        for bad in ([[1.0, 2.0], [3.0]], ["not-a-number"], [["a", "b"]]):
+            with pytest.raises(ValueError, match="shape"):
+                encoder.fit_transform([bad])
 
 
 @pytest.mark.parametrize(
@@ -751,3 +760,284 @@ def test_spectrum_statistics_edge_cases_and_fast_smoothing():
     long_row = lazy.spectrum.Statistics().fit_transform([long_spec])
     assert time.perf_counter() - t0 < 0.5
     assert np.isfinite(long_row).all()
+
+
+def test_multi_channel_time_statistics_and_spectrum_match_per_channel_encoding(
+    tmp_path, monkeypatch
+):
+    rng = np.random.default_rng(19)
+    arrays = [
+        rng.normal(size=(16, 3)).cumsum(axis=0),
+        np.column_stack(
+            [
+                np.ones(8),
+                np.array([1.0, np.nan, 3.0, 4.0, 5.0, 6.0, 7.0, np.inf]),
+                np.arange(8.0) ** 2,
+            ]
+        ),
+        rng.normal(size=(24, 3)),
+    ]
+    frames = [pd.DataFrame(arr, columns=["g", "r", "i"]) for arr in arrays]
+    lists = [arr.tolist() for arr in arrays]
+
+    for cls, kwargs in (
+        (lazy.time.Statistics, {}),
+        (lazy.time.PowerSpectrum, {"n_octaves": 4}),
+    ):
+        inferred = cls(cache=tmp_path, **kwargs).fit(arrays)
+        assert inferred.n_channels_ == 3
+        expected = np.hstack(
+            [
+                cls(**kwargs).fit_transform([arr[:, ch] for arr in arrays])
+                for ch in range(3)
+            ]
+        )
+        np.testing.assert_allclose(
+            inferred.transform(arrays), expected, rtol=1e-12, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            inferred.transform(frames), expected, rtol=1e-12, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            inferred.transform(lists), expected, rtol=1e-12, atol=1e-12
+        )
+        prefix = (
+            "time_statistics"
+            if isinstance(inferred, lazy.time.Statistics)
+            else "time_powerspectrum"
+        )
+        single_names = [
+            name.removeprefix(f"{prefix}_")
+            for name in cls(**kwargs)
+            .fit([arrays[0][:, 0]])
+            .get_feature_names_out()
+        ]
+        expected_names = []
+        for ch in range(3):
+            for name in single_names:
+                expected_names.append(f"{prefix}_channel{ch}_{name}")
+        assert list(inferred.get_feature_names_out()) == expected_names
+
+        # Explicit n_channels=3 and inferred fit both serve warm cache hits
+        # for arrays and DataFrame cells without invoking _encode.
+        explicit = cls(n_channels=3, cache=tmp_path, **kwargs).fit(arrays)
+        np.testing.assert_allclose(
+            explicit.transform(arrays), expected, rtol=1e-12, atol=1e-12
+        )
+        cached = cls(n_channels=3, cache=tmp_path, **kwargs).fit(frames)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(
+                type(cached),
+                "_encode",
+                lambda self, items: (_ for _ in ()).throw(
+                    AssertionError("cache should serve warm items")
+                ),
+            )
+            np.testing.assert_array_equal(cached.transform(frames), expected)
+            np.testing.assert_array_equal(cached.transform(arrays), expected)
+            warm_inferred = cls(cache=tmp_path, **kwargs).fit(frames)
+            np.testing.assert_array_equal(
+                warm_inferred.transform(frames), expected
+            )
+
+        with pytest.raises(ValueError, match="n_channels"):
+            cls(n_channels=2, **kwargs).fit_transform(arrays)
+        with pytest.raises(ValueError, match="n_channels"):
+            inferred.transform([np.arange(10.0)])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        spec_alias = lazy.time.Spectrum(n_octaves=4).fit(arrays)
+    np.testing.assert_allclose(
+        spec_alias.transform(arrays),
+        lazy.time.PowerSpectrum(n_octaves=4).fit_transform(arrays),
+    )
+
+    all_missing = lazy.time.Statistics().fit([None, np.full((4, 3), np.nan)])
+    assert all_missing.n_channels_ == 1
+
+
+def test_a_failed_time_encoder_fit_does_not_set_n_channels():
+    for bad in (0, -1, True, "2"):
+        encoder = lazy.time.Statistics(n_channels=bad)
+        with pytest.raises(ValueError, match="n_channels"):
+            encoder.fit([np.ones((4, 2))])
+        assert not hasattr(encoder, "n_channels_")
+
+    fitted = lazy.time.Statistics().fit([np.ones((4, 2))])
+    fitted.set_params(batch_size=0)
+    with pytest.raises(ValueError, match="batch_size"):
+        fitted.fit([np.ones((4, 3))])
+    assert fitted.n_channels_ == 2
+
+
+def test_fitting_a_transposed_multi_channel_series_warns():
+    transposed = [np.ones((3, 100))]
+    with pytest.warns(lazy.LazyWarning, match=r"\(length, n_channels\)"):
+        lazy.time.Statistics().fit(transposed)
+    with pytest.warns(lazy.LazyWarning, match=r"\(length, n_channels\)"):
+        lazy.time.PowerSpectrum(n_channels=100).fit(transposed)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", lazy.LazyWarning)
+        lazy.time.Statistics().fit([np.ones((100, 3))])
+        lazy.time.Statistics().fit([np.ones(3)])
+
+
+def test_one_dimensional_time_series_keeps_names_shapes_and_cache_identity():
+    assert lazy.time.Statistics()._width() == len(lazy.time.STATISTICS)
+    assert lazy.time.PowerSpectrum(n_octaves=4)._width() == 7
+    with pytest.raises(ValueError, match="n_channels"):
+        lazy.time.Statistics(n_channels=0)._width()
+
+    series = [np.linspace(0.0, 2.0, 16), np.array([1.0, 3.0, 2.0, 4.0])]
+    single_col = [arr[:, None] for arr in series]
+    for encoder in (
+        lazy.time.Statistics(),
+        lazy.time.PowerSpectrum(n_octaves=4),
+    ):
+        fitted = sklearn_base.clone(encoder).fit(series)
+        assert fitted.n_channels_ == 1
+        fixed = [np.ones((6,)), np.arange(6.0)]
+        assert fitted._stacked(fixed).shape == (2, 6)
+        assert '"n_channels"' not in fitted._cache_identity()
+        cols_first = list(fitted.get_feature_names_out())
+        assert all("channel0" not in name for name in cols_first)
+        np.testing.assert_array_equal(
+            fitted.transform(single_col), fitted.transform(series)
+        )
+        restored = pickle.loads(pickle.dumps(fitted))
+        saved_state = vars(restored).copy()
+        saved_state.pop("n_channels", None)
+        saved_state.pop("n_channels_", None)
+        legacy = type(fitted).__new__(type(fitted))
+        legacy.__setstate__(saved_state)
+        np.testing.assert_array_equal(
+            legacy.transform(series), fitted.transform(series)
+        )
+
+
+def test_an_unobserved_channel_sets_only_its_own_columns_to_nan_and_warns(
+    tmp_path,
+):
+    ch0 = np.array([1.0, 2.5, 4.0, 3.0, 5.5])
+    ch2 = np.array([-1.0, 0.0, 2.0, 1.0, 3.0])
+    good = np.column_stack([ch0, ch2, ch0 + ch2])
+    one_dead = np.column_stack([ch0, np.full(5, np.nan), ch2])
+    two_dead = pd.DataFrame(
+        {"a": np.full(4, np.nan), "b": np.full(4, np.nan), "c": ch2[:4]}
+    )
+    all_nan_df = pd.DataFrame(np.full((4, 3), np.nan))
+
+    for encoder in (
+        lazy.time.Statistics(cache=tmp_path),
+        lazy.time.PowerSpectrum(n_octaves=3, cache=tmp_path),
+    ):
+        fitted = encoder.fit([good, all_nan_df])
+        per_channel = fitted._n_features_out // 3
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", lazy.LazyWarning)
+            clean_rows = fitted.transform([good, all_nan_df])
+        assert np.isfinite(clean_rows[0]).all()
+        assert np.isnan(clean_rows[1]).all()
+
+        with pytest.warns(lazy.LazyWarning, match="unobserved channel"):
+            rows = fitted.transform([good, one_dead, two_dead, all_nan_df])
+        np.testing.assert_array_equal(rows[0], clean_rows[0])
+        assert np.isnan(rows[3]).all()
+
+        single = sklearn_base.clone(encoder).fit([ch0])
+        np.testing.assert_allclose(
+            rows[1, :per_channel], single.transform([ch0])[0], rtol=1e-12
+        )
+        assert np.isnan(rows[1, per_channel : 2 * per_channel]).all()
+        np.testing.assert_allclose(
+            rows[1, 2 * per_channel :], single.transform([ch2])[0], rtol=1e-12
+        )
+
+        assert np.isnan(rows[2, : 2 * per_channel]).all()
+        np.testing.assert_allclose(
+            rows[2, 2 * per_channel :],
+            single.transform([ch2[:4]])[0],
+            rtol=1e-12,
+        )
+
+
+def test_multi_channel_forward_and_gradients_isolate_each_channel():
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(29)
+    items = list(rng.normal(size=(3, 12, 2)))
+    for encoder in (
+        lazy.time.Statistics(),
+        lazy.time.PowerSpectrum(n_octaves=4),
+    ):
+        fitted = encoder.fit(items)
+        stacked = fitted._stacked(items)
+        assert stacked.shape == (3, 12, 2)
+        tensor = torch.tensor(stacked, requires_grad=True)
+        out = fitted.forward(tensor)
+        expected = fitted.transform(items)
+        np.testing.assert_allclose(
+            out.detach().numpy(), expected, rtol=1e-12, atol=1e-12
+        )
+        per_ch = len(expected[0]) // 2
+        out[:, :per_ch].sum().backward(retain_graph=True)
+        grad_ch0 = tensor.grad.detach().clone()
+        assert grad_ch0[:, :, 0].abs().sum() > 0
+        assert (grad_ch0[:, :, 1] == 0).all()
+        tensor.grad.zero_()
+        out[:, per_ch:].sum().backward()
+        assert tensor.grad[:, :, 1].abs().sum() > 0
+        assert (tensor.grad[:, :, 0] == 0).all()
+
+        with pytest.raises(_steps.BarrierError, match="2 channels"):
+            fitted.forward(torch.ones((2, 12), requires_grad=True))
+        bad_np = np.ones((2, 12, 2))
+        bad_np[0, 1, 0] = np.nan
+        with pytest.raises(_steps.BarrierError, match="all finite"):
+            fitted.forward(torch.tensor(bad_np, requires_grad=True))
+
+
+def test_a_tabularizer_propagates_multi_channel_time_statistics_and_gradients(
+    monkeypatch,
+):
+    pytest.importorskip("torch")
+    import fakes  # noqa: PLC0415
+
+    from lazy import interp  # noqa: PLC0415
+
+    cls = fakes.install("tabpfn", monkeypatch)
+    rng = np.random.default_rng(41)
+    curves = [rng.normal(size=(10, 2)) for _ in range(28)]
+    frame = pd.DataFrame({"curve": curves, "x": rng.normal(size=28)})
+    y = (
+        np.array([c[:, 0].mean() - 2.0 * c[:, 1].mean() for c in curves])
+        + 0.2 * frame["x"].to_numpy()
+    )
+    tab = lazy.Tabularizer(
+        {"curve": lazy.time.PowerSpectrum(n_octaves=3)},
+        statistics="all",
+        n_columns=None,
+    )
+    pipe = lazy.make_pipeline(
+        tab,
+        cls(
+            n_estimators=2,
+            device="cpu",
+            progress=False,
+            transforms=("none",),
+            outlier_threshold=None,
+            version="v3",
+        ),
+    ).fit(frame.iloc[:20], y[:20])
+    assert pipe[0].statistics_["curve"].n_channels == 2
+    exp = interp.explain(
+        pipe,
+        frame.iloc[20:],
+        y[20:],
+        frame.iloc[:20],
+        y[:20],
+        method="gradient",
+    )
+    assert exp.item_values["curve"].shape == (1, 8, 10, 2)
+    assert np.isfinite(exp.item_values["curve"]).all()
+    assert np.abs(exp.item_values["curve"]).sum() > 0

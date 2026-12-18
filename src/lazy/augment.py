@@ -89,6 +89,14 @@ and flips of a square (the dihedral group D4), the rotations
 counterclockwise, by Pillow's names."""
 
 
+def _refuse_multichannel_time(name: str) -> None:
+    """Refuses 2-D multi-channel time items until P10-02 (#515)."""
+    raise ValueError(
+        f"augment.{name} does not yet support 2-D multi-channel time"
+        " series (planned in P10-02, #515)"
+    )
+
+
 def _fraction(name: str, value: object, closed: bool = False) -> None:
     """Checks a share in (0, 1), or in (0, 1] if ``closed``."""
     validation.check_scalar(
@@ -177,6 +185,10 @@ class _Augmentation(
 
     def _learn(self, X: Any) -> None:  # noqa: GS030 - scikit-learn's X.
         """Draws what depends on the table of ``fit``; nothing by default."""
+
+    def _for_modality(self, modality: str) -> None:
+        """Records the column's modality when placed before an encoder."""
+        del modality
 
     def transform(self, X: Any) -> Any:  # noqa: GS030 - scikit-learn's X.
         """The augmented table, or the augmented items.
@@ -380,7 +392,8 @@ class Dihedral(_Augmentation):
     An image is an array of shape (height, width) or (height, width,
     channels). ``view`` names the view, or ``None`` draws one of the eight
     of :data:`VIEWS` from ``random_state``. An ensemble of eight pipelines
-    with seeds of their own samples the views.
+    with seeds of their own samples the views. Applies to image arrays only
+    and refuses time columns.
 
     Attributes:
         view: One of :data:`VIEWS`, or ``None`` to draw one.
@@ -389,12 +402,30 @@ class Dihedral(_Augmentation):
 
     gradient_kind = "index_map"
     _keeps_type = True
+    _modality: str | None = None
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self, view: str | None = None, *, random_state: int = 0
     ) -> None:
         self.view = view
         self.random_state = random_state
+
+    def _for_modality(self, modality: str) -> None:
+        """Refuses time columns; Dihedral transforms images only."""
+        self._modality = modality
+        if modality == "time":
+            raise ValueError(
+                "augment.Dihedral applies to images, not time columns"
+            )
+
+    def _read(self, item: Any) -> npt.NDArray[Any]:
+        """Refuses DataFrame items before converting arrays."""
+        if isinstance(item, pd.DataFrame):
+            raise ValueError(
+                "augment.Dihedral applies to image arrays, not DataFrame "
+                "time items"
+            )
+        return super()._read(item)
 
     def _check(self) -> None:
         _seed(self.random_state)
@@ -411,6 +442,10 @@ class Dihedral(_Augmentation):
         return VIEWS[int(rng.integers(len(VIEWS)))]
 
     def _batch(self, values: Any) -> Any:
+        if self._modality == "time":
+            raise ValueError(
+                "augment.Dihedral applies to images, not time columns"
+            )
         xp = array_api_compat.array_namespace(values)
         swap, flipped = _VIEWS[self._view()]
         if swap:
@@ -428,9 +463,10 @@ def _window(size: int, fraction: float, offset: float) -> slice:
 class Crop(_Augmentation):
     """A window of every item, at the same relative place in all of them.
 
-    An image keeps ``fraction`` of its rows and of its columns, and a time
-    series ``fraction`` of its values. The place of the window is drawn
-    from ``random_state``.
+    An image keeps ``fraction`` of its rows and of its columns, and a 1-D
+    time series ``fraction`` of its values. 2-D multi-channel time series
+    are not yet supported (planned in P10-02, ``#515``). The place of the
+    window is drawn from ``random_state``.
 
     Attributes:
         fraction: The share of each axis that the window keeps, in (0, 1].
@@ -439,6 +475,7 @@ class Crop(_Augmentation):
 
     gradient_kind = "index_map"
     _keeps_type = True
+    _modality: str | None = None
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self, fraction: float = 0.8, *, random_state: int = 0
@@ -446,11 +483,23 @@ class Crop(_Augmentation):
         self.fraction = fraction
         self.random_state = random_state
 
+    def _for_modality(self, modality: str) -> None:
+        """Records the column's modality for shape checks."""
+        self._modality = modality
+
+    def _read(self, item: Any) -> npt.NDArray[Any]:
+        """Refuses DataFrame time items before converting arrays."""
+        if isinstance(item, pd.DataFrame):
+            _refuse_multichannel_time(type(self).__name__)
+        return super()._read(item)
+
     def _check(self) -> None:
         _fraction("fraction", self.fraction, closed=True)
         _seed(self.random_state)
 
     def _batch(self, values: Any) -> Any:
+        if self._modality == "time" and values.ndim >= 3:
+            _refuse_multichannel_time(type(self).__name__)
         offsets = np.random.default_rng(self.random_state).random(2)
         # An image has two axes to crop, a series one.
         n_axes = min(2, values.ndim - 1)
@@ -464,10 +513,11 @@ class Crop(_Augmentation):
 class Mask(_Augmentation):
     """Patches of every item set to zero, the same for items of one shape.
 
-    An image is cut into squares of ``patch`` pixels, and a time series
+    An image is cut into squares of ``patch`` pixels, and a 1-D time series
     into runs of ``patch`` values; ``fraction`` of them, drawn from
     ``random_state`` and the item's shape, are set to zero. A masked value
-    gets no gradient.
+    gets no gradient. 2-D multi-channel time series are not yet supported
+    (planned in P10-02, ``#515``).
 
     Attributes:
         fraction: The share of the patches that are masked, in (0, 1).
@@ -477,6 +527,7 @@ class Mask(_Augmentation):
 
     gradient_kind = "mask"
     _keeps_type = True
+    _modality: str | None = None
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self, fraction: float = 0.2, *, patch: int = 4, random_state: int = 0
@@ -484,6 +535,16 @@ class Mask(_Augmentation):
         self.fraction = fraction
         self.patch = patch
         self.random_state = random_state
+
+    def _for_modality(self, modality: str) -> None:
+        """Records the column's modality for shape checks."""
+        self._modality = modality
+
+    def _read(self, item: Any) -> npt.NDArray[Any]:
+        """Refuses DataFrame time items before converting arrays."""
+        if isinstance(item, pd.DataFrame):
+            _refuse_multichannel_time(type(self).__name__)
+        return super()._read(item)
 
     def _check(self) -> None:
         _fraction("fraction", self.fraction)
@@ -504,6 +565,8 @@ class Mask(_Augmentation):
         return kept.reshape(*kept.shape, *[1] * (len(shape) - n_axes))
 
     def _batch(self, values: Any) -> Any:
+        if self._modality == "time" and values.ndim >= 3:
+            _refuse_multichannel_time(type(self).__name__)
         xp = array_api_compat.array_namespace(values)
         kept = xp.asarray(
             self._kept(tuple(values.shape[1:])),

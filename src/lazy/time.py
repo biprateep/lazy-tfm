@@ -23,6 +23,7 @@ Typical usage example:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import contextlib
 import dataclasses
 import os
@@ -31,6 +32,8 @@ from typing import Any, ClassVar
 
 import numpy as np
 import numpy.typing as npt
+import pandas as pd
+from sklearn.utils import validation
 
 from lazy import _arrays
 from lazy import _steps
@@ -38,6 +41,7 @@ from lazy import _typing
 from lazy import _warnings
 from lazy.encoders import _base
 from lazy.encoders import _pretrained
+from lazy.models import _ensemble
 
 __all__ = [
     "STATISTICS",
@@ -68,85 +72,329 @@ _QUARTILES = (0.0, 0.25, 0.5, 0.75, 1.0)
 
 
 class _SeriesEncoder(_base.BaseEncoder):
-    """What the encoders of series share: their forward's input.
+    """What the encoders of series share: channels, cache key and forward.
 
     Their embeddings are differentiable in the values of a series.
     """
 
     modality = "time"
     gradient_kind = "differentiable"
+    _KEYED_UNLESS: ClassVar[dict[str, Any]] = {"n_channels": None}
 
-    def _array(self, item: Any) -> _typing.FloatArray | None:
-        """One series as an array, shape (length,); ``None`` with a gap.
+    # Set by each subclass's __init__; declared for the type checker only.
+    n_channels: int | None
 
-        ``transform`` drops or masks the values that are not finite, so a
-        series with one has no array whose elements line up with its values.
-        """
-        series = np.asarray(item, dtype=float)
-        if series.ndim != 1 or not series.size or not np.isfinite(series).all():
-            return None
-        return series
-
-    def _stack(self, items: Any) -> Any:
-        """Stacked series, as a forward takes them.
+    def fit(self, X: Any, y: Any = None) -> _SeriesEncoder:  # noqa: GS030 - scikit-learn's X, y.
+        """Checks the parameters; sets ``n_channels_`` if not given.
 
         Args:
-            items: A float torch tensor of shape (n, length).
+            X: One column of time series: 1-D items of shape (length,) or
+                2-D items of shape (length, n_channels), including
+                DataFrames with times as rows and channels as columns.
+                With ``n_channels=None``, the first item that is not
+                missing sets ``n_channels_`` (1 for 1-D, or when every
+                item is missing).
+            y: Ignored; scikit-learn passes it.
 
         Returns:
-            ``items`` itself.
+            The encoder itself.
 
         Raises:
-            lazy._steps.BarrierError: If the tensor is not of that shape,
-                or, unless the encoder pads its items, a value is not
-                finite: ``transform`` drops such a value, which no function
-                of the tensor's elements does.
+            TypeError: If ``X`` is not a column of items.
+            ValueError: If a parameter is not valid or ``X`` has more than
+                one column.
         """
-        if items.ndim != 2 or not (
-            self.pads_items or bool(items.isfinite().all())
+        items = _base._as_items(X)  # noqa: SLF001 - the encoders' reading.
+        channels = self.n_channels
+        if channels is not None:
+            channels = _base.positive_integer("n_channels", channels)
+        first = next(
+            (item for item in items if not _is_missing_series(item)),
+            None,
+        )
+        if channels is None:
+            channels = 1 if first is None else _inferred_channels(first)
+        had_previous = "n_channels_" in self.__dict__
+        previous = self.__dict__.get("n_channels_")
+        self.n_channels_ = channels
+        try:
+            super().fit(X, y)
+        except BaseException:
+            if had_previous:
+                self.__dict__["n_channels_"] = previous
+            else:
+                self.__dict__.pop("n_channels_", None)
+            raise
+        if first is not None:
+            raw = _raw_series(first)
+            if raw is not None and raw.ndim == 2 and channels > raw.shape[0]:
+                _warnings.warn(
+                    f"{type(self).__name__} reads time series with shape"
+                    f" (length, n_channels) and read {channels} channels of"
+                    f" length {raw.shape[0]}; transpose each item to"
+                    f" ({channels}, {raw.shape[0]}) if it has"
+                    f" {raw.shape[0]} channels of length {channels}.",
+                    _warnings.LazyWarning,
+                )
+        return self
+
+    def _count(self) -> int | None:
+        """``n_channels``, or ``n_channels_`` once fitted."""
+        if self.n_channels is not None:
+            return self.n_channels
+        if hasattr(self, "n_channels_"):
+            return self.n_channels_
+        return 1 if hasattr(self, "_n_features_out") else None
+
+    def _width_channels(self) -> int:
+        """Validated channel count for width/names; defaults to 1 before fit."""
+        count = self._count()
+        if count is None:
+            return 1
+        return _base.positive_integer("n_channels", count)
+
+    def _channel_names(self, names: Sequence[str]) -> list[str]:
+        """Per-channel column names, prefixed ``channel{j}_`` when > 1."""
+        channels = self._width_channels()
+        if channels == 1:
+            return list(names)
+        prefixed: list[str] = []
+        for ch in range(channels):
+            for name in names:
+                prefixed.append(f"channel{ch}_{name}")
+        return prefixed
+
+    def _as_block_beside(
+        self, encoder: _base.BaseEncoder, items: Any
+    ) -> _base.BaseEncoder:
+        """The encoder of a column's block, with the column's channels."""
+        channels = getattr(encoder, "n_channels", None)
+        if isinstance(channels, int) and not isinstance(channels, bool):
+            return self.set_params(n_channels=int(channels))
+        first = next(
+            (item for item in items if not _is_missing_series(item)), None
+        )
+        if first is not None:
+            return self.set_params(n_channels=_inferred_channels(first))
+        return self
+
+    def _item_bytes(self, item: Any) -> bytes:
+        """Key DataFrame cells by their float values like numeric arrays."""
+        if isinstance(item, pd.DataFrame):
+            return super()._item_bytes(
+                item.to_numpy(dtype=float, na_value=np.nan)
+            )
+        return super()._item_bytes(item)
+
+    def _encode_1d(
+        self, series: list[_typing.FloatArray]
+    ) -> _typing.FloatArray:
+        """Encodes one batch of 1-D channel arrays."""
+        raise NotImplementedError
+
+    # Keeps direct _encode_1d calls outside caller autocast.
+    @_ensemble.own_precision()
+    def transform(self, X: Any) -> _typing.FloatArray:  # noqa: GS030 - scikit-learn's X, y.
+        """The embedding of each series; a row of ``NaN`` if missing.
+
+        When a multi-channel series has observed values in at least one
+        channel and no finite values in another, ``transform`` emits one
+        warning per call and sets only the unobserved channels' columns
+        to ``NaN``.
+
+        Args:
+            X: One column of time series; see the class docstring.
+
+        Returns:
+            The embeddings, shape (n, n_features_out).
+        """
+        validation.check_is_fitted(self, "_n_features_out")
+        expected = self._count()
+        if expected is None or expected == 1:
+            items = _base._as_items(X)  # noqa: SLF001 - the encoders' reading.
+            if (
+                type(items) is np.ndarray
+                and items.dtype.kind in "biuf"
+                or not any(isinstance(item, pd.DataFrame) for item in items)
+            ):
+                return super().transform(items)
+            cleaned = [
+                None
+                if (isinstance(item, pd.DataFrame) and _is_missing_series(item))
+                else item
+                for item in items
+            ]
+            return super().transform(cleaned)
+
+        raw = list(_base._as_items(X))  # noqa: SLF001 - the encoders' reading.
+        full_or_missing: list[Any] = []
+        partial: list[
+            tuple[int, _typing.FloatArray, npt.NDArray[np.bool_]]
+        ] = []
+        for index, item in enumerate(raw):
+            if _is_missing_series(item):
+                full_or_missing.append(None)
+                continue
+            arr = _as_2d_channels(item, expected)
+            observed = np.isfinite(arr).any(axis=0)
+            if observed.all():
+                full_or_missing.append(item)
+            elif not observed.any():
+                full_or_missing.append(None)
+            else:
+                full_or_missing.append(None)
+                partial.append((index, arr, observed))
+        if not partial:
+            return super().transform(full_or_missing)
+
+        # Pre-masking non-missing items passed through to _warn_of_cuts.
+        self._cut_items: list[Any] | None = [
+            item for item in raw if not _is_missing_series(item)
+        ]
+        try:
+            embeddings = super().transform(full_or_missing)
+        finally:
+            self.__dict__.pop("_cut_items", None)
+        _warnings.warn(
+            f"{type(self).__name__} sets unobserved channel columns to NaN for"
+            f" {len(partial)} of {len(raw)} series that have a channel with"
+            " no finite value.",
+            _warnings.LazyWarning,
+        )
+        per_channel = self._n_features_out // expected
+        locations: list[tuple[int, int]] = []
+        channel_series: list[_typing.FloatArray] = []
+        for index, arr, observed in partial:
+            for ch in range(expected):
+                if observed[ch]:
+                    locations.append((index, ch))
+                    channel_series.append(arr[:, ch])
+        encoded = self._encode_1d(channel_series)
+        for (index, ch), row in zip(locations, encoded, strict=True):
+            start = ch * per_channel
+            embeddings[index, start : start + per_channel] = row
+        return embeddings
+
+    def _array(self, item: Any) -> _typing.FloatArray | None:
+        """One series as an array, shape (length,) or (length, n_channels).
+
+        ``transform`` drops or masks non-finite values; unless the encoder
+        pads its items, a series with any non-finite value returns
+        ``None``.
+        """
+        raw = _raw_series(item)
+        if raw is None or not raw.size or not np.isfinite(raw).all():
+            return None
+        channels = self._count()
+        if raw.ndim == 1:
+            return raw if channels in (None, 1) else None
+        if (
+            raw.ndim == 2
+            and raw.shape[1] >= 1
+            and channels in (None, raw.shape[1])
         ):
+            return raw
+        return None
+
+    def _stack(self, items: Any) -> Any:
+        """Stacked series, normalised to shape (n, length, n_channels).
+
+        Args:
+            items: A float torch tensor of shape (n, length) or (n, length,
+                n_channels).
+
+        Returns:
+            Float tensor of shape (n, length, n_channels).
+
+        Raises:
+            lazy._steps.BarrierError: If shape or channel count disagrees
+                or, unless padded, any value is not finite.
+        """
+        if not (self.pads_items or bool(items.isfinite().all())):
             raise _steps.BarrierError(
                 f"{type(self).__name__} has a forward only for series of"
                 " one length whose values are all finite"
+            )
+        if items.ndim == 2:
+            items = items[:, :, None]
+        channels = self._count()
+        expected = channels if channels is not None else items.shape[2]
+        if (
+            items.ndim != 3
+            or items.shape[1] == 0
+            or items.shape[2] == 0
+            or items.shape[2] != expected
+        ):
+            count_note = (
+                f" with {channels} channels" if channels is not None else ""
+            )
+            raise _steps.BarrierError(
+                f"{type(self).__name__} has a forward only for series of"
+                f" one length{count_note} whose values are all finite"
             )
         return items
 
 
 class Statistics(_SeriesEncoder):
-    """Summary statistics of each time series, over its finite values.
+    """Summary statistics of each channel of each time series.
 
-    The columns are those of :data:`STATISTICS`: location, spread, shape,
-    trend, lag-1 autocorrelation, roughness and length.
-    :doc:`/guide/encoders` defines each. A statistic that a series does
-    not define (the skewness of a constant series, the slope of one value)
-    is 0.
+    For each channel, the columns are those of :data:`STATISTICS`:
+    location, spread, shape, trend, lag-1 autocorrelation, roughness and
+    length. :doc:`/guide/encoders` defines each. A statistic that a series
+    does not define (the skewness of a constant series, the slope of one
+    value) is 0. With one channel, column names carry no channel prefix;
+    with more than one, each channel's columns are prefixed
+    ``channel0_``, ``channel1_``, and so on.
 
     Attributes:
+        n_channels: The number of channels per series; ``None`` (the
+            default) takes the number of the first non-missing item in
+            ``fit`` (1 for 1-D or when all fit items are missing).
         batch_size: The most series encoded in one batch.
         cache: Whether, or where, to file the embeddings on disk; see
             :class:`~lazy.encoders.BaseEncoder`.
+        n_channels_: The number of channels read: ``n_channels``, or the
+            first series'.
     """
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
         *,
+        n_channels: int | None = None,
         batch_size: int = 64,
         cache: bool | str | os.PathLike[str] = False,
     ) -> None:
+        self.n_channels = n_channels
         self.batch_size = batch_size
         self.cache = cache
 
     def _width(self) -> int:
-        """The number of statistics."""
-        return len(STATISTICS)
+        """The number of statistics per channel times channels."""
+        return len(STATISTICS) * self._width_channels()
 
-    def _names(self) -> tuple[str, ...]:
-        """The names of the statistics."""
-        return STATISTICS
+    def _names(self) -> list[str]:
+        """The names of the statistics, per channel."""
+        return self._channel_names(STATISTICS)
+
+    def _encode_1d(
+        self, series: list[_typing.FloatArray]
+    ) -> _typing.FloatArray:
+        """The statistics of each 1-D channel array."""
+        return np.array([_statistics(_values_1d(col)) for col in series])
 
     def _encode(self, items: list[Any]) -> _typing.FloatArray:
-        """The statistics of each series, shape (len(items), 13)."""
-        return np.array([_statistics(_values(item)) for item in items])
+        """The statistics of each series across channels."""
+        expected = self._count()
+        if expected == 1:
+            return np.array([_statistics(_values_1d(item)) for item in items])
+        rows: list[list[float]] = []
+        for item in items:
+            arr = _as_2d_channels(item, expected)
+            row: list[float] = []
+            for ch in range(arr.shape[1]):
+                row.extend(_statistics(_values_1d(arr[:, ch])))
+            rows.append(row)
+        return np.array(rows)
 
     def forward(self, items: Any) -> Any:
         """The statistics of stacked series, on torch's autograd graph.
@@ -156,48 +404,57 @@ class Statistics(_SeriesEncoder):
 
         Args:
             items: Series of one length, a float torch tensor of shape (n,
-                length).
+                length) or (n, length, n_channels).
 
         Returns:
-            What ``transform`` gives, shape (n, 13).
+            What ``transform`` gives, shape (n, 13 * n_channels).
         """
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-        n = self._stack(items).shape[1]
-        mean = items.mean(dim=1, keepdim=True)
-        constant = (items.min(dim=1).values == items.max(dim=1).values)[:, None]
-        centred = items - mean
-        variance = centred.square().mean(dim=1, keepdim=True)
-        std = torch.where(constant, 1.0, variance).sqrt()
-        scaled = centred / std
-        time = (
-            torch.arange(n, dtype=items.dtype, device=items.device)
-            - (n - 1) / 2
-        )
-        shape = torch.stack(
-            [
-                std[:, 0],
-                scaled.pow(3).mean(dim=1),
-                scaled.pow(4).mean(dim=1) - 3,
-                # 0.5 is its least value above zero, at two values.
-                centred @ time / (time @ time).clamp(min=0.5),
-                (scaled[:, :-1] * scaled[:, 1:]).sum(dim=1) / n,
-                items.diff(dim=1).abs().sum(dim=1) / max(n - 1, 1),
-            ],
-            dim=1,
-        )
-        shape = torch.where(constant, 0.0, shape)
-        quartiles = torch.quantile(items, items.new_tensor(_QUARTILES), dim=1).T
-        return torch.cat(
-            [
-                mean,
-                shape[:, :1],
-                quartiles,
-                shape[:, 1:],
-                torch.full_like(mean, n),
-            ],
-            dim=1,
-        )
+        stacked = self._stack(items)
+        parts = [
+            _forward_statistics(stacked[:, :, ch])
+            for ch in range(stacked.shape[2])
+        ]
+        return torch.cat(parts, dim=1)
+
+
+def _forward_statistics(items: Any) -> Any:
+    """Computes autograd statistics on one (n, length) channel tensor."""
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    n = items.shape[1]
+    mean = items.mean(dim=1, keepdim=True)
+    constant = (items.min(dim=1).values == items.max(dim=1).values)[:, None]
+    centred = items - mean
+    variance = centred.square().mean(dim=1, keepdim=True)
+    std = torch.where(constant, 1.0, variance).sqrt()
+    scaled = centred / std
+    time = torch.arange(n, dtype=items.dtype, device=items.device) - (n - 1) / 2
+    shape = torch.stack(
+        [
+            std[:, 0],
+            scaled.pow(3).mean(dim=1),
+            scaled.pow(4).mean(dim=1) - 3,
+            # 0.5 is its least value above zero, at two values.
+            centred @ time / (time @ time).clamp(min=0.5),
+            (scaled[:, :-1] * scaled[:, 1:]).sum(dim=1) / n,
+            items.diff(dim=1).abs().sum(dim=1) / max(n - 1, 1),
+        ],
+        dim=1,
+    )
+    shape = torch.where(constant, 0.0, shape)
+    quartiles = torch.quantile(items, items.new_tensor(_QUARTILES), dim=1).T
+    return torch.cat(
+        [
+            mean,
+            shape[:, :1],
+            quartiles,
+            shape[:, 1:],
+            torch.full_like(mean, n),
+        ],
+        dim=1,
+    )
 
 
 def _statistics(series: _typing.FloatArray) -> list[float]:
@@ -247,40 +504,49 @@ class PowerSpectrum(_SeriesEncoder):
 
     Attributes:
         n_octaves: The number of octaves.
+        n_channels: The number of channels per series; ``None`` takes the
+            first non-missing fit item's channels (1 for 1-D or all missing).
         batch_size: The most series encoded in one batch.
         cache: Whether, or where, to file the embeddings on disk; see
             :class:`~lazy.encoders.BaseEncoder`.
+        n_channels_: The number of channels read: ``n_channels``, or the
+            first series'.
     """
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
         *,
         n_octaves: int = 8,
+        n_channels: int | None = None,
         batch_size: int = 64,
         cache: bool | str | os.PathLike[str] = False,
     ) -> None:
         self.n_octaves = n_octaves
+        self.n_channels = n_channels
         self.batch_size = batch_size
         self.cache = cache
 
     def _width(self) -> int:
-        """One column per octave, the peak frequency, the mean and scale."""
-        return _base.positive_integer("n_octaves", self.n_octaves) + 3
+        """Columns per channel times channels."""
+        per_channel = _base.positive_integer("n_octaves", self.n_octaves) + 3
+        return per_channel * self._width_channels()
 
     def _names(self) -> list[str]:
-        """``octave0`` (the highest frequencies) onwards, then the rest."""
+        """``octave0`` (the highest frequencies) onwards, per channel."""
         octaves = (f"octave{j}" for j in range(self.n_octaves))
-        return [*octaves, "peak", "mean", "scale"]
+        return self._channel_names([*octaves, "peak", "mean", "scale"])
 
-    def _encode(self, items: list[Any]) -> _typing.FloatArray:
-        """The shares, the peak, the mean and the scale of each series.
+    def _encode_1d(
+        self, series: list[_typing.FloatArray]
+    ) -> _typing.FloatArray:
+        """Power-spectrum columns of each 1-D channel array."""
+        return self._encode_channel(series)
 
-        Returns:
-            The columns, shape (len(items), n_octaves + 3).
-        """
+    def _encode_channel(self, items: Sequence[Any]) -> _typing.FloatArray:
+        """Power-spectrum columns for a batch of 1-D channel series."""
         rows = np.zeros((len(items), self.n_octaves + 3))
         for row, item in zip(rows, items, strict=True):
-            series = _values(item)
+            series = _values_1d(item)
             row[-2] = series.mean()
             if _is_constant(series):
                 continue
@@ -299,23 +565,28 @@ class PowerSpectrum(_SeriesEncoder):
             row[-3] = frequency[np.argmax(power)]
         return rows
 
-    def forward(self, items: Any) -> Any:
-        """The spectrum of stacked series, on torch's autograd graph.
+    def _encode(self, items: list[Any]) -> _typing.FloatArray:
+        """The shares, peak, mean and scale across each series' channels."""
+        expected = self._count()
+        if expected == 1:
+            return self._encode_channel([_as_1d(item) for item in items])
+        arrays = [_as_2d_channels(item, expected) for item in items]
+        channels = arrays[0].shape[1]
+        return np.hstack(
+            [
+                self._encode_channel([arr[:, ch] for arr in arrays])
+                for ch in range(channels)
+            ]
+        )
 
-        The peak frequency is a choice among frequencies, so it has no
-        gradient: it is that of ``transform``, computed off the graph.
-
-        Args:
-            items: Series of one length, a float torch tensor of shape (n,
-                length).
-
-        Returns:
-            What ``transform`` gives, shape (n, n_octaves + 3).
-        """
+    def _forward_channel(self, items: Any) -> Any:
+        """Power spectrum on one stacked channel tensor of shape (n, length)."""
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-        n = self._stack(items).shape[1]
-        encoded = items.new_tensor(self._encode(list(_arrays.detached(items))))
+        n = items.shape[1]
+        encoded = items.new_tensor(
+            self._encode_channel(list(_arrays.detached(items)))
+        )
         mean = items.mean(dim=1, keepdim=True)
         if n < 2:
             # One value has no spectrum and no spread: only its mean.
@@ -339,6 +610,28 @@ class PowerSpectrum(_SeriesEncoder):
         scale = _arrays.deviation(torch.where(constant, 0.0, variance), 0.0)
         return torch.cat([shares, encoded[:, -3:-2], mean, scale], dim=1)
 
+    def forward(self, items: Any) -> Any:
+        """The spectrum of stacked series, on torch's autograd graph.
+
+        The peak frequency is a choice among frequencies, so it has no
+        gradient: it is that of ``transform``, computed off the graph.
+
+        Args:
+            items: Series of one length, a float torch tensor of shape (n,
+                length) or (n, length, n_channels).
+
+        Returns:
+            What ``transform`` gives, shape (n, (n_octaves + 3) * n_channels).
+        """
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        stacked = self._stack(items)
+        parts = [
+            self._forward_channel(stacked[:, :, ch])
+            for ch in range(stacked.shape[2])
+        ]
+        return torch.cat(parts, dim=1)
+
 
 class Spectrum(PowerSpectrum):
     """Deprecated alias for :class:`PowerSpectrum`.
@@ -351,6 +644,7 @@ class Spectrum(PowerSpectrum):
         self,
         *,
         n_octaves: int = 8,
+        n_channels: int | None = None,
         batch_size: int = 64,
         cache: bool | str | os.PathLike[str] = False,
     ) -> None:
@@ -360,7 +654,10 @@ class Spectrum(PowerSpectrum):
             FutureWarning,
         )
         super().__init__(
-            n_octaves=n_octaves, batch_size=batch_size, cache=cache
+            n_octaves=n_octaves,
+            n_channels=n_channels,
+            batch_size=batch_size,
+            cache=cache,
         )
 
 
@@ -859,10 +1156,15 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
             ``n_groups`` channel groups.
         n_bins: Number of sequence regions pooled under ``pooling="spatial"``.
         n_groups: Target number of channel groups under ``pooling="spatial"``.
+        n_channels: The number of channels per series; ``None`` (the
+            default) takes the first non-missing fit item's channels (1 for
+            1-D or when all fit items are missing).
         device: ``"auto"``, or a torch device such as ``"cpu"``.
         batch_size: The most series in one forward pass.
         cache: Whether, or where, to file the embeddings on disk; see
             :class:`~lazy.encoders.BaseEncoder`.
+        n_channels_: The number of channels read: ``n_channels``, or the
+            first series'.
     """
 
     modality = "time"
@@ -873,6 +1175,7 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
         " no gradient"
     )
     _KEYED_UNLESS: ClassVar[dict[str, Any]] = {
+        "n_channels": None,
         "pooling": "mean",
         "n_bins": 16,
         "n_groups": 64,
@@ -908,6 +1211,7 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
         pooling: str = "mean",
         n_bins: int = 16,
         n_groups: int = 64,
+        n_channels: int | None = None,
         device: str = "auto",
         batch_size: int = 64,
         cache: bool | str | os.PathLike[str] = True,
@@ -916,22 +1220,37 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
         self.pooling = pooling
         self.n_bins = n_bins
         self.n_groups = n_groups
+        self.n_channels = n_channels
         self.device = device
         self.batch_size = batch_size
         self.cache = cache
 
+    def _width(self) -> int:
+        """Embedding width per channel times the number of channels."""
+        return super()._width() * self._width_channels()
+
+    def _names(self) -> list[str]:
+        """Feature names per channel."""
+        return self._channel_names(super()._names())
+
     def _length(self, item: Any) -> int:
         """The number of values, which the tokens grow with."""
-        return int(np.size(item))
+        return int(
+            item.size if isinstance(item, pd.DataFrame) else np.size(item)
+        )
 
     def _warn_of_cuts(self, items: list[Any]) -> None:
-        """Warns once if a series is longer than the network's context."""
+        """Warns once if a series channel is longer than the context."""
+        cut_items = getattr(self, "_cut_items", None)
+        checked = items if cut_items is None else cut_items
         context = self._recipe().context
-        # A series is no longer than its item, so most are never trimmed.
+        expected = self._count()
         lengths = np.array(
             [
-                len(_observed(item)) if np.size(item) > context else 0
-                for item in items
+                _longest_observed_channel(item, expected)
+                if _series_length(item) > context
+                else 0
+                for item in checked
             ]
         )
         _pretrained.warn_of_cuts(
@@ -956,51 +1275,107 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
         return "barrier" if quantized else "differentiable"
 
     def _array(self, item: Any) -> _typing.FloatArray | None:
-        """One series, from its first finite value to its last.
+        """One series from first to last finite entry, per channel.
 
         Returns:
-            The series, ``NaN`` for a missing value, shape (length,);
-            ``None`` if it has no finite value.
+            Shape (length,) for 1-D or (length, n_channels) for 2-D, with
+            ``NaN`` for interior gaps; ``None`` if invalid or any channel has
+            no finite value.
         """
-        try:
-            return _observed(item)
-        except ValueError:
+        raw = _raw_series(item)
+        if raw is None or not raw.size:
             return None
+        channels = self._count()
+        if raw.ndim == 1:
+            if channels not in (None, 1):
+                return None
+            try:
+                return _observed(raw)
+            except ValueError:
+                return None
+        if (
+            raw.ndim != 2
+            or raw.shape[1] < 1
+            or channels not in (None, raw.shape[1])
+        ):
+            return None
+        if not np.isfinite(raw).any(axis=0).all():
+            return None
+        finite_rows = np.flatnonzero(np.isfinite(raw).any(axis=1))
+        window = raw[finite_rows[0] : finite_rows[-1] + 1]
+        return np.where(np.isfinite(window), window, np.nan)
+
+    def _encode_1d(
+        self, series: list[_typing.FloatArray]
+    ) -> _typing.FloatArray:
+        """The pooled embeddings, mean and scale of each 1-D channel array."""
+        torch = self._import()
+        network = self._network()
+        tensors = [torch.from_numpy(_observed(col)) for col in series]
+        order = sorted(range(len(tensors)), key=lambda idx: len(tensors[idx]))
+        ordered = [tensors[idx] for idx in order]
+        with torch.inference_mode():
+            packed = (
+                self._in_passes(
+                    ordered, lambda part: self._embedded(network, part)
+                )
+                .cpu()
+                .numpy()
+            )
+        result = np.empty_like(packed, dtype=float)
+        for rank, original in enumerate(order):
+            result[original] = packed[rank]
+        return result
 
     def _embed(self, network: Any, items: list[Any]) -> _typing.FloatArray:
-        """The mean state over each series' observed tokens, mean, scale."""
+        """The pooled embeddings, mean and scale per channel."""
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
-        series = [torch.from_numpy(_observed(item)) for item in items]
-        return self._embedded(network, series).cpu().numpy()
+        expected = self._count()
+        series: list[Any] = []
+        if expected == 1:
+            for item in items:
+                series.append(torch.from_numpy(_observed(_as_1d(item))))
+        else:
+            arrays = [_as_2d_channels(item, expected) for item in items]
+            for arr in arrays:
+                for ch in range(arr.shape[1]):
+                    series.append(torch.from_numpy(_observed(arr[:, ch])))
+        embeddings = self._in_passes(
+            series, lambda part: self._embedded(network, part)
+        )
+        return embeddings.reshape(len(items), -1).cpu().numpy()
 
     def forward(self, items: Any) -> Any:
         """The embeddings of stacked series, on torch's autograd graph.
 
         It runs the network on its ``device``, without the cache, in
-        passes of at most ``batch_size`` series.
+        passes of at most ``batch_size`` channel series.
 
         Args:
-            items: Series padded on the left with ``NaN``, which is also a
-                missing value, a float torch tensor of shape (n, length).
+            items: Series padded on the left with ``NaN``, shape (n,
+                length) or (n, length, n_channels).
 
         Returns:
-            What ``transform`` gives for the series without their padding,
-            shape (n, width), of the type and on the device of ``items``.
+            What ``transform`` gives, shape (n, width * n_channels), of the
+            type and on the device of ``items``.
 
         Raises:
             lazy._steps.BarrierError: If ``model`` is Chronos-T5, ``items``
-                has another shape, or a series has no finite value.
+                has another shape, or a channel has no finite value.
         """
         if self.gradient_kind == "barrier":
             raise _steps.BarrierError(self.barrier_reason)
-        items = self._stack(items)
+        stacked = self._stack(items)
         network = self._network()
-        series = [_trimmed(row) for row in items]
+        series: list[Any] = []
+        for row in stacked:
+            for ch in range(stacked.shape[2]):
+                series.append(_trimmed(row[:, ch]))
         embeddings = self._in_passes(
             series, lambda part: self._embedded(network, part)
         )
-        return embeddings.to(items)
+        return embeddings.reshape(len(stacked), -1).to(items)
 
     def _embedded(self, network: Any, series: list[Any]) -> Any:
         """The embeddings of series, on torch's autograd graph.
@@ -1225,16 +1600,143 @@ def _tokens(values: _typing.FloatArray, patch: int) -> npt.NDArray[np.bool_]:
     return np.isfinite(padded.reshape(-1, patch)).any(axis=1)
 
 
-def _observed(item: Any) -> _typing.FloatArray:
-    """One time series from its first finite value to its last.
+def _raw_series(item: Any) -> _typing.FloatArray | None:
+    """Converts ``item`` (including DataFrames) to float array, or ``None``."""
+    try:
+        raw = (
+            item.to_numpy(dtype=float, na_value=np.nan)
+            if isinstance(item, pd.DataFrame)
+            else np.asarray(item, dtype=float)
+        )
+    except (TypeError, ValueError):
+        return None
+    return np.asarray(raw, dtype=float)
 
-    Values that are not finite before the first finite value or after the
-    last are dropped, as padding; those between them are ``NaN``.
+
+def _is_missing_series(item: Any) -> bool:
+    """Whether ``item`` is missing, including empty or NaN DataFrames."""
+    if _base._is_missing(item):  # noqa: SLF001 - shared missing semantics.
+        return True
+    if isinstance(item, pd.DataFrame):
+        if item.size == 0:
+            return True
+        try:
+            values = item.to_numpy(dtype=float, na_value=np.nan)
+        except (TypeError, ValueError):
+            return False
+        return not bool(np.isfinite(values).any())
+    return False
+
+
+def _series_length(item: Any) -> int:
+    """Time-axis length of a 1-D or (length, n_channels) item."""
+    if isinstance(item, pd.DataFrame):
+        return len(item)
+    try:
+        shape = item.shape if hasattr(item, "shape") else np.shape(item)
+    except ValueError:
+        return int(np.size(item))
+    return int(shape[0]) if shape else int(np.size(item))
+
+
+def _inferred_channels(item: Any) -> int:
+    """Channel count inferred from the first non-missing item."""
+    if isinstance(item, pd.DataFrame):
+        return (
+            int(item.shape[1]) if item.ndim == 2 and item.shape[1] >= 1 else 1
+        )
+    try:
+        shape = item.shape if hasattr(item, "shape") else np.shape(item)
+    except ValueError:
+        return 1
+    if len(shape) == 2 and shape[1] >= 1:
+        return int(shape[1])
+    return 1
+
+
+def _shape_hint(expected: int | None) -> str:
+    """Expected shape string for time-series validation errors."""
+    if expected is None:
+        return "(length,) or (length, n_channels)"
+    if expected == 1:
+        return "(length,) or (length, 1) for n_channels=1"
+    return f"(length, {expected}) to match n_channels={expected}"
+
+
+def _as_1d(item: Any) -> _typing.FloatArray:
+    """Reads one single-channel item as a 1-D float array."""
+    if (
+        type(item) is np.ndarray
+        and item.ndim == 1
+        and item.dtype.kind in "biuf"
+    ):
+        return item.astype(float, copy=False)
+    return _as_2d_channels(item, 1)[:, 0]
+
+
+def _values_1d(item: Any) -> _typing.FloatArray:
+    """Finite float values of one 1-D time series, in order."""
+    series = _as_1d(item)
+    finite = series[np.isfinite(series)]
+    if not finite.size:
+        raise ValueError("a time series has no finite value")
+    return finite
+
+
+def _as_2d_channels(item: Any, expected: int | None) -> _typing.FloatArray:
+    """Reads a 1-D or 2-D series into shape (length, n_channels).
 
     Raises:
-        ValueError: If the item is not one-dimensional, or has no finite
-            value.
+        ValueError: If ``item`` cannot read as floats, has rank other than
+            1 or 2, has zero channels, or disagrees with ``expected``.
     """
+    try:
+        series = (
+            item.to_numpy(dtype=float, na_value=np.nan)
+            if isinstance(item, pd.DataFrame)
+            else np.asarray(item, dtype=float)
+        )
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            f"a time series must have shape {_shape_hint(expected)};"
+            f" could not read {type(item).__name__} as numbers"
+        ) from error
+    if series.ndim == 1:
+        if expected not in (None, 1):
+            raise ValueError(
+                f"a time series must have shape (length, {expected}) to"
+                f" match n_channels={expected}; got shape {series.shape}"
+            )
+        return series[:, np.newaxis]
+    if series.ndim == 2 and series.shape[1] >= 1:
+        if expected is not None and series.shape[1] != expected:
+            raise ValueError(
+                f"a time series must have shape {_shape_hint(expected)};"
+                f" got shape {series.shape}"
+            )
+        return series
+    raise ValueError(
+        "a time series must have shape (length,) or (length, n_channels);"
+        f" got shape {series.shape}"
+    )
+
+
+def _longest_observed_channel(item: Any, expected: int | None) -> int:
+    """Longest trimmed channel length of ``item`` (0 if unreadable)."""
+    try:
+        arr = _as_2d_channels(item, expected)
+    except (TypeError, ValueError):
+        return 0
+    lengths = [
+        len(_observed(arr[:, ch]))
+        for ch in range(arr.shape[1])
+        if np.isfinite(arr[:, ch]).any()
+    ]
+    return max(lengths, default=0)
+
+
+def _observed(item: Any) -> _typing.FloatArray:
+    """One 1-D time series from its first finite value to its last."""
     series = np.asarray(item, dtype=float)
     if series.ndim != 1:
         raise ValueError(
@@ -1246,14 +1748,3 @@ def _observed(item: Any) -> _typing.FloatArray:
         raise ValueError("a time series has no finite value")
     series = series[finite[0] : finite[-1] + 1]
     return np.where(np.isfinite(series), series, np.nan)
-
-
-def _values(item: Any) -> _typing.FloatArray:
-    """The finite values of one time series, in order.
-
-    Raises:
-        ValueError: If the item is not one-dimensional, or has no finite
-            value.
-    """
-    series = _observed(item)
-    return series[np.isfinite(series)]
