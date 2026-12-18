@@ -9,6 +9,13 @@ change the API.
 
 ### Changed
 
+- `Grid`, `Grid.linear`, and `Grid.from_edges` now default to
+  `normalization="histogram"` with no `FutureWarning`, retiring the 0.7
+  default-change warning. `Grid.from_centers`, array `y_grid` inputs (via
+  `as_grid`), `base.default_grid`, and `datasets.DC1_GRID` keep `"trapezoid"`
+  normalization, and callers can pass `normalization="trapezoid"` explicitly
+  to preserve trapezoidal normalization; scoring and cross-model pooling
+  defaults are unchanged ([#734](https://github.com/biprateep/lazy-tfm/issues/734)).
 - Regression `predict`, `evaluate`, `metrics.evaluate_grid_pdfs`,
   `metrics.summarize`, `metrics.summarize_scores`, and
   `plotting.diagnostic_panel` now default to `"median"` rather than `"mode"`,

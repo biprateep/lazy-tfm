@@ -5,7 +5,6 @@
 import contextlib
 import inspect
 import os
-from typing import Any
 import warnings
 
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
@@ -72,38 +71,3 @@ def warn(message: str, category: type[Warning]) -> None:
         frame = frame.f_back
         level += 1
     warnings.warn(message, category, stacklevel=level)
-
-
-class _Default(str):
-    """A default that equals its string and is not any string a caller passes.
-
-    ``is`` tells it from the same string passed on purpose.
-    """
-
-
-# Any: the Normalization Literal does not accept a str subclass.
-NORMALIZATION_DEFAULT: Any = _Default("trapezoid")
-"""The default of ``Grid.normalization``, until it becomes the histogram."""
-
-
-def resolve_default(value: str, argument: str, new: str) -> str:
-    """Warns if a caller left out ``argument``, and returns the old default.
-
-    Args:
-        value: The argument as received.
-        argument: Its name, for the message.
-        new: The default of lazy 0.8.0.
-
-    Returns:
-        ``value`` as a plain string.
-    """
-    if isinstance(value, _Default):
-        warn(
-            f"{argument} was not passed: its default changes from "
-            f"{str(value)!r} to {new!r} in lazy 0.8.0. Pass "
-            f"{argument}={str(value)!r} to keep today's behaviour, or "
-            f"{argument}={new!r} to adopt the new one now.",
-            FutureWarning,
-        )
-        return str(value)
-    return value

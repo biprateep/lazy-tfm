@@ -15,18 +15,19 @@ internally, never the grid you ask for output on (:mod:`lazy.models.tabfm`).
 The LSST DESC Data Challenge's own grid, which its published numbers need,
 is :data:`lazy.datasets.DC1_GRID`.
 
-Normalization is trapezoidal over the bin centers by default, until lazy
-0.8.0 changes the default to ``"histogram"``: a :class:`Grid` built without
-``normalization`` warns. Trapezoidal is the ``qp`` and DC1 convention, and
-it is what :func:`lazy.metrics.cde_loss` integrates with. Native grids,
-whose bins are far from uniform, are ``"histogram"``-normalized instead
-(constant density across each bin); pass the :class:`Grid` itself to the
-:mod:`lazy.metrics` functions and they score its densities by its own
-convention.
+Normalization defaults to ``"histogram"`` (constant density across each bin) for
+:class:`Grid`, :meth:`Grid.linear`, and :meth:`Grid.from_edges`. Trapezoidal
+over the bin centers is the ``qp`` and DC1 convention, and remains the rule for
+:meth:`Grid.from_centers`, array ``y_grid`` inputs via :func:`as_grid`,
+:func:`lazy.base.default_grid`, and :data:`lazy.datasets.DC1_GRID` (or when
+``normalization="trapezoid"`` is passed explicitly). Native grids, whose bins
+are far from uniform, are ``"histogram"``-normalized too; pass the
+:class:`Grid` itself to the :mod:`lazy.metrics` functions and they score its
+densities by its own convention.
 
 Typical usage example:
 
-  grid = Grid.linear(0.0, 3.0, 300, normalization="trapezoid")
+  grid = Grid.linear(0.0, 3.0, 300)
   densities = grid.normalize(raw_densities)
 """
 
@@ -39,7 +40,6 @@ import numpy as np
 import numpy.typing as npt
 
 from lazy import _typing
-from lazy import _warnings
 from lazy import metrics
 
 __all__ = [
@@ -74,26 +74,28 @@ class Grid:
         edges: The bin edges, strictly increasing and finite, shape
             (n_bins + 1,). Stored read-only.
         normalization: How a density on the grid integrates to one.
-            ``"trapezoid"`` (the default until lazy 0.8.0, which changes it
-            to ``"histogram"``; leaving it out warns): the DC1 and qp
-            convention, the trapezoid rule over the bin centers.
-            ``"histogram"``: each bin's density is constant across the bin,
-            so ``sum(p * widths) == 1`` -- exact for the strongly non-uniform
-            native grids of the bar-distribution models, where the
+            ``"histogram"`` (the default on :class:`Grid`, :meth:`Grid.linear`,
+            and :meth:`Grid.from_edges`): each bin's density is constant across
+            the bin, so ``sum(p * widths) == 1`` -- exact for the strongly
+            non-uniform native grids of the bar-distribution models, where the
             trapezoid rule is not.
+            ``"trapezoid"``: the DC1 and qp convention, the trapezoid rule over
+            the bin centers, kept by :meth:`Grid.from_centers`, array
+            ``y_grid`` inputs, :func:`lazy.base.default_grid`, and
+            :data:`lazy.datasets.DC1_GRID`, or when passed explicitly.
 
     Two grids are equal when their normalizations match and their edges
     agree to 1e-12 of the largest edge's magnitude, and to 1e-6 of the
     narrowest bin's width.
 
     Examples:
-        >>> grid = Grid.linear(0.0, 2.0, 200, normalization="trapezoid")
+        >>> grid = Grid.linear(0.0, 2.0, 200)
         >>> grid.n_bins, float(grid.centers[0]), float(grid.centers[-1])
         (200, 0.005, 1.995)
     """
 
     edges: _typing.FloatArray
-    normalization: Normalization = _warnings.NORMALIZATION_DEFAULT
+    normalization: Normalization = "histogram"
 
     def __post_init__(self) -> None:
         edges = np.array(self.edges, dtype=float)
@@ -105,17 +107,13 @@ class Grid:
             raise ValueError("edges must be strictly increasing")
         if not np.isfinite(edges).all():
             raise ValueError("edges must all be finite")
-        normalization = _warnings.resolve_default(
-            self.normalization, "normalization", "histogram"
-        )
-        if normalization not in NORMALIZATIONS:
+        if self.normalization not in NORMALIZATIONS:
             raise ValueError(
                 f"normalization must be one of {NORMALIZATIONS}: "
-                f"{normalization=}"
+                f"normalization={self.normalization!r}"
             )
         edges.setflags(write=False)
         object.__setattr__(self, "edges", edges)
-        object.__setattr__(self, "normalization", normalization)
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         """Restores the fields and keeps the edges read-only."""
@@ -131,7 +129,7 @@ class Grid:
         y_max: float,
         n_bins: int,
         *,
-        normalization: Normalization = _warnings.NORMALIZATION_DEFAULT,
+        normalization: Normalization = "histogram",
     ) -> Grid:
         """``n_bins`` equal-width bins spanning ``[y_min, y_max]``.
 
@@ -139,8 +137,8 @@ class Grid:
             y_min: Left edge of the first bin.
             y_max: Right edge of the last bin, above ``y_min``.
             n_bins: Number of bins, at least 2.
-            normalization: ``"trapezoid"`` or ``"histogram"``; see the class.
-                Leaving it out warns that the default changes in 0.8.0.
+            normalization: ``"histogram"`` (default) or ``"trapezoid"``; see
+                the class. Pass ``"trapezoid"`` for the DC1 rule.
 
         Returns:
             The grid.
@@ -153,15 +151,15 @@ class Grid:
         cls,
         edges: npt.ArrayLike,
         *,
-        normalization: Normalization = _warnings.NORMALIZATION_DEFAULT,
+        normalization: Normalization = "histogram",
     ) -> Grid:
         """A grid from explicit bin edges (any spacing).
 
         Args:
             edges: Strictly increasing, finite bin edges, shape (n_bins + 1,)
                 with n_bins >= 2.
-            normalization: ``"trapezoid"`` or ``"histogram"``; see the class.
-                Leaving it out warns that the default changes in 0.8.0.
+            normalization: ``"histogram"`` (default) or ``"trapezoid"``; see
+                the class. Pass ``"trapezoid"`` for the DC1 rule.
 
         Returns:
             The grid.
@@ -170,7 +168,7 @@ class Grid:
 
     @classmethod
     def from_centers(cls, centers: npt.ArrayLike) -> Grid:
-        """A grid from bin centers.
+        """A trapezoid-normalized grid from bin centers.
 
         The inner edges split the gaps between centers and the outer edges
         extrapolate the ends. That places each center midway between its

@@ -97,9 +97,11 @@ NLL
   at the true value. See {doc}`distributions`.
 
 normalization
-  How a density on a grid integrates to one: `"trapezoid"`, with unit
-  trapezoid mass over the bin centres, or `"histogram"`, constant across each
-  bin. See {doc}`distributions`.
+  How a density on a grid integrates to one: `"histogram"` (constant across each
+  bin, the default of `Grid`, `Grid.linear` and `Grid.from_edges`), or
+  `"trapezoid"` (unit trapezoid mass over the bin centres, the DC1 rule used by
+  `from_centers`, bin-centre arrays, `default_grid` and `DC1_GRID`, or when
+  passed explicitly). See {doc}`distributions`.
 
 PIT
   The probability integral transform: a row's predicted CDF at its true

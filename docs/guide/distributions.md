@@ -78,6 +78,7 @@ from lazy import Grid
 from lazy.datasets import DC1_GRID
 
 model.predict_proba(X_test)                     # the model's native grid
+model.predict_proba(X_test, Grid.linear(0.0, 3.0, 300))  # histogram grid
 model.predict_proba(
     X_test, Grid.linear(0.0, 3.0, 300, normalization="trapezoid")
 )
@@ -120,20 +121,36 @@ before the renormalization is `dist.histogramize(grid.edges).masses`.
 ## Two normalizations
 
 A density on a grid can be normalized in two ways, and a
-{class}`~lazy.grid.Grid` records which one it uses. The default,
-**`"trapezoid"`**, is the DC1 convention, with unit trapezoid mass over the bin
-centers, `np.trapezoid(pdf, grid.centers) == 1`.
-It is the default of `Grid`, `Grid.linear` and `Grid.from_edges` until lazy
-0.8.0, which changes it to `"histogram"`; a grid built without `normalization`
-warns. `from_centers` always builds a trapezoid grid, and
-{data}`~lazy.datasets.DC1_GRID` is one, so they keep the trapezoid rule after
-0.8.0 and the numbers computed on them are directly comparable with the Data
-Challenge. Under
-**`"histogram"`**, the density is constant across each bin,
-`(pdf * grid.widths).sum() == 1`. The native grids use this normalization,
-because their bins are far from uniform and the trapezoid rule would misplace
-mass. In either case, multiplying by `grid.widths` gives the probability mass
-in each bin.
+{class}`~lazy.grid.Grid` records which one it uses. Under
+**`"histogram"`** (the default of `Grid`, `Grid.linear` and `Grid.from_edges`),
+the density is constant across each bin, `(pdf * grid.widths).sum() == 1`. Native
+grids and non-uniform binnings require this normalization, because the trapezoid
+rule misplaces mass when bin widths vary and gives end bins only half the weight
+of adjacent interior spacings. Under **`"trapezoid"`**, unit mass is integrated
+over the bin centers by the trapezoid rule, `np.trapezoid(pdf, grid.centers) == 1`.
+This is the DC1 and `qp` convention: `Grid.from_centers`, bare bin-center
+arrays passed via `y_grid`, {func}`~lazy.base.default_grid`, and
+{data}`~lazy.datasets.DC1_GRID` keep `"trapezoid"`, and passing
+`normalization="trapezoid"` explicitly selects it on `Grid`, `Grid.linear`, and
+`Grid.from_edges` so numbers remain directly comparable with the Data
+Challenge. On a histogram grid, multiplying by `grid.widths` gives the exact
+probability mass in each bin (and approximates it on a uniform trapezoid grid).
+
+### Migrating from 0.7 (`trapezoid` to `histogram`)
+
+In LAZY 0.7, `Grid`, `Grid.linear` and `Grid.from_edges` defaulted to
+`"trapezoid"` with a `FutureWarning`. From 0.8.0 onward, those constructors
+default to `"histogram"` with no warning, while `Grid.from_centers`, array
+`y_grid` inputs, {func}`~lazy.base.default_grid`, and {data}`~lazy.datasets.DC1_GRID`
+stay `"trapezoid"`. Pass `normalization="trapezoid"` explicitly where Data
+Challenge / `qp` trapezoidal normalization is required:
+
+```python
+from lazy import Grid
+
+hist_grid = Grid.linear(0.0, 2.0, 200)                           # "histogram"
+dc1_style = Grid.linear(0.0, 2.0, 200, normalization="trapezoid")  # 0.7 / DC1
+```
 
 ## Point estimates
 
@@ -215,7 +232,7 @@ grids such as {data}`~lazy.datasets.DC1_GRID` it uses the Data Challenge's
 trapezoid rule, so that the numbers are the challenge's, byte for byte. Bin
 centers alone also work, and are read as a trapezoid grid. To score
 densities that are constant across each bin on edges `e`, pass
-`lazy.Grid.from_edges(e, normalization="histogram")`.
+`lazy.Grid.from_edges(e)` (histogram-normalized by default).
 
 The PDF metrics apply to any target. The conditional density estimate (CDE)
 loss, {func}`~lazy.metrics.cde_loss`, is the mean over objects of the integral
