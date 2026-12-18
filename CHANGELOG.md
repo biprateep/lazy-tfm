@@ -990,6 +990,13 @@ change the API.
 
 ### Fixed
 
+- `BaseEncoder.__init_subclass__` wraps class-level `forward()` methods across
+  subclasses (whether declared differentiable or not) so that when autograd is
+  enabled a non-empty `requires_grad=True` tensor input producing a fully
+  detached non-empty output raises `BarrierError`. Partly detached outputs,
+  parameter-only graphs disconnected from `items`, `@staticmethod` forwards,
+  and forwards assigned after class definition are not caught
+  ([#741](https://github.com/biprateep/lazy-tfm/issues/741)).
 - `LazyPipeline`, `LazyEnsembleModel`, and `CalibratedClassifier` (including
   when wrapping `LazyModel` or `LazyClassifier`) validate task compatibility,
   explicit overrides, and backend class limits before running earlier

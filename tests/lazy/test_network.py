@@ -1353,3 +1353,342 @@ def test_network_cache_skips_sparse_and_meta_tensor_attributes():
     module.sparse = torch.sparse_coo_tensor([[0]], [1.0], (2,))
     module.meta = torch.empty(2, device="meta")
     assert len(_network._digest(module)) == 64
+
+
+def _np_prep(imgs):
+    """Detaching numpy preprocessing hook for cached barrier tests."""
+    arr = imgs.detach().cpu().numpy().transpose(0, 3, 1, 2)
+    return torch.from_numpy(arr.copy())
+
+
+class _DetachesBatch(torch.nn.Module):
+    """Keeps gradients on the single-item probe but detaches batches."""
+
+    def __init__(self):
+        super().__init__()
+        self.proj = torch.nn.Linear(6 * 6 * 3, 4)
+
+    def forward(self, images):
+        out = self.proj(images.flatten(1))
+        return out if len(out) == 1 else out.detach()
+
+
+class _DetachedCacheEncoder(lazy.encoders.BaseEncoder):
+    """Declares a gradient path whose forward returns detached cache rows."""
+
+    modality = "image"
+    gradient_kind = "differentiable"
+
+    def __init__(self, *, batch_size=64, cache=False):
+        self.batch_size = batch_size
+        self.cache = cache
+
+    def _width(self):
+        return 3
+
+    def _encode(self, items):
+        return np.array(
+            [[np.mean(x), np.std(x), np.max(x)] for x in items], dtype=float
+        )
+
+    def _array(self, item):
+        return np.asarray(item, dtype=float)
+
+    def forward(self, items):
+        return torch.as_tensor(
+            self.transform(items.detach().cpu().numpy()),
+            dtype=items.dtype,
+            device=items.device,
+        )
+
+
+def _tabpfn(monkeypatch, *, seed=0):
+    """A differentiable TabPFN fake with linear continuous pass."""
+    cls = backend_fakes.install("tabpfn", monkeypatch)
+    return cls(
+        n_estimators=2,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+        version="v3",
+        random_state=seed,
+    )
+
+
+def test_cold_and_warm_cache_batches_match_predictions_and_gradients(
+    tmp_path, monkeypatch
+):
+    rng = np.random.default_rng(11)
+    images = list(rng.normal(size=(24, 6, 6, 3)))
+    series = list(rng.normal(size=(24, 10)))
+    frame = pd.DataFrame(
+        {
+            "cutout": images,
+            "curve": series,
+            "num": np.linspace(-1.0, 1.0, 24),
+        }
+    )
+    y = (
+        np.array([img.mean() for img in images]) * 3.0
+        + np.array([s.mean() for s in series]) * 2.0
+        + 0.5 * frame["num"].to_numpy()
+    )
+    train_X, train_y = frame.iloc[:16], y[:16]
+    test_X, test_y = frame.iloc[16:], y[16:]
+
+    cnn = _cnn(bands=3, width=3, seed=7)
+    seq_net = torch.nn.Linear(10, 3).double()
+
+    def _make_pipe(batch_size, *, cache_dir):
+        tab = lazy.Tabularizer(
+            {
+                "cutout": lazy.encoders.Network(
+                    cnn,
+                    modality="image",
+                    batch_size=batch_size,
+                    cache=cache_dir,
+                    device="cpu",
+                ),
+                "curve": lazy.encoders.Network(
+                    seq_net,
+                    modality="time",
+                    batch_size=batch_size,
+                    cache=cache_dir,
+                    device="cpu",
+                ),
+            },
+            n_columns=None,
+            statistics=False,
+        )
+        return lazy.make_pipeline(tab, _tabpfn(monkeypatch, seed=1))
+
+    cold_cache = tmp_path / "cold"
+    batched_cache = tmp_path / "batched"
+    cold = _make_pipe(batch_size=5, cache_dir=cold_cache).fit(train_X, train_y)
+    batched = _make_pipe(batch_size=64, cache_dir=batched_cache).fit(
+        train_X, train_y
+    )
+    cold_pred = cold.predict(test_X)
+    cold_dist = cold.predict_distribution(test_X).ppf([0.2, 0.5, 0.8])
+    cold_grad = lazy.interp.explain(
+        cold, test_X, test_y, train_X, train_y, method="gradient"
+    )
+    cold_ig = lazy.interp.explain(
+        cold,
+        test_X,
+        test_y,
+        train_X,
+        train_y,
+        method="integrated_gradients",
+        n_steps=64,
+    )
+    # float32 Conv2d batching order differs at ~1e-7 across platforms.
+    np.testing.assert_allclose(
+        batched.predict(test_X), cold_pred, rtol=1e-5, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        batched.predict_distribution(test_X).ppf([0.2, 0.5, 0.8]),
+        cold_dist,
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+    # Integrated-gradients completeness and pixel/series attribution sums.
+    gained = cold_ig.full_values - cold_ig.base_values
+    np.testing.assert_allclose(
+        cold_ig.values.sum(axis=-1),
+        gained,
+        atol=0.05 * np.abs(gained).max(),
+    )
+    np.testing.assert_allclose(
+        cold_ig.item_values["cutout"].sum(axis=(2, 3, 4)),
+        cold_ig.values[..., 0],
+    )
+    np.testing.assert_allclose(
+        cold_ig.item_values["curve"].sum(axis=2),
+        cold_ig.values[..., 1],
+    )
+    # Warm cache serves transform without running _encode, while connected
+    # gradient paths still evaluate through forward().
+    warm = _make_pipe(batch_size=5, cache_dir=cold_cache)
+    warm[0].fit(train_X, train_y)
+    warm[-1].fit(warm[0].transform(train_X), train_y)
+
+    def _fail_encode(self, items):
+        raise AssertionError("warm cache should serve transform")
+
+    monkeypatch.setattr(_network.Network, "_encode", _fail_encode)
+    np.testing.assert_array_equal(warm.predict(test_X), cold_pred)
+    np.testing.assert_array_equal(
+        warm.predict_distribution(test_X).ppf([0.2, 0.5, 0.8]), cold_dist
+    )
+    warm_grad = lazy.interp.explain(
+        warm, test_X, test_y, train_X, train_y, method="gradient"
+    )
+    warm_ig = lazy.interp.explain(
+        warm,
+        test_X,
+        test_y,
+        train_X,
+        train_y,
+        method="integrated_gradients",
+        n_steps=64,
+    )
+    np.testing.assert_allclose(warm_grad.values, cold_grad.values)
+    np.testing.assert_allclose(warm_ig.values, cold_ig.values)
+    assert np.abs(warm_grad.item_values["cutout"]).sum() > 0
+    assert np.abs(warm_grad.item_values["curve"]).sum() > 0
+
+
+def test_detached_cached_or_broken_forward_raises_on_gradient_paths(
+    tmp_path, monkeypatch
+):
+    rng = np.random.default_rng(13)
+    images = list(rng.normal(size=(16, 6, 6, 3)))
+    frame = pd.DataFrame({"cutout": images})
+    y = np.array([img.mean() for img in images]) * 2.0
+
+    # Uncached transform() on a grad tensor still returns NumPy values, while
+    # broken forward() raises BarrierError on gradient paths.
+    uncached = lazy.encoders.Network(
+        _cnn(bands=3, width=3, seed=6), cache=False, device="cpu"
+    ).fit(images[:10])
+    grad_tensor = torch.ones(
+        (2, 6, 6, 3), dtype=torch.float64, requires_grad=True
+    )
+    assert isinstance(uncached.transform(grad_tensor), np.ndarray)
+
+    # Module detaching on batches > 1 passes 1-item probe but fails forward().
+    broken = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"cutout": lazy.encoders.Network(_DetachesBatch(), device="cpu")},
+            n_columns=None,
+            statistics=False,
+        ),
+        _tabpfn(monkeypatch, seed=2),
+    ).fit(frame.iloc[:10], y[:10])
+    for method, extra in (
+        ("gradient", {}),
+        ("integrated_gradients", {"n_steps": 4}),
+    ):
+        with pytest.raises(_steps.BarrierError, match="detached"):
+            lazy.interp.explain(
+                broken,
+                frame.iloc[10:],
+                y[10:],
+                frame.iloc[:10],
+                y[:10],
+                method=method,
+                **extra,
+            )
+
+    # Custom BaseEncoder returning cached/detached embeddings from forward().
+    detached = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"cutout": _DetachedCacheEncoder(cache=tmp_path)},
+            n_columns=None,
+            statistics=False,
+        ),
+        _tabpfn(monkeypatch, seed=3),
+    ).fit(frame.iloc[:10], y[:10])
+    for method, extra in (
+        ("gradient", {}),
+        ("integrated_gradients", {"n_steps": 4}),
+    ):
+        with pytest.raises(_steps.BarrierError, match="detached"):
+            lazy.interp.explain(
+                detached,
+                frame.iloc[10:],
+                y[10:],
+                frame.iloc[:10],
+                y[:10],
+                method=method,
+                **extra,
+            )
+
+    # Cached barrier encoder stops attribution at embedding and flags barrier.
+    barrier_pipe = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {
+                "cutout": lazy.encoders.Network(
+                    _cnn(bands=3, width=3, seed=5),
+                    preprocess=_np_prep,
+                    device="cpu",
+                    cache=tmp_path,
+                )
+            },
+            n_columns=None,
+            statistics=False,
+        ),
+        _tabpfn(monkeypatch, seed=4),
+    ).fit(frame.iloc[:10], y[:10])
+    exp = lazy.interp.explain(
+        barrier_pipe,
+        frame.iloc[10:],
+        y[10:],
+        frame.iloc[:10],
+        y[:10],
+        method="gradient",
+    )
+    assert exp.barriers and exp.item_values is None
+    assert np.abs(exp.values).sum() > 0
+
+
+def test_two_live_network_estimators_keep_caches_and_gradients_isolated(
+    tmp_path, monkeypatch
+):
+    rng = np.random.default_rng(21)
+    images_a = list(rng.normal(size=(16, 6, 6, 3)))
+    images_b = list(rng.normal(size=(16, 6, 6, 3)) * 2.0 + 1.0)
+    xa = pd.DataFrame({"cutout": images_a, "x": rng.normal(size=16)})
+    xb = pd.DataFrame({"cutout": images_b, "z": rng.normal(size=16)})
+    ya = np.array([img.mean() for img in images_a]) + xa["x"].to_numpy()
+    yb = np.array([img.mean() for img in images_b]) - xb["z"].to_numpy()
+
+    def _pipe(seed, out_width):
+        return lazy.make_pipeline(
+            lazy.Tabularizer(
+                {
+                    "cutout": lazy.encoders.Network(
+                        _cnn(bands=3, width=out_width, seed=seed),
+                        cache=tmp_path,
+                        device="cpu",
+                    )
+                },
+                n_columns=None,
+                statistics=False,
+            ),
+            _tabpfn(monkeypatch, seed=seed),
+        )
+
+    pipe_a = _pipe(seed=1, out_width=3).fit(xa.iloc[:12], ya[:12])
+    a_pred = pipe_a.predict(xa.iloc[12:])
+    a_dist = pipe_a.predict_distribution(xa.iloc[12:]).ppf([0.2, 0.8])
+    a_grad = lazy.interp.explain(
+        pipe_a,
+        xa.iloc[12:],
+        ya[12:],
+        xa.iloc[:12],
+        ya[:12],
+        method="gradient",
+    ).values
+
+    pipe_b = _pipe(seed=9, out_width=5).fit(xb.iloc[:12], yb[:12])
+    assert pipe_b.predict(xb.iloc[12:]).shape == (4,)
+
+    np.testing.assert_array_equal(pipe_a.predict(xa.iloc[12:]), a_pred)
+    np.testing.assert_array_equal(
+        pipe_a.predict_distribution(xa.iloc[12:]).ppf([0.2, 0.8]), a_dist
+    )
+    np.testing.assert_array_equal(
+        lazy.interp.explain(
+            pipe_a,
+            xa.iloc[12:],
+            ya[12:],
+            xa.iloc[:12],
+            ya[:12],
+            method="gradient",
+        ).values,
+        a_grad,
+    )

@@ -224,6 +224,15 @@ things.
    the arithmetic on the graph, whose backward pass would then multiply it by
    0 and give `NaN`: select with `torch.where` first.
 
+   `BaseEncoder.__init_subclass__` wraps class-level `forward` methods so that,
+   with autograd enabled, returning a non-empty tensor with
+   `requires_grad=False` from a non-empty `items` tensor with
+   `requires_grad=True` raises `lazy._steps.BarrierError`. This check catches
+   fully detached outputs (such as cached embeddings returned from `forward`),
+   not partly detached tensors, graphs reaching outputs solely through module
+   parameters rather than `items`, `@staticmethod` forwards, or forwards
+   assigned after class creation.
+
 An encoder whose element is a vector, such as `lazy.text.Pretrained`, whose
 forward takes each token's input embedding, sets `element_ndim` to the number
 of trailing axes that hold it, and an element's attribution is the sum over
