@@ -122,6 +122,15 @@ change the API.
 - `Tabularizer.transform` now aligns reordered named DataFrame queries to the
   fitted column order instead of raising
   ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
+- Added differentiable `lazy.time.CrossChannel` (registered as
+  `"time_cross_channel"`, default `n_octaves=4`) for multi-channel time series
+  ([#515](https://github.com/biprateep/lazy-tfm/issues/515), P10-03). For each
+  channel pair `(a, b)` with `a < b`, it computes zero-lag correlation
+  (`corr0`), biased signed peak linear cross-correlation (`xcorr_peak`) and
+  sample lag (`xcorr_lag`, zero gradient in `forward()`), and Welch
+  segment-averaged octave-band coherence (`coherence_octave{j}`) via
+  `torch.fft`, followed by per-channel `mean` and `scale` columns. Warns on
+  `fit` when `n_channels=1`.
 - Added a differentiable forward pass for LAZY's opt-in ECOC classification
   (`class_extension="ecoc"` past `max_classes`), enabling gradient and
   integrated-gradient attributions (`interp.explain` and
