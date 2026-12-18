@@ -30,7 +30,8 @@ backend
 bag
   The random subset of the context rows that one member sees, with
   `bag_size` rows. Bagging draws the rows without replacement within a member
-  and independently across members. See {doc}`scaling`.
+  and independently across members; `model.context_` records each member's rows,
+  `coverage`, and `uncovered_rows`. See {doc}`scaling`.
 
 CDE loss
   The conditional density estimate loss: the mean over rows of the integral

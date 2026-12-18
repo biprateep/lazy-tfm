@@ -34,6 +34,7 @@ from lazy.models._hub import LicenseWarning
 from lazy.models._hub import list_versions
 from lazy.models._hub import UnknownNameError
 from lazy.models._limix_source import LimiXSourceWarning
+from lazy.models._members import ContextRecord
 from lazy.models._quantile_head import GridCoverageWarning
 from lazy.models._quantile_head import quantile_levels
 from lazy.models._quantile_head import QuantileHead
@@ -62,6 +63,7 @@ __all__ = [
     "CausiloQuantile",
     "Checkpoint",
     "ContextEnsembleEstimator",
+    "ContextRecord",
     "ContextSizeWarning",
     "DEFAULT_VERSIONS",
     "ESTIMATORS",

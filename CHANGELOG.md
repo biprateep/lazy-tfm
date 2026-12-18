@@ -9,6 +9,9 @@ change the API.
 
 ### Changed
 
+- Clarified TabPFN context-limit error remedies to list `bag_size`,
+  `n_estimators`, `ignore_pretraining_limits=True` (noting extrapolation beyond
+  the limit), and GPU `device='cuda'` ([#739](https://github.com/biprateep/lazy-tfm/issues/739)).
 - TabPFN runs on `tabpfn` 10.5 (`tabpfn>=10.5.0,<10.6`). Its predictions are
   unchanged, bit for bit. The floor rose from `10.3.0` to `10.5.0`, so
   environments on `10.3` or `10.4` must upgrade
@@ -97,6 +100,10 @@ change the API.
   resolved `role` (or `None` for legacy pickles without stored dtypes),
   `declared` flag, `dropped` flag, canonical encoder name, and traced
   `output_columns` ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
+- Added a read-only `context_` property (`lazy.models.ContextRecord`) on fitted
+  backend ensembles exposing which context rows each member saw, coverage, and
+  uncovered rows without changing any prediction
+  ([#739](https://github.com/biprateep/lazy-tfm/issues/739)).
 - Multi-channel time-series support in `lazy.time`
   ([#515](https://github.com/biprateep/lazy-tfm/issues/515)). `Statistics`,
   `PowerSpectrum` (`Spectrum`), and `Pretrained` now accept 2-D arrays,
@@ -1015,6 +1022,25 @@ change the API.
 
 ### Fixed
 
+- In constant-context differentiable passes (`_differentiable.constant_context()`),
+  LimiX-2 now uses a temporary per-member cache whenever one member's cache fits
+  (even if `fit` left members uncached because all members' caches exceeded the
+  budget), falls back to the whole pass only when a single cache does not fit,
+  and eliminates redundant encoder and decoder passes in `forward_graph_cached`;
+  LimiX-2 regression passes and all `predict` and `predict_proba` outputs are
+  unchanged ([#619](https://github.com/biprateep/lazy-tfm/issues/619)).
+- LimiX-2 classification's differentiable pass now fits each member's pipeline
+  on the `float32` scaled context (as `fit` does) and reuses the fit's caches
+  on the fit's context for both `transforms="auto"` and explicit transforms;
+  its log-probabilities then follow `log(predict_proba)` more closely
+  (reducing CPU discrepancy by roughly 3x-5x and matching on CUDA `fp16`), and
+  classification gradient attributions change slightly
+  ([#619](https://github.com/biprateep/lazy-tfm/issues/619)).
+- In constant-context differentiable passes, Kumo Tabular now reuses the fit's
+  key/value cache on its fitted context (recording a missing cache once after
+  unpickling) and skips redundant recipe fitting and discarded context feature
+  construction on cached passes, leaving Kumo outputs unchanged
+  ([#619](https://github.com/biprateep/lazy-tfm/issues/619)).
 - `LazyPipeline` now aligns reordered named query columns to its fitted input
   columns before running preprocessing steps (including behind
   `"passthrough"` or `None` steps), and resets every step of the pipeline to

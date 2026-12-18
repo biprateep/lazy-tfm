@@ -10,11 +10,17 @@ what a network makes of them. Every feature column is
 its columns arrive in.
 """
 
+import copy
+import dataclasses
+import pickle
+
 import fakes
 import numpy as np
 import pytest
 
 import lazy
+from lazy import models
+from lazy.models import _device
 from lazy.models import _members
 from lazy.models import _transforms
 from lazy.models import limix
@@ -303,6 +309,34 @@ def test_tabpfn_says_bagging_below_its_limit_is_the_remedy(
     message = str(raised.value)
     assert seen in message
     assert f"bag_size={BAG_ROWS} (or fewer) with n_estimators >= 3" in message
+    assert "ignore_pretraining_limits=True" in message
+    assert "extrapolation" in message
+
+
+def test_tabpfn_cpu_limit_error_gives_bagging_limit_and_gpu_remedies(
+    monkeypatch, data
+):
+    X, y = data
+    cls = fakes.install("tabpfn", monkeypatch)
+    est = cls(n_estimators=2, bag_size=None, device="cpu", progress=False)
+    est.n_context_ = len(X)
+    est.bagging_ = False
+    est.bag_rows_ = len(X)
+
+    class _FakeConfig:
+        MAX_CPU_SAMPLES = BAG_ROWS
+
+    class _FakeReg:
+        inference_config_ = _FakeConfig()
+
+    err = RuntimeError("Running on CPU with more than 25 samples is disallowed")
+    remedied = tabpfn._with_bagging_remedy(err, _FakeReg(), len(X), est)
+    msg = str(remedied)
+    assert f"bag_size={BAG_ROWS} (or fewer) with n_estimators >= 3" in msg
+    assert "ignore_pretraining_limits=True" in msg
+    assert "extrapolation" in msg
+    assert "device='cuda'" in msg
+    assert "device='mps'" not in msg
 
 
 @pytest.mark.checkpoint
@@ -399,3 +433,246 @@ def test_a_model_that_shuffles_columns_itself_gets_no_permutation(
         if group.rows is None:
             assert group.permutation is None
             assert group.feature_shuffle
+
+
+# -- fitted ContextRecord and memory independence (#739) -----------------------
+
+
+def test_fitted_context_record_tracks_policy_indices_coverage_and_weights(
+    monkeypatch, data
+):
+    X, y = data
+    fakes.install("limix", monkeypatch)
+
+    # Full context: policy="full", every row seen once per member.
+    full = lazy.LazyModel(
+        "limix", n_estimators=N_MEMBERS, device="cpu", random_state=SEED
+    ).fit(X, y)
+    rec_full = full.context_
+    assert isinstance(rec_full, models.ContextRecord)
+    assert rec_full.policy == "full"
+    assert rec_full.seed == SEED
+    assert rec_full.n_context == N_ROWS
+    assert rec_full.bag_rows == N_ROWS
+    assert rec_full.stratified is False
+    assert len(rec_full.indices) == N_MEMBERS
+    for member_rows in rec_full.indices:
+        np.testing.assert_array_equal(member_rows, np.arange(N_ROWS))
+    np.testing.assert_array_equal(
+        rec_full.inclusion_counts, np.full(N_ROWS, N_MEMBERS)
+    )
+    assert rec_full.coverage == 1.0
+    assert rec_full.uncovered_rows.size == 0
+    np.testing.assert_allclose(
+        rec_full.member_weights, np.full(N_MEMBERS, 1.0 / N_MEMBERS)
+    )
+
+    # Independent bags with uncovered rows (2 bags of 10 out of 60 rows).
+    bags = _members.draw_bags(2, 10, N_ROWS, SEED)
+    bagged = lazy.LazyModel(
+        "limix",
+        n_estimators=2,
+        bag_size=10,
+        device="cpu",
+        random_state=SEED,
+    ).fit(X, y)
+    rec_bag = bagged.context_
+    assert rec_bag.policy == "independent_bags"
+    assert rec_bag.seed == SEED
+    assert rec_bag.n_context == N_ROWS
+    assert rec_bag.bag_rows == 10
+    assert rec_bag.stratified is False
+    assert len(rec_bag.indices) == 2
+    for got, expected in zip(rec_bag.indices, bags, strict=True):
+        np.testing.assert_array_equal(got, expected)
+    counts = np.bincount(np.concatenate(bags), minlength=N_ROWS)
+    np.testing.assert_array_equal(rec_bag.inclusion_counts, counts)
+    assert rec_bag.coverage == pytest.approx(np.count_nonzero(counts) / N_ROWS)
+    np.testing.assert_array_equal(
+        rec_bag.uncovered_rows, np.flatnonzero(counts == 0)
+    )
+    assert rec_bag.uncovered_rows.size > 0
+    np.testing.assert_allclose(rec_bag.member_weights, [0.5, 0.5])
+
+    # Stratified classification bags and single-class / constant-target fits.
+    labels = np.arange(N_ROWS) % 3
+    clf = lazy.LazyClassifier(
+        "limix",
+        n_estimators=N_MEMBERS,
+        bag_size=BAG_ROWS,
+        device="cpu",
+        random_state=SEED,
+    ).fit(X, labels)
+    assert clf.context_.policy == "independent_bags"
+    assert clf.context_.stratified is True
+    assert clf.context_.bag_rows == BAG_ROWS
+
+    const_reg = lazy.LazyModel(
+        "limix", n_estimators=2, device="cpu", random_state=SEED
+    ).fit(X, np.full(N_ROWS, 3.5))
+    assert const_reg.context_.policy == "full"
+    assert const_reg.context_.coverage == 1.0
+    assert len(const_reg.context_.indices) == 2
+
+    const_clf = lazy.LazyClassifier(
+        "limix", n_estimators=2, device="cpu", random_state=SEED
+    ).fit(X, np.zeros(N_ROWS, dtype=int))
+    assert const_clf.context_.policy == "full"
+    assert const_clf.context_.coverage == 1.0
+    assert len(const_clf.context_.indices) == 2
+
+
+def _assert_read_only_record(rec: models.ContextRecord) -> None:
+    """Checks that every array field on ``rec`` rejects in-place writes."""
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        rec.coverage = 0.0  # type: ignore[misc]
+    for arr in (*rec.indices, rec.inclusion_counts, rec.uncovered_rows):
+        assert not arr.flags.writeable
+        with pytest.raises(ValueError, match="read-only"):
+            arr[:1] = 0
+    assert not rec.member_weights.flags.writeable
+    with pytest.raises(ValueError, match="read-only"):
+        rec.member_weights[:1] = 1.0
+
+
+def test_context_record_is_read_only_and_pickles(monkeypatch, data):
+    X, y = data
+    fakes.install("tabicl", monkeypatch)
+    est = lazy.LazyModel(
+        "tabicl", n_estimators=2, bag_size=10, device="cpu", random_state=SEED
+    ).fit(X, y)
+    rec = est.context_
+    _assert_read_only_record(rec)
+    with pytest.raises(TypeError, match="unhashable"):
+        hash(rec)
+
+    for restored_est in (
+        pickle.loads(pickle.dumps(est)),
+        copy.deepcopy(est),
+    ):
+        assert restored_est.context_ == rec
+        _assert_read_only_record(restored_est.context_)
+    for restored_rec in (
+        pickle.loads(pickle.dumps(rec)),
+        copy.deepcopy(rec),
+    ):
+        assert restored_rec == rec
+        _assert_read_only_record(restored_rec)
+
+    # Pre-PR pickles lack any stored context_ attribute and still resolve it.
+    assert "context_" not in est.estimator_.__dict__
+    other = lazy.LazyModel(
+        "tabicl",
+        n_estimators=2,
+        bag_size=10,
+        device="cpu",
+        random_state=SEED + 1,
+    ).fit(X, y)
+    assert other.context_ != rec
+    assert rec != "not a record"
+    assert restored_rec.policy == rec.policy
+    assert restored_rec.seed == rec.seed
+    assert restored_rec.coverage == rec.coverage
+    np.testing.assert_array_equal(
+        restored_rec.inclusion_counts, rec.inclusion_counts
+    )
+    np.testing.assert_array_equal(
+        restored_rec.uncovered_rows, rec.uncovered_rows
+    )
+    np.testing.assert_array_equal(
+        restored_rec.member_weights, rec.member_weights
+    )
+    for r_idx, e_idx in zip(restored_rec.indices, rec.indices, strict=True):
+        np.testing.assert_array_equal(r_idx, e_idx)
+
+    # Constant target and single-class fits also backfill context_ after pickle.
+    const_reg = lazy.LazyModel(
+        "tabicl", n_estimators=2, device="cpu", random_state=SEED
+    ).fit(X, np.full(N_ROWS, 3.5))
+    const_clf = lazy.LazyClassifier(
+        "tabicl", n_estimators=2, device="cpu", random_state=SEED
+    ).fit(X, np.zeros(N_ROWS, dtype=int))
+    for fit_est in (const_reg, const_clf):
+        loaded = pickle.loads(pickle.dumps(fit_est))
+        assert loaded.context_ == fit_est.context_
+        _assert_read_only_record(loaded.context_)
+
+
+@pytest.mark.parametrize("task", ["regression", "classification"])
+def test_member_indices_are_identical_across_two_device_memory_limits(
+    monkeypatch, data, task
+):
+    X, y = data
+    target = y if task == "regression" else (np.arange(N_ROWS) % 3)
+
+    seen_calls = []
+    contexts = []
+    outputs = []
+    for free_bytes, expected_cached in ((100, True), (1, False)):
+        recorder = fakes.Recorder()
+        cls = fakes.install("limix", monkeypatch, recorder)
+        monkeypatch.setattr(
+            limix, "_free_device_memory", lambda _n, limit=free_bytes: limit
+        )
+        for helper in (
+            "free_memory",
+            "memory_allowance",
+            "dedicated_memory_left",
+        ):
+            monkeypatch.setattr(
+                _device, helper, lambda _d="cpu", limit=free_bytes: limit
+            )
+        monkeypatch.setattr(
+            limix._limix_stream, "cache_bytes", lambda *_a, **_kw: 1
+        )
+        cls_rows: list[np.ndarray] = []
+        if task == "classification":
+            orig_scaler = limix._fit_cls_scaler
+
+            def record_scaler(
+                features,
+                _orig=orig_scaler,
+                _out=cls_rows,
+            ):
+                _out.append(fakes.row_ids(features))
+                return _orig(features)
+
+            monkeypatch.setattr(limix, "_fit_cls_scaler", record_scaler)
+        est = cls(
+            n_estimators=N_MEMBERS,
+            bag_size=BAG_ROWS,
+            device="cpu",
+            random_state=SEED,
+            progress=False,
+            task=task,
+        )
+        if expected_cached:
+            est.fit(X, target)
+        else:
+            with pytest.warns(lazy.PerformanceWarning):
+                est.fit(X, target)
+        assert est.kv_cache_ is expected_cached
+        if task == "regression":
+            seen_calls.append(_member_calls(recorder))
+        else:
+            seen_calls.append({k: [rows] for k, rows in enumerate(cls_rows)})
+        outputs.append(est.predict_proba(X[:8]))
+        contexts.append(est.context_)
+
+    high_calls, low_calls = seen_calls
+    high_ctx, low_ctx = contexts
+    np.testing.assert_array_equal(outputs[0], outputs[1])
+    assert high_ctx == low_ctx
+    assert high_ctx.policy == low_ctx.policy == "independent_bags"
+    assert high_ctx.seed == low_ctx.seed == SEED
+    assert high_ctx.coverage == low_ctx.coverage
+    np.testing.assert_array_equal(
+        high_ctx.inclusion_counts, low_ctx.inclusion_counts
+    )
+    np.testing.assert_array_equal(
+        high_ctx.uncovered_rows, low_ctx.uncovered_rows
+    )
+    for k in range(N_MEMBERS):
+        np.testing.assert_array_equal(high_ctx.indices[k], low_ctx.indices[k])
+        np.testing.assert_array_equal(high_calls[k][0], low_calls[k][0])
+        np.testing.assert_array_equal(high_calls[k][0], high_ctx.indices[k])
