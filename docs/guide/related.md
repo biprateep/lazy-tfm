@@ -10,13 +10,13 @@ package returns, the LAZY page that describes that model.
 
 | Tool | What it is | Use it instead of LAZY for | Source |
 | ---- | ---------- | -------------------------- | ------ |
-| `tabpfn` | Prior Labs' package for TabPFN | classification, fine-tuning | [API](https://docs.priorlabs.ai/api-reference/python/tabpfn/regressor/fitting-and-prediction), [fine-tuning](https://docs.priorlabs.ai/capabilities/fine-tuning) |
-| `tabicl` | Inria's package for TabICL | classification, fine-tuning | [API](https://tabicl.readthedocs.io/en/latest/api.html) |
-| `tabfm` | Google Research's package for TabFM | classification, TabFM's own regression checkpoint | [repository](https://github.com/google-research/tabfm) |
-| LimiX | Stable AI's code for LimiX and LimiX-2 | classification, missing-value imputation | [repository](https://github.com/limix-ldm-ai/LimiX) |
+| `tabpfn` | Prior Labs' package for TabPFN | fine-tuning | [API](https://docs.priorlabs.ai/api-reference/python/tabpfn/regressor/fitting-and-prediction), [fine-tuning](https://docs.priorlabs.ai/capabilities/fine-tuning) |
+| `tabicl` | Inria's package for TabICL | fine-tuning | [API](https://tabicl.readthedocs.io/en/latest/api.html) |
+| `tabfm` | Google Research's package for TabFM | TabFM's own regression checkpoint | [repository](https://github.com/google-research/tabfm) |
+| LimiX | Stable AI's code for LimiX and LimiX-2 | missing-value imputation | [repository](https://github.com/limix-ldm-ai/LimiX) |
 | `structured-data-models` | NVIDIA's library of foundation models for structured data, imported as `sdm`, which holds Kumo Tabular | relational data, time series, anomaly detection, fine-tuning | [repository](https://github.com/NVIDIA/structured-data-models), [fine-tuning](https://nvidia.github.io/structured-data-models/finetuning.html) |
-| TabTune | Lexsi Labs' library for inference and fine-tuning of 24 tabular foundation models | fine-tuning, LoRA adapters, classification, time series, models that LAZY does not include | [repository](https://github.com/Lexsi-Labs/TabTune) |
-| AutoGluon-Tabular | An automated machine-learning library that fits and combines many models | a search over many kinds of models, stacked ensembles, classification | [repository](https://github.com/autogluon/autogluon), [foundation models](https://auto.gluon.ai/stable/tutorials/tabular/tabular-foundational-models.html) |
+| TabTune | Lexsi Labs' library for inference and fine-tuning of 24 tabular foundation models | fine-tuning, LoRA adapters, time series, models that LAZY does not include | [repository](https://github.com/Lexsi-Labs/TabTune) |
+| AutoGluon-Tabular | An automated machine-learning library that fits and combines many models | a search over many kinds of models, stacked ensembles | [repository](https://github.com/autogluon/autogluon), [foundation models](https://auto.gluon.ai/stable/tutorials/tabular/tabular-foundational-models.html) |
 
 ## The models' own packages
 
