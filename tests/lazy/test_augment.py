@@ -15,6 +15,7 @@ import lazy
 from lazy import _steps
 from lazy import augment
 from lazy import image as image_lib
+from lazy.encoders import registry as enc_registry
 
 
 def _images(n=4, shape=(8, 6, 3), seed=0):
@@ -315,7 +316,13 @@ def test_column_dropout_drops_a_unit_of_two(seed):
     assert len(kept) == 1
 
 
-def test_crop_and_mask_augment_time_axis_in_tabularizer():
+def test_crop_and_mask_augment_time_axis_in_tabularizer(monkeypatch):
+    # Route the "time" modality shortcut to the classical encoder so the test
+    # runs without optional [encoders] dependencies or Hub weights.
+    monkeypatch.setattr(
+        enc_registry, "DEFAULT_ENCODERS", dict(enc_registry.DEFAULT_ENCODERS)
+    )
+    enc_registry.DEFAULT_ENCODERS["time"] = "time_statistics"
     rng = np.random.default_rng(11)
     series_2d = [rng.normal(size=(20, 3)) for _ in range(4)]
     table_2d = pd.DataFrame({"c": series_2d})
