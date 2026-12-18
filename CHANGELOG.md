@@ -92,12 +92,11 @@ change the API.
 
 ### Added
 
-- Added a read-only `schema_` attribute (`lazy.Schema` holding `ColumnSchema`
+- Added a read-only `schema_` property (`lazy.Schema` holding `ColumnSchema`
   entries) on fitted `Tabularizer` instances, recording each input column's
-  resolved role (`"numeric"`, `"boolean"`, `"categorical"`,
-  `"ordered_categorical"`, item modality, or `"dropped"`), source
-  (`"explicit"` or `"inferred"`), canonical encoder name, and traced output
-  columns ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
+  resolved `role` (or `None` for legacy pickles without stored dtypes),
+  `declared` flag, `dropped` flag, canonical encoder name, and traced
+  `output_columns` ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
 - Multi-channel time-series support in `lazy.time`
   ([#515](https://github.com/biprateep/lazy-tfm/issues/515)). `Statistics`,
   `PowerSpectrum` (`Spectrum`), and `Pretrained` now accept 2-D arrays,

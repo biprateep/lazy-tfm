@@ -708,8 +708,9 @@ shortcut for one:
    the names they pass with, `remainder__<column>` for the table and the
    encoder's for an embedding, in the source's order. `origins_` says which
    source each output column comes from, `methods_` the method and $k$ of
-   each source, and `selected_` the columns that each selection keeps, from
-   the first chosen.
+   each source, `selected_` the columns that each selection keeps, from
+   the first chosen, and `schema_` the resolved input columns and traced
+   outputs.
 
 `"corr"` reads the targets, which a pipeline gives the Tabularizer. In a
 {class}`~lazy.pipeline.LazyPipeline`, the final model's task is resolved before
@@ -1259,6 +1260,42 @@ $$
 after the first of every source. A source narrower than its share keeps all
 its columns, and the rest go to the others; a source with no column that
 varies has $v_k = 0$.
+
+### Inspecting the fitted schema
+
+After fitting, `tab.schema_` returns a read-only {class}`~lazy.Schema`
+containing one {class}`~lazy.ColumnSchema` per input column in input order
+(indexable by column name or integer position, iterating in input order, and
+supporting `in`, `len`, and hashing). Each {class}`~lazy.ColumnSchema`
+records five attributes:
+
+- `role`: the item encoder's `modality` string for declared item columns, or
+  the scalar tabular role resolved from the column's dtype (`"numeric"`,
+  `"boolean"`, `"categorical"`, or `"ordered_categorical"`). Both `datetime64`
+  and `object` columns resolve to `"categorical"`, matching the categorical
+  encoder path; tabular and dropped columns restored from older pickles
+  without stored dtypes carry `role=None`.
+- `declared`: `True` for columns listed in `columns=`, and `False` for
+  inferred table columns (including columns dropped by `remainder="drop"`).
+- `dropped`: `True` when `remainder="drop"` discards the column, and `False`
+  otherwise (even when a selector such as `"corr"` drops a column during
+  reduction). Dropped columns keep their dtype `role`.
+- `encoder`: the canonical registered name (or class name for an unregistered
+  encoder) for item columns, and `None` for table or dropped columns.
+- `output_columns`: a tuple holding every output column name (in
+  {meth}`~lazy.Tabularizer.get_feature_names_out` order) that reads this input
+  column.
+
+Because `output_columns` lists every output derived from an input column,
+1-to-1 columns (pass-through table columns, columns kept by `"corr"`, or
+`OneToOneFeatureMixin` remainders) list their single output name, whereas
+each column entering a reduced table (`table="reduce"` or a `PCA` remainder)
+lists every `table__*` or `remainder__*` component, and each column feeding a
+mixing module or `"mlp"` lists every module output; dropped and unselected
+columns hold `()`. On {class}`~lazy.Schema`, `.names`, `.item_columns`,
+`.table_columns`, and `.dropped_columns` return the column names in each
+group, and `.output_columns_for(name)` returns the output column tuple for
+`name`.
 
 ## Classical encoders
 
