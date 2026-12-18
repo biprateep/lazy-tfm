@@ -1899,10 +1899,12 @@ def _with_bagging_remedy(
         else f"the context has {n_rows:,} rows"
     )
     alternatives = (
-        "ignore_pretraining_limits=True to bypass the CPU limit, or run on a "
-        "GPU (device='cuda' or device='mps')"
+        "ignore_pretraining_limits=True to bypass the CPU limit "
+        "(predictions beyond it are extrapolation), or run on a GPU "
+        "(device='cuda')"
         if cpu_only
-        else "ignore_pretraining_limits=True to bypass upstream's row limit"
+        else "ignore_pretraining_limits=True to bypass upstream's row limit "
+        "(predictions beyond it are extrapolation)"
     )
     return type(error)(
         f"{message}\nTabPFN {estimator.version} takes at most {limit:,} "

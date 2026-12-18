@@ -10,6 +10,7 @@ what a network makes of them. Every feature column is
 its columns arrive in.
 """
 
+import copy
 import dataclasses
 import pickle
 
@@ -19,6 +20,7 @@ import pytest
 
 import lazy
 from lazy import models
+from lazy.models import _device
 from lazy.models import _members
 from lazy.models import _transforms
 from lazy.models import limix
@@ -308,6 +310,7 @@ def test_tabpfn_says_bagging_below_its_limit_is_the_remedy(
     assert seen in message
     assert f"bag_size={BAG_ROWS} (or fewer) with n_estimators >= 3" in message
     assert "ignore_pretraining_limits=True" in message
+    assert "extrapolation" in message
 
 
 def test_tabpfn_cpu_limit_error_gives_bagging_limit_and_gpu_remedies(
@@ -331,7 +334,9 @@ def test_tabpfn_cpu_limit_error_gives_bagging_limit_and_gpu_remedies(
     msg = str(remedied)
     assert f"bag_size={BAG_ROWS} (or fewer) with n_estimators >= 3" in msg
     assert "ignore_pretraining_limits=True" in msg
-    assert "device='cuda'" in msg and "device='mps'" in msg
+    assert "extrapolation" in msg
+    assert "device='cuda'" in msg
+    assert "device='mps'" not in msg
 
 
 @pytest.mark.checkpoint
@@ -517,6 +522,19 @@ def test_fitted_context_record_tracks_policy_indices_coverage_and_weights(
     assert len(const_clf.context_.indices) == 2
 
 
+def _assert_read_only_record(rec: models.ContextRecord) -> None:
+    """Checks that every array field on ``rec`` rejects in-place writes."""
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        rec.coverage = 0.0  # type: ignore[misc]
+    for arr in (*rec.indices, rec.inclusion_counts, rec.uncovered_rows):
+        assert not arr.flags.writeable
+        with pytest.raises(ValueError, match="read-only"):
+            arr[:1] = 0
+    assert not rec.member_weights.flags.writeable
+    with pytest.raises(ValueError, match="read-only"):
+        rec.member_weights[:1] = 1.0
+
+
 def test_context_record_is_read_only_and_pickles(monkeypatch, data):
     X, y = data
     fakes.install("tabicl", monkeypatch)
@@ -524,16 +542,25 @@ def test_context_record_is_read_only_and_pickles(monkeypatch, data):
         "tabicl", n_estimators=2, bag_size=10, device="cpu", random_state=SEED
     ).fit(X, y)
     rec = est.context_
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        rec.coverage = 0.0  # type: ignore[misc]
-    for arr in (*rec.indices, rec.inclusion_counts, rec.uncovered_rows):
-        with pytest.raises(ValueError, match="read-only"):
-            arr[:1] = 0
-    with pytest.raises(ValueError, match="read-only"):
-        rec.member_weights[:1] = 1.0
+    _assert_read_only_record(rec)
+    with pytest.raises(TypeError, match="unhashable"):
+        hash(rec)
 
-    restored = pickle.loads(pickle.dumps(est)).context_
-    assert restored == rec
+    for restored_est in (
+        pickle.loads(pickle.dumps(est)),
+        copy.deepcopy(est),
+    ):
+        assert restored_est.context_ == rec
+        _assert_read_only_record(restored_est.context_)
+    for restored_rec in (
+        pickle.loads(pickle.dumps(rec)),
+        copy.deepcopy(rec),
+    ):
+        assert restored_rec == rec
+        _assert_read_only_record(restored_rec)
+
+    # Pre-PR pickles lack any stored context_ attribute and still resolve it.
+    assert "context_" not in est.estimator_.__dict__
     other = lazy.LazyModel(
         "tabicl",
         n_estimators=2,
@@ -543,16 +570,32 @@ def test_context_record_is_read_only_and_pickles(monkeypatch, data):
     ).fit(X, y)
     assert other.context_ != rec
     assert rec != "not a record"
-    assert restored.policy == rec.policy
-    assert restored.seed == rec.seed
-    assert restored.coverage == rec.coverage
+    assert restored_rec.policy == rec.policy
+    assert restored_rec.seed == rec.seed
+    assert restored_rec.coverage == rec.coverage
     np.testing.assert_array_equal(
-        restored.inclusion_counts, rec.inclusion_counts
+        restored_rec.inclusion_counts, rec.inclusion_counts
     )
-    np.testing.assert_array_equal(restored.uncovered_rows, rec.uncovered_rows)
-    np.testing.assert_array_equal(restored.member_weights, rec.member_weights)
-    for r_idx, e_idx in zip(restored.indices, rec.indices, strict=True):
+    np.testing.assert_array_equal(
+        restored_rec.uncovered_rows, rec.uncovered_rows
+    )
+    np.testing.assert_array_equal(
+        restored_rec.member_weights, rec.member_weights
+    )
+    for r_idx, e_idx in zip(restored_rec.indices, rec.indices, strict=True):
         np.testing.assert_array_equal(r_idx, e_idx)
+
+    # Constant target and single-class fits also backfill context_ after pickle.
+    const_reg = lazy.LazyModel(
+        "tabicl", n_estimators=2, device="cpu", random_state=SEED
+    ).fit(X, np.full(N_ROWS, 3.5))
+    const_clf = lazy.LazyClassifier(
+        "tabicl", n_estimators=2, device="cpu", random_state=SEED
+    ).fit(X, np.zeros(N_ROWS, dtype=int))
+    for fit_est in (const_reg, const_clf):
+        loaded = pickle.loads(pickle.dumps(fit_est))
+        assert loaded.context_ == fit_est.context_
+        _assert_read_only_record(loaded.context_)
 
 
 @pytest.mark.parametrize("task", ["regression", "classification"])
@@ -564,12 +607,21 @@ def test_member_indices_are_identical_across_two_device_memory_limits(
 
     seen_calls = []
     contexts = []
+    outputs = []
     for free_bytes, expected_cached in ((100, True), (1, False)):
         recorder = fakes.Recorder()
         cls = fakes.install("limix", monkeypatch, recorder)
         monkeypatch.setattr(
             limix, "_free_device_memory", lambda _n, limit=free_bytes: limit
         )
+        for helper in (
+            "free_memory",
+            "memory_allowance",
+            "dedicated_memory_left",
+        ):
+            monkeypatch.setattr(
+                _device, helper, lambda _d="cpu", limit=free_bytes: limit
+            )
         monkeypatch.setattr(
             limix._limix_stream, "cache_bytes", lambda *_a, **_kw: 1
         )
@@ -604,10 +656,12 @@ def test_member_indices_are_identical_across_two_device_memory_limits(
             seen_calls.append(_member_calls(recorder))
         else:
             seen_calls.append({k: [rows] for k, rows in enumerate(cls_rows)})
+        outputs.append(est.predict_proba(X[:8]))
         contexts.append(est.context_)
 
     high_calls, low_calls = seen_calls
     high_ctx, low_ctx = contexts
+    np.testing.assert_array_equal(outputs[0], outputs[1])
     assert high_ctx == low_ctx
     assert high_ctx.policy == low_ctx.policy == "independent_bags"
     assert high_ctx.seed == low_ctx.seed == SEED

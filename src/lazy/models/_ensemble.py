@@ -1198,6 +1198,31 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             return 8 * _UNIT_ROUNDOFF[self.mixed_precision_dtype]
         return CONTEXT_ROUNDING
 
+    @property
+    def context_(self) -> _members.ContextRecord:
+        """Read-only summary of which context rows each member saw.
+
+        Computed on access from the fitted member plan and context state so
+        every array returned has ``flags.writeable == False`` across fits and
+        unpickled models alike.
+        """
+        validation.check_is_fitted(self, "n_context_")
+        if "member_groups_" not in self.__dict__:
+            return _members.full_record(
+                n_rows=self.n_context_,
+                n_members=self._n_members(),
+                seed=self.random_state_,
+            )
+        is_clf = getattr(self, "task_", "regression") == "classification"
+        stratified = is_clf and bool(getattr(self, "bagging_", False))
+        return _members.summarize(
+            self.member_groups_,
+            n_rows=self.n_context_,
+            bag_rows=self.bag_rows_,
+            seed=self.random_state_,
+            stratified=stratified,
+        )
+
     def _group_weights(self) -> _typing.FloatArray:
         """Each group's weight in the pool, its share of the members."""
         weights = np.array([g.n_members for g in self.member_groups_], float)
@@ -1467,11 +1492,6 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         fell_back = self._start_fit()
         if self.n_classes_ == 1:
             self.n_context_ = int(len(y))
-            self.context_ = _members.full_record(
-                n_rows=self.n_context_,
-                n_members=self._n_members(),
-                seed=self.random_state_,
-            )
             self.provenance_ = {
                 "backend": self.backend,
                 "version": self.version,
@@ -1575,13 +1595,6 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             n_kept=n_kept,
             native_feature_shuffle=self.native_feature_shuffle,
             strata=strata,
-        )
-        self.context_ = _members.summarize(
-            self.member_groups_,
-            n_rows=n_rows,
-            bag_rows=self.bag_rows_,
-            seed=self.random_state_,
-            stratified=strata is not None and self.bagging_,
         )
         features = X.to_numpy(dtype=np.float64)
         self.transformers_: list[_transforms.ScaffoldTransform | None] = []
@@ -1762,11 +1775,6 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         """
         self.constant_target_ = value
         self.n_context_ = int(n_rows)
-        self.context_ = _members.full_record(
-            n_rows=self.n_context_,
-            n_members=self._n_members(),
-            seed=self.random_state_,
-        )
         self.native_grid_ = constant_grid(value)
         self.provenance_ = {
             "backend": self.backend,
@@ -2635,6 +2643,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         # A pickle from before a uniform parameter existed gets its default.
         for name, default in UNIFORM_DEFAULTS.items():
             state.setdefault(name, default)
+        state.pop("context_", None)
         if "handles_" in state:
             state.setdefault("_ecoc_codebook_", None)
             state.setdefault("_ecoc_slots_", None)

@@ -9,6 +9,9 @@ change the API.
 
 ### Changed
 
+- Clarified TabPFN context-limit error remedies to list `bag_size`,
+  `n_estimators`, `ignore_pretraining_limits=True` (noting extrapolation beyond
+  the limit), and GPU `device='cuda'` ([#739](https://github.com/biprateep/lazy-tfm/issues/739)).
 - Moved `tabpfn` from `[tabpfn]` into base package dependencies so a plain
   `pip install lazy-tfm` supports both regression and classification
   quickstarts out of the box, while keeping `[tabpfn]` as an empty
@@ -88,12 +91,9 @@ change the API.
 
 ### Added
 
-- Added a read-only `context_` attribute (`lazy.models.ContextRecord`)
-  on every fitted backend ensemble, recording `policy`, `seed`, `n_context`,
-  `bag_rows`, `stratified`, per-member `indices`, `inclusion_counts`,
-  `coverage`, `uncovered_rows`, and uniform `member_weights` without changing
-  any prediction; made TabPFN context-limit errors list `bag_size`,
-  `n_estimators`, `ignore_pretraining_limits=True`, and GPU `device` options
+- Added a read-only `context_` property (`lazy.models.ContextRecord`) on fitted
+  backend ensembles exposing which context rows each member saw, coverage, and
+  uncovered rows without changing any prediction
   ([#739](https://github.com/biprateep/lazy-tfm/issues/739)).
 - Multi-channel time-series support in `lazy.time`
   ([#515](https://github.com/biprateep/lazy-tfm/issues/515)). `Statistics`,

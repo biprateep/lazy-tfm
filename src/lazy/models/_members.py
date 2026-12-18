@@ -139,13 +139,14 @@ def _readonly_ints(
     return array
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, eq=False)
 class ContextRecord:
     """Read-only summary of which context rows each ensemble member saw.
 
     Distinguishes sampling counts (``indices`` and ``inclusion_counts``) from
-    each member's combination weight (``member_weights``). Every array is
-    read-only so downstream inspection cannot mutate the fitted record.
+    each member's nominal combination weight (``member_weights``). Exposed
+    arrays are read-only copies; flipping ``flags.writeable`` mutates only that
+    copy and does not affect fitted model state.
 
     Attributes:
         policy: Context selection policy, ``"full"`` or
@@ -163,8 +164,10 @@ class ContextRecord:
         uncovered_rows: Read-only sorted ``intp`` array of context indices not
             seen by any member.
         member_weights: Read-only ``float64`` array of shape
-            ``(n_estimators,)`` giving each member's uniform combination
-            weight ``1.0 / n_estimators``.
+            ``(n_estimators,)`` giving each member's nominal uniform
+            combination weight ``1.0 / n_estimators`` (ignored under
+            ``member_combination="quantile_trimmed_average"``, and further
+            reweighted by ``class_prior_weights_`` in classification).
     """
 
     policy: str
@@ -177,6 +180,24 @@ class ContextRecord:
     coverage: float
     uncovered_rows: _typing.IntArray
     member_weights: _typing.FloatArray
+
+    def _freeze_arrays(self) -> None:
+        """Marks every array attribute read-only."""
+        for rows in self.indices:
+            rows.flags.writeable = False
+        self.inclusion_counts.flags.writeable = False
+        self.uncovered_rows.flags.writeable = False
+        self.member_weights.flags.writeable = False
+
+    def __post_init__(self) -> None:
+        """Freezes arrays on construction."""
+        self._freeze_arrays()
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restores pickled/deepcopied state with read-only array flags."""
+        for name, value in state.items():
+            object.__setattr__(self, name, value)
+        self._freeze_arrays()
 
     def __eq__(self, other: object) -> bool:
         """Compares records elementwise across index and weight arrays."""
