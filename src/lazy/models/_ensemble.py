@@ -1258,10 +1258,10 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 [", ".join(found[:-1]), found[-1]] if found[:-1] else found
             )
             others = f" {self.display_name} {listed} classify."
+        guide = base._CLASSIFICATION_GUIDE  # noqa: SLF001 - lazy's own.
         return (
-            f"{name} does not classify yet: lazy is adding each backend's own"
-            f" classifier ({base._ISSUE}). To fit numbers as numbers, pass"  # noqa: SLF001 - lazy's own.
-            f" task='regression'.{others}"
+            f"{name} does not classify ({guide}). To fit numbers as "
+            f"numbers, pass task='regression'.{others}"
         )
 
     def _has_softmax(self) -> bool:
@@ -2684,8 +2684,8 @@ def _class_alternatives(
 ) -> str:
     """The registered backends that take ``n_classes`` classes, as a sentence.
 
-    Those that classify now come apart from those whose classifiers #695
-    adds; a limit that is not confirmed says so.
+    Those that classify now come apart from estimators without a class head;
+    a limit that is not confirmed says so.
 
     Args:
         n_classes: The number of classes.
@@ -2754,8 +2754,9 @@ def _class_alternatives(
                 "these will"
             )
         )
+        guide = base._CLASSIFICATION_GUIDE  # noqa: SLF001 - lazy's own.
         sentences.append(
-            f"{lead} once their classifiers are added ({base._ISSUE}): "  # noqa: SLF001 - lazy's own.
+            f"{lead} once their classifiers are added ({guide}): "
             f"{'; '.join(planned)}."
         )
     return " ".join(sentences) or "No registered backend takes that many."

@@ -980,9 +980,9 @@ def test_a_version_without_a_class_head_refuses_classes_before_loading(
     monkeypatch.setattr(cls, "_load_checkpoint", _refuse)
     monkeypatch.setattr(cls, "_import_backend", _refuse)
     X = np.random.default_rng(0).normal(size=(30, 2))
-    with pytest.raises(NotImplementedError, match="issues/695"):
+    with pytest.raises(NotImplementedError, match="guide/classification.html"):
         cls(version="v3").fit(X, np.array(["a", "b", "c"] * 10))
-    with pytest.raises(NotImplementedError, match="issues/695"):
+    with pytest.raises(NotImplementedError, match="guide/classification.html"):
         cls(version="v3", task="classification").fit(X, np.arange(30) % 2 == 0)
 
 

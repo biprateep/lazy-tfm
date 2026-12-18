@@ -1083,10 +1083,7 @@ class CalibratedClassifier(
         ordered: bool = False,
     ) -> None:
         """Validates classification support and wrapped estimator limits."""
-        if task != "classification":
-            raise TypeError(
-                "CalibratedClassifier only fits classification tasks"
-            )
+        del task
         self._validate_params()
         if self.estimator is None:
             raise ValueError("estimator must be provided before fitting")
@@ -1096,11 +1093,8 @@ class CalibratedClassifier(
 
     def _fit_classes(self, X: pd.DataFrame, y: _typing.IntArray) -> None:
         """Clones, checks, and fits ``self.estimator`` on encoded classes."""
-        self._validate_params()
-        if self.estimator is None:
-            raise ValueError("estimator must be provided before fitting")
-        self._check_wrapped_estimator(
-            self.estimator, self.n_classes_, ordered=self.ordered_
+        self._check_task_support(
+            "classification", self.n_classes_, ordered=self.ordered_
         )
         inner = sklearn_base.clone(self.estimator)
         end = _final_step(inner)

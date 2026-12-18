@@ -127,9 +127,11 @@ class RowScores(NamedTuple):
     terms: dict[str, _typing.FloatArray]
 
 
-_ISSUE = "https://github.com/biprateep/lazy-tfm/issues/695"
-"""Where native classification is planned, for the errors of what is not
-there yet."""
+_CLASSIFICATION_GUIDE = (
+    "https://lazy-tfm.readthedocs.io/en/latest/guide/classification.html"
+)
+"""Documentation for native classification, for errors when an estimator has
+no class head."""
 
 _NO_GRID = "a classifier answers on its classes, not on a grid: {}"
 """The error of a grid passed to a classifier."""
@@ -280,8 +282,8 @@ class BaseDensityRegressor(
     def _class_unsupported_error(self) -> NotImplementedError:
         """Returns NotImplementedError for estimators without a class head."""
         return NotImplementedError(
-            f"{type(self).__name__} does not classify yet; native "
-            f"classification is being added ({_ISSUE})"
+            f"{type(self).__name__} does not classify; see the classification "
+            f"guide ({_CLASSIFICATION_GUIDE})"
         )
 
     def _predict_class_proba(self, X: pd.DataFrame) -> _typing.FloatArray:
@@ -1155,7 +1157,8 @@ class BaseDensityRegressor(
         _warnings.warn(
             f"y is boolean, so {type(self).__name__} reads it as a regression "
             "on 0 and 1 until this model supports classification "
-            f"({_ISSUE}); it will then read it as two classes. {advice}",
+            f"({_CLASSIFICATION_GUIDE}); it will then read it as two classes. "
+            f"{advice}",
             FutureWarning,
         )
         return "regression"
