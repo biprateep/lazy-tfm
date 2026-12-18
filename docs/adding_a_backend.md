@@ -562,10 +562,10 @@ only imports: scikit-learn 1.10 computes quantiles by numpy's
 backend sets `quantile_method` to the method its model was trained with;
 every model so far expects `"linear"`. lazy's own quantile transforms take
 it. Where the model's own steps fit a subclass of scikit-learn's
-`QuantileTransformer`, the backend's `_import_backend` passes the class to
-`lazy._compat.use_quantile_method`, as TabPFN's does for its
-`AdaptiveQuantileTransformer`. A subclass that computes its own quantiles,
-as LimiX's does, needs nothing.
+`QuantileTransformer` that inherits scikit-learn's fit, the backend's
+`_import_backend` passes the class to `lazy._compat.use_quantile_method`. A
+subclass that computes its own quantiles, as LimiX's and TabPFN 10.5's do, needs
+nothing.
 
 ## A backend in its own package
 
