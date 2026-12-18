@@ -19,7 +19,6 @@ import pytest
 
 import lazy
 from lazy import models
-from lazy.models import _device
 from lazy.models import _members
 from lazy.models import _transforms
 from lazy.models import limix
@@ -568,7 +567,6 @@ def test_member_indices_are_identical_across_two_device_memory_limits(
     for free_bytes, expected_cached in ((100, True), (1, False)):
         recorder = fakes.Recorder()
         cls = fakes.install("limix", monkeypatch, recorder)
-        monkeypatch.setattr(_device, "resolve_device", lambda device: "cuda:0")
         monkeypatch.setattr(
             limix, "_free_device_memory", lambda _n, limit=free_bytes: limit
         )
@@ -591,7 +589,7 @@ def test_member_indices_are_identical_across_two_device_memory_limits(
         est = cls(
             n_estimators=N_MEMBERS,
             bag_size=BAG_ROWS,
-            device="cuda",
+            device="cpu",
             random_state=SEED,
             progress=False,
             task=task,
