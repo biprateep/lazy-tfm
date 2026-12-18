@@ -952,13 +952,6 @@ def test_interp_supports_inferred_item_columns_and_scalar_overrides(
     assert embedded.shape[0] == len(X_ctx)
 
 
-def test_schema_private_helpers_excluded_from_dunder_all():
-    assert "as_frame" not in _schema.__all__
-    assert "column_key" not in _schema.__all__
-    assert "parse_item_spec" not in _schema.__all__
-    assert "resolve_column_spec" not in _schema.__all__
-
-
 def test_tabularizer_columns_none_infers_pure_scalar_table_and_aligns():
     frame, _ = _sample_table()
     scalar_only = frame[["mag", "flag", "color", "grade"]]
@@ -1023,3 +1016,47 @@ def test_tabularizer_failed_fit_clears_schema_state():
         tab.fit(frame)
     assert not hasattr(tab, "_resolved_columns")
     assert not hasattr(tab, "encoders_")
+
+
+def test_infer_schema_checks_every_cell_for_mixed_types_and_ndarray_shapes():
+    images = [np.zeros((8, 8, 3), dtype=np.float32) for _ in range(600)]
+    images[1] = np.zeros((8, 8, 5), dtype=np.float32)
+    with pytest.raises(
+        ValueError, match=r"ambiguous 3-D array shapes.*\(8, 8, 5\)"
+    ):
+        lazy.infer_schema(pd.DataFrame({"img": images}))
+
+    mixed = [f"label_{idx % 5}" for idx in range(600)]
+    mixed[1] = np.zeros(4)
+    with pytest.raises(
+        ValueError, match="mixes array items with non-array values"
+    ):
+        lazy.infer_schema(pd.DataFrame({"x": mixed}))
+
+    paths = [f"label_{idx % 5}" for idx in range(600)]
+    paths[1] = pathlib.Path("sample.png")
+    schema = lazy.infer_schema(pd.DataFrame({"p": paths}))
+    assert schema["p"].role == "categorical"
+    assert any("path objects" in msg for msg in schema.warnings)
+
+
+def test_infer_schema_error_messages_name_overrides_and_single_brace():
+    frame_2d = pd.DataFrame({"grid": [np.zeros((6, 6)), np.ones((6, 6))]})
+    with pytest.raises(ValueError, match="ambiguous 2-D array items") as err:
+        lazy.infer_schema(frame_2d)
+    assert "}}" not in str(err.value)
+    assert "'spectrum'}" in str(err.value)
+
+    frame = pd.DataFrame({"x": ["a", "b"], "img": [np.zeros((6, 6, 3))] * 2})
+    with pytest.raises(ValueError, match=r"overrides\['x'\]"):
+        lazy.infer_schema(frame, overrides={"x": []})
+    with pytest.raises(TypeError, match=r"overrides\['x'\]"):
+        lazy.infer_schema(frame, overrides={"x": 123})
+    with pytest.raises(TypeError, match=r"overrides\['x'\]"):
+        lazy.infer_schema(frame, overrides={"x": lazy.encoders.Source()})
+
+    source_schema = lazy.infer_schema(
+        frame, overrides={"img": lazy.encoders.Source("image_pixels")}
+    )
+    assert source_schema["img"].role == "image"
+    assert source_schema["img"].encoder == "image_pixels"

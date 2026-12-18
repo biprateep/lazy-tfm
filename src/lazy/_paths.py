@@ -320,11 +320,7 @@ def _upto(member: Any, at: str) -> dict[str, Any]:
         if columns is None
         else {
             str(column): _granularity.structure(
-                (
-                    step._item_columns()  # noqa: SLF001 - resolved item columns.
-                    if hasattr(step, "_item_columns")
-                    else step.columns
-                )[column]
+                _step_item_columns(step)[column]
             )
             for column in columns
         }
@@ -355,6 +351,13 @@ def locate(
     raise AssertionError(f"check_stage lets no such stage through: {at=}")
 
 
+def _step_item_columns(step: Any) -> Any:
+    """Returns a step's resolved item-column mapping."""
+    if hasattr(step, "_item_columns"):
+        return step._item_columns()  # noqa: SLF001 - resolved item columns.
+    return step.columns
+
+
 def _embeddings(name: str, step: Any) -> dict[str, tuple[Hashable, ...]]:
     """The stages inside a step, by name: a ``Tabularizer``'s embeddings.
 
@@ -370,11 +373,7 @@ def _embeddings(name: str, step: Any) -> dict[str, tuple[Hashable, ...]]:
     """
     if not _opens(step):
         return {}
-    item_cols = (
-        step._item_columns()  # noqa: SLF001 - resolved item columns.
-        if hasattr(step, "_item_columns")
-        else step.columns
-    )
+    item_cols = _step_item_columns(step)
     if not item_cols:
         return {}
     found: dict[str, tuple[Hashable, ...]] = {

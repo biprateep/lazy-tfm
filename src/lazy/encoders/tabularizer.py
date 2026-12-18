@@ -244,8 +244,6 @@ class Source:
             _check_statistics(self.statistics, "Source's statistics")
 
 
-_schema.register_source_type(Source)
-
 # The values of ``table`` that are shortcuts for a Source.
 _TABLES = {
     "reduce": Source(),

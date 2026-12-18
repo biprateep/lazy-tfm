@@ -37,15 +37,8 @@ __all__ = [
     "scalar_role",
 ]
 
-_SOURCE_TYPE: type[Any] | None = None
 _PROSE_MIN_UNIQUE_RATIO = 0.5
 _INFER_SAMPLE_SIZE = 256
-
-
-def register_source_type(cls: type[Any]) -> None:
-    """Registers ``tabularizer.Source`` without circular imports."""
-    global _SOURCE_TYPE
-    _SOURCE_TYPE = cls
 
 
 SCALAR_ROLES = frozenset(
@@ -397,14 +390,15 @@ def resolve_encoder(
     spec: object,
     *,
     clone: bool = False,
+    role_source: str = "columns",
 ) -> _base.BaseEncoder:
     """Resolves an encoder instance or registered name for one item column."""
     if isinstance(spec, _base.BaseEncoder):
         return sklearn_base.clone(spec) if clone else spec
     if not isinstance(spec, str):
         raise TypeError(
-            f"columns[{column!r}] must be a modality, an encoder name or an"
-            f" encoder; got {type(spec).__name__}"
+            f"{role_source}[{column!r}] must be a modality, an encoder name or"
+            f" an encoder; got {type(spec).__name__}"
         )
     return registry.get_encoder(spec)
 
@@ -414,27 +408,36 @@ def parse_item_spec(
     spec: object,
     *,
     clone: bool = False,
+    role_source: str = "columns",
 ) -> tuple[list[Any], _base.BaseEncoder]:
     """Parses one item column spec into ``(augmentations, encoder)``."""
+    from lazy.encoders import (  # noqa: PLC0415 - avoids circular import.
+        tabularizer,
+    )
+
     target = spec
-    if _SOURCE_TYPE is not None and isinstance(spec, _SOURCE_TYPE):
+    if isinstance(spec, tabularizer.Source):
         if spec.encoder is None:
             raise TypeError(
-                f"columns[{column!r}] is a Source without an encoder; give"
-                " it one, such as Source('image')"
+                f"{role_source}[{column!r}] is a Source without an encoder;"
+                " give it one, such as Source('image')"
             )
         target = spec.encoder
     if not isinstance(target, (list, tuple)):
-        return [], resolve_encoder(column, target, clone=clone)
+        return [], resolve_encoder(
+            column, target, clone=clone, role_source=role_source
+        )
     if not target:
-        raise ValueError(f"columns[{column!r}] must not be an empty list")
+        raise ValueError(f"{role_source}[{column!r}] must not be an empty list")
     for given in target[:-1]:
         if not hasattr(given, "fit_transform"):
             raise TypeError(
-                f"columns[{column!r}] must list augmentations, then what"
+                f"{role_source}[{column!r}] must list augmentations, then what"
                 f" encodes the column; got {type(given).__name__} first"
             )
-    return list(target[:-1]), resolve_encoder(column, target[-1], clone=clone)
+    return list(target[:-1]), resolve_encoder(
+        column, target[-1], clone=clone, role_source=role_source
+    )
 
 
 def _resolve_column_spec(
@@ -448,7 +451,7 @@ def _resolve_column_spec(
     if isinstance(spec, str) and spec in SCALAR_ROLES:
         _validate_scalar_override(column, spec, series, role_source=role_source)
         return ("scalar", spec, None)
-    _, encoder = parse_item_spec(column, spec)
+    _, encoder = parse_item_spec(column, spec, role_source=role_source)
     return ("item", encoder.modality, encoder_name(encoder))
 
 
@@ -456,19 +459,33 @@ def _infer_array_column(
     column: Hashable, values: Sequence[Any]
 ) -> tuple[str, str, str, str]:
     """Infers an item role for a column whose non-missing cells are arrays."""
-    ndims: set[int] = set()
-    shapes: list[tuple[int, ...]] = []
+    ndarrays: list[np.ndarray] = []
+    other: list[Any] = []
     for value in values:
+        if isinstance(value, np.ndarray):
+            ndarrays.append(value)
+        else:
+            other.append(value)
+    if len(other) > _INFER_SAMPLE_SIZE:
+        indices = np.linspace(0, len(other) - 1, _INFER_SAMPLE_SIZE, dtype=int)
+        sampled_other = [other[idx] for idx in indices]
+    else:
+        sampled_other = other
+    arrays: list[np.ndarray] = list(ndarrays)
+    for value in sampled_other:
         if isinstance(value, pd.DataFrame):
-            arr = value.to_numpy()
+            arrays.append(value.to_numpy())
         else:
             try:
-                arr = np.asarray(value)
+                arrays.append(np.asarray(value))
             except ValueError:
                 raise ValueError(
                     f"column {column!r} holds ragged array items; declare"
                     f" overrides={{{column!r}: ...}} explicitly"
                 ) from None
+    ndims: set[int] = set()
+    shapes: list[tuple[int, ...]] = []
+    for arr in arrays:
         if arr.dtype == object or not (
             np.issubdtype(arr.dtype, np.number)
             or np.issubdtype(arr.dtype, np.bool_)
@@ -488,13 +505,19 @@ def _infer_array_column(
         )
     (ndim,) = ndims
     if ndim == 3:
-        unambiguous = all(
-            height >= _MIN_IMAGE_SIDE
-            and width >= _MIN_IMAGE_SIDE
-            and channels in _IMAGE_CHANNELS
-            for height, width, channels in shapes
+        bad_shape = next(
+            (
+                shape
+                for shape in shapes
+                if not (
+                    shape[0] >= _MIN_IMAGE_SIDE
+                    and shape[1] >= _MIN_IMAGE_SIDE
+                    and shape[2] in _IMAGE_CHANNELS
+                )
+            ),
+            None,
         )
-        if unambiguous:
+        if bad_shape is None:
             enc = registry.DEFAULT_ENCODERS["image"]
             return (
                 "image",
@@ -505,7 +528,7 @@ def _infer_array_column(
             )
         raise ValueError(
             f"column {column!r} has ambiguous 3-D array shapes"
-            f" (sample {shapes[0]!r}); pass"
+            f" (sample {bad_shape!r}); pass"
             f" columns={{{column!r}: 'image'}} or"
             f" overrides={{{column!r}: 'image'}} explicitly (expected"
             " channels-last (H, W, C) with H>=5, W>=5, C in (1, 3, 4))"
@@ -515,7 +538,7 @@ def _infer_array_column(
             f"column {column!r} has ambiguous 2-D array items (sample"
             f" {shapes[0]!r}); specify columns={{{column!r}: 'image' | 'time'"
             f" | 'spectrum'}} or overrides={{{column!r}: 'image' | 'time'"
-            " | 'spectrum'}}"
+            " | 'spectrum'}"
         )
     if ndim == 1:
         lengths = sorted({shape[0] for shape in shapes})
@@ -604,14 +627,7 @@ def _infer_object_column(
             " 'categorical'",
             "all_missing",
         )
-    if len(present) > _INFER_SAMPLE_SIZE:
-        indices = np.linspace(
-            0, len(present) - 1, _INFER_SAMPLE_SIZE, dtype=int
-        )
-        sample = [present[idx] for idx in indices]
-    else:
-        sample = present
-    if any(isinstance(value, os.PathLike) for value in sample):
+    if any(isinstance(value, os.PathLike) for value in present):
         return (
             "categorical",
             None,
@@ -621,7 +637,7 @@ def _infer_object_column(
             f" overrides={{{column!r}: 'image'}} explicitly)",
             "path",
         )
-    pil_flags = [_is_pil_image(value) for value in sample]
+    pil_flags = [_is_pil_image(value) for value in present]
     if any(pil_flags):
         if not all(pil_flags):
             raise ValueError(
@@ -636,14 +652,14 @@ def _infer_object_column(
             " pass columns= or overrides= to override",
             "inferred",
         )
-    array_flags = [_is_array_item(value) for value in sample]
+    array_flags = [_is_array_item(value) for value in present]
     if any(array_flags):
         if not all(array_flags):
             raise ValueError(
                 f"column {column!r} mixes array items with non-array values;"
                 f" declare overrides={{{column!r}: ...}} explicitly"
             )
-        return _infer_array_column(column, sample)
+        return _infer_array_column(column, present)
     if all(isinstance(value, (str, np.str_)) for value in present):
         return _infer_string_column(column, [str(value) for value in present])
     return (
