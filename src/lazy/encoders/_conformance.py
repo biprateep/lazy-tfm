@@ -18,12 +18,13 @@ from __future__ import annotations
 
 import inspect
 
+from lazy import _steps
 from lazy.encoders import _base
 from lazy.encoders import _pretrained
 from lazy.models import _conformance
 from lazy.models import _hub
 
-__all__ = ["check_static", "problems"]
+__all__ = ["check_static", "override_warnings", "problems"]
 
 
 def problems(cls: type) -> list[str]:
@@ -45,6 +46,11 @@ def problems(cls: type) -> list[str]:
     if inspect.isabstract(cls):
         missing = sorted(cls.__abstractmethods__)
         found.append(f"abstract methods are not implemented: {missing}")
+    declared = cls.__dict__.get("gradient_kind")
+    if isinstance(declared, str) and declared not in _steps.GRADIENT_KINDS:
+        found.append(
+            f"gradient_kind = {declared!r}, not one of {_steps.GRADIENT_KINDS}"
+        )
     names, defaults = _base.BASE_PARAMS, _base.BASE_DEFAULTS
     if issubclass(cls, _pretrained.PretrainedEncoder):
         default = _hub.DEFAULT_ENCODER_MODELS.get(cls.modality)
@@ -73,6 +79,47 @@ def _pretrained_problems(cls: type[_pretrained.PretrainedEncoder]) -> list[str]:
         found.append(
             f"recipes {sorted(recipes)} are not the models pinned for"
             f" {cls.modality!r} in ENCODER_CHECKPOINTS, {sorted(pinned)}"
+        )
+    return found
+
+
+def override_warnings(cls: type) -> list[str]:
+    """Lists discouraged overrides and incomplete gradient declarations.
+
+    Args:
+        cls: Candidate encoder class.
+
+    Returns:
+        One warning message per problem; empty if none or if ``cls`` is not a
+        :class:`~lazy.encoders.BaseEncoder` subclass.
+    """
+    if not (isinstance(cls, type) and issubclass(cls, _base.BaseEncoder)):
+        return []
+    found: list[str] = []
+    for method, reason in (
+        (
+            "fit_transform",
+            "override fit and _encode instead so caching, missing-row"
+            " handling, and validation still run",
+        ),
+        (
+            "get_feature_names_out",
+            "override _names instead so modality/class prefixes stay"
+            " consistent",
+        ),
+    ):
+        if getattr(cls, method) is not getattr(_base.BaseEncoder, method):
+            found.append(f"overrides {method}: {reason}")
+    kind = getattr(cls, "gradient_kind", None)
+    if (
+        isinstance(kind, str)
+        and kind in _steps.GRADIENT_KINDS
+        and kind != "barrier"
+        and getattr(cls, "forward", None) is None
+    ):
+        found.append(
+            f"declares gradient_kind={kind!r} without forward; gradient"
+            " paths fall back to 'barrier'"
         )
     return found
 

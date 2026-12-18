@@ -14,7 +14,10 @@ import pytest
 
 import lazy
 from lazy import testing
+from lazy.encoders import _base as encoder_base
+from lazy.encoders import registry as encoder_registry
 from lazy.models import _differentiable
+from lazy.models import _hub
 from lazy.models import registry
 
 # The fake LimiX needs no upstream package, and its densities, unlike the
@@ -302,3 +305,272 @@ def test_a_pass_without_members_is_refused_only_if_a_group_runs_some(
             check()
     else:
         check()
+
+
+class _CustomFrozenEncoder(encoder_base.BaseEncoder):
+    """Minimal frozen text encoder for testing ``encoder_checks``."""
+
+    modality = "text"
+    gradient_kind = "barrier"
+    barrier_reason = "character counts are discrete"
+
+    def __init__(self, *, batch_size=64, cache=False):
+        self.batch_size = batch_size
+        self.cache = cache
+
+    def _width(self):
+        return 2
+
+    def _names(self):
+        return ["chars", "words"]
+
+    def _encode(self, items):
+        return np.array(
+            [[float(len(s)), float(len(s.split()))] for s in items],
+            dtype=np.float64,
+        )
+
+
+class _CustomDiffEncoder(encoder_base.BaseEncoder):
+    """Minimal differentiable time encoder for testing ``encoder_checks``."""
+
+    modality = "time"
+    gradient_kind = "differentiable"
+
+    def __init__(self, *, batch_size=64, cache=False):
+        self.batch_size = batch_size
+        self.cache = cache
+
+    def _width(self):
+        return 2
+
+    def _names(self):
+        return ["mean", "energy"]
+
+    def _encode(self, items):
+        rows = []
+        for item in items:
+            arr = np.asarray(item, dtype=np.float64)
+            rows.append([float(arr.mean()), float((arr * arr).mean())])
+        return np.asarray(rows, dtype=np.float64)
+
+    def _array(self, item):
+        arr = np.asarray(item, dtype=np.float64)
+        if arr.ndim != 1 or not np.isfinite(arr).all():
+            return None
+        return arr
+
+    def forward(self, items):
+        import torch  # noqa: PLC0415
+
+        if items.ndim != 2 or not bool(items.isfinite().all()):
+            raise lazy._steps.BarrierError("requires finite 2-D series")
+        return torch.stack(
+            [items.mean(dim=1), items.square().mean(dim=1)], dim=1
+        )
+
+
+class _CoupledEncoder(_CustomDiffEncoder):
+    """Encoder whose rows depend on the batch mean (breaks row alignment)."""
+
+    def _encode(self, items):
+        mat = np.stack([np.asarray(item, dtype=np.float64) for item in items])
+        return np.column_stack(
+            [mat.mean(axis=1) - mat.mean(), (mat * mat).mean(axis=1)]
+        )
+
+
+class _BadWidthEncoder(_CustomFrozenEncoder):
+    """Encoder returning wrong output width and ignoring missing items."""
+
+    def _encode(self, items):
+        return np.zeros((len(items), 3), dtype=np.float64)
+
+
+class _BadFitTransformEncoder(_CustomFrozenEncoder):
+    """Encoder overriding ``fit_transform`` directly."""
+
+    def fit_transform(self, X, y=None):
+        return super().fit_transform(X, y)
+
+
+class _NoForwardDiffEncoder(_CustomFrozenEncoder):
+    """Encoder declaring ``differentiable`` without implementing ``forward``."""
+
+    gradient_kind = "differentiable"
+
+
+class _BadOverrideBackend(testing._ValidationStandIn):
+    """Backend overriding ``predict``."""
+
+    backend = "bad_override_ext"
+    has_softmax = False
+    native_categorical = False
+    checkpoints = (
+        _hub.Checkpoint(
+            backend="bad_override_ext",
+            version="v1",
+            repo_id="example/bad-override",
+            package="math",
+            commercial_use=True,
+            revision="0" * 40,
+        ),
+    )
+
+    def __init__(
+        self,
+        *,
+        version="v1",
+        n_estimators=8,
+        transforms="auto",
+        feature_shuffle=True,
+        max_features=None,
+        bag_size=None,
+        kv_cache=True,
+        y_grid=None,
+        categorical_features="from_dtype",
+        device="auto",
+        random_state=0,
+        chunk_size=8_192,
+        softmax_temperature="auto",
+        mixed_precision=True,
+        outlier_threshold="auto",
+        progress="auto",
+        verbose=False,
+        task="auto",
+        class_shuffle=True,
+        class_prior="context",
+        class_extension="auto",
+    ):
+        super().__init__(
+            version=version,
+            n_estimators=n_estimators,
+            transforms=transforms,
+            feature_shuffle=feature_shuffle,
+            max_features=max_features,
+            bag_size=bag_size,
+            kv_cache=kv_cache,
+            y_grid=y_grid,
+            categorical_features=categorical_features,
+            device=device,
+            random_state=random_state,
+            chunk_size=chunk_size,
+            softmax_temperature=softmax_temperature,
+            mixed_precision=mixed_precision,
+            outlier_threshold=outlier_threshold,
+            progress=progress,
+            verbose=verbose,
+            task=task,
+            class_shuffle=class_shuffle,
+            class_prior=class_prior,
+            class_extension=class_extension,
+        )
+
+    def predict(self, X, method="median"):
+        return super().predict(X, method=method)
+
+
+def test_registering_a_backend_with_an_unsupported_override_warns(monkeypatch):
+    monkeypatch.setattr(_hub, "CHECKPOINTS", dict(_hub.CHECKPOINTS))
+    monkeypatch.setattr(_hub, "DEFAULT_VERSIONS", dict(_hub.DEFAULT_VERSIONS))
+    monkeypatch.setattr(registry, "ESTIMATORS", dict(registry.ESTIMATORS))
+    with pytest.warns(lazy.LazyWarning, match="overrides predict"):
+        registry.register("bad_override_ext", _BadOverrideBackend)
+    with pytest.raises(AssertionError, match="unsupported overrides"):
+        testing.backend_checks("bad_override_ext")["no_unsupported_overrides"]()
+
+
+def test_registering_an_encoder_with_bad_override_or_no_forward_warns(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        encoder_registry, "ENCODERS", dict(encoder_registry.ENCODERS)
+    )
+    with pytest.warns(lazy.LazyWarning, match="overrides fit_transform"):
+        encoder_registry.register("bad_ft", _BadFitTransformEncoder)
+    with pytest.warns(lazy.LazyWarning, match="without forward"):
+        encoder_registry.register("bad_grad", _NoForwardDiffEncoder)
+
+
+def test_encoder_checks_pass_on_a_custom_frozen_and_differentiable_encoder(
+    monkeypatch,
+):
+    pytest.importorskip("torch")
+    monkeypatch.setattr(
+        encoder_registry, "ENCODERS", dict(encoder_registry.ENCODERS)
+    )
+    encoder_registry.register("custom_frozen", _CustomFrozenEncoder)
+    encoder_registry.register("custom_diff", _CustomDiffEncoder)
+    for target in (
+        "custom_frozen",
+        "custom_diff",
+        "time_statistics",
+        "text_statistics",
+    ):
+        for check in testing.encoder_checks(target).values():
+            check()
+
+
+def test_encoder_checks_catch_row_coupling_and_missing_nan_handling():
+    with pytest.raises(AssertionError):
+        testing.encoder_checks(_CoupledEncoder)["row_alignment"]()
+    with pytest.raises(ValueError, match="expected"):
+        testing.encoder_checks(_BadWidthEncoder)["common_api"]()
+
+
+def test_reducer_checks_pass_on_a_custom_torch_module_and_builtin_reducers():
+    torch = pytest.importorskip("torch")
+    nn = torch.nn
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        module = nn.Sequential(nn.Linear(6, 8), nn.Tanh(), nn.Linear(8, 3))
+    targets = [
+        module,
+        lazy.encoders.AdaptiveReducer(network=module, n_steps=4),
+        "mlp",
+        "pca",
+    ]
+    for target in targets:
+        for name, check in testing.reducer_checks(
+            target, n_inputs=6, n_columns=3
+        ).items():
+            if (
+                target == "pca"
+                and name == "adapter_gradients_below_detached_encoder"
+            ):
+                with pytest.raises(
+                    unittest.SkipTest, match="trains no adapter"
+                ):
+                    check()
+            else:
+                check()
+
+
+def test_reducer_checks_catch_row_coupling_and_detached_adapter_modules():
+    torch = pytest.importorskip("torch")
+    nn = torch.nn
+
+    class _RowCoupled(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = nn.Linear(6, 3)
+
+        def forward(self, x):
+            return self.linear(x - x.mean(dim=0, keepdim=True))
+
+    class _Detached(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros(6, 3))
+
+        def forward(self, x):
+            return torch.zeros((x.shape[0], 3), dtype=x.dtype, device=x.device)
+
+    with pytest.raises(AssertionError):
+        testing.reducer_checks(_RowCoupled(), n_inputs=6, n_columns=3)[
+            "row_alignment"
+        ]()
+    with pytest.raises(RuntimeError, match="does not require grad"):
+        testing.reducer_checks(_Detached(), n_inputs=6, n_columns=3)[
+            "adapter_gradients_below_detached_encoder"
+        ]()

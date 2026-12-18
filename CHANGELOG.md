@@ -105,6 +105,15 @@ change the API.
 
 ### Added
 
+- Added `lazy.testing.encoder_checks` and `lazy.testing.reducer_checks` to
+  validate custom frozen encoders, differentiable encoders, and reducer modules
+  offline (including adapter training below detached encoders and barrier
+  enforcement on gradient attributions), extended `lazy.testing.backend_checks`
+  with `no_unsupported_overrides` and `row_alignment`, and added `LazyWarning`
+  checks for unsupported method overrides and missing `forward` declarations in
+  `lazy.models.register` and `lazy.encoders.register`
+  ([#740](https://github.com/biprateep/lazy-tfm/issues/740)).
+
 - Added a differentiable forward pass for LAZY's opt-in ECOC classification
   (`class_extension="ecoc"` past `max_classes`), enabling gradient and
   integrated-gradient attributions (`interp.explain` and

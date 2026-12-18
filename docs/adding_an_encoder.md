@@ -251,3 +251,36 @@ An encoder that cannot have a forward, such as one of the characters of a
 text, may say why in `barrier_reason`. A subclass that changes the embedding
 of an encoder with a forward must give its own `forward`, or set
 `gradient_kind = "barrier"`.
+
+## Validating an encoder
+
+{func}`lazy.testing.encoder_checks` checks a custom encoder (registered name,
+subclass, or instance) against the contract without downloading weights:
+registration and {func}`lazy.encoders.capabilities` consistency, scikit-learn
+constructor rules, output width/names and `None` handling, row alignment under
+permutation and `batch_size=1`, cloning and pickling, embedding cache replay,
+and the gradient path (checking `forward` parity and gradients for
+differentiable encoders, or verifying that an adaptive reducer still trains
+below a detached barrier encoder while `interp.explain` warns and stops at
+the barrier):
+
+```python
+import pytest
+
+from lazy import encoders
+from lazy import testing
+
+encoders.register("length", Length)
+assert encoders.capabilities("length").gradient_kind == "barrier"
+
+CHECKS = testing.encoder_checks("length")
+
+
+@pytest.mark.parametrize("check", CHECKS.values(), ids=CHECKS.keys())
+def test_length_meets_the_contract(check):
+    check()
+```
+
+{func}`lazy.encoders.register` also emits a {class}`~lazy.LazyWarning` when
+an encoder overrides `fit_transform` or `get_feature_names_out` directly, or
+declares a non-barrier string `gradient_kind` without implementing `forward`.
