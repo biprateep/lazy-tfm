@@ -1375,6 +1375,40 @@ $s$, which the shares leave out. The octaves do not depend on $n$, so series
 of different lengths compare. A constant series gives zeros but for its
 `mean`.
 
+{class}`lazy.time.CrossChannel` (registered as `"time_cross_channel"`, default
+`n_octaves=4`) summarizes how pairs of channels vary together while keeping
+each channel's mean and standard deviation. Total width is
+$(n_\text{octaves} + 3)\,C(C - 1) / 2 + 2C$ for $C$ channels (to help size
+`n_columns`; for example, $C = 10$ with `n_octaves=4` yields 335 columns). For
+each unordered channel pair $(a, b)$ with $a < b$, restricted to timestamps
+finite in both channels (let $\tilde x_t = x_t - m_x$, $\tilde y_t = y_t - m_y$,
+and $D = \sqrt{(\sum_t \tilde x_t^2)(\sum_t \tilde y_t^2)}$), it emits the
+following pairwise columns, followed by each channel's `mean` and `scale`
+(`channel{c}_mean` and `channel{c}_scale` when $C > 1$, or `mean` and `scale`
+when $C = 1$):
+
+| Column | Value |
+| ------ | ----- |
+| `pair{a}_{b}_corr0` | $\sum_t \tilde x_t \tilde y_t / D$ |
+| `pair{a}_{b}_xcorr_peak` | signed peak of the biased (full-length) normalized linear cross-correlation $\rho(\tau) = \sum_t \tilde x_t \tilde y_{t+\tau} / D$, which damps large lags |
+| `pair{a}_{b}_xcorr_lag` | sample lag $\tau$ at that peak (positive when channel $b$ lags channel $a$; ties break toward smaller $\lvert \tau \rvert$, positive before negative; computed on the compressed jointly-finite series when `NaN` gaps are dropped) |
+| `pair{a}_{b}_coherence_octave{j}` | average over octave $j$ of the Welch magnitude-squared coherence, computed from Hann-windowed, 50%-overlapping, mean-detrended segments of length $\max(4, n // 4)$ (matching `scipy.signal.coherence`) |
+| `channel{c}_mean`, `channel{c}_scale` | per-channel mean $m_c$ and standard deviation $s_c$ removed by normalization (`mean`, `scale` for $C = 1$) |
+
+With segment length $\max(4, n // 4)$ and 50% overlap, every series of length
+$n \ge 16$ averages 7 segments, giving a length-independent baseline coherence
+of about 0.15 for independent white noise across populated octaves. Octaves
+with no frequency bin at the Welch segment resolution (for example, octaves 2
+and 3 at $n = 16$), and series shorter than 6 samples (fewer than two
+segments), return `0` for coherence.
+Fitting on a single-channel series emits a {class}`~lazy.LazyWarning` and
+returns only `mean` and `scale`. When some channel has no finite values while
+another is observed, `transform` warns once and sets pairs involving that
+channel (and that channel's `mean` and `scale`) to `NaN`. Its `forward()` runs
+on `torch.fft` and keeps gradients for `corr0`, `xcorr_peak`,
+`coherence_octave{j}`, `mean`, and `scale`; `xcorr_lag` comes from detached
+`argmax` indices and has zero gradient.
+
 ### Spectra
 
 A spectrum is a 1D numeric array of intensities along a fixed wavelength,
