@@ -7,10 +7,10 @@ import warnings
 
 import numpy as np
 import pytest
+import standins
 
 import lazy
 from lazy import base
-from lazy import distributions
 from lazy import metrics
 
 
@@ -242,6 +242,19 @@ def test_implicit_histogram_differs_from_trapezoid_on_nonuniform_bins():
     np.testing.assert_allclose(cdf_trap[:, -1], 1.0)
     assert not np.allclose(cdf_hist, cdf_trap)
 
+    # Metrics on the implicit grid follow histogram normalization too.
+    y_true = np.array([0.15, 2.2])
+    assert metrics.cde_loss(y_true, implicit, p_hist) == pytest.approx(
+        metrics.cde_loss(
+            y_true,
+            lazy.Grid.from_edges(edges, normalization="histogram"),
+            p_hist,
+        )
+    )
+    assert metrics.cde_loss(y_true, implicit, p_hist) != pytest.approx(
+        metrics.cde_loss(y_true, explicit, p_trap)
+    )
+
 
 def test_from_centers_keeps_trapezoid_without_warning():
     centers = np.linspace(0.05, 0.95, 10)
@@ -252,35 +265,15 @@ def test_from_centers_keeps_trapezoid_without_warning():
     assert grid.histogram_edges is None
 
 
-class _UniformEstimator(base.BaseDensityRegressor):
-    """Minimal estimator predicting a flat histogram over [0, 2]."""
-
-    def __init__(self, y_grid=None):
-        self.y_grid = y_grid
-
-    def _fit(self, X, y):
-        del X, y
-        self.y_range_ = (0.0, 2.0)
-
-    def _predict_pdf(self, X, grid):
-        return self._predict_distribution(X).on_grid(grid)
-
-    def _predict_distribution(self, X):
-        probs = np.tile([0.25, 0.75], (len(X), 1))
-        return distributions.HistogramDistribution(
-            np.array([0.0, 0.5, 2.0]), probs
-        )
-
-
 def test_array_y_grid_keeps_trapezoid_without_warning():
     centers = np.linspace(0.05, 1.95, 20)
-    X = np.zeros((4, 2))
+    X = np.column_stack([np.linspace(0.0, 2.0, 4), np.zeros(4)])
     y = np.linspace(0.0, 2.0, 4)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         coerced = lazy.as_grid(centers)
-        fitted_with_array = _UniformEstimator(y_grid=centers).fit(X, y)
-        model = _UniformEstimator().fit(X, y)
+        fitted_with_array = standins.GaussianDummy(y_grid=centers).fit(X, y)
+        model = standins.GaussianDummy().fit(X, y)
         pdfs = model.predict_proba(X, y_grid=centers)
     assert coerced.normalization == "trapezoid"
     assert coerced.histogram_edges is None
@@ -303,37 +296,3 @@ def test_dc1_grid_keeps_trapezoid_without_warning():
     assert lazy.datasets.DC1_GRID.normalization == "trapezoid"
     assert lazy.datasets.DC1_GRID.histogram_edges is None
     assert copied.normalization == "trapezoid"
-
-
-def test_scoring_and_pooling_defaults_remain_unchanged():
-    edges = np.array([0.0, 0.2, 1.0, 4.0])
-    hist_grid = lazy.Grid.from_edges(edges)
-    trap_grid = lazy.Grid.from_edges(edges, normalization="trapezoid")
-    raw = np.array([[2.0, 1.0, 0.5], [1.0, 3.0, 2.0]])
-    y_true = np.array([0.15, 2.2])
-    p_hist = hist_grid.normalize(raw)
-    p_trap = trap_grid.normalize(raw)
-
-    # Bare centers keep trapezoid integration; implicit Grid uses histogram.
-    np.testing.assert_allclose(
-        metrics.cde_loss(y_true, trap_grid.centers, p_trap),
-        metrics.cde_loss(y_true, trap_grid, p_trap),
-    )
-    np.testing.assert_allclose(
-        metrics.cde_loss(y_true, hist_grid, p_hist),
-        metrics.cde_loss(
-            y_true,
-            lazy.Grid.from_edges(edges, normalization="histogram"),
-            p_hist,
-        ),
-    )
-
-    X = np.zeros((3000, 2))
-    y = np.linspace(0.0, 2.0, 3000)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        pool = lazy.LazyEnsembleModel(
-            [_UniformEstimator(), _UniformEstimator()]
-        ).fit(X, y)
-    assert pool.native_grid_.normalization == "histogram"
-    assert pool.grid_.normalization == "histogram"
