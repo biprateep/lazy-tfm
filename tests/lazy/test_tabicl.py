@@ -362,10 +362,9 @@ def test_a_member_too_wide_for_the_gpu_waits_in_host_memory_with_a_warning(
 ):
     _on_a_fake_gpu(monkeypatch, 200)
     X, y, X_test = data
+    backend = fakes.Backend("tabicl", monkeypatch)
     with pytest.warns(lazy.PerformanceWarning, match="host memory") as caught:
-        model = fakes.Backend("tabicl", monkeypatch)(
-            device="cuda", n_estimators=6
-        ).fit(X, y)
+        model = backend(device="cuda", n_estimators=6).fit(X, y)
     (message,) = [str(w.message) for w in caught]
     assert "max_features" in message
     assert "kv_cache" not in message
@@ -385,10 +384,9 @@ def test_caches_too_large_for_the_gpu_warn_but_keep_the_embeddings_on_it(
     _on_a_fake_gpu(monkeypatch, 500)
     _sized_bytes(monkeypatch, 10, 100)
     X, y, _ = data
+    backend = fakes.Backend("tabicl", monkeypatch)
     with pytest.warns(lazy.PerformanceWarning) as caught:
-        model = fakes.Backend("tabicl", monkeypatch)(
-            device="cuda", n_estimators=6
-        ).fit(X, y)
+        model = backend(device="cuda", n_estimators=6).fit(X, y)
     (message,) = [str(w.message) for w in caught]
     assert 'kv_cache="repr"' in message
     assert "host memory" not in message

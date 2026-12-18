@@ -374,7 +374,7 @@ def _denied_error(kind, secret):
         return utils.LocalTokenNotFoundError(f"missing token {secret}")
     status = 401 if kind == "401" else 403
     response = types.SimpleNamespace(
-        status_code=status, headers={}, request=request
+        status_code=status, headers={}, request=request, json=lambda: {}
     )
     return utils.HfHubHTTPError(
         f"HTTP {status} with token {secret}", response=response
@@ -419,7 +419,10 @@ def test_denied_hub_access_raises_guidance_without_exposing_token(
 @pytest.mark.filterwarnings("ignore::lazy.LicenseWarning")
 def test_non_auth_hub_http_error_propagates(monkeypatch):
     response = types.SimpleNamespace(
-        status_code=500, headers={}, request=types.SimpleNamespace(headers={})
+        status_code=500,
+        headers={},
+        request=types.SimpleNamespace(headers={}),
+        json=lambda: {},
     )
     server_error = utils.HfHubHTTPError("server error", response=response)
 
