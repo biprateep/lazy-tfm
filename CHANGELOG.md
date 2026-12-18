@@ -99,6 +99,13 @@ change the API.
 
 ### Added
 
+- Added differentiable `lazy.time.CrossChannel` (registered as
+  `"time_cross_channel"`) for multi-channel time series
+  ([#515](https://github.com/biprateep/lazy-tfm/issues/515), P10-03). For each
+  channel pair `(a, b)` with `a < b`, it computes zero-lag correlation
+  (`corr0`), signed peak linear cross-correlation (`xcorr_peak`) and sample lag
+  (`xcorr_lag`, zero gradient in `forward()`), and octave-band coherence
+  (`coherence{j}`) via `torch.fft`.
 - Made `augment.Crop` and `augment.Mask` channel-aware for 2-D multi-channel
   time series via an optional keyword-only `modality` parameter (`"image"`,
   `"time"`, `"spectrum"`, or `None`)

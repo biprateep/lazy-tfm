@@ -1041,3 +1041,214 @@ def test_a_tabularizer_propagates_multi_channel_time_statistics_and_gradients(
     assert exp.item_values["curve"].shape == (1, 8, 10, 2)
     assert np.isfinite(exp.item_values["curve"]).all()
     assert np.abs(exp.item_values["curve"]).sum() > 0
+
+
+def test_cross_channel_exact_oracles_and_lag_convention():
+    t = np.linspace(0.0, 2.0 * np.pi, 32, endpoint=False)
+    base = np.sin(t) + 0.5 * np.cos(3.0 * t)
+    identical = np.column_stack([base, 2.5 * base + 1.0])
+    negated = np.column_stack([base, -0.7 * base + 3.0])
+    enc = lazy.time.CrossChannel(n_octaves=4).fit([identical])
+    names = list(enc.get_feature_names_out())
+    assert names == [
+        "time_crosschannel_pair0_1_corr0",
+        "time_crosschannel_pair0_1_xcorr_peak",
+        "time_crosschannel_pair0_1_xcorr_lag",
+        "time_crosschannel_pair0_1_coherence0",
+        "time_crosschannel_pair0_1_coherence1",
+        "time_crosschannel_pair0_1_coherence2",
+        "time_crosschannel_pair0_1_coherence3",
+    ]
+
+    pos_row = dict(zip(names, enc.transform([identical])[0], strict=True))
+    assert pos_row["time_crosschannel_pair0_1_corr0"] == pytest.approx(
+        1.0, abs=1e-12
+    )
+    assert pos_row["time_crosschannel_pair0_1_xcorr_peak"] == pytest.approx(
+        1.0, abs=1e-12
+    )
+    assert pos_row["time_crosschannel_pair0_1_xcorr_lag"] == 0.0
+    neg_row = dict(zip(names, enc.transform([negated])[0], strict=True))
+    assert neg_row["time_crosschannel_pair0_1_corr0"] == pytest.approx(
+        -1.0, abs=1e-12
+    )
+    assert neg_row["time_crosschannel_pair0_1_xcorr_peak"] == pytest.approx(
+        -1.0, abs=1e-12
+    )
+    assert neg_row["time_crosschannel_pair0_1_xcorr_lag"] == 0.0
+    for idx in (2, 3):
+        key = f"time_crosschannel_pair0_1_coherence{idx}"
+        assert pos_row[key] == pytest.approx(1.0, abs=1e-12)
+        assert neg_row[key] == pytest.approx(1.0, abs=1e-12)
+
+    # Shifted Gaussian pulse: verify lag sign (+3 and -4) and np.correlate.
+    pulse = np.zeros(24)
+    pulse[8:13] = [0.2, 0.7, 1.0, 0.7, 0.2]
+    for shift in (3, -4):
+        delayed = np.roll(pulse, shift)
+        pair = np.column_stack([pulse, delayed])
+        row = dict(zip(names, enc.transform([pair])[0], strict=True))
+        xc = pulse - pulse.mean()
+        yc = delayed - delayed.mean()
+        denom = np.sqrt((xc @ xc) * (yc @ yc))
+        full = np.correlate(yc, xc, mode="full") / denom
+        lags = np.arange(-(len(pulse) - 1), len(pulse))
+        order = np.argsort(np.abs(lags) + (lags < 0) * 0.25)
+        best = order[np.argmax(np.abs(full[order]))]
+        assert row["time_crosschannel_pair0_1_xcorr_lag"] == float(shift)
+        assert row["time_crosschannel_pair0_1_xcorr_lag"] == float(lags[best])
+        assert row["time_crosschannel_pair0_1_xcorr_peak"] == pytest.approx(
+            full[best], abs=1e-10
+        )
+
+
+def test_cross_channel_coherence_matches_fft_and_handles_edge_cases(tmp_path):
+    rng = np.random.default_rng(7)
+    coupled_a = rng.normal(size=48)
+    coupled_b = 0.8 * coupled_a + 0.1 * rng.normal(size=48)
+    indep = rng.normal(size=48)
+    arr3 = np.column_stack([coupled_a, coupled_b, indep])
+    df3 = pd.DataFrame(arr3, columns=["a", "b", "c"])
+
+    enc = lazy.time.CrossChannel(n_octaves=4, cache=tmp_path).fit([arr3])
+    out_arr = enc.transform([arr3])
+    out_df = enc.transform([df3])
+    np.testing.assert_allclose(out_arr, out_df, atol=1e-12)
+    assert out_arr.shape == (1, 3 * 7)
+    # Cached replay matches identically.
+    np.testing.assert_array_equal(enc.transform([arr3]), out_arr)
+
+    # Check direct rfft octave coherence formula for pair (0, 1) and (0, 2).
+    for pair_idx, (a, b) in enumerate(((0, 1), (0, 2))):
+        xc = arr3[:, a] - arr3[:, a].mean()
+        yc = arr3[:, b] - arr3[:, b].mean()
+        fx = np.fft.rfft(xc)[1:]
+        fy = np.fft.rfft(yc)[1:]
+        freqs = np.fft.rfftfreq(len(xc))[1:]
+        weights = np.full(fx.size, 2.0)
+        weights[-1] = 1.0
+        octaves = np.minimum(np.floor(-np.log2(2 * freqs)).astype(int), 3)
+        start = pair_idx * 7 + 3
+        for j in range(4):
+            mask = octaves == j
+            sxx = np.sum(weights[mask] * np.abs(fx[mask]) ** 2)
+            syy = np.sum(weights[mask] * np.abs(fy[mask]) ** 2)
+            sxy = np.sum(weights[mask] * np.conj(fx[mask]) * fy[mask])
+            expected = (np.abs(sxy) ** 2) / (sxx * syy)
+            assert out_arr[0, start + j] == pytest.approx(expected, abs=1e-12)
+    assert out_arr[0, 3:7].mean() > 0.9
+    assert out_arr[0, 10:14].mean() < out_arr[0, 3:7].mean()
+
+    # Partial unobserved channel warns once and keeps pair (0, 1) finite.
+    partial = arr3.copy()
+    partial[:, 2] = np.nan
+    with pytest.warns(lazy.LazyWarning, match="channel-pair"):
+        out_partial = enc.transform([arr3, partial, None])
+    assert np.isfinite(out_partial[0]).all()
+    assert np.isfinite(out_partial[1, :7]).all()
+    assert np.isnan(out_partial[1, 7:]).all()
+    assert np.isnan(out_partial[2]).all()
+
+    # Single-channel, length-1, constant channels, and invalid n_octaves.
+    one_ch = lazy.time.CrossChannel(n_octaves=3).fit([np.arange(10.0)])
+    assert one_ch.transform([np.arange(10.0)]).shape == (1, 0)
+    assert list(one_ch.get_feature_names_out()) == []
+    assert np.all(enc.transform([np.full((8, 3), 5.0)]) == 0.0)
+    assert np.all(enc.transform([np.ones((1, 3))]) == 0.0)
+    with pytest.raises(ValueError, match="n_octaves must be a positive"):
+        lazy.time.CrossChannel(n_octaves=0).fit([arr3])
+
+    restored = pickle.loads(pickle.dumps(enc))
+    np.testing.assert_array_equal(restored.transform([arr3]), out_arr)
+    assert isinstance(
+        encoders.get_encoder("time_cross_channel"), lazy.time.CrossChannel
+    )
+    cap = encoders.capabilities("time_cross_channel")
+    assert cap.gradient_kind == "differentiable"
+
+
+def test_cross_channel_forward_matches_transform_and_gradcheck(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import fakes  # noqa: PLC0415
+
+    from lazy import interp  # noqa: PLC0415
+
+    rng = np.random.default_rng(13)
+    batch = np.stack(
+        [rng.normal(size=(16, 3)) for _ in range(3)], axis=0
+    ).astype(np.float64)
+    enc = lazy.time.CrossChannel(n_octaves=3).fit(list(batch))
+    expected = enc.transform(list(batch))
+    tensor = torch.tensor(batch, dtype=torch.float64, requires_grad=True)
+    got = enc.forward(tensor)
+    np.testing.assert_allclose(got.detach().numpy(), expected, atol=1e-10)
+
+    # xcorr_lag indices (col % 6 == 2) have strictly zero gradient.
+    lag_cols = [2, 8, 14]
+    got[:, lag_cols].sum().backward(retain_graph=True)
+    assert float(tensor.grad.abs().sum()) == 0.0
+    tensor.grad.zero_()
+
+    # Smooth columns pass finite-difference gradcheck.
+    smooth_cols = [idx for idx in range(got.shape[1]) if idx not in lag_cols]
+    sample = torch.tensor(batch[:1], dtype=torch.float64, requires_grad=True)
+    torch.autograd.gradcheck(
+        lambda x: enc.forward(x)[:, smooth_cols],
+        (sample,),
+        atol=1e-6,
+        rtol=1e-4,
+    )
+
+    # Constant channel yields zero finite gradients (no NaN).
+    const_np = np.ones((1, 16, 3), dtype=np.float64)
+    const_np[0, :, 1] = np.linspace(0.0, 1.0, 16)
+    const_t = torch.tensor(const_np, dtype=torch.float64, requires_grad=True)
+    const_out = enc.forward(const_t)
+    assert torch.isfinite(const_out).all()
+    const_out.sum().backward()
+    assert torch.isfinite(const_t.grad).all()
+    assert float(const_t.grad.abs().sum()) == 0.0
+
+    # Single-channel forward returns (n, 0).
+    one_ch = lazy.time.CrossChannel(n_octaves=3).fit([np.arange(16.0)])
+    assert one_ch.forward(torch.ones((2, 16))).shape == (2, 0)
+
+    # Works end-to-end inside Tabularizer and interp gradient explanations.
+    cls = fakes.install("tabpfn", monkeypatch)
+    curves = [rng.normal(size=(12, 3)) for _ in range(28)]
+    frame = pd.DataFrame({"curve": curves, "x": rng.normal(size=28)})
+    y = (
+        np.array(
+            [
+                np.corrcoef(c[:, 0], c[:, 1])[0, 1] + 0.2 * c[:, 2].mean()
+                for c in curves
+            ]
+        )
+        + 0.1 * frame["x"].to_numpy()
+    )
+    pipe = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"curve": lazy.time.CrossChannel(n_octaves=3)},
+            statistics=False,
+            n_columns=None,
+        ),
+        cls(
+            n_estimators=2,
+            device="cpu",
+            progress=False,
+            transforms=("none",),
+            outlier_threshold=None,
+            version="v3",
+        ),
+    ).fit(frame.iloc[:20], y[:20])
+    exp = interp.explain(
+        pipe,
+        frame.iloc[20:],
+        y[20:],
+        frame.iloc[:20],
+        y[:20],
+        method="gradient",
+    )
+    assert exp.item_values["curve"].shape == (1, 8, 12, 3)
+    assert np.isfinite(exp.item_values["curve"]).all()
+    assert float(np.abs(exp.item_values["curve"]).sum()) > 0

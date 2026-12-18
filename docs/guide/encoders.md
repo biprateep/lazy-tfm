@@ -1375,6 +1375,25 @@ $s$, which the shares leave out. The octaves do not depend on $n$, so series
 of different lengths compare. A constant series gives zeros but for its
 `mean`.
 
+{class}`lazy.time.CrossChannel` (registered as `"time_cross_channel"`) summarizes
+how pairs of channels vary together. For each unordered channel pair $(a, b)$
+with $a < b$, restricted to timestamps finite in both channels (let
+$\tilde x_t = x_t - m_x$, $\tilde y_t = y_t - m_y$, and
+$D = \sqrt{(\sum_t \tilde x_t^2)(\sum_t \tilde y_t^2)}$), it emits:
+
+| Column | Value |
+| ------ | ----- |
+| `pair{a}_{b}_corr0` | $\sum_t \tilde x_t \tilde y_t / D$ |
+| `pair{a}_{b}_xcorr_peak` | signed value of $\rho(\tau) = \sum_t \tilde x_t \tilde y_{t+\tau} / D$ at the $\tau$ maximizing $\lvert \rho(\tau) \rvert$ |
+| `pair{a}_{b}_xcorr_lag` | sample lag $\tau$ at that peak (positive when channel $b$ lags channel $a$; ties break toward smaller $\lvert \tau \rvert$, positive before negative) |
+| `pair{a}_{b}_coherence{j}` | magnitude-squared coherence $(\lvert \sum_{f_k \in j} w_k \hat x_k^* \hat y_k \rvert^2) / ((\sum_{f_k \in j} w_k \lvert \hat x_k \rvert^2)(\sum_{f_k \in j} w_k \lvert \hat y_k \rvert^2))$ over the same octaves as `PowerSpectrum` |
+
+Single-channel series have no pairs and yield 0 columns. When some channel has
+no finite values while another is observed, `transform` warns once and sets
+only pairs involving that channel to `NaN`. Its `forward()` runs on
+`torch.fft` and keeps gradients for `corr0`, `xcorr_peak`, and `coherence{j}`;
+`xcorr_lag` comes from detached `argmax` indices and has zero gradient.
+
 ### Spectra
 
 A spectrum is a 1D numeric array of intensities along a fixed wavelength,

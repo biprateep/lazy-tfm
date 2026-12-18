@@ -15,6 +15,9 @@ one of ``NaN``, is a missing item, as ``None`` is: its row is ``NaN``.
     roughness.
 :class:`PowerSpectrum`
     How the variance is shared among octaves of frequency.
+:class:`CrossChannel`
+    Pairwise zero-lag correlation, peak cross-correlation and lag, and
+    octave-band coherence between channels of a multi-channel series.
 
 Typical usage example:
 
@@ -45,6 +48,7 @@ from lazy.models import _ensemble
 
 __all__ = [
     "STATISTICS",
+    "CrossChannel",
     "PowerSpectrum",
     "Pretrained",
     "Spectrum",
@@ -558,8 +562,7 @@ class PowerSpectrum(_SeriesEncoder):
                 power[-1] /= 2
             total = power.sum()
             frequency = np.fft.rfftfreq(series.size)[1:]
-            octave = np.floor(-np.log2(2 * frequency)).astype(int)
-            octave = np.minimum(octave, self.n_octaves - 1)
+            octave = _octave_bins(series.size, self.n_octaves)
             row[: self.n_octaves] = np.bincount(octave, power, self.n_octaves)
             row[: self.n_octaves] /= total
             row[-3] = frequency[np.argmax(power)]
@@ -597,10 +600,8 @@ class PowerSpectrum(_SeriesEncoder):
             power = torch.cat([power[:, :-1], power[:, -1:] / 2], dim=1)
         constant = (items.min(dim=1).values == items.max(dim=1).values)[:, None]
         total = torch.where(constant, 1.0, power.sum(dim=1, keepdim=True))
-        frequency = np.fft.rfftfreq(n)[1:]
-        octave = np.floor(-np.log2(2 * frequency)).astype(int)
         bins = torch.as_tensor(
-            np.minimum(octave, self.n_octaves - 1), device=items.device
+            _octave_bins(n, self.n_octaves), device=items.device
         )
         shares = items.new_zeros((len(items), self.n_octaves)).index_add(
             1, bins, power / total
@@ -659,6 +660,319 @@ class Spectrum(PowerSpectrum):
             batch_size=batch_size,
             cache=cache,
         )
+
+
+def _octave_bins(length: int, n_octaves: int) -> npt.NDArray[np.intp]:
+    """Maps non-DC ``rfft`` bins of length ``length`` to octave indices."""
+    frequency = np.fft.rfftfreq(length)[1:]
+    octave = np.floor(-np.log2(2 * frequency)).astype(int)
+    return np.minimum(octave, n_octaves - 1).astype(np.intp)
+
+
+def _cross_correlation_order(
+    length: int,
+) -> tuple[npt.NDArray[np.intp], _typing.FloatArray]:
+    """FFT indices and sample lags ordered by ascending ``abs(lag)``."""
+    fft_len = 2 * length
+    order = [0]
+    lags = [0.0]
+    for lag in range(1, length):
+        order.append(lag)
+        lags.append(float(lag))
+        order.append(fft_len - lag)
+        lags.append(float(-lag))
+    return (
+        np.asarray(order, dtype=np.intp),
+        np.asarray(lags, dtype=np.float64),
+    )
+
+
+def _cross_channel_pair(
+    first: _typing.FloatArray,
+    second: _typing.FloatArray,
+    n_octaves: int,
+) -> list[float]:
+    """Pairwise correlation, peak cross-correlation/lag, and coherence."""
+    both = np.isfinite(first) & np.isfinite(second)
+    x = first[both]
+    y = second[both]
+    n = x.size
+    width = n_octaves + 3
+    if n < 2 or _is_constant(x) or _is_constant(y):
+        return [0.0] * width
+    xc = x - x.mean()
+    yc = y - y.mean()
+    denom = float(np.sqrt((xc @ xc) * (yc @ yc)))
+    if denom <= 0.0:
+        return [0.0] * width
+    corr0 = float((xc @ yc) / denom)
+    fft_len = 2 * n
+    fx_pad = np.fft.rfft(xc, n=fft_len)
+    fy_pad = np.fft.rfft(yc, n=fft_len)
+    rho = np.fft.irfft(np.conj(fx_pad) * fy_pad, n=fft_len) / denom
+    order, lags = _cross_correlation_order(n)
+    best = int(np.argmax(np.abs(rho[order])))
+    xcorr_peak = float(rho[order[best]])
+    xcorr_lag = float(lags[best])
+
+    fx = np.fft.rfft(xc)[1:]
+    fy = np.fft.rfft(yc)[1:]
+    weights = np.full(fx.size, 2.0, dtype=np.float64)
+    if n % 2 == 0:
+        weights[-1] = 1.0
+    px = weights * (fx.real**2 + fx.imag**2)
+    py = weights * (fy.real**2 + fy.imag**2)
+    re_xy = weights * (fx.real * fy.real + fx.imag * fy.imag)
+    im_xy = weights * (fx.real * fy.imag - fx.imag * fy.real)
+    bins = _octave_bins(n, n_octaves)
+    sxx = np.bincount(bins, px, n_octaves)
+    syy = np.bincount(bins, py, n_octaves)
+    sxy_re = np.bincount(bins, re_xy, n_octaves)
+    sxy_im = np.bincount(bins, im_xy, n_octaves)
+    den = sxx * syy
+    safe_den = np.where(den > 0.0, den, 1.0)
+    coherence = np.where(den > 0.0, (sxy_re**2 + sxy_im**2) / safe_den, 0.0)
+    return [corr0, xcorr_peak, xcorr_lag, *coherence.tolist()]
+
+
+def _forward_cross_channel_pair(first: Any, second: Any, n_octaves: int) -> Any:
+    """Differentiable pairwise cross-channel features via ``torch.fft``."""
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    n = first.shape[1]
+    if n < 2:
+        return first.new_zeros((len(first), n_octaves + 3))
+    const_first = first.min(dim=1).values == first.max(dim=1).values
+    const_second = second.min(dim=1).values == second.max(dim=1).values
+    const = const_first | const_second
+    xc = first - first.mean(dim=1, keepdim=True)
+    yc = second - second.mean(dim=1, keepdim=True)
+    prod = xc.square().sum(dim=1) * yc.square().sum(dim=1)
+    active = (~const) & (prod > 0.0)
+    denom = torch.where(active, prod, 1.0).sqrt()
+    corr0 = torch.where(active, (xc * yc).sum(dim=1) / denom, 0.0)
+
+    fft_len = 2 * n
+    fx_pad = torch.fft.rfft(xc, n=fft_len, dim=1)
+    fy_pad = torch.fft.rfft(yc, n=fft_len, dim=1)
+    rho = (
+        torch.fft.irfft(torch.conj(fx_pad) * fy_pad, n=fft_len, dim=1)
+        / denom[:, None]
+    )
+    order, lags = _cross_correlation_order(n)
+    order_t = torch.as_tensor(order, dtype=torch.long, device=first.device)
+    lags_t = first.new_tensor(lags)
+    ordered_rho = rho[:, order_t]
+    best = ordered_rho.detach().abs().argmax(dim=1)
+    xcorr_peak = torch.where(
+        active, ordered_rho.gather(1, best[:, None])[:, 0], 0.0
+    )
+    xcorr_lag = torch.where(active, lags_t[best], 0.0)
+
+    fx = torch.fft.rfft(xc, dim=1)[:, 1:]
+    fy = torch.fft.rfft(yc, dim=1)[:, 1:]
+    weights = np.full(fx.shape[1], 2.0, dtype=np.float64)
+    if n % 2 == 0:
+        weights[-1] = 1.0
+    w_t = first.new_tensor(weights)
+    px = w_t * (fx.real.square() + fx.imag.square())
+    py = w_t * (fy.real.square() + fy.imag.square())
+    re_xy = w_t * (fx.real * fy.real + fx.imag * fy.imag)
+    im_xy = w_t * (fx.real * fy.imag - fx.imag * fy.real)
+    bins_t = torch.as_tensor(
+        _octave_bins(n, n_octaves), dtype=torch.long, device=first.device
+    )
+    shape = (len(first), n_octaves)
+    sxx = first.new_zeros(shape).index_add(1, bins_t, px)
+    syy = first.new_zeros(shape).index_add(1, bins_t, py)
+    sxy_re = first.new_zeros(shape).index_add(1, bins_t, re_xy)
+    sxy_im = first.new_zeros(shape).index_add(1, bins_t, im_xy)
+    den = sxx * syy
+    coh_active = active[:, None] & (den > 0.0)
+    safe_den = torch.where(coh_active, den, 1.0)
+    coherence = torch.where(
+        coh_active, (sxy_re.square() + sxy_im.square()) / safe_den, 0.0
+    )
+    return torch.cat(
+        [corr0[:, None], xcorr_peak[:, None], xcorr_lag[:, None], coherence],
+        dim=1,
+    )
+
+
+class CrossChannel(_SeriesEncoder):
+    """Pairwise cross-channel dependence features for multi-channel series.
+
+    For each unordered channel pair ``(a, b)`` with ``a < b``, computes the
+    zero-lag Pearson correlation (``corr0``), the signed peak of the linear
+    cross-correlation (``xcorr_peak``) and its sample lag (``xcorr_lag``,
+    positive when channel ``b`` lags channel ``a``), and the magnitude-squared
+    coherence averaged within each frequency octave of :class:`PowerSpectrum`
+    (``coherence0`` through ``coherence{n_octaves - 1}``).
+
+    Single-channel series have no pairs and yield 0 columns. Pairs where either
+    channel has no finite values emit ``NaN`` (with one warning per call) when
+    another channel is observed. In :meth:`forward`, ``xcorr_lag`` is computed
+    from detached ``argmax`` indices and has zero gradient, matching
+    :class:`PowerSpectrum`'s ``peak``.
+
+    Attributes:
+        n_octaves: The number of frequency octaves for coherence bands.
+        n_channels: The number of channels per series; ``None`` takes the
+            first non-missing fit item's channels (1 for 1-D or all missing).
+        batch_size: The most series encoded in one batch.
+        cache: Whether, or where, to file the embeddings on disk; see
+            :class:`~lazy.encoders.BaseEncoder`.
+        n_channels_: The number of channels read: ``n_channels``, or the
+            first series'.
+    """
+
+    def __init__(  # noqa: D107 - arguments documented on the class.
+        self,
+        *,
+        n_octaves: int = 8,
+        n_channels: int | None = None,
+        batch_size: int = 64,
+        cache: bool | str | os.PathLike[str] = False,
+    ) -> None:
+        self.n_octaves = n_octaves
+        self.n_channels = n_channels
+        self.batch_size = batch_size
+        self.cache = cache
+
+    def _pairs(self) -> list[tuple[int, int]]:
+        """Ordered channel pairs ``(a, b)`` with ``0 <= a < b < n_channels``."""
+        channels = self._width_channels()
+        pairs: list[tuple[int, int]] = []
+        for first in range(channels):
+            for second in range(first + 1, channels):
+                pairs.append((first, second))
+        return pairs
+
+    def _per_pair(self) -> int:
+        """Validated feature count per channel pair."""
+        return _base.positive_integer("n_octaves", self.n_octaves) + 3
+
+    def _width(self) -> int:
+        """Pair count times per-pair feature count (0 for one channel)."""
+        return len(self._pairs()) * self._per_pair()
+
+    def _names(self) -> list[str]:
+        """Feature names grouped by channel pair in lexicographic order."""
+        names: list[str] = []
+        for first, second in self._pairs():
+            prefix = f"pair{first}_{second}_"
+            names.append(f"{prefix}corr0")
+            names.append(f"{prefix}xcorr_peak")
+            names.append(f"{prefix}xcorr_lag")
+            for octave in range(self.n_octaves):
+                names.append(f"{prefix}coherence{octave}")
+        return names
+
+    def _encode(self, items: list[Any]) -> _typing.FloatArray:
+        """Computes pairwise cross-channel features for one batch."""
+        expected = self._count()
+        pairs = self._pairs()
+        if not pairs:
+            return np.empty((len(items), 0), dtype=np.float64)
+        rows: list[list[float]] = []
+        for item in items:
+            arr = _as_2d_channels(item, expected)
+            row: list[float] = []
+            for first, second in pairs:
+                row.extend(
+                    _cross_channel_pair(
+                        arr[:, first], arr[:, second], self.n_octaves
+                    )
+                )
+            rows.append(row)
+        return np.asarray(rows, dtype=np.float64)
+
+    # Keeps direct pairwise encoding outside caller autocast.
+    @_ensemble.own_precision()
+    def transform(self, X: Any) -> _typing.FloatArray:  # noqa: GS030 - scikit-learn's X.
+        """Transforms each series into pairwise cross-channel features.
+
+        When a multi-channel series has at least one observed channel and at
+        least one channel with no finite values, emits one warning per call and
+        sets only pairs involving an unobserved channel to ``NaN``.
+
+        Args:
+            X: One column of time series; see :class:`_SeriesEncoder`.
+
+        Returns:
+            Pairwise embeddings, shape ``(n, n_features_out)``.
+        """
+        validation.check_is_fitted(self, "_n_features_out")
+        expected = self._count()
+        if expected is None or expected == 1:
+            return super().transform(X)
+        raw = list(_base._as_items(X))  # noqa: SLF001 - the encoders' reading.
+        full_or_missing: list[Any] = []
+        partial: list[
+            tuple[int, _typing.FloatArray, npt.NDArray[np.bool_]]
+        ] = []
+        for index, item in enumerate(raw):
+            if _is_missing_series(item):
+                full_or_missing.append(None)
+                continue
+            arr = _as_2d_channels(item, expected)
+            observed = np.isfinite(arr).any(axis=0)
+            if observed.all():
+                full_or_missing.append(item)
+            elif not observed.any():
+                full_or_missing.append(None)
+            else:
+                full_or_missing.append(None)
+                partial.append((index, arr, observed))
+        if not partial:
+            return _base.BaseEncoder.transform(self, full_or_missing)
+        embeddings = _base.BaseEncoder.transform(self, full_or_missing)
+        _warnings.warn(
+            f"{type(self).__name__} sets unobserved channel-pair columns to"
+            f" NaN for {len(partial)} of {len(raw)} series that have a channel"
+            " with no finite value.",
+            _warnings.LazyWarning,
+        )
+        pairs = self._pairs()
+        per_pair = self._per_pair()
+        for index, arr, observed in partial:
+            for pair_idx, (first, second) in enumerate(pairs):
+                if observed[first] and observed[second]:
+                    start = pair_idx * per_pair
+                    embeddings[index, start : start + per_pair] = (
+                        _cross_channel_pair(
+                            arr[:, first], arr[:, second], self.n_octaves
+                        )
+                    )
+        return embeddings
+
+    def forward(self, items: Any) -> Any:
+        """Pairwise cross-channel features on torch's autograd graph.
+
+        ``xcorr_lag`` is selected from detached ``argmax`` indices and has zero
+        gradient, matching :class:`PowerSpectrum`'s ``peak``.
+
+        Args:
+            items: Series of one length, a float torch tensor of shape
+                ``(n, length)`` or ``(n, length, n_channels)``.
+
+        Returns:
+            What ``transform`` gives, shape
+            ``(n, (n_octaves + 3) * n_channels * (n_channels - 1) // 2)``.
+        """
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        stacked = self._stack(items)
+        pairs = self._pairs()
+        if not pairs:
+            return stacked.new_zeros((len(stacked), 0))
+        parts = [
+            _forward_cross_channel_pair(
+                stacked[:, :, first], stacked[:, :, second], self.n_octaves
+            )
+            for first, second in pairs
+        ]
+        return torch.cat(parts, dim=1)
 
 
 def _observed_rows(states: Any, observed: _typing.FloatArray) -> list[Any]:
