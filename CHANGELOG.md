@@ -958,6 +958,11 @@ change the API.
 
 ### Fixed
 
+- Cross-validation examples and docs now pair ordered classifiers with
+  `metrics.density_scorer("nll")` and document explicit
+  `np.argsort(model.classes_)` column alignment for external scorers such as
+  scikit-learn's `"neg_log_loss"`, while preserving ordinal `classes_` order
+  ([#728](https://github.com/biprateep/lazy-tfm/issues/728)).
 - The packaging tests now run from the unpacked source distribution, which
   does not ship `uv.lock`. The test that compares each extra's pins with
   `uv.lock` moved to `tests/lazy/test_lockfile.py`, which the sdist leaves out

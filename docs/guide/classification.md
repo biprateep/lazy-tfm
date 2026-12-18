@@ -134,10 +134,29 @@ Its `score` is minus the class CDE loss, not the accuracy of scikit-learn's
 classifiers; pass `scoring="accuracy"` for that.
 
 ```python
+from sklearn import model_selection
+
 import lazy
+from lazy import metrics
 
 model = lazy.LazyClassifier("tabpfn", n_estimators=4)
+scores = model_selection.cross_val_score(
+    model, X, y, scoring=metrics.density_scorer("nll")
+)
 ```
+
+`classes_` and the columns of `predict_proba` keep a pandas categorical's
+category order, including ordinal targets such as `["c", "b", "a"]` or
+`[3, 1, 2]`. scikit-learn's `"neg_log_loss"` scorer and
+{func}`sklearn.metrics.log_loss` assume columns follow sorted label order
+(even passing `labels=model.classes_` warns in scikit-learn and still
+scores columns in sorted order), so they score non-sorted categories against
+the wrong columns. Use `metrics.density_scorer("nll")` (or `"cde_loss"`, or
+`"crps"` for ordinal RPS) in cross-validation and grid search, call
+`metrics.log_loss(y, proba, classes=model.classes_)`, or reorder columns with
+`order = np.argsort(model.classes_)` (`proba[:, order]`,
+`labels=model.classes_[order]`) when passing probabilities to external
+metrics.
 
 ## Ensembles of classifiers
 
