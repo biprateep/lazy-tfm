@@ -1316,6 +1316,9 @@ def test_network_cache_reads_a_compiled_module_as_the_module_it_wraps(
 
 
 def test_a_scripted_module_digests_without_a_forward_refusal():
+    if not hasattr(torch.jit, "script"):
+        pytest.skip("torch.jit.script is unavailable in this PyTorch version")
+
     def scripted(seed):
         torch.manual_seed(seed)
         return _network._digest(torch.jit.script(_ScriptedLinear(1.0)))

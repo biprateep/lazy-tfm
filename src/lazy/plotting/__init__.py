@@ -10,12 +10,14 @@ of :func:`lazy.interp.explain` and the density build-up of
 :func:`lazy.interp.buildup`, and ``lazy.plotting.row`` the card of one
 explained row's attributions, and ``lazy.plotting.rows`` a preview of rows
 of a table and of an explained row's most influential context rows. All are
-re-exported here.
+re-exported here. Requires the optional ``plotting`` extra
+(``pip install 'lazy-tfm[plotting]'``).
 """
 
 # The re-exports below define the package's public API, so they name members.
 # ruff: noqa: GS001
 
+from lazy.plotting import _guard  # noqa: F401 - checks matplotlib on import.
 from lazy.plotting.attribution import BuildupPlot
 from lazy.plotting.attribution import ContextDensityPlot
 from lazy.plotting.attribution import ImportancePlot

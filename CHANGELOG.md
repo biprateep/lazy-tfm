@@ -9,6 +9,26 @@ change the API.
 
 ### Changed
 
+- Moved `tabpfn` from `[tabpfn]` into base package dependencies so a plain
+  `pip install lazy-tfm` supports both regression and classification
+  quickstarts out of the box, while keeping `[tabpfn]` as an empty
+  compatibility alias and keeping all other backends and encoders optional.
+  Because `tabpfn` depends on PyTorch, a plain `pip install lazy-tfm` on Linux
+  now pulls CUDA PyTorch wheels (several GB); see the PyTorch and GPUs section
+  of `docs/installation.md` for CPU-only installation
+  ([#732](https://github.com/biprateep/lazy-tfm/issues/732)).
+- Moved `matplotlib` from base dependencies into a new optional `[plotting]`
+  extra (`pip install 'lazy-tfm[plotting]'`, included in `[all]`), with
+  `lazy.plotting` raising `ImportError` naming the extra when `matplotlib` is
+  missing; note that `matplotlib` still arrives transitively in plain installs
+  via `tabpfn` -> `skrub`, so this updates package metadata and the import guard
+  rather than removing `matplotlib` from the default install
+  ([#732](https://github.com/biprateep/lazy-tfm/issues/732)).
+- Hub weight downloads now translate HTTP 401/403 and missing-token refusals
+  into `PermissionError` access instructions without exposing upstream error
+  causes or tokens, and offline missing checkpoints raise `FileNotFoundError`
+  naming the weights and `lazy download` command
+  ([#732](https://github.com/biprateep/lazy-tfm/issues/732)).
 - `Grid`, `Grid.linear`, and `Grid.from_edges` now default to
   `normalization="histogram"` with no `FutureWarning`, retiring the 0.7
   default-change warning. Densities, CDFs, grid-based medians and means, and

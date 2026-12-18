@@ -4,7 +4,11 @@
 from collections import abc
 import os
 
-import matplotlib as mpl
+try:
+    import matplotlib as mpl
+except ImportError:
+    mpl = None
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -16,8 +20,11 @@ from lazy import selection
 from lazy.models import registry
 
 # Every plotting test runs headless. Nothing above draws, and switching to Agg
-# is allowed even after pyplot has been imported.
-mpl.use("Agg")
+# is allowed even after pyplot has been imported. When tests run from an
+# unpacked sdist without the optional `plotting` extra, matplotlib may be
+# absent.
+if mpl is not None:
+    mpl.use("Agg")
 
 
 def pytest_collection_modifyitems(
