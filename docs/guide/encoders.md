@@ -51,10 +51,10 @@ pretrained encoder, as `LazyModel()` picks TabPFN.
 | `"text_pretrained"` (`"text"`) | {class}`lazy.text.Pretrained` | by `model` |
 | `"image_pretrained"` (`"image"`) | {class}`lazy.image.Pretrained` | by `model` and `layer`, and 6 at `stretch="item"` |
 | `"spectrum_pretrained"` (`"spectrum"`) | {class}`lazy.spectrum.Pretrained` | by `model` and `pooling` (1026) |
-| `"time_pretrained"` (`"time"`) | {class}`lazy.time.Pretrained` | by `model` and `pooling` |
+| `"time_pretrained"` (`"time"`) | {class}`lazy.time.Pretrained` | by `model`, `pooling` and `n_channels` |
 | `"spectrum_statistics"` | {class}`lazy.spectrum.Statistics` | `13 + 2 * n_bins + 3 * (n_peaks + n_troughs)` (60) |
-| `"time_statistics"` | {class}`lazy.time.Statistics` | 13 |
-| `"time_power_spectrum"` | {class}`lazy.time.PowerSpectrum` | `n_octaves + 3` (11) |
+| `"time_statistics"` | {class}`lazy.time.Statistics` | `13 * n_channels` (13 for 1-D) |
+| `"time_power_spectrum"` | {class}`lazy.time.PowerSpectrum` | `(n_octaves + 3) * n_channels` (11 for 1-D) |
 | `"image_statistics"` | {class}`lazy.image.Statistics` | `8 * n_channels` (24 for RGB) |
 | `"image_pixels"` | {class}`lazy.image.Pixels` | `size**2 * n_channels` (192 for RGB) |
 | `"text_statistics"` | {class}`lazy.text.Statistics` | 8 |
@@ -1266,13 +1266,24 @@ The classical encoders are baselines that need no download, and work offline.
 
 ### Time series
 
-A time series is a row of a numeric array, or a sequence of numbers of any
-length. Values that are not finite are dropped, and the rest is read as evenly
-sampled. A series with no finite value, such as a band with no observation in a
-window, is a missing item, as `None` is. We write $x_1, \dots, x_n$ for the
-values that remain, $m$ for their mean and $s$ for their standard deviation.
+A time series is a 1-D sequence of numbers of any length, or a 2-D array or
+{class}`pandas.DataFrame` of shape `(length, n_channels)` whose columns are
+channels sampled on the same grid. Set `n_channels` explicitly, or leave
+`n_channels=None` (the default) to take the channel count from the first
+non-missing series in `fit` (`1` for 1-D series or when all fit items are
+missing).
 
-{class}`lazy.time.Statistics` gives 13 columns:
+Non-finite values are dropped per channel, and the rest is read as evenly
+sampled. A series with no finite value (or a multi-channel series where any
+channel has no finite value) is treated as missing, as `None` is, and gives a
+row of `NaN`. When `n_channels == 1`, column names are unchanged (`mean`,
+`octave0`, ...). When `n_channels > 1`, each encoder outputs every channel's
+columns in order under `channel{j}_<name>` (for example `channel0_mean`), and
+`forward()` accepts `(n, length, n_channels)` tensors. We write
+$x_1, \dots, x_n$ for the finite values that remain in one channel, $m$ for
+their mean and $s$ for their standard deviation.
+
+{class}`lazy.time.Statistics` gives 13 columns per channel:
 
 | Column | Value |
 | ------ | ----- |

@@ -3202,3 +3202,77 @@ def test_real_time_spatial_pooling_matches_transform(key):
     assert transform.shape == (len(items), 4 * 16 + 2)
     np.testing.assert_allclose(forward, transform, rtol=1e-5, atol=1e-5)
     _check_gradient(gradient)
+
+
+@pytest.mark.parametrize("model", ["chronos-bolt-small", "timesfm-2.5-200m"])
+def test_multi_channel_pretrained_time_series_and_gradients(fakes, model):
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(71)
+    arrays = [rng.normal(size=(40, 2)), rng.normal(size=(48, 2))]
+    frames = [pd.DataFrame(arr, columns=["a", "b"]) for arr in arrays]
+
+    encoder = _encoder(f"time:{model}").fit(arrays)
+    assert encoder.n_channels_ == 2
+    expected = np.hstack(
+        [
+            _encoder(f"time:{model}").fit_transform(
+                [arr[:, ch] for arr in arrays]
+            )
+            for ch in range(2)
+        ]
+    )
+    np.testing.assert_allclose(
+        encoder.transform(arrays), expected, rtol=1e-6, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        encoder.transform(frames), expected, rtol=1e-6, atol=1e-6
+    )
+    names = list(encoder.get_feature_names_out())
+    single_names = [
+        name.removeprefix("time_pretrained_")
+        for name in _encoder(f"time:{model}")
+        .fit([arrays[0][:, 0]])
+        .get_feature_names_out()
+    ]
+    expected_names = []
+    for ch in range(2):
+        for name in single_names:
+            expected_names.append(f"time_pretrained_channel{ch}_{name}")
+    assert names == expected_names
+
+    same_len = [rng.normal(size=(40, 2)), rng.normal(size=(40, 2))]
+    tensor = torch.tensor(encoder._stacked(same_len), requires_grad=True)
+    assert tensor.shape == (2, 40, 2)
+    out = encoder.forward(tensor)
+    np.testing.assert_allclose(
+        out.detach().numpy(), encoder.transform(same_len), rtol=1e-5, atol=1e-5
+    )
+    width = len(single_names)
+    out[:, :width].sum().backward()
+    assert tensor.grad[:, :, 0].abs().sum() > 0
+    assert (tensor.grad[:, :, 1] == 0).all()
+
+    with pytest.raises(ValueError, match="n_channels"):
+        encoder.transform([np.arange(20.0)])
+    with pytest.raises(steps.BarrierError, match="2 channels"):
+        encoder.forward(torch.ones((2, 40), requires_grad=True))
+
+    # Chronos-T5 with 300x2 items (600 values > 512 context) does not warn
+    # because each channel has 300 <= 512 values.
+    t5 = _encoder("time:chronos-t5-tiny").fit([rng.normal(size=(300, 2))])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", lazy.LazyWarning)
+        t5.transform([rng.normal(size=(300, 2))])
+
+    # 1-D cache identity and legacy pickle stay intact.
+    one_d = _encoder(f"time:{model}").fit([arrays[0][:, 0]])
+    assert '"n_channels"' not in one_d._cache_identity()
+    state = vars(one_d).copy()
+    state.pop("n_channels", None)
+    state.pop("n_channels_", None)
+    legacy = lazy.time.Pretrained.__new__(lazy.time.Pretrained)
+    legacy.__setstate__(state)
+    np.testing.assert_array_equal(
+        legacy.transform([arrays[0][:, 0]]),
+        one_d.transform([arrays[0][:, 0]]),
+    )
