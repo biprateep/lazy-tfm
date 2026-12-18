@@ -77,14 +77,15 @@ An augmentation that only moves or zeroes values keeps their type, so an
 8-bit image stays 8-bit for a pretrained network. An image can be an array, a
 Pillow image or the path of a file.
 
-For 2-D multi-channel time series (or spectra) of shape `(length, n_channels)`,
-`Crop` and `Mask` inside a {class}`~lazy.Tabularizer` take the column
-encoder's modality and augment only axis 0, keeping all channels aligned.
-Standalone {class}`pandas.DataFrame` items default to axis 0 as well. On
-standalone 2-D arrays, pass `modality="time"` (or `modality="spectrum"`) to
-keep axis 1 as channels; the default `modality=None` continues to treat a 2-D
-array as a grayscale image and augments both axes. Passing `modality="image"`
-on a `"time"` column or on a `DataFrame` item raises `ValueError`.
+For 2-D multi-channel time series of shape `(length, n_channels)`, `Crop` and
+`Mask` inside a {class}`~lazy.Tabularizer` take the column encoder's modality
+and augment only axis 0, keeping all channels aligned (`"spectrum"` is also
+accepted for 1-D spectra). On standalone 2-D items (arrays or
+{class}`pandas.DataFrame` cells), pass `modality="time"` so axis 1 is kept as
+channels; the default `modality=None` treats standalone 2-D items as greyscale
+images and augments both axes. `Mask` leaves missing (`NaN`) values as `NaN`
+instead of overwriting them with zero. Passing `modality="image"` on a `"time"`
+column raises `ValueError`.
 
 ## A row stands alone
 

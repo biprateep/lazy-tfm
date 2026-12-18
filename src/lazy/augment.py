@@ -217,13 +217,9 @@ class _Augmentation(
         return [
             item
             if _base._is_missing(item)  # noqa: SLF001 - the encoders' reading.
-            else self._augment_item(item)
+            else self._batch(self._read(item)[np.newaxis])[0]
             for item in _base._as_items(X)  # noqa: SLF001 - as above.
         ]
-
-    def _augment_item(self, item: Any) -> Any:
-        """Augments one non-missing item."""
-        return self._batch(self._read(item)[np.newaxis])[0]
 
     def _read(self, item: Any) -> npt.NDArray[Any]:
         """An item, or a table's values, as the array to augment."""
@@ -466,9 +462,11 @@ class _SpatialAugmentation(_Augmentation, abc.ABC):
     _modality: str | None = None
 
     def _resolved_modality(self) -> str | None:
+        """Returns the attached encoder modality, else ``self.modality``."""
         return self._modality if self._modality is not None else self.modality
 
     def _check_modality(self) -> None:
+        """Validates that ``self.modality`` is ``None`` or supported."""
         if (
             self.modality is not None
             and self.modality not in _SPATIAL_MODALITIES
@@ -493,50 +491,32 @@ class _SpatialAugmentation(_Augmentation, abc.ABC):
             )
         self._modality = modality
 
-    def _spatial_axes(self, item_ndim: int, *, is_frame: bool = False) -> int:
-        if is_frame or self._resolved_modality() in ("time", "spectrum"):
+    def _spatial_axes(self, item_ndim: int) -> int:
+        """Returns how many leading item axes are augmented."""
+        if self._resolved_modality() in ("time", "spectrum"):
             return min(1, item_ndim)
         return min(2, item_ndim)
-
-    @abc.abstractmethod
-    def _batch_axes(self, values: Any, *, n_axes: int) -> Any:
-        """Applies the augmentation along the first ``n_axes`` item axes."""
-
-    def _augment_item(self, item: Any) -> Any:
-        is_frame = isinstance(item, pd.DataFrame)
-        if is_frame and self._resolved_modality() == "image":
-            raise ValueError(
-                f"augment.{type(self).__name__} does not support DataFrame"
-                " items for image modality"
-            )
-        array = self._read(item)
-        n_axes = self._spatial_axes(array.ndim, is_frame=is_frame)
-        return self._batch_axes(array[np.newaxis], n_axes=n_axes)[0]
-
-    def _batch(self, values: Any) -> Any:
-        n_axes = self._spatial_axes(values.ndim - 1)
-        return self._batch_axes(values, n_axes=n_axes)
 
 
 class Crop(_SpatialAugmentation):
     """A window of every item, at the same relative place in all of them.
 
     An image keeps ``fraction`` of its rows and of its columns; a 1-D or
-    2-D ``(length, n_channels)`` time series (or spectrum) keeps
-    ``fraction`` of its samples along axis 0 and preserves all channels.
-    Inside :class:`~lazy.encoders.Tabularizer`, the column's encoder sets
-    the modality automatically; on standalone 2-D arrays, pass
-    ``modality="time"`` (or ``"spectrum"``) so axis 1 is kept as channels.
-    Standalone :class:`pandas.DataFrame` items are always augmented along
-    axis 0 unless ``modality="image"`` is set. The place of the window is
-    drawn from ``random_state``.
+    2-D ``(length, n_channels)`` time series keeps ``fraction`` of its
+    samples along axis 0 and preserves all channels. Inside
+    :class:`~lazy.encoders.Tabularizer`, the column's encoder sets the
+    modality automatically (``"spectrum"`` is accepted for 1-D spectra).
+    On standalone 2-D items (arrays or :class:`pandas.DataFrame` cells),
+    pass ``modality="time"`` so axis 1 is kept as channels; with
+    ``modality=None``, standalone 2-D items are cropped along both axes as
+    greyscale images. The place of the window is drawn from ``random_state``.
 
     Attributes:
         fraction: The share of each axis that the window keeps, in (0, 1].
         random_state: The seed of the place, a non-negative integer.
         modality: Optional modality override (``"image"``, ``"time"``, or
             ``"spectrum"``); ``None`` infers from the enclosing encoder or
-            defaults to up to two axes on arrays and one axis on DataFrames.
+            defaults to up to two axes on standalone items.
     """
 
     gradient_kind = "index_map"
@@ -558,7 +538,8 @@ class Crop(_SpatialAugmentation):
         _seed(self.random_state)
         self._check_modality()
 
-    def _batch_axes(self, values: Any, *, n_axes: int) -> Any:
+    def _batch(self, values: Any) -> Any:
+        n_axes = self._spatial_axes(values.ndim - 1)
         offsets = np.random.default_rng(self.random_state).random(2)
         windows = tuple(
             _window(values.shape[axis + 1], self.fraction, offsets[axis])
@@ -571,15 +552,17 @@ class Mask(_SpatialAugmentation):
     """Patches of every item set to zero, the same for items of one shape.
 
     An image is cut into squares of ``patch`` pixels, and a 1-D or 2-D
-    ``(length, n_channels)`` time series (or spectrum) into runs of
-    ``patch`` samples along axis 0 shared across all channels; ``fraction``
-    of them, drawn from ``random_state`` and the masked axis sizes, are
-    set to zero. A masked value gets no gradient. Inside
+    ``(length, n_channels)`` time series into runs of ``patch`` samples
+    along axis 0 shared across all channels; ``fraction`` of them, drawn
+    from ``random_state`` and the masked axis sizes, are set to zero.
+    Missing (``NaN``) values stay ``NaN`` and are never replaced by zero.
+    A masked value gets no gradient. Inside
     :class:`~lazy.encoders.Tabularizer`, the column's encoder sets the
-    modality automatically; on standalone 2-D arrays, pass
-    ``modality="time"`` (or ``"spectrum"``) so axis 1 is kept as channels.
-    Standalone :class:`pandas.DataFrame` items are always masked along
-    axis 0 unless ``modality="image"`` is set.
+    modality automatically (``"spectrum"`` is accepted for 1-D spectra).
+    On standalone 2-D items (arrays or :class:`pandas.DataFrame` cells),
+    pass ``modality="time"`` so axis 1 is kept as channels; with
+    ``modality=None``, standalone 2-D items are masked along both axes as
+    greyscale images.
 
     Attributes:
         fraction: The share of the patches that are masked, in (0, 1).
@@ -587,7 +570,7 @@ class Mask(_SpatialAugmentation):
         random_state: The seed of the patches, a non-negative integer.
         modality: Optional modality override (``"image"``, ``"time"``, or
             ``"spectrum"``); ``None`` infers from the enclosing encoder or
-            defaults to up to two axes on arrays and one axis on DataFrames.
+            defaults to up to two axes on standalone items.
     """
 
     gradient_kind = "mask"
@@ -612,14 +595,11 @@ class Mask(_SpatialAugmentation):
         _seed(self.random_state)
         self._check_modality()
 
-    def _kept(
-        self, shape: tuple[int, ...], *, n_axes: int | None = None
-    ) -> npt.NDArray[np.bool_]:
+    def _kept(self, shape: tuple[int, ...]) -> npt.NDArray[np.bool_]:
         """Which values of an item of ``shape`` stay, broadcastable to it."""
-        if n_axes is None:
-            n_axes = self._spatial_axes(len(shape))
+        n_axes = self._spatial_axes(len(shape))
         cells = tuple(-(-size // self.patch) for size in shape[:n_axes])
-        # Keyed on the masked axes alone: a grey image masks alike with
+        # Keyed on the masked axes alone: a greyscale image masks alike with
         # and without its axis of one channel, and a series masks alike
         # across any number of channels.
         rng = np.random.default_rng([self.random_state, *shape[:n_axes]])
@@ -629,12 +609,14 @@ class Mask(_SpatialAugmentation):
         kept = kept[tuple(slice(size) for size in shape[:n_axes])]
         return kept.reshape(*kept.shape, *[1] * (len(shape) - n_axes))
 
-    def _batch_axes(self, values: Any, *, n_axes: int) -> Any:
+    def _batch(self, values: Any) -> Any:
         xp = array_api_compat.array_namespace(values)
         kept = xp.asarray(
-            self._kept(tuple(values.shape[1:]), n_axes=n_axes),
+            self._kept(tuple(values.shape[1:])),
             device=array_api_compat.device(values),
         )
+        if xp.isdtype(values.dtype, "real floating"):
+            kept = kept | xp.isnan(values)
         return xp.where(kept, values, xp.zeros_like(values))
 
 

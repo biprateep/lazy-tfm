@@ -374,8 +374,10 @@ def test_crop_and_mask_augment_time_axis_in_tabularizer(monkeypatch):
 
 
 def test_crop_and_mask_support_standalone_multichannel_arrays_and_dataframes():
+    torch = pytest.importorskip("torch")
     rng = np.random.default_rng(17)
     series_2d = [rng.normal(size=(20, 3)) for _ in range(4)]
+    stacked = np.stack(series_2d)
     df_cells = [pd.DataFrame(arr, columns=["a", "b", "c"]) for arr in series_2d]
 
     for make in (
@@ -384,8 +386,17 @@ def test_crop_and_mask_support_standalone_multichannel_arrays_and_dataframes():
             0.5, patch=2, random_state=3, modality=modality
         ),
     ):
-        arr_out = make("time").fit_transform(series_2d)
-        df_out = make(None).fit_transform(df_cells)
+        arr_step = make("time").fit(series_2d)
+        df_step = make("time").fit(df_cells)
+        arr_out = arr_step.transform(series_2d)
+        df_out = df_step.transform(df_cells)
+        tensor = torch.tensor(stacked)
+        np.testing.assert_allclose(
+            arr_step.forward(tensor).numpy(), np.stack(arr_out)
+        )
+        np.testing.assert_allclose(
+            df_step.forward(tensor).numpy(), np.stack(df_out)
+        )
         for arr_item, df_item, raw in zip(
             arr_out, df_out, series_2d, strict=True
         ):
@@ -396,6 +407,15 @@ def test_crop_and_mask_support_standalone_multichannel_arrays_and_dataframes():
                     make("time").fit([raw[:, ch]]).transform([raw[:, ch]])
                 )
                 np.testing.assert_array_equal(arr_item[:, ch], expected_ch)
+
+        # With modality=None, standalone DataFrames and arrays match forward().
+        default_step = make(None).fit(df_cells)
+        default_df_out = np.stack(default_step.transform(df_cells))
+        default_arr_out = np.stack(default_step.transform(series_2d))
+        np.testing.assert_array_equal(default_df_out, default_arr_out)
+        np.testing.assert_allclose(
+            default_step.forward(tensor).numpy(), default_df_out
+        )
 
     mask = augment.Mask(0.5, patch=2, random_state=3, modality="time")
     np.testing.assert_array_equal(mask._kept((20,)), mask._kept((20, 3))[:, 0])
@@ -424,7 +444,6 @@ def test_crop_and_mask_support_standalone_multichannel_arrays_and_dataframes():
 
 def test_crop_and_mask_reject_invalid_or_conflicting_modalities():
     series_2d = [np.ones((12, 3))]
-    df_cells = [pd.DataFrame(series_2d[0], columns=["a", "b", "c"])]
     table_time = pd.DataFrame({"c": series_2d})
     table_text = pd.DataFrame({"c": ["alpha beta"]})
 
@@ -443,11 +462,56 @@ def test_crop_and_mask_reject_invalid_or_conflicting_modalities():
             lazy.Tabularizer({"c": [cls(modality="image"), "time"]}).fit(
                 table_time
             )
-        with pytest.raises(
-            ValueError,
-            match="does not support DataFrame items for image modality",
-        ):
-            cls(modality="image").fit_transform(df_cells)
+
+
+def test_mask_preserves_nan_values_and_unobserved_time_channels():
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(29)
+    series_1d = np.arange(12.0)
+    series_1d[[1, 4, 9]] = np.nan
+    mask_1d = augment.Mask(0.5, patch=2, random_state=3, modality="time").fit(
+        [series_1d]
+    )
+    (out_1d,) = mask_1d.transform([series_1d])
+    fwd_1d = mask_1d.forward(torch.tensor(series_1d[np.newaxis])).numpy()[0]
+    nan_idx = np.isnan(series_1d)
+    assert np.isnan(out_1d[nan_idx]).all()
+    assert np.isnan(fwd_1d[nan_idx]).all()
+    kept_1d = mask_1d._kept(series_1d.shape)
+    masked_obs = ~kept_1d & ~nan_idx
+    assert masked_obs.any()
+    assert (out_1d[masked_obs] == 0.0).all()
+    assert (fwd_1d[masked_obs] == 0.0).all()
+
+    series_2d = [rng.normal(size=(20, 3)) for _ in range(4)]
+    for arr in series_2d:
+        arr[:, 2] = np.nan
+    table = pd.DataFrame({"c": series_2d})
+    tab = lazy.Tabularizer(
+        {
+            "c": [
+                augment.Mask(0.5, patch=2, random_state=3),
+                lazy.time.Statistics(),
+            ]
+        },
+        n_columns=None,
+        statistics=False,
+    )
+    with pytest.warns(lazy.LazyWarning, match="no finite"):
+        encoded = tab.fit_transform(table)
+    ch2_cols = [col for col in encoded.columns if "channel2_" in str(col)]
+    other_cols = [col for col in encoded.columns if "channel2_" not in str(col)]
+    assert ch2_cols
+    assert encoded[ch2_cols].isna().all().all()
+    assert np.isfinite(encoded[other_cols].to_numpy()).all()
+
+    # Integer images keep uint8 dtype and exact masked zeros.
+    image = np.full((6, 6, 3), 7, dtype=np.uint8)
+    (masked_img,) = augment.Mask(0.5, patch=2, random_state=3).fit_transform(
+        [image]
+    )
+    assert masked_img.dtype == np.uint8
+    assert (masked_img == 0).any()
 
 
 def test_crop_and_mask_time_forward_matches_transform_and_gradients():

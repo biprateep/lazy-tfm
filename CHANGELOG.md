@@ -100,15 +100,14 @@ change the API.
 ### Added
 
 - Made `augment.Crop` and `augment.Mask` channel-aware for 2-D multi-channel
-  time series and spectra via an optional keyword-only `modality` parameter
-  (`"image"`, `"time"`, `"spectrum"`, or `None`)
+  time series via an optional keyword-only `modality` parameter (`"image"`,
+  `"time"`, `"spectrum"`, or `None`)
   ([#515](https://github.com/biprateep/lazy-tfm/issues/515)). Inside
   `Tabularizer`, the column encoder sets the modality automatically so 2-D
-  `(length, n_channels)` arrays and `pandas.DataFrame` items are cropped or
-  masked along axis 0 while preserving all channels; standalone callers can
-  pass `modality="time"` on 2-D arrays (standalone `DataFrame` items default
-  to axis 0 unless `modality="image"` is set). Conflicting or unsupported
-  modalities raise `ValueError`.
+  `(length, n_channels)` items are augmented along axis 0 only; standalone
+  callers pass `modality="time"` on 2-D arrays or `DataFrame` items (with
+  `modality=None`, standalone 2-D items are treated as greyscale images).
+  Unsupported or conflicting modalities raise `ValueError`.
 - Added a read-only `schema_` property (`lazy.Schema` holding `ColumnSchema`
   entries) on fitted `Tabularizer` instances, recording each input column's
   resolved `role` (or `None` for legacy pickles without stored dtypes),
@@ -1034,6 +1033,11 @@ change the API.
 
 ### Fixed
 
+- `augment.Mask` now leaves missing (`NaN`) values as `NaN` instead of
+  replacing them with zero on floating-point inputs, preserving unobserved
+  channels and their warning in multi-channel time series (this changes
+  outputs for 1-D series containing `NaN`;
+  [#515](https://github.com/biprateep/lazy-tfm/issues/515)).
 - In constant-context differentiable passes (`_differentiable.constant_context()`),
   LimiX-2 now uses a temporary per-member cache whenever one member's cache fits
   (even if `fit` left members uncached because all members' caches exceeded the
