@@ -55,7 +55,7 @@ __all__ = [
 EXTRA = "encoders"
 """The extra of lazy-tfm that installs the packages of the encoders."""
 
-PINNED: dict[str, str] = {"dtype": "float32", "attn_implementation": "sdpa"}
+PINNED: dict[str, Any] = {"dtype": "float32", "attn_implementation": "sdpa"}
 """What ``transformers`` loads a network with, never left to its defaults:
 the precision, which a model's config may set lower, and the attention."""
 
