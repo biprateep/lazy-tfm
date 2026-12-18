@@ -1326,9 +1326,11 @@ columns in order under `channel{j}_<name>` (for example `channel0_mean`), and
 `forward()` accepts `(n, length, n_channels)` tensors. {class}`lazy.time.Pretrained`
 encodes each channel independently (one embedding per channel in channel
 order) until cross-channel attention is added for Chronos-2 and TimesFM-3
-([#515](https://github.com/biprateep/lazy-tfm/issues/515), P10-04);
-{class}`lazy.augment.Crop` and {class}`lazy.augment.Mask` refuse 2-D
-multi-channel time items until P10-02 ([#515](https://github.com/biprateep/lazy-tfm/issues/515)). We write
+([#515](https://github.com/biprateep/lazy-tfm/issues/515), P10-04).
+Inside {class}`~lazy.encoders.Tabularizer`, {class}`lazy.augment.Crop` and
+{class}`lazy.augment.Mask` detect the `"time"` modality and augment only axis 0
+across all channels together (for standalone 2-D arrays or
+{class}`pandas.DataFrame` items, pass `modality="time"`). We write
 $x_1, \dots, x_n$ for the finite values that remain in one channel, $m$ for
 their mean and $s$ for their standard deviation.
 
