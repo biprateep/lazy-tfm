@@ -27,7 +27,7 @@ LAZY also issues warnings of other classes:
 
 | Class | Issued when |
 | ----- | ----------- |
-| `FutureWarning` | A deprecated name, argument or input is used. `normalization=` is left out where its default changes in 0.8.0 from `"trapezoid"` to `"histogram"`. |
+| `FutureWarning` | A deprecated name, argument or input is used (such as a boolean target under `task="auto"` on a classifier, or deprecated encoder aliases). |
 | `RuntimeWarning` | A cached checkpoint, loaded with downloads disabled, cannot be confirmed complete. The embedding cache of an encoder cannot be written, so the embeddings are computed without it. {func}`~lazy.models.tabpfn.bucket_masses` gets no regressor and some float32 bucket borders coincide. |
 | {class}`sklearn.exceptions.DataConversionWarning` | The target has shape `(n_samples, 1)` and is flattened, as in scikit-learn. |
 

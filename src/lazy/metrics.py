@@ -60,7 +60,8 @@ convention then comes with it, so densities from a model's
 histogram-normalized native grid are scored exactly rather than by the
 trapezoid rule over their centers. With bare centers, the densities are
 trapezoid-normalized. To score densities that are constant across each bin on
-edges ``e``, pass ``lazy.Grid.from_edges(e, normalization="histogram")``.
+edges ``e``, pass ``lazy.Grid.from_edges(e)`` (which uses ``"histogram"``
+normalization by default).
 
 Typical usage example::
 
