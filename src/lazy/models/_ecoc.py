@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import math
+from typing import Any
 
 import numpy as np
 
@@ -29,6 +30,7 @@ from lazy import _typing
 
 __all__ = [
     "decode",
+    "decode_torch",
     "draw_codebook",
     "encode",
     "n_tasks",
@@ -236,3 +238,79 @@ def decode(
     seen = counts > 0
     decoded[:, seen] = total[:, seen] / counts[seen]
     return decoded
+
+
+def decode_torch(
+    codebook: _typing.IntArray,
+    max_classes: int,
+    task_log_probs: Sequence[Any],
+) -> Any:
+    """Differentiable PyTorch twin of :func:`decode`.
+
+    For each original class ``k``, averages ``log_probs[t][:, codebook[t, k]]``
+    across the tasks ``t`` where class ``k`` was active (not mapped to the
+    merged catch-all code ``max_classes - 1``). Keeps ``-inf`` entries strictly
+    out of arithmetic via masking so backward passes never produce ``0 * inf``
+    ``NaN`` gradients.
+
+    Args:
+        codebook: Codebook of shape ``(n_tasks, n_classes)``.
+        max_classes: Per-task class capacity ``M``.
+        task_log_probs: Normalized log-probability torch tensors (shape
+            ``(n_queries, M)``) for each task row in ``codebook``.
+
+    Returns:
+        Decoded float64 CPU log-score tensor of shape ``(n_queries, n_classes)``
+        on the autograd graph, with ``-inf`` on unseen classes or classes with
+        ``-inf`` in any active task.
+
+    Raises:
+        ValueError: If ``task_log_probs`` length does not match ``codebook``,
+            the codebook has no tasks, or task tensors disagree on width or row
+            count.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    n_codes, n_classes = codebook.shape
+    if len(task_log_probs) != n_codes:
+        raise ValueError(
+            f"expected {n_codes} task log-probability arrays, "
+            f"got {len(task_log_probs)}"
+        )
+    if n_codes == 0:
+        raise ValueError("ECOC codebook must have at least one task")
+    n_queries = int(task_log_probs[0].shape[0])
+    rest_idx = max_classes - 1
+    total = torch.zeros((n_queries, n_classes), dtype=torch.float64)
+    any_neg_inf = torch.zeros((n_queries, n_classes), dtype=torch.bool)
+    counts = np.zeros(n_classes, dtype=np.intp)
+    for row_codes, log_probs in zip(codebook, task_log_probs, strict=True):
+        if tuple(log_probs.shape) != (n_queries, max_classes):
+            raise ValueError(
+                f"expected task log-probabilities of shape "
+                f"{(n_queries, max_classes)}, got {tuple(log_probs.shape)}"
+            )
+        active = row_codes != rest_idx
+        if not active.any():
+            continue
+        cols = np.flatnonzero(active)
+        lp = log_probs.cpu().double()
+        gathered = lp[:, torch.as_tensor(row_codes[cols], dtype=torch.long)]
+        neg_inf = torch.isneginf(gathered)
+        safe = torch.where(neg_inf, 0.0, gathered)
+        col_idx = (
+            torch.as_tensor(cols, dtype=torch.long)
+            .unsqueeze(0)
+            .expand(n_queries, -1)
+        )
+        total = total.scatter_add(1, col_idx, safe)
+        task_neg = torch.zeros((n_queries, n_classes), dtype=torch.bool)
+        task_neg[:, cols] = neg_inf
+        any_neg_inf = any_neg_inf | task_neg
+        counts[cols] += 1
+    seen = torch.as_tensor(counts > 0, dtype=torch.bool).unsqueeze(0)
+    denom = torch.as_tensor(
+        np.where(counts > 0, counts, 1), dtype=torch.float64
+    ).unsqueeze(0)
+    valid = seen & (~any_neg_inf)
+    return torch.where(valid, total / denom, -math.inf)

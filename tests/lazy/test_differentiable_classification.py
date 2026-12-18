@@ -129,19 +129,6 @@ def test_ensemble_differentiable_classification_guards(monkeypatch, tmp_path):
         )
     assert "transforms=" not in str(single_err.value)
 
-    # Opt-in LAZY ECOC (when n_classes > max_classes) refuses citing #695.
-    X_ecoc, y_ecoc, X_ecoc_test, _ = _class_data(n_rows=51, n_classes=17)
-    ecoc_model = lazy.TabFMHistogram(
-        n_estimators=1,
-        transforms=("none",),
-        outlier_threshold=None,
-        class_extension="ecoc",
-    ).fit(X_ecoc, y_ecoc)
-    with pytest.raises(NotImplementedError, match="#695"):
-        ecoc_model._differentiable_density(
-            torch.tensor(X_ecoc_test), torch.tensor(X_ecoc), y_ecoc
-        )
-
     # Backend without _forward_class_group refuses cleanly.
     plain_standin = standins.HistogramStandIn(n_estimators=2).fit(X, y)
     with pytest.raises(NotImplementedError, match="no differentiable"):
@@ -425,7 +412,7 @@ def test_bagging_with_absent_class_keeps_finite_gradients(
 
 
 def test_upstream_many_class_differentiable_contracts(monkeypatch, tmp_path):
-    # TabICL hierarchical (>10 classes) refuses cleanly citing #695.
+    # TabICL hierarchical (>10 classes) refuses cleanly citing #788.
     pytest.importorskip("tabicl")
     (tmp_path / "tabicl").mkdir()
     tiny_classifiers.install_tabicl(monkeypatch, tmp_path / "tabicl")
@@ -433,12 +420,15 @@ def test_upstream_many_class_differentiable_contracts(monkeypatch, tmp_path):
     m_tabicl = lazy.TabICLQuantile(
         n_estimators=2, device="cpu", progress=False
     ).fit(X, y)
-    with pytest.raises(NotImplementedError, match="#695"):
+    with pytest.raises(NotImplementedError, match="#788") as tabicl_err:
         m_tabicl._differentiable_density(
             torch.tensor(X_test), torch.tensor(X), y
         )
+    tabicl_msg = str(tabicl_err.value)
+    for token in ("class_extension='ecoc'", "permutation", "loco", "shapley"):
+        assert token in tabicl_msg
 
-    # Causilo upstream ECOC (>10 classes) refuses cleanly citing #695.
+    # Causilo upstream ECOC (>10 classes) refuses cleanly citing #788.
     pytest.importorskip("causilo")
     (tmp_path / "causilo").mkdir()
     tiny_classifiers.install_causilo(
@@ -447,10 +437,13 @@ def test_upstream_many_class_differentiable_contracts(monkeypatch, tmp_path):
     m_causilo = lazy.CausiloQuantile(
         version="v1.0", n_estimators=2, device="cpu", progress=False
     ).fit(X, y)
-    with pytest.raises(NotImplementedError, match="#695"):
+    with pytest.raises(NotImplementedError, match="#788") as causilo_err:
         m_causilo._differentiable_density(
             torch.tensor(X_test), torch.tensor(X), y
         )
+    causilo_msg = str(causilo_err.value)
+    for token in ("class_extension='ecoc'", "permutation", "loco", "shapley"):
+        assert token in causilo_msg
 
     # Kumo upstream ECOC (>10 classes) IS differentiable with parity & grads,
     # including uncached/moving-context member subsets (members=[0], [1]).
@@ -595,3 +588,247 @@ def test_tabpfn_pre_v35_checkpoint_differentiable_class_parity(version):
             bool(context.grad.isfinite().all())
             and float(context.grad.abs().sum()) > 0
         )
+
+
+def test_lazy_ecoc_differentiable_parity_gradients_and_interp(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("tabfm")
+    tiny_classifiers.install_tabfm(monkeypatch, tmp_path)
+    X, y, X_test, y_test = _class_data(n_rows=60, n_classes=12, seed=5)
+    model = lazy.TabFMHistogram(
+        n_estimators=2,
+        transforms=("none",),
+        outlier_threshold=None,
+        kv_cache=False,
+        class_extension="ecoc",
+        random_state=0,
+    ).fit(X, y)
+    before = model.predict_proba(X_test)
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    dist = model._differentiable_density(query, context, y)
+    np.testing.assert_allclose(
+        dist.probabilities().detach().numpy(), before, rtol=0, atol=1e-4
+    )
+    codes = np.searchsorted(model.classes_, y_test)
+    dist.log_prob(codes).sum().backward()
+    assert (
+        bool(query.grad.isfinite().all()) and float(query.grad.abs().sum()) > 0
+    )
+    assert (
+        bool(context.grad.isfinite().all())
+        and float(context.grad.abs().sum()) > 0
+    )
+
+    # context_moves=True flows finite non-zero gradients to both inputs.
+    q_move = torch.tensor(X_test, requires_grad=True)
+    c_move = torch.tensor(X, requires_grad=True)
+    dist_move = model._differentiable_density(
+        q_move, c_move, y, context_moves=True
+    )
+    dist_move.log_prob(codes).sum().backward()
+    assert (
+        bool(q_move.grad.isfinite().all())
+        and float(q_move.grad.abs().sum()) > 0
+    )
+    assert (
+        bool(c_move.grad.isfinite().all())
+        and float(c_move.grad.abs().sum()) > 0
+    )
+
+    # Member subsets take effect and members=[0, 1] matches predict_proba.
+    member_probs = []
+    for member in (0, 1):
+        q_m = torch.tensor(X_test, requires_grad=True)
+        dist_m = model._differentiable_density(
+            q_m, torch.tensor(X), y, members=[member]
+        )
+        dist_m.log_prob(codes).sum().backward()
+        assert (
+            bool(q_m.grad.isfinite().all()) and float(q_m.grad.abs().sum()) > 0
+        )
+        probs_m = dist_m.probabilities().detach().numpy()
+        np.testing.assert_allclose(probs_m.sum(axis=1), 1.0, atol=1e-12)
+        member_probs.append(probs_m)
+    assert not np.allclose(member_probs[0], member_probs[1])
+    both_dist = model._differentiable_density(
+        torch.tensor(X_test), torch.tensor(X), y, members=[0, 1]
+    )
+    np.testing.assert_allclose(
+        both_dist.probabilities().detach().numpy(), before, rtol=0, atol=1e-4
+    )
+
+    # Prior reweighting matches predict_proba and differentiates cleanly.
+    prior_map = {
+        cls: 0.25 if idx == 0 else 0.75 / 11
+        for idx, cls in enumerate(model.classes_)
+    }
+    prior_model = lazy.TabFMHistogram(
+        n_estimators=2,
+        transforms=("none",),
+        outlier_threshold=None,
+        kv_cache=False,
+        class_extension="ecoc",
+        class_prior=prior_map,
+        random_state=0,
+    ).fit(X, y)
+    prior_before = prior_model.predict_proba(X_test)
+    q_prior = torch.tensor(X_test, requires_grad=True)
+    prior_dist = prior_model._differentiable_density(
+        q_prior, torch.tensor(X), y
+    )
+    np.testing.assert_allclose(
+        prior_dist.probabilities().detach().numpy(),
+        prior_before,
+        rtol=0,
+        atol=1e-4,
+    )
+    prior_dist.log_prob(codes).sum().backward()
+    assert (
+        bool(q_prior.grad.isfinite().all())
+        and float(q_prior.grad.abs().sum()) > 0
+    )
+
+    # End-to-end interp gradient, integrated_gradients, and explain_context.
+    grad_exp = lazy.interp.explain(
+        model,
+        X_test[:3],
+        y_test[:3],
+        X_context=X,
+        y_context=y,
+        method="gradient",
+        metric="log_loss",
+    )
+    assert np.isfinite(grad_exp.values).all()
+    assert float(np.abs(grad_exp.values).sum()) > 0
+
+    ig_exp = lazy.interp.explain(
+        model,
+        X_test[:3],
+        y_test[:3],
+        X_context=X,
+        y_context=y,
+        method="integrated_gradients",
+        metric="brier",
+        n_steps=4,
+    )
+    assert np.isfinite(ig_exp.values).all()
+    assert float(np.abs(ig_exp.values).sum()) > 0
+
+    ctx_exp = lazy.interp.explain_context(
+        model,
+        X_test[:2],
+        y_test[:2],
+        X_context=X,
+        y_context=y,
+        method="gradient",
+        metric="log_loss",
+    )
+    assert np.isfinite(ctx_exp.values).all()
+    assert float(np.abs(ctx_exp.values).sum()) > 0
+
+
+def test_lazy_ecoc_differentiable_overrides_tabicl_and_causilo(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("tabicl")
+    (tmp_path / "tabicl").mkdir()
+    tiny_classifiers.install_tabicl(monkeypatch, tmp_path / "tabicl")
+    X, y, X_test, y_test = _class_data(n_rows=72, n_classes=12, seed=3)
+    for cache in (False, True):
+        m_tabicl = lazy.TabICLQuantile(
+            n_estimators=2,
+            kv_cache=cache,
+            class_extension="ecoc",
+            device="cpu",
+            progress=False,
+        ).fit(X, y)
+        before = m_tabicl.predict_proba(X_test)
+        query = torch.tensor(X_test, requires_grad=True)
+        dist = m_tabicl._differentiable_density(query, torch.tensor(X), y)
+        np.testing.assert_allclose(
+            dist.probabilities().detach().numpy(), before, rtol=0, atol=1e-4
+        )
+        codes = np.searchsorted(m_tabicl.classes_, y_test)
+        dist.log_prob(codes).sum().backward()
+        assert (
+            bool(query.grad.isfinite().all())
+            and float(query.grad.abs().sum()) > 0
+        )
+
+    pytest.importorskip("causilo")
+    (tmp_path / "causilo").mkdir()
+    tiny_classifiers.install_causilo(
+        monkeypatch, tmp_path / "causilo", version="v1.0"
+    )
+    m_causilo = lazy.CausiloQuantile(
+        version="v1.0",
+        n_estimators=2,
+        class_extension="ecoc",
+        device="cpu",
+        progress=False,
+    ).fit(X, y)
+    before_c = m_causilo.predict_proba(X_test)
+    q_c = torch.tensor(X_test, requires_grad=True)
+    dist_c = m_causilo._differentiable_density(q_c, torch.tensor(X), y)
+    np.testing.assert_allclose(
+        dist_c.probabilities().detach().numpy(), before_c, rtol=0, atol=1e-4
+    )
+    codes_c = np.searchsorted(m_causilo.classes_, y_test)
+    dist_c.log_prob(codes_c).sum().backward()
+    assert bool(q_c.grad.isfinite().all()) and float(q_c.grad.abs().sum()) > 0
+
+
+def test_lazy_ecoc_differentiable_constant_slot_and_bagging(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("tabfm")
+    tiny_classifiers.install_tabfm(monkeypatch, tmp_path)
+    version = lazy.TabFMHistogram().version
+    monkeypatch.setattr(lazy.TabFMHistogram, "max_classes", {version: 3})
+    monkeypatch.setattr(lazy.TabFMHistogram, "supports_native_bagging", False)
+    # Each 3-row bag covers at most 3 of 6 classes, so tasks whose 2 active
+    # classes are omitted become ("constant", 2) alongside ("handle", idx).
+    X, y, X_test, _ = _class_data(n_rows=48, n_classes=6, seed=23)
+    model = lazy.TabFMHistogram(
+        n_estimators=4,
+        bag_size=3,
+        transforms=("none",),
+        outlier_threshold=None,
+        kv_cache=False,
+        class_extension="ecoc",
+        random_state=0,
+    ).fit(X, y)
+    assert len(model.member_groups_) == 4
+    kinds = set()
+    for group_slots in model._ecoc_slots_:
+        for kind, _ in group_slots:
+            kinds.add(kind)
+    assert "constant" in kinds
+    assert "handle" in kinds
+    before = model.predict_proba(X_test)
+    query = torch.tensor(X_test, requires_grad=True)
+    dist = model._differentiable_density(query, torch.tensor(X), y)
+    np.testing.assert_allclose(
+        dist.probabilities().detach().numpy(), before, rtol=0, atol=1e-4
+    )
+    codes = np.argmax(before, axis=1)
+    dist.log_prob(codes).sum().backward()
+    assert (
+        bool(query.grad.isfinite().all()) and float(query.grad.abs().sum()) > 0
+    )
+
+    # Per-group member subsets pool on the simplex to match the full ensemble.
+    group_probs = []
+    for member in range(4):
+        q_g = torch.tensor(X_test, requires_grad=True)
+        dist_g = model._differentiable_density(
+            q_g, torch.tensor(X), y, members=[member]
+        )
+        dist_g.log_prob(codes).sum().backward()
+        assert bool(q_g.grad.isfinite().all())
+        group_probs.append(dist_g.probabilities().detach().numpy())
+    np.testing.assert_allclose(
+        np.mean(group_probs, axis=0), before, rtol=0, atol=1e-4
+    )

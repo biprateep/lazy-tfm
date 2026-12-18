@@ -470,7 +470,10 @@ class CausiloQuantile(
             raise NotImplementedError(
                 "Causilo upstream ECOC (more than "
                 f"{self.max_classes[self.version]} classes) exposes no logits "
-                "and has no differentiable forward pass yet (#695)"
+                "and has no differentiable forward pass (#788); use "
+                "class_extension='ecoc' for a differentiable multi-class pass, "
+                "or a non-gradient attribution method ('permutation', 'loco', "
+                "'shapley')"
             )
         super()._check_differentiable(context_moves)
 

@@ -995,7 +995,10 @@ class TabICLQuantile(
             raise NotImplementedError(
                 "TabICL hierarchical classification (more than "
                 f"{self.max_classes[self.version]} classes) has no "
-                "differentiable forward pass yet (#695)"
+                "differentiable forward pass (#788); use "
+                "class_extension='ecoc' for a differentiable multi-class pass, "
+                "or a non-gradient attribution method ('permutation', 'loco', "
+                "'shapley')"
             )
         super()._check_differentiable(context_moves)
 

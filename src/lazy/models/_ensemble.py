@@ -44,6 +44,7 @@ import contextlib
 import dataclasses
 import functools
 import itertools
+import math
 import numbers
 import pathlib
 import sys
@@ -990,46 +991,88 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         parts: list[Any] = []
         # The members each group runs.
         counts = []
-        for handle, group, fitted, clipper in zip(
-            self.handles_,
-            self.member_groups_,
-            self.transformers_,
-            self.clippers_,
-            strict=True,
-        ):
-            positions = [
-                position
-                for position, member in enumerate(group.members)
-                if chosen is None or member.index in chosen
-            ]
-            if not positions:
-                continue
-            counts.append(len(positions))
-            # Only for some of the group's members, so that a hook written
-            # before the argument still serves a pass of every member.
-            some = (
-                {"members": positions}
-                if len(positions) < group.n_members
-                else {}
-            )
-            rows = slice(None) if group.rows is None else group.rows
-            args = (
-                handle,
-                self._prepare(X[rows], group, fitted, clipper),
-                targets[rows],
-                self._prepare(query, group, fitted, clipper),
-                group,
-            )
-            if trimmed:
-                answers = forward_members(*args, **some)
-                if len(answers) != len(positions):
-                    raise RuntimeError(
-                        f"{type(self).__name__}._forward_members returned "
-                        f"{len(answers)} members for {len(positions)}"
+        codebook = getattr(self, "_ecoc_codebook_", None)
+        slots = getattr(self, "_ecoc_slots_", None)
+        if classifies and codebook is not None and slots is not None:
+            limit = self._group_n_classes()
+            for group_slots, group, fitted, clipper in zip(
+                slots,
+                self.member_groups_,
+                self.transformers_,
+                self.clippers_,
+                strict=True,
+            ):
+                positions = [
+                    position
+                    for position, member in enumerate(group.members)
+                    if chosen is None or member.index in chosen
+                ]
+                if not positions:
+                    continue
+                counts.append(len(positions))
+                some = (
+                    {"members": positions}
+                    if len(positions) < group.n_members
+                    else {}
+                )
+                rows = slice(None) if group.rows is None else group.rows
+                X_prepared = self._prepare(X[rows], group, fitted, clipper)
+                query_prepared = self._prepare(query, group, fitted, clipper)
+                y_codes = targets[rows].astype(np.intp, copy=False)
+                parts.append(
+                    self._differentiable_ecoc_group(
+                        group_slots,
+                        codebook,
+                        limit,
+                        X_prepared,
+                        y_codes,
+                        query_prepared,
+                        group,
+                        forward_group,
+                        some,
                     )
-                parts.extend(answers)
-            else:
-                parts.append(forward_group(*args, **some))
+                )
+        else:
+            for handle, group, fitted, clipper in zip(
+                self.handles_,
+                self.member_groups_,
+                self.transformers_,
+                self.clippers_,
+                strict=True,
+            ):
+                positions = [
+                    position
+                    for position, member in enumerate(group.members)
+                    if chosen is None or member.index in chosen
+                ]
+                if not positions:
+                    continue
+                counts.append(len(positions))
+                # Only for some of the group's members, so that a hook written
+                # before the argument still serves a pass of every member.
+                some = (
+                    {"members": positions}
+                    if len(positions) < group.n_members
+                    else {}
+                )
+                rows = slice(None) if group.rows is None else group.rows
+                args = (
+                    handle,
+                    self._prepare(X[rows], group, fitted, clipper),
+                    targets[rows],
+                    self._prepare(query, group, fitted, clipper),
+                    group,
+                )
+                if trimmed:
+                    answers = forward_members(*args, **some)
+                    if len(answers) != len(positions):
+                        raise RuntimeError(
+                            f"{type(self).__name__}._forward_members returned "
+                            f"{len(answers)} members for {len(positions)}"
+                        )
+                    parts.extend(answers)
+                else:
+                    parts.append(forward_group(*args, **some))
         weights = (
             None if chosen is None else np.array(counts, float) / sum(counts)
         )
@@ -1050,6 +1093,47 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             ),
             weights,
         )
+
+    def _differentiable_ecoc_group(
+        self,
+        group_slots: Sequence[tuple[str, int]],
+        codebook: _typing.IntArray,
+        limit: int,
+        X_prepared: Any,
+        y_codes: _typing.IntArray,
+        query_prepared: Any,
+        group: _members.MemberGroup,
+        forward_group: Callable[..., Any],
+        some: Mapping[str, Any],
+    ) -> _differentiable.TorchCategorical:
+        """Runs one ECOC member group differentiably across its task slots."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        task_log_probs: list[Any] = []
+        n_queries = len(query_prepared)
+        for task_index, (kind, value) in enumerate(group_slots):
+            if kind == "constant":
+                log_probs = torch.full(
+                    (n_queries, limit), -math.inf, dtype=torch.float64
+                )
+                log_probs[:, value] = 0.0
+            else:
+                y_task = _ecoc.encode(codebook, y_codes, task_index)
+                task_group = dataclasses.replace(
+                    group, seed=_ecoc.task_seed(group.seed, task_index)
+                )
+                task_cat = forward_group(
+                    self.handles_[value],
+                    X_prepared,
+                    y_task,
+                    query_prepared,
+                    task_group,
+                    **some,
+                )
+                log_probs = task_cat._normalized()  # noqa: SLF001 - normalizer.
+            task_log_probs.append(log_probs)
+        decoded = _ecoc.decode_torch(codebook, limit, task_log_probs)
+        return _differentiable.TorchCategorical(decoded, ordered=self.ordered_)
 
     def _chosen_members(self, members: Sequence[int]) -> set[int]:
         """The members a pass runs, checked.
@@ -1115,18 +1199,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 f"{self.display_name} {self.version} has no differentiable "
                 f"forward pass; its versions with one: {', '.join(versions)}"
             )
-        if self._classifies():
-            if "classification" not in diff_tasks:
-                raise NotImplementedError(
-                    f"{type(self).__name__} has no differentiable "
-                    "classification pass"
-                )
-            if self._uses_lazy_ecoc():
-                raise NotImplementedError(
-                    f"{type(self).__name__} has no differentiable pass for "
-                    "LAZY's ECOC classification (class_extension='ecoc') yet "
-                    "(#695)"
-                )
+        if self._classifies() and "classification" not in diff_tasks:
+            raise NotImplementedError(
+                f"{type(self).__name__} has no differentiable "
+                "classification pass"
+            )
         if hasattr(self, "constant_target_"):
             raise ValueError(
                 "a differentiable forward pass needs a target that is not "
