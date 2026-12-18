@@ -2297,7 +2297,7 @@ requires-dist = [
     { name = "torch", marker = "extra == 'limix'", specifier = ">=2.9.1" },
     { name = "torchvision", marker = "extra == 'encoders'", specifier = ">=0.24.1" },
     { name = "tqdm", specifier = ">=4.66" },
-    { name = "transformers", marker = "extra == 'encoders'", specifier = ">=5.24.0,<5.28" },
+    { name = "transformers", marker = "extra == 'encoders'", specifier = ">=5.27.1,<5.28" },
 ]
 provides-extras = ["tabfm", "tabicl", "tabpfn", "plotting", "kumo", "causilo", "limix", "encoders", "tirex", "multabench", "qp", "all"]
 
