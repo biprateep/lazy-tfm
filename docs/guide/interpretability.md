@@ -521,7 +521,8 @@ averages the members' quantiles as `predict` does. A Yeo-Johnson power of
 its power view takes the gradient of its fit, from the implicit function
 theorem.
 
-The columns must be numeric. `explain` refuses any other fit, and names what stands in the way.
+The columns must be numeric. `explain` refuses any other fit, and names what
+stands in the way.
 
 In a {class}`~lazy.LazyPipeline`, lazy knows the forward of these fitted
 scikit-learn transformers, read from their fitted parameters:

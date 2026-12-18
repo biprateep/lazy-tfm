@@ -271,10 +271,10 @@ as NVIDIA runs the model.
 
 ### Installing the package
 
-The `kumo` extra in `pyproject.toml` requires `structured-data-models>=0.3.0,<0.4`,
-and joins the `all` extra. The backend keeps the default `setup` hook, which
-does nothing, since the extra installs everything it needs. `_import_backend` imports
-`upstream_package`, which tells a user without `sdm` to install the extra, and
+The `kumo` extra in `pyproject.toml` requires
+`structured-data-models>=0.3.0,<0.4`, and joins the `all` extra. The backend
+keeps the default `setup` hook, which does nothing, since the extra installs
+everything it needs. `_import_backend` imports `upstream_package`, which tells a user without `sdm` to install the extra, and
 then refuses a package called `sdm` that has no `KumoTabular`. Since `sdm`
 ships no type information, it also joins the modules mypy may miss.
 

@@ -82,38 +82,39 @@ warning.
 - **Ensembles.** `LazyEnsembleModel` fits several models on one context and
   pools their distributions.
 - **Encoders.** `lazy.Tabularizer` turns columns of images, spectra, texts or
-  time series into table columns, through frozen pretrained networks or classical
-  encoders that need no download. `lazy.encoders.Network` makes an encoder of
-  any torch module.
+  time series into table columns, through pretrained networks, whose weights
+  are never trained, or classical encoders that need no download.
+  `lazy.encoders.Network` makes an encoder of any torch module.
 - **Reducers.** The `Tabularizer` reduces the embeddings and the other
   columns together, by PCA by default. An adaptive reducer
   (`reducer="mlp"` or `lazy.encoders.AdaptiveReducer`) is a small network
   that trains through the frozen model instead. It is opt-in.
 - **Augmentations.** `lazy.augment` holds views of the data, such as a
-  rotated image or a window of a time series. An ensemble of seeded pipelines averages
-  over them.
+  rotated image or a window of a time series. An ensemble of seeded pipelines
+  averages over them.
 - **Interpretability.** `lazy.interp.explain` attributes a score of each
   predicted distribution to the features, by Shapley values, leave one
   covariate out, permutation, gradients or integrated gradients.
   `lazy.interp.explain_context` attributes it to the context rows.
 - **Datasets.** `lazy.datasets.load_dataset` loads regression and
   classification benchmarks: OpenML datasets, the tasks of TabArena and the
-  regression tasks of OpenML-CTR23 with their splits, MulTaBench, the DC1 photometric-redshift catalog, PLAsTiCC,
-  and generated data.
+  regression tasks of OpenML-CTR23 with their splits, MulTaBench, the DC1
+  photometric-redshift catalog, PLAsTiCC, and generated data.
 
 ### Models
 
 | Model | `LazyModel(...)` | Versions (default first) | Native output | Extra |
 | ----- | ---------------- | ------------------------ | ------------- | ----- |
-| TabPFN | `"tabpfn"` | v3.5, v3.5-fast, v3, v2.6, v2.5, v2 | bucket masses | none (installed with LAZY) |
+| TabPFN | `"tabpfn"` | v3.5, v3.5-fast, v3, v2.6, v2.5, v2 | a histogram | none (installed with LAZY) |
 | TabICLv2 | `"tabicl"` | v2 | quantiles | `tabicl` |
 | TabFM | `"tabfm"` | v1.0, v1.1 | a histogram, from a hierarchy of classifiers | `tabfm` |
-| LimiX-2 | `"limix"` | v2 | bucket masses | `limix` |
+| LimiX-2 | `"limix"` | v2 | a histogram | `limix` |
 | Kumo Tabular | `"kumo"` | v1-large, v1-medium, v1-small | quantiles | `kumo` |
 | Causilo | `"causilo"` | v1.5, v1.0 | quantiles | `causilo` |
 
-`LazyModel()` with no name gives TabPFN v3.5. TabICLv2 is the model to use
-without a GPU. The weights carry their own licenses, and several are
+`LazyModel()` with no name gives TabPFN v3.5. Without a GPU, TabICLv2,
+Causilo v1.0 and Kumo Tabular v1-small run on a CPU, and TabPFN v3.5-fast up
+to about 5,000 rows. The weights carry their own licenses, and several are
 non-commercial. The [models page](https://lazy-tfm.readthedocs.io/en/latest/models/index.html)
 gives each checkpoint's size, license and hardware. `lazy models` lists the
 checkpoints from the command line.

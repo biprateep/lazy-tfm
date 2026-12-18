@@ -178,10 +178,12 @@ interpretability guide gives the smoothed rank and its bandwidth.
 
 A backend whose pass reads a missing value, `NaN`, as its `predict` reads
 it, with a gradient of 0 in that value, sets `differentiable_missing = True`.
-TabPFN's, TabICL's, TabFM's, LimiX-2's and Kumo Tabular's do. TabICL's and
-TabFM's fill it with its context column's mean
-(`_differentiable.mean_filled`), as upstream's imputer does. The networks of
-LimiX-2 and Kumo Tabular read a `NaN` themselves. Without the flag, `_differentiable_density` refuses a `NaN`.
+TabPFN's, TabICL's, TabFM's, LimiX-2's, Causilo's and Kumo Tabular's do.
+TabICL's and TabFM's fill it with its context column's mean
+(`_differentiable.mean_filled`), as upstream's imputer does, and Causilo's
+fills it with the mean of the column's observed values. The networks of
+LimiX-2 and Kumo Tabular read a `NaN` themselves. Without the flag,
+`_differentiable_density` refuses a `NaN`.
 
 A backend that computes in bfloat16 under `mixed_precision` sets
 `mixed_precision_dtype = "bfloat16"`, as TabFM does; the default is

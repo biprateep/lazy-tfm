@@ -535,11 +535,11 @@ encoder, such as {class}`~sklearn.preprocessing.OrdinalEncoder`, of which a
 copy is fitted per column; a transformer given as `remainder` encodes the
 columns before they reach the table.
 
-A column of the table is standardized with the mean and standard deviation of its finite
-values in the context, a constant column or one with no finite value with a
-standard deviation of 1. A missing or infinite value is read as its column's
-mean, 0 once standardized, in the fit and at prediction. `remainder="drop"` leaves no
-table.
+A column of the table is standardized with the mean and standard deviation
+of its finite values in the context, a constant column or one with no finite
+value with a standard deviation of 1. A missing or infinite value is read as
+its column's mean, 0 once standardized, in the fit and at prediction.
+`remainder="drop"` leaves no table.
 
 The price of components that belong to one source is that a direction which
 two sources share takes a column in each.

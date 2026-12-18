@@ -22,9 +22,9 @@ hence lazy::
 
 The API is scikit-learn's, with ``predict_proba`` returning a density on a
 grid of the target rather than class probabilities. Six backends ship --
-``tabpfn`` and ``limix`` predict bucket masses natively, ``tabicl``,
-``kumo`` and ``causilo`` quantiles, ``tabfm`` a hierarchy of in-context
-classifiers -- behind one set of parameters, and all of them write
+``tabpfn``, ``limix`` and ``tabfm`` predict a histogram natively, the last
+from a hierarchy of in-context classifiers, and ``tabicl``, ``kumo`` and
+``causilo`` quantiles -- behind one set of parameters, and all of them write
 onto whatever :class:`~lazy.grid.Grid` you pass, at prediction time, without
 refitting. The package grew out of photometric redshifts, and its benchmark
 tools (the DC1 catalog, the HSC selection function, the Data Challenge
@@ -55,8 +55,10 @@ The package is laid out as follows.
     and :class:`~lazy.encoders.Tabularizer`, which encodes a table's columns of
     items, and :class:`~lazy.encoders.Source`, the settings of each source.
 :mod:`lazy.image`, :mod:`lazy.spectrum`, :mod:`lazy.text`, :mod:`lazy.time`
-    The encoders of each kind of item: a frozen pretrained network, and
-    summary statistics and simple transforms that need no download.
+    The encoders of each kind of item: a pretrained network, whose weights
+    are never trained (an image's encoder can fit its stretch to the
+    context), and summary statistics and simple transforms that need no
+    download.
 :mod:`lazy.augment`
     Augmentations: steps that transform a table, or the items of a column,
     such as a rotation of every image; an ensemble of seeded copies of one
