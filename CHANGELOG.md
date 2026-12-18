@@ -9,6 +9,11 @@ change the API.
 
 ### Changed
 
+- Updated `tabpfn` pin from `>=10.3.0,<10.4` to `>=10.5.0,<10.6` in
+  `pyproject.toml` and `uv.lock`, keeping `torch` at `2.14.0` and
+  `scikit-learn` at `1.10.0` compatibility with identical TabPFN golden and
+  benchmark densities (`density_change=0.0`,
+  [#782](https://github.com/biprateep/lazy-tfm/issues/782)).
 - Moved `tabpfn` from `[tabpfn]` into base package dependencies so a plain
   `pip install lazy-tfm` supports both regression and classification
   quickstarts out of the box, while keeping `[tabpfn]` as an empty
