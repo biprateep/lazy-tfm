@@ -95,6 +95,11 @@ change the API.
 
 ### Added
 
+- Added frozen `ModelCapabilities` (`lazy.models.capabilities`) and
+  `EncoderCapabilities` (`lazy.encoders.capabilities`) records for inspecting
+  supported tasks, limits, hardware hints, checkpoint metadata, and gradient
+  capabilities without downloading or loading weights
+  ([#740](https://github.com/biprateep/lazy-tfm/issues/740)).
 - Added a read-only `context_` property (`lazy.models.ContextRecord`) on fitted
   backend ensembles exposing which context rows each member saw, coverage, and
   uncovered rows without changing any prediction

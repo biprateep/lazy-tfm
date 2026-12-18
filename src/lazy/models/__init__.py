@@ -49,9 +49,11 @@ from lazy.models.kumo import KumoQuantile
 from lazy.models.lazy_model import LazyClassifier
 from lazy.models.lazy_model import LazyModel
 from lazy.models.limix import LimiXBarDistribution
+from lazy.models.registry import capabilities
 from lazy.models.registry import ESTIMATORS
 from lazy.models.registry import get_estimator
 from lazy.models.registry import list_estimators
+from lazy.models.registry import ModelCapabilities
 from lazy.models.registry import register
 from lazy.models.tabfm import TabFMHistogram
 from lazy.models.tabfm import TabFMPerformanceWarning
@@ -76,6 +78,7 @@ __all__ = [
     "LicenseWarning",
     "LimiXBarDistribution",
     "LimiXSourceWarning",
+    "ModelCapabilities",
     "PerformanceWarning",
     "QuantileHead",
     "TabFMHistogram",
@@ -83,6 +86,7 @@ __all__ = [
     "TabICLQuantile",
     "TabPFNBarDistribution",
     "UnknownNameError",
+    "capabilities",
     "clear_model_cache",
     "download_checkpoint",
     "get_checkpoint",

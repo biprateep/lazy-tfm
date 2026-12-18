@@ -18,16 +18,22 @@ from lazy import spectrum
 from lazy import text
 from lazy import time
 from lazy.encoders import _base
+from lazy.encoders import _capabilities
 from lazy.encoders import _conformance
 from lazy.models import _hub
 
 __all__ = [
     "DEFAULT_ENCODERS",
     "ENCODERS",
+    "EncoderCapabilities",
+    "capabilities",
     "get_encoder",
     "list_encoders",
     "register",
 ]
+
+EncoderCapabilities = _capabilities.EncoderCapabilities
+capabilities = _capabilities.capabilities
 
 ENCODERS: dict[str, type[_base.BaseEncoder]] = {}
 """Short name -> encoder class. Filled only through :func:`register`."""
