@@ -109,7 +109,7 @@ PIT
 point estimate
   One value per row that `predict` reduces a forecast to: the `median` (the
   regression default), `mean`, `mode` or `peak_mean`. Without a `y_grid`, the
-  first three come directly from the native distribution. See
+  `median` and `mean` come directly from the native distribution. See
   {doc}`distributions`.
 
 pool
