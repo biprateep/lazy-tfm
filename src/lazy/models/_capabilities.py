@@ -57,10 +57,10 @@ class ModelCapabilities:
         differentiable_tasks: Tasks supporting a differentiable forward pass
             (subset of ``("regression", "classification")``);
             ``bool(differentiable_tasks)`` indicates whether any task supports
-            one. Classification covers native classification heads, Kumo
-            upstream ECOC, and lazy's opt-in ECOC (``class_extension="ecoc"``);
-            TabICL hierarchical classification and Causilo upstream ECOC raise
-            ``NotImplementedError`` (``#788``).
+            one. Classification covers native classification heads and lazy's
+            opt-in ECOC (``class_extension="ecoc"``); two upstream multi-class
+            extensions raise ``NotImplementedError`` (see
+            :doc:`/guide/classification`).
         differentiable_missing: Whether the differentiable pass handles ``NaN``
             inputs directly with zero gradient.
     """

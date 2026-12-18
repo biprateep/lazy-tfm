@@ -244,8 +244,8 @@ classifying backends, Kumo upstream ECOC, LAZY's opt-in
 `LazyPipeline`. Two upstream multi-class extensions raise `NotImplementedError`
 (tracked in [#788](https://github.com/biprateep/lazy-tfm/issues/788)): TabICL
 hierarchical classification (past 10 classes) and Causilo upstream ECOC (past
-10 classes); their errors point to `class_extension="ecoc"` for a
-differentiable multi-class pass or to `"permutation"`, `"loco"`, and
+10 classes); their errors suggest refitting with `class_extension="ecoc"`
+for a differentiable multi-class pass or using `"permutation"`, `"loco"`, and
 `"shapley"`. Plots of continuous densities on a grid
 ({func}`~lazy.plotting.plot_buildup`,
 {func}`~lazy.plotting.plot_context_density`) still raise `TypeError`.

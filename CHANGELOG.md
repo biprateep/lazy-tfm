@@ -98,8 +98,9 @@ change the API.
 - `TabICLQuantile` hierarchical classification and `CausiloQuantile` upstream
   ECOC (beyond 10 classes) now cite
   [#788](https://github.com/biprateep/lazy-tfm/issues/788) in their
-  `NotImplementedError` messages and suggest `class_extension="ecoc"` or
-  non-gradient attribution methods (`"permutation"`, `"loco"`, `"shapley"`).
+  `NotImplementedError` messages and suggest refitting with
+  `class_extension="ecoc"` or using non-gradient attribution methods
+  (`"permutation"`, `"loco"`, `"shapley"`).
 - `Network.fit` preserves the fitted encoder when a refit fails.
 
 ### Added

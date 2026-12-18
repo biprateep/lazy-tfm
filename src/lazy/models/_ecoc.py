@@ -195,6 +195,7 @@ def decode(
     across the tasks ``t`` where class ``k`` was active (not mapped to the
     merged catch-all code ``max_classes - 1``). Skips inactive positions before
     indexing so absent classes contribute neither ``-inf`` nor ``0 * (-inf)``.
+    See :func:`decode_torch` for the differentiable PyTorch twin.
 
     Args:
         codebook: Codebook of shape ``(n_tasks, n_classes)``.

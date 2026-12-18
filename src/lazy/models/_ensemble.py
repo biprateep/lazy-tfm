@@ -993,35 +993,46 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         counts = []
         codebook = getattr(self, "_ecoc_codebook_", None)
         slots = getattr(self, "_ecoc_slots_", None)
+        group_sources: Sequence[Any]
         if classifies and codebook is not None and slots is not None:
+            use_ecoc = True
+            group_sources = slots
             limit = self._group_n_classes()
-            for group_slots, group, fitted, clipper in zip(
-                slots,
-                self.member_groups_,
-                self.transformers_,
-                self.clippers_,
-                strict=True,
-            ):
-                positions = [
-                    position
-                    for position, member in enumerate(group.members)
-                    if chosen is None or member.index in chosen
-                ]
-                if not positions:
-                    continue
-                counts.append(len(positions))
-                some = (
-                    {"members": positions}
-                    if len(positions) < group.n_members
-                    else {}
-                )
-                rows = slice(None) if group.rows is None else group.rows
-                X_prepared = self._prepare(X[rows], group, fitted, clipper)
-                query_prepared = self._prepare(query, group, fitted, clipper)
+        else:
+            use_ecoc = False
+            group_sources = self.handles_
+            limit = 0
+        for source, group, fitted, clipper in zip(
+            group_sources,
+            self.member_groups_,
+            self.transformers_,
+            self.clippers_,
+            strict=True,
+        ):
+            positions = [
+                position
+                for position, member in enumerate(group.members)
+                if chosen is None or member.index in chosen
+            ]
+            if not positions:
+                continue
+            counts.append(len(positions))
+            # Only for some of the group's members, so that a hook written
+            # before the argument still serves a pass of every member.
+            some = (
+                {"members": positions}
+                if len(positions) < group.n_members
+                else {}
+            )
+            rows = slice(None) if group.rows is None else group.rows
+            X_prepared = self._prepare(X[rows], group, fitted, clipper)
+            query_prepared = self._prepare(query, group, fitted, clipper)
+            if use_ecoc:
+                assert codebook is not None  # Narrowed by use_ecoc.
                 y_codes = targets[rows].astype(np.intp, copy=False)
                 parts.append(
                     self._differentiable_ecoc_group(
-                        group_slots,
+                        source,
                         codebook,
                         limit,
                         X_prepared,
@@ -1032,47 +1043,32 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                         some,
                     )
                 )
-        else:
-            for handle, group, fitted, clipper in zip(
-                self.handles_,
-                self.member_groups_,
-                self.transformers_,
-                self.clippers_,
-                strict=True,
-            ):
-                positions = [
-                    position
-                    for position, member in enumerate(group.members)
-                    if chosen is None or member.index in chosen
-                ]
-                if not positions:
-                    continue
-                counts.append(len(positions))
-                # Only for some of the group's members, so that a hook written
-                # before the argument still serves a pass of every member.
-                some = (
-                    {"members": positions}
-                    if len(positions) < group.n_members
-                    else {}
-                )
-                rows = slice(None) if group.rows is None else group.rows
-                args = (
-                    handle,
-                    self._prepare(X[rows], group, fitted, clipper),
+            elif trimmed:
+                answers = forward_members(
+                    source,
+                    X_prepared,
                     targets[rows],
-                    self._prepare(query, group, fitted, clipper),
+                    query_prepared,
                     group,
+                    **some,
                 )
-                if trimmed:
-                    answers = forward_members(*args, **some)
-                    if len(answers) != len(positions):
-                        raise RuntimeError(
-                            f"{type(self).__name__}._forward_members returned "
-                            f"{len(answers)} members for {len(positions)}"
-                        )
-                    parts.extend(answers)
-                else:
-                    parts.append(forward_group(*args, **some))
+                if len(answers) != len(positions):
+                    raise RuntimeError(
+                        f"{type(self).__name__}._forward_members returned "
+                        f"{len(answers)} members for {len(positions)}"
+                    )
+                parts.extend(answers)
+            else:
+                parts.append(
+                    forward_group(
+                        source,
+                        X_prepared,
+                        targets[rows],
+                        query_prepared,
+                        group,
+                        **some,
+                    )
+                )
         weights = (
             None if chosen is None else np.array(counts, float) / sum(counts)
         )
@@ -1106,7 +1102,29 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         forward_group: Callable[..., Any],
         some: Mapping[str, Any],
     ) -> _differentiable.TorchCategorical:
-        """Runs one ECOC member group differentiably across its task slots."""
+        """Runs one ECOC member group differentiably across its task slots.
+
+        Args:
+            group_slots: Per-task slot entries ``("constant", code)`` or
+                ``("handle", handle_index)`` matching the rows of ``codebook``.
+            codebook: Integer ECOC codebook of shape ``(n_tasks, n_classes)``.
+            limit: Per-task class capacity ``M`` seen by each native group.
+            X_prepared: Prepared context feature tensor for this group, shape
+                ``(n_group_rows, n_group_features)``.
+            y_codes: Integer class codes for ``X_prepared``, shape
+                ``(n_group_rows,)``.
+            query_prepared: Prepared query feature tensor for this group, shape
+                ``(n_queries, n_group_features)``.
+            group: Member group descriptor whose seed derives per-task seeds.
+            forward_group: Differentiable class-group forward hook (already
+                bound with ``context_moves=True`` when requested).
+            some: Optional keyword arguments for member subsetting (for
+                example ``{"members": positions}`` or ``{}``).
+
+        Returns:
+            Decoded :class:`~lazy.models._differentiable.TorchCategorical` over
+            all ``n_classes`` classes.
+        """
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
         task_log_probs: list[Any] = []

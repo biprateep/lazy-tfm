@@ -425,7 +425,12 @@ def test_upstream_many_class_differentiable_contracts(monkeypatch, tmp_path):
             torch.tensor(X_test), torch.tensor(X), y
         )
     tabicl_msg = str(tabicl_err.value)
-    for token in ("class_extension='ecoc'", "permutation", "loco", "shapley"):
+    for token in (
+        "refit with class_extension='ecoc'",
+        "permutation",
+        "loco",
+        "shapley",
+    ):
         assert token in tabicl_msg
 
     # Causilo upstream ECOC (>10 classes) refuses cleanly citing #788.
@@ -442,7 +447,12 @@ def test_upstream_many_class_differentiable_contracts(monkeypatch, tmp_path):
             torch.tensor(X_test), torch.tensor(X), y
         )
     causilo_msg = str(causilo_err.value)
-    for token in ("class_extension='ecoc'", "permutation", "loco", "shapley"):
+    for token in (
+        "refit with class_extension='ecoc'",
+        "permutation",
+        "loco",
+        "shapley",
+    ):
         assert token in causilo_msg
 
     # Kumo upstream ECOC (>10 classes) IS differentiable with parity & grads,
@@ -590,107 +600,191 @@ def test_tabpfn_pre_v35_checkpoint_differentiable_class_parity(version):
         )
 
 
-def test_lazy_ecoc_differentiable_parity_gradients_and_interp(
-    monkeypatch, tmp_path
+def _check_ecoc_log_parity_and_fd(
+    model, X, y, X_test, codes, *, context_moves=False
 ):
-    pytest.importorskip("tabfm")
-    tiny_classifiers.install_tabfm(monkeypatch, tmp_path)
-    X, y, X_test, y_test = _class_data(n_rows=60, n_classes=12, seed=5)
-    model = lazy.TabFMHistogram(
+    """Checks ECOC log-probability parity (~1e-12) and central-diff grads."""
+    before = model.predict_proba(X_test)
+    query = torch.tensor(X_test, dtype=torch.float64, requires_grad=True)
+    context = torch.tensor(X, dtype=torch.float64, requires_grad=True)
+    dist = model._differentiable_density(
+        query, context, y, context_moves=context_moves
+    )
+    log_p = dist._normalized().detach().numpy()
+    with np.errstate(divide="ignore"):
+        expected_log_p = np.where(before > 0.0, np.log(before), -np.inf)
+    np.testing.assert_array_equal(
+        np.isneginf(log_p), np.isneginf(expected_log_p)
+    )
+    finite = np.isfinite(expected_log_p)
+    np.testing.assert_allclose(
+        log_p[finite], expected_log_p[finite], rtol=0, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        dist.probabilities().detach().numpy(), before, rtol=0, atol=1e-12
+    )
+    finite_rows = np.isfinite(expected_log_p[np.arange(len(codes)), codes])
+    assert bool(finite_rows.any())
+    dist.log_prob(codes).sum().backward()
+    assert bool(query.grad.isfinite().all())
+    assert bool(context.grad.isfinite().all())
+    q_grad = query.grad.detach().numpy()
+    c_grad = context.grad.detach().numpy()
+
+    eps = 1e-6
+    row_idx = torch.as_tensor(finite_rows, dtype=torch.bool)
+    for target_arr, grad_arr, is_query in (
+        (X_test, q_grad, True),
+        (X, c_grad, False),
+    ):
+        for r, c in ((0, 0), (1, 1), (2, 2), (3, 0), (4, 1), (5, 2)):
+            plus = target_arr.copy()
+            minus = target_arr.copy()
+            plus[r, c] += eps
+            minus[r, c] -= eps
+            if is_query:
+                d_plus = model._differentiable_density(
+                    torch.tensor(plus, dtype=torch.float64),
+                    torch.tensor(X, dtype=torch.float64),
+                    y,
+                    context_moves=context_moves,
+                )
+                d_minus = model._differentiable_density(
+                    torch.tensor(minus, dtype=torch.float64),
+                    torch.tensor(X, dtype=torch.float64),
+                    y,
+                    context_moves=context_moves,
+                )
+            else:
+                d_plus = model._differentiable_density(
+                    torch.tensor(X_test, dtype=torch.float64),
+                    torch.tensor(plus, dtype=torch.float64),
+                    y,
+                    context_moves=context_moves,
+                )
+                d_minus = model._differentiable_density(
+                    torch.tensor(X_test, dtype=torch.float64),
+                    torch.tensor(minus, dtype=torch.float64),
+                    y,
+                    context_moves=context_moves,
+                )
+            fd = (
+                float(d_plus.log_prob(codes)[row_idx].sum().item())
+                - float(d_minus.log_prob(codes)[row_idx].sum().item())
+            ) / (2.0 * eps)
+            np.testing.assert_allclose(grad_arr[r, c], fd, rtol=1e-5, atol=1e-7)
+
+
+def test_the_ecoc_pass_matches_log_predict_proba_and_finite_differences(
+    monkeypatch,
+):
+    monkeypatch.setattr(standins.SoftKNNStandIn, "max_classes", {"v0": 3})
+    monkeypatch.setattr(
+        standins.SoftKNNStandIn, "supports_native_bagging", False
+    )
+    X, y, X_test, y_test = _class_data(n_rows=60, n_classes=7, seed=3)
+
+    single = standins.SoftKNNStandIn(
         n_estimators=2,
-        transforms=("none",),
-        outlier_threshold=None,
-        kv_cache=False,
         class_extension="ecoc",
         random_state=0,
+        progress=False,
     ).fit(X, y)
-    before = model.predict_proba(X_test)
-    query = torch.tensor(X_test, requires_grad=True)
-    context = torch.tensor(X, requires_grad=True)
-    dist = model._differentiable_density(query, context, y)
-    np.testing.assert_allclose(
-        dist.probabilities().detach().numpy(), before, rtol=0, atol=1e-4
+    codes = np.searchsorted(single.classes_, y_test)
+    _check_ecoc_log_parity_and_fd(single, X, y, X_test, codes)
+    _check_ecoc_log_parity_and_fd(
+        single, X, y, X_test, codes, context_moves=True
     )
-    codes = np.searchsorted(model.classes_, y_test)
+
+    bagged = standins.SoftKNNStandIn(
+        n_estimators=4,
+        bag_size=6,
+        class_extension="ecoc",
+        random_state=0,
+        progress=False,
+    ).fit(X, y)
+    assert len(bagged.member_groups_) == 4
+    bagged_before = bagged.predict_proba(X_test)
+    _check_ecoc_log_parity_and_fd(bagged, X, y, X_test, codes)
+    member_probs = []
+    for member in range(4):
+        d_m = bagged._differentiable_density(
+            torch.tensor(X_test, dtype=torch.float64),
+            torch.tensor(X, dtype=torch.float64),
+            y,
+            members=[member],
+        )
+        member_probs.append(d_m.probabilities().detach().numpy())
+    np.testing.assert_allclose(
+        np.mean(member_probs, axis=0), bagged_before, rtol=0, atol=1e-12
+    )
+
+    prior_map = {
+        cls: 0.25 if idx == 0 else 0.75 / (len(single.classes_) - 1)
+        for idx, cls in enumerate(single.classes_)
+    }
+    prior = standins.SoftKNNStandIn(
+        n_estimators=2,
+        class_extension="ecoc",
+        class_prior=prior_map,
+        random_state=0,
+        progress=False,
+    ).fit(X, y)
+    _check_ecoc_log_parity_and_fd(prior, X, y, X_test, codes)
+
+
+def test_the_ecoc_pass_handles_constant_slots_with_finite_gradients(
+    monkeypatch,
+):
+    monkeypatch.setattr(standins.SoftKNNStandIn, "max_classes", {"v0": 3})
+    monkeypatch.setattr(
+        standins.SoftKNNStandIn, "supports_native_bagging", False
+    )
+    X, y, X_test, _ = _class_data(n_rows=48, n_classes=6, seed=23)
+    model = standins.SoftKNNStandIn(
+        n_estimators=4,
+        bag_size=3,
+        class_extension="ecoc",
+        random_state=0,
+        progress=False,
+    ).fit(X, y)
+    kinds = set()
+    for group_slots in model._ecoc_slots_:
+        for kind, _ in group_slots:
+            kinds.add(kind)
+    assert "constant" in kinds
+    assert "handle" in kinds
+    before = model.predict_proba(X_test)
+    codes = np.argmax(before, axis=1)
+    query = torch.tensor(X_test, dtype=torch.float64, requires_grad=True)
+    dist = model._differentiable_density(
+        query, torch.tensor(X, dtype=torch.float64), y
+    )
+    log_p = dist._normalized().detach().numpy()
+    with np.errstate(divide="ignore"):
+        expected_log_p = np.where(before > 0.0, np.log(before), -np.inf)
+    np.testing.assert_array_equal(
+        np.isneginf(log_p), np.isneginf(expected_log_p)
+    )
+    finite = np.isfinite(expected_log_p)
+    np.testing.assert_allclose(
+        log_p[finite], expected_log_p[finite], rtol=0, atol=1e-12
+    )
     dist.log_prob(codes).sum().backward()
     assert (
         bool(query.grad.isfinite().all()) and float(query.grad.abs().sum()) > 0
     )
-    assert (
-        bool(context.grad.isfinite().all())
-        and float(context.grad.abs().sum()) > 0
-    )
 
-    # context_moves=True flows finite non-zero gradients to both inputs.
-    q_move = torch.tensor(X_test, requires_grad=True)
-    c_move = torch.tensor(X, requires_grad=True)
-    dist_move = model._differentiable_density(
-        q_move, c_move, y, context_moves=True
-    )
-    dist_move.log_prob(codes).sum().backward()
-    assert (
-        bool(q_move.grad.isfinite().all())
-        and float(q_move.grad.abs().sum()) > 0
-    )
-    assert (
-        bool(c_move.grad.isfinite().all())
-        and float(c_move.grad.abs().sum()) > 0
-    )
 
-    # Member subsets take effect and members=[0, 1] matches predict_proba.
-    member_probs = []
-    for member in (0, 1):
-        q_m = torch.tensor(X_test, requires_grad=True)
-        dist_m = model._differentiable_density(
-            q_m, torch.tensor(X), y, members=[member]
-        )
-        dist_m.log_prob(codes).sum().backward()
-        assert (
-            bool(q_m.grad.isfinite().all()) and float(q_m.grad.abs().sum()) > 0
-        )
-        probs_m = dist_m.probabilities().detach().numpy()
-        np.testing.assert_allclose(probs_m.sum(axis=1), 1.0, atol=1e-12)
-        member_probs.append(probs_m)
-    assert not np.allclose(member_probs[0], member_probs[1])
-    both_dist = model._differentiable_density(
-        torch.tensor(X_test), torch.tensor(X), y, members=[0, 1]
-    )
-    np.testing.assert_allclose(
-        both_dist.probabilities().detach().numpy(), before, rtol=0, atol=1e-4
-    )
-
-    # Prior reweighting matches predict_proba and differentiates cleanly.
-    prior_map = {
-        cls: 0.25 if idx == 0 else 0.75 / 11
-        for idx, cls in enumerate(model.classes_)
-    }
-    prior_model = lazy.TabFMHistogram(
+def test_the_ecoc_pass_supports_interp_explanations(monkeypatch):
+    monkeypatch.setattr(standins.SoftKNNStandIn, "max_classes", {"v0": 3})
+    X, y, X_test, y_test = _class_data(n_rows=60, n_classes=7, seed=5)
+    model = standins.SoftKNNStandIn(
         n_estimators=2,
-        transforms=("none",),
-        outlier_threshold=None,
-        kv_cache=False,
         class_extension="ecoc",
-        class_prior=prior_map,
         random_state=0,
+        progress=False,
     ).fit(X, y)
-    prior_before = prior_model.predict_proba(X_test)
-    q_prior = torch.tensor(X_test, requires_grad=True)
-    prior_dist = prior_model._differentiable_density(
-        q_prior, torch.tensor(X), y
-    )
-    np.testing.assert_allclose(
-        prior_dist.probabilities().detach().numpy(),
-        prior_before,
-        rtol=0,
-        atol=1e-4,
-    )
-    prior_dist.log_prob(codes).sum().backward()
-    assert (
-        bool(q_prior.grad.isfinite().all())
-        and float(q_prior.grad.abs().sum()) > 0
-    )
-
-    # End-to-end interp gradient, integrated_gradients, and explain_context.
     grad_exp = lazy.interp.explain(
         model,
         X_test[:3],
@@ -729,7 +823,60 @@ def test_lazy_ecoc_differentiable_parity_gradients_and_interp(
     assert float(np.abs(ctx_exp.values).sum()) > 0
 
 
-def test_lazy_ecoc_differentiable_overrides_tabicl_and_causilo(
+def test_the_ecoc_pass_runs_on_tabfm_and_supports_member_subsets(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("tabfm")
+    tiny_classifiers.install_tabfm(monkeypatch, tmp_path)
+    X, y, X_test, y_test = _class_data(n_rows=60, n_classes=12, seed=5)
+    model = lazy.TabFMHistogram(
+        n_estimators=2,
+        transforms=("none",),
+        outlier_threshold=None,
+        kv_cache=False,
+        class_extension="ecoc",
+        random_state=0,
+    ).fit(X, y)
+    before = model.predict_proba(X_test)
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    dist = model._differentiable_density(query, context, y)
+    np.testing.assert_allclose(
+        dist.probabilities().detach().numpy(), before, rtol=0, atol=1e-4
+    )
+    codes = np.searchsorted(model.classes_, y_test)
+    dist.log_prob(codes).sum().backward()
+    assert (
+        bool(query.grad.isfinite().all()) and float(query.grad.abs().sum()) > 0
+    )
+    assert (
+        bool(context.grad.isfinite().all())
+        and float(context.grad.abs().sum()) > 0
+    )
+
+    member_probs = []
+    for member in (0, 1):
+        q_m = torch.tensor(X_test, requires_grad=True)
+        dist_m = model._differentiable_density(
+            q_m, torch.tensor(X), y, members=[member]
+        )
+        dist_m.log_prob(codes).sum().backward()
+        assert (
+            bool(q_m.grad.isfinite().all()) and float(q_m.grad.abs().sum()) > 0
+        )
+        probs_m = dist_m.probabilities().detach().numpy()
+        np.testing.assert_allclose(probs_m.sum(axis=1), 1.0, atol=1e-12)
+        member_probs.append(probs_m)
+    assert not np.allclose(member_probs[0], member_probs[1])
+    both_dist = model._differentiable_density(
+        torch.tensor(X_test), torch.tensor(X), y, members=[0, 1]
+    )
+    np.testing.assert_allclose(
+        both_dist.probabilities().detach().numpy(), before, rtol=0, atol=1e-4
+    )
+
+
+def test_lazy_ecoc_overrides_non_differentiable_tabicl_and_causilo_extensions(
     monkeypatch, tmp_path
 ):
     pytest.importorskip("tabicl")
@@ -778,57 +925,3 @@ def test_lazy_ecoc_differentiable_overrides_tabicl_and_causilo(
     codes_c = np.searchsorted(m_causilo.classes_, y_test)
     dist_c.log_prob(codes_c).sum().backward()
     assert bool(q_c.grad.isfinite().all()) and float(q_c.grad.abs().sum()) > 0
-
-
-def test_lazy_ecoc_differentiable_constant_slot_and_bagging(
-    monkeypatch, tmp_path
-):
-    pytest.importorskip("tabfm")
-    tiny_classifiers.install_tabfm(monkeypatch, tmp_path)
-    version = lazy.TabFMHistogram().version
-    monkeypatch.setattr(lazy.TabFMHistogram, "max_classes", {version: 3})
-    monkeypatch.setattr(lazy.TabFMHistogram, "supports_native_bagging", False)
-    # Each 3-row bag covers at most 3 of 6 classes, so tasks whose 2 active
-    # classes are omitted become ("constant", 2) alongside ("handle", idx).
-    X, y, X_test, _ = _class_data(n_rows=48, n_classes=6, seed=23)
-    model = lazy.TabFMHistogram(
-        n_estimators=4,
-        bag_size=3,
-        transforms=("none",),
-        outlier_threshold=None,
-        kv_cache=False,
-        class_extension="ecoc",
-        random_state=0,
-    ).fit(X, y)
-    assert len(model.member_groups_) == 4
-    kinds = set()
-    for group_slots in model._ecoc_slots_:
-        for kind, _ in group_slots:
-            kinds.add(kind)
-    assert "constant" in kinds
-    assert "handle" in kinds
-    before = model.predict_proba(X_test)
-    query = torch.tensor(X_test, requires_grad=True)
-    dist = model._differentiable_density(query, torch.tensor(X), y)
-    np.testing.assert_allclose(
-        dist.probabilities().detach().numpy(), before, rtol=0, atol=1e-4
-    )
-    codes = np.argmax(before, axis=1)
-    dist.log_prob(codes).sum().backward()
-    assert (
-        bool(query.grad.isfinite().all()) and float(query.grad.abs().sum()) > 0
-    )
-
-    # Per-group member subsets pool on the simplex to match the full ensemble.
-    group_probs = []
-    for member in range(4):
-        q_g = torch.tensor(X_test, requires_grad=True)
-        dist_g = model._differentiable_density(
-            q_g, torch.tensor(X), y, members=[member]
-        )
-        dist_g.log_prob(codes).sum().backward()
-        assert bool(q_g.grad.isfinite().all())
-        group_probs.append(dist_g.probabilities().detach().numpy())
-    np.testing.assert_allclose(
-        np.mean(group_probs, axis=0), before, rtol=0, atol=1e-4
-    )
