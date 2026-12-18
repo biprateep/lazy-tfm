@@ -1483,9 +1483,15 @@ def test_cold_and_warm_cache_batches_match_predictions_and_gradients(
         method="integrated_gradients",
         n_steps=64,
     )
-    np.testing.assert_allclose(batched.predict(test_X), cold_pred)
+    # float32 Conv2d batching order differs at ~1e-7 across platforms.
     np.testing.assert_allclose(
-        batched.predict_distribution(test_X).ppf([0.2, 0.5, 0.8]), cold_dist
+        batched.predict(test_X), cold_pred, rtol=1e-5, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        batched.predict_distribution(test_X).ppf([0.2, 0.5, 0.8]),
+        cold_dist,
+        rtol=1e-5,
+        atol=1e-6,
     )
 
     # Integrated-gradients completeness and pixel/series attribution sums.
