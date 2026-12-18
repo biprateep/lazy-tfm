@@ -39,14 +39,8 @@ class EncoderCapabilities:
             classical encoders.
         gradient_kind: Gradient behavior (``"differentiable"`` or
             ``"barrier"``) for this configuration.
-        differentiable: Whether this configuration propagates gradients.
         barrier_reason: Human-readable explanation when
             ``gradient_kind == "barrier"``, else ``""``.
-        pads_items: Padding direction across variable-length batches (``""``,
-            ``"left"``, or ``"right"``).
-        element_ndim: Number of trailing axes belonging to one input element.
-        precision: Floating-point precision name (such as ``"float32"`` or
-            ``"float64"``).
     """
 
     name: str
@@ -57,11 +51,7 @@ class EncoderCapabilities:
     models: tuple[str, ...]
     checkpoint: _hub.Checkpoint | None
     gradient_kind: str
-    differentiable: bool
     barrier_reason: str
-    pads_items: str
-    element_ndim: int
-    precision: str
 
 
 def capabilities(name: str, model: str | None = None) -> EncoderCapabilities:
@@ -133,8 +123,11 @@ def capabilities(name: str, model: str | None = None) -> EncoderCapabilities:
         instance = cls()
 
     gradient_kind = str(instance.gradient_kind)
-    differentiable = gradient_kind == "differentiable"
-    barrier_reason = "" if differentiable else str(instance.barrier_reason)
+    barrier_reason = (
+        ""
+        if gradient_kind == "differentiable"
+        else str(instance.barrier_reason)
+    )
 
     return EncoderCapabilities(
         name=canonical,
@@ -145,9 +138,5 @@ def capabilities(name: str, model: str | None = None) -> EncoderCapabilities:
         models=models,
         checkpoint=checkpoint,
         gradient_kind=gradient_kind,
-        differentiable=differentiable,
         barrier_reason=barrier_reason,
-        pads_items=cls.pads_items,
-        element_ndim=cls.element_ndim,
-        precision=cls.precision.__name__,
     )

@@ -128,7 +128,7 @@ def test_model_capabilities_matches_instance_hooks_without_downloads(
             assert cap.name == name
             assert cap.version == version
             assert version in cap.versions
-            assert cap.plugin is None
+            assert cap.checkpoint.plugin is None
             assert isinstance(cap.checkpoint, _hub.Checkpoint)
             assert ("classification" in cap.tasks) == has_classify
             assert cap.max_classes == (
@@ -154,7 +154,6 @@ def test_model_capabilities_supports_shorthand_and_explicit_override():
     assert shorthand.name == "tabpfn"
     assert shorthand.version == "v3.5-fast"
     assert shorthand.cpu_friendly is True
-    assert shorthand.smoothed_ranks is True
 
     overridden = lazy.models.capabilities("tabpfn:v2", version="v3.5")
     assert overridden.version == "v3.5"
@@ -168,8 +167,8 @@ def test_model_capabilities_supports_shorthand_and_explicit_override():
 
 def test_model_capabilities_reflects_trimmed_kumo_and_limits():
     kumo_cap = lazy.models.capabilities("kumo", "v1-small")
-    assert kumo_cap.differentiable is True
     assert kumo_cap.differentiable_tasks == ("regression", "classification")
+    assert bool(kumo_cap.differentiable_tasks) is True
     assert kumo_cap.cpu_friendly is True
     assert kumo_cap.many_classes == "ecoc"
     assert kumo_cap.max_classes == 10
@@ -192,15 +191,12 @@ def test_model_capabilities_supports_custom_backend_and_testing_check(
     lazy.models.register("dummy_ext", _DummyPredictor)
     cap = lazy.models.capabilities("dummy_ext")
 
-    assert cap.plugin == _DummyPredictor.__module__
+    assert cap.checkpoint.plugin == _DummyPredictor.__module__
     assert cap.tasks == ("regression",)
     assert cap.max_classes is None
     assert cap.many_classes is None
-    assert cap.unconfirmed_classes is False
-    assert cap.differentiable is False
     assert cap.differentiable_tasks == ()
     assert cap.differentiable_missing is False
-    assert cap.smoothed_ranks is False
     assert cap.recommended_max_context == 512
     assert cap.cpu_friendly is True
     assert cap.classifier_checkpoint is None
@@ -234,9 +230,8 @@ def test_model_capabilities_guards_unimplemented_classification_and_ranks(
     assert cap.tasks == ("regression",)
     assert cap.max_classes is None
     assert cap.many_classes is None
-    assert cap.unconfirmed_classes is False
-    assert cap.differentiable is False
-    assert cap.smoothed_ranks is False
+    assert cap.differentiable_tasks == ()
+    assert cap.differentiable_missing is False
 
 
 def test_capabilities_validate_argument_types_and_unknown_names():
@@ -278,7 +273,6 @@ def test_encoder_capabilities_covers_all_encoders_without_downloads(
                 assert cap.model == model
                 assert model in cap.models
                 assert isinstance(cap.checkpoint, _hub.Checkpoint)
-                assert cap.precision == "float32"
                 assert hash(cap)
                 assert pickle.loads(pickle.dumps(cap)) == cap
                 with pytest.raises(dataclasses.FrozenInstanceError):
@@ -302,26 +296,58 @@ def test_encoder_capabilities_resolves_modality_shorthand_and_gradients():
     text_default = lazy.encoders.capabilities("text")
     assert text_default.name == "text_pretrained"
     assert text_default.model == text_default.default_model
-    assert text_default.differentiable is True
+    assert text_default.gradient_kind == "differentiable"
     assert text_default.barrier_reason == ""
-    assert text_default.pads_items == "right"
-    assert text_default.element_ndim == 1
 
     t5_cap = lazy.encoders.capabilities("time:chronos-t5-tiny")
     assert t5_cap.name == "time_pretrained"
     assert t5_cap.gradient_kind == "barrier"
-    assert t5_cap.differentiable is False
     assert "Chronos-T5" in t5_cap.barrier_reason
 
     c2_cap = lazy.encoders.capabilities("time_pretrained", model="chronos-2")
     assert c2_cap.gradient_kind == "differentiable"
-    assert c2_cap.differentiable is True
     assert c2_cap.barrier_reason == ""
 
     with pytest.warns(FutureWarning, match="time_power_spectrum"):
         alias = lazy.encoders.capabilities("time_spectrum")
     assert alias.name == "time_power_spectrum"
-    assert alias.differentiable is True
+    assert alias.gradient_kind == "differentiable"
+
+
+def test_capability_records_expose_only_trimmed_public_fields():
+    model_fields = {
+        field.name for field in dataclasses.fields(model_caps.ModelCapabilities)
+    }
+    assert model_fields == {
+        "name",
+        "version",
+        "default_version",
+        "versions",
+        "checkpoint",
+        "classifier_checkpoint",
+        "tasks",
+        "max_classes",
+        "many_classes",
+        "recommended_max_context",
+        "cpu_friendly",
+        "native_categorical",
+        "differentiable_tasks",
+        "differentiable_missing",
+    }
+    encoder_fields = {
+        field.name for field in dataclasses.fields(enc_caps.EncoderCapabilities)
+    }
+    assert encoder_fields == {
+        "name",
+        "modality",
+        "pretrained",
+        "model",
+        "default_model",
+        "models",
+        "checkpoint",
+        "gradient_kind",
+        "barrier_reason",
+    }
 
 
 def test_capabilities_import_and_build_without_optional_heavy_packages():

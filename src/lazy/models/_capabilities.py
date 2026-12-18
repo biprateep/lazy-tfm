@@ -29,11 +29,10 @@ class ModelCapabilities:
         version: Resolved pinned version string.
         default_version: Default version for this backend.
         versions: All registered version strings for this backend, sorted.
-        plugin: External plugin distributor or module name, or ``None`` for
-            built-in backends.
         checkpoint: Primary (regression or ``"both"``) pinned
             :class:`~lazy.models.Checkpoint` for ``(name, version)``. Its
-            ``gpu`` and ``cpu`` attributes are free-text hardware guidance
+            ``plugin`` attribute names external plugins (``None`` for built-in
+            backends), ``gpu`` and ``cpu`` are free-text hardware guidance
             notes (for example ``"≤1,000 rows"``), not enum tokens, and
             ``extra`` names the optional pip extra.
         classifier_checkpoint: Dedicated classifier
@@ -42,13 +41,12 @@ class ModelCapabilities:
         tasks: Supported tasks, such as ``("regression",)`` or
             ``("regression", "classification")``.
         max_classes: Native maximum class count for ``version``, or ``None``
-            when classification is unsupported.
+            when classification is unsupported; may be provisional if a
+            backend's classifier checkpoint has not been confirmed separately.
         many_classes: Native multi-class extension strategy of the model's own
             package (``"ecoc"`` or ``"hierarchical"``), or ``None``. Lazy's
             own ``class_extension="ecoc"`` is available for every classifying
             backend independently of this field.
-        unconfirmed_classes: Whether ``max_classes`` is provisional pending
-            separate classifier checkpoint pinning.
         recommended_max_context: Suggested context-row ceiling before warning
             about degradation or pretraining limits, or ``None``.
         cpu_friendly: Whether this ``(name, version)`` runs interactively on a
@@ -56,37 +54,30 @@ class ModelCapabilities:
         native_categorical: Whether the model encodes non-ordered categoricals
             natively (``True``), reads codes numerically (``False``), or is
             unset (``None``).
-        differentiable: Whether at least one task supports a differentiable
-            forward pass for this version.
         differentiable_tasks: Tasks supporting a differentiable forward pass
-            (subset of ``("regression", "classification")``). Classification
-            applies to native classification heads; lazy's opt-in ECOC
-            (``class_extension="ecoc"`` beyond ``max_classes``) does not yet
-            have a differentiable pass (``#695``).
+            (subset of ``("regression", "classification")``);
+            ``bool(differentiable_tasks)`` indicates whether any task supports
+            one. Classification applies to native classification heads; lazy's
+            opt-in ECOC (``class_extension="ecoc"`` beyond ``max_classes``)
+            does not yet have a differentiable pass (``#695``).
         differentiable_missing: Whether the differentiable pass handles ``NaN``
             inputs directly with zero gradient.
-        smoothed_ranks: Whether ``ranking_versions`` requires rank smoothing
-            during differentiable passes for ``version``.
     """
 
     name: str
     version: str
     default_version: str
     versions: tuple[str, ...]
-    plugin: str | None
     checkpoint: _hub.Checkpoint
     classifier_checkpoint: _hub.Checkpoint | None
     tasks: tuple[str, ...]
     max_classes: int | None
     many_classes: str | None
-    unconfirmed_classes: bool
     recommended_max_context: int | None
     cpu_friendly: bool
     native_categorical: bool | None
-    differentiable: bool
     differentiable_tasks: tuple[str, ...]
     differentiable_missing: bool
-    smoothed_ranks: bool
 
 
 def capabilities(name: str, version: str | None = None) -> ModelCapabilities:
@@ -154,14 +145,12 @@ def capabilities(name: str, version: str | None = None) -> ModelCapabilities:
     diff_tasks = tuple(
         cls._differentiable_tasks(resolved_version, classifies=has_classify)
     )
-    differentiable = bool(diff_tasks)
 
     return ModelCapabilities(
         name=base_name,
         version=resolved_version,
         default_version=default_version,
         versions=tuple(sorted(pins)),
-        plugin=checkpoint.plugin,
         checkpoint=checkpoint,
         classifier_checkpoint=classifier_checkpoint,
         tasks=tasks,
@@ -171,18 +160,9 @@ def capabilities(name: str, version: str | None = None) -> ModelCapabilities:
         many_classes=(
             cls.many_classes.get(resolved_version) if has_classify else None
         ),
-        unconfirmed_classes=(
-            has_classify and resolved_version in cls.unconfirmed_classes
-        ),
         recommended_max_context=cls.recommended_max_context,
         cpu_friendly=bool(cls._is_cpu_friendly(resolved_version)),
         native_categorical=cls.native_categorical,
-        differentiable=differentiable,
         differentiable_tasks=diff_tasks,
-        differentiable_missing=bool(
-            differentiable and cls.differentiable_missing
-        ),
-        smoothed_ranks=bool(
-            differentiable and resolved_version in cls.ranking_versions
-        ),
+        differentiable_missing=bool(diff_tasks and cls.differentiable_missing),
     )
