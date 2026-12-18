@@ -31,14 +31,22 @@ __all__ = [
     "SCALAR_ROLES",
     "ColumnSchema",
     "Schema",
-    "as_frame",
     "build_fitted",
-    "column_key",
     "encoder_name",
     "infer_schema",
-    "resolve_column_spec",
     "scalar_role",
 ]
+
+_SOURCE_TYPE: type[Any] | None = None
+_PROSE_MIN_UNIQUE_RATIO = 0.5
+_INFER_SAMPLE_SIZE = 256
+
+
+def register_source_type(cls: type[Any]) -> None:
+    """Registers ``tabularizer.Source`` without circular imports."""
+    global _SOURCE_TYPE
+    _SOURCE_TYPE = cls
+
 
 SCALAR_ROLES = frozenset(
     {
@@ -329,7 +337,11 @@ def _is_numeric_string(text: str) -> bool:
 
 
 def _validate_scalar_override(
-    column: Hashable, role: str, series: pd.Series | None
+    column: Hashable,
+    role: str,
+    series: pd.Series | None,
+    *,
+    role_source: str = "columns",
 ) -> None:
     """Validates an explicit scalar role override without converting types."""
     if series is None:
@@ -337,7 +349,7 @@ def _validate_scalar_override(
     dtype = series.dtype
     if role == "boolean" and not pd.api.types.is_bool_dtype(dtype):
         raise ValueError(
-            f"columns[{column!r}] declares 'boolean', but column dtype is"
+            f"{role_source}[{column!r}] declares 'boolean', but column dtype is"
             f" {dtype!r}; convert the column explicitly instead of relying on"
             " silent coercion"
         )
@@ -346,7 +358,7 @@ def _validate_scalar_override(
         or pd.api.types.is_bool_dtype(dtype)
     ):
         raise ValueError(
-            f"columns[{column!r}] declares 'numeric', but column dtype is"
+            f"{role_source}[{column!r}] declares 'numeric', but column dtype is"
             f" {dtype!r}; convert the column explicitly instead of relying on"
             " silent coercion"
         )
@@ -354,10 +366,17 @@ def _validate_scalar_override(
         isinstance(dtype, pd.CategoricalDtype) and dtype.ordered
     ):
         raise ValueError(
-            f"columns[{column!r}] declares 'ordered_categorical', but column"
-            f" dtype is {dtype!r}; supply an ordered pandas CategoricalDtype"
+            f"{role_source}[{column!r}] declares 'ordered_categorical', but"
+            f" column dtype is {dtype!r}; supply an ordered pandas"
+            " CategoricalDtype"
         )
     if role == "categorical":
+        if scalar_role(dtype) != "categorical":
+            raise ValueError(
+                f"{role_source}[{column!r}] declares 'categorical', but column"
+                f" dtype is {dtype!r}; cast to an unordered categorical or"
+                " string dtype explicitly instead of relying on silent coercion"
+            )
         for value in series:
             if _is_missing(value):
                 continue
@@ -367,74 +386,75 @@ def _validate_scalar_override(
                 or isinstance(value, os.PathLike)
             ):
                 raise ValueError(
-                    f"columns[{column!r}] declares 'categorical', but contains"
-                    f" non-scalar item values of type {type(value).__name__}"
+                    f"{role_source}[{column!r}] declares 'categorical', but"
+                    f" contains non-scalar item values of type"
+                    f" {type(value).__name__}"
                 )
 
 
-def resolve_column_spec(
+def resolve_encoder(
     column: Hashable,
     spec: object,
-    series: pd.Series | None = None,
-) -> tuple[str, str, str | None]:
-    """Resolves one explicit ``columns=`` entry without loading weights.
+    *,
+    clone: bool = False,
+) -> _base.BaseEncoder:
+    """Resolves an encoder instance or registered name for one item column."""
+    if isinstance(spec, _base.BaseEncoder):
+        return sklearn_base.clone(spec) if clone else spec
+    if not isinstance(spec, str):
+        raise TypeError(
+            f"columns[{column!r}] must be a modality, an encoder name or an"
+            f" encoder; got {type(spec).__name__}"
+        )
+    return registry.get_encoder(spec)
 
-    Args:
-        column: Input column label, used in error messages.
-        spec: Scalar role name (in :data:`SCALAR_ROLES`), modality name,
-            registered encoder name, :class:`~lazy.encoders.BaseEncoder`,
-            ``Source``-like object with an ``encoder`` attribute, or sequence
-            of augmentations ending with an encoder spec.
-        series: Optional input column series used to verify scalar overrides
-            do not conflict with the column's dtype or cell types.
 
-    Returns:
-        Tuple ``(kind, role, encoder_label)`` where ``kind`` is ``"scalar"``
-        or ``"item"``.
-
-    Raises:
-        TypeError: If ``spec`` is not a valid role, encoder, or pipeline list.
-        UnknownNameError: If a string spec names no role, modality, or
-            encoder.
-        ValueError: If a sequence is empty or a scalar override conflicts with
-            ``series``.
-    """
-    if isinstance(spec, str) and spec in SCALAR_ROLES:
-        _validate_scalar_override(column, spec, series)
-        return ("scalar", spec, None)
+def parse_item_spec(
+    column: Hashable,
+    spec: object,
+    *,
+    clone: bool = False,
+) -> tuple[list[Any], _base.BaseEncoder]:
+    """Parses one item column spec into ``(augmentations, encoder)``."""
     target = spec
-    if hasattr(spec, "encoder") and not isinstance(spec, _base.BaseEncoder):
-        source_encoder = getattr(spec, "encoder")
-        if source_encoder is None:
+    if _SOURCE_TYPE is not None and isinstance(spec, _SOURCE_TYPE):
+        if spec.encoder is None:
             raise TypeError(
                 f"columns[{column!r}] is a Source without an encoder; give"
                 " it one, such as Source('image')"
             )
-        target = source_encoder
-    if isinstance(target, (list, tuple)):
-        if not target:
-            raise ValueError(f"columns[{column!r}] must not be an empty list")
-        for given in target[:-1]:
-            if not hasattr(given, "fit_transform"):
-                raise TypeError(
-                    f"columns[{column!r}] must list augmentations, then what"
-                    f" encodes the column; got {type(given).__name__} first"
-                )
-        target = target[-1]
-    if isinstance(target, _base.BaseEncoder):
-        return ("item", target.modality, encoder_name(target))
-    if not isinstance(target, str):
-        raise TypeError(
-            f"columns[{column!r}] must be a modality, an encoder name or an"
-            f" encoder; got {type(target).__name__}"
-        )
-    encoder = registry.get_encoder(target)
+        target = spec.encoder
+    if not isinstance(target, (list, tuple)):
+        return [], resolve_encoder(column, target, clone=clone)
+    if not target:
+        raise ValueError(f"columns[{column!r}] must not be an empty list")
+    for given in target[:-1]:
+        if not hasattr(given, "fit_transform"):
+            raise TypeError(
+                f"columns[{column!r}] must list augmentations, then what"
+                f" encodes the column; got {type(given).__name__} first"
+            )
+    return list(target[:-1]), resolve_encoder(column, target[-1], clone=clone)
+
+
+def _resolve_column_spec(
+    column: Hashable,
+    spec: object,
+    series: pd.Series | None = None,
+    *,
+    role_source: str = "columns",
+) -> tuple[str, str, str | None]:
+    """Resolves one explicit column entry without loading weights."""
+    if isinstance(spec, str) and spec in SCALAR_ROLES:
+        _validate_scalar_override(column, spec, series, role_source=role_source)
+        return ("scalar", spec, None)
+    _, encoder = parse_item_spec(column, spec)
     return ("item", encoder.modality, encoder_name(encoder))
 
 
 def _infer_array_column(
     column: Hashable, values: Sequence[Any]
-) -> tuple[str, str, str]:
+) -> tuple[str, str, str, str]:
     """Infers an item role for a column whose non-missing cells are arrays."""
     ndims: set[int] = set()
     shapes: list[tuple[int, ...]] = []
@@ -447,7 +467,7 @@ def _infer_array_column(
             except ValueError:
                 raise ValueError(
                     f"column {column!r} holds ragged array items; declare"
-                    f" columns={{{column!r}: ...}} explicitly"
+                    f" overrides={{{column!r}: ...}} explicitly"
                 ) from None
         if arr.dtype == object or not (
             np.issubdtype(arr.dtype, np.number)
@@ -455,7 +475,7 @@ def _infer_array_column(
         ):
             raise ValueError(
                 f"column {column!r} holds non-numeric array items (dtype"
-                f" {arr.dtype!r}); declare columns={{{column!r}: ...}}"
+                f" {arr.dtype!r}); declare overrides={{{column!r}: ...}}"
                 " explicitly"
             )
         ndims.add(arr.ndim)
@@ -463,7 +483,7 @@ def _infer_array_column(
     if len(ndims) != 1:
         raise ValueError(
             f"column {column!r} mixes arrays of different ranks"
-            f" {sorted(ndims)}; declare columns={{{column!r}: ...}}"
+            f" {sorted(ndims)}; declare overrides={{{column!r}: ...}}"
             " explicitly"
         )
     (ndim,) = ndims
@@ -480,46 +500,44 @@ def _infer_array_column(
                 "image",
                 enc,
                 f"column {column!r}: inferred 'image' ({enc}) from 3-D"
-                " (H, W, C) arrays; pass columns= to override",
+                " (H, W, C) arrays; pass columns= or overrides= to override",
+                "inferred",
             )
         raise ValueError(
             f"column {column!r} has ambiguous 3-D array shapes"
             f" (sample {shapes[0]!r}); pass"
-            f" columns={{{column!r}: 'image'}} explicitly (expected"
+            f" columns={{{column!r}: 'image'}} or"
+            f" overrides={{{column!r}: 'image'}} explicitly (expected"
             " channels-last (H, W, C) with H>=5, W>=5, C in (1, 3, 4))"
         )
     if ndim == 2:
         raise ValueError(
             f"column {column!r} has ambiguous 2-D array items (sample"
             f" {shapes[0]!r}); specify columns={{{column!r}: 'image' | 'time'"
+            f" | 'spectrum'}} or overrides={{{column!r}: 'image' | 'time'"
             " | 'spectrum'}}"
         )
     if ndim == 1:
-        lengths = {shape[0] for shape in shapes}
-        if len(lengths) >= 2:
-            enc = registry.DEFAULT_ENCODERS["time"]
-            return (
-                "time",
-                enc,
-                f"column {column!r}: inferred 'time' ({enc}) from"
-                " variable-length 1-D sequences; pass"
-                f" columns={{{column!r}: 'spectrum'}} if spectral",
-            )
-        (width,) = lengths
+        lengths = sorted({shape[0] for shape in shapes})
+        detail = (
+            f"length {lengths[0]}"
+            if len(lengths) == 1
+            else f"varying lengths {lengths[0]}..{lengths[-1]}"
+        )
         raise ValueError(
-            f"column {column!r} holds fixed-length 1-D numeric arrays of"
-            f" length {width}; specify columns={{{column!r}: 'time' |"
-            " 'spectrum'}} explicitly"
+            f"column {column!r} holds 1-D numeric arrays ({detail}); specify"
+            f" columns={{{column!r}: 'time' | 'spectrum'}} or"
+            f" overrides={{{column!r}: 'time' | 'spectrum'}} explicitly"
         )
     raise ValueError(
         f"column {column!r} holds {ndim}-D array items (sample"
-        f" {shapes[0]!r}); declare columns={{{column!r}: ...}} explicitly"
+        f" {shapes[0]!r}); declare overrides={{{column!r}: ...}} explicitly"
     )
 
 
 def _infer_string_column(
     column: Hashable, strings: Sequence[str]
-) -> tuple[str, str | None, str | None]:
+) -> tuple[str, str | None, str | None, str | None]:
     """Infers categorical vs text role for string cells without I/O."""
     if any(_is_path_or_url(text) for text in strings):
         return (
@@ -527,46 +545,55 @@ def _infer_string_column(
             None,
             f"column {column!r}: string values look like file paths or URLs;"
             " leaving as 'categorical' without opening them (pass"
-            f" columns={{{column!r}: 'image'}} or another modality"
-            " explicitly)",
+            f" columns={{{column!r}: 'image'}} or"
+            f" overrides={{{column!r}: 'image'}} explicitly)",
+            "path",
         )
     if all(_is_numeric_string(text) for text in strings):
         return (
             "categorical",
             None,
-            f"column {column!r}: all strings parse as finite numbers; keeping"
-            " as 'categorical' without coercing types",
+            f"column {column!r}: all strings parse as finite numbers; schema"
+            " records 'categorical' (convert to a numeric dtype explicitly if"
+            " numeric values are intended)",
+            "numeric_string",
         )
+    n_rows = len(strings)
+    n_unique = len(set(strings))
     lengths = np.array([len(text) for text in strings], dtype=np.float64)
     has_space = np.mean([bool(_WHITESPACE.search(text)) for text in strings])
     median_len = float(np.median(lengths))
-    if (has_space >= 0.5 and median_len >= 20) or (
+    is_prose = (has_space >= 0.5 and median_len >= 20) or (
         median_len >= 40 and has_space >= 0.25
+    )
+    if is_prose and (
+        n_rows == 1 or n_unique / n_rows > _PROSE_MIN_UNIQUE_RATIO
     ):
         enc = registry.DEFAULT_ENCODERS["text"]
         return (
             "text",
             enc,
             f"column {column!r}: inferred 'text' ({enc}) from prose strings;"
-            f" pass columns={{{column!r}: 'categorical'}} to override",
+            f" pass overrides={{{column!r}: 'categorical'}} to override",
+            "inferred",
         )
-    n_rows = len(strings)
     if (
         n_rows >= _HIGH_CARDINALITY_MIN_ROWS
-        and len(set(strings)) / n_rows >= _HIGH_CARDINALITY_RATIO
+        and n_unique / n_rows >= _HIGH_CARDINALITY_RATIO
     ):
         return (
             "categorical",
             None,
             f"column {column!r}: high-cardinality short strings look like"
             " identifiers; keeping as 'categorical'",
+            "high_cardinality",
         )
-    return ("categorical", None, None)
+    return ("categorical", None, None, None)
 
 
 def _infer_object_column(
     column: Hashable, series: pd.Series
-) -> tuple[str, str | None, str | None]:
+) -> tuple[str, str | None, str | None, str | None]:
     """Infers a column's role from non-missing object/string cells."""
     present = [value for value in series if not _is_missing(value)]
     if not present:
@@ -575,35 +602,48 @@ def _infer_object_column(
             None,
             f"column {column!r}: all values are missing; keeping as"
             " 'categorical'",
+            "all_missing",
         )
-    if any(isinstance(value, os.PathLike) for value in present):
-        raise ValueError(
-            f"column {column!r} holds path objects; inferred paths are never"
-            f" opened automatically. Pass columns={{{column!r}: 'image'}} or"
-            " another modality explicitly"
+    if len(present) > _INFER_SAMPLE_SIZE:
+        indices = np.linspace(
+            0, len(present) - 1, _INFER_SAMPLE_SIZE, dtype=int
         )
-    pil_flags = [_is_pil_image(value) for value in present]
+        sample = [present[idx] for idx in indices]
+    else:
+        sample = present
+    if any(isinstance(value, os.PathLike) for value in sample):
+        return (
+            "categorical",
+            None,
+            f"column {column!r}: values include path objects; leaving as"
+            " 'categorical' without opening them (pass"
+            f" columns={{{column!r}: 'image'}} or"
+            f" overrides={{{column!r}: 'image'}} explicitly)",
+            "path",
+        )
+    pil_flags = [_is_pil_image(value) for value in sample]
     if any(pil_flags):
         if not all(pil_flags):
             raise ValueError(
                 f"column {column!r} mixes PIL images with non-image values;"
-                f" declare columns={{{column!r}: ...}} explicitly"
+                f" declare overrides={{{column!r}: ...}} explicitly"
             )
         enc = registry.DEFAULT_ENCODERS["image"]
         return (
             "image",
             enc,
             f"column {column!r}: inferred 'image' ({enc}) from PIL images;"
-            " pass columns= to override",
+            " pass columns= or overrides= to override",
+            "inferred",
         )
-    array_flags = [_is_array_item(value) for value in present]
+    array_flags = [_is_array_item(value) for value in sample]
     if any(array_flags):
         if not all(array_flags):
             raise ValueError(
                 f"column {column!r} mixes array items with non-array values;"
-                f" declare columns={{{column!r}: ...}} explicitly"
+                f" declare overrides={{{column!r}: ...}} explicitly"
             )
-        return _infer_array_column(column, present)
+        return _infer_array_column(column, sample)
     if all(isinstance(value, (str, np.str_)) for value in present):
         return _infer_string_column(column, [str(value) for value in present])
     return (
@@ -611,69 +651,109 @@ def _infer_object_column(
         None,
         f"column {column!r}: object column holds non-string scalars or mixed"
         " scalar types; keeping as 'categorical' without coercing types",
+        "mixed_scalar",
     )
 
 
-def infer_schema(
+def _index_explicit_mapping(
+    frame: pd.DataFrame,
+    mapping: Mapping[Hashable, Any],
+    *,
+    source_name: str,
+) -> dict[tuple[bool, Hashable], tuple[Hashable, Any]]:
+    """Validates and indexes an explicit ``columns`` or ``overrides`` map."""
+    if not isinstance(mapping, Mapping):
+        raise TypeError(
+            f"{source_name} must map a column to a role, modality, encoder"
+            f" name or encoder; got {type(mapping).__name__}"
+        )
+    indexed: dict[tuple[bool, Hashable], tuple[Hashable, Any]] = {}
+    for col, spec in mapping.items():
+        try:
+            loc = frame.columns.get_loc(col)
+        except (KeyError, TypeError):
+            raise ValueError(
+                f"{source_name} names {col!r}, which is not a column of X"
+            ) from None
+        if not isinstance(loc, int):
+            raise ValueError(f"X has several columns named {col!r}")
+        indexed[column_key(frame.columns[loc])] = (col, spec)
+    return indexed
+
+
+def _infer_with_kinds(
     X: Any,  # noqa: GS030 - scikit-learn's X.
     *,
     columns: Mapping[Hashable, Any] | None = None,
-) -> Schema:
-    """Previews the resolved :class:`Schema` of a table without loading weights.
-
-    Applies explicit ``columns=`` overrides first, then inspects undeclared
-    columns without importing optional heavy libraries, downloading weights,
-    or opening file paths or URLs.
-
-    Args:
-        X: A pandas DataFrame or array-like table (an unnamed array's columns
-            are labeled by integer position).
-        columns: Optional mapping from input column label to an explicit role
-            (``"numeric"``, ``"boolean"``, ``"categorical"``,
-            ``"ordered_categorical"``), modality, encoder name, encoder
-            instance, ``Source``, or augmentation list ending in an encoder.
-
-    Returns:
-        Frozen :class:`Schema` with one :class:`ColumnSchema` per input
-        column and any inference warnings in ``schema.warnings``.
-
-    Raises:
-        TypeError: If ``columns`` is not a mapping or holds an invalid spec.
-        UnknownNameError: If a string spec names no role, modality, or
-            encoder.
-        ValueError: If a column in ``columns`` is missing or duplicated in
-            ``X``, an override conflicts with its column's dtype, or an
-            undeclared column holds ambiguous axes, path objects, or mixed item
-            types.
-    """
+    overrides: Mapping[Hashable, Any] | None = None,
+    remainder: Any = "passthrough",
+) -> tuple[Schema, tuple[tuple[str | None, str], ...]]:
+    """Resolves a table's schema together with structured notice kinds."""
+    if columns is not None and overrides is not None:
+        raise ValueError(
+            "pass either columns= or overrides= (with columns=None), not both"
+        )
     frame = as_frame(X)
-    overrides: dict[tuple[bool, Hashable], tuple[Hashable, Any]] = {}
+    drops = isinstance(remainder, str) and remainder == "drop"
     if columns is not None:
-        if not isinstance(columns, Mapping):
-            raise TypeError(
-                "columns must map a column to a role, modality, encoder name"
-                f" or encoder; got {type(columns).__name__}"
-            )
-        for col, spec in columns.items():
-            try:
-                loc = frame.columns.get_loc(col)
-            except (KeyError, TypeError):
-                raise ValueError(
-                    f"columns names {col!r}, which is not a column of X"
-                ) from None
-            if not isinstance(loc, int):
-                raise ValueError(f"X has several columns named {col!r}")
-            overrides[column_key(frame.columns[loc])] = (col, spec)
+        explicit = _index_explicit_mapping(
+            frame, columns, source_name="columns"
+        )
+        records: list[ColumnSchema] = []
+        for position, name in enumerate(frame.columns):
+            key = column_key(name)
+            series = frame.iloc[:, position]
+            if key in explicit:
+                declared_name, spec = explicit[key]
+                kind, role, enc_label = _resolve_column_spec(
+                    declared_name, spec, series, role_source="columns"
+                )
+                if drops and kind == "scalar":
+                    raise ValueError(
+                        f"columns[{declared_name!r}] declares scalar role"
+                        f" {role!r}, which cannot be combined with"
+                        " remainder='drop'"
+                    )
+                records.append(
+                    ColumnSchema(
+                        name=name,
+                        role=role,
+                        declared=True,
+                        dropped=False,
+                        encoder=enc_label,
+                    )
+                )
+            else:
+                records.append(
+                    ColumnSchema(
+                        name=name,
+                        role=scalar_role(series.dtype),
+                        declared=False,
+                        dropped=drops,
+                        encoder=None,
+                    )
+                )
+        return Schema(columns=tuple(records)), ()
 
-    records: list[ColumnSchema] = []
-    notices: list[str] = []
+    if drops:
+        raise ValueError(
+            "cannot infer columns when remainder='drop' and columns=None;"
+            " pass explicit columns= or set remainder='passthrough'"
+        )
+    explicit = (
+        _index_explicit_mapping(frame, overrides, source_name="overrides")
+        if overrides is not None
+        else {}
+    )
+    records = []
+    notices: list[tuple[str | None, str]] = []
     for position, name in enumerate(frame.columns):
         key = column_key(name)
         series = frame.iloc[:, position]
-        if key in overrides:
-            declared_name, spec = overrides[key]
-            _, role, enc_label = resolve_column_spec(
-                declared_name, spec, series
+        if key in explicit:
+            declared_name, spec = explicit[key]
+            _, role, enc_label = _resolve_column_spec(
+                declared_name, spec, series, role_source="overrides"
             )
             records.append(
                 ColumnSchema(
@@ -703,9 +783,9 @@ def infer_schema(
                 )
             )
             continue
-        role_i, enc_i, notice = _infer_object_column(name, series)
+        role_i, enc_i, notice, notice_kind = _infer_object_column(name, series)
         if notice is not None:
-            notices.append(notice)
+            notices.append((notice_kind, notice))
         records.append(
             ColumnSchema(
                 name=name,
@@ -715,7 +795,66 @@ def infer_schema(
                 encoder=enc_i,
             )
         )
-    return Schema(columns=tuple(records), warnings=tuple(notices))
+    return (
+        Schema(
+            columns=tuple(records),
+            warnings=tuple(msg for _, msg in notices),
+        ),
+        tuple(notices),
+    )
+
+
+def infer_schema(
+    X: Any,  # noqa: GS030 - scikit-learn's X.
+    *,
+    columns: Mapping[Hashable, Any] | None = None,
+    overrides: Mapping[Hashable, Any] | None = None,
+    remainder: Any = "passthrough",
+) -> Schema:
+    """Previews the resolved :class:`Schema` of a table without loading weights.
+
+    Matches :class:`~lazy.encoders.Tabularizer`:
+
+    * Passing ``columns=`` treats undeclared columns as tabular columns with
+      no item inference and no inference warnings (preserving explicit-dict
+      behavior).
+    * Passing ``columns=None`` (with optional ``overrides=``) applies
+      ``overrides=`` first and infers every remaining column without
+      importing optional heavy libraries, downloading weights, or opening file
+      paths or URLs.
+
+    Args:
+        X: A pandas DataFrame or array-like table (an unnamed array's columns
+            are labeled by integer position).
+        columns: Optional explicit mapping from input column label to a scalar
+            role, modality, encoder name, encoder instance, ``Source``, or
+            augmentation list ending in an encoder. Mutually exclusive with
+            ``overrides=``. Undeclared columns are kept as tabular columns
+            (or marked dropped when ``remainder="drop"``).
+        overrides: Optional partial override mapping used when
+            ``columns=None``; remaining columns are inferred.
+        remainder: ``"passthrough"`` (default), ``"drop"``, or a transformer
+            matching :class:`~lazy.encoders.Tabularizer`.
+
+    Returns:
+        Frozen :class:`Schema` with one :class:`ColumnSchema` per input
+        column and any inference warnings in ``schema.warnings``.
+
+    Raises:
+        TypeError: If ``columns`` or ``overrides`` is not a mapping or holds
+            an invalid spec.
+        UnknownNameError: If a string spec names no role, modality, or
+            encoder.
+        ValueError: If both ``columns`` and ``overrides`` are passed, a
+            column is missing or duplicated in ``X``, ``remainder="drop"`` is
+            combined with ``columns=None`` or a scalar override, an override
+            conflicts with its column's dtype, or an inferred column holds
+            ambiguous axes or mixed item types.
+    """
+    schema, _ = _infer_with_kinds(
+        X, columns=columns, overrides=overrides, remainder=remainder
+    )
+    return schema
 
 
 def _one_to_one_lookup(

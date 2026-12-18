@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import pathlib
 import pickle
 import subprocess
 import sys
+import warnings
 
 import fakes as backend_fakes
 import numpy as np
@@ -18,9 +20,11 @@ from sklearn import base as sklearn_base
 from sklearn import decomposition
 from sklearn import exceptions
 from sklearn import preprocessing
+import standins
 import torch
 
 import lazy
+from lazy import interp
 from lazy.encoders import _base
 from lazy.encoders import _reading
 from lazy.encoders import _schema
@@ -603,7 +607,6 @@ def test_infer_schema_recognizes_scalars_items_and_warns_without_downloads(
             ],
             "img_arr": [rng.uniform(size=(8, 8, 3)) for _ in range(12)],
             "img_pil": [_FakePILImage() for _ in range(12)],
-            "series": [rng.normal(size=5 + (i % 4)) for i in range(12)],
         }
     )
     schema = lazy.infer_schema(frame)
@@ -620,10 +623,8 @@ def test_infer_schema_recognizes_scalars_items_and_warns_without_downloads(
     assert schema["img_arr"].encoder == "image_pretrained"
     assert schema["img_pil"].role == "image"
     assert schema["img_pil"].encoder == "image_pretrained"
-    assert schema["series"].role == "time"
-    assert schema["series"].encoder == "time_pretrained"
     assert all(not entry.declared for entry in schema)
-    assert len(schema.warnings) == 4
+    assert len(schema.warnings) == 3
     assert hash(schema)
 
 
@@ -634,7 +635,8 @@ def test_infer_schema_recognizes_scalars_items_and_warns_without_downloads(
         ([np.zeros((3, 16, 16)), np.ones((3, 16, 16))], "ambiguous 3-D"),
         ([np.zeros((3, 3, 3)), np.ones((3, 3, 3))], "ambiguous 3-D"),
         ([np.zeros((8, 8, 5)), np.ones((8, 8, 5))], "ambiguous 3-D"),
-        ([np.zeros(10), np.ones(10)], "fixed-length 1-D"),
+        ([np.zeros(10), np.ones(10)], "1-D numeric arrays"),
+        ([np.zeros(5), np.ones(9)], "1-D numeric arrays"),
         ([[[1.0, 2.0], [3.0]], [[4.0]]], "ragged"),
         ([np.zeros((2, 2, 2, 2)), np.ones((2, 2, 2, 2))], "4-D"),
         ([np.zeros(4), np.zeros((4, 4))], "different ranks"),
@@ -649,12 +651,26 @@ def test_infer_schema_rejects_ambiguous_or_mixed_items(values, match):
         lazy.infer_schema(frame)
 
 
-def test_infer_schema_rejects_path_objects_without_opening(tmp_path):
+def test_infer_schema_keeps_path_objects_categorical_without_opening(
+    tmp_path, monkeypatch
+):
     target = tmp_path / "cutout.png"
     target.write_bytes(b"not an image")
+
+    def _forbid_open(*_args, **_kwargs):
+        raise AssertionError("infer_schema must not open files")
+
+    monkeypatch.setattr("builtins.open", _forbid_open)
     frame = pd.DataFrame({"path": [target, target]})
-    with pytest.raises(ValueError, match="path objects"):
-        lazy.infer_schema(frame)
+    schema = lazy.infer_schema(frame)
+    assert schema["path"].role == "categorical"
+    assert schema["path"].encoder is None
+    assert any("path objects" in w for w in schema.warnings)
+
+    tab = lazy.Tabularizer(columns=None, n_columns=None)
+    with pytest.warns(lazy.LazyWarning, match="path objects"):
+        tab.fit(frame)
+    assert tab.schema_["path"].role == "categorical"
 
 
 def test_infer_schema_never_opens_path_or_url_strings(tmp_path, monkeypatch):
@@ -707,7 +723,83 @@ def test_infer_schema_flags_numeric_strings_ids_and_object_scalars():
     assert any("identifiers" in w for w in hi_schema.warnings)
 
 
-def test_tabularizer_partial_overrides_and_scalar_override(monkeypatch):
+def test_explicit_columns_dict_skips_inference_and_warnings(tmp_path):
+    rng = np.random.default_rng(5)
+    labels = [
+        "Spiral galaxy with a bar" if i % 2 == 0 else "Elliptical, no bar"
+        for i in range(20)
+    ]
+    frame = pd.DataFrame(
+        {
+            "lc": [rng.normal(size=12) for _ in range(20)],
+            "labels": labels,
+            "typed_labels": pd.Series(labels, dtype="string"),
+            "paths": [
+                pathlib.Path(tmp_path / f"img_{i}.png") for i in range(20)
+            ],
+            "prose": [
+                f"distinct sentence describing galaxy sample {i}"
+                for i in range(20)
+            ],
+        }
+    )
+    preview = lazy.infer_schema(frame, columns={"lc": "time_statistics"})
+    assert preview.warnings == ()
+    for col in ("labels", "typed_labels", "paths", "prose"):
+        assert preview[col].role == "categorical"
+        assert preview[col].encoder is None
+        assert preview[col].declared is False
+
+    dropped = lazy.infer_schema(
+        frame, columns={"lc": "time_statistics"}, remainder="drop"
+    )
+    assert dropped.dropped_columns == (
+        "labels",
+        "typed_labels",
+        "paths",
+        "prose",
+    )
+
+    tab = lazy.Tabularizer(
+        {"lc": "time_statistics"}, n_columns=None, statistics=False
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = tab.fit_transform(frame)
+    assert not [w for w in caught if issubclass(w.category, lazy.LazyWarning)]
+    assert tab.schema_["labels"].role == "categorical"
+    assert tab.schema_["typed_labels"].role == "categorical"
+    assert tab.schema_["paths"].role == "categorical"
+    assert tab.schema_["prose"].role == "categorical"
+    assert tab.schema_.warnings == ()
+    assert out.shape[0] == 20
+
+
+def test_prose_cardinality_gate_keeps_repeated_labels_categorical():
+    frame = pd.DataFrame(
+        {
+            "repeated": [
+                "Spiral galaxy with a bar"
+                if i % 2 == 0
+                else "Elliptical galaxy, no bar"
+                for i in range(20)
+            ],
+            "unique_prose": [
+                f"this observation records galaxy morphology index {i}"
+                for i in range(20)
+            ],
+        }
+    )
+    schema = lazy.infer_schema(frame)
+    assert schema["repeated"].role == "categorical"
+    assert schema["repeated"].encoder is None
+    assert schema["unique_prose"].role == "text"
+    assert schema["unique_prose"].encoder == "text_pretrained"
+
+
+def test_tabularizer_overrides_with_columns_none_and_scalar_override(
+    monkeypatch,
+):
     monkeypatch.setattr(enc_registry, "ENCODERS", dict(enc_registry.ENCODERS))
     monkeypatch.setattr(
         enc_registry, "DEFAULT_ENCODERS", dict(enc_registry.DEFAULT_ENCODERS)
@@ -720,7 +812,7 @@ def test_tabularizer_partial_overrides_and_scalar_override(monkeypatch):
         {
             "mag": rng.normal(size=N_ROWS),
             "prose_as_cat": [
-                f"long descriptive label kept as category {i % 3}"
+                f"unique long descriptive label entry number {i}"
                 for i in range(N_ROWS)
             ],
             "cutout": [rng.uniform(size=(8, 8, 3)) for _ in range(N_ROWS)],
@@ -728,7 +820,10 @@ def test_tabularizer_partial_overrides_and_scalar_override(monkeypatch):
         }
     )
     tab = lazy.Tabularizer(
-        {"prose_as_cat": "categorical", "notes": _SimpleTextEncoder()},
+        overrides={
+            "prose_as_cat": "categorical",
+            "notes": _SimpleTextEncoder(),
+        },
         n_columns=None,
         statistics=False,
     )
@@ -763,6 +858,105 @@ def test_tabularizer_partial_overrides_and_scalar_override(monkeypatch):
     assert set(_reading.new_encoders(tab)) == {"notes", "cutout"}
     subset_reader = _reading.reading(tab, {"notes": ("notes__0", "notes__1")})
     assert set(subset_reader.columns) == {"notes", "cutout"}
+    assert subset_reader.overrides is None
+
+    # columns= and overrides= are mutually exclusive.
+    with pytest.raises(ValueError, match="not both"):
+        lazy.infer_schema(
+            frame, columns={"notes": "text"}, overrides={"mag": "numeric"}
+        )
+    with pytest.raises(ValueError, match="not both"):
+        lazy.Tabularizer(
+            columns={"notes": "text"}, overrides={"mag": "numeric"}
+        ).fit(frame)
+
+
+def test_interp_supports_inferred_item_columns_and_scalar_overrides(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        enc_registry, "DEFAULT_ENCODERS", dict(enc_registry.DEFAULT_ENCODERS)
+    )
+    enc_registry.DEFAULT_ENCODERS["image"] = "image_statistics"
+
+    rng = np.random.default_rng(12)
+    n_total = 32
+    images = [
+        rng.uniform(size=(6, 6, 3)).astype(np.float32) for _ in range(n_total)
+    ]
+    y = np.array([float(np.mean(img)) for img in images])
+    frame = pd.DataFrame({"cutout": images, "mag": rng.normal(size=n_total)})
+    X_ctx, y_ctx = frame.iloc[:24], y[:24]
+    X_q, y_q = frame.iloc[24:], y[24:]
+    grid = lazy.Grid.linear(y.min(), y.max(), 21)
+
+    unfitted_tab = lazy.Tabularizer(n_columns=None, statistics=False)
+    pipe_empty = lazy.LazyPipeline(
+        [("tab", unfitted_tab), ("model", standins.HistogramStandIn())]
+    )
+    assert interp.stages(pipe_empty) == ("input", "tab")
+
+    override_tab = lazy.Tabularizer(
+        overrides={"mag": "numeric"}, n_columns=None, statistics=False
+    )
+    pipe_override = lazy.LazyPipeline(
+        [("tab", override_tab), ("model", standins.HistogramStandIn())]
+    )
+    assert "tab['mag']" not in interp.stages(pipe_override)
+
+    pipe = lazy.LazyPipeline(
+        [
+            ("tab", lazy.Tabularizer(n_columns=None, statistics=False)),
+            ("model", standins.HistogramStandIn()),
+        ]
+    )
+    fitted = sklearn_base.clone(pipe).fit(X_ctx, y_ctx)
+    stages = interp.stages(fitted)
+    assert "tab['cutout']" in stages
+    assert "tab['mag']" not in stages
+
+    perm = interp.explain(
+        fitted, X_q, y_q, method="permutation", at="tab['cutout']", y_grid=grid
+    )
+    assert perm.stage == "tab['cutout']"
+    assert set(perm.feature_names) == {"cutout", "mag"}
+    assert perm.values.shape == (
+        len(perm.metrics),
+        len(X_q),
+        len(perm.feature_names),
+    )
+    assert np.isfinite(perm.values).all()
+
+    loco = interp.explain(
+        fitted,
+        X_q,
+        y_q,
+        X_ctx,
+        y_ctx,
+        method="loco",
+        at="tab['cutout']",
+        exact=True,
+        y_grid=grid,
+    )
+    assert loco.stage == "tab['cutout']"
+    assert set(loco.feature_names) == {"cutout", "mag"}
+    assert loco.values.shape == (
+        len(loco.metrics),
+        len(X_q),
+        len(loco.feature_names),
+    )
+    assert np.isfinite(loco.values).all()
+
+    fresh = sklearn_base.clone(fitted.named_steps["tab"])
+    embedded = _reading.fit_embed(fresh, ["cutout"], X_ctx, y_ctx)
+    assert embedded.shape[0] == len(X_ctx)
+
+
+def test_schema_private_helpers_excluded_from_dunder_all():
+    assert "as_frame" not in _schema.__all__
+    assert "column_key" not in _schema.__all__
+    assert "parse_item_spec" not in _schema.__all__
+    assert "resolve_column_spec" not in _schema.__all__
 
 
 def test_tabularizer_columns_none_infers_pure_scalar_table_and_aligns():
@@ -796,6 +990,23 @@ def test_tabularizer_rejects_inference_and_scalar_overrides_with_drop():
             pd.DataFrame({"c": pd.Categorical(["a", "b"])}),
             columns={"c": "ordered_categorical"},
         )
+    with pytest.raises(ValueError, match="declares 'categorical'"):
+        lazy.infer_schema(frame, overrides={"mag": "categorical"})
+    with pytest.raises(ValueError, match="declares 'categorical'"):
+        lazy.infer_schema(
+            pd.DataFrame({"b": [True, False]}), overrides={"b": "categorical"}
+        )
+    with pytest.raises(ValueError, match="declares 'categorical'"):
+        lazy.infer_schema(
+            pd.DataFrame(
+                {
+                    "o": pd.Categorical(
+                        ["a", "b"], categories=["a", "b"], ordered=True
+                    )
+                }
+            ),
+            overrides={"o": "categorical"},
+        )
     with pytest.raises(ValueError, match="non-scalar item"):
         lazy.infer_schema(
             pd.DataFrame({"arr": [np.zeros(4), np.ones(4)]}),
@@ -808,7 +1019,7 @@ def test_tabularizer_failed_fit_clears_schema_state():
         {"mag": [1.0, 2.0, 3.0, 4.0], "ambig": [np.zeros(3)] * 4}
     )
     tab = lazy.Tabularizer(n_columns=None)
-    with pytest.raises(ValueError, match="fixed-length 1-D"):
+    with pytest.raises(ValueError, match="1-D numeric arrays"):
         tab.fit(frame)
     assert not hasattr(tab, "_resolved_columns")
     assert not hasattr(tab, "encoders_")

@@ -160,7 +160,10 @@ def _stage(  # noqa: GS030 - scikit-learn's X, y.
     if refit:
         # The columns' own augmentations and encoders, fitted on the
         # context, which they encode once.
+        resolved = tab.__dict__.get("_resolved_columns")
         tab = sklearn_base.clone(tab)
+        if resolved is not None:
+            tab._resolved_columns = dict(resolved)  # noqa: SLF001 - preserve resolved columns across clone.
         context = _reading.fit_embed(
             tab, columns, context, _rows(y_context, rows)
         )

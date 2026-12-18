@@ -60,6 +60,7 @@ class Reading(tabularizer.Tabularizer):
         self,
         columns: Mapping[Hashable, Any] | None,
         *,
+        overrides: Mapping[Hashable, Any] | None = None,
         n_columns: int | None,
         table: str | tabularizer.Source,
         statistics: Any,
@@ -73,6 +74,7 @@ class Reading(tabularizer.Tabularizer):
     ) -> None:
         super().__init__(
             columns,
+            overrides=overrides,
             n_columns=n_columns,
             table=table,
             statistics=statistics,
@@ -181,6 +183,8 @@ class Reading(tabularizer.Tabularizer):
         """
         packed, present = _packed(self.embedded, X)
         have = tabularizer._frame(packed).columns  # noqa: SLF001 - as in _fit_table.
+        # Relies on reading() / fitted_reading() supplying resolved item
+        # columns; Reading does not infer on its own.
         item_columns = self._item_columns()
         return packed, [
             (
@@ -374,6 +378,7 @@ def reading(
     params = sklearn_base.clone(tab).get_params(deep=False)
     if resolved is not None:
         params["columns"] = dict(resolved)
+        params["overrides"] = None
     params["embedded"] = {
         column: tuple(names) for column, names in embedded.items()
     }
@@ -545,9 +550,14 @@ def fit_embed(
         UnknownNameError: As the Tabularizer's fit raises it.
         ValueError: As the Tabularizer's fit raises it.
     """
-    item_columns = tab._item_columns()  # noqa: SLF001 - resolved item columns.
+    resolved = tab.__dict__.get("_resolved_columns")
     tab._reset()  # noqa: SLF001 - fitted here, as fit would.
     frame = tabularizer._frame(X)  # noqa: SLF001 - as in Reading._fit_table.
+    if resolved is None:
+        tab._resolve_schema(frame)  # noqa: SLF001 - resolve inferred columns on fresh clones.
+    else:
+        tab._resolved_columns = dict(resolved)  # noqa: SLF001 - preserve resolved columns.
+    item_columns = tab._item_columns()  # noqa: SLF001 - resolved item columns.
     order = list(item_columns)
     given = [
         (order.index(column), column, item_columns[column])

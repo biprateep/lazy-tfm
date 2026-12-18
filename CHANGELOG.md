@@ -95,11 +95,17 @@ change the API.
 
 ### Added
 
-- Added `lazy.infer_schema` (`lazy.encoders.infer_schema`) to preview resolved
-  column roles and inference warnings without loading weights or opening paths
-  or URLs, added `Schema.warnings`, enabled partial `columns=` overrides
-  (including explicit scalar roles) and `columns=None` on `Tabularizer`, and
-  aligned reordered named DataFrame queries in `Tabularizer.transform`
+- Added `lazy.infer_schema` (`lazy.encoders.infer_schema`) with `columns=`,
+  `overrides=`, and `remainder=` to preview resolved column roles and
+  inference warnings without loading weights or opening paths or URLs; added
+  `Schema.warnings`; defaulted `Tabularizer.columns` to `None` with keyword-only
+  `overrides=` for partial overrides alongside inference while preserving
+  existing `columns=` dict behavior unchanged (no inference on undeclared
+  columns); kept `os.PathLike` and repeated multi-word labels as
+  `"categorical"` during inference; required matching dtypes for all scalar
+  role overrides; rejected ambiguous 1-D numeric arrays (fixed- or
+  variable-length) under inference; and aligned reordered named DataFrame
+  queries in `Tabularizer.transform` and `_leaves`
   ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
 - Added a read-only `schema_` property (`lazy.Schema` holding `ColumnSchema`
   entries) on fitted `Tabularizer` instances, recording each input column's
