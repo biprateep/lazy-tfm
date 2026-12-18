@@ -241,6 +241,23 @@ vector of shape `(n_samples, 1)` is flattened with a
 `sklearn.exceptions.DataConversionWarning`, and a target with more columns
 raises `ValueError`.
 
+## Inspecting model capabilities before loading weights
+
+Call {func}`~lazy.models.capabilities` to inspect what a backend supports for a
+given version without downloading or loading checkpoint weights or importing
+optional upstream libraries:
+
+```python
+caps = lazy.models.capabilities("tabpfn:v3.5-fast")
+caps.tasks                 # ('regression', 'classification')
+caps.max_classes           # 160
+caps.differentiable_tasks  # ('regression', 'classification')
+caps.cpu_friendly          # True
+```
+
+The returned {class}`~lazy.models.ModelCapabilities` record is frozen and
+hashable; see its API reference for all fields.
+
 ## scikit-learn compatibility
 
 Every model is a scikit-learn regressor. {doc}`scikit_learn` describes how it

@@ -9,7 +9,7 @@ the uniform features (the cache, chunking, bagging, the transforms),
 classification (the class API on a backend with a class head, and on every
 backend the class limit and a context of one class, which load no weights)
 and, for a backend with a differentiable forward pass, gradients through
-:func:`lazy.interp.explain`. All but the first two fit the model, so they
+:func:`lazy.interp.explain`. All but the first three fit the model, so they
 load its real weights; each check fits on 200 rows and 2 features, on a CPU
 unless the parameters set a ``device``.
 
@@ -50,6 +50,7 @@ from lazy import datasets
 from lazy import distributions
 from lazy import interp
 from lazy import metrics
+from lazy.models import _capabilities
 from lazy.models import _conformance
 from lazy.models import _differentiable
 from lazy.models import _ensemble
@@ -1042,8 +1043,57 @@ def _check_explain_gives_gradients(
     )
 
 
+def _check_capabilities(name: str, params: Mapping[str, Any]) -> None:
+    """Capability records match each version's hooks without loading weights."""
+    del params  # Unused: checks metadata only, never fits or loads weights.
+    cls = registry.ESTIMATORS[name]
+    versions = _hub.list_versions(name)
+    default_cap = _capabilities.capabilities(name)
+    _require(
+        default_cap.name == name and default_cap.version in versions,
+        f"capabilities({name!r}) did not resolve to a registered version",
+    )
+    for version in versions:
+        cap = _capabilities.capabilities(name, version)
+        has_classify = bool(cls._supports_classification(version))
+        expected_tasks = (
+            ("regression", "classification")
+            if has_classify
+            else ("regression",)
+        )
+        _require(
+            cap.tasks == expected_tasks,
+            f"capabilities({name!r}, {version!r}).tasks={cap.tasks!r};"
+            f" expected {expected_tasks!r}",
+        )
+        expected_diff = tuple(
+            cls._differentiable_tasks(version, classifies=has_classify)
+        )
+        _require(
+            cap.differentiable_tasks == expected_diff,
+            f"capabilities({name!r}, {version!r}).differentiable_tasks="
+            f"{cap.differentiable_tasks!r}; expected {expected_diff!r}",
+        )
+        _require(
+            cap.cpu_friendly == bool(cls._is_cpu_friendly(version)),
+            f"capabilities({name!r}, {version!r}).cpu_friendly disagrees with"
+            " _is_cpu_friendly",
+        )
+        expected_limit = cls.max_classes.get(version) if has_classify else None
+        _require(
+            cap.max_classes == expected_limit,
+            f"capabilities({name!r}, {version!r}).max_classes="
+            f"{cap.max_classes!r}; expected {expected_limit!r}",
+        )
+        _require(
+            cap.checkpoint.key == _hub.get_checkpoint(name, version).key,
+            f"capabilities({name!r}, {version!r}).checkpoint mismatch",
+        )
+
+
 _CHECKS: tuple[_Check, ...] = (
     _check_registration,
+    _check_capabilities,
     _check_scikit_learn_constructor,
     _check_common_api,
     _check_lazy_model_agrees,
