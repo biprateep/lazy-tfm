@@ -1467,6 +1467,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         fell_back = self._start_fit()
         if self.n_classes_ == 1:
             self.n_context_ = int(len(y))
+            self.context_ = _members.full_record(
+                n_rows=self.n_context_,
+                n_members=self._n_members(),
+                seed=self.random_state_,
+            )
             self.provenance_ = {
                 "backend": self.backend,
                 "version": self.version,
@@ -1570,6 +1575,13 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             n_kept=n_kept,
             native_feature_shuffle=self.native_feature_shuffle,
             strata=strata,
+        )
+        self.context_ = _members.summarize(
+            self.member_groups_,
+            n_rows=n_rows,
+            bag_rows=self.bag_rows_,
+            seed=self.random_state_,
+            stratified=strata is not None and self.bagging_,
         )
         features = X.to_numpy(dtype=np.float64)
         self.transformers_: list[_transforms.ScaffoldTransform | None] = []
@@ -1750,6 +1762,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         """
         self.constant_target_ = value
         self.n_context_ = int(n_rows)
+        self.context_ = _members.full_record(
+            n_rows=self.n_context_,
+            n_members=self._n_members(),
+            seed=self.random_state_,
+        )
         self.native_grid_ = constant_grid(value)
         self.provenance_ = {
             "backend": self.backend,

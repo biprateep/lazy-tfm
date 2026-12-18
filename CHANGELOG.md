@@ -88,6 +88,13 @@ change the API.
 
 ### Added
 
+- Added a read-only `context_` attribute (`lazy.models.ContextRecord`)
+  on every fitted backend ensemble, recording `policy`, `seed`, `n_context`,
+  `bag_rows`, `stratified`, per-member `indices`, `inclusion_counts`,
+  `coverage`, `uncovered_rows`, and uniform `member_weights` without changing
+  any prediction; made TabPFN context-limit errors list `bag_size`,
+  `n_estimators`, `ignore_pretraining_limits=True`, and GPU `device` options
+  ([#739](https://github.com/biprateep/lazy-tfm/issues/739)).
 - Multi-channel time-series support in `lazy.time`
   ([#515](https://github.com/biprateep/lazy-tfm/issues/515)). `Statistics`,
   `PowerSpectrum` (`Spectrum`), and `Pretrained` now accept 2-D arrays,

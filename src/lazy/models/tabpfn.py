@@ -1884,8 +1884,10 @@ def _with_bagging_remedy(
     config = getattr(regressor, "inference_config_", None)
     if "Number of samples" in message:
         limit = getattr(config, "MAX_NUMBER_OF_SAMPLES", None)
+        cpu_only = False
     elif "Running on CPU with more than" in message:
         limit = getattr(config, "MAX_CPU_SAMPLES", None)
+        cpu_only = True
     else:
         return error
     if not isinstance(limit, int):
@@ -1896,12 +1898,18 @@ def _with_bagging_remedy(
         if estimator.bagging_
         else f"the context has {n_rows:,} rows"
     )
+    alternatives = (
+        "ignore_pretraining_limits=True to bypass the CPU limit, or run on a "
+        "GPU (device='cuda' or device='mps')"
+        if cpu_only
+        else "ignore_pretraining_limits=True to bypass upstream's row limit"
+    )
     return type(error)(
         f"{message}\nTabPFN {estimator.version} takes at most {limit:,} "
         f"context rows here, and {seen}. Bag the context below the limit "
         f"instead: pass bag_size={limit} (or fewer) with n_estimators >= "
         f"{needed}, so that each member's bag fits and the members together "
-        "cover the context."
+        f"cover the context; or pass {alternatives}."
     )
 
 
