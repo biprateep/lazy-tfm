@@ -203,9 +203,14 @@ def test_model_capabilities_guards_unimplemented_classification_and_ranks(
 ):
     class _RegOnlyWithMetadata(_DummyPredictor):
         backend = "dummy_reg_only"
+        checkpoints = (
+            dataclasses.replace(
+                _DummyPredictor.checkpoints[0], backend="dummy_reg_only"
+            ),
+        )
         max_classes = {"v1": 10}
         many_classes = {"v1": "ecoc"}
-        unconfirmed_classes = ("v1",)
+        unconfirmed_classes = frozenset({"v1"})
         ranking_versions = ("v1",)
 
     monkeypatch.setattr(
