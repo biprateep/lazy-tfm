@@ -973,3 +973,37 @@ def test_check_probabilities_and_reweight_normalize_overflowing_rows():
     np.testing.assert_array_equal(
         ordinary_checked, ordinary / ordinary.sum(axis=1, keepdims=True)
     )
+
+
+def test_calibrated_classifier_rejects_nested_limits_before_fitting():
+    calls = 0
+
+    class _TrackingTransformer(
+        sklearn_base.TransformerMixin, sklearn_base.BaseEstimator
+    ):
+        def fit(self, X, y=None):
+            nonlocal calls
+            del X, y
+            calls += 1
+            return self
+
+        def transform(self, X):
+            return X
+
+    X = np.random.default_rng(19).normal(size=(36, 2))
+    y_12 = np.array([f"c{i}" for i in range(12)] * 3)
+
+    with pytest.raises(ValueError, match="at most 10 classes"):
+        lazy.CalibratedClassifier(
+            lazy.make_pipeline(_TrackingTransformer(), lazy.LazyModel("tabfm"))
+        ).fit(X, y_12)
+    assert calls == 0
+
+    with pytest.raises(ValueError, match="at most 10 classes"):
+        lazy.CalibratedClassifier(
+            lazy.LazyEnsembleModel(
+                [lazy.LazyModel("tabpfn"), lazy.LazyModel("tabfm")],
+                pooling="linear",
+            )
+        ).fit(X, y_12)
+    assert calls == 0

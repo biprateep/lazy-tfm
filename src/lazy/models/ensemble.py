@@ -369,6 +369,81 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 return False
         return True
 
+    def _check_class_pooling(self, *, ordered: bool) -> Pooling:
+        """Validates ``pooling`` for classification."""
+        pooling = _check_pooling(self.pooling)
+        if pooling == "quantile":
+            note = (
+                "; for ordered classes averaging the class CDFs equals "
+                "pooling='linear'"
+                if ordered
+                else "; use pooling='geometric' or pooling='linear'"
+            )
+            raise ValueError(
+                f"pooling='quantile' is not defined for classification{note}"
+            )
+        return pooling
+
+    def _check_member_tasks(
+        self,
+        task: str,
+        n_classes: int | None,
+        members: Sequence[tuple[str, Any]],
+        *,
+        ordered: bool = False,
+    ) -> None:
+        """Validates member task, prior, and class-limit support."""
+        for name, member in members:
+            end = _model(member)
+            if not isinstance(end, base.BaseDensityRegressor):
+                continue
+            requested = end._requested_task()  # noqa: SLF001 - package-internal contract.
+            if task == "regression":
+                if requested == "classification":
+                    raise ValueError(
+                        f"member {name!r} has task='classification', which "
+                        "conflicts with regression; set task='classification' "
+                        f"on {type(self).__name__} too"
+                    )
+                end._check_task_support(  # noqa: SLF001 - package-internal contract.
+                    "regression", None, ordered=False
+                )
+                continue
+            if requested == "regression":
+                raise ValueError(
+                    f"member {name!r} has task='regression', which conflicts "
+                    "with classification"
+                )
+            if not _calibration.is_context_prior(
+                self.class_prior
+            ) and not _calibration.is_context_prior(
+                getattr(end, "class_prior", "context")
+            ):
+                raise ValueError(
+                    f"member {name!r} sets class_prior, which conflicts with "
+                    f"pooling under {type(self).__name__}'s class_prior; keep "
+                    "member class_prior='context'"
+                )
+            end._check_task_support(  # noqa: SLF001 - package-internal contract.
+                "classification", n_classes, ordered=ordered
+            )
+
+    def _check_task_support(
+        self,
+        task: str,
+        n_classes: int | None = None,
+        *,
+        ordered: bool = False,
+    ) -> None:
+        """Checks pooling and members before preprocessing or fitting."""
+        if task == "classification":
+            self._check_class_pooling(ordered=ordered)
+        else:
+            _check_pooling(self.pooling)
+        named = _check_models(self.models)
+        members = [(name, _as_estimator(item)) for name, item in named]
+        self._check_member_tasks(task, n_classes, members, ordered=ordered)
+
     def _fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
         pooling = _check_pooling(self.pooling)
         _check_options(self.pool_bins, self.chunk_size)
@@ -379,13 +454,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             (name, _configure(item, self.random_state, self.device, index))
             for index, (name, item) in enumerate(named)
         ]
-        for name, member in members:
-            if _model(member)._requested_task() == "classification":  # noqa: SLF001 - package-internal contract.
-                raise ValueError(
-                    f"member {name!r} has task='classification', which "
-                    "conflicts with regression; set task='classification' on "
-                    f"{type(self).__name__} too"
-                )
+        self._check_member_tasks("regression", None, members)
         _warn_if_small(len(X), int(np.count_nonzero(weights)))
         # Before any member fits, so that a column that only a pipeline can
         # read fails at once.
@@ -421,17 +490,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         self.provenance_ = self._provenance(members)
 
     def _fit_classes(self, X: pd.DataFrame, y: _typing.IntArray) -> None:
-        pooling = _check_pooling(self.pooling)
-        if pooling == "quantile":
-            note = (
-                "; for ordered classes averaging the class CDFs equals "
-                "pooling='linear'"
-                if self.ordered_
-                else "; use pooling='geometric' or pooling='linear'"
-            )
-            raise ValueError(
-                f"pooling='quantile' is not defined for classification{note}"
-            )
+        pooling = self._check_class_pooling(ordered=self.ordered_)
         _check_options(self.pool_bins, self.chunk_size)
         named = _check_models(self.models)
         weights = _arrays.normalized_weights(self.weights, len(named))
@@ -439,28 +498,19 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             (name, _configure(item, self.random_state, self.device, index))
             for index, (name, item) in enumerate(named)
         ]
-        for name, member in members:
+        self._check_member_tasks(
+            "classification",
+            self.n_classes_,
+            members,
+            ordered=self.ordered_,
+        )
+        for _, member in members:
             end = _model(member)
-            requested = end._requested_task()  # noqa: SLF001 - package-internal contract.
-            if requested == "regression":
-                raise ValueError(
-                    f"member {name!r} has task='regression', which conflicts "
-                    "with classification"
-                )
-            if requested == "auto" and "task" in end.get_params(deep=False):
-                end.set_params(task="classification")
             if (
-                not _calibration.is_context_prior(self.class_prior)
-                and isinstance(end, base.BaseDensityRegressor)
-                and not _calibration.is_context_prior(
-                    getattr(end, "class_prior", "context")
-                )
+                end._requested_task() == "auto"  # noqa: SLF001 - package-internal contract.
+                and "task" in end.get_params(deep=False)
             ):
-                raise ValueError(
-                    f"member {name!r} sets class_prior, which conflicts with "
-                    f"pooling under {type(self).__name__}'s class_prior; keep "
-                    "member class_prior='context'"
-                )
+                end.set_params(task="classification")
         _warn_if_small(len(X), int(np.count_nonzero(weights)))
         contexts = self._member_features(X, [m for _, m in members])
         labels = pd.Categorical.from_codes(

@@ -94,10 +94,14 @@ A context of one class needs no model: every row is that class with
 probability 1, and no weights load. A model takes a limited number of
 classes, which each backend lists, by version, in its `max_classes`; by
 default (`class_extension="auto"`), a backend in `many_classes` extends past
-that limit with its upstream method and any other fails before weights load,
-naming backends that take as many. Pass `class_extension="ecoc"` to override
-with LAZY's shared base-`M` error-correcting output codes for any classifying
-backend (`provenance_["lazy_ecoc"]` records `max_classes` and `n_tasks`).
+that limit with its upstream method and any other fails before preprocessing
+or weights load, naming backends that take as many. Pass
+`class_extension="ecoc"` to override with LAZY's shared base-`M`
+error-correcting output codes for any classifying backend
+(`provenance_["lazy_ecoc"]` records `max_classes` and `n_tasks`).
+`LazyModel`, `LazyClassifier`, `LazyEnsembleModel`, `LazyPipeline`, and
+`CalibratedClassifier` validate task compatibility and class limits before
+running preprocessing steps or loading checkpoints.
 
 ## Scores
 
@@ -238,7 +242,8 @@ using {data}`~lazy.interp.CLASS_METRICS` (`"cde_loss"`, `"brier"`,
 classifying backends, `LazyClassifier` (including `class_prior`),
 `LazyEnsembleModel` (`"linear"` and `"geometric"` pooling), and
 `LazyPipeline`, except for three multi-class extensions that raise
-`NotImplementedError` ([#695](https://github.com/biprateep/lazy-tfm/issues/695)):
+`NotImplementedError` (tracked with the remaining differentiable-pass work in
+[#619](https://github.com/biprateep/lazy-tfm/issues/619)):
 TabICL hierarchical classification (past 10 classes), Causilo upstream ECOC
 (past 10 classes), and LAZY's opt-in `class_extension="ecoc"` past
 `max_classes`. Plots of continuous densities on a grid

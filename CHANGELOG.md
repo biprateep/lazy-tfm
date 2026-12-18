@@ -950,6 +950,10 @@ change the API.
 
 ### Fixed
 
+- `LazyModel`, `LazyClassifier`, `LazyEnsembleModel`, `LazyPipeline`, and
+  `CalibratedClassifier` validate task compatibility, explicit overrides, and
+  backend class limits before running earlier preprocessing steps or loading
+  model checkpoints ([#735](https://github.com/biprateep/lazy-tfm/issues/735)).
 - Cross-validation examples and docs now pair ordered classifiers with
   `metrics.density_scorer("nll")` and document explicit
   `np.argsort(model.classes_)` column alignment for external scorers such as

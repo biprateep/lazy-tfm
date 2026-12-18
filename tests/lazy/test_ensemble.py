@@ -1058,3 +1058,47 @@ def test_an_old_ensemble_pickle_loads_with_auto_task(gaussian_data):
     old.__setstate__(state)
     assert old.task == "auto"
     assert old.task_ == "regression"
+
+
+def test_ensemble_rejects_member_limit_and_missing_head_before_fitting(
+    monkeypatch,
+):
+    fit_calls = 0
+    original_fit = Gaussian.fit
+
+    def tracking_fit(self, X, y=None):
+        nonlocal fit_calls
+        fit_calls += 1
+        return original_fit(self, X, y)
+
+    monkeypatch.setattr(Gaussian, "fit", tracking_fit)
+
+    def fail_download(self):
+        raise AssertionError("checkpoint loaded")
+
+    monkeypatch.setattr(
+        _ensemble.ContextEnsembleEstimator, "_load_checkpoint", fail_download
+    )
+    X = np.random.default_rng(17).normal(size=(36, 2))
+    y_12 = np.array([f"c{i}" for i in range(12)] * 3)
+    y_3 = np.array(["a", "b", "c"] * 12)
+
+    class _TrackingStandIn(standins.HistogramStandIn):
+        def fit(self, X, y=None):
+            nonlocal fit_calls
+            fit_calls += 1
+            return super().fit(X, y)
+
+    with pytest.raises(ValueError, match="at most 10 classes"):
+        lazy.LazyEnsembleModel(
+            [_TrackingStandIn(n_estimators=1, progress=False), "tabfm"],
+            pooling="linear",
+        ).fit(X, y_12)
+    assert fit_calls == 0
+
+    with pytest.raises(NotImplementedError, match="does not classify"):
+        lazy.LazyEnsembleModel(
+            [_TrackingStandIn(n_estimators=1, progress=False), Gaussian()],
+            pooling="linear",
+        ).fit(X, y_3)
+    assert fit_calls == 0

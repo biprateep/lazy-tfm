@@ -226,6 +226,18 @@ class LazyModel(base.BaseDensityRegressor):
         """Whether the backend classifies."""
         return self._build()._has_class_head()  # noqa: SLF001 - its own hook.
 
+    def _check_task_support(
+        self,
+        task: str,
+        n_classes: int | None = None,
+        *,
+        ordered: bool = False,
+    ) -> None:
+        """Delegates pre-fit task and class-limit checks to the backend."""
+        self._build()._check_task_support(  # noqa: SLF001 - delegate.
+            task, n_classes, ordered=ordered
+        )
+
     def _predict_class_proba(self, X: pd.DataFrame) -> _typing.FloatArray:
         return self.estimator_._predict_class_proba(X)  # noqa: SLF001 - delegate.
 

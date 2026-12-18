@@ -274,7 +274,11 @@ class BaseDensityRegressor(
             NotImplementedError: Unless the subclass classifies.
         """
         del X, y  # Unused: see the error.
-        raise NotImplementedError(
+        raise self._class_unsupported_error()
+
+    def _class_unsupported_error(self) -> NotImplementedError:
+        """Returns NotImplementedError for estimators without a class head."""
+        return NotImplementedError(
             f"{type(self).__name__} does not classify yet; native "
             f"classification is being added ({_ISSUE})"
         )
@@ -1058,6 +1062,29 @@ class BaseDensityRegressor(
         """Whether this model classifies, as :meth:`_fit_classes` does."""
         fit_classes = type(self)._fit_classes  # noqa: SLF001 - its own hook.
         return fit_classes is not BaseDensityRegressor._fit_classes
+
+    def _check_task_support(
+        self,
+        task: str,
+        n_classes: int | None = None,
+        *,
+        ordered: bool = False,
+    ) -> None:
+        """Checks task and class-limit support before preprocessing or loading.
+
+        Args:
+            task: Resolved task, ``"regression"`` or ``"classification"``.
+            n_classes: Number of distinct classes for classification, or
+                ``None``.
+            ordered: Whether the classification target has ordered categories.
+
+        Raises:
+            NotImplementedError: If ``task`` is ``"classification"`` and this
+                estimator does not classify.
+        """
+        del n_classes, ordered
+        if task == "classification" and not self._has_class_head():
+            raise self._class_unsupported_error()
 
     def _boolean_task(self) -> Literal["regression", "classification"]:
         """The task of a boolean target under ``task="auto"``, with a warning.

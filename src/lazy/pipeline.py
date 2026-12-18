@@ -688,6 +688,13 @@ def _resolved_targets(  # noqa: GS030 - scikit-learn's X, y.
         _emit_caught(caught)
         if boolean_regression:
             end._boolean_task()  # noqa: SLF001 - package contract.
+        n_classes = (
+            int(model_y.categories.size) if task == "classification" else None
+        )
+        ordered = bool(model_y.ordered) if task == "classification" else False
+        end._check_task_support(  # noqa: SLF001 - package contract.
+            task, n_classes, ordered=ordered
+        )
     return fit_y, model_y
 
 

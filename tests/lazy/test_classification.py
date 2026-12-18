@@ -20,6 +20,7 @@ import pytest
 from sklearn import base as sklearn_base
 from sklearn import metrics as sklearn_metrics
 from sklearn import model_selection
+from sklearn import preprocessing
 import standins
 
 import lazy
@@ -1275,3 +1276,130 @@ def test_the_class_api_check_fails_a_backend_that_ignores_class_shuffle(
     monkeypatch.setattr(standins.HistogramStandIn, "_fit_classes", forget)
     with pytest.raises(AssertionError, match="class_shuffle"):
         testing.backend_checks("standin", n_estimators=2)["class_api"]()
+
+
+@pytest.mark.parametrize("ordered", [False, True], ids=["unordered", "ordered"])
+def test_categorical_order_and_task_overrides_agree_across_entry_points(
+    ordered, monkeypatch
+):
+    monkeypatch.setitem(
+        registry.ESTIMATORS, "standin", standins.HistogramStandIn
+    )
+    rng = np.random.default_rng(11)
+    X_np = rng.normal(size=(75, 2))
+    X_df = pd.DataFrame(
+        {"a": X_np[:, 0], "b": X_np[:, 1], "c": np.ones(len(X_np))}
+    )
+    labels = np.array(["c", "b", "a"] * 25)
+    y_cat = pd.Categorical(
+        labels, categories=["c", "unused", "b", "a"], ordered=ordered
+    )
+
+    direct = _model(n_estimators=2).fit(X_df, y_cat)
+    expected_proba = direct.predict_proba(X_df.iloc[:6])
+    expected_classes = ["c", "b", "a"]
+    assert list(direct.classes_) == expected_classes
+    assert direct.ordered_ is ordered
+
+    entry_points = [
+        lazy.LazyModel("standin", n_estimators=2, progress=False),
+        lazy.LazyClassifier("standin", n_estimators=2, progress=False),
+        lazy.LazyEnsembleModel(
+            [lazy.LazyModel("standin", n_estimators=2, progress=False)],
+            pooling="linear",
+        ),
+        lazy.make_pipeline(
+            preprocessing.FunctionTransformer(),
+            lazy.LazyModel("standin", n_estimators=2, progress=False),
+        ),
+        lazy.CalibratedClassifier(
+            lazy.LazyModel("standin", n_estimators=2, progress=False),
+            method=None,
+            conformal=None,
+        ),
+    ]
+    for est in entry_points:
+        fitted = est.fit(X_df, y_cat)
+        final = fitted[-1] if hasattr(fitted, "__getitem__") else fitted
+        assert list(fitted.classes_) == expected_classes
+        assert final.ordered_ is ordered
+        assert final.task_ == "classification"
+        np.testing.assert_allclose(
+            fitted.predict_proba(X_df.iloc[:6]),
+            expected_proba,
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+    X_tab = X_df.assign(
+        notes=rng.choice(["red", "blue", "green"], size=len(X_df))
+    )
+    tab_pipe = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"notes": lazy.Source("text_hashing", columns=1)},
+            n_columns=2,
+            table="corr",
+        ),
+        lazy.LazyModel("standin", n_estimators=2, progress=False),
+    ).fit(X_tab, y_cat)
+    assert list(tab_pipe.classes_) == expected_classes
+    assert tab_pipe[-1].ordered_ is ordered
+    assert tab_pipe[-1].task_ == "classification"
+    tab_probs = tab_pipe.predict_proba(X_tab.iloc[:6])
+    assert tab_probs.shape == (6, 3)
+    np.testing.assert_allclose(tab_probs.sum(axis=1), 1.0, atol=1e-12)
+
+    # Explicit overrides agree on integers, floats, booleans, and numeric text.
+    y_int = np.tile([0, 1, 2], 25)
+    y_flt = y_int.astype(float) + 0.5
+    clf_int = lazy.LazyClassifier("standin", n_estimators=2, progress=False)
+    clf_int.fit(X_df, y_int)
+    model_cls = lazy.LazyModel(
+        "standin", task="classification", n_estimators=2, progress=False
+    ).fit(X_df, y_int)
+    ens_cls = lazy.LazyEnsembleModel(
+        ["standin"], task="classification", pooling="linear"
+    )
+    ens_cls.set_params(standin__n_estimators=2, standin__progress=False)
+    ens_cls.fit(X_df, y_int)
+    pipe_cls = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"notes": lazy.Source("text_hashing", columns=1)},
+            n_columns=2,
+            table="corr",
+        ),
+        lazy.LazyClassifier("standin", n_estimators=2, progress=False),
+    ).fit(X_tab, y_int)
+    for est in (clf_int, model_cls, ens_cls, pipe_cls):
+        final = est[-1] if hasattr(est, "__getitem__") else est
+        assert final.task_ == "classification"
+        np.testing.assert_array_equal(est.classes_, [0, 1, 2])
+    clf_flt = lazy.LazyClassifier(
+        "standin", n_estimators=2, progress=False
+    ).fit(X_df, y_flt)
+    np.testing.assert_allclose(clf_flt.classes_, [0.5, 1.5, 2.5])
+
+    y_bool = X_np[:, 0] > 0
+    y_num_text = np.round(X_np[:, 0], 2).astype(str)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        warnings.simplefilter("error", lazy.LazyWarning)
+        reg_model = lazy.LazyModel(
+            "standin", task="regression", n_estimators=2, progress=False
+        ).fit(X_df, y_bool)
+        reg_ens = lazy.LazyEnsembleModel(["standin"], task="regression").fit(
+            X_df, y_bool
+        )
+        reg_pipe = lazy.make_pipeline(
+            lazy.Tabularizer(
+                {"notes": lazy.Source("text_hashing", columns=1)},
+                n_columns=2,
+                table="corr",
+            ),
+            lazy.LazyModel(
+                "standin", task="regression", n_estimators=2, progress=False
+            ),
+        ).fit(X_tab, y_num_text)
+    assert reg_model.task_ == "regression"
+    assert reg_ens.task_ == "regression"
+    assert reg_pipe[-1].task_ == "regression"
