@@ -1048,7 +1048,7 @@ def _expected_welch_octaves(x, y, n_octaves):
     from scipy import signal  # noqa: PLC0415
 
     n = len(x)
-    nperseg = min(256, max(4, n // 4))
+    nperseg = max(4, n // 4)
     noverlap = nperseg // 2
     step = nperseg - noverlap
     if n < nperseg + step:
@@ -1184,7 +1184,7 @@ def test_a_channel_delayed_by_three_samples_gives_a_lag_of_three():
         )
 
 
-@pytest.mark.parametrize("length", [4, 5, 16, 48, 64, 256])
+@pytest.mark.parametrize("length", [4, 5, 16, 48, 64, 256, 2048])
 def test_cross_channel_coherence_matches_scipy_welch_across_octaves(length):
     rng = np.random.default_rng(11 + length)
     arr = rng.normal(size=(length, 3))
@@ -1216,6 +1216,25 @@ def test_cross_channel_coherence_separates_coupled_octave_from_noise():
     assert coh_coupled[2] > 0.6
     others = np.delete(coh_coupled, 2)
     assert float(others.max()) < 0.35
+
+
+def test_cross_channel_noise_null_coherence_matches_from_256_to_4096():
+    rng = np.random.default_rng(19)
+    enc = lazy.time.CrossChannel(n_octaves=4).fit([rng.normal(size=(256, 2))])
+    n_draws = 120
+    pairs_256 = [rng.normal(size=(256, 2)) for _ in range(n_draws)]
+    pairs_4096 = [rng.normal(size=(4096, 2)) for _ in range(n_draws)]
+    coh_256 = enc.transform(pairs_256)[:, 3:7]
+    coh_4096 = enc.transform(pairs_4096)[:, 3:7]
+    mean_256 = coh_256.mean(axis=0)
+    mean_4096 = coh_4096.mean(axis=0)
+    se = np.sqrt(
+        coh_256.var(axis=0, ddof=1) / n_draws
+        + coh_4096.var(axis=0, ddof=1) / n_draws
+    )
+    assert np.all((mean_256 > 0.10) & (mean_256 < 0.22))
+    assert np.all((mean_4096 > 0.10) & (mean_4096 < 0.22))
+    assert np.all(np.abs(mean_256 - mean_4096) < 4.0 * se)
 
 
 def test_cross_channel_is_invariant_to_extreme_channel_scales():

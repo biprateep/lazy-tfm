@@ -681,7 +681,7 @@ def _octave_bins(length: int, n_octaves: int) -> npt.NDArray[np.intp]:
 
 def _welch_nperseg(length: int) -> int:
     """Welch segment length for coherence estimation."""
-    return min(256, max(4, length // 4))
+    return max(4, length // 4)
 
 
 @functools.lru_cache(maxsize=64)
@@ -889,9 +889,12 @@ class CrossChannel(_SeriesEncoder):
     (``xcorr_lag``, positive when channel ``b`` lags channel ``a``), and the
     Welch segment-averaged magnitude-squared coherence averaged within each
     frequency octave of :class:`PowerSpectrum` (``coherence_octave0`` through
-    ``coherence_octave{n_octaves - 1}``). Trailing per-channel ``mean`` and
-    ``scale`` columns follow so callers retain the level and spread removed by
-    normalization.
+    ``coherence_octave{n_octaves - 1}``). Coherence uses 50%-overlapping
+    Hann-windowed segments of length ``max(4, n // 4)``, giving 7 segments for
+    ``n >= 16`` and an independent-noise baseline of about ``0.15`` across
+    populated octaves; empty octaves and series shorter than 6 samples return
+    ``0``. Trailing per-channel ``mean`` and ``scale`` columns follow so
+    callers retain the level and spread removed by normalization.
 
     Total output width is ``(n_octaves + 3) * C * (C - 1) // 2 + 2 * C`` for
     ``C`` channels. Single-channel series emit a :class:`~lazy.LazyWarning` on
