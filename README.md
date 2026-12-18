@@ -6,7 +6,8 @@
 </h1>
 
 **LAZY: Lazy but Accurate Z\* for Yinz** gives full conditional distributions
-of a continuous target from pretrained tabular foundation models.
+of a target, a density over numbers or probabilities over classes, from
+pretrained tabular foundation models.
 
 \*Where Z is whatever you want to predict from tabular features, such as a
 redshift, a metallicity, a mass or a yield.
@@ -21,7 +22,8 @@ redshift, a metallicity, a mass or a yield.
 LAZY is scikit-learn for tabular foundation models (TFMs). It puts several
 pretrained TFMs behind one scikit-learn API, with the same parameters and
 defaults for each. Every model returns a full predictive distribution for
-each row, not only a point estimate.
+each row, not only a point estimate, and every model both regresses and
+classifies.
 
 The models are pretrained and never fine-tuned. `fit` stores the labeled rows
 as *context*, and each prediction is one forward pass over them. There is no
@@ -31,7 +33,7 @@ is the sense in which the package is lazy.
 ## Quick start
 
 ```console
-pip install 'lazy-tfm[tabpfn]'
+pip install lazy-tfm
 ```
 
 ```python
@@ -48,15 +50,19 @@ model.fit(X_train, y_train)  # stores the context; nothing trains
 
 pdfs = model.predict_proba(X_test)  # a density for each row, on model.grid
 low, median, high = model.predict_quantiles(X_test, [0.16, 0.5, 0.84]).T
-y_mean = model.predict(X_test, method="mean")
+y_hat = model.predict(X_test)  # each row's median, from its distribution
 model.score(X_test, y_test)  # the negative CDE loss: higher is better
 
 explanation = interp.explain(model, X_test, y_test, X_train, y_train)
 explanation.importance()  # how much each feature improves the prediction
 ```
 
-The first run downloads the model's weights, about 0.33 GB. `predict_proba`
-returns densities on a grid of the target, not class probabilities.
+A plain install includes TabPFN and PyTorch. The first run downloads the
+model's weights, about 0.33 GB. On a numeric target, `predict_proba` returns
+densities on a grid of the target. A target of strings, a pandas categorical
+or `task="classification"` (or `lazy.LazyClassifier`) gives class
+probabilities instead; numbers stored as text stay a regression, with a
+warning.
 
 ## What is in the package
 
@@ -66,13 +72,17 @@ returns densities on a grid of the target, not class probabilities.
   (`predict_distribution`). `predict_quantiles`, `predict_interval`,
   `predict_cdf` and `predict_pit` come from it, and `predict_proba` gives its
   density on a grid.
+- **Classification.** All six backends classify, through each model's
+  upstream classifier. `predict_proba` gives class probabilities and
+  `predict_set` credible sets. `lazy.calibration` recalibrates them, adapts
+  them to a shifted label prior, and gives split-conformal sets.
 - **scikit-learn.** Models work in a `Pipeline`, with `clone`,
   `cross_val_score` and the search objects. `LazyPipeline` keeps the density
   methods of the model at its end.
 - **Ensembles.** `LazyEnsembleModel` fits several models on one context and
   pools their distributions.
-- **Encoders.** `lazy.Tabularizer` turns columns of images, texts or time
-  series into table columns, through frozen pretrained networks or classical
+- **Encoders.** `lazy.Tabularizer` turns columns of images, spectra, texts or
+  time series into table columns, through frozen pretrained networks or classical
   encoders that need no download. `lazy.encoders.Network` makes an encoder of
   any torch module.
 - **Reducers.** The `Tabularizer` reduces the embeddings and the other
@@ -86,16 +96,16 @@ returns densities on a grid of the target, not class probabilities.
   predicted distribution to the features, by Shapley values, leave one
   covariate out, permutation, gradients or integrated gradients.
   `lazy.interp.explain_context` attributes it to the context rows.
-- **Datasets.** `lazy.datasets.load_dataset` loads regression benchmarks:
-  OpenML datasets, the regression tasks of TabArena and OpenML-CTR23 with
-  their splits, MulTaBench, the DC1 photometric-redshift catalog, PLAsTiCC,
+- **Datasets.** `lazy.datasets.load_dataset` loads regression and
+  classification benchmarks: OpenML datasets, the tasks of TabArena and the
+  regression tasks of OpenML-CTR23 with their splits, MulTaBench, the DC1 photometric-redshift catalog, PLAsTiCC,
   and generated data.
 
 ### Models
 
 | Model | `LazyModel(...)` | Versions (default first) | Native output | Extra |
 | ----- | ---------------- | ------------------------ | ------------- | ----- |
-| TabPFN | `"tabpfn"` | v3.5, v3.5-fast, v3, v2.6, v2.5, v2 | bucket masses | `tabpfn` |
+| TabPFN | `"tabpfn"` | v3.5, v3.5-fast, v3, v2.6, v2.5, v2 | bucket masses | none (installed with LAZY) |
 | TabICLv2 | `"tabicl"` | v2 | quantiles | `tabicl` |
 | TabFM | `"tabfm"` | v1.0, v1.1 | a histogram, from a hierarchy of classifiers | `tabfm` |
 | LimiX-2 | `"limix"` | v2 | bucket masses | `limix` |
@@ -110,15 +120,21 @@ checkpoints from the command line.
 
 ## Installation
 
-LAZY needs Python 3.12 or newer. The core package has no deep-learning
-dependencies. Each backend, and the pretrained encoders, is an optional extra:
+LAZY needs Python 3.12 or newer. A plain install includes the default
+backend, TabPFN, and PyTorch with it. The other backends, the pretrained
+encoders and matplotlib are optional extras:
 
 ```console
-pip install lazy-tfm                # the grid, metrics, plots and datasets
-pip install 'lazy-tfm[tabicl]'      # one backend
-pip install 'lazy-tfm[encoders]'    # the pretrained encoders of images, text and time series
+pip install lazy-tfm                # the grid, metrics, datasets and TabPFN
+pip install 'lazy-tfm[plotting]'    # matplotlib, for the figures
+pip install 'lazy-tfm[tabicl]'      # one more backend
+pip install 'lazy-tfm[encoders]'    # the pretrained encoders of images, spectra, text and time series
 pip install 'lazy-tfm[all]'         # every backend and extra, but tirex
 ```
+
+`lazy-tfm[tabpfn]` still installs, as an empty alias. On Linux, PyTorch's
+default wheel carries CUDA's libraries, several GB; the installation page
+gives the recipe for the CPU-only wheel.
 
 PyPI cannot install everything that TabFM and LimiX-2 need, so
 `lazy setup` completes them after their extras. The [installation page](https://lazy-tfm.readthedocs.io/en/latest/installation.html)

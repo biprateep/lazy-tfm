@@ -1,8 +1,8 @@
 # LAZY and related tools
 
-LAZY does one task: it predicts the distribution of a continuous target with
-pretrained tabular foundation models used in context, with no change to their
-weights. Other tools cover other tasks, or the same models in other ways. This
+LAZY predicts the distribution of a target, a density over numbers or
+probabilities over classes, with pretrained tabular foundation models used
+in context, with no change to their weights. Other tools cover other tasks, or the same models in other ways. This
 page states what LAZY adds to each model's own package, and when another tool
 suits a task better. Each statement about another tool links to its source,
 as read in November 2026: the tool's own documentation, or, for what a model's

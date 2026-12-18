@@ -13,17 +13,17 @@ which is similar to and compatible with scikit-learn's. **LAZY** also provides a
 
 ### Installation
 
-**LAZY** is on PyPI as `lazy-tfm` and is imported as `lazy`. The demo below
-uses TabPFN, so install that model:
+**LAZY** is on PyPI as `lazy-tfm` and is imported as `lazy`. A plain install
+includes TabPFN, which the demo below uses, and PyTorch:
 
 ```console
-pip install 'lazy-tfm[tabpfn]'
+pip install lazy-tfm
 ```
 
-With [uv](https://docs.astral.sh/uv/), use `uv add 'lazy-tfm[tabpfn]'` in a
-project or `uv pip install 'lazy-tfm[tabpfn]'` in an environment. For the other
-models, and for `[all]`, which installs every supported model, see the
-{doc}`installation` page.
+With [uv](https://docs.astral.sh/uv/), use `uv add lazy-tfm` in a project or
+`uv pip install lazy-tfm` in an environment. For the other models, for
+`[all]`, which installs every supported model, and for a CPU-only PyTorch,
+see the {doc}`installation` page.
 
 ### Usage
 

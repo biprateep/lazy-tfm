@@ -57,7 +57,7 @@ only from a target whose type says so:
 | Strings or bytes, a pandas categorical (of numbers too), or an `object` array of anything but numbers | Classes, sorted (a categorical keeps its own order) |
 | Strings or bytes that all parse as finite numbers, such as `"1.5"` | Those numbers, with a warning that suggests `task="classification"` |
 | An ordered pandas categorical | Ordered classes (ordinal), in the categories' order |
-| Booleans | Two classes, with a `FutureWarning`, on a model that classifies; until a model does, the regression on 0 and 1 of LAZY 0.7, with a `FutureWarning` that it will change |
+| Booleans | Two classes, with a `FutureWarning` that LAZY 0.7 read them as the regression on 0 and 1; a backend of your own that does not classify keeps that regression, with a `FutureWarning` that it will change |
 | Integers | Numbers. With at most 20 distinct values in at least 20 times as many rows, a warning suggests `task="classification"` |
 | Floats | Numbers |
 
