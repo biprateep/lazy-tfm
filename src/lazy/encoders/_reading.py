@@ -60,7 +60,6 @@ class Reading(tabularizer.Tabularizer):
         self,
         columns: Mapping[Hashable, Any] | None,
         *,
-        overrides: Mapping[Hashable, Any] | None = None,
         n_columns: int | None,
         table: str | tabularizer.Source,
         statistics: Any,
@@ -74,7 +73,6 @@ class Reading(tabularizer.Tabularizer):
     ) -> None:
         super().__init__(
             columns,
-            overrides=overrides,
             n_columns=n_columns,
             table=table,
             statistics=statistics,
@@ -378,7 +376,11 @@ def reading(
     params = sklearn_base.clone(tab).get_params(deep=False)
     if resolved is not None:
         params["columns"] = dict(resolved)
-        params["overrides"] = None
+        if (
+            isinstance(params["remainder"], str)
+            and params["remainder"] == "infer"
+        ):
+            params["remainder"] = "passthrough"
     params["embedded"] = {
         column: tuple(names) for column, names in embedded.items()
     }

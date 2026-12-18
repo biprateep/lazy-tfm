@@ -481,7 +481,7 @@ def _infer_array_column(
             except ValueError:
                 raise ValueError(
                     f"column {column!r} holds ragged array items; declare"
-                    f" overrides={{{column!r}: ...}} explicitly"
+                    f" columns={{{column!r}: ...}} explicitly"
                 ) from None
     ndims: set[int] = set()
     shapes: list[tuple[int, ...]] = []
@@ -492,7 +492,7 @@ def _infer_array_column(
         ):
             raise ValueError(
                 f"column {column!r} holds non-numeric array items (dtype"
-                f" {arr.dtype!r}); declare overrides={{{column!r}: ...}}"
+                f" {arr.dtype!r}); declare columns={{{column!r}: ...}}"
                 " explicitly"
             )
         ndims.add(arr.ndim)
@@ -500,7 +500,7 @@ def _infer_array_column(
     if len(ndims) != 1:
         raise ValueError(
             f"column {column!r} mixes arrays of different ranks"
-            f" {sorted(ndims)}; declare overrides={{{column!r}: ...}}"
+            f" {sorted(ndims)}; declare columns={{{column!r}: ...}}"
             " explicitly"
         )
     (ndim,) = ndims
@@ -523,22 +523,20 @@ def _infer_array_column(
                 "image",
                 enc,
                 f"column {column!r}: inferred 'image' ({enc}) from 3-D"
-                " (H, W, C) arrays; pass columns= or overrides= to override",
+                " (H, W, C) arrays; pass columns= to override",
                 "inferred",
             )
         raise ValueError(
             f"column {column!r} has ambiguous 3-D array shapes"
             f" (sample {bad_shape!r}); pass"
-            f" columns={{{column!r}: 'image'}} or"
-            f" overrides={{{column!r}: 'image'}} explicitly (expected"
+            f" columns={{{column!r}: 'image'}} explicitly (expected"
             " channels-last (H, W, C) with H>=5, W>=5, C in (1, 3, 4))"
         )
     if ndim == 2:
         raise ValueError(
             f"column {column!r} has ambiguous 2-D array items (sample"
             f" {shapes[0]!r}); specify columns={{{column!r}: 'image' | 'time'"
-            f" | 'spectrum'}} or overrides={{{column!r}: 'image' | 'time'"
-            " | 'spectrum'}"
+            " | 'spectrum'} explicitly"
         )
     if ndim == 1:
         lengths = sorted({shape[0] for shape in shapes})
@@ -549,12 +547,11 @@ def _infer_array_column(
         )
         raise ValueError(
             f"column {column!r} holds 1-D numeric arrays ({detail}); specify"
-            f" columns={{{column!r}: 'time' | 'spectrum'}} or"
-            f" overrides={{{column!r}: 'time' | 'spectrum'}} explicitly"
+            f" columns={{{column!r}: 'time' | 'spectrum'}} explicitly"
         )
     raise ValueError(
         f"column {column!r} holds {ndim}-D array items (sample"
-        f" {shapes[0]!r}); declare overrides={{{column!r}: ...}} explicitly"
+        f" {shapes[0]!r}); declare columns={{{column!r}: ...}} explicitly"
     )
 
 
@@ -568,8 +565,7 @@ def _infer_string_column(
             None,
             f"column {column!r}: string values look like file paths or URLs;"
             " leaving as 'categorical' without opening them (pass"
-            f" columns={{{column!r}: 'image'}} or"
-            f" overrides={{{column!r}: 'image'}} explicitly)",
+            f" columns={{{column!r}: 'image'}} explicitly)",
             "path",
         )
     if all(_is_numeric_string(text) for text in strings):
@@ -597,7 +593,7 @@ def _infer_string_column(
             "text",
             enc,
             f"column {column!r}: inferred 'text' ({enc}) from prose strings;"
-            f" pass overrides={{{column!r}: 'categorical'}} to override",
+            f" pass columns={{{column!r}: 'categorical'}} to override",
             "inferred",
         )
     if (
@@ -633,8 +629,7 @@ def _infer_object_column(
             None,
             f"column {column!r}: values include path objects; leaving as"
             " 'categorical' without opening them (pass"
-            f" columns={{{column!r}: 'image'}} or"
-            f" overrides={{{column!r}: 'image'}} explicitly)",
+            f" columns={{{column!r}: 'image'}} explicitly)",
             "path",
         )
     pil_flags = [_is_pil_image(value) for value in present]
@@ -642,14 +637,14 @@ def _infer_object_column(
         if not all(pil_flags):
             raise ValueError(
                 f"column {column!r} mixes PIL images with non-image values;"
-                f" declare overrides={{{column!r}: ...}} explicitly"
+                f" declare columns={{{column!r}: ...}} explicitly"
             )
         enc = registry.DEFAULT_ENCODERS["image"]
         return (
             "image",
             enc,
             f"column {column!r}: inferred 'image' ({enc}) from PIL images;"
-            " pass columns= or overrides= to override",
+            " pass columns= to override",
             "inferred",
         )
     array_flags = [_is_array_item(value) for value in present]
@@ -657,7 +652,7 @@ def _infer_object_column(
         if not all(array_flags):
             raise ValueError(
                 f"column {column!r} mixes array items with non-array values;"
-                f" declare overrides={{{column!r}: ...}} explicitly"
+                f" declare columns={{{column!r}: ...}} explicitly"
             )
         return _infer_array_column(column, present)
     if all(isinstance(value, (str, np.str_)) for value in present):
@@ -677,7 +672,7 @@ def _index_explicit_mapping(
     *,
     source_name: str,
 ) -> dict[tuple[bool, Hashable], tuple[Hashable, Any]]:
-    """Validates and indexes an explicit ``columns`` or ``overrides`` map."""
+    """Validates and indexes an explicit ``columns`` mapping."""
     if not isinstance(mapping, Mapping):
         raise TypeError(
             f"{source_name} must map a column to a role, modality, encoder"
@@ -701,20 +696,33 @@ def _infer_with_kinds(
     X: Any,  # noqa: GS030 - scikit-learn's X.
     *,
     columns: Mapping[Hashable, Any] | None = None,
-    overrides: Mapping[Hashable, Any] | None = None,
-    remainder: Any = "passthrough",
+    remainder: Any = "infer",
 ) -> tuple[Schema, tuple[tuple[str | None, str], ...]]:
     """Resolves a table's schema together with structured notice kinds."""
-    if columns is not None and overrides is not None:
+    plain = isinstance(remainder, str) and remainder in (
+        "passthrough",
+        "drop",
+        "infer",
+    )
+    if not plain and not hasattr(remainder, "fit_transform"):
         raise ValueError(
-            "pass either columns= or overrides= (with columns=None), not both"
+            "remainder must be 'passthrough', 'drop', 'infer' or a"
+            f" transformer: {remainder=}"
         )
     frame = as_frame(X)
     drops = isinstance(remainder, str) and remainder == "drop"
-    if columns is not None:
-        explicit = _index_explicit_mapping(
-            frame, columns, source_name="columns"
+    if drops and columns is None:
+        raise ValueError(
+            "cannot drop every column when columns=None and remainder='drop';"
+            " pass explicit columns= or set remainder='passthrough' or 'infer'"
         )
+    explicit = (
+        _index_explicit_mapping(frame, columns, source_name="columns")
+        if columns is not None
+        else {}
+    )
+    infer_rest = isinstance(remainder, str) and remainder == "infer"
+    if not infer_rest:
         records: list[ColumnSchema] = []
         for position, name in enumerate(frame.columns):
             key = column_key(name)
@@ -751,16 +759,6 @@ def _infer_with_kinds(
                 )
         return Schema(columns=tuple(records)), ()
 
-    if drops:
-        raise ValueError(
-            "cannot infer columns when remainder='drop' and columns=None;"
-            " pass explicit columns= or set remainder='passthrough'"
-        )
-    explicit = (
-        _index_explicit_mapping(frame, overrides, source_name="overrides")
-        if overrides is not None
-        else {}
-    )
     records = []
     notices: list[tuple[str | None, str]] = []
     for position, name in enumerate(frame.columns):
@@ -769,7 +767,7 @@ def _infer_with_kinds(
         if key in explicit:
             declared_name, spec = explicit[key]
             _, role, enc_label = _resolve_column_spec(
-                declared_name, spec, series, role_source="overrides"
+                declared_name, spec, series, role_source="columns"
             )
             records.append(
                 ColumnSchema(
@@ -822,54 +820,56 @@ def _infer_with_kinds(
 
 def infer_schema(
     X: Any,  # noqa: GS030 - scikit-learn's X.
-    *,
     columns: Mapping[Hashable, Any] | None = None,
-    overrides: Mapping[Hashable, Any] | None = None,
-    remainder: Any = "passthrough",
+    remainder: Any = "infer",
 ) -> Schema:
     """Previews the resolved :class:`Schema` of a table without loading weights.
 
-    Matches :class:`~lazy.encoders.Tabularizer`:
+    Mirrors :class:`~lazy.encoders.Tabularizer`:
 
-    * Passing ``columns=`` treats undeclared columns as tabular columns with
-      no item inference and no inference warnings (preserving explicit-dict
-      behavior).
-    * Passing ``columns=None`` (with optional ``overrides=``) applies
-      ``overrides=`` first and infers every remaining column without
-      importing optional heavy libraries, downloading weights, or opening file
-      paths or URLs.
+    * ``infer_schema(X)`` (``columns=None, remainder="infer"``) infers every
+      column without importing optional heavy libraries, downloading weights,
+      or opening file paths or URLs.
+    * ``infer_schema(X, columns={"cutout": "image"})`` applies ``columns``
+      first and infers every undeclared column.
+    * ``infer_schema(X, columns={"cutout": "image"}, remainder="passthrough")``
+      keeps undeclared columns as tabular columns with no item inference and
+      no inference warnings (or drops or transforms them when ``remainder`` is
+      ``"drop"`` or a transformer).
 
     Args:
         X: A pandas DataFrame or array-like table (an unnamed array's columns
             are labeled by integer position).
         columns: Optional explicit mapping from input column label to a scalar
             role, modality, encoder name, encoder instance, ``Source``, or
-            augmentation list ending in an encoder. Mutually exclusive with
-            ``overrides=``. Undeclared columns are kept as tabular columns
-            (or marked dropped when ``remainder="drop"``).
-        overrides: Optional partial override mapping used when
-            ``columns=None``; remaining columns are inferred.
-        remainder: ``"passthrough"`` (default), ``"drop"``, or a transformer
-            matching :class:`~lazy.encoders.Tabularizer`.
+            augmentation list ending in an encoder. ``None`` declares no
+            columns explicitly (equivalent to an empty mapping, so ``remainder``
+            governs every column).
+        remainder: ``"infer"`` (default), ``"passthrough"``, ``"drop"``, or a
+            transformer matching :class:`~lazy.encoders.Tabularizer`.
+            ``"infer"`` infers undeclared columns instead of passing them
+            through unchanged; ``columns=None`` with
+            ``remainder="passthrough"`` treats every column as a table column,
+            and ``columns=None`` with ``remainder="drop"`` raises
+            ``ValueError``.
 
     Returns:
         Frozen :class:`Schema` with one :class:`ColumnSchema` per input
         column and any inference warnings in ``schema.warnings``.
 
     Raises:
-        TypeError: If ``columns`` or ``overrides`` is not a mapping or holds
-            an invalid spec.
+        TypeError: If ``columns`` is not a mapping or holds an invalid spec.
         UnknownNameError: If a string spec names no role, modality, or
             encoder.
-        ValueError: If both ``columns`` and ``overrides`` are passed, a
-            column is missing or duplicated in ``X``, ``remainder="drop"`` is
-            combined with ``columns=None`` or a scalar override, an override
-            conflicts with its column's dtype, or an inferred column holds
-            ambiguous axes or mixed item types.
+        ValueError: If ``columns`` is an empty mapping, a column is missing or
+            duplicated in ``X``, ``remainder`` is invalid,
+            ``remainder="drop"`` is combined with ``columns=None`` or a scalar
+            role, a declared role conflicts with its column's dtype, or an
+            inferred column holds ambiguous axes or mixed item types.
     """
-    schema, _ = _infer_with_kinds(
-        X, columns=columns, overrides=overrides, remainder=remainder
-    )
+    if columns is not None and isinstance(columns, Mapping) and not columns:
+        raise ValueError("columns must name at least one column")
+    schema, _ = _infer_with_kinds(X, columns=columns, remainder=remainder)
     return schema
 
 

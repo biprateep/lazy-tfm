@@ -96,6 +96,12 @@ change the API.
   and compacts linear horizontal bar ticks on `plot_row` and `plot_buildup`
   sidebars via `MaxNLocator(nbins=2, min_n_ticks=2)` and scientific offsets.
 - `Network.fit` preserves the fitted encoder when a refit fails.
+- `Tabularizer.remainder` now defaults to `"infer"` (and `Tabularizer.columns`
+  defaults to `None`), so `Tabularizer(columns={...})` without `remainder=`
+  infers undeclared columns (prose strings can become `"text"`, and path
+  objects or ambiguous arrays can warn or raise). Pass
+  `remainder="passthrough"` to keep the previous behavior
+  ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
 
 ### Added
 
@@ -103,14 +109,9 @@ change the API.
   `Schema.warnings` to preview resolved column roles, encoders, and inference
   warnings without loading weights or opening file paths or URLs
   ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
-- Defaulted `Tabularizer.columns` to `None` to infer item and scalar roles
-  automatically, and added keyword-only `overrides=` for overriding individual
-  columns alongside inference (explicit `columns=` dicts keep undeclared
-  columns as tabular columns unchanged;
-  [#737](https://github.com/biprateep/lazy-tfm/issues/737)).
 - Added explicit scalar role tokens (`"numeric"`, `"boolean"`, `"categorical"`,
-  `"ordered_categorical"`) in `columns=` and `overrides=`, validating column
-  dtypes without silent coercion
+  `"ordered_categorical"`) in `columns=`, validating column dtypes without
+  silent coercion
   ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
 - `Tabularizer.transform` now aligns reordered named DataFrame queries to the
   fitted column order instead of raising

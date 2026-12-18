@@ -743,7 +743,9 @@ def test_explicit_columns_dict_skips_inference_and_warnings(tmp_path):
             ],
         }
     )
-    preview = lazy.infer_schema(frame, columns={"lc": "time_statistics"})
+    preview = lazy.infer_schema(
+        frame, columns={"lc": "time_statistics"}, remainder="passthrough"
+    )
     assert preview.warnings == ()
     for col in ("labels", "typed_labels", "paths", "prose"):
         assert preview[col].role == "categorical"
@@ -761,7 +763,10 @@ def test_explicit_columns_dict_skips_inference_and_warnings(tmp_path):
     )
 
     tab = lazy.Tabularizer(
-        {"lc": "time_statistics"}, n_columns=None, statistics=False
+        {"lc": "time_statistics"},
+        remainder="passthrough",
+        n_columns=None,
+        statistics=False,
     )
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -797,7 +802,7 @@ def test_prose_cardinality_gate_keeps_repeated_labels_categorical():
     assert schema["unique_prose"].encoder == "text_pretrained"
 
 
-def test_tabularizer_overrides_with_columns_none_and_scalar_override(
+def test_tabularizer_columns_with_remainder_infer_and_scalar_override(
     monkeypatch,
 ):
     monkeypatch.setattr(enc_registry, "ENCODERS", dict(enc_registry.ENCODERS))
@@ -806,6 +811,8 @@ def test_tabularizer_overrides_with_columns_none_and_scalar_override(
     )
     enc_registry.ENCODERS["stub_img"] = _StubImageEncoder
     enc_registry.DEFAULT_ENCODERS["image"] = "stub_img"
+    enc_registry.ENCODERS["stub_txt"] = _SimpleTextEncoder
+    enc_registry.DEFAULT_ENCODERS["text"] = "stub_txt"
 
     rng = np.random.default_rng(3)
     frame = pd.DataFrame(
@@ -819,11 +826,14 @@ def test_tabularizer_overrides_with_columns_none_and_scalar_override(
             "notes": [f"short note {i % 4}" for i in range(N_ROWS)],
         }
     )
+    declared = {
+        "prose_as_cat": "categorical",
+        "notes": _SimpleTextEncoder(),
+    }
+    preview = lazy.infer_schema(frame, columns=declared, remainder="infer")
     tab = lazy.Tabularizer(
-        overrides={
-            "prose_as_cat": "categorical",
-            "notes": _SimpleTextEncoder(),
-        },
+        columns=declared,
+        remainder="infer",
         n_columns=None,
         statistics=False,
     )
@@ -831,6 +841,9 @@ def test_tabularizer_overrides_with_columns_none_and_scalar_override(
         out = tab.fit_transform(frame)
 
     schema = tab.schema_
+    assert tab.remainder_ == "passthrough"
+    assert [c.role for c in schema] == [c.role for c in preview]
+    assert [c.declared for c in schema] == [c.declared for c in preview]
     assert schema["notes"].declared is True
     assert schema["notes"].role == "text"
     assert schema["prose_as_cat"].declared is True
@@ -854,21 +867,192 @@ def test_tabularizer_overrides_with_columns_none_and_scalar_override(
     restored = pickle.loads(pickle.dumps(tab))
     pd.testing.assert_frame_equal(restored.transform(reversed_frame), out)
 
-    # Reading helpers preserve resolved item columns for interp.
+    # Reading helpers preserve resolved item columns and normalize remainder.
     assert set(_reading.new_encoders(tab)) == {"notes", "cutout"}
     subset_reader = _reading.reading(tab, {"notes": ("notes__0", "notes__1")})
     assert set(subset_reader.columns) == {"notes", "cutout"}
-    assert subset_reader.overrides is None
+    assert subset_reader.remainder == "passthrough"
 
-    # columns= and overrides= are mutually exclusive.
-    with pytest.raises(ValueError, match="not both"):
-        lazy.infer_schema(
-            frame, columns={"notes": "text"}, overrides={"mag": "numeric"}
-        )
-    with pytest.raises(ValueError, match="not both"):
-        lazy.Tabularizer(
-            columns={"notes": "text"}, overrides={"mag": "numeric"}
-        ).fit(frame)
+    # Removed overrides= keyword is rejected.
+    with pytest.raises(TypeError, match="overrides"):
+        lazy.infer_schema(frame, overrides={"mag": "numeric"})
+    with pytest.raises(TypeError, match="overrides"):
+        lazy.Tabularizer(overrides={"mag": "numeric"})
+
+
+def test_tabularizer_and_infer_schema_mirror_remainder_modes(monkeypatch):
+    from sklearn import preprocessing  # noqa: PLC0415
+
+    monkeypatch.setattr(enc_registry, "ENCODERS", dict(enc_registry.ENCODERS))
+    monkeypatch.setattr(
+        enc_registry, "DEFAULT_ENCODERS", dict(enc_registry.DEFAULT_ENCODERS)
+    )
+    enc_registry.ENCODERS["stub_img"] = _StubImageEncoder
+    enc_registry.DEFAULT_ENCODERS["image"] = "stub_img"
+    enc_registry.ENCODERS["stub_txt"] = _SimpleTextEncoder
+    enc_registry.DEFAULT_ENCODERS["text"] = "stub_txt"
+
+    rng = np.random.default_rng(9)
+    frame = pd.DataFrame(
+        {
+            "cutout": [rng.uniform(size=(8, 8, 3)) for _ in range(N_ROWS)],
+            "prose": [
+                f"distinct long sentence describing row {i} carefully"
+                for i in range(N_ROWS)
+            ],
+            "mag": rng.normal(size=N_ROWS),
+        }
+    )
+
+    # Default remainder="infer" infers every column when columns=None and
+    # infers undeclared columns when columns= is a dict.
+    p_default = lazy.infer_schema(frame)
+    p_infer = lazy.infer_schema(frame, remainder="infer")
+    assert p_default == p_infer
+    assert p_infer["cutout"].role == "image"
+    assert p_infer["prose"].role == "text"
+    tab_default = lazy.Tabularizer(n_columns=None, statistics=False)
+    tab_infer = lazy.Tabularizer(
+        columns=None, remainder="infer", n_columns=None, statistics=False
+    )
+    with pytest.warns(lazy.LazyWarning, match="inferred item columns"):
+        tab_default.fit(frame)
+    with pytest.warns(lazy.LazyWarning, match="inferred item columns"):
+        tab_infer.fit(frame)
+    assert tab_default.schema_ == tab_infer.schema_
+    assert tab_infer.remainder_ == "passthrough"
+
+    # Dict without remainder= now infers undeclared columns.
+    p_partial = lazy.infer_schema(frame, columns={"cutout": "image"})
+    assert p_partial["cutout"].declared is True
+    assert p_partial["prose"].declared is False
+    assert p_partial["prose"].role == "text"
+    assert p_partial.warnings
+    tab_partial = lazy.Tabularizer(
+        columns={"cutout": "image"}, n_columns=None, statistics=False
+    )
+    with pytest.warns(lazy.LazyWarning, match="inferred item columns"):
+        tab_partial.fit(frame)
+    assert tab_partial.schema_["prose"].role == "text"
+    assert tab_partial.schema_["prose"].declared is False
+    assert tab_partial.remainder_ == "passthrough"
+
+    # Explicit remainder="passthrough" or "drop" disables inference.
+    p_pass = lazy.infer_schema(
+        frame, columns={"cutout": "image"}, remainder="passthrough"
+    )
+    assert p_pass["prose"].role == "categorical"
+    assert p_pass["prose"].encoder is None
+    assert p_pass.warnings == ()
+    tab_pass = lazy.Tabularizer(
+        columns={"cutout": "image"},
+        remainder="passthrough",
+        n_columns=None,
+        statistics=False,
+    ).fit(frame)
+    assert tab_pass.schema_["prose"].role == "categorical"
+    assert tab_pass.schema_.warnings == ()
+
+    # columns=None with remainder="passthrough" keeps every column as table.
+    p_all_table = lazy.infer_schema(frame, remainder="passthrough")
+    assert p_all_table["cutout"].role == "categorical"
+    assert p_all_table["prose"].role == "categorical"
+    assert p_all_table.warnings == ()
+    tab_all_table = lazy.Tabularizer(
+        columns=None,
+        remainder="passthrough",
+        n_columns=None,
+        statistics=False,
+    ).fit(frame)
+    assert tab_all_table.schema_.item_columns == ()
+    assert tab_all_table.schema_.warnings == ()
+
+    p_drop = lazy.infer_schema(
+        frame, columns={"cutout": "image"}, remainder="drop"
+    )
+    assert p_drop["prose"].dropped is True
+    assert p_drop["mag"].dropped is True
+    assert p_drop.warnings == ()
+
+    # columns=None with a transformer treats every column as table input.
+    num_only = frame[["mag"]]
+    tab_scaled = lazy.Tabularizer(
+        remainder=preprocessing.StandardScaler(),
+        n_columns=None,
+        statistics=False,
+    )
+    p_scaled = lazy.infer_schema(
+        num_only,
+        remainder=preprocessing.StandardScaler(),
+    )
+    assert p_scaled["mag"].role == "numeric"
+    assert p_scaled.warnings == ()
+    tab_scaled.fit(num_only)
+    assert tab_scaled.schema_["mag"].output_columns == ("remainder__mag",)
+
+    # Invalid remainder, columns=None with drop, and empty dict fail cleanly.
+    with pytest.raises(ValueError, match="cannot drop every column"):
+        lazy.infer_schema(frame, remainder="drop")
+    with pytest.raises(ValueError, match="cannot drop every column"):
+        lazy.Tabularizer(remainder="drop").fit(frame)
+    with pytest.raises(ValueError, match="remainder"):
+        lazy.infer_schema(frame, remainder="keep")
+    with pytest.raises(ValueError, match="remainder"):
+        lazy.Tabularizer(remainder="keep").fit(frame)
+    with pytest.raises(ValueError, match="at least one column"):
+        lazy.infer_schema(frame, columns={})
+    with pytest.raises(ValueError, match="at least one column"):
+        lazy.Tabularizer(columns={}).fit(frame)
+
+
+def test_tabularizer_remainder_infer_works_with_interp_loco_and_stages(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        enc_registry, "DEFAULT_ENCODERS", dict(enc_registry.DEFAULT_ENCODERS)
+    )
+    enc_registry.DEFAULT_ENCODERS["image"] = "image_statistics"
+
+    rng = np.random.default_rng(14)
+    n_total = 32
+    images = [
+        rng.uniform(size=(6, 6, 3)).astype(np.float32) for _ in range(n_total)
+    ]
+    y = np.array([float(np.mean(img)) for img in images])
+    frame = pd.DataFrame({"cutout": images, "mag": rng.normal(size=n_total)})
+    X_ctx, y_ctx = frame.iloc[:24], y[:24]
+    X_q, y_q = frame.iloc[24:], y[24:]
+    grid = lazy.Grid.linear(y.min(), y.max(), 21)
+
+    pipe = lazy.LazyPipeline(
+        [
+            (
+                "tab",
+                lazy.Tabularizer(
+                    columns={"mag": "numeric"},
+                    remainder="infer",
+                    n_columns=None,
+                    statistics=False,
+                ),
+            ),
+            ("model", standins.HistogramStandIn()),
+        ]
+    ).fit(X_ctx, y_ctx)
+    assert "tab['cutout']" in interp.stages(pipe)
+    assert "tab['mag']" not in interp.stages(pipe)
+    loco = interp.explain(
+        pipe,
+        X_q,
+        y_q,
+        X_ctx,
+        y_ctx,
+        method="loco",
+        at="tab['cutout']",
+        exact=True,
+        y_grid=grid,
+    )
+    assert set(loco.feature_names) == {"cutout", "mag"}
+    assert np.isfinite(loco.values).all()
 
 
 def test_interp_supports_inferred_item_columns_and_scalar_overrides(
@@ -897,7 +1081,10 @@ def test_interp_supports_inferred_item_columns_and_scalar_overrides(
     assert interp.stages(pipe_empty) == ("input", "tab")
 
     override_tab = lazy.Tabularizer(
-        overrides={"mag": "numeric"}, n_columns=None, statistics=False
+        columns={"mag": "numeric"},
+        remainder="infer",
+        n_columns=None,
+        statistics=False,
     )
     pipe_override = lazy.LazyPipeline(
         [("tab", override_tab), ("model", standins.HistogramStandIn())]
@@ -970,7 +1157,7 @@ def test_tabularizer_columns_none_infers_pure_scalar_table_and_aligns():
 
 def test_tabularizer_rejects_inference_and_scalar_overrides_with_drop():
     frame = pd.DataFrame({"mag": [1.0, 2.0, 3.0], "notes": ["a", "b", "c"]})
-    with pytest.raises(ValueError, match="cannot infer columns"):
+    with pytest.raises(ValueError, match="cannot drop every column"):
         lazy.Tabularizer(remainder="drop").fit(frame)
     with pytest.raises(ValueError, match="cannot be combined"):
         lazy.Tabularizer({"mag": "numeric"}, remainder="drop").fit(frame)
@@ -984,10 +1171,14 @@ def test_tabularizer_rejects_inference_and_scalar_overrides_with_drop():
             columns={"c": "ordered_categorical"},
         )
     with pytest.raises(ValueError, match="declares 'categorical'"):
-        lazy.infer_schema(frame, overrides={"mag": "categorical"})
+        lazy.infer_schema(
+            frame, columns={"mag": "categorical"}, remainder="infer"
+        )
     with pytest.raises(ValueError, match="declares 'categorical'"):
         lazy.infer_schema(
-            pd.DataFrame({"b": [True, False]}), overrides={"b": "categorical"}
+            pd.DataFrame({"b": [True, False]}),
+            columns={"b": "categorical"},
+            remainder="infer",
         )
     with pytest.raises(ValueError, match="declares 'categorical'"):
         lazy.infer_schema(
@@ -998,7 +1189,8 @@ def test_tabularizer_rejects_inference_and_scalar_overrides_with_drop():
                     )
                 }
             ),
-            overrides={"o": "categorical"},
+            columns={"o": "categorical"},
+            remainder="infer",
         )
     with pytest.raises(ValueError, match="non-scalar item"):
         lazy.infer_schema(
@@ -1040,7 +1232,7 @@ def test_infer_schema_checks_every_cell_for_mixed_types_and_ndarray_shapes():
     assert any("path objects" in msg for msg in schema.warnings)
 
 
-def test_infer_schema_error_messages_name_overrides_and_single_brace():
+def test_infer_schema_error_messages_name_columns_and_single_brace():
     frame_2d = pd.DataFrame({"grid": [np.zeros((6, 6)), np.ones((6, 6))]})
     with pytest.raises(ValueError, match="ambiguous 2-D array items") as err:
         lazy.infer_schema(frame_2d)
@@ -1048,15 +1240,19 @@ def test_infer_schema_error_messages_name_overrides_and_single_brace():
     assert "'spectrum'}" in str(err.value)
 
     frame = pd.DataFrame({"x": ["a", "b"], "img": [np.zeros((6, 6, 3))] * 2})
-    with pytest.raises(ValueError, match=r"overrides\['x'\]"):
-        lazy.infer_schema(frame, overrides={"x": []})
-    with pytest.raises(TypeError, match=r"overrides\['x'\]"):
-        lazy.infer_schema(frame, overrides={"x": 123})
-    with pytest.raises(TypeError, match=r"overrides\['x'\]"):
-        lazy.infer_schema(frame, overrides={"x": lazy.encoders.Source()})
+    with pytest.raises(ValueError, match=r"columns\['x'\]"):
+        lazy.infer_schema(frame, columns={"x": []}, remainder="infer")
+    with pytest.raises(TypeError, match=r"columns\['x'\]"):
+        lazy.infer_schema(frame, columns={"x": 123}, remainder="infer")
+    with pytest.raises(TypeError, match=r"columns\['x'\]"):
+        lazy.infer_schema(
+            frame, columns={"x": lazy.encoders.Source()}, remainder="infer"
+        )
 
     source_schema = lazy.infer_schema(
-        frame, overrides={"img": lazy.encoders.Source("image_pixels")}
+        frame,
+        columns={"img": lazy.encoders.Source("image_pixels")},
+        remainder="infer",
     )
     assert source_schema["img"].role == "image"
     assert source_schema["img"].encoder == "image_pixels"

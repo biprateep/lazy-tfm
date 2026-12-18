@@ -1273,34 +1273,41 @@ resolve without downloading or loading weights, importing optional heavy
 libraries, or opening paths or URLs:
 
 ```python
-schema = lazy.infer_schema(
-    X_train,
-    overrides={"cutout": "image"},
-    remainder="passthrough",
-)
+schema = lazy.infer_schema(X_train, columns={"cutout": "image"})
 schema.warnings
 ```
 
-On {class}`~lazy.Tabularizer`, `columns` defaults to `None` (inferring every
-undeclared column when `remainder != "drop"`). Passing a `columns=` mapping
-preserves explicit-dict behavior: undeclared columns remain tabular columns
-with no item inference and no inference warnings. To infer most columns while
-overriding a few, leave `columns=None` and pass `overrides=` (mutually
-exclusive with `columns=`). Explicit scalar overrides (`"numeric"`,
+On {class}`~lazy.Tabularizer`, `columns` defaults to `None` and `remainder`
+defaults to `"infer"`, using scikit-learn's `remainder=` vocabulary with no
+special case for `columns=None`:
+
+```python
+Tabularizer()                                                      # infer every column
+Tabularizer(columns={"cutout": "image"})                           # infer the rest
+Tabularizer(columns={"cutout": "image"}, remainder="passthrough")  # keep undeclared columns as table
+```
+
+With `remainder="infer"` (the default), declared entries are honored and
+undeclared columns are inferred (inferred scalar columns pass through as
+`remainder_ = "passthrough"`). With `remainder="passthrough"` or
+`remainder="drop"`, undeclared columns stay tabular or are dropped with no item
+inference and no inference warnings (so `columns=None, remainder="passthrough"`
+keeps every column as a table column, and `columns=None, remainder="drop"`
+raises `ValueError`). Explicit scalar role declarations (`"numeric"`,
 `"boolean"`, `"categorical"`, `"ordered_categorical"`) require matching pandas
 dtypes without silently coercing types (`"categorical"` rejects numeric,
 boolean, and ordered categorical dtypes as well as array, PIL image, and
 `os.PathLike` cells). When `remainder="drop"`, undeclared columns are marked
-dropped without inference, and `columns=None` or scalar role overrides raise
+dropped without inference, and `columns=None` or scalar role declarations raise
 `ValueError`.
 
-Undeclared `object` and string columns under `columns=None` follow conservative
-rules (sampling up to 256 evenly spaced non-missing items on large columns for
-type and shape checks):
+Undeclared `object` and string columns under `remainder="infer"` follow
+conservative rules (sampling up to 256 evenly spaced non-missing items on large
+columns for type and shape checks):
 
 - `os.PathLike` objects and strings that look like file paths or URLs are never
   opened; both stay `"categorical"` and emit a warning suggesting an explicit
-  `columns=` or `overrides=` entry.
+  `columns=` entry.
 - All-numeric strings stay `"categorical"` in the schema with a warning
   (convert to a numeric dtype explicitly if numeric values are intended).
   High-cardinality short strings stay `"categorical"` with a warning.
@@ -1314,7 +1321,7 @@ type and shape checks):
   multi-band 3-D arrays with `C not in (1, 3, 4)`, all 1-D numeric arrays
   whether fixed-length or variable-length, ragged arrays, 0-D or 4-D+ arrays,
   mixed item types, and mixed array ranks) raise `ValueError` naming the
-  explicit `columns=` or `overrides=` entry to supply.
+  explicit `columns=` entry to supply.
 
 When transforming a named {class}`pandas.DataFrame` whose columns match
 `feature_names_in_` as a set (with no duplicates) in a different order,

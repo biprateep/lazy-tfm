@@ -458,13 +458,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             encoder name or an encoder, or a list of augmentations that ends
             with one of those; or a :class:`Source`, which holds that as its
             ``encoder`` beside the column's method, budget, weight and block
-            of statistics. When a mapping is passed, undeclared columns stay
-            tabular columns with no item inference (preserving explicit-dict
-            behavior). ``None`` (the default) infers every column when
-            ``remainder != "drop"``.
-        overrides: Optional partial override mapping used when
-            ``columns=None``; remaining columns are inferred via
-            :func:`~lazy.infer_schema`. Mutually exclusive with ``columns=``.
+            of statistics. Undeclared columns follow ``remainder``
+            (``"infer"``, the default, infers their roles via
+            :func:`~lazy.infer_schema`; ``"passthrough"`` keeps them as tabular
+            columns with no item inference; ``"drop"`` drops them). ``None``
+            (the default) declares no columns explicitly, so ``remainder``
+            governs every column.
         n_columns: The most output columns, a positive integer, of the
             sources that share it and those with a budget of their own; the
             sources with ``columns=None``, such as the table with
@@ -546,11 +545,15 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             the columns' mean variance, so it cuts real directions when a
             few dominate, as :doc:`/guide/encoders` shows.
         remainder: What becomes of the columns not in ``columns`` before
-            they form the table: ``"passthrough"`` keeps them, ``"drop"``
-            drops them, and a transformer transforms them, as in
+            they form the table: ``"infer"`` (the default) infers their roles
+            via :func:`~lazy.infer_schema` (keeping inferred scalar columns as
+            passthrough), ``"passthrough"`` keeps them unchanged with no item
+            inference, ``"drop"`` drops them (raising ``ValueError`` when
+            ``columns=None``), and a transformer transforms them, as in
             :class:`~sklearn.compose.ColumnTransformer`; a transformer
             such as ``OneHotEncoder`` encodes columns that are not
-            numeric.
+            numeric. ``columns=None`` declares no columns explicitly, so
+            ``remainder="passthrough"`` keeps every column as a table column.
         categorical_encoder: The encoder of each column of the table that
             is not numeric, which the reduction reads in its place; a copy
             is fitted per column. ``None`` is
@@ -641,7 +644,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             again. A Tabularizer pickled before this attribute has none,
             and its pipeline's model read every row.
         remainder_: The fitted transformer of the other columns, or
-            ``remainder`` itself for ``"passthrough"`` and ``"drop"``.
+            ``"passthrough"`` (including when ``remainder="infer"``) or
+            ``"drop"``.
         modalities_: The modality of each column of items, such as
             ``"image"``, by the column's name, in the order of ``columns``.
         embedding_names_: The columns of each column's embedding,
@@ -665,19 +669,17 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self,
         columns: Mapping[Hashable, Any] | None = None,
         *,
-        overrides: Mapping[Hashable, Any] | None = None,
         n_columns: int | None = 120,
         table: str | Source = _DEFAULT_TABLE,
         statistics: Any = True,
         weights: str | Sequence[float] | None = "equal",
         reducer: Any = "pca",
         noise_floor: bool = False,
-        remainder: Any = "passthrough",
+        remainder: Any = "infer",
         categorical_encoder: Any = None,
         random_state: int | None = None,
     ) -> None:
         self.columns = columns
-        self.overrides = overrides
         self.n_columns = n_columns
         self.table = table
         self.statistics = statistics
@@ -1042,11 +1044,6 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ValueError: As :meth:`fit` raises it.
         """
         self._reset()
-        if self.columns is not None and self.overrides is not None:
-            raise ValueError(
-                "pass either columns= or overrides= (with columns=None),"
-                " not both"
-            )
         if self.columns is not None:
             if not isinstance(self.columns, Mapping):
                 raise TypeError(
@@ -1055,13 +1052,6 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 )
             if not self.columns:
                 raise ValueError("columns must name at least one column")
-        if self.overrides is not None and not isinstance(
-            self.overrides, Mapping
-        ):
-            raise TypeError(
-                "overrides must map a column to a role, modality, encoder"
-                f" name or encoder; got {type(self.overrides).__name__}"
-            )
         return self._fit_table(X, y)
 
     def _fit_table(self, X: Any, y: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
@@ -1093,7 +1083,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             items, encoded = self._fit_items(frame, given, positions, y)
             rest = frame.drop(columns=frame.columns[positions])
             remainder = self.remainder
-            if not isinstance(remainder, str):
+            if isinstance(remainder, str) and remainder == "infer":
+                remainder = "passthrough"
+            elif not isinstance(remainder, str):
                 # A transformer has nothing to fit when no column is left.
                 remainder = (
                     sklearn_base.clone(self.remainder).fit(rest)
@@ -1207,11 +1199,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         plain = isinstance(self.remainder, str) and self.remainder in (
             "passthrough",
             "drop",
+            "infer",
         )
         if not plain and not hasattr(self.remainder, "fit_transform"):
             raise ValueError(
-                "remainder must be 'passthrough', 'drop' or a transformer:"
-                f" {self.remainder=}"
+                "remainder must be 'passthrough', 'drop', 'infer' or a"
+                f" transformer: {self.remainder=}"
             )
         settings = self._settings()
         if settings is None:
@@ -1525,26 +1518,22 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         resolved = self.__dict__.get("_resolved_columns")
         if resolved is not None:
             return dict(resolved)
-        source = self.columns if self.columns is not None else self.overrides
-        if source is None:
+        if self.columns is None:
             return {}
         return {
             column: spec
-            for column, spec in source.items()
+            for column, spec in self.columns.items()
             if not (isinstance(spec, str) and spec in _schema.SCALAR_ROLES)
         }
 
     def _resolve_schema(self, frame: pd.DataFrame) -> None:
-        """Resolves explicit columns or inferred columns with overrides."""
+        """Resolves explicit columns and optionally infers undeclared ones."""
         preview, notices = _schema._infer_with_kinds(  # noqa: SLF001 - shared schema logic.
             frame,
             columns=self.columns,
-            overrides=self.overrides,
             remainder=self.remainder,
         )
-        explicit_map = (
-            self.columns if self.columns is not None else (self.overrides or {})
-        )
+        explicit_map = self.columns or {}
         resolved: dict[Hashable, Any] = {}
         declared_roles: dict[tuple[bool, Hashable], str] = {}
         declared_keys = frozenset(
@@ -1555,7 +1544,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 declared_roles[_schema.column_key(col)] = spec
             else:
                 resolved[col] = spec
-        if self.columns is None:
+        infer_rest = (
+            isinstance(self.remainder, str) and self.remainder == "infer"
+        )
+        if infer_rest:
             inferred_items: list[str] = []
             for entry in preview:
                 if not entry.declared and entry.encoder is not None:
@@ -1573,8 +1565,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 parts.extend(path_notices)
                 _warnings.warn(
                     "; ".join(parts)
-                    + "; pass columns= or overrides= to declare roles"
-                    " explicitly",
+                    + "; pass columns= or remainder='passthrough' to declare"
+                    " roles explicitly",
                     _warnings.LazyWarning,
                 )
         self._resolved_columns: dict[Hashable, Any] = resolved
