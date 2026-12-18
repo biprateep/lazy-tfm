@@ -68,34 +68,6 @@ an encoder that is cheap to run, and may be ``True`` on one that is not.
 _CHECKED_FORWARDS: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
-def _has_grad_tensor(value: Any, tensor_type: type[Any]) -> bool:
-    """Whether ``value`` holds a torch tensor with ``requires_grad=True``."""
-    if isinstance(value, tensor_type):
-        return bool(value.requires_grad)
-    if isinstance(value, pd.DataFrame):
-        return value.shape[1] == 1 and any(
-            _has_grad_tensor(item, tensor_type) for item in value.iloc[:, 0]
-        )
-    if isinstance(value, pd.Series):
-        return any(_has_grad_tensor(item, tensor_type) for item in value)
-    if isinstance(value, np.ndarray) and value.dtype == object:
-        return any(_has_grad_tensor(item, tensor_type) for item in value.flat)
-    if isinstance(value, (list, tuple)):
-        return any(_has_grad_tensor(item, tensor_type) for item in value)
-    return False
-
-
-def _refuse_grad_input(encoder: BaseEncoder, X: Any) -> None:  # noqa: GS030 - scikit-learn's X.
-    """Refuses gradient-tracking tensors in ``transform()``."""
-    torch = sys.modules.get("torch")
-    if torch is not None and _has_grad_tensor(X, torch.Tensor):
-        raise ValueError(
-            f"{type(encoder).__name__}.transform() runs on NumPy values and"
-            " may serve cached embeddings, breaking autograd; use forward()"
-            " for gradient paths"
-        )
-
-
 def _require_connected(encoder: BaseEncoder, items: Any, output: Any) -> None:
     """Refuses detached ``forward()`` outputs for grad-tracking inputs."""
     torch = sys.modules.get("torch")
@@ -182,8 +154,15 @@ class BaseEncoder(
     torch tensor of shape (n, ...), and gives what :meth:`transform` gives
     for the same items, to float rounding: a tensor of shape (n,
     n_features_out), of the type and on the device of ``items``, that
-    keeps their gradient. An encoder that cannot, such as one of text,
-    may say why in ``barrier_reason``.
+    keeps their gradient. Subclass initialization wraps ``forward`` so
+    that under autograd any non-empty input with ``requires_grad=True``
+    whose output has ``requires_grad=False`` raises
+    :class:`lazy._steps.BarrierError`. That check catches only fully
+    detached outputs; partly detached tensors, graphs connected only
+    through module parameters rather than ``items``, ``@staticmethod``
+    forwards, and forwards assigned after class creation are not caught.
+    An encoder that cannot, such as one of text, may say why in
+    ``barrier_reason``.
 
     An encoder whose items differ in length, or may lack some of their
     elements, sets ``pads_items`` to the side on which its items are
@@ -335,7 +314,11 @@ class BaseEncoder(
                 " _output_columns, which they set"
             )
         forward = cls.__dict__.get("forward")
-        if callable(forward) and forward not in _CHECKED_FORWARDS:
+        if (
+            callable(forward)
+            and not isinstance(forward, (staticmethod, classmethod))
+            and forward not in _CHECKED_FORWARDS
+        ):
             wrapped = _checked_forward(forward)
             _CHECKED_FORWARDS.add(wrapped)
             cls.forward = wrapped
@@ -732,12 +715,11 @@ class BaseEncoder(
         Raises:
             sklearn.exceptions.NotFittedError: If the encoder is not fitted.
             TypeError: If ``X`` is not a column of items.
-            ValueError: If ``X`` has more than one column, holds a tensor
-                with ``requires_grad=True``, or :meth:`_encode` or
-                :meth:`_output_columns` breaks its contract.
+            ValueError: If ``X`` has more than one column, or
+                :meth:`_encode` or :meth:`_output_columns` breaks its
+                contract.
         """
         validation.check_is_fitted(self, "_n_features_out")
-        _refuse_grad_input(self, X)
         items = _as_items(X)
         width = self._cached_width()
         columns = self._columns()

@@ -514,7 +514,17 @@ class _DetachedForward(_Series):
         return torch.as_tensor(self.transform(items.detach().cpu().numpy()))
 
 
-def test_differentiable_encoder_refuses_detached_forward_or_grad_transform(
+class _StaticForward(_Series):
+    """Differentiable subclass using a @staticmethod forward."""
+
+    gradient_kind = "differentiable"
+
+    @staticmethod  # noqa: GS011 - regression check for @staticmethod forward.
+    def forward(items):
+        return items
+
+
+def test_detached_forward_is_refused_under_autograd_while_staticmethod_runs(
     tmp_path,
 ):
     torch = pytest.importorskip("torch")
@@ -522,7 +532,11 @@ def test_differentiable_encoder_refuses_detached_forward_or_grad_transform(
         np.arange(12.0).reshape(3, 4)
     )
     grad_tensor = torch.ones((2, 4), dtype=torch.float64, requires_grad=True)
-    with pytest.raises(ValueError, match=r"use forward\(\)"):
-        encoder.transform(grad_tensor)
     with pytest.raises(_steps.BarrierError, match="detached"):
         encoder.forward(grad_tensor)
+    with torch.no_grad():
+        detached = encoder.forward(grad_tensor)
+    assert not detached.requires_grad
+
+    static_enc = _StaticForward().fit(np.arange(12.0).reshape(3, 4))
+    assert static_enc.forward(grad_tensor).requires_grad

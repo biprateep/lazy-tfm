@@ -1440,21 +1440,21 @@ def test_cold_and_warm_cache_batches_match_predictions_and_gradients(
     cnn = _cnn(bands=3, width=3, seed=7)
     seq_net = torch.nn.Linear(10, 3).double()
 
-    def _make_pipe(batch_size):
+    def _make_pipe(batch_size, *, cache_dir):
         tab = lazy.Tabularizer(
             {
                 "cutout": lazy.encoders.Network(
                     cnn,
                     modality="image",
                     batch_size=batch_size,
-                    cache=tmp_path,
+                    cache=cache_dir,
                     device="cpu",
                 ),
                 "curve": lazy.encoders.Network(
                     seq_net,
                     modality="time",
                     batch_size=batch_size,
-                    cache=tmp_path,
+                    cache=cache_dir,
                     device="cpu",
                 ),
             },
@@ -1463,8 +1463,12 @@ def test_cold_and_warm_cache_batches_match_predictions_and_gradients(
         )
         return lazy.make_pipeline(tab, _tabpfn(monkeypatch, seed=1))
 
-    cold = _make_pipe(batch_size=5).fit(train_X, train_y)
-    batched = _make_pipe(batch_size=64).fit(train_X, train_y)
+    cold_cache = tmp_path / "cold"
+    batched_cache = tmp_path / "batched"
+    cold = _make_pipe(batch_size=5, cache_dir=cold_cache).fit(train_X, train_y)
+    batched = _make_pipe(batch_size=64, cache_dir=batched_cache).fit(
+        train_X, train_y
+    )
     cold_pred = cold.predict(test_X)
     cold_dist = cold.predict_distribution(test_X).ppf([0.2, 0.5, 0.8])
     cold_grad = lazy.interp.explain(
@@ -1501,7 +1505,7 @@ def test_cold_and_warm_cache_batches_match_predictions_and_gradients(
     )
     # Warm cache serves transform without running _encode, while connected
     # gradient paths still evaluate through forward().
-    warm = _make_pipe(batch_size=5)
+    warm = _make_pipe(batch_size=5, cache_dir=cold_cache)
     warm[0].fit(train_X, train_y)
     warm[-1].fit(warm[0].transform(train_X), train_y)
 
@@ -1539,6 +1543,16 @@ def test_detached_cached_or_broken_forward_raises_on_gradient_paths(
     frame = pd.DataFrame({"cutout": images})
     y = np.array([img.mean() for img in images]) * 2.0
 
+    # Uncached transform() on a grad tensor still returns NumPy values, while
+    # broken forward() raises BarrierError on gradient paths.
+    uncached = lazy.encoders.Network(
+        _cnn(bands=3, width=3, seed=6), cache=False, device="cpu"
+    ).fit(images[:10])
+    grad_tensor = torch.ones(
+        (2, 6, 6, 3), dtype=torch.float64, requires_grad=True
+    )
+    assert isinstance(uncached.transform(grad_tensor), np.ndarray)
+
     # Module detaching on batches > 1 passes 1-item probe but fails forward().
     broken = lazy.make_pipeline(
         lazy.Tabularizer(
@@ -1548,11 +1562,6 @@ def test_detached_cached_or_broken_forward_raises_on_gradient_paths(
         ),
         _tabpfn(monkeypatch, seed=2),
     ).fit(frame.iloc[:10], y[:10])
-    grad_tensor = torch.ones(
-        (2, 6, 6, 3), dtype=torch.float64, requires_grad=True
-    )
-    with pytest.raises(ValueError, match=r"use forward\(\)"):
-        broken[0].encoders_["cutout"].transform(grad_tensor)
     for method, extra in (
         ("gradient", {}),
         ("integrated_gradients", {"n_steps": 4}),

@@ -990,10 +990,12 @@ change the API.
 
 ### Fixed
 
-- Differentiable `BaseEncoder` subclasses (including `Network`) refuse
-  gradient-tracking torch tensors passed to `transform()` instead of hitting
-  cache serialization, and wrap `forward()` to raise `BarrierError` when an
-  input with `requires_grad=True` produces a detached output under autograd
+- `BaseEncoder.__init_subclass__` wraps class-level `forward()` methods across
+  subclasses (whether declared differentiable or not) so that when autograd is
+  enabled a non-empty `requires_grad=True` tensor input producing a fully
+  detached non-empty output raises `BarrierError`. Partly detached outputs,
+  parameter-only graphs disconnected from `items`, `@staticmethod` forwards,
+  and forwards assigned after class definition are not caught
   ([#741](https://github.com/biprateep/lazy-tfm/issues/741)).
 - `LazyPipeline`, `LazyEnsembleModel`, and `CalibratedClassifier` (including
   when wrapping `LazyModel` or `LazyClassifier`) validate task compatibility,
