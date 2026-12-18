@@ -636,20 +636,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ``<column>__<name>`` with its encoder's names, then those of its
             block of statistics, ``<column>__statistics__<name>``, a list by
             the column's name, in the order of ``columns``.
-        schema_: Read-only :class:`~lazy.Schema` recording every input column's
-            resolved role, whether ``columns=`` declared it, whether
-            ``remainder="drop"`` dropped it, its encoder name if an item
-            column, and every output column name (in
-            ``get_feature_names_out()`` order) that reads it: reduced table
-            columns list every ``table__*`` component, columns feeding a
-            mixing module list every module output, and dropped or unselected
-            columns hold ``()``.
 
     A fitted Tabularizer also gives :attr:`components_`,
     :attr:`offset_`, :attr:`blocks_` and :attr:`network_`, the reduction,
     :attr:`sources_`, what each output column reads, :attr:`origins_`,
     the source each comes from, :attr:`methods_`, how each source was cut,
-    and :attr:`selected_`, the columns that each selection kept.
+    :attr:`selected_`, the columns that each selection kept, and
+    :attr:`schema_`, the resolved input columns and traced outputs.
     """
 
     # Set by fit, declared for the type checker: the reduction, a

@@ -1283,8 +1283,8 @@ records five attributes:
 - `encoder`: the canonical registered name (or class name for an unregistered
   encoder) for item columns, and `None` for table or dropped columns.
 - `output_columns`: a tuple holding every output column name (in
-  {meth}`~lazy.Tabularizer.get_feature_names_out` order) that reads this input
-  column.
+  {meth}`~lazy.encoders.tabularizer.Tabularizer.get_feature_names_out` order)
+  that reads this input column.
 
 Because `output_columns` lists every output derived from an input column,
 1-to-1 columns (pass-through table columns, columns kept by `"corr"`, or
