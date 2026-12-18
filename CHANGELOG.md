@@ -101,8 +101,9 @@ change the API.
   no finite values (setting only that channel's columns to `NaN` while
   keeping observed channels). `augment.Crop` and `augment.Mask` raise
   `ValueError` naming P10-02 (`#515`) on 2-D time items until channel-aware
-  augmentations land. 1-D inputs, column names, gradient shapes, and cache
-  keys stay unchanged when `n_channels=1`.
+  augmentations land, and `augment.Dihedral` raises `ValueError` on time
+  columns. 1-D inputs, column names, gradient shapes, and cache keys stay
+  unchanged when `n_channels=1`.
 - Added a `layer` parameter to `lazy.image.Pretrained` (`"last"` by default,
   `"mid"` for the middle block, and `"concat_mid_last"` to join both)
   ([#765](https://github.com/biprateep/lazy-tfm/issues/765)).

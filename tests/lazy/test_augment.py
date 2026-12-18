@@ -354,3 +354,43 @@ def test_crop_and_mask_refuse_two_dimensional_time_items_naming_p10_02():
             statistics=False,
         ).fit_transform(grey_table)
         assert out_grey.shape == (4, 16)
+
+
+def test_dihedral_refuses_time_columns():
+    rng = np.random.default_rng(13)
+    series_rect = [rng.normal(size=(20, 3)) for _ in range(4)]
+    series_square = [rng.normal(size=(10, 10)) for _ in range(4)]
+    series_1d = [rng.normal(size=20) for _ in range(4)]
+    df_cells = [
+        pd.DataFrame(arr, columns=["a", "b", "c"]) for arr in series_rect
+    ]
+
+    for step in (augment.Dihedral(), augment.Dihedral("flip_top_bottom")):
+        for items in (series_rect, series_square, series_1d):
+            table = pd.DataFrame({"c": items})
+            for encoder in (
+                "time",
+                lazy.time.Statistics(),
+                lazy.time.PowerSpectrum(n_octaves=3),
+            ):
+                with pytest.raises(ValueError, match="not time columns"):
+                    lazy.Tabularizer({"c": [step, encoder]}).fit(table)
+        with pytest.raises(ValueError, match="not time columns"):
+            lazy.Tabularizer(
+                {"c": [augment.Rescale("asinh"), step, lazy.time.Statistics()]}
+            ).fit(pd.DataFrame({"c": series_rect}))
+        with pytest.raises(ValueError, match="not DataFrame time items"):
+            sklearn_base.clone(step).fit_transform(df_cells)
+
+    grey_images = _images(n=4, shape=(8, 8))
+    out_grey = lazy.Tabularizer(
+        {
+            "c": [
+                augment.Dihedral("rotate_90"),
+                image_lib.Pixels(size=8, n_channels=1),
+            ]
+        },
+        n_columns=None,
+        statistics=False,
+    ).fit_transform(pd.DataFrame({"c": grey_images}))
+    assert out_grey.shape == (4, 64)

@@ -192,6 +192,7 @@ class _SeriesEncoder(_base.BaseEncoder):
         """Encodes one batch of 1-D channel arrays."""
         raise NotImplementedError
 
+    # Keeps direct _encode_1d calls outside caller autocast.
     @_ensemble.own_precision()
     def transform(self, X: Any) -> _typing.FloatArray:  # noqa: GS030 - scikit-learn's X, y.
         """The embedding of each series; a row of ``NaN`` if missing.
@@ -246,6 +247,7 @@ class _SeriesEncoder(_base.BaseEncoder):
         if not partial:
             return super().transform(full_or_missing)
 
+        # Pre-masking non-missing items passed through to _warn_of_cuts.
         self._cut_items: list[Any] | None = [
             item for item in raw if not _is_missing_series(item)
         ]

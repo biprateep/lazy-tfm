@@ -392,7 +392,8 @@ class Dihedral(_Augmentation):
     An image is an array of shape (height, width) or (height, width,
     channels). ``view`` names the view, or ``None`` draws one of the eight
     of :data:`VIEWS` from ``random_state``. An ensemble of eight pipelines
-    with seeds of their own samples the views.
+    with seeds of their own samples the views. Applies to image arrays only
+    and refuses time columns.
 
     Attributes:
         view: One of :data:`VIEWS`, or ``None`` to draw one.
@@ -401,12 +402,30 @@ class Dihedral(_Augmentation):
 
     gradient_kind = "index_map"
     _keeps_type = True
+    _modality: str | None = None
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self, view: str | None = None, *, random_state: int = 0
     ) -> None:
         self.view = view
         self.random_state = random_state
+
+    def _for_modality(self, modality: str) -> None:
+        """Refuses time columns; Dihedral transforms images only."""
+        self._modality = modality
+        if modality == "time":
+            raise ValueError(
+                "augment.Dihedral applies to images, not time columns"
+            )
+
+    def _read(self, item: Any) -> npt.NDArray[Any]:
+        """Refuses DataFrame items before converting arrays."""
+        if isinstance(item, pd.DataFrame):
+            raise ValueError(
+                "augment.Dihedral applies to image arrays, not DataFrame "
+                "time items"
+            )
+        return super()._read(item)
 
     def _check(self) -> None:
         _seed(self.random_state)
@@ -423,6 +442,10 @@ class Dihedral(_Augmentation):
         return VIEWS[int(rng.integers(len(VIEWS)))]
 
     def _batch(self, values: Any) -> Any:
+        if self._modality == "time":
+            raise ValueError(
+                "augment.Dihedral applies to images, not time columns"
+            )
         xp = array_api_compat.array_namespace(values)
         swap, flipped = _VIEWS[self._view()]
         if swap:
