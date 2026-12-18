@@ -1155,16 +1155,79 @@ def test_tabularizer_columns_none_infers_pure_scalar_table_and_aligns():
         tab.transform(scalar_only.rename(columns={"mag": "flux"}))
 
 
-def test_tabularizer_rejects_inference_and_scalar_overrides_with_drop():
-    frame = pd.DataFrame({"mag": [1.0, 2.0, 3.0], "notes": ["a", "b", "c"]})
+def test_tabularizer_keeps_declared_scalars_and_validates_roles_with_drop():
+    rng = np.random.default_rng(13)
+    frame = pd.DataFrame(
+        {
+            "lc": [rng.normal(size=12) for _ in range(12)],
+            "mag": np.linspace(1.0, 2.0, 12),
+            "noise": np.arange(12, dtype=np.float64),
+            "notes": [f"note_{i}" for i in range(12)],
+        }
+    )
     with pytest.raises(ValueError, match="cannot drop every column"):
         lazy.Tabularizer(remainder="drop").fit(frame)
-    with pytest.raises(ValueError, match="cannot be combined"):
-        lazy.Tabularizer({"mag": "numeric"}, remainder="drop").fit(frame)
+
+    # Declared scalar column survives remainder="drop" alongside an item col.
+    spec = {"lc": "time_statistics", "mag": "numeric"}
+    preview = lazy.infer_schema(frame, columns=spec, remainder="drop")
+    tab = lazy.Tabularizer(spec, n_columns=None, remainder="drop")
+    out = tab.fit_transform(frame)
+    assert "remainder__mag" in out.columns
+    assert not any("noise" in col or "notes" in col for col in out.columns)
+    assert preview["mag"].declared and not preview["mag"].dropped
+    assert preview["noise"].dropped
+    assert preview["notes"].dropped
+    assert tab.schema_["mag"].declared and not tab.schema_["mag"].dropped
+    assert tab.schema_["mag"].output_columns == ("remainder__mag",)
+    assert tab.schema_["noise"].dropped
+    assert tab.schema_["noise"].output_columns == ()
+    assert tab.schema_.table_columns == ("mag",)
+    assert tab.schema_.dropped_columns == ("noise", "notes")
+    perturbed = frame.copy()
+    perturbed["noise"] = perturbed["noise"] * 100.0 + 999.0
+    pd.testing.assert_frame_equal(tab.transform(perturbed), out)
+
+    # Scalar-only columns= with remainder="drop" keeps mag and drops noise.
+    scalar_spec = {"mag": "numeric"}
+    scalar_preview = lazy.infer_schema(
+        frame[["mag", "noise"]], columns=scalar_spec, remainder="drop"
+    )
+    scalar_tab = lazy.Tabularizer(scalar_spec, n_columns=None, remainder="drop")
+    scalar_out = scalar_tab.fit_transform(frame[["mag", "noise"]])
+    assert list(scalar_out.columns) == ["remainder__mag"]
+    assert scalar_preview["mag"].declared and not scalar_preview["mag"].dropped
+    assert scalar_preview["noise"].dropped
+    assert scalar_tab.schema_["mag"].output_columns == ("remainder__mag",)
+    assert scalar_tab.schema_["noise"].output_columns == ()
+
+    # Pipeline explain works when declared scalars survive remainder="drop".
+    y = np.linspace(0.2, 1.5, 12)
+    grid = lazy.Grid.linear(-1.0, 3.0, 20)
+    pipe = lazy.pipeline.LazyPipeline(
+        [
+            ("tab", lazy.Tabularizer(spec, n_columns=None, remainder="drop")),
+            ("model", standins.HistogramStandIn()),
+        ]
+    ).fit(frame, y)
+    exp = interp.explain(
+        pipe,
+        frame.iloc[:4],
+        y[:4],
+        frame,
+        y,
+        method="loco",
+        exact=True,
+        y_grid=grid,
+    )
+    assert np.isfinite(exp.values).all()
+    assert set(exp.feature_names) == {"lc", "mag", "noise", "notes"}
+
+    scalars = frame[["mag", "notes"]]
     with pytest.raises(ValueError, match="declares 'numeric'"):
-        lazy.infer_schema(frame, columns={"notes": "numeric"})
+        lazy.infer_schema(scalars, columns={"notes": "numeric"})
     with pytest.raises(ValueError, match="declares 'boolean'"):
-        lazy.infer_schema(frame, columns={"mag": "boolean"})
+        lazy.infer_schema(scalars, columns={"mag": "boolean"})
     with pytest.raises(ValueError, match="ordered_categorical"):
         lazy.infer_schema(
             pd.DataFrame({"c": pd.Categorical(["a", "b"])}),
@@ -1172,7 +1235,7 @@ def test_tabularizer_rejects_inference_and_scalar_overrides_with_drop():
         )
     with pytest.raises(ValueError, match="declares 'categorical'"):
         lazy.infer_schema(
-            frame, columns={"mag": "categorical"}, remainder="infer"
+            scalars, columns={"mag": "categorical"}, remainder="infer"
         )
     with pytest.raises(ValueError, match="declares 'categorical'"):
         lazy.infer_schema(
@@ -1242,8 +1305,23 @@ def test_infer_schema_error_messages_name_columns_and_single_brace():
     frame = pd.DataFrame({"x": ["a", "b"], "img": [np.zeros((6, 6, 3))] * 2})
     with pytest.raises(ValueError, match=r"columns\['x'\]"):
         lazy.infer_schema(frame, columns={"x": []}, remainder="infer")
-    with pytest.raises(TypeError, match=r"columns\['x'\]"):
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"columns\['x'\].*scalar role.*'boolean'.*'categorical'."
+            r"*'numeric'.*'ordered_categorical'.*modality.*encoder name.*"
+            r"BaseEncoder.*Source.*augmentations"
+        ),
+    ):
         lazy.infer_schema(frame, columns={"x": 123}, remainder="infer")
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"columns\['x'\].*scalar role.*modality.*encoder name.*"
+            r"BaseEncoder.*Source.*augmentations"
+        ),
+    ):
+        lazy.Tabularizer({"x": 123}).fit(frame)
     with pytest.raises(TypeError, match=r"columns\['x'\]"):
         lazy.infer_schema(
             frame, columns={"x": lazy.encoders.Source()}, remainder="infer"

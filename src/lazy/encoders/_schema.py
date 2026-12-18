@@ -409,12 +409,22 @@ def parse_item_spec(
     *,
     clone: bool = False,
     role_source: str = "columns",
+    allow_scalar: bool = False,
 ) -> tuple[list[Any], _base.BaseEncoder]:
     """Parses one item column spec into ``(augmentations, encoder)``."""
     from lazy.encoders import (  # noqa: PLC0415 - avoids circular import.
         tabularizer,
     )
 
+    if allow_scalar and not isinstance(
+        spec, (str, _base.BaseEncoder, tabularizer.Source, list, tuple)
+    ):
+        roles = ", ".join(repr(role) for role in sorted(SCALAR_ROLES))
+        raise TypeError(
+            f"{role_source}[{column!r}] must be a scalar role ({roles}), a"
+            " modality, an encoder name, a BaseEncoder, a Source, or a list of"
+            f" augmentations ending in an encoder; got {type(spec).__name__}"
+        )
     target = spec
     if isinstance(spec, tabularizer.Source):
         if spec.encoder is None:
@@ -451,7 +461,9 @@ def _resolve_column_spec(
     if isinstance(spec, str) and spec in SCALAR_ROLES:
         _validate_scalar_override(column, spec, series, role_source=role_source)
         return ("scalar", spec, None)
-    _, encoder = parse_item_spec(column, spec, role_source=role_source)
+    _, encoder = parse_item_spec(
+        column, spec, role_source=role_source, allow_scalar=True
+    )
     return ("item", encoder.modality, encoder_name(encoder))
 
 
@@ -729,15 +741,9 @@ def _infer_with_kinds(
             series = frame.iloc[:, position]
             if key in explicit:
                 declared_name, spec = explicit[key]
-                kind, role, enc_label = _resolve_column_spec(
+                _, role, enc_label = _resolve_column_spec(
                     declared_name, spec, series, role_source="columns"
                 )
-                if drops and kind == "scalar":
-                    raise ValueError(
-                        f"columns[{declared_name!r}] declares scalar role"
-                        f" {role!r}, which cannot be combined with"
-                        " remainder='drop'"
-                    )
                 records.append(
                     ColumnSchema(
                         name=name,
@@ -863,9 +869,9 @@ def infer_schema(
             encoder.
         ValueError: If ``columns`` is an empty mapping, a column is missing or
             duplicated in ``X``, ``remainder`` is invalid,
-            ``remainder="drop"`` is combined with ``columns=None`` or a scalar
-            role, a declared role conflicts with its column's dtype, or an
-            inferred column holds ambiguous axes or mixed item types.
+            ``columns=None`` is combined with ``remainder="drop"``, a declared
+            role conflicts with its column's dtype, or an inferred column holds
+            ambiguous axes or mixed item types.
     """
     if columns is not None and isinstance(columns, Mapping) and not columns:
         raise ValueError("columns must name at least one column")
@@ -879,7 +885,7 @@ def _one_to_one_lookup(
     rest_names: Sequence[Any],
 ) -> dict[tuple[bool, Hashable], Hashable] | None:
     """Maps output table labels back to input table columns when 1-to-1."""
-    if isinstance(remainder, str) and remainder == "passthrough":
+    if isinstance(remainder, str) and remainder in ("passthrough", "drop"):
         return {column_key(column): column for column in rest_columns}
     is_one_to_one = isinstance(
         remainder, sklearn_base.OneToOneFeatureMixin
@@ -907,7 +913,9 @@ def _trace_outputs(
     }
     item_keys = {column_key(col): col for col in item_columns}
     rest_keys = [column_key(col) for col in rest_columns]
-    table_dropped = isinstance(remainder, str) and remainder == "drop"
+    table_dropped = (
+        isinstance(remainder, str) and remainder == "drop" and not rest_columns
+    )
     table_passes = any(of == "table" and col is not None for of, col in sources)
     one_to_one = _one_to_one_lookup(remainder, rest_columns, rest_names)
 
@@ -973,7 +981,8 @@ def build_fitted(
     encoders_by_key = {
         column_key(col): encoder for col, encoder in encoders.items()
     }
-    table_dropped = isinstance(remainder, str) and remainder == "drop"
+    is_drop = isinstance(remainder, str) and remainder == "drop"
+    rest_key_set = {column_key(col) for col in rest_columns}
     outputs = _trace_outputs(
         column_names,
         list(encoders),
@@ -996,19 +1005,6 @@ def build_fitted(
             )
             dropped = False
             enc_label: str | None = encoder_name(encoder)
-        elif table_dropped:
-            role = (
-                declared_roles[key]
-                if declared_roles and key in declared_roles
-                else (None if dtype is None else scalar_role(dtype))
-            )
-            declared = (
-                key in declared_columns
-                if declared_columns is not None
-                else False
-            )
-            dropped = True
-            enc_label = None
         else:
             role = (
                 declared_roles[key]
@@ -1020,7 +1016,7 @@ def build_fitted(
                 if declared_columns is not None
                 else False
             )
-            dropped = False
+            dropped = is_drop and key not in rest_key_set
             enc_label = None
         records.append(
             ColumnSchema(

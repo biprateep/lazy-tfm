@@ -303,6 +303,7 @@ _FITTED = (
     "_resolved_columns",
     "_schema_warnings",
     "_positions",
+    "_table_positions",
     "_rest_columns",
     "_rest_names",
     "_map",
@@ -461,7 +462,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             of statistics. Undeclared columns follow ``remainder``
             (``"infer"``, the default, infers their roles via
             :func:`~lazy.infer_schema`; ``"passthrough"`` keeps them as tabular
-            columns with no item inference; ``"drop"`` drops them). ``None``
+            columns with no item inference; ``"drop"`` drops undeclared
+            columns while keeping explicitly declared columns, including scalar
+            roles). ``None``
             (the default) declares no columns explicitly, so ``remainder``
             governs every column.
         n_columns: The most output columns, a positive integer, of the
@@ -854,7 +857,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                             names[pos] = rest_name
             input_dtypes = tuple((name, None) for name in names)
         if rest_columns is None:
-            if hasattr(self, "_positions"):
+            if isinstance(self.remainder_, str) and self.remainder_ == "drop":
+                rest_columns = ()
+            elif hasattr(self, "_positions"):
                 item_pos = set(self._positions)
                 rest_columns = tuple(
                     name
@@ -1081,7 +1086,22 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             frame = _frame(packed)
             positions = [_position(frame, column) for _, column, _ in given]
             items, encoded = self._fit_items(frame, given, positions, y)
-            rest = frame.drop(columns=frame.columns[positions])
+            declared_roles = getattr(self, "_declared_roles", None)
+            if (
+                isinstance(self.remainder, str)
+                and self.remainder == "drop"
+                and declared_roles
+            ):
+                selected = [
+                    pos
+                    for pos, col in enumerate(frame.columns)
+                    if _schema.column_key(col) in declared_roles
+                ]
+                table_positions: list[int] | None = selected
+                rest = frame.iloc[:, selected]
+            else:
+                table_positions = None
+                rest = frame.drop(columns=frame.columns[positions])
             remainder = self.remainder
             if isinstance(remainder, str) and remainder == "infer":
                 remainder = "passthrough"
@@ -1102,7 +1122,16 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             self._input_dtypes = tuple(
                 zip(frame.columns, frame.dtypes, strict=True)
             )
-            self._rest_columns = tuple(rest.columns)
+            self._table_positions = table_positions
+            self._rest_columns = (
+                ()
+                if (
+                    isinstance(remainder, str)
+                    and remainder == "drop"
+                    and not table_positions
+                )
+                else tuple(rest.columns)
+            )
             self._positions = positions
             blocks = self._split(encoded)
             del encoded
@@ -2798,9 +2827,24 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 self.encoders_, self._positions, strict=True
             )
         ]
-        return self._split(encoded), frame.drop(
-            columns=frame.columns[self._positions]
-        )
+        return self._split(encoded), self._rest_frame(frame)
+
+    def _rest_frame(self, frame: pd.DataFrame) -> pd.DataFrame:
+        """Selects surviving table columns, respecting declared scalar drops."""
+        table_positions = getattr(self, "_table_positions", None)
+        if table_positions is not None:
+            return frame.iloc[:, table_positions]
+        return frame.drop(columns=frame.columns[self._positions])
+
+    def _remainder_step(self) -> Any:
+        """Effective remainder step (``"passthrough"`` for kept scalars)."""
+        if (
+            isinstance(self.remainder_, str)
+            and self.remainder_ == "drop"
+            and getattr(self, "_table_positions", None)
+        ):
+            return "passthrough"
+        return self.remainder_
 
     def _augmented(self, column: Hashable, items: Any) -> Any:
         """A column's items after its augmentations, in order."""
@@ -3393,12 +3437,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     self._encoding(column, given[1]),
                 )
             )
-        if not (isinstance(self.remainder_, str) and self.remainder_ == "drop"):
-            rest = [
-                frame.drop(columns=frame.columns[self._positions])
-                for frame in frames
-            ]
-            closed = _steps.barrier(f"{name}[remainder]", self.remainder_)
+        step = self._remainder_step()
+        if not (isinstance(step, str) and step == "drop"):
+            rest = [self._rest_frame(frame) for frame in frames]
+            closed = _steps.barrier(f"{name}[remainder]", step)
             # Whether the leaf goes through the remainder's transformer.
             through.append(closed is None)
             if closed is not None:
@@ -3531,9 +3573,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         others = None
         if len(tensors) > len(encoded):
             kept = tensors[-1]
-            others = (
-                _steps.forward(self.remainder_, kept) if through[-1] else kept
-            )
+            step = self._remainder_step()
+            others = _steps.forward(step, kept) if through[-1] else kept
         if others is None or not self._map.table_passes:
             return self._reduced(blocks, others)
         # The table passes beside the reduction, which reads none of its
@@ -3647,9 +3688,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Returns:
             The frame of the columns kept, with the index of ``rest``.
         """
-        if isinstance(self.remainder_, str):
-            return rest if self.remainder_ == "passthrough" else None
-        made = self.remainder_.transform(rest)
+        step = self._remainder_step()
+        if isinstance(step, str):
+            return rest if step == "passthrough" else None
+        made = step.transform(rest)
         if isinstance(made, pd.DataFrame):
             return made
         return pd.DataFrame(np.asarray(made), index=rest.index)

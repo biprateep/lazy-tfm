@@ -1297,9 +1297,9 @@ raises `ValueError`). Explicit scalar role declarations (`"numeric"`,
 `"boolean"`, `"categorical"`, `"ordered_categorical"`) require matching pandas
 dtypes without silently coercing types (`"categorical"` rejects numeric,
 boolean, and ordered categorical dtypes as well as array, PIL image, and
-`os.PathLike` cells). When `remainder="drop"`, undeclared columns are marked
-dropped without inference, and `columns=None` or scalar role declarations raise
-`ValueError`.
+`os.PathLike` cells). When `remainder="drop"`, undeclared columns are marked dropped without
+inference, explicitly declared columns (including scalar roles) are kept, and
+`columns=None` raises `ValueError`.
 
 Undeclared `object` and string columns under `remainder="infer"` follow
 conservative rules (sampling up to 256 evenly spaced non-missing items on large

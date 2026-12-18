@@ -25,6 +25,7 @@ from sklearn.utils import validation
 from lazy import _inputs
 from lazy import _typing
 from lazy.encoders import _base
+from lazy.encoders import _schema
 from lazy.encoders import tabularizer
 
 __all__ = [
@@ -88,7 +89,11 @@ class Reading(tabularizer.Tabularizer):
     @property
     def _idle(self) -> bool:
         """Whether the fit had no column to read, and reads none."""
-        return not self.encoders_ and _drops(self.remainder_)
+        return (
+            not self.encoders_
+            and not getattr(self, "_table_positions", None)
+            and _drops(self.remainder_)
+        )
 
     def _fit_table(self, X: Any, y: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
         """Fits on the columns it is given; noise if there is none.
@@ -106,7 +111,14 @@ class Reading(tabularizer.Tabularizer):
             ValueError: As :meth:`fit` raises it.
         """
         frame = tabularizer._frame(X)  # noqa: SLF001 - the Tabularizer's reading of a table.
-        names = itertools.chain(self._item_columns(), *self.embedded.values())
+        declared_scalars = (
+            col
+            for col, spec in (self.columns or {}).items()
+            if isinstance(spec, str) and spec in _schema.SCALAR_ROLES
+        )
+        names = itertools.chain(
+            self._item_columns(), declared_scalars, *self.embedded.values()
+        )
         if not frame.shape[1] or (
             _drops(self.remainder)
             and not any(name in frame.columns for name in names)
@@ -184,6 +196,13 @@ class Reading(tabularizer.Tabularizer):
         # Relies on reading() / fitted_reading() supplying resolved item
         # columns; Reading does not infer on its own.
         item_columns = self._item_columns()
+        self._declared_roles = {
+            _schema.column_key(col): spec
+            for col, spec in (self.columns or {}).items()
+            if isinstance(spec, str)
+            and spec in _schema.SCALAR_ROLES
+            and col in have
+        }
         return packed, [
             (
                 index,
@@ -375,7 +394,17 @@ def reading(
     resolved = tab.__dict__.get("_resolved_columns")
     params = sklearn_base.clone(tab).get_params(deep=False)
     if resolved is not None:
-        params["columns"] = dict(resolved)
+        carried = dict(resolved)
+        declared_roles = tab.__dict__.get("_declared_roles") or {}
+        if (
+            _drops(params["remainder"])
+            and declared_roles
+            and isinstance(tab.columns, Mapping)
+        ):
+            for col, spec in tab.columns.items():
+                if _schema.column_key(col) in declared_roles:
+                    carried[col] = spec
+        params["columns"] = carried
         if (
             isinstance(params["remainder"], str)
             and params["remainder"] == "infer"
