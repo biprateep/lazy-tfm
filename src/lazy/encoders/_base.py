@@ -31,11 +31,14 @@ from __future__ import annotations
 
 import abc
 from collections.abc import Callable, Sequence
+import functools
 import json
 import math
 import numbers
 import os
+import sys
 from typing import Any, ClassVar
+import weakref
 
 import numpy as np
 import numpy.typing as npt
@@ -44,6 +47,7 @@ from sklearn import base as sklearn_base
 from sklearn.utils import validation
 
 import lazy
+from lazy import _steps
 from lazy import _typing
 from lazy.encoders import _cache
 from lazy.models import _ensemble
@@ -60,6 +64,72 @@ BASE_DEFAULTS: dict[str, Any] = {"batch_size": 64}
 """The defaults that are the same on every encoder. ``cache`` is ``False`` on
 an encoder that is cheap to run, and may be ``True`` on one that is not.
 """
+
+_CHECKED_FORWARDS: weakref.WeakSet[Any] = weakref.WeakSet()
+
+
+def _has_grad_tensor(value: Any, tensor_type: type[Any]) -> bool:
+    """Whether ``value`` holds a torch tensor with ``requires_grad=True``."""
+    if isinstance(value, tensor_type):
+        return bool(value.requires_grad)
+    if isinstance(value, pd.DataFrame):
+        return value.shape[1] == 1 and any(
+            _has_grad_tensor(item, tensor_type) for item in value.iloc[:, 0]
+        )
+    if isinstance(value, pd.Series):
+        return any(_has_grad_tensor(item, tensor_type) for item in value)
+    if isinstance(value, np.ndarray) and value.dtype == object:
+        return any(_has_grad_tensor(item, tensor_type) for item in value.flat)
+    if isinstance(value, (list, tuple)):
+        return any(_has_grad_tensor(item, tensor_type) for item in value)
+    return False
+
+
+def _refuse_grad_input(encoder: BaseEncoder, X: Any) -> None:  # noqa: GS030 - scikit-learn's X.
+    """Refuses gradient-tracking tensors in ``transform()``."""
+    torch = sys.modules.get("torch")
+    if torch is not None and _has_grad_tensor(X, torch.Tensor):
+        raise ValueError(
+            f"{type(encoder).__name__}.transform() runs on NumPy values and"
+            " may serve cached embeddings, breaking autograd; use forward()"
+            " for gradient paths"
+        )
+
+
+def _require_connected(encoder: BaseEncoder, items: Any, output: Any) -> None:
+    """Refuses detached ``forward()`` outputs for grad-tracking inputs."""
+    torch = sys.modules.get("torch")
+    if (
+        torch is not None
+        and torch.is_grad_enabled()
+        and isinstance(items, torch.Tensor)
+        and items.requires_grad
+        and items.numel() > 0
+        and isinstance(output, torch.Tensor)
+        and output.numel() > 0
+        and not output.requires_grad
+    ):
+        raise _steps.BarrierError(
+            f"{type(encoder).__name__}.forward returned a detached tensor for"
+            " an input that requires gradients; gradient paths cannot use"
+            " cached or detached embeddings"
+        )
+
+
+def _checked_forward(
+    forward: Callable[..., Any],
+) -> Callable[..., Any]:
+    """Wraps a subclass ``forward`` so detached outputs raise BarrierError."""
+
+    @functools.wraps(forward)
+    def checked(
+        self: BaseEncoder, items: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        output = forward(self, items, *args, **kwargs)
+        _require_connected(self, items, output)
+        return output
+
+    return checked
 
 
 class BaseEncoder(
@@ -264,6 +334,11 @@ class BaseEncoder(
                 " which the cache's identity leaves out: implement"
                 " _output_columns, which they set"
             )
+        forward = cls.__dict__.get("forward")
+        if callable(forward) and forward not in _CHECKED_FORWARDS:
+            wrapped = _checked_forward(forward)
+            _CHECKED_FORWARDS.add(wrapped)
+            cls.forward = wrapped
 
     def _beside_statistics(
         self, items: Any
@@ -657,11 +732,12 @@ class BaseEncoder(
         Raises:
             sklearn.exceptions.NotFittedError: If the encoder is not fitted.
             TypeError: If ``X`` is not a column of items.
-            ValueError: If ``X`` has more than one column, or
-                :meth:`_encode` or :meth:`_output_columns` breaks its
-                contract.
+            ValueError: If ``X`` has more than one column, holds a tensor
+                with ``requires_grad=True``, or :meth:`_encode` or
+                :meth:`_output_columns` breaks its contract.
         """
         validation.check_is_fitted(self, "_n_features_out")
+        _refuse_grad_input(self, X)
         items = _as_items(X)
         width = self._cached_width()
         columns = self._columns()

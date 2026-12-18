@@ -471,9 +471,10 @@ class Network(_base.BaseEncoder):
         Raises:
             sklearn.exceptions.NotFittedError: If the encoder is not fitted.
             TypeError: If ``X`` is not a column of items.
-            ValueError: If ``X`` has more than one column, or an item
-                cannot be read.
+            ValueError: If ``X`` has more than one column, holds a tensor
+                with ``requires_grad=True``, or an item cannot be read.
         """
+        _base._refuse_grad_input(self, X)  # noqa: SLF001 - shared grad guard.
         items = list(_base._as_items(X))  # noqa: SLF001 - the encoders' reading.
         unobserved = [
             not _base._is_missing(item) and self._unobserved(item)  # noqa: SLF001 - as above.
