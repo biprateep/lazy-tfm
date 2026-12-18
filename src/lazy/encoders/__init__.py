@@ -17,6 +17,8 @@ for a reduction that is trained through the model.
 # This file's imports re-export the public API by name; that is its purpose.
 # ruff: noqa: GS001
 
+from lazy._schema import ColumnSchema
+from lazy._schema import Schema
 from lazy.encoders._adaptive import AdaptiveReducer
 from lazy.encoders._base import BaseEncoder
 from lazy.encoders._base import MODALITIES
@@ -41,7 +43,9 @@ __all__ = [
     "MODALITIES",
     "AdaptiveReducer",
     "BaseEncoder",
+    "ColumnSchema",
     "Network",
+    "Schema",
     "Source",
     "Supervised",
     "Tabularizer",

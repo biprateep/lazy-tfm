@@ -39,6 +39,7 @@ from sklearn.utils import extmath
 from sklearn.utils import validation
 
 from lazy import _inputs as inputs_lib
+from lazy import _schema
 from lazy import _steps
 from lazy import _typing
 from lazy import _warnings
@@ -295,8 +296,11 @@ _FITTED = (
     "context_rows_",
     "modalities_",
     "embedding_names_",
+    "schema_",
     "table_block_",
+    "_input_dtypes",
     "_positions",
+    "_rest_columns",
     "_rest_names",
     "_map",
     "_context",
@@ -633,6 +637,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ``<column>__<name>`` with its encoder's names, then those of its
             block of statistics, ``<column>__statistics__<name>``, a list by
             the column's name, in the order of ``columns``.
+        schema_: Read-only :class:`~lazy.Schema` recording every input column's
+            resolved role, source (``"explicit"`` or ``"inferred"``), encoder
+            name if an item column, and output column mapping.
 
     A fitted Tabularizer also gives :attr:`components_`,
     :attr:`offset_`, :attr:`blocks_` and :attr:`network_`, the reduction,
@@ -1000,6 +1007,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             for column, encoder in self.encoders_.items()
         }
         self.remainder_ = remainder
+        self._input_dtypes = tuple(
+            zip(frame.columns, frame.dtypes, strict=True)
+        )
+        self._rest_columns = tuple(rest.columns)
         self._positions = positions
         try:
             blocks = self._split(encoded)
@@ -1047,6 +1058,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     f" {sorted(set(names[names.duplicated()]))}; rename a"
                     " column of items or of the table"
                 )
+            self._update_schema()
             table = self._table(self._reduced(blocks, others), rest)
         except Exception:
             self._reset()
@@ -1543,6 +1555,18 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """Removes what a fit set: a failed fit leaves it unfitted."""
         for name in _FITTED:
             self.__dict__.pop(name, None)
+
+    def _update_schema(self) -> None:
+        """Builds ``schema_`` from the fitted encoders, remainder, and map."""
+        self.schema_ = _schema.build_fitted(
+            self._input_dtypes,
+            self.encoders_,
+            self.remainder_,
+            self._rest_columns,
+            self._rest_names,
+            [str(name) for name in self.get_feature_names_out()],
+            self.sources_,
+        )
 
     def __getstate__(self) -> dict[str, Any]:
         """The state to pickle, without the embeddings kept for training.
@@ -2920,6 +2944,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         )
         if found is not None:
             self._map = found
+            self._update_schema()
         self.history_ = pd.DataFrame(
             history, columns=[f"train_{objective}", f"validation_{objective}"]
         ).rename_axis("step")
