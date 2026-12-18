@@ -5021,6 +5021,9 @@ def _steps_of(
             _seeded(sklearn_base.clone(given), random_state, index, position)
         )
     encoder = _encoder(column, spec[-1])
+    for step in steps:
+        if hasattr(step, "_for_modality"):
+            step._for_modality(encoder.modality)  # noqa: SLF001 - modality check for augmentations.
     return steps, _seeded(encoder, random_state, index, len(steps))
 
 

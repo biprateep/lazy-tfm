@@ -93,12 +93,16 @@ change the API.
   `PowerSpectrum` (`Spectrum`), and `Pretrained` now accept 2-D arrays,
   nested lists, or `pandas.DataFrame` items of shape `(length, n_channels)`
   alongside an `n_channels` parameter (`None` by default to infer from the
-  first non-missing item in `fit`), emit per-channel features in channel-major
-  order (`channel0_...`, `channel1_...`), accept `(n, length, n_channels)`
-  tensors in `forward()`, and warn once when a multi-channel item has a
-  channel with no finite values (returning `NaN` for that row). 1-D inputs,
-  column names, `_stacked()` shapes, and `_KEYED_UNLESS` cache keys stay
-  unchanged when `n_channels=1`.
+  first non-missing item in `fit`), warn in `fit` when `n_channels` exceeds
+  series length (possible transposed shape), emit per-channel features in
+  channel-major order (`channel0_...`, `channel1_...`), accept `(n, length,
+  n_channels)` tensors in `forward()`, batch channel series in `Pretrained`
+  at `batch_size`, and warn once when a multi-channel item has a channel with
+  no finite values (setting only that channel's columns to `NaN` while
+  keeping observed channels). `augment.Crop` and `augment.Mask` raise
+  `ValueError` naming P10-02 (`#515`) on 2-D time items until channel-aware
+  augmentations land. 1-D inputs, column names, gradient shapes, and cache
+  keys stay unchanged when `n_channels=1`.
 - Added a `layer` parameter to `lazy.image.Pretrained` (`"last"` by default,
   `"mid"` for the middle block, and `"concat_mid_last"` to join both)
   ([#765](https://github.com/biprateep/lazy-tfm/issues/765)).

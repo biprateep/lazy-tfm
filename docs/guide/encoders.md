@@ -1274,12 +1274,19 @@ non-missing series in `fit` (`1` for 1-D series or when all fit items are
 missing).
 
 Non-finite values are dropped per channel, and the rest is read as evenly
-sampled. A series with no finite value (or a multi-channel series where any
-channel has no finite value) is treated as missing, as `None` is, and gives a
-row of `NaN`. When `n_channels == 1`, column names are unchanged (`mean`,
+sampled. A series with no finite value in any channel is missing, as `None`
+is, and gives a row of `NaN`. When some channels of a multi-channel series
+are observed and another channel has no finite value, `transform` warns once
+and sets only the unobserved channel's columns to `NaN`, keeping the observed
+channels. When `n_channels == 1`, column names are unchanged (`mean`,
 `octave0`, ...). When `n_channels > 1`, each encoder outputs every channel's
 columns in order under `channel{j}_<name>` (for example `channel0_mean`), and
-`forward()` accepts `(n, length, n_channels)` tensors. We write
+`forward()` accepts `(n, length, n_channels)` tensors. {class}`lazy.time.Pretrained`
+encodes each channel independently (one embedding per channel in channel
+order) until cross-channel attention is added for Chronos-2 and TimesFM-3
+([#515](https://github.com/biprateep/lazy-tfm/issues/515), P10-04);
+{class}`lazy.augment.Crop` and {class}`lazy.augment.Mask` refuse 2-D
+multi-channel time items until P10-02 ([#515](https://github.com/biprateep/lazy-tfm/issues/515)). We write
 $x_1, \dots, x_n$ for the finite values that remain in one channel, $m$ for
 their mean and $s$ for their standard deviation.
 

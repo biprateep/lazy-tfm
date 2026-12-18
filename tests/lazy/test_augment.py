@@ -311,3 +311,46 @@ def test_column_dropout_drops_a_unit_of_two(seed):
     table = np.arange(8.0).reshape(2, 4)
     kept = augment.ColumnDropout(0.2, random_state=seed).fit(table[:, :2]).kept_
     assert len(kept) == 1
+
+
+def test_crop_and_mask_refuse_two_dimensional_time_items_naming_p10_02():
+    rng = np.random.default_rng(11)
+    series_2d = [rng.normal(size=(20, 3)) for _ in range(4)]
+    table_2d = pd.DataFrame({"c": series_2d})
+    df_cells = [pd.DataFrame(arr, columns=["a", "b", "c"]) for arr in series_2d]
+
+    for step in (augment.Crop(0.8), augment.Mask(0.2, patch=2)):
+        for encoder in (
+            "time",
+            lazy.time.Statistics(),
+            lazy.time.PowerSpectrum(n_octaves=3),
+        ):
+            with pytest.raises(ValueError, match=r"P10-02.*#515"):
+                lazy.Tabularizer({"c": [step, encoder]}).fit(table_2d)
+        with pytest.raises(ValueError, match=r"P10-02.*#515"):
+            lazy.Tabularizer(
+                {"c": [augment.Rescale("asinh"), step, lazy.time.Statistics()]}
+            ).fit(table_2d)
+        with pytest.raises(ValueError, match=r"P10-02.*#515"):
+            sklearn_base.clone(step).fit_transform(df_cells)
+
+    # 1-D time series and 2-D greyscale images keep working.
+    table_1d = pd.DataFrame({"c": [rng.normal(size=20) for _ in range(4)]})
+    out_1d = lazy.Tabularizer(
+        {"c": [augment.Crop(0.8), lazy.time.Statistics()]},
+        n_columns=None,
+        statistics=False,
+    ).fit_transform(table_1d)
+    assert out_1d.shape == (4, len(lazy.time.STATISTICS))
+
+    grey_images = _images(n=4, shape=(8, 8))
+    grey_table = pd.DataFrame({"c": grey_images})
+    for step in (augment.Crop(0.5), augment.Mask(0.2, patch=2)):
+        direct = step.fit_transform(grey_images)
+        assert len(direct) == 4
+        out_grey = lazy.Tabularizer(
+            {"c": [step, image_lib.Pixels(size=4, n_channels=1)]},
+            n_columns=None,
+            statistics=False,
+        ).fit_transform(grey_table)
+        assert out_grey.shape == (4, 16)
