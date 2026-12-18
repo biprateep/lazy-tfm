@@ -9,7 +9,6 @@ import sys
 import types
 
 import numpy as np
-import pandas as pd
 import pytest
 from sklearn import base as sklearn_base
 from sklearn import preprocessing
@@ -42,23 +41,6 @@ def _upstream():
     module.Linear = type("Linear", (base,), {})
     module.not_a_class = 3
     return module
-
-
-def test_is_pandas_df_is_restored_where_scikit_learn_removed_it(monkeypatch):
-    dataframe = pytest.importorskip("sklearn.utils._dataframe")
-    monkeypatch.delattr(dataframe, "is_pandas_df", raising=False)
-    _compat.apply()
-    assert dataframe.is_pandas_df(pd.DataFrame({"a": [1.0]}))
-    assert not dataframe.is_pandas_df(pd.Series([1.0]))
-    assert not dataframe.is_pandas_df(np.ones((2, 2)))
-
-
-def test_a_present_is_pandas_df_is_left_as_it_is(monkeypatch):
-    dataframe = pytest.importorskip("sklearn.utils._dataframe")
-    own = object()
-    monkeypatch.setattr(dataframe, "is_pandas_df", own, raising=False)
-    _compat.apply()
-    assert dataframe.is_pandas_df is own
 
 
 def test_only_a_dense_fit_without_sample_weight_is_patched():

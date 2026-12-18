@@ -15,11 +15,11 @@ needs, and nothing more. Each patch:
 - names the upstream issue, and goes once lazy requires a release with the
   fix.
 
-:func:`apply` runs on ``import lazy``, for the packages lazy imports itself
-(scikit-learn), so that a backend's package also imports when the user, or a
-test, imports it directly. :func:`patch_quantile_transformers` runs on
-LimiX's source as :mod:`lazy.models._limix_source` loads it, and
-:func:`bind_submodules` on each backend's package as lazy imports it.
+:func:`apply` is the hook called on ``import lazy`` for patches to packages lazy
+imports itself (none are currently active).
+:func:`patch_quantile_transformers` runs on LimiX's source as
+:mod:`lazy.models._limix_source` loads it, and :func:`bind_submodules` on each
+backend's package as lazy imports it.
 
 Quantiles are the one case where a dependency's release changes outputs, not
 only what imports. scikit-learn 1.10's ``QuantileTransformer`` computes its
@@ -34,7 +34,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import functools
-import importlib
 import inspect
 import os
 import sys
@@ -74,30 +73,11 @@ QuantileMethod = Literal[
 
 
 def apply() -> None:
-    """Applies the patches to the packages that lazy itself imports."""
-    _restore_is_pandas_df()
+    """Applies the patches to the packages that lazy itself imports.
 
-
-def _restore_is_pandas_df() -> None:
-    """Restores ``sklearn.utils._dataframe.is_pandas_df``, gone in 1.10.
-
-    Every TabPFN release up to 10.4.0 imports it from that private module on
-    ``import tabpfn``, and does not call it
-    (https://github.com/PriorLabs/TabPFN/issues/1486). A release without
-    the module (1.6, for one) needs nothing: TabPFN reads another one.
+    No import-time patch is currently needed under ``tabpfn>=10.5.0``; the
+    hook stays for future dependency breaks.
     """
-    try:
-        dataframe = importlib.import_module("sklearn.utils._dataframe")
-    except ImportError:
-        return
-    if not hasattr(dataframe, "is_pandas_df"):
-        dataframe.is_pandas_df = _is_pandas_df  # type: ignore[attr-defined]
-
-
-def _is_pandas_df(X: Any) -> bool:
-    """Whether ``X`` is a pandas DataFrame, as scikit-learn 1.9 defined it."""
-    pandas = sys.modules.get("pandas")
-    return pandas is not None and isinstance(X, pandas.DataFrame)
 
 
 def bind_submodules(package: types.ModuleType) -> None:
@@ -269,13 +249,12 @@ class QuantileTransformer(preprocessing.QuantileTransformer):
 def use_quantile_method(cls: type, method: QuantileMethod) -> None:
     """Makes an upstream quantile transformer's quantiles take ``method``.
 
-    For a subclass of scikit-learn's ``QuantileTransformer`` that keeps its
-    quantile fit, such as TabPFN's ``AdaptiveQuantileTransformer``, while
-    the installed scikit-learn fits them by another method. A subclass with
-    a fit of its own, as LimiX's ``QTx``, has chosen, and is left as it is.
-    The patch holds for the process, so a direct use of the class after
-    lazy's gets the same quantiles. It covers dense input, as lazy's fits
-    pass.
+    For a subclass of scikit-learn's ``QuantileTransformer`` that inherits its
+    quantile fit while the installed scikit-learn fits them by another
+    method. A subclass with a fit of its own, as LimiX's ``QTx``, has chosen,
+    and is left as it is. The patch holds for the process, so a direct use of
+    the class after lazy's gets the same quantiles. It covers dense input, as
+    lazy's fits pass.
 
     Args:
         cls: The upstream class, patched in place.
