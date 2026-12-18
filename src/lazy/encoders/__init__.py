@@ -23,6 +23,7 @@ from lazy.encoders._base import MODALITIES
 from lazy.encoders._cache import clear_embedding_cache
 from lazy.encoders._network import Network
 from lazy.encoders._schema import ColumnSchema
+from lazy.encoders._schema import infer_schema
 from lazy.encoders._schema import Schema
 from lazy.encoders._training import Supervised
 from lazy.encoders.registry import DEFAULT_ENCODERS
@@ -51,6 +52,7 @@ __all__ = [
     "Tabularizer",
     "clear_embedding_cache",
     "get_encoder",
+    "infer_schema",
     "list_encoders",
     "register",
 ]

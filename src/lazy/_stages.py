@@ -506,7 +506,7 @@ def _seeds(member: Any, at: str) -> list[tuple[str, Any]] | None:
         if isinstance(step, tabularizer_lib.Tabularizer):
             if any(
                 isinstance(spec, (list, tuple))
-                for spec in step.columns.values()
+                for spec in step._item_columns().values()  # noqa: SLF001 - resolved item columns.
             ):
                 return None
             params.pop("random_state")

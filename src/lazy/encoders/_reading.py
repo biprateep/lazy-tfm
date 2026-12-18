@@ -58,7 +58,7 @@ class Reading(tabularizer.Tabularizer):
 
     def __init__(
         self,
-        columns: Mapping[Hashable, Any],
+        columns: Mapping[Hashable, Any] | None,
         *,
         n_columns: int | None,
         table: str | tabularizer.Source,
@@ -106,7 +106,7 @@ class Reading(tabularizer.Tabularizer):
             ValueError: As :meth:`fit` raises it.
         """
         frame = tabularizer._frame(X)  # noqa: SLF001 - the Tabularizer's reading of a table.
-        names = itertools.chain(self.columns, *self.embedded.values())
+        names = itertools.chain(self._item_columns(), *self.embedded.values())
         if not frame.shape[1] or (
             _drops(self.remainder)
             and not any(name in frame.columns for name in names)
@@ -181,6 +181,7 @@ class Reading(tabularizer.Tabularizer):
         """
         packed, present = _packed(self.embedded, X)
         have = tabularizer._frame(packed).columns  # noqa: SLF001 - as in _fit_table.
+        item_columns = self._item_columns()
         return packed, [
             (
                 index,
@@ -189,7 +190,7 @@ class Reading(tabularizer.Tabularizer):
                 if column in present
                 else spec,
             )
-            for index, (column, spec) in enumerate(self.columns.items())
+            for index, (column, spec) in enumerate(item_columns.items())
             if column in have
         ]
 
@@ -220,13 +221,14 @@ class Reading(tabularizer.Tabularizer):
         if weights is None or isinstance(weights, str):
             return weights
         read = {column for _, column, _ in given}
+        item_columns = self._item_columns()
         return [
             *(
                 weight
-                for column, weight in zip(self.columns, weights, strict=False)
+                for column, weight in zip(item_columns, weights, strict=False)
                 if column in read
             ),
-            *list(weights)[len(self.columns) :],
+            *list(weights)[len(item_columns) :],
         ]
 
     def _reads_items(self, column: Hashable) -> bool:
@@ -368,7 +370,10 @@ def reading(
     Returns:
         The clone, with ``tab``'s parameters, cloned, and ``embedded``.
     """
+    resolved = tab.__dict__.get("_resolved_columns")
     params = sklearn_base.clone(tab).get_params(deep=False)
+    if resolved is not None:
+        params["columns"] = dict(resolved)
     params["embedded"] = {
         column: tuple(names) for column, names in embedded.items()
     }
@@ -453,7 +458,7 @@ def new_encoders(
     """
     return {
         column: encoder
-        for column, (_, encoder) in new_steps(tab, tab.columns).items()
+        for column, (_, encoder) in new_steps(tab, tab._item_columns()).items()  # noqa: SLF001 - resolved item columns.
     }
 
 
@@ -478,7 +483,7 @@ def new_steps(
     wanted = set(columns)
     return {
         column: tabularizer._steps_of(column, spec, None, 0)  # noqa: SLF001 - the Tabularizer's reading of a spec.
-        for column, spec in tab.columns.items()
+        for column, spec in tab._item_columns().items()  # noqa: SLF001 - resolved item columns.
         if column in wanted
     }
 
@@ -540,11 +545,13 @@ def fit_embed(
         UnknownNameError: As the Tabularizer's fit raises it.
         ValueError: As the Tabularizer's fit raises it.
     """
+    item_columns = tab._item_columns()  # noqa: SLF001 - resolved item columns.
     tab._reset()  # noqa: SLF001 - fitted here, as fit would.
     frame = tabularizer._frame(X)  # noqa: SLF001 - as in Reading._fit_table.
-    order = list(tab.columns)
+    order = list(item_columns)
     given = [
-        (order.index(column), column, tab.columns[column]) for column in columns
+        (order.index(column), column, item_columns[column])
+        for column in columns
     ]
     positions = [_position(frame, column) for column in columns]
     fitted, blocks = tab._fit_items(frame, given, positions, y)  # noqa: SLF001 - as above.

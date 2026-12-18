@@ -95,6 +95,12 @@ change the API.
 
 ### Added
 
+- Added `lazy.infer_schema` (`lazy.encoders.infer_schema`) to preview resolved
+  column roles and inference warnings without loading weights or opening paths
+  or URLs, added `Schema.warnings`, enabled partial `columns=` overrides
+  (including explicit scalar roles) and `columns=None` on `Tabularizer`, and
+  aligned reordered named DataFrame queries in `Tabularizer.transform`
+  ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
 - Added a read-only `schema_` property (`lazy.Schema` holding `ColumnSchema`
   entries) on fitted `Tabularizer` instances, recording each input column's
   resolved `role` (or `None` for legacy pickles without stored dtypes),

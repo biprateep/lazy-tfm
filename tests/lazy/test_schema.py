@@ -22,8 +22,11 @@ import torch
 
 import lazy
 from lazy.encoders import _base
+from lazy.encoders import _reading
 from lazy.encoders import _schema
+from lazy.encoders import registry as enc_registry
 from lazy.encoders import tabularizer
+from lazy.models import _hub
 
 N_ROWS = 40
 
@@ -533,3 +536,279 @@ def test_encoders_schema_module_imports_cleanly_in_fresh_process():
         [sys.executable, "-c", "import lazy.encoders._schema"],
         check=True,
     )
+
+
+class _FakePILImage:
+    """Duck-typed PIL-like image stub without importing Pillow."""
+
+    __module__ = "PIL.Image"
+
+    def __init__(self, size=(8, 8), mode="RGB"):
+        self.size = size
+        self.mode = mode
+
+
+class _StubImageEncoder(_base.BaseEncoder):
+    """Offline fake image encoder for inferred-column Tabularizer tests."""
+
+    modality = "image"
+
+    def __init__(self, *, batch_size: int = 32, cache: bool = False):
+        self.batch_size = batch_size
+        self.cache = cache
+
+    def _width(self) -> int:
+        return 2
+
+    def _encode(self, items):
+        return np.array(
+            [[float(np.mean(item)), float(np.std(item))] for item in items],
+            dtype=np.float64,
+        )
+
+
+def test_infer_schema_imports_no_optional_heavy_libraries_or_weights():
+    code = (
+        "import sys, pandas as pd, lazy\n"
+        "heavy = {'torch', 'transformers', 'PIL', 'timm'}\n"
+        "before = heavy & set(sys.modules)\n"
+        "assert not ({'torch', 'transformers', 'timm'} & before)\n"
+        "df = pd.DataFrame({'num': [1.0, 2.0], "
+        "'prose': ['a long enough sentence describing a galaxy', "
+        "'another descriptive sentence about a star']})\n"
+        "s = lazy.infer_schema(df)\n"
+        "assert s['prose'].role == 'text'\n"
+        "assert (heavy & set(sys.modules)) == before\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_infer_schema_recognizes_scalars_items_and_warns_without_downloads(
+    monkeypatch,
+):
+    monkeypatch.setattr(_hub.Checkpoint, "download", backend_fakes.no_download)
+    rng = np.random.default_rng(7)
+    frame = pd.DataFrame(
+        {
+            "num": rng.normal(size=12),
+            "flag": [bool(i % 2) for i in range(12)],
+            "cat": pd.Categorical(["a", "b"] * 6),
+            "ord": pd.Categorical(
+                ["lo", "hi"] * 6, categories=["lo", "hi"], ordered=True
+            ),
+            "label": ["alpha", "beta"] * 6,
+            "prose": [
+                f"this is descriptive free text entry number {i}"
+                for i in range(12)
+            ],
+            "img_arr": [rng.uniform(size=(8, 8, 3)) for _ in range(12)],
+            "img_pil": [_FakePILImage() for _ in range(12)],
+            "series": [rng.normal(size=5 + (i % 4)) for i in range(12)],
+        }
+    )
+    schema = lazy.infer_schema(frame)
+
+    assert isinstance(schema, lazy.Schema)
+    assert schema["num"].role == "numeric"
+    assert schema["flag"].role == "boolean"
+    assert schema["cat"].role == "categorical"
+    assert schema["ord"].role == "ordered_categorical"
+    assert schema["label"].role == "categorical"
+    assert schema["prose"].role == "text"
+    assert schema["prose"].encoder == "text_pretrained"
+    assert schema["img_arr"].role == "image"
+    assert schema["img_arr"].encoder == "image_pretrained"
+    assert schema["img_pil"].role == "image"
+    assert schema["img_pil"].encoder == "image_pretrained"
+    assert schema["series"].role == "time"
+    assert schema["series"].encoder == "time_pretrained"
+    assert all(not entry.declared for entry in schema)
+    assert len(schema.warnings) == 4
+    assert hash(schema)
+
+
+@pytest.mark.parametrize(
+    ("values", "match"),
+    [
+        ([np.zeros((6, 6)), np.ones((6, 6))], "2-D array"),
+        ([np.zeros((3, 16, 16)), np.ones((3, 16, 16))], "ambiguous 3-D"),
+        ([np.zeros((3, 3, 3)), np.ones((3, 3, 3))], "ambiguous 3-D"),
+        ([np.zeros((8, 8, 5)), np.ones((8, 8, 5))], "ambiguous 3-D"),
+        ([np.zeros(10), np.ones(10)], "fixed-length 1-D"),
+        ([[[1.0, 2.0], [3.0]], [[4.0]]], "ragged"),
+        ([np.zeros((2, 2, 2, 2)), np.ones((2, 2, 2, 2))], "4-D"),
+        ([np.zeros(4), np.zeros((4, 4))], "different ranks"),
+        ([np.zeros(4), "not_an_array"], "mixes array"),
+        ([_FakePILImage(), "not_an_image"], "mixes PIL"),
+        ([np.array(["a", "b"]), np.array(["c", "d"])], "non-numeric array"),
+    ],
+)
+def test_infer_schema_rejects_ambiguous_or_mixed_items(values, match):
+    frame = pd.DataFrame({"x": values})
+    with pytest.raises(ValueError, match=match):
+        lazy.infer_schema(frame)
+
+
+def test_infer_schema_rejects_path_objects_without_opening(tmp_path):
+    target = tmp_path / "cutout.png"
+    target.write_bytes(b"not an image")
+    frame = pd.DataFrame({"path": [target, target]})
+    with pytest.raises(ValueError, match="path objects"):
+        lazy.infer_schema(frame)
+
+
+def test_infer_schema_never_opens_path_or_url_strings(tmp_path, monkeypatch):
+    target = tmp_path / "cutout.png"
+    target.write_bytes(b"not an image")
+
+    def _forbid_open(*_args, **_kwargs):
+        raise AssertionError("infer_schema must not open files")
+
+    monkeypatch.setattr("builtins.open", _forbid_open)
+    frame = pd.DataFrame(
+        {
+            "file_str": [str(target), str(tmp_path / "other.fits")],
+            "url_str": [
+                "https://example.org/a.png",
+                "http://example.org/b.png",
+            ],
+        }
+    )
+    schema = lazy.infer_schema(frame)
+    for col in ("file_str", "url_str"):
+        assert schema[col].role == "categorical"
+        assert schema[col].encoder is None
+    assert len(schema.warnings) == 2
+
+
+def test_infer_schema_flags_numeric_strings_ids_and_object_scalars():
+    frame = pd.DataFrame(
+        {
+            "num_str": ["1.5", "2.0", "3.5", "4.0"],
+            "obj_num": pd.Series([1, 2, 3, 4], dtype=object),
+            "mixed": pd.Series([1, "two", 3.0, "four"], dtype=object),
+            "all_na": pd.Series([None, None, None, None], dtype=object),
+        }
+    )
+    schema = lazy.infer_schema(frame)
+    assert schema["num_str"].role == "categorical"
+    assert schema["obj_num"].role == "categorical"
+    assert schema["mixed"].role == "categorical"
+    assert schema["all_na"].role == "categorical"
+    assert any("finite numbers" in w for w in schema.warnings)
+    assert any(
+        "mixed scalar" in w or "non-string" in w for w in schema.warnings
+    )
+    assert any("all values are missing" in w for w in schema.warnings)
+
+    hi_df = pd.DataFrame({"ids": [f"ID_{i}" for i in range(12)]})
+    hi_schema = lazy.infer_schema(hi_df)
+    assert hi_schema["ids"].role == "categorical"
+    assert any("identifiers" in w for w in hi_schema.warnings)
+
+
+def test_tabularizer_partial_overrides_and_scalar_override(monkeypatch):
+    monkeypatch.setattr(enc_registry, "ENCODERS", dict(enc_registry.ENCODERS))
+    monkeypatch.setattr(
+        enc_registry, "DEFAULT_ENCODERS", dict(enc_registry.DEFAULT_ENCODERS)
+    )
+    enc_registry.ENCODERS["stub_img"] = _StubImageEncoder
+    enc_registry.DEFAULT_ENCODERS["image"] = "stub_img"
+
+    rng = np.random.default_rng(3)
+    frame = pd.DataFrame(
+        {
+            "mag": rng.normal(size=N_ROWS),
+            "prose_as_cat": [
+                f"long descriptive label kept as category {i % 3}"
+                for i in range(N_ROWS)
+            ],
+            "cutout": [rng.uniform(size=(8, 8, 3)) for _ in range(N_ROWS)],
+            "notes": [f"short note {i % 4}" for i in range(N_ROWS)],
+        }
+    )
+    tab = lazy.Tabularizer(
+        {"prose_as_cat": "categorical", "notes": _SimpleTextEncoder()},
+        n_columns=None,
+        statistics=False,
+    )
+    with pytest.warns(lazy.LazyWarning, match="inferred item columns"):
+        out = tab.fit_transform(frame)
+
+    schema = tab.schema_
+    assert schema["notes"].declared is True
+    assert schema["notes"].role == "text"
+    assert schema["prose_as_cat"].declared is True
+    assert schema["prose_as_cat"].role == "categorical"
+    assert schema["prose_as_cat"].encoder is None
+    assert schema["cutout"].declared is False
+    assert schema["cutout"].role == "image"
+    assert schema["cutout"].encoder == "stub_img"
+    assert schema["mag"].declared is False
+    assert schema["mag"].role == "numeric"
+    assert schema.warnings
+    assert out.shape[0] == N_ROWS
+
+    # Reordered named queries produce identical output.
+    reversed_frame = frame[list(reversed(frame.columns))]
+    pd.testing.assert_frame_equal(tab.transform(reversed_frame), out)
+
+    # Clone and pickle round-trip cleanly.
+    cloned = sklearn_base.clone(tab)
+    assert not hasattr(cloned, "_resolved_columns")
+    restored = pickle.loads(pickle.dumps(tab))
+    pd.testing.assert_frame_equal(restored.transform(reversed_frame), out)
+
+    # Reading helpers preserve resolved item columns for interp.
+    assert set(_reading.new_encoders(tab)) == {"notes", "cutout"}
+    subset_reader = _reading.reading(tab, {"notes": ("notes__0", "notes__1")})
+    assert set(subset_reader.columns) == {"notes", "cutout"}
+
+
+def test_tabularizer_columns_none_infers_pure_scalar_table_and_aligns():
+    frame, _ = _sample_table()
+    scalar_only = frame[["mag", "flag", "color", "grade"]]
+    tab = lazy.Tabularizer(n_columns=None)
+    out = tab.fit_transform(scalar_only)
+
+    assert tab.schema_.item_columns == ()
+    assert tab.schema_.table_columns == ("mag", "flag", "color", "grade")
+    assert all(not entry.declared for entry in tab.schema_)
+    pd.testing.assert_frame_equal(
+        tab.transform(scalar_only[["grade", "color", "flag", "mag"]]), out
+    )
+    with pytest.raises(ValueError, match="feature names"):
+        tab.transform(scalar_only.rename(columns={"mag": "flux"}))
+
+
+def test_tabularizer_rejects_inference_and_scalar_overrides_with_drop():
+    frame = pd.DataFrame({"mag": [1.0, 2.0, 3.0], "notes": ["a", "b", "c"]})
+    with pytest.raises(ValueError, match="cannot infer columns"):
+        lazy.Tabularizer(remainder="drop").fit(frame)
+    with pytest.raises(ValueError, match="cannot be combined"):
+        lazy.Tabularizer({"mag": "numeric"}, remainder="drop").fit(frame)
+    with pytest.raises(ValueError, match="declares 'numeric'"):
+        lazy.infer_schema(frame, columns={"notes": "numeric"})
+    with pytest.raises(ValueError, match="declares 'boolean'"):
+        lazy.infer_schema(frame, columns={"mag": "boolean"})
+    with pytest.raises(ValueError, match="ordered_categorical"):
+        lazy.infer_schema(
+            pd.DataFrame({"c": pd.Categorical(["a", "b"])}),
+            columns={"c": "ordered_categorical"},
+        )
+    with pytest.raises(ValueError, match="non-scalar item"):
+        lazy.infer_schema(
+            pd.DataFrame({"arr": [np.zeros(4), np.ones(4)]}),
+            columns={"arr": "categorical"},
+        )
+
+
+def test_tabularizer_failed_fit_clears_schema_state():
+    frame = pd.DataFrame(
+        {"mag": [1.0, 2.0, 3.0, 4.0], "ambig": [np.zeros(3)] * 4}
+    )
+    tab = lazy.Tabularizer(n_columns=None)
+    with pytest.raises(ValueError, match="fixed-length 1-D"):
+        tab.fit(frame)
+    assert not hasattr(tab, "_resolved_columns")
+    assert not hasattr(tab, "encoders_")
