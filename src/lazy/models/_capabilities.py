@@ -57,9 +57,10 @@ class ModelCapabilities:
         differentiable_tasks: Tasks supporting a differentiable forward pass
             (subset of ``("regression", "classification")``);
             ``bool(differentiable_tasks)`` indicates whether any task supports
-            one. Classification applies to native classification heads; lazy's
-            opt-in ECOC (``class_extension="ecoc"`` beyond ``max_classes``)
-            does not yet have a differentiable pass (``#695``).
+            one. Classification covers native classification heads and lazy's
+            opt-in ECOC (``class_extension="ecoc"``); two upstream multi-class
+            extensions raise ``NotImplementedError`` (see
+            :doc:`/guide/classification`).
         differentiable_missing: Whether the differentiable pass handles ``NaN``
             inputs directly with zero gradient.
     """

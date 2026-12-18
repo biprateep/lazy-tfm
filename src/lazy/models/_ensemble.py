@@ -44,6 +44,7 @@ import contextlib
 import dataclasses
 import functools
 import itertools
+import math
 import numbers
 import pathlib
 import sys
@@ -990,8 +991,19 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         parts: list[Any] = []
         # The members each group runs.
         counts = []
-        for handle, group, fitted, clipper in zip(
-            self.handles_,
+        codebook = getattr(self, "_ecoc_codebook_", None)
+        slots = getattr(self, "_ecoc_slots_", None)
+        group_sources: Sequence[Any]
+        if classifies and codebook is not None and slots is not None:
+            use_ecoc = True
+            group_sources = slots
+            limit = self._group_n_classes()
+        else:
+            use_ecoc = False
+            group_sources = self.handles_
+            limit = 0
+        for source, group, fitted, clipper in zip(
+            group_sources,
             self.member_groups_,
             self.transformers_,
             self.clippers_,
@@ -1013,15 +1025,33 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 else {}
             )
             rows = slice(None) if group.rows is None else group.rows
-            args = (
-                handle,
-                self._prepare(X[rows], group, fitted, clipper),
-                targets[rows],
-                self._prepare(query, group, fitted, clipper),
-                group,
-            )
-            if trimmed:
-                answers = forward_members(*args, **some)
+            X_prepared = self._prepare(X[rows], group, fitted, clipper)
+            query_prepared = self._prepare(query, group, fitted, clipper)
+            if use_ecoc:
+                assert codebook is not None  # Narrowed by use_ecoc.
+                y_codes = targets[rows].astype(np.intp, copy=False)
+                parts.append(
+                    self._differentiable_ecoc_group(
+                        source,
+                        codebook,
+                        limit,
+                        X_prepared,
+                        y_codes,
+                        query_prepared,
+                        group,
+                        forward_group,
+                        some,
+                    )
+                )
+            elif trimmed:
+                answers = forward_members(
+                    source,
+                    X_prepared,
+                    targets[rows],
+                    query_prepared,
+                    group,
+                    **some,
+                )
                 if len(answers) != len(positions):
                     raise RuntimeError(
                         f"{type(self).__name__}._forward_members returned "
@@ -1029,7 +1059,16 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                     )
                 parts.extend(answers)
             else:
-                parts.append(forward_group(*args, **some))
+                parts.append(
+                    forward_group(
+                        source,
+                        X_prepared,
+                        targets[rows],
+                        query_prepared,
+                        group,
+                        **some,
+                    )
+                )
         weights = (
             None if chosen is None else np.array(counts, float) / sum(counts)
         )
@@ -1050,6 +1089,69 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             ),
             weights,
         )
+
+    def _differentiable_ecoc_group(
+        self,
+        group_slots: Sequence[tuple[str, int]],
+        codebook: _typing.IntArray,
+        limit: int,
+        X_prepared: Any,
+        y_codes: _typing.IntArray,
+        query_prepared: Any,
+        group: _members.MemberGroup,
+        forward_group: Callable[..., Any],
+        some: Mapping[str, Any],
+    ) -> _differentiable.TorchCategorical:
+        """Runs one ECOC member group differentiably across its task slots.
+
+        Args:
+            group_slots: Per-task slot entries ``("constant", code)`` or
+                ``("handle", handle_index)`` matching the rows of ``codebook``.
+            codebook: Integer ECOC codebook of shape ``(n_tasks, n_classes)``.
+            limit: Per-task class capacity ``M`` seen by each native group.
+            X_prepared: Prepared context feature tensor for this group, shape
+                ``(n_group_rows, n_group_features)``.
+            y_codes: Integer class codes for ``X_prepared``, shape
+                ``(n_group_rows,)``.
+            query_prepared: Prepared query feature tensor for this group, shape
+                ``(n_queries, n_group_features)``.
+            group: Member group descriptor whose seed derives per-task seeds.
+            forward_group: Differentiable class-group forward hook (already
+                bound with ``context_moves=True`` when requested).
+            some: Optional keyword arguments for member subsetting (for
+                example ``{"members": positions}`` or ``{}``).
+
+        Returns:
+            Decoded :class:`~lazy.models._differentiable.TorchCategorical` over
+            all ``n_classes`` classes.
+        """
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        task_log_probs: list[Any] = []
+        n_queries = len(query_prepared)
+        for task_index, (kind, value) in enumerate(group_slots):
+            if kind == "constant":
+                log_probs = torch.full(
+                    (n_queries, limit), -math.inf, dtype=torch.float64
+                )
+                log_probs[:, value] = 0.0
+            else:
+                y_task = _ecoc.encode(codebook, y_codes, task_index)
+                task_group = dataclasses.replace(
+                    group, seed=_ecoc.task_seed(group.seed, task_index)
+                )
+                task_cat = forward_group(
+                    self.handles_[value],
+                    X_prepared,
+                    y_task,
+                    query_prepared,
+                    task_group,
+                    **some,
+                )
+                log_probs = task_cat._normalized()  # noqa: SLF001 - normalizer.
+            task_log_probs.append(log_probs)
+        decoded = _ecoc.decode_torch(codebook, limit, task_log_probs)
+        return _differentiable.TorchCategorical(decoded, ordered=self.ordered_)
 
     def _chosen_members(self, members: Sequence[int]) -> set[int]:
         """The members a pass runs, checked.
@@ -1115,18 +1217,11 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 f"{self.display_name} {self.version} has no differentiable "
                 f"forward pass; its versions with one: {', '.join(versions)}"
             )
-        if self._classifies():
-            if "classification" not in diff_tasks:
-                raise NotImplementedError(
-                    f"{type(self).__name__} has no differentiable "
-                    "classification pass"
-                )
-            if self._uses_lazy_ecoc():
-                raise NotImplementedError(
-                    f"{type(self).__name__} has no differentiable pass for "
-                    "LAZY's ECOC classification (class_extension='ecoc') yet "
-                    "(#695)"
-                )
+        if self._classifies() and "classification" not in diff_tasks:
+            raise NotImplementedError(
+                f"{type(self).__name__} has no differentiable "
+                "classification pass"
+            )
         if hasattr(self, "constant_target_"):
             raise ValueError(
                 "a differentiable forward pass needs a target that is not "
