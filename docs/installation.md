@@ -41,7 +41,8 @@ machines with an NVIDIA GPU; on CPU-only Linux machines you can install
 CPU-only PyTorch instead:
 
 ```console
-pip install lazy-tfm --extra-index-url https://download.pytorch.org/whl/cpu
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install lazy-tfm
 ```
 
 Or with `uv`:
