@@ -19,7 +19,9 @@ import test_sources
 
 import lazy
 from lazy import encoders
+from lazy.models import _ensemble
 from lazy.models import registry
+from lazy.models import tabpfn
 
 GRID = lazy.Grid.linear(-6.0, 6.0, 40, normalization="trapezoid")
 
@@ -560,3 +562,108 @@ def test_pipeline_leaves_missing_and_invalid_targets_for_validation():
         pipe.fit(X, np.array(["bad"] * 30))
     with pytest.raises(ValueError, match="non-finite"):
         pipe.fit(X, np.array(["1.0"] * 29 + ["nan"]))
+
+
+def test_pipeline_rejects_unsupported_tasks_and_limits_before_steps(
+    monkeypatch,
+):
+    calls = 0
+
+    class _TrackingTransformer(
+        sklearn_base.TransformerMixin, sklearn_base.BaseEstimator
+    ):
+        def fit(self, X, y=None):
+            nonlocal calls
+            del X, y
+            calls += 1
+            return self
+
+        def transform(self, X):
+            return X
+
+    def fail_download(self):
+        raise AssertionError("checkpoint loaded")
+
+    monkeypatch.setattr(
+        _ensemble.ContextEnsembleEstimator, "_load_checkpoint", fail_download
+    )
+    rng = np.random.default_rng(14)
+    X = rng.normal(size=(36, 2))
+    y_12 = np.array([f"c{i}" for i in range(12)] * 3)
+    y_3 = np.array(["a", "b", "c"] * 12)
+    y_reg = rng.normal(size=len(X))
+
+    with pytest.raises(ValueError, match="at most 10 classes"):
+        lazy.make_pipeline(_TrackingTransformer(), lazy.LazyModel("tabfm")).fit(
+            X, y_12
+        )
+    assert calls == 0
+
+    monkeypatch.delitem(tabpfn._CLASS_RECIPES, "v3")
+    with pytest.raises(NotImplementedError, match="does not classify"):
+        lazy.make_pipeline(
+            _TrackingTransformer(), lazy.LazyModel("tabpfn", version="v3")
+        ).fit(X, y_3)
+    assert calls == 0
+
+    with pytest.raises(ValueError, match="conflicts with regression"):
+        lazy.make_pipeline(
+            _TrackingTransformer(),
+            lazy.LazyEnsembleModel(
+                [lazy.LazyClassifier("tabpfn")], task="regression"
+            ),
+        ).fit(X, y_reg)
+    assert calls == 0
+
+    with pytest.raises(ValueError, match="at most 10 classes"):
+        lazy.make_pipeline(
+            _TrackingTransformer(),
+            lazy.LazyEnsembleModel(["tabpfn", "tabfm"], pooling="linear"),
+        ).fit(X, y_12)
+    assert calls == 0
+
+    with pytest.raises(ValueError, match="task='regression'"):
+        lazy.make_pipeline(
+            _TrackingTransformer(),
+            lazy.CalibratedClassifier(
+                lazy.LazyModel("tabpfn", task="regression")
+            ),
+        ).fit(X, y_3)
+    assert calls == 0
+
+    with pytest.raises(lazy.UnknownNameError, match="unknown version 'v99'"):
+        lazy.make_pipeline(
+            _TrackingTransformer(), lazy.LazyModel("tabpfn", version="v99")
+        ).fit(X, y_3)
+    assert calls == 0
+
+
+def test_trains_through_pipeline_warns_once_on_boolean_classes():
+    class _TrainedStep(
+        sklearn_base.TransformerMixin, sklearn_base.BaseEstimator
+    ):
+        trains_through_model = True
+
+        def fit(self, X, y=None):
+            return self
+
+        def _fit_through(self, X, y, later, model):
+            del y, later, model
+            self.context_rows_ = np.arange(len(X))
+            return X
+
+        def transform(self, X):
+            return X
+
+    X = np.random.default_rng(15).normal(size=(40, 2))
+    y_bool = X[:, 0] > 0
+    pipe = lazy.make_pipeline(
+        _TrainedStep(),
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+    )
+    with pytest.warns(FutureWarning, match="read as two classes") as caught:
+        pipe.fit(X, y_bool)
+    bool_warns = [w for w in caught if "y is boolean" in str(w.message)]
+    assert len(bool_warns) == 1
+    assert pipe.classes_.dtype == bool
+    np.testing.assert_array_equal(pipe.classes_, [False, True])

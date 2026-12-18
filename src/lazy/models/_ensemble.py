@@ -1258,10 +1258,10 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 [", ".join(found[:-1]), found[-1]] if found[:-1] else found
             )
             others = f" {self.display_name} {listed} classify."
+        guide = base._CLASSIFICATION_GUIDE  # noqa: SLF001 - lazy's own.
         return (
-            f"{name} does not classify yet: lazy is adding each backend's own"
-            f" classifier ({base._ISSUE}). To fit numbers as numbers, pass"  # noqa: SLF001 - lazy's own.
-            f" task='regression'.{others}"
+            f"{name} does not classify ({guide}). To fit numbers as "
+            f"numbers, pass task='regression'.{others}"
         )
 
     def _has_softmax(self) -> bool:
@@ -1460,10 +1460,9 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     def _fit_classes(self, X: pd.DataFrame, y: _typing.IntArray) -> None:
         # Neither the limit nor a missing class head needs the package, so
         # both are reported before it is imported.
-        self._check_version()
-        self._check_class_limit()
-        if self.n_classes_ > 1 and not self._has_class_head():
-            raise NotImplementedError(self._no_classifier())
+        self._check_task_support(
+            "classification", self.n_classes_, ordered=self.ordered_
+        )
         self._import_backend()
         fell_back = self._start_fit()
         if self.n_classes_ == 1:
@@ -1672,6 +1671,23 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 if kind == "handle":
                     yield group, self.handles_[value]
 
+    def _check_task_support(
+        self,
+        task: str,
+        n_classes: int | None = None,
+        *,
+        ordered: bool = False,
+    ) -> None:
+        """Checks version, class limit, and classifier head before loading."""
+        del ordered
+        self._check_version()
+        if task != "classification":
+            return
+        if n_classes is not None:
+            self._check_class_limit(n_classes)
+        if (n_classes is None or n_classes > 1) and not self._has_class_head():
+            raise NotImplementedError(self._no_classifier())
+
     def _check_class_extension(self) -> None:
         """Validates ``class_extension`` before class limits or imports."""
         if not (
@@ -1683,18 +1699,22 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
                 f"{self.class_extension=}"
             )
 
-    def _check_class_limit(self) -> None:
+    def _check_class_limit(self, n_classes: int | None = None) -> None:
         """Refuses more classes than the model takes, naming who takes them.
 
+        Args:
+            n_classes: Class count to validate, or ``None`` to use
+                ``self.n_classes_``.
+
         Raises:
-            ValueError: If ``n_classes_`` exceeds the version's
+            ValueError: If ``n_classes`` exceeds the version's
                 ``max_classes`` and neither its package nor
                 ``class_extension="ecoc"`` extends it.
         """
         self._check_class_extension()
         limit = self.max_classes.get(self.version)
-        n_classes = self.n_classes_
-        if limit is None or n_classes <= limit:
+        count = self.n_classes_ if n_classes is None else n_classes
+        if limit is None or count <= limit:
             return
         if self.class_extension == "ecoc" or self.version in self.many_classes:
             return
@@ -1703,9 +1723,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             if self.version in self.unconfirmed_classes
             else ""
         )
-        alternatives = _class_alternatives(
-            n_classes, self.backend, self.version
-        )
+        alternatives = _class_alternatives(count, self.backend, self.version)
         ecoc_hint = (
             " Or pass class_extension='ecoc' to run LAZY's error-correcting "
             "output codes."
@@ -1714,7 +1732,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         )
         raise ValueError(
             f"{self.display_name} {self.version} takes at most {limit} "
-            f"classes{caveat}, and this target has {n_classes}. "
+            f"classes{caveat}, and this target has {count}. "
             f"{alternatives}{ecoc_hint}"
         )
 
@@ -2666,8 +2684,8 @@ def _class_alternatives(
 ) -> str:
     """The registered backends that take ``n_classes`` classes, as a sentence.
 
-    Those that classify now come apart from those whose classifiers #695
-    adds; a limit that is not confirmed says so.
+    Those that classify now come apart from estimators without a class head;
+    a limit that is not confirmed says so.
 
     Args:
         n_classes: The number of classes.
@@ -2736,8 +2754,9 @@ def _class_alternatives(
                 "these will"
             )
         )
+        guide = base._CLASSIFICATION_GUIDE  # noqa: SLF001 - lazy's own.
         sentences.append(
-            f"{lead} once their classifiers are added ({base._ISSUE}): "  # noqa: SLF001 - lazy's own.
+            f"{lead} once their classifiers are added ({guide}): "
             f"{'; '.join(planned)}."
         )
     return " ".join(sentences) or "No registered backend takes that many."
