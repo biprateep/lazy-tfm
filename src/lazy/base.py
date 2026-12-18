@@ -54,7 +54,7 @@ estimator can implement the same protocol.
 from __future__ import annotations
 
 import abc
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 import contextlib
 import numbers
 from typing import Any, ClassVar, Literal, NamedTuple, TypeAlias
@@ -783,15 +783,16 @@ class BaseDensityRegressor(
         """One value per row, reducing each prediction by ``method``.
 
         When ``y_grid`` is ``None`` and ``method`` is ``"median"`` (the
-        regression default), ``"mean"`` or ``"mode"``, a regressor reduces
-        its native distributions (:meth:`predict_distribution`) directly
-        without project-to-grid discretization. When ``y_grid`` is given or
-        ``method="peak_mean"``, it reduces densities on that grid instead. The
-        four definitions disagree when a distribution is skewed or multimodal:
-        ``mean`` lands between two peaks where there is little probability,
-        while ``mode`` and ``peak_mean`` pick one peak and ``median`` splits
-        probability mass in half. If you want several grid summaries, call
-        :meth:`predict_proba` once and pass the result to
+        regression default) or ``"mean"``, a regressor reduces its native
+        distributions (:meth:`predict_distribution`) directly without
+        project-to-grid discretization; explicit ``method="mode"`` stays on
+        the default grid. When ``y_grid`` is given or ``method`` is
+        ``"mode"`` or ``"peak_mean"``, it reduces densities on that grid
+        instead. The four definitions disagree when a distribution is skewed
+        or multimodal: ``mean`` lands between two peaks where there is little
+        probability, while ``mode`` and ``peak_mean`` pick one peak and
+        ``median`` splits probability mass in half. If you want several grid
+        summaries, call :meth:`predict_proba` once and pass the result to
         :func:`lazy.metrics.grid_point_estimates` rather than re-running the
         model per definition.
 
@@ -806,8 +807,8 @@ class BaseDensityRegressor(
                 default) uses ``"median"`` for regression and ``"mode"`` for
                 classification.
             y_grid: The grid to evaluate on; ``None`` reduces the native
-                distribution for ``"median"``, ``"mean"`` and ``"mode"``, or
-                uses this model's default grid for ``"peak_mean"``.
+                distribution for ``"median"`` and ``"mean"``, or uses this
+                model's default grid for ``"mode"`` and ``"peak_mean"``.
 
         Returns:
             Point estimates, shape (n_samples,). A classifier defaults to
@@ -892,15 +893,16 @@ class BaseDensityRegressor(
         scale: metrics.Scale = "none",
         unseen: metrics.Unseen = "raise",
     ) -> pd.DataFrame:
-        """Scores predictions for ``X`` with the full diagnostic metric set.
+        """Scores predictions for ``X`` in blocks using :mod:`lazy.metrics`.
 
-        A convenience wrapper over :func:`lazy.metrics.summarize`; that
-        function is the general-purpose entry point, taking PDFs you already
-        have. Rows are predicted and scored a chunk or block at a time, as in
+        Rows are predicted and scored a block at a time, as in
         :meth:`predict`. When ``y_grid`` is ``None`` and ``method`` is
-        ``"median"`` (the regression default), ``"mean"`` or ``"mode"``,
-        point estimates come from the same native forecasts used to tabulate
-        the density scores, in one pass.
+        ``"median"`` (the regression default) or ``"mean"``, point estimates
+        come from the same native forecasts used to tabulate the density
+        scores, in one pass, so they can differ from
+        :func:`lazy.metrics.summarize` on tabulated PDFs; pass
+        ``y_grid=model.grid_`` to evaluate point estimates on the grid as
+        :func:`~lazy.metrics.summarize` does.
 
         Args:
             X: Features, shape (n_samples, n_features).
@@ -984,7 +986,7 @@ class BaseDensityRegressor(
         :func:`lazy.metrics.density_scorer` all score through this. When
         ``y_grid`` is ``None`` and ``method`` is in
         :data:`_NATIVE_POINT_ESTIMATORS`, densities and native point
-        estimates come from the same forecast chunk. A classifier gives each
+        estimates come from the same forecast block. A classifier gives each
         name's class counterpart (:data:`lazy.metrics.CLASS_COUNTERPARTS`)
         under the name, the codes of the labels as ``y`` and NaN as ``pit``.
 
@@ -1011,34 +1013,35 @@ class BaseDensityRegressor(
         grid = self._resolve_grid(y_grid)
         X = self._check_features(X)
         y = _inputs.check_target(y, len(X))
-        pits, terms, points = [], [], []
-        if (
-            method is not None
+        native = (
+            method
+            if method is not None
             and y_grid is None
             and method in _NATIVE_POINT_ESTIMATORS
+            else None
+        )
+        pits, terms, points = [], [], []
+        for rows, raw_pdfs, point in self._pdf_and_point_blocks(
+            X, grid, self._block_size(grid), native
         ):
-            blocks: Iterator[
-                tuple[slice, _typing.FloatArray, _typing.FloatArray | None]
-            ] = (
-                (rows, density, _native_point_estimate(dist, method))
-                for rows, density, dist in self._native_density_blocks(X, grid)
+            density = self._checked_densities(
+                raw_pdfs, rows.stop - rows.start, grid
             )
-        else:
-            blocks = (
-                (
-                    rows,
-                    density,
-                    None
-                    if method is None
-                    else metrics.grid_point_estimate(grid, density, method),
-                )
-                for rows, density in self._density_blocks(X, grid)
-            )
-        for rows, density, point in blocks:
             pit, block = metrics._row_terms(y[rows], grid, density, names)  # noqa: SLF001 - the metric registry.
             pits.append(pit)
             terms.append(block)
-            if point is not None:
+            if method is not None:
+                if point is None:
+                    point = (
+                        _native_point_estimate(
+                            distributions.HistogramDistribution(
+                                grid.edges, density * grid.widths
+                            ),
+                            native,
+                        )
+                        if native is not None
+                        else metrics.grid_point_estimate(grid, density, method)
+                    )
                 points.append(point)
         return RowScores(
             y=y,
@@ -1320,58 +1323,47 @@ class BaseDensityRegressor(
                 size = max(chunk, size - size % chunk)
         return size
 
-    def _yield_native_blocks(
+    def _pdf_and_point_blocks(
         self,
-        chunks: Iterator[distributions.Distribution],
+        X: pd.DataFrame,
         grid: grid_lib.Grid,
         size: int,
-        tabulate_chunk: Callable[
-            [distributions.Distribution], _typing.FloatArray
-        ],
-    ) -> Iterator[tuple[slice, _typing.FloatArray, distributions.Distribution]]:
-        """Yields bounded density blocks paired with native distributions."""
-        start = 0
-        with _closing_chunks(chunks):
-            for dist in chunks:
-                total = len(dist)
-                for offset in range(0, total, size):
-                    stop = min(offset + size, total)
-                    part = (
-                        dist
-                        if offset == 0 and total <= size
-                        else dist[offset:stop]
-                    )
-                    pdfs = tabulate_chunk(part)
-                    density = self._checked_densities(pdfs, len(part), grid)
-                    yield slice(start, start + len(part)), density, part
-                    start += len(part)
-
-    def _native_density_blocks(
-        self, X: pd.DataFrame, grid: grid_lib.Grid
-    ) -> Iterator[tuple[slice, _typing.FloatArray, distributions.Distribution]]:
-        """Densities on ``grid`` paired with each block's native forecasts."""
-        if (
+        point_method: str | None,
+    ) -> Iterator[tuple[slice, _typing.FloatArray, _typing.FloatArray | None]]:
+        """Un-normalized densities and optional native points per block."""
+        if point_method is None or (
             type(self)._predict_distribution  # noqa: SLF001 - checks subclass override.
             is BaseDensityRegressor._predict_distribution
             and type(self)._distribution_chunks  # noqa: SLF001 - checks subclass override.
             is BaseDensityRegressor._distribution_chunks
         ):
-            for rows, density in self._density_blocks(X, grid):
-                yield (
-                    rows,
-                    density,
-                    distributions.HistogramDistribution(
-                        grid.edges, density * grid.widths
-                    ),
-                )
+            for rows, pdfs in self._pdf_blocks(X, grid, size):
+                yield rows, pdfs, None
             return
-        size = self._block_size(grid)
-        yield from self._yield_native_blocks(
-            self._distribution_chunks(X),
-            grid,
-            size,
-            lambda part: part._bin_densities(grid),  # noqa: SLF001 - internal grid tabulation.
+        has_chunks = (
+            type(self)._distribution_chunks  # noqa: SLF001 - checks subclass override.
+            is not BaseDensityRegressor._distribution_chunks
         )
+        for start in range(0, len(X), size):
+            rows = slice(start, min(start + size, len(X)))
+            block = X.iloc[rows].reset_index(drop=True)
+            if not has_chunks:
+                dist = self._predict_distribution(block)
+                pdfs = (
+                    dist._bin_densities(grid)  # noqa: SLF001 - caller normalizes.
+                    if type(self)._predict_pdf  # noqa: SLF001 - checks subclass override.
+                    is BaseDensityRegressor._predict_pdf
+                    else self._predict_pdf(block, grid)
+                )
+                yield rows, pdfs, _native_point_estimate(dist, point_method)
+                continue
+            with _closing_chunks(self._distribution_chunks(block)) as stream:
+                chunks = list(stream)
+            yield (
+                rows,
+                _tabulate_chunks(chunks, grid),
+                _chunks_point_estimate(chunks, point_method),
+            )
 
     def _density_blocks(
         self, X: pd.DataFrame, grid: grid_lib.Grid
@@ -1660,7 +1652,7 @@ def default_grid(low: float, high: float) -> grid_lib.Grid:
     )
 
 
-_NATIVE_POINT_ESTIMATORS = frozenset({"mode", "mean", "median"})
+_NATIVE_POINT_ESTIMATORS = frozenset({"mean", "median"})
 
 
 @contextlib.contextmanager
@@ -1680,11 +1672,27 @@ def _native_point_estimate(
     dist: distributions.Distribution, method: str
 ) -> _typing.FloatArray:
     """One native point summary of ``dist``, matching ``grid=None`` predict."""
-    if method == "median":
-        return dist.median()
-    if method == "mean":
-        return dist.mean()
-    return dist.mode()
+    return dist.median() if method == "median" else dist.mean()
+
+
+def _tabulate_chunks(
+    chunks: Sequence[distributions.Distribution], grid: grid_lib.Grid
+) -> _typing.FloatArray:
+    """Un-normalized densities of chunks matching ``tabulate`` concatenation."""
+    blocks = [
+        chunk._bin_densities(grid)  # noqa: SLF001 - caller normalizes once.
+        for chunk in chunks
+    ]
+    return blocks[0] if len(blocks) == 1 else np.concatenate(blocks)
+
+
+def _chunks_point_estimate(
+    chunks: Sequence[distributions.Distribution], method: str
+) -> _typing.FloatArray:
+    """Native point estimates concatenated across chunks."""
+    return np.concatenate(
+        [_native_point_estimate(chunk, method) for chunk in chunks]
+    )
 
 
 def _check_method(method: str) -> str:

@@ -139,18 +139,22 @@ in each bin.
 
 `predict` and `evaluate` default to the predictive `median` for regression
 and the most probable class (`mode`) for classification, with no
-`FutureWarning`. On a regressor without an explicit `y_grid`, `"median"`,
-`"mean"` and `"mode"` are derived directly from each row's native
-distribution (`predict_distribution`) rather than discretized onto a grid
-first, matching `dist.median()`, `dist.mean()` and `dist.mode()` exactly.
-Passing a `y_grid` (or `method="peak_mean"`) evaluates and reduces densities
-on that grid instead. The four definitions disagree when a distribution is
-skewed or multimodal: `mode` is the highest peak (DC1's `z_PEAK`),
-`peak_mean` is the probability-weighted mean over the contiguous main peak
-within 5% of that peak (DC1's `z_WEIGHT`), `mean` lands between separated
-peaks where probability may be low, and `median` splits probability mass in
-half. To obtain several grid-based definitions at once, call
-`predict_proba` once and pass the result to
+`FutureWarning`. On a regressor without an explicit `y_grid`, `"median"` and
+`"mean"` are derived directly from each row's native distribution
+(`predict_distribution`) rather than discretized onto a grid first, matching
+`dist.median()` and `dist.mean()` verbatim. Explicit `method="mode"`,
+`method="peak_mean"`, or any explicit `y_grid` (including `y_grid=model.grid_`)
+evaluates and reduces tabulated densities on that grid instead. Note that
+`"median"` and `"mean"` are native in `predict` and `evaluate` (when
+`y_grid=None`), whereas {func}`~lazy.metrics.summarize`,
+{func}`~lazy.metrics.evaluate_grid_pdfs` and {func}`~lazy.plotting.diagnostic_panel`
+compute point summaries on the grid PDFs passed to them. The four definitions
+disagree when a distribution is skewed or multimodal: `mode` is the highest
+peak (DC1's `z_PEAK`), `peak_mean` is the probability-weighted mean over the
+contiguous main peak within 5% of that peak (DC1's `z_WEIGHT`), `mean` lands
+between separated peaks where probability may be low, and `median` splits
+probability mass in half. To obtain several grid-based definitions at once,
+call `predict_proba` once and pass the result to
 {meth}`~lazy.base.BaseDensityRegressor.point_estimates` or
 {func}`lazy.metrics.grid_point_estimates` rather than rerunning the model.
 For exact native quantiles including the median, `predict_quantiles(X, [0.5])`
@@ -161,10 +165,15 @@ and `predict(X)` both evaluate on the native forecast without a grid.
 In LAZY 0.7, omitting `method=` in `predict` / `evaluate` or `point=` in
 {func}`~lazy.metrics.evaluate_grid_pdfs`, {func}`~lazy.metrics.summarize` and
 {func}`~lazy.plotting.diagnostic_panel` returned the grid `"mode"` with a
-`FutureWarning`. From 0.8.0 onward, omitting those arguments returns the
-`"median"` (`dist.median()` on `y_grid=None`) with no warning. Pass
-`method="mode"` or `point="mode"` explicitly (and `y_grid=model.grid_` if
-you relied on the default grid's mode) wherever callers expect 0.7 behavior:
+`FutureWarning`. From 0.8.0 onward:
+
+- Omitting `method` / `point` defaults to `"median"` with no warning.
+- Passing `method="mode"` (with `y_grid=None`) or `point="mode"` keeps the 0.7
+  default-grid mode unchanged, matching 0.7's warning promise.
+- Explicit `method="median"` or `method="mean"` with `y_grid=None` now also
+  compute native summaries from `predict_distribution` rather than the grid
+  (pass `y_grid=model.grid_` to recover the default-grid `"median"` or
+  `"mean"`):
 
 ```python
 from lazy import metrics, plotting
@@ -174,10 +183,13 @@ y_median = model.predict(X_test)
 table_median = model.evaluate(X_test, y_test)
 
 # Explicit 0.7 behavior: default-grid mode on predict/evaluate and grid summaries
-y_mode = model.predict(X_test, method="mode", y_grid=model.grid_)
-table_mode = model.evaluate(X_test, y_test, method="mode", y_grid=model.grid_)
+y_mode = model.predict(X_test, method="mode")
+table_mode = model.evaluate(X_test, y_test, method="mode")
 summary = metrics.summarize(y_test, grid, pdfs, point="mode", label="TabPFN")
 fig = plotting.diagnostic_panel(y_test, grid, pdfs, point="mode")
+
+# Grid-based median/mean matching metrics.summarize(y_test, model.grid_, pdfs):
+y_grid_median = model.predict(X_test, method="median", y_grid=model.grid_)
 ```
 
 ```{figure} ../figures/figs/point_estimates.svg

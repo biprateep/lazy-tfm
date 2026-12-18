@@ -713,7 +713,12 @@ def test_native_summaries_match_predict_distribution_including_atoms(data):
             median_default, est.predict_quantiles(X, [0.5])[:, 0]
         )
         np.testing.assert_array_equal(mean_est, dist.mean())
-        np.testing.assert_array_equal(mode_est, dist.mode())
+        np.testing.assert_array_equal(
+            mode_est,
+            lazy.metrics.grid_point_estimate(
+                est.grid_, est.predict_proba(X), "mode"
+            ),
+        )
 
     pure = _PureAtomDummy().fit(X, y)
     np.testing.assert_array_equal(pure.predict(X), 0.0)
@@ -770,14 +775,25 @@ def test_scalar_table_and_chunked_predict_without_hidden_cache(
 
     for method in (None, *lazy.POINT_ESTIMATORS):
         kwargs = {} if method is None else {"method": method}
+        table = wrapped.evaluate(X, y, **kwargs)
+        assert table["cde_loss"].iloc[0] == -wrapped.score(X, y)
         pd.testing.assert_frame_equal(
-            wrapped.evaluate(X, y, **kwargs).drop(columns=["model"]),
+            table.drop(columns=["model"]),
             wrapped.estimator_.evaluate(X, y, **kwargs).drop(columns=["model"]),
         )
         pd.testing.assert_frame_equal(
             piped.evaluate(X, y, **kwargs),
             piped[-1].evaluate(scaled, y, **kwargs),
         )
+
+    hist_chunked = standins.HistogramStandIn(chunk_size=7, progress=False).fit(
+        X, y
+    )
+    for method in (None, *lazy.POINT_ESTIMATORS):
+        kwargs = {} if method is None else {"method": method}
+        assert hist_chunked.evaluate(X, y, **kwargs)["cde_loss"].iloc[
+            0
+        ] == -hist_chunked.score(X, y)
 
     default_table = wrapped.evaluate(X, y)
     assert default_table["model"].iloc[0] == wrapped.name_
@@ -787,6 +803,9 @@ def test_scalar_table_and_chunked_predict_without_hidden_cache(
     )
 
     dist = wrapped.predict_distribution(X)
+    expected_mode = lazy.metrics.grid_point_estimate(
+        wrapped.grid_, wrapped.predict_proba(X), "mode"
+    )
     expected_native_grid_table = wrapped.estimator_.evaluate(
         X, y, y_grid=wrapped.native_grid_
     )
@@ -823,7 +842,7 @@ def test_scalar_table_and_chunked_predict_without_hidden_cache(
         wrapped.predict(X, method="mean"), dist.mean()
     )
     np.testing.assert_array_equal(
-        wrapped.predict(X, method="mode"), dist.mode()
+        wrapped.predict(X, method="mode"), expected_mode
     )
     assert calls == 3
 

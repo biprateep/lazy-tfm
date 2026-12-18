@@ -242,11 +242,17 @@ class LazyModel(base.BaseDensityRegressor):
         """The backend's densities a block at a time, under its one bar."""
         return self.estimator_._density_blocks(X, grid)  # noqa: SLF001 - delegate.
 
-    def _native_density_blocks(
-        self, X: pd.DataFrame, grid: grid_lib.Grid
-    ) -> Iterator[tuple[slice, _typing.FloatArray, distributions.Distribution]]:
-        """The backend's densities paired with native distributions."""
-        return self.estimator_._native_density_blocks(X, grid)  # noqa: SLF001 - delegate.
+    def _pdf_and_point_blocks(
+        self,
+        X: pd.DataFrame,
+        grid: grid_lib.Grid,
+        size: int,
+        point_method: str | None,
+    ) -> Iterator[tuple[slice, _typing.FloatArray, _typing.FloatArray | None]]:
+        """The backend's raw densities paired with optional native points."""
+        return self.estimator_._pdf_and_point_blocks(  # noqa: SLF001 - delegate.
+            X, grid, size, point_method
+        )
 
     def _predict_distribution(
         self, X: pd.DataFrame

@@ -112,8 +112,8 @@ model.fit(X_train, y_train)
 # ## Point predictions
 #
 # The model predicts a full distribution of the house value for each district.
-# `predict` reduces it to one number, by default its mode (`method="mode"`),
-# and `method="mean"` and `method="median"` give the other common choices.
+# `predict` reduces it to one number, by default its median (`method="median"`),
+# and `method="mean"` and `method="mode"` give the other common choices.
 # The three differ most when a distribution is skewed or has more than one
 # peak.
 

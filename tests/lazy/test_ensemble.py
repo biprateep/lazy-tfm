@@ -1122,7 +1122,13 @@ def test_pooled_predict_and_evaluate_match_native_distribution(
     # Chunked BLAS reductions can differ from whole-array sums in the last bit.
     np.testing.assert_allclose(omitted, dist.median(), rtol=1e-12)
     np.testing.assert_allclose(mean_pred, dist.mean(), rtol=1e-12)
-    np.testing.assert_allclose(mode_pred, dist.mode(), rtol=1e-12)
+    np.testing.assert_array_equal(
+        mode_pred,
+        lazy.metrics.grid_point_estimate(
+            model.grid_, model.predict_proba(X), "mode"
+        ),
+    )
+    assert table["cde_loss"].iloc[0] == -model.score(X, y)
     assert table["point_estimate"].iloc[0] == "median"
     assert table["bias"].iloc[0] == pytest.approx(float(np.median(omitted - y)))
 
@@ -1147,7 +1153,7 @@ def test_pooled_predict_and_evaluate_match_native_distribution(
     )
     np.testing.assert_allclose(model.predict(X), dist.median(), rtol=1e-12)
     chunked_table = model.evaluate(X, y)
-    assert calls == 2
+    assert calls == 1 + len(range(0, len(X), 7))
     pd.testing.assert_frame_equal(chunked_table, table)
 
 
@@ -1163,5 +1169,8 @@ def test_pooled_atom_mixtures_preserve_native_median_and_mean(data, pooling):
         pool.predict(X[:4], method="mean"), dist.mean()
     )
     np.testing.assert_array_equal(
-        pool.predict(X[:4], method="mode"), dist.mode()
+        pool.predict(X[:4], method="mode"),
+        lazy.metrics.grid_point_estimate(
+            pool.grid_, pool.predict_proba(X[:4]), "mode"
+        ),
     )

@@ -299,8 +299,8 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 default) uses ``"median"`` for regression and ``"mode"`` for
                 classification.
             y_grid: The grid to evaluate on; ``None`` reduces the native
-                distribution for ``"median"``, ``"mean"`` and ``"mode"``, or
-                uses the model's default grid for ``"peak_mean"``.
+                distribution for ``"median"`` and ``"mean"``, or uses the
+                model's default grid for ``"mode"`` and ``"peak_mean"``.
 
         Returns:
             Point estimates, shape (n_samples,). A classifier returns labels
@@ -319,8 +319,10 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
 
         Args:
             X: Features as the first step takes them, n_samples rows.
-            y_grid: The grid to evaluate on; ``None`` for the model's
-                default. A classifier takes only ``None``.
+            y_grid: The grid to evaluate on; ``None`` uses native point
+                estimates for ``"median"`` and ``"mean"`` and the model's
+                default grid for density scores, ``"mode"`` and
+                ``"peak_mean"``. A classifier takes only ``None``.
 
         Returns:
             Normalized densities, shape (n_samples, n_bins); a
@@ -374,8 +376,10 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
 
         Args:
             X: Features as the first step takes them, n_samples rows.
-            y_grid: The grid to evaluate on; ``None`` for the model's
-                default.
+            y_grid: The grid to evaluate on; ``None`` uses native point
+                estimates for ``"median"`` and ``"mean"`` and the model's
+                default grid for density scores, ``"mode"`` and
+                ``"peak_mean"``.
 
         Returns:
             Normalized densities, shape (n_samples, n_bins).
@@ -516,8 +520,10 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 :data:`~lazy.base.POINT_ESTIMATORS`. ``None`` (the default)
                 uses ``"median"`` for regression and ``"mode"`` for
                 classification.
-            y_grid: The grid to evaluate on; ``None`` for the model's
-                default.
+            y_grid: The grid to evaluate on; ``None`` uses native point
+                estimates for ``"median"`` and ``"mean"`` and the model's
+                default grid for density scores, ``"mode"`` and
+                ``"peak_mean"``.
             scale: How the point metrics scale residuals; see
                 :func:`lazy.metrics.point_metrics`.
             unseen: What a classifier does with a label outside its
