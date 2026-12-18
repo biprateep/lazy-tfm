@@ -334,7 +334,7 @@ class ChronosModel:
         self.pipeline = pipeline
         self.device = torch.device("cpu")
 
-    def encode(self, context):
+    def encode(self, context, group_ids=None):
         import torch  # noqa: PLC0415
 
         assert context.dtype == torch.float32
@@ -342,7 +342,21 @@ class ChronosModel:
         series = [row[int(row.isfinite().int().argmax()) :] for row in context]
         states, _ = Chronos.embed(self.pipeline, series)
         if not isinstance(self.pipeline, Chronos2):
+            assert group_ids is None
             return states, None
+        if group_ids is not None:
+            assert group_ids.shape == (len(context),)
+            assert group_ids.dtype == torch.long
+            mixed = []
+            for idx, gid in enumerate(group_ids):
+                members = group_ids == gid
+                if int(members.sum()) > 1:
+                    mixed.append(
+                        states[idx] + 0.25 * states[members].mean(dim=0)
+                    )
+                else:
+                    mixed.append(states[idx])
+            states = torch.stack(mixed)
         output = torch.full((len(series), 1, self.pipeline.width), PAD)
         states = torch.cat([states, output], dim=1)
         return types.SimpleNamespace(last_hidden_state=states), None
@@ -406,23 +420,48 @@ class TimesFM3(Network):
 
         return iter([torch.zeros(1)])
 
-    def decode(self, target, horizon, mask, return_aux_outputs):
+    def decode(
+        self,
+        target,
+        horizon,
+        mask=None,
+        target_mask=None,
+        return_aux_outputs=False,
+    ):
         import torch  # noqa: PLC0415
 
         assert (horizon, return_aux_outputs) == (1, True)
-        assert target.shape[1] == 1
-        assert mask.dtype == torch.bool
-        tokens = (len(target), -1, self.patch)
-        values = target[:, 0].double().reshape(tokens)
-        real = (~mask).reshape(tokens)
-        assert real[:, 0].any(), "a series does not start at the first patch"
-        means = (values * real).sum(dim=2) / real.sum(dim=2).clamp(min=1)
+        batch, variates, length = target.shape
+        if target_mask is not None:
+            assert target_mask.shape == target.shape
+            assert target_mask.dtype == torch.bool
+            full_mask = target_mask
+        else:
+            assert variates == 1
+            assert mask is not None and mask.dtype == torch.bool
+            full_mask = mask[:, None, :]
+        tokens = (batch, variates, -1, self.patch)
+        values = target.double().reshape(tokens)
+        real = (~full_mask).reshape(tokens)
+        has_obs = real.any(dim=3)
+        assert has_obs[:, :, 0].any(dim=1).all(), (
+            "a series does not start at the first patch"
+        )
+        means = (values * real).sum(dim=3) / real.sum(dim=3).clamp(min=1)
         ramp = torch.linspace(0, 1, self.width, dtype=torch.float64)
         states = means[..., None] * ramp
-        states[~real.any(dim=2)] = PAD
+        finite_states = torch.where(has_obs[..., None], states, 0.0)
+        if variates > 1:
+            counts = has_obs.sum(dim=1, keepdim=True).clamp(min=1)[..., None]
+            group_mean = finite_states.sum(dim=1, keepdim=True) / counts
+            states = torch.where(
+                has_obs[..., None], states + 0.25 * group_mean, PAD
+            )
+        else:
+            states = torch.where(has_obs[..., None], states, PAD)
         # The horizon's two patches, after the context's.
-        future = torch.full((len(target), 2, self.width), PAD)
-        states = torch.cat([states, future], dim=1)[:, None]
+        future = torch.full((batch, variates, 2, self.width), PAD)
+        states = torch.cat([states, future], dim=2)
         return None, {"__call__:transformer_output": states}
 
 

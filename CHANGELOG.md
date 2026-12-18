@@ -102,6 +102,15 @@ change the API.
   `class_extension="ecoc"` or using non-gradient attribution methods
   (`"permutation"`, `"loco"`, `"shapley"`).
 - `Network.fit` preserves the fitted encoder when a refit fails.
+- `lazy.time.Pretrained` with `model="chronos-2"` (via `group_ids`) or
+  `model="timesfm-3.0"` (via multi-variate `target` and `target_mask`) now
+  attends jointly across all observed channels of each multi-channel item
+  instead of encoding each channel independently, while still emitting one
+  embedding per channel in channel order with cross-channel gradients in
+  `forward()` (including bypassing `@torch.no_grad` on `TimesFM3Torch.decode`
+  when autograd is enabled). This changes embeddings for multi-channel items on
+  those two models; 1-D series and `encoders.npz` goldens are unchanged
+  ([#515](https://github.com/biprateep/lazy-tfm/issues/515), P10-04).
 
 ### Added
 

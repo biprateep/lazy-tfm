@@ -3340,3 +3340,168 @@ def test_pretrained_time_unobserved_channel_sets_only_its_own_columns_to_nan(
     assert any("512" in msg for msg in messages)
     assert np.isfinite(t5_rows[0, : t5._n_features_out // 2]).all()
     assert np.isnan(t5_rows[0, t5._n_features_out // 2 :]).all()
+
+
+@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+def test_joint_pretrained_models_couple_channels_and_match_solo_1d(
+    fakes, model
+):
+    rng = np.random.default_rng(101)
+    # Length 48 spans 1.5 TimesFM-3 patches so equal-weighted patch means do
+    # not cancel to zero after per-channel standardization.
+    ch0 = rng.normal(size=48)
+    ch1_a = rng.normal(size=48)
+    ch1_b = np.linspace(-3.0, 5.0, 48)
+    pair_a = np.column_stack([ch0, ch1_a])
+    pair_b = np.column_stack([ch0, ch1_b])
+
+    enc = _encoder(f"time:{model}").fit([pair_a])
+    out_a = enc.transform([pair_a])
+    out_b = enc.transform([pair_b])
+    width = enc._n_features_out // 2
+    assert not np.allclose(out_a[0, :width], out_b[0, :width])
+
+    solo = _encoder(f"time:{model}").fit([ch0]).transform([ch0])
+    assert not np.allclose(out_a[0, :width], solo[0])
+    np.testing.assert_allclose(
+        out_a[0, width - 2 : width], solo[0, -2:], rtol=1e-12
+    )
+
+
+@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+def test_joint_pretrained_models_preserve_groups_across_batch_sizes_and_lengths(
+    fakes, monkeypatch, model
+):
+    rng = np.random.default_rng(107)
+    items = [
+        rng.normal(size=(48, 2)),
+        rng.normal(size=(96, 2)),
+        rng.normal(size=(64, 2)),
+        rng.normal(size=(80, 2)),
+    ]
+    full = _encoder(f"time:{model}", batch_size=64).fit(items)
+    expected = full.transform(items)
+    solo_items = np.vstack([full.transform([item]) for item in items])
+    np.testing.assert_allclose(expected, solo_items, rtol=1e-5, atol=1e-5)
+
+    for size in (1, 3):
+        batched = _encoder(f"time:{model}", batch_size=size).fit(items)
+        seen = []
+        original = type(batched)._embedded_groups
+
+        def recorded(self, network, groups, _orig=original, _seen=seen):
+            _seen.append(len(groups))
+            return _orig(self, network, groups)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(batched), "_embedded_groups", recorded)
+            got = batched.transform(items)
+        assert seen and max(seen) <= max(1, size // 2)
+        assert sum(seen) == len(items)
+        np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+@pytest.mark.parametrize("pooling", ["mean", "spatial"])
+def test_joint_pretrained_forward_matches_transform_with_cross_channel_grads(
+    fakes, model, pooling
+):
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(113)
+    items = [rng.normal(size=(48, 2)), rng.normal(size=(48, 2))]
+    enc = _encoder(f"time:{model}", pooling=pooling, n_bins=4, n_groups=8).fit(
+        items
+    )
+    width = enc._n_features_out // 2
+    tensor = torch.tensor(enc._stacked(items), requires_grad=True)
+    out = enc.forward(tensor)
+    expected = enc.transform(items)
+    np.testing.assert_allclose(
+        out.detach().cpu().numpy(), expected, rtol=1e-5, atol=1e-5
+    )
+    weights = torch.linspace(1.0, 2.0, width - 2, dtype=out.dtype)
+    (out[:, : width - 2] * weights).sum().backward()
+    grad = tensor.grad
+    assert grad is not None and bool(grad.isfinite().all())
+    assert float(grad[:, :, 0].abs().sum()) > 0
+    assert float(grad[:, :, 1].abs().sum()) > 0
+
+
+@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+def test_joint_pretrained_handles_staggered_nans_partial_channels_and_cache(
+    fakes, tmp_path, model
+):
+    import pickle  # noqa: PLC0415
+
+    rng = np.random.default_rng(127)
+    base = rng.normal(size=(80, 3))
+    staggered = base.copy()
+    staggered[:20, 1] = np.nan
+    staggered[60:, 2] = np.nan
+    partial = base.copy()
+    partial[:, 1] = np.nan
+
+    enc = _encoder(f"time:{model}", cache=tmp_path).fit([base])
+    width = enc._n_features_out // 3
+    cold = enc.transform([staggered])
+    warm = enc.transform([staggered])
+    assert np.isfinite(cold).all()
+    np.testing.assert_array_equal(warm, cold)
+    restored = pickle.loads(pickle.dumps(enc))
+    np.testing.assert_array_equal(restored.transform([staggered]), cold)
+
+    with pytest.warns(lazy.LazyWarning, match="unobserved channel"):
+        part_out = enc.transform([base, partial])
+    assert np.isnan(part_out[1, width : 2 * width]).all()
+    pair_only = (
+        _encoder(f"time:{model}")
+        .fit([base[:, [0, 2]]])
+        .transform([base[:, [0, 2]]])
+    )
+    np.testing.assert_allclose(
+        part_out[1, :width], pair_only[0, :width], rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        part_out[1, 2 * width :], pair_only[0, width:], rtol=1e-5, atol=1e-5
+    )
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+def test_real_chronos2_and_timesfm3_attend_across_channels_and_backprop(model):
+    torch = pytest.importorskip("torch")
+    if model == "chronos-2":
+        pytest.importorskip("chronos")
+    else:
+        pytest.importorskip("timesfm3")
+
+    rng = np.random.default_rng(131)
+    ch0 = rng.normal(size=64)
+    pair_a = np.column_stack([ch0, rng.normal(size=64)])
+    pair_b = np.column_stack([ch0, rng.normal(loc=3.0, scale=2.0, size=64)])
+
+    enc = lazy.time.Pretrained(model=model, device="cpu", cache=False).fit(
+        [pair_a]
+    )
+    width = enc._n_features_out // 2
+    with golden_data.pinned_threads():
+        out_a = enc.transform([pair_a])
+        out_b = enc.transform([pair_b])
+        solo = (
+            lazy.time.Pretrained(model=model, device="cpu", cache=False)
+            .fit([ch0])
+            .transform([ch0])
+        )
+        tensor = torch.tensor(enc._stacked([pair_a]), requires_grad=True)
+        fwd = enc.forward(tensor)
+        fwd[:, : width - 2].sum().backward()
+
+    assert not np.allclose(out_a[0, : width - 2], out_b[0, : width - 2])
+    assert not np.allclose(out_a[0, : width - 2], solo[0, :-2])
+    np.testing.assert_allclose(
+        fwd.detach().cpu().numpy(), out_a, rtol=1e-4, atol=1e-4
+    )
+    grad = tensor.grad
+    assert grad is not None and bool(grad.isfinite().all())
+    assert float(grad[:, :, 0].abs().sum()) > 0
+    assert float(grad[:, :, 1].abs().sum()) > 0
