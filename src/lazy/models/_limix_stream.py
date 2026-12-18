@@ -320,17 +320,16 @@ def forward_graph_cached(
     """:func:`forward_graph`, the context prefilled once without autograd.
 
     As :func:`prefill` and :func:`decode`, but the queries stay on torch's
-    graph, and no gradient reaches the context. The whole pass is recomputed
-    in the backward pass rather than kept, so that a caller looping over
-    members holds nothing of one member's between its forward and backward
-    passes; the encoder, which reads context and queries together, runs
-    over both. Within that recomputation the encoder and each layer are
-    recomputed again rather than kept, so that the backward pass holds the
-    context's cache and one layer's activations: a layer's attention keeps
-    its keys and values of the whole context, about twice the layer's
-    cache. A cache that :func:`prefill` made of the same context is read
-    instead, which leaves the cache out of the pass's memory. The network
-    must pass :func:`cache_supported`.
+    graph, and no gradient reaches the context. The encoder and each decoder
+    layer are checkpointed once, so the forward pass holds neither layer
+    activations nor a rebuilt cache after returning, and the backward pass
+    recomputes one layer or the encoder at a time. When building a temporary
+    cache (``cache`` is ``None``), the forward cache reuses the context's
+    encoded tokens from the encoder pass, and the backward pass builds the
+    cache once lazily across the layers and drops it as soon as the first
+    layer's backward finishes. A cache that :func:`prefill` made of the same
+    context is read directly without rebuilding. The network must pass
+    :func:`cache_supported`.
 
     Args:
         network: The loaded network.
@@ -354,79 +353,82 @@ def forward_graph_cached(
     from torch.utils import checkpoint  # noqa: PLC0415 - as torch.
 
     device = _device_of(network)
+    n_context = len(y)
     x = torch.cat([x_context.detach(), x_query.to(x_context.device)]).to(
         device, torch.float32
     )
     targets = _tensor(y, device)
-    encoded = functools.partial(
-        _query_tokens, network, targets, seed, task=task
-    )
-    forward_pass = [True]
+    context_tokens: list[tuple[Any, Any, Any]] = []
+    encoding_forward = True
 
-    def logits(rows: Any) -> Any:
-        """The queries' logits against a cache of the context."""
-        built = _LazyCache(
-            functools.partial(
-                _prefilled, network, targets, seed, rows, task=task
+    def encode_queries(rows: Any) -> tuple[Any, Any, Any]:
+        """Query tokens; saves context tokens on forward if cache is built."""
+        nonlocal encoding_forward
+        tokens, feature_mask, y_type = _encode_rows(
+            network, rows, targets, seed, task=task
+        )
+        if cache is None and encoding_forward:
+            encoding_forward = False
+            context_tokens.append(
+                (
+                    tokens[:, :n_context].detach(),
+                    None
+                    if feature_mask is None
+                    else feature_mask[:, :n_context].detach(),
+                    y_type[:, :n_context].detach(),
+                )
             )
-        )
-        # Tensors pass positionally, which the outer checkpoint discards.
-        hidden, feature_mask, y_type = checkpoint.checkpoint(
-            encoded, rows, use_reentrant=False
-        )
-        output = _decoded(
-            network,
-            hidden,
-            feature_mask,
-            y_type,
-            built if cache is None else cache,
-            checkpointed=True,
-            task=task,
-        )[0]
-        if forward_pass[0]:
-            # The recomputation keeps its cache for the layers' own.
+        return _query_rows(n_context, tokens, feature_mask, y_type)
+
+    def build_cache() -> list[Any]:
+        """Builds context cache once per pass without autograd."""
+        with (
+            torch.no_grad(),
+            _autocast(device, mixed_precision=mixed_precision),
+        ):
+            encoded_ctx = (
+                context_tokens.pop()
+                if context_tokens
+                else _encode_rows(
+                    network, x[:n_context], targets, seed, task=task
+                )
+            )
+            return _context_cache(network, *encoded_ctx)
+
+    if cache is None:
+        lazy_cache = _LazyCache(build_cache)
+        built: _LazyCache | None = lazy_cache
+        layer_cache: Sequence[Any] | _LazyCache = lazy_cache
+    else:
+        built = None
+        layer_cache = cache
+
+    def _drop_built(grad: Any, target: _LazyCache | None = built) -> None:
+        """Releases the rebuilt backward cache once layer 0 finishes."""
+        del grad
+        if target is not None:
+            target.drop()
+
+    try:
+        with _autocast(device, mixed_precision=mixed_precision):
+            hidden, feature_mask, y_type = checkpoint.checkpoint(
+                encode_queries, x, use_reentrant=False
+            )
+            if built is not None and hidden.requires_grad:
+                hidden.register_hook(_drop_built)
+            return _decoded(
+                network,
+                hidden,
+                feature_mask,
+                y_type,
+                layer_cache,
+                checkpointed=True,
+                task=task,
+            )[0]
+    finally:
+        context_tokens.clear()
+        if built is not None:
             built.drop()
-        return output
-
-    with _autocast(device, mixed_precision=mixed_precision):
-        output = checkpoint.checkpoint(logits, x, use_reentrant=False)
-    forward_pass[0] = False
-    return output
-
-
-def _query_tokens(
-    network: Any,
-    targets: Any,
-    seed: int,
-    rows: Any,
-    *,
-    task: str = "regression",
-) -> tuple[Any, Any, Any]:
-    """The query rows of :func:`_encode_rows`, the context's rows first."""
-    return _query_rows(
-        len(targets),
-        *_encode_rows(network, rows, targets, seed, task=task),
-    )
-
-
-def _prefilled(
-    network: Any,
-    targets: Any,
-    seed: int,
-    rows: Any,
-    *,
-    task: str = "regression",
-) -> list[Any]:
-    """:func:`_context_cache` of the context's rows, without autograd."""
-    import torch  # noqa: PLC0415 - an optional, heavy extra.
-
-    with torch.no_grad():
-        return _context_cache(
-            network,
-            *_encode_rows(
-                network, rows[: len(targets)], targets, seed, task=task
-            ),
-        )
 
 
 class _LazyCache:

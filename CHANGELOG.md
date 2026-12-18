@@ -990,6 +990,15 @@ change the API.
 
 ### Fixed
 
+- In constant-context differentiable passes (`_differentiable.constant_context()`),
+  LimiX-2 now respects the fit's key/value cache budget when fitted members were
+  left uncached or a moved context's temporary cache would exceed the budget,
+  preserves `float32` classification preprocessing so `transforms="auto"` reuses
+  fit's caches, and eliminates redundant encoder and decoder passes in
+  `forward_graph_cached`; Kumo Tabular now reuses the fit's key/value cache on
+  its fitted context and skips redundant recipe fitting and discarded context
+  feature construction on cached passes, leaving outputs unchanged
+  ([#619](https://github.com/biprateep/lazy-tfm/issues/619)).
 - `LazyPipeline` now aligns reordered named query columns to its fitted input
   columns before running preprocessing steps (including behind
   `"passthrough"` or `None` steps), and resets every step of the pipeline to

@@ -289,6 +289,7 @@ class MemberPipeline:
         )
         self._shuffler.fit(rebalanced, [], shuffle_seed)
         self.n_features_out_ = int(rebalanced.shape[1])
+        self._input_dtype = np.asarray(context).dtype
         return self
 
     def forward(self, context: Any, query: Any) -> tuple[Any, Any]:
@@ -315,9 +316,10 @@ class MemberPipeline:
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
         keep = torch.as_tensor(self.keep_)
-        values = [self.transform(context.detach().numpy())]
+        dtype = getattr(self, "_input_dtype", np.float64)
+        values = [self.transform(context.detach().numpy().astype(dtype))]
         before = _clip_count(self._rebalance)
-        values.append(self.transform(query.detach().numpy()))
+        values.append(self.transform(query.detach().numpy().astype(dtype)))
         clipped = _clip_count(self._rebalance) > before
         order = torch.as_tensor(self._shuffler.feature_indices)
         graphs = _rebalanced(
