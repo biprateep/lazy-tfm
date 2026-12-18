@@ -539,7 +539,9 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         context, scaled_query = _cls_scaled_torch(
             X.cpu().double(), query.cpu().double()
         )
-        values = context.detach().numpy()
+        # Match _fit_class_group's float32 scaled_X so MemberPipeline and
+        # _fitted_cache agree bit-for-bit on classification passes.
+        values = context.detach().numpy().astype(np.float32)
         cached = self._caches_context(X) and _limix_stream.cache_supported(
             network
         )
@@ -665,6 +667,15 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     ) -> Callable[..., Any]:
         """The member's network on the graph, with its context's cache or not.
 
+        When ``cached`` is False, returns the whole forward pass
+        (:func:`_limix_stream.forward_graph`). Otherwise reuses fit's cache
+        when fit kept one and context and targets match; if not (including
+        when fit left all members uncached because together they exceeded the
+        budget), builds one temporary cache (``cache=None``) whenever
+        :meth:`_cache_fits` passes, falling back to
+        :func:`_limix_stream.forward_graph` only when one member's cache
+        exceeds the budget.
+
         Args:
             entry: The member, as :meth:`_fit_group` records it.
             x: The member's view of the pass's context, a torch tensor of
@@ -674,15 +685,33 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
 
         Returns:
             :func:`_limix_stream.forward_graph_cached`, with the cache that
-            fit keeps when the context is fit's, or
-            :func:`_limix_stream.forward_graph`.
+            fit keeps when the context is fit's or ``None`` when a temporary
+            cache fits, or :func:`_limix_stream.forward_graph`.
         """
         if not cached:
             return _limix_stream.forward_graph
+        fit_cache = self._fitted_cache(entry, x, y)
+        if fit_cache is not None:
+            return functools.partial(
+                _limix_stream.forward_graph_cached,
+                cache=fit_cache,
+            )
+        if not self._cache_fits(x):
+            return _limix_stream.forward_graph
         return functools.partial(
             _limix_stream.forward_graph_cached,
-            cache=self._fitted_cache(entry, x, y),
+            cache=None,
         )
+
+    def _cache_fits(self, x: Any) -> bool:
+        """Whether one member's temporary context cache fits in free memory."""
+        network = self._network()
+        free = _free_device_memory(network)
+        if free is None:
+            return True
+        dtype = _cache_dtype(network, mixed_precision=self.mixed_precision_)
+        needed = _limix_stream.cache_bytes(network, len(x), x.shape[1], dtype)
+        return needed <= _CACHE_MEMORY_FRACTION * free
 
     def _fitted_cache(
         self, entry: dict[str, Any], x: Any, y: npt.NDArray[np.floating[Any]]
@@ -696,8 +725,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             y: The pass's standardized targets, shape (n_rows,).
 
         Returns:
-            The cache, or None if the member has none or its context
-            differs from the pass's in any value.
+            The cache, or None if the member was left uncached at fit or its
+            context differs from the pass's in any value.
         """
         member = entry["member"]
         if not (self.kv_cache_ and entry["use_cache"]):
