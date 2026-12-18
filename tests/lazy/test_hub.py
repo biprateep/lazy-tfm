@@ -435,3 +435,31 @@ def test_non_auth_hub_http_error_propagates(monkeypatch):
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", fail)
     with pytest.raises(utils.HfHubHTTPError, match="server error"):
         _hub.get_checkpoint("tabpfn", "v3.5-fast").download()
+
+
+@pytest.mark.filterwarnings("ignore::lazy.LicenseWarning")
+@pytest.mark.parametrize("via", ["download", "local_only", "download_files"])
+def test_offline_missing_checkpoint_names_weights_and_download_step(
+    monkeypatch, via
+):
+    def missing(*args, **kwargs):
+        del args, kwargs
+        raise utils.LocalEntryNotFoundError("not cached offline")
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", missing)
+    spec = _hub.get_checkpoint("tabpfn", "v3.5")
+    with pytest.raises(FileNotFoundError) as exc_info:
+        if via == "download":
+            spec.download()
+        elif via == "local_only":
+            spec.download(local_files_only=True)
+        else:
+            spec.download_files(["config.json"])
+
+    exc = exc_info.value
+    assert exc.__cause__ is None
+    message = str(exc)
+    assert "TabPFN-3.5" in message
+    assert "Prior-Labs/tabpfn_3_5" in message
+    assert "lazy download tabpfn" in message
+    assert "online" in message

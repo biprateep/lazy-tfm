@@ -369,14 +369,36 @@ class Checkpoint:
             "of that account."
         )
 
+    def _missing_offline(self) -> FileNotFoundError:
+        """Clear offline error naming missing weights and how to cache them."""
+        name = self.display_name or self.repo_id
+        if self.backend:
+            cmd = f"lazy download {self.backend}"
+            if self.key != self.backend:
+                cmd += f"` (or `lazy download {self.key}"
+            step = (
+                f"go online or run `{cmd}` while online to download them into "
+                "the local Hugging Face cache"
+            )
+        else:
+            step = (
+                "go online to download them into the local Hugging Face cache"
+            )
+        return FileNotFoundError(
+            f"The {name} weights ({self.repo_id}) are not in the local "
+            f"Hugging Face cache; {step}."
+        )
+
     def _call_hub(
         self, fetch: Callable[[], str | pathlib.Path], utils: Any
     ) -> pathlib.Path:
-        """Runs a ``huggingface_hub`` download, translating denied access."""
+        """Runs a ``huggingface_hub`` download, translating Hub errors."""
         try:
             return pathlib.Path(fetch())
         except utils.GatedRepoError:
             raise self._denied_access(gated=True) from None
+        except utils.LocalEntryNotFoundError:
+            raise self._missing_offline() from None
         except (utils.LocalTokenNotFoundError, utils.HfHubHTTPError) as error:
             if _is_denied_http_error(error, utils):
                 raise self._denied_access(gated=False) from None
@@ -386,6 +408,8 @@ class Checkpoint:
         """One ``huggingface_hub`` download call; see :meth:`download`.
 
         Raises:
+            FileNotFoundError: If weights are missing from the local cache and
+                offline.
             PermissionError: If the repository denies access; the message says
                 how to authenticate without exposing tokens.
         """

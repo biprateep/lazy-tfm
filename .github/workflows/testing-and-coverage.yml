@@ -85,7 +85,7 @@ jobs:
     - name: Install the lowest allowed versions
       run: |
         uv venv --python 3.12
-        uv pip install --torch-backend cpu --resolution lowest-direct \
+        uv pip install --python .venv/bin/python --torch-backend cpu --resolution lowest-direct \
           --only-binary :all: -e . --group dev
     - name: Run unit tests with pytest
       run: .venv/bin/python -m pytest

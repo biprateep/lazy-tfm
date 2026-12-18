@@ -1,27 +1,29 @@
 # Installation
 
-`lazy-tfm` needs Python 3.12 or newer. The core package has no deep-learning
-dependencies, and each foundation-model backend is installed as an optional
-extra:
+`lazy-tfm` needs Python 3.12 or newer. A plain install includes the grid,
+metrics, datasets and the default TabPFN backend (on PyTorch), while
+`matplotlib` plotting helpers and the other foundation-model backends and
+encoders are optional extras:
 
 ```console
-pip install lazy-tfm              # the grid, metrics, plots and datasets
-pip install 'lazy-tfm[tabpfn]'    # + the TabPFN backend (v2 to v3.5)
-pip install 'lazy-tfm[tabicl]'    # + the TabICLv2 backend
-pip install 'lazy-tfm[tabfm]'     # + the TabFM backend
-pip install 'lazy-tfm[limix]'     # + the LimiX-2 backend's dependencies
-pip install 'lazy-tfm[kumo]'      # + the Kumo Tabular backend's dependencies
-pip install 'lazy-tfm[causilo]'   # + the Causilo backend
-pip install 'lazy-tfm[encoders]'  # + the pretrained encoders of images, spectra, text and time series
-pip install 'lazy-tfm[tirex]'     # + the encoders and TiRex, whose package's licence restricts commercial use
+pip install lazy-tfm               # grid, metrics, datasets and the default TabPFN backend
+pip install 'lazy-tfm[plotting]'   # + matplotlib for diagnostic and attribution figures
+pip install 'lazy-tfm[tabicl]'     # + the TabICLv2 backend
+pip install 'lazy-tfm[tabfm]'      # + the TabFM backend
+pip install 'lazy-tfm[limix]'      # + the LimiX-2 backend's dependencies
+pip install 'lazy-tfm[kumo]'       # + the Kumo Tabular backend's dependencies
+pip install 'lazy-tfm[causilo]'    # + the Causilo backend
+pip install 'lazy-tfm[encoders]'   # + the pretrained encoders of images, spectra, text and time series
+pip install 'lazy-tfm[tirex]'      # + the encoders and TiRex, whose package's licence restricts commercial use
 pip install 'lazy-tfm[multabench]' # + MulTaBench's datasets of text and images
-pip install 'lazy-tfm[qp]'        # + qp interoperability (to_qp / from_qp, for RAIL)
-pip install 'lazy-tfm[all]'       # + everything above but tirex
+pip install 'lazy-tfm[qp]'         # + qp interoperability (to_qp / from_qp, for RAIL)
+pip install 'lazy-tfm[all]'        # + everything above but tirex
 ```
 
-With [uv](https://docs.astral.sh/uv/), use `uv add 'lazy-tfm[tabpfn]'` in a
-project or `uv pip install` in an environment. The wheel is pure Python, so it
-installs the same way on Linux, macOS and Windows.
+`[tabpfn]` remains as an empty compatibility alias (`pip install 'lazy-tfm[tabpfn]'`
+still resolves without error). With [uv](https://docs.astral.sh/uv/), use
+`uv add lazy-tfm` in a project or `uv pip install` in an environment. The
+wheel is pure Python, so it installs the same way on Linux, macOS and Windows.
 
 :::{note}
 The package is installed as `lazy-tfm` and imported as `lazy`. An unrelated
@@ -33,8 +35,23 @@ other, so keep it out of the environment. If both were installed, run
 
 ## PyTorch and GPUs
 
-The backends run on PyTorch, which the extras pull in. The default PyTorch
-wheel from PyPI suits most Linux machines with an NVIDIA GPU. However, make sure to check the compatibility of the PyTorch version with your system before installing.
+The default installation pulls PyTorch through `tabpfn`. On Linux, the default
+PyPI PyTorch wheel includes CUDA libraries (several GB) and suits most
+machines with an NVIDIA GPU; on CPU-only Linux machines you can install
+CPU-only PyTorch instead:
+
+```console
+pip install lazy-tfm --extra-index-url https://download.pytorch.org/whl/cpu
+```
+
+Or with `uv`:
+
+```console
+uv pip install --torch-backend cpu lazy-tfm
+```
+
+Make sure to check the compatibility of the PyTorch version with your system
+before installing.
 
 The `encoders` extra installs torchvision too, which transformers' image
 networks import. Each torchvision release is built for one torch release:

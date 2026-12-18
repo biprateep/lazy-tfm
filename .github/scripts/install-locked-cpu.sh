@@ -31,4 +31,4 @@ uv export --locked --no-hashes --no-emit-project "${export_args[@]}" \
 grep -vE '^(nvidia-|triton)' "$tmp_dir/requirements.txt" \
   > "$tmp_dir/requirements-cpu.txt"
 uv venv --python "$python_version"
-uv pip install --torch-backend cpu -r "$tmp_dir/requirements-cpu.txt" -e .
+uv pip install --python .venv/bin/python --torch-backend cpu -r "$tmp_dir/requirements-cpu.txt" -e .
