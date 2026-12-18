@@ -127,9 +127,11 @@ class RowScores(NamedTuple):
     terms: dict[str, _typing.FloatArray]
 
 
-_ISSUE = "https://github.com/biprateep/lazy-tfm/issues/695"
-"""Where native classification is planned, for the errors of what is not
-there yet."""
+_CLASSIFICATION_GUIDE = (
+    "https://lazy-tfm.readthedocs.io/en/latest/guide/classification.html"
+)
+"""Documentation for native classification, for errors when an estimator has
+no class head."""
 
 _NO_GRID = "a classifier answers on its classes, not on a grid: {}"
 """The error of a grid passed to a classifier."""
@@ -275,9 +277,13 @@ class BaseDensityRegressor(
             NotImplementedError: Unless the subclass classifies.
         """
         del X, y  # Unused: see the error.
-        raise NotImplementedError(
-            f"{type(self).__name__} does not classify yet; native "
-            f"classification is being added ({_ISSUE})"
+        raise self._class_unsupported_error()
+
+    def _class_unsupported_error(self) -> NotImplementedError:
+        """Returns NotImplementedError for estimators without a class head."""
+        return NotImplementedError(
+            f"{type(self).__name__} does not classify; see the classification "
+            f"guide ({_CLASSIFICATION_GUIDE})"
         )
 
     def _predict_class_proba(self, X: pd.DataFrame) -> _typing.FloatArray:
@@ -1096,6 +1102,29 @@ class BaseDensityRegressor(
         fit_classes = type(self)._fit_classes  # noqa: SLF001 - its own hook.
         return fit_classes is not BaseDensityRegressor._fit_classes
 
+    def _check_task_support(
+        self,
+        task: str,
+        n_classes: int | None = None,
+        *,
+        ordered: bool = False,
+    ) -> None:
+        """Checks task and class-limit support before preprocessing or loading.
+
+        Args:
+            task: Resolved task, ``"regression"`` or ``"classification"``.
+            n_classes: Number of distinct classes for classification, or
+                ``None``.
+            ordered: Whether the classification target has ordered categories.
+
+        Raises:
+            NotImplementedError: If ``task`` is ``"classification"`` and this
+                estimator does not classify.
+        """
+        del n_classes, ordered
+        if task == "classification" and not self._has_class_head():
+            raise self._class_unsupported_error()
+
     def _boolean_task(self) -> Literal["regression", "classification"]:
         """The task of a boolean target under ``task="auto"``, with a warning.
 
@@ -1128,7 +1157,8 @@ class BaseDensityRegressor(
         _warnings.warn(
             f"y is boolean, so {type(self).__name__} reads it as a regression "
             "on 0 and 1 until this model supports classification "
-            f"({_ISSUE}); it will then read it as two classes. {advice}",
+            f"({_CLASSIFICATION_GUIDE}); it will then read it as two classes. "
+            f"{advice}",
             FutureWarning,
         )
         return "regression"

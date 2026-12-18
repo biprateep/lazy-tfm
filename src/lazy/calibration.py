@@ -1040,27 +1040,26 @@ class CalibratedClassifier(
         )
         _calibration.check_random_state(self.random_state)
 
-    def _fit_classes(self, X: pd.DataFrame, y: _typing.IntArray) -> None:
-        """Clones, checks, and fits ``self.estimator`` on encoded classes."""
-        self._validate_params()
-        if self.estimator is None:
-            raise ValueError("estimator must be provided before fitting")
-        inner = sklearn_base.clone(self.estimator)
-        if not hasattr(inner, "predict_proba"):
+    def _check_wrapped_estimator(
+        self,
+        estimator: Any,
+        n_classes: int | None = None,
+        *,
+        ordered: bool = False,
+    ) -> None:
+        """Checks wrapped classifier compatibility before fitting."""
+        if not hasattr(estimator, "predict_proba"):
             raise TypeError(
-                f"{type(inner).__name__} has no predict_proba method"
+                f"{type(estimator).__name__} has no predict_proba method"
             )
-        end = _final_step(inner)
+        end = _final_step(estimator)
         if hasattr(end, "get_params"):
             end_params = end.get_params(deep=False)
-            if "task" in end_params:
-                if end_params["task"] == "regression":
-                    raise ValueError(
-                        "estimator has task='regression', which cannot be "
-                        "calibrated as a classifier"
-                    )
-                if end_params["task"] == "auto":
-                    end.set_params(task="classification")
+            if end_params.get("task") == "regression":
+                raise ValueError(
+                    "estimator has task='regression', which cannot be "
+                    "calibrated as a classifier"
+                )
             if (
                 isinstance(end, base.BaseDensityRegressor)
                 and "class_prior" in end_params
@@ -1071,6 +1070,38 @@ class CalibratedClassifier(
                     "calibration precedes prior reweighting; set class_prior "
                     "on CalibratedClassifier instead"
                 )
+        if isinstance(end, base.BaseDensityRegressor):
+            end._check_task_support(  # noqa: SLF001 - package-internal contract.
+                "classification", n_classes, ordered=ordered
+            )
+
+    def _check_task_support(
+        self,
+        task: str,
+        n_classes: int | None = None,
+        *,
+        ordered: bool = False,
+    ) -> None:
+        """Validates classification support and wrapped estimator limits."""
+        del task
+        self._validate_params()
+        if self.estimator is None:
+            raise ValueError("estimator must be provided before fitting")
+        self._check_wrapped_estimator(
+            self.estimator, n_classes, ordered=ordered
+        )
+
+    def _fit_classes(self, X: pd.DataFrame, y: _typing.IntArray) -> None:
+        """Clones, checks, and fits ``self.estimator`` on encoded classes."""
+        self._check_task_support(
+            "classification", self.n_classes_, ordered=self.ordered_
+        )
+        inner = sklearn_base.clone(self.estimator)
+        end = _final_step(inner)
+        if hasattr(end, "get_params"):
+            end_params = end.get_params(deep=False)
+            if end_params.get("task") == "auto":
+                end.set_params(task="classification")
         features: Any = X if "feature_names_in_" in vars(self) else X.to_numpy()
         y_cat = pd.Categorical.from_codes(
             y,
