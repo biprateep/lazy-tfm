@@ -997,6 +997,13 @@ change the API.
   instead of mixing prior and partial refit state; refitting a classifier cleanly
   resets class-prior provenance even after failed fits
   ([#736](https://github.com/biprateep/lazy-tfm/issues/736)).
+- `BaseEncoder.__init_subclass__` wraps class-level `forward()` methods across
+  subclasses (whether declared differentiable or not) so that when autograd is
+  enabled a non-empty `requires_grad=True` tensor input producing a fully
+  detached non-empty output raises `BarrierError`. Partly detached outputs,
+  parameter-only graphs disconnected from `items`, `@staticmethod` forwards,
+  and forwards assigned after class definition are not caught
+  ([#741](https://github.com/biprateep/lazy-tfm/issues/741)).
 - `LazyPipeline`, `LazyEnsembleModel`, and `CalibratedClassifier` (including
   when wrapping `LazyModel` or `LazyClassifier`) validate task compatibility,
   explicit overrides, and backend class limits before running earlier

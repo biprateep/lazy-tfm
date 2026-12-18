@@ -31,11 +31,14 @@ from __future__ import annotations
 
 import abc
 from collections.abc import Callable, Sequence
+import functools
 import json
 import math
 import numbers
 import os
+import sys
 from typing import Any, ClassVar
+import weakref
 
 import numpy as np
 import numpy.typing as npt
@@ -44,6 +47,7 @@ from sklearn import base as sklearn_base
 from sklearn.utils import validation
 
 import lazy
+from lazy import _steps
 from lazy import _typing
 from lazy.encoders import _cache
 from lazy.models import _ensemble
@@ -60,6 +64,44 @@ BASE_DEFAULTS: dict[str, Any] = {"batch_size": 64}
 """The defaults that are the same on every encoder. ``cache`` is ``False`` on
 an encoder that is cheap to run, and may be ``True`` on one that is not.
 """
+
+_CHECKED_FORWARDS: weakref.WeakSet[Any] = weakref.WeakSet()
+
+
+def _require_connected(encoder: BaseEncoder, items: Any, output: Any) -> None:
+    """Refuses detached ``forward()`` outputs for grad-tracking inputs."""
+    torch = sys.modules.get("torch")
+    if (
+        torch is not None
+        and torch.is_grad_enabled()
+        and isinstance(items, torch.Tensor)
+        and items.requires_grad
+        and items.numel() > 0
+        and isinstance(output, torch.Tensor)
+        and output.numel() > 0
+        and not output.requires_grad
+    ):
+        raise _steps.BarrierError(
+            f"{type(encoder).__name__}.forward returned a detached tensor for"
+            " an input that requires gradients; gradient paths cannot use"
+            " cached or detached embeddings"
+        )
+
+
+def _checked_forward(
+    forward: Callable[..., Any],
+) -> Callable[..., Any]:
+    """Wraps a subclass ``forward`` so detached outputs raise BarrierError."""
+
+    @functools.wraps(forward)
+    def checked(
+        self: BaseEncoder, items: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        output = forward(self, items, *args, **kwargs)
+        _require_connected(self, items, output)
+        return output
+
+    return checked
 
 
 class BaseEncoder(
@@ -112,8 +154,15 @@ class BaseEncoder(
     torch tensor of shape (n, ...), and gives what :meth:`transform` gives
     for the same items, to float rounding: a tensor of shape (n,
     n_features_out), of the type and on the device of ``items``, that
-    keeps their gradient. An encoder that cannot, such as one of text,
-    may say why in ``barrier_reason``.
+    keeps their gradient. Subclass initialization wraps ``forward`` so
+    that under autograd any non-empty input with ``requires_grad=True``
+    whose output has ``requires_grad=False`` raises
+    :class:`lazy._steps.BarrierError`. That check catches only fully
+    detached outputs; partly detached tensors, graphs connected only
+    through module parameters rather than ``items``, ``@staticmethod``
+    forwards, and forwards assigned after class creation are not caught.
+    An encoder that cannot, such as one of text, may say why in
+    ``barrier_reason``.
 
     An encoder whose items differ in length, or may lack some of their
     elements, sets ``pads_items`` to the side on which its items are
@@ -264,6 +313,15 @@ class BaseEncoder(
                 " which the cache's identity leaves out: implement"
                 " _output_columns, which they set"
             )
+        forward = cls.__dict__.get("forward")
+        if (
+            callable(forward)
+            and not isinstance(forward, (staticmethod, classmethod))
+            and forward not in _CHECKED_FORWARDS
+        ):
+            wrapped = _checked_forward(forward)
+            _CHECKED_FORWARDS.add(wrapped)
+            cls.forward = wrapped
 
     def _beside_statistics(
         self, items: Any
