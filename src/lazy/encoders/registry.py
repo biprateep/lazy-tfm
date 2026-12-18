@@ -62,10 +62,6 @@ def register(name: str, cls: type[_base.BaseEncoder]) -> None:
             " register the encoder under another name"
         )
     _conformance.check_static(cls)
-    for message in _conformance.override_warnings(cls):
-        _warnings.warn(
-            f"{cls.__name__} ({name!r}): {message}", _warnings.LazyWarning
-        )
     ENCODERS[name] = cls
 
 

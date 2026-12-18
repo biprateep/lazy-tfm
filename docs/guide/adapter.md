@@ -400,28 +400,3 @@ none, and its model read every row.
   rank their inputs"). Training runs on the exact ranks, so the network
   learns only through the values themselves, not through their ranks.
 - Parameters given to `fit` for a step reach the first fit of each step only.
-
-## Validating a custom reducer
-
-{func}`lazy.testing.reducer_checks` validates `"pca"`, `"pls"`, `"random"`,
-`"mlp"`, an {class}`~lazy.encoders.AdaptiveReducer`, or a custom
-`torch.nn.Module` offline against a lightweight deterministic stand-in backend
-and a detached frozen encoder: baseline fit and normalized predictions, row
-alignment under query permutation, adapter gradient updates below the detached
-encoder (leaving caller-passed modules unmodified), barrier warnings and
-blocked upstream-stage refusals in {func}`lazy.interp.explain`, and pickling:
-
-```python
-import pytest
-from torch import nn
-
-from lazy import testing
-
-module = nn.Sequential(nn.Linear(6, 8), nn.Tanh(), nn.Linear(8, 3))
-CHECKS = testing.reducer_checks(module, n_inputs=6, n_columns=3)
-
-
-@pytest.mark.parametrize("check", CHECKS.values(), ids=CHECKS.keys())
-def test_custom_reducer_meets_the_contract(check):
-    check()
-```

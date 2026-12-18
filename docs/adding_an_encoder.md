@@ -255,14 +255,19 @@ of an encoder with a forward must give its own `forward`, or set
 ## Validating an encoder
 
 {func}`lazy.testing.encoder_checks` checks a custom encoder (registered name,
-subclass, or instance) against the contract without downloading weights:
-registration and {func}`lazy.encoders.capabilities` consistency, scikit-learn
-constructor rules, output width/names and `None` handling, row alignment under
-permutation and `batch_size=1`, cloning and pickling, embedding cache replay,
-and the gradient path (checking `forward` parity and gradients for
-differentiable encoders, or verifying that an adaptive reducer still trains
-below a detached barrier encoder while `interp.explain` warns and stops at
-the barrier):
+subclass, or instance) against the contract: registration (including
+unsupported `get_feature_names_out` overrides and `gradient_kind` checks) and
+{func}`lazy.encoders.capabilities` consistency, scikit-learn constructor
+rules, output width/names, `None` handling, non-mutation of inputs and
+parameters, row alignment under permutation and `batch_size=1`, cloning and
+pickling, embedding cache replay, and the gradient path (checking `forward`
+parity and gradients for differentiable encoders, or a non-empty barrier
+reason via :func:`lazy._steps.barrier` for barrier encoders). Classical and
+custom encoders run without downloading weights; pretrained encoders skip when
+their optional package is not installed, and download their pinned checkpoint
+when run. `cache_replays_embeddings` requires an importable class: an encoder
+class defined in `__main__` or a notebook cell raises `TypeError` from the
+embedding cache. Continuing from the `Length` skeleton registered above:
 
 ```python
 import pytest
@@ -270,7 +275,6 @@ import pytest
 from lazy import encoders
 from lazy import testing
 
-encoders.register("length", Length)
 assert encoders.capabilities("length").gradient_kind == "barrier"
 
 CHECKS = testing.encoder_checks("length")
@@ -280,7 +284,3 @@ CHECKS = testing.encoder_checks("length")
 def test_length_meets_the_contract(check):
     check()
 ```
-
-{func}`lazy.encoders.register` also emits a {class}`~lazy.LazyWarning` when
-an encoder overrides `fit_transform` or `get_feature_names_out` directly, or
-declares a non-barrier string `gradient_kind` without implementing `forward`.

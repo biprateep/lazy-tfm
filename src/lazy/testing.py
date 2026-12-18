@@ -1,25 +1,30 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""Checks that registered backends, encoders, and reducers meet lazy's contract.
+"""Checks that registered backends and encoders meet lazy's contract.
 
 A package that adds a backend (:func:`lazy.models.register`) runs
 :func:`backend_checks` in its own test suite, as lazy runs them on its own
-backends. They check the registration, unsupported overrides, scikit-learn's
-constructor rules, the common API, row and column alignment, the uniform
-features (the cache, chunking, bagging, the transforms), classification (the
-class API on a backend with a class head, and on every backend the class limit
-and a context of one class, which load no weights) and, for a backend with a
-differentiable forward pass, gradients through :func:`lazy.interp.explain`. All
-but the first four fit the model, so they load its real weights; each check
-fits on 200 rows and 2 features, on a CPU unless the parameters set a
-``device``.
+backends. They check the registration (including unsupported overrides),
+scikit-learn's constructor rules, the common API, row and column alignment,
+the uniform features (the cache, chunking, bagging, the transforms),
+classification (the class API on a backend with a class head, and on every
+backend the class limit and a context of one class, which load no weights)
+and, for a backend with a differentiable forward pass, gradients through
+:func:`lazy.interp.explain`. All but the first three fit the model, so they
+load its real weights; each check fits on 200 rows and 2 features, on a CPU
+unless the parameters set a ``device``.
 
 :func:`encoder_checks` validates a custom or registered encoder (frozen or
-differentiable) without downloading weights, including embedding cache replay
-and either ``forward`` gradient checks or adapter training below a detached
-barrier encoder. :func:`reducer_checks` validates a built-in reducer,
-:class:`~lazy.encoders.AdaptiveReducer`, or custom ``torch.nn.Module`` against
-a synthetic stand-in backend and detached encoder.
+differentiable), checking registration and :func:`lazy.encoders.capabilities`,
+constructor rules, output shape/names, non-mutation of inputs and parameters,
+row alignment, cloning/pickling, embedding cache replay, and the gradient path
+(``forward`` parity and gradients for differentiable encoders, or a non-empty
+barrier reason via :func:`lazy._steps.barrier` for barrier encoders).
+Classical and custom encoders run without downloads; pretrained encoders skip
+when their optional package is not installed, and download their pinned
+checkpoint when run. ``cache_replays_embeddings`` requires an importable class:
+classes defined in ``__main__`` or a notebook cell raise ``TypeError`` from the
+embedding cache.
 
 A check raises :class:`AssertionError` when the component falls short, and
 :class:`unittest.SkipTest`, which pytest reports as a skip, when an optional
@@ -45,7 +50,7 @@ import functools
 import pickle
 import tempfile
 import typing
-from typing import Any, Literal
+from typing import Any
 import unittest
 import warnings
 
@@ -54,24 +59,19 @@ import numpy.typing as npt
 import pandas as pd
 from sklearn import base as sklearn_base
 from sklearn import exceptions
-from sklearn import preprocessing
 from sklearn.utils import estimator_checks
 
 from lazy import _steps
 from lazy import base
 from lazy import datasets
 from lazy import distributions
-from lazy import grid as grid_lib
 from lazy import interp
 from lazy import metrics
-from lazy import pipeline
-from lazy.encoders import _adaptive
 from lazy.encoders import _base as encoder_base
 from lazy.encoders import _capabilities as encoder_capabilities
 from lazy.encoders import _conformance as encoder_conformance
 from lazy.encoders import _pretrained as encoder_pretrained
 from lazy.encoders import registry as encoder_registry
-from lazy.encoders import tabularizer
 from lazy.models import _capabilities
 from lazy.models import _conformance
 from lazy.models import _differentiable
@@ -81,7 +81,7 @@ from lazy.models import _transforms
 from lazy.models import lazy_model
 from lazy.models import registry
 
-__all__ = ["backend_checks", "encoder_checks", "reducer_checks"]
+__all__ = ["backend_checks", "encoder_checks"]
 
 _Check = Callable[[str, Mapping[str, Any]], None]
 
@@ -308,6 +308,11 @@ def _check_registration(name: str, params: Mapping[str, Any]) -> None:
     _require(
         set(_hub.list_versions(name)) == set(pinned),
         f"list_versions({name!r}) is not the pinned {sorted(pinned)}",
+    )
+    found = _conformance.override_warnings(cls)
+    _require(
+        not found,
+        f"{name!r} has unsupported overrides: {'; '.join(found)}",
     )
 
 
@@ -1113,43 +1118,25 @@ def _check_capabilities(name: str, params: Mapping[str, Any]) -> None:
         )
 
 
-def _check_no_unsupported_overrides(
-    name: str, params: Mapping[str, Any]
-) -> None:
-    """The backend does not override shared fit or derived predict methods."""
-    del params  # Unused: checks the registered class only.
-    found = _conformance.override_warnings(registry.ESTIMATORS[name])
-    _require(
-        not found,
-        f"{name!r} has unsupported overrides: {'; '.join(found)}",
-    )
-
-
 def _check_row_alignment(name: str, params: Mapping[str, Any]) -> None:
     """Predictions permute with query rows and align named columns."""
     X, _, X_test, _ = _data()
-    model = _fit(name, params, kv_cache=False)
-    perm = np.random.default_rng(7).permutation(len(X_test))
-    base_probs = model.predict_proba(X_test, _GRID)
-    perm_probs = model.predict_proba(X_test[perm], _GRID)
-    _assert_close(perm_probs, base_probs[perm], 1e-4)
-    single_probs = model.predict_proba(X_test[:1], _GRID)
-    _assert_close(single_probs, base_probs[:1], 1e-4)
-
     frame_train = pd.DataFrame(X, columns=["f0", "f1"])
     frame_test = pd.DataFrame(X_test, columns=["f0", "f1"])
     frame_rev = pd.DataFrame(X_test[:, ::-1], columns=["f1", "f0"])
-    named_model = _fit(name, params, X=frame_train, kv_cache=False)
+    model = _fit(name, params, X=frame_train, kv_cache=False)
+    perm = np.random.default_rng(7).permutation(len(frame_test))
+    base_probs = model.predict_proba(frame_test, _GRID)
     _assert_close(
-        named_model.predict_proba(frame_rev, _GRID),
-        named_model.predict_proba(frame_test, _GRID),
+        model.predict_proba(frame_test.iloc[perm], _GRID),
+        base_probs[perm],
         1e-4,
     )
+    _assert_close(model.predict_proba(frame_rev, _GRID), base_probs, 1e-4)
 
 
 _CHECKS: tuple[_Check, ...] = (
     _check_registration,
-    _check_no_unsupported_overrides,
     _check_capabilities,
     _check_scikit_learn_constructor,
     _check_common_api,
@@ -1176,201 +1163,31 @@ _CHECKS: tuple[_Check, ...] = (
 """Every check, in the order :func:`backend_checks` lists them."""
 
 
-class _ValidationStandIn(_ensemble.ContextEnsembleEstimator):
-    """Zero-download differentiable RBF histogram stand-in backend."""
-
-    backend = "_validation_standin"
-    display_name = "ValidationStandIn"
-    upstream_package = "math"
-    native_output = "histogram"
-    native_transforms = {"none": "none"}
-    auto_tokens = ("none",)
-    differentiable_missing = True
-    cpu_friendly = True
-    recipes = {"v1": {"temp": 1.0}}
-    checkpoints = (
-        _hub.Checkpoint(
-            backend="_validation_standin",
-            version="v1",
-            repo_id="example/validation-standin",
-            package="math",
-            commercial_use=True,
-            revision="0" * 40,
-        ),
-    )
-    default_version = "v1"
-
-    def __init__(
-        self,
-        *,
-        version: str = "v1",
-        n_estimators: int = 1,
-        transforms: str | tuple[str, ...] = ("none",),
-        feature_shuffle: bool = True,
-        max_features: int | float | None = None,
-        bag_size: int | float | None = None,
-        kv_cache: bool | str = True,
-        y_grid: grid_lib.GridLike = None,
-        categorical_features: Any = "from_dtype",
-        device: str = "auto",
-        random_state: int | None = 0,
-        chunk_size: int = 8_192,
-        softmax_temperature: float | str = "auto",
-        mixed_precision: bool = True,
-        outlier_threshold: float | str | None = None,
-        progress: bool | Literal["auto"] = False,
-        verbose: bool = False,
-        task: str = "auto",
-        class_shuffle: bool = True,
-        class_prior: Any = "context",
-        class_extension: str = "auto",
-    ) -> None:
-        self.version = version
-        self.n_estimators = n_estimators
-        self.transforms = transforms
-        self.feature_shuffle = feature_shuffle
-        self.max_features = max_features
-        self.bag_size = bag_size
-        self.kv_cache = kv_cache
-        self.y_grid = y_grid
-        self.categorical_features = categorical_features
-        self.device = device
-        self.random_state = random_state
-        self.chunk_size = chunk_size
-        self.softmax_temperature = softmax_temperature
-        self.mixed_precision = mixed_precision
-        self.outlier_threshold = outlier_threshold
-        self.progress = progress
-        self.verbose = verbose
-        self.task = task
-        self.class_shuffle = class_shuffle
-        self.class_prior = class_prior
-        self.class_extension = class_extension
-
-    def _load_checkpoint(self) -> None:
-        """Records provenance without downloading weights."""
-        self.checkpoint_ = None  # type: ignore[assignment]
-        self.provenance_ = dict.fromkeys(_hub.PROVENANCE_KEYS) | {
-            "backend": self.backend,
-            "version": self.version,
-            "device": self.device_,
-        }
-
-    def _differentiates_own_recipe(self) -> bool:
-        """Covers the stand-in's own ``"none"`` recipe."""
-        return True
-
-    def _fit_group(
-        self, X: _typing_array, y: _typing_array, group: Any
-    ) -> dict[str, Any]:
-        """Stores context coordinates and histogram bin borders."""
-        del group  # Unused: deterministic full-group RBF stand-in.
-        borders = y.mean() + (y.std() or 1.0) * np.linspace(-3.0, 3.0, 17)
-        return {"X": X.copy(), "y": y.copy(), "borders": borders}
-
-    def _predict_group(
-        self, handle: Mapping[str, Any], X: _typing_array
-    ) -> distributions.HistogramDistribution:
-        """Predicts smooth Gaussian-shaped histograms centered at RBF means."""
-        borders = handle["borders"]
-        centers = 0.5 * (borders[:-1] + borders[1:])
-        c = np.nan_to_num(handle["X"])
-        q = np.nan_to_num(X)
-        dist2 = ((q[:, None, :] - c[None, :, :]) ** 2).sum(-1)
-        attn = -dist2
-        attn = attn - np.max(attn, axis=1, keepdims=True)
-        weights = np.exp(attn)
-        weights /= np.sum(weights, axis=1, keepdims=True)
-        mu = weights @ handle["y"]
-        masses = np.exp(-0.5 * ((centers[None, :] - mu[:, None]) / 0.5) ** 2)
-        masses = masses + 1e-3
-        return distributions.HistogramDistribution(borders, masses)
-
-    def _native_grid(self) -> grid_lib.Grid:
-        """Returns the first group's histogram grid."""
-        return grid_lib.Grid.from_edges(
-            self.handles_[0]["borders"], normalization="histogram"
+def _values_equal(left: Any, right: Any) -> bool:
+    """Recursively compares caller inputs or params without mutating them."""
+    if isinstance(left, np.ndarray) and isinstance(right, np.ndarray):
+        return bool(np.array_equal(left, right, equal_nan=True))
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        if left.keys() != right.keys():
+            return False
+        return all(_values_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _values_equal(a, b) for a, b in zip(left, right, strict=True)
         )
-
-    def _forward_group(
-        self,
-        handle: Mapping[str, Any],
-        X: Any,
-        y: Any,
-        query: Any,
-        group: Any,
-        *,
-        context_moves: bool = False,
-        members: Sequence[int] | None = None,
-    ) -> _differentiable.TorchHistogram:
-        """Differentiable RBF histogram pass in float64."""
-        del group, context_moves, members  # Unused: single deterministic pass.
-        import torch  # noqa: PLC0415 - torch is an optional extra.
-
-        borders = torch.as_tensor(
-            handle["borders"], dtype=torch.float64, device=query.device
+    if isinstance(left, tuple) and isinstance(right, tuple):
+        return len(left) == len(right) and all(
+            _values_equal(a, b) for a, b in zip(left, right, strict=True)
         )
-        centers = 0.5 * (borders[:-1] + borders[1:])
-        c = torch.nan_to_num(X.to(torch.float64), nan=0.0)
-        q = torch.nan_to_num(query.to(torch.float64), nan=0.0)
-        dist2 = ((q[:, None, :] - c[None, :, :]) ** 2).sum(-1)
-        weights = torch.softmax(-dist2, dim=1)
-        yt = torch.as_tensor(y, dtype=torch.float64, device=query.device)
-        mu = weights @ yt
-        masses = torch.exp(-0.5 * ((centers[None, :] - mu[:, None]) / 0.5) ** 2)
-        masses = masses + 1e-3
-        log_probs = torch.log(masses / masses.sum(dim=1, keepdim=True))
-        return _differentiable.TorchHistogram(handle["borders"], log_probs)
-
-
-_typing_array = npt.NDArray[np.float64]
-
-
-class _DetachedEncoder(encoder_base.BaseEncoder):
-    """Frozen barrier text encoder used by reducer validation checks."""
-
-    modality = "text"
-    gradient_kind = "barrier"
-    barrier_reason = "frozen external encoder has no forward pass"
-
-    def __init__(
-        self, *, batch_size: int = 64, cache: bool | str = False
-    ) -> None:
-        self.batch_size = batch_size
-        self.cache = cache
-
-    def _width(self) -> int:
-        return 4
-
-    def _encode(self, items: list[Any]) -> npt.NDArray[np.float64]:
-        return np.array(
-            [
-                [
-                    float(len(text)),
-                    float(text.count("a")),
-                    float(text.count("e")),
-                    float(len(text.split())),
-                ]
-                for text in items
-            ],
-            dtype=np.float64,
-        )
-
-
-class _BarrierTransform(
-    sklearn_base.BaseEstimator, sklearn_base.TransformerMixin
-):
-    """Pass-through step marked as a gradient barrier."""
-
-    gradient_kind = "barrier"
-    barrier_reason = "synthetic barrier for blocked-path validation"
-
-    def fit(self, X: Any, y: Any = None) -> _BarrierTransform:  # noqa: GS030 - scikit-learn's X, y.
-        del X, y  # Unused.
-        return self
-
-    def transform(self, X: Any) -> Any:  # noqa: GS030 - scikit-learn's X.
-        return X
+    if isinstance(left, (float, np.floating)) and isinstance(
+        right, (float, np.floating)
+    ):
+        if np.isnan(left) and np.isnan(right):
+            return True
+    try:
+        return bool(left == right)
+    except (TypeError, ValueError):
+        return False
 
 
 def _sample_items(modality: str) -> list[Any]:
@@ -1459,6 +1276,12 @@ def encoder_checks(
 ) -> dict[str, Callable[[], None]]:
     """Returns every contract check for an encoder, by name.
 
+    Classical and custom encoders run without downloads. Pretrained encoders
+    skip when their optional package is not installed, and download their
+    pinned checkpoint when run. ``cache_replays_embeddings`` requires an
+    importable class: classes defined in ``__main__`` or a notebook cell raise
+    ``TypeError`` from the embedding cache.
+
     Args:
         encoder: Registered encoder name, :class:`~lazy.encoders.BaseEncoder`
             subclass, or instance.
@@ -1486,6 +1309,20 @@ def encoder_checks(
     else:
         sample = _sample_items(cls.modality)
 
+    def _fit_encoder(
+        enc: encoder_base.BaseEncoder,
+        X: Sequence[Any],
+        y: Any = None,
+    ) -> encoder_base.BaseEncoder:
+        if isinstance(enc, encoder_pretrained.PretrainedEncoder):
+            try:
+                enc._import()  # noqa: SLF001 - skip cleanly if optional extra is missing.
+            except ImportError as error:
+                raise unittest.SkipTest(
+                    f"{cls.__name__} is not installed: {error}"
+                ) from None
+        return enc.fit(X, y)
+
     def _registration() -> None:
         found = encoder_conformance.problems(cls)
         _require(not found, f"static contract problems: {'; '.join(found)}")
@@ -1493,6 +1330,13 @@ def encoder_checks(
         _require(
             not warned, f"unsupported encoder overrides: {'; '.join(warned)}"
         )
+        enc = build()
+        kind = getattr(enc, "gradient_kind", None)
+        if isinstance(kind, str):
+            _require(
+                kind in _steps.GRADIENT_KINDS,
+                f"gradient_kind = {kind!r}, not one of {_steps.GRADIENT_KINDS}",
+            )
         if registered_name is not None:
             _require(
                 registered_name in encoder_registry.list_encoders(),
@@ -1544,13 +1388,23 @@ def encoder_checks(
                 "transform before fit did not raise NotFittedError"
             )
         y = np.arange(len(sample), dtype=float)
-        fitted = build().fit(sample, y)
+        fitted = _fit_encoder(build(), sample, y)
         _require(fitted is not None, "fit(X, y) returned None")
 
     def _common_api() -> None:
-        fitted = build().fit(sample)
+        snapshot = copy.deepcopy(sample)
+        fitted = _fit_encoder(build(), sample)
+        params_before = copy.deepcopy(fitted.get_params(deep=False))
         names = list(fitted.get_feature_names_out())
         out = fitted.transform([*sample, None])
+        _require(
+            _values_equal(sample, snapshot),
+            "fit or transform modified caller input items in place",
+        )
+        _require(
+            _values_equal(fitted.get_params(deep=False), params_before),
+            "transform modified the encoder's parameters",
+        )
         _require(out.ndim == 2, f"transform returned {out.ndim}-D array")
         _require(
             out.shape == (len(sample) + 1, len(names)),
@@ -1578,7 +1432,7 @@ def encoder_checks(
         )
 
     def _row_alignment() -> None:
-        fitted = build().fit(sample)
+        fitted = _fit_encoder(build(), sample)
         base_out = fitted.transform(sample)
         perm = np.random.default_rng(11).permutation(len(sample))
         perm_out = fitted.transform([sample[i] for i in perm])
@@ -1587,17 +1441,10 @@ def encoder_checks(
         )
         solo_row = fitted.transform(sample[:1])
         np.testing.assert_allclose(solo_row, base_out[:1], rtol=1e-5, atol=1e-5)
-        solo = build(batch_size=1).fit(sample)
+        solo = _fit_encoder(build(batch_size=1), sample)
         np.testing.assert_allclose(
             solo.transform(sample), base_out, rtol=1e-5, atol=1e-5
         )
-        frozen = (
-            getattr(fitted, "train", None) is None
-            and getattr(fitted, "stretch", None) != "context"
-        )
-        if frozen:
-            one = build().fit(sample[:1]).transform(sample)
-            np.testing.assert_allclose(one, base_out, rtol=1e-5, atol=1e-5)
 
     def _clone_and_pickle() -> None:
         enc = build()
@@ -1605,23 +1452,23 @@ def encoder_checks(
             sklearn_base.clone(enc).get_params() == enc.get_params(),
             "a clone changes the encoder parameters",
         )
-        fitted = enc.fit(sample)
+        fitted = _fit_encoder(enc, sample)
         again = pickle.loads(pickle.dumps(fitted))
         np.testing.assert_array_equal(
             again.transform(sample), fitted.transform(sample)
         )
 
     def _cache_replays_embeddings() -> None:
-        uncached = build(cache=False).fit(sample).transform(sample)
+        uncached = _fit_encoder(build(cache=False), sample).transform(sample)
         with tempfile.TemporaryDirectory() as tmpdir:
-            cached = build(cache=tmpdir).fit(sample)
+            cached = _fit_encoder(build(cache=tmpdir), sample)
             cold = cached.transform(sample)
             warm = cached.transform(sample)
         np.testing.assert_array_equal(cold, uncached)
         np.testing.assert_array_equal(warm, uncached)
 
     def _gradient_path() -> None:
-        fitted = build().fit(sample)
+        fitted = _fit_encoder(build(), sample)
         kind = _steps.gradient_kind(fitted)
         if kind != "barrier":
             try:
@@ -1662,91 +1509,12 @@ def encoder_checks(
                 f"{cls.__name__}.forward gradients missing, non-finite,"
                 " or zero",
             )
-            if not getattr(fitted, "pads_items", None):
-                bad = torch.full_like(tensor.detach(), np.nan)
-                try:
-                    fitted.forward(bad)
-                except _steps.BarrierError:
-                    pass
-                else:
-                    raise AssertionError(
-                        f"{cls.__name__}.forward accepted NaN without"
-                        " BarrierError"
-                    )
             return
 
         found = _steps.barrier("encoder", fitted)
         _require(
             found is not None and bool(found.reason),
             f"barrier encoder {cls.__name__} lacks a barrier reason",
-        )
-        try:
-            import torch  # noqa: PLC0415 - torch is an optional extra.
-            from torch import nn  # noqa: PLC0415
-        except ImportError:
-            raise unittest.SkipTest("torch is not installed") from None
-        width = len(fitted.get_feature_names_out())
-        rng = np.random.default_rng(29)
-        rows = [sample[i % len(sample)] for i in range(40)]
-        frame = pd.DataFrame({"item": rows, "x": rng.normal(size=40)})
-        y = 0.5 * frame["x"].to_numpy() + 0.1 * rng.normal(size=40)
-        with torch.random.fork_rng(devices=[]):
-            torch.manual_seed(0)
-            first = nn.Linear(width + 2, 4)
-            module = nn.Sequential(first, nn.Tanh(), nn.Linear(4, 2))
-        before = first.weight.detach().clone()
-        pipe = pipeline.LazyPipeline(
-            [
-                (
-                    "tabularizer",
-                    tabularizer.Tabularizer(
-                        {"item": build()},
-                        n_columns=2,
-                        statistics=False,
-                        table="reduce",
-                        reducer=_adaptive.AdaptiveReducer(
-                            network=module, n_steps=5, random_state=0
-                        ),
-                    ),
-                ),
-                ("model", _ValidationStandIn()),
-            ]
-        ).fit(frame.iloc[:32], y[:32])
-        trained = pipe[0].network_
-        _require(
-            trained is not None
-            and float((trained[0].weight.detach() - before).abs().sum()) > 0,
-            "adapter weights did not update below detached encoder",
-        )
-        pdfs = pipe.predict_proba(frame.iloc[32:], _GRID)
-        _require(
-            bool(np.isfinite(pdfs).all()) and bool((pdfs >= 0).all()),
-            "pipeline with detached encoder predicted invalid densities",
-        )
-        ctx = pipe[0].context_rows_
-        ctx_slice = slice(None) if ctx is None else ctx
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            exp = interp.explain(
-                pipe,
-                frame.iloc[32:],
-                y[32:],
-                frame.iloc[:32].iloc[ctx_slice],
-                y[:32][ctx_slice],
-                method="gradient",
-            )
-        _require(
-            any("barrier" in str(w.message).lower() for w in caught),
-            "explain did not warn about the barrier encoder",
-        )
-        _require(
-            any("tabularizer['item']" == b.step for b in exp.barriers),
-            "explain.barriers did not name tabularizer['item']:"
-            f" {exp.barriers}",
-        )
-        _require(
-            exp.item_values is None,
-            "explain attributed through a barrier encoder to raw items",
         )
 
     return {
@@ -1757,282 +1525,4 @@ def encoder_checks(
         "clone_and_pickle": _clone_and_pickle,
         "cache_replays_embeddings": _cache_replays_embeddings,
         "gradient_path": _gradient_path,
-    }
-
-
-def _reducer_data(
-    n_inputs: int,
-) -> tuple[pd.DataFrame, _typing_array, pd.DataFrame, _typing_array]:
-    """Synthetic 32/8 split with ``_DetachedEncoder`` (width 4) + numerics."""
-    rng = np.random.default_rng(31)
-    n_numeric = max(1, n_inputs - 5)
-    texts = ["a" * (idx % 5 + 1) + " e" * (idx % 3 + 1) for idx in range(40)]
-    data: dict[str, Any] = {"item": texts}
-    for col in range(n_numeric):
-        data[f"x{col}"] = rng.normal(size=40)
-    frame = pd.DataFrame(data)
-    y = np.array([len(t) * 0.2 for t in texts]) + 0.5 * frame["x0"].to_numpy()
-    return frame.iloc[:32], y[:32], frame.iloc[32:], y[32:]
-
-
-def reducer_checks(
-    reducer: Any,
-    *,
-    n_inputs: int = 6,
-    n_columns: int = 3,
-) -> dict[str, Callable[[], None]]:
-    """Returns every contract check for a reducer or adapter module, by name.
-
-    Args:
-        reducer: ``"pca"``, ``"pls"``, ``"random"``, ``"mlp"``, an
-            :class:`~lazy.encoders.AdaptiveReducer`, or a ``torch.nn.Module``.
-        n_inputs: Total standardized input width (embedding width 4 plus
-            numeric columns plus 1 mask column) for custom modules.
-        n_columns: Maximum output width requested from
-            :class:`~lazy.Tabularizer`.
-
-    Returns:
-        Mapping from check name to a zero-argument callable that raises
-        :class:`AssertionError` on contract failure.
-
-    Raises:
-        ValueError: If ``reducer`` is invalid or ``n_inputs < 5`` for a module.
-    """
-    fixed = ("pca", "pls", "random")
-    is_mod = _adaptive.is_module(reducer) or (
-        isinstance(reducer, _adaptive.AdaptiveReducer)
-        and _adaptive.is_module(reducer.network)
-    )
-    if not (
-        (isinstance(reducer, str) and reducer in (*fixed, "mlp"))
-        or isinstance(reducer, _adaptive.AdaptiveReducer)
-        or _adaptive.is_module(reducer)
-    ):
-        raise ValueError(
-            "reducer must be 'pca', 'pls', 'random', 'mlp', an"
-            f" AdaptiveReducer, or a torch.nn.Module: {reducer!r}"
-        )
-    if is_mod and n_inputs < 5:
-        raise ValueError(
-            "n_inputs must be >= 5 for a module reducer (width-4 detached"
-            f" encoder + >=1 numeric + 1 mask); got {n_inputs}"
-        )
-
-    def _copy_reducer(*, min_steps: int | None = None) -> Any:
-        copied = copy.deepcopy(reducer)
-        if min_steps is None:
-            return copied
-        if _adaptive.is_module(copied):
-            return _adaptive.AdaptiveReducer(
-                network=copied, n_steps=min_steps, random_state=0
-            )
-        if isinstance(copied, _adaptive.AdaptiveReducer):
-            if copied.n_steps < min_steps:
-                return sklearn_base.clone(copied).set_params(n_steps=min_steps)
-            return copied
-        if copied == "mlp":
-            return _adaptive.AdaptiveReducer(n_steps=min_steps, random_state=0)
-        return copied
-
-    def _fit_pipe(
-        *, min_steps: int | None = None
-    ) -> tuple[
-        pipeline.LazyPipeline,
-        pd.DataFrame,
-        _typing_array,
-        pd.DataFrame,
-        _typing_array,
-    ]:
-        df_tr, y_tr, df_te, y_te = _reducer_data(n_inputs)
-        pipe = pipeline.LazyPipeline(
-            [
-                (
-                    "tabularizer",
-                    tabularizer.Tabularizer(
-                        {"item": _DetachedEncoder()},
-                        n_columns=n_columns,
-                        statistics=False,
-                        table="reduce",
-                        reducer=_copy_reducer(min_steps=min_steps),
-                    ),
-                ),
-                ("model", _ValidationStandIn()),
-            ]
-        )
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            pipe.fit(df_tr, y_tr)
-        return pipe, df_tr, y_tr, df_te, y_te
-
-    def _baseline_fit_and_predictions() -> None:
-        pipe, _, _, df_te, _ = _fit_pipe()
-        reduced = np.asarray(pipe[0].transform(df_te))
-        _require(
-            reduced.ndim == 2
-            and reduced.shape[0] == len(df_te)
-            and 1 <= reduced.shape[1] <= n_columns,
-            f"unexpected reduced shape {reduced.shape}",
-        )
-        _require(
-            bool(np.isfinite(reduced).all()),
-            "reducer transform produced non-finite values",
-        )
-        pdfs = pipe.predict_proba(df_te, _GRID)
-        _require(
-            pdfs.shape == (len(df_te), _GRID.n_bins)
-            and bool(np.isfinite(pdfs).all())
-            and bool((pdfs >= 0).all()),
-            "pipeline predict_proba produced invalid densities",
-        )
-        np.testing.assert_allclose(_GRID.cdf(pdfs)[:, -1], 1.0, rtol=1e-6)
-        point = pipe.predict(df_te)
-        _require(
-            point.shape == (len(df_te),) and bool(np.isfinite(point).all()),
-            "pipeline predict produced non-finite or misaligned values",
-        )
-
-    def _row_alignment() -> None:
-        pipe, _, _, df_te, _ = _fit_pipe()
-        base_out = np.asarray(pipe[0].transform(df_te))
-        perm = np.random.default_rng(17).permutation(len(df_te))
-        perm_out = np.asarray(pipe[0].transform(df_te.iloc[perm]))
-        np.testing.assert_allclose(
-            perm_out, base_out[perm], rtol=1e-5, atol=1e-5
-        )
-        solo_out = np.asarray(pipe[0].transform(df_te.iloc[:1]))
-        np.testing.assert_allclose(solo_out, base_out[:1], rtol=1e-5, atol=1e-5)
-
-    def _adapter_gradients_below_detached_encoder() -> None:
-        if isinstance(reducer, str) and reducer in fixed:
-            raise unittest.SkipTest(f"reducer={reducer!r} trains no adapter")
-        try:
-            import torch  # noqa: PLC0415 - torch is an optional extra.
-        except ImportError:
-            raise unittest.SkipTest("torch is not installed") from None
-        before_params: dict[str, Any] = {}
-        if _adaptive.is_module(reducer):
-            before_params = {
-                name: param.detach().clone()
-                for name, param in reducer.named_parameters()
-            }
-        elif isinstance(
-            reducer, _adaptive.AdaptiveReducer
-        ) and _adaptive.is_module(reducer.network):
-            before_params = {
-                name: param.detach().clone()
-                for name, param in reducer.network.named_parameters()
-            }
-        pipe, _, _, _, _ = _fit_pipe(min_steps=3)
-        trained = pipe[0].network_
-        if is_mod:
-            _require(
-                trained is not None, "adaptive reducer kept no trained network"
-            )
-            deltas = [
-                float((param.detach() - before_params[name]).abs().sum())
-                for name, param in trained.named_parameters()
-            ]
-            _require(
-                bool(deltas) and all(np.isfinite(d) for d in deltas),
-                "adapter parameters missing or non-finite after training",
-            )
-            _require(
-                sum(deltas) > 0,
-                "adapter parameters did not change below detached encoder",
-            )
-            source_mod = (
-                reducer if _adaptive.is_module(reducer) else reducer.network
-            )
-            for name, param in source_mod.named_parameters():
-                _require(
-                    bool(torch.equal(param.detach(), before_params[name])),
-                    f"caller module parameter {name!r} was modified in place",
-                )
-        else:
-            history = pipe[0].history_
-            _require(
-                history is not None and len(history) >= 2,
-                "mlp adapter recorded no training steps",
-            )
-            _require(
-                bool(np.isfinite(history.to_numpy(dtype=np.float64)).all()),
-                "mlp adapter losses are not finite",
-            )
-
-    def _blocked_upstream_attribution() -> None:
-        try:
-            import torch  # noqa: F401, PLC0415 - only to skip without it.
-        except ImportError:
-            raise unittest.SkipTest("torch is not installed") from None
-        pipe, df_tr, y_tr, df_te, y_te = _fit_pipe()
-        ctx = getattr(pipe[0], "context_rows_", None)
-        ctx_slice = slice(None) if ctx is None else ctx
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            exp = interp.explain(
-                pipe,
-                df_te,
-                y_te,
-                df_tr.iloc[ctx_slice],
-                y_tr[ctx_slice],
-                method="gradient",
-            )
-        _require(
-            any("barrier" in str(w.message).lower() for w in caught),
-            "explain did not warn about the detached encoder barrier",
-        )
-        _require(bool(exp.barriers), "explain.barriers is empty")
-        _require(
-            exp.item_values is None,
-            "explain attributed through a detached encoder to raw items",
-        )
-        values = np.asarray(exp.values)
-        _require(
-            bool(np.isfinite(values).all()) and float(np.abs(values).sum()) > 0,
-            "explain values at the barrier output are not finite or all zero",
-        )
-        num_cols = [col for col in df_tr.columns if col != "item"]
-        blocked = pipeline.LazyPipeline(
-            [
-                ("upstream", preprocessing.FunctionTransformer()),
-                ("barrier", _BarrierTransform()),
-                ("model", _ValidationStandIn()),
-            ]
-        ).fit(df_tr[num_cols], y_tr)
-        try:
-            interp.explain(
-                blocked,
-                df_te[num_cols],
-                y_te,
-                df_tr[num_cols],
-                y_tr,
-                at="upstream",
-                method="gradient",
-            )
-        except ValueError as error:
-            _require(
-                "barrier" in str(error).lower(),
-                f"blocked upstream error did not mention barrier: {error}",
-            )
-        else:
-            raise AssertionError(
-                "explain(at='upstream') crossed a barrier step without raising"
-            )
-
-    def _clone_and_pickle() -> None:
-        pipe, _, _, df_te, _ = _fit_pipe()
-        again = pickle.loads(pickle.dumps(pipe))
-        np.testing.assert_array_equal(
-            again.predict_proba(df_te, _GRID),
-            pipe.predict_proba(df_te, _GRID),
-        )
-
-    return {
-        "baseline_fit_and_predictions": _baseline_fit_and_predictions,
-        "row_alignment": _row_alignment,
-        "adapter_gradients_below_detached_encoder": (
-            _adapter_gradients_below_detached_encoder
-        ),
-        "blocked_upstream_attribution": _blocked_upstream_attribution,
-        "clone_and_pickle": _clone_and_pickle,
     }

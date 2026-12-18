@@ -118,10 +118,6 @@ def _register(
                 " register the backend under another name"
             )
     _conformance.check_static(cls, name)
-    for message in _conformance.override_warnings(cls):
-        _warnings.warn(
-            f"{cls.__name__} ({name!r}): {message}", _warnings.LazyWarning
-        )
     # The contract reads the pins a name already has when a class declares
     # none, so a class registered again must declare its own.
     if plugin is not None and not cls.checkpoints:

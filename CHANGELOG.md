@@ -105,13 +105,12 @@ change the API.
 
 ### Added
 
-- Added `lazy.testing.encoder_checks` and `lazy.testing.reducer_checks` to
-  validate custom frozen encoders, differentiable encoders, and reducer modules
-  offline (including adapter training below detached encoders and barrier
-  enforcement on gradient attributions), extended `lazy.testing.backend_checks`
-  with `no_unsupported_overrides` and `row_alignment`, and added `LazyWarning`
-  checks for unsupported method overrides and missing `forward` declarations in
-  `lazy.models.register` and `lazy.encoders.register`
+- Added `lazy.testing.encoder_checks` to validate registered and custom
+  encoders (checking contract rules, input/parameter non-mutation, row
+  alignment, cloning/pickling, embedding cache replay, and forward or barrier
+  gradient declarations), extended `lazy.testing.backend_checks` with
+  `row_alignment`, and added disallowed-override and `gradient_kind` checks to
+  the `registration` checks without altering `register()` behavior
   ([#740](https://github.com/biprateep/lazy-tfm/issues/740)).
 
 - Added differentiable `lazy.time.CrossChannel` (registered as
