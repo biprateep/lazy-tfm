@@ -991,13 +991,12 @@ change the API.
 ### Fixed
 
 - `LazyPipeline` now aligns reordered named query columns to its fitted input
-  columns before running preprocessing steps (even when intermediate steps are
-  `"passthrough"` or `None`) and snapshots step state around `fit` so a failed
-  refit restores the prior fitted pipeline and a failed initial fit leaves steps
-  unfitted ([#736](https://github.com/biprateep/lazy-tfm/issues/736)).
-- `LazyModel` renamed its temporary `_fit_class_prior` flag to
-  `_fit_class_prior_` so `BaseDensityRegressor._clear_fitted()` clears it on
-  refit or failure ([#736](https://github.com/biprateep/lazy-tfm/issues/736)).
+  columns before running preprocessing steps (including behind
+  `"passthrough"` or `None` steps), and resets every step of the pipeline to
+  unfitted when `fit` fails so subsequent predictions raise `NotFittedError`
+  instead of mixing prior and partial refit state; refitting a classifier cleanly
+  resets class-prior provenance even after failed fits
+  ([#736](https://github.com/biprateep/lazy-tfm/issues/736)).
 - `LazyPipeline`, `LazyEnsembleModel`, and `CalibratedClassifier` (including
   when wrapping `LazyModel` or `LazyClassifier`) validate task compatibility,
   explicit overrides, and backend class limits before running earlier

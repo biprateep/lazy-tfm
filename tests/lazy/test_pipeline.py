@@ -12,9 +12,11 @@ import pandas as pd
 import pytest
 import sklearn
 from sklearn import base as sklearn_base
+from sklearn import compose
 from sklearn import exceptions
 from sklearn import linear_model
 from sklearn import model_selection
+from sklearn import pipeline as sklearn_pipeline
 from sklearn import preprocessing
 import standins
 import test_sources
@@ -985,60 +987,81 @@ def _failing_step_factory(fail_on_call=1):
     return _FailOnCall()
 
 
-def test_failed_refit_keeps_prior_pipeline_fit_and_leaves_unfitted_clean(
+def test_failed_refit_leaves_scalar_and_mixed_pipelines_unfitted(
     monkeypatch,
 ):
     monkeypatch.setitem(
         registry.ESTIMATORS, "standin", standins.HistogramStandIn
     )
-    scalar, mixed, y_reg, y_cls = _scalar_and_mixed_tables()
+    scalar, mixed, y_reg, _ = _scalar_and_mixed_tables()
     X_num = scalar[["x0", "x1"]]
-    # Already-fitted scalar pipeline keeps its prior fit when refit fails at
-    # target validation, step 0, or the model.
     pipe = lazy.make_pipeline(
         preprocessing.StandardScaler(),
         _failing_step_factory(fail_on_call=2),
         lazy.LazyModel("standin", n_estimators=2, progress=False),
     ).fit(X_num.iloc[:36], y_reg[:36])
-    before_dist = pipe.predict_distribution(X_num.iloc[36:]).ppf(
-        [0.2, 0.5, 0.8]
-    )
-    before_pred = pipe.predict(X_num.iloc[36:])
-
     with pytest.raises(RuntimeError, match="step exploded"):
         pipe.fit(X_num.iloc[:24] * 3.0, y_reg[:24] + 10.0)
-    np.testing.assert_array_equal(pipe.predict(X_num.iloc[36:]), before_pred)
-    np.testing.assert_array_equal(
-        pipe.predict_distribution(X_num.iloc[36:]).ppf([0.2, 0.5, 0.8]),
-        before_dist,
-    )
+    with pytest.raises(exceptions.NotFittedError):
+        pipe.predict(X_num.iloc[36:])
+    with pytest.raises(exceptions.NotFittedError):
+        pipe[0].transform(X_num.iloc[36:])
 
-    pipe.steps[1][1].set_params(fail_on=99)
-    with pytest.raises(ValueError, match="non-finite"):
-        pipe.fit(X_num.iloc[:24], np.full(24, np.nan))
-    np.testing.assert_array_equal(pipe.predict(X_num.iloc[36:]), before_pred)
-
-    with pytest.raises(ValueError, match="positive int"):
-        pipe.steps[-1][1].set_params(n_estimators=0)
-        pipe.fit(X_num.iloc[:24], y_reg[:24])
-    np.testing.assert_array_equal(pipe.predict(X_num.iloc[36:]), before_pred)
-
-    # Already-fitted mixed pipeline (with Tabularizer) keeps its prior fit.
+    # Target failure at the final model after earlier steps refit leaves all
+    # steps unfitted instead of mixing old and new state.
     mixed_pipe = lazy.make_pipeline(
         lazy.Tabularizer({"curve": "time_statistics"}, n_columns=2),
         lazy.LazyModel("standin", n_estimators=2, progress=False),
     ).fit(mixed.iloc[:36], y_reg[:36])
-    mixed_before = mixed_pipe.predict_distribution(mixed.iloc[36:]).ppf([0.5])
-    with pytest.raises(ValueError, match="names 'missing_col'"):
-        mixed_pipe[0].set_params(columns={"missing_col": "time_statistics"})
-        mixed_pipe.fit(mixed.iloc[:24], y_reg[:24])
-    np.testing.assert_array_equal(
-        mixed_pipe.predict_distribution(mixed.iloc[36:]).ppf([0.5]),
-        mixed_before,
-    )
+    with pytest.raises(ValueError, match="non-finite"):
+        mixed_pipe.fit(mixed.iloc[:24], np.full(24, np.nan))
+    with pytest.raises(exceptions.NotFittedError):
+        mixed_pipe.predict(mixed.iloc[36:])
+    with pytest.raises(exceptions.NotFittedError):
+        mixed_pipe[0].transform(mixed.iloc[36:])
 
-    # Already-fitted adaptive pipeline keeps prior state when _fit_through
-    # fails (transforms=("power",) disables TabPFN's differentiable pass).
+    fresh_mixed = sklearn_base.clone(mixed_pipe).fit(
+        mixed.iloc[:36], y_reg[:36]
+    )
+    fresh_mixed[0].set_params(columns={"missing_col": "time_statistics"})
+    with pytest.raises(ValueError, match="names 'missing_col'"):
+        fresh_mixed.fit(mixed.iloc[:24], y_reg[:24])
+    with pytest.raises(exceptions.NotFittedError):
+        fresh_mixed.predict(mixed.iloc[36:])
+
+
+def test_failed_refit_resets_composite_and_adaptive_pipelines(monkeypatch):
+    monkeypatch.setitem(
+        registry.ESTIMATORS, "standin", standins.HistogramStandIn
+    )
+    scalar, mixed, y_reg, _ = _scalar_and_mixed_tables()
+    X_num = scalar[["x0", "x1"]]
+    composites = [
+        sklearn_pipeline.FeatureUnion(
+            [
+                ("scale", preprocessing.StandardScaler()),
+                ("minmax", preprocessing.MinMaxScaler()),
+            ]
+        ),
+        compose.ColumnTransformer(
+            [("scale", preprocessing.StandardScaler(), ["x0", "x1"])]
+        ),
+        lazy.make_pipeline(
+            preprocessing.StandardScaler(), preprocessing.MinMaxScaler()
+        ),
+    ]
+    for step in composites:
+        pipe = lazy.make_pipeline(
+            step, lazy.LazyModel("standin", n_estimators=2, progress=False)
+        ).fit(X_num.iloc[:36], y_reg[:36])
+        with pytest.raises(ValueError, match="non-finite"):
+            pipe.fit(X_num.iloc[:24] * 100.0 + 7.0, np.full(24, np.nan))
+        with pytest.raises(exceptions.NotFittedError):
+            pipe.predict(X_num.iloc[36:])
+        with pytest.raises(exceptions.NotFittedError):
+            pipe[0].transform(X_num.iloc[36:])
+
+    # Adaptive pipeline also becomes clearly unfitted on failed _fit_through.
     pytest.importorskip("torch")
     fakes.install("tabpfn", monkeypatch)
     img_frame = mixed.assign(
@@ -1047,35 +1070,40 @@ def test_failed_refit_keeps_prior_pipeline_fit_and_leaves_unfitted_clean(
     adaptive = _adaptive_corr_pipe(_tabpfn_regressor("regression")).fit(
         img_frame.iloc[:36], y_reg[:36]
     )
-    adaptive_before = adaptive.predict(img_frame.iloc[36:])
     adaptive[1].set_params(transforms=("power",))
     with pytest.raises(ValueError, match="an adaptive reducer"):
         adaptive.fit(img_frame.iloc[:24], y_reg[:24])
-    np.testing.assert_array_equal(
-        adaptive.predict(img_frame.iloc[36:]), adaptive_before
-    )
-
-    # Unfitted pipeline stays clearly unfitted if step 1 or model fails.
-    unfitted = lazy.make_pipeline(
-        preprocessing.StandardScaler(),
-        _failing_step_factory(fail_on_call=1),
-        lazy.LazyModel("standin", n_estimators=2, progress=False),
-    )
-    with pytest.raises(RuntimeError, match="step exploded"):
-        unfitted.fit(X_num.iloc[:36], y_reg[:36])
     with pytest.raises(exceptions.NotFittedError):
-        unfitted.predict(X_num.iloc[36:])
-    with pytest.raises(exceptions.NotFittedError):
-        unfitted[0].transform(X_num.iloc[36:])
+        adaptive.predict(img_frame.iloc[36:])
 
-    # LazyModel leaves zero fitted attributes when a refit fails.
+
+def test_failed_refit_clears_lazy_model_and_keeps_legacy_prior_fallback(
+    monkeypatch,
+):
+    monkeypatch.setitem(
+        registry.ESTIMATORS, "standin", standins.HistogramStandIn
+    )
+    scalar, _, _, y_cls = _scalar_and_mixed_tables()
     clf = lazy.LazyModel(
         "standin", class_prior="uniform", n_estimators=2, progress=False
     ).fit(scalar.iloc[:36], y_cls.iloc[:36])
+    prior = clf.provenance_["class_prior"]
+    assert prior == "uniform"
+
+    # Legacy pickles storing `_fit_class_prior` (without trailing underscore)
+    # still report fit-time prior even if `class_prior` param is changed.
+    saved = clf.__dict__.copy()
+    saved["_fit_class_prior"] = saved.pop("_fit_class_prior_")
+    legacy = sklearn_base.clone(clf)
+    legacy.__dict__.update(saved)
+    legacy.set_params(class_prior="context")
+    assert legacy.provenance_["class_prior"] == "uniform"
+
     with pytest.raises(ValueError, match="non-finite"):
         clf.fit(scalar.iloc[:36], np.full(36, np.nan))
     assert not [name for name in vars(clf) if name.endswith("_")]
-    assert "_fit_class_prior" not in vars(clf)
+    with pytest.raises(exceptions.NotFittedError):
+        clf.predict(scalar.iloc[36:])
 
 
 def test_two_interleaved_estimators_keep_independent_states(monkeypatch):
@@ -1099,16 +1127,28 @@ def test_two_interleaved_estimators_keep_independent_states(monkeypatch):
         [0.16, 0.5, 0.84]
     )
 
+    second_x = scalar[["x0", "x1"]]
     second_model = lazy.LazyModel("tabpfn", **settings).fit(
-        scalar[["x0", "x1"]].iloc[:28], y_reg[:28] * 2.0 + 3.0
+        second_x.iloc[:28], y_reg[:28] * 2.0 + 3.0
     )
-    second_pred = second_model.predict(scalar[["x0", "x1"]].iloc[28:])
+    second_pred = second_model.predict(second_x.iloc[28:])
 
-    # Interleave predictions and a refit of the second estimator.
+    # Interleave predictions and a refit of the second estimator, comparing
+    # predictions of both estimators directly.
     np.testing.assert_array_equal(
         first_model.predict(scalar.iloc[32:]), first_pred
     )
+    np.testing.assert_array_equal(
+        second_model.predict(second_x.iloc[28:]), second_pred
+    )
+    second_refit = lazy.LazyModel("tabpfn", **settings).fit(
+        scalar.iloc[:20], y_reg[:20] - 1.0
+    )
+    second_refit_pred = second_refit.predict(scalar.iloc[20:])
     second_model.fit(scalar.iloc[:20], y_reg[:20] - 1.0)
+    np.testing.assert_array_equal(
+        second_model.predict(scalar.iloc[20:]), second_refit_pred
+    )
     np.testing.assert_array_equal(
         first_model.predict(scalar.iloc[32:]), first_pred
     )
@@ -1118,7 +1158,6 @@ def test_two_interleaved_estimators_keep_independent_states(monkeypatch):
         ),
         first_dist,
     )
-    assert second_pred.shape == (len(scalar) - 28,)
 
     # Interleave two mixed Tabularizer pipelines on different schemas.
     pipe_a = lazy.make_pipeline(
@@ -1137,7 +1176,7 @@ def test_two_interleaved_estimators_keep_independent_states(monkeypatch):
         ),
         lazy.LazyClassifier("standin", n_estimators=2, progress=False),
     ).fit(mixed_b.iloc[:30], y_cls.iloc[:30])
-    assert pipe_b.predict_proba(mixed_b.iloc[30:]).shape == (18, 3)
+    pipe_b_proba = pipe_b.predict_proba(mixed_b.iloc[30:])
 
     np.testing.assert_array_equal(
         pipe_a.predict_distribution(mixed.iloc[32:]).ppf([0.2, 0.8]),
@@ -1145,6 +1184,9 @@ def test_two_interleaved_estimators_keep_independent_states(monkeypatch):
     )
     np.testing.assert_array_equal(
         pipe_a.predict_proba(mixed.iloc[32:], GRID), pipe_a_proba
+    )
+    np.testing.assert_array_equal(
+        pipe_b.predict_proba(mixed_b.iloc[30:]), pipe_b_proba
     )
     restored = pickle.loads(pickle.dumps(pipe_a))
     _assert_same_predictions(pipe_a, restored, mixed.iloc[32:], y_reg[32:])

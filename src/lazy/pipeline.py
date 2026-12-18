@@ -44,6 +44,7 @@ import warnings
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+from sklearn import base as sklearn_base
 from sklearn import pipeline as sklearn_pipeline
 from sklearn import utils as sklearn_utils
 from sklearn.utils import metadata_routing
@@ -107,36 +108,6 @@ def _last_step_has(name: str) -> Callable[[LazyPipeline], bool]:
     return check
 
 
-_StepSnapshot = tuple[str, Any, dict[str, Any] | None, list[Any] | None]
-
-
-def _snapshot_steps(steps: Sequence[tuple[str, Any]]) -> list[_StepSnapshot]:
-    """Captures step references and shallow state for failed-fit rollback."""
-    saved: list[_StepSnapshot] = []
-    for name, step in steps:
-        state = step.__dict__.copy() if hasattr(step, "__dict__") else None
-        nested = (
-            _snapshot_steps(step.steps)
-            if isinstance(step, sklearn_pipeline.Pipeline)
-            else None
-        )
-        saved.append((name, step, state, nested))
-    return saved
-
-
-def _restore_steps(
-    pipe: sklearn_pipeline.Pipeline, snapshot: Sequence[_StepSnapshot]
-) -> None:
-    """Restores step references and shallow state after a failed fit."""
-    pipe.steps[:] = [(name, step) for name, step, _, _ in snapshot]
-    for _, step, state, nested in snapshot:
-        if state is not None:
-            step.__dict__.clear()
-            step.__dict__.update(state)
-        if nested is not None:
-            _restore_steps(step, nested)
-
-
 def _fitted_feature_names(
     pipe: sklearn_pipeline.Pipeline,
 ) -> npt.NDArray[Any] | None:
@@ -179,8 +150,8 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         unless ``params`` are given, the model is fitted once, after the
         training, on what the trained step gives of the rows it leaves the
         model as its context (a Tabularizer's ``context_rows_``). A failed
-        fit restores the prior step state so an already-fitted pipeline
-        keeps its fit intact and an unfitted pipeline stays unfitted.
+        fit resets every step of the pipeline to unfitted so subsequent
+        predictions raise :class:`sklearn.exceptions.NotFittedError`.
 
         Args:
             X: Features as the first step takes them, n_samples rows.
@@ -199,7 +170,6 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 raises it: a later step with no forward, say, or a model
                 with no differentiable forward pass.
         """
-        snapshot = _snapshot_steps(self.steps)
         try:
             trained = [
                 index
@@ -238,7 +208,14 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                     table = inner.fit_transform(table, targets[rows])
             model[1].fit(table, targets[rows])
         except BaseException:
-            _restore_steps(self, snapshot)
+            # Any failed fit leaves the whole pipeline cleanly unfitted,
+            # including nested composites such as FeatureUnion.
+            self.steps[:] = [
+                (name, sklearn_base.clone(inner))
+                if hasattr(inner, "get_params")
+                else (name, inner)
+                for name, inner in self.steps
+            ]
             raise
         return self
 
@@ -302,7 +279,7 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         return [name for name, _ in self.steps[:-1]]
 
     def _align_columns(self, X: _Features) -> _Features:  # noqa: GS030 - scikit-learn's X.
-        """Reorders DataFrame query columns to match fit order if identical."""
+        """Reorders DataFrame query columns to fit order when permuted."""
         if not isinstance(X, pd.DataFrame):
             return X
         fitted = _fitted_feature_names(self)
@@ -310,10 +287,9 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             return X
         names = np.asarray(X.columns, dtype=object)
         if (
-            not np.array_equal(names, fitted)
-            and len(names) == len(fitted)
-            and not X.columns.has_duplicates
-            and not pd.Index(fitted).has_duplicates
+            len(names) == len(fitted)
+            and not np.array_equal(names, fitted)
+            and len(set(names)) == len(fitted)
             and set(names) == set(fitted)
         ):
             return X[list(fitted)]
