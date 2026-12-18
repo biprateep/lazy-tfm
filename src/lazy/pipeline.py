@@ -108,6 +108,19 @@ def _last_step_has(name: str) -> Callable[[LazyPipeline], bool]:
     return check
 
 
+def _fitted_feature_names(
+    pipe: sklearn_pipeline.Pipeline,
+) -> npt.NDArray[Any] | None:
+    """Returns fit-time column names seen by the first active step, if any."""
+    for _, step in pipe.steps:
+        if step is None or (isinstance(step, str) and step == "passthrough"):
+            continue
+        if isinstance(step, sklearn_pipeline.Pipeline):
+            return _fitted_feature_names(step)
+        return getattr(step, "feature_names_in_", None)
+    return None
+
+
 class LazyPipeline(sklearn_pipeline.Pipeline):
     """A pipeline whose last step is a density model, with its methods.
 
@@ -136,7 +149,9 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         If a step trains through the model, ``y`` is checked first, and,
         unless ``params`` are given, the model is fitted once, after the
         training, on what the trained step gives of the rows it leaves the
-        model as its context (a Tabularizer's ``context_rows_``).
+        model as its context (a Tabularizer's ``context_rows_``). A failed
+        fit resets every step of the pipeline to unfitted so subsequent
+        predictions raise :class:`sklearn.exceptions.NotFittedError`.
 
         Args:
             X: Features as the first step takes them, n_samples rows.
@@ -155,18 +170,18 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 raises it: a later step with no forward, say, or a model
                 with no differentiable forward pass.
         """
-        trained = [
-            index
-            for index, (_, step) in enumerate(self.steps[:-1])
-            if getattr(step, "trains_through_model", False)
-        ]
-        fit_y, targets = _resolved_targets(
-            self.steps[-1][1], X, y, require_valid=bool(trained)
-        )
-        if not trained:
-            return super().fit(X, fit_y, **params)
-        model = self.steps[-1]
         try:
+            trained = [
+                index
+                for index, (_, step) in enumerate(self.steps[:-1])
+                if getattr(step, "trains_through_model", False)
+            ]
+            fit_y, targets = _resolved_targets(
+                self.steps[-1][1], X, y, require_valid=bool(trained)
+            )
+            if not trained:
+                return super().fit(X, fit_y, **params)
+            model = self.steps[-1]
             if not params:
                 # The model is fitted once, after the training. Metadata
                 # routed to it needs it in place.
@@ -192,14 +207,14 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 for inner in later:
                     table = inner.fit_transform(table, targets[rows])
             model[1].fit(table, targets[rows])
-        except Exception:
-            # A failed fit leaves the pipeline unfitted: the steps from the
-            # first trained one on are replaced by unfitted copies.
-            self.steps[trained[0] :] = [
+        except BaseException:
+            # Any failed fit leaves the whole pipeline cleanly unfitted,
+            # including nested composites such as FeatureUnion.
+            self.steps[:] = [
                 (name, sklearn_base.clone(inner))
                 if hasattr(inner, "get_params")
                 else (name, inner)
-                for name, inner in self.steps[trained[0] :]
+                for name, inner in self.steps
             ]
             raise
         return self
@@ -263,6 +278,23 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         """The names of the steps before the model."""
         return [name for name, _ in self.steps[:-1]]
 
+    def _align_columns(self, X: _Features) -> _Features:  # noqa: GS030 - scikit-learn's X.
+        """Reorders DataFrame query columns to fit order when permuted."""
+        if not isinstance(X, pd.DataFrame):
+            return X
+        fitted = _fitted_feature_names(self)
+        if fitted is None:
+            return X
+        names = np.asarray(X.columns, dtype=object)
+        if (
+            len(names) == len(fitted)
+            and not np.array_equal(names, fitted)
+            and len(set(names)) == len(fitted)
+            and set(names) == set(fitted)
+        ):
+            return X[list(fitted)]
+        return X
+
     def _features(self, X: _Features) -> _Features:  # noqa: GS030 - scikit-learn's X, y.
         """``X`` as the last step sees it, after every earlier step.
 
@@ -275,7 +307,7 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 f"Found array with 0 sample(s) (shape={np.shape(X)}) while a "
                 f"minimum of 1 is required by {type(self).__name__}."
             )
-        return self._through(X, len(self.steps) - 1)
+        return self._through(self._align_columns(X), len(self.steps) - 1)
 
     def _through(self, X: _Features, stop: int) -> _Features:  # noqa: GS030 - scikit-learn's X.
         """``X`` after the first ``stop`` steps, the skipped ones aside."""

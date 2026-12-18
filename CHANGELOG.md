@@ -990,6 +990,13 @@ change the API.
 
 ### Fixed
 
+- `LazyPipeline` now aligns reordered named query columns to its fitted input
+  columns before running preprocessing steps (including behind
+  `"passthrough"` or `None` steps), and resets every step of the pipeline to
+  unfitted when `fit` fails so subsequent predictions raise `NotFittedError`
+  instead of mixing prior and partial refit state; refitting a classifier cleanly
+  resets class-prior provenance even after failed fits
+  ([#736](https://github.com/biprateep/lazy-tfm/issues/736)).
 - `BaseEncoder.__init_subclass__` wraps class-level `forward()` methods across
   subclasses (whether declared differentiable or not) so that when autograd is
   enabled a non-empty `requires_grad=True` tensor input producing a fully

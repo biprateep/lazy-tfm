@@ -3,6 +3,7 @@
 """LazyPipeline, on a stand-in model."""
 
 import inspect
+import pickle
 import warnings
 
 import fakes
@@ -11,8 +12,11 @@ import pandas as pd
 import pytest
 import sklearn
 from sklearn import base as sklearn_base
+from sklearn import compose
+from sklearn import exceptions
 from sklearn import linear_model
 from sklearn import model_selection
+from sklearn import pipeline as sklearn_pipeline
 from sklearn import preprocessing
 import standins
 import test_sources
@@ -667,3 +671,522 @@ def test_trains_through_pipeline_warns_once_on_boolean_classes():
     assert len(bool_warns) == 1
     assert pipe.classes_.dtype == bool
     np.testing.assert_array_equal(pipe.classes_, [False, True])
+
+
+def _scalar_and_mixed_tables(seed=17):
+    """Scalar and mixed DataFrames with regression and class targets."""
+    rng = np.random.default_rng(seed)
+    n = 48
+    x0 = rng.normal(size=n)
+    x1 = rng.normal(size=n)
+    cat = pd.Categorical(rng.choice(["low", "mid", "high"], size=n))
+    scalar = pd.DataFrame({"x0": x0, "x1": x1, "cat": cat})
+    mixed = scalar.assign(
+        curve=[
+            rng.normal(loc=float(v), size=12).cumsum()
+            for v in np.linspace(-1.0, 1.0, n)
+        ]
+    )
+    y_reg = 1.5 * x0 - 0.5 * x1 + rng.normal(0.0, 0.1, n)
+    y_cls = pd.Series(np.where(x0 > 0.3, "pos", np.where(x1 < 0, "neg", "mid")))
+    return scalar, mixed, y_reg, y_cls
+
+
+def _assert_same_predictions(first, second, X, y, *, grid=GRID):
+    """Asserts bit-for-bit equality across LazyModel prediction methods."""
+    np.testing.assert_array_equal(first.predict(X), second.predict(X))
+    assert first.score(X, y) == second.score(X, y)
+    pd.testing.assert_frame_equal(
+        first.evaluate(X, y).reset_index(drop=True),
+        second.evaluate(X, y).reset_index(drop=True),
+    )
+    dist_first = first.predict_distribution(X)
+    dist_second = second.predict_distribution(X)
+    if isinstance(dist_first, lazy.distributions.CategoricalDistribution):
+        np.testing.assert_array_equal(
+            first.predict_proba(X), second.predict_proba(X)
+        )
+        np.testing.assert_array_equal(
+            first.predict_log_proba(X), second.predict_log_proba(X)
+        )
+        np.testing.assert_array_equal(
+            first.predict_set(X), second.predict_set(X)
+        )
+        np.testing.assert_array_equal(
+            dist_first.probabilities, dist_second.probabilities
+        )
+        np.testing.assert_array_equal(dist_first.classes, dist_second.classes)
+        assert dist_first.ordered == dist_second.ordered
+        return
+    np.testing.assert_array_equal(
+        first.predict(X, method="median"), second.predict(X, method="median")
+    )
+    np.testing.assert_array_equal(
+        first.predict_proba(X, grid), second.predict_proba(X, grid)
+    )
+    np.testing.assert_array_equal(
+        first.predict_pdf(X, grid), second.predict_pdf(X, grid)
+    )
+    np.testing.assert_array_equal(
+        first.predict_cdf(X, grid), second.predict_cdf(X, grid)
+    )
+    np.testing.assert_array_equal(
+        first.predict_quantiles(X, [0.1, 0.5, 0.9]),
+        second.predict_quantiles(X, [0.1, 0.5, 0.9]),
+    )
+    np.testing.assert_array_equal(
+        first.predict_interval(X, 0.8), second.predict_interval(X, 0.8)
+    )
+    np.testing.assert_array_equal(
+        first.predict_pit(X, y), second.predict_pit(X, y)
+    )
+    np.testing.assert_array_equal(dist_first.mean(), dist_second.mean())
+    np.testing.assert_array_equal(dist_first.median(), dist_second.median())
+    np.testing.assert_array_equal(
+        dist_first.ppf([0.1, 0.5, 0.9]), dist_second.ppf([0.1, 0.5, 0.9])
+    )
+
+
+def test_direct_explicit_and_pipeline_models_agree_on_scalar_tables(
+    monkeypatch,
+):
+    monkeypatch.setitem(
+        registry.ESTIMATORS, "standin", standins.HistogramStandIn
+    )
+    scalar, _, y_reg, y_cls = _scalar_and_mixed_tables()
+    X_train, X_test = scalar.iloc[:36], scalar.iloc[36:]
+    for cls, y in ((lazy.LazyModel, y_reg), (lazy.LazyClassifier, y_cls)):
+        y_train, y_test = (
+            y.iloc[:36] if hasattr(y, "iloc") else y[:36],
+            (y.iloc[36:] if hasattr(y, "iloc") else y[36:]),
+        )
+        direct = cls("standin", n_estimators=2, progress=False).fit(
+            X_train, y_train
+        )
+        explicit = lazy.LazyPipeline(
+            [("model", cls("standin", n_estimators=2, progress=False))]
+        ).fit(X_train, y_train)
+        passthrough = lazy.make_pipeline(
+            "passthrough", cls("standin", n_estimators=2, progress=False)
+        ).fit(X_train, y_train)
+        _assert_same_predictions(direct, explicit, X_test, y_test)
+        _assert_same_predictions(direct, passthrough, X_test, y_test)
+
+    num_train, num_test = X_train[["x0", "x1"]], X_test[["x0", "x1"]]
+    scaled_pipe = lazy.make_pipeline(
+        preprocessing.StandardScaler(),
+        lazy.LazyModel("standin", n_estimators=2, progress=False),
+    ).fit(num_train, y_reg[:36])
+    scaled_explicit = lazy.LazyPipeline(
+        [
+            ("standardscaler", preprocessing.StandardScaler()),
+            (
+                "model",
+                lazy.LazyModel("standin", n_estimators=2, progress=False),
+            ),
+        ]
+    ).fit(num_train, y_reg[:36])
+    _assert_same_predictions(scaled_pipe, scaled_explicit, num_test, y_reg[36:])
+
+
+def test_direct_explicit_and_pipeline_models_agree_on_mixed_tables(
+    monkeypatch,
+):
+    monkeypatch.setitem(
+        registry.ESTIMATORS, "standin", standins.HistogramStandIn
+    )
+    _, mixed, y_reg, y_cls = _scalar_and_mixed_tables()
+    X_train, X_test = mixed.iloc[:36], mixed.iloc[36:]
+    for cls, y in ((lazy.LazyModel, y_reg), (lazy.LazyClassifier, y_cls)):
+        y_train = y.iloc[:36] if hasattr(y, "iloc") else y[:36]
+        y_test = y.iloc[36:] if hasattr(y, "iloc") else y[36:]
+
+        def _tab():
+            return lazy.Tabularizer(
+                {"curve": "time_statistics"}, n_columns=2, table="keep"
+            )
+
+        made = lazy.make_pipeline(
+            _tab(), cls("standin", n_estimators=2, progress=False)
+        ).fit(X_train, y_train)
+        explicit = lazy.LazyPipeline(
+            [
+                ("tabularizer", _tab()),
+                ("model", cls("standin", n_estimators=2, progress=False)),
+            ]
+        ).fit(X_train, y_train)
+        fitted_tab = _tab().fit(X_train, y_train)
+        direct = cls("standin", n_estimators=2, progress=False).fit(
+            fitted_tab.transform(X_train), y_train
+        )
+        _assert_same_predictions(made, explicit, X_test, y_test)
+        _assert_same_predictions(
+            direct, explicit[-1], fitted_tab.transform(X_test), y_test
+        )
+
+
+def test_cloned_models_and_pipelines_reproduce_predictions(monkeypatch):
+    monkeypatch.setitem(
+        registry.ESTIMATORS, "standin", standins.HistogramStandIn
+    )
+    scalar, mixed, y_reg, _ = _scalar_and_mixed_tables()
+    candidates = [
+        (
+            lazy.LazyModel("standin", n_estimators=2, progress=False),
+            scalar.iloc[:36],
+            scalar.iloc[36:],
+        ),
+        (
+            lazy.make_pipeline(
+                preprocessing.StandardScaler(),
+                lazy.LazyModel("standin", n_estimators=2, progress=False),
+            ),
+            scalar[["x0", "x1"]].iloc[:36],
+            scalar[["x0", "x1"]].iloc[36:],
+        ),
+        (
+            lazy.make_pipeline(
+                lazy.Tabularizer({"curve": "time_statistics"}, n_columns=2),
+                lazy.LazyModel("standin", n_estimators=2, progress=False),
+            ),
+            mixed.iloc[:36],
+            mixed.iloc[36:],
+        ),
+    ]
+    for estimator, X_train, X_test in candidates:
+        fitted = estimator.fit(X_train, y_reg[:36])
+        before = fitted.predict_distribution(X_test).ppf([0.2, 0.8])
+        cloned = sklearn_base.clone(fitted)
+        with pytest.raises(exceptions.NotFittedError):
+            cloned.predict(X_test)
+        cloned.fit(X_train, y_reg[:36])
+        _assert_same_predictions(fitted, cloned, X_test, y_reg[36:])
+        np.testing.assert_array_equal(
+            fitted.predict_distribution(X_test).ppf([0.2, 0.8]), before
+        )
+
+
+def test_reordered_named_queries_agree_on_models_and_pipelines(monkeypatch):
+    monkeypatch.setitem(
+        registry.ESTIMATORS, "standin", standins.HistogramStandIn
+    )
+    scalar, mixed, y_reg, _ = _scalar_and_mixed_tables()
+    scalar_num = scalar[["x0", "x1"]]
+    estimators = [
+        (
+            lazy.LazyModel("standin", n_estimators=2, progress=False),
+            scalar.iloc[:36],
+            scalar.iloc[36:],
+            ["cat", "x1", "x0"],
+        ),
+        (
+            lazy.make_pipeline(
+                preprocessing.StandardScaler(),
+                lazy.LazyModel("standin", n_estimators=2, progress=False),
+            ),
+            scalar_num.iloc[:36],
+            scalar_num.iloc[36:],
+            ["x1", "x0"],
+        ),
+        (
+            lazy.make_pipeline(
+                "passthrough",
+                preprocessing.StandardScaler(),
+                lazy.LazyModel("standin", n_estimators=2, progress=False),
+            ),
+            scalar_num.iloc[:36],
+            scalar_num.iloc[36:],
+            ["x1", "x0"],
+        ),
+        (
+            lazy.make_pipeline(
+                lazy.Tabularizer({"curve": "time_statistics"}, n_columns=2),
+                lazy.LazyModel("standin", n_estimators=2, progress=False),
+            ),
+            mixed.iloc[:36],
+            mixed.iloc[36:],
+            ["curve", "x1", "cat", "x0"],
+        ),
+    ]
+    for estimator, X_train, X_test, reordered in estimators:
+        estimator.fit(X_train, y_reg[:36])
+        shuffled = X_test[reordered].copy()
+        snapshot = shuffled.copy()
+        np.testing.assert_array_equal(
+            estimator.predict(shuffled), estimator.predict(X_test)
+        )
+        np.testing.assert_array_equal(
+            estimator.predict_proba(shuffled, GRID),
+            estimator.predict_proba(X_test, GRID),
+        )
+        np.testing.assert_array_equal(
+            estimator.predict_distribution(shuffled).ppf([0.1, 0.5, 0.9]),
+            estimator.predict_distribution(X_test).ppf([0.1, 0.5, 0.9]),
+        )
+        pd.testing.assert_frame_equal(shuffled, snapshot)
+        renamed = X_test.rename(columns={"x0": "renamed_x0"})
+        with pytest.raises(ValueError, match="feature names"):
+            estimator.predict(renamed)
+
+
+def test_repeated_fit_replaces_state_and_drops_prior_attributes(monkeypatch):
+    monkeypatch.setitem(
+        registry.ESTIMATORS, "standin", standins.HistogramStandIn
+    )
+    scalar, mixed, y_reg, y_cls = _scalar_and_mixed_tables()
+    model = lazy.LazyModel(
+        "standin", class_prior="uniform", n_estimators=2, progress=False
+    )
+    model.fit(scalar.iloc[:36], y_cls.iloc[:36])
+    assert model.task_ == "classification"
+    assert "_fit_class_prior" not in vars(model)
+
+    X_unnamed = scalar[["x0", "x1"]].iloc[:36].to_numpy()
+    X_unnamed_test = scalar[["x0", "x1"]].iloc[36:].to_numpy()
+    model.set_params(class_prior="context").fit(X_unnamed, y_reg[:36])
+    assert "_fit_class_prior" not in vars(model)
+    assert "_fit_class_prior_" not in vars(model)
+    assert "feature_names_in_" not in vars(model)
+    fresh = lazy.LazyModel(
+        "standin", class_prior="context", n_estimators=2, progress=False
+    ).fit(X_unnamed, y_reg[:36])
+    _assert_same_predictions(model, fresh, X_unnamed_test, y_reg[36:])
+
+    pipe = lazy.make_pipeline(
+        lazy.Tabularizer({"curve": "time_statistics"}, n_columns=2),
+        lazy.LazyModel("standin", n_estimators=2, progress=False),
+    )
+    pipe.fit(mixed.iloc[:36], y_cls.iloc[:36])
+    mixed_next = mixed.assign(extra=np.arange(len(mixed), dtype=float)).drop(
+        columns="cat"
+    )
+    pipe.fit(mixed_next.iloc[:36], y_reg[:36])
+    fresh_pipe = sklearn_base.clone(pipe).fit(mixed_next.iloc[:36], y_reg[:36])
+    _assert_same_predictions(pipe, fresh_pipe, mixed_next.iloc[36:], y_reg[36:])
+
+
+def _failing_step_factory(fail_on_call=1):
+    """Returns a step whose ``fit`` fails on the requested call count."""
+
+    class _FailOnCall(
+        sklearn_base.TransformerMixin, sklearn_base.BaseEstimator
+    ):
+        def __init__(self, fail_on=fail_on_call):
+            self.fail_on = fail_on
+
+        def fit(self, X, y=None):
+            del X, y
+            self.calls_ = getattr(self, "calls_", 0) + 1
+            if self.calls_ == self.fail_on:
+                raise RuntimeError("step exploded")
+            return self
+
+        def transform(self, X):
+            return X
+
+    return _FailOnCall()
+
+
+def test_failed_refit_leaves_scalar_and_mixed_pipelines_unfitted(
+    monkeypatch,
+):
+    monkeypatch.setitem(
+        registry.ESTIMATORS, "standin", standins.HistogramStandIn
+    )
+    scalar, mixed, y_reg, _ = _scalar_and_mixed_tables()
+    X_num = scalar[["x0", "x1"]]
+    pipe = lazy.make_pipeline(
+        preprocessing.StandardScaler(),
+        _failing_step_factory(fail_on_call=2),
+        lazy.LazyModel("standin", n_estimators=2, progress=False),
+    ).fit(X_num.iloc[:36], y_reg[:36])
+    with pytest.raises(RuntimeError, match="step exploded"):
+        pipe.fit(X_num.iloc[:24] * 3.0, y_reg[:24] + 10.0)
+    with pytest.raises(exceptions.NotFittedError):
+        pipe.predict(X_num.iloc[36:])
+    with pytest.raises(exceptions.NotFittedError):
+        pipe[0].transform(X_num.iloc[36:])
+
+    # Target failure at the final model after earlier steps refit leaves all
+    # steps unfitted instead of mixing old and new state.
+    mixed_pipe = lazy.make_pipeline(
+        lazy.Tabularizer({"curve": "time_statistics"}, n_columns=2),
+        lazy.LazyModel("standin", n_estimators=2, progress=False),
+    ).fit(mixed.iloc[:36], y_reg[:36])
+    with pytest.raises(ValueError, match="non-finite"):
+        mixed_pipe.fit(mixed.iloc[:24], np.full(24, np.nan))
+    with pytest.raises(exceptions.NotFittedError):
+        mixed_pipe.predict(mixed.iloc[36:])
+    with pytest.raises(exceptions.NotFittedError):
+        mixed_pipe[0].transform(mixed.iloc[36:])
+
+    fresh_mixed = sklearn_base.clone(mixed_pipe).fit(
+        mixed.iloc[:36], y_reg[:36]
+    )
+    fresh_mixed[0].set_params(columns={"missing_col": "time_statistics"})
+    with pytest.raises(ValueError, match="names 'missing_col'"):
+        fresh_mixed.fit(mixed.iloc[:24], y_reg[:24])
+    with pytest.raises(exceptions.NotFittedError):
+        fresh_mixed.predict(mixed.iloc[36:])
+
+
+def test_failed_refit_resets_composite_and_adaptive_pipelines(monkeypatch):
+    monkeypatch.setitem(
+        registry.ESTIMATORS, "standin", standins.HistogramStandIn
+    )
+    scalar, mixed, y_reg, _ = _scalar_and_mixed_tables()
+    X_num = scalar[["x0", "x1"]]
+    composites = [
+        sklearn_pipeline.FeatureUnion(
+            [
+                ("scale", preprocessing.StandardScaler()),
+                ("minmax", preprocessing.MinMaxScaler()),
+            ]
+        ),
+        compose.ColumnTransformer(
+            [("scale", preprocessing.StandardScaler(), ["x0", "x1"])]
+        ),
+        lazy.make_pipeline(
+            preprocessing.StandardScaler(), preprocessing.MinMaxScaler()
+        ),
+    ]
+    for step in composites:
+        pipe = lazy.make_pipeline(
+            step, lazy.LazyModel("standin", n_estimators=2, progress=False)
+        ).fit(X_num.iloc[:36], y_reg[:36])
+        with pytest.raises(ValueError, match="non-finite"):
+            pipe.fit(X_num.iloc[:24] * 100.0 + 7.0, np.full(24, np.nan))
+        with pytest.raises(exceptions.NotFittedError):
+            pipe.predict(X_num.iloc[36:])
+        with pytest.raises(exceptions.NotFittedError):
+            pipe[0].transform(X_num.iloc[36:])
+
+    # Adaptive pipeline also becomes clearly unfitted on failed _fit_through.
+    pytest.importorskip("torch")
+    fakes.install("tabpfn", monkeypatch)
+    img_frame = mixed.assign(
+        curve=[c[:8].reshape(1, 1, 8) for c in mixed["curve"]]
+    )
+    adaptive = _adaptive_corr_pipe(_tabpfn_regressor("regression")).fit(
+        img_frame.iloc[:36], y_reg[:36]
+    )
+    adaptive[1].set_params(transforms=("power",))
+    with pytest.raises(ValueError, match="an adaptive reducer"):
+        adaptive.fit(img_frame.iloc[:24], y_reg[:24])
+    with pytest.raises(exceptions.NotFittedError):
+        adaptive.predict(img_frame.iloc[36:])
+
+
+def test_failed_refit_clears_lazy_model_and_keeps_legacy_prior_fallback(
+    monkeypatch,
+):
+    monkeypatch.setitem(
+        registry.ESTIMATORS, "standin", standins.HistogramStandIn
+    )
+    scalar, _, _, y_cls = _scalar_and_mixed_tables()
+    clf = lazy.LazyModel(
+        "standin", class_prior="uniform", n_estimators=2, progress=False
+    ).fit(scalar.iloc[:36], y_cls.iloc[:36])
+    prior = clf.provenance_["class_prior"]
+    assert prior == "uniform"
+
+    # Legacy pickles storing `_fit_class_prior` (without trailing underscore)
+    # still report fit-time prior even if `class_prior` param is changed.
+    saved = clf.__dict__.copy()
+    saved["_fit_class_prior"] = saved.pop("_fit_class_prior_")
+    legacy = sklearn_base.clone(clf)
+    legacy.__dict__.update(saved)
+    legacy.set_params(class_prior="context")
+    assert legacy.provenance_["class_prior"] == "uniform"
+
+    with pytest.raises(ValueError, match="non-finite"):
+        clf.fit(scalar.iloc[:36], np.full(36, np.nan))
+    assert not [name for name in vars(clf) if name.endswith("_")]
+    with pytest.raises(exceptions.NotFittedError):
+        clf.predict(scalar.iloc[36:])
+
+
+def test_two_interleaved_estimators_keep_independent_states(monkeypatch):
+    fakes.install("tabpfn", monkeypatch)
+    monkeypatch.setitem(
+        registry.ESTIMATORS, "standin", standins.HistogramStandIn
+    )
+    scalar, mixed, y_reg, y_cls = _scalar_and_mixed_tables()
+    settings = {
+        **fakes.settings("tabpfn"),
+        "device": "cpu",
+        "progress": False,
+        "transforms": ("none",),
+        "outlier_threshold": None,
+    }
+    first_model = lazy.LazyModel("tabpfn", **settings).fit(
+        scalar.iloc[:32], y_reg[:32]
+    )
+    first_pred = first_model.predict(scalar.iloc[32:])
+    first_dist = first_model.predict_distribution(scalar.iloc[32:]).ppf(
+        [0.16, 0.5, 0.84]
+    )
+
+    second_x = scalar[["x0", "x1"]]
+    second_model = lazy.LazyModel("tabpfn", **settings).fit(
+        second_x.iloc[:28], y_reg[:28] * 2.0 + 3.0
+    )
+    second_pred = second_model.predict(second_x.iloc[28:])
+
+    # Interleave predictions and a refit of the second estimator, comparing
+    # predictions of both estimators directly.
+    np.testing.assert_array_equal(
+        first_model.predict(scalar.iloc[32:]), first_pred
+    )
+    np.testing.assert_array_equal(
+        second_model.predict(second_x.iloc[28:]), second_pred
+    )
+    second_refit = lazy.LazyModel("tabpfn", **settings).fit(
+        scalar.iloc[:20], y_reg[:20] - 1.0
+    )
+    second_refit_pred = second_refit.predict(scalar.iloc[20:])
+    second_model.fit(scalar.iloc[:20], y_reg[:20] - 1.0)
+    np.testing.assert_array_equal(
+        second_model.predict(scalar.iloc[20:]), second_refit_pred
+    )
+    np.testing.assert_array_equal(
+        first_model.predict(scalar.iloc[32:]), first_pred
+    )
+    np.testing.assert_array_equal(
+        first_model.predict_distribution(scalar.iloc[32:]).ppf(
+            [0.16, 0.5, 0.84]
+        ),
+        first_dist,
+    )
+
+    # Interleave two mixed Tabularizer pipelines on different schemas.
+    pipe_a = lazy.make_pipeline(
+        lazy.Tabularizer({"curve": "time_statistics"}, n_columns=2),
+        lazy.LazyModel("standin", n_estimators=2, progress=False),
+    ).fit(mixed.iloc[:32], y_reg[:32])
+    pipe_a_dist = pipe_a.predict_distribution(mixed.iloc[32:]).ppf([0.2, 0.8])
+    pipe_a_proba = pipe_a.predict_proba(mixed.iloc[32:], GRID)
+
+    mixed_b = mixed.rename(columns={"curve": "series", "x0": "z0"}).drop(
+        columns="cat"
+    )
+    pipe_b = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"series": lazy.time.PowerSpectrum(n_octaves=3)}, n_columns=2
+        ),
+        lazy.LazyClassifier("standin", n_estimators=2, progress=False),
+    ).fit(mixed_b.iloc[:30], y_cls.iloc[:30])
+    pipe_b_proba = pipe_b.predict_proba(mixed_b.iloc[30:])
+
+    np.testing.assert_array_equal(
+        pipe_a.predict_distribution(mixed.iloc[32:]).ppf([0.2, 0.8]),
+        pipe_a_dist,
+    )
+    np.testing.assert_array_equal(
+        pipe_a.predict_proba(mixed.iloc[32:], GRID), pipe_a_proba
+    )
+    np.testing.assert_array_equal(
+        pipe_b.predict_proba(mixed_b.iloc[30:]), pipe_b_proba
+    )
+    restored = pickle.loads(pickle.dumps(pipe_a))
+    _assert_same_predictions(pipe_a, restored, mixed.iloc[32:], y_reg[32:])
