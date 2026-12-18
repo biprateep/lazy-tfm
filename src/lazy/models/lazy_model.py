@@ -171,7 +171,7 @@ class LazyModel(base.BaseDensityRegressor):
         params: dict[str, Any] = {"task": "classification"}
         if "class_prior" in self._build().get_params(deep=False):
             params["class_prior"] = "context"
-        self._fit_class_prior = getattr(self, "class_prior", "context")
+        self._fit_class_prior_ = getattr(self, "class_prior", "context")
         self._fit_backend(X, y, params)
 
     @property
@@ -192,7 +192,7 @@ class LazyModel(base.BaseDensityRegressor):
         provenance = dict(state["estimator_"].provenance_)
         if self._classifies():
             provenance["class_prior"] = state.get(
-                "_fit_class_prior", getattr(self, "class_prior", "context")
+                "_fit_class_prior_", getattr(self, "class_prior", "context")
             )
         return provenance
 
