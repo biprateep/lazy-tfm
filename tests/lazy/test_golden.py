@@ -6,7 +6,9 @@ Needs the checkpoints (LAZY_RUN_CHECKPOINT_TESTS=1). The tolerances allow
 only float rounding, so a refactor that moves a prediction fails here.
 """
 
+from collections.abc import Mapping
 import json
+from typing import Any
 
 import golden_data
 import numpy as np
@@ -80,21 +82,53 @@ def test_the_default_path_reproduces_the_golden_densities(name):
     )
 
 
-def _platforms(reference: np.lib.npyio.NpzFile) -> str:
-    """The CPU capability a file was recorded on, and this machine's."""
-    import torch  # noqa: PLC0415 - collected without torch installed.
+def _platforms(reference: Mapping[str, Any]) -> str:
+    """What a file was recorded with (:func:`golden_data.numerics`), and here.
 
+    Args:
+        reference: A golden file, as ``np.load`` opens it.
+
+    Returns:
+        The CPU, torch and BLAS of the recording and of this machine, or ""
+        for a file without provenance.
+    """
     if "provenance" not in reference:
         return ""
     provenance = json.loads(str(reference["provenance"]))
+    here = golden_data.numerics()
     recorded = " ".join(
-        str(provenance.get(key, "unrecorded"))
-        for key in ("cpu_vendor", "cpu_capability")
+        f"{key}={provenance.get(key, 'unrecorded')}" for key in here
     )
-    here = (
-        f"{golden_data.cpu_vendor()} {torch.backends.cpu.get_cpu_capability()}"
-    )
-    return f"recorded on {recorded}; this machine is {here}"
+    current = " ".join(f"{key}={value}" for key, value in here.items())
+    return f"recorded with {recorded}; this machine has {current}"
+
+
+def test_a_failed_comparison_names_the_recorded_and_current_blas():
+    pytest.importorskip("torch")
+    provenance = {"cpu_vendor": "GenuineIntel", "blas": "MKL 2024.2"}
+    message = _platforms({"provenance": np.array(json.dumps(provenance))})
+    recorded, current = message.split("; ")
+    assert "cpu_vendor=GenuineIntel" in recorded
+    assert "blas=MKL 2024.2" in recorded
+    assert "torch=unrecorded" in recorded
+    assert f"blas={golden_data.numerics()['blas']}" in current
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        (
+            "  - Intel(R) oneAPI Math Kernel Library Version 2026.2-Product"
+            " Build 20260412 for Intel(R) 64 architecture applications\n"
+            "  - Build settings: BLAS_INFO=mkl, LAPACK_INFO=mkl",
+            "MKL 2026.2",
+        ),
+        ("  - Build settings: BLAS_INFO=accelerate, USE_MKL=OFF", "accelerate"),
+        ("PyTorch built with:\n  - GCC 13.3", None),
+    ],
+)
+def test_blas_reads_mkl_s_version_or_else_the_build_s_blas(config, expected):
+    assert golden_data.blas(config) == expected
 
 
 MPS_GAP = {"tabpfn": 0.1}

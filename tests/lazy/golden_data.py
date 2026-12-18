@@ -15,6 +15,7 @@ changes, update it to the same model in the new API, never the files.
 from collections.abc import Iterator
 import contextlib
 import pathlib
+import re
 from typing import Any
 
 import numpy as np
@@ -100,6 +101,12 @@ THREADS = 4
 GitHub Linux runner has CPUs. TabPFN's CPU densities move with the count by
 up to 8% of the peak (audit finding TC-31), through its fingerprint feature
 (see ``RTOL`` in ``test_golden.py``).
+
+They move with the BLAS build that the torch wheel bundles too, through the
+same feature: it hashes each row's float32 bytes, so a change in the last bit
+of an SVD or a matrix product gives that row another hash. Each file records
+its BLAS (:func:`blas`), and a failed comparison names it beside this
+machine's.
 """
 
 
@@ -162,6 +169,41 @@ def cpu_vendor() -> str | None:
     except OSError:
         return None
     return None
+
+
+def numerics() -> dict[str, str | None]:
+    """What decides how this machine rounds a backend's float32 arithmetic.
+
+    Returns:
+        The CPU vendor (:func:`cpu_vendor`), torch's CPU capability, the
+        torch version and its BLAS (:func:`blas`), by name.
+    """
+    import torch  # noqa: PLC0415 - collected without torch installed.
+
+    return {
+        "cpu_vendor": cpu_vendor(),
+        "cpu_capability": torch.backends.cpu.get_cpu_capability(),
+        "torch": torch.__version__,
+        "blas": blas(torch.__config__.show()),
+    }
+
+
+def blas(config: str) -> str | None:
+    """The BLAS that a torch build uses, with MKL's version where it has MKL.
+
+    Args:
+        config: What ``torch.__config__.show()`` returns.
+
+    Returns:
+        ``"MKL <version>"``, such as ``"MKL 2024.2"``; otherwise the build's
+        ``BLAS_INFO``, such as ``"accelerate"`` on macOS or ``"open"`` for
+        OpenBLAS; None when the build states neither.
+    """
+    mkl = re.search(r"Math Kernel Library Version ([\d.]+)", config)
+    if mkl:
+        return f"MKL {mkl.group(1)}"
+    info = re.search(r"BLAS_INFO=(\w+)", config)
+    return info.group(1) if info else None
 
 
 def problem() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
