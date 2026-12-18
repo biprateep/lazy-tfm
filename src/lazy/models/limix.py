@@ -667,10 +667,14 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     ) -> Callable[..., Any]:
         """The member's network on the graph, with its context's cache or not.
 
-        Respects the fit's cache decision: when the fit left members uncached
-        (including under the memory budget), returns the whole forward pass.
-        When the context equals fit's, reuses fit's cache; otherwise builds a
-        temporary cache only if it fits within the device memory budget.
+        When ``cached`` is False, returns the whole forward pass
+        (:func:`_limix_stream.forward_graph`). Otherwise reuses fit's cache
+        when fit kept one and context and targets match; if not (including
+        when fit left all members uncached because together they exceeded the
+        budget), builds one temporary cache (``cache=None``) whenever
+        :meth:`_cache_fits` passes, falling back to
+        :func:`_limix_stream.forward_graph` only when one member's cache
+        exceeds the budget.
 
         Args:
             entry: The member, as :meth:`_fit_group` records it.
@@ -684,7 +688,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             fit keeps when the context is fit's or ``None`` when a temporary
             cache fits, or :func:`_limix_stream.forward_graph`.
         """
-        if not (cached and self.kv_cache_ and entry["use_cache"]):
+        if not cached:
             return _limix_stream.forward_graph
         fit_cache = self._fitted_cache(entry, x, y)
         if fit_cache is not None:

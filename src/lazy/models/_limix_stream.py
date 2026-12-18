@@ -320,16 +320,19 @@ def forward_graph_cached(
     """:func:`forward_graph`, the context prefilled once without autograd.
 
     As :func:`prefill` and :func:`decode`, but the queries stay on torch's
-    graph, and no gradient reaches the context. The encoder and each decoder
-    layer are checkpointed once, so the forward pass holds neither layer
-    activations nor a rebuilt cache after returning, and the backward pass
-    recomputes one layer or the encoder at a time. When building a temporary
-    cache (``cache`` is ``None``), the forward cache reuses the context's
-    encoded tokens from the encoder pass, and the backward pass builds the
-    cache once lazily across the layers and drops it as soon as the first
-    layer's backward finishes. A cache that :func:`prefill` made of the same
-    context is read directly without rebuilding. The network must pass
-    :func:`cache_supported`.
+    graph, and no gradient reaches the context. Each encoder and decoder
+    layer is checkpointed once without a redundant outer wrapper: that avoids
+    duplicate encoder and decoder passes, while each decoder layer's
+    query-sized boundary tensor stays alive from forward to backward
+    (measured at roughly 58 to 105 MiB across four members on CUDA; callers
+    such as ``explain`` keep every member's graph within one batch), and
+    backward recomputes one layer or the encoder at a time. When building a
+    temporary cache (``cache`` is ``None``), the forward cache reuses the
+    context's encoded tokens from the encoder pass, and the backward pass
+    builds the cache once lazily across the layers and drops it as soon as
+    the first layer's backward finishes; temporary caches are never kept after
+    returning. A cache that :func:`prefill` made of the same context is read
+    directly without rebuilding. The network must pass :func:`cache_supported`.
 
     Args:
         network: The loaded network.

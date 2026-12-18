@@ -20,6 +20,7 @@ import threads
 
 import lazy
 from lazy.models import _device
+from lazy.models import _differentiable
 from lazy.models import _limix_preprocess
 from lazy.models import _limix_source
 from lazy.models import _limix_stream
@@ -896,17 +897,58 @@ def _classification_data(X):
 
 
 @pytest.mark.parametrize("task", ["regression", "classification"])
-def test_a_constant_context_respects_fits_cache_budget(monkeypatch, data, task):
-    """When fit leaves members uncached, constant passes avoid caching too."""
+def test_uncached_fit_uses_temporary_cache_when_one_member_fits(
+    monkeypatch, data, task
+):
+    """Uncached fits still build one temporary cache when one fits."""
     torch = pytest.importorskip("torch")
     X, z, X_test = data
     fakes.install("limix", monkeypatch)
-    # 0.6 * 13 = 7.8 < 8 caches of size 1, so fit leaves kv_cache_ = False.
+    # 0.6 * 13 = 7.8: < 8 caches (fit leaves kv_cache_ = False), >= 1 cache.
     _simulated_gpu(monkeypatch, 13, 1)
     target = z if task == "regression" else _classification_data(X)
     with pytest.warns(lazy.PerformanceWarning):
         model = _fit_plain(
             limix.LimiXBarDistribution, X, target, n_estimators=8, task=task
+        )
+    assert model.kv_cache_ is False
+    caches = []
+    cached_pass = limix._limix_stream.forward_graph_cached
+
+    def recording(*args, cache, **kwargs):
+        caches.append(cache)
+        return cached_pass(*args, cache=cache, **kwargs)
+
+    monkeypatch.setattr(limix._limix_stream, "forward_graph_cached", recording)
+    loss_target = target[: len(X_test)]
+    args = (
+        model,
+        X,
+        target,
+        X_test,
+        lambda density: density.log_prob(loss_target),
+    )
+    whole = fakes.query_pass(*args, constant=False)
+    cached = fakes.query_pass(*args, constant=True)
+    assert caches == [None] * 8
+    torch.testing.assert_close(cached, whole)
+    assert cached[1].abs().sum() > 0
+
+
+@pytest.mark.parametrize("task", ["regression", "classification"])
+def test_uncached_fit_falls_back_to_whole_pass_when_one_cache_exceeds_budget(
+    monkeypatch, data, task
+):
+    """Constant passes stay uncached if even one cache exceeds budget."""
+    torch = pytest.importorskip("torch")
+    X, z, X_test = data
+    fakes.install("limix", monkeypatch)
+    # 0.6 * 1 = 0.6 < 1.0, so even a single temporary member cache refuses.
+    _simulated_gpu(monkeypatch, 1, 1)
+    target = z if task == "regression" else _classification_data(X)
+    with pytest.warns(lazy.PerformanceWarning):
+        model = _fit_plain(
+            limix.LimiXBarDistribution, X, target, n_estimators=2, task=task
         )
     assert model.kv_cache_ is False
     monkeypatch.setattr(limix._limix_stream, "forward_graph_cached", _refuse)
@@ -1105,6 +1147,37 @@ def test_classification_auto_constant_context_reuses_fits_caches_on_checkpoint(
         assert np.isfinite(val.detach().numpy()).all()
         assert grad.abs().sum() > 0
     assert caches == [True, True, False, False, False, False]
+
+
+@pytest.mark.checkpoint
+def test_classification_constant_pass_log_prob_matches_predict_proba(
+    data,
+):
+    """Classification constant pass matches log(predict_proba) in float32."""
+    torch = pytest.importorskip("torch")
+    X, _, X_test = data
+    y = _classification_data(X)
+    model = limix.LimiXBarDistribution(
+        n_estimators=2, device="cpu", progress=False, task="classification"
+    ).fit(X, y)
+    expected = np.log(model.predict_proba(X_test))
+    query = torch.tensor(X_test, dtype=torch.float64, requires_grad=True)
+    context = torch.tensor(X, dtype=torch.float64)
+    with _differentiable.constant_context():
+        density = model._differentiable_density(query, context, y)
+        log_probs = torch.stack(
+            [
+                density.log_prob(np.full(len(X_test), cls))
+                for cls in range(expected.shape[1])
+            ],
+            dim=-1,
+        )
+    # Main's float64 path differed by ~1.5e-4 here; float32 parity is tight.
+    np.testing.assert_allclose(
+        log_probs.detach().numpy(), expected, rtol=0, atol=5e-5
+    )
+    log_probs[:, 0].sum().backward()
+    assert query.grad.isfinite().all() and query.grad.abs().sum() > 0
 
 
 def test_forward_graph_cached_avoids_redundant_context_encodings(monkeypatch):

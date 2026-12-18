@@ -1276,6 +1276,49 @@ def test_a_constant_context_reuses_fits_cache_and_skips_context_recipe_work(
         torch.testing.assert_close(cached_m, whole_m, rtol=1e-5, atol=1e-5)
 
 
+def test_missing_cache_constant_context_records_once_and_reuses(monkeypatch):
+    """A missing fit cache records once on fit's context and is reused."""
+    torch = pytest.importorskip("torch")
+    X, y, X_test = _plain_data()
+    model = fakes.Backend("kumo", monkeypatch)(
+        n_estimators=2,
+        transforms=("none",),
+        outlier_threshold=None,
+        kv_cache=False,
+    ).fit(X, y)
+    assert model.handles_[0].cache is None
+    model.set_params(kv_cache=True)
+
+    fit_calls = 0
+    orig_fit_context = model._fit_context
+
+    def spy_fit_context(*args, **kwargs):
+        nonlocal fit_calls
+        fit_calls += 1
+        return orig_fit_context(*args, **kwargs)
+
+    monkeypatch.setattr(model, "_fit_context", spy_fit_context)
+    moved = X.copy()
+    moved[0, 0] += 1.0
+
+    def loss(density):
+        return density.locs
+
+    fakes.query_pass(model, moved, y, X_test, loss, constant=True)
+    assert fit_calls == 1
+    assert model.handles_[0].cache is None
+
+    whole = fakes.query_pass(model, X, y, X_test, loss, constant=False)
+    first = fakes.query_pass(model, X, y, X_test, loss, constant=True)
+    assert fit_calls == 2
+    assert model.handles_[0].cache is not None
+    torch.testing.assert_close(first, whole, rtol=1e-5, atol=1e-5)
+
+    second = fakes.query_pass(model, X, y, X_test, loss, constant=True)
+    assert fit_calls == 2
+    torch.testing.assert_close(second, first, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("case", list(_edge_tables()))
 def test_member_query_features_match_member_features_across_auto_transforms(
     case,

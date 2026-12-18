@@ -891,7 +891,7 @@ class KumoQuantile(
         target: _typing.FloatArray | _typing.IntArray,
     ) -> Any:
         """The group's cache from fit if ``values`` and ``target`` match it."""
-        if handle.cache is None or handle.context is None:
+        if handle.context is None:
             return None
         fit_x, fit_y = handle.context
         if (
@@ -899,6 +899,11 @@ class KumoQuantile(
             and np.array_equal(values, fit_x, equal_nan=True)
             and np.array_equal(target, fit_y)
         ):
+            if handle.cache is None and self.kv_cache:
+                # Re-record a missing fit cache once (e.g., after unpickling)
+                # so later constant passes on fit's context reuse it.
+                with _locks.network_lock(self):
+                    self._record_missing(handle)
             return handle.cache
         return None
 
@@ -1220,11 +1225,35 @@ def _cached_member_query(
 
 
 def _walk_recipe(recipe: Any, member: int, *tables: Any) -> tuple[Any, ...]:
-    """Applies ``recipe`` for ``member`` across ``tables``.
+    """Applies ``recipe`` for ``member`` across ``tables`` on the graph.
 
-    When only ``query`` is given (the cached context path), fitted steps read
-    the statistics recorded on ``recipe`` without refitting or sorting context
-    values.
+    Reads the fitted recipe's steps in order, each with the member's own draws
+    and fitted statistics. When both context and query tables are passed,
+    each step runs again from ``X`` so gradients reach every value the
+    statistics depend on; when only ``query`` is given (the cached context
+    path), fitted steps read the statistics recorded on ``recipe`` without
+    refitting or sorting context values.
+
+    The steps of Kumo's recipe on numerical columns are known, each by its
+    exact class: the standardization (:func:`_standardized`) and the hard
+    clip, the four transforms of ``"auto"`` (:func:`_power`, :func:`_robust`,
+    :func:`_saturated`, :func:`_rank_gaussian`), the soft clip
+    (:func:`_sigma_clipped`), the sign flips, the column shuffle, and the cap
+    on the columns. A missing value stays ``NaN`` through every step, with a
+    gradient of 0.
+
+    Args:
+        recipe: Upstream's ``RecipeExecution``, fitted on the context.
+        member: The member's index.
+        *tables: ``(context, query)`` for the uncached pass, or ``(query,)``
+            for the cached query-only pass; float64 torch tensors on the
+            device the recipe was fitted on (or on the CPU for MPS).
+
+    Returns:
+        Transformed float32 tensors corresponding to ``tables`` on that device.
+
+    Raises:
+        ValueError: If the recipe has a step this function does not know.
     """
     from sdm import processing as sp  # noqa: PLC0415 - optional extra.
 
@@ -1324,35 +1353,7 @@ def _walk_recipe(recipe: Any, member: int, *tables: Any) -> tuple[Any, ...]:
 def _member_features(
     recipe: Any, member: int, X: Any, query: Any
 ) -> tuple[Any, Any]:
-    """A member's context and query features from a fitted recipe, in torch.
-
-    What upstream's fitted recipe makes of the member's features, on the
-    graph: its steps are read in order, each with the member's own draws
-    and fitted statistics, and each step is computed again from ``X``, so
-    that the gradient reaches every value that the statistics depend on.
-    The steps of Kumo's recipe on numerical columns are known, each by its
-    exact class: the standardization (:func:`_standardized`) and the hard
-    clip, the four
-    transforms of ``"auto"`` (:func:`_power`, :func:`_robust`,
-    :func:`_saturated`, :func:`_rank_gaussian`), the soft clip
-    (:func:`_sigma_clipped`), the sign flips, the column shuffle and the
-    cap on the columns. A missing value stays ``NaN`` through every step,
-    with a gradient of 0.
-
-    Args:
-        recipe: Upstream's ``RecipeExecution``, fitted on ``X``.
-        member: The member's index.
-        X: The group's context features, a float64 torch tensor on the
-            device the recipe was fitted on, or on the CPU for MPS, shape
-            (n_rows, n_features).
-        query: The query features, likewise, shape (n_queries, n_features).
-
-    Returns:
-        A tuple (context, query) of float32 tensors on that device.
-
-    Raises:
-        ValueError: If the recipe has a step this function does not know.
-    """
+    """A member's context and query features; calls :func:`_walk_recipe`."""
     context_out, query_out = _walk_recipe(recipe, member, X, query)
     return context_out, query_out
 
