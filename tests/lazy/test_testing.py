@@ -14,6 +14,9 @@ import pytest
 
 import lazy
 from lazy import testing
+from lazy.encoders import _base as encoder_base
+from lazy.encoders import _capabilities as encoder_capabilities
+from lazy.encoders import registry as encoder_registry
 from lazy.models import _differentiable
 from lazy.models import registry
 
@@ -302,3 +305,237 @@ def test_a_pass_without_members_is_refused_only_if_a_group_runs_some(
             check()
     else:
         check()
+
+
+class _CustomFrozenEncoder(encoder_base.BaseEncoder):
+    """Minimal frozen text encoder for testing ``encoder_checks``."""
+
+    modality = "text"
+    gradient_kind = "barrier"
+    barrier_reason = "character counts are discrete"
+
+    def __init__(self, *, batch_size=64, cache=False):
+        self.batch_size = batch_size
+        self.cache = cache
+
+    def _width(self):
+        return 2
+
+    def _names(self):
+        return ["chars", "words"]
+
+    def _encode(self, items):
+        return np.array(
+            [[float(len(s)), float(len(s.split()))] for s in items],
+            dtype=np.float64,
+        )
+
+
+class _CustomDiffEncoder(encoder_base.BaseEncoder):
+    """Minimal differentiable time encoder for testing ``encoder_checks``."""
+
+    modality = "time"
+    gradient_kind = "differentiable"
+
+    def __init__(self, *, batch_size=64, cache=False):
+        self.batch_size = batch_size
+        self.cache = cache
+
+    def _width(self):
+        return 2
+
+    def _names(self):
+        return ["mean", "energy"]
+
+    def _encode(self, items):
+        rows = []
+        for item in items:
+            arr = np.asarray(item, dtype=np.float64)
+            rows.append([float(arr.mean()), float((arr * arr).mean())])
+        return np.asarray(rows, dtype=np.float64)
+
+    def _array(self, item):
+        arr = np.asarray(item, dtype=np.float64)
+        if arr.ndim != 1 or not np.isfinite(arr).all():
+            return None
+        return arr
+
+    def forward(self, items):
+        import torch  # noqa: PLC0415
+
+        if items.ndim != 2 or not bool(items.isfinite().all()):
+            raise lazy._steps.BarrierError("requires finite 2-D series")
+        return torch.stack(
+            [items.mean(dim=1), items.square().mean(dim=1)], dim=1
+        )
+
+
+class _CoupledEncoder(_CustomDiffEncoder):
+    """Encoder whose rows depend on the batch mean (breaks row alignment)."""
+
+    def _encode(self, items):
+        mat = np.stack([np.asarray(item, dtype=np.float64) for item in items])
+        return np.column_stack(
+            [mat.mean(axis=1) - mat.mean(), (mat * mat).mean(axis=1)]
+        )
+
+
+class _InputMutatingEncoder(_CustomDiffEncoder):
+    """Sorts each input array in place while returning sort-invariant stats."""
+
+    def _encode(self, items):
+        rows = []
+        for item in items:
+            item.sort()
+            arr = np.asarray(item, dtype=np.float64)
+            rows.append([float(arr.mean()), float((arr * arr).mean())])
+        return np.asarray(rows, dtype=np.float64)
+
+
+class _ParamMutatingEncoder(_CustomFrozenEncoder):
+    """Mutates an estimator parameter during ``_encode``."""
+
+    def _encode(self, items):
+        self.batch_size = self.batch_size + 1
+        return super()._encode(items)
+
+
+class _DuplicateNameEncoder(_CustomFrozenEncoder):
+    """Returns duplicate feature names."""
+
+    def _names(self):
+        return ["dup", "dup"]
+
+
+class _WrongForwardEncoder(_CustomDiffEncoder):
+    """Returns a ``forward`` output that disagrees with ``transform``."""
+
+    def forward(self, items):
+        return super().forward(items) + 1.0
+
+
+class _FitTransformSuperEncoder(_CustomFrozenEncoder):
+    """Harmless override delegating straight to ``super().fit_transform``."""
+
+    def fit_transform(self, X, y=None):
+        return super().fit_transform(X, y)
+
+
+class _BadNamesOverrideEncoder(_CustomFrozenEncoder):
+    """Encoder overriding ``get_feature_names_out`` directly."""
+
+    def get_feature_names_out(self, input_features=None):
+        return super().get_feature_names_out(input_features)
+
+
+class _NoForwardDiffEncoder(_CustomFrozenEncoder):
+    """Encoder declaring ``differentiable`` without implementing ``forward``."""
+
+    gradient_kind = "differentiable"
+
+
+class _BadKindBaseEncoder(_CustomFrozenEncoder):
+    """Base encoder declaring an invalid string ``gradient_kind``."""
+
+    gradient_kind = "bogus"
+
+
+class _InheritedBadKindEncoder(_BadKindBaseEncoder):
+    """Subclass inheriting an invalid string ``gradient_kind``."""
+
+
+_LOCAL_ENCODERS = [
+    name
+    for name in encoder_registry.list_encoders()
+    if not encoder_capabilities.capabilities(name).pretrained
+]
+
+
+def test_backend_registration_catches_unsupported_overrides(monkeypatch):
+    def bad_predict(self, X, method="median"):
+        return super(lazy.LimiXBarDistribution, self).predict(X, method=method)
+
+    monkeypatch.setattr(lazy.LimiXBarDistribution, "predict", bad_predict)
+    with pytest.raises(AssertionError, match="unsupported overrides"):
+        testing.backend_checks("limix")["registration"]()
+
+
+def test_encoder_register_stays_quiet_and_checks_report_problems(monkeypatch):
+    monkeypatch.setattr(
+        encoder_registry, "ENCODERS", dict(encoder_registry.ENCODERS)
+    )
+    import warnings  # noqa: PLC0415
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        encoder_registry.register("bad_names", _BadNamesOverrideEncoder)
+        encoder_registry.register("bad_grad", _NoForwardDiffEncoder)
+        encoder_registry.register("bad_inherited", _InheritedBadKindEncoder)
+        encoder_registry.register("super_ft", _FitTransformSuperEncoder)
+    assert not caught
+    with pytest.raises(AssertionError, match="overrides get_feature_names_out"):
+        testing.encoder_checks("bad_names")["registration"]()
+    with pytest.raises(AssertionError, match="without forward"):
+        testing.encoder_checks("bad_grad")["registration"]()
+    with pytest.raises(AssertionError, match="gradient_kind = 'bogus'"):
+        testing.encoder_checks("bad_inherited")["registration"]()
+    testing.encoder_checks("super_ft")["registration"]()
+
+
+@pytest.mark.parametrize("name", _LOCAL_ENCODERS)
+def test_encoder_checks_pass_on_every_non_pretrained_encoder(name):
+    pytest.importorskip("torch")
+    items = None
+    if name == "time_cross_channel":
+        rng = np.random.default_rng(7)
+        items = [rng.normal(size=(24, 2)) for _ in range(3)]
+    for check in testing.encoder_checks(name, items=items).values():
+        check()
+
+
+def test_encoder_checks_pass_on_custom_frozen_and_differentiable_encoder(
+    monkeypatch,
+):
+    pytest.importorskip("torch")
+    monkeypatch.setattr(
+        encoder_registry, "ENCODERS", dict(encoder_registry.ENCODERS)
+    )
+    encoder_registry.register("custom_frozen", _CustomFrozenEncoder)
+    encoder_registry.register("custom_diff", _CustomDiffEncoder)
+    for target in (
+        "custom_frozen",
+        "custom_diff",
+        _CustomFrozenEncoder,
+        _CustomDiffEncoder(),
+    ):
+        for check in testing.encoder_checks(target).values():
+            check()
+
+
+def test_encoder_checks_catch_contract_violations():
+    pytest.importorskip("torch")
+    with pytest.raises(AssertionError):
+        testing.encoder_checks(_CoupledEncoder)["row_alignment"]()
+    with pytest.raises(AssertionError, match="modified caller input"):
+        testing.encoder_checks(_InputMutatingEncoder)["common_api"]()
+    ordered = testing.encoder_checks(_InputMutatingEncoder)
+    ordered["row_alignment"]()
+    with pytest.raises(AssertionError, match="modified caller input"):
+        ordered["common_api"]()
+    with pytest.raises(
+        AssertionError, match="modified the encoder's parameters"
+    ):
+        testing.encoder_checks(_ParamMutatingEncoder)["common_api"]()
+    with pytest.raises(AssertionError, match="duplicate names"):
+        testing.encoder_checks(_DuplicateNameEncoder)["common_api"]()
+    with pytest.raises(AssertionError):
+        testing.encoder_checks(_WrongForwardEncoder)["gradient_path"]()
+
+
+def test_encoder_checks_skip_pretrained_when_package_missing(monkeypatch):
+    def missing(_self):
+        raise ImportError("missing transformers")
+
+    monkeypatch.setattr(lazy.image.Pretrained, "_import", missing)
+    with pytest.raises(unittest.SkipTest, match="is not installed"):
+        testing.encoder_checks("image_pretrained")["common_api"]()
