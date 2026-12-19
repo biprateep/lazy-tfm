@@ -16,6 +16,13 @@ change the API.
   `_stages`, and `lazy.interp` so attributions and stages match an explicit
   `LazyPipeline`. Purely tabular inputs bypass the pipeline byte-identically
   ([#736](https://github.com/biprateep/lazy-tfm/issues/736)).
+- Added `lazy.testing.encoder_checks` to validate registered and custom
+  encoders across contract rules, input and parameter non-mutation, row
+  alignment, cloning and pickling, embedding cache replay, and forward or
+  barrier gradient declarations. Also extended `lazy.testing.backend_checks`
+  with `row_alignment` and added disallowed-override and `gradient_kind` checks
+  to `registration` without altering `register()` behavior
+  ([#740](https://github.com/biprateep/lazy-tfm/issues/740)).
 - Added `lazy.infer_schema` (`lazy.encoders.infer_schema`) and
   `Schema.warnings` to preview resolved column roles, encoders, and inference
   warnings without loading weights or opening file paths or URLs

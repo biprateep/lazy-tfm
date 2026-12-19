@@ -636,12 +636,16 @@ package and its version, such as `"lazy-mymodel 1.0"`, or the module of a
 class passed to `register`. It is `None` for lazy's own backends.
 
 {mod}`lazy.testing` holds the checks that lazy runs on its own backends with
-their real weights: the registration and scikit-learn's rules for a
-constructor, the common API, the uniform features (the cache, chunking,
+their real weights: the registration (including disallowed overrides of `fit`,
+`_fit`, `_distribution_chunks`, or a derived prediction method: `predict`,
+`predict_proba`, `predict_quantiles`, `predict_interval`, `predict_cdf`,
+`predict_pit`, `predict_distribution`, or `_predict_distribution`), scikit-learn's
+rules for a constructor, the common API, row alignment under query permutation
+and named-column reordering, the uniform features (the cache, chunking,
 bagging, the transforms, missing values) and, for a backend with a
-differentiable forward pass, gradients through {func}`lazy.interp.explain`
-and its reading of a missing value. A backend without that pass skips the
-last three. In the package's tests:
+differentiable forward pass, gradients through {func}`lazy.interp.explain` and
+its reading of a missing value. A backend without that pass skips the last
+three. In the package's tests:
 
 ```python
 import pytest

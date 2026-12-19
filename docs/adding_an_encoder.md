@@ -251,3 +251,36 @@ An encoder that cannot have a forward, such as one of the characters of a
 text, may say why in `barrier_reason`. A subclass that changes the embedding
 of an encoder with a forward must give its own `forward`, or set
 `gradient_kind = "barrier"`.
+
+## Validating an encoder
+
+{func}`lazy.testing.encoder_checks` checks a custom encoder (registered name,
+subclass, or instance) against the contract: registration (including
+unsupported `get_feature_names_out` overrides and `gradient_kind` checks) and
+{func}`lazy.encoders.capabilities` consistency, scikit-learn constructor
+rules, output width/names, `None` handling, non-mutation of inputs and
+parameters, row alignment under permutation and `batch_size=1`, cloning and
+pickling, embedding cache replay, and the gradient path (checking `forward`
+parity and gradients for differentiable encoders, or checking that a barrier
+encoder reports a barrier reason). Classical and
+custom encoders run without downloading weights; pretrained encoders skip when
+their optional package is not installed, and download their pinned checkpoint
+when run. `cache_replays_embeddings` requires an importable class: an encoder
+class defined in `__main__` or a notebook cell raises `TypeError` from the
+embedding cache. Continuing from the `Length` skeleton registered above:
+
+```python
+import pytest
+
+from lazy import encoders
+from lazy import testing
+
+assert encoders.capabilities("length").gradient_kind == "barrier"
+
+CHECKS = testing.encoder_checks("length")
+
+
+@pytest.mark.parametrize("check", CHECKS.values(), ids=CHECKS.keys())
+def test_length_meets_the_contract(check):
+    check()
+```
