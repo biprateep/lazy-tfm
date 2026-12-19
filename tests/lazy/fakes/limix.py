@@ -66,7 +66,12 @@ class Pipeline:
     def __init__(self, token, seeds, *, shuffle):
         self.token, self.seeds, self.shuffle = token, seeds, shuffle
 
-    def fit(self, context):
+    def fit(self, context, categorical=None):
+        self.categorical_ = (
+            None
+            if categorical is None
+            else np.asarray(categorical, dtype=bool).copy()
+        )
         self.n_features_out_ = context.shape[1]
         rng = np.random.default_rng(list(self.seeds))
         self.order_ = rng.permutation(context.shape[1])

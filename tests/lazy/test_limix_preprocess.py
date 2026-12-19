@@ -4,7 +4,9 @@
 
 import ast
 import importlib
+import inspect
 import json
+import pickle
 import random
 
 import limix_skip
@@ -39,7 +41,8 @@ def test_member_seeds_are_upstreams_draws():
     finally:
         random.setstate(state)
     assert _limix_preprocess.member_seeds(5, 3) == [
-        (draws[10 * i + 1], draws[10 * i + 3]) for i in range(3)
+        (draws[10 * i + 1], draws[10 * i + 2], draws[10 * i + 3])
+        for i in range(3)
     ]
 
 
@@ -79,6 +82,9 @@ def test_the_pinned_recipe_is_upstreams_config():
         assert pipeline["RebalanceFeatureDistribution"] == dict(
             recipe.pipelines[token]
         )
+        assert pipeline["CategoricalFeatureEncoder"] == dict(
+            recipe.categorical_encoders[token]
+        )
         assert pipeline["FeatureShuffler"] == {"mode": "shuffle"}
         assert set(pipeline) <= {
             "RebalanceFeatureDistribution",
@@ -87,6 +93,13 @@ def test_the_pinned_recipe_is_upstreams_config():
             "retrieval_config",
         }
         assert not pipeline["retrieval_config"]["use_retrieval"]
+    preprocess = _limix_source.load().preprocess
+    default = (
+        inspect.signature(preprocess.CategoricalFeatureEncoder.__init__)
+        .parameters["onehot_size_fallback"]
+        .default
+    )
+    assert default == recipe.onehot_size_fallback
 
 
 def _upstream_predictor_defaults(root):
@@ -147,14 +160,14 @@ def test_a_partial_block_keeps_the_recipes_mix(n_members):
 
 def test_an_unknown_token_is_refused():
     with pytest.raises(ValueError, match="unknown LimiX pipeline"):
-        _limix_preprocess.MemberPipeline("nope", (1, 2), shuffle=True)
+        _limix_preprocess.MemberPipeline("nope", (1, 2, 3), shuffle=True)
 
 
 @needs_limix
 @pytest.mark.parametrize("token", sorted(_limix_preprocess.PIPELINES))
 def test_a_row_is_transformed_alone(token, features):
     pipeline = _limix_preprocess.MemberPipeline(
-        token, (11, 12), shuffle=True
+        token, (11, 12, 13), shuffle=True
     ).fit(features[:200])
     together = pipeline.transform(features)
     apart = np.vstack(
@@ -176,13 +189,13 @@ def test_a_native_transform_is_the_vocabularys(name, n_rows):
     values[:, 3] = 2.0  # constant: dropped either way
     context, queries = values[:n_rows], values[n_rows:]
     native = _limix_preprocess.MemberPipeline(
-        _limix_preprocess.NATIVE_TRANSFORMS[name], (1, 2), shuffle=True
+        _limix_preprocess.NATIVE_TRANSFORMS[name], (1, 2, 3), shuffle=True
     ).fit(context)
     (spec,) = _transforms.parse(name)
     scaffold = _transforms.ScaffoldTransform(spec, 0).fit(context)
-    plain = _limix_preprocess.MemberPipeline("none", (1, 2), shuffle=True).fit(
-        scaffold.transform(context)
-    )
+    plain = _limix_preprocess.MemberPipeline(
+        "none", (1, 2, 3), shuffle=True
+    ).fit(scaffold.transform(context))
     np.testing.assert_array_equal(
         native.transform(queries), plain.transform(scaffold.transform(queries))
     )
@@ -193,7 +206,7 @@ def test_constant_and_missing_columns_are_dropped(features):
     values = features.copy()
     values[:200, 1] = np.nan  # missing throughout the context
     pipeline = _limix_preprocess.MemberPipeline(
-        "none", (1, 2), shuffle=False
+        "none", (1, 2, 3), shuffle=False
     ).fit(values[:200])
     assert pipeline.keep_.tolist() == [True, False, True, True, False]
     np.testing.assert_array_equal(
@@ -247,7 +260,7 @@ def test_a_views_graph_has_upstreams_values(token, case):
     torch = pytest.importorskip("torch")
     context, query = _edge_tables()[case]
     pipeline = _limix_preprocess.MemberPipeline(
-        token, (11, 12), shuffle=True
+        token, (11, 12, 13), shuffle=True
     ).fit(context)
     tables = tuple(
         torch.tensor(table, requires_grad=True) for table in (context, query)
@@ -300,7 +313,7 @@ def test_a_views_gradient_is_that_of_upstreams_refit(token):
         """Both views, refitted on the context, a missing value as 0."""
         both = torch.where(gaps, torch.nan, torch.cat([context, query]))
         pipeline = _limix_preprocess.MemberPipeline(
-            token, (11, 12), shuffle=True
+            token, (11, 12, 13), shuffle=True
         ).fit(both[:23].detach().numpy())
         return tuple(
             view.nan_to_num() for view in pipeline.forward(both[:23], both[23:])
@@ -327,7 +340,7 @@ def test_a_query_that_overflows_the_power_is_clipped_on_the_graph_too():
     context = 10 - rng.lognormal(size=(50, 2))  # powers above 1
     query = np.vstack([[1e300, 1.5], np.median(context, axis=0)])
     pipeline = _limix_preprocess.MemberPipeline(
-        "auto_power", (3, 4), shuffle=False
+        "auto_power", (3, 4, 5), shuffle=False
     ).fit(context)
     tables = (torch.tensor(context), torch.tensor(query, requires_grad=True))
     before = _limix_preprocess._clip_count(pipeline._rebalance)
@@ -352,7 +365,7 @@ def test_a_column_upstream_cannot_power_is_constant_on_the_graph():
     context[:, 1] *= 1e200  # its variance overflows: upstream fills it
     query = rng.normal(size=(4, 2))
     pipeline = _limix_preprocess.MemberPipeline(
-        "auto_power", (3, 4), shuffle=False
+        "auto_power", (3, 4, 5), shuffle=False
     ).fit(context)
     tables = tuple(
         torch.tensor(table, requires_grad=True) for table in (context, query)
@@ -371,7 +384,7 @@ def test_a_column_upstream_cannot_power_is_constant_on_the_graph():
 def _powered_pipeline(context):
     """Upstream's power pipeline, fitted on the context, unshuffled."""
     return _limix_preprocess.MemberPipeline(
-        "auto_power", (3, 4), shuffle=False
+        "auto_power", (3, 4, 5), shuffle=False
     ).fit(context)
 
 
@@ -434,7 +447,7 @@ def test_a_column_whose_power_scipy_cannot_fit_has_upstreams_gradient():
 @needs_limix
 def test_a_context_with_nothing_to_learn_from_is_refused():
     with pytest.raises(ValueError, match="constant or missing"):
-        _limix_preprocess.MemberPipeline("none", (1, 2), shuffle=True).fit(
+        _limix_preprocess.MemberPipeline("none", (1, 2, 3), shuffle=True).fit(
             np.ones((10, 3))
         )
 
@@ -457,7 +470,7 @@ def test_a_column_constant_apart_from_missing_values_is_dropped():
     context[7, 1] = np.nan
     queries = np.array([[0.1, 5.0], [0.2, 7.0]])
     pipeline = _limix_preprocess.MemberPipeline(
-        "none", (1, 2), shuffle=False
+        "none", (1, 2, 3), shuffle=False
     ).fit(context)
     group = 4  # the network's features per group, padded with zeros
     network_input = encoders.PreprocessPipeline(
@@ -486,7 +499,7 @@ def test_a_column_constant_apart_from_missing_values_is_dropped():
 def test_the_shuffle_is_seeded(features):
     def columns(seed):
         pipeline = _limix_preprocess.MemberPipeline(
-            "none", (1, seed), shuffle=True
+            "none", (1, 2, seed), shuffle=True
         ).fit(features[:200, :4])
         return pipeline.transform(np.eye(4))
 
@@ -503,3 +516,184 @@ def test_the_pinned_manifest_is_that_of_the_pinned_commit():
         pytest.skip(f"the LimiX source is at {source.commit}")
     files = _limix_source._files(source.root)
     assert _limix_source._manifest(files) == _limix_source.LIMIX_MANIFEST
+
+
+def _categorical_table(n_ctx=80, n_q=10, *, seed=0):
+    """Mixed numeric + binary + 3-level categorical table with NaNs/unseen."""
+    rng = np.random.default_rng(seed)
+    ctx = np.column_stack(
+        [
+            rng.normal(size=n_ctx),
+            rng.integers(0, 2, size=n_ctx).astype(float),
+            rng.integers(0, 3, size=n_ctx).astype(float),
+            rng.normal(size=n_ctx),
+        ]
+    )
+    query = np.column_stack(
+        [
+            rng.normal(size=n_q),
+            rng.integers(0, 2, size=n_q).astype(float),
+            rng.integers(0, 3, size=n_q).astype(float),
+            rng.normal(size=n_q),
+        ]
+    )
+    # Unseen category and NaN in query.
+    query[0, 2] = 9.0
+    query[1, 2] = np.nan
+    query[2, 1] = 5.0
+    return ctx, query, np.array([False, True, True, False])
+
+
+@needs_limix
+def test_auto_quantile_encodes_common_categories_as_upstream():
+    ctx, query, cat = _categorical_table(n_ctx=80, n_q=10, seed=1)
+    seeds = (11, 22, 33)
+    pipe = _limix_preprocess.MemberPipeline(
+        "auto_quantile", seeds, shuffle=False
+    ).fit(ctx, categorical=cat)
+    # Upstream reference on combined train+query with y=ctx[:, 0] length.
+    preprocess = _limix_source.load().preprocess
+    reb = preprocess.RebalanceFeatureDistribution(
+        **_limix_preprocess.PIPELINES["auto_quantile"], enable_parallel=False
+    )
+    reb.fit(ctx, [1, 2], seeds[0])
+    reb_ctx, dis_ix = reb.transform(ctx)
+    reb_q, _ = reb.transform(query)
+    enc = preprocess.CategoricalFeatureEncoder(
+        **_limix_preprocess.CATEGORICAL_ENCODERS["auto_quantile"],
+        onehot_size_fallback=_limix_preprocess.RECIPE.onehot_size_fallback,
+    )
+    both, _ = enc.fit_transform(
+        np.vstack([reb_ctx, reb_q]), dis_ix, seeds[1], y=np.zeros(len(ctx))
+    )
+    np.testing.assert_array_equal(pipe.transform(ctx), both[: len(ctx)])
+    np.testing.assert_array_equal(pipe.transform(query), both[len(ctx) :])
+    # Row-by-row query transforms match batched transforms (TruncatedSVD
+    # matmul rounds by ~1e-15 across batch sizes).
+    apart = np.vstack([pipe.transform(query[i : i + 1]) for i in range(10)])
+    np.testing.assert_allclose(
+        pipe.transform(query), apart, rtol=1e-14, atol=1e-14, equal_nan=True
+    )
+    # Unseen/missing categories in query become NaN in ordinal_strict columns.
+    assert np.isnan(pipe.transform(query)[0]).any()
+    assert np.isnan(pipe.transform(query)[1]).any()
+
+
+@needs_limix
+def test_auto_quantile_low_count_categories_obey_strict_threshold():
+    ctx, query, cat = _categorical_table(n_ctx=20, n_q=5, seed=2)
+    pipe = _limix_preprocess.MemberPipeline(
+        "auto_quantile", (11, 22, 33), shuffle=False
+    ).fit(ctx, categorical=cat)
+    out = pipe.transform(query)
+    assert out.shape == (len(query), pipe.n_features_out_)
+    # Strict threshold requires min_count >= 10 and unique < n // 10 (20//10=2).
+    assert pipe._categorical.transformer is not None
+    assert pipe._categorical.category_mappings is None or (
+        len(pipe._categorical.category_mappings) == 0
+    )
+
+
+@needs_limix
+@pytest.mark.parametrize(
+    "token", ["auto_power", "none", "none+original", "quantile_uniform"]
+)
+def test_onehot_tokens_encode_categories_row_independently(token):
+    ctx, query, cat = _categorical_table(n_ctx=60, n_q=8, seed=3)
+    pipe = _limix_preprocess.MemberPipeline(
+        token, (7, 8, 9), shuffle=False
+    ).fit(ctx, categorical=cat)
+    # Binary drops to 1 col; 3-level expands to 3 cols -> 4 encoded cols.
+    out_ctx = pipe.transform(ctx)
+    out_q = pipe.transform(query)
+    assert out_ctx.shape[1] == pipe.n_features_out_
+    assert np.isfinite(out_ctx).all()
+    assert np.isfinite(out_q).all()
+    # Unseen query categories produce all-zero rows for the 3-level block.
+    apart = np.vstack([pipe.transform(query[i : i + 1]) for i in range(8)])
+    np.testing.assert_array_equal(out_q, apart)
+    if token == "auto_power":
+        assert out_ctx.shape[1] == 6  # 1 (binary) + 3 (3-level) + 2 (numeric)
+        power_cols = pipe._rebalance.worker.transformers_[1][2]
+        assert power_cols == [0, 3]
+
+
+@needs_limix
+def test_dropped_categorical_column_shifts_remaining_indices():
+    ctx, query, cat = _categorical_table(n_ctx=60, n_q=6, seed=4)
+    ctx[:, 1] = 1.0  # constant categorical -> dropped by keep_
+    pipe = _limix_preprocess.MemberPipeline(
+        "auto_power", (1, 2, 3), shuffle=False
+    ).fit(ctx, categorical=cat)
+    assert pipe.keep_.tolist() == [True, False, True, True]
+    assert pipe._rebalance.dis_ix == [0]
+    out = pipe.transform(query)
+    assert out.shape == (6, 5)  # 3 (one-hot) + 2 (numeric)
+    assert np.isfinite(out).all()
+
+
+@needs_limix
+@pytest.mark.parametrize("token", sorted(_limix_preprocess.PIPELINES))
+def test_all_categorical_and_single_categorical_columns(token):
+    rng = np.random.default_rng(5)
+    all_cat = np.column_stack(
+        [rng.integers(0, 2, size=80), rng.integers(0, 3, size=80)]
+    ).astype(float)
+    pipe = _limix_preprocess.MemberPipeline(
+        token, (3, 4, 5), shuffle=False
+    ).fit(all_cat, categorical=np.array([True, True]))
+    out = pipe.transform(all_cat[:5])
+    assert out.shape == (5, pipe.n_features_out_)
+    assert np.isfinite(out).all()
+    single = all_cat[:, 1:2]
+    pipe1 = _limix_preprocess.MemberPipeline(
+        token, (3, 4, 5), shuffle=False
+    ).fit(single, categorical=np.array([True]))
+    out1 = pipe1.transform(single[:5])
+    assert out1.shape == (5, pipe1.n_features_out_)
+    assert np.isfinite(out1).all()
+
+
+@needs_limix
+def test_all_numeric_matches_none_and_skips_categorical_encoder(features):
+    ctx, query = features[:120], features[120:135]
+    p_none = _limix_preprocess.MemberPipeline(
+        "auto_power", (1, 2, 3), shuffle=True
+    ).fit(ctx)
+    p_false = _limix_preprocess.MemberPipeline(
+        "auto_power", (1, 2, 3), shuffle=True
+    ).fit(ctx, categorical=np.zeros(ctx.shape[1], dtype=bool))
+    assert p_none._categorical is None
+    assert p_false._categorical is None
+    np.testing.assert_array_equal(
+        p_none.transform(query), p_false.transform(query)
+    )
+
+
+@needs_limix
+def test_legacy_unpickled_pipeline_without_categorical_transforms_numeric(
+    features,
+):
+    ctx, query = features[:100], features[100:110]
+    pipe = _limix_preprocess.MemberPipeline(
+        "none", (1, 2, 3), shuffle=False
+    ).fit(ctx)
+    expected = pipe.transform(query)
+    restored = pickle.loads(pickle.dumps(pipe))
+    del restored._categorical
+    np.testing.assert_array_equal(restored.transform(query), expected)
+
+
+@needs_limix
+def test_mismatched_categorical_mask_and_forward_are_refused():
+    torch = pytest.importorskip("torch")
+    ctx, query, cat = _categorical_table(n_ctx=60, n_q=5, seed=6)
+    with pytest.raises(ValueError, match="categorical mask shape"):
+        _limix_preprocess.MemberPipeline(
+            "auto_power", (1, 2, 3), shuffle=False
+        ).fit(ctx, categorical=np.array([True, False]))
+    pipe = _limix_preprocess.MemberPipeline(
+        "auto_power", (1, 2, 3), shuffle=False
+    ).fit(ctx, categorical=cat)
+    with pytest.raises(ValueError, match="categorical columns"):
+        pipe.forward(torch.tensor(ctx), torch.tensor(query))
