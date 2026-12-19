@@ -25,6 +25,7 @@ import lazy
 from lazy import encoders
 from lazy import interp
 from lazy.models import _ensemble
+from lazy.models import lazy_model
 from lazy.models import limix
 from lazy.models import registry
 from lazy.models import tabpfn
@@ -1387,13 +1388,23 @@ def test_lazy_model_auto_classification_matches_explicit_pipeline(monkeypatch):
     _assert_same_predictions(auto, explicit, X_test, y_test)
 
 
-def test_lazy_model_auto_holds_text_routing_without_downloading(monkeypatch):
+def _prose_notes(n_rows=48):
+    """Unique multi-word prose strings that infer as ``'text'``."""
+    return [
+        f"Unique descriptive astronomical note number {i} with several words"
+        for i in range(n_rows)
+    ]
+
+
+def test_lazy_model_auto_text_with_encoders_extra_matches_explicit_pipeline(
+    monkeypatch,
+):
     fakes.install("limix", monkeypatch)
     monkeypatch.setitem(
         encoders.registry.DEFAULT_ENCODERS, "image", "image_statistics"
     )
     monkeypatch.setitem(
-        encoders.registry.DEFAULT_ENCODERS, "text", "missing_text_sentinel"
+        encoders.registry.DEFAULT_ENCODERS, "text", "text_hashing"
     )
     settings = {
         **fakes.settings("limix"),
@@ -1403,20 +1414,221 @@ def test_lazy_model_auto_holds_text_routing_without_downloading(monkeypatch):
         "transforms": ("none",),
         "outlier_threshold": None,
     }
-    mixed, y_reg, _ = _image_mixed_tables()
-    prose = [
-        f"Unique descriptive astronomical note number {i} with several words"
-        for i in range(len(mixed))
-    ]
+    mixed, y_reg, y_cls = _image_mixed_tables()
+    prose = _prose_notes(len(mixed))
     text_only = mixed.drop(columns=["cutout"]).assign(notes=prose)
-    with pytest.raises(ValueError):
-        lazy.LazyModel("limix", **settings).fit(text_only.iloc[:36], y_reg[:36])
+    X_train, X_test = text_only.iloc[:36], text_only.iloc[36:]
+
+    with pytest.warns(lazy.LazyWarning) as caught:
+        auto_reg = lazy.LazyModel("limix", **settings).fit(X_train, y_reg[:36])
+    auto_msgs = [str(item.message) for item in caught]
+    assert any(
+        "notes" in msg
+        and "text_hashing" in msg
+        and "download" in msg
+        and "category" in msg
+        and "Tabularizer" in msg
+        for msg in auto_msgs
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        explicit_reg = lazy.make_pipeline(
+            lazy.Tabularizer(), lazy.LazyModel("limix", **settings)
+        ).fit(X_train, y_reg[:36])
+    assert auto_reg.schema_ == explicit_reg[0].schema_
+    assert auto_reg.pipeline_.provenance_ == explicit_reg.provenance_
+    _assert_same_predictions(auto_reg, explicit_reg, X_test, y_reg[36:])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        auto_cls = lazy.LazyClassifier("limix", **settings).fit(
+            X_train, y_cls.iloc[:36]
+        )
+        explicit_cls = lazy.make_pipeline(
+            lazy.Tabularizer(), lazy.LazyClassifier("limix", **settings)
+        ).fit(X_train, y_cls.iloc[:36])
+    assert auto_cls.schema_ == explicit_cls[0].schema_
+    assert auto_cls.pipeline_.provenance_ == explicit_cls.provenance_
+    _assert_same_predictions(auto_cls, explicit_cls, X_test, y_cls.iloc[36:])
 
     img_and_text = mixed.assign(notes=prose)
-    with pytest.raises(ValueError):
-        lazy.LazyModel("limix", **settings).fit(
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        auto_both = lazy.LazyModel("limix", **settings).fit(
             img_and_text.iloc[:36], y_reg[:36]
         )
+        explicit_both = lazy.make_pipeline(
+            lazy.Tabularizer(), lazy.LazyModel("limix", **settings)
+        ).fit(img_and_text.iloc[:36], y_reg[:36])
+    assert auto_both.schema_["cutout"].role == "image"
+    assert auto_both.schema_["notes"].role == "text"
+    _assert_same_predictions(
+        auto_both, explicit_both, img_and_text.iloc[36:], y_reg[36:]
+    )
+
+    # Confirm pretrained text resolves the checkpoint model name in warnings.
+    monkeypatch.setitem(
+        encoders.registry.DEFAULT_ENCODERS, "text", "text_pretrained"
+    )
+    monkeypatch.setattr(lazy.text.Pretrained, "_import", lambda _self: None)
+    ok, err, network = lazy_model._check_encoder_available("text_pretrained")
+    assert ok is True
+    assert err is None
+    assert network == "e5-small-v2"
+
+
+def test_lazy_model_auto_text_without_encoders_extra_falls_back_to_categorical(
+    monkeypatch,
+):
+    fakes.install("limix", monkeypatch)
+    monkeypatch.setitem(
+        encoders.registry.DEFAULT_ENCODERS, "image", "image_statistics"
+    )
+    monkeypatch.setitem(
+        encoders.registry.DEFAULT_ENCODERS, "text", "text_pretrained"
+    )
+
+    def _missing_extra(_self):
+        raise ImportError(
+            "lazy.text.Pretrained needs the transformers backend:"
+            " pip install 'lazy-tfm[encoders]'"
+        )
+
+    monkeypatch.setattr(lazy.text.Pretrained, "_import", _missing_extra)
+    settings = {
+        **fakes.settings("limix"),
+        "n_estimators": 2,
+        "device": "cpu",
+        "progress": False,
+        "transforms": ("none",),
+        "outlier_threshold": None,
+    }
+    mixed, y_reg, _ = _image_mixed_tables()
+    prose = _prose_notes(len(mixed))
+    text_only = mixed.drop(columns=["cutout"]).assign(notes=prose)
+    X_train = text_only.iloc[:36].copy()
+    snapshot = X_train.copy()
+    X_test = text_only.iloc[36:].copy()
+    X_test.iloc[0, X_test.columns.get_loc("notes")] = (
+        "Completely unseen prose description not present in fit"
+    )
+
+    with pytest.warns(lazy.LazyWarning) as caught:
+        auto = lazy.LazyModel("limix", **settings).fit(X_train, y_reg[:36])
+    pd.testing.assert_frame_equal(X_train, snapshot)
+    assert any(
+        "notes" in str(item.message)
+        and "lazy-tfm[encoders]" in str(item.message)
+        for item in caught
+    )
+    assert "pipeline_" not in vars(auto)
+    assert "tabularizer_" not in vars(auto)
+    notes_pos = list(X_train.columns).index("notes")
+    assert bool(auto.is_categorical_[notes_pos])
+
+    cat_train = X_train.assign(notes=pd.Categorical(X_train["notes"]))
+    direct = lazy.LazyModel("limix", **settings).fit(cat_train, y_reg[:36])
+    assert auto.predict(X_test).tobytes() == direct.predict(X_test).tobytes()
+    assert (
+        auto.predict_proba(X_test, GRID).tobytes()
+        == direct.predict_proba(X_test, GRID).tobytes()
+    )
+
+    # Mixed image (available) + text (missing extra) encodes image and keeps
+    # text categorical without mutating caller input.
+    img_and_text = mixed.assign(notes=prose)
+    with pytest.warns(lazy.LazyWarning) as mixed_caught:
+        auto_mixed = lazy.LazyModel("limix", **settings).fit(
+            img_and_text.iloc[:36], y_reg[:36]
+        )
+    assert any(
+        "notes" in str(item.message)
+        and "lazy-tfm[encoders]" in str(item.message)
+        for item in mixed_caught
+    )
+    assert "pipeline_" in vars(auto_mixed)
+    assert auto_mixed.schema_["cutout"].role == "image"
+    assert auto_mixed.schema_["notes"].role == "categorical"
+    assert auto_mixed.schema_["notes"].encoder is None
+    assert auto_mixed.predict(img_and_text.iloc[36:]).shape == (12,)
+
+
+def test_lazy_model_auto_images_without_encoders_extra_raise_with_install_hint(
+    monkeypatch,
+):
+    fakes.install("limix", monkeypatch)
+    monkeypatch.setitem(
+        encoders.registry.DEFAULT_ENCODERS, "image", "image_pretrained"
+    )
+
+    def _missing_extra(_self):
+        raise ImportError(
+            "lazy.image.Pretrained needs the transformers backend:"
+            " pip install 'lazy-tfm[encoders]'"
+        )
+
+    monkeypatch.setattr(lazy.image.Pretrained, "_import", _missing_extra)
+    settings = {
+        **fakes.settings("limix"),
+        "n_estimators": 2,
+        "device": "cpu",
+        "progress": False,
+        "transforms": ("none",),
+        "outlier_threshold": None,
+    }
+    mixed, y_reg, _ = _image_mixed_tables()
+    model = lazy.LazyModel("limix", **settings)
+    with pytest.raises(ImportError, match=r"cutout.*lazy-tfm\[encoders\]"):
+        model.fit(mixed.iloc[:36], y_reg[:36])
+    assert not [name for name in vars(model) if name.endswith("_")]
+
+
+def test_lazy_model_auto_text_opt_outs_category_dtype_and_explicit_tabularizer(
+    monkeypatch,
+):
+    fakes.install("limix", monkeypatch)
+    monkeypatch.setitem(
+        encoders.registry.DEFAULT_ENCODERS, "text", "text_pretrained"
+    )
+
+    def _exploding_import(_self):
+        raise AssertionError("text_pretrained should not be checked")
+
+    monkeypatch.setattr(lazy.text.Pretrained, "_import", _exploding_import)
+    settings = {
+        **fakes.settings("limix"),
+        "n_estimators": 2,
+        "device": "cpu",
+        "progress": False,
+        "transforms": ("none",),
+        "outlier_threshold": None,
+    }
+    mixed, y_reg, _ = _image_mixed_tables()
+    prose = _prose_notes(len(mixed))
+    cat_df = mixed.drop(columns=["cutout"]).assign(notes=pd.Categorical(prose))
+    X_train, X_test = cat_df.iloc[:36], cat_df.iloc[36:]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        auto = lazy.LazyModel("limix", **settings).fit(X_train, y_reg[:36])
+    assert not [
+        item for item in caught if issubclass(item.category, lazy.LazyWarning)
+    ]
+    assert "pipeline_" not in vars(auto)
+    assert "tabularizer_" not in vars(auto)
+    concrete = limix.LimiXBarDistribution(**settings).fit(X_train, y_reg[:36])
+    assert auto.predict(X_test).tobytes() == concrete.predict(X_test).tobytes()
+    assert (
+        auto.predict_proba(X_test, GRID).tobytes()
+        == concrete.predict_proba(X_test, GRID).tobytes()
+    )
+
+    text_df = mixed.drop(columns=["cutout"]).assign(notes=prose)
+    pipe = lazy.make_pipeline(
+        lazy.Tabularizer({"notes": "text_hashing"}),
+        lazy.LazyModel("limix", **settings),
+    ).fit(text_df.iloc[:36], y_reg[:36])
+    assert pipe.predict(text_df.iloc[36:]).shape == (12,)
 
 
 def test_lazy_model_auto_lifecycle_clone_pickle_refit_and_failures(
