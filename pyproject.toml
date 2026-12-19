@@ -162,7 +162,7 @@ docs = [
 tabfm = { git = "https://github.com/google-research/tabfm", rev = "dc64ff2caf6c01685fb94fee0e10175615c74628" }
 
 [build-system]
-requires = ["uv_build>=0.12.9,<0.13.0"]
+requires = ["uv_build>=0.14.0,<0.15.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
