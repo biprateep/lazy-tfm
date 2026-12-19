@@ -312,6 +312,10 @@ class Chronos2(Chronos):
     tensor of one variate.
     """
 
+    def __init__(self, width, patch):
+        super().__init__(width, patch)
+        self.model = Chronos2Model(self)
+
     def embed(self, inputs):
         import torch  # noqa: PLC0415
 
@@ -321,11 +325,10 @@ class Chronos2(Chronos):
 
 
 class ChronosModel:
-    """The ``encode`` of a Chronos-Bolt or Chronos-2 pipeline's model.
+    """The ``encode`` of a Chronos-Bolt pipeline's model.
 
     It reads float32 series padded on the left with ``NaN``, and gives
-    the states of its pipeline's ``embed``: as a tensor for Chronos-Bolt,
-    and in an output of the encoder for Chronos-2.
+    the states of its pipeline's ``embed`` as a tensor.
     """
 
     def __init__(self, pipeline):
@@ -334,16 +337,23 @@ class ChronosModel:
         self.pipeline = pipeline
         self.device = torch.device("cpu")
 
-    def encode(self, context, group_ids=None):
+    def encode(self, context):
         import torch  # noqa: PLC0415
 
         assert context.dtype == torch.float32
         # A series starts at its first finite value; the rest is padding.
         series = [row[int(row.isfinite().int().argmax()) :] for row in context]
         states, _ = Chronos.embed(self.pipeline, series)
-        if not isinstance(self.pipeline, Chronos2):
-            assert group_ids is None
-            return states, None
+        return states, None
+
+
+class Chronos2Model(ChronosModel):
+    """The ``encode`` of a Chronos-2 pipeline's model, with ``group_ids``."""
+
+    def encode(self, context, group_ids=None):
+        import torch  # noqa: PLC0415
+
+        states, _ = super().encode(context)
         if group_ids is not None:
             assert group_ids.shape == (len(context),)
             assert group_ids.dtype == torch.long
@@ -357,7 +367,7 @@ class ChronosModel:
                 else:
                     mixed.append(states[idx])
             states = torch.stack(mixed)
-        output = torch.full((len(series), 1, self.pipeline.width), PAD)
+        output = torch.full((len(context), 1, self.pipeline.width), PAD)
         states = torch.cat([states, output], dim=1)
         return types.SimpleNamespace(last_hidden_state=states), None
 
