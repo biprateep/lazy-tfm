@@ -9,6 +9,13 @@ change the API.
 
 ### Added
 
+- Added `lazy.testing.encoder_checks` to validate registered and custom
+  encoders (checking contract rules, input/parameter non-mutation, row
+  alignment, cloning/pickling, embedding cache replay, and forward or barrier
+  gradient declarations), extended `lazy.testing.backend_checks` with
+  `row_alignment`, and added disallowed-override and `gradient_kind` checks to
+  the `registration` checks without altering `register()` behavior
+  ([#740](https://github.com/biprateep/lazy-tfm/issues/740)).
 - Added differentiable `lazy.time.CrossChannel` (registered as
   `"time_cross_channel"`, default `n_octaves=4`) for multi-channel time series
   ([#515](https://github.com/biprateep/lazy-tfm/issues/515), P10-03). For each
@@ -207,67 +214,6 @@ change the API.
 
 ### Added
 
-- Added `lazy.testing.encoder_checks` to validate registered and custom
-  encoders (checking contract rules, input/parameter non-mutation, row
-  alignment, cloning/pickling, embedding cache replay, and forward or barrier
-  gradient declarations), extended `lazy.testing.backend_checks` with
-  `row_alignment`, and added disallowed-override and `gradient_kind` checks to
-  the `registration` checks without altering `register()` behavior
-  ([#740](https://github.com/biprateep/lazy-tfm/issues/740)).
-
-- Added differentiable `lazy.time.CrossChannel` (registered as
-  `"time_cross_channel"`, default `n_octaves=4`) for multi-channel time series
-  ([#515](https://github.com/biprateep/lazy-tfm/issues/515), P10-03). For each
-  channel pair `(a, b)` with `a < b`, it computes zero-lag correlation
-  (`corr0`), biased signed peak linear cross-correlation (`xcorr_peak`) and
-  sample lag (`xcorr_lag`, zero gradient in `forward()`), and Welch
-  segment-averaged octave-band coherence (`coherence_octave{j}`) via
-  `torch.fft`, followed by per-channel `mean` and `scale` columns. Warns on
-  `fit` when `n_channels=1`.
-- Added a differentiable forward pass for LAZY's opt-in ECOC classification
-  (`class_extension="ecoc"` past `max_classes`), enabling gradient and
-  integrated-gradient attributions (`interp.explain` and
-  `interp.explain_context`) across classifying backends
-  ([#788](https://github.com/biprateep/lazy-tfm/issues/788)).
-- Made `augment.Crop` and `augment.Mask` channel-aware for 2-D multi-channel
-  time series via an optional keyword-only `modality` parameter (`"image"`,
-  `"time"`, `"spectrum"`, or `None`)
-  ([#515](https://github.com/biprateep/lazy-tfm/issues/515)). Inside
-  `Tabularizer`, the column encoder sets the modality automatically so 2-D
-  `(length, n_channels)` items are augmented along axis 0 only; standalone
-  callers pass `modality="time"` on 2-D arrays or `DataFrame` items (with
-  `modality=None`, standalone 2-D items are treated as greyscale images).
-  Unsupported or conflicting modalities raise `ValueError`.
-- Added frozen `ModelCapabilities` (`lazy.models.capabilities`) and
-  `EncoderCapabilities` (`lazy.encoders.capabilities`) records for inspecting
-  supported tasks, limits, hardware guidance, checkpoint metadata,
-  missing-value support, native categorical support, and
-  gradient capabilities without downloading or loading weights, plus a
-  matching `capabilities` check in `lazy.testing.backend_checks`
-  ([#740](https://github.com/biprateep/lazy-tfm/issues/740)).
-- Added a read-only `schema_` property (`lazy.Schema` holding `ColumnSchema`
-  entries) on fitted `Tabularizer` instances, recording each input column's
-  resolved `role` (or `None` for legacy pickles without stored dtypes),
-  `declared` flag, `dropped` flag, canonical encoder name, and traced
-  `output_columns` ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
-- Added a read-only `context_` property (`lazy.models.ContextRecord`) on fitted
-  backend ensembles exposing which context rows each member saw, coverage, and
-  uncovered rows without changing any prediction
-  ([#739](https://github.com/biprateep/lazy-tfm/issues/739)).
-- Multi-channel time-series support in `lazy.time`
-  ([#515](https://github.com/biprateep/lazy-tfm/issues/515)). `Statistics`,
-  `PowerSpectrum` (`Spectrum`), and `Pretrained` now accept 2-D arrays,
-  nested lists, or `pandas.DataFrame` items of shape `(length, n_channels)`
-  alongside an `n_channels` parameter (`None` by default to infer from the
-  first non-missing item in `fit`), warn in `fit` when `n_channels` exceeds
-  series length (possible transposed shape), emit per-channel features in
-  channel-major order (`channel0_...`, `channel1_...`), accept `(n, length,
-  n_channels)` tensors in `forward()`, batch channel series in `Pretrained`
-  at `batch_size`, and warn once when a multi-channel item has a channel with
-  no finite values (setting only that channel's columns to `NaN` while
-  keeping observed channels). `augment.Dihedral` raises `ValueError` on time
-  columns. 1-D inputs, column names, gradient shapes, and cache keys stay
-  unchanged when `n_channels=1`.
 - Added a `layer` parameter to `lazy.image.Pretrained` (`"last"` by default,
   `"mid"` for the middle block, and `"concat_mid_last"` to join both)
   ([#765](https://github.com/biprateep/lazy-tfm/issues/765)).
