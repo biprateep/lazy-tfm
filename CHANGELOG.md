@@ -9,6 +9,13 @@ change the API.
 
 ### Added
 
+- Added an automatic `Tabularizer` path to `LazyModel` and `LazyClassifier`
+  for tables with inferred non-text item columns (unambiguous `(H, W, C)`
+  images and PIL images), exposing `pipeline_`, `tabularizer_`, and `schema_`
+  and unwrapping `pipeline_` in `_paths`, `_stages`, and `lazy.interp` so
+  attributions and stages match an explicit `LazyPipeline`. Purely tabular
+  inputs bypass the pipeline unchanged; automatic prose/text routing is held
+  pending review ([#736](https://github.com/biprateep/lazy-tfm/issues/736)).
 - Added `lazy.infer_schema` (`lazy.encoders.infer_schema`) and
   `Schema.warnings` to preview resolved column roles, encoders, and inference
   warnings without loading weights or opening file paths or URLs

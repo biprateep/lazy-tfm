@@ -100,6 +100,16 @@ class Path:
     context: Any = None
 
 
+def _pipeline(model: Any) -> pipeline.LazyPipeline | None:
+    """Returns ``model`` if a pipeline, or a ``LazyModel``'s auto-built one."""
+    if isinstance(model, pipeline.LazyPipeline):
+        return model
+    inner = getattr(model, "__dict__", {}).get("pipeline_")
+    if isinstance(inner, pipeline.LazyPipeline):
+        return inner
+    return None
+
+
 def build(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X: Any,
@@ -145,9 +155,9 @@ def build(  # noqa: GS030 - scikit-learn's X, y.
         return _pooled(
             model, X, X_context, y_context, label, at, items, context_rows
         )
-    if isinstance(model, pipeline.LazyPipeline):
+    if (pipe := _pipeline(model)) is not None:
         return _piped(
-            model, X, X_context, y_context, label, at, items, context_rows
+            pipe, X, X_context, y_context, label, at, items, context_rows
         )
     backend = differentiable.backend(model, label)
     (queries, named), (context, _) = (
@@ -194,8 +204,8 @@ def stages(model: Any) -> tuple[str, ...]:
             if stage == INPUT or _unlike(model, stage) is None
         )
     named = [INPUT]
-    if isinstance(model, pipeline.LazyPipeline):
-        for name, step in _flattened(model)[0]:
+    if (pipe := _pipeline(model)) is not None:
+        for name, step in _flattened(pipe)[0]:
             named.extend(_embeddings(name, step))
             named.append(name)
     return tuple(named)
@@ -491,7 +501,7 @@ def _without_inf(
 
 
 def _flattened(
-    pipe: pipeline.LazyPipeline,
+    pipe: Any,
 ) -> tuple[list[tuple[str, Any]], Any]:
     """A pipeline's steps before its model, and the model.
 
@@ -499,19 +509,25 @@ def _flattened(
     ``<pipeline>__<step>``, and a step that a pipeline skips is left out.
 
     Args:
-        pipe: The fitted pipeline.
+        pipe: The fitted pipeline, or a ``LazyModel`` holding an auto-built
+            ``pipeline_``.
 
     Returns:
         A tuple (steps, model): the named steps in order, and the last
         estimator.
     """
+    if (resolved := _pipeline(pipe)) is not None:
+        pipe = resolved
     steps = list(pipe.steps[:-1])
     name, model = pipe.steps[-1]
-    while isinstance(model, pipeline.LazyPipeline):
+    while (inner_pipe := _pipeline(model)) is not None:
         steps.extend(
-            (f"{name}__{inner}", step) for inner, step in model.steps[:-1]
+            (f"{name}__{inner}", step) for inner, step in inner_pipe.steps[:-1]
         )
-        name, model = f"{name}__{model.steps[-1][0]}", model.steps[-1][1]
+        name, model = (
+            f"{name}__{inner_pipe.steps[-1][0]}",
+            inner_pipe.steps[-1][1],
+        )
     kept = [
         (name, step)
         for name, step in steps

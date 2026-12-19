@@ -1827,9 +1827,10 @@ def _check_kept(
     """
     if at is None or not expansions:
         return
-    if not isinstance(model, pipeline.LazyPipeline):
+    pipe = _paths._pipeline(model)  # noqa: SLF001 - unwrap explicit or auto-built pipeline.
+    if pipe is None:
         return
-    steps, _ = _paths._flattened(model)  # noqa: SLF001 - one reading of a pipeline's steps.
+    steps, _ = _paths._flattened(pipe)  # noqa: SLF001 - one reading of a pipeline's steps.
     index, inside = _paths.locate(steps, at)
     for name, step in steps[: index + (inside is None)]:
         if (
@@ -2928,11 +2929,12 @@ def _tabularizers(model: Any) -> list[tabularizer_lib.Tabularizer]:
         The Tabularizers among the steps of a pipeline; none for any other
         model.
     """
-    if not isinstance(model, pipeline.LazyPipeline):
+    pipe = _paths._pipeline(model)  # noqa: SLF001 - unwrap explicit or auto-built pipeline.
+    if pipe is None:
         return []
     return [
         step
-        for _, step in _paths._flattened(model)[0]  # noqa: SLF001 - one reading of a pipeline's steps.
+        for _, step in _paths._flattened(pipe)[0]  # noqa: SLF001 - one reading of a pipeline's steps.
         if isinstance(step, tabularizer_lib.Tabularizer)
     ]
 
@@ -2951,9 +2953,10 @@ def _member_tabularizers(
         ensemble and in it, in order; for a model with no ensemble, one
         entry for the model itself.
     """
+    pipe = _paths._pipeline(model)  # noqa: SLF001 - unwrap explicit or auto-built pipeline.
     end = (
-        _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
-        if isinstance(model, pipeline.LazyPipeline)
+        _paths._flattened(pipe)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
+        if pipe is not None
         else model
     )
     before = _tabularizers(model)
@@ -3336,8 +3339,8 @@ def _grid(
     """
     if y_grid is not None:
         return grid_lib.as_grid(y_grid)
-    if isinstance(model, pipeline.LazyPipeline):
-        model = _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
+    if (pipe := _paths._pipeline(model)) is not None:  # noqa: SLF001 - unwrap explicit or auto-built pipeline.
+        model = _paths._flattened(pipe)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
     fitted = getattr(model, "grid_", None)
     if isinstance(fitted, grid_lib.Grid):
         return fitted
@@ -3446,9 +3449,10 @@ def _n_members(model: Any) -> int | None:
         Their number; ``None`` if the model does not end in a
         :class:`~lazy.models.ensemble.LazyEnsembleModel`.
     """
+    pipe = _paths._pipeline(model)  # noqa: SLF001 - unwrap explicit or auto-built pipeline.
     end = (
-        _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
-        if isinstance(model, pipeline.LazyPipeline)
+        _paths._flattened(pipe)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
+        if pipe is not None
         else model
     )
     if not isinstance(end, ensemble.LazyEnsembleModel):
@@ -3514,9 +3518,10 @@ def _whole_only(model: Any, at: str | None, removes: str) -> str | None:
     if at is not None:
         return f"at={at!r}, after which the rest of the model refits"
     steps = _steps_of(model)
+    pipe = _paths._pipeline(model)  # noqa: SLF001 - unwrap explicit or auto-built pipeline.
     end = (
-        _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
-        if isinstance(model, pipeline.LazyPipeline)
+        _paths._flattened(pipe)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
+        if pipe is not None
         else model
     )
     if isinstance(end, ensemble.LazyEnsembleModel) and any(
@@ -3542,9 +3547,10 @@ def _whole_only(model: Any, at: str | None, removes: str) -> str | None:
 
 def _steps_of(model: Any) -> list[Any] | None:
     """The steps of a pipeline before its model; ``None`` if it has none."""
-    if not isinstance(model, pipeline.LazyPipeline):
+    pipe = _paths._pipeline(model)  # noqa: SLF001 - unwrap explicit or auto-built pipeline.
+    if pipe is None:
         return None
-    steps = [step for _, step in _paths._flattened(model)[0]]  # noqa: SLF001 - one reading of a pipeline's steps.
+    steps = [step for _, step in _paths._flattened(pipe)[0]]  # noqa: SLF001 - one reading of a pipeline's steps.
     return steps or None
 
 
@@ -5694,10 +5700,11 @@ def _rows_left(member: Any) -> _typing.IntArray | None:
         or a network kept at step 0, which read no target, and a reducer
         pickled before ``context_rows_``.
     """
-    if not isinstance(member, pipeline.LazyPipeline):
+    pipe = _paths._pipeline(member)  # noqa: SLF001 - unwrap explicit or auto-built pipeline.
+    if pipe is None:
         return None
     rows = None
-    for _, step in _paths._flattened(member)[0]:  # noqa: SLF001 - one reading of a pipeline's steps.
+    for _, step in _paths._flattened(pipe)[0]:  # noqa: SLF001 - one reading of a pipeline's steps.
         if (
             isinstance(step, tabularizer_lib.Tabularizer)
             and getattr(step, "kept_", None) == "network"
@@ -5737,8 +5744,8 @@ def _backends(model: Any) -> list[Any]:
     A pipeline's last step, an ensemble's fitted members (``estimators_``,
     not the unfitted ``models``), each unwrapped from a ``LazyModel``.
     """
-    if isinstance(model, pipeline.LazyPipeline):
-        model = _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
+    if (pipe := _paths._pipeline(model)) is not None:  # noqa: SLF001 - unwrap explicit or auto-built pipeline.
+        model = _paths._flattened(pipe)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
     if isinstance(model, ensemble.LazyEnsembleModel):
         backends = []
         for member in model.estimators_:
@@ -5826,8 +5833,8 @@ def _format_target(value: Any) -> str:
 
 def _final_model(model: Any) -> Any:
     """Unwraps any outer :class:`~lazy.pipeline.LazyPipeline`."""
-    while isinstance(model, pipeline.LazyPipeline):
-        model = model.steps[-1][1]
+    while (pipe := _paths._pipeline(model)) is not None:  # noqa: SLF001 - unwrap explicit or auto-built pipeline.
+        model = pipe.steps[-1][1]
     return model
 
 

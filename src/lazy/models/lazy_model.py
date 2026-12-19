@@ -40,9 +40,11 @@ from collections.abc import Iterator
 import inspect
 from typing import Any, ClassVar
 
+import numpy as np
 import pandas as pd
 from sklearn import base as sklearn_base
 
+from lazy import _inputs
 from lazy import _typing
 from lazy import base
 from lazy import distributions
@@ -56,6 +58,13 @@ __all__ = ["LazyClassifier", "LazyModel"]
 
 class LazyModel(base.BaseDensityRegressor):
     """A model addressed by backend name.
+
+    On a table whose columns include inferred items (such as unambiguous
+    ``(H, W, C)`` images or PIL images), :meth:`fit` builds and fits
+    ``make_pipeline(Tabularizer(), delegate)`` automatically, exposing
+    the fitted pipeline as ``pipeline_``, the transformer as ``tabularizer_``,
+    and the resolved schema as :attr:`schema_`. Purely tabular inputs bypass
+    the pipeline directly.
 
     The backend's parameters are reachable by ordinary attribute access, and
     after ``fit`` so are its fitted attributes (``inference_``,
@@ -97,6 +106,11 @@ class LazyModel(base.BaseDensityRegressor):
     Attributes:
         estimator_: The fitted backend every prediction is delegated to, a
             :class:`lazy.base.BaseDensityRegressor`.
+        pipeline_: The fitted :class:`~lazy.pipeline.LazyPipeline` when
+            :meth:`fit` automatically inserted a :class:`~lazy.Tabularizer`
+            for inferred item columns; absent on purely tabular fits.
+        tabularizer_: The fitted :class:`~lazy.Tabularizer` step of
+            ``pipeline_``; absent on purely tabular fits.
 
     Examples:
         >>> model = LazyModel("tabfm", n_estimators=4, n_dither=3)
@@ -109,6 +123,10 @@ class LazyModel(base.BaseDensityRegressor):
         >>> LazyModel("tabpfn", version="v2.5").name_
         'tabpfn:v2.5'
     """
+
+    # Disabled on the inner delegate of an auto-built pipeline so fit cannot
+    # recurse into Tabularizer a second time.
+    _allow_auto_tabularizer: ClassVar[bool] = True
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
@@ -162,6 +180,143 @@ class LazyModel(base.BaseDensityRegressor):
 
     # -- delegation --------------------------------------------------------
 
+    def _needs_tabularizer(self, X: Any) -> bool:  # noqa: GS030 - scikit-learn's X.
+        """Whether ``X`` holds inferred non-text items needing a Tabularizer.
+
+        Returns ``False`` on purely tabular inputs (fast scalar bypass) and
+        whenever ``X`` contains an inferred ``"text"`` column (held until a
+        decision on auto-downloading ``text_pretrained``).
+        """
+        if not vars(self).get("_allow_auto_tabularizer", True):
+            return False
+        frame, named = _inputs.to_frame(X)
+        if frame.empty:
+            return False
+        is_categorical = _inputs.categorical_mask(
+            getattr(self, "categorical_features", "from_dtype"), frame, named
+        )
+        all_scalar = True
+        for index in range(frame.shape[1]):
+            if is_categorical[index]:
+                continue
+            dtype = frame.iloc[:, index].dtype
+            if (
+                isinstance(dtype, pd.CategoricalDtype)
+                or pd.api.types.is_bool_dtype(dtype)
+                or pd.api.types.is_numeric_dtype(dtype)
+                or pd.api.types.is_datetime64_any_dtype(dtype)
+                or pd.api.types.is_timedelta64_dtype(dtype)
+            ):
+                continue
+            all_scalar = False
+            break
+        if all_scalar:
+            return False
+        from lazy.encoders import _schema  # noqa: PLC0415 - defer import.
+
+        schema = _schema.infer_schema(frame)
+        # Hold prose/text auto-routing until ruled: avoid triggering
+        # text_pretrained downloads or silently changing prose handling.
+        if any(
+            column.role == "text" and not column.dropped
+            for column in schema.columns
+        ):
+            return False
+        return bool(schema.item_columns)
+
+    def fit(self, X: Any, y: Any) -> LazyModel:  # noqa: GS030 - scikit-learn's X, y.
+        """Fits directly on tabular data, or via ``Tabularizer`` on items.
+
+        When ``X`` contains columns inferred as non-text items (such as
+        unambiguous ``(H, W, C)`` images or PIL images) and no inferred prose
+        columns, builds and fits ``make_pipeline(Tabularizer(), delegate)``
+        automatically, copying fitted attributes so predictions, cloning,
+        pickling, and :mod:`lazy.interp` behave identically to the explicit
+        pipeline. Backend name, parameters, and ``task`` are validated before
+        any encoder loads weights.
+
+        Args:
+            X: Features, shape (n_samples, n_features), as a table or array.
+            y: Target values or class labels, shape (n_samples,).
+
+        Returns:
+            This fitted estimator.
+        """
+        self._clear_fitted()
+        if not self._needs_tabularizer(X):
+            super().fit(X, y)
+            return self
+        try:
+            # Validate backend name, params, and task before loading encoders.
+            self._requested_task()
+            self._build()
+            from lazy import pipeline  # noqa: PLC0415 - defer import.
+            from lazy.encoders import tabularizer  # noqa: PLC0415 - defer.
+
+            frame, named = _inputs.to_frame(X)
+            delegate = type(self)(
+                self.model, y_grid=self.y_grid, **self._params
+            )
+            delegate.__dict__["_allow_auto_tabularizer"] = False
+            pipe = pipeline.make_pipeline(tabularizer.Tabularizer(), delegate)
+            pipe.fit(X, y)
+            n_features = int(frame.shape[1])
+            self.pipeline_ = pipe
+            self.tabularizer_ = pipe.steps[0][1]
+            self.estimator_ = delegate.__dict__["estimator_"]
+            self.n_features_in_ = n_features
+            if named:
+                self.feature_names_in_ = np.asarray(frame.columns, dtype=object)
+            self.is_categorical_ = np.zeros(n_features, dtype=bool)
+            self.categories_ = [None] * n_features
+            self.task_ = delegate.task_
+            if self.task_ == "classification":
+                for attr in (
+                    "classes_",
+                    "n_classes_",
+                    "ordered_",
+                    "context_prior_",
+                    "class_prior_weights_",
+                    "_fit_class_prior_",
+                ):
+                    if attr in vars(delegate):
+                        setattr(self, attr, vars(delegate)[attr])
+            else:
+                self.y_range_ = delegate.y_range_
+                self.grid_ = delegate.grid_
+        except BaseException:
+            self._clear_fitted()
+            raise
+        self.is_fitted_ = True
+        return self
+
+    def _check_features(self, X: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X.
+        """Validates features, transforming through ``pipeline_`` when set."""
+        state = vars(self)
+        if "pipeline_" not in state:
+            return super()._check_features(X)
+        frame, _ = _inputs.to_frame(X)
+        self._check_not_empty(frame)
+        pipe = state["pipeline_"]
+        transformed = pipe[0].transform(pipe._align_columns(X))  # noqa: SLF001 - match explicit pipeline.
+        return pipe[-1]._check_features(transformed)  # noqa: SLF001 - delegate validation.
+
+    @property
+    def schema_(self) -> Any:
+        """The resolved :class:`~lazy.encoders.Schema` of an auto-built fit.
+
+        Raises:
+            AttributeError: If unfitted or fitted without an automatic
+                :class:`~lazy.Tabularizer`.
+        """
+        state = self.__dict__
+        if "tabularizer_" not in state:
+            raise AttributeError(
+                f"{type(self).__name__} has no schema_: fit on a table with"
+                " inferred item columns to build a Tabularizer"
+            )
+        return state["tabularizer_"].schema_
+
     def _fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
         self._fit_backend(X, y, {})
 
@@ -190,6 +345,8 @@ class LazyModel(base.BaseDensityRegressor):
                 f"neither {type(self).__name__} nor its backend has provenance_"
             )
         provenance = dict(state["estimator_"].provenance_)
+        if "pipeline_" in state:
+            provenance["steps"] = state["pipeline_"]._step_names()  # noqa: SLF001 - match pipeline provenance.
         if self._classifies():
             prior = state.get("_fit_class_prior_")
             if prior is None:
@@ -473,6 +630,10 @@ def _backend_defaults(model: object) -> dict[str, Any] | None:
 
 class LazyClassifier(sklearn_base.ClassifierMixin, LazyModel):
     """A model addressed by backend name, that classifies.
+
+    On tables with inferred item columns, :meth:`LazyModel.fit` builds a
+    :class:`~lazy.Tabularizer` pipeline automatically, as in
+    :class:`LazyModel`.
 
     :class:`LazyModel` with ``task="classification"``, tagged as a
     classifier before it is fitted, so that scikit-learn's tools treat it

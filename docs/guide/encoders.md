@@ -1323,6 +1323,16 @@ columns for type and shape checks):
   mixed item types, and mixed array ranks) raise `ValueError` naming the
   explicit `columns=` entry to supply.
 
+{class}`~lazy.LazyModel` and {class}`~lazy.LazyClassifier` also insert
+`Tabularizer()` automatically when `fit` receives a table with inferred
+non-text item columns (such as unambiguous `(H, W, C)` arrays or PIL images),
+exposing `pipeline_`, `tabularizer_`, and `schema_` on the fitted model.
+Purely tabular inputs bypass the pipeline unchanged. Auto-routing for inferred
+prose/text columns is currently held pending design review (tables with
+inferred prose columns stay on the tabular path so no text network downloads
+automatically). Pass an explicit `make_pipeline(Tabularizer(...), ...)` to
+encode text, time series, spectra, or custom columns.
+
 When transforming a named {class}`pandas.DataFrame` whose columns match
 `feature_names_in_` as a set (with no duplicates) in a different order,
 `Tabularizer.transform` reorders the query columns to match the fit order;

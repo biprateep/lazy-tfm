@@ -23,7 +23,9 @@ import test_sources
 
 import lazy
 from lazy import encoders
+from lazy import interp
 from lazy.models import _ensemble
+from lazy.models import limix
 from lazy.models import registry
 from lazy.models import tabpfn
 
@@ -1190,3 +1192,435 @@ def test_two_interleaved_estimators_keep_independent_states(monkeypatch):
     )
     restored = pickle.loads(pickle.dumps(pipe_a))
     _assert_same_predictions(pipe_a, restored, mixed.iloc[32:], y_reg[32:])
+
+
+def _image_mixed_tables(n_rows=48):
+    """Scalar + unambiguous (H, W, C) image table with regression/class y."""
+    rng = np.random.default_rng(17)
+    x0 = rng.normal(size=n_rows)
+    x1 = rng.integers(0, 10, size=n_rows)
+    cat = pd.Categorical(rng.choice(["a", "b", "c"], size=n_rows))
+    images = [
+        rng.uniform(0.0, 1.0, size=(6, 6, 3)).astype(np.float32)
+        for _ in range(n_rows)
+    ]
+    frame = pd.DataFrame({"x0": x0, "x1": x1, "cat": cat, "cutout": images})
+    y_reg = 2.0 * x0 - 0.3 * x1 + rng.normal(0.0, 0.1, size=n_rows)
+    y_cls = pd.Series(
+        np.where(y_reg > np.median(y_reg), "high", "low"), dtype="object"
+    )
+    return frame, y_reg, y_cls
+
+
+def _scalar_rich_table(n_rows=48):
+    """Scalar-only table spanning numeric, bool, categorical, and time."""
+    rng = np.random.default_rng(23)
+    x0 = rng.normal(size=n_rows)
+    x1 = rng.integers(-5, 5, size=n_rows)
+    flag = rng.choice([False, True], size=n_rows)
+    cat = pd.Categorical(rng.choice(["r", "g", "b"], size=n_rows))
+    ordered = pd.Categorical(
+        rng.choice(["lo", "mid", "hi"], size=n_rows),
+        categories=["lo", "mid", "hi"],
+        ordered=True,
+    )
+    when = pd.date_range("2025-01-01", periods=n_rows, freq="D")
+    span = pd.to_timedelta(np.arange(n_rows), unit="h")
+    frame = pd.DataFrame(
+        {
+            "x0": x0,
+            "x1": x1,
+            "flag": flag,
+            "cat": cat,
+            "ordered": ordered,
+            "when": when,
+            "span": span,
+        }
+    )
+    y_reg = 1.5 * x0 + 0.2 * x1 + rng.normal(0.0, 0.1, size=n_rows)
+    y_cls = pd.Series(
+        np.where(y_reg > np.median(y_reg), "pos", "neg"), dtype="object"
+    )
+    return frame, y_reg, y_cls
+
+
+def test_lazy_model_scalar_bypass_is_byte_identical(monkeypatch):
+    fakes.install("limix", monkeypatch)
+    settings = {
+        **fakes.settings("limix"),
+        "n_estimators": 2,
+        "device": "cpu",
+        "progress": False,
+        "transforms": ("none",),
+        "outlier_threshold": None,
+    }
+    scalar, y_reg, y_cls = _scalar_rich_table()
+    rng = np.random.default_rng(31)
+    unnamed = rng.normal(size=(48, 3))
+
+    for X_all in (scalar, unnamed):
+        X_train, X_test = X_all[:36], X_all[36:]
+        auto_reg = lazy.LazyModel("limix", **settings).fit(X_train, y_reg[:36])
+        concrete_reg = limix.LimiXBarDistribution(**settings).fit(
+            X_train, y_reg[:36]
+        )
+        assert "pipeline_" not in vars(auto_reg)
+        assert "tabularizer_" not in vars(auto_reg)
+        with pytest.raises(AttributeError):
+            _ = auto_reg.schema_
+        assert (
+            auto_reg.predict(X_test).tobytes()
+            == concrete_reg.predict(X_test).tobytes()
+        )
+        assert (
+            auto_reg.predict_proba(X_test, GRID).tobytes()
+            == concrete_reg.predict_proba(X_test, GRID).tobytes()
+        )
+        assert (
+            auto_reg.predict_distribution(X_test).ppf([0.1, 0.5, 0.9]).tobytes()
+            == concrete_reg.predict_distribution(X_test)
+            .ppf([0.1, 0.5, 0.9])
+            .tobytes()
+        )
+        assert (
+            auto_reg.grid_.centers.tobytes()
+            == concrete_reg.grid_.centers.tobytes()
+        )
+        assert (
+            auto_reg.grid_.edges.tobytes() == concrete_reg.grid_.edges.tobytes()
+        )
+        assert auto_reg.provenance_ == concrete_reg.provenance_
+
+        auto_cls = lazy.LazyClassifier("limix", **settings).fit(
+            X_train, y_cls[:36]
+        )
+        concrete_cls = limix.LimiXBarDistribution(
+            task="classification", **settings
+        ).fit(X_train, y_cls[:36])
+        assert "pipeline_" not in vars(auto_cls)
+        assert "tabularizer_" not in vars(auto_cls)
+        with pytest.raises(AttributeError):
+            _ = auto_cls.schema_
+        assert (
+            auto_cls.predict_proba(X_test).tobytes()
+            == concrete_cls.predict_proba(X_test).tobytes()
+        )
+        assert (
+            auto_cls.predict_log_proba(X_test).tobytes()
+            == concrete_cls.predict_log_proba(X_test).tobytes()
+        )
+        assert (
+            auto_cls.predict_set(X_test).tobytes()
+            == concrete_cls.predict_set(X_test).tobytes()
+        )
+        assert np.array_equal(
+            auto_cls.predict(X_test), concrete_cls.predict(X_test)
+        )
+        assert np.array_equal(auto_cls.classes_, concrete_cls.classes_)
+        assert auto_cls.provenance_ == concrete_cls.provenance_
+
+
+def test_lazy_model_auto_regression_matches_explicit_pipeline(monkeypatch):
+    fakes.install("limix", monkeypatch)
+    monkeypatch.setitem(
+        encoders.registry.DEFAULT_ENCODERS, "image", "image_statistics"
+    )
+    settings = {
+        **fakes.settings("limix"),
+        "n_estimators": 2,
+        "device": "cpu",
+        "progress": False,
+        "transforms": ("none",),
+        "outlier_threshold": None,
+    }
+    mixed, y_reg, _ = _image_mixed_tables()
+    X_train, X_test = mixed.iloc[:36], mixed.iloc[36:]
+    y_train, y_test = y_reg[:36], y_reg[36:]
+
+    with pytest.warns(lazy.LazyWarning, match="cutout"):
+        auto = lazy.LazyModel("limix", **settings).fit(X_train, y_train)
+    with pytest.warns(lazy.LazyWarning, match="cutout"):
+        explicit = lazy.make_pipeline(
+            lazy.Tabularizer(), lazy.LazyModel("limix", **settings)
+        ).fit(X_train, y_train)
+
+    assert "pipeline_" in vars(auto)
+    assert "tabularizer_" in vars(auto)
+    assert auto.schema_ == explicit[0].schema_
+    assert auto.pipeline_.provenance_ == explicit.provenance_
+    assert auto.provenance_["steps"] == ["tabularizer"]
+    flat_prov = {k: v for k, v in auto.provenance_.items() if k != "steps"}
+    assert flat_prov == explicit[-1].provenance_
+    assert auto.member_groups_ == explicit[-1].member_groups_
+    _assert_same_predictions(auto, explicit, X_test, y_test)
+
+
+def test_lazy_model_auto_classification_matches_explicit_pipeline(monkeypatch):
+    fakes.install("limix", monkeypatch)
+    monkeypatch.setitem(
+        encoders.registry.DEFAULT_ENCODERS, "image", "image_statistics"
+    )
+    settings = {
+        **fakes.settings("limix"),
+        "n_estimators": 2,
+        "device": "cpu",
+        "progress": False,
+        "transforms": ("none",),
+        "outlier_threshold": None,
+        "class_prior": "uniform",
+    }
+    mixed, _, y_cls = _image_mixed_tables()
+    X_train, X_test = mixed.iloc[:36], mixed.iloc[36:]
+    y_train, y_test = y_cls.iloc[:36], y_cls.iloc[36:]
+
+    with pytest.warns(lazy.LazyWarning, match="cutout"):
+        auto = lazy.LazyClassifier("limix", **settings).fit(X_train, y_train)
+    with pytest.warns(lazy.LazyWarning, match="cutout"):
+        explicit = lazy.make_pipeline(
+            lazy.Tabularizer(), lazy.LazyClassifier("limix", **settings)
+        ).fit(X_train, y_train)
+
+    assert auto.schema_ == explicit[0].schema_
+    assert np.array_equal(auto.classes_, explicit[-1].classes_)
+    assert auto.provenance_["steps"] == ["tabularizer"]
+    assert auto.provenance_["class_prior"] == "uniform"
+    _assert_same_predictions(auto, explicit, X_test, y_test)
+
+
+def test_lazy_model_auto_holds_text_routing_without_downloading(monkeypatch):
+    fakes.install("limix", monkeypatch)
+    monkeypatch.setitem(
+        encoders.registry.DEFAULT_ENCODERS, "image", "image_statistics"
+    )
+    monkeypatch.setitem(
+        encoders.registry.DEFAULT_ENCODERS, "text", "missing_text_sentinel"
+    )
+    settings = {
+        **fakes.settings("limix"),
+        "n_estimators": 2,
+        "device": "cpu",
+        "progress": False,
+        "transforms": ("none",),
+        "outlier_threshold": None,
+    }
+    mixed, y_reg, _ = _image_mixed_tables()
+    prose = [
+        f"Unique descriptive astronomical note number {i} with several words"
+        for i in range(len(mixed))
+    ]
+    text_only = mixed.drop(columns=["cutout"]).assign(notes=prose)
+    with pytest.raises(ValueError):
+        lazy.LazyModel("limix", **settings).fit(text_only.iloc[:36], y_reg[:36])
+
+    img_and_text = mixed.assign(notes=prose)
+    with pytest.raises(ValueError):
+        lazy.LazyModel("limix", **settings).fit(
+            img_and_text.iloc[:36], y_reg[:36]
+        )
+
+
+def test_lazy_model_auto_lifecycle_clone_pickle_refit_and_failures(
+    monkeypatch,
+):
+    fakes.install("limix", monkeypatch)
+    monkeypatch.setitem(
+        encoders.registry.DEFAULT_ENCODERS, "image", "image_statistics"
+    )
+    settings = {
+        **fakes.settings("limix"),
+        "n_estimators": 2,
+        "device": "cpu",
+        "progress": False,
+        "transforms": ("none",),
+        "outlier_threshold": None,
+    }
+    mixed, y_reg, _ = _image_mixed_tables()
+    scalar = mixed.drop(columns=["cutout"])
+    X_train, X_test = mixed.iloc[:36], mixed.iloc[36:]
+    y_train, y_test = y_reg[:36], y_reg[36:]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        auto = lazy.LazyModel("limix", **settings).fit(X_train, y_train)
+
+    # Reordered named queries match original order without mutating input.
+    reordered = X_test[["cutout", "cat", "x1", "x0"]].copy()
+    snapshot = reordered.copy()
+    _assert_same_predictions(auto, auto, X_test, y_test)
+    np.testing.assert_array_equal(auto.predict(reordered), auto.predict(X_test))
+    np.testing.assert_array_equal(
+        auto.predict_proba(reordered, GRID), auto.predict_proba(X_test, GRID)
+    )
+    pd.testing.assert_frame_equal(reordered, snapshot)
+
+    # Clone yields an unfitted LazyModel with auto-routing still enabled.
+    cloned = sklearn_base.clone(auto)
+    assert "pipeline_" not in vars(cloned)
+    assert "tabularizer_" not in vars(cloned)
+    assert cloned._allow_auto_tabularizer is True
+    with pytest.raises(exceptions.NotFittedError):
+        cloned.predict(X_test)
+
+    # Pickle round-trip preserves predictions and schema_.
+    restored = pickle.loads(pickle.dumps(auto))
+    assert restored.schema_ == auto.schema_
+    _assert_same_predictions(auto, restored, X_test, y_test)
+
+    # Interleaved auto models on different schemas leak no state.
+    mixed_b = mixed.assign(extra=np.arange(len(mixed), dtype=float)).drop(
+        columns=["cat"]
+    )
+    pred_a = auto.predict(X_test)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        other = lazy.LazyModel("limix", **settings).fit(
+            mixed_b.iloc[:32], y_reg[:32] * 3.0
+        )
+    pred_b = other.predict(mixed_b.iloc[32:])
+    np.testing.assert_array_equal(auto.predict(X_test), pred_a)
+    np.testing.assert_array_equal(other.predict(mixed_b.iloc[32:]), pred_b)
+
+    # Mixed -> scalar clears pipeline_/tabularizer_; scalar -> mixed rebuilds.
+    auto.fit(scalar.iloc[:36], y_train)
+    assert "pipeline_" not in vars(auto)
+    assert "tabularizer_" not in vars(auto)
+    with pytest.raises(AttributeError):
+        _ = auto.schema_
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        auto.fit(X_train, y_train)
+    assert "pipeline_" in vars(auto)
+    assert auto.schema_["cutout"].role == "image"
+
+    # Failed refit leaves model cleanly unfitted with no stale pipeline_.
+    with (
+        warnings.catch_warnings(),
+        pytest.raises(ValueError, match="non-finite"),
+    ):
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        auto.fit(X_train, np.full(len(X_train), np.nan))
+    assert not [name for name in vars(auto) if name.endswith("_")]
+    with pytest.raises(exceptions.NotFittedError):
+        auto.predict(X_test)
+
+    # Invalid backend name, param, and task fail before any image encoder runs.
+    class _ExplodingEncoder:
+        def __init__(self):
+            raise AssertionError("image encoder should not have been built")
+
+    monkeypatch.setitem(
+        encoders.registry.ENCODERS, "exploding_image", _ExplodingEncoder
+    )
+    monkeypatch.setitem(
+        encoders.registry.DEFAULT_ENCODERS, "image", "exploding_image"
+    )
+    with pytest.raises(lazy.UnknownNameError):
+        lazy.LazyModel("not_a_backend").fit(X_train, y_train)
+    with pytest.raises(TypeError):
+        lazy.LazyModel("limix", not_a_param=1).fit(X_train, y_train)
+    with pytest.raises(ValueError, match="classification"):
+        lazy.LazyClassifier("limix", task="regression").fit(X_train, y_train)
+
+    # Path/URL strings are never opened and stay off the auto-image path.
+    paths = mixed.drop(columns=["cutout"]).assign(
+        file=[f"/nonexistent/img_{i}.png" for i in range(len(mixed))]
+    )
+    with pytest.raises(ValueError):
+        lazy.LazyModel("limix", **settings).fit(paths.iloc[:36], y_train)
+
+
+def test_lazy_model_auto_interp_matches_explicit_pipeline(monkeypatch):
+    pytest.importorskip("torch")
+    fakes.install("tabpfn", monkeypatch)
+    monkeypatch.setitem(
+        encoders.registry.DEFAULT_ENCODERS, "image", "image_statistics"
+    )
+    mixed, y_reg, _ = _image_mixed_tables(n_rows=32)
+    X_train, X_test = mixed.iloc[:24], mixed.iloc[24:]
+    y_train, y_test = y_reg[:24], y_reg[24:]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        auto = _tabpfn_regressor("regression").fit(X_train, y_train)
+        explicit = lazy.make_pipeline(
+            lazy.Tabularizer(), _tabpfn_regressor("regression")
+        ).fit(X_train, y_train)
+
+    assert interp.stages(auto) == interp.stages(explicit)
+    assert interp.groups_by(auto, X_test, by="encoder") == interp.groups_by(
+        explicit, X_test, by="encoder"
+    )
+    # Gradients require numeric tabular columns alongside inferred images.
+    num_mixed = mixed.drop(columns=["cat"])
+    num_train, num_test = num_mixed.iloc[:24], num_mixed.iloc[24:]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        auto_num = _tabpfn_regressor("regression").fit(num_train, y_train)
+        explicit_num = lazy.make_pipeline(
+            lazy.Tabularizer(), _tabpfn_regressor("regression")
+        ).fit(num_train, y_train)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        grad_auto = interp.explain(
+            auto_num,
+            num_test,
+            y_test,
+            num_train,
+            y_train,
+            method="gradient",
+            y_grid=GRID,
+        )
+        grad_explicit = interp.explain(
+            explicit_num,
+            num_test,
+            y_test,
+            num_train,
+            y_train,
+            method="gradient",
+            y_grid=GRID,
+        )
+    assert grad_auto.feature_names == grad_explicit.feature_names
+    pd.testing.assert_frame_equal(grad_auto.table(), grad_explicit.table())
+    for exact in (True, False):
+        loco_auto = interp.explain(
+            auto,
+            X_test,
+            y_test,
+            X_train,
+            y_train,
+            method="loco",
+            exact=exact,
+            y_grid=GRID,
+        )
+        loco_explicit = interp.explain(
+            explicit,
+            X_test,
+            y_test,
+            X_train,
+            y_train,
+            method="loco",
+            exact=exact,
+            y_grid=GRID,
+        )
+        assert loco_auto.feature_names == loco_explicit.feature_names
+        pd.testing.assert_frame_equal(loco_auto.table(), loco_explicit.table())
+    perm_auto = interp.explain(
+        auto,
+        X_test,
+        y_test,
+        method="permutation",
+        n_repeats=2,
+        random_state=0,
+        y_grid=GRID,
+    )
+    perm_explicit = interp.explain(
+        explicit,
+        X_test,
+        y_test,
+        method="permutation",
+        n_repeats=2,
+        random_state=0,
+        y_grid=GRID,
+    )
+    assert perm_auto.feature_names == perm_explicit.feature_names
+    pd.testing.assert_frame_equal(perm_auto.table(), perm_explicit.table())
