@@ -1326,17 +1326,23 @@ columns for type and shape checks):
 {class}`~lazy.LazyModel` and {class}`~lazy.LazyClassifier` reuse
 `Tabularizer`'s column inference ({func}`lazy.infer_schema`) when `fit`
 receives a table with undeclared item columns (such as unambiguous `(H, W, C)`
-arrays, PIL images, or prose text), inserting `Tabularizer()` automatically
-and exposing `pipeline_`, `tabularizer_`, and `schema_` on the fitted model.
-Purely tabular inputs bypass the pipeline byte-identically. For inferred prose
-text, the `encoders` extra routes the column to `text_pretrained` with a
-{class}`~lazy.LazyWarning` naming the column, network, one-time download, and
-opt-out; without the extra, prose stays categorical with a
-{class}`~lazy.LazyWarning` naming `lazy-tfm[encoders]`. Inferred image or
+arrays, PIL images, or prose text) or undeclared low-cardinality string
+columns, inserting `Tabularizer(...)` automatically when item encoders are
+needed and exposing `pipeline_`, `tabularizer_`, and `schema_` on the fitted
+model. A table of scalar columns goes straight to the backend. For inferred
+prose text, the `encoders` extra routes the column to `text_pretrained` with a
+{class}`~lazy.LazyWarning` naming the column, network, one-time download (for
+pretrained encoders), and opt-out; without the extra, prose stays categorical
+with a {class}`~lazy.LazyWarning` naming `lazy-tfm[encoders]`. Undeclared
+low-cardinality object or string columns inferred as categorical are cast to
+pandas `category` dtype with a {class}`~lazy.LazyWarning`. Inferred image or
 array columns without the `encoders` extra raise `ImportError` hinting
 `pip install 'lazy-tfm[encoders]'`. Opt out by casting the column to pandas
-`category` dtype (`.astype("category")`) or passing an explicit
-`make_pipeline(Tabularizer(...), ...)`.
+`category` dtype (`.astype("category")`), passing `categorical_features`, or
+passing an explicit `make_pipeline(Tabularizer(...), ...)`. A
+{class}`~lazy.Tabularizer` that passes a column declared `"categorical"`
+through `remainder="passthrough"` or `"infer"` emits it with pandas
+`category` dtype.
 
 When transforming a named {class}`pandas.DataFrame` whose columns match
 `feature_names_in_` as a set (with no duplicates) in a different order,

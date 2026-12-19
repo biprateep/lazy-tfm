@@ -25,7 +25,6 @@ import lazy
 from lazy import encoders
 from lazy import interp
 from lazy.models import _ensemble
-from lazy.models import lazy_model
 from lazy.models import limix
 from lazy.models import registry
 from lazy.models import tabpfn
@@ -1245,7 +1244,7 @@ def _scalar_rich_table(n_rows=48):
     return frame, y_reg, y_cls
 
 
-def test_lazy_model_scalar_bypass_is_byte_identical(monkeypatch):
+def test_scalar_tables_go_straight_to_the_backend(monkeypatch):
     fakes.install("limix", monkeypatch)
     settings = {
         **fakes.settings("limix"),
@@ -1321,7 +1320,7 @@ def test_lazy_model_scalar_bypass_is_byte_identical(monkeypatch):
         assert auto_cls.provenance_ == concrete_cls.provenance_
 
 
-def test_lazy_model_auto_regression_matches_explicit_pipeline(monkeypatch):
+def test_automatic_regression_matches_an_explicit_pipeline(monkeypatch):
     fakes.install("limix", monkeypatch)
     monkeypatch.setitem(
         encoders.registry.DEFAULT_ENCODERS, "image", "image_statistics"
@@ -1356,7 +1355,7 @@ def test_lazy_model_auto_regression_matches_explicit_pipeline(monkeypatch):
     _assert_same_predictions(auto, explicit, X_test, y_test)
 
 
-def test_lazy_model_auto_classification_matches_explicit_pipeline(monkeypatch):
+def test_automatic_classification_matches_an_explicit_pipeline(monkeypatch):
     fakes.install("limix", monkeypatch)
     monkeypatch.setitem(
         encoders.registry.DEFAULT_ENCODERS, "image", "image_statistics"
@@ -1396,7 +1395,7 @@ def _prose_notes(n_rows=48):
     ]
 
 
-def test_lazy_model_auto_text_with_encoders_extra_matches_explicit_pipeline(
+def test_prose_text_routes_automatically_with_one_warning(
     monkeypatch,
 ):
     fakes.install("limix", monkeypatch)
@@ -1419,17 +1418,20 @@ def test_lazy_model_auto_text_with_encoders_extra_matches_explicit_pipeline(
     text_only = mixed.drop(columns=["cutout"]).assign(notes=prose)
     X_train, X_test = text_only.iloc[:36], text_only.iloc[36:]
 
+    # Classical text encoder emits one routing warning (no "download") and no
+    # duplicate "inferred item columns" warning from Tabularizer.
     with pytest.warns(lazy.LazyWarning) as caught:
         auto_reg = lazy.LazyModel("limix", **settings).fit(X_train, y_reg[:36])
-    auto_msgs = [str(item.message) for item in caught]
-    assert any(
-        "notes" in msg
-        and "text_hashing" in msg
-        and "download" in msg
-        and "category" in msg
-        and "Tabularizer" in msg
-        for msg in auto_msgs
-    )
+    msgs = [str(item.message) for item in caught]
+    routing = [m for m in msgs if "auto-routing" in m]
+    assert len(routing) == 1
+    assert not any("inferred item columns" in m for m in msgs)
+    msg = routing[0]
+    assert "notes" in msg
+    assert "text_hashing" in msg
+    assert "download" not in msg
+    assert "category" in msg
+    assert "Tabularizer" in msg
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", lazy.LazyWarning)
         explicit_reg = lazy.make_pipeline(
@@ -1466,18 +1468,37 @@ def test_lazy_model_auto_text_with_encoders_extra_matches_explicit_pipeline(
         auto_both, explicit_both, img_and_text.iloc[36:], y_reg[36:]
     )
 
-    # Confirm pretrained text resolves the checkpoint model name in warnings.
+
+def test_pretrained_text_warning_names_network_and_download(monkeypatch):
+    fakes.install("limix", monkeypatch)
     monkeypatch.setitem(
         encoders.registry.DEFAULT_ENCODERS, "text", "text_pretrained"
     )
     monkeypatch.setattr(lazy.text.Pretrained, "_import", lambda _self: None)
-    ok, err, network = lazy_model._check_encoder_available("text_pretrained")
-    assert ok is True
-    assert err is None
-    assert network == "e5-small-v2"
+
+    def _offline_load(_self, _path, _device):
+        raise OSError("offline: checkpoint weights absent")
+
+    monkeypatch.setattr(lazy.text.Pretrained, "_load", _offline_load)
+    mixed, y_reg, _ = _image_mixed_tables()
+    text_only = mixed.drop(columns=["cutout"]).assign(
+        notes=_prose_notes(len(mixed))
+    )
+    model = lazy.LazyModel("limix", **fakes.settings("limix"))
+    with pytest.warns(lazy.LazyWarning) as caught, pytest.raises(OSError):
+        model.fit(text_only.iloc[:36], y_reg[:36])
+    assert len(caught) == 1
+    msg = str(caught[0].message)
+    assert "notes" in msg
+    assert "text_pretrained" in msg
+    assert "e5-small-v2" in msg
+    assert "download" in msg
+    assert "category" in msg
+    assert "Tabularizer" in msg
+    assert not [name for name in vars(model) if name.endswith("_")]
 
 
-def test_lazy_model_auto_text_without_encoders_extra_falls_back_to_categorical(
+def test_prose_text_stays_categorical_without_the_encoders_extra(
     monkeypatch,
 ):
     fakes.install("limix", monkeypatch)
@@ -1553,7 +1574,7 @@ def test_lazy_model_auto_text_without_encoders_extra_falls_back_to_categorical(
     assert auto_mixed.predict(img_and_text.iloc[36:]).shape == (12,)
 
 
-def test_lazy_model_auto_images_without_encoders_extra_raise_with_install_hint(
+def test_inferred_images_without_the_encoders_extra_raise_with_install_hint(
     monkeypatch,
 ):
     fakes.install("limix", monkeypatch)
@@ -1583,7 +1604,7 @@ def test_lazy_model_auto_images_without_encoders_extra_raise_with_install_hint(
     assert not [name for name in vars(model) if name.endswith("_")]
 
 
-def test_lazy_model_auto_text_opt_outs_category_dtype_and_explicit_tabularizer(
+def test_category_dtype_opts_out_of_automatic_text_routing(
     monkeypatch,
 ):
     fakes.install("limix", monkeypatch)
@@ -1631,9 +1652,137 @@ def test_lazy_model_auto_text_opt_outs_category_dtype_and_explicit_tabularizer(
     assert pipe.predict(text_df.iloc[36:]).shape == (12,)
 
 
-def test_lazy_model_auto_lifecycle_clone_pickle_refit_and_failures(
-    monkeypatch,
+@pytest.mark.parametrize("with_extra", [False, True])
+def test_tabularizer_categorical_declaration_opts_out_of_text_routing(
+    monkeypatch, with_extra
 ):
+    fakes.install("limix", monkeypatch)
+    if with_extra:
+        monkeypatch.setitem(
+            encoders.registry.DEFAULT_ENCODERS, "text", "text_hashing"
+        )
+    else:
+        monkeypatch.setitem(
+            encoders.registry.DEFAULT_ENCODERS, "text", "text_pretrained"
+        )
+
+        def _missing(_self):
+            raise ImportError("pip install 'lazy-tfm[encoders]'")
+
+        monkeypatch.setattr(lazy.text.Pretrained, "_import", _missing)
+    settings = {
+        **fakes.settings("limix"),
+        "n_estimators": 2,
+        "device": "cpu",
+        "progress": False,
+        "transforms": ("none",),
+        "outlier_threshold": None,
+    }
+    mixed, y_reg, _ = _image_mixed_tables()
+    prose = _prose_notes(len(mixed))
+    text_df = mixed.drop(columns=["cutout"]).assign(notes=prose)
+    X_train, X_test = text_df.iloc[:36].copy(), text_df.iloc[36:].copy()
+    X_test.iloc[0, X_test.columns.get_loc("notes")] = "Unseen query description"
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        tab = lazy.Tabularizer({"notes": "categorical"})
+        transformed = tab.fit_transform(X_train, y_reg[:36])
+        assert isinstance(
+            transformed["remainder__notes"].dtype, pd.CategoricalDtype
+        )
+        pipe = lazy.make_pipeline(
+            lazy.Tabularizer({"notes": "categorical"}),
+            lazy.LazyModel("limix", **settings),
+        ).fit(X_train, y_reg[:36])
+    lazy_warnings = [
+        str(item.message)
+        for item in caught
+        if issubclass(item.category, lazy.LazyWarning)
+    ]
+    assert not any(
+        "auto-routing" in msg or "stay categorical" in msg
+        for msg in lazy_warnings
+    )
+    assert "pipeline_" not in vars(pipe[-1])
+    assert pipe.predict(X_test).shape == (12,)
+
+
+@pytest.mark.parametrize("spec", [["notes"], [4]])
+def test_categorical_features_routes_through_automatic_tabularizer(
+    monkeypatch, spec
+):
+    fakes.install("limix", monkeypatch)
+    monkeypatch.setitem(
+        encoders.registry.DEFAULT_ENCODERS, "image", "image_statistics"
+    )
+    mixed, y_reg, _ = _image_mixed_tables()
+    prose = _prose_notes(len(mixed))
+    frame = mixed.assign(notes=prose)
+    X_train, X_test = frame.iloc[:36].copy(), frame.iloc[36:].copy()
+    X_test.iloc[0, X_test.columns.get_loc("notes")] = "Unseen query note"
+    settings = {
+        **fakes.settings("limix"),
+        "n_estimators": 2,
+        "device": "cpu",
+        "progress": False,
+        "transforms": ("none",),
+        "outlier_threshold": None,
+        "categorical_features": spec,
+    }
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        model = lazy.LazyModel("limix", **settings).fit(X_train, y_reg[:36])
+    assert model.schema_["cutout"].role == "image"
+    assert model.schema_["notes"].role == "categorical"
+    assert model.schema_["notes"].encoder is None
+    assert bool(model.is_categorical_[4])
+    assert model.categories_[4] is not None
+    assert model.predict(X_test).shape == (12,)
+
+
+def test_low_cardinality_strings_become_categorical_with_a_warning(monkeypatch):
+    fakes.install("limix", monkeypatch)
+    monkeypatch.setitem(
+        encoders.registry.DEFAULT_ENCODERS, "image", "image_statistics"
+    )
+    mixed, y_reg, _ = _image_mixed_tables()
+    colors = np.array(["red", "green", "blue"])[np.arange(len(mixed)) % 3]
+    scalar_str = mixed.drop(columns=["cutout"]).assign(
+        color=pd.Series(colors, dtype=object)
+    )
+    snapshot = scalar_str.iloc[:36].copy()
+    X_test = scalar_str.iloc[36:].copy()
+    X_test.iloc[0, X_test.columns.get_loc("color")] = "purple"
+    settings = {
+        **fakes.settings("limix"),
+        "n_estimators": 2,
+        "device": "cpu",
+        "progress": False,
+        "transforms": ("none",),
+        "outlier_threshold": None,
+    }
+    with pytest.warns(lazy.LazyWarning, match="color"):
+        model = lazy.LazyModel("limix", **settings).fit(
+            scalar_str.iloc[:36], y_reg[:36]
+        )
+    pd.testing.assert_frame_equal(scalar_str.iloc[:36], snapshot)
+    assert "pipeline_" not in vars(model)
+    assert bool(model.is_categorical_[list(scalar_str.columns).index("color")])
+    assert model.predict(X_test).shape == (12,)
+
+    img_str = mixed.assign(color=pd.Series(colors, dtype=object))
+    with pytest.warns(lazy.LazyWarning, match="color"):
+        model_img = lazy.LazyModel("limix", **settings).fit(
+            img_str.iloc[:36], y_reg[:36]
+        )
+    assert "pipeline_" in vars(model_img)
+    assert model_img.schema_["color"].role == "categorical"
+    assert model_img.schema_["color"].encoder is None
+    assert model_img.predict(img_str.iloc[36:]).shape == (12,)
+
+
+def _auto_limix_fit(monkeypatch):
     fakes.install("limix", monkeypatch)
     monkeypatch.setitem(
         encoders.registry.DEFAULT_ENCODERS, "image", "image_statistics"
@@ -1647,15 +1796,16 @@ def test_lazy_model_auto_lifecycle_clone_pickle_refit_and_failures(
         "outlier_threshold": None,
     }
     mixed, y_reg, _ = _image_mixed_tables()
-    scalar = mixed.drop(columns=["cutout"])
     X_train, X_test = mixed.iloc[:36], mixed.iloc[36:]
     y_train, y_test = y_reg[:36], y_reg[36:]
-
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", lazy.LazyWarning)
         auto = lazy.LazyModel("limix", **settings).fit(X_train, y_train)
+    return auto, mixed, X_train, X_test, y_reg, y_train, y_test, settings
 
-    # Reordered named queries match original order without mutating input.
+
+def test_reordered_named_queries_match_original_order(monkeypatch):
+    auto, _, _, X_test, _, _, y_test, _ = _auto_limix_fit(monkeypatch)
     reordered = X_test[["cutout", "cat", "x1", "x0"]].copy()
     snapshot = reordered.copy()
     _assert_same_predictions(auto, auto, X_test, y_test)
@@ -1665,20 +1815,36 @@ def test_lazy_model_auto_lifecycle_clone_pickle_refit_and_failures(
     )
     pd.testing.assert_frame_equal(reordered, snapshot)
 
-    # Clone yields an unfitted LazyModel with auto-routing still enabled.
+
+def test_automatic_fit_exposes_raw_categorical_attributes_and_pickles(
+    monkeypatch,
+):
+    auto, _, X_train, X_test, _, _, y_test, _ = _auto_limix_fit(monkeypatch)
+    cat_pos = list(X_train.columns).index("cat")
+    assert auto.is_categorical_.tolist() == [
+        i == cat_pos for i in range(X_train.shape[1])
+    ]
+    assert auto.categories_[cat_pos] is not None
+    assert all(
+        auto.categories_[i] is None
+        for i in range(X_train.shape[1])
+        if i != cat_pos
+    )
     cloned = sklearn_base.clone(auto)
     assert "pipeline_" not in vars(cloned)
     assert "tabularizer_" not in vars(cloned)
-    assert cloned._allow_auto_tabularizer is True
     with pytest.raises(exceptions.NotFittedError):
         cloned.predict(X_test)
-
-    # Pickle round-trip preserves predictions and schema_.
     restored = pickle.loads(pickle.dumps(auto))
     assert restored.schema_ == auto.schema_
+    np.testing.assert_array_equal(
+        restored.is_categorical_, auto.is_categorical_
+    )
     _assert_same_predictions(auto, restored, X_test, y_test)
 
-    # Interleaved auto models on different schemas leak no state.
+
+def test_interleaved_automatic_models_keep_independent_states(monkeypatch):
+    auto, mixed, _, X_test, y_reg, _, _, settings = _auto_limix_fit(monkeypatch)
     mixed_b = mixed.assign(extra=np.arange(len(mixed), dtype=float)).drop(
         columns=["cat"]
     )
@@ -1692,7 +1858,10 @@ def test_lazy_model_auto_lifecycle_clone_pickle_refit_and_failures(
     np.testing.assert_array_equal(auto.predict(X_test), pred_a)
     np.testing.assert_array_equal(other.predict(mixed_b.iloc[32:]), pred_b)
 
-    # Mixed -> scalar clears pipeline_/tabularizer_; scalar -> mixed rebuilds.
+
+def test_repeated_fit_switches_between_mixed_and_scalar_paths(monkeypatch):
+    auto, mixed, X_train, _, _, y_train, _, _ = _auto_limix_fit(monkeypatch)
+    scalar = mixed.drop(columns=["cutout"])
     auto.fit(scalar.iloc[:36], y_train)
     assert "pipeline_" not in vars(auto)
     assert "tabularizer_" not in vars(auto)
@@ -1704,7 +1873,9 @@ def test_lazy_model_auto_lifecycle_clone_pickle_refit_and_failures(
     assert "pipeline_" in vars(auto)
     assert auto.schema_["cutout"].role == "image"
 
-    # Failed refit leaves model cleanly unfitted with no stale pipeline_.
+
+def test_a_failed_automatic_fit_leaves_the_model_unfitted(monkeypatch):
+    auto, _, X_train, X_test, _, _, _, _ = _auto_limix_fit(monkeypatch)
     with (
         warnings.catch_warnings(),
         pytest.raises(ValueError, match="non-finite"),
@@ -1715,7 +1886,11 @@ def test_lazy_model_auto_lifecycle_clone_pickle_refit_and_failures(
     with pytest.raises(exceptions.NotFittedError):
         auto.predict(X_test)
 
-    # Invalid backend name, param, and task fail before any image encoder runs.
+
+def test_backend_validation_runs_before_building_inferred_encoders(monkeypatch):
+    mixed, y_reg, _ = _image_mixed_tables()
+    X_train, y_train = mixed.iloc[:36], y_reg[:36]
+
     class _ExplodingEncoder:
         def __init__(self):
             raise AssertionError("image encoder should not have been built")
@@ -1733,15 +1908,22 @@ def test_lazy_model_auto_lifecycle_clone_pickle_refit_and_failures(
     with pytest.raises(ValueError, match="classification"):
         lazy.LazyClassifier("limix", task="regression").fit(X_train, y_train)
 
-    # Path/URL strings are never opened and stay off the auto-image path.
+
+def test_path_strings_are_never_opened_as_images(monkeypatch):
+    fakes.install("limix", monkeypatch)
+    mixed, y_reg, _ = _image_mixed_tables()
     paths = mixed.drop(columns=["cutout"]).assign(
         file=[f"/nonexistent/img_{i}.png" for i in range(len(mixed))]
     )
-    with pytest.raises(ValueError):
-        lazy.LazyModel("limix", **settings).fit(paths.iloc[:36], y_train)
+    with pytest.warns(lazy.LazyWarning, match="file"):
+        model = lazy.LazyModel("limix", **fakes.settings("limix")).fit(
+            paths.iloc[:36], y_reg[:36]
+        )
+    assert "pipeline_" not in vars(model)
+    assert bool(model.is_categorical_[list(paths.columns).index("file")])
 
 
-def test_lazy_model_auto_interp_matches_explicit_pipeline(monkeypatch):
+def test_automatic_interp_matches_an_explicit_pipeline(monkeypatch):
     pytest.importorskip("torch")
     fakes.install("tabpfn", monkeypatch)
     monkeypatch.setitem(

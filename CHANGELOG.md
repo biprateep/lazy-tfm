@@ -12,9 +12,9 @@ change the API.
 - Added an automatic `Tabularizer` path to `LazyModel` and `LazyClassifier`
   reusing `infer_schema` for tables with undeclared item columns (unambiguous
   `(H, W, C)` images, PIL images, and prose text), exposing `pipeline_`,
-  `tabularizer_`, and `schema_` and unwrapping `pipeline_` in `_paths`,
-  `_stages`, and `lazy.interp` so attributions and stages match an explicit
-  `LazyPipeline`. Purely tabular inputs bypass the pipeline byte-identically
+  `tabularizer_`, `schema_`, and truthful raw-column `is_categorical_` and
+  `categories_`, and matching explicit `LazyPipeline` attributions and stages
+  in `lazy.interp`. A table of scalar columns goes straight to the backend
   ([#736](https://github.com/biprateep/lazy-tfm/issues/736)).
 - Added `lazy.testing.encoder_checks` to validate registered and custom
   encoders across contract rules, input and parameter non-mutation, row
@@ -90,13 +90,18 @@ change the API.
 
 ### Changed
 
-- For tables with undeclared prose text columns, `LazyModel` and
-  `LazyClassifier` now auto-route to `text_pretrained` with a `LazyWarning`
-  (naming column, network, one-time download, and opt-out) when the `encoders`
-  extra is installed, instead of raising on string columns. Without the extra,
-  prose stays categorical with a `LazyWarning` naming `lazy-tfm[encoders]`,
-  and inferred image or array columns raise `ImportError` with the install
-  hint. Opt out with `.astype("category")` or an explicit `Tabularizer`
+- For tables with undeclared prose text or low-cardinality string columns,
+  `LazyModel` and `LazyClassifier` now auto-route prose to `text_pretrained`
+  with a `LazyWarning` (naming column, network, one-time download for
+  pretrained encoders, and opt-out) when the `encoders` extra is installed,
+  instead of raising on string columns. Without the extra, prose stays
+  categorical with a `LazyWarning` naming `lazy-tfm[encoders]`, and inferred
+  image or array columns raise `ImportError` with the install hint. Undeclared
+  low-cardinality object or string columns inferred as categorical are cast to
+  pandas `category` dtype with a `LazyWarning`. `Tabularizer` also emits
+  columns declared `"categorical"` as pandas `category` dtype when they pass
+  through unchanged. Opt out with `.astype("category")`,
+  `categorical_features`, or an explicit `Tabularizer`
   ([#736](https://github.com/biprateep/lazy-tfm/issues/736)).
 - `Tabularizer.remainder` now defaults to `"infer"` (and `Tabularizer.columns`
   defaults to `None`), so `Tabularizer(columns={...})` without `remainder=`

@@ -37,6 +37,8 @@ backend name or a parameter it does not take is reported, at ``fit``.
 from __future__ import annotations
 
 from collections.abc import Iterator
+import contextlib
+import contextvars
 import inspect
 from typing import Any, ClassVar, NamedTuple
 
@@ -56,6 +58,24 @@ from lazy.models import registry
 
 __all__ = ["LazyClassifier", "LazyModel"]
 
+# Estimators currently being fitted as the final step of a LazyPipeline, where
+# automatic Tabularizer routing must not run.
+_SUPPRESSED_AUTO_ROUTING: contextvars.ContextVar[frozenset[int]] = (
+    contextvars.ContextVar("_SUPPRESSED_AUTO_ROUTING", default=frozenset())
+)
+
+
+@contextlib.contextmanager
+def _suppress_auto_routing(estimator: Any) -> Iterator[None]:
+    """Disables automatic ``Tabularizer`` routing for one pipeline step."""
+    token = _SUPPRESSED_AUTO_ROUTING.set(
+        _SUPPRESSED_AUTO_ROUTING.get() | {id(estimator)}
+    )
+    try:
+        yield
+    finally:
+        _SUPPRESSED_AUTO_ROUTING.reset(token)
+
 
 class LazyModel(base.BaseDensityRegressor):
     """A model addressed by backend name.
@@ -65,15 +85,17 @@ class LazyModel(base.BaseDensityRegressor):
     ``Tabularizer`` inference and builds
     ``make_pipeline(Tabularizer(), delegate)`` automatically, exposing
     the fitted pipeline as ``pipeline_``, the transformer as ``tabularizer_``,
-    and the resolved schema as :attr:`schema_`. Purely tabular inputs bypass
-    the pipeline byte-identically. For inferred prose text, the
-    ``encoders`` extra routes to ``text_pretrained`` with a
-    :class:`~lazy.LazyWarning` (naming column, network, one-time download,
-    and opt-out); without the extra, prose stays categorical with a
-    :class:`~lazy.LazyWarning` naming ``lazy-tfm[encoders]``. Inferred
+    and the resolved schema as :attr:`schema_`. A table of scalar columns goes
+    straight to the backend. For inferred prose text, the ``encoders`` extra
+    routes to ``text_pretrained`` with a :class:`~lazy.LazyWarning` (naming
+    column, network, one-time download for pretrained encoders, and opt-out);
+    without the extra, prose stays categorical with a
+    :class:`~lazy.LazyWarning` naming ``lazy-tfm[encoders]``. Undeclared
+    low-cardinality object/string columns inferred as categorical are cast to
+    pandas ``category`` dtype with a :class:`~lazy.LazyWarning`. Inferred
     image/array columns without the extra raise ``ImportError`` with the
-    install hint. Opt out with pandas ``category`` dtype or an explicit
-    :class:`~lazy.Tabularizer`.
+    install hint. Opt out with pandas ``category`` dtype, explicit
+    ``categorical_features``, or an explicit :class:`~lazy.Tabularizer`.
 
     The backend's parameters are reachable by ordinary attribute access, and
     after ``fit`` so are its fitted attributes (``inference_``,
@@ -133,10 +155,6 @@ class LazyModel(base.BaseDensityRegressor):
         'tabpfn:v2.5'
     """
 
-    # Disabled on the inner delegate of an auto-built pipeline so fit cannot
-    # recurse into Tabularizer a second time.
-    _allow_auto_tabularizer: ClassVar[bool] = True
-
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
         model: str = "tabpfn",
@@ -191,21 +209,33 @@ class LazyModel(base.BaseDensityRegressor):
 
     def _inferred_items(  # noqa: GS030 - scikit-learn's X.
         self, X: Any
-    ) -> tuple[pd.DataFrame, bool, list[Any]] | None:
-        """Returns ``(frame, named, inferred_items)``, or ``None`` to bypass.
+    ) -> (
+        tuple[
+            pd.DataFrame,
+            bool,
+            Any,
+            np.ndarray,
+            dict[Any, str],
+            list[Any],
+            list[Any],
+        ]
+        | None
+    ):
+        """Returns inferred schema details, or ``None`` for scalar bypass.
 
-        Returns ``None`` on purely tabular inputs (fast scalar bypass) and
-        when inference finds no undeclared item columns. Never instantiates
-        or imports an encoder so backend validation runs first.
+        Returns ``None`` when automatic routing is suppressed (inside a
+        :class:`~lazy.pipeline.LazyPipeline`), on purely scalar tables, and
+        when inference finds no undeclared item or string-categorical columns.
+        Never instantiates or imports an encoder so backend validation runs
+        first.
         """
-        if not vars(self).get("_allow_auto_tabularizer", True):
+        if id(self) in _SUPPRESSED_AUTO_ROUTING.get():
             return None
         frame, named = _inputs.to_frame(X)
         if frame.empty:
             return None
-        is_categorical = _inputs.categorical_mask(
-            getattr(self, "categorical_features", "from_dtype"), frame, named
-        )
+        raw_cat = getattr(self, "categorical_features", "from_dtype")
+        is_categorical = _inputs.categorical_mask(raw_cat, frame, named)
         all_scalar = True
         for index in range(frame.shape[1]):
             if is_categorical[index]:
@@ -219,9 +249,10 @@ class LazyModel(base.BaseDensityRegressor):
         from lazy.encoders import _schema  # noqa: PLC0415 - defer.
 
         declared: dict[Any, str] = {}
+        explicit_cat = raw_cat is not None and raw_cat != "from_dtype"
         for index in range(frame.shape[1]):
-            if is_categorical[index] and not _is_scalar_dtype(
-                frame.iloc[:, index].dtype
+            if is_categorical[index] and (
+                explicit_cat or not _is_scalar_dtype(frame.iloc[:, index].dtype)
             ):
                 declared[frame.columns[index]] = "categorical"
         schema = _schema.infer_schema(frame, columns=declared or None)
@@ -230,24 +261,46 @@ class LazyModel(base.BaseDensityRegressor):
             for col in schema.columns
             if not col.declared and col.encoder is not None and not col.dropped
         ]
-        if not inferred_items:
+        inferred_categoricals = (
+            [
+                col
+                for col in schema.columns
+                if not col.declared
+                and col.encoder is None
+                and col.role == "categorical"
+                and not col.dropped
+                and not _is_scalar_dtype(frame[col.name].dtype)
+            ]
+            if raw_cat is not None
+            else []
+        )
+        if not inferred_items and not inferred_categoricals:
             return None
-        return (frame, named, inferred_items)
+        return (
+            frame,
+            named,
+            raw_cat,
+            is_categorical,
+            declared,
+            inferred_items,
+            inferred_categoricals,
+        )
 
     def fit(self, X: Any, y: Any) -> LazyModel:  # noqa: GS030 - scikit-learn's X, y.
         """Fits directly on tabular data, or via ``Tabularizer`` on items.
 
         Reuses :class:`~lazy.Tabularizer` schema inference on tables with
         undeclared item columns (such as unambiguous ``(H, W, C)`` images,
-        PIL images, or prose text). Purely tabular inputs bypass the pipeline
-        byte-identically. Inferred prose text routes to ``text_pretrained``
-        with a :class:`~lazy.LazyWarning` when the ``encoders`` extra is
-        installed, or stays categorical with a :class:`~lazy.LazyWarning`
-        naming ``lazy-tfm[encoders]`` when absent; inferred image/array
-        columns without the extra raise ``ImportError`` with the install hint.
-        Opt out with pandas ``category`` dtype or an explicit
-        :class:`~lazy.Tabularizer`. Backend name, parameters, and ``task``
-        are validated before any encoder loads weights.
+        PIL images, or prose text) or undeclared low-cardinality string
+        columns. A table of scalar columns goes straight to the backend.
+        Inferred prose text routes to ``text_pretrained`` with a
+        :class:`~lazy.LazyWarning` when the ``encoders`` extra is installed,
+        or stays categorical with a :class:`~lazy.LazyWarning` naming
+        ``lazy-tfm[encoders]`` when absent; inferred image/array columns
+        without the extra raise ``ImportError`` with the install hint. Opt out
+        with pandas ``category`` dtype, explicit ``categorical_features``, or
+        an explicit :class:`~lazy.Tabularizer`. Backend name, parameters, and
+        ``task`` are validated before any encoder loads weights.
 
         Args:
             X: Features, shape (n_samples, n_features), as a table or array.
@@ -261,7 +314,16 @@ class LazyModel(base.BaseDensityRegressor):
         if found is None:
             super().fit(X, y)
             return self
-        frame, named, inferred_items = found
+        (
+            frame,
+            named,
+            raw_cat,
+            is_categorical,
+            declared,
+            inferred_items,
+            inferred_categoricals,
+        ) = found
+        orig_params = self._params
         try:
             # Validate backend name, params, and task before touching encoders.
             self._requested_task()
@@ -279,7 +341,17 @@ class LazyModel(base.BaseDensityRegressor):
                     " pip install 'lazy-tfm[encoders]', or pass an explicit"
                     " lazy.Tabularizer with a classical encoder"
                 ) from first_err
-            X_in: Any = X
+            cast_cols = [*inferred_categoricals]
+            if inferred_categoricals:
+                cat_names = ", ".join(
+                    repr(col.name) for col in inferred_categoricals
+                )
+                _warnings.warn(
+                    f"inferred categorical column(s) {cat_names} are cast to"
+                    " pandas 'category' dtype. Opt out by casting with"
+                    " .astype('category') or passing categorical_features=",
+                    _warnings.LazyWarning,
+                )
             if plan.fallback_text:
                 names = ", ".join(
                     repr(col.name) for col, _ in plan.fallback_text
@@ -293,35 +365,73 @@ class LazyModel(base.BaseDensityRegressor):
                     " lazy.Tabularizer",
                     _warnings.LazyWarning,
                 )
+                cast_cols.extend(col for col, _ in plan.fallback_text)
+            X_in: Any = X
+            X_fit: pd.DataFrame | None = None
+            if cast_cols:
                 X_fit = plan.frame.copy()
-                for col, _ in plan.fallback_text:
+                for col in cast_cols:
                     X_fit[col.name] = pd.Categorical(X_fit[col.name])
-                if not plan.available_non_text and not plan.available_text:
-                    super().fit(X_fit, y)
-                    return self
                 X_in = X_fit
+            if not plan.available_non_text and not plan.available_text:
+                assert X_fit is not None
+                if raw_cat is not None and raw_cat != "from_dtype":
+                    combined_cat = is_categorical.copy()
+                    for col in cast_cols:
+                        combined_cat[
+                            list(plan.frame.columns).index(col.name)
+                        ] = True
+                    self._params = {
+                        **orig_params,
+                        "categorical_features": combined_cat,
+                    }
+                super().fit(X_fit, y)
+                return self
             if plan.available_text:
                 details = ", ".join(
                     f"{col.name!r} -> {col.encoder} (network {net!r})"
-                    for col, net in plan.available_text
+                    for col, net, _ in plan.available_text
+                )
+                download_note = (
+                    "; weights undergo a one-time download if not cached"
+                    if any(
+                        is_pretrained
+                        for _, _, is_pretrained in plan.available_text
+                    )
+                    else ""
                 )
                 _warnings.warn(
-                    f"auto-routing inferred text column(s) {details}; weights"
-                    " undergo a one-time download if not cached. Opt out by"
-                    " casting with .astype('category') or passing an explicit"
+                    f"auto-routing inferred text column(s) {details}"
+                    f"{download_note}. Opt out by casting with"
+                    " .astype('category') or passing an explicit"
                     " lazy.make_pipeline(lazy.Tabularizer(...), ...)",
                     _warnings.LazyWarning,
                 )
             from lazy import pipeline  # noqa: PLC0415 - defer import.
             from lazy.encoders import tabularizer  # noqa: PLC0415 - defer.
 
+            tab_columns: dict[Any, str] = dict(declared)
+            for col in cast_cols:
+                tab_columns[col.name] = "categorical"
+            delegate_params = dict(orig_params)
+            if raw_cat is not None and raw_cat != "from_dtype":
+                delegate_params.pop("categorical_features", None)
             delegate = type(self)(
-                self.model, y_grid=self.y_grid, **self._params
+                self.model, y_grid=self.y_grid, **delegate_params
             )
-            delegate.__dict__["_allow_auto_tabularizer"] = False
-            pipe = pipeline.make_pipeline(tabularizer.Tabularizer(), delegate)
-            pipe.fit(X_in, y)
+            pipe = pipeline.make_pipeline(
+                tabularizer.Tabularizer(columns=tab_columns or None), delegate
+            )
+            if plan.available_text:
+                with tabularizer._suppress_inferred_warning():  # noqa: SLF001 - single warning.
+                    pipe.fit(X_in, y)
+            else:
+                pipe.fit(X_in, y)
             n_features = int(plan.frame.shape[1])
+            cat_frame = X_fit if X_fit is not None else plan.frame
+            raw_is_cat = is_categorical.copy()
+            for col in cast_cols:
+                raw_is_cat[list(plan.frame.columns).index(col.name)] = True
             self.pipeline_ = pipe
             self.tabularizer_ = pipe.steps[0][1]
             self.estimator_ = delegate.__dict__["estimator_"]
@@ -330,8 +440,8 @@ class LazyModel(base.BaseDensityRegressor):
                 self.feature_names_in_ = np.asarray(
                     plan.frame.columns, dtype=object
                 )
-            self.is_categorical_ = np.zeros(n_features, dtype=bool)
-            self.categories_ = [None] * n_features
+            self.is_categorical_ = raw_is_cat
+            self.categories_ = _inputs.fit_categories(cat_frame, raw_is_cat)
             self.task_ = delegate.task_
             if self.task_ == "classification":
                 for attr in (
@@ -347,9 +457,11 @@ class LazyModel(base.BaseDensityRegressor):
             else:
                 self.y_range_ = delegate.y_range_
                 self.grid_ = delegate.grid_
-        except BaseException:
+        except Exception:
             self._clear_fitted()
             raise
+        finally:
+            self._params = orig_params
         self.is_fitted_ = True
         return self
 
@@ -656,7 +768,7 @@ class _AutoPlan(NamedTuple):
     frame: pd.DataFrame
     named: bool
     unavailable_non_text: list[tuple[Any, ImportError]]
-    available_text: list[tuple[Any, str]]
+    available_text: list[tuple[Any, str, bool]]
     fallback_text: list[tuple[Any, ImportError]]
     available_non_text: list[Any]
 
@@ -677,15 +789,15 @@ def _build_auto_plan(
 ) -> _AutoPlan:
     """Partitions inferred item columns by role and extra availability."""
     unavailable_non_text: list[tuple[Any, ImportError]] = []
-    available_text: list[tuple[Any, str]] = []
+    available_text: list[tuple[Any, str, bool]] = []
     fallback_text: list[tuple[Any, ImportError]] = []
     available_non_text: list[Any] = []
     for col in inferred_items:
         encoder_name = str(col.encoder)
-        ok, err, network = _check_encoder_available(encoder_name)
+        ok, err, network, is_pretrained = _check_encoder_available(encoder_name)
         if col.role == "text":
             if ok:
-                available_text.append((col, network))
+                available_text.append((col, network, is_pretrained))
             else:
                 fallback_text.append(
                     (
@@ -720,7 +832,7 @@ def _build_auto_plan(
 
 def _check_encoder_available(
     encoder_name: str,
-) -> tuple[bool, ImportError | None, str]:
+) -> tuple[bool, ImportError | None, str, bool]:
     """Checks an encoder's optional extra without downloading weights."""
     from lazy.encoders import _capabilities  # noqa: PLC0415 - defer.
     from lazy.encoders import _pretrained  # noqa: PLC0415 - defer.
@@ -729,12 +841,13 @@ def _check_encoder_available(
     enc = enc_reg.get_encoder(encoder_name)
     cap = _capabilities.capabilities(encoder_name)
     network_label = cap.model or cap.name
-    if isinstance(enc, _pretrained.PretrainedEncoder):
+    is_pretrained = isinstance(enc, _pretrained.PretrainedEncoder)
+    if is_pretrained:
         try:
             enc._import()  # noqa: SLF001 - check extra without loading weights.
         except ImportError as err:
-            return (False, err, network_label)
-    return (True, None, network_label)
+            return (False, err, network_label, True)
+    return (True, None, network_label, is_pretrained)
 
 
 def _is_default(value: Any, defaults: dict[str, Any], name: str) -> bool:
