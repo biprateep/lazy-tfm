@@ -25,6 +25,7 @@ from sklearn.utils import validation
 from lazy import _inputs
 from lazy import _typing
 from lazy.encoders import _base
+from lazy.encoders import _schema
 from lazy.encoders import tabularizer
 
 __all__ = [
@@ -58,7 +59,7 @@ class Reading(tabularizer.Tabularizer):
 
     def __init__(
         self,
-        columns: Mapping[Hashable, Any],
+        columns: Mapping[Hashable, Any] | None,
         *,
         n_columns: int | None,
         table: str | tabularizer.Source,
@@ -88,7 +89,11 @@ class Reading(tabularizer.Tabularizer):
     @property
     def _idle(self) -> bool:
         """Whether the fit had no column to read, and reads none."""
-        return not self.encoders_ and _drops(self.remainder_)
+        return (
+            not self.encoders_
+            and not getattr(self, "_table_positions", None)
+            and _drops(self.remainder_)
+        )
 
     def _fit_table(self, X: Any, y: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
         """Fits on the columns it is given; noise if there is none.
@@ -106,7 +111,14 @@ class Reading(tabularizer.Tabularizer):
             ValueError: As :meth:`fit` raises it.
         """
         frame = tabularizer._frame(X)  # noqa: SLF001 - the Tabularizer's reading of a table.
-        names = itertools.chain(self.columns, *self.embedded.values())
+        declared_scalars = (
+            col
+            for col, spec in (self.columns or {}).items()
+            if isinstance(spec, str) and spec in _schema.SCALAR_ROLES
+        )
+        names = itertools.chain(
+            self._item_columns(), declared_scalars, *self.embedded.values()
+        )
         if not frame.shape[1] or (
             _drops(self.remainder)
             and not any(name in frame.columns for name in names)
@@ -181,6 +193,16 @@ class Reading(tabularizer.Tabularizer):
         """
         packed, present = _packed(self.embedded, X)
         have = tabularizer._frame(packed).columns  # noqa: SLF001 - as in _fit_table.
+        # Relies on reading() / fitted_reading() supplying resolved item
+        # columns; Reading does not infer on its own.
+        item_columns = self._item_columns()
+        self._declared_roles = {
+            _schema.column_key(col): spec
+            for col, spec in (self.columns or {}).items()
+            if isinstance(spec, str)
+            and spec in _schema.SCALAR_ROLES
+            and col in have
+        }
         return packed, [
             (
                 index,
@@ -189,7 +211,7 @@ class Reading(tabularizer.Tabularizer):
                 if column in present
                 else spec,
             )
-            for index, (column, spec) in enumerate(self.columns.items())
+            for index, (column, spec) in enumerate(item_columns.items())
             if column in have
         ]
 
@@ -220,13 +242,14 @@ class Reading(tabularizer.Tabularizer):
         if weights is None or isinstance(weights, str):
             return weights
         read = {column for _, column, _ in given}
+        item_columns = self._item_columns()
         return [
             *(
                 weight
-                for column, weight in zip(self.columns, weights, strict=False)
+                for column, weight in zip(item_columns, weights, strict=False)
                 if column in read
             ),
-            *list(weights)[len(self.columns) :],
+            *list(weights)[len(item_columns) :],
         ]
 
     def _reads_items(self, column: Hashable) -> bool:
@@ -368,7 +391,25 @@ def reading(
     Returns:
         The clone, with ``tab``'s parameters, cloned, and ``embedded``.
     """
+    resolved = tab.__dict__.get("_resolved_columns")
     params = sklearn_base.clone(tab).get_params(deep=False)
+    if resolved is not None:
+        carried = dict(resolved)
+        declared_roles = tab.__dict__.get("_declared_roles") or {}
+        if (
+            _drops(params["remainder"])
+            and declared_roles
+            and isinstance(tab.columns, Mapping)
+        ):
+            for col, spec in tab.columns.items():
+                if _schema.column_key(col) in declared_roles:
+                    carried[col] = spec
+        params["columns"] = carried
+        if (
+            isinstance(params["remainder"], str)
+            and params["remainder"] == "infer"
+        ):
+            params["remainder"] = "passthrough"
     params["embedded"] = {
         column: tuple(names) for column, names in embedded.items()
     }
@@ -453,7 +494,7 @@ def new_encoders(
     """
     return {
         column: encoder
-        for column, (_, encoder) in new_steps(tab, tab.columns).items()
+        for column, (_, encoder) in new_steps(tab, tab._item_columns()).items()  # noqa: SLF001 - resolved item columns.
     }
 
 
@@ -478,7 +519,7 @@ def new_steps(
     wanted = set(columns)
     return {
         column: tabularizer._steps_of(column, spec, None, 0)  # noqa: SLF001 - the Tabularizer's reading of a spec.
-        for column, spec in tab.columns.items()
+        for column, spec in tab._item_columns().items()  # noqa: SLF001 - resolved item columns.
         if column in wanted
     }
 
@@ -540,11 +581,18 @@ def fit_embed(
         UnknownNameError: As the Tabularizer's fit raises it.
         ValueError: As the Tabularizer's fit raises it.
     """
+    resolved = tab.__dict__.get("_resolved_columns")
     tab._reset()  # noqa: SLF001 - fitted here, as fit would.
     frame = tabularizer._frame(X)  # noqa: SLF001 - as in Reading._fit_table.
-    order = list(tab.columns)
+    if resolved is None:
+        tab._resolve_schema(frame)  # noqa: SLF001 - resolve inferred columns on fresh clones.
+    else:
+        tab._resolved_columns = dict(resolved)  # noqa: SLF001 - preserve resolved columns.
+    item_columns = tab._item_columns()  # noqa: SLF001 - resolved item columns.
+    order = list(item_columns)
     given = [
-        (order.index(column), column, tab.columns[column]) for column in columns
+        (order.index(column), column, item_columns[column])
+        for column in columns
     ]
     positions = [_position(frame, column) for column in columns]
     fitted, blocks = tab._fit_items(frame, given, positions, y)  # noqa: SLF001 - as above.

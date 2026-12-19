@@ -1266,22 +1266,83 @@ after the first of every source. A source narrower than its share keeps all
 its columns, and the rest go to the others; a source with no column that
 varies has $v_k = 0$.
 
-### Inspecting the fitted schema
+### Inspecting and inferring schemas
+
+Call {func}`lazy.infer_schema` before fitting to preview how a table's columns
+resolve without downloading or loading weights, importing optional heavy
+libraries, or opening paths or URLs:
+
+```python
+schema = lazy.infer_schema(X_train, columns={"cutout": "image"})
+schema.warnings
+```
+
+On {class}`~lazy.Tabularizer`, `columns` defaults to `None` and `remainder`
+defaults to `"infer"`, using scikit-learn's `remainder=` vocabulary with no
+special case for `columns=None`:
+
+```python
+Tabularizer()                                                      # infer every column
+Tabularizer(columns={"cutout": "image"})                           # infer the rest
+Tabularizer(columns={"cutout": "image"}, remainder="passthrough")  # keep undeclared columns as table
+```
+
+With `remainder="infer"` (the default), declared entries are honored and
+undeclared columns are inferred (inferred scalar columns pass through as
+`remainder_ = "passthrough"`). With `remainder="passthrough"` or
+`remainder="drop"`, undeclared columns stay tabular or are dropped with no item
+inference and no inference warnings (so `columns=None, remainder="passthrough"`
+keeps every column as a table column, and `columns=None, remainder="drop"`
+raises `ValueError`). Explicit scalar role declarations (`"numeric"`,
+`"boolean"`, `"categorical"`, `"ordered_categorical"`) require matching pandas
+dtypes without silently coercing types (`"categorical"` rejects numeric,
+boolean, and ordered categorical dtypes as well as array, PIL image, and
+`os.PathLike` cells). When `remainder="drop"`, undeclared columns are marked dropped without
+inference, explicitly declared columns (including scalar roles) are kept, and
+`columns=None` raises `ValueError`.
+
+Undeclared `object` and string columns under `remainder="infer"` follow
+conservative rules (sampling up to 256 evenly spaced non-missing items on large
+columns for type and shape checks):
+
+- `os.PathLike` objects and strings that look like file paths or URLs are never
+  opened; both stay `"categorical"` and emit a warning suggesting an explicit
+  `columns=` entry.
+- All-numeric strings stay `"categorical"` in the schema with a warning
+  (convert to a numeric dtype explicitly if numeric values are intended).
+  High-cardinality short strings stay `"categorical"` with a warning.
+- Distinct prose strings (unique ratio above `0.5`, or a single row) infer
+  `"text"` (`text_pretrained`) with a warning; repeated multi-word labels stay
+  `"categorical"`.
+- Duck-typed PIL images and unambiguous 3-D `(H, W, C)` numeric arrays
+  (`H >= 5`, `W >= 5`, `C in (1, 3, 4)`) infer `"image"` (`image_pretrained`)
+  with a warning.
+- Ambiguous axes (2-D arrays, channels-first `(C, H, W)`, tiny 3-D arrays,
+  multi-band 3-D arrays with `C not in (1, 3, 4)`, all 1-D numeric arrays
+  whether fixed-length or variable-length, ragged arrays, 0-D or 4-D+ arrays,
+  mixed item types, and mixed array ranks) raise `ValueError` naming the
+  explicit `columns=` entry to supply.
+
+When transforming a named {class}`pandas.DataFrame` whose columns match
+`feature_names_in_` as a set (with no duplicates) in a different order,
+`Tabularizer.transform` reorders the query columns to match the fit order;
+missing, extra, renamed, or duplicate columns still raise `ValueError`.
 
 After fitting, `tab.schema_` returns a read-only {class}`~lazy.Schema`
 containing one {class}`~lazy.ColumnSchema` per input column in input order
 (indexable by column name or integer position, iterating in input order, and
-supporting `in`, `len`, and hashing). Each {class}`~lazy.ColumnSchema`
+supporting `in`, `len`, and hashing), plus a `warnings` tuple holding any
+inference notices recorded at fit time. Each {class}`~lazy.ColumnSchema`
 records five attributes:
 
-- `role`: the item encoder's `modality` string for declared item columns, or
-  the scalar tabular role resolved from the column's dtype (`"numeric"`,
-  `"boolean"`, `"categorical"`, or `"ordered_categorical"`). Both `datetime64`
-  and `object` columns resolve to `"categorical"`, matching the categorical
-  encoder path; tabular and dropped columns restored from older pickles
-  without stored dtypes carry `role=None`.
+- `role`: the item encoder's `modality` string for item columns, the declared
+  scalar override, or the scalar tabular role resolved from the column's dtype
+  (`"numeric"`, `"boolean"`, `"categorical"`, or `"ordered_categorical"`). Both
+  `datetime64` and `object` columns resolve to `"categorical"`, matching the
+  categorical encoder path; tabular and dropped columns restored from older
+  pickles without stored dtypes carry `role=None`.
 - `declared`: `True` for columns listed in `columns=`, and `False` for
-  inferred table columns (including columns dropped by `remainder="drop"`).
+  inferred columns (including columns dropped by `remainder="drop"`).
 - `dropped`: `True` when `remainder="drop"` discards the column, and `False`
   otherwise (even when a selector such as `"corr"` drops a column during
   reduction). Dropped columns keep their dtype `role`.
