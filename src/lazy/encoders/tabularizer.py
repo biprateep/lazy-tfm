@@ -278,17 +278,20 @@ class _Plan:
     weights: dict[int, float]
 
 
-# Suppresses Tabularizer's "inferred item columns:" LazyWarning when an outer
-# LazyModel already emitted its own text-routing LazyWarning.
-_SUPPRESS_INFERRED_WARNING: contextvars.ContextVar[bool] = (
-    contextvars.ContextVar("_SUPPRESS_INFERRED_WARNING", default=False)
-)
+# Suppresses the "inferred item columns:" clause for specified columns when an
+# outer caller already emitted its own routing LazyWarning for them.
+_SUPPRESS_INFERRED_WARNING: contextvars.ContextVar[
+    frozenset[tuple[bool, Hashable]]
+] = contextvars.ContextVar("_SUPPRESS_INFERRED_WARNING", default=frozenset())
 
 
 @contextlib.contextmanager
-def _suppress_inferred_warning() -> Iterator[None]:
-    """Suppresses ``Tabularizer``'s generic inferred-item warning only."""
-    token = _SUPPRESS_INFERRED_WARNING.set(True)
+def _suppress_inferred_warning(columns: Iterable[Hashable]) -> Iterator[None]:
+    """Suppresses the inferred-item clause for ``columns`` only."""
+    merged = _SUPPRESS_INFERRED_WARNING.get() | frozenset(
+        _schema.column_key(col) for col in columns
+    )
+    token = _SUPPRESS_INFERRED_WARNING.set(merged)
     try:
         yield
     finally:
@@ -1143,19 +1146,21 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 zip(frame.columns, frame.dtypes, strict=True)
             )
             self._table_positions = table_positions
-            cat_dtypes: dict[Hashable, pd.CategoricalDtype] = {}
+            cat_dtypes: dict[tuple[bool, Hashable], pd.CategoricalDtype] = {}
             if (
-                isinstance(self._remainder_step(), str)
-                and self._remainder_step() == "passthrough"
-                and declared_roles
+                declared_roles
+                and isinstance(step := self._remainder_step(), str)
+                and step == "passthrough"
             ):
-                for col in rest.columns:
-                    if declared_roles.get(
-                        _schema.column_key(col)
-                    ) == "categorical" and not isinstance(
-                        rest[col].dtype, pd.CategoricalDtype
-                    ):
-                        cat_dtypes[col] = pd.Categorical(rest[col]).dtype
+                for col_idx, col in enumerate(rest.columns):
+                    key = _schema.column_key(col)
+                    if declared_roles.get(key) == "categorical":
+                        series = rest.iloc[:, col_idx]
+                        cat_dtypes[key] = (
+                            series.dtype
+                            if isinstance(series.dtype, pd.CategoricalDtype)
+                            else pd.Categorical(series).dtype
+                        )
             self._categorical_dtypes = cat_dtypes
             self._rest_columns = (
                 ()
@@ -1611,16 +1616,19 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             isinstance(self.remainder, str) and self.remainder == "infer"
         )
         if infer_rest:
+            suppressed = _SUPPRESS_INFERRED_WARNING.get()
             inferred_items: list[str] = []
             for entry in preview:
                 if not entry.declared and entry.encoder is not None:
                     resolved[entry.name] = entry.encoder
-                    inferred_items.append(
-                        f"{entry.name!r} -> {entry.role!r} ({entry.encoder})"
-                    )
+                    if _schema.column_key(entry.name) not in suppressed:
+                        inferred_items.append(
+                            f"{entry.name!r} -> {entry.role!r}"
+                            f" ({entry.encoder})"
+                        )
             path_notices = [msg for kind, msg in notices if kind == "path"]
             parts = []
-            if inferred_items and not _SUPPRESS_INFERRED_WARNING.get():
+            if inferred_items:
                 parts.append(
                     "inferred item columns: " + ", ".join(inferred_items)
                 )
@@ -3730,11 +3738,22 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             if not cat_dtypes:
                 return rest
             out = rest.copy()
-            for col, dtype in cat_dtypes.items():
-                if col in out.columns:
-                    series = out[col]
+            for col_idx, col in enumerate(out.columns):
+                dtype = cat_dtypes.get(_schema.column_key(col))
+                if dtype is None:
+                    # Compatibility for pickles keyed by raw label.
+                    dtype = cat_dtypes.get(col)
+                if dtype is not None:
+                    series = out.iloc[:, col_idx]
                     known = series.isin(dtype.categories)
-                    out[col] = pd.Categorical(series.where(known), dtype=dtype)
+                    # Cast to object so pandas Categorical queries with extra
+                    # categories do not trigger Pandas4Warning.
+                    out.isetitem(
+                        col_idx,
+                        pd.Categorical(
+                            series.where(known).astype(object), dtype=dtype
+                        ),
+                    )
             return out
         made = step.transform(rest)
         if isinstance(made, pd.DataFrame):

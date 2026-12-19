@@ -196,7 +196,7 @@ def _rest(
     Returns:
         The rest, as :func:`cut` gives it.
     """
-    pipe = _paths._pipeline(model)  # noqa: SLF001 - unwrap explicit or auto-built pipeline.
+    pipe = _paths.pipeline_of(model)
     if pipe is None:
         return model
     steps, end = _paths._flattened(pipe)  # noqa: SLF001 - one reading of a pipeline's steps.

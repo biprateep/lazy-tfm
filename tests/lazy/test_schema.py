@@ -870,7 +870,7 @@ def test_tabularizer_columns_with_remainder_infer_and_scalar_override(
     # Reading helpers preserve resolved item columns and normalize remainder.
     assert set(_reading.new_encoders(tab)) == {"notes", "cutout"}
     subset_reader = _reading.reading(tab, {"notes": ("notes__0", "notes__1")})
-    assert set(subset_reader.columns) == {"notes", "cutout"}
+    assert set(subset_reader.columns) == {"notes", "cutout", "prose_as_cat"}
     assert subset_reader.remainder == "passthrough"
 
     # Removed overrides= keyword is rejected.

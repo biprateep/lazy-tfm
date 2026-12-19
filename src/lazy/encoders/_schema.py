@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 from sklearn import base as sklearn_base
 
+from lazy import _inputs
 from lazy.encoders import _base
 from lazy.encoders import registry
 
@@ -786,13 +787,7 @@ def _infer_with_kinds(
             )
             continue
         dtype = series.dtype
-        if (
-            pd.api.types.is_bool_dtype(dtype)
-            or pd.api.types.is_numeric_dtype(dtype)
-            or isinstance(dtype, pd.CategoricalDtype)
-            or pd.api.types.is_datetime64_any_dtype(dtype)
-            or pd.api.types.is_timedelta64_dtype(dtype)
-        ):
+        if _inputs.is_scalar_dtype(dtype):
             records.append(
                 ColumnSchema(
                     name=name,

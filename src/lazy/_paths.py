@@ -50,7 +50,15 @@ from lazy.encoders import _reading
 from lazy.models import _differentiable as differentiable
 from lazy.models import ensemble
 
-__all__ = ["INPUT", "Path", "build", "check_stage", "stages", "tensor"]
+__all__ = [
+    "INPUT",
+    "Path",
+    "build",
+    "check_stage",
+    "pipeline_of",
+    "stages",
+    "tensor",
+]
 
 INPUT = "input"
 """The name of the stage that is the raw input of every model."""
@@ -100,7 +108,7 @@ class Path:
     context: Any = None
 
 
-def _pipeline(model: Any) -> pipeline.LazyPipeline | None:
+def pipeline_of(model: Any) -> pipeline.LazyPipeline | None:
     """Returns ``model`` if a pipeline, or a ``LazyModel``'s auto-built one."""
     if isinstance(model, pipeline.LazyPipeline):
         return model
@@ -155,7 +163,7 @@ def build(  # noqa: GS030 - scikit-learn's X, y.
         return _pooled(
             model, X, X_context, y_context, label, at, items, context_rows
         )
-    if (pipe := _pipeline(model)) is not None:
+    if (pipe := pipeline_of(model)) is not None:
         return _piped(
             pipe, X, X_context, y_context, label, at, items, context_rows
         )
@@ -204,7 +212,7 @@ def stages(model: Any) -> tuple[str, ...]:
             if stage == INPUT or _unlike(model, stage) is None
         )
     named = [INPUT]
-    if (pipe := _pipeline(model)) is not None:
+    if (pipe := pipeline_of(model)) is not None:
         for name, step in _flattened(pipe)[0]:
             named.extend(_embeddings(name, step))
             named.append(name)
@@ -516,18 +524,16 @@ def _flattened(
         A tuple (steps, model): the named steps in order, and the last
         estimator.
     """
-    if (resolved := _pipeline(pipe)) is not None:
+    if (resolved := pipeline_of(pipe)) is not None:
         pipe = resolved
     steps = list(pipe.steps[:-1])
     name, model = pipe.steps[-1]
-    while (inner_pipe := _pipeline(model)) is not None:
+    while (inner_pipe := pipeline_of(model)) is not None:
         steps.extend(
             (f"{name}__{inner}", step) for inner, step in inner_pipe.steps[:-1]
         )
-        name, model = (
-            f"{name}__{inner_pipe.steps[-1][0]}",
-            inner_pipe.steps[-1][1],
-        )
+        last_name, model = inner_pipe.steps[-1]
+        name = f"{name}__{last_name}"
     kept = [
         (name, step)
         for name, step in steps
