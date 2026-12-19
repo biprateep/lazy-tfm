@@ -1449,50 +1449,39 @@ def test_limix_forward_refuses_categorical_columns(monkeypatch):
 @pytest.mark.checkpoint
 def test_numeric_densities_match_explicit_no_categorical(data):
     X, y, X_test = data
-    default = _model(n_estimators=2).fit(X, y)
-    none_cat = _model(n_estimators=2, categorical_features=None).fit(X, y)
-    np.testing.assert_array_equal(
-        default.predict_proba(X_test), none_cat.predict_proba(X_test)
-    )
-    y_cls = _classification_data(X)
-    cls_default = _model(n_estimators=2, task="classification").fit(X, y_cls)
-    cls_none = _model(
-        n_estimators=2, task="classification", categorical_features=None
-    ).fit(X, y_cls)
-    np.testing.assert_array_equal(
-        cls_default.predict_proba(X_test), cls_none.predict_proba(X_test)
-    )
+    for task, target in (
+        ("auto", y),
+        ("classification", _classification_data(X)),
+    ):
+        default = _model(task=task).fit(X, target)
+        none_cat = _model(task=task, categorical_features=None).fit(X, target)
+        np.testing.assert_array_equal(
+            default.predict_proba(X_test), none_cat.predict_proba(X_test)
+        )
 
 
 @pytest.mark.checkpoint
 @pytest.mark.parametrize("task", ["regression", "classification"])
 def test_real_limix_encodes_categorical_columns_differently_from_codes(task):
-    pytest.importorskip("pandas")
     frame, y = _mixed_table(n_rows=120, task=task, seed=4)
-    train_X, query_X = frame.iloc[:100].copy(), frame.iloc[100:].copy()
+    train_X, query_X = frame.iloc[:100], frame.iloc[100:]
     # Add an unseen category in the query frame to check handling.
     query_X = query_X.assign(
         color=query_X["color"].cat.add_categories(["purple"])
     )
     query_X.iloc[0, query_X.columns.get_loc("color")] = "purple"
-    codes_train = train_X.assign(
-        color=train_X["color"]
-        .cat.codes.astype(float)
-        .where(train_X["color"].notna()),
-        flag=train_X["flag"]
-        .cat.codes.astype(float)
-        .where(train_X["flag"].notna()),
-    )
-    codes_query = query_X.assign(
-        color=query_X["color"]
-        .cat.codes.astype(float)
-        .where(query_X["color"].notna()),
-        flag=query_X["flag"]
-        .cat.codes.astype(float)
-        .where(query_X["flag"].notna()),
-    )
-    native = _model(n_estimators=2, task=task).fit(train_X, y[:100])
-    codes = _model(n_estimators=2, task=task, categorical_features=None).fit(
+
+    def _as_codes(df):
+        return df.assign(
+            **{
+                col: df[col].cat.codes.astype(float).where(df[col].notna())
+                for col in ("color", "flag")
+            }
+        )
+
+    codes_train, codes_query = _as_codes(train_X), _as_codes(query_X)
+    native = _model(task=task).fit(train_X, y[:100])
+    codes = _model(task=task, categorical_features=None).fit(
         codes_train, y[:100]
     )
     p_native = native.predict_proba(query_X)

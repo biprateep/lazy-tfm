@@ -73,6 +73,7 @@ class Pipeline:
             else np.asarray(categorical, dtype=bool).copy()
         )
         self.n_features_out_ = context.shape[1]
+        # Draw from (rebalance_seed, shuffle_seed) only.
         rng = np.random.default_rng([self.seeds[0], self.seeds[-1]])
         self.order_ = rng.permutation(context.shape[1])
         return self

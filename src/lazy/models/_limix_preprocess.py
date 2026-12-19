@@ -13,7 +13,7 @@ value of a batch overflows a power member's transform, upstream clips every
 value of that batch to the context's range and transforms it again. The
 distribution and shuffle steps are upstream's own classes, seeded exactly as
 upstream seeds them; the column filter is upstream's rule with missing
-values ignored; categorical columns marked by ``categorical_features`` are
+values ignored; columns marked by ``categorical`` are
 encoded with upstream's ``CategoricalFeatureEncoder`` using each pipeline's
 pinned settings and fitted on the context alone.
 :meth:`MemberPipeline.forward` gives a member's views on torch's graph, for
@@ -70,7 +70,8 @@ class Recipe:
     prediction under ``transforms="auto"``, copied from LimiX at
     :data:`lazy.models._limix_source.LIMIX_COMMIT`: the ensemble from
     ``ldm_limix/config/reg_default_noretrieval_v2_lagacy.json`` and the rest
-    from ``ldm_limix/inference/v2_0/predictor.py``. A different upstream
+    from ``ldm_limix/inference/v2_0/predictor.py`` and
+    ``CategoricalFeatureEncoder`` in ``preprocess.py``. A different upstream
     release changes nothing here.
 
     Attributes:
@@ -150,14 +151,6 @@ RECIPE = Recipe(
 )
 """The pinned recipe; see :class:`Recipe`. Upstream's default before 8f03878."""
 
-CATEGORICAL_ENCODERS: dict[str, Mapping[str, Any]] = {
-    "none": {"encoding_strategy": "onehot"},
-    "none+original": {"encoding_strategy": "onehot"},
-    "quantile_uniform": {"encoding_strategy": "onehot"},
-    **RECIPE.categorical_encoders,
-}
-"""Upstream ``CategoricalFeatureEncoder`` settings per pipeline token."""
-
 PIPELINES: dict[str, Mapping[str, Any]] = {
     "none": {"worker_tags": [None], "original_flag": False, "svd_tag": None},
     # Identical columns twice: their order does not matter.
@@ -189,6 +182,12 @@ NATIVE_TRANSFORMS: dict[str, str] = {
     name: name for name in PIPELINES if name not in RECIPE.pipelines
 }
 """Vocabulary transform name to token, for the transforms LimiX has."""
+
+CATEGORICAL_ENCODERS: dict[str, Mapping[str, Any]] = {
+    **{name: {"encoding_strategy": "onehot"} for name in NATIVE_TRANSFORMS},
+    **RECIPE.categorical_encoders,
+}
+"""Upstream ``CategoricalFeatureEncoder`` settings per pipeline token."""
 
 
 def auto_tokens(n_members: int) -> tuple[str, ...]:
@@ -290,8 +289,9 @@ class MemberPipeline:
             context: Context features, shape (n_rows, n_features); NaN marks
                 a missing value.
             categorical: Optional boolean mask of shape (n_features,) marking
-                categorical columns in ``context``. When omitted or all false,
-                no categorical encoder runs.
+                categorical columns in ``context``. When omitted, all false,
+                or all dropped as constant/missing, no categorical encoder
+                runs.
 
         Returns:
             This pipeline, fitted.
@@ -319,63 +319,54 @@ class MemberPipeline:
                 "every feature is constant or missing on the context"
             )
         if categorical is None:
-            kept_cat: list[int] = []
+            kept_categorical: list[int] = []
         else:
-            cat_mask = np.asarray(categorical, dtype=bool)
-            if cat_mask.shape != (context.shape[1],):
+            categorical_mask = np.asarray(categorical, dtype=bool)
+            if categorical_mask.shape != (context.shape[1],):
                 raise ValueError(
-                    f"categorical mask shape {cat_mask.shape} does not match "
-                    f"feature count {context.shape[1]}"
+                    f"categorical mask shape {categorical_mask.shape} does "
+                    f"not match feature count {context.shape[1]}"
                 )
-            kept_cat = np.flatnonzero(cat_mask[self.keep_]).tolist()
+            kept_categorical = np.flatnonzero(
+                categorical_mask[self.keep_]
+            ).tolist()
         kept = context[:, self.keep_]
-        rebalance_seed, categorical_seed, shuffle_seed = self.seeds
+        if len(self.seeds) == 2:
+            # Support legacy pickled MemberPipelines with (rebalance, shuffle).
+            if kept_categorical:
+                raise ValueError(
+                    "legacy 2-tuple MemberPipeline seeds cannot fit "
+                    "categorical columns"
+                )
+            rebalance_seed, shuffle_seed = self.seeds
+            categorical_seed = 0
+        else:
+            rebalance_seed, categorical_seed, shuffle_seed = self.seeds
         self._rebalance = preprocess.RebalanceFeatureDistribution(
             **PIPELINES[self.token], enable_parallel=False
         )
-        self._rebalance.fit(kept, kept_cat, rebalance_seed)
-        rebalanced, dis_ix = self._rebalance.transform(kept)
-        if dis_ix:
+        self._rebalance.fit(kept, kept_categorical, rebalance_seed)
+        rebalanced, rebalanced_categorical = self._rebalance.transform(kept)
+        if rebalanced_categorical:
             self._categorical: Any = preprocess.CategoricalFeatureEncoder(
                 **CATEGORICAL_ENCODERS[self.token],
                 onehot_size_fallback=RECIPE.onehot_size_fallback,
             )
-            # y=None fits strictly on context rows; upstream implements only
-            # fit_transform (no separate fit/transform methods).
-            encoded, cat_out = self._categorical.fit_transform(
-                rebalanced, dis_ix, categorical_seed
+            # Omitting y fits strictly on context rows; upstream has no
+            # separate fit/transform methods.
+            encoded, encoded_categorical = self._categorical.fit_transform(
+                rebalanced, rebalanced_categorical, categorical_seed
             )
         else:
             self._categorical = None
-            encoded, cat_out = rebalanced, []
+            encoded, encoded_categorical = rebalanced, []
         self._shuffler = preprocess.FeatureShuffler(
             mode="shuffle" if self.shuffle else None
         )
-        self._shuffler.fit(encoded, cat_out, shuffle_seed)
+        self._shuffler.fit(encoded, encoded_categorical, shuffle_seed)
         self.n_features_out_ = int(encoded.shape[1])
         self._input_dtype = np.asarray(context).dtype
         return self
-
-    def _encode_categorical(
-        self, features: _typing.FloatArray
-    ) -> _typing.FloatArray:
-        """Applies the fitted upstream ``CategoricalFeatureEncoder`` if any."""
-        encoder = getattr(self, "_categorical", None)
-        if encoder is None or encoder.transformer is None:
-            return features
-        encoded = np.asarray(encoder.transformer.transform(features))
-        if encoded.ndim == 1:
-            encoded = encoded.reshape(-1, 1)
-        mappings = getattr(encoder, "category_mappings", None)
-        if mappings:
-            encoded = np.array(encoded, copy=True)
-            for col_ix, perm in mappings.items():
-                col_data = encoded[:, col_ix]
-                valid = ~np.isnan(col_data)
-                col_data[valid] = perm[col_data[valid].astype(int)].astype(
-                    col_data.dtype
-                )
-        return encoded
 
     def forward(self, context: Any, query: Any) -> tuple[Any, Any]:
         """The member's view of both tables, on torch's graph.
@@ -401,6 +392,7 @@ class MemberPipeline:
         Raises:
             ValueError: If the pipeline was fitted with categorical columns.
         """
+        # getattr handles pipelines pickled without _categorical.
         if getattr(self, "_categorical", None) is not None:
             raise ValueError(
                 "MemberPipeline.forward does not support categorical columns"
@@ -439,6 +431,33 @@ class MemberPipeline:
         encoded = self._encode_categorical(rebalanced)
         shuffled, _ = self._shuffler.transform(encoded)
         return np.asarray(shuffled, dtype=np.float64)
+
+    def _encode_categorical(
+        self, features: _typing.FloatArray
+    ) -> _typing.FloatArray:
+        """Applies the fitted upstream ``CategoricalFeatureEncoder`` if any.
+
+        Mirrors upstream's ``fit_transform`` output at
+        :data:`lazy.models._limix_source.LIMIX_COMMIT` using its fitted
+        ``transformer`` and ``category_mappings`` attributes, since upstream
+        provides no standalone ``transform`` method.
+        """
+        # getattr handles pipelines pickled without _categorical.
+        encoder = getattr(self, "_categorical", None)
+        if encoder is None or encoder.transformer is None:
+            return features
+        encoded = np.asarray(encoder.transformer.transform(features))
+        mappings = getattr(encoder, "category_mappings", None)
+        if mappings:
+            # Apply upstream's category permutations; transformer.transform
+            # omits them.
+            if not encoded.flags.writeable:
+                encoded = encoded.copy()
+            for col_index, permutation in mappings.items():
+                column = encoded[:, col_index]
+                valid = ~np.isnan(column)
+                column[valid] = permutation[column[valid].astype(int)]
+        return encoded
 
 
 def _rebalanced(

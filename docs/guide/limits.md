@@ -120,9 +120,8 @@ None of the models guesses that a numeric column with few distinct values is a
 category, as some of them do upstream. TabPFN, Kumo Tabular, Causilo and
 LimiX-2 encode a categorical column as they were trained to. TabICL and TabFM
 read its codes, 0 to k - 1 in the order of its categories, as an ordered
-quantity. TabPFN
-up to v3 reads a categorical column of more than 30 categories as numbers, as
-its checkpoints are configured to.
+quantity. TabPFN up to v3 reads a categorical column of more than 30 categories
+as numbers, as its checkpoints are configured to.
 
 ## Biased training sets
 
