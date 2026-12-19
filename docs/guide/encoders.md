@@ -303,7 +303,9 @@ scale per column with `"context"`. When fluxes span orders of magnitude, use `"i
 When shared brightness or colour across images carries signal, use `"context"`.
 
 ```python
-encoder = lazy.image.Pretrained(stretch="context", stretch_percentiles=(1, 99.9))
+encoder = lazy.image.Pretrained(
+    stretch="context", stretch_percentiles=(1, 99.9)
+)
 encoder.fit(images).clipped_  # the fraction of each band's flux saturated
 ```
 
@@ -1070,10 +1072,10 @@ whose default is `True`:
 ```python
 lazy.Tabularizer(
     {
-        "poster": "image",    # Tabularizer's statistics=True: image_statistics
-        "spec": "spectrum",   # Tabularizer's statistics=True: spectrum_statistics
+        "poster": "image",  # Tabularizer's statistics=True: image_statistics
+        "spec": "spectrum",  # Tabularizer's statistics=True: spectrum_statistics
         "cover": lazy.Source("image", statistics=False),  # opt out
-        "curve": lazy.Source("time", statistics=True),    # opt in
+        "curve": lazy.Source("time", statistics=True),  # opt in
     },
     n_columns=120,
 )
@@ -1282,9 +1284,11 @@ defaults to `"infer"`, using scikit-learn's `remainder=` vocabulary with no
 special case for `columns=None`:
 
 ```python
-Tabularizer()                                                      # infer every column
-Tabularizer(columns={"cutout": "image"})                           # infer the rest
-Tabularizer(columns={"cutout": "image"}, remainder="passthrough")  # keep undeclared columns as table
+Tabularizer()  # infer every column
+Tabularizer(columns={"cutout": "image"})  # infer the rest
+Tabularizer(
+    columns={"cutout": "image"}, remainder="passthrough"
+)  # keep undeclared columns as table
 ```
 
 With `remainder="infer"` (the default), declared entries are honored and
@@ -1384,10 +1388,14 @@ and sets only the unobserved channel's columns to `NaN`, keeping the observed
 channels. When `n_channels == 1`, column names are unchanged (`mean`,
 `octave0`, ...). When `n_channels > 1`, each encoder outputs every channel's
 columns in order under `channel{j}_<name>` (for example `channel0_mean`), and
-`forward()` accepts `(n, length, n_channels)` tensors. For {class}`lazy.time.Pretrained`, `"chronos-2"` and `"timesfm-3.0"` read all
+`forward()` accepts `(n, length, n_channels)` tensors. For
+{class}`lazy.time.Pretrained`, `"chronos-2"` and `"timesfm-3.0"` read all
 observed channels of an item jointly and keep cross-channel gradients in
 `forward()`, while still emitting one embedding per channel in channel order;
-the other pretrained time models encode each channel independently.
+if a longer peer channel leaves another channel completely unobserved inside
+the trailing context window, that channel's pooled state is zero and its
+`mean` and `scale` fall back to its full observed span. The other pretrained
+time models encode each channel independently.
 Inside {class}`~lazy.encoders.Tabularizer`, {class}`lazy.augment.Crop` and
 {class}`lazy.augment.Mask` detect the `"time"` modality and augment only axis 0
 across all channels together (for standalone 2-D arrays or

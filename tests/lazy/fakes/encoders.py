@@ -349,12 +349,43 @@ class ChronosModel:
 
 
 class Chronos2Model(ChronosModel):
-    """The ``encode`` of a Chronos-2 pipeline's model, with ``group_ids``."""
+    """Chronos-2 ``encode``, mixing grouped rows by ``0.25`` of their mean."""
 
     def encode(self, context, group_ids=None):
         import torch  # noqa: PLC0415
 
-        states, _ = super().encode(context)
+        assert context.dtype == torch.float32
+        patch = self.pipeline.patch
+        finite_rows = context.isfinite()
+        row_has_obs = finite_rows.any(dim=1)
+        series = [
+            row[int(obs.int().argmax()) :] if has else row.new_zeros(1)
+            for row, obs, has in zip(
+                context, finite_rows, row_has_obs, strict=True
+            )
+        ]
+        # Match Chronos.embed's left-padded grid so PAD never leaks to peers.
+        tokens = [-(-len(values) // patch) for values in series]
+        max_tokens = max(tokens)
+        valid_mask = torch.zeros(
+            (len(context), max_tokens + 1),
+            dtype=torch.bool,
+            device=context.device,
+        )
+        for idx, (values, has, n_tok) in enumerate(
+            zip(series, row_has_obs, tokens, strict=True)
+        ):
+            if not has:
+                continue
+            pad = values.new_full((n_tok * patch - len(values),), float("nan"))
+            grid = torch.cat([pad, values]).reshape(-1, patch)
+            obs_tok = grid.isfinite().any(dim=1)
+            valid_mask[idx, max_tokens - n_tok : max_tokens] = obs_tok
+            valid_mask[idx, max_tokens] = True
+        states, _ = Chronos.embed(self.pipeline, series)
+        states = torch.where(
+            valid_mask[..., None], states, states.new_full((), PAD)
+        )
         if group_ids is not None:
             assert group_ids.shape == (len(context),)
             assert group_ids.dtype == torch.long
@@ -362,8 +393,18 @@ class Chronos2Model(ChronosModel):
             for idx, gid in enumerate(group_ids):
                 members = group_ids == gid
                 if int(members.sum()) > 1:
+                    peer_valid = valid_mask[members]
+                    peer_states = torch.where(
+                        peer_valid[..., None], states[members], 0.0
+                    )
+                    counts = peer_valid.sum(dim=0).clamp(min=1)[..., None]
+                    group_mean = peer_states.sum(dim=0) / counts
                     mixed.append(
-                        states[idx] + 0.25 * states[members].mean(dim=0)
+                        torch.where(
+                            valid_mask[idx, :, None],
+                            states[idx] + 0.25 * group_mean,
+                            states[idx],
+                        )
                     )
                 else:
                     mixed.append(states[idx])
@@ -423,8 +464,11 @@ class TimesFM3(Network):
     """TimesFM 3's ``decode``: patches of ``patch`` values from the first.
 
     A patch's state is the mean of its values that are not masked times a
-    ramp to 1, and a masked patch's is 1e6. TimesFM 3's states depend on
-    the patch a series starts at, so a series must start at the first.
+    ramp to 1 (plus ``0.25`` of the observed variate mean when
+    ``variates > 1``), and a masked patch's is 1e6. ``last_target_mask``
+    records the last ``target_mask`` passed, and ``decode`` runs under
+    ``torch.no_grad()`` like upstream. TimesFM 3's states depend on the
+    patch a series starts at, so a series must start at the first.
     """
 
     def __init__(self, width, patch):
@@ -477,8 +521,8 @@ class TimesFM3(Network):
         means = (values * real).sum(dim=3) / real.sum(dim=3).clamp(min=1)
         ramp = torch.linspace(0, 1, self.width, dtype=torch.float64)
         states = means[..., None] * ramp
-        finite_states = torch.where(has_obs[..., None], states, 0.0)
         if variates > 1:
+            finite_states = torch.where(has_obs[..., None], states, 0.0)
             counts = has_obs.sum(dim=1, keepdim=True).clamp(min=1)[..., None]
             group_mean = finite_states.sum(dim=1, keepdim=True) / counts
             states = torch.where(
