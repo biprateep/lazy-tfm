@@ -50,7 +50,7 @@ regression configuration shipped with LimiX, next to LAZY's.
 | Feature shuffling | a shuffle, a rotation or none, by member | a shuffle (`feature_shuffle=True`) |
 | Softmax temperature | 0.9, then the members' probabilities averaged | the same (`softmax_temperature="auto"`) |
 | Outlier clipping | none | none (`outlier_threshold="auto"`) |
-| Categorical columns | detected (fewer than 4 distinct values in at least 100 rows) and encoded | off: every column is numeric |
+| Categorical columns | detected (fewer than 4 distinct values in at least 100 rows) and encoded | declared only (`categorical_features`), encoded on the context only |
 | Preprocessing fitted on | the context only | the context only |
 | Key/value cache | none | on, ported from LimiX (`kv_cache=True`) |
 | Precision | float16 autocast on a GPU, float32 on a CPU | float16 autocast on a CUDA GPU, float32 on a CPU or an Apple GPU (`mixed_precision=True`) |
@@ -73,7 +73,8 @@ rescaled by the fraction that are valid. LAZY keeps all of these.
 ## Where LAZY differs
 
 LAZY keeps the distribution that LimiX-2 predicts, while LimiX's own `predict`
-reduces it to its mean. We treat every column as numeric, and we run
+reduces it to its mean. We encode only columns marked by
+`categorical_features` (no heuristic detection), and we run
 LimiX-2's first eight-member recipe, not the 32-member recipe that LimiX has
 shipped as its default since November 2026. The member recipe, the
 transforms, the column permutations and their seeds are LimiX's. However,

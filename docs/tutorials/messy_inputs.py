@@ -100,7 +100,7 @@ X_train[categorical[:6]].head()
 # categories that the context holds, and a missing value, or a category that
 # the context does not hold, becomes `NaN`, a missing value. TabPFN, the
 # default model, is told which columns are categorical and encodes them
-# itself, as do Kumo Tabular and Causilo, while TabICL, TabFM and LimiX-2 read
+# itself, as do Kumo Tabular, Causilo and LimiX-2, while TabICL and TabFM read
 # the codes as numbers, in the order of the categories (see
 # [Limits](https://lazy-tfm.readthedocs.io/en/latest/guide/limits.html#categorical-columns)).
 # A column of pandas' ordered `category` type is not marked by default, and
