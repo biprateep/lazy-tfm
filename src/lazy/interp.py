@@ -3044,7 +3044,11 @@ def _crops_of(
             if id(tab) in seen:
                 continue
             seen.add(id(tab))
-            named = [name for name in tab.columns if str(name) in shapes]
+            named = [
+                name
+                for name in tab._item_columns()  # noqa: SLF001 - resolved item columns.
+                if str(name) in shapes
+            ]
             for name, (augmentations, encoder) in _reading.new_steps(
                 tab, named
             ).items():

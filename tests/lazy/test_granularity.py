@@ -599,7 +599,7 @@ def test_structures_differ_where_a_parameter_differs():
     found = _granularity.difference(
         structure(), structure(remainder=lazy.text.Hashing())
     )
-    assert found == "remainder is 'passthrough' and" + found.split("and")[-1]
+    assert found == "remainder is 'infer' and" + found.split("and")[-1]
 
 
 class TestGradients:

@@ -298,7 +298,12 @@ _FITTED = (
     "embedding_names_",
     "table_block_",
     "_input_dtypes",
+    "_declared_columns",
+    "_declared_roles",
+    "_resolved_columns",
+    "_schema_warnings",
     "_positions",
+    "_table_positions",
     "_rest_columns",
     "_rest_names",
     "_map",
@@ -449,10 +454,19 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
     Attributes:
         columns: Column name (or position, for an array) -> what encodes
-            it: a modality, an encoder name or an encoder, or a list of
-            augmentations that ends with one of those; or a
-            :class:`Source`, which holds that as its ``encoder`` beside the
-            column's method, budget, weight and block of statistics.
+            it: a scalar role (``"numeric"``, ``"boolean"``,
+            ``"categorical"``, ``"ordered_categorical"``), a modality, an
+            encoder name or an encoder, or a list of augmentations that ends
+            with one of those; or a :class:`Source`, which holds that as its
+            ``encoder`` beside the column's method, budget, weight and block
+            of statistics. Undeclared columns follow ``remainder``
+            (``"infer"``, the default, infers their roles via
+            :func:`~lazy.infer_schema`; ``"passthrough"`` keeps them as tabular
+            columns with no item inference; ``"drop"`` drops undeclared
+            columns while keeping explicitly declared columns, including scalar
+            roles). ``None``
+            (the default) declares no columns explicitly, so ``remainder``
+            governs every column.
         n_columns: The most output columns, a positive integer, of the
             sources that share it and those with a budget of their own; the
             sources with ``columns=None``, such as the table with
@@ -534,11 +548,15 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             the columns' mean variance, so it cuts real directions when a
             few dominate, as :doc:`/guide/encoders` shows.
         remainder: What becomes of the columns not in ``columns`` before
-            they form the table: ``"passthrough"`` keeps them, ``"drop"``
-            drops them, and a transformer transforms them, as in
+            they form the table: ``"infer"`` (the default) infers their roles
+            via :func:`~lazy.infer_schema` (keeping inferred scalar columns as
+            passthrough), ``"passthrough"`` keeps them unchanged with no item
+            inference, ``"drop"`` drops them (raising ``ValueError`` when
+            ``columns=None``), and a transformer transforms them, as in
             :class:`~sklearn.compose.ColumnTransformer`; a transformer
             such as ``OneHotEncoder`` encodes columns that are not
-            numeric.
+            numeric. ``columns=None`` declares no columns explicitly, so
+            ``remainder="passthrough"`` keeps every column as a table column.
         categorical_encoder: The encoder of each column of the table that
             is not numeric, which the reduction reads in its place; a copy
             is fitted per column. ``None`` is
@@ -629,7 +647,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             again. A Tabularizer pickled before this attribute has none,
             and its pipeline's model read every row.
         remainder_: The fitted transformer of the other columns, or
-            ``remainder`` itself for ``"passthrough"`` and ``"drop"``.
+            ``"passthrough"`` (including when ``remainder="infer"``) or
+            ``"drop"``.
         modalities_: The modality of each column of items, such as
             ``"image"``, by the column's name, in the order of ``columns``.
         embedding_names_: The columns of each column's embedding,
@@ -651,7 +670,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
-        columns: Mapping[Hashable, Any],
+        columns: Mapping[Hashable, Any] | None = None,
         *,
         n_columns: int | None = 120,
         table: str | Source = _DEFAULT_TABLE,
@@ -659,7 +678,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         weights: str | Sequence[float] | None = "equal",
         reducer: Any = "pca",
         noise_floor: bool = False,
-        remainder: Any = "passthrough",
+        remainder: Any = "infer",
         categorical_encoder: Any = None,
         random_state: int | None = None,
     ) -> None:
@@ -838,7 +857,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                             names[pos] = rest_name
             input_dtypes = tuple((name, None) for name in names)
         if rest_columns is None:
-            if hasattr(self, "_positions"):
+            if isinstance(self.remainder_, str) and self.remainder_ == "drop":
+                rest_columns = ()
+            elif hasattr(self, "_positions"):
                 item_pos = set(self._positions)
                 rest_columns = tuple(
                     name
@@ -860,6 +881,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             self._rest_names,
             [str(name) for name in self.get_feature_names_out()],
             self.sources_,
+            declared_columns=getattr(self, "_declared_columns", None),
+            declared_roles=getattr(self, "_declared_roles", None),
+            warnings=getattr(self, "_schema_warnings", ()),
         )
 
     @property
@@ -1025,13 +1049,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ValueError: As :meth:`fit` raises it.
         """
         self._reset()
-        if not isinstance(self.columns, Mapping):
-            raise TypeError(
-                "columns must map a column to a modality, an encoder name or"
-                f" an encoder; got {type(self.columns).__name__}"
-            )
-        if not self.columns:
-            raise ValueError("columns must name at least one column")
+        if self.columns is not None:
+            if not isinstance(self.columns, Mapping):
+                raise TypeError(
+                    "columns must map a column to a modality, an encoder name"
+                    f" or an encoder; got {type(self.columns).__name__}"
+                )
+            if not self.columns:
+                raise ValueError("columns must name at least one column")
         return self._fit_table(X, y)
 
     def _fit_table(self, X: Any, y: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
@@ -1055,33 +1080,59 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ValueError: As :meth:`fit` raises it.
         """
         self._reset()
-        self._check_parameters()
-        packed, given = self._given(X)
-        frame = _frame(packed)
-        positions = [_position(frame, column) for _, column, _ in given]
-        items, encoded = self._fit_items(frame, given, positions, y)
-        rest = frame.drop(columns=frame.columns[positions])
-        remainder = self.remainder
-        if not isinstance(remainder, str):
-            # A transformer has nothing to fit when no column is left.
-            remainder = (
-                sklearn_base.clone(self.remainder).fit(rest)
-                if rest.shape[1]
-                else "drop"
-            )
-        validation.validate_data(self, packed, skip_check_array=True)
-        self.__dict__.update(items)
-        self.modalities_ = {
-            column: encoder.modality
-            for column, encoder in self.encoders_.items()
-        }
-        self.remainder_ = remainder
-        self._input_dtypes = tuple(
-            zip(frame.columns, frame.dtypes, strict=True)
-        )
-        self._rest_columns = tuple(rest.columns)
-        self._positions = positions
         try:
+            self._check_parameters()
+            packed, given = self._given(X)
+            frame = _frame(packed)
+            positions = [_position(frame, column) for _, column, _ in given]
+            items, encoded = self._fit_items(frame, given, positions, y)
+            declared_roles = getattr(self, "_declared_roles", None)
+            if (
+                isinstance(self.remainder, str)
+                and self.remainder == "drop"
+                and declared_roles
+            ):
+                selected = [
+                    pos
+                    for pos, col in enumerate(frame.columns)
+                    if _schema.column_key(col) in declared_roles
+                ]
+                table_positions: list[int] | None = selected
+                rest = frame.iloc[:, selected]
+            else:
+                table_positions = None
+                rest = frame.drop(columns=frame.columns[positions])
+            remainder = self.remainder
+            if isinstance(remainder, str) and remainder == "infer":
+                remainder = "passthrough"
+            elif not isinstance(remainder, str):
+                # A transformer has nothing to fit when no column is left.
+                remainder = (
+                    sklearn_base.clone(self.remainder).fit(rest)
+                    if rest.shape[1]
+                    else "drop"
+                )
+            validation.validate_data(self, packed, skip_check_array=True)
+            self.__dict__.update(items)
+            self.modalities_ = {
+                column: encoder.modality
+                for column, encoder in self.encoders_.items()
+            }
+            self.remainder_ = remainder
+            self._input_dtypes = tuple(
+                zip(frame.columns, frame.dtypes, strict=True)
+            )
+            self._table_positions = table_positions
+            self._rest_columns = (
+                ()
+                if (
+                    isinstance(remainder, str)
+                    and remainder == "drop"
+                    and not table_positions
+                )
+                else tuple(rest.columns)
+            )
+            self._positions = positions
             blocks = self._split(encoded)
             del encoded
             kept = self._kept(rest)
@@ -1177,18 +1228,19 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         plain = isinstance(self.remainder, str) and self.remainder in (
             "passthrough",
             "drop",
+            "infer",
         )
         if not plain and not hasattr(self.remainder, "fit_transform"):
             raise ValueError(
-                "remainder must be 'passthrough', 'drop' or a transformer:"
-                f" {self.remainder=}"
+                "remainder must be 'passthrough', 'drop', 'infer' or a"
+                f" transformer: {self.remainder=}"
             )
         settings = self._settings()
         if settings is None:
             return
         # An adaptive reducer reads every source it reduces at once.
         specs = {"statistics": self.statistics}
-        for column, spec in self.columns.items():
+        for column, spec in self._item_columns().items():
             if isinstance(spec, Source):
                 specs[f"columns[{column!r}]"] = spec
                 specs[f"columns[{column!r}].statistics"] = spec.statistics
@@ -1277,7 +1329,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Returns:
             Its value if that is a Source; else a Source of every default.
         """
-        spec = self.columns[column]
+        spec = self._item_columns()[column]
         return spec if isinstance(spec, Source) else Source()
 
     def _statistics_modalities(self) -> tuple[str, ...]:
@@ -1329,7 +1381,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             The block's Source, whose ``encoder`` is ``None`` for the
             modality's statistics encoder; ``None`` if it has no block.
         """
-        spec = self.columns[column]
+        spec = self._item_columns()[column]
         setting = spec.statistics if isinstance(spec, Source) else None
         if setting is None:
             if encoder is not None and not self._statistics_reaches(encoder):
@@ -1490,6 +1542,67 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             " differentiable pass in training,"
         )
 
+    def _item_columns(self) -> dict[Hashable, Any]:
+        """Item column specs after resolution, or declared non-scalar items."""
+        resolved = self.__dict__.get("_resolved_columns")
+        if resolved is not None:
+            return dict(resolved)
+        if self.columns is None:
+            return {}
+        return {
+            column: spec
+            for column, spec in self.columns.items()
+            if not (isinstance(spec, str) and spec in _schema.SCALAR_ROLES)
+        }
+
+    def _resolve_schema(self, frame: pd.DataFrame) -> None:
+        """Resolves explicit columns and optionally infers undeclared ones."""
+        preview, notices = _schema._infer_with_kinds(  # noqa: SLF001 - shared schema logic.
+            frame,
+            columns=self.columns,
+            remainder=self.remainder,
+        )
+        explicit_map = self.columns or {}
+        resolved: dict[Hashable, Any] = {}
+        declared_roles: dict[tuple[bool, Hashable], str] = {}
+        declared_keys = frozenset(
+            _schema.column_key(col) for col in explicit_map
+        )
+        for col, spec in explicit_map.items():
+            if isinstance(spec, str) and spec in _schema.SCALAR_ROLES:
+                declared_roles[_schema.column_key(col)] = spec
+            else:
+                resolved[col] = spec
+        infer_rest = (
+            isinstance(self.remainder, str) and self.remainder == "infer"
+        )
+        if infer_rest:
+            inferred_items: list[str] = []
+            for entry in preview:
+                if not entry.declared and entry.encoder is not None:
+                    resolved[entry.name] = entry.encoder
+                    inferred_items.append(
+                        f"{entry.name!r} -> {entry.role!r} ({entry.encoder})"
+                    )
+            path_notices = [msg for kind, msg in notices if kind == "path"]
+            if inferred_items or path_notices:
+                parts = []
+                if inferred_items:
+                    parts.append(
+                        "inferred item columns: " + ", ".join(inferred_items)
+                    )
+                parts.extend(path_notices)
+                _warnings.warn(
+                    "; ".join(parts)
+                    + "; pass columns= or remainder='passthrough' to declare"
+                    " roles explicitly",
+                    _warnings.LazyWarning,
+                )
+        self._resolved_columns: dict[Hashable, Any] = resolved
+        self._declared_columns: frozenset[tuple[bool, Hashable]] = declared_keys
+        self._declared_roles: dict[tuple[bool, Hashable], str] = declared_roles
+        self._schema_warnings: tuple[str, ...] = preview.warnings
+
     def _given(self, X: Any) -> tuple[Any, list[tuple[int, Hashable, Any]]]:  # noqa: GS030 - scikit-learn's X.
         """The table that a fit reads, and the columns of items it fits.
 
@@ -1499,11 +1612,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Returns:
             A tuple (table, given): the table as :meth:`_packed` gives it;
             and each column of items to fit, as (its position in
-            ``columns``, its name, what encodes it), in that order.
+            the resolved item mapping, its name, what encodes it), in order.
         """
-        return self._packed(X), [
+        packed = self._packed(X)
+        self._resolve_schema(_frame(packed))
+        return packed, [
             (index, column, spec)
-            for index, (column, spec) in enumerate(self.columns.items())
+            for index, (column, spec) in enumerate(self._item_columns().items())
         ]
 
     def _packed(self, X: Any) -> Any:  # noqa: GS030 - scikit-learn's X.
@@ -1880,7 +1995,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         # Each source's random directions are drawn by its column's place
         # in columns, and a block of statistics' by that and 1, the table's
         # after them, whichever columns are fitted.
-        order = list(self.columns)
+        order = list(self._item_columns())
         seeds = [
             (order.index(column), *((1,) if of == _STATISTICS else ()))
             for of, column in keys
@@ -2659,6 +2774,19 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             " statistics=False leaves it out"
         )
 
+    def _align_query(self, X: Any) -> Any:  # noqa: GS030 - scikit-learn's X.
+        """Reorders a named DataFrame's columns to ``feature_names_in_``."""
+        if isinstance(X, pd.DataFrame) and hasattr(self, "feature_names_in_"):
+            expected = list(self.feature_names_in_)
+            actual = list(X.columns)
+            if (
+                len(set(actual)) == len(actual)
+                and set(actual) == set(expected)
+                and actual != expected
+            ):
+                return X[expected]
+        return X
+
     def transform(self, X: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
         """The reduced columns of the embeddings and the table.
 
@@ -2674,7 +2802,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ValueError: If the columns of ``X`` are not those of ``fit``.
         """
         validation.check_is_fitted(self, "encoders_")
-        X = self._packed(X)
+        X = self._align_query(self._packed(X))
         validation.validate_data(self, X, reset=False, skip_check_array=True)
         blocks, rest = self._encoded(X)
         return self._table(self._reduced(blocks, self._others(rest)), rest)
@@ -2699,9 +2827,24 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 self.encoders_, self._positions, strict=True
             )
         ]
-        return self._split(encoded), frame.drop(
-            columns=frame.columns[self._positions]
-        )
+        return self._split(encoded), self._rest_frame(frame)
+
+    def _rest_frame(self, frame: pd.DataFrame) -> pd.DataFrame:
+        """Selects surviving table columns, respecting declared scalar drops."""
+        table_positions = getattr(self, "_table_positions", None)
+        if table_positions is not None:
+            return frame.iloc[:, table_positions]
+        return frame.drop(columns=frame.columns[self._positions])
+
+    def _remainder_step(self) -> Any:
+        """Effective remainder step (``"passthrough"`` for kept scalars)."""
+        if (
+            isinstance(self.remainder_, str)
+            and self.remainder_ == "drop"
+            and getattr(self, "_table_positions", None)
+        ):
+            return "passthrough"
+        return self.remainder_
 
     def _augmented(self, column: Hashable, items: Any) -> Any:
         """A column's items after its augmentations, in order."""
@@ -3260,7 +3403,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Raises:
             ValueError: If a column that passes through is not numeric.
         """
-        frames = [_frame(self._packed(table)) for table in (X, X_context)]
+        frames = [
+            _frame(self._align_query(self._packed(table)))
+            for table in (X, X_context)
+        ]
         leaves, through, barriers = [], [], []
         for (column, encoder), position in zip(
             self.encoders_.items(), self._positions, strict=True
@@ -3291,12 +3437,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     self._encoding(column, given[1]),
                 )
             )
-        if not (isinstance(self.remainder_, str) and self.remainder_ == "drop"):
-            rest = [
-                frame.drop(columns=frame.columns[self._positions])
-                for frame in frames
-            ]
-            closed = _steps.barrier(f"{name}[remainder]", self.remainder_)
+        step = self._remainder_step()
+        if not (isinstance(step, str) and step == "drop"):
+            rest = [self._rest_frame(frame) for frame in frames]
+            closed = _steps.barrier(f"{name}[remainder]", step)
             # Whether the leaf goes through the remainder's transformer.
             through.append(closed is None)
             if closed is not None:
@@ -3429,9 +3573,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         others = None
         if len(tensors) > len(encoded):
             kept = tensors[-1]
-            others = (
-                _steps.forward(self.remainder_, kept) if through[-1] else kept
-            )
+            step = self._remainder_step()
+            others = _steps.forward(step, kept) if through[-1] else kept
         if others is None or not self._map.table_passes:
             return self._reduced(blocks, others)
         # The table passes beside the reduction, which reads none of its
@@ -3545,9 +3688,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Returns:
             The frame of the columns kept, with the index of ``rest``.
         """
-        if isinstance(self.remainder_, str):
-            return rest if self.remainder_ == "passthrough" else None
-        made = self.remainder_.transform(rest)
+        step = self._remainder_step()
+        if isinstance(step, str):
+            return rest if step == "passthrough" else None
+        made = step.transform(rest)
         if isinstance(made, pd.DataFrame):
             return made
         return pd.DataFrame(np.asarray(made), index=rest.index)
@@ -5007,9 +5151,7 @@ def _finite_moments(
 
 def _frame(X: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
     """A table as a DataFrame; an array's columns are named by position."""
-    if isinstance(X, pd.DataFrame):
-        return X
-    return pd.DataFrame(np.asarray(X)).infer_objects()
+    return _schema.as_frame(X)
 
 
 def _position(frame: pd.DataFrame, column: Hashable) -> int:
@@ -5079,28 +5221,11 @@ def _steps_of(
         UnknownNameError: As :func:`_encoder` raises.
         ValueError: If a list is empty.
     """
-    if isinstance(spec, Source):
-        if spec.encoder is None:
-            raise TypeError(
-                f"columns[{column!r}] is a Source without an encoder; give"
-                " it one, such as Source('image')"
-            )
-        spec = spec.encoder
-    if not isinstance(spec, (list, tuple)):
-        return [], _seeded(_encoder(column, spec), random_state, index, 0)
-    if not spec:
-        raise ValueError(f"columns[{column!r}] must not be an empty list")
-    steps = []
-    for position, given in enumerate(spec[:-1]):
-        if not hasattr(given, "fit_transform"):
-            raise TypeError(
-                f"columns[{column!r}] must list augmentations, then what"
-                f" encodes the column; got {type(given).__name__} first"
-            )
-        steps.append(
-            _seeded(sklearn_base.clone(given), random_state, index, position)
-        )
-    encoder = _encoder(column, spec[-1])
+    raw_steps, encoder = _schema.parse_item_spec(column, spec, clone=True)
+    steps = [
+        _seeded(sklearn_base.clone(given), random_state, index, position)
+        for position, given in enumerate(raw_steps)
+    ]
     for step in steps:
         if hasattr(step, "_for_modality"):
             step._for_modality(encoder.modality)  # noqa: SLF001 - modality check for augmentations.
@@ -5135,14 +5260,7 @@ def _encoder(column: Hashable, spec: object) -> _base.BaseEncoder:
         TypeError: If ``spec`` is neither text nor an encoder.
         UnknownNameError: If ``spec`` names no modality and no encoder.
     """
-    if isinstance(spec, _base.BaseEncoder):
-        return sklearn_base.clone(spec)
-    if not isinstance(spec, str):
-        raise TypeError(
-            f"columns[{column!r}] must be a modality, an encoder name or an"
-            f" encoder; got {type(spec).__name__}"
-        )
-    return registry.get_encoder(spec)
+    return _schema.resolve_encoder(column, spec, clone=True)
 
 
 def _constant(values: Any, like: Any) -> Any:
