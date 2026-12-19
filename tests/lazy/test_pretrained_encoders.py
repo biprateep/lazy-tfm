@@ -3343,7 +3343,7 @@ def test_pretrained_time_unobserved_channel_sets_only_its_own_columns_to_nan(
 
 
 @pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
-def test_joint_pretrained_models_couple_channels_and_match_solo_1d(
+def test_a_joint_model_lets_one_channel_change_another_channels_embedding(
     fakes, model
 ):
     rng = np.random.default_rng(101)
@@ -3464,6 +3464,113 @@ def test_joint_pretrained_handles_staggered_nans_partial_channels_and_cache(
     np.testing.assert_allclose(
         part_out[1, 2 * width :], pair_only[0, width:], rtol=1e-5, atol=1e-5
     )
+
+
+@pytest.mark.parametrize("late_channel", [0, 1])
+def test_timesfm3_joint_masks_late_starting_and_early_ending_channels(
+    fakes, late_channel
+):
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(139)
+    item = rng.normal(size=(96, 2))
+    item[:40, late_channel] = np.nan
+    item[80:, 1 - late_channel] = np.nan
+
+    enc = _encoder("time:timesfm-3.0").fit([item])
+    network = enc._network()
+    expected = enc.transform([item])
+    mask = network.last_target_mask
+    assert mask is not None and mask.shape == (1, 2, 96)
+    assert bool(mask[0, late_channel, :40].all())
+    assert not bool(mask[0, late_channel, 40:96].any())
+    assert not bool(mask[0, 1 - late_channel, :80].any())
+    assert bool(mask[0, 1 - late_channel, 80:].all())
+
+    tensor = torch.tensor(enc._stacked([item]), requires_grad=True)
+    fwd = enc.forward(tensor)
+    np.testing.assert_allclose(
+        fwd.detach().cpu().numpy(), expected, rtol=1e-5, atol=1e-5
+    )
+    width = enc._n_features_out // 2
+    fwd[:, : width - 2].sum().backward()
+    grad = tensor.grad
+    assert grad is not None and bool(grad.isfinite().all())
+    assert bool((grad[0, :40, late_channel] == 0).all())
+    assert bool((grad[0, 80:, 1 - late_channel] == 0).all())
+    assert float(grad[0, 40:, late_channel].abs().sum()) > 0
+    assert float(grad[0, :80, 1 - late_channel].abs().sum()) > 0
+
+
+def test_timesfm3_decode_raises_when_wrapped_missing_under_autograd():
+    torch = pytest.importorskip("torch")
+
+    class _NoWrap:
+        def decode(self, target, **kwargs):
+            del target, kwargs
+            raise AssertionError("should not call un-wrapped decode")
+
+    target = torch.zeros((1, 1, 32), requires_grad=True)
+    with pytest.raises(RuntimeError, match="__wrapped__"):
+        lazy.time._timesfm3_decode(
+            _NoWrap(), target, mask=torch.zeros((1, 32), dtype=torch.bool)
+        )
+
+
+def test_timesfm3_safe_running_stats_matches_upstream_with_finite_grads():
+    torch = pytest.importorskip("torch")
+    tfm3_util = pytest.importorskip("timesfm3.torch.util")
+
+    values = torch.tensor(
+        [
+            [
+                [[0.0] * 8, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]],
+                [[2.5] * 8, [0.0] * 8],
+            ]
+        ],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    masks = torch.zeros_like(values, dtype=torch.bool)
+    masks[0, 1, 0, :] = True
+
+    with torch.no_grad():
+        ref_n, ref_mu, ref_sigma = tfm3_util.get_running_stats(
+            values.detach(), masks
+        )
+    got_n, got_mu, got_sigma = lazy.time._timesfm3_running_stats(values, masks)
+    assert float((got_n - ref_n).detach().abs().max()) == 0.0
+    assert float((got_mu - ref_mu).detach().abs().max()) == 0.0
+    assert float((got_sigma - ref_sigma).detach().abs().max()) == 0.0
+    (got_mu.sum() + got_sigma.sum()).backward()
+    assert values.grad is not None and bool(values.grad.isfinite().all())
+    assert float(values.grad.abs().sum()) > 0
+
+
+@pytest.mark.checkpoint
+def test_real_timesfm3_late_starting_channel_matches_transform_and_backprops():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("timesfm3")
+
+    rng = np.random.default_rng(149)
+    item = rng.normal(size=(96, 2))
+    item[:40, 1] = np.nan
+    enc = lazy.time.Pretrained(
+        model="timesfm-3.0", device="cpu", cache=False
+    ).fit([item])
+    width = enc._n_features_out // 2
+    with golden_data.pinned_threads():
+        expected = enc.transform([item])
+        tensor = torch.tensor(enc._stacked([item]), requires_grad=True)
+        fwd = enc.forward(tensor)
+        fwd[:, : width - 2].sum().backward()
+    np.testing.assert_allclose(
+        fwd.detach().cpu().numpy(), expected, rtol=1e-4, atol=1e-4
+    )
+    grad = tensor.grad
+    assert grad is not None and bool(grad.isfinite().all())
+    assert bool((grad[0, :40, 1] == 0).all())
+    assert float(grad[0, 40:, 1].abs().sum()) > 0
+    assert float(grad[0, :, 0].abs().sum()) > 0
 
 
 @pytest.mark.checkpoint

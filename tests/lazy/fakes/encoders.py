@@ -13,6 +13,7 @@ state of 1e6, so that pooling that reads padding shows. They need torch
 and the packages of the ``encoders`` extra.
 """
 
+import functools
 import importlib
 import importlib.util
 import json
@@ -405,6 +406,19 @@ class TimesFM(Network):
         return types.SimpleNamespace(last_hidden_state=states)
 
 
+def _no_grad(fn):
+    """Mirrors upstream ``@torch.no_grad()`` without importing torch early."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        import torch  # noqa: PLC0415
+
+        with torch.no_grad():
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
 class TimesFM3(Network):
     """TimesFM 3's ``decode``: patches of ``patch`` values from the first.
 
@@ -430,6 +444,7 @@ class TimesFM3(Network):
 
         return iter([torch.zeros(1)])
 
+    @_no_grad
     def decode(
         self,
         target,
@@ -446,10 +461,12 @@ class TimesFM3(Network):
             assert target_mask.shape == target.shape
             assert target_mask.dtype == torch.bool
             full_mask = target_mask
+            self.last_target_mask = target_mask.detach().cpu().numpy().copy()
         else:
             assert variates == 1
             assert mask is not None and mask.dtype == torch.bool
             full_mask = mask[:, None, :]
+            self.last_target_mask = None
         tokens = (batch, variates, -1, self.patch)
         values = target.double().reshape(tokens)
         real = (~full_mask).reshape(tokens)

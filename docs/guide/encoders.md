@@ -1384,14 +1384,10 @@ and sets only the unobserved channel's columns to `NaN`, keeping the observed
 channels. When `n_channels == 1`, column names are unchanged (`mean`,
 `octave0`, ...). When `n_channels > 1`, each encoder outputs every channel's
 columns in order under `channel{j}_<name>` (for example `channel0_mean`), and
-`forward()` accepts `(n, length, n_channels)` tensors. For
-{class}`lazy.time.Pretrained`, `"chronos-2"` (group attention via `group_ids`)
-and `"timesfm-3.0"` (variate attention over multi-variate inputs) read all
+`forward()` accepts `(n, length, n_channels)` tensors. For {class}`lazy.time.Pretrained`, `"chronos-2"` and `"timesfm-3.0"` read all
 observed channels of an item jointly and keep cross-channel gradients in
-`forward()` (calling `TimesFM3Torch.decode`'s unwrapped implementation when
-gradients are enabled), while still emitting one embedding per channel in
-channel order; the other pretrained time models encode each channel
-independently.
+`forward()`, while still emitting one embedding per channel in channel order;
+the other pretrained time models encode each channel independently.
 Inside {class}`~lazy.encoders.Tabularizer`, {class}`lazy.augment.Crop` and
 {class}`lazy.augment.Mask` detect the `"time"` modality and augment only axis 0
 across all channels together (for standalone 2-D arrays or
