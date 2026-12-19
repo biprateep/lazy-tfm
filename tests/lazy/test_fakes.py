@@ -35,7 +35,7 @@ STAND_INS = {
     "chronos.chronos_bolt.ChronosBoltModelForForecasting": (
         fake_encoders.ChronosModel
     ),
-    "chronos.chronos2.model.Chronos2Model": fake_encoders.ChronosModel,
+    "chronos.chronos2.model.Chronos2Model": fake_encoders.Chronos2Model,
     "transformers.BertModel": fake_encoders.TextModel,
     "transformers.Qwen3Model": fake_encoders.TextModel,
     "transformers.PreTrainedTokenizerFast": fake_encoders.Tokenizer,
