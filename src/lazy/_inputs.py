@@ -979,6 +979,17 @@ def _all_strings(columns: pd.Index) -> bool:
     return kinds == {True}
 
 
+def is_scalar_dtype(dtype: Any) -> bool:
+    """Whether ``dtype`` passes straight through the tabular path."""
+    return bool(
+        isinstance(dtype, pd.CategoricalDtype)
+        or pd.api.types.is_bool_dtype(dtype)
+        or pd.api.types.is_numeric_dtype(dtype)
+        or pd.api.types.is_datetime64_any_dtype(dtype)
+        or pd.api.types.is_timedelta64_dtype(dtype)
+    )
+
+
 def _default_names(n_columns: int) -> list[str]:
     """The internal column names of an unnamed table: x0, x1, ..."""
     return [f"x{i}" for i in range(n_columns)]

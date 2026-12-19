@@ -1323,6 +1323,31 @@ columns for type and shape checks):
   mixed item types, and mixed array ranks) raise `ValueError` naming the
   explicit `columns=` entry to supply.
 
+{class}`~lazy.LazyModel` and {class}`~lazy.LazyClassifier` reuse
+`Tabularizer`'s column inference ({func}`lazy.infer_schema`) when `fit`
+receives a table with undeclared item columns (such as unambiguous `(H, W, C)`
+arrays, PIL images, or prose text) or undeclared string or object columns
+inferred as categorical, inserting `Tabularizer(...)` automatically when item
+encoders are needed and exposing `pipeline_`, `tabularizer_`, and `schema_` on
+the fitted model. A table of scalar columns goes straight to the backend. For
+inferred prose text, the `encoders` extra routes the column to the default text
+encoder (`text_pretrained`) with a {class}`~lazy.LazyWarning` naming the
+column, network, one-time download (for pretrained encoders), and opt-out;
+without the extra, prose stays categorical with a {class}`~lazy.LazyWarning`
+naming `lazy-tfm[encoders]` (or raises `ImportError` when
+`categorical_features=None`). Under `categorical_features="from_dtype"`,
+undeclared string or object columns inferred as categorical are cast to pandas
+`category` dtype with a {class}`~lazy.LazyWarning` carrying any schema notices.
+Inferred image or array columns without the `encoders` extra raise
+`ImportError` hinting `pip install 'lazy-tfm[encoders]'`. Opt out by casting
+the column to pandas `category` dtype (`.astype("category")`), passing
+`categorical_features=None` or an explicit column list/mask (which disables
+automatic string-to-categorical casting for unlisted columns), or passing an
+explicit `make_pipeline(Tabularizer(...), ...)`. A {class}`~lazy.Tabularizer`
+that passes a column declared `"categorical"` through unchanged
+(`remainder="passthrough"`, `"infer"`, or `"drop"`) emits it with pandas
+`category` dtype.
+
 When transforming a named {class}`pandas.DataFrame` whose columns match
 `feature_names_in_` as a set (with no duplicates) in a different order,
 `Tabularizer.transform` reorders the query columns to match the fit order;
