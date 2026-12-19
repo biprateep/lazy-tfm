@@ -14,7 +14,7 @@ and, for a backend with a differentiable forward pass, gradients through
 load its real weights; each check fits on 200 rows and 2 features, on a CPU
 unless the parameters set a ``device``.
 
-:func:`encoder_checks` validates a custom or registered encoder (frozen or
+:func:`encoder_checks` validates a custom or registered encoder (barrier or
 differentiable), checking registration and :func:`lazy.encoders.capabilities`,
 constructor rules, output shape/names, non-mutation of inputs and parameters,
 row alignment, cloning/pickling, embedding cache replay, and the gradient path
@@ -309,7 +309,7 @@ def _check_registration(name: str, params: Mapping[str, Any]) -> None:
         set(_hub.list_versions(name)) == set(pinned),
         f"list_versions({name!r}) is not the pinned {sorted(pinned)}",
     )
-    found = _conformance.override_warnings(cls)
+    found = _conformance.discouraged_overrides(cls)
     _require(
         not found,
         f"{name!r} has unsupported overrides: {'; '.join(found)}",
@@ -1309,6 +1309,9 @@ def encoder_checks(
     else:
         sample = _sample_items(cls.modality)
 
+    def _fresh_sample() -> list[Any]:
+        return copy.deepcopy(sample)
+
     def _fit_encoder(
         enc: encoder_base.BaseEncoder,
         X: Sequence[Any],
@@ -1326,7 +1329,7 @@ def encoder_checks(
     def _registration() -> None:
         found = encoder_conformance.problems(cls)
         _require(not found, f"static contract problems: {'; '.join(found)}")
-        warned = encoder_conformance.override_warnings(cls)
+        warned = encoder_conformance.discouraged_overrides(cls)
         _require(
             not warned, f"unsupported encoder overrides: {'; '.join(warned)}"
         )
@@ -1364,6 +1367,7 @@ def encoder_checks(
             )
 
     def _scikit_learn_constructor() -> None:
+        items_copy = _fresh_sample()
         enc = build()
         default_ok = True
         try:
@@ -1380,25 +1384,26 @@ def encoder_checks(
                 continue
             check(cls.__name__, enc)
         try:
-            enc.transform(sample)
+            enc.transform(items_copy)
         except exceptions.NotFittedError:
             pass
         else:
             raise AssertionError(
                 "transform before fit did not raise NotFittedError"
             )
-        y = np.arange(len(sample), dtype=float)
-        fitted = _fit_encoder(build(), sample, y)
+        y = np.arange(len(items_copy), dtype=float)
+        fitted = _fit_encoder(build(), items_copy, y)
         _require(fitted is not None, "fit(X, y) returned None")
 
     def _common_api() -> None:
-        snapshot = copy.deepcopy(sample)
-        fitted = _fit_encoder(build(), sample)
+        items_copy = _fresh_sample()
+        snapshot = copy.deepcopy(items_copy)
+        fitted = _fit_encoder(build(), items_copy)
         params_before = copy.deepcopy(fitted.get_params(deep=False))
         names = list(fitted.get_feature_names_out())
-        out = fitted.transform([*sample, None])
+        out = fitted.transform([*items_copy, None])
         _require(
-            _values_equal(sample, snapshot),
+            _values_equal(items_copy, snapshot),
             "fit or transform modified caller input items in place",
         )
         _require(
@@ -1407,8 +1412,9 @@ def encoder_checks(
         )
         _require(out.ndim == 2, f"transform returned {out.ndim}-D array")
         _require(
-            out.shape == (len(sample) + 1, len(names)),
-            f"expected shape {(len(sample) + 1, len(names))}, got {out.shape}",
+            out.shape == (len(items_copy) + 1, len(names)),
+            f"expected shape {(len(items_copy) + 1, len(names))},"
+            f" got {out.shape}",
         )
         _require(
             len(set(names)) == len(names),
@@ -1423,7 +1429,7 @@ def encoder_checks(
             f"transform returned non-float dtype {out.dtype}",
         )
         _require(
-            bool(np.isfinite(out[: len(sample)]).all()),
+            bool(np.isfinite(out[: len(items_copy)]).all()),
             "transform returned non-finite values on valid items",
         )
         _require(
@@ -1432,50 +1438,56 @@ def encoder_checks(
         )
 
     def _row_alignment() -> None:
-        fitted = _fit_encoder(build(), sample)
-        base_out = fitted.transform(sample)
-        perm = np.random.default_rng(11).permutation(len(sample))
-        perm_out = fitted.transform([sample[i] for i in perm])
+        items_copy = _fresh_sample()
+        fitted = _fit_encoder(build(), items_copy)
+        base_out = fitted.transform(items_copy)
+        perm = np.random.default_rng(11).permutation(len(items_copy))
+        perm_out = fitted.transform([items_copy[i] for i in perm])
         np.testing.assert_allclose(
             perm_out, base_out[perm], rtol=1e-5, atol=1e-5
         )
-        solo_row = fitted.transform(sample[:1])
+        solo_row = fitted.transform(items_copy[:1])
         np.testing.assert_allclose(solo_row, base_out[:1], rtol=1e-5, atol=1e-5)
-        solo = _fit_encoder(build(batch_size=1), sample)
+        solo = _fit_encoder(build(batch_size=1), items_copy)
         np.testing.assert_allclose(
-            solo.transform(sample), base_out, rtol=1e-5, atol=1e-5
+            solo.transform(items_copy), base_out, rtol=1e-5, atol=1e-5
         )
 
     def _clone_and_pickle() -> None:
+        items_copy = _fresh_sample()
         enc = build()
         _require(
             sklearn_base.clone(enc).get_params() == enc.get_params(),
             "a clone changes the encoder parameters",
         )
-        fitted = _fit_encoder(enc, sample)
+        fitted = _fit_encoder(enc, items_copy)
         again = pickle.loads(pickle.dumps(fitted))
         np.testing.assert_array_equal(
-            again.transform(sample), fitted.transform(sample)
+            again.transform(items_copy), fitted.transform(items_copy)
         )
 
     def _cache_replays_embeddings() -> None:
-        uncached = _fit_encoder(build(cache=False), sample).transform(sample)
+        items_copy = _fresh_sample()
+        uncached = _fit_encoder(build(cache=False), items_copy).transform(
+            items_copy
+        )
         with tempfile.TemporaryDirectory() as tmpdir:
-            cached = _fit_encoder(build(cache=tmpdir), sample)
-            cold = cached.transform(sample)
-            warm = cached.transform(sample)
+            cached = _fit_encoder(build(cache=tmpdir), items_copy)
+            cold = cached.transform(items_copy)
+            warm = cached.transform(items_copy)
         np.testing.assert_array_equal(cold, uncached)
         np.testing.assert_array_equal(warm, uncached)
 
     def _gradient_path() -> None:
-        fitted = _fit_encoder(build(), sample)
+        items_copy = _fresh_sample()
+        fitted = _fit_encoder(build(), items_copy)
         kind = _steps.gradient_kind(fitted)
         if kind != "barrier":
             try:
                 import torch  # noqa: PLC0415 - torch is an optional extra.
             except ImportError:
                 raise unittest.SkipTest("torch is not installed") from None
-            arrays = [fitted._array(item) for item in sample]  # noqa: SLF001
+            arrays = [fitted._array(item) for item in items_copy]  # noqa: SLF001
             if any(arr is None for arr in arrays):
                 raise unittest.SkipTest(
                     f"{cls.__name__}._array returned None on sample items"
@@ -1488,7 +1500,7 @@ def encoder_checks(
             stacked = np.stack(
                 [np.asarray(arr, dtype=np.float64) for arr in arrays]
             )
-            expected = fitted.transform(sample)
+            expected = fitted.transform(items_copy)
             tensor = torch.tensor(
                 stacked, dtype=torch.float64, requires_grad=True
             )

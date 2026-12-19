@@ -24,7 +24,7 @@ from lazy.encoders import _pretrained
 from lazy.models import _conformance
 from lazy.models import _hub
 
-__all__ = ["check_static", "override_warnings", "problems"]
+__all__ = ["check_static", "discouraged_overrides", "problems"]
 
 
 def problems(cls: type) -> list[str]:
@@ -78,7 +78,7 @@ def _pretrained_problems(cls: type[_pretrained.PretrainedEncoder]) -> list[str]:
     return found
 
 
-def override_warnings(cls: type) -> list[str]:
+def discouraged_overrides(cls: type) -> list[str]:
     """Lists discouraged overrides and incomplete gradient declarations.
 
     Args:

@@ -261,8 +261,8 @@ unsupported `get_feature_names_out` overrides and `gradient_kind` checks) and
 rules, output width/names, `None` handling, non-mutation of inputs and
 parameters, row alignment under permutation and `batch_size=1`, cloning and
 pickling, embedding cache replay, and the gradient path (checking `forward`
-parity and gradients for differentiable encoders, or a non-empty barrier
-reason via :func:`lazy._steps.barrier` for barrier encoders). Classical and
+parity and gradients for differentiable encoders, or checking that a barrier
+encoder reports a barrier reason). Classical and
 custom encoders run without downloading weights; pretrained encoders skip when
 their optional package is not installed, and download their pinned checkpoint
 when run. `cache_replays_embeddings` requires an importable class: an encoder

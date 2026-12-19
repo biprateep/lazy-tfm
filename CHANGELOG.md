@@ -10,11 +10,11 @@ change the API.
 ### Added
 
 - Added `lazy.testing.encoder_checks` to validate registered and custom
-  encoders (checking contract rules, input/parameter non-mutation, row
-  alignment, cloning/pickling, embedding cache replay, and forward or barrier
-  gradient declarations), extended `lazy.testing.backend_checks` with
-  `row_alignment`, and added disallowed-override and `gradient_kind` checks to
-  the `registration` checks without altering `register()` behavior
+  encoders across contract rules, input and parameter non-mutation, row
+  alignment, cloning and pickling, embedding cache replay, and forward or
+  barrier gradient declarations. Also extended `lazy.testing.backend_checks`
+  with `row_alignment` and added disallowed-override and `gradient_kind` checks
+  to `registration` without altering `register()` behavior
   ([#740](https://github.com/biprateep/lazy-tfm/issues/740)).
 - Added `lazy.infer_schema` (`lazy.encoders.infer_schema`) and
   `Schema.warnings` to preview resolved column roles, encoders, and inference

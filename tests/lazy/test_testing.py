@@ -485,7 +485,11 @@ def test_encoder_register_stays_quiet_and_checks_report_problems(monkeypatch):
 @pytest.mark.parametrize("name", _LOCAL_ENCODERS)
 def test_encoder_checks_pass_on_every_non_pretrained_encoder(name):
     pytest.importorskip("torch")
-    for check in testing.encoder_checks(name).values():
+    items = None
+    if name == "time_cross_channel":
+        rng = np.random.default_rng(7)
+        items = [rng.normal(size=(24, 2)) for _ in range(3)]
+    for check in testing.encoder_checks(name, items=items).values():
         check()
 
 
@@ -514,6 +518,10 @@ def test_encoder_checks_catch_contract_violations():
         testing.encoder_checks(_CoupledEncoder)["row_alignment"]()
     with pytest.raises(AssertionError, match="modified caller input"):
         testing.encoder_checks(_InputMutatingEncoder)["common_api"]()
+    ordered = testing.encoder_checks(_InputMutatingEncoder)
+    ordered["row_alignment"]()
+    with pytest.raises(AssertionError, match="modified caller input"):
+        ordered["common_api"]()
     with pytest.raises(
         AssertionError, match="modified the encoder's parameters"
     ):

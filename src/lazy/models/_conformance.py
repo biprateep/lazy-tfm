@@ -28,7 +28,7 @@ from lazy.models import _transforms
 
 __all__ = [
     "check_static",
-    "override_warnings",
+    "discouraged_overrides",
     "overrides",
     "parameter_problems",
     "pins",
@@ -111,7 +111,7 @@ def overrides(cls: type, method: str) -> bool:
     )
 
 
-def override_warnings(cls: type) -> list[str]:
+def discouraged_overrides(cls: type) -> list[str]:
     """Lists discouraged overrides of shared backend base-class methods.
 
     Args:
