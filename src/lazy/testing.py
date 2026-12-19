@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""Checks that a registered backend meets lazy's contract.
+"""Checks that registered backends and encoders meet lazy's contract.
 
-A package that adds a backend (:func:`lazy.models.register`) runs these
-checks in its own test suite, as lazy runs them on its own backends. They
-check the registration, scikit-learn's constructor rules, the common API,
+A package that adds a backend (:func:`lazy.models.register`) runs
+:func:`backend_checks` in its own test suite, as lazy runs them on its own
+backends. They check the registration (including unsupported overrides),
+scikit-learn's constructor rules, the common API, row and column alignment,
 the uniform features (the cache, chunking, bagging, the transforms),
 classification (the class API on a backend with a class head, and on every
 backend the class limit and a context of one class, which load no weights)
@@ -13,12 +14,23 @@ and, for a backend with a differentiable forward pass, gradients through
 load its real weights; each check fits on 200 rows and 2 features, on a CPU
 unless the parameters set a ``device``.
 
-A check raises :class:`AssertionError` when the backend falls short, and
-:class:`unittest.SkipTest`, which pytest reports as a skip, when the
-backend's package is not installed or the backend has no differentiable
-forward pass.
+:func:`encoder_checks` validates a custom or registered encoder (barrier or
+differentiable), checking registration and :func:`lazy.encoders.capabilities`,
+constructor rules, output shape/names, non-mutation of inputs and parameters,
+row alignment, cloning/pickling, embedding cache replay, and the gradient path
+(``forward`` parity and gradients for differentiable encoders, or a non-empty
+barrier reason via :func:`lazy._steps.barrier` for barrier encoders).
+Classical and custom encoders run without downloads; pretrained encoders skip
+when their optional package is not installed, and download their pinned
+checkpoint when run. ``cache_replays_embeddings`` requires an importable class:
+classes defined in ``__main__`` or a notebook cell raise ``TypeError`` from the
+embedding cache.
 
-Typical usage example, in the plugin's tests::
+A check raises :class:`AssertionError` when the component falls short, and
+:class:`unittest.SkipTest`, which pytest reports as a skip, when an optional
+package is not installed or a backend has no differentiable forward pass.
+
+Typical usage example, in a plugin's tests::
 
   import pytest
   from lazy import testing
@@ -32,24 +44,34 @@ Typical usage example, in the plugin's tests::
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+import copy
 import functools
 import pickle
+import tempfile
+import typing
 from typing import Any
 import unittest
 import warnings
 
 import numpy as np
 import numpy.typing as npt
+import pandas as pd
 from sklearn import base as sklearn_base
 from sklearn import exceptions
 from sklearn.utils import estimator_checks
 
+from lazy import _steps
 from lazy import base
 from lazy import datasets
 from lazy import distributions
 from lazy import interp
 from lazy import metrics
+from lazy.encoders import _base as encoder_base
+from lazy.encoders import _capabilities as encoder_capabilities
+from lazy.encoders import _conformance as encoder_conformance
+from lazy.encoders import _pretrained as encoder_pretrained
+from lazy.encoders import registry as encoder_registry
 from lazy.models import _capabilities
 from lazy.models import _conformance
 from lazy.models import _differentiable
@@ -59,7 +81,7 @@ from lazy.models import _transforms
 from lazy.models import lazy_model
 from lazy.models import registry
 
-__all__ = ["backend_checks"]
+__all__ = ["backend_checks", "encoder_checks"]
 
 _Check = Callable[[str, Mapping[str, Any]], None]
 
@@ -125,7 +147,7 @@ def _fit(
     params: Mapping[str, Any],
     *,
     by_name: bool = False,
-    X: npt.NDArray[np.float64] | None = None,
+    X: npt.NDArray[np.float64] | pd.DataFrame | None = None,
     **overrides: Any,
 ) -> base.BaseDensityRegressor:
     """The backend fitted on the checks' context; skips if not installed.
@@ -286,6 +308,11 @@ def _check_registration(name: str, params: Mapping[str, Any]) -> None:
     _require(
         set(_hub.list_versions(name)) == set(pinned),
         f"list_versions({name!r}) is not the pinned {sorted(pinned)}",
+    )
+    found = _conformance.discouraged_overrides(cls)
+    _require(
+        not found,
+        f"{name!r} has unsupported overrides: {'; '.join(found)}",
     )
 
 
@@ -1091,11 +1118,29 @@ def _check_capabilities(name: str, params: Mapping[str, Any]) -> None:
         )
 
 
+def _check_row_alignment(name: str, params: Mapping[str, Any]) -> None:
+    """Predictions permute with query rows and align named columns."""
+    X, _, X_test, _ = _data()
+    frame_train = pd.DataFrame(X, columns=["f0", "f1"])
+    frame_test = pd.DataFrame(X_test, columns=["f0", "f1"])
+    frame_rev = pd.DataFrame(X_test[:, ::-1], columns=["f1", "f0"])
+    model = _fit(name, params, X=frame_train, kv_cache=False)
+    perm = np.random.default_rng(7).permutation(len(frame_test))
+    base_probs = model.predict_proba(frame_test, _GRID)
+    _assert_close(
+        model.predict_proba(frame_test.iloc[perm], _GRID),
+        base_probs[perm],
+        1e-4,
+    )
+    _assert_close(model.predict_proba(frame_rev, _GRID), base_probs, 1e-4)
+
+
 _CHECKS: tuple[_Check, ...] = (
     _check_registration,
     _check_capabilities,
     _check_scikit_learn_constructor,
     _check_common_api,
+    _check_row_alignment,
     _check_lazy_model_agrees,
     _check_clone_and_pickle,
     _check_cache_changes_nothing,
@@ -1116,3 +1161,380 @@ _CHECKS: tuple[_Check, ...] = (
     _check_explain_gives_gradients,
 )
 """Every check, in the order :func:`backend_checks` lists them."""
+
+
+def _values_equal(left: Any, right: Any) -> bool:
+    """Recursively compares caller inputs or params without mutating them."""
+    if isinstance(left, np.ndarray) and isinstance(right, np.ndarray):
+        return bool(np.array_equal(left, right, equal_nan=True))
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        if left.keys() != right.keys():
+            return False
+        return all(_values_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _values_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, tuple) and isinstance(right, tuple):
+        return len(left) == len(right) and all(
+            _values_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, (float, np.floating)) and isinstance(
+        right, (float, np.floating)
+    ):
+        if np.isnan(left) and np.isnan(right):
+            return True
+    try:
+        return bool(left == right)
+    except (TypeError, ValueError):
+        return False
+
+
+def _sample_items(modality: str) -> list[Any]:
+    """Six deterministic, same-shape items for an encoder modality."""
+    rng = np.random.default_rng(19)
+    if modality == "time":
+        return [rng.normal(size=16) for _ in range(6)]
+    if modality == "spectrum":
+        grid = np.linspace(0.0, 6.0, 16)
+        return [
+            1.0 + 0.3 * np.sin(grid + 0.4 * idx) + 0.05 * rng.normal(size=16)
+            for idx in range(6)
+        ]
+    if modality == "image":
+        return [rng.uniform(size=(8, 8, 3)) for _ in range(6)]
+    if modality == "text":
+        return [
+            "alpha beta gamma",
+            "delta epsilon zeta",
+            "eta theta iota",
+            "kappa lambda mu",
+            "nu xi omicron",
+            "pi rho sigma tau",
+        ]
+    raise ValueError(f"unknown encoder modality {modality!r}")
+
+
+def _resolve_encoder_target(
+    encoder: str | type[encoder_base.BaseEncoder] | encoder_base.BaseEncoder,
+    params: Mapping[str, Any],
+) -> tuple[
+    str | None,
+    type[encoder_base.BaseEncoder],
+    Callable[..., encoder_base.BaseEncoder],
+    bool,
+]:
+    """Returns ``(registered_name, cls, builder, is_instance)``."""
+    if isinstance(encoder, str):
+        if encoder not in encoder_registry.ENCODERS:
+            raise _hub.unknown_name(
+                "encoder", encoder, encoder_registry.list_encoders()
+            )
+        cls = encoder_registry.ENCODERS[encoder]
+        return (
+            encoder,
+            cls,
+            lambda **kw: encoder_registry.get_encoder(
+                encoder, **{**params, **kw}
+            ),
+            False,
+        )
+    if isinstance(encoder, type):
+        if issubclass(encoder, encoder_base.BaseEncoder):
+            return (
+                None,
+                encoder,
+                lambda **kw: encoder(**{**params, **kw}),
+                False,
+            )
+        raise TypeError(
+            "encoder must be a registered name, BaseEncoder subclass, or"
+            f" instance; got {encoder.__name__}"
+        )
+    if isinstance(encoder, encoder_base.BaseEncoder):
+        if params:
+            raise TypeError(
+                "pass params= only when encoder is a registered name or class"
+            )
+        return (
+            None,
+            typing.cast(type[encoder_base.BaseEncoder], type(encoder)),
+            lambda **kw: sklearn_base.clone(encoder).set_params(**kw),
+            True,
+        )
+    raise TypeError(
+        "encoder must be a registered name, BaseEncoder subclass, or instance;"
+        f" got {type(encoder).__name__}"
+    )
+
+
+def encoder_checks(
+    encoder: str | type[encoder_base.BaseEncoder] | encoder_base.BaseEncoder,
+    *,
+    items: Sequence[Any] | None = None,
+    **params: Any,
+) -> dict[str, Callable[[], None]]:
+    """Returns every contract check for an encoder, by name.
+
+    Classical and custom encoders run without downloads. Pretrained encoders
+    skip when their optional package is not installed, and download their
+    pinned checkpoint when run. ``cache_replays_embeddings`` requires an
+    importable class: classes defined in ``__main__`` or a notebook cell raise
+    ``TypeError`` from the embedding cache.
+
+    Args:
+        encoder: Registered encoder name, :class:`~lazy.encoders.BaseEncoder`
+            subclass, or instance.
+        items: Optional sample items (at least two) replacing the deterministic
+            per-modality defaults.
+        **params: Constructor keywords used when ``encoder`` is a name or class.
+
+    Returns:
+        Mapping from check name to a zero-argument callable that raises
+        :class:`AssertionError` on contract failure.
+
+    Raises:
+        TypeError: If ``encoder`` is invalid or ``params`` are passed with an
+            instance.
+        UnknownNameError: If a string name is not registered.
+        ValueError: If fewer than two ``items`` are supplied.
+    """
+    registered_name, cls, build, is_instance = _resolve_encoder_target(
+        encoder, params
+    )
+    if items is not None:
+        sample = list(items)
+        if len(sample) < 2:
+            raise ValueError("items must contain at least two items")
+    else:
+        sample = _sample_items(cls.modality)
+
+    def _fresh_sample() -> list[Any]:
+        return copy.deepcopy(sample)
+
+    def _fit_encoder(
+        enc: encoder_base.BaseEncoder,
+        X: Sequence[Any],
+        y: Any = None,
+    ) -> encoder_base.BaseEncoder:
+        if isinstance(enc, encoder_pretrained.PretrainedEncoder):
+            try:
+                enc._import()  # noqa: SLF001 - skip cleanly if optional extra is missing.
+            except ImportError as error:
+                raise unittest.SkipTest(
+                    f"{cls.__name__} is not installed: {error}"
+                ) from None
+        return enc.fit(X, y)
+
+    def _registration() -> None:
+        found = encoder_conformance.problems(cls)
+        _require(not found, f"static contract problems: {'; '.join(found)}")
+        warned = encoder_conformance.discouraged_overrides(cls)
+        _require(
+            not warned, f"unsupported encoder overrides: {'; '.join(warned)}"
+        )
+        enc = build()
+        kind = getattr(enc, "gradient_kind", None)
+        if isinstance(kind, str):
+            _require(
+                kind in _steps.GRADIENT_KINDS,
+                f"gradient_kind = {kind!r}, not one of {_steps.GRADIENT_KINDS}",
+            )
+        if registered_name is not None:
+            _require(
+                registered_name in encoder_registry.list_encoders(),
+                f"{registered_name!r} is not in list_encoders()",
+            )
+            built = encoder_registry.get_encoder(registered_name, **params)
+            _require(
+                isinstance(built, cls),
+                f"get_encoder({registered_name!r}) did not build "
+                f"{cls.__name__}",
+            )
+            cap = encoder_capabilities.capabilities(registered_name)
+            _require(
+                cap.modality == cls.modality,
+                f"capabilities({registered_name!r}).modality mismatch",
+            )
+            _require(
+                cap.gradient_kind == getattr(built, "gradient_kind", "barrier"),
+                f"capabilities({registered_name!r}).gradient_kind mismatch",
+            )
+            _require(
+                cap.pretrained
+                == issubclass(cls, encoder_pretrained.PretrainedEncoder),
+                f"capabilities({registered_name!r}).pretrained mismatch",
+            )
+
+    def _scikit_learn_constructor() -> None:
+        items_copy = _fresh_sample()
+        enc = build()
+        default_ok = True
+        try:
+            cls()
+        except TypeError:
+            default_ok = False
+        for check in _CONSTRUCTOR_CHECKS:
+            if (
+                is_instance
+                and not default_ok
+                and check
+                is estimator_checks.check_parameters_default_constructible
+            ):
+                continue
+            check(cls.__name__, enc)
+        try:
+            enc.transform(items_copy)
+        except exceptions.NotFittedError:
+            pass
+        else:
+            raise AssertionError(
+                "transform before fit did not raise NotFittedError"
+            )
+        y = np.arange(len(items_copy), dtype=float)
+        fitted = _fit_encoder(build(), items_copy, y)
+        _require(fitted is not None, "fit(X, y) returned None")
+
+    def _common_api() -> None:
+        items_copy = _fresh_sample()
+        snapshot = copy.deepcopy(items_copy)
+        fitted = _fit_encoder(build(), items_copy)
+        params_before = copy.deepcopy(fitted.get_params(deep=False))
+        names = list(fitted.get_feature_names_out())
+        out = fitted.transform([*items_copy, None])
+        _require(
+            _values_equal(items_copy, snapshot),
+            "fit or transform modified caller input items in place",
+        )
+        _require(
+            _values_equal(fitted.get_params(deep=False), params_before),
+            "transform modified the encoder's parameters",
+        )
+        _require(out.ndim == 2, f"transform returned {out.ndim}-D array")
+        _require(
+            out.shape == (len(items_copy) + 1, len(names)),
+            f"expected shape {(len(items_copy) + 1, len(names))},"
+            f" got {out.shape}",
+        )
+        _require(
+            len(set(names)) == len(names),
+            "get_feature_names_out returned duplicate names",
+        )
+        _require(
+            all(isinstance(name, str) for name in names),
+            "get_feature_names_out returned a non-string name",
+        )
+        _require(
+            out.dtype.kind == "f",
+            f"transform returned non-float dtype {out.dtype}",
+        )
+        _require(
+            bool(np.isfinite(out[: len(items_copy)]).all()),
+            "transform returned non-finite values on valid items",
+        )
+        _require(
+            bool(np.isnan(out[-1]).all()),
+            "transform did not return all NaN for a missing item",
+        )
+
+    def _row_alignment() -> None:
+        items_copy = _fresh_sample()
+        fitted = _fit_encoder(build(), items_copy)
+        base_out = fitted.transform(items_copy)
+        perm = np.random.default_rng(11).permutation(len(items_copy))
+        perm_out = fitted.transform([items_copy[i] for i in perm])
+        np.testing.assert_allclose(
+            perm_out, base_out[perm], rtol=1e-5, atol=1e-5
+        )
+        solo_row = fitted.transform(items_copy[:1])
+        np.testing.assert_allclose(solo_row, base_out[:1], rtol=1e-5, atol=1e-5)
+        solo = _fit_encoder(build(batch_size=1), items_copy)
+        np.testing.assert_allclose(
+            solo.transform(items_copy), base_out, rtol=1e-5, atol=1e-5
+        )
+
+    def _clone_and_pickle() -> None:
+        items_copy = _fresh_sample()
+        enc = build()
+        _require(
+            sklearn_base.clone(enc).get_params() == enc.get_params(),
+            "a clone changes the encoder parameters",
+        )
+        fitted = _fit_encoder(enc, items_copy)
+        again = pickle.loads(pickle.dumps(fitted))
+        np.testing.assert_array_equal(
+            again.transform(items_copy), fitted.transform(items_copy)
+        )
+
+    def _cache_replays_embeddings() -> None:
+        items_copy = _fresh_sample()
+        uncached = _fit_encoder(build(cache=False), items_copy).transform(
+            items_copy
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cached = _fit_encoder(build(cache=tmpdir), items_copy)
+            cold = cached.transform(items_copy)
+            warm = cached.transform(items_copy)
+        np.testing.assert_array_equal(cold, uncached)
+        np.testing.assert_array_equal(warm, uncached)
+
+    def _gradient_path() -> None:
+        items_copy = _fresh_sample()
+        fitted = _fit_encoder(build(), items_copy)
+        kind = _steps.gradient_kind(fitted)
+        if kind != "barrier":
+            try:
+                import torch  # noqa: PLC0415 - torch is an optional extra.
+            except ImportError:
+                raise unittest.SkipTest("torch is not installed") from None
+            arrays = [fitted._array(item) for item in items_copy]  # noqa: SLF001
+            if any(arr is None for arr in arrays):
+                raise unittest.SkipTest(
+                    f"{cls.__name__}._array returned None on sample items"
+                )
+            shapes = {np.asarray(arr).shape for arr in arrays}
+            if len(shapes) != 1:
+                raise unittest.SkipTest(
+                    f"{cls.__name__} sample items do not share one shape"
+                )
+            stacked = np.stack(
+                [np.asarray(arr, dtype=np.float64) for arr in arrays]
+            )
+            expected = fitted.transform(items_copy)
+            tensor = torch.tensor(
+                stacked, dtype=torch.float64, requires_grad=True
+            )
+            got = fitted.forward(tensor)
+            np.testing.assert_allclose(
+                got.detach().cpu().numpy(), expected, rtol=1e-4, atol=1e-4
+            )
+            _require(
+                bool(got.requires_grad),
+                f"{cls.__name__}.forward detached from autograd graph",
+            )
+            got.sum().backward()
+            grad = tensor.grad
+            _require(
+                grad is not None
+                and bool(grad.isfinite().all())
+                and bool(grad.abs().sum() > 0),
+                f"{cls.__name__}.forward gradients missing, non-finite,"
+                " or zero",
+            )
+            return
+
+        found = _steps.barrier("encoder", fitted)
+        _require(
+            found is not None and bool(found.reason),
+            f"barrier encoder {cls.__name__} lacks a barrier reason",
+        )
+
+    return {
+        "registration": _registration,
+        "scikit_learn_constructor": _scikit_learn_constructor,
+        "common_api": _common_api,
+        "row_alignment": _row_alignment,
+        "clone_and_pickle": _clone_and_pickle,
+        "cache_replays_embeddings": _cache_replays_embeddings,
+        "gradient_path": _gradient_path,
+    }

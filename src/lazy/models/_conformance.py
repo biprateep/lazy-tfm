@@ -28,12 +28,44 @@ from lazy.models import _transforms
 
 __all__ = [
     "check_static",
+    "discouraged_overrides",
     "overrides",
     "parameter_problems",
     "pins",
     "problems",
     "refuse",
 ]
+
+_DISCOURAGED_OVERRIDES: tuple[tuple[str, str], ...] = (
+    (
+        "fit",
+        "override _before_fit or _after_fit instead of fit so shared"
+        " validation, planning, and provenance checks still run",
+    ),
+    (
+        "_fit",
+        "override _before_fit or _after_fit instead of _fit so shared"
+        " validation, planning, and provenance checks still run",
+    ),
+    *(
+        (
+            name,
+            "implement _predict_group (and _predict_members if trimmed)"
+            " instead; other prediction methods bypass an override of one",
+        )
+        for name in (
+            "predict",
+            "predict_proba",
+            "predict_quantiles",
+            "predict_interval",
+            "predict_cdf",
+            "predict_pit",
+            "predict_distribution",
+            "_predict_distribution",
+            "_distribution_chunks",
+        )
+    ),
+)
 
 
 def problems(cls: type, name: str) -> list[str]:
@@ -77,6 +109,29 @@ def overrides(cls: type, method: str) -> bool:
     return getattr(cls, method) is not getattr(
         _ensemble.ContextEnsembleEstimator, method
     )
+
+
+def discouraged_overrides(cls: type) -> list[str]:
+    """Lists discouraged overrides of shared backend base-class methods.
+
+    Args:
+        cls: Candidate backend class.
+
+    Returns:
+        One warning message per discouraged override; empty if none or if
+        ``cls`` is not a :class:`~lazy.models.ContextEnsembleEstimator`
+        subclass.
+    """
+    if not (
+        isinstance(cls, type)
+        and issubclass(cls, _ensemble.ContextEnsembleEstimator)
+    ):
+        return []
+    found: list[str] = []
+    for method, guidance in _DISCOURAGED_OVERRIDES:
+        if overrides(cls, method):
+            found.append(f"overrides {method}: {guidance}")
+    return found
 
 
 def pins(

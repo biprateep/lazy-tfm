@@ -18,12 +18,13 @@ from __future__ import annotations
 
 import inspect
 
+from lazy import _steps
 from lazy.encoders import _base
 from lazy.encoders import _pretrained
 from lazy.models import _conformance
 from lazy.models import _hub
 
-__all__ = ["check_static", "problems"]
+__all__ = ["check_static", "discouraged_overrides", "problems"]
 
 
 def problems(cls: type) -> list[str]:
@@ -74,6 +75,40 @@ def _pretrained_problems(cls: type[_pretrained.PretrainedEncoder]) -> list[str]:
             f"recipes {sorted(recipes)} are not the models pinned for"
             f" {cls.modality!r} in ENCODER_CHECKPOINTS, {sorted(pinned)}"
         )
+    return found
+
+
+def discouraged_overrides(cls: type) -> list[str]:
+    """Lists discouraged overrides and incomplete gradient declarations.
+
+    Args:
+        cls: Candidate encoder class.
+
+    Returns:
+        One warning message per problem; empty if none or if ``cls`` is not a
+        :class:`~lazy.encoders.BaseEncoder` subclass.
+    """
+    if not (isinstance(cls, type) and issubclass(cls, _base.BaseEncoder)):
+        return []
+    found: list[str] = []
+    if getattr(cls, "get_feature_names_out") is not getattr(
+        _base.BaseEncoder, "get_feature_names_out"
+    ):
+        found.append(
+            "overrides get_feature_names_out: override _names instead so"
+            " modality/class prefixes stay consistent"
+        )
+    kind = getattr(cls, "gradient_kind", None)
+    if isinstance(kind, str):
+        if kind not in _steps.GRADIENT_KINDS:
+            found.append(
+                f"gradient_kind = {kind!r}, not one of {_steps.GRADIENT_KINDS}"
+            )
+        elif kind != "barrier" and getattr(cls, "forward", None) is None:
+            found.append(
+                f"declares gradient_kind={kind!r} without forward; gradient"
+                " paths fall back to 'barrier'"
+            )
     return found
 
 
