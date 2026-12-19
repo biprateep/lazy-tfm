@@ -65,6 +65,15 @@ change the API.
 
 ### Changed
 
+- `lazy.time.Pretrained` with `model="chronos-2"` (via `group_ids`) or
+  `model="timesfm-3.0"` (via multi-variate `target` and `target_mask`) now
+  attends jointly across all observed channels of each multi-channel item
+  instead of encoding each channel independently, while still emitting one
+  embedding per channel in channel order with cross-channel gradients in
+  `forward()` (including bypassing `@torch.no_grad` on `TimesFM3Torch.decode`
+  when autograd is enabled). This changes embeddings for multi-channel items on
+  those two models; 1-D series and `encoders.npz` goldens are unchanged
+  ([#515](https://github.com/biprateep/lazy-tfm/issues/515), P10-04).
 - Raised the `transformers` pin to `transformers>=5.27.1,<5.28` (locked at
   `5.27.1`; floor raised from `5.24.0`) for pretrained encoders; all golden
   embeddings and outputs are unchanged
@@ -204,15 +213,6 @@ change the API.
   and compacts linear horizontal bar ticks on `plot_row` and `plot_buildup`
   sidebars via `MaxNLocator(nbins=2, min_n_ticks=2)` and scientific offsets.
 - `Network.fit` preserves the fitted encoder when a refit fails.
-- `lazy.time.Pretrained` with `model="chronos-2"` (via `group_ids`) or
-  `model="timesfm-3.0"` (via multi-variate `target` and `target_mask`) now
-  attends jointly across all observed channels of each multi-channel item
-  instead of encoding each channel independently, while still emitting one
-  embedding per channel in channel order with cross-channel gradients in
-  `forward()` (including bypassing `@torch.no_grad` on `TimesFM3Torch.decode`
-  when autograd is enabled). This changes embeddings for multi-channel items on
-  those two models; 1-D series and `encoders.npz` goldens are unchanged
-  ([#515](https://github.com/biprateep/lazy-tfm/issues/515), P10-04).
 
 ### Added
 
