@@ -116,6 +116,7 @@ from lazy.base import BaseDensityRegressor
 from lazy.base import POINT_ESTIMATORS
 from lazy.calibration import CalibratedClassifier
 from lazy.encoders import ColumnSchema
+from lazy.encoders import infer_schema
 from lazy.encoders import Schema
 from lazy.encoders import Source
 from lazy.encoders import Tabularizer
@@ -206,6 +207,7 @@ __all__ = [
     "get_checkpoint",
     "get_estimator",
     "image",
+    "infer_schema",
     "interp",
     "is_cached",
     "list_estimators",

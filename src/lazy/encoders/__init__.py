@@ -25,6 +25,7 @@ from lazy.encoders._capabilities import capabilities
 from lazy.encoders._capabilities import EncoderCapabilities
 from lazy.encoders._network import Network
 from lazy.encoders._schema import ColumnSchema
+from lazy.encoders._schema import infer_schema
 from lazy.encoders._schema import Schema
 from lazy.encoders._training import Supervised
 from lazy.encoders.registry import DEFAULT_ENCODERS
@@ -55,6 +56,7 @@ __all__ = [
     "capabilities",
     "clear_embedding_cache",
     "get_encoder",
+    "infer_schema",
     "list_encoders",
     "register",
 ]

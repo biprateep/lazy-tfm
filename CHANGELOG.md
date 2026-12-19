@@ -16,6 +16,17 @@ change the API.
   `row_alignment`, and added disallowed-override and `gradient_kind` checks to
   the `registration` checks without altering `register()` behavior
   ([#740](https://github.com/biprateep/lazy-tfm/issues/740)).
+- Added `lazy.infer_schema` (`lazy.encoders.infer_schema`) and
+  `Schema.warnings` to preview resolved column roles, encoders, and inference
+  warnings without loading weights or opening file paths or URLs
+  ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
+- Added explicit scalar role tokens (`"numeric"`, `"boolean"`, `"categorical"`,
+  `"ordered_categorical"`) in `columns=`, validating column dtypes without
+  silent coercion
+  ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
+- `Tabularizer.transform` now aligns reordered named DataFrame queries to the
+  fitted column order instead of raising
+  ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
 - Added differentiable `lazy.time.CrossChannel` (registered as
   `"time_cross_channel"`, default `n_octaves=4`) for multi-channel time series
   ([#515](https://github.com/biprateep/lazy-tfm/issues/515), P10-03). For each
@@ -72,6 +83,12 @@ change the API.
 
 ### Changed
 
+- `Tabularizer.remainder` now defaults to `"infer"` (and `Tabularizer.columns`
+  defaults to `None`), so `Tabularizer(columns={...})` without `remainder=`
+  infers undeclared columns (prose strings can become `"text"`, and path
+  objects or ambiguous arrays can warn or raise). Pass
+  `remainder="passthrough"` to keep the previous behavior
+  ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
 - Raised the `transformers` pin to `transformers>=5.27.1,<5.28` (locked at
   `5.27.1`; floor raised from `5.24.0`) for pretrained encoders; all golden
   embeddings and outputs are unchanged
