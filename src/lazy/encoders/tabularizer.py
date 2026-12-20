@@ -17,6 +17,8 @@ from __future__ import annotations
 import abc
 import collections
 from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
+import contextlib
+import contextvars
 import copy
 import dataclasses
 import itertools
@@ -276,6 +278,26 @@ class _Plan:
     weights: dict[int, float]
 
 
+# Suppresses the "inferred item columns:" clause for specified columns when an
+# outer caller already emitted its own routing LazyWarning for them.
+_SUPPRESS_INFERRED_WARNING: contextvars.ContextVar[
+    frozenset[tuple[bool, Hashable]]
+] = contextvars.ContextVar("_SUPPRESS_INFERRED_WARNING", default=frozenset())
+
+
+@contextlib.contextmanager
+def _suppress_inferred_warning(columns: Iterable[Hashable]) -> Iterator[None]:
+    """Suppresses the inferred-item clause for ``columns`` only."""
+    merged = _SUPPRESS_INFERRED_WARNING.get() | frozenset(
+        _schema.column_key(col) for col in columns
+    )
+    token = _SUPPRESS_INFERRED_WARNING.set(merged)
+    try:
+        yield
+    finally:
+        _SUPPRESS_INFERRED_WARNING.reset(token)
+
+
 _FITTED = (
     "encoders_",
     "augmentations_",
@@ -301,6 +323,8 @@ _FITTED = (
     "_declared_columns",
     "_declared_roles",
     "_resolved_columns",
+    "_inferred_categoricals",
+    "_categorical_dtypes",
     "_schema_warnings",
     "_positions",
     "_table_positions",
@@ -380,9 +404,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     ``table="keep"`` is ``table=Source(columns=None)``: the table is no
     source, the embeddings alone share the ``n_columns`` columns, and the
     table's columns follow them unchanged, as ``remainder`` gives them,
-    each keeping its type, a category and a missing value too, for the
-    model to read as it reads a table without a Tabularizer. A table that
-    is selected keeps its columns' types likewise.
+    each keeping its type (except declared or inferred categorical string
+    columns, emitted as pandas ``category`` dtype, with unseen query values
+    becoming missing), a category and a missing value too, for the model
+    to read as it reads a table without a Tabularizer. A table that is
+    selected keeps its columns' types likewise.
 
     Each reduced column of an embedding belongs to one column of items. A
     missing item is therefore ``NaN`` in its own columns alone, which the
@@ -550,11 +576,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         remainder: What becomes of the columns not in ``columns`` before
             they form the table: ``"infer"`` (the default) infers their roles
             via :func:`~lazy.infer_schema` (keeping inferred scalar columns as
-            passthrough), ``"passthrough"`` keeps them unchanged with no item
-            inference, ``"drop"`` drops them (raising ``ValueError`` when
-            ``columns=None``), and a transformer transforms them, as in
-            :class:`~sklearn.compose.ColumnTransformer`; a transformer
-            such as ``OneHotEncoder`` encodes columns that are not
+            passthrough, and emitting string or object columns inferred as
+            categorical as pandas ``category`` dtype, with unseen query values
+            becoming missing), ``"passthrough"`` keeps them unchanged with no
+            item inference (emitting columns declared ``"categorical"`` as
+            pandas ``category`` dtype), ``"drop"`` drops them (raising
+            ``ValueError`` when ``columns=None``), and a transformer transforms
+            them, as in :class:`~sklearn.compose.ColumnTransformer`; a
+            transformer such as ``OneHotEncoder`` encodes columns that are not
             numeric. ``columns=None`` declares no columns explicitly, so
             ``remainder="passthrough"`` keeps every column as a table column.
         categorical_encoder: The encoder of each column of the table that
@@ -1123,6 +1152,26 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 zip(frame.columns, frame.dtypes, strict=True)
             )
             self._table_positions = table_positions
+            cat_dtypes: dict[tuple[bool, Hashable], pd.CategoricalDtype] = {}
+            inferred_cats = getattr(self, "_inferred_categoricals", None)
+            if (
+                (declared_roles or inferred_cats)
+                and isinstance(step := self._remainder_step(), str)
+                and step == "passthrough"
+            ):
+                for col_idx, col in enumerate(rest.columns):
+                    key = _schema.column_key(col)
+                    if (
+                        declared_roles
+                        and declared_roles.get(key) == "categorical"
+                    ) or (inferred_cats and key in inferred_cats):
+                        series = rest.iloc[:, col_idx]
+                        cat_dtypes[key] = (
+                            series.dtype
+                            if isinstance(series.dtype, pd.CategoricalDtype)
+                            else pd.Categorical(series).dtype
+                        )
+            self._categorical_dtypes = cat_dtypes
             self._rest_columns = (
                 ()
                 if (
@@ -1576,22 +1625,35 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         infer_rest = (
             isinstance(self.remainder, str) and self.remainder == "infer"
         )
+        inferred_categoricals: dict[tuple[bool, Hashable], Hashable] = {}
         if infer_rest:
+            suppressed = _SUPPRESS_INFERRED_WARNING.get()
             inferred_items: list[str] = []
-            for entry in preview:
-                if not entry.declared and entry.encoder is not None:
+            for pos, entry in enumerate(preview):
+                if entry.declared:
+                    continue
+                if entry.encoder is not None:
                     resolved[entry.name] = entry.encoder
-                    inferred_items.append(
-                        f"{entry.name!r} -> {entry.role!r} ({entry.encoder})"
+                    if _schema.column_key(entry.name) not in suppressed:
+                        inferred_items.append(
+                            f"{entry.name!r} -> {entry.role!r}"
+                            f" ({entry.encoder})"
+                        )
+                elif (
+                    entry.role == "categorical"
+                    and not inputs_lib.is_scalar_dtype(frame.iloc[:, pos].dtype)
+                ):
+                    inferred_categoricals[_schema.column_key(entry.name)] = (
+                        entry.name
                     )
-            path_notices = [msg for kind, msg in notices if kind == "path"]
-            if inferred_items or path_notices:
-                parts = []
-                if inferred_items:
-                    parts.append(
-                        "inferred item columns: " + ", ".join(inferred_items)
-                    )
-                parts.extend(path_notices)
+            path_notices = [msg for _, kind, msg in notices if kind == "path"]
+            parts = []
+            if inferred_items:
+                parts.append(
+                    "inferred item columns: " + ", ".join(inferred_items)
+                )
+            parts.extend(path_notices)
+            if parts:
                 _warnings.warn(
                     "; ".join(parts)
                     + "; pass columns= or remainder='passthrough' to declare"
@@ -1599,6 +1661,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     _warnings.LazyWarning,
                 )
         self._resolved_columns: dict[Hashable, Any] = resolved
+        self._inferred_categoricals: dict[tuple[bool, Hashable], Hashable] = (
+            inferred_categoricals
+        )
         self._declared_columns: frozenset[tuple[bool, Hashable]] = declared_keys
         self._declared_roles: dict[tuple[bool, Hashable], str] = declared_roles
         self._schema_warnings: tuple[str, ...] = preview.warnings
@@ -3690,7 +3755,26 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         step = self._remainder_step()
         if isinstance(step, str):
-            return rest if step == "passthrough" else None
+            if step != "passthrough":
+                return None
+            cat_dtypes = getattr(self, "_categorical_dtypes", None)
+            if not cat_dtypes:
+                return rest
+            out = rest.copy()
+            for col_idx, col in enumerate(out.columns):
+                dtype = cat_dtypes.get(_schema.column_key(col))
+                if dtype is not None:
+                    series = out.iloc[:, col_idx]
+                    known = series.isin(dtype.categories)
+                    # Cast to object so pandas Categorical queries with extra
+                    # categories do not trigger Pandas4Warning.
+                    out.isetitem(
+                        col_idx,
+                        pd.Categorical(
+                            series.where(known).astype(object), dtype=dtype
+                        ),
+                    )
+            return out
         made = step.transform(rest)
         if isinstance(made, pd.DataFrame):
             return made

@@ -396,14 +396,14 @@ def reading(
     if resolved is not None:
         carried = dict(resolved)
         declared_roles = tab.__dict__.get("_declared_roles") or {}
-        if (
-            _drops(params["remainder"])
-            and declared_roles
-            and isinstance(tab.columns, Mapping)
-        ):
+        if declared_roles and isinstance(tab.columns, Mapping):
             for col, spec in tab.columns.items():
                 if _schema.column_key(col) in declared_roles:
                     carried[col] = spec
+        inferred_cats = tab.__dict__.get("_inferred_categoricals") or {}
+        for key, col in inferred_cats.items():
+            if key not in declared_roles:
+                carried[col] = "categorical"
         params["columns"] = carried
         if (
             isinstance(params["remainder"], str)
