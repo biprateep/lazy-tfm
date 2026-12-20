@@ -87,6 +87,7 @@ from lazy import pipeline
 from lazy.encoders import _reading
 from lazy.encoders import _schema
 from lazy.encoders import tabularizer as tabularizer_lib
+from lazy.models import _device
 from lazy.models import _differentiable as differentiable
 from lazy.models import _ensemble
 from lazy.models import ensemble
@@ -186,6 +187,12 @@ Barrier = _steps.Barrier
 
 # The query points on one autograd graph at a time, about.
 _QUERY_BUDGET = 64
+
+# Target raw float64 item tensor bytes per micro-batch in gradient passes.
+_ITEM_LEAF_BYTES_BUDGET = 32 * 1024 * 1024
+
+# Threshold below which remaining dedicated GPU memory tightens micro-batches.
+_LOW_VRAM_THRESHOLD = 2 * 1024**3
 
 # The share of a column's context rows on one value above which explain
 # warns that smoothed ranks are least accurate. Measured on TabPFN v3.5 at
@@ -5059,6 +5066,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         )
     predicted = None if classifies else distribution.mean()
     exact = None
+    sub_batch = _item_sub_batch(path.leaves, model=model)
     if ranked:
         # The model's own metrics, which the smoothed ones depart from;
         # its first batch, unsmoothed, checks the pass against predict.
@@ -5070,7 +5078,10 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         rows = slice(0, _QUERY_BUDGET)
         if classifies:
             first_probs = _pass_probabilities(
-                path, context, [leaf.queries[rows] for leaf in path.leaves]
+                path,
+                context,
+                [leaf.queries[rows] for leaf in path.leaves],
+                sub_batch=sub_batch,
             )
             _check_class_context(
                 label,
@@ -5085,7 +5096,10 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
             )
         else:
             first = _pass_means(
-                path, context, [leaf.queries[rows] for leaf in path.leaves]
+                path,
+                context,
+                [leaf.queries[rows] for leaf in path.leaves],
+                sub_batch=sub_batch,
             )
             assert predicted is not None
             _check_context(
@@ -5096,7 +5110,6 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                 remedy,
                 rounding,
             )
-    sub_batch = _item_sub_batch(path.leaves)
     # Inside torch.no_grad() too, which would build no graph. The context
     # takes no gradient, so a backend may encode it once, without autograd.
     with (
@@ -5335,23 +5348,157 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     return dataclasses.replace(explanation, columns=column_level)
 
 
-def _item_sub_batch(leaves: Sequence[_steps.Leaf]) -> int | None:
+def _iter_item_encoders(model: Any) -> Iterable[Any]:
+    """Yields fitted item encoders reachable inside ``model``."""
+    if model is None:
+        return
+    if isinstance(model, ensemble.LazyEnsembleModel):
+        for member in getattr(model, "estimators_", ()):
+            yield from _iter_item_encoders(member)
+        return
+    pipe = _paths.pipeline_of(model)
+    if pipe is None:
+        return
+    for _, step in _paths._flattened(pipe)[0]:  # noqa: SLF001 - shared step reader.
+        encoders = getattr(step, "encoders_", None)
+        if isinstance(encoders, Mapping):
+            yield from encoders.values()
+        elif getattr(step, "modality", None) is not None:
+            yield step
+
+
+def _item_sub_batch(
+    leaves: Sequence[_steps.Leaf], *, model: Any = None
+) -> int | None:
     """Micro-batch size for item leaves in a gradient pass, or ``None``.
+
+    Caps micro-batches by the rank default (``4`` for rank >= 3 items such
+    as images or token embeddings, ``8`` for 1D sequences), the smallest
+    fitted encoder ``batch_size``, and :data:`_ITEM_LEAF_BYTES_BUDGET`
+    against per-item raw tensor bytes (tightened when dedicated GPU memory
+    falls below :data:`_LOW_VRAM_THRESHOLD`).
 
     Args:
         leaves: The path's input leaves.
+        model: Optional fitted model whose item encoders bound batch size
+            and device memory budget.
 
     Returns:
-        ``4`` when any item leaf has rank at least 3 (such as images or
-        token embeddings), ``8`` for 1D sequence item leaves, or ``None``
-        when every leaf is per-column tabular data.
+        Positive micro-batch size, or ``None`` when every leaf is
+        per-column tabular data.
     """
     item_leaves = [leaf for leaf in leaves if not leaf.per_column]
     if not item_leaves:
         return None
-    if any(leaf.queries.ndim >= 3 for leaf in item_leaves):
-        return 4
-    return 8
+    default_cap = (
+        4 if any(leaf.queries.ndim >= 3 for leaf in item_leaves) else 8
+    )
+    encoder_cap = default_cap
+    budget = _ITEM_LEAF_BYTES_BUDGET
+    for enc in _iter_item_encoders(model):
+        bs = getattr(enc, "batch_size", None)
+        if (
+            isinstance(bs, numbers.Integral)
+            and not isinstance(bs, bool)
+            and int(bs) > 0
+        ):
+            encoder_cap = min(encoder_cap, int(bs))
+        dev = getattr(enc, "device_", getattr(enc, "device", None))
+        if (isinstance(dev, str) and dev.startswith("cuda")) or getattr(
+            dev, "type", None
+        ) == "cuda":
+            left = _device.dedicated_memory_left(dev)
+            if left is not None and left < _LOW_VRAM_THRESHOLD:
+                budget = min(budget, max(1, left // 8))
+    bytes_per_item = sum(
+        int(leaf.queries[0].nbytes) for leaf in item_leaves if len(leaf.queries)
+    )
+    byte_cap = (
+        max(1, budget // bytes_per_item) if bytes_per_item > 0 else default_cap
+    )
+    return max(1, min(default_cap, encoder_cap, byte_cap))
+
+
+def _detach_tables(tables: Any) -> Any:
+    """Detaches every tensor leaf inside a nested table structure."""
+    if isinstance(tables, (list, tuple)):
+        return type(tables)(_detach_tables(item) for item in tables)
+    return tables.detach()
+
+
+def _encode_table_chunked(
+    path: _paths.Path,
+    tensors: Sequence[Any],
+    sub_batch: int | None,
+) -> Any:
+    """Evaluates ``path.table`` in micro-batches along row axis 0."""
+    total = len(tensors[0])
+    if sub_batch is None or total <= sub_batch:
+        return path.table(tensors)
+    return _concat_tables(
+        [
+            path.table([t[s : s + sub_batch] for t in tensors])
+            for s in range(0, total, sub_batch)
+        ]
+    )
+
+
+def _accumulate_context_chunk_gradients(
+    path: _paths.Path,
+    contexts: Sequence[Any],
+    table_grads: Sequence[Sequence[Any]],
+    offsets: Sequence[Any],
+    missing: Sequence[Any],
+    values: _typing.FloatArray,
+    start: int,
+    n_queries: int,
+    sub_batch: int,
+) -> None:
+    """Backpropagates context table gradients through item encoders."""
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    n_context = len(contexts[0])
+    for s in range(0, n_context, sub_batch):
+        stop = min(s + sub_batch, n_context)
+        sub_contexts = [c[s:stop].detach().requires_grad_() for c in contexts]
+        sub_leaves = _flatten_tables(path.table(sub_contexts))
+        active: list[tuple[int, list[Any], list[Any]]] = []
+        for index, grads in enumerate(table_grads):
+            pairs = [
+                (leaf_out, grad_leaf[s:stop])
+                for leaf_out, grad_leaf in zip(sub_leaves, grads, strict=True)
+                if grad_leaf is not None and leaf_out.requires_grad
+            ]
+            if pairs:
+                outputs = [pair[0] for pair in pairs]
+                grad_outputs = [pair[1] for pair in pairs]
+                active.append((index, outputs, grad_outputs))
+        if not active:
+            continue
+        for pos, (index, outputs, grad_outputs) in enumerate(active):
+            found = torch.autograd.grad(
+                outputs,
+                sub_contexts,
+                grad_outputs=grad_outputs,
+                retain_graph=pos < len(active) - 1,
+                allow_unused=True,
+            )
+            which, row = divmod(index, n_queries)
+            for gradient, offset, gone in zip(
+                found, offsets, missing, strict=True
+            ):
+                if gradient is not None:
+                    values[which, start + row, s:stop] += (
+                        (
+                            gradient.detach()
+                            .cpu()
+                            .masked_fill(gone[s:stop], 0.0)
+                            * offset[s:stop]
+                        )
+                        .reshape(stop - s, -1)
+                        .sum(dim=1)
+                        .numpy()
+                    )
 
 
 def _flatten_tables(tables: Any) -> list[Any]:
@@ -5472,6 +5619,8 @@ def _pass_means(
     path: _paths.Path,
     context: Any,
     leaves: Sequence[npt.NDArray[np.float64]],
+    *,
+    sub_batch: int | None = None,
 ) -> _typing.FloatArray:
     """The predicted means of some points, through a path's pass.
 
@@ -5479,6 +5628,7 @@ def _pass_means(
         path: The path.
         context: The context's table, as ``path.table`` gives it.
         leaves: Each leaf's points, with one row per point.
+        sub_batch: Optional micro-batch size for item leaves.
 
     Returns:
         The means, shape (n,), computed without a graph.
@@ -5486,7 +5636,13 @@ def _pass_means(
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
     with torch.no_grad():
-        query = path.table([_paths.tensor(points) for points in leaves])
+        query = _detach_tables(
+            _encode_table_chunked(
+                path,
+                [_paths.tensor(points) for points in leaves],
+                sub_batch,
+            )
+        )
         dist = path.density(query, context)
         if isinstance(dist, differentiable.TorchCategorical):
             raise RuntimeError(
@@ -5499,6 +5655,8 @@ def _pass_probabilities(
     path: _paths.Path,
     context: Any,
     leaves: Sequence[npt.NDArray[np.float64]],
+    *,
+    sub_batch: int | None = None,
 ) -> _typing.FloatArray:
     """The predicted class probabilities of some points, through a path's pass.
 
@@ -5506,6 +5664,7 @@ def _pass_probabilities(
         path: The path.
         context: The context's table, as ``path.table`` gives it.
         leaves: Each leaf's points, with one row per point.
+        sub_batch: Optional micro-batch size for item leaves.
 
     Returns:
         The probabilities, shape (n, n_classes), computed without a graph.
@@ -5513,7 +5672,13 @@ def _pass_probabilities(
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
     with torch.no_grad():
-        query = path.table([_paths.tensor(points) for points in leaves])
+        query = _detach_tables(
+            _encode_table_chunked(
+                path,
+                [_paths.tensor(points) for points in leaves],
+                sub_batch,
+            )
+        )
         dist = path.density(query, context)
         if not isinstance(dist, differentiable.TorchCategorical):
             raise RuntimeError(
@@ -5872,10 +6037,18 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
     differentiable.refuse_inference_mode(label)
+    sub_batch = _item_sub_batch(path.leaves, model=model)
+    n_context = len(y_context)
+    chunked_ctx = sub_batch is not None and n_context > sub_batch
     with torch.no_grad():
-        ranked = path.ranked(
-            path.table([_paths.tensor(leaf.context) for leaf in path.leaves])
+        context_init = _detach_tables(
+            _encode_table_chunked(
+                path,
+                [_paths.tensor(leaf.context) for leaf in path.leaves],
+                sub_batch,
+            )
         )
+        ranked = path.ranked(context_init)
     if ranked:
         _warnings.warn(
             f"{label} takes the gradient in the context rows through the"
@@ -5896,7 +6069,6 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     contexts = [
         _paths.tensor(leaf.context).requires_grad_() for leaf in path.leaves
     ]
-    n_context = len(y_context)
     values = np.zeros((len(attributed), len(y), n_context))
     full = np.empty((len(attributed), len(y)))
     distribution = model.predict_distribution(queries)
@@ -5919,10 +6091,21 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
         for start in range(0, len(y), _QUERY_BUDGET):
             rows = slice(start, start + _QUERY_BUDGET)
             with torch.no_grad():
-                query = path.table(
-                    [_paths.tensor(leaf.queries[rows]) for leaf in path.leaves]
+                query = _detach_tables(
+                    _encode_table_chunked(
+                        path,
+                        [
+                            _paths.tensor(leaf.queries[rows])
+                            for leaf in path.leaves
+                        ],
+                        sub_batch,
+                    )
                 )
-            density = path.density(query, path.table(contexts))
+            if chunked_ctx:
+                context_table = _concat_tables([context_init])
+                density = path.density(query, context_table)
+            else:
+                density = path.density(query, path.table(contexts))
             if isinstance(density, differentiable.TorchCategorical):
                 assert isinstance(
                     distribution, distributions.CategoricalDistribution
@@ -5955,24 +6138,48 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
             # graph.
             flat = at_rows.reshape(-1)
             n_queries = at_rows.shape[1]
-            for index, value in enumerate(flat):
-                found = torch.autograd.grad(
-                    value,
+            if chunked_ctx:
+                assert sub_batch is not None
+                table_leaves = _flatten_tables(context_table)
+                table_grads = [
+                    torch.autograd.grad(
+                        value,
+                        table_leaves,
+                        retain_graph=index < len(flat) - 1,
+                        allow_unused=True,
+                    )
+                    for index, value in enumerate(flat)
+                ]
+                _accumulate_context_chunk_gradients(
+                    path,
                     contexts,
-                    retain_graph=index < len(flat) - 1,
-                    allow_unused=True,
+                    table_grads,
+                    offsets,
+                    missing,
+                    values,
+                    start,
+                    n_queries,
+                    sub_batch,
                 )
-                which, row = divmod(index, n_queries)
-                for gradient, offset, gone in zip(
-                    found, offsets, missing, strict=True
-                ):
-                    if gradient is not None:
-                        values[which, start + row] += (
-                            (gradient.masked_fill_(gone, 0.0) * offset)
-                            .reshape(n_context, -1)
-                            .sum(dim=1)
-                            .numpy()
-                        )
+            else:
+                for index, value in enumerate(flat):
+                    found = torch.autograd.grad(
+                        value,
+                        contexts,
+                        retain_graph=index < len(flat) - 1,
+                        allow_unused=True,
+                    )
+                    which, row = divmod(index, n_queries)
+                    for gradient, offset, gone in zip(
+                        found, offsets, missing, strict=True
+                    ):
+                        if gradient is not None:
+                            values[which, start + row] += (
+                                (gradient.masked_fill_(gone, 0.0) * offset)
+                                .reshape(n_context, -1)
+                                .sum(dim=1)
+                                .numpy()
+                            )
     return values, full
 
 
