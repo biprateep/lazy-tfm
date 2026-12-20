@@ -79,8 +79,11 @@ def test_parse_irregular_preserves_input_order_for_duplicate_timestamps():
     vals = np.arange(22, dtype=float)
     expected = np.concatenate([[21.0], np.arange(1.0, 21.0), [0.0]])
     frame = pd.DataFrame({"time": times, "channel": ["g"] * 22, "value": vals})
+    series_num = irr.parse_irregular(frame)
+    assert series_num.time_unit == "numeric"
+    np.testing.assert_array_equal(series_num.values[0], expected)
     np.testing.assert_array_equal(
-        irr.parse_irregular(frame).values[0], expected
+        series_num.times[0], np.array([0.0] + [1.0] * 20 + [5.0])
     )
 
     base = pd.Timestamp("2026-01-01T00:00:00Z")
@@ -88,8 +91,11 @@ def test_parse_irregular_preserves_input_order_for_duplicate_timestamps():
     dt_frame = pd.DataFrame(
         {"time": dt_times, "channel": ["g"] * 22, "value": vals}
     )
-    np.testing.assert_array_equal(
-        irr.parse_irregular(dt_frame).values[0], expected
+    series_dt = irr.parse_irregular(dt_frame)
+    assert series_dt.time_unit == "seconds"
+    np.testing.assert_array_equal(series_dt.values[0], expected)
+    np.testing.assert_allclose(
+        series_dt.times[0], np.array([0.0] + [1.0] * 20 + [5.0]), atol=1e-12
     )
 
 
@@ -158,6 +164,12 @@ def test_parse_irregular_rejects_datetime_ns_span_overflow():
         }
     )
     with pytest.raises(ValueError, match="time.*overflows int64"):
+        irr.parse_irregular(frame)
+
+
+def test_parse_irregular_rejects_float64_span_overflow():
+    frame = _numeric_frame([(-1e308, "g", 1.0), (1e308, "g", 2.0)])
+    with pytest.raises(ValueError, match="time.*overflows float64"):
         irr.parse_irregular(frame)
 
 
@@ -353,7 +365,11 @@ def test_is_missing_series_rejects_malformed_empty_irregular_frames():
         ("time", pd.Series([1 + 2j, 3 + 4j]), "time.*complex"),
         ("value", pd.Series([True, False], dtype=bool), "value.*boolean"),
         ("value", pd.Series(["x", "y"], dtype=object), "value.*real numbers"),
-        ("value", pd.Series([1.0, False], dtype=object), "value.*real numbers"),
+        (
+            "value",
+            pd.Series([1.0, False], dtype=object),
+            "value.*real numbers",
+        ),
         (
             "value",
             pd.Series([1.0, np.array([1.0, 2.0])], dtype=object),
@@ -447,7 +463,7 @@ def test_from_regular_rejects_3d_array():
 )
 def test_from_regular_rejects_named_or_mismatched_channels(bad_channels):
     arr = np.array([[1.0, 2.0], [3.0, 4.0]])
-    with pytest.raises(ValueError, match="positional channels"):
+    with pytest.raises(ValueError, match="expected channels.*got positional"):
         irr.from_regular(arr, channels=bad_channels)
 
 
@@ -489,7 +505,7 @@ def test_stack_irregular_gives_identical_rows_alone_and_in_a_batch():
     assert np.isnan(batched.spans[2])
 
 
-def test_stack_irregular_mixes_arrays_and_wide_dataframes_in_positional_order():
+def test_stack_irregular_mixes_arrays_and_wide_frames_in_positional_order():
     arr = np.array([[1.0, 4.0], [2.0, 5.0]])
     wide_rg = pd.DataFrame({"r": [10.0, 20.0], "g": [100.0, 200.0]})
     batch = irr.stack_irregular([arr, wide_rg], channels=(0, 1))

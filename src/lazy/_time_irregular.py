@@ -8,8 +8,6 @@ at different times. This module validates those frames early, converts both
 irregular frames and regular 1-D/2-D arrays or wide DataFrames into one
 ``(values, times, mask)`` layout, and pads batches into
 ``(n, n_channels, length)`` arrays (or torch tensors).
-
-Public time-series encoders do not call this module yet.
 """
 
 from __future__ import annotations
@@ -95,13 +93,18 @@ class IrregularBatch:
     time_unit: _TimeUnit
 
     def as_tensors(
-        self, *, device: Any = None, dtype: Any = None
+        self,
+        *,
+        device: Any = None,
+        dtype: Any = None,
     ) -> tuple[Any, Any, Any]:
         """Converts ``(values, times, mask)`` to torch tensors.
 
         Note that ``float16`` and ``bfloat16`` can overflow or lose precision
-        on large ``"seconds"`` spans, and CPU tensors with ``dtype=None`` or
-        ``torch.float64`` share memory with the batch's NumPy buffers.
+        on large ``"seconds"`` spans, and ``times`` narrower than ``float64``
+        (including ``float32``) can shift grid-endpoint boundaries relative
+        to ``1e-12``. CPU tensors with ``dtype=None`` or ``torch.float64``
+        share memory with the batch's NumPy buffers.
 
         Args:
             device: Optional target torch device.
@@ -111,8 +114,7 @@ class IrregularBatch:
         Returns:
             Tuple ``(values_t, times_t, mask_t)``, each of shape
             ``(n, n_channels, length)``; ``values_t`` and ``times_t`` have
-            the requested floating-point dtype (default ``torch.float64``)
-            and ``mask_t`` has dtype ``torch.bool``.
+            dtype ``dtype``, and ``mask_t`` has dtype ``torch.bool``.
 
         Raises:
             ValueError: If ``dtype`` is not a floating-point torch dtype.
@@ -449,7 +451,15 @@ def _relative_times(
             )
         rel_times = sort_keys.astype(np.float64) / parsed.scale
     else:
-        rel_times = np.asarray(obs_raw - float(obs_raw.min()), dtype=np.float64)
+        with np.errstate(over="ignore"):
+            rel_times = np.asarray(
+                obs_raw - float(obs_raw.min()), dtype=np.float64
+            )
+        if not bool(np.isfinite(rel_times).all()):
+            raise ValueError(
+                "column 'time' span in an irregular time series overflows "
+                "float64"
+            )
         sort_keys = rel_times
     return sort_keys, rel_times, float(rel_times.max())
 
@@ -537,34 +547,18 @@ def _fill_irregular_arrays(
     return values, times, mask
 
 
-def parse_irregular(
-    frame: pd.DataFrame, *, channels: Sequence[Any] | None = None
+def _build_irregular_series(
+    parsed: tuple[
+        _typing.FloatArray,
+        _ParsedTimes,
+        npt.NDArray[np.intp],
+        list[Any],
+        _typing.BoolArray,
+    ],
+    *,
+    channels: Sequence[Any] | None = None,
 ) -> IrregularSeries:
-    """Parses one irregular long DataFrame into :class:`IrregularSeries`.
-
-    Duplicate ``(time, channel)`` rows are retained in input order, non-finite
-    ``'value'`` entries (including ``inf``) are dropped as unobserved, and
-    ``t0`` is the earliest timestamp with a finite ``'value'``.
-
-    Args:
-        frame: DataFrame with columns ``('time', 'channel', 'value')``.
-        channels: Optional ordered channel vocabulary. When ``None``, uses
-            the sorted unique channels present among finite observations.
-
-    Returns:
-        An :class:`IrregularSeries` with each channel's finite observations
-        stably sorted by ascending relative time.
-
-    Raises:
-        ValueError: If columns, dtypes, timestamps, channels, or finite
-            ``'value'`` observations are invalid.
-    """
-    parsed = _parse_columns(frame)
-    if parsed is None:
-        raise ValueError(
-            "column 'value' in an irregular time series has no finite "
-            "observation"
-        )
+    """Builds :class:`IrregularSeries` from already validated columns."""
     raw_values, parsed_times, codes, unique_labels, observed = parsed
     obs_values = raw_values[observed]
     obs_codes = codes[observed]
@@ -595,14 +589,46 @@ def parse_irregular(
     )
 
 
+def parse_irregular(
+    frame: pd.DataFrame, *, channels: Sequence[Any] | None = None
+) -> IrregularSeries:
+    """Parses one irregular long DataFrame into :class:`IrregularSeries`.
+
+    Duplicate ``(time, channel)`` rows are retained in input order, non-finite
+    ``'value'`` entries (including ``inf``) are dropped as unobserved, and
+    ``t0`` is the earliest timestamp with a finite ``'value'``.
+
+    Args:
+        frame: DataFrame with columns ``('time', 'channel', 'value')``.
+        channels: Optional ordered channel vocabulary. When ``None``, uses
+            the sorted unique channels present among finite observations.
+
+    Returns:
+        An :class:`IrregularSeries` with each channel's finite observations
+        stably sorted by ascending relative time.
+
+    Raises:
+        ValueError: If columns, dtypes, timestamps, channels, or finite
+            ``'value'`` observations are invalid.
+    """
+    parsed = _parse_columns(frame)
+    if parsed is None:
+        raise ValueError(
+            "column 'value' in an irregular time series has no finite "
+            "observation"
+        )
+    return _build_irregular_series(parsed, channels=channels)
+
+
 def from_regular(
     item: Any, *, channels: Sequence[Any] | None = None
 ) -> IrregularSeries:
     """Converts a 1-D/2-D regular series or wide DataFrame to layout.
 
-    Wide DataFrames keep positional column order (matching the regular time
-    encoders' ``to_numpy`` reading) and use positional labels ``0, 1, ...``
-    only; passing named channels raises ``ValueError``.
+    Converts into :class:`IrregularSeries` layout. Wide DataFrames keep
+    positional column order (matching the regular time encoders'
+    ``to_numpy`` reading) and use positional labels ``0, 1, ...`` only;
+    passing named channels raises ``ValueError``.
 
     Args:
         item: 1-D array ``(length,)``, 2-D array ``(length, n_channels)``,
@@ -648,8 +674,7 @@ def from_regular(
             type(ch) is not bool and ch == idx for idx, ch in enumerate(target)
         ):
             raise ValueError(
-                f"regular time series uses positional channels {native}; "
-                f"got {target}"
+                f"expected channels {target}, got positional {native}"
             )
         out_channels = target
     finite = np.isfinite(arr)
@@ -672,6 +697,91 @@ def from_regular(
     )
 
 
+def parse_optional_item(
+    item: Any, *, channels: Sequence[Any] | None = None
+) -> IrregularSeries | None:
+    """Parses one series item in a single pass, returning ``None`` if missing.
+
+    Args:
+        item: Missing marker, irregular long DataFrame, 1-D/2-D regular
+            array, or wide DataFrame.
+        channels: Optional ordered channel vocabulary.
+
+    Returns:
+        An :class:`IrregularSeries`, or ``None`` when ``item`` is missing,
+        empty, or has no finite observation.
+
+    Raises:
+        ValueError: If ``item`` or ``channels`` is invalid.
+    """
+    if _base._is_missing(item):  # noqa: SLF001 - shared missing semantics.
+        return None
+    if looks_like_irregular_frame(item):
+        parsed = _parse_columns(item)
+        if parsed is None:
+            return None
+        return _build_irregular_series(parsed, channels=channels)
+    if is_missing_series(item):
+        return None
+    return from_regular(item, channels=channels)
+
+
+def check_same_time_unit(series: Sequence[IrregularSeries]) -> _TimeUnit:
+    """Verifies every series in ``series`` shares one ``time_unit``.
+
+    Args:
+        series: Non-empty sequence of parsed :class:`IrregularSeries`.
+
+    Returns:
+        The shared ``"numeric"`` or ``"seconds"`` time unit.
+
+    Raises:
+        ValueError: If numeric and datetime/timedelta units are mixed.
+    """
+    time_unit: _TimeUnit = series[0].time_unit
+    for entry in series[1:]:
+        if entry.time_unit != time_unit:
+            raise ValueError(
+                "column 'time' cannot mix numeric/index and datetime/"
+                "timedelta timestamps within one batch"
+            )
+    return time_unit
+
+
+def parse_items(
+    items: Sequence[Any],
+) -> tuple[list[IrregularSeries], list[bool], tuple[Any, ...]]:
+    """Parses non-missing items and infers the sorted channel vocabulary.
+
+    Args:
+        items: Sequence of irregular or regular time-series items.
+
+    Returns:
+        Tuple ``(valid, regular_flags, channels)`` where ``valid`` holds the
+        parsed non-missing :class:`IrregularSeries`, ``regular_flags`` marks
+        whether each entry came from a regular array or wide DataFrame, and
+        ``channels`` is the sorted unique channel vocabulary (or ``(0,)``
+        when every item is missing or empty).
+
+    Raises:
+        ValueError: If any item is invalid or channel labels are incomparable.
+    """
+    valid: list[IrregularSeries] = []
+    regular_flags: list[bool] = []
+    labels: list[Any] = []
+    for item in items:
+        series = parse_optional_item(item)
+        if series is None:
+            continue
+        valid.append(series)
+        regular_flags.append(not looks_like_irregular_frame(item))
+        labels.extend(series.channels)
+    channels = (
+        _sort_channels(labels, source="channel vocabulary") if labels else (0,)
+    )
+    return valid, regular_flags, channels
+
+
 def infer_channels(items: Sequence[Any]) -> tuple[Any, ...]:
     """Infers the sorted union of observed channels across non-missing items.
 
@@ -685,19 +795,7 @@ def infer_channels(items: Sequence[Any]) -> tuple[Any, ...]:
     Raises:
         ValueError: If any item is invalid or channel labels are incomparable.
     """
-    labels: list[Any] = []
-    for item in items:
-        if is_missing_series(item):
-            continue
-        series = (
-            parse_irregular(item)
-            if looks_like_irregular_frame(item)
-            else from_regular(item)
-        )
-        labels.extend(series.channels)
-    if not labels:
-        return (0,)
-    return _sort_channels(labels, source="channel vocabulary")
+    return parse_items(items)[2]
 
 
 def stack_irregular(
@@ -723,24 +821,11 @@ def stack_irregular(
             are invalid.
     """
     target = _validated_channels(channels)
-    parsed: list[IrregularSeries | None] = []
-    for item in items:
-        if is_missing_series(item):
-            parsed.append(None)
-        elif looks_like_irregular_frame(item):
-            parsed.append(parse_irregular(item, channels=target))
-        else:
-            parsed.append(from_regular(item, channels=target))
+    parsed = [parse_optional_item(item, channels=target) for item in items]
 
     valid = [series for series in parsed if series is not None]
     if valid:
-        time_unit: _TimeUnit = valid[0].time_unit
-        for series in valid[1:]:
-            if series.time_unit != time_unit:
-                raise ValueError(
-                    "column 'time' cannot mix numeric/index and datetime/"
-                    "timedelta timestamps within one batch"
-                )
+        time_unit = check_same_time_unit(valid)
         max_width = max(series.values.shape[1] for series in valid)
     else:
         time_unit = "numeric"

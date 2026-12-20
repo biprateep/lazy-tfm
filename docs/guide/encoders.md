@@ -1570,6 +1570,58 @@ on `torch.fft` and keeps gradients for `corr0`, `xcorr_peak`,
 `coherence_octave{j}`, `mean`, and `scale`; `xcorr_lag` comes from detached
 `argmax` indices and has zero gradient.
 
+#### Resampling
+
+{class}`lazy.time.Resample` maps irregular long DataFrames with columns
+`('time', 'channel', 'value')`, as well as regular 1-D/2-D arrays and wide
+DataFrames, onto a per-series evenly spaced grid $g_k = k\,\Delta t$ starting
+at each item's earliest observed timestamp $t_0$ (with sample index as time for
+regular inputs). For `step=None` (the default), `fit` sets `step_` ($\Delta t$)
+to the median gap between consecutive distinct observed timestamps pooled across
+all channels over the non-missing context series. Pass a positive finite number
+for numeric times or a positive timedelta for datetime/timedelta times; an
+all-missing context raises `ValueError` unless `step` is passed explicitly.
+Mixing regular arrays with irregular DataFrames, or numeric times with
+datetime/timedelta times, is rejected in `fit`.
+
+With `method="bin"` (the default), each grid point averages the observed values
+in its nearest bin,
+
+$$
+y_k = \frac{1}{\lvert B_k \rvert} \sum_{i \in B_k} v_i,
+\qquad
+B_k = \left\{\, i : \lvert t_i - k\,\Delta t \rvert < \frac{\Delta t}{2} \,\right\},
+$$
+
+with midpoint ties following floating-point division
+$\lfloor t_i / \Delta t + 1/2 \rfloor$ (so bin 0 spans $[0, \Delta t / 2)$) and
+empty bins left as `NaN`.
+
+With `method="linear"`, duplicate timestamps within each channel are averaged
+first to $(\tilde t_j, \tilde v_j)$ with $\tilde t_0 < \dots < \tilde t_{r-1}$.
+For each grid point inside $[\tilde t_0, \tilde t_{r-1}]$ (up to a relative
+tolerance of $10^{-12}$) with $\tilde t_j \le g_k \le \tilde t_{j+1}$,
+
+$$
+y_k = (1 - \alpha)\,\tilde v_j + \alpha\,\tilde v_{j+1},
+\qquad
+\alpha = \frac{g_k - \tilde t_j}{\tilde t_{j+1} - \tilde t_j},
+$$
+
+and points outside $[\tilde t_0, \tilde t_{r-1}]$ stay `NaN` (no
+extrapolation). `max_length` (default `16_384`) caps each series' grid length
+and raises `ValueError` if exceeded. Both methods are linear in the values
+(`gradient_kind = "differentiable"`), so `forward()` keeps gradients through
+the values while timestamps and masks are detached.
+
+In `transform`, {class}`lazy.time.Statistics`,
+{class}`lazy.time.PowerSpectrum`, and {class}`lazy.time.CrossChannel` drop or
+compress non-finite entries, so after `method="bin"` the time-based columns of
+`Statistics` (`slope`, `autocorrelation`, and `roughness`) are computed over
+observed bins with empty bins removed. In `forward()`, those encoders raise
+`BarrierError` on non-finite values, while {class}`lazy.time.Pretrained`
+accepts interior `NaN` gaps and trims trailing `NaN` right-padding per channel.
+
 ### Spectra
 
 A spectrum is a 1D numeric array of intensities along a fixed wavelength,
