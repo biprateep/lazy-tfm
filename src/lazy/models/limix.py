@@ -19,7 +19,8 @@ on the context and the seed, never on the other queries in its chunk:
 
 * each member's feature preprocessing is fitted on the context alone
   (:mod:`lazy.models._limix_preprocess`), with upstream's own classes and
-  seeds, and without categorical detection or encoding;
+  seeds, encoding only the categorical columns marked by
+  ``categorical_features`` (no heuristic detection);
 * the feature positional embedding is drawn from a dedicated CPU generator;
 * the key/value cache (``kv_cache``, default on) is a port: the context goes
   through the network once, at fit, and each chunk of queries attends to it
@@ -94,23 +95,27 @@ once its recipe is checked against upstream's.
 class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     """Target distributions from LimiX-2's bucket probabilities.
 
-    Every feature is numeric. Upstream would treat a column with fewer than
-    four distinct values as categorical (on contexts of 100 rows or more) and
-    encode it; across the package no model infers categoricals, so LimiX does
-    not either.
+    Only columns marked by ``categorical_features`` are encoded as
+    categorical, using LimiX's own ``CategoricalFeatureEncoder`` fitted on
+    the context alone. Upstream would also infer a column with fewer than four
+    distinct values as categorical (on contexts of 100 rows or more); across
+    the package no model infers categoricals, so LimiX does not either.
 
     Under ``transforms="auto"`` each member runs one of upstream's pipelines,
     pinned in :data:`lazy.models._limix_preprocess.RECIPE`: its constant and
     all-missing context columns dropped, then either a uniform quantile
     transform with the original columns and SVD components appended, or
     upstream's Yeo-Johnson (missing values imputed to the mean,
-    standardized), then the column shuffle. Under an explicit
-    ``transforms`` a member sees that transform and what LimiX cannot do
-    without: the constant and all-missing columns dropped, and inside the
-    network missing values replaced by the context mean (with an indicator),
-    each column standardized on the context and clipped at 100 standard
-    deviations. Either way the context targets are standardized (mean and
-    sample standard deviation), as the buckets are in those units.
+    standardized), any marked categorical columns encoded, then the column
+    shuffle. Under an explicit ``transforms`` a member sees that transform,
+    any marked categorical columns encoded with upstream's
+    ``CategoricalFeatureEncoder`` using ``"onehot"`` (with
+    ``onehot_size_fallback=True``), and what LimiX cannot do without: the
+    constant and all-missing columns dropped, and inside the network missing
+    values replaced by the context mean (with an indicator), each column
+    standardized on the context and clipped at 100 standard deviations. Either
+    way the context targets are standardized (mean and sample standard
+    deviation), as the buckets are in those units.
 
     The parameters every backend shares mean what :doc:`/guide/interface`
     states; each entry below adds only what differs on LimiX-2.
@@ -160,7 +165,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         random_state: The ensemble's seed. A group of members is run with
             the seed of its first member, ``i``, drawn from
             ``SeedSequence([random_state, i])``, which seeds each member's
-            rebalancing and shuffle as upstream's ``seed`` does, and its
+            rebalancing, categorical encoding and shuffle as upstream's
+            ``seed`` does, and its
             feature positional embedding.
         chunk_size: Query rows per forward pass; exact up to float rounding.
         softmax_temperature: Divides the bucket logits before the softmax.
@@ -222,7 +228,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     kv_cache_rtol = 1e-4  # Float rounding: the cached rows batch differently.
     # LimiX-2 clips no outliers; outlier_threshold is scaffolded by SoftClip.
     native_outlier_clipping = False
-    native_categorical = False
+    native_categorical = True
     # LimiX's own shuffler permutes the columns its pipeline outputs, the
     # original columns and the SVD components among the rest, as upstream
     # does, so a member that runs on its own shuffles natively too.
@@ -398,7 +404,7 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
 
     def _group_member_specs(
         self, group: _members.MemberGroup
-    ) -> tuple[tuple[str, ...], list[tuple[int, int]]]:
+    ) -> tuple[tuple[str, ...], list[tuple[int, int, int]]]:
         """The pipeline tokens and seeds for each member in ``group``."""
         recipe = _limix_preprocess.auto_tokens(self._n_members())
         tokens = group.native_transforms or tuple(
@@ -406,6 +412,38 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         )
         seeds = _limix_preprocess.member_seeds(group.seed, group.n_members)
         return tokens, list(seeds)
+
+    def _fit_group_members(
+        self,
+        X: _typing.FloatArray,
+        group: _members.MemberGroup,
+        targets: Sequence[Any],
+        *,
+        task: str = "regression",
+        permutations: Sequence[_typing.IntArray] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fits each member's pipeline and builds its stream entry."""
+        categorical = self._categorical_columns(group)
+        tokens, seeds = self._group_member_specs(group)
+        members = []
+        for idx, (token, member_seed, target) in enumerate(
+            zip(tokens, seeds, targets, strict=True)
+        ):
+            pipeline = _limix_preprocess.MemberPipeline(
+                token, member_seed, shuffle=group.feature_shuffle
+            ).fit(X, categorical=categorical)
+            entry: dict[str, Any] = {
+                "pipeline": pipeline,
+                "member": _limix_stream.Member(
+                    pipeline.transform(X), target, seed=group.seed, task=task
+                ),
+                "cache": None,
+                "use_cache": False,
+            }
+            if permutations is not None:
+                entry["permutation"] = permutations[idx]
+            members.append(entry)
+        return members
 
     def _fit_class_group(
         self,
@@ -418,35 +456,19 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             return {"members": [], "constant_class": int(present[0])}
         _, local_y = np.unique(y, return_inverse=True)
         scaler, scaled_X = _fit_cls_scaler(X)
-        tokens, seeds = self._group_member_specs(group)
         permutations = _class_permutations(
             group.n_members,
             len(present),
             group.seed,
             shuffle=self.class_shuffle,
         )
-        members = []
-        for token, member_seed, permutation in zip(
-            tokens, seeds, permutations, strict=True
-        ):
-            pipeline = _limix_preprocess.MemberPipeline(
-                token, member_seed, shuffle=group.feature_shuffle
-            ).fit(scaled_X)
-            member = _limix_stream.Member(
-                pipeline.transform(scaled_X),
-                permutation[local_y].astype(np.float32),
-                seed=group.seed,
-                task="classification",
-            )
-            members.append(
-                {
-                    "pipeline": pipeline,
-                    "member": member,
-                    "cache": None,
-                    "use_cache": False,
-                    "permutation": permutation,
-                }
-            )
+        members = self._fit_group_members(
+            scaled_X,
+            group,
+            [p[local_y].astype(np.float32) for p in permutations],
+            task="classification",
+            permutations=permutations,
+        )
         return {"members": members, "present": present, "scaler": scaler}
 
     def _fit_group(
@@ -457,23 +479,9 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     ) -> Any:
         mean, std = _standardisation(y)
         _bucket_edges(self.borders_, mean, std)  # Fails early if they merge.
-        tokens, seeds = self._group_member_specs(group)
-        members = []
-        for token, member_seed in zip(tokens, seeds, strict=True):
-            pipeline = _limix_preprocess.MemberPipeline(
-                token, member_seed, shuffle=group.feature_shuffle
-            ).fit(X)
-            member = _limix_stream.Member(
-                pipeline.transform(X), (y - mean) / std, seed=group.seed
-            )
-            members.append(
-                {
-                    "pipeline": pipeline,
-                    "member": member,
-                    "cache": None,
-                    "use_cache": False,
-                }
-            )
+        members = self._fit_group_members(
+            X, group, [(y - mean) / std] * group.n_members
+        )
         return {"members": members, "mean": mean, "std": std}
 
     def _predict_class_group(

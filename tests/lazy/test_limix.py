@@ -1098,7 +1098,7 @@ def test_member_pipeline_forward_preserves_fit_input_dtype(
 
     monkeypatch.setattr(_limix_source, "load", _Loaded)
     pipe = _limix_preprocess.MemberPipeline(
-        "auto_quantile", (1, 2), shuffle=False
+        "auto_quantile", (1, 2, 3), shuffle=False
     )
     rng = np.random.default_rng(3)
     X_fit = rng.normal(size=(12, 3)).astype(fit_dtype)
@@ -1352,3 +1352,135 @@ def test_forward_graph_cached_avoids_redundant_context_encodings(monkeypatch):
     q_tmp.grad.zero_()
     (out_tmp[1:].sum()).backward()
     torch.testing.assert_close(grad_first + q_tmp.grad, q_ref.grad)
+
+
+def _mixed_table(n_rows=120, *, task="regression", seed=0):
+    """Mixed numeric + unordered categorical DataFrame with missing values."""
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(seed)
+    color = rng.choice(["red", "green", "blue"], size=n_rows)
+    flag = rng.choice(["yes", "no"], size=n_rows)
+    x1 = rng.normal(size=n_rows)
+    x2 = rng.normal(size=n_rows)
+    frame = pd.DataFrame(
+        {
+            "x1": x1,
+            "color": pd.Categorical(color, categories=["red", "green", "blue"]),
+            "flag": pd.Categorical(flag, categories=["yes", "no"]),
+            "x2": x2,
+        }
+    )
+    frame.loc[0, "x1"] = np.nan
+    frame.loc[5, "color"] = np.nan
+    if task == "classification":
+        scores = x1 + 2.0 * (color == "red") - 1.5 * (color == "blue")
+        y = (scores > 0.0).astype(int)
+    else:
+        y = (
+            x1
+            + 3.0 * (color == "green")
+            - 2.0 * (color == "blue")
+            + 1.0 * (flag == "yes")
+            + rng.normal(0, 0.1, size=n_rows)
+        )
+    return frame, y
+
+
+def test_limix_declares_native_categorical():
+    assert limix.LimiXBarDistribution.native_categorical is True
+    assert lazy.models.capabilities("limix").native_categorical is True
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_len"),
+    [
+        ({"transforms": "auto"}, 4),
+        ({"transforms": "none"}, 4),
+        ({"transforms": "quantile+original"}, 8),
+        ({"transforms": "auto", "max_features": 2}, 2),
+        ({"transforms": "auto", "bag_size": 80}, 4),
+        ({"transforms": "auto", "categorical_features": [1, 2]}, 4),
+    ],
+)
+def test_categorical_mask_reaches_limix_pipeline_in_its_own_order(
+    monkeypatch, params, expected_len
+):
+    frame, y = _mixed_table(n_rows=100, task="regression", seed=1)
+    if "categorical_features" in params:
+        X = frame.assign(
+            color=frame["color"].cat.codes.astype(float),
+            flag=frame["flag"].cat.codes.astype(float),
+        ).to_numpy()
+    else:
+        X = frame
+    fakes.install("limix", monkeypatch)
+    model = _model(**params).fit(X, y)
+    for group, handle in zip(model.member_groups_, model.handles_, strict=True):
+        assert group.permutation is None
+        expected = model._categorical_columns(group)
+        assert expected.size == expected_len
+        for entry in handle["members"]:
+            np.testing.assert_array_equal(
+                entry["pipeline"].categorical_, expected
+            )
+
+
+def test_categorical_mask_reaches_limix_classifier_pipeline(monkeypatch):
+    frame, y = _mixed_table(n_rows=100, task="classification", seed=2)
+    fakes.install("limix", monkeypatch)
+    model = _model(task="classification").fit(frame, y)
+    for group, handle in zip(model.member_groups_, model.handles_, strict=True):
+        expected = model._categorical_columns(group)
+        for entry in handle["members"]:
+            np.testing.assert_array_equal(
+                entry["pipeline"].categorical_, expected
+            )
+
+
+def test_limix_forward_refuses_categorical_columns(monkeypatch):
+    pytest.importorskip("torch")
+    frame, y = _mixed_table(n_rows=60, task="regression", seed=3)
+    fakes.install("limix", monkeypatch)
+    model = _model().fit(frame, y)
+    with pytest.raises(ValueError, match="no categorical column"):
+        model._check_differentiable(context_moves=False)
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("task", ["regression", "classification"])
+def test_real_limix_encodes_categorical_columns_differently_from_codes(task):
+    frame, y = _mixed_table(n_rows=120, task=task, seed=4)
+    train_X, query_X = frame.iloc[:100], frame.iloc[100:]
+    # Add an unseen category in the query frame to check handling.
+    query_X = query_X.assign(
+        color=query_X["color"].cat.add_categories(["purple"])
+    )
+    query_X.iloc[0, query_X.columns.get_loc("color")] = "purple"
+
+    def _as_codes(df):
+        return df.assign(
+            **{
+                col: df[col].cat.codes.astype(float).where(df[col].notna())
+                for col in ("color", "flag")
+            }
+        )
+
+    codes_train, codes_query = _as_codes(train_X), _as_codes(query_X)
+    native = _model(task=task).fit(train_X, y[:100])
+    codes = _model(task=task, categorical_features=None).fit(
+        codes_train, y[:100]
+    )
+    p_native = native.predict_proba(query_X)
+    p_codes = codes.predict_proba(codes_query)
+    assert np.isfinite(p_native).all()
+    assert (p_native >= 0.0).all()
+    if task == "classification":
+        masses = p_native.sum(axis=1)
+        np.testing.assert_allclose(masses, 1.0, atol=1e-5)
+    elif native.grid_.normalization == "histogram":
+        masses = np.sum(p_native * native.grid_.widths, axis=1)
+        np.testing.assert_allclose(masses, 1.0, atol=1e-4)
+    else:
+        masses = np.trapezoid(p_native, native.grid_.centers, axis=1)
+        np.testing.assert_allclose(masses, 1.0, atol=1e-4)
+    assert not np.array_equal(p_native, p_codes)

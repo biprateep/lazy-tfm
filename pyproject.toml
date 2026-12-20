@@ -145,6 +145,9 @@ dev = [
     "astropy>=6",
     "hypothesis>=6.100",
 ]
+changelog = [
+    "towncrier>=25", # collates changelog.d/ into CHANGELOG.md
+]
 docs = [
     "sphinx>=8",
     "sphinx-autoapi>=3",
@@ -317,3 +320,36 @@ source = ["src/lazy"]
 # A floor for the run with CPU-only PyTorch and no backend package, as CI's
 # build jobs run; the backends CI job sets its own.
 fail_under = 81
+
+[tool.towncrier]
+# Each pull request adds changelog.d/<issue>.<type>.md; the release step runs
+# `towncrier build`, which writes them into CHANGELOG.md and deletes them.
+directory = "changelog.d"
+filename = "CHANGELOG.md"
+start_string = "<!-- towncrier release notes start -->\n"
+title_format = "## [{version}] - {project_date}"
+issue_format = "[#{issue}](https://github.com/biprateep/lazy-tfm/issues/{issue})"
+
+[[tool.towncrier.type]]
+directory = "added"
+name = "Added"
+
+[[tool.towncrier.type]]
+directory = "changed"
+name = "Changed"
+
+[[tool.towncrier.type]]
+directory = "deprecated"
+name = "Deprecated"
+
+[[tool.towncrier.type]]
+directory = "removed"
+name = "Removed"
+
+[[tool.towncrier.type]]
+directory = "fixed"
+name = "Fixed"
+
+[[tool.towncrier.type]]
+directory = "security"
+name = "Security"

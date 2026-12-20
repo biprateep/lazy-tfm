@@ -521,7 +521,7 @@ start.
 | A checkpoint run on an Apple silicon Mac, where MPS agrees with the CPU, and a row in its table | `docs/guide/hardware.md` | `test_golden.py` on a Mac or in the Apple-GPU workflow, review |
 | A row in the hand-written model list | `docs/installation.md` | review |
 | The quantile method the model expects, if not numpy's `"linear"` | the backend's `quantile_method`, and its `_import_backend` for upstream's quantile steps | review, `test_compat.py` |
-| A line in the changelog | `CHANGELOG.md`, under `[Unreleased]` | review |
+| A line in the changelog | `changelog.d/<issue>.added.md` | review |
 
 The fake replaces what the backend needs from outside the package (the
 upstream model, its network, the checkpoint download) with stand-ins whose

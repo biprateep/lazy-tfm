@@ -23,5 +23,5 @@ Tutorials to re-execute: <!-- the tutorials this change affects, or "none" -->
 - [ ] Tests cover the change, and `uv run pytest` passes
 - [ ] `uv run pre-commit run --all-files` passes
 - [ ] Docstrings and docs are updated
-- [ ] `CHANGELOG.md` has an entry under `[Unreleased]` for any user-visible change
+- [ ] A fragment in `changelog.d/` for any user-visible change, or the label `no-changelog`
 - [ ] (Pull requests by Claude) `/simplify` and `/code-review` ran at the effort CLAUDE.md sets, and each finding is fixed or answered
