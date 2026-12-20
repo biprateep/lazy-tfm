@@ -171,6 +171,8 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 with no differentiable forward pass.
         """
         try:
+            from lazy.models import lazy_model  # noqa: PLC0415 - avoid cycle.
+
             trained = [
                 index
                 for index, (_, step) in enumerate(self.steps[:-1])
@@ -180,7 +182,8 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 self.steps[-1][1], X, y, require_valid=bool(trained)
             )
             if not trained:
-                return super().fit(X, fit_y, **params)
+                with lazy_model._suppress_auto_routing(self.steps[-1][1]):  # noqa: SLF001 - opt-out inside pipeline.
+                    return super().fit(X, fit_y, **params)
             model = self.steps[-1]
             if not params:
                 # The model is fitted once, after the training. Metadata
@@ -206,7 +209,8 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 table = sklearn_utils._safe_indexing(table, rows)  # noqa: SLF001 - scikit-learn's indexing of a table's rows.
                 for inner in later:
                     table = inner.fit_transform(table, targets[rows])
-            model[1].fit(table, targets[rows])
+            with lazy_model._suppress_auto_routing(model[1]):  # noqa: SLF001 - opt-out inside pipeline.
+                model[1].fit(table, targets[rows])
         except BaseException:
             # Any failed fit leaves the whole pipeline cleanly unfitted,
             # including nested composites such as FeatureUnion.

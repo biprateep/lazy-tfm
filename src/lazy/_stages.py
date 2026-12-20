@@ -196,10 +196,11 @@ def _rest(
     Returns:
         The rest, as :func:`cut` gives it.
     """
-    if not isinstance(model, pipeline.LazyPipeline):
+    pipe = _paths.pipeline_of(model)
+    if pipe is None:
         return model
-    steps, end = _paths._flattened(model)  # noqa: SLF001 - one reading of a pipeline's steps.
-    last = (model.steps[-1][0], end)
+    steps, end = _paths._flattened(pipe)  # noqa: SLF001 - one reading of a pipeline's steps.
+    last = (pipe.steps[-1][0], end)
     if at is None:
         opens = any(_paths._opens(step) for _, step in steps)  # noqa: SLF001 - one test of a step of items.
         if not (refit and opens):
