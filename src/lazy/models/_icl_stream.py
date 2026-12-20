@@ -224,7 +224,8 @@ def stream_icl(
     def to_dev(array: npt.NDArray[Any] | None, dtype: Any = None) -> Any:
         if array is None:
             return None
-        # Cast as the tensor moves: MPS cannot hold the float64 arrays.
+        # Cast before moving rather than widest_float: prefill expects float32
+        # on every device, and MPS cannot hold float64.
         tensor = torch.from_numpy(np.ascontiguousarray(array))
         return tensor.to(device) if dtype is None else tensor.to(device, dtype)
 

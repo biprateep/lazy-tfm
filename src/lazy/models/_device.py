@@ -18,6 +18,7 @@ __all__ = [
     "release_host_memory",
     "release_memory",
     "resolve_device",
+    "widest_float",
 ]
 
 _DEVICE_PATTERN = re.compile(r"cpu|mps|cuda(:\d+)?")
@@ -329,3 +330,24 @@ def _check_cuda(name: str, device: object) -> None:
             f"device={device!r} requested but only {count} CUDA device(s) "
             "are visible"
         )
+
+
+def widest_float(device: object) -> Any:
+    """Widest floating-point torch dtype supported on ``device``.
+
+    Apple's MPS backend has no float64, so MPS returns ``torch.float32``;
+    CPU and CUDA return ``torch.float64``.
+
+    Args:
+        device: A ``torch.device``, a device string such as ``"mps"`` or
+            ``"cuda:0"``, or an object exposing a ``.type`` attribute.
+
+    Returns:
+        ``torch.float32`` for MPS, otherwise ``torch.float64``.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    kind = getattr(device, "type", None)
+    if kind is None:
+        kind = torch.device(str(device).strip().lower()).type
+    return torch.float32 if kind == "mps" else torch.float64

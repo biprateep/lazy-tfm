@@ -70,6 +70,7 @@ from lazy import _arrays
 from lazy import _typing
 from lazy import distributions
 from lazy import grid as grid_lib
+from lazy.models import _device
 from lazy.models import _differentiable
 from lazy.models import _ensemble
 from lazy.models import _hub
@@ -616,7 +617,13 @@ class KumoQuantile(
             return _differentiable.TorchCategorical(full, ordered=self.ordered_)
         y_codes = np.asarray(y, dtype=np.int64)
         values = X.detach().cpu().numpy()
-        device = "cpu" if self.device_ == "mps" else self.device_
+        # Differentiable pass requires float64, so run on CPU when the device
+        # lacks it (MPS).
+        device = (
+            "cpu"
+            if _device.widest_float(self.device_) != torch.float64
+            else self.device_
+        )
         network = self._network()
         _differentiable.frozen(network)
         if self._caches_context(X):
@@ -767,7 +774,13 @@ class KumoQuantile(
         # Apple GPU, which lacks float64.
         target, offset, scale = _scaled_target(y)
         values = X.detach().cpu().numpy()
-        device = "cpu" if self.device_ == "mps" else self.device_
+        # Differentiable pass requires float64, so run on CPU when the device
+        # lacks it (MPS).
+        device = (
+            "cpu"
+            if _device.widest_float(self.device_) != torch.float64
+            else self.device_
+        )
         network = self._network()
         _differentiable.frozen(network)
         if self._caches_context(X):
@@ -938,10 +951,12 @@ class KumoQuantile(
         return cache, recipe, queries
 
     def _differentiates_own_recipe(self) -> bool:
+        import torch  # noqa: PLC0415 - torch comes with the extra.
+
         # The pass runs every step of Kumo's recipe (_member_features), on
         # the fit's device. On MPS, upstream runs the recipe in float32,
         # which the pass, in float64 on the CPU, does not reproduce.
-        return self.device_ != "mps"
+        return _device.widest_float(self.device_) == torch.float64
 
     def _upstream_recipe(self, group: _members.MemberGroup) -> Any:
         """The group's recipe, as upstream's preprocessing objects."""
@@ -989,11 +1004,11 @@ class KumoQuantile(
         """
         import torch  # noqa: PLC0415 - torch comes with the extra.
 
-        dtype = torch.float32 if self.device_ == "mps" else None
+        widest = _device.widest_float(self.device_)
         return tuple(
             torch.tensor(
                 array if array.ndim == 2 else array[:, None],
-                dtype=dtype,
+                dtype=widest if array.dtype == np.float64 else None,
                 device=self.device_,
             )
             for array in arrays

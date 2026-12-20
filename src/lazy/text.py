@@ -571,7 +571,9 @@ class Pretrained(_pretrained.PretrainedEncoder):
             kept = mask[rows][:, columns].to(model.device)
             vectors = inputs[rows][:, columns]
             if vectors.is_floating_point():
-                # In float32 first: Apple's MPS has no float64.
+                # Cast to float32 before moving rather than widest_float: the
+                # network expects float32 on every device, and MPS cannot hold
+                # float64.
                 vectors = vectors.float().to(model.device)
             else:
                 vectors = model.get_input_embeddings()(vectors.to(model.device))

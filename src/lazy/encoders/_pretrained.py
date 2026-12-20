@@ -388,9 +388,7 @@ def series_spread(rows: Any) -> Any:
     import torch  # noqa: PLC0415 - an optional, heavy extra.
 
     if not isinstance(rows, (list, tuple)) and rows.ndim == 2:
-        work_dtype = (
-            torch.float32 if rows.device.type == "mps" else torch.float64
-        )
+        work_dtype = _device.widest_float(rows.device)
         if bool(rows.isfinite().all()):
             vals = rows.to(work_dtype)
             mean = vals.mean(dim=1)
@@ -404,7 +402,5 @@ def series_spread(rows: Any) -> Any:
             scaled_var = (centred / scale).square().mean(dim=1, keepdim=True)
             std = (scale * _arrays.deviation(scaled_var, 0.0)).squeeze(1)
             return torch.stack([mean, std], dim=1)
-    work_dtype = (
-        torch.float32 if rows[0].device.type == "mps" else torch.float64
-    )
+    work_dtype = _device.widest_float(rows[0].device)
     return torch.stack([_finite_row_spread(row, work_dtype) for row in rows])
