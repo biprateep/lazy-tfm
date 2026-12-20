@@ -1008,7 +1008,7 @@ class KumoQuantile(
         return tuple(
             torch.tensor(
                 array if array.ndim == 2 else array[:, None],
-                dtype=widest if array.dtype == np.float64 else None,
+                dtype=None if widest == torch.float64 else widest,
                 device=self.device_,
             )
             for array in arrays

@@ -422,17 +422,20 @@ def test_kumo_tensors_and_recipe_gate_follow_widest_float_on_faked_mps(
     est.device_ = "cpu"
     f64 = np.array([[1.0, 2.0]], dtype=np.float64)
     f32 = np.array([3.0], dtype=np.float32)
+    i64 = np.array([1, 2], dtype=np.int64)
 
     monkeypatch.setattr(_device, "widest_float", lambda _dev: torch.float32)
-    t64, t32 = est._tensors(f64, f32)
+    t64, t32, ti = est._tensors(f64, f32, i64)
     assert t64.dtype is torch.float32
     assert t32.dtype is torch.float32
+    assert ti.dtype is torch.float32
     assert est._differentiates_own_recipe() is False
 
     monkeypatch.setattr(_device, "widest_float", lambda _dev: torch.float64)
-    t64, t32 = est._tensors(f64, f32)
+    t64, t32, ti = est._tensors(f64, f32, i64)
     assert t64.dtype is torch.float64
     assert t32.dtype is torch.float32
+    assert ti.dtype is torch.int64
     assert est._differentiates_own_recipe() is True
 
 
