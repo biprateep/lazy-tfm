@@ -3639,28 +3639,60 @@ def test_joint_pretrained_rejects_invalid_batch_size_after_fit(
 
 
 @pytest.mark.parametrize("dtype_name", ["float32", "float64"])
-def test_spread_and_timesfm3_handle_non_dyadic_constant_channel(
-    fakes, dtype_name
-):
+def test_spread_and_constant_series_scale_match_main(fakes, dtype_name):
     torch = pytest.importorskip("torch")
     dtype = getattr(torch, dtype_name)
-    const = torch.full((33,), 0.1, dtype=dtype, requires_grad=True)
-    _, scale_one = lazy.time._spread(const, constant=1.0)
-    _, scale_zero = lazy.time._spread(const, constant=0.0)
-    assert float(scale_one.detach()) == 1.0
-    assert float(scale_zero.detach()) == 0.0
+    for val in (0.1, 1.0 / 3.0, 1000.1, 1.0):
+        const = torch.full((33,), val, dtype=dtype)
+        expected_mean = const.mean()
+        for constant in (0.0, 1.0):
+            mean, scale = lazy.time._spread(const, constant=constant)
+            expected_scale = lazy._arrays.deviation(
+                const.var(correction=0), constant
+            )
+            assert torch.equal(mean, expected_mean)
+            assert torch.equal(scale, expected_scale)
+
+    for val in (1.0 / 3.0, 1000.1):
+        arr = np.full(33, val, dtype=np.float64)
+        expected = float(
+            lazy._arrays.deviation(torch.as_tensor(arr).var(correction=0), 0.0)
+        )
+        for model in (
+            "chronos-bolt-small",
+            "timesfm-2.5-200m",
+            "timesfm-3.0",
+            "chronos-2",
+        ):
+            enc = _encoder(f"time:{model}").fit([arr])
+            out = enc.transform([arr])
+            assert float(out[0, -1]) == expected
+
+    const_grad = torch.full((33,), 0.1, dtype=dtype, requires_grad=True)
+    assert not lazy.time._steady(const_grad).requires_grad
+    empty_grad = torch.full((8,), float("nan"), dtype=dtype, requires_grad=True)
+    assert not lazy.time._steady(empty_grad).requires_grad
 
     ramp = torch.linspace(-1.0, 1.0, 33, dtype=dtype)
-    x = torch.stack([torch.full((33,), 0.1, dtype=dtype), ramp], dim=1)[None]
-    x.requires_grad_(True)
-    enc = _encoder("time:timesfm-3.0").fit([x[0].detach().numpy()])
-    width = enc._n_features_out // 2
-    out = enc.forward(x)
-    assert float(out[0, width - 1].detach()) == 0.0
-    weights = torch.linspace(0.5, 1.5, width - 2, dtype=out.dtype)
-    (out[0, : width - 2] * weights).mean().backward()
-    assert x.grad is not None and bool(x.grad.isfinite().all())
-    assert float(x.grad[0, :, 0].abs().max()) < 10.0
+    for const_val in (1.0, 0.1):
+        x = torch.stack(
+            [torch.full((33,), const_val, dtype=dtype), ramp], dim=1
+        )[None]
+        x.requires_grad_(True)
+        enc = _encoder("time:timesfm-3.0").fit([x[0].detach().numpy()])
+        width = enc._n_features_out // 2
+        out = enc.forward(x)
+        expected_zero = float(
+            lazy._arrays.deviation(
+                torch.full((33,), const_val, dtype=dtype).var(correction=0), 0.0
+            )
+        )
+        assert float(out[0, width - 1].detach()) == expected_zero
+        weights = torch.linspace(0.5, 1.5, width - 2, dtype=out.dtype)
+        (out[0, : width - 2] * weights).mean().backward()
+        assert x.grad is not None and bool(x.grad.isfinite().all())
+        if const_val == 1.0:
+            assert float(x.grad[0, :, 0].abs().max()) < 10.0
 
 
 @pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])

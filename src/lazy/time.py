@@ -2391,8 +2391,6 @@ def _spread(values: Any, constant: float) -> tuple[Any, Any]:
         deviation, whose gradient is finite for a constant series too.
     """
     observed = values[values.isfinite()]
-    if bool((observed == observed[0]).all()):
-        return observed.mean(), observed.new_full((), constant)
     variance = observed.var(correction=0)
     return observed.mean(), _arrays.deviation(variance, constant)
 
