@@ -151,7 +151,7 @@ class BaseDensityRegressor(
     """A regressor that predicts conditional densities, with a scikit-learn API.
 
     Subclasses must accept a ``y_grid`` parameter and pass it through
-    unchanged; see the module docstring. Lazy's models also take
+    unchanged; see the module docstring. lazy's models also take
     ``categorical_features``; a subclass without it reads pandas'
     ``category`` columns as categorical.
 

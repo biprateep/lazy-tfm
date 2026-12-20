@@ -40,7 +40,6 @@ html[data-theme="light"] {
   --lazy-ink-secondary: #4A5670;
   --lazy-accent: #D8432A;
   --lazy-accent-text: #B8381F;
-  --lazy-tint: #F7D2C9;
   --lazy-page: #FFFFFF;
 
   --pst-font-family-heading: "Archivo", var(--pst-font-family-base-system);
@@ -51,6 +50,9 @@ html[data-theme="light"] {
   --pst-color-text-base: var(--lazy-ink);
   --pst-color-text-muted: var(--lazy-ink-secondary);
   --pst-color-primary: var(--lazy-accent-text);
+  --pst-color-secondary: var(--lazy-accent-text);
+  --pst-color-accent: var(--lazy-accent);
+  --pst-color-inline-code: var(--lazy-ink);
   --pst-color-link: var(--lazy-accent-text);
   --pst-color-link-hover: var(--lazy-accent-text);
   --pst-color-background: var(--lazy-page);
@@ -62,12 +64,14 @@ html[data-theme="dark"] {
   --lazy-ink-secondary: #A3AEC4;
   --lazy-accent: #FF6A4A;
   --lazy-accent-text: #FF7A5C;
-  --lazy-tint: #5A2A20;
   --lazy-page: #0D1424;
 
   --pst-color-text-base: var(--lazy-ink);
   --pst-color-text-muted: var(--lazy-ink-secondary);
   --pst-color-primary: var(--lazy-accent-text);
+  --pst-color-secondary: var(--lazy-accent-text);
+  --pst-color-accent: var(--lazy-accent);
+  --pst-color-inline-code: var(--lazy-ink);
   --pst-color-link: var(--lazy-accent-text);
   --pst-color-link-hover: var(--lazy-accent-text);
   --pst-color-background: var(--lazy-page);
@@ -77,13 +81,12 @@ html[data-theme="dark"] {
 .bd-article h1,
 .bd-article h2,
 .bd-article h3 {
-  font-family: "Archivo", var(--pst-font-family-base-system);
   font-weight: 800;
   font-stretch: 112%;
 }
 
-/* Keep the header lockup crisp inside the navbar. */
+/* Keep the header lockup at or above its 80 px minimum width inside the navbar. */
 .navbar-brand img {
-  max-height: 2.2rem;
+  max-height: 2.75rem;
   width: auto;
 }

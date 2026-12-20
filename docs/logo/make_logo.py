@@ -57,7 +57,6 @@ PALETTES: dict[Theme, dict[str, str | None]] = {
         "ink": "#14213D",
         "ink_secondary": "#4A5670",
         "accent": "#D8432A",
-        "accent_text": "#B8381F",
         "tint": "#F7D2C9",
         "on_accent": "#FFFFFF",
     },
@@ -67,7 +66,6 @@ PALETTES: dict[Theme, dict[str, str | None]] = {
         "ink": "#E9EDF5",
         "ink_secondary": "#A3AEC4",
         "accent": "#FF6A4A",
-        "accent_text": "#FF7A5C",
         "tint": "#5A2A20",
         "on_accent": "#0D1424",
     },
@@ -393,7 +391,14 @@ def _fill_handle(theme: Theme) -> Rect:
 
 
 def build_wordmark(theme: Theme) -> Scene:
-    """Builds the full booktabs table wordmark scene."""
+    """Builds the full booktabs table wordmark scene.
+
+    Args:
+        theme: Palette variant (``"light"`` or ``"dark"``).
+
+    Returns:
+        The wordmark :class:`Scene` ready for SVG or PNG rendering.
+    """
     ink = _color(theme, "ink")
     secondary = _color(theme, "ink_secondary")
     accent = _color(theme, "accent")
@@ -457,7 +462,14 @@ def build_wordmark(theme: Theme) -> Scene:
 
 
 def build_header(theme: Theme) -> Scene:
-    """Builds the header-only lockup scene."""
+    """Builds the header-only lockup scene.
+
+    Args:
+        theme: Palette variant (``"light"`` or ``"dark"``).
+
+    Returns:
+        The header lockup :class:`Scene`.
+    """
     bg = PALETTES[theme]["bg"]
     view_box = (-4.0, -4.0, 133.99, 66.60)
     elements: list[Primitive] = []
@@ -470,7 +482,14 @@ def build_header(theme: Theme) -> Scene:
 
 
 def build_icon(theme: Theme) -> Scene:
-    """Builds the main square table icon scene."""
+    """Builds the main square table icon scene.
+
+    Args:
+        theme: Palette variant (``"light"`` or ``"dark"``).
+
+    Returns:
+        The square icon :class:`Scene`.
+    """
     surface = _color(theme, "surface")
     ink = _color(theme, "ink")
     accent = _color(theme, "accent")
@@ -509,7 +528,14 @@ def build_icon(theme: Theme) -> Scene:
 
 
 def build_icon_typed(theme: Theme) -> Scene:
-    """Builds the multimodal typed icon scene."""
+    """Builds the multimodal typed icon scene.
+
+    Args:
+        theme: Palette variant (``"light"`` or ``"dark"``).
+
+    Returns:
+        The multimodal typed icon :class:`Scene`.
+    """
     surface = _color(theme, "surface")
     ink = _color(theme, "ink")
     secondary = _color(theme, "ink_secondary")
@@ -564,7 +590,14 @@ def build_icon_typed(theme: Theme) -> Scene:
 
 
 def build_favicon(theme: Theme) -> Scene:
-    """Builds the simplified favicon scene tuned for 16 to 48 px."""
+    """Builds the simplified favicon scene tuned for 16 to 48 px.
+
+    Args:
+        theme: Palette variant (``"light"`` or ``"dark"``).
+
+    Returns:
+        The favicon :class:`Scene`.
+    """
     surface = _color(theme, "surface")
     ink = _color(theme, "ink")
     accent = _color(theme, "accent")
@@ -611,7 +644,15 @@ def _fmt(value: float) -> str:
 
 
 def render_svg(scene: Scene, *, scale: float = 1.0) -> str:
-    """Serializes ``scene`` as compact, deterministic SVG markup."""
+    """Serializes ``scene`` as compact, deterministic SVG markup.
+
+    Args:
+        scene: Scene description to serialize.
+        scale: Multiplier applied to explicit ``width``/``height`` attributes.
+
+    Returns:
+        The UTF-8 SVG document string.
+    """
     vb_x, vb_y, vb_w, vb_h = scene.view_box
     size_attr = ""
     if scene.svg_size is not None:
@@ -790,7 +831,18 @@ def _arc_to_cubics(
 
 
 def parse_svg_path(d: str) -> mpl_path.Path:
-    """Parses an SVG path string into a Matplotlib ``Path``."""
+    """Parses an SVG path string into a Matplotlib ``Path``.
+
+    Args:
+        d: SVG path data string (supports ``M``, ``L``, ``H``, ``V``, ``C``,
+            ``Q``, ``A``, and ``Z`` commands, absolute or relative).
+
+    Returns:
+        The corresponding Matplotlib :class:`matplotlib.path.Path`.
+
+    Raises:
+        ValueError: If an unsupported SVG path command is encountered.
+    """
     tokens = _TOKEN_RE.findall(d)
     vertices: list[tuple[float, float]] = []
     codes: list[int] = []
@@ -905,6 +957,16 @@ def render_png(
     Renders at ``oversample`` times the target size with Matplotlib Agg
     (``snap=False``) and downsamples in premultiplied alpha with an exact box
     filter to avoid Lanczos ringing on transparent edges and dark fills.
+
+    Args:
+        scene: Scene description to rasterize.
+        width_px: Output image width in pixels.
+        height_px: Output image height in pixels.
+        oversample: Supersampling factor; defaults to 8 up to 256 px and 4
+            above.
+
+    Returns:
+        The rasterized RGBA :class:`PIL.Image.Image`.
     """
     if oversample is None:
         oversample = 8 if max(width_px, height_px) <= 256 else 4
@@ -1087,16 +1149,26 @@ def generate_all(out_dir: pathlib.Path, *, scale: float = 1.0) -> list[str]:
     }
 
     favicon_frames: list[Image.Image] = []
+    themes: tuple[Theme, ...] = ("light", "dark")
     for base, builder in builders.items():
-        for theme in ("light", "dark"):
-            theme_key: Theme = theme
+        for theme in themes:
             stem = base if theme == "light" else f"{base}-dark"
-            scene = builder(theme_key)
+            scene = builder(theme)
             svg_name = f"{stem}.svg"
-            (out_dir / svg_name).write_text(
-                render_svg(scene, scale=scale), encoding="utf-8"
-            )
+            svg_markup = render_svg(scene, scale=scale)
+            (out_dir / svg_name).write_text(svg_markup, encoding="utf-8")
             written.append(svg_name)
+            # Released READMEs (v0.6.3, v0.7.0, v0.8.0) and the immutable PyPI
+            # 0.8.0 description load lazy-logo.svg and lazy-logo-white.svg from
+            # main; keep both filenames permanently as wordmark copies.
+            if base == "lazy-wordmark":
+                legacy_name = (
+                    "lazy-logo.svg"
+                    if theme == "light"
+                    else "lazy-logo-white.svg"
+                )
+                (out_dir / legacy_name).write_text(svg_markup, encoding="utf-8")
+                written.append(legacy_name)
             for suffix, width, height in raster_specs[base]:
                 image = render_png(scene, _scaled(width), _scaled(height))
                 png_name = f"{stem}{suffix}.png"
@@ -1105,7 +1177,10 @@ def generate_all(out_dir: pathlib.Path, *, scale: float = 1.0) -> list[str]:
                 if base == "lazy-favicon" and theme == "light":
                     favicon_frames.append(image)
 
-    apple_icon = render_png(build_icon("light"), _scaled(180), _scaled(180))
+    # Composite onto an opaque white tile so iOS does not fill alpha with black.
+    apple_raw = render_png(build_icon("light"), _scaled(180), _scaled(180))
+    apple_bg = Image.new("RGBA", apple_raw.size, (255, 255, 255, 255))
+    apple_icon = Image.alpha_composite(apple_bg, apple_raw)
     _write_png(apple_icon, out_dir / "apple-touch-icon.png")
     written.append("apple-touch-icon.png")
 
@@ -1126,15 +1201,19 @@ def generate_all(out_dir: pathlib.Path, *, scale: float = 1.0) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> None:
-    """CLI entry point for regenerating the lazy logo suite."""
+    """CLI entry point for regenerating the lazy logo suite.
+
+    Args:
+        argv: Optional command-line arguments; defaults to ``sys.argv[1:]``.
+    """
     parser = argparse.ArgumentParser(
         description="Generate the lazy brand marks deterministically."
     )
     parser.add_argument(
         "--out",
         type=pathlib.Path,
-        default=OUT,
-        help="Output directory (defaults to docs/_static).",
+        default=None,
+        help="Output directory (defaults to docs/_static when --scale is 1).",
     )
     parser.add_argument(
         "--scale",
@@ -1143,7 +1222,11 @@ def main(argv: list[str] | None = None) -> None:
         help="Resolution scale factor applied to SVG sizes and PNG rasters.",
     )
     args = parser.parse_args(argv)
-    generate_all(args.out, scale=args.scale)
+    if args.out is None and args.scale != 1.0:
+        parser.error("--out is required when --scale is not 1")
+    out_dir = OUT if args.out is None else args.out
+    written = generate_all(out_dir, scale=args.scale)
+    print(f"Wrote {len(written)} files to {out_dir}")
 
 
 if __name__ == "__main__":

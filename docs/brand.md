@@ -25,7 +25,9 @@ outline from Archivo (weight 800, width 112), so no file depends on a font.
 geometric scene description into `docs/_static/`. Each mark has a light version
 and a `-dark` version. Light marks have transparent backgrounds and are drawn
 for white pages. Dark wordmarks and headers carry their `#0D1424` navy
-background; dark icons carry their `#0D1424` rounded tile.
+background; `lazy-icon-typed-dark` carries a `#0D1424` rounded tile, while
+`lazy-icon-dark` and `lazy-favicon-dark` fill only the table body and keep
+transparent corners.
 
 | File | Sizes / formats | Use |
 | --- | --- | --- |
@@ -35,7 +37,8 @@ background; dark icons carry their `#0D1424` rounded tile.
 | `lazy-icon-typed`, `lazy-icon-typed-dark` | SVG, PNG (128, 256, 512 px) | Secondary icon for multimodal pages and MulTaBench results, 64 px and up. |
 | `lazy-favicon`, `lazy-favicon-dark` | SVG, PNG (16, 32, 48 px) | Main icon drawn for 16 to 48 px. |
 | `favicon.ico` | ICO (16, 32, 48 px) | Browser tab fallback where SVG is not read. |
-| `apple-touch-icon.png` | PNG (180 px) | Home-screen icon on Apple devices. |
+| `apple-touch-icon.png` | PNG (180 px) | Home-screen icon on Apple devices (light icon on an opaque white tile). |
+| `lazy-logo.svg`, `lazy-logo-white.svg` | SVG (552 by 558) | Permanent compatibility copies of `lazy-wordmark.svg` and `lazy-wordmark-dark.svg` for released READMEs (`v0.6.3`, `v0.7.0`, `v0.8.0`) and the immutable PyPI `0.8.0` page. |
 
 Prefer the SVG files, which stay sharp at any size. The README uses
 `<picture>` with `prefers-color-scheme: dark` to switch between
@@ -63,7 +66,7 @@ texts (`Archivo-OFL.txt`, `Geist-OFL.txt`, `GeistMono-OFL.txt`) and loaded by
 
 ## Rules
 
-- The name is `lazy`, in lower case. The distribution stays `lazy-tfm`.
+- The name is lazy, in lower case. The distribution stays `lazy-tfm`.
 - The `l` carries a tail at the baseline, which separates it from `I` and `1`.
 - Vermilion marks the target column in the logo and icons (and the darker/brighter `accent text` token marks links and accent UI text at 4.5:1 or better contrast).
 
@@ -76,6 +79,7 @@ uv run python docs/logo/make_logo.py
 ```
 
 The output is deterministic: a second run produces byte-for-byte identical
-files. Pass `--scale N` to render wordmark/header SVGs and all PNGs at another
-resolution multiple (icon SVGs remain `viewBox`-only vectors), and `--out DIR`
-to write to another directory.
+files. Pass `--scale N` together with `--out DIR` to render wordmark/header
+SVGs and all PNGs at another resolution multiple into another directory (icon
+SVGs remain `viewBox`-only vectors; `--out` is required whenever `--scale` is
+not 1).
