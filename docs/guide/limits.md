@@ -2,7 +2,7 @@
 
 A tabular foundation model answers from its context and from the prior it was
 pretrained on, and nothing else (see {doc}`tfm`). This page collects the cases
-in which that answer, or the way LAZY scores it, should not be taken at face
+in which that answer, or the way lazy scores it, should not be taken at face
 value.
 
 ## Extrapolation
@@ -30,7 +30,7 @@ bagging is its bag (see {doc}`scaling`).
 
 LimiX-2 states no maximum context size, but on DC1 photometry its accuracy
 degrades above about 20,000 context rows (see {doc}`../models/limix`). On any
-data, LAZY warns when a member's context is larger, and bagging with a smaller
+data, lazy warns when a member's context is larger, and bagging with a smaller
 `bag_size` keeps every member within it (see {doc}`scaling`).
 
 Under `transforms="auto"`, TabFM gives each member a random subset of 500

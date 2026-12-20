@@ -22,7 +22,7 @@ augmentation
   image. It trains nothing. See {doc}`augmentation`.
 
 backend
-  One of the six models in LAZY, reached by its registered name
+  One of the six models in lazy, reached by its registered name
   (`"tabpfn"`, `"limix"`, `"tabicl"`, `"tabfm"`, `"kumo"` or `"causilo"`)
   through {class}`~lazy.models.lazy_model.LazyModel`, or by its class. See
   {doc}`interface`.
@@ -104,7 +104,7 @@ member
   seed and, under bagging, bag. See {doc}`interface`.
 
 model cache
-  The networks that LAZY keeps loaded for the rest of the Python process, so
+  The networks that lazy keeps loaded for the rest of the Python process, so
   that a later fit with the same checkpoint, device and precision reuses
   them. {func}`lazy.clear_model_cache <lazy.models.clear_model_cache>`
   releases them. See {doc}`scaling`.
@@ -157,12 +157,12 @@ query
   A row to predict, given by its features alone. See {doc}`tfm`.
 
 recipe
-  Every setting of a backend that changes a prediction, pinned by LAZY for
+  Every setting of a backend that changes a prediction, pinned by lazy for
   each version rather than read from the installed upstream package.
   `transforms="auto"` selects the model's own recipe. See {doc}`interface`.
 
 scaffolded
-  Built by LAZY around a model that lacks a feature, such as a transform or
+  Built by lazy around a model that lacks a feature, such as a transform or
   bagging. See {doc}`interface`.
 
 Tabularizer

@@ -243,7 +243,7 @@ def test_the_first_download_shows_the_license_and_what_to_cite(
     [warning] = [w for w in record if w.category is lazy.LicenseWarning]
     message = str(warning.message)
     assert spec.license_note in message
-    assert f"cite {spec.display_name} as well as LAZY" in message
+    assert f"cite {spec.display_name} as well as lazy" in message
     assert f"/{spec.page or f'models/{spec.backend}.html'}" in message
     assert warning.filename == __file__  # the caller's line, not lazy's
 

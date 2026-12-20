@@ -1816,7 +1816,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         return tuple(supported)
 
     def _uses_lazy_ecoc(self) -> bool:
-        """Whether this classification fit runs LAZY's opt-in ECOC."""
+        """Whether this classification fit runs lazy's opt-in ECOC."""
         if not self._classifies() or self.class_extension != "ecoc":
             return False
         limit = self.max_classes.get(self.version)
@@ -1895,7 +1895,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         )
         alternatives = _class_alternatives(count, self.backend, self.version)
         ecoc_hint = (
-            " Or pass class_extension='ecoc' to run LAZY's error-correcting "
+            " Or pass class_extension='ecoc' to run lazy's error-correcting "
             "output codes."
             if self._has_class_head()
             else ""

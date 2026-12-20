@@ -1,19 +1,19 @@
-# LAZY: Lazy but Accurate Z\* for Yinz
+# lazy: Lazy but Accurate Z\* for Yinz
 
 <small>\*Where **Z** is any quantity you may want to predict, such as galaxy
 redshift, metallicity, atomic number, electrical impedance, or whatever you
 want (Z stands for [many
 things](https://en.wikipedia.org/wiki/Z#Other_uses)).</small>
 
-**LAZY** is a Python package that provides a unified wrapper around [several
-pretrained](models/index) [tabular foundation models](guide/tfm). **LAZY** standardizes their interface, defaults and outputs behind one API,
-which is similar to and compatible with scikit-learn's. **LAZY** also provides a consistent way to access the full predicted probability distribution of the target for every model, rather than just a point estimate.
+**lazy** is a Python package that provides a unified wrapper around [several
+pretrained](models/index) [tabular foundation models](guide/tfm). **lazy** standardizes their interface, defaults and outputs behind one API,
+which is similar to and compatible with scikit-learn's. **lazy** also provides a consistent way to access the full predicted probability distribution of the target for every model, rather than just a point estimate.
 
 ## Getting Started
 
 ### Installation
 
-**LAZY** is on PyPI as `lazy-tfm` and is imported as `lazy`. A plain install
+**lazy** is on PyPI as `lazy-tfm` and is imported as `lazy`. A plain install
 includes TabPFN, which the demo below uses, and PyTorch:
 
 ```console
@@ -60,7 +60,7 @@ processor to another:
 - {doc}`tutorials/index`: worked examples.
 - {doc}`models/index`: each model's checkpoints, limits and parameters.
 
-Beyond one model on one table, LAZY also provides:
+Beyond one model on one table, lazy also provides:
 
 - {doc}`guide/ensembles`: pools of several models on one context.
 - {doc}`guide/encoders`: columns of images, texts and time series, turned

@@ -143,7 +143,7 @@ single model there. The cheaper pair of TabPFN-3.5 and TabFM lowered it by
 recommend the three models together as the configuration that holds up in both
 regimes. In contrast, pooling the eight members of TabPFN-3.5 geometrically,
 instead of averaging them, lowered the CDE loss on its native grid by only
-0.0075. The models ran the paper's settings, not LAZY's defaults: TabPFN-3.5
+0.0075. The models ran the paper's settings, not lazy's defaults: TabPFN-3.5
 with `kv_cache="int8"`, TabFM with 4 members, 3 dithers and 10 by 10 bins, and
 LimiX-2 with 32 bags of 20,000 rows (one GB10 GPU, lazy-tfm 0.1.0.dev0,
 tabpfn 9.0.0).

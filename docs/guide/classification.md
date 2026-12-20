@@ -1,14 +1,14 @@
 # Classification
 
 A model that predicts a distribution over numbers can also predict one over
-classes: the class probabilities. LAZY reads a target as classes when its
+classes: the class probabilities. lazy reads a target as classes when its
 values say so, and every model then answers with the probability of each
 class instead of a density. All six backends (and all six TabPFN versions) classify.
 
 ## Which models classify
 
 Each backend that classifies runs its upstream classifier at upstream's own
-recipe (or, for LimiX-2, LAZY's 8-member LimiX preprocessing recipe after
+recipe (or, for LimiX-2, lazy's 8-member LimiX preprocessing recipe after
 upstream's context `MinMaxScaler`), so that its probabilities match upstream's
 with the same members, seed and rows.
 
@@ -28,7 +28,7 @@ fetched beside the regressor by `lazy download`; see {doc}`../installation`).
 TabPFN v3.5 and v3.5-fast, TabFM and LimiX-2 classify with the same checkpoint
 file they use for regression, so no second file downloads. LimiX-2 applies
 upstream's context-fitted `MinMaxScaler`, balanced class permutations, and
-softmax averaging at temperature 0.9 over LAZY's 8-member LimiX preprocessing
+softmax averaging at temperature 0.9 over lazy's 8-member LimiX preprocessing
 recipe rather than upstream's 32-member classification configurations (see
 {doc}`../models/limix`).
 
@@ -57,7 +57,7 @@ only from a target whose type says so:
 | Strings or bytes, a pandas categorical (of numbers too), or an `object` array of anything but numbers | Classes, sorted (a categorical keeps its own order) |
 | Strings or bytes that all parse as finite numbers, such as `"1.5"` | Those numbers, with a warning that suggests `task="classification"` |
 | An ordered pandas categorical | Ordered classes (ordinal), in the categories' order |
-| Booleans | Two classes, with a `FutureWarning` that LAZY 0.7 read them as the regression on 0 and 1; a backend of your own that does not classify keeps that regression, with a `FutureWarning` that it will change |
+| Booleans | Two classes, with a `FutureWarning` that lazy 0.7 read them as the regression on 0 and 1; a backend of your own that does not classify keeps that regression, with a `FutureWarning` that it will change |
 | Integers | Numbers. With at most 20 distinct values in at least 20 times as many rows, a warning suggests `task="classification"` |
 | Floats | Numbers |
 
@@ -95,7 +95,7 @@ classes, which each backend lists, by version, in its `max_classes`; by
 default (`class_extension="auto"`), a backend in `many_classes` extends past
 that limit with its upstream method and any other fails before preprocessing
 or weights load, naming backends that take as many. Pass
-`class_extension="ecoc"` to override with LAZY's shared base-`M`
+`class_extension="ecoc"` to override with lazy's shared base-`M`
 error-correcting output codes for any classifying backend
 (`provenance_["lazy_ecoc"]` records `max_classes` and `n_tasks`).
 `LazyModel`, `LazyClassifier`, `LazyEnsembleModel`, `LazyPipeline`, and
@@ -238,7 +238,7 @@ permutation, and gradient methods (`"shapley"`, `"loco"`, `"permutation"`,
 using {data}`~lazy.interp.CLASS_METRICS` (`"cde_loss"`, `"brier"`,
 `"log_loss"`, `"rps"`) or {data}`~lazy.interp.CLASS_PREDICTIONS`
 (`"p_true"`, `"p:<label>"`). Gradient attributions work across all six
-classifying backends, Kumo upstream ECOC, LAZY's opt-in
+classifying backends, Kumo upstream ECOC, lazy's opt-in
 `class_extension="ecoc"` past `max_classes`, `LazyClassifier` (including
 `class_prior`), `LazyEnsembleModel` (`"linear"` and `"geometric"` pooling), and
 `LazyPipeline`. Two upstream multi-class extensions raise `NotImplementedError`

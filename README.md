@@ -1,11 +1,11 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/biprateep/lazy-tfm/main/docs/_static/lazy-logo-white.svg">
-    <img src="https://raw.githubusercontent.com/biprateep/lazy-tfm/main/docs/_static/lazy-logo.svg" alt="LAZY" width="440">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/biprateep/lazy-tfm/main/docs/_static/lazy-wordmark-dark.svg">
+    <img src="https://raw.githubusercontent.com/biprateep/lazy-tfm/main/docs/_static/lazy-wordmark.svg" alt="lazy" width="320">
   </picture>
 </h1>
 
-**LAZY: Lazy but Accurate Z\* for Yinz** gives full conditional distributions
+**lazy: Lazy but Accurate Z\* for Yinz** gives full conditional distributions
 of a target, a density over numbers or probabilities over classes, from
 pretrained tabular foundation models.
 
@@ -19,7 +19,7 @@ redshift, a metallicity, a mass or a yield.
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/biprateep/lazy-tfm/blob/main/LICENSE)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23751881.svg)](https://doi.org/10.5281/zenodo.23751881)
 
-LAZY is scikit-learn for tabular foundation models (TFMs). It puts several
+lazy is scikit-learn for tabular foundation models (TFMs). It puts several
 pretrained TFMs behind one scikit-learn API, with the same parameters and
 defaults for each. Every model returns a full predictive distribution for
 each row, not only a point estimate, and every model both regresses and
@@ -105,7 +105,7 @@ warning.
 
 | Model | `LazyModel(...)` | Versions (default first) | Native output | Extra |
 | ----- | ---------------- | ------------------------ | ------------- | ----- |
-| TabPFN | `"tabpfn"` | v3.5, v3.5-fast, v3, v2.6, v2.5, v2 | a histogram | none (installed with LAZY) |
+| TabPFN | `"tabpfn"` | v3.5, v3.5-fast, v3, v2.6, v2.5, v2 | a histogram | none (installed with lazy) |
 | TabICLv2 | `"tabicl"` | v2 | quantiles | `tabicl` |
 | TabFM | `"tabfm"` | v1.0, v1.1 | a histogram, from a hierarchy of classifiers | `tabfm` |
 | LimiX-2 | `"limix"` | v2 | a histogram | `limix` |
@@ -121,7 +121,7 @@ checkpoints from the command line.
 
 ## Installation
 
-LAZY needs Python 3.12 or newer. A plain install includes the default
+lazy needs Python 3.12 or newer. A plain install includes the default
 backend, TabPFN, and PyTorch with it. The other backends, the pretrained
 encoders and matplotlib are optional extras:
 
@@ -165,6 +165,6 @@ The changes in each release are in
 
 ## Citing
 
-If LAZY is useful in your work, please cite it and the models you used. The
+If lazy is useful in your work, please cite it and the models you used. The
 [citing page](https://lazy-tfm.readthedocs.io/en/latest/citing.html) gives
-the BibTeX entry. LAZY is MIT-licensed.
+the BibTeX entry. lazy is MIT-licensed.

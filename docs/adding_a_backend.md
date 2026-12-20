@@ -1,6 +1,6 @@
 # Adding a backend
 
-A backend is one pretrained in-context model behind LAZY's shared interface.
+A backend is one pretrained in-context model behind lazy's shared interface.
 It lives in its own module in `src/lazy/models/` as a subclass of
 {class}`~lazy.models.ContextEnsembleEstimator`, which already does everything
 the models have in common: it validates the parameters, fetches the pinned
@@ -351,7 +351,7 @@ Every version the backend classifies with is listed in the class attribute
 whose package goes further lists in `many_classes` how, `"hierarchical"` or
 `"ecoc"`. A target with more classes than a version takes refuses before any
 weights load unless `many_classes` covers it or the caller passes
-`class_extension="ecoc"` to run LAZY's shared base-`M` ECOC reduction.
+`class_extension="ecoc"` to run lazy's shared base-`M` ECOC reduction.
 A backend without the two class hooks refuses classes with
 `NotImplementedError`, also before loading. Implementing `_forward_class_group`
 to return a {class}`~lazy.models._differentiable.TorchCategorical` enables

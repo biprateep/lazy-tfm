@@ -180,7 +180,7 @@ returns the embeddings with a warning that it could not count the tokens.
 
 The networks were chosen from published evaluations of frozen embeddings as
 features, and of embeddings fed to tabular foundation models (TFMs). The
-default network of images was then measured in LAZY's own pipeline, which
+default network of images was then measured in lazy's own pipeline, which
 predicts a distribution, on the MulTaBench benchmark; those of spectra, text
 and time series are not yet measured there.
 
@@ -442,7 +442,7 @@ predictions over them; {doc}`augmentation` shows how.
 
 ### Citing
 
-If you use a pretrained encoder, cite its network as well as LAZY:
+If you use a pretrained encoder, cite its network as well as lazy:
 
 - E5: Wang, L., et al. (2022). Text Embeddings by Weakly-Supervised
   Contrastive Pre-training. arXiv:2212.03533.

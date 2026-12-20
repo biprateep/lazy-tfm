@@ -1,12 +1,12 @@
 # From model output to distribution
 
-The estimators in LAZY follow scikit-learn's API, with one difference. The
+The estimators in lazy follow scikit-learn's API, with one difference. The
 natural output of these models is a distribution, so
 {meth}`~lazy.base.BaseDensityRegressor.predict_proba` returns a density on a
 grid of the target rather than class probabilities, and `predict` is a
 documented reduction of it. This page describes how each model's answer
 becomes a distribution, how it is put on a grid and reduced to a number, and
-how LAZY scores it. The table lists every method of an estimator and what it
+how lazy scores it. The table lists every method of an estimator and what it
 returns:
 
 | Method                              | Returns                                                     |
@@ -27,7 +27,7 @@ returns:
 
 TabPFN and LimiX-2 predict the probability of each of several thousand
 buckets, TabICL, Kumo Tabular and Causilo predict 999 quantiles, and TabFM predicts the
-probability of equal-mass bins, averaged over shifted copies of them. LAZY keeps each of these
+probability of equal-mass bins, averaged over shifted copies of them. lazy keeps each of these
 as one of three kinds of distribution: {class}`~lazy.distributions.HistogramDistribution` (bucket
 masses, for TabPFN and LimiX), {class}`~lazy.distributions.QuantileDistribution`
 (for TabICL, Kumo Tabular and Causilo) and {class}`~lazy.distributions.MixtureDistribution` (histograms
@@ -138,7 +138,7 @@ probability mass in each bin (and approximates it on a uniform trapezoid grid).
 
 ### Migrating from 0.7 (`trapezoid` to `histogram`)
 
-In LAZY 0.7, `Grid`, `Grid.linear` and `Grid.from_edges` defaulted to
+In lazy 0.7, `Grid`, `Grid.linear` and `Grid.from_edges` defaulted to
 `"trapezoid"` with a `FutureWarning`. From 0.8.0 onward, those constructors
 default to `"histogram"` with no warning, while `Grid.from_centers`, array
 `y_grid` inputs, {func}`~lazy.base.default_grid`, and {data}`~lazy.datasets.DC1_GRID`
@@ -179,7 +179,7 @@ and `predict(X)` both evaluate on the native forecast without a grid.
 
 ### Migrating from 0.7 (`mode` to `median`)
 
-In LAZY 0.7, omitting `method=` in `predict` / `evaluate` or `point=` in
+In lazy 0.7, omitting `method=` in `predict` / `evaluate` or `point=` in
 {func}`~lazy.metrics.evaluate_grid_pdfs`, {func}`~lazy.metrics.summarize` and
 {func}`~lazy.plotting.diagnostic_panel` returned the grid `"mode"` with a
 `FutureWarning`. From 0.8.0 onward:

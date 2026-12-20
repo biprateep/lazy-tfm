@@ -155,3 +155,12 @@ def test_plotting_import_without_matplotlib_names_the_plotting_extra():
     subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
     )
+
+
+def test_legacy_readme_logo_files_exist_for_released_pypi_pages():
+    """Released READMEs and PyPI 0.8.0 load these two names from ``main``."""
+    static_dir = pathlib.Path(__file__).parents[2] / "docs" / "_static"
+    for name in ("lazy-logo.svg", "lazy-logo-white.svg"):
+        path = static_dir / name
+        assert path.is_file(), name
+        assert "<svg" in path.read_text(encoding="utf-8"), name

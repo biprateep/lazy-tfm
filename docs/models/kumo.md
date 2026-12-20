@@ -12,9 +12,9 @@ cell enters the encoder through learned Fourier features of its value, with a
 learned embedding for a missing value, and the attention logits are scaled by
 the logarithm of the table size, which NVIDIA introduced so that the attention
 stays as concentrated on large tables as on small ones. For regression it
-predicts 999 quantiles of the target, at levels 0.001 to 0.999, from which LAZY
+predicts 999 quantiles of the target, at levels 0.001 to 0.999, from which lazy
 builds the distribution. It comes in three sizes,
-from 28 million to 216 million parameters, which LAZY loads as versions
+from 28 million to 216 million parameters, which lazy loads as versions
 `v1-small`, `v1-medium` and `v1-large` (the default), and its weights are
 released under a license that permits commercial use.
 
@@ -42,7 +42,7 @@ Kumo Tabular is part of NVIDIA's `structured-data-models` package (imported as
 pip install 'lazy-tfm[kumo]'
 ```
 
-LAZY was validated on release 0.3.0, the extra's lowest version, at commit
+lazy was validated on release 0.3.0, the extra's lowest version, at commit
 [c4e6485](https://github.com/NVIDIA/structured-data-models/commit/c4e648505c09bbd54768618223b0b8f91b296313).
 
 ## Classification
@@ -61,9 +61,9 @@ separately cached in memory.
 ## Defaults
 
 The table lists the creators' defaults in their `KumoTabular` model and its
-default recipe, next to LAZY's.
+default recipe, next to lazy's.
 
-| Setting | Creators' default | LAZY default |
+| Setting | Creators' default | lazy default |
 | ------- | ----------------- | ------------ |
 | Model size | large | `version="v1-large"` |
 | Ensemble members | 8 in the model card; 8 (small, medium) and 16 (large) in NVIDIA's benchmarks | `n_estimators=8` |
@@ -88,16 +88,16 @@ clipped at 100 standard deviations, then each member applies its own
 transform and soft-clips outliers at 4 standard deviations, flips the sign of
 each column with probability one half, and shuffles the columns, after which
 at most 500 columns are kept. There is no imputation step, since the network
-embeds a missing value itself. LAZY keeps all of these.
+embeds a missing value itself. lazy keeps all of these.
 
-## Where LAZY differs
+## Where lazy differs
 
 We write NVIDIA's recipe out in `lazy.models.kumo` instead of reading it from
 the installed package, so an upgrade of `sdm` cannot change what
 `transforms="auto"` runs. We use 8 members for every size, the same seed (0)
 as every other model. We hand Kumo a categorical column as its codes, with
 the categories valued by their codes, so that NVIDIA's ordering of the
-categories by value follows LAZY's order of `categories_`: the same order for
+categories by value follows lazy's order of `categories_`: the same order for
 a column that is not of pandas' `category` type, or whose categories are
 sorted, as pandas sorts them by default. We also
 standardize the target in double precision before Kumo standardizes it again
@@ -119,7 +119,7 @@ first Kumo test (commit bd0bb9e; see [Measurement
 setup](../guide/scaling.md#measurement-setup)). The cached and uncached predictions agree to float rounding on
 a CPU. A query predicted on its own takes a
 different matrix-multiply path and differs by up to about $10^{-6}$ of the
-quantiles' spread, and a bagged member with missing values whose columns LAZY
+quantiles' spread, and a bagged member with missing values whose columns lazy
 permutes differs by up to about $2\times 10^{-5}$ of it on an Intel CPU, and
 less on an AMD one. On a GPU, the cached and
 uncached quantiles of the large size differ by at most $5\times 10^{-4}$ in the
@@ -133,14 +133,14 @@ piecewise-linear cumulative distribution through the 999 quantiles, with the
 quantile spacing past it, so that a fine grid shows no spike there. Its native
 grid is 1,500 equal bins over the range of the context targets, padded by 25%
 on each side. Kumo's preprocessing runs in double precision on the device,
-which Apple's MPS devices do not support, so on an Apple GPU LAZY gives it
+which Apple's MPS devices do not support, so on an Apple GPU lazy gives it
 the features in single precision, as upstream does there. Before macOS 26.6.2,
 MPS can get Kumo's network wrong without an error, so there
 `device="auto"` runs Kumo Tabular on the CPU (see
-{doc}`../guide/hardware`). LAZY draws the members' random sign flips and
+{doc}`../guide/hardware`). lazy draws the members' random sign flips and
 column shuffles on a CPU, so a CPU and a GPU give the same ensemble for one
 seed (see {doc}`../guide/reproducibility`). NVIDIA pretrained Kumo Tabular on tables of up to
-60,000 rows, and LAZY warns above that size, since its accuracy on larger
+60,000 rows, and lazy warns above that size, since its accuracy on larger
 contexts has not been measured.
 
 ## Differentiable forward pass
@@ -150,7 +150,7 @@ Kumo Tabular has a differentiable forward pass, which the gradient methods of
 under its own recipe (`transforms="auto"`, the default) and its soft clip,
 and under `transforms=("none",)`. So `LazyModel("kumo")` needs no change of
 recipe for them. Upstream's recipe changes its tensors in place, which
-autograd cannot follow, so LAZY fits it on the context at hand without
+autograd cannot follow, so lazy fits it on the context at hand without
 autograd, for its random draws and its fitted statistics, and makes each
 member's features again in torch from the context and the queries, step by
 step: the z-score and the clip at 100 standard deviations; the member's

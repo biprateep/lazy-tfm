@@ -78,7 +78,7 @@ class LicenseWarning(_warnings.LazyWarning):
 
     Issued before every download that finds nothing cached, so it shows
     again if that download fails. It names the license, which using the
-    weights accepts, and the model to cite as well as LAZY.
+    weights accepts, and the model to cite as well as lazy.
     """
 
 
@@ -281,7 +281,7 @@ class Checkpoint:
                 f"Downloading the {self.display_name} weights. "
                 f"{self.license_note} Using them accepts that license. If "
                 f"you publish results from them, cite {self.display_name} "
-                f"as well as LAZY; {_DOCS}/"
+                f"as well as lazy; {_DOCS}/"
                 f"{self.page or f'models/{self.backend}.html'} lists "
                 "its references.",
                 LicenseWarning,

@@ -44,7 +44,7 @@ class ModelCapabilities:
             when classification is unsupported; may be provisional if a
             backend's classifier checkpoint has not been confirmed separately.
         many_classes: Native multi-class extension strategy of the model's own
-            package (``"ecoc"`` or ``"hierarchical"``), or ``None``. Lazy's
+            package (``"ecoc"`` or ``"hierarchical"``), or ``None``. lazy's
             own ``class_extension="ecoc"`` is available for every classifying
             backend independently of this field.
         recommended_max_context: Suggested context-row ceiling before warning

@@ -12,7 +12,7 @@
 #
 # Every figure of the landing page and the user guide is made here, so each
 # one can be remade from code. The figures of a model's output use
-# TabPFN-3.5-fast at LAZY's defaults, which runs on a CPU. Running the
+# TabPFN-3.5-fast at lazy's defaults, which runs on a CPU. Running the
 # script rewrites every SVG in `docs/figures/figs/`:
 #
 #     python docs/figures/make_figures.py
@@ -427,7 +427,7 @@ member_pdfs = np.stack(
     ]
 )
 linear = member_pdfs.mean(axis=0)
-# LAZY's floor and levels: the floor as a fraction of the uniform density, and
+# lazy's floor and levels: the floor as a fraction of the uniform density, and
 # quantiles at every level, the ends at the grid's ends.
 floor = ensemble.LOG_FLOOR / (y[-1] - y[0])
 geometric = np.exp(np.log(member_pdfs + floor).mean(axis=0))

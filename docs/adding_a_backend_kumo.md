@@ -39,7 +39,7 @@ for bit on some CPUs. A query predicted on its own takes a different
 matrix-multiply path and differs by about $10^{-6}$ of the quantiles' spread,
 and the cached and uncached forward passes differ by up to about
 $2\times 10^{-5}$ of the spread on an Intel CPU for a bagged member with
-missing values whose columns LAZY permutes. The conformance suite checks its
+missing values whose columns lazy permutes. The conformance suite checks its
 chunking to that tolerance on a CPU, as it does every backend's (on a GPU
 under mixed precision, the backends agree only to float16 rounding; see
 {doc}`guide/reproducibility`). The package comes from PyPI with the `kumo`
@@ -47,7 +47,7 @@ extra (see "Installing the package" below).
 
 From this reading we made two decisions. The three sizes become three
 versions (`v1-large`, the default as it is upstream, `v1-medium` and
-`v1-small`), because a version in LAZY is a pinned checkpoint and the sizes
+`v1-small`), because a version in lazy is a pinned checkpoint and the sizes
 share one recipe. The trimmed mean, which is part of NVIDIA's recipe, stays
 under `transforms="auto"`, but we take it over every member of the ensemble
 instead of over each call to the model, so that a bagged ensemble, whose
@@ -84,7 +84,7 @@ A backend states what its model does natively as class attributes, and the
 base class scaffolds the rest. For Kumo, only `none` maps onto one of the
 model's own transforms, since its power, robust and rank transforms are fitted
 on z-scored and clipped columns and differ from the uniform transforms of the
-same names, which LAZY then applies itself. The model has its own outlier clip
+same names, which lazy then applies itself. The model has its own outlier clip
 and context cache but cannot run members on different rows in one call, so
 bagging is scaffolded, one member per call:
 
@@ -144,7 +144,7 @@ two-pass clip only when `outlier_threshold` resolves to a number, and
 `_member_trim_fraction` returns the recipe's trim under `transforms="auto"`
 and none under an explicit `transforms`. Its output
 step sorts each member's quantiles and does not average them, since the
-average is LAZY's. A test compares the text of the pinned recipe with
+average is lazy's. A test compares the text of the pinned recipe with
 upstream's features recipe, step by step, so that a copy that drifts from
 upstream fails.
 
@@ -339,8 +339,8 @@ context and seed. The `lazy setup` tests gained Kumo's install.
 ## Documentation
 
 The model page, {doc}`models/kumo`, follows the others, with the creators'
-defaults next to LAZY's, the standardizations the model applies, and where
-LAZY differs. It joins the toctree of {doc}`models/index`, whose table of the
+defaults next to lazy's, the standardizations the model applies, and where
+lazy differs. It joins the toctree of {doc}`models/index`, whose table of the
 models, like the table of backends in {doc}`guide/interface`, is written by
 `docs/conf.py` from the checkpoints' fields and the class's `method_note`, so
 neither was edited by hand. The install commands on {doc}`installation`, the
@@ -351,10 +351,10 @@ hand.
 
 The default suite passes, as does the suite of checkpoint tests on a CPU
 (`LAZY_RUN_CHECKPOINT_TESTS=1`), and the documentation builds with warnings
-treated as errors. On a CPU, LAZY's answer with the small size matches
+treated as errors. On a CPU, lazy's answer with the small size matches
 upstream's own call to about $3\times 10^{-7}$ in the units of the target on
 our test problem, which we attribute to upstream taking its trimmed mean in
-single precision and LAZY in double precision. On a GPU with mixed precision,
+single precision and lazy in double precision. On a GPU with mixed precision,
 the cached and uncached quantiles of the large size differ by at most
 $5\times 10^{-4}$ in the units of the target (0.7% of a row's quantile spread)
 on the 50 test rows of the golden problem, which we attribute to float16

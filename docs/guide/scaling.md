@@ -87,7 +87,7 @@ what was stored, so a large query set costs little more than its own rows. The
 cache keeps the processed context in memory, which for LimiX-2 takes about 3
 GB per member at 20,000 rows of DC1, so its eight members want 24 GB or more
 at that size (cache on minus cache off, after a fit and a prediction; see
-[Measurement setup](#measurement-setup)). LimiX-2 has no cache upstream, so LAZY ports
+[Measurement setup](#measurement-setup)). LimiX-2 has no cache upstream, so lazy ports
 one, which falls back, with a warning, when the device lacks the room.
 
 TabPFN caches at full precision. Its own default is an int8 cache that moves
@@ -121,7 +121,7 @@ regressor of its own, fitted on its bag alone, so only the bag has to lie
 within the context size the checkpoint declares and within the CPU cap, and a
 `bag_size` below them runs a context of any size without
 `ignore_pretraining_limits`. A bag (or an unbagged context) above them raises
-TabPFN's own error, to which LAZY adds the `bag_size` and `n_estimators` that
+TabPFN's own error, to which lazy adds the `bag_size` and `n_estimators` that
 would keep each member within the limit while the members together cover the
 context.
 
@@ -143,7 +143,7 @@ Every model reads its checkpoint from disk and builds the network on its
 device when it is first fitted (TabFM when it first predicts), and for a small
 context this load is most of the cost of a fit. The network learns nothing from
 a fit, since the context and its key/value cache belong to the fitted model.
-LAZY therefore keeps every network it loads for the rest of the Python process
+lazy therefore keeps every network it loads for the rest of the Python process
 and reuses it in any later fit with the same version, checkpoint, device and
 precision, so a grid search, a cross-validation or a sweep over `n_estimators`
 loads each network once. With one member and 500 DC1 context rows on the

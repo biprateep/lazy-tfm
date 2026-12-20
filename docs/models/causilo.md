@@ -2,7 +2,7 @@
 
 Causilo, from Nums AI, is a tabular foundation model used in context. For
 regression it predicts 999 quantiles of the target, at levels 0.001 to 0.999,
-from which LAZY builds the distribution. It has two releases, which LAZY loads
+from which lazy builds the distribution. It has two releases, which lazy loads
 as versions `v1.5` (the default, 277 million parameters) and `v1.0` (37
 million parameters). The weights of both are released under licenses that
 allow only research, testing and evaluation: commercial or production use of
@@ -29,7 +29,7 @@ The extra installs the `causilo` package from PyPI:
 pip install 'lazy-tfm[causilo]'
 ```
 
-LAZY was validated on release 1.5.1, the extra's lowest version. LAZY pins
+lazy was validated on release 1.5.1, the extra's lowest version. lazy pins
 the checkpoint revisions that release pins.
 
 ## Classification
@@ -47,14 +47,14 @@ when `kv_cache=True`. The regressor and classifier share the same repository
 revision under separate in-memory cache keys, so switching tasks never evicts
 or mixes weights. Note that upstream's `CausiloClassifier` defaults to 4
 estimators in `v1.5` (and runs one member per ECOC code row beyond 10 classes),
-whereas LAZY defaults to `n_estimators=8` across models.
+whereas lazy defaults to `n_estimators=8` across models.
 
 ## Defaults
 
 The table lists the creators' defaults in their `CausiloRegressor`, next to
-LAZY's.
+lazy's.
 
-| Setting | Creators' default | LAZY default |
+| Setting | Creators' default | lazy default |
 | ------- | ----------------- | ------------ |
 | Model version | 1.5 | `version="v1.5"` |
 | Ensemble members | 8 | `n_estimators=8` |
@@ -77,11 +77,11 @@ are constant in the context, and passes missing values to the network, which
 embeds them. It standardizes every column of the standardized view on the
 context, and compresses every view with an arcsinh beyond four standard
 deviations. In 1.5 it also flips the sign of the target for half of the
-members. LAZY keeps all of these.
+members. lazy keeps all of these.
 
-## Where LAZY differs
+## Where lazy differs
 
-LAZY hands `CausiloRegressor` every argument instead of leaving it to the
+lazy hands `CausiloRegressor` every argument instead of leaving it to the
 installed package, and loads the network once from the pinned checkpoint, for
 every model that runs on the same device. Upstream would load a copy for each
 regressor, after hashing the whole checkpoint file. Under
@@ -90,13 +90,13 @@ explicit `transforms` each group of identical members runs as one upstream
 member, its first: the standardized view, with no sign flips and the
 columns in their given order. A bagged member, or
 one with a subset of the columns (`max_features`), also runs as upstream's
-first member, and LAZY permutes its columns when `feature_shuffle=True`. The
+first member, and lazy permutes its columns when `feature_shuffle=True`. The
 groups are combined by a mean of their quantile functions, weighted by their
 members. Causilo 1.5 runs at most $2^{d+1}$ distinct members for $d$ columns,
 so with few columns it runs fewer members than asked; `provenance_` records
 how many ran.
 
-We hand Causilo a categorical column as a pandas categorical of LAZY's codes,
+We hand Causilo a categorical column as a pandas categorical of lazy's codes,
 so that its ordering of the categories by value follows the order of
 `categories_`, and a category unseen in the context reaches it as a missing
 value. On CUDA, Causilo runs every stage but the feature embedding under
@@ -109,7 +109,7 @@ the first prediction refits it from the context it keeps, to the same answer.
 
 Both versions have a differentiable forward pass, which the gradient methods
 of {func}`lazy.interp.explain` and the reducers' training use, under an
-explicit `transforms`, such as `transforms=("none",)`. LAZY computes
+explicit `transforms`, such as `transforms=("none",)`. lazy computes
 upstream's standardized view on the graph, in double precision: the
 standardization, the two-pass bounds of four standard deviations and the
 arcsinh beyond them. In 1.5 it also orders the columns as upstream does, and
@@ -145,7 +145,7 @@ one, of opposite signs in the two columns.
 
 Causilo 1.5's own recipe (`transforms="auto"`, the default) has a
 differentiable pass too, so `LazyModel("causilo")` needs no change of recipe
-for the gradient methods, `explain_context` or the adaptive reducer. LAZY
+for the gradient methods, `explain_context` or the adaptive reducer. lazy
 computes the three views on the graph from the context it is given: the
 standardized view as above; the robust view, the standardized column less its
 median, over its interquartile range, soft-clipped at 3 and bounded as the
@@ -163,7 +163,7 @@ the standardized view is the bound of its sign plus or minus
 $\log|x/2 - c/2| - \log s + \log 4$, with $c$ and $s$ the column's center
 and scale, as upstream computes it, and the robust view is 3 of its sign
 before its bounds, with a gradient of 0 in $x$.
-LAZY flips the signs of each member's columns and target as upstream's plan
+lazy flips the signs of each member's columns and target as upstream's plan
 says, runs every member through upstream's network, and combines their
 quantiles as `predict` does: it negates and reverses the quantiles of a
 member whose target was flipped, drops a quarter of the members at each end of every level, and averages the
@@ -194,7 +194,7 @@ at 7.0 GiB on 1,000 context rows; on 3,000 context rows it ran out of the
 GPU's 16 GB with the context on the graph, which one member's attention
 fills, and peaked at 4.8 GiB with a constant context, which upstream's cache
 holds once per member, as when the adaptive reducer trains. Upstream sizes its chunks of each stage by the free memory; within
-a pass LAZY reads that budget once, so the backward pass chunks each member
+a pass lazy reads that budget once, so the backward pass chunks each member
 as the forward pass did. For the same reason the pass builds a constant
 context's cache through upstream's direct path, on the device, and never
 streams it from the host, which upstream's `predict` may do on a GPU for a
@@ -204,7 +204,7 @@ Causilo 1.0's own recipe has a differentiable pass too. Its members cycle
 through four views of the columns: standardized (upstream's `"none"`),
 Gaussian ranks, robust and power. Each member but the first reads the
 columns in an order of its own, and `predict` averages the members'
-quantiles. LAZY fits upstream's normalizer of each view again on the context
+quantiles. lazy fits upstream's normalizer of each view again on the context
 it is given, without a gradient, and computes the view on the graph, with
 the statistics of upstream's fit as their values:
 
@@ -221,7 +221,7 @@ Each statistic takes the gradient of its arithmetic on the graph, and each
 Yeo-Johnson power the gradient of its fit, from the implicit function
 theorem. Then each view is bounded and compressed as the standardized view
 is. Each view equals upstream's bit for bit on the tested tables, missing
-values among them. LAZY fits on a table laid out in memory as upstream's,
+values among them. lazy fits on a table laid out in memory as upstream's,
 since numpy's sums, and so the fitted statistics, round by the layout. The
 pass runs every member, in its order of the columns, one at a time, and
 averages their quantiles, as `predict` does. On a CPU the pass's mean equals
@@ -244,7 +244,7 @@ the pass's mean differed from that of `predict` by $5\times 10^{-6}$ of the
 targets' standard deviation in 1.0 with upstream's key/value cache, and
 equals it to float64 rounding in 1.0 without the cache and in 1.5.
 
-LAZY freezes the weights of each network that its estimators share as the
+lazy freezes the weights of each network that its estimators share as the
 network loads. Since torch multiplies some inputs by a frozen weight with
 another kernel, which rounds differently in float32, freezing at load has
 the pass and `predict` run the same kernels, and a prediction is the same

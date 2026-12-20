@@ -1,6 +1,6 @@
 # One interface for every model
 
-Every model in LAZY is reached through the same estimator, takes the same
+Every model in lazy is reached through the same estimator, takes the same
 parameters with the same defaults, and accepts the same kinds of input. This
 page describes that shared interface and how each model implements it.
 
@@ -28,16 +28,16 @@ each has a native grid on which it answers by default (see
 
 Every backend takes the same parameters, with the same defaults and the same
 meaning. Where a model has a setting of its own, the parameter is translated to
-it, and where it does not, LAZY builds the feature around the model. Every
+it, and where it does not, lazy builds the feature around the model. Every
 upstream setting that changes a prediction is either driven by one of these
-parameters or pinned by LAZY, so neither a model's own default nor an upgrade
+parameters or pinned by lazy, so neither a model's own default nor an upgrade
 of its package can change an answer without the user knowing. Only `version`
 differs between backends, because the checkpoints do.
 
 | Parameter             | Meaning                                                                                                                              | Default   |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | --------- |
 | `n_estimators`        | Ensemble members; exactly this many are planned, and the cost scales linearly with them (TabICL runs identical members once).        | `8`       |
-| `transforms`          | Per-member feature transforms: `"auto"`, a recipe name, a transform name or a sequence of them (below). `"auto"` is the model's own recipe, written out by LAZY for each version rather than read from the installed package. An explicit value turns the recipe's extras off, and features are clipped only if `outlier_threshold` is a number; each class page lists what its model still does whatever the recipe. | `"auto"`  |
+| `transforms`          | Per-member feature transforms: `"auto"`, a recipe name, a transform name or a sequence of them (below). `"auto"` is the model's own recipe, written out by lazy for each version rather than read from the installed package. An explicit value turns the recipe's extras off, and features are clipped only if `outlier_threshold` is a number; each class page lists what its model still does whatever the recipe. | `"auto"`  |
 | `feature_shuffle`     | Each member sees the feature columns in a different order.                                                                           | `True`    |
 | `max_features`        | Feature columns per member, each member drawing its own subset: an int is a count, a float a fraction in (0, 1], `None` all columns. | `None`    |
 | `bag_size`            | Context rows per member: an int is a count (`1` is one row), a float a fraction in (0, 1] (`1.0` is all rows), `None` all rows.      | `None`    |
@@ -55,7 +55,7 @@ differs between backends, because the checkpoints do.
 | `task`                | `"auto"` reads a target of strings, booleans or a categorical as classes and numbers as numbers; `"regression"` or `"classification"` decides (see {doc}`classification`). | `"auto"`  |
 | `class_shuffle`       | Each member sees the classes in a different order, as the model's own classifier permutes them; recorded in `provenance_`.         | `True`    |
 | `class_prior`         | Target class prior for classifiers: `"context"`, `"uniform"`, a mapping `{label: weight}`, or weights matching `classes_`; applied post-fit by Bayes' rule (see {doc}`classification`). | `"context"` |
-| `class_extension`     | How a classifier extends past `max_classes`: `"auto"` uses upstream's extension or refuses, and `"ecoc"` runs LAZY's error-correcting output codes (see {doc}`classification`). | `"auto"`  |
+| `class_extension`     | How a classifier extends past `max_classes`: `"auto"` uses upstream's extension or refuses, and `"ecoc"` runs lazy's error-correcting output codes (see {doc}`classification`). | `"auto"`  |
 | `version`             | Which pinned checkpoint (see {func}`lazy.list_versions`); `provenance_` records which one answered.                                  | per model |
 
 The `softmax_temperature`, `mixed_precision` and `outlier_threshold` actually
@@ -71,10 +71,10 @@ distinct values is a category.
 {doc}`scaling` describes `kv_cache`, `chunk_size` and `bag_size`, which affect
 the cost of a prediction.
 
-## How LAZY scaffolds what a model lacks
+## How lazy scaffolds what a model lacks
 
 The table below shows how each model provides these parameters;
-"scaffolded" means that LAZY builds the feature itself.
+"scaffolded" means that lazy builds the feature itself.
 
 | Parameter             | TabPFN                                   | LimiX-2                                   | TabICL                                | TabFM                                     | Kumo Tabular                       | Causilo                            |
 | --------------------- | ---------------------------------------- | ----------------------------------------- | ------------------------------------- | ----------------------------------------- | ---------------------------------- | ---------------------------------- |
@@ -106,7 +106,7 @@ own random subset of the context (below, and {doc}`scaling`).
 ## Bagging
 
 With `bag_size` set, each member sees its own random subset of the context
-rows, and LAZY draws these subsets for every model. The rows are drawn without
+rows, and lazy draws these subsets for every model. The rows are drawn without
 replacement within a member and independently across members, from one
 generator seeded with `random_state`. Therefore, member `i` sees the same
 rows whichever model runs it, TabFM included, which would otherwise draw rows
@@ -152,11 +152,11 @@ them, and the members take the names in round-robin order.
 | `…+original`       | the transformed columns *and* the originals                   |
 
 A name means the same transform on every model. A model runs it natively only
-where its own implementation is this one, and otherwise LAZY applies it,
+where its own implementation is this one, and otherwise lazy applies it,
 fitted on the context rows, before the model sees the features.
 
 `"auto"` (the default) is each model's own tuned recipe, which we write out in
-LAZY for every version rather than read from the installed package, so
+lazy for every version rather than read from the installed package, so
 upgrading TabPFN or TabICL cannot change what it runs. It includes each
 model's extras: TabPFN's fingerprint feature, SVD components, target
 transforms, polynomial features (v2.6) and 12-sigma clip (v3.5 and v2, v2.5,
@@ -200,7 +200,7 @@ but lose their leverage. Under `transforms="auto"`, `"auto"` is the model's
 own clip (4 on TabICL, TabFM and Kumo Tabular, 12 on TabPFN-3.5 and
 the v2, v2.5 and v3 classifiers, none on the others), and
 under an explicit recipe it means no clip. A number clips at that many
-standard deviations on every model (LimiX-2 has no clip of its own, so LAZY
+standard deviations on every model (LimiX-2 has no clip of its own, so lazy
 applies it there), and `None` turns clipping off everywhere.
 
 ## Input data
