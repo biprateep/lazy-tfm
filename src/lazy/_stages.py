@@ -105,10 +105,12 @@ def cut(  # noqa: GS030 - scikit-learn's X, y.
     """
     if isinstance(model, ensemble.LazyEnsembleModel):
         return _cut_members(model, at, X, X_context, y_context, refit)
-    queries, context, described, embedded, rows = _stage(
+    queries, context, described, embedded, rows, fitted, input_columns = _stage(
         model, at, X, X_context, y_context, refit
     )
-    rest = _rest(model, at, embedded, refit)
+    rest = _rest(
+        model, at, embedded, refit, fitted=fitted, input_columns=input_columns
+    )
     return rest, queries, context, described, rows
 
 
@@ -125,21 +127,25 @@ def _stage(  # noqa: GS030 - scikit-learn's X, y.
     list[_granularity.Described],
     dict[Hashable, Any],
     _typing.IntArray | None,
+    tabularizer_lib.Tabularizer | None,
+    list[Hashable] | None,
 ]:
     """The tables of a model that is no ensemble at a stage; see :func:`cut`.
 
     Returns:
-        A tuple (X, X_context, described, embedded, rows): the rows and
-        the context at the stage, each column of its table described; at
-        an embedding, the columns of each column of items' embedding in
-        the table (``embedding_names_``), else an empty dict; and the
-        context's rows that the stage's context holds, as :func:`cut`
-        gives them.
+        A tuple (X, X_context, described, embedded, rows, fitted,
+        input_columns): the rows and the context at the stage, each column
+        of its table described; at an embedding, the columns of each column
+        of items' embedding in the table (``embedding_names_``), else an
+        empty dict; the context's rows that the stage's context holds, as
+        :func:`cut` gives them; the fitted Tabularizer at an embedding
+        stage, else ``None``; and the original DataFrame column labels
+        entering that Tabularizer, else ``None``.
     """
     raw = _paths._columns(X)  # noqa: SLF001 - one naming of the columns.
     if at is None:
         described = [_granularity.Described(c, c, "column") for c in raw]
-        return X, X_context, described, {}, None
+        return X, X_context, described, {}, None, None, None
     if not refit:
         validation.check_is_fitted(model)
     steps, _ = _paths._flattened(model)  # noqa: SLF001 - one reading of a pipeline's steps.
@@ -152,9 +158,12 @@ def _stage(  # noqa: GS030 - scikit-learn's X, y.
             _granularity.describe(head, raw),
             _paths._columns(queries),  # noqa: SLF001 - as above.
         )
-        return queries, context, described, {}, rows
+        return queries, context, described, {}, rows, None, None
     queries, context, head, rows = _head(
         model, steps, index, X, X_context, y_context, refit
+    )
+    input_columns: list[Hashable] | None = (
+        list(queries.columns) if isinstance(queries, pd.DataFrame) else None
     )
     tab = steps[index][1]
     if refit:
@@ -178,11 +187,17 @@ def _stage(  # noqa: GS030 - scikit-learn's X, y.
         )
     ]
     embedded = {column: tab.embedding_names_[column] for column in columns}
-    return queries, context, described, embedded, rows
+    return queries, context, described, embedded, rows, tab, input_columns
 
 
 def _rest(
-    model: Any, at: str | None, embedded: dict[Hashable, Any], refit: bool
+    model: Any,
+    at: str | None,
+    embedded: dict[Hashable, Any],
+    refit: bool,
+    *,
+    fitted: tabularizer_lib.Tabularizer | None = None,
+    input_columns: list[Hashable] | None = None,
 ) -> Any:
     """What predicts from a stage of a model that is no ensemble.
 
@@ -192,6 +207,10 @@ def _rest(
         embedded: At an embedding, the columns of each column of items'
             embedding in the stage's table, as :func:`_stage` gives them.
         refit: As :func:`cut` takes it.
+        fitted: Optional fitted Tabularizer at an embedding stage so
+            :func:`lazy.encoders._reading.reading` can read its resolved
+            schema when the step inside ``model`` is unfitted.
+        input_columns: Optional original column labels entering ``fitted``.
 
     Returns:
         The rest, as :func:`cut` gives it.
@@ -211,7 +230,9 @@ def _rest(
         return _piped([*steps[index + 1 :], last], refit)
     name, tab = steps[index]
     first = (
-        _reading.reading(tab, embedded)
+        _reading.reading(
+            tab, embedded, fitted=fitted, input_columns=input_columns
+        )
         if refit
         else _reading.fitted_reading(tab, columns)
     )
@@ -299,7 +320,15 @@ def _cut_members(  # noqa: GS030 - scikit-learn's X, y.
         validation.check_is_fitted(model)
         members = list(model.named_estimators_.items())
     stages: list[
-        tuple[Any, Any, Any, dict[Hashable, Any], _typing.IntArray | None]
+        tuple[
+            Any,
+            Any,
+            Any,
+            dict[Hashable, Any],
+            _typing.IntArray | None,
+            tabularizer_lib.Tabularizer | None,
+            list[Hashable] | None,
+        ]
     ] = []
     first = _seeds(members[0][1], at) if refit and at is not None else None
     for _, member in members:
@@ -315,7 +344,17 @@ def _cut_members(  # noqa: GS030 - scikit-learn's X, y.
             else _stage(member, at, X, X_context, y_context, refit)
         )
     parts = [
-        (_rest(member, at, stage[3], refit), *stage[:3])
+        (
+            _rest(
+                member,
+                at,
+                stage[3],
+                refit,
+                fitted=stage[5],
+                input_columns=stage[6],
+            ),
+            *stage[:3],
+        )
         for (_, member), stage in zip(members, stages, strict=True)
     ]
     if at is None:

@@ -48,6 +48,7 @@ from sklearn.utils import validation
 
 from lazy import _typing
 from lazy.encoders import _reading
+from lazy.encoders import _schema
 from lazy.encoders import tabularizer as tabularizer_lib
 
 __all__ = [
@@ -332,26 +333,46 @@ def _through_tabularizer(
         One description per output column.
     """
     by_name = _sources(described)
+    fitted_names = getattr(tab, "feature_names_in_", None)
     own = [
         str(name)
-        for name in getattr(tab, "feature_names_in_", range(tab.n_features_in_))
+        for name in (
+            fitted_names
+            if fitted_names is not None
+            else range(tab.n_features_in_)
+        )
     ]
     # The input columns by position, as the descriptions name them where
     # the steps before are known: by position, since an input without
-    # column names leaves the Tabularizer only placeholders.
+    # string column names leaves the Tabularizer only placeholders.
     if described is not None and len(described) == len(own):
         inputs = (
             [by_name[name] for name in own]
-            if set(own) == set(by_name)
+            if fitted_names is not None and set(own) == set(by_name)
             else described
         )
     else:
         inputs = [Described(name, name, "column") for name in own]
     items = _reading.item_positions(tab)
-    table = (
-        []
-        if isinstance(tab.remainder_, str) and tab.remainder_ == "drop"
-        else [k for k in range(len(own)) if k not in items]
+    table_pos = getattr(tab, "_table_positions", None)
+    if table_pos is not None:
+        table = list(table_pos)
+    elif isinstance(tab.remainder_, str) and tab.remainder_ == "drop":
+        table = []
+    else:
+        table = [k for k in range(len(own)) if k not in items]
+    rest_names = getattr(tab, "_rest_names", ())
+    one_to_one = (
+        isinstance(tab.remainder_, str)
+        and tab.remainder_ in ("passthrough", "drop")
+    ) or isinstance(tab.remainder_, sklearn_base.OneToOneFeatureMixin)
+    table_pos_by_col = (
+        {
+            _schema.column_key(col): pos
+            for col, pos in zip(rest_names, table, strict=True)
+        }
+        if one_to_one and len(rest_names) == len(table)
+        else {}
     )
 
     def read(positions: list[int]) -> frozenset[str]:
@@ -377,7 +398,11 @@ def _through_tabularizer(
             reads = every if of is None or tab.mixes_columns else tabular
             found.append(Described(name, source, "mixed", reads=reads))
             continue
-        pos = pos_by_col.get(column) if of == "items" else None
+        pos = (
+            pos_by_col.get(column)
+            if of == "items"
+            else table_pos_by_col.get(_schema.column_key(column))
+        )
         if of == "items" and column in tab_groups:
             if isinstance(pos, tuple):
                 group_reads = read([p for p in pos if p is not None])
@@ -394,8 +419,10 @@ def _through_tabularizer(
                 )
             )
             continue
-        known = by_name.get(str(column)) or (
-            inputs[pos] if isinstance(pos, int) and pos < len(inputs) else None
+        known = (
+            inputs[pos]
+            if isinstance(pos, int) and pos < len(inputs)
+            else by_name.get(str(column))
         )
         mixed = of == "items" and tab.mixes_columns
         found.append(
@@ -911,6 +938,7 @@ class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         fill: npt.ArrayLike = (),
         before: Sequence[Hashable] = (),
         dtype: npt.DTypeLike = np.float64,
+        rename: Mapping[str, Hashable] | None = None,
     ) -> None:
         self.column = column
         self.names = names
@@ -918,6 +946,7 @@ class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self.fill = fill
         self.before = before
         self.dtype = dtype
+        self.rename = rename
 
     def fit(self, X: Any = None, y: Any = None) -> Assembled:  # noqa: GS030 - scikit-learn's X, y.
         """Learns nothing.
@@ -962,6 +991,10 @@ class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 dtype=object,
             ),
         )
+        if self.rename:
+            frame = frame.set_axis(
+                [self.rename.get(col, col) for col in frame.columns], axis=1
+            )
         return frame
 
 
