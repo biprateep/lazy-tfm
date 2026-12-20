@@ -379,13 +379,12 @@ def _through_tabularizer(
             continue
         pos = pos_by_col.get(column) if of == "items" else None
         if of == "items" and column in tab_groups:
-            group_reads = (
-                read([p for p in pos if p is not None])
-                if isinstance(pos, tuple)
-                else read([pos])
-                if isinstance(pos, int)
-                else frozenset()
-            )
+            if isinstance(pos, tuple):
+                group_reads = read([p for p in pos if p is not None])
+            elif isinstance(pos, int):
+                group_reads = read([pos])
+            else:
+                group_reads = frozenset()
             found.append(
                 Described(
                     name,

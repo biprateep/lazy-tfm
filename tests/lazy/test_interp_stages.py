@@ -2186,3 +2186,35 @@ def test_literal_multiindex_tuple_column_in_groups_by_and_gradient(backend):
     grad = _explain(pipe, data, method="gradient")
     assert "('obs', 'g')" in grad.item_values
     assert np.isfinite(grad.values).all()
+
+
+def test_permutation_shuffles_grouped_light_curve_members_together(backend):
+    rng = np.random.default_rng(31)
+    n = N_CONTEXT + N_ROWS
+    lengths = [12 if i % 2 == 0 else 16 for i in range(n)]
+    curves = [rng.normal(size=(length, 3)) for length in lengths]
+    X = pd.DataFrame(
+        {
+            "g": [c[:, 0] for c in curves],
+            "r": [c[:, 1] for c in curves],
+            "i": [c[:, 2] for c in curves],
+            "mag": rng.normal(size=n),
+            "noise": rng.normal(size=n),
+        }
+    )
+    y = np.array([c[:, 0].mean() for c in curves]) + 0.05 * rng.normal(size=n)
+    data = (X[:N_CONTEXT], y[:N_CONTEXT], X[N_CONTEXT:], y[N_CONTEXT:])
+    model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {("g", "r", "i"): "time_cross_channel"},
+            n_columns=6,
+            statistics=False,
+            table="keep",
+        ),
+        backend(),
+    ).fit(*data[:2])
+    perm = _explain(model, data, method="permutation", n_repeats=3)
+    assert perm.feature_names == ("g+r+i", "mag", "noise")
+    assert perm.sources == ("g+r+i", "mag", "noise")
+    assert perm.columns is None
+    assert np.isfinite(perm.values).all()

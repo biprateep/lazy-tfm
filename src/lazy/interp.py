@@ -2118,8 +2118,13 @@ def _explain(
         model, X, _, described = _open_elements(
             prepared.model, prepared.X, None, prepared.described, expansions, at
         )
+        effective_groups = (
+            _grouped_input_features(model, described, groups)
+            if at is None
+            else groups
+        )
         names, levels, feature_of, origins = _granularity.features(
-            described, expansions, groups, at
+            described, expansions, effective_groups, at
         )
 
         def attributions() -> _Attributions:
@@ -2163,12 +2168,14 @@ def _explain(
             classes=run.classes,
         )
     else:
-        column_input_groups = (
-            _frozen_input_groups(prepared.model, prepared.described, groups)
-            if prepared.exact is False and at is None
-            else groups
-        )
-        described, names, levels, origins, distribution_of = _removal(
+        (
+            described,
+            names,
+            levels,
+            origins,
+            distribution_of,
+            effective_groups,
+        ) = _removal(
             prepared,
             *run.context,
             groups,
@@ -2197,14 +2204,7 @@ def _explain(
                 value_function, n_features, n_permutations, rng
             )
 
-    rerun, column_groups = _column_run(
-        described,
-        column_input_groups
-        if run.context is not None and method not in _GRADIENT_METHODS
-        else groups,
-        names,
-        at,
-    )
+    rerun, column_groups = _column_run(described, effective_groups, names, at)
     values, full, empty, draws = attributions()
     explanation = Explanation(
         method,
@@ -2722,7 +2722,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     context = typing.cast(tuple[pd.DataFrame, Any], run.context)
     rows = np.array([int(row)])
     # The row alone, at its own index, which seeds its noise as explain's.
-    _, names, levels, origins, distribution_of = _removal(
+    _, names, levels, origins, distribution_of, _ = _removal(
         dataclasses.replace(prepared, X=prepared.X.iloc[rows]),
         *context,
         groups,
@@ -2749,7 +2749,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         _warn_of_fits("loco", len(names), None)
         ranked_of: _DistributionFunction = of_row
         if not one_row:
-            *_, ranked_of = _removal(
+            *_, ranked_of, _ = _removal(
                 prepared, *context, groups, random_state, "buildup"
             )
         values, full = _loco(
@@ -3930,17 +3930,19 @@ def _input_group_members(
     ]
 
 
-def _frozen_input_groups(
+def _grouped_input_features(
     model: Any,
     described: Sequence[_granularity.Described],
     groups: Mapping[str, Sequence[str]] | None,
 ) -> Mapping[str, Sequence[str]] | None:
     """Merges ungrouped multi-channel columns into ``<c0>+<c1>+...`` features.
 
-    Under ``exact=False`` at the input stage, keeping a grouped source together
-    matches ``at='tabularizer'``. User-supplied groups that already keep all
-    members together are preserved, and explicit splits are left untouched so
-    :func:`_frozen_distributions` raises a clear error.
+    Used at the input stage for both ``exact=False`` removal and
+    ``method='permutation'`` so grouped columns are removed or shuffled
+    together (matching ``at='tabularizer'``). User-supplied groups that already
+    keep all members together are preserved, and explicit splits are left
+    untouched (so :func:`_frozen_distributions` raises a clear error under
+    ``exact=False``).
     """
     pipe = _paths.pipeline_of(model)
     if pipe is None:
@@ -4003,6 +4005,7 @@ def _removal(
     tuple[str, ...],
     tuple[str, ...],
     _DistributionFunction,
+    Mapping[str, Sequence[str]] | None,
 ]:
     """The features of a removal method, and their distribution function.
 
@@ -4016,17 +4019,20 @@ def _removal(
         label: What the errors name, as ``"method='shapley'"``.
 
     Returns:
-        A tuple (described, names, levels, sources, distribution_of): the
-        columns with any elements opened, described; each feature's name,
-        level and source, as :func:`lazy._granularity.features` gives them;
-        and the distribution function of a coalition of the features.
+        A tuple (described, names, levels, sources, distribution_of,
+        effective_groups): the columns with any elements opened, described;
+        each feature's name, level and source, as
+        :func:`lazy._granularity.features` gives them; the distribution
+        function of a coalition of the features; and the effective groups
+        after merging ungrouped input-stage channel groups under
+        ``exact=False``.
     """
     at, expansions = prepared.at, prepared.expansions
     model, X, context, described = _open_elements(
         prepared.model, prepared.X, context, prepared.described, expansions, at
     )
     effective_groups = (
-        _frozen_input_groups(model, described, groups)
+        _grouped_input_features(model, described, groups)
         if prepared.exact is False and at is None
         else groups
     )
@@ -4049,7 +4055,7 @@ def _removal(
         )
     else:
         distribution_of = _refit_distributions(model, *shared)
-    return described, names, levels, origins, distribution_of
+    return described, names, levels, origins, distribution_of, effective_groups
 
 
 def _value_function(

@@ -252,6 +252,17 @@ text, may say why in `barrier_reason`. A subclass that changes the embedding
 of an encoder with a forward must give its own `forward`, or set
 `gradient_kind = "barrier"`.
 
+To accept grouped tuple column keys in `Tabularizer` (such as
+`columns={("g", "r", "i"): enc}`), set three class attributes (defaulting to
+`None`, `False`, and `False`):
+
+- `group_member_ndim`: required rank of each member cell (`1` for time series,
+  `2` for images); `None` rejects tuple column keys.
+- `group_allows_missing_channel`: `True` if missing member cells in a partially
+  observed row become `NaN` channels instead of raising `ValueError`.
+- `group_preserves_uint8`: `True` if rows whose channels are all `uint8` keep
+  dtype `uint8` (mixed `uint8` and non-`uint8` rows raise `ValueError`).
+
 ## Validating an encoder
 
 {func}`lazy.testing.encoder_checks` checks a custom encoder (registered name,

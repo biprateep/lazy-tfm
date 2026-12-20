@@ -1778,12 +1778,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             steps, encoder = _steps_of(column, spec, self.random_state, index)
             if isinstance(position, tuple):
                 _schema.check_group_encoder(column, encoder)
-            is_group = isinstance(column, tuple) and (
+            is_group = False
+            if isinstance(column, tuple) and (
                 column in declared_groups
                 if declared_groups is not None
                 else isinstance(position, tuple)
-            )
-            if is_group and isinstance(column, tuple):
+            ):
+                is_group = True
                 groups[column] = column
             block = (
                 self._statistics_of(column, encoder)

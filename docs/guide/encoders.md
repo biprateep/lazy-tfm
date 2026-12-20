@@ -1415,10 +1415,12 @@ missing is treated as a missing item. Output columns are prefixed with
 `g+r+i__pc0` when reduced), `ColumnSchema.group` records the tuple on each
 member column, and `Schema.groups` lists all unique grouped tuples. Grouping is
 preserved through reduction, `interp.groups_by`, and stage attributions (all
-reporting `<c0>+<c1>+...`). Under default removal (`exact=False`) at the input
-stage, grouped sources are attributed as one feature `<c0>+<c1>+...`; passing
-`exact=True` or using gradient methods reports per-member attributions (with
-`item_values[member]` slices).
+reporting `<c0>+<c1>+...`). At the input stage, `method="permutation"` shuffles
+grouped members together as one feature `<c0>+<c1>+...`, and default removal
+(`exact=False`) merges every grouped source (reduced or unreduced) into one
+feature `<c0>+<c1>+...`; explicitly splitting a group under `exact=False`
+raises `ValueError`. Passing `exact=True` or using gradient methods reports
+per-member attributions (with `item_values[member]` slices).
 
 After fitting, `tab.schema_` returns a read-only {class}`~lazy.Schema`
 containing one {class}`~lazy.ColumnSchema` per input column in input order
