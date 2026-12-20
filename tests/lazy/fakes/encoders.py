@@ -13,6 +13,7 @@ state of 1e6, so that pooling that reads padding shows. They need torch
 and the packages of the ``encoders`` extra.
 """
 
+import functools
 import importlib
 import importlib.util
 import json
@@ -312,6 +313,10 @@ class Chronos2(Chronos):
     tensor of one variate.
     """
 
+    def __init__(self, width, patch):
+        super().__init__(width, patch)
+        self.model = Chronos2Model(self)
+
     def embed(self, inputs):
         import torch  # noqa: PLC0415
 
@@ -321,11 +326,10 @@ class Chronos2(Chronos):
 
 
 class ChronosModel:
-    """The ``encode`` of a Chronos-Bolt or Chronos-2 pipeline's model.
+    """The ``encode`` of a Chronos-Bolt pipeline's model.
 
     It reads float32 series padded on the left with ``NaN``, and gives
-    the states of its pipeline's ``embed``: as a tensor for Chronos-Bolt,
-    and in an output of the encoder for Chronos-2.
+    the states of its pipeline's ``embed`` as a tensor.
     """
 
     def __init__(self, pipeline):
@@ -341,9 +345,71 @@ class ChronosModel:
         # A series starts at its first finite value; the rest is padding.
         series = [row[int(row.isfinite().int().argmax()) :] for row in context]
         states, _ = Chronos.embed(self.pipeline, series)
-        if not isinstance(self.pipeline, Chronos2):
-            return states, None
-        output = torch.full((len(series), 1, self.pipeline.width), PAD)
+        return states, None
+
+
+class Chronos2Model(ChronosModel):
+    """Chronos-2 ``encode``, mixing grouped rows by ``0.25`` of their mean."""
+
+    def encode(self, context, group_ids=None):
+        import torch  # noqa: PLC0415
+
+        assert context.dtype == torch.float32
+        patch = self.pipeline.patch
+        finite_rows = context.isfinite()
+        row_has_obs = finite_rows.any(dim=1)
+        series = [
+            row[int(obs.int().argmax()) :] if has else row.new_zeros(1)
+            for row, obs, has in zip(
+                context, finite_rows, row_has_obs, strict=True
+            )
+        ]
+        # Match Chronos.embed's left-padded grid so PAD never leaks to peers.
+        tokens = [-(-len(values) // patch) for values in series]
+        max_tokens = max(tokens)
+        valid_mask = torch.zeros(
+            (len(context), max_tokens + 1),
+            dtype=torch.bool,
+            device=context.device,
+        )
+        for idx, (values, has, n_tok) in enumerate(
+            zip(series, row_has_obs, tokens, strict=True)
+        ):
+            if not has:
+                continue
+            pad = values.new_full((n_tok * patch - len(values),), float("nan"))
+            grid = torch.cat([pad, values]).reshape(-1, patch)
+            obs_tok = grid.isfinite().any(dim=1)
+            valid_mask[idx, max_tokens - n_tok : max_tokens] = obs_tok
+            valid_mask[idx, max_tokens] = True
+        states, _ = Chronos.embed(self.pipeline, series)
+        states = torch.where(
+            valid_mask[..., None], states, states.new_full((), PAD)
+        )
+        if group_ids is not None:
+            assert group_ids.shape == (len(context),)
+            assert group_ids.dtype == torch.long
+            mixed = []
+            for idx, gid in enumerate(group_ids):
+                members = group_ids == gid
+                if int(members.sum()) > 1:
+                    peer_valid = valid_mask[members]
+                    peer_states = torch.where(
+                        peer_valid[..., None], states[members], 0.0
+                    )
+                    counts = peer_valid.sum(dim=0).clamp(min=1)[..., None]
+                    group_mean = peer_states.sum(dim=0) / counts
+                    mixed.append(
+                        torch.where(
+                            valid_mask[idx, :, None],
+                            states[idx] + 0.25 * group_mean,
+                            states[idx],
+                        )
+                    )
+                else:
+                    mixed.append(states[idx])
+            states = torch.stack(mixed)
+        output = torch.full((len(context), 1, self.pipeline.width), PAD)
         states = torch.cat([states, output], dim=1)
         return types.SimpleNamespace(last_hidden_state=states), None
 
@@ -381,12 +447,28 @@ class TimesFM(Network):
         return types.SimpleNamespace(last_hidden_state=states)
 
 
+def _no_grad(fn):
+    """Mirrors upstream ``@torch.no_grad()`` without importing torch early."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        import torch  # noqa: PLC0415
+
+        with torch.no_grad():
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
 class TimesFM3(Network):
     """TimesFM 3's ``decode``: patches of ``patch`` values from the first.
 
     A patch's state is the mean of its values that are not masked times a
-    ramp to 1, and a masked patch's is 1e6. TimesFM 3's states depend on
-    the patch a series starts at, so a series must start at the first.
+    ramp to 1 (plus ``0.25`` of the observed variate mean when
+    ``variates > 1``), and a masked patch's is 1e6. ``last_target_mask``
+    records the last ``target_mask`` passed, and ``decode`` runs under
+    ``torch.no_grad()`` like upstream. TimesFM 3's states depend on the
+    patch a series starts at, so a series must start at the first.
     """
 
     def __init__(self, width, patch):
@@ -406,23 +488,51 @@ class TimesFM3(Network):
 
         return iter([torch.zeros(1)])
 
-    def decode(self, target, horizon, mask, return_aux_outputs):
+    @_no_grad
+    def decode(
+        self,
+        target,
+        horizon,
+        mask=None,
+        target_mask=None,
+        return_aux_outputs=False,
+    ):
         import torch  # noqa: PLC0415
 
         assert (horizon, return_aux_outputs) == (1, True)
-        assert target.shape[1] == 1
-        assert mask.dtype == torch.bool
-        tokens = (len(target), -1, self.patch)
-        values = target[:, 0].double().reshape(tokens)
-        real = (~mask).reshape(tokens)
-        assert real[:, 0].any(), "a series does not start at the first patch"
-        means = (values * real).sum(dim=2) / real.sum(dim=2).clamp(min=1)
+        batch, variates, length = target.shape
+        if target_mask is not None:
+            assert target_mask.shape == target.shape
+            assert target_mask.dtype == torch.bool
+            full_mask = target_mask
+            self.last_target_mask = target_mask.detach().cpu().numpy().copy()
+        else:
+            assert variates == 1
+            assert mask is not None and mask.dtype == torch.bool
+            full_mask = mask[:, None, :]
+            self.last_target_mask = None
+        tokens = (batch, variates, -1, self.patch)
+        values = target.double().reshape(tokens)
+        real = (~full_mask).reshape(tokens)
+        has_obs = real.any(dim=3)
+        assert has_obs[:, :, 0].any(dim=1).all(), (
+            "a series does not start at the first patch"
+        )
+        means = (values * real).sum(dim=3) / real.sum(dim=3).clamp(min=1)
         ramp = torch.linspace(0, 1, self.width, dtype=torch.float64)
         states = means[..., None] * ramp
-        states[~real.any(dim=2)] = PAD
+        if variates > 1:
+            finite_states = torch.where(has_obs[..., None], states, 0.0)
+            counts = has_obs.sum(dim=1, keepdim=True).clamp(min=1)[..., None]
+            group_mean = finite_states.sum(dim=1, keepdim=True) / counts
+            states = torch.where(
+                has_obs[..., None], states + 0.25 * group_mean, PAD
+            )
+        else:
+            states = torch.where(has_obs[..., None], states, PAD)
         # The horizon's two patches, after the context's.
-        future = torch.full((len(target), 2, self.width), PAD)
-        states = torch.cat([states, future], dim=1)[:, None]
+        future = torch.full((batch, variates, 2, self.width), PAD)
+        states = torch.cat([states, future], dim=2)
         return None, {"__call__:transformer_output": states}
 
 

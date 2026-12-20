@@ -89,6 +89,13 @@ change the API.
   changes its predictions on tables with categorical columns. All-numeric
   tables and `limix.npz` goldens are unchanged
   ([#353](https://github.com/biprateep/lazy-tfm/issues/353)).
+- `lazy.time.Pretrained` with `model="chronos-2"` or `model="timesfm-3.0"` now
+  attends jointly across all observed channels of each multi-channel item
+  instead of encoding each channel independently, while still emitting one
+  embedding per channel in channel order with cross-channel gradients in
+  `forward()`. This changes embeddings for multi-channel items on those two
+  models; 1-D `transform()` outputs and `encoders.npz` goldens are unchanged
+  ([#515](https://github.com/biprateep/lazy-tfm/issues/515), P10-04).
 - `Tabularizer.remainder` now defaults to `"infer"` (and `Tabularizer.columns`
   defaults to `None`), so `Tabularizer(columns={...})` without `remainder=`
   infers undeclared columns (prose strings can become `"text"`, and path
@@ -115,6 +122,10 @@ change the API.
 
 ### Fixed
 
+- Fixed `lazy.time.Pretrained(model="timesfm-3.0").forward()` returning zero
+  gradients on all pooled columns (1-D and multi-channel) and producing `NaN`
+  gradients on constant or fully masked patches
+  ([#515](https://github.com/biprateep/lazy-tfm/issues/515)).
 - `augment.Mask` now leaves missing (`NaN`) values as `NaN` instead of
   replacing them with zero on floating-point inputs, preserving unobserved
   channels and their warning in multi-channel time series (this changes
