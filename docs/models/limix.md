@@ -6,9 +6,9 @@ masked-modeling objective, which it uses to approximate the joint distribution
 of the features and the target given the context. A single
 pretrained model performs classification, regression and missing-value
 imputation. For regression it predicts the probability of each of 5,000
-buckets of the standardized target, which LAZY keeps as the model's native
+buckets of the standardized target, which lazy keeps as the model's native
 distribution. With 406 million parameters it is the second-largest model in
-LAZY, and it needs a GPU.
+lazy, and it needs a GPU.
 
 ```python
 model = lazy.LazyModel("limix")
@@ -16,7 +16,7 @@ model = lazy.LazyModel("limix")
 
 **Papers:** LimiX ([LimiX team 2025](https://arxiv.org/abs/2509.03505)) and
 LimiX-2 ([Zhang et al. 2026](https://arxiv.org/abs/2609.17488)). **Code:**
-[limix-ldm-ai/LimiX](https://github.com/limix-ldm-ai/LimiX), which LAZY
+[limix-ldm-ai/LimiX](https://github.com/limix-ldm-ai/LimiX), which lazy
 downloads (see {doc}`../installation`). **Project page:**
 [limix.ai](https://www.limix.ai/). **Weights:** [stable-ai/LimiX-2 on Hugging
 Face](https://huggingface.co/stable-ai/LimiX-2), under the StableAI LimiX
@@ -30,7 +30,7 @@ through LimiX-2's 10-class head (`task_type="Classification"`). Targets with
 more than 10 classes raise `ValueError` before any weights load. Matches upstream
 `LimiXPredictor`'s context-fitted `MinMaxScaler` on finite feature columns and
 balanced class permutations (`class_shuffle=True` by default, or identity order
-when `False`), while reusing LAZY's 8-member preprocessing block
+when `False`), while reusing lazy's 8-member preprocessing block
 (`auto_quantile` and `auto_power`) rather than upstream's 32-member
 `cls_default_noretrieval_v2*.json` configurations. Member logits are divided by
 `softmax_temperature` (0.9 by default), unpermuted, softmaxed per member, and
@@ -40,9 +40,9 @@ sample-attention inputs just as it does for regression.
 ## Defaults
 
 The table lists the creators' defaults in their `LimiXPredictor` and the
-regression configuration shipped with LimiX, next to LAZY's.
+regression configuration shipped with LimiX, next to lazy's.
 
-| Setting | Creators' default | LAZY default |
+| Setting | Creators' default | lazy default |
 | ------- | ----------------- | ------------ |
 | Output for regression | the mean of the predicted distribution | the full 5,000-bucket distribution |
 | Ensemble members | 32, fixed by the configuration | `n_estimators=8`; any number in blocks of the same recipe |
@@ -68,28 +68,28 @@ singular value decomposition, or a power transform followed by
 standardization. Inside the network, missing and infinite values are replaced
 by the context mean and flagged with indicators, every feature is z-scored on
 the context and clipped at 100 standard deviations, and the features are
-rescaled by the fraction that are valid. LAZY keeps all of these.
+rescaled by the fraction that are valid. lazy keeps all of these.
 
-## Where LAZY differs
+## Where lazy differs
 
-LAZY keeps the distribution that LimiX-2 predicts, while LimiX's own `predict`
+lazy keeps the distribution that LimiX-2 predicts, while LimiX's own `predict`
 reduces it to its mean. We encode only columns marked by
 `categorical_features` (no heuristic detection), and we run
 LimiX-2's first eight-member recipe, not the 32-member recipe that LimiX has
 shipped as its default since November 2026. The member recipe, the
 transforms, the column permutations and their seeds are LimiX's. However,
 the random feature embeddings inside the network are drawn from a separate
-CPU generator per member rather than from PyTorch's global one, so LAZY's
+CPU generator per member rather than from PyTorch's global one, so lazy's
 answers agree with LimiX's only within the variation between random seeds,
 not bit for bit. They are drawn on the CPU and moved to the GPU, so a GPU
-starts from the same draw as a CPU. LAZY also adds a key/value cache, which
+starts from the same draw as a CPU. lazy also adds a key/value cache, which
 upstream LimiX lacks, and lets `n_estimators` take any value by repeating the
 eight-member recipe. LimiX states no maximum context size, but on DC1
 photometry its accuracy degrades above about 20,000 context rows. On all
 390,990 test rows of the representative DC1 set, on a 200-bin grid, its CDE
 loss was −14.15 at 20,000 context rows, −13.98 at 30,000 and −13.60 at
 43,486, while 32 bags of 20,000 rows gave −14.375 at 43,486 (one GB10 GPU,
-LAZY commit 0774d1d, LimiX-2 weights de07b67). LAZY therefore warns above that
+lazy commit 0774d1d, LimiX-2 weights de07b67). lazy therefore warns above that
 size; bagging (e.g., `bag_size=20_000`, so that each member sees at most
 20,000 rows) keeps every member within that size.
 

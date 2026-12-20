@@ -1,6 +1,6 @@
 # Citing
 
-If LAZY is useful in your work, we ask that you cite the paper that describes
+If lazy is useful in your work, we ask that you cite the paper that describes
 it and the software itself. The paper is Dey & Speagle, "Tabular Foundation
 Models Dramatically Outperform Bespoke Photometric Redshift Estimators",
 presented at the 9th Workshop on Machine Learning and the Physical Sciences
@@ -27,7 +27,7 @@ the same metadata from the repository's `CITATION.cff`.
 ```
 
 We also ask that you cite the works describing the tabular foundation model
-you used as a backend, since LAZY builds on their pretrained weights. The
+you used as a backend, since lazy builds on their pretrained weights. The
 `provenance_` attribute of a fitted model records exactly which weights, and
 which versions of the code, produced your results, which tells you which of
 these works to cite. Each model's page under {doc}`models/index` lists them.

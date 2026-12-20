@@ -4,8 +4,8 @@ TabPFN, from Prior Labs, is a prior-data fitted network: a transformer
 pretrained on synthetic datasets drawn from a prior built on structural causal
 models, which predicts the targets of the query rows from the context in a
 forward pass. For regression it predicts the probability of each of 5,000
-buckets of the standardized target (a bar distribution), which LAZY keeps as
-the model's native distribution. LAZY supports six checkpoints, from TabPFN v2
+buckets of the standardized target (a bar distribution), which lazy keeps as
+the model's native distribution. lazy supports six checkpoints, from TabPFN v2
 to TabPFN-3.5 and its fast variant, and uses TabPFN-3.5 by default.
 
 ```python
@@ -61,11 +61,11 @@ class permutation (`class_shuffle`) and `balance_probabilities=False`.
 
 The table lists the creators' defaults for TabPFN-3.5 in their
 `TabPFNRegressor` and the checkpoint's own inference configuration, next to
-LAZY's. Each TabPFN version carries its own preprocessing recipe, and under
-`transforms="auto"` LAZY writes each one out explicitly rather than inheriting
+lazy's. Each TabPFN version carries its own preprocessing recipe, and under
+`transforms="auto"` lazy writes each one out explicitly rather than inheriting
 it from the installed `tabpfn` package.
 
-| Setting | Creators' default (v3.5) | LAZY default |
+| Setting | Creators' default (v3.5) | lazy default |
 | ------- | ------------------------ | ------------ |
 | Ensemble members | 8 (4 for v3.5-fast), raised automatically up to 32 for wide tables | `n_estimators=8`, exactly, for every version |
 | Feature preprocessing | the version's recipe (v3.5: none, features shuffled) | the same recipe (`transforms="auto"`) |
@@ -91,16 +91,16 @@ shuffles the columns and soft-clips outliers. Inside the network, missing and
 infinite values get indicator features and are imputed with the context mean,
 and every feature is z-scored on the context and clipped at 100 standard
 deviations. TabPFN-3.5 also adds each value's empirical rank within the
-context as an extra input. LAZY keeps all of these. A rank is a step function
+context as an extra input. lazy keeps all of these. A rank is a step function
 of the value, so the gradient methods of {func}`lazy.interp.explain` attribute
 a smoothed model, and `Explanation.smoothing_gap` reports how far it is from
 TabPFN's own; {func}`lazy.interp.explain_context` keeps the exact ranks, and
 warns that its gradient misses what they carry
 ([Models that rank their inputs](../guide/interpretability.md#models-that-rank-their-inputs)).
 
-## Where LAZY differs
+## Where lazy differs
 
-LAZY runs every version with the same parameters and the same defaults as the
+lazy runs every version with the same parameters and the same defaults as the
 other models, so a few settings differ from the creators'. We run exactly
 `n_estimators` members, eight by default, including for TabPFN-3.5-fast, whose
 checkpoint asks for four, and we never raise the count for wide tables as
@@ -111,9 +111,9 @@ categorical only when `categorical_features` marks it, and TabPFN then
 encodes it with its version's own encoding. We cache the context's keys and
 values at full precision, which makes repeated predictions faster and changes
 them only by rounding, and we always compute in float32 on a CPU.
-LAZY's density is also constant within each bucket, while TabPFN gives its two
+lazy's density is also constant within each bucket, while TabPFN gives its two
 outermost buckets half-normal tails; this only matters about 128 standard
 deviations from the mean of the context targets. When `transforms` is set
-explicitly rather than to `"auto"`, LAZY also turns off the fingerprint
+explicitly rather than to `"auto"`, lazy also turns off the fingerprint
 feature, the dimensionality reduction and the target transform, so that the
 named transforms are the only ones applied.

@@ -91,7 +91,7 @@ __all__ = [
 ]
 
 REPOSITORY_COMMIT = "c4e648505c09bbd54768618223b0b8f91b296313"
-"""The structured-data-models commit LAZY's recipe was read from and tested on.
+"""The structured-data-models commit lazy's recipe was read from and tested on.
 """
 
 _VALIDATED_RELEASE = "structured-data-models==0.3.0"

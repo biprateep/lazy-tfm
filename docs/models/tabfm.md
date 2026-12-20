@@ -5,15 +5,15 @@ synthetic tables generated from structural causal models. It alternates
 attention across the columns and the rows of the table, compresses each row
 into a single vector, and then passes the rows to a large transformer that
 does in-context learning. TabFM's own regressor predicts a single value per
-row, so LAZY instead builds the distribution from TabFM's classifier, which
+row, so lazy instead builds the distribution from TabFM's classifier, which
 predicts at most ten classes: a classifier first predicts which of
 `n_coarse_bins` equal-mass bins of the target a row falls in, and one
 classifier per coarse bin then predicts which of `n_fine_bins` sub-bins.
 This gives a histogram over at most 100 bins, which is 10 by 10 for a context
-of 500 rows or more. TabFM v1.0, the default, is the largest model in LAZY
+of 500 rows or more. TabFM v1.0, the default, is the largest model in lazy
 and needs a GPU to be practical. TabFM v1.1 has the same architecture at half
 the embedding width (128 rather than 256): 410 million parameters rather than
-1.64 billion, stored in bfloat16. LAZY runs both with the same settings.
+1.64 billion, stored in bfloat16. lazy runs both with the same settings.
 
 ```python
 model = lazy.LazyModel("tabfm")                  # v1.0
@@ -39,15 +39,15 @@ up to 10 classes (targets with more raise `ValueError` before any weights load).
 Members share upstream's `class_shift=True` cyclic shifts (`class_shuffle=False`
 turns them off), average logits across members, and divide by
 `softmax_temperature` (0.9 by default) before the softmax. With `kv_cache=True`
-(the default), TabFM streams through LAZY's classification KV cache instead of
+(the default), TabFM streams through lazy's classification KV cache instead of
 recomputing context attention on every batch.
 
 ## Defaults
 
 The table lists the creators' defaults in their `TabFMClassifier`, the part of
-TabFM that LAZY uses, next to LAZY's.
+TabFM that lazy uses, next to lazy's.
 
-| Setting | Creators' default | LAZY default |
+| Setting | Creators' default | lazy default |
 | ------- | ----------------- | ------------ |
 | Output for regression | one value per row, from the regression checkpoint | a histogram from the classification checkpoint (`n_coarse_bins="auto"`, `n_fine_bins="auto"`) |
 | Ensemble members | 32 | `n_estimators=8` |
@@ -57,7 +57,7 @@ TabFM that LAZY uses, next to LAZY's.
 | Outlier clipping | soft clip at 4 standard deviations | the same (`outlier_threshold="auto"`) |
 | Maximum features | 500 | 500 |
 | Categorical columns | detected by data type and ordinal-encoded | off: every column is numeric, a categorical one as its codes |
-| Key/value cache | off; the context is re-encoded for every batch | on, with LAZY's own cache (`kv_cache=True`) |
+| Key/value cache | off; the context is re-encoded for every batch | on, with lazy's own cache (`kv_cache=True`) |
 | Precision | bfloat16, on a GPU and on a CPU | bfloat16 on a CUDA GPU, float32 on a CPU or an Apple GPU |
 | Random seed | 42 | `random_state=0` |
 | Row subsampling | none | none (`bag_size=None`) |
@@ -69,29 +69,29 @@ drops constant columns, z-scores every column on the context and clips it at
 100 standard deviations, then applies each member's transform (none, or a power
 transform) and soft-clips outliers at 4 standard deviations. Inside the
 network, any remaining missing value is replaced by $-100$; there are no
-missing-value indicators. Since LAZY uses the classifier, the target is never
+missing-value indicators. Since lazy uses the classifier, the target is never
 standardized: it is only binned, into equal-mass bins of the context targets
 or, on request, the bins of `y_grid` (below), and a target outside the bins is
 clipped to them with a warning.
 
-## Where LAZY differs
+## Where lazy differs
 
-The largest difference is that LAZY does not use TabFM's regression output,
+The largest difference is that lazy does not use TabFM's regression output,
 since a single value per row has no distribution to keep. The two-level
-hierarchy of classifiers is LAZY's own construction, and its resolution is set
+hierarchy of classifiers is lazy's own construction, and its resolution is set
 by `n_coarse_bins` and `n_fine_bins`; `n_dither` adds copies of the hierarchy
 on shifted bin edges, which smooths the histogram at a proportional cost.
 Within each classifier, the settings that affect a prediction are the
 creators', except that we run 8 members rather than 32, as for every other model, and use the seed 0 rather than
 42. We compute in float32 on a CPU, where
-TabFM uses bfloat16 everywhere, and LAZY caches the context's keys and values
+TabFM uses bfloat16 everywhere, and lazy caches the context's keys and values
 in its own implementation, which gives the same answers as re-encoding the
 context up to rounding, in less time. On a GPU with 1 member, 10,000 DC1
 context rows and 10,000 queries at the default `chunk_size` of 8,192, a
 prediction after a warm-up took 30.1 s with `kv_cache=True` and 47.4 s with `kv_cache=False`,
 a ratio of 1.6 (see [Measurement
 setup](../guide/scaling.md#measurement-setup)). The ratio grows as
-`chunk_size` shrinks against the context. Under an explicit `transforms`, LAZY turns off both the soft clip
+`chunk_size` shrinks against the context. Under an explicit `transforms`, lazy turns off both the soft clip
 and the 500-feature cap.
 
 ## The differentiable pass
@@ -101,10 +101,10 @@ TabFM has a differentiable forward pass under its own recipe
 its own `"none"` and `"power"`, at any `outlier_threshold`. So
 `LazyModel("tabfm")` needs no change of recipe for the gradient methods of
 {func}`lazy.interp.explain`, `explain_context` or the adaptive reducer.
-Under a transform that LAZY applies itself, such as `"quantile"` or
-`"robust"`, the pass takes only the context of the fit, since LAZY's fitted
+Under a transform that lazy applies itself, such as `"quantile"` or
+`"robust"`, the pass takes only the context of the fit, since lazy's fitted
 transform would not follow a context that moves: `explain` works, and
-`explain_context` and the adaptive reducer refuse the fit. For each classifier of the hierarchy, LAZY fits
+`explain_context` and the adaptive reducer refuse the fit. For each classifier of the hierarchy, lazy fits
 upstream's classifier on the context it is given, for the columns it keeps,
 its fitted preprocessing, its members' column orders (500 columns each, drawn
 at random, above 500 columns) and their class shifts. It then computes each
@@ -146,7 +146,7 @@ level gets $\lfloor\sqrt{n/5}\rfloor$ bins, between 2 and 10, for a context of
 $n$ rows, so that a final bin holds about five context rows, and every context
 of 500 rows or more gets 10 by 10. With fewer rows per bin the histogram is
 overconfident. On one split of `yacht` (277 context rows, split seed
-299792458) with 4 members, for example (one GB10 GPU, LAZY commit 59b2f01), the 7 by 7 bins that `"auto"` picks lower the CRPS from 0.631 to 0.517
+299792458) with 4 members, for example (one GB10 GPU, lazy commit 59b2f01), the 7 by 7 bins that `"auto"` picks lower the CRPS from 0.631 to 0.517
 and the NLL from 1.28 to 0.50 relative to 10 by 10. An integer sets a level's bin count
 explicitly, from 2 to 10, and always gives equal-mass bins.
 
@@ -171,5 +171,5 @@ records which bins a fit used.
 which lowered the NLL in 12 of 13 settings, at 1.8 to 2.8 times the cost of a
 prediction. The settings were `yacht`, `energy` and `concrete` with 3 seeds
 each, and DC1 at 1,000 and 10,000 context rows with 2,000 test rows and 1
-seed, all with 4 members and a 1,000-bin grid, on one GB10 GPU at LAZY commit
+seed, all with 4 members and a 1,000-bin grid, on one GB10 GPU at lazy commit
 59b2f01. The exception was `yacht` at 7 by 7 bins (NLL +0.02).

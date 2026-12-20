@@ -6,7 +6,7 @@ a set transformer, then compresses each row into a fixed-size vector with a
 row-wise transformer, and finally passes the rows to a transformer that does
 in-context learning, in which the query rows attend to the context rows. For
 regression it predicts 999 quantiles of the target, at levels 0.001 to 0.999,
-from which LAZY builds the distribution. It is small (29 million parameters),
+from which lazy builds the distribution. It is small (29 million parameters),
 quick on a CPU and released under a permissive license, which makes it the
 model we recommend without a GPU.
 
@@ -24,9 +24,9 @@ Face](https://huggingface.co/jingang/TabICL), under the BSD-3-Clause license.
 ## Defaults
 
 The table lists the creators' defaults in their `TabICLRegressor`, next to
-LAZY's.
+lazy's.
 
-| Setting | Creators' default | LAZY default |
+| Setting | Creators' default | lazy default |
 | ------- | ----------------- | ------------ |
 | Ensemble members | 8, silently fewer for tables with fewer than 4 features | `n_estimators=8`, exactly |
 | Feature preprocessing | none and a power transform, alternating | the same (`transforms="auto"`) |
@@ -47,17 +47,17 @@ quantiles back to the original units. The features go through a fixed pipeline b
 the column mean, constant columns are dropped, every column is z-scored on the
 context and clipped at 100 standard deviations, then each member applies its
 own transform (none, or a power transform) and soft-clips outliers at 4
-standard deviations. LAZY keeps all of these.
+standard deviations. lazy keeps all of these.
 
-## Where LAZY differs
+## Where lazy differs
 
 Most of the settings that affect a prediction are the creators'. We run
 exactly `n_estimators` members: when a table has so few features that TabICL
 cannot form eight distinct combinations of column order and transform, it
-quietly runs fewer, and LAZY adds members to make up the count. We also fix
+quietly runs fewer, and lazy adds members to make up the count. We also fix
 the order of the members, which upstream takes from a Python set and which can
 therefore change between sessions. We use the same seed (0) as every other
-model rather than TabICL's 42, and we treat every column as numeric. LAZY also
+model rather than TabICL's 42, and we treat every column as numeric. lazy also
 caches the context's keys and values and uses mixed precision on every CUDA
 GPU run rather than only for large tables, both of which change the predictions
 only by rounding. The distribution itself is the piecewise-linear cumulative
@@ -81,7 +81,7 @@ key/value cache on the GPU, in half precision under mixed precision; a
 prediction then embeds only its queries. Without a cache, each prediction
 embeds the context and its queries together.
 
-On a CUDA GPU with memory of its own, LAZY sets upstream's `batch_size`, the
+On a CUDA GPU with memory of its own, lazy sets upstream's `batch_size`, the
 most members per pass, to the largest of 8, 4, 2 or 1 whose embeddings,
 beside the caches of the members recorded before them, take at most 0.6 of
 the memory the process may still allocate. That is the process's allowance,
@@ -105,19 +105,19 @@ members per pass change the answers by the rounding of mixed precision.
 
 `provenance_["tabicl"]["groups"]` records, for each regressor, the plan of
 its context pass: the `"batch_size"` and where the plan put the embeddings
-(`"planned_offload"`: `"device"`, `"host"`, or `None` on a device LAZY does
+(`"planned_offload"`: `"device"`, `"host"`, or `None` on a device lazy does
 not plan for). Both are `None` for a regressor without a cache, which runs
 no pass at fit. On a CPU, on an Apple GPU and on an integrated GPU that
-shares the system's memory, LAZY does not plan: upstream's own choice
+shares the system's memory, lazy does not plan: upstream's own choice
 stands, and each pass takes every member of one transform. A model fitted
 on a CPU and restored from a pickle on a GPU, or the reverse, plans its
 context pass again when it rebuilds its caches, at its first prediction, and
-`provenance_` records the new plan; so does a model pickled before LAZY
+`provenance_` records the new plan; so does a model pickled before lazy
 planned, which holds upstream's own choice on a GPU too.
 
 Upstream also splits the rows and columns of each stage into chunks, sized
 for the memory free on the GPU when the stage starts, and the chunk sizes
-change the rounding. Under a plan, LAZY sizes them instead for a quarter of
+change the rounding. Under a plan, lazy sizes them instead for a quarter of
 the allowance, raised to 2 GiB where that is more, but never for more than
 the room the plan leaves: the allowance less the network's weights, what the
 plan counts for the pass and 512 MiB for the CUDA context. The plan counts,
@@ -144,7 +144,7 @@ After upstream has recovered, a chunk that ran out of memory raises a
 `PerformanceWarning`, once per fit or prediction, so that a filter that turns
 the warning into an error still lets upstream recover first. On a CPU, an
 Apple GPU and an integrated GPU, upstream sizes the chunks itself.
-After each fit and prediction, LAZY returns to the system the page-locked
+After each fit and prediction, lazy returns to the system the page-locked
 host memory that copies between the GPU and the host used, which PyTorch
 would otherwise keep cached.
 

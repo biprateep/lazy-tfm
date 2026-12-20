@@ -24,7 +24,7 @@ The file does not hold the network's weights. After loading, the model
 reads them from the pinned checkpoint before it first predicts (TabPFN as
 it loads), and downloads the checkpoint if this machine lacks it. To load a
 file without a network connection, warm the cache first (see
-{doc}`clusters`). A LimiX-2 file also needs LimiX's source, which LAZY loads
+{doc}`clusters`). A LimiX-2 file also needs LimiX's source, which lazy loads
 before the file (see {doc}`../installation`).
 
 What happens to the key/value cache depends on the backend:
@@ -43,14 +43,14 @@ so a model fitted on a GPU predicts on the CPU of a machine without one.
 `provenance_` then records the new device and precision. A model fitted with
 an explicit device, such as `device="cuda"`, keeps it, and loading it raises
 a `ValueError` where the model cannot run on that device, such as Kumo
-Tabular saved with `device="mps"` and loaded on a Mac whose GPU fails LAZY's
+Tabular saved with `device="mps"` and loaded on a Mac whose GPU fails lazy's
 check (see {doc}`hardware`). A CPU and a GPU can
 give different answers for the same inputs and seed (see
 [Across devices](reproducibility.md#across-devices)).
 
 ## Across versions
 
-Loading does not check which versions of LAZY and of the backend's package
+Loading does not check which versions of lazy and of the backend's package
 wrote the file; `provenance_` records both. A file written by one version is
 not guaranteed to load, or to predict the same, in another. {doc}`../changelog`
 lists each change to what a file holds.

@@ -13,7 +13,7 @@ role of the training set), and the rows we want predictions for (the
 forward pass (see Figure 1). This is called in-context learning, since
 everything the model knows about our dataset comes from the context it is
 given at prediction time rather than from tuning the weights based on it.
-Therefore, `fit` in LAZY
+Therefore, `fit` in lazy
 only stores the context (and, with the key/value cache on, the network's
 encoding of it), and the predictions are computed in `predict`.
 

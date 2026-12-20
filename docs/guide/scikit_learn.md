@@ -1,10 +1,10 @@
 # Using scikit-learn
 
-Every model in LAZY is a scikit-learn regressor. Its tags declare that it
+Every model in lazy is a scikit-learn regressor. Its tags declare that it
 accepts `NaN` features and requires a target. Four methods differ from those
 of a usual regressor:
 
-| Method          | A usual scikit-learn estimator      | A LAZY model                                                                                       |
+| Method          | A usual scikit-learn estimator      | A lazy model                                                                                       |
 | --------------- | ----------------------------------- | -------------------------------------------------------------------------------------------------- |
 | `fit`           | Trains the model.                   | Stores the context and, by default, trains no weights (see [the FAQ](faq.md#what-does-fit-do)).                |
 | `predict`       | The prediction.                     | The median of each row's forecast by default, derived from the native distribution when `y_grid=None`. `method=` picks another point estimate. |
@@ -27,7 +27,7 @@ names the parameters of its members `<name>__<parameter>` (see
 
 ## scikit-learn tools
 
-The table lists what each tool does with a LAZY model.
+The table lists what each tool does with a lazy model.
 
 | Tool | Result | Notes |
 | ---- | ------ | ----- |
@@ -48,7 +48,7 @@ The table lists what each tool does with a LAZY model.
 ## Pipelines
 
 {class}`~lazy.pipeline.LazyPipeline` is a scikit-learn
-{class}`~sklearn.pipeline.Pipeline` whose last step is a LAZY model. It has
+{class}`~sklearn.pipeline.Pipeline` whose last step is a lazy model. It has
 every prediction method of the model, with the model's own arguments. Each
 one transforms the features with the earlier steps and calls the model on the
 result. The model's attributes stay on the model, so the default grid of
@@ -75,7 +75,7 @@ A search names a parameter of the model `<step>__<parameter>`, here
 scikit-learn's named scorers score `predict`, one number per row.
 {func}`~lazy.metrics.density_scorer` returns a scorer for the predicted
 distributions: minus the CDE loss, the CRPS or the NLL, so that higher is
-better. It works wherever scikit-learn takes `scoring=`, on a LAZY model or
+better. It works wherever scikit-learn takes `scoring=`, on a lazy model or
 a `LazyPipeline`, and computes only the score it returns. It does not work
 on a scikit-learn `Pipeline` or a search object:
 

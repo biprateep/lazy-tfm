@@ -116,7 +116,7 @@ lazy setup
 - **Kumo Tabular.** The extra installs NVIDIA's `structured-data-models`
   package from PyPI; see {doc}`models/kumo`.
 - **Causilo.** The extra installs Nums AI's `causilo` package from PyPI.
-  LAZY fetches the weights from the pinned revisions itself; see
+  lazy fetches the weights from the pinned revisions itself; see
   {doc}`models/causilo`.
 
 ## Listing and downloading checkpoints

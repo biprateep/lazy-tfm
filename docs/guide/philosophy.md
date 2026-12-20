@@ -1,13 +1,13 @@
 # Design principles
 
-LAZY asks the user to do as little as possible. A user gives the labeled rows
+lazy asks the user to do as little as possible. A user gives the labeled rows
 and the rows to predict, and gets a full distribution for each row, with no
 training, no tuning and no code beyond scikit-learn's. Three principles
 follow from this, and each shapes what a user can expect.
 
 ## Pretrained models, used as they are
 
-Every model in LAZY is pretrained, and LAZY keeps its weights frozen. `fit`
+Every model in lazy is pretrained, and lazy keeps its weights frozen. `fit`
 stores the labeled rows as the context, and a prediction is a forward pass
 over the context and the queries (see {doc}`tfm`). For a user, this means:
 
@@ -27,7 +27,7 @@ defaults (see {doc}`interface`), so a user who knows one model knows them
 all.
 
 Some of scikit-learn's tools combine point predictions and cannot carry a
-density. Where that happens, LAZY provides its own version that works in the
+density. Where that happens, lazy provides its own version that works in the
 same way. For example, scikit-learn's `VotingRegressor` averages the
 predictions of its members, while
 {class}`~lazy.models.ensemble.LazyEnsembleModel` pools their densities, and
@@ -37,7 +37,7 @@ both name their members' parameters `<name>__<parameter>` (see
 ## Methods that need no training
 
 Classical methods that train nothing can improve a prediction from frozen
-weights. LAZY offers four of them:
+weights. lazy offers four of them:
 
 - Each model runs as an ensemble of members, 8 by default (see
   [Ensembling](interface.md#ensembling-and-feature-shuffling)).
@@ -54,7 +54,7 @@ tuning. Since each is a parameter, scikit-learn's searches, such as
 
 ## What follows
 
-LAZY trains no weights by default. A method that trains weights, such as
+lazy trains no weights by default. A method that trains weights, such as
 fine-tuning or an adapter, can only be an option that the user turns on, and
 never the default. So far these are the [adaptive reducer](adapter.md) of the
 Tabularizer, which trains a small network before a frozen model, and a

@@ -1,20 +1,20 @@
 # Apple silicon and AMD GPUs
 
-LAZY is tested on NVIDIA GPUs, on CPUs and on the GPU of Apple silicon Macs,
+lazy is tested on NVIDIA GPUs, on CPUs and on the GPU of Apple silicon Macs,
 which PyTorch reaches through its Metal backend (also called MPS). AMD GPUs,
 which PyTorch reaches through its ROCm builds, have not been tested: the AMD
-half of this page is read from the code of LAZY and of each model's package,
+half of this page is read from the code of lazy and of each model's package,
 and we would welcome a report (an issue on
 [GitHub](https://github.com/biprateep/lazy-tfm/issues)) of what works there.
 
-## How LAZY chooses a device
+## How lazy chooses a device
 
-With `device="auto"`, LAZY takes a CUDA GPU when `torch.cuda.is_available()`
+With `device="auto"`, lazy takes a CUDA GPU when `torch.cuda.is_available()`
 is true, then an Apple GPU when `torch.backends.mps.is_available()` is true,
 and the CPU otherwise. An AMD GPU is chosen by `"auto"` too:
 PyTorch's ROCm builds expose AMD GPUs through the same `torch.cuda` interface,
 as devices named `"cuda"` (see PyTorch's
-[HIP notes](https://docs.pytorch.org/docs/stable/notes/hip.html)), so LAZY
+[HIP notes](https://docs.pytorch.org/docs/stable/notes/hip.html)), so lazy
 treats them exactly as NVIDIA GPUs.
 
 A few settings cannot run on a GPU that `"auto"` finds (see the limits
@@ -95,7 +95,7 @@ and not run.
 
 On a CPU, the models run on Linux, macOS and Windows. On an
 NVIDIA GPU under Windows, LimiX-2 needs `triton`, which PyTorch installs on
-Linux only. Without `triton`, LAZY refuses `device="cuda"`, and
+Linux only. Without `triton`, lazy refuses `device="cuda"`, and
 `device="auto"` runs LimiX-2 on the CPU with a warning. The table of {doc}`../models/index` shows which
 of them are fast enough on a CPU, and {doc}`scaling` how fast.
 

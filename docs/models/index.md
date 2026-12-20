@@ -1,6 +1,6 @@
 # Supported models
 
-Every model in LAZY is a pretrained tabular foundation model used in context
+Every model in lazy is a pretrained tabular foundation model used in context
 (i.e., `fit` stores the labeled rows and each prediction is a forward pass
 over them). The models differ a great deal in size, speed and hardware
 requirements.

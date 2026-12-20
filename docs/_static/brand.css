@@ -1,0 +1,89 @@
+/* Self-hosted SIL Open Font License fonts (see docs/_static/fonts/*-OFL.txt). */
+@font-face {
+  font-family: "Archivo";
+  font-style: normal;
+  font-weight: 100 900;
+  font-stretch: 62% 125%;
+  font-display: swap;
+  src: url("fonts/archivo-latin-wdth-normal.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+    U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Geist";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("fonts/geist-latin-wght-normal.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+    U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Geist Mono";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("fonts/geist-mono-latin-wght-normal.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+    U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* Color tokens and typography mapped onto pydata-sphinx-theme variables. */
+:root,
+html[data-theme="light"] {
+  --lazy-ink: #14213D;
+  --lazy-ink-secondary: #4A5670;
+  --lazy-accent: #D8432A;
+  --lazy-accent-text: #B8381F;
+  --lazy-tint: #F7D2C9;
+  --lazy-page: #FFFFFF;
+
+  --pst-font-family-heading: "Archivo", var(--pst-font-family-base-system);
+  --pst-font-family-base: "Geist", var(--pst-font-family-base-system);
+  --pst-font-family-monospace: "Geist Mono",
+    var(--pst-font-family-monospace-system);
+
+  --pst-color-text-base: var(--lazy-ink);
+  --pst-color-text-muted: var(--lazy-ink-secondary);
+  --pst-color-primary: var(--lazy-accent-text);
+  --pst-color-link: var(--lazy-accent-text);
+  --pst-color-link-hover: var(--lazy-accent-text);
+  --pst-color-background: var(--lazy-page);
+  --pst-color-on-background: var(--lazy-page);
+}
+
+html[data-theme="dark"] {
+  --lazy-ink: #E9EDF5;
+  --lazy-ink-secondary: #A3AEC4;
+  --lazy-accent: #FF6A4A;
+  --lazy-accent-text: #FF7A5C;
+  --lazy-tint: #5A2A20;
+  --lazy-page: #0D1424;
+
+  --pst-color-text-base: var(--lazy-ink);
+  --pst-color-text-muted: var(--lazy-ink-secondary);
+  --pst-color-primary: var(--lazy-accent-text);
+  --pst-color-link: var(--lazy-accent-text);
+  --pst-color-link-hover: var(--lazy-accent-text);
+  --pst-color-background: var(--lazy-page);
+  --pst-color-on-background: var(--lazy-page);
+}
+
+.bd-article h1,
+.bd-article h2,
+.bd-article h3 {
+  font-family: "Archivo", var(--pst-font-family-base-system);
+  font-weight: 800;
+  font-stretch: 112%;
+}
+
+/* Keep the header lockup crisp inside the navbar. */
+.navbar-brand img {
+  max-height: 2.2rem;
+  width: auto;
+}

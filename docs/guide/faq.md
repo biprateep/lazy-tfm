@@ -20,7 +20,7 @@ each member's preprocessing on the context and, with the key/value cache on
 so it costs one forward pass over the context per member. TabPFN builds this
 cache with `fit_mode="fit_with_cache"`, TabICL with its own key/value cache,
 Kumo Tabular with the fitted context of its own `fit` and LimiX-2 with the
-cache that LAZY ports. TabFM only stores the context at `fit`,
+cache that lazy ports. TabFM only stores the context at `fit`,
 and fits its classifiers and prefills their cache inside every `predict` call.
 With `kv_cache=False`, `fit` runs no forward pass and every chunk of queries
 reads the context again in `predict` (see {doc}`tfm` and {doc}`scaling`). The
@@ -28,9 +28,9 @@ first `fit` of a model also downloads and caches its weights.
 
 ## Can I fine-tune?
 
-LAZY does not fine-tune the weights. The models are pretrained and used in
+lazy does not fine-tune the weights. The models are pretrained and used in
 context, so everything a model knows about a dataset comes from the context it
-is given. LAZY lets the user change the context itself and the shared
+is given. lazy lets the user change the context itself and the shared
 parameters (e.g., the ensemble, the transforms and the softmax temperature;
 see {doc}`interface`). The Tabularizer's {doc}`adapter` trains a small
 network that maps the embeddings for a frozen model, but never the model's own
@@ -38,7 +38,7 @@ weights.
 
 ## Can I use it commercially?
 
-LAZY itself is released under the MIT license, but the license of the weights
+lazy itself is released under the MIT license, but the license of the weights
 decides. Only TabICLv2 (BSD-3-Clause), TabPFN-2 (Apache-2.0 with
 attribution) and Kumo Tabular (the OpenMDW License 1.1) have weights that
 allow commercial use, under the terms of their licenses, and the others are
@@ -58,15 +58,15 @@ Built with StableAI LimiX.
 
 ## How does this differ from calling TabPFN directly?
 
-LAZY runs the same network with the same weights, but keeps its full
+lazy runs the same network with the same weights, but keeps its full
 distribution, on any grid, where TabPFN's own `predict` returns a single value
-by default (see {doc}`distributions`). Every model in LAZY also takes the same
+by default (see {doc}`distributions`). Every model in lazy also takes the same
 parameters with the same defaults, so a few settings differ from TabPFN's own:
 we run exactly `n_estimators` members, turn off its automatic detection of
 categorical columns, cache the context at full precision and compute in
 float32 on a CPU (see {doc}`interface` and {doc}`../models/tabpfn`). The
 checkpoint and the preprocessing recipe are pinned and recorded in
-`provenance_` (see {doc}`reproducibility`). {doc}`related` compares LAZY with
+`provenance_` (see {doc}`reproducibility`). {doc}`related` compares lazy with
 the other models' packages and with tools such as TabTune and AutoGluon.
 
 ## Why does my interval look too wide or too narrow?

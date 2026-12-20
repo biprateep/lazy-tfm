@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""LAZY -- Lazy but Accurate *z* for Yinz.
+"""lazy -- Lazy but Accurate *z* for Yinz.
 
 *z* is any continuous quantity you want to predict from tabular features
 (the target ``y`` in the code below): a redshift, a metallicity, a mass, a
-yield. LAZY predicts its full conditional distribution with pretrained
+yield. lazy predicts its full conditional distribution with pretrained
 tabular foundation models. They are never fine-tuned: you hand them labeled
 rows as *context* and they answer queries in one forward pass, so there is
 no training loop, no hyper-parameter search and no per-dataset retraining --

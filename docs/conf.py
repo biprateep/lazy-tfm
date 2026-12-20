@@ -612,17 +612,34 @@ copybutton_prompt_is_regexp = True
 
 # -- HTML ---------------------------------------------------------------------
 html_theme = "pydata_sphinx_theme"
-html_title = "LAZY"
+html_title = "lazy"
 # The logo and favicons are drawn by docs/logo/make_logo.py (docs/brand.md
 # lists them).
 html_static_path = ["_static"]
+# brand.css loads the self-hosted OFL fonts and sets the light/dark tokens;
 # gallery.css styles the tutorial cards (tutorials/index.md). The favicon is
-# the SVG; the PNG sizes are extra link tags, which Sphinx writes from
+# the SVG; the ICO and PNG sizes are extra link tags, which Sphinx writes from
 # html_css_files, since the theme has no documented favicons option.
-html_favicon = "_static/favicon.svg"
+html_favicon = "_static/lazy-favicon.svg"
 html_css_files = [
+    "brand.css",
     "gallery.css",
-    ("favicon.png", {"rel": "icon", "sizes": "64x64", "type": "image/png"}),
+    (
+        "favicon.ico",
+        {"rel": "icon", "sizes": "16x16 32x32 48x48", "type": "image/x-icon"},
+    ),
+    (
+        "lazy-favicon-16.png",
+        {"rel": "icon", "sizes": "16x16", "type": "image/png"},
+    ),
+    (
+        "lazy-favicon-32.png",
+        {"rel": "icon", "sizes": "32x32", "type": "image/png"},
+    ),
+    (
+        "lazy-favicon-48.png",
+        {"rel": "icon", "sizes": "48x48", "type": "image/png"},
+    ),
     (
         "apple-touch-icon.png",
         {
@@ -642,9 +659,9 @@ html_theme_options = {
         "_templates/announcement.html"
     ),
     "logo": {
-        "image_light": "_static/lazy-logo.svg",
-        "image_dark": "_static/lazy-logo-white.svg",
-        "alt_text": "LAZY",
+        "image_light": "_static/lazy-header.svg",
+        "image_dark": "_static/lazy-header-dark.svg",
+        "alt_text": "lazy",
     },
     "icon_links": [
         {
