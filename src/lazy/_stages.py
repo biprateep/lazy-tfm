@@ -177,6 +177,7 @@ def _stage(  # noqa: GS030 - scikit-learn's X, y.
     input_columns: list[Hashable] | None = (
         list(queries.columns) if isinstance(queries, pd.DataFrame) else None
     )
+    use_source_name = not _paths._has_explicit_labels(queries)  # noqa: SLF001 - shared label check.
     tab = steps[index][1]
     if refit:
         # The columns' own augmentations and encoders, fitted on the
@@ -194,7 +195,7 @@ def _stage(  # noqa: GS030 - scikit-learn's X, y.
     )
     described = [
         _granularity.Described(
-            source if input_columns is None and kind == "column" else str(name),
+            source if use_source_name and kind == "column" else str(name),
             source,
             kind,
         )

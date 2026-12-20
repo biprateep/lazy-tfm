@@ -1404,7 +1404,7 @@ class ContextExplanation:
             ValueError: If it has fewer rows than the context rows
                 explained need.
         """
-        context, _ = _frame(X_context)
+        context = _display_frame(X_context)
         if len(context) <= self.context_rows.max():
             raise ValueError(
                 f"X_context has {len(context)} rows, but context row"
@@ -3806,6 +3806,12 @@ def _frame(features: Any) -> tuple[pd.DataFrame, bool]:
     if not named and not as_frame:
         frame.columns = _inputs._default_names(frame.shape[1])  # noqa: SLF001 - the shared placeholder names.
     return frame, named or as_frame
+
+
+def _display_frame(features: Any) -> pd.DataFrame:
+    """Features as a DataFrame whose columns match ``explain`` names."""
+    frame, _ = _frame(features)
+    return frame.set_axis(_paths._columns(features), axis=1)  # noqa: SLF001 - shared column naming.
 
 
 def _index(features: Any) -> pd.Index | None:

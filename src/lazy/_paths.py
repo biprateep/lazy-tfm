@@ -178,7 +178,11 @@ def build(  # noqa: GS030 - scikit-learn's X, y.
     aligned = backend._align_to_fit(positions, named)  # noqa: SLF001 - predict's rule.
     order = aligned.to_numpy()[0].copy()
     leaf = _leaf(
-        queries, context, named, label, keep_names=isinstance(X, pd.DataFrame)
+        queries,
+        context,
+        named,
+        label,
+        keep_names=_has_explicit_labels(X),
     )
     return Path(
         (leaf,),
@@ -588,11 +592,24 @@ def _start(
     return start, column
 
 
+def _has_explicit_labels(table: Any) -> bool:
+    """Whether ``table`` is a DataFrame beyond a default RangeIndex."""
+    if not isinstance(table, pd.DataFrame):
+        return False
+    cols = table.columns
+    return not (
+        isinstance(cols, pd.RangeIndex)
+        and cols.start == 0
+        and cols.step == 1
+        and cols.name is None
+    )
+
+
 def _columns(table: Any) -> list[str]:
     """A table's column names as the leaves name them, ``x0`` onwards."""
     frame, named = _inputs.to_frame(table)
     if not named:
-        if isinstance(table, pd.DataFrame):
+        if _has_explicit_labels(table):
             return [str(column) for column in table.columns]
         return _inputs._default_names(frame.shape[1])  # noqa: SLF001 - the shared placeholder names.
     return [str(column) for column in frame.columns]
@@ -683,7 +700,7 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
                 first, described, leaf.names, not leaf.per_column
             )
             if (
-                not isinstance(X, pd.DataFrame)
+                not _has_explicit_labels(X)
                 and not leaf.grouped
                 and all(kind != "embedding" for kind in leaf_kinds)
             ):
@@ -704,11 +721,11 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
             """The Tabularizer's columns, from its leaves."""
             return first._forward_leaves(tensors, through)  # noqa: SLF001 - as above.
     else:
-        is_df = isinstance(queries, pd.DataFrame)
+        keep_names = _has_explicit_labels(queries)
         (queries, named), (context, _) = (
             _inputs.to_frame(part) for part in (queries, context)
         )
-        leaves = [_leaf(queries, context, named, label, keep_names=is_df)]
+        leaves = [_leaf(queries, context, named, label, keep_names=keep_names)]
         described = _granularity.described_as(
             _granularity.describe(head, _columns(X)), leaves[0].names
         )

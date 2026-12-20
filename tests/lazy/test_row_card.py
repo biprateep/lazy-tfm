@@ -697,20 +697,15 @@ def test_plot_rows_names_columns_that_are_not_strings_by_their_str():
     assert list(drawn.table["1"]) == ["1", "2"]
 
 
-@pytest.mark.parametrize(
-    ("table", "expected"),
-    [(np.asarray, ["x0", "x1"]), (pd.DataFrame, ["0", "1"])],
-)
-def test_plot_neighbors_names_unnamed_columns_as_explain_context_does(
-    table, expected
-):
+@pytest.mark.parametrize("table", [np.asarray, pd.DataFrame])
+def test_plot_neighbors_names_unnamed_columns_as_explain_context_does(table):
     X = np.arange(2.0 * N_ROWS).reshape(N_ROWS, 2)
     X_context = np.arange(12.0).reshape(6, 2)
     drawn = plotting.plot_neighbors(
         _neighbors(), 1, X=table(X), X_context=table(X_context)
     )
-    assert list(drawn.table.columns[-2:]) == expected
-    assert list(drawn.table[expected[0]]) == ["2", "10", "0", "4", "2", "8"]
+    assert list(drawn.table.columns[-2:]) == ["x0", "x1"]
+    assert list(drawn.table["x0"]) == ["2", "10", "0", "4", "2", "8"]
     with pytest.raises(ValueError, match="X must"):
         plotting.plot_neighbors(_neighbors(), 1, X=None, X_context=X_context)
 
