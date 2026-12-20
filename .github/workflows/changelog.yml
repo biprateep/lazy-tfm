@@ -1,0 +1,45 @@
+# Check that a pull request adds a changelog fragment to changelog.d/ and
+# leaves CHANGELOG.md alone. A pull request with no user-visible change, or the
+# release pull request that collates the fragments, takes the label
+# `no-changelog` instead.
+
+name: Changelog fragment
+
+on:
+  pull_request:
+    branches: [ main, 'release/**' ]
+    types: [ opened, synchronize, reopened, labeled, unlabeled ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fragment:
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'no-changelog') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
+        fetch-depth: 0
+    - name: Install uv
+      uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e  # v10.4.1
+    - name: Check that CHANGELOG.md is unchanged
+      env:
+        BASE_REF: ${{ github.base_ref }}
+      run: |
+        if ! git diff --quiet "origin/$BASE_REF...HEAD" -- CHANGELOG.md; then
+          echo "::error::Add a fragment to changelog.d/ instead of editing CHANGELOG.md."
+          exit 1
+        fi
+    - name: Check for a fragment
+      env:
+        BASE_REF: ${{ github.base_ref }}
+      run: >-
+        uv run --locked --only-group changelog
+        towncrier check --compare-with "origin/$BASE_REF"

@@ -7,7 +7,8 @@ change the API.
 
 ## [Unreleased]
 
-### Added
+The entries for the next release are collected in
+[`changelog.d/`](https://github.com/biprateep/lazy-tfm/tree/main/changelog.d).
 
 - Added an automatic `Tabularizer` path to `LazyModel` and `LazyClassifier`
   reusing `infer_schema` for tables with undeclared item columns (unambiguous
@@ -193,6 +194,7 @@ change the API.
   parameter-only graphs disconnected from `items`, `@staticmethod` forwards,
   and forwards assigned after class definition are not caught
   ([#741](https://github.com/biprateep/lazy-tfm/issues/741)).
+<!-- towncrier release notes start -->
 
 ## [0.8.0] - 2026-12-18
 
