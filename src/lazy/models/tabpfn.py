@@ -74,6 +74,7 @@ from lazy import _warnings
 from lazy import distributions
 from lazy import grid as grid_lib
 from lazy.models import _bucket_head
+from lazy.models import _device
 from lazy.models import _differentiable
 from lazy.models import _ensemble
 from lazy.models import _hub
@@ -2113,7 +2114,9 @@ def bucket_masses(
                 RuntimeWarning,
             )
     logits = logits.detach()
-    if logits.device.type == "mps":  # MPS has no float64.
+    # Move to CPU rather than widest_float: bucket_masses requires float64
+    # softmax.
+    if _device.widest_float(logits.device) != torch.float64:
         logits = logits.cpu()
     masses = torch.softmax(logits.double(), dim=-1).cpu().numpy()
     if masses.ndim != 2 or masses.shape[1] != borders.size - 1:

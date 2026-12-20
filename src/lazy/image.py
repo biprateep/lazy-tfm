@@ -48,6 +48,7 @@ from lazy import _typing
 from lazy import _warnings
 from lazy.encoders import _base
 from lazy.encoders import _pretrained
+from lazy.models import _device
 
 __all__ = ["STATISTICS", "Pixels", "Pretrained", "Statistics"]
 
@@ -815,6 +816,7 @@ class _Recipe:
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
         device = images.device
+        # Move to CPU rather than widest_float: MPS lacks torch.sparse.mm.
         if device.type == "mps":
             images = images.cpu()
         grey = images.ndim == 3
@@ -1552,7 +1554,9 @@ class Pretrained(_pretrained.PretrainedEncoder):
 
         recipe = self._recipe()
         device = network.device
-        if device.type == "mps":
+        # Move to CPU rather than widest_float: stretch and band statistics
+        # require float64.
+        if _device.widest_float(device) != torch.float64:
             device = torch.device("cpu")
         n_embeddings, n_columns = self._layout(self._fitted_bands())
         columns = np.empty((len(items), n_columns * len(_STATISTICS)))

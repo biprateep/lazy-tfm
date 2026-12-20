@@ -55,6 +55,7 @@ from lazy import _typing
 from lazy import _warnings
 from lazy.encoders import _base
 from lazy.encoders import _pretrained
+from lazy.models import _device
 from lazy.models import _ensemble
 
 __all__ = [
@@ -553,10 +554,11 @@ def _resample_channel(
     xp = array_api_compat.array_namespace(values)
     dev = array_api_compat.device(values)
     out_dtype = values.dtype
-    is_mps = (
-        array_api_compat.is_torch_array(values) and values.device.type == "mps"
+    work_dtype = (
+        _device.widest_float(values.device)
+        if array_api_compat.is_torch_array(values)
+        else xp.float64
     )
-    work_dtype = xp.float32 if is_mps else xp.float64
     nan_scalar = xp.asarray(float("nan"), dtype=out_dtype, device=dev)
     v_work = xp.astype(values, work_dtype)
     if method == "bin":
@@ -2290,7 +2292,7 @@ def _pool_observed(
     """Pools observed patch states per row in float64 (float32 on MPS)."""
     import torch  # noqa: PLC0415 - an optional, heavy extra.
 
-    dtype = torch.float32 if states.device.type == "mps" else torch.float64
+    dtype = _device.widest_float(states.device)
     states = states.to(dtype)
     if pooling == "spatial":
         # A peer channel can leave this channel unobserved in context.
@@ -2640,7 +2642,6 @@ class _TiRex(_Recipe):
     def load(self, path: os.PathLike[str], device: str) -> Any:
         """The network, on ``device``, in float64 where it can be."""
         import tirex  # noqa: PLC0415 - an optional, heavy extra.
-        import torch  # noqa: PLC0415 - an optional, heavy extra.
 
         # tirex-ts prints that it reads a local file; its CUDA kernels,
         # which run in bfloat16, are not used.
@@ -2650,8 +2651,7 @@ class _TiRex(_Recipe):
                 backend="torch",
                 device=device,
             )
-        apple = torch.device(device).type == "mps"
-        return network.to(torch.float32 if apple else torch.float64).eval()
+        return network.to(_device.widest_float(device)).eval()
 
     def pooled(
         self,
