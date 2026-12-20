@@ -1438,3 +1438,68 @@ def test_cross_channel_supports_tabularizer_gradient_explanations(monkeypatch):
     assert exp.item_values["curve"].shape == (1, 8, 12, 3)
     assert np.isfinite(exp.item_values["curve"]).all()
     assert float(np.abs(exp.item_values["curve"]).sum()) > 0
+
+
+@pytest.mark.parametrize(
+    "kind", ["statistics", "power_spectrum", "spectrum", "cross_channel"]
+)
+def test_classical_time_encoders_refuse_irregular_dataframes_naming_resample(
+    kind,
+):
+    def _make():
+        if kind == "statistics":
+            return lazy.time.Statistics()
+        if kind == "power_spectrum":
+            return lazy.time.PowerSpectrum(n_octaves=3)
+        if kind == "spectrum":
+            with pytest.warns(FutureWarning, match="PowerSpectrum"):
+                return lazy.time.Spectrum(n_octaves=3)
+        return lazy.time.CrossChannel(n_octaves=3)
+
+    irr = pd.DataFrame(
+        {
+            "time": [0.0, 1.0, 0.5, 1.5],
+            "channel": ["g", "g", "r", "r"],
+            "value": [1.0, 2.0, 3.0, 4.0],
+        }
+    )
+    reg = np.ones((8, 2))
+    unfitted = _make()
+    for bad in (irr, [None, irr], pd.DataFrame({"lc": [irr]})):
+        with pytest.raises(ValueError, match=r"lazy\.time\.Resample"):
+            unfitted.fit(bad)
+        assert not hasattr(unfitted, "n_channels_")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        fitted = _make().fit([reg])
+    assert fitted.n_channels_ == 2
+    for bad in (irr, [None, irr], pd.DataFrame({"lc": [irr]})):
+        with pytest.raises(ValueError, match=r"lazy\.time\.Resample"):
+            fitted.transform(bad)
+        with pytest.raises(ValueError, match=r"lazy\.time\.Resample"):
+            fitted.fit(bad)
+        assert fitted.n_channels_ == 2
+
+
+def test_classical_time_encoders_keep_wide_frames_and_array_returns_none():
+    wide = pd.DataFrame({"g": [1.0, 2.0, 3.0, 4.0], "r": [2.0, 4.0, 6.0, 8.0]})
+    irr = pd.DataFrame(
+        {
+            "time": [0.0, 1.0],
+            "channel": ["g", "g"],
+            "value": [1.0, 2.0],
+        }
+    )
+    arr = wide.to_numpy(dtype=np.float64)
+    for enc in (
+        lazy.time.Statistics(),
+        lazy.time.PowerSpectrum(n_octaves=3),
+        lazy.time.CrossChannel(n_octaves=3),
+    ):
+        np.testing.assert_array_equal(
+            enc.fit_transform([wide]),
+            enc.transform([arr]),
+        )
+        assert enc._array(irr) is None
+        np.testing.assert_array_equal(enc._array(wide), arr)

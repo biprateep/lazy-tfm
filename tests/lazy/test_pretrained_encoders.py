@@ -3811,3 +3811,297 @@ def test_timesfm3_wrap_preprocess_matches_upstream_with_finite_grads():
     (res_in.sum() + res_out.sum() + rm.sum() + rs.sum()).backward()
     assert v_grad.grad is not None and bool(v_grad.grad.isfinite().all())
     assert bool((v_grad.grad[masks] == 0).all())
+
+
+def _irregular_series_items():
+    """Sample irregular long DataFrames with two channels and one missing."""
+    df0 = pd.DataFrame(
+        {
+            "time": [0.0, 1.0, 2.0, 3.0, 0.5, 2.5],
+            "channel": ["g", "g", "g", "g", "r", "r"],
+            "value": [1.0, 2.5, 1.5, 4.0, 0.5, 3.0],
+        }
+    )
+    df1 = pd.DataFrame(
+        {
+            "time": [10.0, 11.0, 14.0, 10.2, 12.2, 14.0],
+            "channel": ["g", "g", "g", "r", "r", "r"],
+            "value": [-1.0, 0.5, 2.0, 3.0, 1.5, 0.0],
+        }
+    )
+    return [df0, None, df1]
+
+
+@pytest.mark.parametrize("model", ["chronos-bolt-small", "chronos-2"])
+def test_pretrained_auto_resamples_irregular_frames_matching_pipeline_and_cache(
+    fakes, monkeypatch, tmp_path, model
+):
+    items = _irregular_series_items()
+    single_items = [
+        df[df["channel"] == "g"].reset_index(drop=True)
+        if df is not None
+        else None
+        for df in items
+    ]
+    encode_calls = []
+    orig_encode = lazy.time.Pretrained._encode
+
+    def count_encode(self, batch):
+        encode_calls.append(len(batch))
+        return orig_encode(self, batch)
+
+    monkeypatch.setattr(lazy.time.Pretrained, "_encode", count_encode)
+    for col in (single_items, items):
+        cache_dir = tmp_path / f"{model}_{len(col[0]['channel'].unique())}"
+        resampler = lazy.time.Resample()
+        resampled = resampler.fit_transform(col)
+        explicit = _encoder(f"time:{model}", cache=cache_dir)
+        expected = explicit.fit_transform(resampled)
+        calls_before = len(encode_calls)
+        assert calls_before > 0
+
+        auto = _encoder(f"time:{model}", cache=cache_dir)
+        got = auto.fit_transform(col)
+        np.testing.assert_array_equal(got, expected)
+        assert list(auto.get_feature_names_out()) == list(
+            explicit.get_feature_names_out()
+        )
+        assert auto.n_channels_ == resampler.n_channels_
+        assert auto.resampler_.channels_ == resampler.channels_
+        assert auto.resampler_.step_ == resampler.step_
+        assert len(encode_calls) == calls_before
+
+        wide = (
+            pd.DataFrame({"g": [1.0, 2.0]})
+            if auto.n_channels_ == 1
+            else pd.DataFrame({"g": [1.0, 2.0], "r": [3.0, 4.0]})
+        )
+        assert auto._array(col[0]) is None
+        np.testing.assert_array_equal(auto._array(wide), wide.to_numpy(float))
+
+
+def test_tabularizer_default_time_auto_resamples_and_statistics_all_refuses(
+    fakes,
+):
+    items = _irregular_series_items()
+    frame = pd.DataFrame({"lc": items, "x": [1.0, 2.0, 3.0]})
+    y = np.array([0.0, 1.0, 2.0])
+    tab = lazy.Tabularizer({"lc": "time"}, n_columns=None, table="keep").fit(
+        frame, y
+    )
+    encoded = tab.transform(frame)
+    lc_cols = [col for col in encoded.columns if col.startswith("lc__")]
+    assert tab.encoders_["lc"].resampler_ is not None
+
+    resampled = lazy.time.Resample().fit_transform(items)
+    expected = lazy.time.Pretrained(cache=False).fit_transform(resampled)
+    np.testing.assert_array_equal(encoded[lc_cols].to_numpy(float), expected)
+
+    with pytest.raises(ValueError, match=r"lazy\.time\.Resample"):
+        lazy.Tabularizer({"lc": "time"}, statistics="all").fit(frame, y)
+
+
+def test_pretrained_irregular_validation_and_failed_refit_rollback(fakes):
+    items = _irregular_series_items()
+    df0 = items[0]
+    reg = [np.ones((4, 2)), np.full((4, 2), 2.0)]
+
+    enc = _encoder("time:chronos-bolt-small")
+    with pytest.raises(ValueError, match="single irregular DataFrame"):
+        enc.fit(df0)
+    assert not hasattr(enc, "resampler_")
+    assert not hasattr(enc, "n_channels_")
+
+    with pytest.raises(ValueError, match="n_channels=3 does not match"):
+        _encoder("time:chronos-bolt-small", n_channels=3).fit(items)
+    matched = _encoder("time:chronos-bolt-small", n_channels=2).fit(items)
+    assert matched.n_channels_ == 2
+    assert matched.resampler_ is not None
+
+    with pytest.raises(ValueError, match="single irregular DataFrame"):
+        matched.transform(df0)
+    with pytest.raises(ValueError, match="fitted on irregular long DataFrames"):
+        matched.transform(reg)
+    [miss_only] = matched.transform([None])
+    assert np.isnan(miss_only).all()
+
+    int_irr = pd.DataFrame(
+        {"time": [0.0, 1.0], "channel": [0, 0], "value": [1.0, 2.0]}
+    )
+    with pytest.raises(ValueError, match="cannot mix regular arrays"):
+        _encoder("time:chronos-bolt-small").fit([reg[0], int_irr])
+
+    # Failed refit from irregular restores prior resampler_ and n_channels_.
+    prev_resampler = matched.resampler_
+    with pytest.raises(ValueError, match="n_channels=3 does not match"):
+        matched.set_params(n_channels=3).fit(items)
+    assert matched.resampler_ is prev_resampler
+    assert matched.n_channels_ == 2
+
+    # Regular fit sets resampler_=None and refuses irregular in transform.
+    reg_enc = _encoder("time:chronos-bolt-small").fit(reg)
+    assert reg_enc.resampler_ is None
+    with pytest.raises(ValueError, match="single irregular DataFrame"):
+        reg_enc.transform(df0)
+    with pytest.raises(ValueError, match="fitted on regular time series"):
+        reg_enc.transform([None, df0])
+    with pytest.raises(ValueError, match="cannot mix regular arrays"):
+        reg_enc.fit([reg[0], int_irr])
+    assert reg_enc.resampler_ is None
+    assert reg_enc.n_channels_ == 2
+
+    # All-missing context takes regular branch with resampler_=None.
+    empty_enc = _encoder("time:chronos-bolt-small").fit(
+        [None, np.array([np.nan])]
+    )
+    assert empty_enc.resampler_ is None
+
+    # Failed refit from irregular to invalid regular restores prior state.
+    with pytest.raises(ValueError, match="batch_size"):
+        matched.set_params(batch_size=0).fit(reg)
+    assert matched.resampler_ is prev_resampler
+    assert matched.n_channels_ == 2
+    matched.set_params(batch_size=64)
+
+    # Empty or all-NaN irregular frames alongside regular items stay regular.
+    empty_irr = pd.DataFrame(columns=["time", "channel", "value"])
+    nan_irr_num = pd.DataFrame(
+        {"time": [0.0], "channel": [0], "value": [np.nan]}
+    )
+    nan_irr_str = pd.DataFrame(
+        {"time": [0.0], "channel": ["g"], "value": [np.nan]}
+    )
+    for missing_irr in (empty_irr, nan_irr_num, nan_irr_str):
+        mixed_enc = _encoder("time:chronos-bolt-small").fit(
+            [reg[0], missing_irr]
+        )
+        assert mixed_enc.resampler_ is None
+        assert mixed_enc.n_channels_ == 2
+        assert mixed_enc.gradient_kind == "differentiable"
+        assert mixed_enc.barrier_reason == ""
+
+    # Regular fit treats an empty irregular frame as missing (NaN row).
+    [empty_row] = reg_enc.transform([empty_irr])
+    assert np.isnan(empty_row).all()
+
+
+def test_time_pretrained_gradient_kind_and_barrier_reason_by_model_and_fit(
+    fakes,
+):
+    torch = pytest.importorskip("torch")
+    items = _irregular_series_items()
+    reg = [np.ones((4, 2)), np.full((4, 2), 2.0)]
+
+    for model in ("chronos-bolt-small", "chronos-2"):
+        unfitted = _encoder(f"time:{model}")
+        assert unfitted.gradient_kind == "differentiable"
+        assert unfitted.barrier_reason == ""
+
+        reg_fit = _encoder(f"time:{model}").fit(reg)
+        assert reg_fit.gradient_kind == "differentiable"
+        assert reg_fit.barrier_reason == ""
+
+        irr_fit = _encoder(f"time:{model}").fit(items)
+        assert irr_fit.gradient_kind == "barrier"
+        for term in ("(values, times, mask)", "loco", "permutation", "shapley"):
+            assert term in irr_fit.barrier_reason
+
+        frame = pd.DataFrame({"lc": items})
+        tab = lazy.Tabularizer(
+            {"lc": irr_fit}, n_columns=None, remainder="drop"
+        ).fit(frame)
+        _, _, barriers = tab._leaves(frame, frame, items=True, name="tab")
+        assert len(barriers) == 1
+        assert "(values, times, mask)" in barriers[0].reason
+
+    t5_unfitted = _encoder("time:chronos-t5-tiny")
+    assert t5_unfitted.gradient_kind == "barrier"
+    assert "Chronos-T5" in t5_unfitted.barrier_reason
+    t5_reg = _encoder("time:chronos-t5-tiny").fit(reg)
+    assert t5_reg.gradient_kind == "barrier"
+    assert "Chronos-T5" in t5_reg.barrier_reason
+    t5_irr = _encoder("time:chronos-t5-tiny").fit(items)
+    assert t5_irr.gradient_kind == "barrier"
+    assert "Chronos-T5" in t5_irr.barrier_reason
+    vals = torch.tensor([[[1.0, 2.0], [3.0, 4.0]]], dtype=torch.float64)
+    times = torch.tensor([[[0.0, 1.0], [0.0, 1.0]]], dtype=torch.float64)
+    mask = torch.ones_like(vals, dtype=torch.bool)
+    with pytest.raises(steps.BarrierError, match="Chronos-T5"):
+        t5_irr.forward(vals, times, mask)
+
+
+@pytest.mark.parametrize("model", ["chronos-bolt-small", "chronos-2"])
+def test_pretrained_irregular_forward_matches_transform_and_finite_differences(
+    fakes, model
+):
+    torch = pytest.importorskip("torch")
+    items = [df for df in _irregular_series_items() if df is not None]
+    enc = _encoder(f"time:{model}").fit(items)
+    expected = enc.transform(items)
+
+    # Pad into (n, n_channels, length) matching enc.resampler_.channels_.
+    channels = enc.resampler_.channels_
+    parsed = [
+        lazy._time_irregular.parse_irregular(df, channels=channels)
+        for df in items
+    ]
+    longest = max(entry.values.shape[1] for entry in parsed)
+    vals_np = np.full((len(parsed), len(channels), longest), np.nan)
+    times_np = np.full_like(vals_np, np.nan)
+    mask_np = np.zeros(vals_np.shape, dtype=bool)
+    for row, entry in enumerate(parsed):
+        width = entry.values.shape[1]
+        vals_np[row, :, :width] = entry.values
+        times_np[row, :, :width] = entry.times
+        mask_np[row, :, :width] = entry.mask
+
+    vals = torch.tensor(vals_np, dtype=torch.float64, requires_grad=True)
+    times = torch.tensor(times_np, dtype=torch.float64)
+    mask = torch.tensor(mask_np, dtype=torch.bool)
+    fwd = enc.forward(vals, times, mask)
+    np.testing.assert_allclose(
+        fwd.detach().numpy(), expected, rtol=1e-6, atol=1e-6
+    )
+
+    weights = torch.tensor(
+        np.random.default_rng(11).normal(size=fwd.shape), dtype=torch.float64
+    )
+    loss = (fwd * weights).sum()
+    loss.backward()
+    assert vals.grad is not None and bool(vals.grad.isfinite().all())
+    assert bool((vals.grad[~mask] == 0).all())
+    assert float(vals.grad[mask].abs().sum()) > 0
+
+    eps = 1e-3
+    obs_positions = np.argwhere(mask_np)
+    for r, c, t in obs_positions:
+        plus = vals_np.copy()
+        minus = vals_np.copy()
+        plus[r, c, t] += eps
+        minus[r, c, t] -= eps
+        with torch.no_grad():
+            f_plus = (
+                enc.forward(
+                    torch.tensor(plus, dtype=torch.float64), times, mask
+                )
+                * weights
+            ).sum()
+            f_minus = (
+                enc.forward(
+                    torch.tensor(minus, dtype=torch.float64), times, mask
+                )
+                * weights
+            ).sum()
+        fd = float((f_plus - f_minus) / (2.0 * eps))
+        ad = float(vals.grad[r, c, t])
+        np.testing.assert_allclose(ad, fd, rtol=1e-3, atol=1e-3)
+
+    # Regular fit refuses times/mask; irregular fit requires them.
+    with pytest.raises(ValueError, match="requires times and mask"):
+        enc.forward(vals.detach().permute(0, 2, 1))
+    reg_enc = _encoder(f"time:{model}").fit([np.ones((4, 2))])
+    with pytest.raises(ValueError, match="does not accept times or mask"):
+        reg_enc.forward(vals.detach(), times, mask)
+    # Unfitted forward with times/mask raises NotFittedError, not ValueError.
+    with pytest.raises(exceptions.NotFittedError):
+        _encoder(f"time:{model}").forward(vals.detach(), times, mask)

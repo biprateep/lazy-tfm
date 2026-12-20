@@ -1582,7 +1582,10 @@ all channels over the non-missing context series. Pass a positive finite number
 for numeric times or a positive timedelta for datetime/timedelta times; an
 all-missing context raises `ValueError` unless `step` is passed explicitly.
 Mixing regular arrays with irregular DataFrames, or numeric times with
-datetime/timedelta times, is rejected in `fit`.
+datetime/timedelta times, is rejected in `fit`. Once fitted on regular or
+irregular items, `transform` and `forward` reject the opposite layout (missing
+items are skipped in `transform`; an all-missing context fitted with an
+explicit `step` accepts either layout).
 
 With `method="bin"` (the default), each grid point averages the observed values
 in its nearest bin,
@@ -1590,7 +1593,7 @@ in its nearest bin,
 $$
 y_k = \frac{1}{\lvert B_k \rvert} \sum_{i \in B_k} v_i,
 \qquad
-B_k = \left\{\, i : \lvert t_i - k\,\Delta t \rvert < \frac{\Delta t}{2} \,\right\},
+B_k = \left\{\, i : -\frac{\Delta t}{2} \le t_i - k\,\Delta t < \frac{\Delta t}{2} \,\right\},
 $$
 
 with midpoint ties following floating-point division
@@ -1599,8 +1602,10 @@ empty bins left as `NaN`.
 
 With `method="linear"`, duplicate timestamps within each channel are averaged
 first to $(\tilde t_j, \tilde v_j)$ with $\tilde t_0 < \dots < \tilde t_{r-1}$.
-For each grid point inside $[\tilde t_0, \tilde t_{r-1}]$ (up to a relative
-tolerance of $10^{-12}$) with $\tilde t_j \le g_k \le \tilde t_{j+1}$,
+For each grid point inside $[\tilde t_0, \tilde t_{r-1}]$ (within a tolerance
+of $10^{-12}$ steps, relative above one step, with points inside the endpoint
+tolerance band clamped to the endpoint values) with
+$\tilde t_j \le g_k \le \tilde t_{j+1}$,
 
 $$
 y_k = (1 - \alpha)\,\tilde v_j + \alpha\,\tilde v_{j+1},
@@ -1610,17 +1615,38 @@ $$
 
 and points outside $[\tilde t_0, \tilde t_{r-1}]$ stay `NaN` (no
 extrapolation). `max_length` (default `16_384`) caps each series' grid length
-and raises `ValueError` if exceeded. Both methods are linear in the values
-(`gradient_kind = "differentiable"`), so `forward()` keeps gradients through
-the values while timestamps and masks are detached.
+and raises `ValueError` if exceeded. Both methods are linear in the values, so
+`forward()` keeps gradients through the values while timestamps and masks are
+detached. When unfitted or fitted on regular (or all-missing) inputs,
+`gradient_kind` is `"differentiable"` and `barrier_reason` is `""`. When fitted
+on irregular long DataFrames, `gradient_kind` becomes `"barrier"` with a
+`barrier_reason` directing pipeline explanations to `forward(values, times,
+mask)` directly or perturbation explanations (`loco`, `permutation`, `shapley`).
 
-In `transform`, {class}`lazy.time.Statistics`,
-{class}`lazy.time.PowerSpectrum`, and {class}`lazy.time.CrossChannel` drop or
-compress non-finite entries, so after `method="bin"` the time-based columns of
-`Statistics` (`slope`, `autocorrelation`, and `roughness`) are computed over
-observed bins with empty bins removed. In `forward()`, those encoders raise
-`BarrierError` on non-finite values, while {class}`lazy.time.Pretrained`
-accepts interior `NaN` gaps and trims trailing `NaN` right-padding per channel.
+Passing irregular long DataFrames directly to `"time"` or
+{class}`lazy.time.Pretrained` automatically fits and applies a default
+`Resample()` instance stored on `resampler_`, sharing the embedding cache with
+an explicit `[lazy.time.Resample(), lazy.time.Pretrained()]` pipeline and
+rejecting the opposite layout in `transform` (or a bare single irregular
+DataFrame in `fit` or `transform`). Irregular-fitted `Pretrained` also exposes
+`forward(values, times, mask)` for tensors of shape `(n, n_channels_, length)`
+and reports `gradient_kind == "barrier"` with a reason pointing to
+`forward(values, times, mask)` or perturbation explanations;
+`chronos-t5-*` keeps `gradient_kind == "barrier"` with its tokenization reason
+in every mode, while unfitted and regular-fitted differentiable models remain
+`"differentiable"` with `barrier_reason == ""`.
+
+Classical encoders ({class}`lazy.time.Statistics`,
+{class}`lazy.time.PowerSpectrum`, and {class}`lazy.time.CrossChannel`) do not
+read irregular long DataFrames directly (including via
+`Tabularizer(..., statistics="all")`) and raise `ValueError` instructing
+callers to resample first with `[lazy.time.Resample(), ...]`. After
+`Resample(method="bin")`, those encoders drop or compress non-finite entries in
+`transform`, so the time-based columns of `Statistics` (`slope`,
+`autocorrelation`, and `roughness`) are computed over observed bins with empty
+bins removed. In `forward()`, those encoders raise `BarrierError` on
+non-finite values, while {class}`lazy.time.Pretrained` accepts interior `NaN`
+gaps and trims trailing `NaN` right-padding per channel.
 
 ### Spectra
 
