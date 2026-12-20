@@ -160,115 +160,147 @@ def test_chunked_context_gradients_drop_each_table_gradient_before_the_next(
     assert np.isfinite(result.values).all()
 
 
-def test_grouped_reverse_context_gradients_bound_encoder_passes_and_free_groups(
+def test_detached_encoder_raises_barrier_error_in_chunked_context_gradients(
     monkeypatch,
 ):
-    torch = pytest.importorskip("torch")
-    context_forwards = 0
+    pytest.importorskip("torch")
 
-    class _SpyPixels(lazy.image.Pixels):
+    class _DetachedPixels(lazy.image.Pixels):
         def forward(self, items):
-            nonlocal context_forwards
-            if len(items) <= 4:
-                context_forwards += 1
-            return super().forward(items)
+            return super().forward(items).detach()
 
     rng = np.random.default_rng(7417)
-    n_ctx, n_q = 12, 6
+    n_ctx, n_q = 40, 4
     n = n_ctx + n_q
     imgs = [rng.uniform(0.0, 1.0, size=(8, 8, 3)) for _ in range(n)]
-    y = np.array([img.mean() for img in imgs])
-    frame = pd.DataFrame({"img": imgs})
+    num = rng.normal(size=n)
+    y = np.array([im.mean() + 0.2 * x for im, x in zip(imgs, num, strict=True)])
+    frame = pd.DataFrame({"img": imgs, "num": num})
     x_ctx, y_ctx, x_q, y_q = frame[:n_ctx], y[:n_ctx], frame[n_ctx:], y[n_ctx:]
-    grid = lazy.grid.Grid.linear(-3.0, 4.0, 128)
 
     model = lazy.make_pipeline(
         lazy.Tabularizer(
-            {"img": _SpyPixels(size=2, batch_size=4)},
+            {"img": _DetachedPixels(size=4, batch_size=4)},
             n_columns=None,
             statistics=False,
         ),
         _make_fake_tabpfn(monkeypatch),
     ).fit(x_ctx, y_ctx)
 
-    # 12 rows x 12 float64 features = 1152 bytes per table gradient.
-    # A 4-gradient budget yields 3 groups for 6 queries x 2 metrics (12 values).
-    one_grad_bytes = n_ctx * 12 * 8
-    monkeypatch.setattr(interp, "_ITEM_LEAF_BYTES_BUDGET", one_grad_bytes * 4)
-    monkeypatch.setattr(
-        interp, "_encode_context_with_tangents", lambda *a, **k: (None, None)
-    )
-
-    real_grad = torch.autograd.grad
-    density_calls = 0
-    current_group_refs: list[weakref.ref[object]] = []
-
-    def _spy_grad(outputs, inputs, *args, **kwargs):
-        nonlocal density_calls
-        input_list = (
-            list(inputs) if isinstance(inputs, (list, tuple)) else [inputs]
-        )
-        is_full_context_table = any(
-            getattr(t, "shape", None) and t.shape[0] == n_ctx
-            for t in input_list
-        )
-        if is_full_context_table:
-            if density_calls > 0 and density_calls % 4 == 0:
-                gc.collect()
-                alive = sum(ref() is not None for ref in current_group_refs)
-                assert alive == 0, (
-                    f"{alive} prior group gradient(s) stayed alive"
-                )
-                current_group_refs.clear()
-            density_calls += 1
-        grads = real_grad(outputs, inputs, *args, **kwargs)
-        if is_full_context_table:
-            for g in grads:
-                if g is not None:
-                    current_group_refs.append(weakref.ref(g))
-        return grads
-
-    monkeypatch.setattr(torch.autograd, "grad", _spy_grad)
-    context_forwards = 0
-    with warnings.catch_warnings():
+    with (
+        warnings.catch_warnings(),
+        pytest.raises(_steps.BarrierError, match="detached"),
+    ):
         warnings.simplefilter("ignore", lazy.LazyWarning)
-        grouped = interp.explain_context(
+        interp.explain_context(
             model,
             x_q,
             y_q,
             x_ctx,
             y_ctx,
             method="gradient",
-            metric=("cde_loss", "nll"),
             through_encoders=True,
-            y_grid=grid,
         )
-    assert density_calls == n_q * 2
-    # Budget 4608 B also caps sub_batch to 4608 // (8*8*3*8) = 3:
-    # 4 context chunks for init + 2 query chunks + 3 groups x 4 context chunks.
-    assert context_forwards == 4 + 2 + 3 * 4
-    assert context_forwards < 4 + 2 + density_calls * 4
 
-    with monkeypatch.context() as mp:
-        mp.setattr(torch.autograd, "grad", real_grad)
-        mp.setattr(interp, "_item_sub_batch", lambda *a, **k: None)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", lazy.LazyWarning)
-            unchunked = interp.explain_context(
-                model,
-                x_q,
-                y_q,
-                x_ctx,
-                y_ctx,
-                method="gradient",
-                metric=("cde_loss", "nll"),
-                through_encoders=True,
-                y_grid=grid,
-            )
-    np.testing.assert_allclose(
-        grouped.values, unchunked.values, rtol=1e-11, atol=1e-11
-    )
-    assert np.isfinite(grouped.values).all()
+
+def test_context_gradients_through_sparse_resize_and_sdpa_match_unchunked(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("torch")
+    from fakes import encoders as fake_encoders  # noqa: PLC0415
+
+    cls = fakes.install("tabpfn", monkeypatch)
+    fake_encoders.install(monkeypatch, tmp_path)
+    rng = np.random.default_rng(7418)
+    n_ctx, n_q = 12, 6
+    n = n_ctx + n_q
+    y = rng.normal(size=n)
+    grid = lazy.grid.Grid.linear(-3.0, 4.0, 128)
+
+    # DINOv2 exercises sparse resize (_sparse_addmm); MOMENT exercises CPU
+    # flash-attention SDPA falling back to math SDPA for second derivatives.
+    cases = [
+        (
+            "img",
+            pd.DataFrame(
+                {"img": [rng.uniform(0.0, 1.0, (32, 32, 3)) for _ in range(n)]}
+            ),
+            lazy.image.Pretrained(
+                model="dinov2-with-registers-small", device="cpu", batch_size=4
+            ),
+            8,
+        ),
+        (
+            "spec",
+            pd.DataFrame({"spec": [rng.normal(size=64) for _ in range(n)]}),
+            lazy.spectrum.Pretrained(
+                model="moment-1-small", device="cpu", batch_size=4
+            ),
+            8,
+        ),
+    ]
+    for col, frame, encoder, max_calls in cases:
+        x_ctx, y_ctx = frame[:n_ctx], y[:n_ctx]
+        x_q, y_q = frame[n_ctx:], y[n_ctx:]
+        model = lazy.make_pipeline(
+            lazy.Tabularizer({col: encoder}, n_columns=4, statistics=False),
+            cls(
+                version="v2.5",
+                n_estimators=1,
+                transforms=("none",),
+                outlier_threshold=None,
+                device="cpu",
+                progress=False,
+            ),
+        ).fit(x_ctx, y_ctx)
+
+        fitted_encoder = model[0].encoders_[col]
+        orig_forward = fitted_encoder.forward
+        calls = 0
+
+        def _spy_forward(items, _orig=orig_forward):
+            nonlocal calls
+            calls += 1
+            return _orig(items)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(fitted_encoder, "forward", _spy_forward)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", lazy.LazyWarning)
+                chunked = interp.explain_context(
+                    model,
+                    x_q,
+                    y_q,
+                    x_ctx,
+                    y_ctx,
+                    method="gradient",
+                    metric=("cde_loss", "crps", "nll"),
+                    through_encoders=True,
+                    y_grid=grid,
+                )
+        # Bounded to context chunks (primal+tangent) plus query chunks, never
+        # scaling with queries * metrics (6 * 3 = 18 values).
+        assert calls <= max_calls
+
+        with monkeypatch.context() as mp:
+            mp.setattr(interp, "_item_sub_batch", lambda *a, **k: None)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", lazy.LazyWarning)
+                unchunked = interp.explain_context(
+                    model,
+                    x_q,
+                    y_q,
+                    x_ctx,
+                    y_ctx,
+                    method="gradient",
+                    metric=("cde_loss", "crps", "nll"),
+                    through_encoders=True,
+                    y_grid=grid,
+                )
+        np.testing.assert_allclose(
+            chunked.values, unchunked.values, rtol=1e-4, atol=1e-5
+        )
+        assert np.isfinite(chunked.values).all()
 
 
 def test_item_sub_batch_respects_encoder_batch_size_and_item_byte_footprint(
@@ -344,6 +376,10 @@ def test_real_checkpoint_continuous_paths_match_finite_differences(
     from lazy.models import _differentiable as differentiable  # noqa: PLC0415
 
     monkeypatch.setenv("LAZY_DATA_HOME", str(tmp_path / "lazy_home"))
+    # Keep Conv2d (DINOv2 patch embedding) in true float32 on CUDA so the FD
+    # oracle is not corrupted by 10-bit cuDNN TF32 rounding (~1e-6 mean noise).
+    if torch.backends.cudnn.is_available():
+        monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     rng = np.random.default_rng(7415)
     n_ctx, n_q = 24, 2
     n = n_ctx + n_q
