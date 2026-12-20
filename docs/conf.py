@@ -739,6 +739,29 @@ def _resolve_alias(
     )
 
 
+def _hide_private_constructor_args(obj: Any) -> None:
+    """Omits private constructor args and displays ``_UNSET`` as ``None``."""
+    constructor = getattr(obj, "constructor", None)
+    if constructor is None:
+        return
+    args = constructor.obj.get("args")
+    if not args:
+        return
+    cleaned = [
+        (
+            prefix,
+            name,
+            annotation,
+            "None" if default == "_UNSET" else default,
+        )
+        for prefix, name, annotation, default in args
+        if not (name and name.startswith("_"))
+    ]
+    if cleaned and cleaned[-1][0] == "*" and cleaned[-1][1] is None:
+        cleaned.pop()
+    constructor.obj["args"] = cleaned
+
+
 def _skip_public_reexports(  # Sphinx's event signature.
     app: application.Sphinx,  # noqa: ARG001
     what: str,
@@ -759,6 +782,8 @@ def _skip_public_reexports(  # Sphinx's event signature.
     ``Attributes:`` section already documents it, and autoapi would add an
     empty entry for it.
     """
+    if what == "class":
+        _hide_private_constructor_args(obj)
     if what == "attribute" and not getattr(obj, "docstring", ""):
         return True
     original = getattr(obj, "obj", {}).get("original_path") or ""

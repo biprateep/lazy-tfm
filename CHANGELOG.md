@@ -91,6 +91,15 @@ change the API.
 
 ### Changed
 
+- `Explanation` now stores integrated gradients' half-step Riemann sums (with
+  an even `n_steps`) compactly as half their gap (1x the memory of `values`
+  instead of 2x) and rebuilds `explanation.draws` on read, while
+  `importance(uncertainty="method")` reads the compact half-gap directly
+  without allocating `draws`. `Explanation.draws` is now a read-only property
+  rather than a dataclass field (changing `dataclasses.fields`,
+  `dataclasses.asdict`, and `repr`). Legacy pickles saved with a `draws`
+  attribute remain loadable
+  ([#509](https://github.com/biprateep/lazy-tfm/issues/509)).
 - For tables with undeclared prose text or undeclared string/object columns
   inferred as categorical, `LazyModel` and `LazyClassifier` now auto-route
   prose to the default text encoder (`text_pretrained`) with a `LazyWarning`
