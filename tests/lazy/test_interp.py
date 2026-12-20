@@ -3,9 +3,11 @@
 """lazy.interp: the Shapley arithmetic on known games, and explain itself."""
 
 import contextlib
+import copy
 import dataclasses
 import functools
 import itertools
+import pickle
 import warnings
 
 import fakes
@@ -2982,3 +2984,237 @@ def test_a_symlog_caption_of_context_rows_says_influence():
     drawn = explanation.plot(kind="beeswarm", scale="symlog")
     plt.close(drawn.figure)
     assert "median context row's largest absolute influence" in drawn.caption
+
+
+def _forbid_draws(_self):
+    raise AssertionError("Explanation.draws must not be materialized")
+
+
+class _LegacyExplanationPickle:
+    """Pickles a pre-change ``Explanation`` state via ``__setstate__``."""
+
+    def __init__(self, state):
+        self.state = state
+
+    def __reduce__(self):
+        return (interp.Explanation.__new__, (interp.Explanation,), self.state)
+
+
+def _expanded_ig(differentiable, n_steps=8):
+    model, X_context, y_context, X, y = differentiable
+    rng = np.random.default_rng(11)
+    n_ctx, n_q = len(X_context), min(4, len(X))
+    frame_ctx = pd.DataFrame(
+        {
+            "img": [rng.normal(size=(2, 2, 1)) for _ in range(n_ctx)],
+            "x": X_context.iloc[:, 0].to_numpy(),
+        }
+    )
+    frame_q = pd.DataFrame(
+        {
+            "img": [rng.normal(size=(2, 2, 1)) for _ in range(n_q)],
+            "x": X.iloc[:n_q, 0].to_numpy(),
+        }
+    )
+    pipe = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"img": "image_pixels"},
+            statistics=False,
+            reducer="pca",
+            n_columns=2,
+            remainder="passthrough",
+        ),
+        sklearn_base.clone(model),
+    ).fit(frame_ctx, y_context)
+    args = (pipe, frame_q, y[:n_q], frame_ctx, y_context)
+    kwargs = {"method": "integrated_gradients", "expand": {"img": "elements"}}
+    return (
+        interp.explain(*args, n_steps=n_steps, **kwargs),
+        interp.explain(*args, n_steps=n_steps // 2, **kwargs),
+    )
+
+
+def _compact_image_explanation(half_value=0.5, columns=None):
+    pixels = np.arange(32, dtype=float).reshape(1, 2, 4, 4, 1)
+    return interp.Explanation(
+        "integrated_gradients",
+        interp._check_metric("crps"),
+        ("img",),
+        pixels.sum(axis=(2, 3, 4))[..., None],
+        np.zeros((1, 2)),
+        np.zeros((1, 2)),
+        item_values={"img": pixels},
+        columns=columns,
+        _draws_half=np.full((1, 2, 1), half_value),
+    )
+
+
+def test_compact_ig_stores_half_gap_and_matches_coarse_sum(differentiable):
+    exp, coarse = _expanded_ig(differentiable, n_steps=8)
+    assert exp.columns is not None and coarse.columns is not None
+    for level, coarse_level in (
+        (exp, coarse),
+        (exp.columns, coarse.columns),
+    ):
+        assert level._draws is None and level._draws_half is not None
+        assert level._draws_half.shape == level.values.shape
+        np.testing.assert_allclose(
+            level.draws[..., 1], coarse_level.values, atol=1e-6
+        )
+        for signed in (True, False):
+            imp = level.importance(
+                uncertainty="method", signed=signed, interval=(0.16, 0.84)
+            )
+            explicit = dataclasses.replace(level, draws=level.draws)
+            explicit_imp = explicit.importance(
+                uncertainty="method", signed=signed, interval=(0.16, 0.84)
+            )
+            assert imp.attrs["n_draws"] == 2
+            pd.testing.assert_frame_equal(imp, explicit_imp, check_exact=True)
+        first = level.draws
+        second = level.draws
+        assert first is not None and second is not None
+        assert first is not second
+        sentinel = first[0, 0, 0, 0]
+        first[0, 0, 0, 0] = sentinel + 123.0
+        assert level.draws[0, 0, 0, 0] == sentinel
+
+
+def test_internal_paths_never_materialize_compact_ig_draws(
+    differentiable, monkeypatch
+):
+    monkeypatch.setattr(interp.Explanation, "draws", property(_forbid_draws))
+    exp, _ = _expanded_ig(differentiable, n_steps=8)
+    assert exp._draws_half is not None and exp.columns is not None
+    exp.importance(uncertainty=None)
+    exp.importance(uncertainty="bootstrap", n_resamples=8, seed=0)
+    _ = (exp.table(), exp.sum_error)
+    assert dataclasses.replace(exp, n_members=3)._draws_half is exp._draws_half
+    deepcopied = copy.deepcopy(exp)
+    assert deepcopied._draws is None and deepcopied._draws_half is not None
+    np.testing.assert_array_equal(deepcopied._draws_half, exp._draws_half)
+    one = exp.row(0)
+    assert one._draws is None and one._draws_half is None
+    patched = _compact_image_explanation(0.25).patches((2, 2))
+    assert patched._draws is None and patched._draws_half is None
+    restored = pickle.loads(pickle.dumps(exp))
+    assert restored._draws is None and restored._draws_half is not None
+
+
+def test_row_and_patches_clear_compact_ig_half_gap(differentiable):
+    exp, _ = _expanded_ig(differentiable, n_steps=8)
+    assert exp.columns is not None
+    one = exp.row(0)
+    for level in (one, one.columns):
+        assert level is not None
+        assert level.draws is None
+        assert level._draws is None and level._draws_half is None
+        with pytest.raises(ValueError, match="keeps none"):
+            level.importance(uncertainty="method")
+
+    col_level = dataclasses.replace(
+        _compact_image_explanation(0.25), item_values=None
+    )
+    patched = _compact_image_explanation(0.5, columns=col_level).patches((2, 2))
+    assert patched.draws is None
+    assert patched._draws is None and patched._draws_half is None
+    with pytest.raises(ValueError, match="keeps none"):
+        patched.importance(uncertainty="method")
+    assert patched.columns is col_level
+    assert patched.columns._draws_half is not None
+
+
+def test_explanation_replace_keeps_or_clears_draws_and_half():
+    metrics = interp._check_metric("crps")
+    values = np.ones((1, 2, 3))
+    full = np.zeros((1, 2))
+    half = np.full((1, 2, 3), 0.25)
+    custom = np.stack([values + 1.0, values - 1.0], axis=-1)
+    ig_exp = interp.Explanation(
+        "integrated_gradients",
+        metrics,
+        ("a", "b", "c"),
+        values,
+        full,
+        full,
+        _draws_half=half,
+    )
+    assert dataclasses.replace(ig_exp, n_members=3)._draws_half is half
+    assert dataclasses.replace(ig_exp, _draws=None)._draws_half is half
+    cleared = dataclasses.replace(ig_exp, draws=None)
+    assert cleared._draws is None and cleared._draws_half is None
+    replaced = dataclasses.replace(ig_exp, draws=custom)
+    assert replaced._draws_half is None
+    np.testing.assert_array_equal(replaced.draws, custom)
+    positional = interp.Explanation(
+        "permutation",
+        metrics,
+        ("a", "b", "c"),
+        values,
+        full,
+        None,
+        None,
+        (),
+        None,
+        None,
+        (),
+        None,
+        (),
+        None,
+        custom,
+    )
+    np.testing.assert_array_equal(positional.draws, custom)
+    with pytest.raises((dataclasses.FrozenInstanceError, AttributeError)):
+        ig_exp.draws = None  # type: ignore[misc]
+
+
+def test_compact_ig_pickles_smaller_and_reads_legacy_states():
+    metrics = interp._check_metric(["crps", "nll", "mean"])
+    rng = np.random.default_rng(7)
+    values = rng.normal(size=(3, 20, 30))
+    half = rng.normal(size=(3, 20, 30))
+    full = np.zeros((3, 20))
+    names = tuple(f"f{i}" for i in range(30))
+    compact = interp.Explanation(
+        "integrated_gradients",
+        metrics,
+        names,
+        values,
+        full,
+        full,
+        _draws_half=half,
+    )
+    explicit = interp.Explanation(
+        "integrated_gradients",
+        metrics,
+        names,
+        values,
+        full,
+        full,
+        draws=compact.draws,
+    )
+    compact_bytes = pickle.dumps(compact)
+    explicit_bytes = pickle.dumps(explicit)
+    assert len(compact_bytes) < len(explicit_bytes) - values.nbytes // 2
+    roundtripped = pickle.loads(compact_bytes)
+    assert roundtripped._draws is None
+    np.testing.assert_array_equal(roundtripped._draws_half, half)
+    np.testing.assert_array_equal(roundtripped.draws, explicit.draws)
+
+    base_state = {
+        k: v
+        for k, v in explicit.__dict__.items()
+        if k not in ("_draws", "_draws_half")
+    }
+    legacy = pickle.loads(
+        pickle.dumps(
+            _LegacyExplanationPickle({**base_state, "draws": explicit.draws})
+        )
+    )
+    assert legacy._draws_half is None
+    np.testing.assert_array_equal(legacy.draws, explicit.draws)
+    assert legacy.importance(uncertainty="method").attrs["n_draws"] == 2
+    legacy_none = pickle.loads(
+        pickle.dumps(_LegacyExplanationPickle({**base_state, "draws": None}))
+    )
+    assert legacy_none.draws is None and legacy_none._draws_half is None

@@ -327,10 +327,12 @@ graph.
 
 For an even $m$, the gradients at the points of odd $k$ and those at the
 points of even $k$ each make the sum with $m/2$ steps, $\phi^{\mathrm{odd}}_{ij}$
-and $\phi^{\mathrm{even}}_{ij}$, at no extra pass, and `explanation.draws`
-keeps the two, whose mean is $\phi^{(m)}_{ij}$. A right Riemann sum's error is
-$c/m$ to first order, so halving the steps doubles it, and Richardson's
-extrapolation gives the error of $\phi^{(m)}$ as
+and $\phi^{\mathrm{even}}_{ij}$, at no extra pass. Rather than storing both
+sums (twice the memory of `values`), `Explanation` stores only half their gap
+(the size of `values`) and rebuilds `explanation.draws`, whose mean is
+$\phi^{(m)}_{ij}$, on read. A right Riemann sum's error is $c/m$ to first
+order, so halving the steps doubles it, and Richardson's extrapolation gives
+the error of $\phi^{(m)}$ as
 $(\phi^{(m)} - \phi^{\mathrm{even}}) / (2^1 - 1)
 = (\phi^{\mathrm{odd}} - \phi^{\mathrm{even}}) / 2$, half the gap between the
 two. `importance(uncertainty="method")` turns it into error bars: the

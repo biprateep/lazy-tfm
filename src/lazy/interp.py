@@ -173,6 +173,9 @@ _REMOVES = {"shapley": "columns", "loco": "columns", "loo": "rows"}
 # The accepted values of Explanation.importance's uncertainty, besides None.
 _UNCERTAINTIES = ("bootstrap", "method")
 
+# Sentinel distinguishing omitted arguments from explicit ``None``.
+_UNSET: Any = base._UNSET  # noqa: SLF001 - shared unset sentinel.
+
 # The accepted values of ContextExplanation.top's sign.
 _SIGNS = ("absolute", "positive", "negative")
 
@@ -512,18 +515,6 @@ class Explanation:
             whole is not removing its parts one by one. ``None`` when
             ``expand`` opens nothing, and the features are then the
             column level.
-        draws: For ``"permutation"``, each shuffle's attributions; for
-            sampled ``"shapley"``, each antithetic pair's mean; and for
-            ``"integrated_gradients"`` with an even ``n_steps``, the two
-            interleaved half-step Riemann sums of its path integral, of
-            the odd and of the even steps, at no extra pass. Shape
-            (n_metrics, n_rows, n_features, n_draws), whose mean over the
-            last axis is ``values``, up to float rounding: ``n_repeats``,
-            ``n_permutations / 2`` or 2 times the memory of ``values``.
-            The two half-sums are not independent samples: their spread
-            estimates the Riemann sum's error (Richardson), not a
-            sampling error. ``None`` for exact Shapley values, ``"loco"``,
-            ``"gradient"`` and integrated gradients of an odd ``n_steps``.
         n_members: For a :class:`~lazy.models.ensemble.LazyEnsembleModel`,
             its number of members; ``None`` for any other model.
         modalities: The modality of each column of items that an encoder
@@ -563,6 +554,8 @@ class Explanation:
             before it was kept: the rows are then numbered from 0.
     """
 
+    # __init__ repeats every field and default; adding a field requires
+    # updating both.
     method: str
     metrics: tuple[Metric, ...]
     feature_names: tuple[str, ...]
@@ -577,13 +570,120 @@ class Explanation:
     exact: bool | None = None
     sources: tuple[str, ...] = ()
     columns: Explanation | None = None
-    draws: _typing.FloatArray | None = None
+    _draws: _typing.FloatArray | None = dataclasses.field(
+        default=None, repr=False
+    )
     n_members: int | None = None
     modalities: Mapping[str, str] | None = None
     y: Any = None
     element_grids: Mapping[str, _granularity.ElementGrid] | None = None
     crops: Mapping[str, _typing.Crop] | None = None
     index: pd.Index | None = None
+    _draws_half: _typing.FloatArray | None = dataclasses.field(
+        default=None, repr=False
+    )
+
+    def __init__(  # noqa: D107 - attributes documented on the class.
+        self,
+        method: str,
+        metrics: tuple[Metric, ...],
+        feature_names: tuple[str, ...],
+        values: _typing.FloatArray,
+        full_values: _typing.FloatArray,
+        base_values: _typing.FloatArray | None,
+        stage: str | None = None,
+        barriers: tuple[Barrier, ...] = (),
+        item_values: Mapping[str, _typing.FloatArray] | None = None,
+        smoothing_gap: _typing.FloatArray | None = None,
+        levels: tuple[str, ...] = (),
+        exact: bool | None = None,
+        sources: tuple[str, ...] = (),
+        columns: Explanation | None = None,
+        draws: _typing.FloatArray | None = _UNSET,
+        n_members: int | None = None,
+        modalities: Mapping[str, str] | None = None,
+        y: Any = None,
+        element_grids: Mapping[str, _granularity.ElementGrid] | None = None,
+        crops: Mapping[str, _typing.Crop] | None = None,
+        index: pd.Index | None = None,
+        *,
+        _draws: _typing.FloatArray | None = _UNSET,
+        _draws_half: _typing.FloatArray | None = _UNSET,
+    ) -> None:
+        if draws is not _UNSET:
+            resolved_draws: _typing.FloatArray | None = draws
+            resolved_half: _typing.FloatArray | None = None
+        else:
+            resolved_draws = None if _draws is _UNSET else _draws
+            resolved_half = None if _draws_half is _UNSET else _draws_half
+        object.__setattr__(self, "method", method)
+        object.__setattr__(self, "metrics", metrics)
+        object.__setattr__(self, "feature_names", feature_names)
+        object.__setattr__(self, "values", values)
+        object.__setattr__(self, "full_values", full_values)
+        object.__setattr__(self, "base_values", base_values)
+        object.__setattr__(self, "stage", stage)
+        object.__setattr__(self, "barriers", barriers)
+        object.__setattr__(self, "item_values", item_values)
+        object.__setattr__(self, "smoothing_gap", smoothing_gap)
+        object.__setattr__(self, "levels", levels)
+        object.__setattr__(self, "exact", exact)
+        object.__setattr__(self, "sources", sources)
+        object.__setattr__(self, "columns", columns)
+        object.__setattr__(self, "_draws", resolved_draws)
+        object.__setattr__(self, "n_members", n_members)
+        object.__setattr__(self, "modalities", modalities)
+        object.__setattr__(self, "y", y)
+        object.__setattr__(self, "element_grids", element_grids)
+        object.__setattr__(self, "crops", crops)
+        object.__setattr__(self, "index", index)
+        object.__setattr__(self, "_draws_half", resolved_half)
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restores pickles saved before ``draws`` became a property."""
+        state.setdefault("_draws", state.pop("draws", None))
+        state.setdefault("_draws_half", None)
+        self.__dict__.update(state)
+
+    @property
+    def draws(self) -> _typing.FloatArray | None:
+        """Per-draw attributions, rebuilt on read when stored compactly.
+
+        For ``"permutation"``, each shuffle's attributions; for sampled
+        ``"shapley"``, each antithetic pair's mean; and for
+        ``"integrated_gradients"`` with an even ``n_steps``, the two
+        interleaved half-step Riemann sums of its path integral, of the
+        odd and of the even steps, at no extra pass. Shape
+        (n_metrics, n_rows, n_features, n_draws), whose mean over the
+        last axis is ``values``, up to float rounding: ``n_repeats``,
+        ``n_permutations / 2`` or 2 times the memory of ``values``.
+        For ``"integrated_gradients"`` with an even ``n_steps``, the
+        explanation stores only half the gap between the two sums (the
+        size of ``values`` instead of twice it) and each read allocates
+        a new array of twice the size of ``values`` (``exp.draws is
+        exp.draws`` is ``False``, and writing into the returned array
+        does not change the explanation).
+        The two half-sums are not independent samples: their spread
+        estimates the Riemann sum's error (Richardson), not a sampling
+        error. ``None`` for exact Shapley values, ``"loco"``,
+        ``"gradient"`` and integrated gradients of an odd ``n_steps``.
+
+        Returns:
+            Per-draw attributions of shape
+            (n_metrics, n_rows, n_features, n_draws), or ``None`` if the
+            method kept no draws.
+        """
+        if self._draws is not None:
+            return self._draws
+        if self._draws_half is None:
+            return None
+        out = np.empty(
+            (*self.values.shape, 2),
+            dtype=np.result_type(self.values, self._draws_half),
+        )
+        np.add(self.values, self._draws_half, out=out[..., 0])
+        np.subtract(self.values, self._draws_half, out=out[..., 1])
+        return out
 
     @property
     def sum_error(self) -> _typing.FloatArray | None:
@@ -634,7 +734,8 @@ class Explanation:
             full_values=self.full_values[:, keep],
             base_values=cut(self.base_values),
             smoothing_gap=cut(self.smoothing_gap),
-            draws=None,
+            _draws=None,
+            _draws_half=None,
             item_values=None
             if self.item_values is None
             else {name: one[:, keep] for name, one in self.item_values.items()},
@@ -741,7 +842,8 @@ class Explanation:
             levels=tuple(kept_levels),
             sources=tuple(kept_sources),
             columns=self if self.columns is None else self.columns,
-            draws=None,
+            _draws=None,
+            _draws_half=None,
             element_grids=grids,
         )
 
@@ -832,7 +934,11 @@ class Explanation:
         """
         chosen = _metric_positions(self.metrics, metric)
         _check_importance(signed, uncertainty, n_resamples, seed, interval)
-        n_draws = None if self.draws is None else self.draws.shape[-1]
+        n_draws = (
+            2
+            if self._draws_half is not None
+            else (None if self._draws is None else int(self._draws.shape[-1]))
+        )
         if uncertainty == "method" and (n_draws or 0) < 2:
             raise ValueError(
                 f"uncertainty='method' needs two draws or more of the "
@@ -4946,25 +5052,19 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                 item_values[name] + held if name in item_values else held
             )
 
-    def halves(
-        values: _typing.FloatArray, index: _typing.IntArray, n: int
-    ) -> _typing.FloatArray | None:
-        """The two half-step sums of some features, as draws.
+    def half_gap(index: _typing.IntArray, n: int) -> _typing.FloatArray | None:
+        """Half the gap between the two half-step sums of some features.
 
         Args:
-            values: The features' attributions, shape
-                (n_metrics, n_rows, n).
             index: The feature of each column, shape (n_columns,).
             n: The number of features.
 
         Returns:
-            The sums of the odd and of the even steps, shape
-            (n_metrics, n_rows, n, 2); ``None`` for no gap.
+            Half-gap array, shape (n_metrics, n_rows, n); ``None`` if no gap.
         """
         if not halved:
             return None
-        half = _granularity.summed(gap, index, n)
-        return np.stack([values + half, values - half], axis=-1)
+        return _granularity.summed(gap, index, n)
 
     # A feature's attribution is the sum of its columns', by completeness;
     # so is a source column's, at the column level.
@@ -4982,8 +5082,8 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         None if exact is None else full - exact,
         levels,
         sources=sources,
-        draws=halves(by_feature, feature_of, len(names)),
         element_grids=_grids(described.values()),
+        _draws_half=half_gap(feature_of, len(names)),
     )
     if column_features is None or column_features[0] == names:
         return explanation
@@ -4995,8 +5095,8 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         values=column_values,
         levels=column_levels,
         sources=column_sources,
-        draws=halves(column_values, column_of, len(column_names)),
         element_grids=None,
+        _draws_half=half_gap(column_of, len(column_names)),
     )
     return dataclasses.replace(explanation, columns=column_level)
 
