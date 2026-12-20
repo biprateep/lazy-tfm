@@ -14,6 +14,14 @@ change the API.
   `(values, times, mask)` layout, preserving native datetime precision and
   integer offsets before shifting to relative times
   ([#516](https://github.com/biprateep/lazy-tfm/issues/516), P11-01).
+- Added an automatic `Tabularizer` path to `LazyModel` and `LazyClassifier`
+  reusing `infer_schema` for tables with undeclared item columns (unambiguous
+  `(H, W, C)` images, PIL images, and prose text), exposing `pipeline_`,
+  `tabularizer_`, `schema_`, flat `provenance_["steps"]` (unlike
+  `pipeline_.provenance_`), and truthful raw-column `is_categorical_` and
+  `categories_`, and matching explicit `LazyPipeline` attributions and stages
+  in `lazy.interp`. A table of scalar columns goes straight to the backend
+  ([#736](https://github.com/biprateep/lazy-tfm/issues/736)).
 - Added `lazy.testing.encoder_checks` to validate registered and custom
   encoders across contract rules, input and parameter non-mutation, row
   alignment, cloning and pickling, embedding cache replay, and forward or
@@ -93,6 +101,24 @@ change the API.
   irregular long-format series and raise `ValueError` in `fit`, `transform`,
   and `_stacked` until resampled
   ([#516](https://github.com/biprateep/lazy-tfm/issues/516), P11-01).
+- For tables with undeclared prose text or undeclared string/object columns
+  inferred as categorical, `LazyModel` and `LazyClassifier` now auto-route
+  prose to the default text encoder (`text_pretrained`) with a `LazyWarning`
+  (naming column, network, one-time download for pretrained encoders, and
+  opt-out) when the `encoders` extra is installed, instead of raising on string
+  columns. Without the extra, prose stays categorical with a `LazyWarning`
+  naming `lazy-tfm[encoders]` (or raises `ImportError` when
+  `categorical_features=None`), and inferred image or array columns raise
+  `ImportError` with the install hint. Under
+  `categorical_features="from_dtype"`, undeclared string or object columns
+  inferred as categorical are cast to pandas `category` dtype with a
+  `LazyWarning` carrying any schema notices for those columns. `Tabularizer`
+  also emits columns declared `"categorical"`, and undeclared string or object
+  columns inferred as categorical under `remainder="infer"`, as pandas
+  `category` dtype when they pass through unchanged (values `fit` never saw
+  become missing in `transform` output). Opt out with `.astype("category")`,
+  `categorical_features=None` or an explicit list/mask, or an explicit
+  `Tabularizer` ([#736](https://github.com/biprateep/lazy-tfm/issues/736)).
 - `lazy.time.Pretrained` with `model="chronos-2"` or `model="timesfm-3.0"` now
   attends jointly across all observed channels of each multi-channel item
   instead of encoding each channel independently, while still emitting one
