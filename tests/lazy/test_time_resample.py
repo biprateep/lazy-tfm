@@ -287,13 +287,12 @@ def test_resample_fit_rejects_mismatched_regular_channel_counts():
     with pytest.raises(ValueError, match="expected channels.*got positional"):
         lazy_time.Resample(step=1.0).fit([one_ch, two_ch])
 
-    named = _frame([(0.0, "g", 1.0), (1.0, "r", 2.0)])
-    fitted = lazy_time.Resample(step=1.0).fit([named])
+    fitted = lazy_time.Resample(step=1.0).fit([one_ch])
     with pytest.raises(
         ValueError,
-        match=r"expected channels \('g', 'r'\), got positional \(0, 1\)",
+        match=r"expected channels \(0,\), got positional \(0, 1\)",
     ):
-        fitted.transform([np.ones((3, 2))])
+        fitted.transform([two_ch])
 
 
 def test_resample_transform_rejects_unknown_channel():
@@ -374,7 +373,13 @@ def test_a_failed_refit_leaves_the_resampler_unfitted():
     fitted = lazy_time.Resample(method="linear", step=1.0).fit([item])
     with pytest.raises(ValueError, match="max_length"):
         fitted.set_params(max_length=1).fit([item])
-    for attr in ("step_", "channels_", "n_channels_", "time_unit_"):
+    for attr in (
+        "step_",
+        "channels_",
+        "n_channels_",
+        "time_unit_",
+        "_from_regular",
+    ):
         assert not hasattr(fitted, attr)
     with pytest.raises(sklearn_exceptions.NotFittedError):
         fitted.transform([item])
@@ -382,7 +387,13 @@ def test_a_failed_refit_leaves_the_resampler_unfitted():
     fitted = lazy_time.Resample(method="linear", step=1.0).fit([item])
     with pytest.raises(ValueError, match="method must be one of"):
         fitted.set_params(method="cubic").fit([item])
-    for attr in ("step_", "channels_", "n_channels_", "time_unit_"):
+    for attr in (
+        "step_",
+        "channels_",
+        "n_channels_",
+        "time_unit_",
+        "_from_regular",
+    ):
         assert not hasattr(fitted, attr)
 
 
@@ -886,3 +897,77 @@ def test_regular_resample_statistics_forward_matches_finite_diff():
         eps=1e-6,
     )
     np.testing.assert_allclose(np.asarray(jac_ad), jac_fd, atol=1e-7, rtol=1e-7)
+
+
+def test_regular_fitted_resample_refuses_irregular_in_transform_and_forward():
+    torch = pytest.importorskip("torch")
+    reg = np.array([1.0, 2.0, 3.0])
+    irr = _frame([(0.0, 0, 1.0), (1.0, 0, 2.0)])
+    unfitted = lazy_time.Resample(step=1.0)
+    assert unfitted.gradient_kind == "differentiable"
+    assert unfitted.barrier_reason == ""
+
+    fitted = unfitted.fit([reg])
+    assert fitted.gradient_kind == "differentiable"
+    assert fitted.barrier_reason == ""
+    [ok, missing, empty] = fitted.transform(
+        [reg, None, pd.DataFrame(columns=["time", "channel", "value"])]
+    )
+    np.testing.assert_array_equal(ok, [[1.0], [2.0], [3.0]])
+    assert missing is None
+    assert empty is None
+
+    with pytest.raises(ValueError, match="fitted on regular time series"):
+        fitted.transform([irr])
+    # All-NaN irregular frame is a missing series under the unified rule.
+    assert fitted.transform(
+        [pd.DataFrame({"time": [0.0], "channel": ["g"], "value": [np.nan]})]
+    ) == [None]
+    with pytest.raises(ValueError, match="fitted on regular time series"):
+        fitted.forward(
+            torch.tensor([[[1.0, 2.0]]], dtype=torch.float64),
+            torch.tensor([[[0.0, 1.0]]], dtype=torch.float64),
+            torch.ones((1, 1, 2), dtype=torch.bool),
+        )
+
+
+def test_irregular_fitted_resample_refuses_regular_in_transform_and_forward():
+    torch = pytest.importorskip("torch")
+    irr = _frame([(0.0, 0, 1.0), (1.0, 0, 2.0)])
+    reg = np.array([1.0, 2.0, 3.0])
+    wide = pd.DataFrame({0: [1.0, 2.0, 3.0]})
+
+    fitted = lazy_time.Resample(step=1.0).fit([irr])
+    assert fitted.gradient_kind == "barrier"
+    for term in ("(values, times, mask)", "loco", "permutation", "shapley"):
+        assert term in fitted.barrier_reason
+    [ok, missing, nan_arr] = fitted.transform(
+        [irr, None, np.array([np.nan, np.nan])]
+    )
+    np.testing.assert_array_equal(ok, [[1.0], [2.0]])
+    assert missing is None
+    assert nan_arr is None
+
+    with pytest.raises(ValueError, match="fitted on irregular long DataFrames"):
+        fitted.transform([reg])
+    with pytest.raises(ValueError, match="fitted on irregular long DataFrames"):
+        fitted.transform([wide])
+    with pytest.raises(ValueError, match="fitted on irregular long DataFrames"):
+        fitted.forward(torch.tensor([[1.0, 2.0]], dtype=torch.float64))
+
+
+def test_all_missing_explicit_step_fit_accepts_regular_and_irregular():
+    torch = pytest.importorskip("torch")
+    fitted = lazy_time.Resample(step=1.0).fit([None, np.array([np.nan])])
+    assert fitted.gradient_kind == "differentiable"
+    assert fitted.barrier_reason == ""
+    [reg_out] = fitted.transform([np.array([1.0, 2.0])])
+    [irr_out] = fitted.transform([_frame([(0.0, 0, 1.0), (1.0, 0, 2.0)])])
+    np.testing.assert_array_equal(reg_out, irr_out)
+    fwd_reg = fitted.forward(torch.tensor([[1.0, 2.0]], dtype=torch.float64))
+    fwd_irr = fitted.forward(
+        torch.tensor([[[1.0, 2.0]]], dtype=torch.float64),
+        torch.tensor([[[0.0, 1.0]]], dtype=torch.float64),
+        torch.ones((1, 1, 2), dtype=torch.bool),
+    )
+    np.testing.assert_array_equal(fwd_reg.numpy(), fwd_irr.numpy())

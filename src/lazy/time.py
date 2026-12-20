@@ -102,6 +102,26 @@ class _SeriesEncoder(_base.BaseEncoder):
     # Set by each subclass's __init__; declared for the type checker only.
     n_channels: int | None
 
+    _IRREGULAR_EXTRACT_HINT: ClassVar[str] = (
+        "wrap as [df] and resample first with [lazy.time.Resample(), ...]"
+    )
+    _IRREGULAR_ITEM_ERROR: ClassVar[str] = (
+        "{owner} does not read irregular long DataFrames directly; resample"
+        " first with [lazy.time.Resample(), ...]. If this is a regular wide"
+        " time series using two of ('time', 'channel', 'value'), rename its"
+        " columns or pass frame.to_numpy()"
+    )
+
+    def _reject_irregular(self, X: Any) -> Any:  # noqa: GS030 - sklearn's X.
+        """Extracts series and refuses irregular long DataFrames."""
+        owner = type(self).__name__
+        items = _extract_series_items(
+            X, owner=owner, hint=self._IRREGULAR_EXTRACT_HINT
+        )
+        if _contains_irregular_item(items):
+            raise ValueError(self._IRREGULAR_ITEM_ERROR.format(owner=owner))
+        return items
+
     def fit(self, X: Any, y: Any = None) -> _SeriesEncoder:  # noqa: GS030 - scikit-learn's X, y.
         """Checks the parameters; sets ``n_channels_`` if not given.
 
@@ -119,15 +139,19 @@ class _SeriesEncoder(_base.BaseEncoder):
 
         Raises:
             TypeError: If ``X`` is not a column of items.
-            ValueError: If a parameter is not valid or ``X`` has more than
-                one column.
+            ValueError: If a parameter is not valid, ``X`` has more than
+                one column, or ``X`` contains irregular long DataFrames.
         """
-        items = _base._as_items(X)  # noqa: SLF001 - the encoders' reading.
+        items = self._reject_irregular(X)
         channels = self.n_channels
         if channels is not None:
             channels = _base.positive_integer("n_channels", channels)
         first = next(
-            (item for item in items if not _is_missing_series(item)),
+            (
+                item
+                for item in items
+                if not _time_irregular.is_missing_series(item)
+            ),
             None,
         )
         if channels is None:
@@ -186,11 +210,17 @@ class _SeriesEncoder(_base.BaseEncoder):
         self, encoder: _base.BaseEncoder, items: Any
     ) -> _base.BaseEncoder:
         """The encoder of a column's block, with the column's channels."""
+        self._reject_irregular(items)
         channels = getattr(encoder, "n_channels", None)
         if isinstance(channels, int) and not isinstance(channels, bool):
             return self.set_params(n_channels=int(channels))
         first = next(
-            (item for item in items if not _is_missing_series(item)), None
+            (
+                item
+                for item in items
+                if not _time_irregular.is_missing_series(item)
+            ),
+            None,
         )
         if first is not None:
             return self.set_params(n_channels=_inferred_channels(first))
@@ -227,9 +257,13 @@ class _SeriesEncoder(_base.BaseEncoder):
             The embeddings, shape (n, n_features_out).
         """
         validation.check_is_fitted(self, "_n_features_out")
+        items = self._reject_irregular(X)
+        return self._transform_regular(items)
+
+    def _transform_regular(self, items: Any) -> _typing.FloatArray:
+        """Transforms already-validated regular series items."""
         expected = self._count()
         if expected is None or expected == 1:
-            items = _base._as_items(X)  # noqa: SLF001 - the encoders' reading.
             if (
                 type(items) is np.ndarray
                 and items.dtype.kind in "biuf"
@@ -238,19 +272,22 @@ class _SeriesEncoder(_base.BaseEncoder):
                 return super().transform(items)
             cleaned = [
                 None
-                if (isinstance(item, pd.DataFrame) and _is_missing_series(item))
+                if (
+                    isinstance(item, pd.DataFrame)
+                    and _time_irregular.is_missing_series(item)
+                )
                 else item
                 for item in items
             ]
             return super().transform(cleaned)
 
-        raw = list(_base._as_items(X))  # noqa: SLF001 - the encoders' reading.
+        raw = list(items)
         full_or_missing: list[Any] = []
         partial: list[
             tuple[int, _typing.FloatArray, npt.NDArray[np.bool_]]
         ] = []
         for index, item in enumerate(raw):
-            if _is_missing_series(item):
+            if _time_irregular.is_missing_series(item):
                 full_or_missing.append(None)
                 continue
             arr = _as_2d_channels(item, expected)
@@ -267,7 +304,7 @@ class _SeriesEncoder(_base.BaseEncoder):
 
         # Pre-masking non-missing items passed through to _warn_of_cuts.
         self._cut_items: list[Any] | None = [
-            item for item in raw if not _is_missing_series(item)
+            item for item in raw if not _time_irregular.is_missing_series(item)
         ]
         try:
             embeddings = super().transform(full_or_missing)
@@ -365,6 +402,15 @@ class _SeriesEncoder(_base.BaseEncoder):
 _RESAMPLE_METHODS: tuple[str, ...] = ("bin", "linear")
 _DEFAULT_MAX_RESAMPLE_LENGTH = 16_384
 _GRID_TOL = 1e-12
+_CHRONOS_T5_BARRIER = (
+    "Chronos-T5 reads each value as one of a set of tokens, which have"
+    " no gradient"
+)
+_IRREGULAR_BARRIER_TAIL = (
+    "fitted on irregular long DataFrames has variable timestamps; call"
+    " forward(values, times, mask) directly or use perturbation explanations"
+    " (loco, permutation, shapley)"
+)
 
 
 def _parse_resample_step(
@@ -586,9 +632,19 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     are linear in the observed values, so gradients flow through
     :meth:`forward` to the values only while timestamps act as fixed
     coordinates. For ``method="bin"``, bins are centered on grid points
-    (``|t - k * step_| < step_ / 2``) with midpoint ties following
-    floating-point division ``floor(t / step_ + 0.5)``, so bin 0 spans
-    ``[0, step_ / 2)``.
+    (``-step_ / 2 <= t - k * step_ < step_ / 2``) with midpoint ties
+    following floating-point division ``floor(t / step_ + 0.5)``, so bin 0
+    spans ``[0, step_ / 2)``. The default ``method="bin"`` is provisional and
+    may change after the irregular-series benchmark; pass
+    ``[lazy.time.Resample(method=...), "time"]`` to pin a method.
+
+    After fitting on regular or irregular items, :meth:`transform` and
+    :meth:`forward` reject the opposite layout (missing items are skipped
+    in ``transform``; an all-missing fit with an explicit ``step`` accepts
+    either layout). :attr:`gradient_kind` is ``"differentiable"`` when
+    unfitted or fitted on regular (or all-missing) inputs, and ``"barrier"``
+    when fitted on irregular long DataFrames; :meth:`forward` still runs
+    directly on ``(values, times, mask)``.
 
     When every context item in :meth:`fit` is missing or empty, ``fit``
     raises ``ValueError`` if ``step=None``. With an explicit ``step``, it
@@ -626,7 +682,19 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         time_unit_: ``"numeric"`` or ``"seconds"``.
     """
 
-    gradient_kind: ClassVar[str] = "differentiable"
+    @property
+    def gradient_kind(self) -> str:
+        """``"barrier"`` for irregular fits, else ``"differentiable"``."""
+        if getattr(self, "_from_regular", None) is False:
+            return "barrier"
+        return "differentiable"
+
+    @property
+    def barrier_reason(self) -> str:
+        """Reason for irregular fits, else ``""``."""
+        if getattr(self, "_from_regular", None) is False:
+            return f"Resample {_IRREGULAR_BARRIER_TAIL}"
+        return ""
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
@@ -648,12 +716,7 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
     def _extract_items(self, X: Any) -> list[Any]:  # noqa: GS030 - sklearn X.
         """Reads a column of series and rejects a single irregular frame."""
-        if _time_irregular.looks_like_irregular_frame(X):
-            raise ValueError(
-                "Resample expects a column (sequence or Series) of time "
-                "series, not a single irregular DataFrame; wrap it as [df]"
-            )
-        return list(_base._as_items(X))  # noqa: SLF001 - shared item reader.
+        return list(_extract_series_items(X, owner="Resample"))
 
     def _validate_params(
         self, *, parse_step: bool = True
@@ -718,7 +781,13 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         del y
         # A failed fit leaves the resampler unfitted.
-        for name in ("step_", "channels_", "n_channels_", "time_unit_"):
+        for name in (
+            "step_",
+            "channels_",
+            "n_channels_",
+            "time_unit_",
+            "_from_regular",
+        ):
             self.__dict__.pop(name, None)
         max_length, parsed_step = self._validate_params()
         items = self._extract_items(X)
@@ -772,6 +841,9 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self.channels_ = channels
         self.n_channels_ = len(channels)
         self.time_unit_ = time_unit
+        self._from_regular: bool | None = (
+            bool(regular_flags[0]) if valid else None
+        )
         return self
 
     def transform(
@@ -790,15 +862,37 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         Raises:
             sklearn.exceptions.NotFittedError: If called before :meth:`fit`.
-            ValueError: If an item is invalid or exceeds ``max_length``.
+            ValueError: If an item is invalid, exceeds ``max_length``, or
+                does not match the fitted regular or irregular layout.
         """
         validation.check_is_fitted(
             self, ("step_", "channels_", "n_channels_", "time_unit_")
         )
         max_length, _ = self._validate_params(parse_step=False)
         items = self._extract_items(X)
+        from_regular = getattr(self, "_from_regular", None)
         out: list[_typing.FloatArray | None] = []
         for item in items:
+            if from_regular is not None:
+                is_irregular = _time_irregular.looks_like_irregular_frame(item)
+                if (
+                    from_regular == is_irregular
+                    and not _time_irregular.is_missing_series(item)
+                ):
+                    fitted_kind = (
+                        "regular time series"
+                        if from_regular
+                        else "irregular long DataFrames"
+                    )
+                    got_kind = (
+                        "an irregular long DataFrame"
+                        if is_irregular
+                        else "a regular time series"
+                    )
+                    raise ValueError(
+                        f"Resample was fitted on {fitted_kind} and cannot"
+                        f" transform {got_kind}"
+                    )
             series = _time_irregular.parse_optional_item(
                 item, channels=self.channels_
             )
@@ -900,6 +994,18 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         if n_channels != self.n_channels_:
             raise ValueError(
                 f"expected {self.n_channels_} channel(s); got {n_channels}"
+            )
+        from_regular = getattr(self, "_from_regular", None)
+        is_regular = times is None
+        if from_regular is not None and from_regular != is_regular:
+            if from_regular:
+                raise ValueError(
+                    "Resample was fitted on regular time series and does not"
+                    " accept times or mask in forward"
+                )
+            raise ValueError(
+                "Resample was fitted on irregular long DataFrames and"
+                " requires times and mask in forward"
             )
         return vals_t, mask_t, times_np, mask_np
 
@@ -2671,12 +2777,22 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
     TiRex mask it, and TimesFM reads it filled in by linear interpolation, as
     TimesFM's own forecasts fill it.
 
+    Irregular long-format DataFrames with columns ``('time', 'channel',
+    'value')`` are auto-resampled in :meth:`fit` and :meth:`transform` with
+    a default :class:`Resample` instance stored in ``resampler_``; regular
+    and irregular representations cannot be mixed between ``fit`` and
+    ``transform``, and a bare single irregular DataFrame is rejected.
+
     The encoder's ``forward`` gives the embeddings of series on torch's
     autograd graph, without the cache, so that an attribution reaches each
     value. Series of other lengths are stacked padded on the left with
-    ``NaN``, which, as a missing value, has no gradient. It does so for
-    every network but Chronos-T5, which reads each value as one of a set of
-    tokens and is a barrier to gradients. For multi-channel series,
+    ``NaN``, which, as a missing value, has no gradient. For irregular
+    fits, pass ``forward(values, times, mask)`` with shape
+    ``(n, n_channels_, length)``; :attr:`gradient_kind` reports
+    ``"barrier"`` for irregular fits so pipeline explanations fall back to
+    perturbation methods or direct ``forward(values, times, mask)`` calls.
+    Chronos-T5 reads each value as one of a set of tokens and is always a
+    barrier to gradients. For multi-channel series,
     ``"chronos-2"`` and ``"timesfm-3.0"`` read all observed channels of an
     item jointly so they attend across channels and propagate cross-channel
     gradients in ``forward``, while still emitting one embedding per channel
@@ -2701,15 +2817,13 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
             :class:`~lazy.encoders.BaseEncoder`.
         n_channels_: The number of channels read: ``n_channels``, or the
             first series'.
+        resampler_: Fitted :class:`Resample` when fitted on irregular long
+            DataFrames, else ``None``.
     """
 
     modality = "time"
     package = "chronos"
     pads_items = "left"
-    barrier_reason = (
-        "Chronos-T5 reads each value as one of a set of tokens, which have"
-        " no gradient"
-    )
     _KEYED_UNLESS: ClassVar[dict[str, Any]] = {
         "n_channels": None,
         "pooling": "mean",
@@ -2807,10 +2921,100 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
         return self._recipe().load(path, device)
 
     @property
-    def gradient_kind(self) -> str:  # type: ignore[override]  # By model.
-        """``"barrier"`` for Chronos-T5, else ``"differentiable"``."""
-        quantized = self._recipe().quantized
-        return "barrier" if quantized else "differentiable"
+    def gradient_kind(self) -> str:  # type: ignore[override]  # By model/fit.
+        """``"barrier"`` for Chronos-T5/irregular, else ``"differentiable"``."""
+        if self._recipe().quantized:
+            return "barrier"
+        if getattr(self, "resampler_", None) is not None:
+            return "barrier"
+        return "differentiable"
+
+    @property
+    def barrier_reason(self) -> str:  # type: ignore[override]  # By model/fit.
+        """Reason for Chronos-T5 or irregular fits, else ``""``."""
+        if self._recipe().quantized:
+            return _CHRONOS_T5_BARRIER
+        if getattr(self, "resampler_", None) is not None:
+            return f"Pretrained {_IRREGULAR_BARRIER_TAIL}"
+        return ""
+
+    _IRREGULAR_EXTRACT_HINT: ClassVar[str] = ""
+    _IRREGULAR_ITEM_ERROR: ClassVar[str] = (
+        "Pretrained was fitted on regular time series and cannot transform"
+        " irregular long DataFrames; fit on irregular DataFrames or resample"
+        " first with lazy.time.Resample. If this is a regular wide time series"
+        " using two of ('time', 'channel', 'value'), rename its columns or"
+        " pass frame.to_numpy()"
+    )
+
+    def fit(self, X: Any, y: Any = None) -> Pretrained:  # noqa: GS030 - scikit-learn's X, y.
+        """Validates parameters and inputs; auto-resamples irregular frames.
+
+        Args:
+            X: One column of regular series (1-D/2-D arrays or wide
+                DataFrames) or irregular long DataFrames with columns
+                ``('time', 'channel', 'value')``.
+            y: Ignored; scikit-learn passes it.
+
+        Returns:
+            The encoder itself.
+
+        Raises:
+            UnknownNameError: If ``model`` is not one of ``recipes``.
+            ImportError: If the extra of ``model`` is not installed.
+            ValueError: If parameters, device, inputs, or ``n_channels`` are
+                invalid, or if ``X`` is a single irregular DataFrame.
+            RuntimeError: If ``device`` names an unavailable accelerator.
+        """
+        for attr in ("n_channels_", "resampler_", "_n_features_out"):
+            self.__dict__.pop(attr, None)
+        items = _extract_series_items(X, owner="Pretrained")
+        resampler: Resample | None = None
+        fit_items: Any = items
+        if _contains_irregular_item(items):
+            channels = self.n_channels
+            if channels is not None:
+                channels = _base.positive_integer("n_channels", channels)
+            resampler = Resample().fit(items)
+            if channels is not None and channels != resampler.n_channels_:
+                raise ValueError(
+                    f"n_channels={channels} does not match the"
+                    f" {resampler.n_channels_} channel(s) inferred from"
+                    f" irregular DataFrames ({resampler.channels_})"
+                )
+            # Shape (c, c) sets n_channels_ without triggering short-series
+            # warnings or resampling the full context during fit.
+            fit_items = [
+                np.zeros(
+                    (resampler.n_channels_, resampler.n_channels_),
+                    dtype=np.float64,
+                )
+            ]
+        super().fit(fit_items, y)
+        self.resampler_ = resampler
+        return self
+
+    def transform(self, X: Any) -> _typing.FloatArray:  # noqa: GS030 - scikit-learn's X.
+        """Encodes each series, auto-resampling irregular long DataFrames.
+
+        Args:
+            X: One column of time series matching the fitted representation
+                and channel count.
+
+        Returns:
+            The embeddings, shape ``(n, n_features_out)``.
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If called before :meth:`fit`.
+            ValueError: If ``X`` is a single irregular DataFrame or mixes
+                regular and irregular representations against the fit.
+        """
+        validation.check_is_fitted(self, "_n_features_out")
+        resampler = getattr(self, "resampler_", None)
+        if resampler is not None:
+            items = _extract_series_items(X, owner="Pretrained")
+            return self._transform_regular(resampler.transform(items))
+        return super().transform(X)
 
     def _array(self, item: Any) -> _typing.FloatArray | None:
         """One series from first to last finite entry, per channel.
@@ -2949,28 +3153,51 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
         )
         return embeddings.reshape(len(items), -1).cpu().numpy()
 
-    def forward(self, items: Any) -> Any:
-        """The embeddings of stacked series, on torch's autograd graph.
+    def forward(self, items: Any, times: Any = None, mask: Any = None) -> Any:
+        """The embeddings of stacked or irregular series on torch's graph.
 
         It runs the network on its ``device``, without the cache, in
         passes of at most ``batch_size`` channel series (on joint
         multi-channel models, whole items stay together with at least one
-        item per pass).
+        item per pass). When fitted on irregular long DataFrames, pass
+        ``(values, times, mask)`` with shape ``(n, n_channels_, length)``;
+        gradients flow through ``values`` while ``times`` and ``mask`` are
+        detached.
 
         Args:
-            items: Series padded on the left with ``NaN``, shape (n,
-                length) or (n, length, n_channels).
+            items: For regular fits, series padded on the left with ``NaN``,
+                shape (n, length) or (n, length, n_channels). For irregular
+                fits, floating-point values of shape
+                ``(n, n_channels_, length)``.
+            times: Optional floating-point timestamp tensor matching ``items``
+                in shape and device (required with ``mask`` for irregular
+                fits).
+            mask: Optional boolean observation mask matching ``items`` in
+                shape and device (required with ``times`` for irregular fits).
 
         Returns:
             What ``transform`` gives, shape (n, width * n_channels), of the
             type and on the device of ``items``.
 
         Raises:
+            sklearn.exceptions.NotFittedError: If called with ``times`` or
+                ``mask`` before :meth:`fit`.
             lazy._steps.BarrierError: If ``model`` is Chronos-T5, ``items``
                 has another shape, or a channel has no finite value.
+            ValueError: If irregular inputs are invalid or ``times`` / ``mask``
+                are passed to a regular-fitted encoder.
         """
-        if self.gradient_kind == "barrier":
+        if self._recipe().quantized:
             raise _steps.BarrierError(self.barrier_reason)
+        resampler = getattr(self, "resampler_", None)
+        if resampler is not None:
+            items = resampler.forward(items, times, mask)
+        elif times is not None or mask is not None:
+            validation.check_is_fitted(self, "_n_features_out")
+            raise ValueError(
+                "Pretrained was fitted on regular time series and does not"
+                " accept times or mask"
+            )
         stacked = self._stack(items)
         network = self._network()
         if stacked.shape[2] > 1 and self._recipe().joint_channels:
@@ -3262,8 +3489,40 @@ def _tokens(values: _typing.FloatArray, patch: int) -> npt.NDArray[np.bool_]:
     return np.isfinite(padded.reshape(-1, patch)).any(axis=1)
 
 
+def _extract_series_items(
+    X: Any,  # noqa: GS030 - scikit-learn's X.
+    *,
+    owner: str,
+    hint: str = "",
+) -> Any:
+    """Extracts a column of series and rejects a single irregular frame."""
+    if isinstance(X, np.ndarray) and X.dtype != object:
+        return X
+    if _time_irregular.looks_like_irregular_frame(X):
+        suffix = f"; {hint}" if hint else "; wrap it as [df]"
+        raise ValueError(
+            f"{owner} expects a column (sequence or Series) of time "
+            f"series, not a single irregular DataFrame{suffix}"
+        )
+    return _base._as_items(X)  # noqa: SLF001 - shared item reader.
+
+
+def _contains_irregular_item(items: Any) -> bool:
+    """Whether any non-missing entry of ``items`` looks irregular."""
+    if isinstance(items, np.ndarray) and items.dtype != object:
+        return False
+    for item in items:
+        if not _time_irregular.looks_like_irregular_frame(item):
+            continue
+        if not _time_irregular.is_missing_series(item):
+            return True
+    return False
+
+
 def _raw_series(item: Any) -> _typing.FloatArray | None:
     """Converts ``item`` (including DataFrames) to float array, or ``None``."""
+    if _time_irregular.looks_like_irregular_frame(item):
+        return None
     try:
         raw = (
             item.to_numpy(dtype=float, na_value=np.nan)
@@ -3273,21 +3532,6 @@ def _raw_series(item: Any) -> _typing.FloatArray | None:
     except (TypeError, ValueError):
         return None
     return np.asarray(raw, dtype=float)
-
-
-def _is_missing_series(item: Any) -> bool:
-    """Whether ``item`` is missing, including empty or NaN DataFrames."""
-    if _base._is_missing(item):  # noqa: SLF001 - shared missing semantics.
-        return True
-    if isinstance(item, pd.DataFrame):
-        if item.size == 0:
-            return True
-        try:
-            values = item.to_numpy(dtype=float, na_value=np.nan)
-        except (TypeError, ValueError):
-            return False
-        return not bool(np.isfinite(values).any())
-    return False
 
 
 def _series_length(item: Any) -> int:
