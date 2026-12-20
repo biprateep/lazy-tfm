@@ -326,6 +326,7 @@ _FITTED = (
     "_inferred_categoricals",
     "_categorical_dtypes",
     "_schema_warnings",
+    "_groups",
     "_positions",
     "_table_positions",
     "_rest_columns",
@@ -865,11 +866,16 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             else:
                 names = list(range(self.n_features_in_))
                 if hasattr(self, "_positions"):
-                    item_pos = set(self._positions)
+                    item_pos = set(_flat_positions(self._positions))
                     for col, pos in zip(
                         self.encoders_, self._positions, strict=True
                     ):
-                        names[pos] = col
+                        if isinstance(pos, int):
+                            names[pos] = col
+                        elif isinstance(col, tuple):
+                            for member, mpos in zip(col, pos, strict=True):
+                                if mpos is not None:
+                                    names[mpos] = member
                     rest_pos = [
                         pos
                         for pos in range(self.n_features_in_)
@@ -889,7 +895,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             if isinstance(self.remainder_, str) and self.remainder_ == "drop":
                 rest_columns = ()
             elif hasattr(self, "_positions"):
-                item_pos = set(self._positions)
+                item_pos = set(_flat_positions(self._positions))
                 rest_columns = tuple(
                     name
                     for pos, (name, _) in enumerate(input_dtypes)
@@ -902,16 +908,24 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     for name, _ in input_dtypes
                     if _schema.column_key(name) not in item_keys
                 )
+        has_map = getattr(self, "_map", None) is not None
+        output_names = (
+            [str(name) for name in self.get_feature_names_out()]
+            if has_map
+            else []
+        )
+        sources = self.sources_ if has_map else []
         return _schema.build_fitted(
             input_dtypes,
             self.encoders_,
             self.remainder_,
             rest_columns,
             self._rest_names,
-            [str(name) for name in self.get_feature_names_out()],
-            self.sources_,
+            output_names,
+            sources,
             declared_columns=getattr(self, "_declared_columns", None),
             declared_roles=getattr(self, "_declared_roles", None),
+            groups=getattr(self, "_groups", None),
             warnings=getattr(self, "_schema_warnings", ()),
         )
 
@@ -1113,7 +1127,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             self._check_parameters()
             packed, given = self._given(X)
             frame = _frame(packed)
-            positions = [_position(frame, column) for _, column, _ in given]
+            positions = [
+                self._column_positions(frame, column) for _, column, _ in given
+            ]
             items, encoded = self._fit_items(frame, given, positions, y)
             declared_roles = getattr(self, "_declared_roles", None)
             if (
@@ -1130,7 +1146,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 rest = frame.iloc[:, selected]
             else:
                 table_positions = None
-                rest = frame.drop(columns=frame.columns[positions])
+                rest = frame.drop(
+                    columns=frame.columns[_flat_positions(positions)]
+                )
             remainder = self.remainder
             if isinstance(remainder, str) and remainder == "infer":
                 remainder = "passthrough"
@@ -1208,12 +1226,21 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 else _table_encoders(kept, self.categorical_encoder)
             )
             others = self._others(rest)
-            if others.shape[1] and "table" in map(str, self.encoders_):
-                raise ValueError(
-                    "columns names a column of items 'table', which is the"
-                    " name of the source of the other columns; rename it, or"
-                    " set remainder='drop'"
-                )
+            seen_labels: dict[str, Hashable] = {}
+            for col in self.encoders_:
+                label = self._source_label(col)
+                if others.shape[1] and label == "table":
+                    raise ValueError(
+                        "columns names a column of items 'table', which is the"
+                        " name of the source of the other columns; rename it,"
+                        " or set remainder='drop'"
+                    )
+                if label in seen_labels:
+                    raise ValueError(
+                        f"columns {seen_labels[label]!r} and {col!r} both map"
+                        f" to source label {label!r}; rename a column"
+                    )
+                seen_labels[label] = col
             self._rest_names = self._names_of(rest)
             self.__dict__.update(
                 self._fit_reduction(
@@ -1615,7 +1642,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         resolved: dict[Hashable, Any] = {}
         declared_roles: dict[tuple[bool, Hashable], str] = {}
         declared_keys = frozenset(
-            _schema.column_key(col) for col in explicit_map
+            _schema.column_key(entry.name)
+            for entry in preview
+            if entry.declared
         )
         for col, spec in explicit_map.items():
             if isinstance(spec, str) and spec in _schema.SCALAR_ROLES:
@@ -1697,11 +1726,17 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         return X
 
+    def _column_positions(
+        self, frame: pd.DataFrame, column: Hashable
+    ) -> int | tuple[int | None, ...]:
+        """Position(s) of a single or grouped column entry in ``frame``."""
+        return _positions_of(frame, column, allow_missing=False)
+
     def _fit_items(
         self,
         frame: pd.DataFrame,
         given: Sequence[tuple[int, Hashable, Any]],
-        positions: Sequence[int],
+        positions: Sequence[int | tuple[int | None, ...]],
         y: Any,
     ) -> tuple[dict[str, Any], list[_typing.FloatArray]]:
         """Fits some columns' augmentations and encoders, and encodes them.
@@ -1734,17 +1769,30 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 encoder of a modality that has none.
         """
         encoders, augmentations, statistics, names = {}, {}, {}, {}
+        groups: dict[Hashable, tuple[Hashable, ...]] = {}
         encoded = []
+        declared_groups = getattr(self, "groups", None)
         for (index, column, spec), position in zip(
             given, positions, strict=True
         ):
             steps, encoder = _steps_of(column, spec, self.random_state, index)
+            if isinstance(position, tuple):
+                _schema.check_group_encoder(column, encoder)
+            is_group = False
+            if isinstance(column, tuple) and (
+                column in declared_groups
+                if declared_groups is not None
+                else isinstance(position, tuple)
+            ):
+                is_group = True
+                groups[column] = column
             block = (
                 self._statistics_of(column, encoder)
                 if self._reads_items(column)
                 else None
             )
-            items = _read(encoder, steps, frame.iloc[:, position])
+            extracted = _extract_items(frame, position, column, encoder)
+            items = _read(encoder, steps, extracted)
             for step in steps:
                 items = step.fit_transform(items)
             moved: tuple[str, ...] = ()
@@ -1763,7 +1811,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             if block is not None:
                 parts.append(statistics[column].fit_transform(items, y))
             names[column] = _names(
-                column, encoder, statistics.get(column), moved
+                column,
+                encoder,
+                statistics.get(column),
+                moved,
+                grouped=is_group,
             )
             encoded.append(_joined(parts))
         return {
@@ -1771,6 +1823,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             "augmentations_": augmentations,
             "statistics_": statistics,
             "embedding_names_": names,
+            "_groups": groups,
         }, encoded
 
     def _weights_of(
@@ -1838,11 +1891,18 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         if "encoders_" in state:
             state.setdefault("statistics_", {})
             state.setdefault("noise_floor_", {})
+            state.setdefault("_groups", {})
         if "history_" in state:
             state.setdefault("kept_", "network")
             state.setdefault("default_loss_", math.nan)
         state.pop("schema_", None)
         super().__setstate__(state)
+
+    def _source_label(self, column: Hashable) -> str:
+        """Prefix label for ``column``: joined for groups, else ``str``."""
+        return _schema.source_label(
+            column, grouped=column in getattr(self, "_groups", ())
+        )
 
     def _layout(self) -> list[tuple[tuple[str, Hashable], int, slice]]:
         """Where each source of the columns of items is in their encodings.
@@ -1859,7 +1919,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         found = []
         for place, (column, names) in enumerate(self.embedding_names_.items()):
-            prefix = f"{column}__{_STATISTICS}__"
+            prefix = f"{self._source_label(column)}__{_STATISTICS}__"
             own = sum(not str(name).startswith(prefix) for name in names)
             if own:
                 found.append((("items", column), place, slice(0, own)))
@@ -2437,7 +2497,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             names start: its column, or ``<column>__statistics`` for a
             block of statistics; then ``"table"``.
         """
-        return [*map(_label, self._item_keys()), _TABLE_KEY]
+        groups = getattr(self, "_groups", {})
+        return [
+            *(_label(k, grouped=k[1] in groups) for k in self._item_keys()),
+            _TABLE_KEY,
+        ]
 
     def _method_origin(self, method: str, places: Sequence[int]) -> str:
         """What sets a method for some sources, to begin a message.
@@ -2887,7 +2951,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         frame = _frame(X)
         encoded = [
-            self._encoding(column, frame.iloc[:, position])
+            self._encoding(
+                column,
+                _extract_items(frame, position, column, self.encoders_[column]),
+            )
             for column, position in zip(
                 self.encoders_, self._positions, strict=True
             )
@@ -2899,7 +2966,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         table_positions = getattr(self, "_table_positions", None)
         if table_positions is not None:
             return frame.iloc[:, table_positions]
-        return frame.drop(columns=frame.columns[self._positions])
+        return frame.drop(
+            columns=frame.columns[_flat_positions(self._positions)]
+        )
 
     def _remainder_step(self) -> Any:
         """Effective remainder step (``"passthrough"`` for kept scalars)."""
@@ -3476,7 +3545,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         for (column, encoder), position in zip(
             self.encoders_.items(), self._positions, strict=True
         ):
-            given = [frame.iloc[:, position] for frame in frames]
+            given = [
+                _extract_items(frame, position, column, encoder)
+                for frame in frames
+            ]
             label = f"{name}[{column!r}]"
             found = _steps.barrier(label, encoder)
             if column in self.statistics_:
@@ -3485,7 +3557,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 found = found or _steps.barrier(label, step)
             reaches = items and self._reads_items(column)
             if reaches and found is None:
-                leaf = self._item_leaf(column, given, context_rows)
+                leaf = self._item_leaf(
+                    column,
+                    given,
+                    context_rows,
+                    is_group=column in getattr(self, "_groups", ()),
+                )
                 if isinstance(leaf, str):
                     found = _steps.Barrier(label, leaf)
                 else:
@@ -3548,7 +3625,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         return leaves, through, barriers
 
     def _item_leaf(
-        self, column: Hashable, given: list[Any], context_rows: bool
+        self,
+        column: Hashable,
+        given: list[Any],
+        context_rows: bool,
+        *,
+        is_group: bool = False,
     ) -> _steps.Leaf | str:
         """The leaf of a column of items, or why there is none.
 
@@ -3557,6 +3639,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             given: Its items in the rows to explain and in the context.
             context_rows: Whether the context rows are differentiated too;
                 see :meth:`_leaves`.
+            is_group: Whether ``column`` is a grouped tuple of input columns
+                whose member names populate ``Leaf.names`` with
+                ``Leaf.grouped=True``.
 
         Returns:
             The leaf, or the reason the gradient stops at the embedding.
@@ -3586,8 +3671,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 return "its items do not all have one shape"
             baselines = np.broadcast_to(mean, parts[0].shape)
         params = encoder.get_params(deep=False)
+        grouped = bool(is_group and isinstance(column, tuple))
+        leaf_names = (
+            tuple(str(member) for member in column)
+            if grouped and isinstance(column, tuple)
+            else (str(column),)
+        )
         return _steps.Leaf(
-            (str(column),),
+            leaf_names,
             parts[0],
             parts[1],
             per_column=False,
@@ -3602,6 +3693,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     if key not in encoder._UNKEYED  # noqa: SLF001 - the encoders' contract.
                 },
             ),
+            grouped=grouped,
         )
 
     def _forward_leaves(
@@ -3809,7 +3901,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         del input_features  # Unused: the fitted table names the columns.
         validation.check_is_fitted(self, "encoders_")
-        return np.array(self._map.names(self._item_keys()), dtype=object)
+        return np.array(
+            self._map.names(
+                self._item_keys(), groups=getattr(self, "_groups", None)
+            ),
+            dtype=object,
+        )
 
     def _remainder_names(self) -> list[str]:
         """``remainder__<column>`` for each column kept, in order."""
@@ -3838,6 +3935,8 @@ def _names(
     encoder: _base.BaseEncoder,
     statistics: _base.BaseEncoder | None = None,
     moved: Sequence[str] = (),
+    *,
+    grouped: bool = False,
 ) -> list[str]:
     """The columns of a column's encoding, as ``embedding_names_``.
 
@@ -3848,6 +3947,7 @@ def _names(
             ``None`` for none.
         moved: The names in the block of the last columns of ``encoder``,
             which join it.
+        grouped: Whether ``column`` is a grouped multi-channel tuple key.
 
     Returns:
         ``<column>__<name>`` with each name of the encoder, then
@@ -3860,9 +3960,10 @@ def _names(
     block = list(moved)
     if statistics is not None:
         block += _bare(statistics, statistics.get_feature_names_out())
+    prefix = _schema.source_label(column, grouped=grouped)
     return [
-        *(f"{column}__{name}" for name in own[:kept]),
-        *(f"{column}__{_STATISTICS}__{name}" for name in block),
+        *(f"{prefix}__{name}" for name in own[:kept]),
+        *(f"{prefix}__{_STATISTICS}__{name}" for name in block),
     ]
 
 
@@ -3872,17 +3973,19 @@ def _bare(encoder: _base.BaseEncoder, names: Iterable[Any]) -> list[str]:
     return [str(name).removeprefix(prefix) for name in names]
 
 
-def _label(key: tuple[str, Hashable]) -> str:
+def _label(key: tuple[str, Hashable], *, grouped: bool = False) -> str:
     """How the names of a source of the columns of items start.
 
     Args:
         key: The source's key, as :attr:`Tabularizer.methods_` names it.
+        grouped: Whether the source's column is a grouped tuple key.
 
     Returns:
         Its column, or ``<column>__statistics`` for a block of statistics.
     """
     of, column = key
-    return f"{column}__{_STATISTICS}" if of == _STATISTICS else str(column)
+    prefix = _schema.source_label(column, grouped=grouped)
+    return f"{prefix}__{_STATISTICS}" if of == _STATISTICS else prefix
 
 
 def _as_source(key: tuple[Any, Any]) -> tuple[Any, Any]:
@@ -5255,6 +5358,142 @@ def _position(frame: pd.DataFrame, column: Hashable) -> int:
     return position
 
 
+def _positions_of(
+    frame: pd.DataFrame, column: Hashable, *, allow_missing: bool = False
+) -> int | tuple[int | None, ...]:
+    """Column position, or tuple of member positions for a grouped key."""
+    if not isinstance(column, tuple) or not _schema.is_column_group(
+        frame, column
+    ):
+        return _position(frame, column)
+    positions: list[int | None] = []
+    for member in column:
+        try:
+            pos = frame.columns.get_loc(member)
+        except (KeyError, TypeError):
+            if allow_missing:
+                positions.append(None)
+                continue
+            raise ValueError(f"X has no column named {member!r}") from None
+        if not isinstance(pos, int):
+            raise ValueError(f"X has several columns named {member!r}")
+        positions.append(pos)
+    return tuple(positions)
+
+
+def _flat_positions(
+    positions: Sequence[int | tuple[int | None, ...]],
+) -> list[int]:
+    """Flattens single and grouped column positions into unique ints."""
+    flat: list[int] = []
+    for position in positions:
+        if isinstance(position, tuple):
+            flat.extend(pos for pos in position if pos is not None)
+        else:
+            flat.append(position)
+    return flat
+
+
+def _extract_items(
+    frame: pd.DataFrame,
+    position: int | tuple[int | None, ...],
+    column: Hashable,
+    encoder: _base.BaseEncoder,
+) -> pd.Series:
+    """Reads one column or stacks a grouped tuple into multi-channel items."""
+    if isinstance(position, int):
+        return frame.iloc[:, position]
+    if not isinstance(column, tuple):
+        raise ValueError(f"grouped column key must be a tuple; got {column!r}")
+    _schema.check_group_encoder(column, encoder)
+    expected_ndim = encoder.group_member_ndim
+    allows_missing = encoder.group_allows_missing_channel
+    preserves_uint8 = encoder.group_preserves_uint8
+    active = [
+        (member, pos)
+        for member, pos in zip(column, position, strict=True)
+        if pos is not None
+    ]
+    n_rows = len(frame)
+    combined: list[Any] = [None] * n_rows
+    if not active:
+        return pd.Series(combined, index=frame.index, dtype=object)
+    cols = [frame.iloc[:, pos].tolist() for _, pos in active]
+    members = [member for member, _ in active]
+    for row_idx, row_cells in enumerate(zip(*cols, strict=True)):
+        arrays: list[Any] = [None] * len(active)
+        uint8_flags: list[bool] = []
+        shape: tuple[int, ...] | None = None
+        for ch_idx, (member, cell) in enumerate(
+            zip(members, row_cells, strict=True)
+        ):
+            if cell is not None and np.iscomplexobj(cell):
+                raw = np.asarray(cell)
+                raise ValueError(
+                    f"group {column!r} member {member!r} at row "
+                    f"{frame.index[row_idx]!r} must be real-valued; got "
+                    f"dtype {raw.dtype}"
+                )
+            if _base._is_missing(cell):  # noqa: SLF001 - shared missing semantics.
+                continue
+            raw = np.asarray(cell)
+            try:
+                arr = np.asarray(raw, dtype=np.float64)
+            except (TypeError, ValueError) as error:
+                raise ValueError(
+                    f"group {column!r} member {member!r} at row "
+                    f"{frame.index[row_idx]!r} could not be read as numeric "
+                    "array data"
+                ) from error
+            if arr.ndim != expected_ndim:
+                raise ValueError(
+                    f"group {column!r} member {member!r} at row "
+                    f"{frame.index[row_idx]!r} must be {expected_ndim}-D for "
+                    f"{type(encoder).__name__}; got shape {arr.shape}"
+                )
+            if not allows_missing and not bool(np.isfinite(arr).all()):
+                raise ValueError(
+                    f"group {column!r} member {member!r} at row "
+                    f"{frame.index[row_idx]!r} contains non-finite values; "
+                    f"{type(encoder).__name__} requires all channels of an "
+                    "observed row to be present and finite"
+                )
+            if shape is None:
+                shape = arr.shape
+            elif arr.shape != shape:
+                raise ValueError(
+                    f"group {column!r} member {member!r} at row "
+                    f"{frame.index[row_idx]!r} has shape {arr.shape}, "
+                    f"expected {shape}"
+                )
+            is_u8 = preserves_uint8 and raw.dtype == np.uint8
+            uint8_flags.append(is_u8)
+            arrays[ch_idx] = raw if is_u8 else arr
+        if shape is None:
+            continue
+        if not allows_missing:
+            if any(arr is None for arr in arrays):
+                raise ValueError(
+                    f"group {column!r} at row {frame.index[row_idx]!r} has "
+                    f"missing channel(s); {type(encoder).__name__} requires "
+                    "all channels of an observed row to be present and finite"
+                )
+            if preserves_uint8 and any(uint8_flags) and not all(uint8_flags):
+                raise ValueError(
+                    f"group {column!r} at row {frame.index[row_idx]!r} mixes "
+                    "uint8 and non-uint8 channels; convert all channels to "
+                    "one dtype first"
+                )
+            combined[row_idx] = np.stack(arrays, axis=-1)
+        else:
+            stacked = [
+                np.full(shape, np.nan, dtype=np.float64) if arr is None else arr
+                for arr in arrays
+            ]
+            combined[row_idx] = np.stack(stacked, axis=-1)
+    return pd.Series(combined, index=frame.index, dtype=object)
+
+
 def _read(encoder: _base.BaseEncoder, steps: list[Any], items: Any) -> Any:
     """A column's items as its augmentations take them.
 
@@ -5742,7 +5981,12 @@ class _Components(_Standardizing):
             )
         return xp.where(gone, _constant(np.full((), fill), joined), reduced)
 
-    def names(self, keys: Sequence[tuple[str, Hashable]]) -> list[str]:
+    def names(
+        self,
+        keys: Sequence[tuple[str, Hashable]],
+        *,
+        groups: Mapping[Hashable, tuple[Hashable, ...]] | None = None,
+    ) -> list[str]:
         """``<column>__pc0`` onwards per source, ``__z0`` with a network.
 
         ``<column>__statistics__pc0`` for a block of statistics, ``pls``
@@ -5753,11 +5997,14 @@ class _Components(_Standardizing):
         Args:
             keys: The key of each source of the columns of items, in
                 order; the table is ``"table"``.
+            groups: Fitted mapping of grouped multi-channel tuple keys;
+                ``None`` treats tuple keys as literal column names.
 
         Returns:
             The name of each output column.
         """
-        labels = [*map(_label, keys), "table"]
+        grouped = groups or {}
+        labels = [*(_label(k, grouped=k[1] in grouped) for k in keys), "table"]
         counts = dict.fromkeys(range(len(labels)), 0)
         names = []
         for block in self.blocks:
@@ -5891,12 +6138,17 @@ class _Module(_Standardizing):
         del fill  # Unused: no column belongs to one item.
         return _through_module(self.network, _inputs(joined, absent))
 
-    def names(self, keys: Sequence[tuple[str, Hashable]]) -> list[str]:
+    def names(
+        self,
+        keys: Sequence[tuple[str, Hashable]],
+        *,
+        groups: Mapping[Hashable, tuple[Hashable, ...]] | None = None,
+    ) -> list[str]:
         """``embedding__z0`` onwards, then a following table's columns.
 
         Each reduced column reads every source.
         """
-        del keys  # Unused: no column belongs to one source.
+        del keys, groups  # Unused: no column belongs to one source.
         names = [f"embedding__z{i}" for i in range(self.width)]
         return names + self._passed_names()
 
@@ -6031,7 +6283,12 @@ class _Network(_Standardizing):
         gone = xp.concat([absent, never], axis=1)[:, owners]
         return xp.where(gone, _constant(np.full((), fill), joined), reduced)
 
-    def names(self, keys: Sequence[tuple[str, Hashable]]) -> list[str]:
+    def names(
+        self,
+        keys: Sequence[tuple[str, Hashable]],
+        *,
+        groups: Mapping[Hashable, tuple[Hashable, ...]] | None = None,
+    ) -> list[str]:
         """``<column>__z0`` per source, or ``embedding__z0`` if they mix.
 
         ``<column>__statistics__z0`` for a block of statistics, and
@@ -6041,6 +6298,8 @@ class _Network(_Standardizing):
         Args:
             keys: The key of each source of the columns of items, in
                 order.
+            groups: Fitted mapping of grouped multi-channel tuple keys;
+                ``None`` treats tuple keys as literal column names.
 
         Returns:
             The name of each output column.
@@ -6048,7 +6307,11 @@ class _Network(_Standardizing):
         if self.mixes:
             names = [f"embedding__z{i}" for i in range(sum(self.shares))]
         else:
-            labels = [*map(_label, keys), "table"]
+            grouped = groups or {}
+            labels = [
+                *(_label(k, grouped=k[1] in grouped) for k in keys),
+                "table",
+            ]
             counts = collections.Counter[int]()
             names = []
             for source in self._owners().tolist():
@@ -6186,9 +6449,14 @@ class _Passthrough:
         del moments  # Unused: the embeddings pass as they are.
         return _side_by_side(blocks, others)
 
-    def names(self, keys: Sequence[tuple[str, Hashable]]) -> list[str]:
+    def names(
+        self,
+        keys: Sequence[tuple[str, Hashable]],
+        *,
+        groups: Mapping[Hashable, tuple[Hashable, ...]] | None = None,
+    ) -> list[str]:
         """The names of the embeddings', then the table's, columns."""
-        del keys  # Unused: the names are fitted.
+        del keys, groups  # Unused: the names are fitted.
         return list(self.feature_names)
 
     def origins(

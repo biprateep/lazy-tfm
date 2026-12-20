@@ -60,6 +60,7 @@ pretrained encoder, as `LazyModel()` picks TabPFN.
 | `"spectrum_statistics"` | {class}`lazy.spectrum.Statistics` | `13 + 2 * n_bins + 3 * (n_peaks + n_troughs)` (60) |
 | `"time_statistics"` | {class}`lazy.time.Statistics` | `13 * n_channels` (13 for 1-D) |
 | `"time_power_spectrum"` | {class}`lazy.time.PowerSpectrum` | `(n_octaves + 3) * n_channels` (11 for 1-D) |
+| `"time_cross_channel"` | {class}`lazy.time.CrossChannel` | `(n_octaves + 3) * n_channels * (n_channels - 1) / 2 + 2 * n_channels` (2 for 1-D, 27 for 3-channel) |
 | `"image_statistics"` | {class}`lazy.image.Statistics` | `8 * n_channels` (24 for RGB) |
 | `"image_pixels"` | {class}`lazy.image.Pixels` | `size**2 * n_channels` (192 for RGB) |
 | `"text_statistics"` | {class}`lazy.text.Statistics` | 8 |
@@ -69,6 +70,35 @@ The count in parentheses is that of the default parameters. An image whose
 bands are not read as RGB multiplies the network's columns by its number of
 bands ([Images that are not RGB](#images-that-are-not-rgb)). The models read
 at most a few hundred features well ({doc}`limits`), so keep the total small.
+
+## What normalization removes and retains
+
+Each encoder normalizes or compresses items differently before producing
+features. Scale and shape information not listed as retained below is dropped
+unless you add it explicitly (for example as a separate statistics block or
+tabular column):
+
+| Encoder | What normalization or framing removes | Retained scale or summary columns |
+| ------- | ------------------------------------- | --------------------------------- |
+| {class}`lazy.image.Pretrained` | `stretch="item"` removes brightness and colour across images; `stretch="context"` clips bright cores; framing drops raw dimensions and aspect ratio | Per-band `low*`/`high*` (`"item"`), or `mean*`/`std*`/`clipped*` (`"context"`); beside a statistics block, stretch stats move to `stretch_*` |
+| {class}`lazy.image.Pixels` | Cell averaging removes fine spatial detail and raw pixel dimensions | Spatial cell means per channel (overall brightness and colour stay) |
+| {class}`lazy.image.Statistics` | Drops spatial layout, orientation, and raw pixel dimensions | Per-channel `mean`, `std`, `min`, `q25`, `median`, `q75`, `max`, `gradient` |
+| {class}`lazy.time.Pretrained` | Per-window/channel normalization, TiRex layer norm, TimesFM cumulative/first-patch normalization, and trailing context cutoff drop raw amplitude, leading/trailing `NaN`s, prefix outside the context window, raw length, and irregular timestamps | `mean` and `scale` of the window actually read (per channel) |
+| {class}`lazy.time.PowerSpectrum` | Variance shares remove DC offset and amplitude, phase, raw length, and gap positions | `mean` and `scale` per channel |
+| {class}`lazy.time.CrossChannel` | Zero-mean unit-variance cross-correlation and Welch coherence remove per-channel amplitude; pairwise features compress `NaN` gaps across jointly finite pairs | Per-channel `mean` and `scale` (`channel{c}_mean`, `channel{c}_scale` when `n_channels > 1`) |
+| {class}`lazy.time.Statistics` | Drops gap positions and phase | Per-channel `mean`, `std`, `min`, `q25`, `median`, `q75`, `max`, `skewness`, `kurtosis`, `slope`, `autocorrelation`, `roughness`, `length` |
+| {class}`lazy.spectrum.Pretrained` | Linear gap fill, resampling to 512 bins, and standardization remove raw length, mask coverage, and fine spectral resolution | `mean` and `scale` of finite entries ({class}`lazy.Tabularizer` also adds {class}`lazy.spectrum.Statistics` by default via `statistics=True`) |
+| {class}`lazy.spectrum.Statistics` | Normalizes regional `bin{i}_mean`/`bin{i}_std` by global `median` and `max(iqr, std)`, and normalizes continuum-subtracted peak/trough heights and prominences by `max(1.4826 * MAD(residual), 0.05 * max(iqr, std))` | Global `valid_frac`, `valid_span`, `mean`, `std`, `median`, `iqr`, `dynamic_range`, `skewness`, `kurtosis`, `log_rms`, `slope`, `curvature`, `roughness` on the original grid |
+| {class}`lazy.text.Pretrained` | Unit-norm pooled embedding and token truncation drop exact length, character/word counts, and truncated tail | None automatically (opt in via `statistics="all"` or {class}`lazy.Source` with `statistics=True`) |
+| {class}`lazy.text.Statistics` | Drops token order and vocabulary | 8 length and character-class ratios |
+| {class}`lazy.text.Hashing` | L2 unit-norm scaling, lowercasing, and hashing drop token order and create hash collisions | `norm` (pre-normalization n-gram vector length) |
+
+{class}`lazy.Tabularizer` also standardizes every source column over the
+context before applying `"pca"`, `"pls"`, `"random"`, `"qr"`, `"leverage"`,
+`"mlp"`, or a custom PyTorch module reducer. Appended scale columns reduced
+inside a wide embedding's PCA can lose variance to embedding dimensions; use a
+separate statistics block (see [A block of statistics](#a-block-of-statistics))
+or a tabular column to keep them explicit.
 
 ## Pretrained encoders
 
@@ -1359,12 +1389,45 @@ When transforming a named {class}`pandas.DataFrame` whose columns match
 `Tabularizer.transform` reorders the query columns to match the fit order;
 missing, extra, renamed, or duplicate columns still raise `ValueError`.
 
+To combine several table columns into one multi-channel `"time"` or `"image"`
+item (for example separate passband light-curve columns), pass a tuple key in
+`columns=`:
+
+```python
+tab = lazy.Tabularizer({("g", "r", "i"): "time_cross_channel"})
+```
+
+Each tuple must name at least two distinct columns of `X` and use an encoder
+that accepts grouped channels: `"time"` encoders (1-D member arrays stacked to
+`(length, n_channels)`) and `"image"` encoders (2-D member arrays stacked to
+`(height, width, n_channels)`), including {class}`lazy.encoders.Network` for
+those modalities. All present members of a row must share the same shape;
+unequal lengths raise `ValueError` rather than padding silently (pad shorter
+series with `NaN` to a common length before grouping). Member cells must be
+plain 1-D or 2-D arrays; irregular long-format DataFrames (`time`, `channel`,
+`value`) are not accepted as tuple members and raise `ValueError`. Missing
+cells in one member of a partially observed row become `NaN` channels for
+encoders with `group_allows_missing_channel=True` (`"time"`), while `"image"`
+encoders require all channels of an observed row to be present, finite, and
+either all `uint8` or all non-`uint8` numeric. A row where every member is
+missing is treated as a missing item. Output columns are prefixed with
+`<c0>+<c1>+...__` (for example `g+r+i__time_crosschannel_pair0_1_corr0`, or
+`g+r+i__pc0` when reduced), `ColumnSchema.group` records the tuple on each
+member column, and `Schema.groups` lists all unique grouped tuples. Grouping is
+preserved through reduction, `interp.groups_by`, and stage attributions (all
+reporting `<c0>+<c1>+...`). At the input stage, `method="permutation"` shuffles
+grouped members together as one feature `<c0>+<c1>+...`, and default removal
+(`exact=False`) merges every grouped source (reduced or unreduced) into one
+feature `<c0>+<c1>+...`; explicitly splitting a group under `exact=False`
+raises `ValueError`. Passing `exact=True` or using gradient methods reports
+per-member attributions (with `item_values[member]` slices).
+
 After fitting, `tab.schema_` returns a read-only {class}`~lazy.Schema`
 containing one {class}`~lazy.ColumnSchema` per input column in input order
 (indexable by column name or integer position, iterating in input order, and
 supporting `in`, `len`, and hashing), plus a `warnings` tuple holding any
 inference notices recorded at fit time. Each {class}`~lazy.ColumnSchema`
-records five attributes:
+records six attributes:
 
 - `role`: the item encoder's `modality` string for item columns, the declared
   scalar override, or the scalar tabular role resolved from the column's dtype
@@ -1382,6 +1445,8 @@ records five attributes:
 - `output_columns`: a tuple holding every output column name (in
   {meth}`~lazy.encoders.tabularizer.Tabularizer.get_feature_names_out` order)
   that reads this input column.
+- `group`: the tuple of member column names when this column is grouped into
+  one multi-channel item, and `None` otherwise.
 
 Because `output_columns` lists every output derived from an input column,
 1-to-1 columns (pass-through table columns, columns kept by `"corr"`, or

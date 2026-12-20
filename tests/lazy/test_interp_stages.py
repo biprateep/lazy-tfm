@@ -1424,3 +1424,797 @@ def test_categorical_remainder_gradient_error_explains_discrete_barrier(
         at="tabularizer",
     )
     assert "cutout" in after.feature_names
+
+
+def _multichannel_light_curve_data(layout: str):
+    """Builds a 3-channel light curve table where channel 0 drives ``y``."""
+    rng = np.random.default_rng(17)
+    n = N_CONTEXT + N_ROWS
+    curves = rng.normal(size=(n, 16, 3))
+    y = 2.0 * curves[:, :, 0].mean(axis=1) + 0.05 * rng.normal(size=n)
+    mag = rng.normal(size=n)
+    noise = rng.normal(size=n)
+    if layout == "array":
+        X = pd.DataFrame(
+            {
+                "lc": [curves[i] for i in range(n)],
+                "mag": mag,
+                "noise": noise,
+            }
+        )
+    else:
+        X = pd.DataFrame(
+            {
+                "g": [curves[i, :, 0] for i in range(n)],
+                "r": [curves[i, :, 1] for i in range(n)],
+                "i": [curves[i, :, 2] for i in range(n)],
+                "mag": mag,
+                "noise": noise,
+            }
+        )
+    return X[:N_CONTEXT], y[:N_CONTEXT], X[N_CONTEXT:], y[N_CONTEXT:]
+
+
+@pytest.mark.parametrize("layout", ["array", "tuple"])
+@pytest.mark.parametrize("reducer", ["pca", "pls"])
+def test_grouped_light_curve_keeps_group_through_reduction_and_removal(
+    backend, layout, reducer
+):
+    data = _multichannel_light_curve_data(layout)
+    X_ctx, y_ctx, X, _ = data
+    key = "lc" if layout == "array" else ("g", "r", "i")
+    members = ("lc",) if layout == "array" else ("g", "r", "i")
+    prefix = "lc" if layout == "array" else "g+r+i"
+
+    preview = lazy.infer_schema(
+        X_ctx, columns={key: "time_cross_channel"}, remainder="passthrough"
+    )
+    for member in members:
+        assert preview[member].role == "time"
+        assert preview[member].declared is True
+        assert preview[member].encoder == "time_cross_channel"
+
+    tab = lazy.Tabularizer(
+        {key: lazy.Source("time_cross_channel", statistics=True)},
+        n_columns=6,
+        reducer=reducer,
+        table="keep",
+    )
+    model = lazy.make_pipeline(tab, backend()).fit(X_ctx, y_ctx)
+    fitted = model[0]
+    names = tuple(str(name) for name in fitted.get_feature_names_out())
+    lc_outs = tuple(name for name in names if name.startswith(f"{prefix}__"))
+    assert any(name.startswith(f"{prefix}__statistics__") for name in lc_outs)
+    for member in members:
+        assert fitted.schema_.output_columns_for(member) == lc_outs
+    assert ("items", key) in fitted.methods_
+    assert ("statistics", key) in fitted.methods_
+
+    groups = interp.groups_by(model, X)
+    assert groups["time"] == list(members)
+    assert set(groups["tabular"]) == {"mag", "noise"}
+    by_enc = interp.groups_by(model, X, by="encoder")
+    enc_key = next(k for k in by_enc if k.startswith("time:"))
+    assert by_enc[enc_key] == list(members)
+
+    for exact in (False, True):
+        loco = _explain(model, data, method="loco", exact=exact, groups=groups)
+        assert set(loco.feature_names) == {"time", "tabular"}
+        assert np.isfinite(loco.values).all()
+    _builds_up_from_shapleys_ends(model, data, groups=groups)
+
+
+@pytest.mark.parametrize("layout", ["array", "tuple"])
+def test_grouped_multichannel_light_curve_gradients_and_ig_completeness(
+    backend, layout
+):
+    data = _multichannel_light_curve_data(layout)
+    X_ctx, y_ctx, _, _ = data
+    key = "lc" if layout == "array" else ("g", "r", "i")
+    members = ("lc",) if layout == "array" else ("g", "r", "i")
+
+    model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {key: lazy.Source("time_cross_channel", statistics=True)},
+            n_columns=6,
+            reducer="pca",
+            table="keep",
+        ),
+        backend(),
+    ).fit(X_ctx, y_ctx)
+
+    # CrossChannel detaches argmax for xcorr_lag and sign-flips xcorr_peak, so
+    # path completeness does not hold; verify finite non-zero attributions and
+    # per-channel sum identities instead.
+    ig = _explain(model, data, method="integrated_gradients", n_steps=32)
+    assert ig.barriers == ()
+    assert np.isfinite(ig.values).all()
+    assert np.abs(ig.values).sum() > 0
+    if layout == "array":
+        assert ig.item_values["lc"].shape == (1, N_ROWS, 16, 3)
+        lc_idx = ig.feature_names.index("lc")
+        np.testing.assert_allclose(
+            ig.item_values["lc"].sum(axis=(2, 3)), ig.values[..., lc_idx]
+        )
+    else:
+        for member in members:
+            assert ig.item_values[member].shape == (1, N_ROWS, 16)
+            m_idx = ig.feature_names.index(member)
+            np.testing.assert_allclose(
+                ig.item_values[member].sum(axis=2), ig.values[..., m_idx]
+            )
+
+    stat_model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {key: "time_statistics"}, n_columns=6, reducer="pca", table="keep"
+        ),
+        backend(),
+    ).fit(X_ctx, y_ctx)
+    _integrated(stat_model, data)
+
+    custom_groups = {"photometry": [*members, "mag"], "other": ["noise"]}
+    plain_grad = _explain(model, data, method="gradient")
+    grouped_grad = _explain(
+        model, data, method="gradient", groups=custom_groups
+    )
+    photo_indices = [
+        plain_grad.feature_names.index(col) for col in (*members, "mag")
+    ]
+    np.testing.assert_allclose(
+        grouped_grad.values[
+            ..., grouped_grad.feature_names.index("photometry")
+        ],
+        plain_grad.values[..., photo_indices].sum(axis=-1),
+        atol=1e-12,
+    )
+
+
+def test_grouped_light_curve_uses_joined_source_name_across_stages(backend):
+    data = _multichannel_light_curve_data("tuple")
+    X_ctx, y_ctx, _, _ = data
+    model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {
+                ("g", "r", "i"): lazy.Source(
+                    "time_cross_channel", statistics=True
+                )
+            },
+            n_columns=6,
+            reducer="pca",
+            table="keep",
+        ),
+        backend(),
+    ).fit(X_ctx, y_ctx)
+
+    for method in ("loco", "gradient"):
+        input_exp = _explain(
+            model,
+            data,
+            method=method,
+            exact=False if method == "loco" else None,
+        )
+        assert np.isfinite(input_exp.values).all()
+        if method == "loco":
+            assert input_exp.feature_names == ("g+r+i", "mag", "noise")
+            assert input_exp.sources == ("g+r+i", "mag", "noise")
+        else:
+            assert input_exp.feature_names == ("g", "r", "i", "mag", "noise")
+            assert input_exp.sources == ("g", "r", "i", "mag", "noise")
+
+    for stage in (
+        "tabularizer",
+        "tabularizer[('g', 'r', 'i')]",
+        "tabularizer[*]",
+    ):
+        staged_loco = _explain(model, data, method="loco", at=stage)
+        assert np.isfinite(staged_loco.values).all()
+        assert "('g', 'r', 'i')" not in staged_loco.sources
+        assert "g+r+i" in staged_loco.sources
+        staged_grad = _explain(model, data, method="gradient", at=stage)
+        assert np.isfinite(staged_grad.values).all()
+        assert "('g', 'r', 'i')" not in staged_grad.sources
+        assert "g+r+i" in staged_grad.sources
+
+
+def test_grouped_light_curve_refuses_element_expansion(backend):
+    data = _multichannel_light_curve_data("tuple")
+    X_ctx, y_ctx, _, _ = data
+    model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {
+                ("g", "r", "i"): lazy.Source(
+                    "time_cross_channel", statistics=True
+                )
+            },
+            n_columns=6,
+            reducer="pca",
+            table="keep",
+        ),
+        backend(),
+    ).fit(X_ctx, y_ctx)
+    with pytest.raises(ValueError, match="elements"):
+        _explain(model, data, method="gradient", expand={"g": "elements"})
+
+
+@pytest.mark.parametrize("method", ["loco", "shapley"])
+@pytest.mark.parametrize("n_columns", [6, None])
+def test_default_removal_merges_grouped_light_curve_into_one_feature(
+    backend, method, n_columns
+):
+    data = _multichannel_light_curve_data("tuple")
+    X_ctx, y_ctx, X, y = data
+    model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {
+                ("g", "r", "i"): lazy.Source(
+                    "time_cross_channel", statistics=True
+                )
+            },
+            n_columns=n_columns,
+            reducer="pca",
+            table="keep",
+        ),
+        backend(),
+    ).fit(X_ctx, y_ctx)
+    kwargs = {"n_permutations": 4} if method == "shapley" else {}
+    default_exp = interp.explain(
+        model, X, y, X_ctx, y_ctx, method=method, **kwargs
+    )
+    explicit_exp = interp.explain(
+        model,
+        X,
+        y,
+        X_ctx,
+        y_ctx,
+        method=method,
+        groups={"g+r+i": ["g", "r", "i"]},
+        **kwargs,
+    )
+    assert default_exp.feature_names == ("g+r+i", "mag", "noise")
+    assert default_exp.sources == ("g+r+i", "mag", "noise")
+    assert np.isfinite(default_exp.values).all()
+    assert default_exp.columns is None
+    np.testing.assert_allclose(default_exp.values, explicit_exp.values)
+
+    with pytest.raises(ValueError, match="exact=False cannot split"):
+        interp.explain(
+            model,
+            X,
+            y,
+            X_ctx,
+            y_ctx,
+            method=method,
+            groups={"pair": ["g", "r"], "other": ["i", "mag", "noise"]},
+            **kwargs,
+        )
+
+    exact_exp = interp.explain(
+        model, X, y, X_ctx, y_ctx, method=method, exact=True, **kwargs
+    )
+    assert exact_exp.feature_names == ("g", "r", "i", "mag", "noise")
+    assert np.isfinite(exact_exp.values).all()
+
+
+def test_grouped_removal_separates_embedding_and_statistics_origins(backend):
+    rng = np.random.default_rng(18)
+    n = N_CONTEXT + N_ROWS
+    X = pd.DataFrame(
+        {
+            "lc": [rng.normal(size=(16, 3)) for _ in range(n)],
+            "spec": [rng.uniform(0.5, 2.0, size=32) for _ in range(n)],
+            "mag": rng.normal(size=n),
+        }
+    )
+    y = np.array([c[:, 0].mean() for c in X["lc"]]) + 0.05 * rng.normal(size=n)
+    data = (X[:N_CONTEXT], y[:N_CONTEXT], X[N_CONTEXT:], y[N_CONTEXT:])
+    tab = lazy.Tabularizer(
+        {
+            "lc": lazy.Source("time_power_spectrum", statistics=True),
+            "spec": "spectrum_statistics",
+        },
+        n_columns=6,
+        table="keep",
+    )
+    model = lazy.make_pipeline(tab, backend()).fit(*data[:2])
+    fitted = model[0]
+    origins = set(fitted.origins_)
+    assert ("items", "lc") in origins
+    assert ("statistics", "lc") in origins
+
+    whole = _explain(model, data, method="loco", at="tabularizer")
+    assert "lc" in whole.feature_names
+    assert np.isfinite(whole.values).all()
+
+    split_groups = {
+        "lc_embed": [
+            name
+            for name, origin in zip(
+                fitted.get_feature_names_out(), fitted.origins_, strict=True
+            )
+            if origin == ("items", "lc")
+        ],
+        "lc_stats": [
+            name
+            for name, origin in zip(
+                fitted.get_feature_names_out(), fitted.origins_, strict=True
+            )
+            if origin == ("statistics", "lc")
+        ],
+    }
+    split_groups = {k: v for k, v in split_groups.items() if v}
+    assert set(split_groups) == {"lc_embed", "lc_stats"}
+    transformed_ctx = fitted.transform(data[0])
+    transformed_q = fitted.transform(data[2])
+    split_groups["other"] = [
+        col
+        for col in transformed_ctx.columns
+        if col not in split_groups["lc_embed"]
+        and col not in split_groups["lc_stats"]
+    ]
+    split_exp = interp.explain(
+        model[-1],
+        transformed_q,
+        data[3],
+        transformed_ctx,
+        data[1],
+        method="loco",
+        groups=split_groups,
+    )
+    assert set(split_exp.feature_names) == {"lc_embed", "lc_stats", "other"}
+    assert np.isfinite(split_exp.values).all()
+
+
+@pytest.mark.filterwarnings("ignore:.*unobserved channel:lazy.LazyWarning")
+@pytest.mark.filterwarnings("ignore:.*a barrier to gradients:lazy.LazyWarning")
+@pytest.mark.filterwarnings("ignore:Mean of empty slice:RuntimeWarning")
+def test_masked_light_curves_stay_finite_in_removal_and_gradient(backend):
+    rng = np.random.default_rng(19)
+    n = N_CONTEXT + N_ROWS
+    curves = rng.normal(size=(n, 16, 2))
+    curves[:, 4, 0] = np.nan
+    curves[N_CONTEXT, :, 1] = np.nan
+    y = np.nanmean(curves[:, :, 0], axis=1) + 0.05 * rng.normal(size=n)
+    X_arr = pd.DataFrame(
+        {"lc": [curves[i] for i in range(n)], "mag": rng.normal(size=n)}
+    )
+    data_arr = (
+        X_arr[:N_CONTEXT],
+        y[:N_CONTEXT],
+        X_arr[N_CONTEXT:],
+        y[N_CONTEXT:],
+    )
+    model_arr = lazy.make_pipeline(
+        lazy.Tabularizer({"lc": "time_statistics"}, n_columns=4, table="keep"),
+        backend(),
+    ).fit(*data_arr[:2])
+    assert np.isfinite(
+        _explain(model_arr, data_arr, method="loco").values
+    ).all()
+    grad_arr = _explain(model_arr, data_arr, method="gradient")
+    assert np.isfinite(grad_arr.values).all()
+    assert grad_arr.barriers
+
+    # Tuple-grouped reduced time group supports exact=True ungrouped removal
+    # and rejects ungrouped exact=False splitting across features.
+    X_tup = pd.DataFrame(
+        {
+            "g": [curves[i, :, 0] for i in range(n)],
+            "r": [curves[i, :, 1] for i in range(n)],
+            "mag": X_arr["mag"].to_numpy(),
+        }
+    )
+    data_tup = (
+        X_tup[:N_CONTEXT],
+        y[:N_CONTEXT],
+        X_tup[N_CONTEXT:],
+        y[N_CONTEXT:],
+    )
+    model_tup = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {("g", "r"): "time_statistics"}, n_columns=4, table="keep"
+        ),
+        backend(),
+    ).fit(*data_tup[:2])
+    default_tup = _explain(model_tup, data_tup, method="loco", exact=False)
+    assert default_tup.feature_names == ("g+r", "mag")
+    assert np.isfinite(default_tup.values).all()
+    with pytest.raises(ValueError, match="exact=False cannot split grouped"):
+        _explain(
+            model_tup,
+            data_tup,
+            method="loco",
+            exact=False,
+            groups={"first": ["g"]},
+        )
+    loco_tup = _explain(model_tup, data_tup, method="loco", exact=True)
+    assert np.isfinite(loco_tup.values).all()
+    grouped_tup = _explain(
+        model_tup,
+        data_tup,
+        method="loco",
+        exact=False,
+        groups=interp.groups_by(model_tup, data_tup[2]),
+    )
+    assert np.isfinite(grouped_tup.values).all()
+
+
+def test_network_interpolate_keeps_masked_positions_at_zero_gradient(backend):
+    rng = np.random.default_rng(19)
+    n = N_CONTEXT + N_ROWS
+    torch.manual_seed(0)
+    spectra = rng.uniform(0.5, 2.0, size=(n, 16))
+    spectra[:, 5] = np.nan
+    lc2 = rng.normal(size=(n, 16, 2))
+    lc2[:, 7, 0] = np.nan
+    X_net = pd.DataFrame(
+        {
+            "spec": [spectra[i] for i in range(n)],
+            "lc": [lc2[i] for i in range(n)],
+        }
+    )
+    y_net = np.nanmean(spectra, axis=1) + np.nanmean(lc2[:, :, 0], axis=1)
+    data_net = (
+        X_net[:N_CONTEXT],
+        y_net[:N_CONTEXT],
+        X_net[N_CONTEXT:],
+        y_net[N_CONTEXT:],
+    )
+    spec_net = torch.nn.Sequential(torch.nn.Linear(16, 2))
+    lc_net = torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Linear(32, 2))
+    model_net = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {
+                "spec": lazy.encoders.Network(
+                    spec_net,
+                    modality="spectrum",
+                    missing="interpolate",
+                    device="cpu",
+                ),
+                "lc": lazy.encoders.Network(
+                    lc_net,
+                    modality="time",
+                    missing="interpolate",
+                    device="cpu",
+                ),
+            },
+            n_columns=None,
+            statistics=False,
+        ),
+        backend(),
+    ).fit(*data_net[:2])
+    for method in ("gradient", "integrated_gradients"):
+        kwargs = {"method": method}
+        if method == "integrated_gradients":
+            kwargs["n_steps"] = 16
+        exp = _explain(model_net, data_net, **kwargs)
+        spec_vals = exp.item_values["spec"]
+        lc_vals = exp.item_values["lc"]
+        assert np.isfinite(spec_vals).all() and np.isfinite(lc_vals).all()
+        assert (spec_vals[:, :, 5] == 0.0).all()
+        assert (lc_vals[:, :, 7, 0] == 0.0).all()
+        assert np.abs(spec_vals[:, :, 4]).sum() > 0.0
+        assert np.abs(lc_vals[:, :, 6, 0]).sum() > 0.0
+
+
+@pytest.mark.filterwarnings("ignore:.*unobserved channel:lazy.LazyWarning")
+@pytest.mark.filterwarnings("ignore:.*a barrier to gradients:lazy.LazyWarning")
+@pytest.mark.filterwarnings(
+    "ignore:.*smooths the model's ranks:lazy.LazyWarning"
+)
+def test_reordering_query_columns_preserves_predictions_and_attributions(
+    backend,
+):
+    rng = np.random.default_rng(20)
+    n = N_CONTEXT + N_ROWS
+    curves = rng.normal(size=(n, 16, 3))
+    spectra = rng.uniform(0.5, 2.0, size=(n, 32))
+    mag = rng.normal(size=n)
+    y = curves[:, :, 0].mean(axis=1) + 0.05 * rng.normal(size=n)
+    X = pd.DataFrame(
+        {
+            "g": [curves[i, :, 0] for i in range(n)],
+            "r": [curves[i, :, 1] for i in range(n)],
+            "i": [curves[i, :, 2] for i in range(n)],
+            "spec": [spectra[i] for i in range(n)],
+            "mag": mag,
+        }
+    )
+    X_ctx, y_ctx, X_q, y_q = (
+        X[:N_CONTEXT],
+        y[:N_CONTEXT],
+        X[N_CONTEXT:],
+        y[N_CONTEXT:],
+    )
+    tab = lazy.Tabularizer(
+        {("g", "r", "i"): "time_statistics", "spec": "spectrum_statistics"},
+        n_columns=None,
+        statistics=False,
+    )
+    model = lazy.make_pipeline(tab, backend()).fit(X_ctx, y_ctx)
+    perm = ["mag", "spec", "i", "r", "g"]
+    pd.testing.assert_frame_equal(
+        model[0].transform(X_q[perm]), model[0].transform(X_q)
+    )
+    np.testing.assert_allclose(
+        model.predict_distribution(X_q[perm]).mean(),
+        model.predict_distribution(X_q).mean(),
+    )
+    loco_orig = interp.explain(model, X_q, y_q, X_ctx, y_ctx, method="loco")
+    loco_perm = interp.explain(
+        model, X_q[perm], y_q, X_ctx[perm], y_ctx, method="loco"
+    )
+    assert set(loco_orig.feature_names) == set(loco_perm.feature_names)
+    for col in loco_orig.feature_names:
+        np.testing.assert_allclose(
+            loco_perm.values[..., loco_perm.feature_names.index(col)],
+            loco_orig.values[..., loco_orig.feature_names.index(col)],
+        )
+    grad_orig = interp.explain(model, X_q, y_q, X_ctx, y_ctx, method="gradient")
+    grad_perm = interp.explain(
+        model, X_q[perm], y_q, X_ctx[perm], y_ctx, method="gradient"
+    )
+    for band in ("g", "r", "i"):
+        np.testing.assert_allclose(
+            grad_perm.item_values[band], grad_orig.item_values[band]
+        )
+
+
+@pytest.mark.filterwarnings(
+    "ignore:.*smooths the model's ranks:lazy.LazyWarning"
+)
+def test_swapping_multichannel_axes_permutes_item_values(backend):
+    rng = np.random.default_rng(20)
+    n = N_CONTEXT + N_ROWS
+    curves = rng.normal(size=(n, 16, 3))
+    mag = rng.normal(size=n)
+    y = curves[:, :, 0].mean(axis=1) + 0.05 * rng.normal(size=n)
+    y_ctx, y_q = y[:N_CONTEXT], y[N_CONTEXT:]
+    swapped_order = [2, 0, 1]
+    X_swap = pd.DataFrame({"lc": [curves[i] for i in range(n)], "mag": mag})
+    X_swapped = pd.DataFrame(
+        {"lc": [curves[i][:, swapped_order] for i in range(n)], "mag": mag}
+    )
+    swap_model = lazy.make_pipeline(
+        lazy.Tabularizer({"lc": "time_statistics"}, n_columns=None), backend()
+    ).fit(X_swap[:N_CONTEXT], y_ctx)
+    swapped_model = lazy.make_pipeline(
+        lazy.Tabularizer({"lc": "time_statistics"}, n_columns=None), backend()
+    ).fit(X_swapped[:N_CONTEXT], y_ctx)
+    g_base = interp.explain(
+        swap_model,
+        X_swap[N_CONTEXT:],
+        y_q,
+        X_swap[:N_CONTEXT],
+        y_ctx,
+        method="gradient",
+    )
+    g_swap = interp.explain(
+        swapped_model,
+        X_swapped[N_CONTEXT:],
+        y_q,
+        X_swapped[:N_CONTEXT],
+        y_ctx,
+        method="gradient",
+    )
+    np.testing.assert_allclose(
+        g_swap.item_values["lc"],
+        g_base.item_values["lc"][..., swapped_order],
+        atol=1e-6,
+    )
+
+
+def test_spectrum_statistics_masked_bins_keep_original_grid_positions():
+    base_spec = np.ones(64, dtype=np.float64)
+    base_spec[45] = 10.0
+    nan_spec = base_spec.copy()
+    nan_spec[:16] = np.nan
+    inf_spec = base_spec.copy()
+    inf_spec[:16] = np.inf
+    enc = lazy.spectrum.Statistics().fit([base_spec])
+    names = list(enc.get_feature_names_out())
+    peak_col = names.index("spectrum_statistics_peak0_position")
+    feats = enc.transform([base_spec, nan_spec, inf_spec])
+    np.testing.assert_allclose(feats[:, peak_col], 45.0 / 63.0)
+    np.testing.assert_array_equal(feats[1], feats[2])
+
+
+def test_unnamed_array_tuple_group_works_at_embedding_star_stage(backend):
+    rng = np.random.default_rng(27)
+    n = N_CONTEXT + N_ROWS
+    arr = np.empty((n, 3), dtype=object)
+    for i in range(n):
+        arr[i, 0] = rng.normal(size=16)
+        arr[i, 1] = rng.normal(size=16)
+        arr[i, 2] = rng.uniform(0.5, 2.0, size=24)
+    y = np.array([arr[i, 0].mean() for i in range(n)]) + 0.05 * rng.normal(
+        size=n
+    )
+    data = (arr[:N_CONTEXT], y[:N_CONTEXT], arr[N_CONTEXT:], y[N_CONTEXT:])
+    model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {(0, 1): "time_statistics", 2: "spectrum_statistics"},
+            n_columns=6,
+            table="keep",
+        ),
+        backend(),
+    ).fit(*data[:2])
+    grad = _explain(model, data, method="gradient", at="tabularizer[*]")
+    assert np.isfinite(grad.values).all()
+    loco_exact = _explain(
+        model, data, method="loco", exact=True, at="tabularizer[*]"
+    )
+    assert np.isfinite(loco_exact.values).all()
+    groups = {"time": ["x0", "x1"], "spec": ["x2"]}
+    loco_frozen = _explain(
+        model, data, method="loco", exact=False, groups=groups
+    )
+    assert np.isfinite(loco_frozen.values).all()
+
+
+def test_grouped_image_preserves_group_across_removal_gradients_and_crops(
+    backend, monkeypatch
+):
+    rng = np.random.default_rng(28)
+    n = N_CONTEXT + N_ROWS
+    imgs = rng.uniform(size=(n, 4, 6, 2))
+    X = pd.DataFrame(
+        {
+            "u": [imgs[i, :, :, 0] for i in range(n)],
+            "g": [imgs[i, :, :, 1] for i in range(n)],
+            "mag": rng.normal(size=n),
+        }
+    )
+    y = imgs[:, :, :, 0].mean(axis=(1, 2)) + 0.05 * rng.normal(size=n)
+    data = (X[:N_CONTEXT], y[:N_CONTEXT], X[N_CONTEXT:], y[N_CONTEXT:])
+    monkeypatch.setattr(
+        lazy.image.Pixels,
+        "_crop",
+        lambda self, shape: ((1, shape[0] - 1), (1, shape[1] - 1)),
+    )
+    model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {("u", "g"): lazy.image.Pixels(size=2)},
+            n_columns=4,
+            statistics=False,
+            table="keep",
+        ),
+        backend(),
+    ).fit(*data[:2])
+    default_loco = _explain(model, data, method="loco", exact=False)
+    assert default_loco.feature_names == ("u+g", "mag")
+    assert default_loco.sources == ("u+g", "mag")
+    assert np.isfinite(default_loco.values).all()
+    default_shapley = _explain(
+        model, data, method="shapley", exact=False, n_permutations=4
+    )
+    assert default_shapley.feature_names == ("u+g", "mag")
+    assert np.isfinite(default_shapley.values).all()
+    with pytest.raises(ValueError, match="exact=False cannot split grouped"):
+        _explain(model, data, method="loco", exact=False, groups={"u_g": ["u"]})
+    exact_loco = _explain(model, data, method="loco", exact=True)
+    assert exact_loco.feature_names == ("u", "g", "mag")
+    assert np.isfinite(exact_loco.values).all()
+    assert np.isfinite(
+        _explain(
+            model,
+            data,
+            method="loco",
+            exact=False,
+            groups=interp.groups_by(model, data[2]),
+        ).values
+    ).all()
+    grad = _explain(model, data, method="gradient")
+    assert grad.item_values["u"].shape == (1, N_ROWS, 4, 6)
+    assert grad.item_values["g"].shape == (1, N_ROWS, 4, 6)
+    assert grad.crops == {"u": ((1, 3), (1, 5)), "g": ((1, 3), (1, 5))}
+
+
+@pytest.mark.filterwarnings("ignore::lazy.EnsembleSizeWarning")
+def test_ensemble_apart_separates_grouped_and_single_image_leaves(backend):
+    rng = np.random.default_rng(29)
+    n = N_CONTEXT + N_ROWS
+    imgs = rng.uniform(size=(n, 4, 6, 2))
+    X = pd.DataFrame(
+        {
+            "u": [imgs[i, :, :, 0] for i in range(n)],
+            "g": [imgs[i, :, :, 1] for i in range(n)],
+        }
+    )
+    y = imgs[:, :, :, 0].mean(axis=(1, 2)) + 0.05 * rng.normal(size=n)
+    data = (X[:N_CONTEXT], y[:N_CONTEXT], X[N_CONTEXT:], y[N_CONTEXT:])
+    member_grouped = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {("u", "g"): lazy.image.Pixels(size=2)},
+            n_columns=None,
+            statistics=False,
+        ),
+        backend(),
+    ).fit(*data[:2])
+    member_single = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {
+                "u": lazy.image.Pixels(size=2),
+                "g": lazy.image.Pixels(size=2),
+            },
+            n_columns=None,
+            statistics=False,
+        ),
+        backend(),
+    ).fit(*data[:2])
+    ens = lazy.LazyEnsembleModel(
+        [member_grouped, member_single], pooling="linear"
+    ).fit(*data[:2])
+    grad = _explain(ens, data, method="gradient")
+    assert np.isfinite(grad.values).all()
+    u_keys = [key for key in grad.item_values if key.endswith("__u")]
+    assert len(u_keys) == 2
+    assert {grad.item_values[key].shape for key in u_keys} == {
+        (1, N_ROWS, 4, 6),
+        (1, N_ROWS, 4, 6, 1),
+    }
+
+
+def test_literal_multiindex_tuple_column_in_groups_by_and_gradient(backend):
+    rng = np.random.default_rng(30)
+    n = N_CONTEXT + N_ROWS
+    cols = pd.MultiIndex.from_tuples([("obs", "g"), ("meta", "mag")])
+    X = pd.DataFrame(
+        {
+            ("obs", "g"): [rng.normal(size=12) for _ in range(n)],
+            ("meta", "mag"): rng.normal(size=n),
+        },
+        columns=cols,
+    )
+    y = np.array([c.mean() for c in X[("obs", "g")]]) + 0.05 * rng.normal(
+        size=n
+    )
+    data = (X[:N_CONTEXT], y[:N_CONTEXT], X[N_CONTEXT:], y[N_CONTEXT:])
+    pipe = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {("obs", "g"): "time_statistics"},
+            n_columns=None,
+            statistics=False,
+            table="keep",
+        ),
+        backend(),
+    )
+    unfitted_groups = interp.groups_by(pipe, data[2])
+    assert unfitted_groups == {"time": ["x0"], "tabular": ["x1"]}
+    pipe.fit(*data[:2])
+    fitted_groups = interp.groups_by(pipe, data[2])
+    assert fitted_groups == {"time": ["x0"], "tabular": ["x1"]}
+    grad = _explain(pipe, data, method="gradient")
+    assert "('obs', 'g')" in grad.item_values
+    assert np.isfinite(grad.values).all()
+
+
+def test_permutation_shuffles_grouped_light_curve_members_together(backend):
+    rng = np.random.default_rng(31)
+    n = N_CONTEXT + N_ROWS
+    lengths = [12 if i % 2 == 0 else 16 for i in range(n)]
+    curves = [rng.normal(size=(length, 3)) for length in lengths]
+    X = pd.DataFrame(
+        {
+            "g": [c[:, 0] for c in curves],
+            "r": [c[:, 1] for c in curves],
+            "i": [c[:, 2] for c in curves],
+            "mag": rng.normal(size=n),
+            "noise": rng.normal(size=n),
+        }
+    )
+    y = np.array([c[:, 0].mean() for c in curves]) + 0.05 * rng.normal(size=n)
+    data = (X[:N_CONTEXT], y[:N_CONTEXT], X[N_CONTEXT:], y[N_CONTEXT:])
+    model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {("g", "r", "i"): "time_cross_channel"},
+            n_columns=6,
+            statistics=False,
+            table="keep",
+        ),
+        backend(),
+    ).fit(*data[:2])
+    perm = _explain(model, data, method="permutation", n_repeats=3)
+    assert perm.feature_names == ("g+r+i", "mag", "noise")
+    assert perm.sources == ("g+r+i", "mag", "noise")
+    assert perm.columns is None
+    assert np.isfinite(perm.values).all()

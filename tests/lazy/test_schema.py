@@ -1334,3 +1334,353 @@ def test_infer_schema_error_messages_name_columns_and_single_brace():
     )
     assert source_schema["img"].role == "image"
     assert source_schema["img"].encoder == "image_pixels"
+
+
+def _grouped_light_curve_frame(n_rows: int = N_ROWS) -> pd.DataFrame:
+    """Builds a table with three separate 1-D light-curve band columns."""
+    rng = np.random.default_rng(21)
+    return pd.DataFrame(
+        {
+            "g": [rng.normal(size=12) for _ in range(n_rows)],
+            "r": [rng.normal(size=12) for _ in range(n_rows)],
+            "i": [rng.normal(size=12) for _ in range(n_rows)],
+            "mag": rng.normal(size=n_rows),
+        }
+    )
+
+
+def test_schema_resolves_grouped_tuple_columns_and_traces_outputs():
+    frame = _grouped_light_curve_frame()
+    preview = lazy.infer_schema(
+        frame,
+        columns={("g", "r", "i"): "time_cross_channel"},
+        remainder="passthrough",
+    )
+    assert preview.groups == (("g", "r", "i"),)
+    for band in ("g", "r", "i"):
+        assert preview[band].role == "time"
+        assert preview[band].declared is True
+        assert preview[band].dropped is False
+        assert preview[band].encoder == "time_cross_channel"
+        assert preview[band].group == ("g", "r", "i")
+
+    tab = lazy.Tabularizer(
+        {("g", "r", "i"): "time_cross_channel"},
+        n_columns=None,
+        statistics=False,
+        remainder="passthrough",
+    ).fit(frame)
+    names = tuple(str(name) for name in tab.get_feature_names_out())
+    group_outs = tuple(name for name in names if name.startswith("g+r+i__"))
+    assert len(group_outs) == 27
+    assert tab.schema_.groups == (("g", "r", "i"),)
+    for band in ("g", "r", "i"):
+        assert tab.schema_[band].group == ("g", "r", "i")
+        assert tab.schema_.output_columns_for(band) == group_outs
+    assert ("items", ("g", "r", "i")) in tab.methods_
+    assert tab.sources_[:27] == [("items", ("g", "r", "i"))] * 27
+    assert tab.origins_[:27] == [("items", ("g", "r", "i"))] * 27
+
+    restored = pickle.loads(pickle.dumps(tab))
+    assert restored.schema_.groups == (("g", "r", "i"),)
+    assert restored.schema_["r"].group == ("g", "r", "i")
+
+
+def test_schema_supports_grouped_tuple_of_unnamed_array_positions():
+    rng = np.random.default_rng(22)
+    arr = np.empty((24, 3), dtype=object)
+    for idx in range(24):
+        arr[idx, 0] = rng.normal(size=8)
+        arr[idx, 1] = rng.normal(size=8)
+        arr[idx, 2] = float(idx)
+    tab = lazy.Tabularizer(
+        {(0, 1): "time_statistics"}, n_columns=None, statistics=False
+    ).fit(arr)
+    names = tuple(str(name) for name in tab.get_feature_names_out())
+    outs = tuple(name for name in names if name.startswith("0+1__"))
+    assert len(outs) == 26
+    assert tab.schema_.groups == ((0, 1),)
+    assert tab.schema_.output_columns_for(0) == outs
+    assert tab.schema_.output_columns_for(1) == outs
+    assert tab.schema_.output_columns_for(2) == ("remainder__2",)
+
+
+def test_grouped_time_columns_fill_missing_member_with_nan():
+    rng = np.random.default_rng(23)
+    lc = pd.DataFrame(
+        {
+            "g": [None, None, *[rng.normal(size=8) for _ in range(4)]],
+            "r": [
+                rng.normal(size=8),
+                None,
+                *[rng.normal(size=8) for _ in range(4)],
+            ],
+        }
+    )
+    with pytest.warns(lazy.LazyWarning, match="unobserved channel"):
+        tab_lc = lazy.Tabularizer(
+            {("g", "r"): "time_statistics"},
+            n_columns=None,
+            statistics=False,
+            remainder="drop",
+        ).fit(lc)
+    with pytest.warns(lazy.LazyWarning, match="unobserved channel"):
+        out_lc = tab_lc.transform(lc)
+    assert out_lc.iloc[0, :13].isna().all()
+    assert np.isfinite(out_lc.iloc[0, 13:]).all()
+    assert out_lc.iloc[1].isna().all()
+
+    cloned = sklearn_base.clone(tab_lc)
+    with pytest.warns(lazy.LazyWarning, match="unobserved channel"):
+        cloned.fit(lc)
+    with pytest.warns(lazy.LazyWarning, match="unobserved channel"):
+        pd.testing.assert_frame_equal(cloned.transform(lc), out_lc)
+
+
+def test_grouped_image_columns_stack_preserve_uint8_and_reject_partial():
+    rng = np.random.default_rng(24)
+    imgs = pd.DataFrame(
+        {
+            "u": [rng.uniform(size=(4, 4)) for _ in range(6)],
+            "g": [rng.uniform(size=(4, 4)) for _ in range(6)],
+        }
+    )
+    tab_img = lazy.Tabularizer(
+        {("u", "g"): lazy.image.Pixels(size=2)},
+        n_columns=None,
+        statistics=False,
+        remainder="drop",
+    ).fit(imgs)
+    out_img = tab_img.transform(imgs)
+    assert out_img.shape == (6, 8)
+    assert tab_img.schema_.groups == (("u", "g"),)
+    assert all(name.startswith("u+g__") for name in out_img.columns)
+
+    u8_frame = pd.DataFrame(
+        {
+            "u": [
+                rng.integers(0, 256, size=(4, 4), dtype=np.uint8)
+                for _ in range(4)
+            ],
+            "g": [
+                rng.integers(0, 256, size=(4, 4), dtype=np.uint8)
+                for _ in range(4)
+            ],
+        }
+    )
+    extracted = tabularizer._extract_items(
+        u8_frame, (0, 1), ("u", "g"), lazy.image.Pixels(size=2)
+    )
+    assert all(cell.dtype == np.uint8 for cell in extracted)
+
+    partial = imgs.copy()
+    partial.at[0, "u"] = None
+    with pytest.raises(ValueError, match="missing channel"):
+        lazy.Tabularizer(
+            {("u", "g"): lazy.image.Pixels(size=2)},
+            n_columns=None,
+            statistics=False,
+        ).fit(partial)
+
+    nan_img = imgs.copy()
+    bad_patch = imgs.at[0, "u"].copy()
+    bad_patch[1, 2] = np.nan
+    nan_img.at[0, "u"] = bad_patch
+    with pytest.raises(ValueError, match="non-finite values"):
+        lazy.Tabularizer(
+            {("u", "g"): lazy.image.Pixels(size=2)},
+            n_columns=None,
+            statistics=False,
+        ).fit(nan_img)
+
+    mixed_u8 = imgs.copy()
+    mixed_u8.at[0, "u"] = rng.integers(0, 256, size=(4, 4), dtype=np.uint8)
+    with pytest.raises(ValueError, match="mixes uint8 and non-uint8"):
+        lazy.Tabularizer(
+            {("u", "g"): lazy.image.Pixels(size=2)},
+            n_columns=None,
+            statistics=False,
+        ).fit(mixed_u8)
+
+
+def test_literal_multiindex_tuple_column_is_not_treated_as_group():
+    rng = np.random.default_rng(25)
+    cols = pd.MultiIndex.from_tuples(
+        [("obs", "g"), ("obs", "r"), ("meta", "mag")]
+    )
+    frame = pd.DataFrame(
+        {
+            ("obs", "g"): [rng.normal(size=8) for _ in range(12)],
+            ("obs", "r"): [rng.normal(size=8) for _ in range(12)],
+            ("meta", "mag"): rng.normal(size=12),
+        },
+        columns=cols,
+    )
+    preview = lazy.infer_schema(
+        frame, columns={("obs", "g"): "time_statistics"}, remainder="drop"
+    )
+    assert preview.groups == ()
+    assert preview[("obs", "g")].group is None
+
+    tab = lazy.Tabularizer(
+        {("obs", "g"): "time_statistics"},
+        n_columns=None,
+        statistics=False,
+        remainder="drop",
+    ).fit(frame)
+    assert tab.schema_.groups == ()
+    assert tab.schema_[("obs", "g")].group is None
+    assert all(
+        str(name).startswith("('obs', 'g')__")
+        for name in tab.get_feature_names_out()
+    )
+
+    dropped = frame.drop(columns=[("obs", "g")])
+    reader = _reading.reading(tab, {})
+    out = reader.fit_transform(dropped)
+    assert list(out.columns) == ["noise"]
+    assert reader.schema_ is not None
+
+    # Partial coalition schema_ on a genuine group also works without KeyError.
+    grp_df = _grouped_light_curve_frame(n_rows=12)
+    grp_tab = lazy.Tabularizer(
+        {("g", "r"): "time_statistics"}, n_columns=None, statistics=False
+    ).fit(grp_df[["g", "r", "mag"]])
+    grp_reader = _reading.reading(grp_tab, {})
+    grp_reader.fit_transform(grp_df[["g", "mag"]])
+    assert grp_reader.schema_.groups == (("g", "r"),)
+
+
+def test_grouped_columns_reject_label_collision_and_complex_values():
+    rng = np.random.default_rng(26)
+    df = pd.DataFrame(
+        {
+            "a": [rng.normal(size=8) for _ in range(6)],
+            "b": [rng.normal(size=8) for _ in range(6)],
+            "a+b": ["hello"] * 6,
+        }
+    )
+    with pytest.raises(ValueError, match="both map to source label 'a\\+b'"):
+        lazy.Tabularizer(
+            {("a", "b"): "time_statistics", "a+b": "text_statistics"},
+            n_columns=None,
+            statistics=False,
+        ).fit(df)
+
+    cplx = pd.DataFrame(
+        {
+            "g": [np.ones(4, dtype=np.complex128) for _ in range(4)],
+            "r": [np.ones(4, dtype=np.float64) for _ in range(4)],
+        }
+    )
+    with pytest.raises(ValueError, match="real-valued"):
+        lazy.Tabularizer(
+            {("g", "r"): "time_statistics"}, n_columns=None, statistics=False
+        ).fit(cplx)
+
+
+@pytest.mark.parametrize(
+    ("mapping", "pattern"),
+    [
+        ({(): "time"}, "at least two"),
+        ({("g",): "time"}, "pass 'g' directly"),
+        ({("g", "g"): "time"}, "repeats column 'g'"),
+        ({("g", "missing"): "time"}, "not a column"),
+        ({"g": "time", ("g", "r"): "time"}, "more than once"),
+        ({("g", "r"): "numeric"}, "not scalar role"),
+        ({("g", "r"): "text_statistics"}, "not supported by .*text"),
+        ({("g", "r"): "spectrum_statistics"}, "not supported by .*spectrum"),
+    ],
+)
+def test_schema_rejects_invalid_grouped_tuple_column_specs(mapping, pattern):
+    frame = _grouped_light_curve_frame(n_rows=4)
+    with pytest.raises(ValueError, match=pattern):
+        lazy.infer_schema(frame, columns=mapping, remainder="passthrough")
+
+
+def test_tabularizer_rejects_grouped_members_with_mismatched_shape_or_rank():
+    bad_len = pd.DataFrame(
+        {"g": [np.ones(4), np.ones(4)], "r": [np.ones(6), np.ones(6)]}
+    )
+    with pytest.raises(ValueError, match="expected \\(4,\\)"):
+        lazy.Tabularizer({("g", "r"): "time_statistics"}).fit(bad_len)
+
+    bad_rank = pd.DataFrame(
+        {"g": [np.ones((4, 2)), np.ones((4, 2))], "r": [np.ones(4), np.ones(4)]}
+    )
+    with pytest.raises(ValueError, match="must be 1-D"):
+        lazy.Tabularizer({("g", "r"): "time_statistics"}).fit(bad_rank)
+
+    irregular = pd.DataFrame(
+        {
+            "g": [
+                pd.DataFrame(
+                    {"time": [0.0, 1.0], "channel": ["g", "g"], "value": [1, 2]}
+                )
+            ]
+            * 2,
+            "r": [np.ones(2), np.ones(2)],
+        }
+    )
+    with pytest.raises(ValueError, match="must be 1-D|could not be read"):
+        lazy.Tabularizer({("g", "r"): "time_statistics"}).fit(irregular)
+
+
+def test_grouped_time_channels_follow_tuple_order():
+    rng = np.random.default_rng(31)
+    n = 6
+    frame = pd.DataFrame(
+        {
+            "g": [rng.normal(loc=1.0, size=10) for _ in range(n)],
+            "r": [rng.normal(loc=10.0, size=10) for _ in range(n)],
+            "i": [rng.normal(loc=100.0, size=10) for _ in range(n)],
+        }
+    )
+    tab_gri = lazy.Tabularizer(
+        {("g", "r", "i"): "time_statistics"},
+        n_columns=None,
+        statistics=False,
+        remainder="drop",
+    ).fit(frame)
+    tab_igr = lazy.Tabularizer(
+        {("i", "g", "r"): "time_statistics"},
+        n_columns=None,
+        statistics=False,
+        remainder="drop",
+    ).fit(frame)
+    out_gri = tab_gri.transform(frame)
+    out_igr = tab_igr.transform(frame)
+    np.testing.assert_allclose(
+        out_igr["i+g+r__time_statistics_channel0_mean"],
+        out_gri["g+r+i__time_statistics_channel2_mean"],
+    )
+    np.testing.assert_allclose(
+        out_igr["i+g+r__time_statistics_channel1_mean"],
+        out_gri["g+r+i__time_statistics_channel0_mean"],
+    )
+    np.testing.assert_allclose(
+        out_igr["i+g+r__time_statistics_channel2_mean"],
+        out_gri["g+r+i__time_statistics_channel1_mean"],
+    )
+
+
+def test_network_encoder_exposes_channel_group_attributes():
+    torch = pytest.importorskip("torch")
+    module = torch.nn.Identity()
+    net_time = lazy.encoders.Network(module, modality="time")
+    assert net_time.group_member_ndim == 1
+    assert net_time.group_allows_missing_channel is True
+    assert net_time.group_preserves_uint8 is False
+
+    net_image = lazy.encoders.Network(module, modality="image")
+    assert net_image.group_member_ndim == 2
+    assert net_image.group_allows_missing_channel is False
+    assert net_image.group_preserves_uint8 is True
+
+    net_spec = lazy.encoders.Network(module, modality="spectrum")
+    assert net_spec.group_member_ndim is None
+    assert net_spec.group_allows_missing_channel is False
+    assert net_spec.group_preserves_uint8 is False
+
+    assert lazy.image.Pretrained.group_member_ndim == 2
+    assert lazy.image.Pretrained.group_preserves_uint8 is True

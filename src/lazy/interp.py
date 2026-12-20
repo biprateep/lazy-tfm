@@ -85,6 +85,7 @@ from lazy import grid as grid_lib
 from lazy import metrics
 from lazy import pipeline
 from lazy.encoders import _reading
+from lazy.encoders import _schema
 from lazy.encoders import tabularizer as tabularizer_lib
 from lazy.models import _differentiable as differentiable
 from lazy.models import _ensemble
@@ -1945,12 +1946,16 @@ def _check_kept(
             or step.mixes_columns
         ):
             continue
-        kept = {str(column) for of, column in step.sources_ if of == "items"}
-        empty = [
-            str(column)
-            for column in step.encoders_
-            if str(column) in expansions and str(column) not in kept
-        ]
+        kept = {
+            step._source_label(column)  # noqa: SLF001 - shared label helper.
+            for of, column in step.sources_
+            if of == "items"
+        }
+        empty = []
+        for column in step.encoders_:
+            label = step._source_label(column)  # noqa: SLF001 - shared label helper.
+            if label in expansions and label not in kept:
+                empty.append(label)
         if empty:
             raise ValueError(
                 f"expand names {empty}, of which the step {name!r}, with"
@@ -2113,8 +2118,13 @@ def _explain(
         model, X, _, described = _open_elements(
             prepared.model, prepared.X, None, prepared.described, expansions, at
         )
+        effective_groups = (
+            _grouped_input_features(model, described, groups)
+            if at is None
+            else groups
+        )
         names, levels, feature_of, origins = _granularity.features(
-            described, expansions, groups, at
+            described, expansions, effective_groups, at
         )
 
         def attributions() -> _Attributions:
@@ -2158,7 +2168,14 @@ def _explain(
             classes=run.classes,
         )
     else:
-        described, names, levels, origins, distribution_of = _removal(
+        (
+            described,
+            names,
+            levels,
+            origins,
+            distribution_of,
+            effective_groups,
+        ) = _removal(
             prepared,
             *run.context,
             groups,
@@ -2187,7 +2204,7 @@ def _explain(
                 value_function, n_features, n_permutations, rng
             )
 
-    rerun, column_groups = _column_run(described, groups, names, at)
+    rerun, column_groups = _column_run(described, effective_groups, names, at)
     values, full, empty, draws = attributions()
     explanation = Explanation(
         method,
@@ -2705,7 +2722,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     context = typing.cast(tuple[pd.DataFrame, Any], run.context)
     rows = np.array([int(row)])
     # The row alone, at its own index, which seeds its noise as explain's.
-    _, names, levels, origins, distribution_of = _removal(
+    _, names, levels, origins, distribution_of, _ = _removal(
         dataclasses.replace(prepared, X=prepared.X.iloc[rows]),
         *context,
         groups,
@@ -2732,7 +2749,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         _warn_of_fits("loco", len(names), None)
         ranked_of: _DistributionFunction = of_row
         if not one_row:
-            *_, ranked_of = _removal(
+            *_, ranked_of, _ = _removal(
                 prepared, *context, groups, random_state, "buildup"
             )
         values, full = _loco(
@@ -2958,12 +2975,13 @@ def groups_by(  # noqa: GS030 - scikit-learn's X.
             ``"encoder"``, or, with ``by="encoder"``, if two members of an
             ensemble read a column with different encoders.
     """
+    raw_frame = _schema.as_frame(X)
     if by == "modality":
-        return _grouped(X, _modalities_of(model))
+        return _grouped(X, _modalities_of(model, raw_frame))
     if by != "encoder":
         raise ValueError(f"by must be 'modality' or 'encoder': {by=}")
     members = [
-        (name, _new_encoders(tabs))
+        (name, _new_encoders(tabs, raw_frame))
         for name, tabs in _member_tabularizers(model)
     ]
     (first, encoder_of), *others = members
@@ -3016,12 +3034,31 @@ def _members(model: Any, name: str = "") -> list[tuple[str, Any]]:
     return found
 
 
-def _new_encoders(tabs: list[tabularizer_lib.Tabularizer]) -> dict[str, Any]:
+def _member_columns(
+    tab: tabularizer_lib.Tabularizer,
+    column: Any,
+    raw_frame: pd.DataFrame | None = None,
+) -> tuple[Any, ...]:
+    """Expands a grouped tuple key into member columns unless literal."""
+    if not isinstance(column, tuple):
+        return (column,)
+    if hasattr(tab, "_groups"):
+        return tab._groups.get(column, (column,))  # noqa: SLF001 - fitted group record.
+    if raw_frame is not None and _schema.is_column_group(raw_frame, column):
+        return column
+    return (column,)
+
+
+def _new_encoders(
+    tabs: list[tabularizer_lib.Tabularizer],
+    raw_frame: pd.DataFrame | None = None,
+) -> dict[str, Any]:
     """``{column: encoder}``, unfitted, of each column of items of some."""
     encoder_of = {}
     for tab in tabs:
         for column, encoder in _reading.new_encoders(tab).items():
-            encoder_of[str(column)] = encoder
+            for member in _member_columns(tab, column, raw_frame):
+                encoder_of[str(member)] = encoder
     return encoder_of
 
 
@@ -3102,11 +3139,15 @@ def _item_encoders(model: Any) -> dict[str, Any]:
     return _new_encoders(_item_tabularizers(model))
 
 
-def _modalities_of(model: Any) -> dict[str, str]:
+def _modalities_of(
+    model: Any, raw_frame: pd.DataFrame | None = None
+) -> dict[str, str]:
     """The modality of each column of items of a model.
 
     Args:
         model: A model, as :func:`_item_encoders` takes it.
+        raw_frame: Optional raw input frame to distinguish literal tuple
+            columns from grouped tuple keys on unfitted models.
 
     Returns:
         ``{column: modality}``, such as ``"image"``, for each column of
@@ -3121,7 +3162,9 @@ def _modalities_of(model: Any) -> dict[str, str]:
                 column: encoder.modality
                 for column, encoder in _reading.new_encoders(tab).items()
             }
-        found |= {str(column): one for column, one in modalities.items()}
+        for column, one in modalities.items():
+            for member in _member_columns(tab, column, raw_frame):
+                found[str(member)] = one
     return found
 
 
@@ -3159,7 +3202,10 @@ def _crops_of(
             named = [
                 name
                 for name in tab._item_columns()  # noqa: SLF001 - resolved item columns.
-                if str(name) in shapes
+                if any(
+                    str(member) in shapes
+                    for member in _member_columns(tab, name)
+                )
             ]
             for name, (augmentations, encoder) in _reading.new_steps(
                 tab, named
@@ -3178,9 +3224,12 @@ def _crops_of(
                     if hasattr(tab, "statistics_")
                     else tab._statistics_of(name, encoder) is not None  # noqa: SLF001 - the Tabularizer's reading of its columns.
                 )
-                crops.setdefault(str(name), []).append(
-                    None if moved else encoder._crop(shapes[str(name)])  # noqa: SLF001 - the encoders' contract.
-                )
+                for member in _member_columns(tab, name):
+                    key = str(member)
+                    if key in shapes:
+                        crops.setdefault(key, []).append(
+                            None if moved else encoder._crop(shapes[key])  # noqa: SLF001 - the encoders' contract.
+                        )
     found = {}
     for column, each in crops.items():
         windows = [crop for crop in each if crop is not None]
@@ -3865,6 +3914,84 @@ def _distribution_metrics(
     ]
 
 
+def _input_group_members(
+    tab: tabularizer_lib.Tabularizer,
+    pos: tuple[int | None, ...],
+    described: Sequence[_granularity.Described],
+) -> list[str]:
+    """Input-stage member names for a grouped column, immune to query order."""
+    if hasattr(tab, "feature_names_in_"):
+        fit_names = [str(name) for name in tab.feature_names_in_]
+        return [
+            fit_names[p] for p in pos if p is not None and p < len(fit_names)
+        ]
+    return [
+        described[p].source for p in pos if p is not None and p < len(described)
+    ]
+
+
+def _grouped_input_features(
+    model: Any,
+    described: Sequence[_granularity.Described],
+    groups: Mapping[str, Sequence[str]] | None,
+) -> Mapping[str, Sequence[str]] | None:
+    """Merges ungrouped multi-channel columns into ``<c0>+<c1>+...`` features.
+
+    Used at the input stage for both ``exact=False`` removal and
+    ``method='permutation'`` so grouped columns are removed or shuffled
+    together (matching ``at='tabularizer'``). User-supplied groups that already
+    keep all members together are preserved, and explicit splits are left
+    untouched (so :func:`_frozen_distributions` raises a clear error under
+    ``exact=False``).
+    """
+    pipe = _paths.pipeline_of(model)
+    if pipe is None:
+        return groups
+    steps, _ = _paths._flattened(pipe)  # noqa: SLF001 - one reading of a pipeline's steps.
+    fitted = [
+        step
+        for _, step in steps
+        if not isinstance(step, _granularity.Assembled)
+    ]
+    if not fitted or not isinstance(fitted[0], tabularizer_lib.Tabularizer):
+        return groups
+    tab = fitted[0]
+    tab_groups = getattr(tab, "_groups", {})
+    if (
+        not tab_groups
+        or not hasattr(tab, "_positions")
+        or len(described) != tab.n_features_in_
+    ):
+        return groups
+    owner: dict[str, str] = {}
+    for name, members in (groups or {}).items():
+        for member in members:
+            owner[member] = name
+    effective: dict[str, Sequence[str]] = (
+        {name: list(members) for name, members in groups.items()}
+        if groups is not None
+        else {}
+    )
+    changed = False
+    for column, pos in zip(tab.encoders_, tab._positions, strict=True):  # noqa: SLF001 - fitted positions.
+        if column not in tab_groups or not isinstance(pos, tuple):
+            continue
+        members = _input_group_members(tab, pos, described)
+        if len(members) <= 1:
+            continue
+        if any(member in owner for member in members):
+            continue
+        label = tab._source_label(column)  # noqa: SLF001 - shared label helper.
+        if label in effective:
+            raise ValueError(
+                f"groups[{label!r}] collides with grouped column {column!r};"
+                f" rename the group or include {members} in it"
+            )
+        effective[label] = members
+        changed = True
+    return effective if changed else groups
+
+
 def _removal(
     prepared: _Prepared,
     context: pd.DataFrame,
@@ -3878,6 +4005,7 @@ def _removal(
     tuple[str, ...],
     tuple[str, ...],
     _DistributionFunction,
+    Mapping[str, Sequence[str]] | None,
 ]:
     """The features of a removal method, and their distribution function.
 
@@ -3891,17 +4019,25 @@ def _removal(
         label: What the errors name, as ``"method='shapley'"``.
 
     Returns:
-        A tuple (described, names, levels, sources, distribution_of): the
-        columns with any elements opened, described; each feature's name,
-        level and source, as :func:`lazy._granularity.features` gives them;
-        and the distribution function of a coalition of the features.
+        A tuple (described, names, levels, sources, distribution_of,
+        effective_groups): the columns with any elements opened, described;
+        each feature's name, level and source, as
+        :func:`lazy._granularity.features` gives them; the distribution
+        function of a coalition of the features; and the effective groups
+        after merging ungrouped input-stage channel groups under
+        ``exact=False``.
     """
     at, expansions = prepared.at, prepared.expansions
     model, X, context, described = _open_elements(
         prepared.model, prepared.X, context, prepared.described, expansions, at
     )
+    effective_groups = (
+        _grouped_input_features(model, described, groups)
+        if prepared.exact is False and at is None
+        else groups
+    )
     names, levels, feature_of, origins = _granularity.features(
-        described, expansions, groups, at
+        described, expansions, effective_groups, at
     )
     shared = (
         context,
@@ -3919,7 +4055,7 @@ def _removal(
         )
     else:
         distribution_of = _refit_distributions(model, *shared)
-    return described, names, levels, origins, distribution_of
+    return described, names, levels, origins, distribution_of, effective_groups
 
 
 def _value_function(
@@ -4180,6 +4316,41 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
     tables_of = _tables_after_steps(model, X_context, X, named, labels)
     (context_full, queries_full), named_out = tables_of((), frozenset())
     reads, mixed = _output_sources(fitted, sources, context_full.shape[1])
+    for step in fitted:
+        if not isinstance(step, tabularizer_lib.Tabularizer) or not hasattr(
+            step, "_positions"
+        ):
+            continue
+        tab_groups = getattr(step, "_groups", {})
+        if not tab_groups:
+            continue
+        at_input = step is fitted[0] and len(described) == step.n_features_in_
+        for column, pos in zip(step.encoders_, step._positions, strict=True):  # noqa: SLF001 - fitted positions.
+            if column not in tab_groups or not isinstance(pos, tuple):
+                continue
+            if at_input:
+                members = set(_input_group_members(step, pos, described))
+            else:
+                members = {str(member) for member in column}
+            group_features = {
+                int(feature_of[i])
+                for i, one in enumerate(described)
+                if one.source in members
+            }
+            if len(group_features) <= 1:
+                continue
+            encoder = step.encoders_[column]
+            reason = (
+                f"{type(encoder).__name__} requires all channels of an"
+                " observed row"
+                if not encoder.group_allows_missing_channel
+                else "its columns are encoded together"
+            )
+            raise ValueError(
+                f"exact=False cannot split grouped column {column!r} "
+                f"across separate features because {reason}; keep its "
+                "members in one group or pass exact=True"
+            )
     is_categorical = _categorical_mask(end, context_full, named_out)
     elements = np.array([one.kind == "elements" for one in described])
     stage_sources = np.array([one.source for one in described], dtype=object)
@@ -5047,10 +5218,19 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     item_values: dict[str, _typing.FloatArray] = {}
     for leaf, held in zip(path.leaves, gradients, strict=True):
         if not leaf.per_column:
-            name = leaf.names[0]
-            item_values[name] = (
-                item_values[name] + held if name in item_values else held
-            )
+            if leaf.grouped:
+                for ch, name in enumerate(leaf.names):
+                    part = held[..., ch]
+                    item_values[name] = (
+                        item_values[name] + part
+                        if name in item_values
+                        else part
+                    )
+            else:
+                name = leaf.names[0]
+                item_values[name] = (
+                    item_values[name] + held if name in item_values else held
+                )
 
     def half_gap(index: _typing.IntArray, n: int) -> _typing.FloatArray | None:
         """Half the gap between the two half-step sums of some features.
@@ -5475,6 +5655,25 @@ def _layout(
             )
         ]
         return list(leaf.names), described, None
+    if leaf.grouped:
+        for source in sources:
+            expansion = expansions.get(source)
+            if expansion is not None and expansion.how == "elements":
+                where = "at the input" if stage is None else f"at={stage!r}"
+                raise ValueError(
+                    f"expand[{source!r}]='elements' is not supported {where} "
+                    "for grouped tuple-key columns; inspect per-channel "
+                    "attributions via item_values or pass a single "
+                    "multi-channel column"
+                )
+        return (
+            list(leaf.names),
+            [
+                _granularity.Described(name, source, "items")
+                for name, source in zip(leaf.names, sources, strict=True)
+            ],
+            None,
+        )
     (source,) = sources
     expansion = expansions.get(source)
     if expansion is None or expansion.how != "elements":
@@ -5534,6 +5733,8 @@ def _by_column(
     ):
         if leaf.per_column:
             parts = held
+        elif leaf.grouped:
+            parts = held.reshape(*held.shape[:2], -1, len(names)).sum(axis=2)
         else:
             flat = held.reshape(*held.shape[:2], -1)
             parts = (

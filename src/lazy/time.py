@@ -85,6 +85,8 @@ class _SeriesEncoder(_base.BaseEncoder):
 
     modality = "time"
     gradient_kind = "differentiable"
+    group_member_ndim = 1
+    group_allows_missing_channel = True
     _KEYED_UNLESS: ClassVar[dict[str, Any]] = {"n_channels": None}
 
     # Set by each subclass's __init__; declared for the type checker only.

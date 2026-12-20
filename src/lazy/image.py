@@ -77,6 +77,8 @@ class _ImageEncoder(_base.BaseEncoder):
 
     modality = "image"
     gradient_kind = "differentiable"
+    group_member_ndim = 2
+    group_preserves_uint8 = True
 
     # Set by each encoder's __init__; declared for the type checker only.
     n_channels: int | None
@@ -1055,6 +1057,8 @@ class Pretrained(_pretrained.PretrainedEncoder):
     modality = "image"
     package = "transformers"
     gradient_kind = "differentiable"
+    group_member_ndim = 2
+    group_preserves_uint8 = True
     # The cache holds every statistic; append picks some (_output_columns).
     _AFTER_CACHE: ClassVar[tuple[str, ...]] = ("append",)
     # Left out of the key at the values they had before they existed, so

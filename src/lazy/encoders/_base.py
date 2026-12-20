@@ -204,6 +204,15 @@ class BaseEncoder(
         element_ndim: The number of trailing axes of an item's array that
             hold one element, such as the vector of a token's embedding; 0
             when each number is an element.
+        group_member_ndim: Required rank of each member cell when columns are
+            grouped via a :class:`~lazy.Tabularizer` tuple key; ``None`` means
+            the encoder does not accept column groups.
+        group_allows_missing_channel: Whether a partially observed grouped row
+            fills missing member cells with ``NaN`` channels instead of
+            requiring every channel to be present and finite.
+        group_preserves_uint8: Whether a grouped row whose channels are all
+            ``uint8`` keeps dtype ``uint8`` (rejecting mixed ``uint8`` and
+            non-``uint8`` channels).
         precision: The float type that the embeddings are computed in. A
             :class:`~lazy.Tabularizer` reads a variation below its rounding
             as none.
@@ -217,6 +226,9 @@ class BaseEncoder(
     barrier_reason: ClassVar[str] = ""
     pads_items: ClassVar[str] = ""
     element_ndim: ClassVar[int] = 0
+    group_member_ndim: ClassVar[int | None] = None
+    group_allows_missing_channel: ClassVar[bool] = False
+    group_preserves_uint8: ClassVar[bool] = False
     precision: ClassVar[type[np.floating[Any]]] = np.float64
 
     # The parameters that do not change an embedding, left out of the

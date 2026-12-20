@@ -879,22 +879,33 @@ def _apart(names: list[str], paths: list[Path]) -> list[Path]:
         The paths.
     """
     seen: dict[str, Any] = {}
-    apart = set()
+    apart: set[str] = set()
     for path in paths:
         for leaf in path.leaves:
             if not leaf.per_column:
+                per_item_shape = (
+                    leaf.queries.shape[1:-1]
+                    if leaf.grouped
+                    else leaf.queries.shape[1:]
+                )
                 key = (
-                    leaf.queries.shape[1:],
+                    per_item_shape,
                     "item" if _on_the_item(leaf) else leaf.source,
                 )
-                if seen.setdefault(leaf.names[0], key) != key:
-                    apart.add(leaf.names[0])
+                for leaf_name in leaf.names:
+                    if seen.setdefault(leaf_name, key) != key:
+                        apart.add(leaf_name)
     return [
         dataclasses.replace(
             path,
             leaves=tuple(
-                dataclasses.replace(leaf, names=(f"{name}__{leaf.names[0]}",))
-                if not leaf.per_column and leaf.names[0] in apart
+                dataclasses.replace(
+                    leaf,
+                    names=tuple(
+                        f"{name}__{n}" if n in apart else n for n in leaf.names
+                    ),
+                )
+                if not leaf.per_column and any(n in apart for n in leaf.names)
                 else leaf
                 for leaf in path.leaves
             ),
