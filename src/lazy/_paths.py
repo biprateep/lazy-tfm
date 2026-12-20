@@ -182,7 +182,7 @@ def build(  # noqa: GS030 - scikit-learn's X, y.
         context,
         named,
         label,
-        keep_names=_has_explicit_labels(X),
+        keep_names=_inputs._has_explicit_labels(X),  # noqa: SLF001 - shared label check.
     )
     return Path(
         (leaf,),
@@ -592,14 +592,11 @@ def _start(
     return start, column
 
 
-_has_explicit_labels = _inputs._has_explicit_labels  # noqa: SLF001 - shared label check.
-
-
 def _columns(table: Any) -> list[str]:
     """A table's column names as the leaves name them, ``x0`` onwards."""
     frame, named = _inputs.to_frame(table)
     if not named:
-        if _has_explicit_labels(table):
+        if _inputs._has_explicit_labels(table):  # noqa: SLF001 - shared label check.
             return [str(column) for column in table.columns]
         return _inputs._default_names(frame.shape[1])  # noqa: SLF001 - the shared placeholder names.
     return [str(column) for column in frame.columns]
@@ -690,7 +687,7 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
                 first, described, leaf.names, not leaf.per_column
             )
             if (
-                not _has_explicit_labels(X)
+                not _inputs._has_explicit_labels(X)  # noqa: SLF001 - shared label check.
                 and not leaf.grouped
                 and all(kind != "embedding" for kind in leaf_kinds)
             ):
@@ -711,7 +708,7 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
             """The Tabularizer's columns, from its leaves."""
             return first._forward_leaves(tensors, through)  # noqa: SLF001 - as above.
     else:
-        keep_names = _has_explicit_labels(queries)
+        keep_names = _inputs._has_explicit_labels(queries)  # noqa: SLF001 - shared label check.
         (queries, named), (context, _) = (
             _inputs.to_frame(part) for part in (queries, context)
         )

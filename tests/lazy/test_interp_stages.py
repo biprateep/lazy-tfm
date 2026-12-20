@@ -3163,7 +3163,9 @@ def test_ensemble_with_tabularizer_refuses_exact_input_on_integer_dataframe(
         {"method": "loco", "exact": True},
         {"method": "shapley", "exact": True, "n_permutations": 2},
     ):
-        with pytest.raises(ValueError, match="#824"):
+        with pytest.raises(
+            ValueError, match="does not support DataFrames with non-string"
+        ):
             _explain(int_ens, data, **kw)
     for kw in (
         {"method": "loco", "exact": True, "at": "tabularizer"},

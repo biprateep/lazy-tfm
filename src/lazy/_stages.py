@@ -177,7 +177,7 @@ def _stage(  # noqa: GS030 - scikit-learn's X, y.
     input_columns: list[Hashable] | None = (
         list(queries.columns) if isinstance(queries, pd.DataFrame) else None
     )
-    use_source_name = not _paths._has_explicit_labels(queries)  # noqa: SLF001 - shared label check.
+    use_source_name = not _inputs._has_explicit_labels(queries)  # noqa: SLF001 - shared label check.
     tab = steps[index][1]
     if refit:
         # The columns' own augmentations and encoders, fitted on the
@@ -353,7 +353,7 @@ def _cut_members(  # noqa: GS030 - scikit-learn's X, y.
         raise ValueError(
             "exact=True at the input stage on a LazyEnsembleModel containing"
             " a Tabularizer does not support DataFrames with non-string column"
-            " labels yet (#824); rename the columns to strings, or explain at"
+            " labels yet; rename the columns to strings, or explain at"
             " a stage such as at='tabularizer[*]'"
         )
     stages: list[
