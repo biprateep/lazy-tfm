@@ -3340,3 +3340,474 @@ def test_pretrained_time_unobserved_channel_sets_only_its_own_columns_to_nan(
     assert any("512" in msg for msg in messages)
     assert np.isfinite(t5_rows[0, : t5._n_features_out // 2]).all()
     assert np.isnan(t5_rows[0, t5._n_features_out // 2 :]).all()
+
+
+@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+def test_a_joint_model_lets_one_channel_change_another_channels_embedding(
+    fakes, model
+):
+    rng = np.random.default_rng(101)
+    # Length 48 spans 1.5 TimesFM-3 patches so equal-weighted patch means do
+    # not cancel to zero after per-channel standardization.
+    ch0 = rng.normal(size=48)
+    ch1_a = rng.normal(size=48)
+    ch1_b = np.linspace(-3.0, 5.0, 48)
+    pair_a = np.column_stack([ch0, ch1_a])
+    pair_b = np.column_stack([ch0, ch1_b])
+
+    enc = _encoder(f"time:{model}").fit([pair_a])
+    out_a = enc.transform([pair_a])
+    out_b = enc.transform([pair_b])
+    width = enc._n_features_out // 2
+    assert not np.allclose(out_a[0, :width], out_b[0, :width])
+
+    solo = _encoder(f"time:{model}").fit([ch0]).transform([ch0])
+    assert not np.allclose(out_a[0, :width], solo[0])
+    np.testing.assert_allclose(
+        out_a[0, width - 2 : width], solo[0, -2:], rtol=1e-12
+    )
+
+
+@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+def test_joint_pretrained_models_preserve_groups_across_batch_sizes_and_lengths(
+    fakes, monkeypatch, model
+):
+    rng = np.random.default_rng(107)
+    items = [
+        rng.normal(size=(48, 2)),
+        rng.normal(size=(96, 2)),
+        rng.normal(size=(64, 2)),
+        rng.normal(size=(80, 2)),
+    ]
+    full = _encoder(f"time:{model}", batch_size=64).fit(items)
+    expected = full.transform(items)
+    solo_items = np.vstack([full.transform([item]) for item in items])
+    np.testing.assert_allclose(expected, solo_items, rtol=1e-5, atol=1e-5)
+
+    for size in (1, 3):
+        batched = _encoder(f"time:{model}", batch_size=size).fit(items)
+        seen = []
+        original = type(batched)._embedded_groups
+
+        def recorded(self, network, groups, _orig=original, _seen=seen):
+            _seen.append(len(groups))
+            return _orig(self, network, groups)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(batched), "_embedded_groups", recorded)
+            got = batched.transform(items)
+        assert seen and max(seen) <= max(1, size // 2)
+        assert sum(seen) == len(items)
+        np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+@pytest.mark.parametrize("pooling", ["mean", "spatial"])
+def test_joint_pretrained_forward_matches_transform_with_cross_channel_grads(
+    fakes, model, pooling
+):
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(113)
+    items = [rng.normal(size=(48, 2)), rng.normal(size=(48, 2))]
+    enc = _encoder(f"time:{model}", pooling=pooling, n_bins=4, n_groups=8).fit(
+        items
+    )
+    width = enc._n_features_out // 2
+    tensor = torch.tensor(enc._stacked(items), requires_grad=True)
+    out = enc.forward(tensor)
+    expected = enc.transform(items)
+    np.testing.assert_allclose(
+        out.detach().cpu().numpy(), expected, rtol=1e-5, atol=1e-5
+    )
+    weights = torch.linspace(1.0, 2.0, width - 2, dtype=out.dtype)
+    (out[:, : width - 2] * weights).sum().backward()
+    grad = tensor.grad
+    assert grad is not None and bool(grad.isfinite().all())
+    assert float(grad[:, :, 0].abs().sum()) > 0
+    assert float(grad[:, :, 1].abs().sum()) > 0
+
+
+@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+def test_joint_pretrained_handles_staggered_nans_partial_channels_and_cache(
+    fakes, tmp_path, model
+):
+    import pickle  # noqa: PLC0415
+
+    rng = np.random.default_rng(127)
+    base = rng.normal(size=(80, 3))
+    staggered = base.copy()
+    staggered[:20, 1] = np.nan
+    staggered[60:, 2] = np.nan
+    partial = base.copy()
+    partial[:, 1] = np.nan
+
+    enc = _encoder(f"time:{model}", cache=tmp_path).fit([base])
+    width = enc._n_features_out // 3
+    cold = enc.transform([staggered])
+    warm = enc.transform([staggered])
+    assert np.isfinite(cold).all() and np.abs(cold).max() < 10.0
+    np.testing.assert_array_equal(warm, cold)
+    restored = pickle.loads(pickle.dumps(enc))
+    np.testing.assert_array_equal(restored.transform([staggered]), cold)
+
+    one_ch2 = base.copy()
+    one_ch2[:, :2] = np.nan
+    one_ch0 = base.copy()
+    one_ch0[:, 1:] = np.nan
+    with pytest.warns(lazy.LazyWarning, match="3 of 4"):
+        part_out = enc.transform([base, one_ch2, partial, one_ch0])
+    assert np.isnan(part_out[1, : 2 * width]).all()
+    assert np.isnan(part_out[2, width : 2 * width]).all()
+    assert np.isnan(part_out[3, width:]).all()
+    solo_ch2 = (
+        _encoder(f"time:{model}").fit([base[:, 2]]).transform([base[:, 2]])
+    )
+    solo_ch0 = (
+        _encoder(f"time:{model}").fit([base[:, 0]]).transform([base[:, 0]])
+    )
+    np.testing.assert_allclose(
+        part_out[1, 2 * width :], solo_ch2[0], rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        part_out[3, :width], solo_ch0[0], rtol=1e-5, atol=1e-5
+    )
+    pair_only = (
+        _encoder(f"time:{model}")
+        .fit([base[:, [0, 2]]])
+        .transform([base[:, [0, 2]]])
+    )
+    np.testing.assert_allclose(
+        part_out[2, :width], pair_only[0, :width], rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        part_out[2, 2 * width :], pair_only[0, width:], rtol=1e-5, atol=1e-5
+    )
+
+
+@pytest.mark.parametrize("late_channel", [0, 1])
+def test_timesfm3_joint_masks_late_starting_and_early_ending_channels(
+    fakes, late_channel
+):
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(139)
+    item = rng.normal(size=(96, 2))
+    early_channel = 1 - late_channel
+    item[:40, late_channel] = np.nan
+    item[80:, early_channel] = np.nan
+
+    enc = _encoder("time:timesfm-3.0").fit([item])
+    network = enc._network()
+    expected = enc.transform([item])
+    mask = network.last_target_mask
+    assert mask is not None and mask.shape == (1, 2, 96)
+    assert bool(mask[0, late_channel, :40].all())
+    assert not bool(mask[0, late_channel, 40:96].any())
+    assert not bool(mask[0, early_channel, :80].any())
+    assert bool(mask[0, early_channel, 80:].all())
+
+    tensor = torch.tensor(enc._stacked([item]), requires_grad=True)
+    fwd = enc.forward(tensor)
+    np.testing.assert_allclose(
+        fwd.detach().cpu().numpy(), expected, rtol=1e-5, atol=1e-5
+    )
+    width = enc._n_features_out // 2
+    fwd[:, : width - 2].sum().backward()
+    grad = tensor.grad
+    assert grad is not None and bool(grad.isfinite().all())
+    assert bool((grad[0, :40, late_channel] == 0).all())
+    assert bool((grad[0, 80:, early_channel] == 0).all())
+    assert float(grad[0, 40:, late_channel].abs().sum()) > 0
+    assert float(grad[0, :80, early_channel].abs().sum()) > 0
+
+
+def test_timesfm3_decode_raises_when_wrapped_missing_under_autograd():
+    torch = pytest.importorskip("torch")
+
+    class _NoWrap:
+        def decode(self, target, **kwargs):
+            del target, kwargs
+            raise AssertionError("should not call un-wrapped decode")
+
+    target = torch.zeros((1, 1, 32), requires_grad=True)
+    with pytest.raises(RuntimeError, match="__wrapped__"):
+        lazy.time._timesfm3_decode(
+            _NoWrap(), target, mask=torch.zeros((1, 32), dtype=torch.bool)
+        )
+
+
+def test_timesfm3_safe_running_stats_matches_upstream_with_finite_grads():
+    torch = pytest.importorskip("torch")
+    tfm3_util = pytest.importorskip("timesfm3.torch.util")
+
+    values = torch.tensor(
+        [
+            [
+                [[0.0] * 8, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]],
+                [[2.5] * 8, [0.0] * 8],
+            ]
+        ],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    masks = torch.zeros_like(values, dtype=torch.bool)
+    masks[0, 1, 0, :] = True
+
+    with torch.no_grad():
+        ref_n, ref_mu, ref_sigma = tfm3_util.get_running_stats(
+            values.detach(), masks
+        )
+    got_n, got_mu, got_sigma = lazy.time._timesfm3_running_stats(values, masks)
+    assert float((got_n - ref_n).detach().abs().max()) == 0.0
+    assert float((got_mu - ref_mu).detach().abs().max()) == 0.0
+    assert float((got_sigma - ref_sigma).detach().abs().max()) == 0.0
+    (got_mu.sum() + got_sigma.sum()).backward()
+    assert values.grad is not None and bool(values.grad.isfinite().all())
+    assert float(values.grad.abs().sum()) > 0
+
+
+@pytest.mark.checkpoint
+def test_real_timesfm3_late_starting_channel_matches_transform_and_backprops():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("timesfm3")
+
+    rng = np.random.default_rng(149)
+    item = rng.normal(size=(96, 2))
+    item[:40, 1] = np.nan
+    enc = _encoder("time:timesfm-3.0").fit([item])
+    width = enc._n_features_out // 2
+    with golden_data.pinned_threads():
+        expected = enc.transform([item])
+        tensor = torch.tensor(enc._stacked([item]), requires_grad=True)
+        fwd = enc.forward(tensor)
+        fwd[:, : width - 2].sum().backward()
+    np.testing.assert_allclose(
+        fwd.detach().cpu().numpy(), expected, rtol=1e-4, atol=1e-4
+    )
+    grad = tensor.grad
+    assert grad is not None and bool(grad.isfinite().all())
+    assert bool((grad[0, :40, 1] == 0).all())
+    assert float(grad[0, 40:, 1].abs().sum()) > 0
+    assert float(grad[0, :, 0].abs().sum()) > 0
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+def test_real_chronos2_and_timesfm3_attend_across_channels_and_backprop(model):
+    torch = pytest.importorskip("torch")
+    if model == "chronos-2":
+        pytest.importorskip("chronos")
+    else:
+        pytest.importorskip("timesfm3")
+
+    rng = np.random.default_rng(131)
+    ch0 = rng.normal(size=64)
+    pair_a = np.column_stack([ch0, rng.normal(size=64)])
+    pair_b = np.column_stack([ch0, rng.normal(loc=3.0, scale=2.0, size=64)])
+
+    enc = _encoder(f"time:{model}").fit([pair_a])
+    width = enc._n_features_out // 2
+    with golden_data.pinned_threads():
+        out_a = enc.transform([pair_a])
+        out_b = enc.transform([pair_b])
+        solo = _encoder(f"time:{model}").fit([ch0]).transform([ch0])
+        tensor = torch.tensor(enc._stacked([pair_a]), requires_grad=True)
+        fwd = enc.forward(tensor)
+        fwd[:, : width - 2].sum().backward()
+
+    assert not np.allclose(out_a[0, : width - 2], out_b[0, : width - 2])
+    assert not np.allclose(out_a[0, : width - 2], solo[0, :-2])
+    np.testing.assert_allclose(
+        fwd.detach().cpu().numpy(), out_a, rtol=1e-4, atol=1e-4
+    )
+    grad = tensor.grad
+    assert grad is not None and bool(grad.isfinite().all())
+    assert float(grad[:, :, 0].abs().sum()) > 0
+    assert float(grad[:, :, 1].abs().sum()) > 0
+
+
+@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+@pytest.mark.parametrize("bad", [0, -5, True, 5.5])
+def test_joint_pretrained_rejects_invalid_batch_size_after_fit(
+    fakes, model, bad
+):
+    torch = pytest.importorskip("torch")
+    x = np.random.default_rng(151).normal(size=(48, 2))
+    enc = _encoder(f"time:{model}").fit([x])
+    enc.set_params(batch_size=bad)
+    with pytest.raises(ValueError, match="batch_size must be a positive"):
+        enc.forward(torch.tensor(enc._stacked([x])))
+
+
+@pytest.mark.parametrize("dtype_name", ["float32", "float64"])
+def test_spread_and_constant_series_scale_match_main(fakes, dtype_name):
+    torch = pytest.importorskip("torch")
+    dtype = getattr(torch, dtype_name)
+    for val in (0.1, 1.0 / 3.0, 1000.1, 1.0):
+        const = torch.full((33,), val, dtype=dtype)
+        expected_mean = const.mean()
+        for constant in (0.0, 1.0):
+            mean, scale = lazy.time._spread(const, constant=constant)
+            expected_scale = lazy._arrays.deviation(
+                const.var(correction=0), constant
+            )
+            assert torch.equal(mean, expected_mean)
+            assert torch.equal(scale, expected_scale)
+
+    for val in (1.0 / 3.0, 1000.1):
+        arr = np.full(33, val, dtype=np.float64)
+        expected = float(
+            lazy._arrays.deviation(torch.as_tensor(arr).var(correction=0), 0.0)
+        )
+        for model in (
+            "chronos-bolt-small",
+            "timesfm-2.5-200m",
+            "timesfm-3.0",
+            "chronos-2",
+        ):
+            enc = _encoder(f"time:{model}").fit([arr])
+            out = enc.transform([arr])
+            assert float(out[0, -1]) == expected
+
+    const_grad = torch.full((33,), 0.1, dtype=dtype, requires_grad=True)
+    assert not lazy.time._steady(const_grad).requires_grad
+    empty_grad = torch.full((8,), float("nan"), dtype=dtype, requires_grad=True)
+    assert not lazy.time._steady(empty_grad).requires_grad
+
+    ramp = torch.linspace(-1.0, 1.0, 33, dtype=dtype)
+    for const_val in (1.0, 0.1):
+        x = torch.stack(
+            [torch.full((33,), const_val, dtype=dtype), ramp], dim=1
+        )[None]
+        x.requires_grad_(True)
+        enc = _encoder("time:timesfm-3.0").fit([x[0].detach().numpy()])
+        width = enc._n_features_out // 2
+        out = enc.forward(x)
+        expected_zero = float(
+            lazy._arrays.deviation(
+                torch.full((33,), const_val, dtype=dtype).var(correction=0), 0.0
+            )
+        )
+        assert float(out[0, width - 1].detach()) == expected_zero
+        weights = torch.linspace(0.5, 1.5, width - 2, dtype=out.dtype)
+        (out[0, : width - 2] * weights).mean().backward()
+        assert x.grad is not None and bool(x.grad.isfinite().all())
+        if const_val == 1.0:
+            assert float(x.grad[0, :, 0].abs().max()) < 10.0
+
+
+@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+@pytest.mark.parametrize("pooling", ["mean", "spatial"])
+def test_joint_pretrained_handles_channel_unobserved_in_trailing_context(
+    fakes, model, pooling
+):
+    torch = pytest.importorskip("torch")
+    context = lazy.time.Pretrained.recipes[model].context
+    arr = np.random.default_rng(157).normal(size=(context + 100, 2))
+    arr[:16, 0] = np.nan
+    arr[100:, 1] = np.nan
+    kwargs = {"pooling": pooling}
+    if pooling == "spatial":
+        kwargs.update({"n_bins": 4, "n_groups": 4})
+    enc = _encoder(f"time:{model}", **kwargs).fit([arr])
+    width = enc._n_features_out // 2
+    with pytest.warns(lazy.LazyWarning):
+        out = enc.transform([arr])
+    assert np.isfinite(out).all() and np.abs(out).max() < 10.0
+    assert np.all(out[0, width : 2 * width - 2] == 0.0)
+    np.testing.assert_allclose(
+        out[0, -2:],
+        [arr[:100, 1].mean(), arr[:100, 1].std()],
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    tensor = torch.tensor(enc._stacked([arr]), requires_grad=True)
+    fwd = enc.forward(tensor)
+    np.testing.assert_allclose(
+        fwd.detach().cpu().numpy(), out, rtol=1e-5, atol=1e-5
+    )
+    weights = torch.linspace(0.5, 1.5, width - 2, dtype=fwd.dtype)
+    (fwd[0, : width - 2] * weights).sum().backward()
+    assert tensor.grad is not None and bool(tensor.grad.isfinite().all())
+    assert bool((tensor.grad[0, :, 1] == 0).all())
+    assert float(tensor.grad[0, 100:, 0].abs().sum()) > 0
+
+
+def test_timesfm3_wrap_preprocess_matches_upstream_with_finite_grads():
+    torch = pytest.importorskip("torch")
+    tfm3 = pytest.importorskip("timesfm3.torch")
+
+    tx_cfg = tfm3.TransformerConfig(
+        model_dims=16,
+        hidden_dims=32,
+        num_heads=4,
+        attention_norm="rms",
+        feedforward_norm="rms",
+        qk_norm="rms",
+        use_bias=False,
+        use_rope_seq=True,
+        use_rope_var=True,
+        ff_activation="swish",
+        deterministic=True,
+    )
+    net = tfm3.TimesFM3Torch(
+        input_patch_len=8,
+        output_patch_len=16,
+        residual_block_config=tfm3.ResidualBlockConfig(
+            hidden_dims=32,
+            output_dims=16,
+            use_bias=True,
+            activation="swish",
+        ),
+        transformer_config=tfm3.StackedTransformersConfig(
+            num_layers=1, transformer=tx_cfg
+        ),
+        use_variate_attention=True,
+        use_frozen_running_stats=True,
+    ).eval()
+    orig = net._preprocess
+    lazy.time._timesfm3_wrap_preprocess(net)
+    values = torch.tensor(
+        [
+            [
+                [
+                    [0.0] * 8,
+                    [0.1] * 8,
+                    [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+                ],
+                [
+                    [2.5] * 8,
+                    [2.5] * 8,
+                    [0.0, 1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0],
+                ],
+            ]
+        ],
+        dtype=torch.float32,
+    )
+    masks = torch.zeros_like(values, dtype=torch.bool)
+    masks[0, 0, 0, :] = True
+    masks[0, 1, 2, 4:] = True
+    patch_is_target = torch.zeros((1, 2, 3), dtype=torch.bool)
+    patch_is_target[0, :, 2] = True
+    cpm = torch.tensor([[False, True, False]])
+
+    with torch.no_grad():
+        ref = orig(
+            values, masks, patch_is_target, freeze_after=1, patch_cpm_mask=cpm
+        )
+        got = net._preprocess(
+            values, masks, patch_is_target, freeze_after=1, patch_cpm_mask=cpm
+        )
+    for r, g in zip(ref, got, strict=True):
+        if isinstance(r, tuple):
+            for ra, ga in zip(r, g, strict=True):
+                assert torch.equal(ra, ga)
+        else:
+            assert torch.equal(r, g)
+
+    v_grad = values.detach().clone().requires_grad_(True)
+    res_in, res_out, _, (rm, rs), _ = net._preprocess(
+        v_grad, masks, patch_is_target, freeze_after=1, patch_cpm_mask=cpm
+    )
+    (res_in.sum() + res_out.sum() + rm.sum() + rs.sum()).backward()
+    assert v_grad.grad is not None and bool(v_grad.grad.isfinite().all())
+    assert bool((v_grad.grad[masks] == 0).all())
