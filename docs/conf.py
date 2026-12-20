@@ -740,7 +740,12 @@ def _resolve_alias(
 
 
 def _hide_private_constructor_args(obj: Any) -> None:
-    """Omits private constructor args and displays ``_UNSET`` as ``None``."""
+    """Omits private constructor args and displays ``_UNSET`` as ``None``.
+
+    ``lazy.interp.Explanation`` is currently its only user (hiding
+    ``_draws`` and ``_draws_half`` and rendering ``draws=_UNSET`` as
+    ``None``).
+    """
     constructor = getattr(obj, "constructor", None)
     if constructor is None:
         return

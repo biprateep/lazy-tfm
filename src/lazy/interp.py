@@ -554,6 +554,8 @@ class Explanation:
             before it was kept: the rows are then numbered from 0.
     """
 
+    # __init__ repeats every field and default; adding a field requires
+    # updating both.
     method: str
     metrics: tuple[Metric, ...]
     feature_names: tuple[str, ...]
@@ -608,24 +610,12 @@ class Explanation:
         _draws: _typing.FloatArray | None = _UNSET,
         _draws_half: _typing.FloatArray | None = _UNSET,
     ) -> None:
-        resolved_half: _typing.FloatArray | None = (
-            None if _draws_half is _UNSET else _draws_half
-        )
         if draws is not _UNSET:
-            # dataclasses.replace always forwards existing _draws (not _UNSET).
-            if _draws is _UNSET and resolved_half is not None:
-                raise ValueError("pass draws or _draws_half, not both")
-            resolved_draws = draws
-            resolved_half = None
+            resolved_draws: _typing.FloatArray | None = draws
+            resolved_half: _typing.FloatArray | None = None
         else:
             resolved_draws = None if _draws is _UNSET else _draws
-            if resolved_draws is not None and resolved_half is not None:
-                raise ValueError("cannot store both draws and _draws_half")
-        if resolved_half is not None and resolved_half.shape != values.shape:
-            raise ValueError(
-                f"half-gap shape {resolved_half.shape} must match values "
-                f"shape {values.shape}"
-            )
+            resolved_half = None if _draws_half is _UNSET else _draws_half
         object.__setattr__(self, "method", method)
         object.__setattr__(self, "metrics", metrics)
         object.__setattr__(self, "feature_names", feature_names)
@@ -651,13 +641,9 @@ class Explanation:
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         """Restores pickles saved before ``draws`` became a property."""
-        restored = dict(state)
-        legacy_draws = restored.pop("draws", None)
-        if restored.get("_draws") is None and legacy_draws is not None:
-            restored["_draws"] = legacy_draws
-        restored.setdefault("_draws", None)
-        restored.setdefault("_draws_half", None)
-        self.__dict__.update(restored)
+        state.setdefault("_draws", state.pop("draws", None))
+        state.setdefault("_draws_half", None)
+        self.__dict__.update(state)
 
     @property
     def draws(self) -> _typing.FloatArray | None:
@@ -673,9 +659,10 @@ class Explanation:
         ``n_permutations / 2`` or 2 times the memory of ``values``.
         For ``"integrated_gradients"`` with an even ``n_steps``, the
         explanation stores only half the gap between the two sums (the
-        size of ``values`` instead of twice it) and rebuilds ``draws``
-        on read; :meth:`importance` with ``uncertainty="method"`` reads
-        the compact half-gap directly without materializing ``draws``.
+        size of ``values`` instead of twice it) and each read allocates
+        a new array of twice the size of ``values`` (``exp.draws is
+        exp.draws`` is ``False``, and writing into the returned array
+        does not change the explanation).
         The two half-sums are not independent samples: their spread
         estimates the Riemann sum's error (Richardson), not a sampling
         error. ``None`` for exact Shapley values, ``"loco"``,
@@ -697,14 +684,6 @@ class Explanation:
         np.add(self.values, self._draws_half, out=out[..., 0])
         np.subtract(self.values, self._draws_half, out=out[..., 1])
         return out
-
-    def _draw_count(self) -> int | None:
-        """Number of draws without materializing compact half-gap storage."""
-        if self._draws is not None:
-            return int(self._draws.shape[-1])
-        if self._draws_half is not None:
-            return 2
-        return None
 
     @property
     def sum_error(self) -> _typing.FloatArray | None:
@@ -955,7 +934,11 @@ class Explanation:
         """
         chosen = _metric_positions(self.metrics, metric)
         _check_importance(signed, uncertainty, n_resamples, seed, interval)
-        n_draws = self._draw_count()
+        n_draws = (
+            2
+            if self._draws_half is not None
+            else (None if self._draws is None else int(self._draws.shape[-1]))
+        )
         if uncertainty == "method" and (n_draws or 0) < 2:
             raise ValueError(
                 f"uncertainty='method' needs two draws or more of the "
@@ -975,13 +958,8 @@ class Explanation:
             resampled = np.einsum("bn,knp->kbp", counts, values) / n_rows
             lower, upper = np.quantile(resampled, interval, axis=1)
         elif uncertainty == "method":
-            if self._draws is not None:
-                error = _jackknife_error(self._draws[chosen], signed)
-            else:
-                half = typing.cast(_typing.FloatArray, self._draws_half)
-                error = _jackknife_error_from_half(
-                    self.values, half, chosen, signed
-                )
+            draws = typing.cast(_typing.FloatArray, self.draws)
+            error = _jackknife_error(draws[chosen], signed)
             lower, upper = (
                 importances + special.ndtri(one) * error for one in interval
             )
@@ -1084,43 +1062,6 @@ def _jackknife_error(
         left_out = np.abs(left_out)
     estimates = left_out.mean(axis=1)
     return np.asarray(estimates.std(axis=-1) * math.sqrt(n_draws - 1))
-
-
-def _jackknife_error_from_half(
-    values: _typing.FloatArray,
-    half: _typing.FloatArray,
-    chosen: Sequence[int],
-    signed: bool,
-) -> _typing.FloatArray:
-    """Two-draw jackknife error from ``values`` and ``half`` without stacking.
-
-    Args:
-        values: Attributions of all metrics, shape
-            (n_metrics, n_rows, n_features).
-        half: Half the gap between the odd and even half-step sums, matching
-            ``values.shape``.
-        chosen: Positions of the selected metrics along axis 0.
-        signed: Whether importance averages attributions or their magnitudes.
-
-    Returns:
-        Standard error of each importance, shape (len(chosen), n_features).
-    """
-    errors = np.empty((len(chosen), values.shape[2]), dtype=np.float64)
-    if signed:
-        for out_idx, metric_idx in enumerate(chosen):
-            errors[out_idx] = np.abs(
-                half[metric_idx].mean(axis=0, dtype=np.float64)
-            )
-        return errors
-    for out_idx, metric_idx in enumerate(chosen):
-        plus = np.add(values[metric_idx], half[metric_idx], dtype=np.float64)
-        minus = np.subtract(
-            values[metric_idx], half[metric_idx], dtype=np.float64
-        )
-        np.abs(plus, out=plus)
-        np.abs(minus, out=minus)
-        errors[out_idx] = 0.5 * np.abs(plus.mean(axis=0) - minus.mean(axis=0))
-    return errors
 
 
 def _check_importance(

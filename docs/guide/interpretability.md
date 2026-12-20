@@ -335,8 +335,8 @@ order, so halving the steps doubles it, and Richardson's extrapolation gives
 the error of $\phi^{(m)}$ as
 $(\phi^{(m)} - \phi^{\mathrm{even}}) / (2^1 - 1)
 = (\phi^{\mathrm{odd}} - \phi^{\mathrm{even}}) / 2$, half the gap between the
-two. `importance(uncertainty="method")` computes these error bars directly from
-the stored half-gap without materializing `draws`. The two half-sums are not
+two. `importance(uncertainty="method")` turns it into error bars: the
+jackknife over two draws is half their gap. The two half-sums are not
 independent samples, so their spread estimates the quadrature error, not a
 sampling error. On a model that ranks its inputs, both sums are of the same
 smoothed model.

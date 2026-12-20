@@ -3065,15 +3065,19 @@ def test_compact_ig_stores_half_gap_and_matches_coarse_sum(differentiable):
             imp = level.importance(
                 uncertainty="method", signed=signed, interval=(0.16, 0.84)
             )
+            explicit = dataclasses.replace(level, draws=level.draws)
+            explicit_imp = explicit.importance(
+                uncertainty="method", signed=signed, interval=(0.16, 0.84)
+            )
             assert imp.attrs["n_draws"] == 2
-            ref_err = interp._jackknife_error(level.draws, signed)
-            for k, metric in enumerate(level.metrics):
-                got_err = (
-                    imp[f"{metric.name}_upper"] - imp[metric.name]
-                ) / special.ndtri(0.84)
-                np.testing.assert_allclose(
-                    got_err, ref_err[k], rtol=1e-14, atol=1e-15
-                )
+            pd.testing.assert_frame_equal(imp, explicit_imp, check_exact=True)
+        first = level.draws
+        second = level.draws
+        assert first is not None and second is not None
+        assert first is not second
+        sentinel = first[0, 0, 0, 0]
+        first[0, 0, 0, 0] = sentinel + 123.0
+        assert level.draws[0, 0, 0, 0] == sentinel
 
 
 def test_internal_paths_never_materialize_compact_ig_draws(
@@ -3084,11 +3088,6 @@ def test_internal_paths_never_materialize_compact_ig_draws(
     assert exp._draws_half is not None and exp.columns is not None
     exp.importance(uncertainty=None)
     exp.importance(uncertainty="bootstrap", n_resamples=8, seed=0)
-    exp.importance(uncertainty="method", signed=True)
-    exp.importance(uncertainty="method", signed=False)
-    exp.columns.importance(uncertainty="method", signed=True)
-    drawn = exp.plot(uncertainty="method")
-    plt.close(drawn.figure)
     _ = (exp.table(), exp.sum_error)
     assert dataclasses.replace(exp, n_members=3)._draws_half is exp._draws_half
     deepcopied = copy.deepcopy(exp)
@@ -3165,47 +3164,6 @@ def test_explanation_replace_keeps_or_clears_draws_and_half():
         custom,
     )
     np.testing.assert_array_equal(positional.draws, custom)
-
-
-def test_explanation_rejects_conflicting_or_malformed_draws():
-    metrics = interp._check_metric("crps")
-    values = np.ones((1, 2, 3))
-    full = np.zeros((1, 2))
-    half = np.full((1, 2, 3), 0.25)
-    custom = np.stack([values + 1.0, values - 1.0], axis=-1)
-    ig_exp = interp.Explanation(
-        "integrated_gradients",
-        metrics,
-        ("a", "b", "c"),
-        values,
-        full,
-        full,
-        _draws_half=half,
-    )
-    for bad_draws in (custom, None):
-        with pytest.raises(ValueError, match="not both"):
-            interp.Explanation(
-                "integrated_gradients",
-                metrics,
-                ("a", "b", "c"),
-                values,
-                full,
-                full,
-                draws=bad_draws,
-                _draws_half=half,
-            )
-    with pytest.raises(ValueError, match="cannot store both"):
-        dataclasses.replace(ig_exp, _draws=custom)
-    with pytest.raises(ValueError, match="half-gap shape"):
-        interp.Explanation(
-            "integrated_gradients",
-            metrics,
-            ("a", "b", "c"),
-            values,
-            full,
-            full,
-            _draws_half=np.zeros((1, 2, 2)),
-        )
     with pytest.raises((dataclasses.FrozenInstanceError, AttributeError)):
         ig_exp.draws = None  # type: ignore[misc]
 
@@ -3260,31 +3218,3 @@ def test_compact_ig_pickles_smaller_and_reads_legacy_states():
         pickle.dumps(_LegacyExplanationPickle({**base_state, "draws": None}))
     )
     assert legacy_none.draws is None and legacy_none._draws_half is None
-
-
-def test_jackknife_error_from_half_accumulates_float32_in_float64():
-    rng = np.random.default_rng(13)
-    vals32 = rng.normal(loc=1000.0, scale=1.0, size=(1, 1000, 4)).astype(
-        np.float32
-    )
-    half32 = rng.normal(loc=0.0, scale=1e-4, size=(1, 1000, 4)).astype(
-        np.float32
-    )
-    vals64 = vals32.astype(np.float64)
-    half64 = half32.astype(np.float64)
-    draws64 = np.stack([vals64 + half64, vals64 - half64], axis=-1)
-
-    got_signed = interp._jackknife_error_from_half(
-        vals32, half32, [0], signed=True
-    )
-    assert got_signed.dtype == np.float64
-    np.testing.assert_allclose(
-        got_signed, np.abs(half64.mean(axis=1)), rtol=1e-12
-    )
-    got_abs = interp._jackknife_error_from_half(
-        vals32, half32, [0], signed=False
-    )
-    assert got_abs.dtype == np.float64
-    np.testing.assert_allclose(
-        got_abs, interp._jackknife_error(draws64, signed=False), rtol=1e-12
-    )
