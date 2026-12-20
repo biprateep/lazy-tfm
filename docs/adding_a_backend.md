@@ -72,7 +72,11 @@ What a backend must do around the whole fit goes in
 parameter is validated (TabFM clips the context targets to its bins' support
 there), and `_after_fit`, which runs once the fit has succeeded and
 `provenance_` is checked (LimiX records each member's pipeline there), rather
-than in an override of `_fit`.
+than in an override of `_fit`. Backend-specific parameter validation goes in
+`_check_backend_params`, which runs after uniform parameter validation and
+before the checkpoint loads for either task (and may record resolved parameters
+as fitted attributes); regression-only resolution runs right after it in
+`_check_regression_params`.
 
 `_predict_group` receives a chunk of prepared queries and must return a
 {mod}`lazy.distributions` object of the kind `native_output` declares (a
@@ -184,6 +188,26 @@ TabICL's and TabFM's fill it with its context column's mean
 fills it with the mean of the column's observed values. The networks of
 LimiX-2 and Kumo Tabular read a `NaN` themselves. Without the flag,
 `_differentiable_density` refuses a `NaN`.
+
+Inside `_differentiable.constant_context()`, a differentiable pass whose
+context needs no gradient may encode the context once without autograd and
+decode queries against it, keeping only the queries on the autograd graph.
+`ContextEnsembleEstimator._caches_context(X)` holds the shared condition: it
+returns `True` when `_differentiable.caches_constant_context()` is active,
+`self.kv_cache is not False`, and `not (torch.is_grad_enabled() and
+X.requires_grad)`. A backend overrides `_caches_context` only to add checks
+specific to its own cache.
+
+Two class attributes govern CPU guidance and cache conformance tolerance:
+
+- `cpu_friendly` (default `False`) marks a backend usable on a CPU for every
+  version; `cpu_friendly_versions` (default `()`) lists specific versions that
+  run at a usable speed on a CPU (e.g., `("v3.5-fast",)` for TabPFN,
+  `("v1-small",)` for Kumo Tabular, `("v1.0",)` for Causilo). The helper
+  `_is_cpu_friendly(version)` drives CPU slowness warnings.
+- `kv_cache_rtol` (default `1e-5`) sets how closely cached and uncached outputs
+  agree on a CPU in the conformance checks (e.g., `1e-4` for TabPFN, TabICL,
+  TabFM, LimiX-2, and Causilo; `1e-3` for Kumo Tabular).
 
 A backend that computes in bfloat16 under `mixed_precision` sets
 `mixed_precision_dtype = "bfloat16"`, as TabFM does; the default is

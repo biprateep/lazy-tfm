@@ -86,6 +86,9 @@ values broadening them.
 ## Which model should I use?
 
 With a GPU, the default TabPFN-3.5 is close to the most accurate model at a
-fraction of the cost. Without one, or when permissive licensing is needed,
-TabICLv2 is the model to use, and on DC1 LimiX-2 performs best when
-the training set is biased. {doc}`choosing` gives the reasons.
+fraction of the cost. Without one, `TabICLv2` (`cpu_friendly=True`),
+`Causilo v1.0`, and `Kumo Tabular v1-small` run on a CPU, and
+`TabPFN v3.5-fast` runs up to about 5,000 rows (`cpu_friendly_versions`); for
+permissive licensing, `TabICLv2` and `Kumo Tabular` are the options, and on DC1
+LimiX-2 performs best when the training set is biased. {doc}`choosing` gives
+the reasons.

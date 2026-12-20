@@ -26,8 +26,9 @@
 # [![View on GitHub](https://img.shields.io/badge/View%20on-GitHub-181717?logo=github)](https://github.com/biprateep/lazy-tfm/blob/tutorials/multimodal.ipynb)
 #
 # A single number per row hides most of what a model of $p(y \mid x)$ knows. In
-# this tutorial, we predict the annual medical insurance charges of
-# individuals, a target which splits into bands, so that for some people the
+# this tutorial (about *multimodal target distributions*, not multimodal input
+# data such as images or text), we predict the annual medical insurance charges
+# of individuals, a target which splits into bands, so that for some people the
 # predicted distribution has two peaks and its mean falls between them, where
 # there is little probability. We compare the four point estimates of `lazy`,
 # draw samples from the distributions, and score them with proper scoring rules

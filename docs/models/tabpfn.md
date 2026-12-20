@@ -78,24 +78,28 @@ it from the installed `tabpfn` package.
 | Precision | autocast on a GPU, sometimes bfloat16 on a CPU | autocast on a CUDA GPU, float32 on a CPU or an Apple GPU |
 | Random seed | 0 | `random_state=0` |
 | Row subsampling | none | none (`bag_size=None`) |
+| Differentiable pass | not applicable | yes: v3.5/v3.5-fast own recipe (`transforms="auto"`, smoothed query ranks); earlier versions with `transforms=("none",)` and `outlier_threshold=None`; missing values supported |
 
 ## Built-in standardizations
 
 TabPFN standardizes both the features and the target. The target is z-scored
 with the mean and standard deviation of the context, and the predicted bucket
-probabilities are mapped back to the original units. Before the network, each
-ensemble member removes constant columns, applies its version's feature
-transform (none for v3.5, quantile or squashing transforms for earlier
-versions), adds a "fingerprint" feature that identifies duplicate rows,
-shuffles the columns and soft-clips outliers. Inside the network, missing and
-infinite values get indicator features and are imputed with the context mean,
-and every feature is z-scored on the context and clipped at 100 standard
-deviations. TabPFN-3.5 also adds each value's empirical rank within the
-context as an extra input. lazy keeps all of these. A rank is a step function
-of the value, so the gradient methods of {func}`lazy.interp.explain` attribute
-a smoothed model, and `Explanation.smoothing_gap` reports how far it is from
-TabPFN's own; {func}`lazy.interp.explain_context` keeps the exact ranks, and
-warns that its gradient misses what they carry
+probabilities are mapped back to the original units.
+
+Before the network, each ensemble member removes constant columns, applies its
+version's feature transform (none for v3.5, quantile or squashing transforms
+for earlier versions), adds a "fingerprint" feature that identifies duplicate
+rows, shuffles the columns and soft-clips outliers.
+
+Inside the network, missing and infinite values get indicator features and are
+imputed with the context mean, and every feature is z-scored on the context and
+clipped at 100 standard deviations. TabPFN-3.5 also adds each value's empirical
+rank within the context as an extra input. lazy keeps all of these. A rank is a
+step function of the value, so the gradient methods of
+{func}`lazy.interp.explain` attribute a smoothed model, and
+`Explanation.smoothing_gap` reports how far it is from TabPFN's own;
+{func}`lazy.interp.explain_context` keeps the exact ranks, and warns that its
+gradient misses what they carry
 ([Models that rank their inputs](../guide/interpretability.md#models-that-rank-their-inputs)).
 
 ## Where lazy differs
@@ -104,13 +108,15 @@ lazy runs every version with the same parameters and the same defaults as the
 other models, so a few settings differ from the creators'. We run exactly
 `n_estimators` members, eight by default, including for TabPFN-3.5-fast, whose
 checkpoint asks for four, and we never raise the count for wide tables as
-TabPFN does, so that a member count means the same thing for every model. We
-also turn off TabPFN's automatic detection of categorical columns (which
+TabPFN does, so that a member count means the same thing for every model.
+
+We also turn off TabPFN's automatic detection of categorical columns (which
 treats a numeric column with few distinct values as categorical): a column is
 categorical only when `categorical_features` marks it, and TabPFN then
 encodes it with its version's own encoding. We cache the context's keys and
 values at full precision, which makes repeated predictions faster and changes
 them only by rounding, and we always compute in float32 on a CPU.
+
 lazy's density is also constant within each bucket, while TabPFN gives its two
 outermost buckets half-normal tails; this only matters about 128 standard
 deviations from the mean of the context targets. When `transforms` is set
