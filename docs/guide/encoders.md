@@ -1338,14 +1338,17 @@ naming `lazy-tfm[encoders]` (or raises `ImportError` when
 `categorical_features=None`). Under `categorical_features="from_dtype"`,
 undeclared string or object columns inferred as categorical are cast to pandas
 `category` dtype with a {class}`~lazy.LazyWarning` carrying any schema notices
-for those columns. Inferred image or array columns without the `encoders` extra raise
-`ImportError` hinting `pip install 'lazy-tfm[encoders]'`. Opt out by casting
-the column to pandas `category` dtype (`.astype("category")`), passing
+for those columns. Inferred image or array columns without the `encoders` extra
+raise `ImportError` hinting `pip install 'lazy-tfm[encoders]'`. Opt out by
+casting the column to pandas `category` dtype (`.astype("category")`), passing
 `categorical_features=None` or an explicit column list/mask (which disables
 automatic string-to-categorical casting for unlisted columns), or passing an
-explicit `make_pipeline(Tabularizer(...), ...)`. A {class}`~lazy.Tabularizer` that passes a column declared `"categorical"`,
-or an undeclared string or object column inferred as categorical under
-`remainder="infer"`, through unchanged emits it with pandas `category` dtype.
+explicit `make_pipeline(Tabularizer(...), ...)`. A {class}`~lazy.Tabularizer`
+that passes a column declared `"categorical"`, or an undeclared string or object
+column inferred as categorical under `remainder="infer"`, through unchanged
+emits it with pandas `category` dtype, turning values `fit` never saw into
+missing values in `transform` output (a lazy model reads them as missing in
+either case).
 
 When transforming a named {class}`pandas.DataFrame` whose columns match
 `feature_names_in_` as a set (with no duplicates) in a different order,

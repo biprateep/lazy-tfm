@@ -105,9 +105,10 @@ change the API.
   `LazyWarning` carrying any schema notices for those columns. `Tabularizer`
   also emits columns declared `"categorical"`, and undeclared string or object
   columns inferred as categorical under `remainder="infer"`, as pandas
-  `category` dtype when they pass through unchanged. Opt out with `.astype("category")`, `categorical_features=None`
-  or an explicit list/mask, or an explicit `Tabularizer`
-  ([#736](https://github.com/biprateep/lazy-tfm/issues/736)).
+  `category` dtype when they pass through unchanged (values `fit` never saw
+  become missing in `transform` output). Opt out with `.astype("category")`,
+  `categorical_features=None` or an explicit list/mask, or an explicit
+  `Tabularizer` ([#736](https://github.com/biprateep/lazy-tfm/issues/736)).
 - `Tabularizer.remainder` now defaults to `"infer"` (and `Tabularizer.columns`
   defaults to `None`), so `Tabularizer(columns={...})` without `remainder=`
   infers undeclared columns (prose strings can become `"text"`, and path

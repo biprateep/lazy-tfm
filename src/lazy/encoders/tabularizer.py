@@ -404,9 +404,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     ``table="keep"`` is ``table=Source(columns=None)``: the table is no
     source, the embeddings alone share the ``n_columns`` columns, and the
     table's columns follow them unchanged, as ``remainder`` gives them,
-    each keeping its type, a category and a missing value too, for the
-    model to read as it reads a table without a Tabularizer. A table that
-    is selected keeps its columns' types likewise.
+    each keeping its type (except declared or inferred categorical string
+    columns, emitted as pandas ``category`` dtype, with unseen query values
+    becoming missing), a category and a missing value too, for the model
+    to read as it reads a table without a Tabularizer. A table that is
+    selected keeps its columns' types likewise.
 
     Each reduced column of an embedding belongs to one column of items. A
     missing item is therefore ``NaN`` in its own columns alone, which the
@@ -574,11 +576,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         remainder: What becomes of the columns not in ``columns`` before
             they form the table: ``"infer"`` (the default) infers their roles
             via :func:`~lazy.infer_schema` (keeping inferred scalar columns as
-            passthrough), ``"passthrough"`` keeps them unchanged with no item
-            inference, ``"drop"`` drops them (raising ``ValueError`` when
-            ``columns=None``), and a transformer transforms them, as in
-            :class:`~sklearn.compose.ColumnTransformer`; a transformer
-            such as ``OneHotEncoder`` encodes columns that are not
+            passthrough, and emitting string or object columns inferred as
+            categorical as pandas ``category`` dtype, with unseen query values
+            becoming missing), ``"passthrough"`` keeps them unchanged with no
+            item inference (emitting columns declared ``"categorical"`` as
+            pandas ``category`` dtype), ``"drop"`` drops them (raising
+            ``ValueError`` when ``columns=None``), and a transformer transforms
+            them, as in :class:`~sklearn.compose.ColumnTransformer`; a
+            transformer such as ``OneHotEncoder`` encodes columns that are not
             numeric. ``columns=None`` declares no columns explicitly, so
             ``remainder="passthrough"`` keeps every column as a table column.
         categorical_encoder: The encoder of each column of the table that
