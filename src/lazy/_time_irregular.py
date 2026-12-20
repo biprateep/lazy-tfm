@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import dataclasses
-import numbers
+import datetime
 from typing import Any, Literal
 
 import numpy as np
@@ -111,7 +111,8 @@ class IrregularBatch:
         Returns:
             Tuple ``(values_t, times_t, mask_t)``, each of shape
             ``(n, n_channels, length)``; ``values_t`` and ``times_t`` have
-            ``target_dtype`` and ``mask_t`` has dtype ``torch.bool``.
+            the requested floating-point dtype (default ``torch.float64``)
+            and ``mask_t`` has dtype ``torch.bool``.
 
         Raises:
             ValueError: If ``dtype`` is not a floating-point torch dtype.
@@ -223,15 +224,6 @@ def _check_known_channels(
         )
 
 
-def is_irregular_frame(item: Any) -> bool:
-    """Whether ``item`` is a long DataFrame with exact irregular columns."""
-    return (
-        isinstance(item, pd.DataFrame)
-        and not item.columns.has_duplicates
-        and set(item.columns) == _IRREGULAR_COLUMN_SET
-    )
-
-
 def looks_like_irregular_frame(item: Any) -> bool:
     """Whether ``item`` shares at least two names with irregular columns."""
     return (
@@ -276,48 +268,10 @@ def _index_to_int64_seconds(
 ) -> _ParsedTimes:
     """Converts a datetime or timedelta index to int64 with unit scale."""
     unit = getattr(index, "unit", "ns")
-    if unit not in _UNIT_SCALES:
-        index = index.as_unit("ns")
-        unit = "ns"
     raw_i64 = index.to_numpy().view(np.int64)
     return _ParsedTimes(
         raw=raw_i64, unit="seconds", scale=_UNIT_SCALES[unit], kind="int64"
     )
-
-
-def _parse_real_object(
-    series: pd.Series, name: str, *, allow_missing: bool
-) -> _typing.FloatArray:
-    """Validates scalar real entries in an ``object``-dtype column."""
-    cleaned: list[Any] = []
-    for val in series.tolist():
-        if not pd.api.types.is_scalar(val):
-            raise ValueError(
-                f"column {name!r} in an irregular time series must contain "
-                f"scalar real numbers; got {type(val).__name__}"
-            )
-        if val is None or bool(pd.isna(val)):
-            if not allow_missing:
-                raise ValueError(
-                    f"column {name!r} in an irregular time series must "
-                    "contain only finite real numbers"
-                )
-            cleaned.append(np.nan)
-            continue
-        if isinstance(val, (bool, np.bool_)) or not isinstance(
-            val, numbers.Real
-        ):
-            raise ValueError(
-                f"column {name!r} in an irregular time series must contain "
-                f"only real numbers; got {type(val).__name__}"
-            )
-        cleaned.append(val)
-    try:
-        return np.asarray(cleaned, dtype=np.float64)
-    except OverflowError as error:
-        raise ValueError(
-            f"column {name!r} in an irregular time series overflows float64"
-        ) from error
 
 
 def _parse_times(series: pd.Series) -> _ParsedTimes:
@@ -350,6 +304,18 @@ def _parse_times(series: pd.Series) -> _ParsedTimes:
             "column 'time' in an irregular time series must be real numeric, "
             "datetime, or timedelta, not complex"
         )
+    if pd.api.types.is_unsigned_integer_dtype(dtype):
+        if bool(series.isna().any()):
+            raise ValueError(
+                "column 'time' in an irregular time series must contain only "
+                "finite values"
+            )
+        return _ParsedTimes(
+            raw=series.to_numpy(dtype=np.float64),
+            unit="numeric",
+            scale=1.0,
+            kind="float64",
+        )
     if pd.api.types.is_integer_dtype(dtype):
         if bool(series.isna().any()):
             raise ValueError(
@@ -373,7 +339,29 @@ def _parse_times(series: pd.Series) -> _ParsedTimes:
             raw=times, unit="numeric", scale=1.0, kind="float64"
         )
     if pd.api.types.is_object_dtype(dtype):
-        times = _parse_real_object(series, "time", allow_missing=False)
+        raw_vals = series.tolist()
+        if any(
+            isinstance(val, (pd.Timestamp, datetime.datetime))
+            for val in raw_vals
+        ):
+            raise ValueError(
+                "column 'time' in an irregular time series mixes time zones "
+                "or datetime objects; convert to one time zone first"
+            )
+        if any(isinstance(val, (bool, np.bool_)) for val in raw_vals):
+            raise ValueError(
+                "column 'time' in an irregular time series must contain only "
+                "real numbers"
+            )
+        try:
+            times = pd.to_numeric(series, errors="raise").to_numpy(
+                dtype=np.float64, na_value=np.nan
+            )
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                "column 'time' in an irregular time series must contain only "
+                "real numbers"
+            ) from error
         if not bool(np.isfinite(times).all()):
             raise ValueError(
                 "column 'time' in an irregular time series must contain only "
@@ -404,7 +392,20 @@ def _parse_values(series: pd.Series) -> _typing.FloatArray:
     if pd.api.types.is_numeric_dtype(dtype):
         return series.to_numpy(dtype=np.float64, na_value=np.nan)
     if pd.api.types.is_object_dtype(dtype):
-        return _parse_real_object(series, "value", allow_missing=True)
+        if any(isinstance(val, (bool, np.bool_)) for val in series.tolist()):
+            raise ValueError(
+                "column 'value' in an irregular time series must contain only "
+                "real numbers"
+            )
+        try:
+            return pd.to_numeric(series, errors="raise").to_numpy(
+                dtype=np.float64, na_value=np.nan
+            )
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                "column 'value' in an irregular time series must contain only "
+                "real numbers"
+            ) from error
     raise ValueError(
         "column 'value' in an irregular time series must be real numeric; "
         f"got dtype {dtype}"
@@ -440,18 +441,16 @@ def _relative_times(
     """Computes sort keys, float64 relative times from first finite, span."""
     obs_raw = parsed.raw[observed]
     if parsed.kind == "int64":
-        sort_keys: npt.NDArray[Any] = obs_raw - obs_raw.min()
+        with np.errstate(over="ignore"):
+            sort_keys: npt.NDArray[Any] = obs_raw - obs_raw.min()
+        if bool((sort_keys < 0).any()):
+            raise ValueError(
+                "column 'time' span in an irregular time series overflows int64"
+            )
         rel_times = sort_keys.astype(np.float64) / parsed.scale
     else:
-        t0 = float(obs_raw.min())
-        with np.errstate(over="ignore"):
-            rel_times = np.asarray(obs_raw - t0, dtype=np.float64)
+        rel_times = np.asarray(obs_raw - float(obs_raw.min()), dtype=np.float64)
         sort_keys = rel_times
-    if not bool(np.isfinite(rel_times).all()):
-        raise ValueError(
-            "column 'time' duration in an irregular time series overflows "
-            "float64"
-        )
     return sort_keys, rel_times, float(rel_times.max())
 
 
@@ -602,14 +601,14 @@ def from_regular(
     """Converts a 1-D/2-D regular series or wide DataFrame to layout.
 
     Wide DataFrames keep positional column order (matching the regular time
-    encoders' ``to_numpy`` reading) and receive integer positional labels
-    ``0, 1, ...`` unless ``channels`` supplies names for those positions.
+    encoders' ``to_numpy`` reading) and use positional labels ``0, 1, ...``
+    only; passing named channels raises ``ValueError``.
 
     Args:
         item: 1-D array ``(length,)``, 2-D array ``(length, n_channels)``,
             or wide DataFrame with channels as columns.
-        channels: Optional ordered channel vocabulary whose length must match
-            the item's channel count.
+        channels: Optional positional channel vocabulary ``(0, 1, ..., C-1)``
+            matching the item's channel count.
 
     Returns:
         An :class:`IrregularSeries` with ``time_unit="numeric"`` and index
@@ -617,7 +616,8 @@ def from_regular(
 
     Raises:
         ValueError: If ``item`` is unreadable, has rank other than 1 or 2,
-            has no finite value, or disagrees with ``len(channels)``.
+            has no finite value, or ``channels`` is not positional
+            ``(0, 1, ..., n_channels - 1)``.
     """
     try:
         arr = (
@@ -639,15 +639,19 @@ def from_regular(
             f"(length, n_channels); got shape {arr.shape}"
         )
     n_channels = int(arr.shape[1])
+    native: tuple[Any, ...] = tuple(range(n_channels))
     if channels is None:
-        out_channels: tuple[Any, ...] = tuple(range(n_channels))
+        out_channels = native
     else:
-        out_channels = _validated_channels(channels)
-        if n_channels != len(out_channels):
+        target = _validated_channels(channels)
+        if len(target) != n_channels or not all(
+            type(ch) is not bool and ch == idx for idx, ch in enumerate(target)
+        ):
             raise ValueError(
-                f"time series has {n_channels} channel(s), expected "
-                f"{len(out_channels)}"
+                f"regular time series uses positional channels {native}; "
+                f"got {target}"
             )
+        out_channels = target
     finite = np.isfinite(arr)
     finite_rows = np.flatnonzero(finite.any(axis=1))
     if not finite_rows.size:
@@ -707,8 +711,8 @@ def stack_irregular(
 
     Args:
         items: Sequence of series items.
-        channels: Required ordered channel vocabulary (typically recorded at
-            ``fit`` with :func:`infer_channels`).
+        channels: Required ordered channel vocabulary, such as the tuple
+            returned by :func:`infer_channels`.
 
     Returns:
         An :class:`IrregularBatch` with shapes ``(n, n_channels, length)`` and

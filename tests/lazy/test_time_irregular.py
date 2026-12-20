@@ -2,8 +2,6 @@
 # Copyright (c) 2025 Biprateep Dey
 """Tests for internal irregular long-DataFrame time-series representation."""
 
-import warnings
-
 import numpy as np
 import pandas as pd
 import pytest
@@ -114,9 +112,9 @@ def test_parse_irregular_converts_tz_aware_datetimes_to_utc_seconds():
     assert series.span == pytest.approx(1.0, rel=1e-12, abs=1e-15)
 
 
-def test_parse_irregular_preserves_sub_microsecond_datetime_and_int64_offsets():
+def test_parse_irregular_sorts_sub_ulp_datetime_offsets_accurately():
     base = pd.Timestamp("2026-01-01T00:00:00Z").as_unit("ns")
-    sub_ulp = pd.DataFrame(
+    frame = pd.DataFrame(
         {
             "time": pd.DatetimeIndex(
                 [
@@ -130,9 +128,11 @@ def test_parse_irregular_preserves_sub_microsecond_datetime_and_int64_offsets():
         }
     )
     np.testing.assert_allclose(
-        irr.parse_irregular(sub_ulp).values[0], [0.0, 1.0, 2.0]
+        irr.parse_irregular(frame).values[0], [0.0, 1.0, 2.0]
     )
 
+
+def test_parse_irregular_preserves_large_int64_offsets():
     int_df = pd.DataFrame(
         {
             "time": pd.Series(
@@ -143,10 +143,69 @@ def test_parse_irregular_preserves_sub_microsecond_datetime_and_int64_offsets():
             "value": [2.0, 1.0],
         }
     )
-    s_int = irr.parse_irregular(int_df)
-    np.testing.assert_array_equal(s_int.times[0], [0.0, 100.0])
-    np.testing.assert_array_equal(s_int.values[0], [1.0, 2.0])
-    assert s_int.span == 100.0
+    series = irr.parse_irregular(int_df)
+    np.testing.assert_array_equal(series.times[0], [0.0, 100.0])
+    np.testing.assert_array_equal(series.values[0], [1.0, 2.0])
+    assert series.span == 100.0
+
+
+def test_parse_irregular_rejects_datetime_ns_span_overflow():
+    frame = pd.DataFrame(
+        {
+            "time": pd.to_datetime(["1700-01-01", "2200-01-01"]).as_unit("ns"),
+            "channel": ["g", "g"],
+            "value": [1.0, 2.0],
+        }
+    )
+    with pytest.raises(ValueError, match="time.*overflows int64"):
+        irr.parse_irregular(frame)
+
+
+def test_parse_irregular_rejects_int64_span_overflow():
+    frame = pd.DataFrame(
+        {
+            "time": pd.Series(
+                [np.iinfo(np.int64).min + 10, np.iinfo(np.int64).max - 10],
+                dtype=np.int64,
+            ),
+            "channel": ["g", "g"],
+            "value": [1.0, 2.0],
+        }
+    )
+    with pytest.raises(ValueError, match="time.*overflows int64"):
+        irr.parse_irregular(frame)
+
+
+def test_parse_irregular_reads_uint64_times_as_float64():
+    frame = pd.DataFrame(
+        {
+            "time": pd.Series([0, 2**63], dtype=np.uint64),
+            "channel": ["g", "g"],
+            "value": [1.0, 2.0],
+        }
+    )
+    series = irr.parse_irregular(frame)
+    assert series.times.dtype == np.float64
+    np.testing.assert_array_equal(series.times[0], [0.0, float(2**63)])
+    assert series.span == float(2**63)
+
+
+def test_parse_irregular_rejects_mixed_timezone_object_times():
+    frame = pd.DataFrame(
+        {
+            "time": pd.Series(
+                [
+                    pd.Timestamp("2026-01-01T00:00:00Z"),
+                    pd.Timestamp("2026-01-01T00:00:00-05:00"),
+                ],
+                dtype=object,
+            ),
+            "channel": ["g", "g"],
+            "value": [1.0, 2.0],
+        }
+    )
+    with pytest.raises(ValueError, match="one time zone"):
+        irr.parse_irregular(frame)
 
 
 def test_parse_irregular_converts_timedelta_times_to_relative_seconds():
@@ -199,27 +258,34 @@ def test_parse_irregular_supports_nullable_pandas_dtypes():
     assert irr.is_missing_series(all_na) is True
 
 
-def test_parse_irregular_rejects_unknown_or_invalid_channel_vocabularies():
+def test_parse_irregular_rejects_unknown_channel_against_vocabulary():
     frame = _numeric_frame([(5.0, "r", 4.0)])
     with pytest.raises(ValueError, match="channel.*'r'"):
         irr.parse_irregular(frame, channels=["g", "i"])
-    with pytest.raises(ValueError, match="empty"):
-        irr.parse_irregular(frame, channels=[])
-    with pytest.raises(ValueError, match="duplicate.*'g'"):
-        irr.parse_irregular(frame, channels=["g", "g"])
-    with pytest.raises(ValueError, match="str"):
-        irr.parse_irregular(frame, channels="gr")
-    with pytest.raises(ValueError, match="missing"):
-        irr.parse_irregular(frame, channels=[np.nan, np.nan])
 
 
-def test_validate_irregular_frame_reports_missing_extra_and_duplicate_columns():
-    with pytest.raises(ValueError, match="missing.*'channel'"):
-        irr.validate_irregular_frame(
-            pd.DataFrame({"time": [1.0], "value": [2.0]})
-        )
-    with pytest.raises(ValueError, match="unexpected.*'error'"):
-        irr.validate_irregular_frame(
+@pytest.mark.parametrize(
+    ("bad_channels", "pattern"),
+    [
+        ([], "empty"),
+        (["g", "g"], "duplicate.*'g'"),
+        ("gr", "str"),
+        ([np.nan, np.nan], "missing"),
+    ],
+)
+def test_parse_irregular_rejects_invalid_channel_vocabulary(
+    bad_channels, pattern
+):
+    frame = _numeric_frame([(5.0, "r", 4.0)])
+    with pytest.raises(ValueError, match=pattern):
+        irr.parse_irregular(frame, channels=bad_channels)
+
+
+@pytest.mark.parametrize(
+    ("bad_frame", "pattern"),
+    [
+        (pd.DataFrame({"time": [1.0], "value": [2.0]}), "missing.*'channel'"),
+        (
             pd.DataFrame(
                 {
                     "time": [1.0],
@@ -227,11 +293,18 @@ def test_validate_irregular_frame_reports_missing_extra_and_duplicate_columns():
                     "value": [2.0],
                     "error": [0.1],
                 }
-            )
-        )
-    dup = pd.DataFrame([[1.0, 2.0, 3.0]], columns=["time", "time", "value"])
-    with pytest.raises(ValueError, match="duplicate.*'time'"):
-        irr.validate_irregular_frame(dup)
+            ),
+            "unexpected.*'error'",
+        ),
+        (
+            pd.DataFrame([[1.0, 2.0, 3.0]], columns=["time", "time", "value"]),
+            "duplicate.*'time'",
+        ),
+    ],
+)
+def test_validate_irregular_frame_rejects_bad_columns(bad_frame, pattern):
+    with pytest.raises(ValueError, match=pattern):
+        irr.validate_irregular_frame(bad_frame)
 
 
 def test_is_missing_series_detects_empty_and_all_nan_irregular_frames():
@@ -284,7 +357,7 @@ def test_is_missing_series_rejects_malformed_empty_irregular_frames():
         (
             "value",
             pd.Series([1.0, np.array([1.0, 2.0])], dtype=object),
-            "value.*scalar",
+            "value.*real numbers",
         ),
         ("value", pd.Series([1 + 2j, 3 + 4j]), "value.*complex"),
         ("channel", pd.Series(["g", None], dtype=object), "channel.*missing"),
@@ -314,67 +387,77 @@ def test_parse_irregular_rejects_incomparable_channel_labels():
         irr.parse_irregular(mixed)
 
 
-def test_parse_irregular_rejects_float_span_overflow_without_runtime_warning():
-    overflow_df = _numeric_frame([(-1e308, "g", 1.0), (1e308, "g", 2.0)])
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", RuntimeWarning)
-        with pytest.raises(ValueError, match="time.*overflows"):
-            irr.parse_irregular(overflow_df)
-
-
 def test_irregular_predicates_ignore_wide_dataframes():
     wide_multi = pd.DataFrame({"g": [1.0, 2.0], "r": [3.0, 4.0]})
     wide_single = pd.DataFrame({"value": [1.0, 2.0]})
-    assert not irr.is_irregular_frame(wide_multi)
     assert not irr.looks_like_irregular_frame(wide_multi)
     assert not irr.looks_like_irregular_frame(wide_single)
-    assert irr.is_irregular_frame(_numeric_frame([(1.0, "g", 2.0)]))
     assert irr.looks_like_irregular_frame(
         pd.DataFrame({"time": [1.0], "value": [2.0]})
     )
 
 
-def test_from_regular_reads_1d_2d_and_wide_dataframes_in_positional_order():
+def test_from_regular_converts_1d_array_with_leading_nans():
     one_d = np.array([np.nan, 2.0, np.nan, 4.0, np.nan])
-    s_1d = irr.from_regular(one_d)
-    assert s_1d.channels == (0,)
-    assert s_1d.time_unit == "numeric"
-    assert s_1d.span == pytest.approx(2.0)
-    assert s_1d.mask.tolist() == [[False, True, False, True, False]]
-    np.testing.assert_allclose(s_1d.times[0, [1, 3]], [0.0, 2.0])
-    np.testing.assert_allclose(s_1d.values[0, [1, 3]], [2.0, 4.0])
-    assert np.isnan(s_1d.times[0, [0, 2, 4]]).all()
+    series = irr.from_regular(one_d)
+    assert series.channels == (0,)
+    assert series.time_unit == "numeric"
+    assert series.span == pytest.approx(2.0)
+    assert series.mask.tolist() == [[False, True, False, True, False]]
+    np.testing.assert_allclose(series.times[0, [1, 3]], [0.0, 2.0])
+    np.testing.assert_allclose(series.values[0, [1, 3]], [2.0, 4.0])
+    assert np.isnan(series.times[0, [0, 2, 4]]).all()
 
+
+def test_from_regular_converts_2d_array_with_positional_channels():
     two_d = np.array([[1.0, 4.0], [2.0, np.nan], [3.0, 6.0]])
-    s_2d = irr.from_regular(two_d)
-    assert s_2d.channels == (0, 1)
-    np.testing.assert_allclose(s_2d.values[0], [1.0, 2.0, 3.0])
+    series = irr.from_regular(two_d)
+    assert series.channels == (0, 1)
+    np.testing.assert_allclose(series.values[0], [1.0, 2.0, 3.0])
 
-    # Wide DataFrames keep column position order instead of sorting by name.
+
+def test_from_regular_keeps_wide_dataframe_positional_order():
     wide = pd.DataFrame({"r": [1.0, 2.0, 3.0], "g": [4.0, np.nan, 6.0]})
-    s_wide = irr.from_regular(wide)
-    assert s_wide.channels == (0, 1)
-    assert s_wide.span == pytest.approx(2.0)
-    np.testing.assert_allclose(s_wide.values[0], [1.0, 2.0, 3.0])
-    assert s_wide.values[1, 0] == pytest.approx(4.0)
-    assert not s_wide.mask[1, 1]
+    series = irr.from_regular(wide)
+    assert series.channels == (0, 1)
+    assert series.span == pytest.approx(2.0)
+    np.testing.assert_allclose(series.values[0], [1.0, 2.0, 3.0])
+    assert series.values[1, 0] == pytest.approx(4.0)
+    assert not series.mask[1, 1]
 
 
-def test_from_regular_rejects_invalid_rank_empty_or_channel_count_mismatch():
+def test_from_regular_rejects_all_nan_series():
     with pytest.raises(ValueError, match="no finite value"):
         irr.from_regular(np.full(4, np.nan))
-    with pytest.raises(ValueError, match="expected 3"):
-        irr.from_regular(
-            np.array([[1.0, 2.0], [3.0, 4.0]]), channels=["g", "r", "i"]
-        )
+
+
+def test_from_regular_rejects_3d_array():
     with pytest.raises(ValueError, match="shape"):
         irr.from_regular(np.zeros((2, 2, 2)))
 
 
-def test_infer_channels_returns_sorted_union_or_default():
+@pytest.mark.parametrize(
+    "bad_channels",
+    [
+        ("r", "g"),
+        (0, 1, 2),
+        (1, 0),
+        (False, True),
+    ],
+)
+def test_from_regular_rejects_named_or_mismatched_channels(bad_channels):
+    arr = np.array([[1.0, 2.0], [3.0, 4.0]])
+    with pytest.raises(ValueError, match="positional channels"):
+        irr.from_regular(arr, channels=bad_channels)
+
+
+def test_infer_channels_returns_sorted_union_across_items():
     item_a = _numeric_frame([(1.0, "r", 1.0)])
     item_b = _numeric_frame([(2.0, "g", 2.0), (3.0, "i", 3.0)])
     assert irr.infer_channels([item_a, None, item_b]) == ("g", "i", "r")
+
+
+def test_infer_channels_returns_zero_channel_when_all_items_missing():
     assert irr.infer_channels([None, _numeric_frame([])]) == (0,)
     assert irr.infer_channels(
         [pd.DataFrame({"r": [np.nan], "g": [np.nan]})]
@@ -417,13 +500,15 @@ def test_stack_irregular_mixes_arrays_and_wide_dataframes_in_positional_order():
     np.testing.assert_array_equal(batch.values[1, 1], [100.0, 200.0])
 
 
-def test_stack_irregular_handles_empty_and_all_missing_batches():
+def test_stack_irregular_returns_zero_row_batch_for_empty_items():
     empty = irr.stack_irregular([], channels=("g", "r"))
     assert empty.values.shape == (0, 2, 0)
     assert empty.mask.shape == (0, 2, 0)
     assert empty.spans.shape == (0,)
     assert empty.time_unit == "numeric"
 
+
+def test_stack_irregular_returns_all_missing_batch_with_nan_spans():
     missing = irr.stack_irregular([None, _numeric_frame([])], channels=("g",))
     assert missing.values.shape == (2, 1, 0)
     assert missing.mask.shape == (2, 1, 0)
