@@ -5433,47 +5433,190 @@ def _encode_table_chunked(
     )
 
 
-def _accumulate_context_chunk_gradients(
+def _encode_table_chunked_leaves(
     path: _paths.Path,
-    contexts: Sequence[Any],
-    table_grad: Sequence[Any],
-    offsets: Sequence[Any],
-    missing: Sequence[Any],
-    target: _typing.FloatArray,
-    step: int,
-) -> None:
-    """Backpropagates one value's table gradient through context chunks."""
+    leaves: Sequence[Any],
+    sub_batch: int | None,
+) -> Any:
+    """Evaluates ``path.table`` on context leaves sliced per micro-batch."""
+    n_context = len(leaves[0].context)
+    if sub_batch is None or n_context <= sub_batch:
+        return path.table([_paths.tensor(leaf.context) for leaf in leaves])
+    return _join_tables(
+        [
+            path.table(
+                [
+                    _paths.tensor(leaf.context[s : s + sub_batch])
+                    for leaf in leaves
+                ]
+            )
+            for s in range(0, n_context, sub_batch)
+        ]
+    )
+
+
+def _unpack_dual_tables(tables: Any) -> tuple[Any, Any]:
+    """Splits nested forward-AD dual tensors into ``(primals, tangents)``."""
+    if isinstance(tables, (list, tuple)):
+        if not tables:
+            return type(tables)(), type(tables)()
+        primals, tangents = zip(
+            *(_unpack_dual_tables(item) for item in tables), strict=True
+        )
+        return type(tables)(primals), type(tables)(tangents)
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-    n_context = len(contexts[0])
+    return torch.autograd.forward_ad.unpack_dual(tables)
+
+
+def _encode_context_with_tangents(
+    path: _paths.Path,
+    leaves: Sequence[Any],
+    origins: Sequence[Any],
+    step: int,
+) -> tuple[Any, list[Any] | None]:
+    """Encodes context primals and JVP tangents in one chunked forward-AD pass.
+
+    Returns ``(None, None)`` when an operator lacks forward-AD support or
+    produces non-finite tangents, signaling the grouped reverse-mode fallback.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+    from torch.autograd import forward_ad  # noqa: PLC0415
+
+    n_context = len(leaves[0].context)
+    primal_parts: list[Any] = []
+    tangent_parts: list[list[Any]] = []
+    chunk_lens: list[int] = []
+    try:
+        for s in range(0, n_context, step):
+            stop = min(s + step, n_context)
+            c_sub = [_paths.tensor(leaf.context[s:stop]) for leaf in leaves]
+            o_sub = [
+                torch.from_numpy(
+                    np.nan_to_num(leaf.context[s:stop] - origin[s:stop])
+                ).to(c.dtype)
+                for leaf, origin, c in zip(leaves, origins, c_sub, strict=True)
+            ]
+            with torch.no_grad(), forward_ad.dual_level():
+                duals = [
+                    forward_ad.make_dual(c, o)
+                    for c, o in zip(c_sub, o_sub, strict=True)
+                ]
+                p_part, t_part = _unpack_dual_tables(path.table(duals))
+            t_flat = _flatten_tables(t_part)
+            if any(
+                t is not None and not bool(torch.isfinite(t).all())
+                for t in t_flat
+            ):
+                return None, None
+            primal_parts.append(p_part)
+            tangent_parts.append(t_flat)
+            chunk_lens.append(stop - s)
+    except (NotImplementedError, RuntimeError):
+        return None, None
+
+    context_init = _join_tables(primal_parts)
+    primal_parts.clear()
+    n_leaves = len(tangent_parts[0])
+    tangents: list[Any] = []
+    for leaf_idx in range(n_leaves):
+        sample = next(
+            (
+                part[leaf_idx]
+                for part in tangent_parts
+                if part[leaf_idx] is not None
+            ),
+            None,
+        )
+        if sample is None:
+            tangents.append(None)
+            continue
+        chunks = [
+            part[leaf_idx]
+            if part[leaf_idx] is not None
+            else torch.zeros(
+                (clen, *sample.shape[1:]),
+                dtype=sample.dtype,
+                device=sample.device,
+            )
+            for part, clen in zip(tangent_parts, chunk_lens, strict=True)
+        ]
+        tangents.append(chunks[0] if len(chunks) == 1 else torch.cat(chunks, 0))
+    tangent_parts.clear()
+    return context_init, tangents
+
+
+def _accumulate_context_chunk_gradients(
+    path: _paths.Path,
+    leaves: Sequence[Any],
+    origins: Sequence[Any],
+    group_grads: Sequence[Sequence[Any]],
+    values: _typing.FloatArray,
+    start: int,
+    g0: int,
+    n_queries: int,
+    step: int,
+) -> None:
+    """Backpropagates a group of table gradients once per context chunk."""
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    has_grad = False
+    for tg in group_grads:
+        if any(g is not None for g in tg):
+            has_grad = True
+            break
+    if not has_grad:
+        return
+    n_context = len(leaves[0].context)
     for s in range(0, n_context, step):
         stop = min(s + step, n_context)
-        sub_contexts = [c[s:stop].detach().requires_grad_() for c in contexts]
-        sub_leaves = _flatten_tables(path.table(sub_contexts))
-        pairs = [
-            (leaf_out, grad_leaf[s:stop])
-            for leaf_out, grad_leaf in zip(sub_leaves, table_grad, strict=True)
-            if grad_leaf is not None and leaf_out.requires_grad
+        sub_contexts = [
+            _paths.tensor(leaf.context[s:stop]).requires_grad_()
+            for leaf in leaves
         ]
-        if not pairs:
-            continue
-        found = torch.autograd.grad(
-            [pair[0] for pair in pairs],
-            sub_contexts,
-            grad_outputs=[pair[1] for pair in pairs],
-            allow_unused=True,
-        )
-        for gradient, offset, gone in zip(found, offsets, missing, strict=True):
-            if gradient is not None:
-                target[s:stop] += (
-                    (
-                        gradient.detach().cpu().masked_fill(gone[s:stop], 0.0)
-                        * offset[s:stop]
-                    )
-                    .reshape(stop - s, -1)
-                    .sum(dim=1)
-                    .numpy()
+        sub_offsets = [
+            torch.from_numpy(
+                np.nan_to_num(leaf.context[s:stop] - origin[s:stop])
+            )
+            for leaf, origin in zip(leaves, origins, strict=True)
+        ]
+        sub_missing = [
+            torch.from_numpy(np.isnan(leaf.context[s:stop])) for leaf in leaves
+        ]
+        sub_leaves = _flatten_tables(path.table(sub_contexts))
+        last = len(group_grads) - 1
+        for k, table_grad in enumerate(group_grads):
+            pairs = [
+                (leaf_out, grad_leaf[s:stop])
+                for leaf_out, grad_leaf in zip(
+                    sub_leaves, table_grad, strict=True
                 )
+                if grad_leaf is not None and leaf_out.requires_grad
+            ]
+            if not pairs:
+                continue
+            found = torch.autograd.grad(
+                [pair[0] for pair in pairs],
+                sub_contexts,
+                grad_outputs=[pair[1] for pair in pairs],
+                retain_graph=k < last,
+                allow_unused=True,
+            )
+            which, row = divmod(g0 + k, n_queries)
+            target = values[which, start + row, s:stop]
+            for gradient, offset, gone in zip(
+                found, sub_offsets, sub_missing, strict=True
+            ):
+                if gradient is not None:
+                    target += (
+                        (
+                            gradient.detach().cpu().masked_fill(gone, 0.0)
+                            * offset
+                        )
+                        .reshape(stop - s, -1)
+                        .sum(dim=1)
+                        .numpy()
+                    )
 
 
 def _flatten_tables(tables: Any) -> list[Any]:
@@ -6009,9 +6152,21 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     sub_batch = _item_sub_batch(path.leaves, model=model)
     n_context = len(y_context)
     step = max(1, n_context) if sub_batch is None else sub_batch
-    contexts = [_paths.tensor(leaf.context) for leaf in path.leaves]
+    origins = _origins(path.leaves, baseline, context=True)
+    has_missing = any(np.isnan(leaf.context).any() for leaf in path.leaves)
+    context_init: Any = None
+    context_tangents: list[Any] | None = None
+    if sub_batch is not None and not has_missing:
+        context_init, context_tangents = _encode_context_with_tangents(
+            path, path.leaves, origins, step
+        )
+    if context_init is None:
+        context_tangents = None
+        with torch.no_grad():
+            context_init = _encode_table_chunked_leaves(
+                path, path.leaves, sub_batch
+            )
     with torch.no_grad():
-        context_init = _encode_table_chunked(path, contexts, sub_batch)
         ranked = path.ranked(context_init)
     if ranked:
         _warnings.warn(
@@ -6022,14 +6177,6 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
             " predictions too much",
             _warnings.LazyWarning,
         )
-    origins = _origins(path.leaves, baseline, context=True)
-    offsets = [
-        # A missing element of a context row gets 0.
-        torch.from_numpy(np.nan_to_num(leaf.context - origin))
-        for leaf, origin in zip(path.leaves, origins, strict=True)
-    ]
-    # A missing element gets 0, whatever gradient a step leaves in it.
-    missing = [torch.from_numpy(np.isnan(leaf.context)) for leaf in path.leaves]
     values = np.zeros((len(attributed), len(y), n_context))
     full = np.empty((len(attributed), len(y)))
     distribution = model.predict_distribution(queries)
@@ -6087,30 +6234,67 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
                 )
             )
             full[:, rows] = at_rows.detach().numpy()
-            # One backward pass per metric of a row; accumulate and free each
-            # table gradient before computing the next so peak memory does not
-            # grow with queries * metrics.
+            # One backward pass per metric of a row; with forward-AD tangents
+            # ready, dot-product and free each table gradient at once.
+            # Otherwise backpropagate in byte-budgeted groups so each context
+            # chunk is encoded once per group while keeping memory bounded.
             flat = at_rows.reshape(-1)
             n_queries = at_rows.shape[1]
             table_leaves = _flatten_tables(context_table)
-            for index, value in enumerate(flat):
-                table_grad = torch.autograd.grad(
-                    value,
-                    table_leaves,
-                    retain_graph=index < len(flat) - 1,
-                    allow_unused=True,
+            if context_tangents is not None:
+                for index, value in enumerate(flat):
+                    table_grad = torch.autograd.grad(
+                        value,
+                        table_leaves,
+                        retain_graph=index < len(flat) - 1,
+                        allow_unused=True,
+                    )
+                    which, row = divmod(index, n_queries)
+                    for grad_leaf, tangent in zip(
+                        table_grad, context_tangents, strict=True
+                    ):
+                        if grad_leaf is not None and tangent is not None:
+                            values[which, start + row] += (
+                                (grad_leaf.detach() * tangent)
+                                .reshape(n_context, -1)
+                                .sum(dim=1)
+                                .cpu()
+                                .numpy()
+                            )
+                        del grad_leaf
+                    del table_grad
+            else:
+                one_grad_bytes = sum(
+                    t.numel() * t.element_size() for t in table_leaves
                 )
-                which, row = divmod(index, n_queries)
-                _accumulate_context_chunk_gradients(
-                    path,
-                    contexts,
-                    table_grad,
-                    offsets,
-                    missing,
-                    values[which, start + row],
-                    step,
+                group_size = (
+                    max(1, _ITEM_LEAF_BYTES_BUDGET // one_grad_bytes)
+                    if one_grad_bytes > 0
+                    else len(flat)
                 )
-                del table_grad
+                for g0 in range(0, len(flat), group_size):
+                    g1 = min(g0 + group_size, len(flat))
+                    group_grads = [
+                        torch.autograd.grad(
+                            flat[index],
+                            table_leaves,
+                            retain_graph=index < len(flat) - 1,
+                            allow_unused=True,
+                        )
+                        for index in range(g0, g1)
+                    ]
+                    _accumulate_context_chunk_gradients(
+                        path,
+                        path.leaves,
+                        origins,
+                        group_grads,
+                        values,
+                        start,
+                        g0,
+                        n_queries,
+                        step,
+                    )
+                    del group_grads
     return values, full
 
 

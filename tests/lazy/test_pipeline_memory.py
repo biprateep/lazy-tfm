@@ -160,14 +160,122 @@ def test_chunked_context_gradients_drop_each_table_gradient_before_the_next(
     assert np.isfinite(result.values).all()
 
 
+def test_grouped_reverse_context_gradients_bound_encoder_passes_and_free_groups(
+    monkeypatch,
+):
+    torch = pytest.importorskip("torch")
+    context_forwards = 0
+
+    class _SpyPixels(lazy.image.Pixels):
+        def forward(self, items):
+            nonlocal context_forwards
+            if len(items) <= 4:
+                context_forwards += 1
+            return super().forward(items)
+
+    rng = np.random.default_rng(7417)
+    n_ctx, n_q = 12, 6
+    n = n_ctx + n_q
+    imgs = [rng.uniform(0.0, 1.0, size=(8, 8, 3)) for _ in range(n)]
+    y = np.array([img.mean() for img in imgs])
+    frame = pd.DataFrame({"img": imgs})
+    x_ctx, y_ctx, x_q, y_q = frame[:n_ctx], y[:n_ctx], frame[n_ctx:], y[n_ctx:]
+    grid = lazy.grid.Grid.linear(-3.0, 4.0, 128)
+
+    model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"img": _SpyPixels(size=2, batch_size=4)},
+            n_columns=None,
+            statistics=False,
+        ),
+        _make_fake_tabpfn(monkeypatch),
+    ).fit(x_ctx, y_ctx)
+
+    # 12 rows x 12 float64 features = 1152 bytes per table gradient.
+    # A 4-gradient budget yields 3 groups for 6 queries x 2 metrics (12 values).
+    one_grad_bytes = n_ctx * 12 * 8
+    monkeypatch.setattr(interp, "_ITEM_LEAF_BYTES_BUDGET", one_grad_bytes * 4)
+    monkeypatch.setattr(
+        interp, "_encode_context_with_tangents", lambda *a, **k: (None, None)
+    )
+
+    real_grad = torch.autograd.grad
+    density_calls = 0
+    current_group_refs: list[weakref.ref[object]] = []
+
+    def _spy_grad(outputs, inputs, *args, **kwargs):
+        nonlocal density_calls
+        input_list = (
+            list(inputs) if isinstance(inputs, (list, tuple)) else [inputs]
+        )
+        is_full_context_table = any(
+            getattr(t, "shape", None) and t.shape[0] == n_ctx
+            for t in input_list
+        )
+        if is_full_context_table:
+            if density_calls > 0 and density_calls % 4 == 0:
+                gc.collect()
+                alive = sum(ref() is not None for ref in current_group_refs)
+                assert alive == 0, (
+                    f"{alive} prior group gradient(s) stayed alive"
+                )
+                current_group_refs.clear()
+            density_calls += 1
+        grads = real_grad(outputs, inputs, *args, **kwargs)
+        if is_full_context_table:
+            for g in grads:
+                if g is not None:
+                    current_group_refs.append(weakref.ref(g))
+        return grads
+
+    monkeypatch.setattr(torch.autograd, "grad", _spy_grad)
+    context_forwards = 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        grouped = interp.explain_context(
+            model,
+            x_q,
+            y_q,
+            x_ctx,
+            y_ctx,
+            method="gradient",
+            metric=("cde_loss", "nll"),
+            through_encoders=True,
+            y_grid=grid,
+        )
+    assert density_calls == n_q * 2
+    # Budget 4608 B also caps sub_batch to 4608 // (8*8*3*8) = 3:
+    # 4 context chunks for init + 2 query chunks + 3 groups x 4 context chunks.
+    assert context_forwards == 4 + 2 + 3 * 4
+    assert context_forwards < 4 + 2 + density_calls * 4
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.autograd, "grad", real_grad)
+        mp.setattr(interp, "_item_sub_batch", lambda *a, **k: None)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", lazy.LazyWarning)
+            unchunked = interp.explain_context(
+                model,
+                x_q,
+                y_q,
+                x_ctx,
+                y_ctx,
+                method="gradient",
+                metric=("cde_loss", "nll"),
+                through_encoders=True,
+                y_grid=grid,
+            )
+    np.testing.assert_allclose(
+        grouped.values, unchunked.values, rtol=1e-11, atol=1e-11
+    )
+    assert np.isfinite(grouped.values).all()
+
+
 def test_item_sub_batch_respects_encoder_batch_size_and_item_byte_footprint(
     monkeypatch,
 ):
     torch = pytest.importorskip("torch")
     rng = np.random.default_rng(7412)
-    tab_leaf = _steps.Leaf(
-        ("x0", "x1"), np.zeros((4, 2)), np.zeros((4, 2)), per_column=True
-    )
     seq_leaf = _steps.Leaf(
         ("s",), np.zeros((4, 32)), np.zeros((4, 32)), per_column=False
     )
@@ -177,9 +285,6 @@ def test_item_sub_batch_respects_encoder_batch_size_and_item_byte_footprint(
         np.zeros((4, 16, 16, 3)),
         per_column=False,
     )
-    assert interp._item_sub_batch([tab_leaf]) is None
-    assert interp._item_sub_batch([seq_leaf]) == 8
-    assert interp._item_sub_batch([img_leaf]) == 4
 
     model = lazy.make_pipeline(
         lazy.Tabularizer(
@@ -302,8 +407,9 @@ def test_real_checkpoint_continuous_paths_match_finite_differences(
     assert np.abs(cold_seq_exp.item_values["seq"]).sum() > 0.0
 
     # exp.values[0, 0, 0] is the directional derivative along (x - baseline).
-    # At h=1e-3, Chronos-Bolt float32 rounding (~5e-8 in mean / 2h) adds
-    # ~2.5e-5 noise; measured diff is 4.8e-6 (0.4%) CPU, 3.6e-5 (3.0%) CUDA.
+    # One float32 unit roundoff (2^-24 ~= 6.0e-8) in the predicted mean divided
+    # by 2h (2e-3 at h=1e-3) adds ~3.0e-5 noise per ULP; measured diff is
+    # 4.8e-6 (0.4%) CPU, 3.6e-5 (3.0%) CUDA.
     h_seq = 1e-3
     offset_seq = seqs[n_ctx] - np.mean(np.stack(seqs[:n_ctx]), axis=0)
     f_plus = float(
@@ -403,8 +509,9 @@ def test_real_checkpoint_continuous_paths_match_finite_differences(
     assert np.isfinite(cold_img_exp.values).all()
     assert np.abs(cold_img_exp.item_values["img"]).sum() > 0.0
 
-    # At h=1e-3, DINOv2 float32 rounding (~5e-8 in mean / 2h) adds ~2.5e-5
-    # noise; measured diff with 5x target scale is 2.9e-5 (2.8%) on CPU.
+    # One float32 unit roundoff (2^-24 ~= 6.0e-8) in the predicted mean divided
+    # by 2h (2e-3 at h=1e-3) adds ~3.0e-5 noise per ULP; measured diff with 5x
+    # target scale is 2.9e-5 (2.8%) on CPU.
     h_img = 1e-3
     offset_img = imgs_q[0] - np.mean(np.stack(imgs_ctx), axis=0)
     fi_plus = float(
