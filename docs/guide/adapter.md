@@ -378,10 +378,15 @@ none, and its model read every row.
   The model must also apply no transform or clip fitted on the context, such
   as `"quantile"`: its fitted parameters would not follow the columns that the
   network changes at each step. `transforms=("none",)` and
-  `outlier_threshold=None` qualify, and so do TabPFN v3.5's default recipe
-  and TabICL's: their passes compute the fingerprint, the soft clip's bounds
-  and TabICL's Yeo-Johnson powers from the mapped context at each step, as
-  `predict` would, with the gradient of the powers' fit.
+  `outlier_threshold=None` qualify, and so do every built-in backend's
+  default recipe on CPU (TabPFN v3.5, TabICL, TabFM, LimiX-2, Causilo 1.0,
+  Causilo 1.5, and Kumo Tabular; Kumo's MPS path does not qualify because
+  upstream runs it in float32). Their passes recompute each backend's
+  context-dependent steps (such as TabPFN's fingerprint and soft clip,
+  TabICL's and TabFM's Yeo-Johnson powers and clips, LimiX-2's pipelines,
+  Causilo's version-specific recipes, and Kumo's member features) from the
+  mapped context at each step, as `predict` would, with gradients through
+  those steps.
 - The network reads the table as the default does: its numeric columns, and
   each other column through `categorical_encoder`, a one-hot encoding by
   default. A missing or infinite value is read as its column's mean, and an

@@ -38,3 +38,11 @@ for _name in NAMES:
 def test_the_exported_checks_pass(name, label):
     settings = backend_settings.BACKEND_SETTINGS[name]
     testing.backend_checks(name, **settings)[label]()
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("label", list(testing.backend_checks("causilo")))
+def test_the_exported_checks_pass_for_causilo_v1_5(label):
+    testing.backend_checks(
+        "causilo", version="v1.5", n_estimators=2, chunk_size=7
+    )[label]()
