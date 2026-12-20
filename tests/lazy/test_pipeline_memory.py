@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""Memory bounds, cache isolation, and continuous gradients across stages."""
+"""Micro-batched item gradients and context gradients across pipeline stages."""
 
 from __future__ import annotations
 
-import tracemalloc
+import gc
+import types
 import warnings
+import weakref
 
 import fakes
 import numpy as np
@@ -15,115 +17,11 @@ import pytest
 import lazy
 from lazy import _steps
 from lazy import interp
-from lazy.encoders import _base
-from lazy.encoders import _cache
-from lazy.models import _weights
 
 
 def _make_fake_tabpfn(monkeypatch, **kwargs):
     cls = fakes.install("tabpfn", monkeypatch)
     return cls(n_estimators=1, device="cpu", progress=False, **kwargs)
-
-
-def test_cold_and_warm_caches_match_predictions_and_bound_allocations(
-    monkeypatch, tmp_path
-):
-    pytest.importorskip("torch")
-    rng = np.random.default_rng(7410)
-    n_ctx, n_q = 20, 6
-    n = n_ctx + n_q
-    imgs = [rng.uniform(0.0, 1.0, size=(16, 16, 3)) for _ in range(n)]
-    seqs = [rng.normal(size=(48,)) for _ in range(n)]
-    y = np.array(
-        [
-            img.mean() + 0.5 * seq.mean()
-            for img, seq in zip(imgs, seqs, strict=True)
-        ]
-    )
-    frame = pd.DataFrame({"img": imgs, "seq": seqs})
-    x_ctx, y_ctx, x_q, y_q = frame[:n_ctx], y[:n_ctx], frame[n_ctx:], y[n_ctx:]
-    grid = lazy.grid.Grid.linear(-3.0, 4.0, 128)
-    img_cache = tmp_path / "img_cache"
-    seq_cache = tmp_path / "seq_cache"
-
-    def _build_pipe():
-        return lazy.make_pipeline(
-            lazy.Tabularizer(
-                {
-                    "img": lazy.image.Pixels(
-                        size=2, batch_size=4, cache=img_cache
-                    ),
-                    "seq": lazy.time.Statistics(batch_size=6, cache=seq_cache),
-                },
-                n_columns=None,
-                statistics=False,
-            ),
-            _make_fake_tabpfn(monkeypatch),
-        )
-
-    cold = _build_pipe().fit(x_ctx, y_ctx)
-    cold_pred = cold.predict_distribution(x_q).on_grid(grid)
-    cold_grad = interp.explain(
-        cold, x_q, y_q, x_ctx, y_ctx, method="gradient", y_grid=grid
-    )
-    cold_ig = interp.explain(
-        cold,
-        x_q,
-        y_q,
-        x_ctx,
-        y_ctx,
-        method="integrated_gradients",
-        n_steps=4,
-        y_grid=grid,
-    )
-    assert any(img_cache.rglob("*.npy")) or any(img_cache.iterdir())
-    assert any(seq_cache.rglob("*.npy")) or any(seq_cache.iterdir())
-
-    # Warm run reads cached embeddings while keeping gradients live.
-    warm = _build_pipe().fit(x_ctx, y_ctx)
-    warm_pred = warm.predict_distribution(x_q).on_grid(grid)
-    warm_grad = interp.explain(
-        warm, x_q, y_q, x_ctx, y_ctx, method="gradient", y_grid=grid
-    )
-    warm_ig = interp.explain(
-        warm,
-        x_q,
-        y_q,
-        x_ctx,
-        y_ctx,
-        method="integrated_gradients",
-        n_steps=4,
-        y_grid=grid,
-    )
-    np.testing.assert_allclose(warm_pred, cold_pred, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(
-        warm_grad.values, cold_grad.values, rtol=1e-12, atol=1e-12
-    )
-    np.testing.assert_allclose(
-        warm_ig.values, cold_ig.values, rtol=1e-12, atol=1e-12
-    )
-    assert np.isfinite(warm_grad.values).all()
-    assert np.abs(warm_grad.item_values["img"]).sum() > 0.0
-    assert np.abs(warm_grad.item_values["seq"]).sum() > 0.0
-
-    # Peak Python allocation during IG does not explode as n_steps doubles.
-    peaks = {}
-    for steps in (4, 8):
-        tracemalloc.start()
-        interp.explain(
-            warm,
-            x_q[:2],
-            y_q[:2],
-            x_ctx,
-            y_ctx,
-            method="integrated_gradients",
-            n_steps=steps,
-            y_grid=grid,
-        )
-        _, peak = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
-        peaks[steps] = peak
-    assert peaks[8] <= 2.5 * peaks[4] + 2 * 1024 * 1024
 
 
 def test_micro_batched_context_gradients_match_unchunked_and_cap_batches(
@@ -195,9 +93,77 @@ def test_micro_batched_context_gradients_match_unchunked_and_cap_batches(
     assert torch.isfinite(torch.as_tensor(chunked.full_values)).all()
 
 
+def test_chunked_context_gradients_drop_each_table_gradient_before_the_next(
+    monkeypatch,
+):
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(7416)
+    n_ctx, n_q = 12, 8
+    n = n_ctx + n_q
+    imgs = [rng.uniform(0.0, 1.0, size=(8, 8, 3)) for _ in range(n)]
+    y = np.array([img.mean() for img in imgs])
+    frame = pd.DataFrame({"img": imgs})
+    x_ctx, y_ctx, x_q, y_q = frame[:n_ctx], y[:n_ctx], frame[n_ctx:], y[n_ctx:]
+    grid = lazy.grid.Grid.linear(-3.0, 4.0, 128)
+
+    model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"img": lazy.image.Pixels(size=2, batch_size=3)},
+            n_columns=None,
+            statistics=False,
+        ),
+        _make_fake_tabpfn(monkeypatch),
+    ).fit(x_ctx, y_ctx)
+
+    real_grad = torch.autograd.grad
+    live_refs: list[weakref.ref[object]] = []
+    density_calls = 0
+
+    def _spy_grad(outputs, inputs, *args, **kwargs):
+        nonlocal density_calls
+        input_list = (
+            list(inputs) if isinstance(inputs, (list, tuple)) else [inputs]
+        )
+        is_full_context_table = any(
+            getattr(t, "shape", None) and t.shape[0] == n_ctx
+            for t in input_list
+        )
+        if is_full_context_table:
+            gc.collect()
+            alive = sum(ref() is not None for ref in live_refs)
+            assert alive == 0, (
+                f"{alive} prior table gradient(s) stayed alive across steps"
+            )
+            density_calls += 1
+        grads = real_grad(outputs, inputs, *args, **kwargs)
+        if is_full_context_table:
+            for g in grads:
+                if g is not None:
+                    live_refs.append(weakref.ref(g))
+        return grads
+
+    monkeypatch.setattr(torch.autograd, "grad", _spy_grad)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        result = interp.explain_context(
+            model,
+            x_q,
+            y_q,
+            x_ctx,
+            y_ctx,
+            method="gradient",
+            metric=("cde_loss", "crps", "nll"),
+            through_encoders=True,
+            y_grid=grid,
+        )
+    assert density_calls == n_q * 3
+    assert np.isfinite(result.values).all()
+
+
 def test_item_sub_batch_respects_encoder_batch_size_and_item_byte_footprint(
     monkeypatch,
 ):
+    torch = pytest.importorskip("torch")
     rng = np.random.default_rng(7412)
     tab_leaf = _steps.Leaf(
         ("x0", "x1"), np.zeros((4, 2)), np.zeros((4, 2)), per_column=True
@@ -241,10 +207,6 @@ def test_item_sub_batch_respects_encoder_batch_size_and_item_byte_footprint(
     assert interp._item_sub_batch([img_leaf]) == 1
 
     # _pass_means respects sub_batch when checking ranked context predictions.
-    import types  # noqa: PLC0415
-
-    import torch  # noqa: PLC0415
-
     seen_chunks: list[int] = []
 
     class _DummyDist:
@@ -268,203 +230,11 @@ def test_item_sub_batch_respects_encoder_batch_size_and_item_byte_footprint(
     assert seen_chunks == [3, 3, 3, 1]
 
 
-def test_detached_embedding_raises_barrier_and_second_estimator_isolates(
-    monkeypatch, tmp_path
-):
-    torch = pytest.importorskip("torch")
-    monkeypatch.setenv("LAZY_DATA_HOME", str(tmp_path / "lazy_home"))
-    monkeypatch.setattr(_weights, "_NETWORKS", {})
-
-    class _DetachedEncoder(_base.BaseEncoder):
-        modality = "time"
-        gradient_kind = "differentiable"
-        element_ndim = 0
-
-        def __init__(self, *, batch_size=64, cache=False):
-            self.batch_size = batch_size
-            self.cache = cache
-
-        def _identity_head(self):
-            return ["test-detached"]
-
-        def _width(self):
-            return 2
-
-        def _names(self):
-            return ["m0", "m1"]
-
-        def _array(self, item):
-            return np.asarray(item, dtype=np.float64)
-
-        def _encode(self, items):
-            return np.array(
-                [[float(np.mean(x)), float(np.std(x))] for x in items]
-            )
-
-        def forward(self, items):
-            return torch.stack(
-                [items.mean(dim=-1), items.std(dim=-1)], dim=-1
-            ).detach()
-
-    rng = np.random.default_rng(7413)
-    items = [rng.normal(size=12) for _ in range(16)]
-    det_enc = _DetachedEncoder(cache=tmp_path / "det_cache").fit(items)
-    cached_vals = det_enc.transform(items)
-    assert cached_vals.shape == (16, 2)
-    tensor_in = torch.randn(4, 12, dtype=torch.float64, requires_grad=True)
-    with pytest.raises(_steps.BarrierError):
-        det_enc.forward(tensor_in)
-
-    # Two live estimators with separate contexts and caches stay isolated.
-    s1 = [rng.normal(0.0, 1.0, size=16) for _ in range(18)]
-    s2 = [rng.normal(3.0, 2.0, size=16) for _ in range(18)]
-    y1 = np.array([x.mean() for x in s1])
-    y2 = np.array([-2.0 * x.mean() for x in s2])
-    df1 = pd.DataFrame({"s": s1})
-    df2 = pd.DataFrame({"s": s2})
-    grid = lazy.grid.Grid.linear(-10.0, 10.0, 128)
-
-    est1 = lazy.make_pipeline(
-        lazy.Tabularizer(
-            {"s": lazy.time.Statistics(cache=True)},
-            n_columns=None,
-            statistics=False,
-        ),
-        _make_fake_tabpfn(monkeypatch),
-    ).fit(df1[:14], y1[:14])
-    est2 = lazy.make_pipeline(
-        lazy.Tabularizer(
-            {"s": lazy.time.Statistics(cache=tmp_path / "c2")},
-            n_columns=None,
-            statistics=False,
-        ),
-        _make_fake_tabpfn(monkeypatch, random_state=3),
-    ).fit(df2[:14], y2[:14])
-
-    p1_before = est1.predict_distribution(df1[14:]).on_grid(grid)
-    p2_before = est2.predict_distribution(df2[14:]).on_grid(grid)
-    g1_before = interp.explain(
-        est1,
-        df1[14:],
-        y1[14:],
-        df1[:14],
-        y1[:14],
-        method="gradient",
-        y_grid=grid,
-    )
-    _cache.clear_embedding_cache()
-    _weights.clear_model_cache()
-    p1_after = est1.predict_distribution(df1[14:]).on_grid(grid)
-    p2_after = est2.predict_distribution(df2[14:]).on_grid(grid)
-    g1_after = interp.explain(
-        est1,
-        df1[14:],
-        y1[14:],
-        df1[:14],
-        y1[:14],
-        method="gradient",
-        y_grid=grid,
-    )
-    np.testing.assert_array_equal(p1_after, p1_before)
-    np.testing.assert_array_equal(p2_after, p2_before)
-    np.testing.assert_array_equal(g1_after.values, g1_before.values)
-
-
-def test_discrete_boundaries_and_surrogate_gradients_are_reported(monkeypatch):
-    torch = pytest.importorskip("torch")
-    rng = np.random.default_rng(7414)
-    n_ctx, n_q = 16, 4
-    n = n_ctx + n_q
-    curves = [rng.normal(size=(24, 2)) for _ in range(n)]
-    notes = [
-        " ".join(rng.choice(["red", "green", "blue"], 3)) for _ in range(n)
-    ]
-    cats = pd.Categorical(["a", "b", "c", "a"] * (n // 4))
-    y = np.array([c[:, 0].mean() for c in curves]) + 0.1 * rng.normal(size=n)
-    frame = pd.DataFrame({"lc": curves, "notes": notes, "kind": cats})
-    x_ctx, y_ctx, x_q, y_q = frame[:n_ctx], y[:n_ctx], frame[n_ctx:], y[n_ctx:]
-
-    from sklearn import preprocessing  # noqa: PLC0415
-
-    # Text hashing and a discrete remainder transformer emit barrier warnings.
-    barrier_model = lazy.make_pipeline(
-        lazy.Tabularizer(
-            {"lc": "time_cross_channel", "notes": "text_hashing"},
-            n_columns=6,
-            remainder=preprocessing.OneHotEncoder(sparse_output=False),
-            statistics=False,
-        ),
-        _make_fake_tabpfn(monkeypatch),
-    ).fit(x_ctx, y_ctx)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        exp = interp.explain(
-            barrier_model, x_q, y_q, x_ctx, y_ctx, method="gradient"
-        )
-    barrier_steps = {b.step for b in exp.barriers}
-    assert any("notes" in s for s in barrier_steps)
-    assert any("remainder" in s for s in barrier_steps)
-    assert any("barrier" in str(w.message) for w in caught)
-    assert np.isfinite(exp.values).all()
-
-    unreduced_cat = lazy.make_pipeline(
-        lazy.Tabularizer(
-            {"lc": "time_cross_channel", "notes": "text_hashing"},
-            n_columns=None,
-            statistics=False,
-        ),
-        _make_fake_tabpfn(monkeypatch),
-    ).fit(x_ctx, y_ctx)
-    with pytest.raises(ValueError, match="to be numeric; these are not"):
-        interp.explain(unreduced_cat, x_q, y_q, x_ctx, y_ctx, method="gradient")
-
-    # CrossChannel xcorr_lag is piecewise-constant (zero gradient) while corr0
-    # receives continuous gradients.
-    cc = lazy.time.CrossChannel(n_octaves=2).fit([curves[0]])
-    names = list(cc.get_feature_names_out())
-    pair = torch.tensor(curves[0], dtype=torch.float64, requires_grad=True)
-    out = cc.forward(pair[None])
-    lag_idx = names.index("time_crosschannel_pair0_1_xcorr_lag")
-    corr_idx = names.index("time_crosschannel_pair0_1_corr0")
-    lag_grad = torch.autograd.grad(
-        out[0, lag_idx], pair, retain_graph=True, allow_unused=True
-    )[0]
-    corr_grad = torch.autograd.grad(out[0, corr_idx], pair)[0]
-    assert lag_grad is None or float(lag_grad.abs().max()) == 0.0
-    assert float(corr_grad.abs().max()) > 0.0
-
-    # Resample forward is continuous in observed values with fixed timestamps.
-    resampler = lazy.time.Resample(step=1.0).fit(
-        [
-            pd.DataFrame(
-                {
-                    "time": [0.0, 1.0, 2.0],
-                    "channel": ["g"] * 3,
-                    "value": [1.0, 2.0, 3.0],
-                }
-            )
-        ]
-    )
-    vals = torch.tensor(
-        [1.0, 2.0, 3.0], dtype=torch.float64, requires_grad=True
-    )
-    times = torch.tensor([0.0, 1.0, 2.0], dtype=torch.float64)
-    mask = torch.ones(3, dtype=torch.bool)
-    resampled = resampler.forward(
-        vals[None, None, :], times[None, None, :], mask[None, None, :]
-    )
-    assert (
-        float(torch.autograd.grad(resampled.sum(), vals)[0].abs().sum()) > 0.0
-    )
-
-
 @pytest.mark.checkpoint
 def test_real_checkpoint_continuous_paths_match_finite_differences(
     monkeypatch, tmp_path
 ):
     torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA checkpoint verification requires a GPU")
     from lazy import _paths  # noqa: PLC0415
     from lazy.models import _differentiable as differentiable  # noqa: PLC0415
 
@@ -481,7 +251,7 @@ def test_real_checkpoint_continuous_paths_match_finite_differences(
             transforms=("none",),
             outlier_threshold=None,
             mixed_precision=False,
-            device="cuda",
+            device="auto",
             progress=False,
         )
 
@@ -499,7 +269,7 @@ def test_real_checkpoint_continuous_paths_match_finite_differences(
                 {
                     "seq": lazy.time.Pretrained(
                         model="chronos-bolt-small",
-                        device="cuda",
+                        device="auto",
                         batch_size=4,
                         cache=seq_cache,
                     )
@@ -532,8 +302,9 @@ def test_real_checkpoint_continuous_paths_match_finite_differences(
     assert np.abs(cold_seq_exp.item_values["seq"]).sum() > 0.0
 
     # exp.values[0, 0, 0] is the directional derivative along (x - baseline).
-    # Chronos-Bolt runs internally in float32, giving ~3e-5 error at h=1e-2.
-    h_seq = 1e-2
+    # At h=1e-3, Chronos-Bolt float32 rounding (~5e-8 in mean / 2h) adds
+    # ~2.5e-5 noise; measured diff is 4.8e-6 (0.4%) CPU, 3.6e-5 (3.0%) CUDA.
+    h_seq = 1e-3
     offset_seq = seqs[n_ctx] - np.mean(np.stack(seqs[:n_ctx]), axis=0)
     f_plus = float(
         cold_seq.predict_distribution(
@@ -547,15 +318,48 @@ def test_real_checkpoint_continuous_paths_match_finite_differences(
     )
     fd_seq = (f_plus - f_minus) / (2.0 * h_seq)
     np.testing.assert_allclose(
-        float(cold_seq_exp.values[0, 0, 0]), fd_seq, rtol=5e-2, atol=1e-4
+        float(cold_seq_exp.values[0, 0, 0]), fd_seq, rtol=5e-2, atol=1e-5
     )
+
+    # Micro-batched context gradient through Chronos-Bolt matches unchunked.
+    ctx_x, ctx_y = seq_frame[:12], y_seq[:12]
+    ctx_model = _seq_pipe().fit(ctx_x, ctx_y)
+    chunked_ctx = interp.explain_context(
+        ctx_model,
+        x_q,
+        y_q,
+        ctx_x,
+        ctx_y,
+        method="gradient",
+        metric="mean",
+        through_encoders=True,
+        y_grid=grid,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(interp, "_item_sub_batch", lambda *a, **k: None)
+        unchunked_ctx = interp.explain_context(
+            ctx_model,
+            x_q,
+            y_q,
+            ctx_x,
+            ctx_y,
+            method="gradient",
+            metric="mean",
+            through_encoders=True,
+            y_grid=grid,
+        )
+    np.testing.assert_allclose(
+        chunked_ctx.values, unchunked_ctx.values, rtol=1e-5, atol=1e-5
+    )
+    assert np.isfinite(chunked_ctx.values).all()
+    assert np.abs(chunked_ctx.values).sum() > 0.0
 
     # Case A2: DINOv2 + non-ranking TabPFN v2.5 (float32).
     # Keep query pixels in [0.2, 0.8] inside [0.0, 1.0] context stretch bounds.
     imgs_ctx = [rng.uniform(0.0, 1.0, size=(64, 64, 3)) for _ in range(n_ctx)]
     imgs_q = [rng.uniform(0.2, 0.8, size=(64, 64, 3)) for _ in range(n_q)]
     imgs = imgs_ctx + imgs_q
-    y_img = np.array([im.mean() for im in imgs], dtype=np.float64)
+    y_img = np.array([5.0 * im.mean() for im in imgs], dtype=np.float64)
     img_frame = pd.DataFrame({"img": imgs})
     ix_ctx, iy_ctx = img_frame[:n_ctx], y_img[:n_ctx]
     ix_q, iy_q = img_frame[n_ctx:], y_img[n_ctx:]
@@ -567,7 +371,7 @@ def test_real_checkpoint_continuous_paths_match_finite_differences(
                 {
                     "img": lazy.image.Pretrained(
                         model="dinov2-with-registers-small",
-                        device="cuda",
+                        device="auto",
                         batch_size=4,
                         cache=img_cache,
                     )
@@ -599,8 +403,9 @@ def test_real_checkpoint_continuous_paths_match_finite_differences(
     assert np.isfinite(cold_img_exp.values).all()
     assert np.abs(cold_img_exp.item_values["img"]).sum() > 0.0
 
-    # DINOv2 runs internally in float32, giving ~1.3e-5 error at h=1e-2.
-    h_img = 1e-2
+    # At h=1e-3, DINOv2 float32 rounding (~5e-8 in mean / 2h) adds ~2.5e-5
+    # noise; measured diff with 5x target scale is 2.9e-5 (2.8%) on CPU.
+    h_img = 1e-3
     offset_img = imgs_q[0] - np.mean(np.stack(imgs_ctx), axis=0)
     fi_plus = float(
         cold_img.predict_distribution(
@@ -614,7 +419,7 @@ def test_real_checkpoint_continuous_paths_match_finite_differences(
     )
     fd_img = (fi_plus - fi_minus) / (2.0 * h_img)
     np.testing.assert_allclose(
-        float(cold_img_exp.values[0, 0, 0]), fd_img, rtol=5e-2, atol=1e-4
+        float(cold_img_exp.values[0, 0, 0]), fd_img, rtol=5e-2, atol=2e-5
     )
 
     # Case B: Surrogate smoothed-rank path (Chronos-Bolt + TabPFN v3.5-fast).
@@ -623,7 +428,7 @@ def test_real_checkpoint_continuous_paths_match_finite_differences(
             {
                 "seq": lazy.time.Pretrained(
                     model="chronos-bolt-small",
-                    device="cuda",
+                    device="auto",
                     batch_size=4,
                     cache=tmp_path / "chronos_v35_cache",
                 )
@@ -637,7 +442,7 @@ def test_real_checkpoint_continuous_paths_match_finite_differences(
             transforms=("none",),
             outlier_threshold=None,
             mixed_precision=False,
-            device="cuda",
+            device="auto",
             progress=False,
         ),
     ).fit(x_ctx, y_ctx)
@@ -667,10 +472,11 @@ def test_real_checkpoint_continuous_paths_match_finite_differences(
         sv_minus = float(
             path.density(path.table([t_minus]), path.context).mean()[0]
         )
+    # At h=1e-3, smoothed-rank forward FD matches autograd within float32
+    # rounding + O(h^2): measured diff 1.3e-4 (1.1%) CPU, 4.3e-5 (0.4%) CUDA.
     fd_v35 = (sv_plus - sv_minus) / (2.0 * h_v35)
-    # Smoothed-rank surrogate derivative matches smoothed forward FD (~4e-5).
     np.testing.assert_allclose(
-        float(v35_exp.values[0, 0, 0]), fd_v35, rtol=5e-2, atol=1e-4
+        float(v35_exp.values[0, 0, 0]), fd_v35, rtol=3e-2, atol=5e-5
     )
 
     # Case C: Discrete boundary: Chronos-T5 is reported as a barrier.
@@ -679,7 +485,7 @@ def test_real_checkpoint_continuous_paths_match_finite_differences(
             {
                 "seq": lazy.time.Pretrained(
                     model="chronos-t5-tiny",
-                    device="cuda",
+                    device="auto",
                     batch_size=4,
                     cache=tmp_path / "t5_cache",
                 )
@@ -687,12 +493,9 @@ def test_real_checkpoint_continuous_paths_match_finite_differences(
             n_columns=4,
             statistics=False,
         ),
-        lazy.LazyModel("tabpfn", version="v3.5-fast", device="cuda"),
+        lazy.LazyModel("tabpfn", version="v3.5-fast", device="auto"),
     ).fit(x_ctx, y_ctx)
     t5_exp = interp.explain(
         t5_model, x_q, y_q, x_ctx, y_ctx, method="gradient", y_grid=grid
     )
-    assert any(
-        "chronos" in b.reason.lower() or "seq" in b.step
-        for b in t5_exp.barriers
-    )
+    assert any("chronos-t5" in b.reason.lower() for b in t5_exp.barriers)

@@ -971,22 +971,14 @@ be fitted on `X_context` and `y_context` with a differentiable forward pass,
 as for the gradient methods of `explain`.
 
 On a pipeline, the gradient is taken in the columns that the gradient reaches,
-as above, except that it stops at the outputs of a Tabularizer's encoders:
-going through an encoder would encode the whole context on the autograd graph
-for every batch. `through_encoders=True` asks for it, and `at` names a stage.
-When `through_encoders=True` runs on item leaves, both the forward pass and the
-encoder backward pass are micro-batched (bounded by encoder `batch_size`, raw
-item byte footprint, and low remaining dedicated GPU memory), reusing detached
-context encodings across query batches so peak memory stays bounded.
-
-For both `explain` and `explain_context`, discrete boundaries (such as
-character-based text encoders, `categorical_encoder`, `CrossChannel`'s
-`xcorr_lag`, `Resample` timestamps, and Chronos-T5) either raise or emit a
-barrier warning (or zero gradient on a piecewise-constant term), while
-ranking backends use smoothed ranks (reported via `Explanation.smoothing_gap`).
-Embedding caches (`transform`) stay separate from model-weight caches and
-fitted estimator state, and encoder `forward()` bypasses the disk cache so
-gradients stay connected.
+as above, except that it stops at the outputs of a Tabularizer's encoders by
+default. `through_encoders=True` sends the gradient through the encoders, and
+`at` names a stage. When `through_encoders=True` runs on item leaves, it
+reuses detached context encodings across query batches and micro-batches the
+encoder forward and backward passes (bounded by encoder `batch_size` and raw
+item byte footprint), so the encoder's autograd graph is bounded to one
+micro-batch. Copies of the raw context still grow with the number of context
+rows.
 
 ### Leave one out
 
