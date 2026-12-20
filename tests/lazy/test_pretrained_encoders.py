@@ -3881,8 +3881,9 @@ def test_pretrained_auto_resamples_irregular_frames_matching_pipeline_and_cache(
 
 
 def test_tabularizer_default_time_auto_resamples_and_statistics_all_refuses(
-    fakes,
+    fakes, monkeypatch, tmp_path
 ):
+    monkeypatch.setenv("LAZY_DATA_HOME", str(tmp_path))
     items = _irregular_series_items()
     frame = pd.DataFrame({"lc": items, "x": [1.0, 2.0, 3.0]})
     y = np.array([0.0, 1.0, 2.0])
@@ -3901,11 +3902,11 @@ def test_tabularizer_default_time_auto_resamples_and_statistics_all_refuses(
         lazy.Tabularizer({"lc": "time"}, statistics="all").fit(frame, y)
 
 
-def test_pretrained_irregular_validation_and_failed_refit_rollback(fakes):
+def test_pretrained_refuses_single_irregular_frame_and_mismatched_channels(
+    fakes,
+):
     items = _irregular_series_items()
     df0 = items[0]
-    reg = [np.ones((4, 2)), np.full((4, 2), 2.0)]
-
     enc = _encoder("time:chronos-bolt-small")
     with pytest.raises(ValueError, match="single irregular DataFrame"):
         enc.fit(df0)
@@ -3917,13 +3918,18 @@ def test_pretrained_irregular_validation_and_failed_refit_rollback(fakes):
     matched = _encoder("time:chronos-bolt-small", n_channels=2).fit(items)
     assert matched.n_channels_ == 2
     assert matched.resampler_ is not None
-
     with pytest.raises(ValueError, match="single irregular DataFrame"):
         matched.transform(df0)
-    with pytest.raises(ValueError, match="fitted on irregular long DataFrames"):
-        matched.transform(reg)
     [miss_only] = matched.transform([None])
     assert np.isnan(miss_only).all()
+
+
+def test_an_irregular_fit_refuses_regular_queries_and_mixed_contexts(fakes):
+    items = _irregular_series_items()
+    reg = [np.ones((4, 2)), np.full((4, 2), 2.0)]
+    matched = _encoder("time:chronos-bolt-small", n_channels=2).fit(items)
+    with pytest.raises(ValueError, match="fitted on irregular long DataFrames"):
+        matched.transform(reg)
 
     int_irr = pd.DataFrame(
         {"time": [0.0, 1.0], "channel": [0, 0], "value": [1.0, 2.0]}
@@ -3931,39 +3937,45 @@ def test_pretrained_irregular_validation_and_failed_refit_rollback(fakes):
     with pytest.raises(ValueError, match="cannot mix regular arrays"):
         _encoder("time:chronos-bolt-small").fit([reg[0], int_irr])
 
-    # Failed refit from irregular restores prior resampler_ and n_channels_.
-    prev_resampler = matched.resampler_
+
+def test_a_failed_pretrained_refit_leaves_the_encoder_unfitted(fakes):
+    items = _irregular_series_items()
+    reg = [np.ones((4, 2)), np.full((4, 2), 2.0)]
+    matched = _encoder("time:chronos-bolt-small", n_channels=2).fit(items)
     with pytest.raises(ValueError, match="n_channels=3 does not match"):
         matched.set_params(n_channels=3).fit(items)
-    assert matched.resampler_ is prev_resampler
-    assert matched.n_channels_ == 2
+    assert not hasattr(matched, "resampler_")
+    assert not hasattr(matched, "n_channels_")
+    with pytest.raises(exceptions.NotFittedError):
+        matched.transform(items)
 
-    # Regular fit sets resampler_=None and refuses irregular in transform.
+    matched = _encoder("time:chronos-bolt-small", n_channels=2).fit(items)
+    with pytest.raises(ValueError, match="batch_size"):
+        matched.set_params(batch_size=0).fit(reg)
+    assert not hasattr(matched, "resampler_")
+    assert not hasattr(matched, "n_channels_")
+    with pytest.raises(exceptions.NotFittedError):
+        matched.transform(reg)
+
+
+def test_a_regular_fit_refuses_an_irregular_query_and_skips_missing_frames(
+    fakes,
+):
+    items = _irregular_series_items()
+    df0 = items[0]
+    reg = [np.ones((4, 2)), np.full((4, 2), 2.0)]
     reg_enc = _encoder("time:chronos-bolt-small").fit(reg)
     assert reg_enc.resampler_ is None
     with pytest.raises(ValueError, match="single irregular DataFrame"):
         reg_enc.transform(df0)
     with pytest.raises(ValueError, match="fitted on regular time series"):
         reg_enc.transform([None, df0])
-    with pytest.raises(ValueError, match="cannot mix regular arrays"):
-        reg_enc.fit([reg[0], int_irr])
-    assert reg_enc.resampler_ is None
-    assert reg_enc.n_channels_ == 2
 
-    # All-missing context takes regular branch with resampler_=None.
     empty_enc = _encoder("time:chronos-bolt-small").fit(
         [None, np.array([np.nan])]
     )
     assert empty_enc.resampler_ is None
 
-    # Failed refit from irregular to invalid regular restores prior state.
-    with pytest.raises(ValueError, match="batch_size"):
-        matched.set_params(batch_size=0).fit(reg)
-    assert matched.resampler_ is prev_resampler
-    assert matched.n_channels_ == 2
-    matched.set_params(batch_size=64)
-
-    # Empty or all-NaN irregular frames alongside regular items stay regular.
     empty_irr = pd.DataFrame(columns=["time", "channel", "value"])
     nan_irr_num = pd.DataFrame(
         {"time": [0.0], "channel": [0], "value": [np.nan]}
@@ -3972,26 +3984,39 @@ def test_pretrained_irregular_validation_and_failed_refit_rollback(fakes):
         {"time": [0.0], "channel": ["g"], "value": [np.nan]}
     )
     for missing_irr in (empty_irr, nan_irr_num, nan_irr_str):
-        mixed_enc = _encoder("time:chronos-bolt-small").fit(
-            [reg[0], missing_irr]
-        )
+        mixed = [reg[0], missing_irr]
+        mixed_enc = _encoder("time:chronos-bolt-small").fit(mixed)
         assert mixed_enc.resampler_ is None
         assert mixed_enc.n_channels_ == 2
         assert mixed_enc.gradient_kind == "differentiable"
         assert mixed_enc.barrier_reason == ""
+        out = mixed_enc.fit_transform(mixed)
+        assert out.shape[0] == 2
+        assert np.isnan(out[1]).all()
+        resampled = lazy.time.Resample().fit_transform(mixed)
+        assert resampled[1] is None
 
-    # Regular fit treats an empty irregular frame as missing (NaN row).
     [empty_row] = reg_enc.transform([empty_irr])
     assert np.isnan(empty_row).all()
 
 
-def test_time_pretrained_gradient_kind_and_barrier_reason_by_model_and_fit(
+def test_two_column_long_like_wide_frame_names_missing_column_and_migration(
     fakes,
 ):
-    torch = pytest.importorskip("torch")
+    wide = pd.DataFrame({"time": [0.0, 1.0], "value": [2.0, 3.0]})
+    with pytest.raises(ValueError, match=r"missing \('channel',\)") as err:
+        _encoder("time:chronos-bolt-small").fit([wide])
+    assert "frame.to_numpy()" in str(err.value)
+    with pytest.raises(ValueError, match=r"missing \('channel',\)") as cls_err:
+        lazy.time.Statistics().fit([wide])
+    assert "frame.to_numpy()" in str(cls_err.value)
+
+
+def test_differentiable_pretrained_reports_barrier_only_when_irregular_fitted(
+    fakes,
+):
     items = _irregular_series_items()
     reg = [np.ones((4, 2)), np.full((4, 2), 2.0)]
-
     for model in ("chronos-bolt-small", "chronos-2"):
         unfitted = _encoder(f"time:{model}")
         assert unfitted.gradient_kind == "differentiable"
@@ -4014,15 +4039,19 @@ def test_time_pretrained_gradient_kind_and_barrier_reason_by_model_and_fit(
         assert len(barriers) == 1
         assert "(values, times, mask)" in barriers[0].reason
 
-    t5_unfitted = _encoder("time:chronos-t5-tiny")
-    assert t5_unfitted.gradient_kind == "barrier"
-    assert "Chronos-T5" in t5_unfitted.barrier_reason
-    t5_reg = _encoder("time:chronos-t5-tiny").fit(reg)
-    assert t5_reg.gradient_kind == "barrier"
-    assert "Chronos-T5" in t5_reg.barrier_reason
+
+def test_chronos_t5_retains_tokenization_barrier_reason_in_every_mode(fakes):
+    torch = pytest.importorskip("torch")
+    items = _irregular_series_items()
+    reg = [np.ones((4, 2)), np.full((4, 2), 2.0)]
+    for fitted in (
+        _encoder("time:chronos-t5-tiny"),
+        _encoder("time:chronos-t5-tiny").fit(reg),
+        _encoder("time:chronos-t5-tiny").fit(items),
+    ):
+        assert fitted.gradient_kind == "barrier"
+        assert "Chronos-T5" in fitted.barrier_reason
     t5_irr = _encoder("time:chronos-t5-tiny").fit(items)
-    assert t5_irr.gradient_kind == "barrier"
-    assert "Chronos-T5" in t5_irr.barrier_reason
     vals = torch.tensor([[[1.0, 2.0], [3.0, 4.0]]], dtype=torch.float64)
     times = torch.tensor([[[0.0, 1.0], [0.0, 1.0]]], dtype=torch.float64)
     mask = torch.ones_like(vals, dtype=torch.bool)

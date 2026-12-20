@@ -261,7 +261,10 @@ def validate_irregular_frame(frame: pd.DataFrame) -> None:
             parts.append(f"unexpected {tuple(extra)}")
         raise ValueError(
             "irregular time series DataFrame must have exactly columns "
-            f"{IRREGULAR_COLUMNS}; " + " and ".join(parts)
+            f"{IRREGULAR_COLUMNS}; "
+            + " and ".join(parts)
+            + "; if this is a regular wide time series, rename its columns"
+            " or pass frame.to_numpy()"
         )
 
 

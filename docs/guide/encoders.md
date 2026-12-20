@@ -1598,7 +1598,9 @@ $$
 
 with midpoint ties following floating-point division
 $\lfloor t_i / \Delta t + 1/2 \rfloor$ (so bin 0 spans $[0, \Delta t / 2)$) and
-empty bins left as `NaN`.
+empty bins left as `NaN`. The default `method="bin"` is provisional and may
+change after the irregular-series benchmark; pass
+`[lazy.time.Resample(method=...), "time"]` to pin a method.
 
 With `method="linear"`, duplicate timestamps within each channel are averaged
 first to $(\tilde t_j, \tilde v_j)$ with $\tilde t_0 < \dots < \tilde t_{r-1}$.
@@ -1625,15 +1627,15 @@ mask)` directly or perturbation explanations (`loco`, `permutation`, `shapley`).
 
 Passing irregular long DataFrames directly to `"time"` or
 {class}`lazy.time.Pretrained` automatically fits and applies a default
-`Resample()` instance stored on `resampler_`, sharing the embedding cache with
-an explicit `[lazy.time.Resample(), lazy.time.Pretrained()]` pipeline and
-rejecting the opposite layout in `transform` (or a bare single irregular
-DataFrame in `fit` or `transform`). Irregular-fitted `Pretrained` also exposes
+`Resample()` instance stored on `resampler_`. It shares the embedding cache
+with `[lazy.time.Resample(), lazy.time.Pretrained()]`, rejects the opposite
+layout in `transform`, and rejects a bare single irregular DataFrame in `fit`
+or `transform`. Irregular-fitted `Pretrained` exposes
 `forward(values, times, mask)` for tensors of shape `(n, n_channels_, length)`
 and reports `gradient_kind == "barrier"` with a reason pointing to
-`forward(values, times, mask)` or perturbation explanations;
-`chronos-t5-*` keeps `gradient_kind == "barrier"` with its tokenization reason
-in every mode, while unfitted and regular-fitted differentiable models remain
+`forward(values, times, mask)` or perturbation explanations. `chronos-t5-*`
+keeps `gradient_kind == "barrier"` with its tokenization reason in every mode,
+while unfitted and regular-fitted differentiable models remain
 `"differentiable"` with `barrier_reason == ""`.
 
 Classical encoders ({class}`lazy.time.Statistics`,

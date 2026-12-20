@@ -919,10 +919,10 @@ def test_regular_fitted_resample_refuses_irregular_in_transform_and_forward():
 
     with pytest.raises(ValueError, match="fitted on regular time series"):
         fitted.transform([irr])
-    with pytest.raises(ValueError, match="fitted on regular time series"):
-        fitted.transform(
-            [pd.DataFrame({"time": [0.0], "channel": ["g"], "value": [np.nan]})]
-        )
+    # All-NaN irregular frame is a missing series under the unified rule.
+    assert fitted.transform(
+        [pd.DataFrame({"time": [0.0], "channel": ["g"], "value": [np.nan]})]
+    ) == [None]
     with pytest.raises(ValueError, match="fitted on regular time series"):
         fitted.forward(
             torch.tensor([[[1.0, 2.0]]], dtype=torch.float64),
