@@ -463,7 +463,7 @@ def test_from_regular_rejects_3d_array():
 )
 def test_from_regular_rejects_named_or_mismatched_channels(bad_channels):
     arr = np.array([[1.0, 2.0], [3.0, 4.0]])
-    with pytest.raises(ValueError, match="positional channels"):
+    with pytest.raises(ValueError, match="expected channels.*got positional"):
         irr.from_regular(arr, channels=bad_channels)
 
 
@@ -565,22 +565,3 @@ def test_irregular_batch_as_tensors_returns_float64_and_bool_tensors():
     for bad_dtype in (torch.int64, torch.bool, torch.complex128):
         with pytest.raises(ValueError, match="floating-point"):
             batch.as_tensors(dtype=bad_dtype)
-
-
-def test_irregular_batch_as_tensors_supports_separate_times_dtype():
-    torch = pytest.importorskip("torch")
-    item = _numeric_frame([(0.0, "g", 0.0), (0.7, "g", 7.0)])
-    batch = irr.stack_irregular([item], channels=("g",))
-    values_t, times_t, mask_t = batch.as_tensors(
-        dtype=torch.float32, times_dtype=torch.float64
-    )
-    assert values_t.dtype == torch.float32
-    assert times_t.dtype == torch.float64
-    assert mask_t.dtype == torch.bool
-    np.testing.assert_allclose(values_t.numpy(), batch.values, rtol=1e-6)
-    np.testing.assert_array_equal(times_t.numpy(), batch.times)
-    np.testing.assert_array_equal(mask_t.numpy(), batch.mask)
-
-    for bad_dtype in (torch.int64, torch.bool, "float64"):
-        with pytest.raises(ValueError, match="times_dtype"):
-            batch.as_tensors(dtype=torch.float32, times_dtype=bad_dtype)

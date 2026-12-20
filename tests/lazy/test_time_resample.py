@@ -6,7 +6,6 @@ import datetime
 import pickle
 import warnings
 
-import fakes
 import numpy as np
 import pandas as pd
 import pytest
@@ -16,7 +15,6 @@ from sklearn import exceptions as sklearn_exceptions
 import lazy
 from lazy import _time_irregular as irr
 from lazy import augment
-from lazy import interp
 from lazy import time as lazy_time
 
 
@@ -237,14 +235,36 @@ def test_resample_rejects_time_unit_mismatches():
         fitted_sec.transform([num_item])
 
 
-def test_resample_all_missing_fit_and_transform():
-    all_missing = lazy_time.Resample().fit(
-        [None, _frame([]), np.full(3, np.nan)]
+def test_an_all_missing_context_requires_an_explicit_step():
+    missing_items = [None, _frame([]), np.full(3, np.nan)]
+    with pytest.raises(ValueError, match="cannot infer resampling step"):
+        lazy_time.Resample().fit(missing_items)
+
+    all_missing_num = lazy_time.Resample(step=1.0).fit(missing_items)
+    assert all_missing_num.channels_ == (0,)
+    assert all_missing_num.step_ == 1.0
+    assert all_missing_num.time_unit_ == "numeric"
+    assert all_missing_num.transform([None, _frame([])]) == [None, None]
+
+    all_missing_sec = lazy_time.Resample(step=pd.Timedelta("2s")).fit(
+        missing_items
     )
-    assert all_missing.channels_ == (0,)
-    assert all_missing.step_ == 1.0
-    assert all_missing.time_unit_ == "numeric"
-    assert all_missing.transform([None, _frame([])]) == [None, None]
+    assert all_missing_sec.channels_ == (0,)
+    assert all_missing_sec.step_ == 2.0
+    assert all_missing_sec.time_unit_ == "seconds"
+    assert all_missing_sec.transform([None, _frame([])]) == [None, None]
+
+
+def test_fit_rejects_mixing_regular_arrays_and_irregular_frames():
+    reg_arr = np.array([1.0, 2.0, 3.0])
+    wide_df = pd.DataFrame({0: [1.0, 2.0, 3.0]})
+    irr_df = _frame([(0.0, 0, 1.0), (2.0, 0, 3.0)])
+    with pytest.raises(ValueError, match="cannot mix regular arrays"):
+        lazy_time.Resample().fit([reg_arr, irr_df])
+    with pytest.raises(ValueError, match="cannot mix regular arrays"):
+        lazy_time.Resample(step=1.0).fit([reg_arr, irr_df])
+    with pytest.raises(ValueError, match="cannot mix regular arrays"):
+        lazy_time.Resample(step=1.0).fit([wide_df, irr_df])
 
 
 def test_resample_zero_span_fit_rejected_and_transform_allowed():
@@ -264,8 +284,16 @@ def test_resample_zero_span_fit_rejected_and_transform_allowed():
 def test_resample_fit_rejects_mismatched_regular_channel_counts():
     one_ch = np.array([1.0, 2.0, 3.0])
     two_ch = np.array([[1.0, 4.0], [2.0, 5.0]])
-    with pytest.raises(ValueError, match="positional channels"):
+    with pytest.raises(ValueError, match="expected channels.*got positional"):
         lazy_time.Resample(step=1.0).fit([one_ch, two_ch])
+
+    named = _frame([(0.0, "g", 1.0), (1.0, "r", 2.0)])
+    fitted = lazy_time.Resample(step=1.0).fit([named])
+    with pytest.raises(
+        ValueError,
+        match=r"expected channels \('g', 'r'\), got positional \(0, 1\)",
+    ):
+        fitted.transform([np.ones((3, 2))])
 
 
 def test_resample_transform_rejects_unknown_channel():
@@ -301,12 +329,6 @@ def test_resample_enforces_max_length_exact_boundaries():
         lin_est.transform([lin_bad])
     with pytest.raises(ValueError, match="max_length=10"):
         lin_est.transform([overflow])
-
-
-def test_resample_transform_not_fitted():
-    item = _frame([(0.0, "g", 1.0), (2.0, "g", 3.0)])
-    with pytest.raises(sklearn_exceptions.NotFittedError):
-        lazy_time.Resample().transform([item])
 
 
 @pytest.mark.parametrize(
@@ -347,18 +369,24 @@ def test_resample_rejects_single_irregular_dataframe():
         fitted.transform(item)
 
 
-def test_resample_failed_refit_preserves_prior_state():
+def test_a_failed_refit_leaves_the_resampler_unfitted():
     item = _frame([(0.0, "g", 1.0), (2.0, "g", 3.0)])
     fitted = lazy_time.Resample(method="linear", step=1.0).fit([item])
     with pytest.raises(ValueError, match="max_length"):
         fitted.set_params(max_length=1).fit([item])
-    assert fitted.step_ == 1.0
-    assert fitted.channels_ == ("g",)
-    assert fitted.n_channels_ == 1
-    assert fitted.time_unit_ == "numeric"
+    for attr in ("step_", "channels_", "n_channels_", "time_unit_"):
+        assert not hasattr(fitted, attr)
+    with pytest.raises(sklearn_exceptions.NotFittedError):
+        fitted.transform([item])
+
+    fitted = lazy_time.Resample(method="linear", step=1.0).fit([item])
+    with pytest.raises(ValueError, match="method must be one of"):
+        fitted.set_params(method="cubic").fit([item])
+    for attr in ("step_", "channels_", "n_channels_", "time_unit_"):
+        assert not hasattr(fitted, attr)
 
 
-def test_resample_clone_and_pickle():
+def test_clone_drops_fitted_state_and_pickle_preserves_transform_output():
     item = _frame([(0.0, "g", 1.0), (2.0, "g", 3.0)])
     fitted = lazy_time.Resample(method="linear", step=1.0).fit([item])
     cloned = sklearn_base.clone(fitted)
@@ -371,20 +399,10 @@ def test_resample_clone_and_pickle():
     )
 
 
-def test_series_and_pretrained_array_reject_numeric_irregular_frame():
-    frame = pd.DataFrame(
-        {
-            "time": [0.0, 1.0, 2.0, 3.0],
-            "channel": [0.0, 1.0, 0.0, 1.0],
-            "value": [1.0, 2.0, 3.0, 4.0],
-        }
-    )
-    assert lazy_time.Statistics()._array(frame) is None
-    assert lazy_time.Pretrained()._array(frame) is None
-
-
 @pytest.mark.parametrize("method", ["bin", "linear"])
-def test_resample_np_overflow_safe_extreme_values(method):
+def test_extreme_finite_values_stay_finite_without_overflow_in_transform(
+    method,
+):
     item = _frame([(0.0, "g", 1e308), (0.0, "g", 1e308), (1.0, "g", 1e308)])
     [out] = lazy_time.Resample(method=method, step=1.0).fit_transform([item])
     assert np.isfinite(out).all()
@@ -414,25 +432,45 @@ def test_resample_integrates_with_tabularizer_encoders_and_mask():
     frame = pd.DataFrame({"lc": series, "x": np.linspace(0.0, 1.0, 6)})
     y = np.linspace(1.0, 6.0, 6)
 
-    for steps in (
-        [lazy_time.Resample(), lazy_time.Statistics()],
-        [lazy_time.Resample(method="linear"), lazy_time.CrossChannel()],
-        [
-            lazy_time.Resample(method="linear"),
-            augment.Mask(fraction=0.1, random_state=0),
-            lazy_time.PowerSpectrum(n_octaves=3),
-        ],
-    ):
-        tab = lazy.Tabularizer(columns={"lc": steps}).fit(frame, y)
+    cases = (
+        ([lazy_time.Resample(), lazy_time.Statistics()], 26, False),
+        (
+            [lazy_time.Resample(method="linear"), lazy_time.CrossChannel()],
+            11,
+            False,
+        ),
+        (
+            [
+                lazy_time.Resample(method="linear"),
+                augment.Mask(fraction=0.1, random_state=0),
+                lazy_time.PowerSpectrum(n_octaves=3),
+            ],
+            12,
+            True,
+        ),
+    )
+    for steps, expected_width, with_mask in cases:
+        tab = lazy.Tabularizer(
+            columns={"lc": steps}, n_columns=None, table="keep"
+        ).fit(frame, y)
         encoded = tab.transform(frame)
-        assert encoded.shape[0] == 6
-        assert np.isfinite(encoded.to_numpy()).any()
+        lc_cols = [col for col in encoded.columns if col.startswith("lc__")]
+        lc_block = encoded[lc_cols].to_numpy(dtype=np.float64)
+        assert lc_block.shape == (6, expected_width)
+        assert np.isfinite(lc_block).all()
 
-
-def test_resample_forward_not_fitted():
-    torch = pytest.importorskip("torch")
-    with pytest.raises(sklearn_exceptions.NotFittedError):
-        lazy_time.Resample().forward(torch.zeros((1, 2), dtype=torch.float64))
+        direct_items = sklearn_base.clone(steps[0]).fit_transform(frame["lc"])
+        if with_mask:
+            direct_items = (
+                augment.Mask(fraction=0.1, random_state=0, modality="time")
+                .fit(direct_items)
+                .transform(direct_items)
+            )
+        direct_out = np.asarray(
+            sklearn_base.clone(steps[-1]).fit_transform(direct_items),
+            dtype=np.float64,
+        )
+        np.testing.assert_allclose(lc_block, direct_out, rtol=1e-12, atol=1e-12)
 
 
 def test_resample_forward_enforces_max_length_and_overflow():
@@ -504,9 +542,9 @@ def test_resample_forward_float32_values_with_float64_times_keeps_endpoint():
     resampler = lazy_time.Resample(method="linear", step=0.1).fit([item])
     [expected] = resampler.transform([item])
     batch = irr.stack_irregular([item], channels=resampler.channels_)
-    vals32, times64, mask = batch.as_tensors(
-        dtype=torch.float32, times_dtype=torch.float64
-    )
+    vals32 = torch.as_tensor(batch.values, dtype=torch.float32)
+    times64 = torch.as_tensor(batch.times, dtype=torch.float64)
+    mask = torch.as_tensor(batch.mask, dtype=torch.bool)
     got32 = resampler.forward(vals32, times64, mask)
     assert got32.dtype == torch.float32
     assert got32.shape == (1, 8, 1)
@@ -514,7 +552,9 @@ def test_resample_forward_float32_values_with_float64_times_keeps_endpoint():
 
 
 @pytest.mark.parametrize("method", ["bin", "linear"])
-def test_resample_forward_low_precision_and_overflow_safety(method):
+def test_forward_accumulates_low_precision_and_extreme_values_without_overflow(
+    method,
+):
     torch = pytest.importorskip("torch")
     resampler = lazy_time.Resample(method=method, step=1.0).fit(
         [_frame([(0.0, "g", 0.0), (1.0, "g", 1.0)])]
@@ -567,16 +607,29 @@ def test_resample_forward_ignores_non_finite_values_when_mask_true(
     assert vals.grad[0, 0, 1].item() == 0.0
 
 
-def test_resample_forward_bin_midpoint_rounds_up():
+def test_bin_midpoint_ties_follow_floating_point_division():
     torch = pytest.importorskip("torch")
-    resampler = lazy_time.Resample(method="bin", step=1.0).fit(
-        [_frame([(0.0, "g", 0.0), (1.0, "g", 1.0)])]
-    )
+    item_exact = _frame([(0.0, "g", 2.0), (0.5, "g", 5.0)])
+    resampler = lazy_time.Resample(method="bin", step=1.0).fit([item_exact])
+    [np_out] = resampler.transform([item_exact])
+    np.testing.assert_allclose(np_out[:, 0], [2.0, 5.0], atol=1e-14)
     vals = torch.tensor([[[2.0, 5.0]]], dtype=torch.float64)
     times = torch.tensor([[[0.0, 0.5]]], dtype=torch.float64)
     mask = torch.ones_like(vals, dtype=torch.bool)
     got = resampler.forward(vals, times, mask)
     np.testing.assert_allclose(got[0, :, 0].numpy(), [2.0, 5.0], atol=1e-14)
+
+    # 0.15 / 0.1 = 1.4999999999999998 in float64, so floor(t / step + 0.5) = 1.
+    item_float = _frame([(0.0, "g", 2.0), (0.15, "g", 5.0)])
+    r_float = lazy_time.Resample(method="bin", step=0.1).fit([item_float])
+    [np_float] = r_float.transform([item_float])
+    np.testing.assert_allclose(np_float[:, 0], [2.0, 5.0], atol=1e-14)
+    got_float = r_float.forward(
+        vals, torch.tensor([[[0.0, 0.15]]], dtype=torch.float64), mask
+    )
+    np.testing.assert_allclose(
+        got_float[0, :, 0].numpy(), [2.0, 5.0], atol=1e-14
+    )
 
 
 def test_resample_forward_linear_single_point_off_grid_is_nan():
@@ -605,7 +658,7 @@ def test_resample_forward_unsorted_and_unshifted_matches_sorted():
     )
 
 
-def test_resample_forward_empty_and_all_missing_batches():
+def test_forward_returns_zero_length_grids_for_empty_and_all_missing_batches():
     torch = pytest.importorskip("torch")
     resampler = lazy_time.Resample(method="linear", step=1.0).fit(
         [_frame([(0.0, "g", 0.0), (2.0, "g", 2.0)])]
@@ -748,7 +801,7 @@ def test_resample_forward_regular_2d_and_3d_jacobian_matches_finite_diff(
     )
 
 
-def test_resample_forward_validation_errors():
+def test_forward_rejects_invalid_tensor_types_shapes_channels_and_units():
     torch = pytest.importorskip("torch")
     resampler = lazy_time.Resample(method="linear", step=1.0).fit(
         [_frame([(0.0, "g", 0.0), (2.0, "g", 2.0)])]
@@ -806,40 +859,6 @@ def test_resample_forward_validation_errors():
     dt_resampler = lazy_time.Resample(step=pd.Timedelta(days=1)).fit([dt_item])
     with pytest.raises(ValueError, match="does not match fitted"):
         dt_resampler.forward(torch.tensor([[1.0, 2.0]], dtype=torch.float64))
-
-
-def test_numeric_irregular_dataframe_stops_at_barrier_in_interp(monkeypatch):
-    pytest.importorskip("torch")
-    cls = fakes.install("tabpfn", monkeypatch)
-    rows = [
-        pd.DataFrame(
-            {
-                "time": [0.0, 1.0, 2.0, 3.0],
-                "channel": [0.0, 1.0, 0.0, 1.0],
-                "value": [1.0, 2.0, 3.0, 4.0],
-            }
-        )
-        for _ in range(6)
-    ]
-    tab = lazy.Tabularizer(
-        columns={
-            "lc": [lazy_time.Resample(method="linear"), lazy_time.Statistics()]
-        }
-    )
-    frame = pd.DataFrame({"lc": rows})
-    y = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
-    backend = cls(
-        n_estimators=2,
-        device="cpu",
-        progress=False,
-        transforms=("none",),
-        outlier_threshold=None,
-    )
-    pipe = lazy.make_pipeline(tab, backend).fit(frame, y)
-    exp = interp.explain(
-        pipe, frame.iloc[:1], y[:1], frame, y, method="gradient"
-    )
-    assert exp.barriers
 
 
 def test_regular_resample_statistics_forward_matches_finite_diff():

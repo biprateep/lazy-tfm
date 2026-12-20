@@ -41,6 +41,7 @@ import pathlib
 import types
 from typing import Any, ClassVar, Literal
 
+import array_api_compat
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
@@ -308,8 +309,6 @@ class _SeriesEncoder(_base.BaseEncoder):
         pads its items, a series with any non-finite value returns
         ``None``.
         """
-        if _time_irregular.looks_like_irregular_frame(item):
-            return None
         raw = _raw_series(item)
         if raw is None or not raw.size or not np.isfinite(raw).all():
             return None
@@ -482,7 +481,79 @@ def _linear_plan(
     return inv, counts, sup_idx, left, right, 1.0 - alpha, alpha
 
 
-def _resample_series_np(
+def _scatter_add_1d(
+    values: Any, indices: npt.NDArray[np.intp], size: int
+) -> Any:
+    """Scatters and sums 1-D ``values`` into a length-``size`` buffer."""
+    if array_api_compat.is_torch_array(values):
+        import torch  # noqa: PLC0415 - optional heavy dependency.
+
+        idx_t = torch.as_tensor(indices, dtype=torch.long, device=values.device)
+        return torch.zeros(
+            size, dtype=values.dtype, device=values.device
+        ).index_add(0, idx_t, values)
+    return np.bincount(
+        indices, weights=np.asarray(values), minlength=size
+    ).astype(values.dtype, copy=False)
+
+
+def _resample_channel(
+    values: Any,
+    times: _typing.FloatArray,
+    length: int,
+    max_grid_len: int,
+    step: float,
+    method: str,
+) -> Any:
+    """Resamples one observed channel on the input's array namespace."""
+    xp = array_api_compat.array_namespace(values)
+    dev = array_api_compat.device(values)
+    out_dtype = values.dtype
+    is_mps = (
+        array_api_compat.is_torch_array(values) and values.device.type == "mps"
+    )
+    work_dtype = xp.float32 if is_mps else xp.float64
+    nan_scalar = xp.asarray(float("nan"), dtype=out_dtype, device=dev)
+    v_work = xp.astype(values, work_dtype)
+    if method == "bin":
+        idx = _bin_indices(times, step, length)
+        bin_counts = np.bincount(idx, minlength=max_grid_len)
+        denom = xp.asarray(
+            np.maximum(bin_counts, 1)[idx], dtype=work_dtype, device=dev
+        )
+        means = _scatter_add_1d(v_work / denom, idx, max_grid_len)
+        has_obs = xp.asarray(bin_counts > 0, dtype=xp.bool, device=dev)
+        return xp.where(has_obs, xp.astype(means, out_dtype), nan_scalar)
+
+    inv, counts, sup_idx, left, right, w_left, w_right = _linear_plan(
+        times, step, length
+    )
+    if not sup_idx.size:
+        return xp.full(
+            (max_grid_len,), float("nan"), dtype=out_dtype, device=dev
+        )
+    denom = xp.asarray(counts[inv], dtype=work_dtype, device=dev)
+    unique_v = _scatter_add_1d(v_work / denom, inv, len(counts))
+    left_v = xp.take(
+        unique_v, xp.asarray(left, dtype=xp.int64, device=dev), axis=0
+    )
+    right_v = xp.take(
+        unique_v, xp.asarray(right, dtype=xp.int64, device=dev), axis=0
+    )
+    wl = xp.asarray(w_left, dtype=work_dtype, device=dev)
+    wr = xp.asarray(w_right, dtype=work_dtype, device=dev)
+    zero = xp.asarray(0.0, dtype=work_dtype, device=dev)
+    left_term = xp.where(wl != 0.0, wl * left_v, zero)
+    right_term = xp.where(wr != 0.0, wr * right_v, zero)
+    interp = xp.astype(left_term + right_term, out_dtype)
+    has_sup_np = np.zeros(max_grid_len, dtype=bool)
+    has_sup_np[sup_idx] = True
+    has_sup = xp.asarray(has_sup_np, dtype=xp.bool, device=dev)
+    filled = _scatter_add_1d(interp, sup_idx, max_grid_len)
+    return xp.where(has_sup, filled, nan_scalar)
+
+
+def _resample_series(
     series: _time_irregular.IrregularSeries,
     step: float,
     method: str,
@@ -496,46 +567,42 @@ def _resample_series_np(
         obs = series.mask[ch]
         if not bool(obs.any()):
             continue
-        t_obs = series.times[ch, obs]
-        v_obs = series.values[ch, obs]
-        if method == "bin":
-            idx = _bin_indices(t_obs, step, length)
-            bin_counts = np.bincount(idx, minlength=length)
-            means = np.bincount(
-                idx, weights=v_obs / bin_counts[idx], minlength=length
-            )
-            out[:, ch] = np.where(bin_counts > 0, means, np.nan)
-        else:
-            inv, counts, sup_idx, left, right, w_left, w_right = _linear_plan(
-                t_obs, step, length
-            )
-            if not sup_idx.size:
-                continue
-            unique_v = np.bincount(
-                inv, weights=v_obs / counts[inv], minlength=len(counts)
-            )
-            out[sup_idx, ch] = (
-                w_left * unique_v[left] + w_right * unique_v[right]
-            )
+        out[:, ch] = _resample_channel(
+            series.values[ch, obs],
+            series.times[ch, obs],
+            length,
+            length,
+            step,
+            method,
+        )
     return out
 
 
 class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     """Resamples regular or irregular time series onto an evenly spaced grid.
 
-    Each series is placed on its own grid starting at its earliest observed
-    timestamp ``t0`` with spacing ``step_``. Both methods are linear in the
-    observed values, so gradients flow through :meth:`forward` to the values
-    only while timestamps act as fixed coordinates.
+    Each series is placed on its own grid ``k * step_`` starting at its
+    earliest observed timestamp ``t0`` with spacing ``step_``. Both methods
+    are linear in the observed values, so gradients flow through
+    :meth:`forward` to the values only while timestamps act as fixed
+    coordinates. For ``method="bin"``, bins are centered on grid points
+    (``|t - k * step_| < step_ / 2``) with midpoint ties following
+    floating-point division ``floor(t / step_ + 0.5)``, so bin 0 spans
+    ``[0, step_ / 2)``.
 
     When every context item in :meth:`fit` is missing or empty, ``fit``
-    sets ``channels_=(0,)``, ``step_=1.0`` (or the explicit ``step``), and
-    ``time_unit_="numeric"`` (or ``"seconds"`` for a timedelta ``step``).
-    Downstream encoders that do not pad items treat resampled outputs
-    containing ``NaN`` (empty bins, points outside a channel's observed
-    span, or right-padding across differing spans) as missing in
-    ``transform`` and raise :class:`~lazy._steps.BarrierError` in
-    ``forward``.
+    raises ``ValueError`` if ``step=None``. With an explicit ``step``, it
+    sets ``channels_=(0,)``, ``step_`` from ``step``, and ``time_unit_``
+    from ``step``. Downstream classical encoders (:class:`Statistics`,
+    :class:`PowerSpectrum`, and :class:`CrossChannel`) drop or compress
+    non-finite entries in ``transform``, so ``Statistics`` reads observed
+    bins as one contiguous series (meaning after ``method="bin"``,
+    ``slope``, ``autocorrelation``, and ``roughness`` are computed over
+    observed bins with empty bins removed until gap-aware statistics are
+    added). Only ``forward`` raises :class:`~lazy._steps.BarrierError` on
+    non-finite values in those encoders. :class:`Pretrained` accepts
+    interior ``NaN`` gaps and trims trailing ``NaN`` right-padding per
+    channel.
 
     Args:
         method: Resampling rule: ``"bin"`` (mean of observations in each
@@ -588,22 +655,20 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             )
         return list(_base._as_items(X))  # noqa: SLF001 - shared item reader.
 
-    def _validate_runtime_params(self) -> int:
-        """Validates ``method`` and ``max_length`` without re-parsing step."""
+    def _validate_params(
+        self, *, parse_step: bool = True
+    ) -> tuple[int, tuple[float, Literal["numeric", "seconds"]] | None]:
+        """Validates estimator parameters without mutating state."""
         if self.method not in _RESAMPLE_METHODS:
             raise ValueError(
                 f"method must be one of {_RESAMPLE_METHODS}; "
                 f"got {self.method!r}"
             )
-        return _base.positive_integer("max_length", self.max_length)
-
-    def _validate_params(
-        self,
-    ) -> tuple[int, tuple[float, Literal["numeric", "seconds"]] | None]:
-        """Validates estimator parameters without mutating state."""
-        max_length = self._validate_runtime_params()
+        max_length = _base.positive_integer("max_length", self.max_length)
         parsed_step = (
-            None if self.step is None else _parse_resample_step(self.step)
+            _parse_resample_step(self.step)
+            if parse_step and self.step is not None
+            else None
         )
         return max_length, parsed_step
 
@@ -652,32 +717,22 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 invalid.
         """
         del y
+        # A failed fit leaves the resampler unfitted.
+        for name in ("step_", "channels_", "n_channels_", "time_unit_"):
+            self.__dict__.pop(name, None)
         max_length, parsed_step = self._validate_params()
         items = self._extract_items(X)
-        valid: list[_time_irregular.IrregularSeries] = []
-        regular_flags: list[bool] = []
-        labels: list[Any] = []
-        for item in items:
-            series = _time_irregular.parse_optional_item(item)
-            if series is None:
-                continue
-            valid.append(series)
-            regular_flags.append(
-                not _time_irregular.looks_like_irregular_frame(item)
+        valid, regular_flags, channels = _time_irregular.parse_items(items)
+        if any(regular_flags) and not all(regular_flags):
+            raise ValueError(
+                "cannot mix regular arrays (index time) and irregular "
+                "time-series DataFrames in one fit context"
             )
-            labels.extend(series.channels)
-        channels = (
-            _time_irregular._sort_channels(  # noqa: SLF001 - shared sort.
-                labels, source="channel vocabulary"
-            )
-            if labels
-            else (0,)
-        )
         for series, is_regular in zip(valid, regular_flags, strict=True):
             if is_regular and series.channels != channels:
                 raise ValueError(
-                    "regular time series uses positional channels "
-                    f"{series.channels}; got {channels}"
+                    f"expected channels {channels}, "
+                    f"got positional {series.channels}"
                 )
         if valid:
             time_unit = _time_irregular.check_same_time_unit(valid)
@@ -708,8 +763,10 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         elif parsed_step is not None:
             step_val, time_unit = parsed_step
         else:
-            step_val = 1.0
-            time_unit = "numeric"
+            raise ValueError(
+                "cannot infer resampling step: no context series has "
+                "two distinct timestamps; pass step explicitly"
+            )
 
         self.step_ = step_val
         self.channels_ = channels
@@ -738,7 +795,7 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         validation.check_is_fitted(
             self, ("step_", "channels_", "n_channels_", "time_unit_")
         )
-        max_length = self._validate_runtime_params()
+        max_length, _ = self._validate_params(parse_step=False)
         items = self._extract_items(X)
         out: list[_typing.FloatArray | None] = []
         for item in items:
@@ -752,7 +809,7 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 series.time_unit, self.time_unit_, from_step=False
             )
             out.append(
-                _resample_series_np(series, self.step_, self.method, max_length)
+                _resample_series(series, self.step_, self.method, max_length)
             )
         return out
 
@@ -879,64 +936,6 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             item_plans.append((length, t0))
         return item_plans, max_grid_len
 
-    def _resample_channel_torch(
-        self,
-        v_sorted: Any,
-        t_sorted: _typing.FloatArray,
-        length: int,
-        max_grid_len: int,
-        work_dtype: Any,
-        out_dtype: Any,
-    ) -> Any:
-        """Resamples one observed channel in ``work_dtype`` without overflow."""
-        import torch  # noqa: PLC0415 - optional heavy dependency.
-
-        device = v_sorted.device
-        nan_scalar = torch.tensor(float("nan"), dtype=out_dtype, device=device)
-        v_work = v_sorted.to(work_dtype)
-        if self.method == "bin":
-            idx_np = _bin_indices(t_sorted, self.step_, length)
-            counts_np = np.bincount(idx_np, minlength=max_grid_len)
-            idx_t = torch.as_tensor(idx_np, dtype=torch.long, device=device)
-            counts_t = torch.as_tensor(
-                np.maximum(counts_np, 1), dtype=work_dtype, device=device
-            )
-            scaled = v_work / counts_t.index_select(0, idx_t)
-            means = torch.zeros(
-                max_grid_len, dtype=work_dtype, device=device
-            ).index_add(0, idx_t, scaled)
-            has_obs = torch.as_tensor(counts_np > 0, device=device)
-            return torch.where(has_obs, means.to(out_dtype), nan_scalar)
-
-        inv, counts, sup_idx, left, right, w_left, w_right = _linear_plan(
-            t_sorted, self.step_, length
-        )
-        if not sup_idx.size:
-            return nan_scalar.expand(max_grid_len)
-        inv_t = torch.as_tensor(inv, dtype=torch.long, device=device)
-        counts_t = torch.as_tensor(counts, dtype=work_dtype, device=device)
-        scaled = v_work / counts_t.index_select(0, inv_t)
-        unique_v = torch.zeros(
-            len(counts), dtype=work_dtype, device=device
-        ).index_add(0, inv_t, scaled)
-        left_t = torch.as_tensor(left, dtype=torch.long, device=device)
-        right_t = torch.as_tensor(right, dtype=torch.long, device=device)
-        wl_t = torch.as_tensor(w_left, dtype=work_dtype, device=device)
-        wr_t = torch.as_tensor(w_right, dtype=work_dtype, device=device)
-        left_v = unique_v.index_select(0, left_t)
-        right_v = unique_v.index_select(0, right_t)
-        left_term = torch.where(wl_t != 0.0, wl_t * left_v, 0.0)
-        right_term = torch.where(wr_t != 0.0, wr_t * right_v, 0.0)
-        interp = (left_term + right_term).to(out_dtype)
-        sup_t = torch.as_tensor(sup_idx, dtype=torch.long, device=device)
-        has_sup = torch.zeros(
-            max_grid_len, dtype=torch.bool, device=device
-        ).index_fill(0, sup_t, True)
-        filled = torch.zeros(
-            max_grid_len, dtype=out_dtype, device=device
-        ).index_add(0, sup_t, interp)
-        return torch.where(has_sup, filled, nan_scalar)
-
     def forward(self, values: Any, times: Any = None, mask: Any = None) -> Any:
         """Resamples stacked series tensors on torch's autograd graph.
 
@@ -974,7 +973,7 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         validation.check_is_fitted(
             self, ("step_", "channels_", "n_channels_", "time_unit_")
         )
-        max_length = self._validate_runtime_params()
+        max_length, _ = self._validate_params(parse_step=False)
         vals_t, mask_t, times_np, mask_np = self._normalize_forward_inputs(
             values, times, mask
         )
@@ -989,9 +988,6 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 dtype=vals_t.dtype,
                 device=vals_t.device,
             )
-        work_dtype = (
-            torch.float32 if vals_t.device.type == "mps" else torch.float64
-        )
         out_dtype = vals_t.dtype
         nan_scalar = torch.tensor(
             float("nan"), dtype=out_dtype, device=vals_t.device
@@ -1017,13 +1013,13 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 )
                 v_sorted = safe_vals[row, ch].index_select(0, pos_t)
                 ch_tensors.append(
-                    self._resample_channel_torch(
+                    _resample_channel(
                         v_sorted,
                         rel_t[order],
                         length,
                         max_grid_len,
-                        work_dtype,
-                        out_dtype,
+                        self.step_,
+                        self.method,
                     )
                 )
             row_tensors.append(torch.stack(ch_tensors, dim=1))
@@ -2824,8 +2820,6 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
             ``NaN`` for interior gaps; ``None`` if invalid or any channel has
             no finite value.
         """
-        if _time_irregular.looks_like_irregular_frame(item):
-            return None
         raw = _raw_series(item)
         if raw is None or not raw.size:
             return None

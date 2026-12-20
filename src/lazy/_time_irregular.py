@@ -97,35 +97,27 @@ class IrregularBatch:
         *,
         device: Any = None,
         dtype: Any = None,
-        times_dtype: Any = None,
     ) -> tuple[Any, Any, Any]:
         """Converts ``(values, times, mask)`` to torch tensors.
 
         Note that ``float16`` and ``bfloat16`` can overflow or lose precision
         on large ``"seconds"`` spans, and ``times`` narrower than ``float64``
         (including ``float32``) can shift grid-endpoint boundaries relative
-        to ``1e-12``. Pass ``times_dtype=torch.float64`` when keeping
-        ``values`` in ``float32`` on CPU or CUDA. CPU tensors with
-        ``dtype=None`` or ``torch.float64`` share memory with the batch's
-        NumPy buffers.
+        to ``1e-12``. CPU tensors with ``dtype=None`` or ``torch.float64``
+        share memory with the batch's NumPy buffers.
 
         Args:
             device: Optional target torch device.
-            dtype: Optional floating-point torch dtype for ``values`` (and
-                for ``times`` when ``times_dtype`` is ``None``); defaults to
-                ``torch.float64``.
-            times_dtype: Optional floating-point torch dtype for ``times``;
-                defaults to ``dtype``.
+            dtype: Optional floating-point torch dtype for ``values`` and
+                ``times``; defaults to ``torch.float64``.
 
         Returns:
             Tuple ``(values_t, times_t, mask_t)``, each of shape
-            ``(n, n_channels, length)``; ``values_t`` has dtype ``dtype``,
-            ``times_t`` has dtype ``times_dtype`` (or ``dtype``), and
-            ``mask_t`` has dtype ``torch.bool``.
+            ``(n, n_channels, length)``; ``values_t`` and ``times_t`` have
+            dtype ``dtype``, and ``mask_t`` has dtype ``torch.bool``.
 
         Raises:
-            ValueError: If ``dtype`` or ``times_dtype`` is not a
-                floating-point torch dtype.
+            ValueError: If ``dtype`` is not a floating-point torch dtype.
         """
         import torch  # noqa: PLC0415 - optional heavy dependency.
 
@@ -137,22 +129,9 @@ class IrregularBatch:
             raise ValueError(
                 f"dtype must be a floating-point torch dtype; got {dtype!r}"
             )
-        target_times_dtype = (
-            target_dtype if times_dtype is None else times_dtype
-        )
-        if not (
-            isinstance(target_times_dtype, torch.dtype)
-            and target_times_dtype.is_floating_point
-        ):
-            raise ValueError(
-                "times_dtype must be a floating-point torch dtype; "
-                f"got {times_dtype!r}"
-            )
         return (
             torch.as_tensor(self.values, dtype=target_dtype, device=device),
-            torch.as_tensor(
-                self.times, dtype=target_times_dtype, device=device
-            ),
+            torch.as_tensor(self.times, dtype=target_dtype, device=device),
             torch.as_tensor(self.mask, dtype=torch.bool, device=device),
         )
 
@@ -695,8 +674,7 @@ def from_regular(
             type(ch) is not bool and ch == idx for idx, ch in enumerate(target)
         ):
             raise ValueError(
-                f"regular time series uses positional channels {native}; "
-                f"got {target}"
+                f"expected channels {target}, got positional {native}"
             )
         out_channels = target
     finite = np.isfinite(arr)
@@ -770,6 +748,40 @@ def check_same_time_unit(series: Sequence[IrregularSeries]) -> _TimeUnit:
     return time_unit
 
 
+def parse_items(
+    items: Sequence[Any],
+) -> tuple[list[IrregularSeries], list[bool], tuple[Any, ...]]:
+    """Parses non-missing items and infers the sorted channel vocabulary.
+
+    Args:
+        items: Sequence of irregular or regular time-series items.
+
+    Returns:
+        Tuple ``(valid, regular_flags, channels)`` where ``valid`` holds the
+        parsed non-missing :class:`IrregularSeries`, ``regular_flags`` marks
+        whether each entry came from a regular array or wide DataFrame, and
+        ``channels`` is the sorted unique channel vocabulary (or ``(0,)``
+        when every item is missing or empty).
+
+    Raises:
+        ValueError: If any item is invalid or channel labels are incomparable.
+    """
+    valid: list[IrregularSeries] = []
+    regular_flags: list[bool] = []
+    labels: list[Any] = []
+    for item in items:
+        series = parse_optional_item(item)
+        if series is None:
+            continue
+        valid.append(series)
+        regular_flags.append(not looks_like_irregular_frame(item))
+        labels.extend(series.channels)
+    channels = (
+        _sort_channels(labels, source="channel vocabulary") if labels else (0,)
+    )
+    return valid, regular_flags, channels
+
+
 def infer_channels(items: Sequence[Any]) -> tuple[Any, ...]:
     """Infers the sorted union of observed channels across non-missing items.
 
@@ -783,14 +795,7 @@ def infer_channels(items: Sequence[Any]) -> tuple[Any, ...]:
     Raises:
         ValueError: If any item is invalid or channel labels are incomparable.
     """
-    labels: list[Any] = []
-    for item in items:
-        series = parse_optional_item(item)
-        if series is not None:
-            labels.extend(series.channels)
-    if not labels:
-        return (0,)
-    return _sort_channels(labels, source="channel vocabulary")
+    return parse_items(items)[2]
 
 
 def stack_irregular(
