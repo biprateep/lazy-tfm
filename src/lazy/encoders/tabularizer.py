@@ -5366,7 +5366,8 @@ def _position(frame: pd.DataFrame, column: Hashable) -> int:
         position = frame.columns.get_loc(column)
     except (KeyError, TypeError):
         raise ValueError(
-            f"columns names {column!r}, which is not a column of X"
+            f"columns names {column!r}, which is not a column of X "
+            f"(columns are {list(frame.columns)}; keys are column labels)"
         ) from None
     if not isinstance(position, int):
         raise ValueError(f"X has several columns named {column!r}")

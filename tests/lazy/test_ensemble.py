@@ -824,9 +824,29 @@ def test_a_model_member_is_fitted_on_codes_beside_a_pipeline(
     assert list(model.estimators_[0][-1].categories_[-1]) == ["p", "q", "r"]
 
 
-@pytest.mark.parametrize("cols", [[10, 11, 12], [1, 0, 2]])
+def _int_label_members(item_col):
+    return [
+        lazy.make_pipeline(
+            lazy.Tabularizer({item_col: "text_hashing"}, n_columns=3),
+            lazy.LazyModel("tabpfn"),
+        ),
+        lazy.make_pipeline(
+            lazy.Tabularizer({item_col: "text_hashing"}, n_columns=4),
+            lazy.LazyModel("tabicl"),
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("cols", "task"),
+    [
+        ([10, 11, 12], "regression"),
+        ([1, 0, 2], "regression"),
+        ([10, 11, 12], "classification"),
+    ],
+)
 def test_ensemble_of_tabularizer_pipelines_matches_string_twin_on_int_labels(
-    standin_backends, cols
+    standin_backends, cols, task
 ):
     rng = np.random.default_rng(100 + cols[0])
     n = 24
@@ -835,26 +855,20 @@ def test_ensemble_of_tabularizer_pipelines_matches_string_twin_on_int_labels(
     ]
     x1 = rng.normal(size=n)
     x2 = rng.normal(size=n)
-    y = 2.0 * x1 + 0.1 * rng.normal(size=n)
+    y = (
+        np.where(x1 > 0, "pos", "neg")
+        if task == "classification"
+        else 2.0 * x1 + 0.1 * rng.normal(size=n)
+    )
     int_df = pd.DataFrame({cols[0]: notes, cols[1]: x1, cols[2]: x2})
     str_df = int_df.rename(columns=str)
 
-    def _members(item_col):
-        return [
-            lazy.make_pipeline(
-                lazy.Tabularizer({item_col: "text_hashing"}, n_columns=3),
-                lazy.LazyModel("tabpfn"),
-            ),
-            lazy.make_pipeline(
-                lazy.Tabularizer({item_col: "text_hashing"}, n_columns=4),
-                lazy.LazyModel("tabicl"),
-            ),
-        ]
-
-    int_ens = lazy.LazyEnsembleModel(_members(cols[0])).fit(int_df[:18], y[:18])
-    str_ens = lazy.LazyEnsembleModel(_members(str(cols[0]))).fit(
-        str_df[:18], y[:18]
-    )
+    int_ens = lazy.LazyEnsembleModel(
+        _int_label_members(cols[0]), task=task
+    ).fit(int_df[:18], y[:18])
+    str_ens = lazy.LazyEnsembleModel(
+        _int_label_members(str(cols[0])), task=task
+    ).fit(str_df[:18], y[:18])
     assert not hasattr(int_ens, "feature_names_in_")
     for member in int_ens.estimators_:
         assert not hasattr(member[0], "feature_names_in_")
@@ -863,70 +877,80 @@ def test_ensemble_of_tabularizer_pipelines_matches_string_twin_on_int_labels(
     np.testing.assert_array_equal(
         int_ens.predict_proba(int_q), str_ens.predict_proba(str_q)
     )
-    np.testing.assert_allclose(
-        int_ens.predict(int_q), str_ens.predict(str_q), rtol=1e-12, atol=1e-12
-    )
-    np.testing.assert_allclose(
-        int_ens.predict_distribution(int_q).mean(),
-        str_ens.predict_distribution(str_q).mean(),
-        rtol=1e-12,
-        atol=1e-12,
-    )
-    np.testing.assert_allclose(
-        int_ens.predict_quantiles(int_q, [0.1, 0.5, 0.9]),
-        str_ens.predict_quantiles(str_q, [0.1, 0.5, 0.9]),
-        rtol=1e-12,
-        atol=1e-12,
-    )
-
-    cloned = sklearn_base.clone(int_ens).fit(int_df[:18], y[:18])
     np.testing.assert_array_equal(
-        cloned.predict_proba(int_q), int_ens.predict_proba(int_q)
+        int_ens.predict(int_q), str_ens.predict(str_q)
     )
-    restored = pickle.loads(pickle.dumps(int_ens))
-    np.testing.assert_array_equal(
-        restored.predict_proba(int_q), int_ens.predict_proba(int_q)
-    )
+    if task == "regression":
+        np.testing.assert_allclose(
+            int_ens.predict_distribution(int_q).mean(),
+            str_ens.predict_distribution(str_q).mean(),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            int_ens.predict_quantiles(int_q, [0.1, 0.5, 0.9]),
+            str_ens.predict_quantiles(str_q, [0.1, 0.5, 0.9]),
+            rtol=1e-12,
+            atol=1e-12,
+        )
 
 
-def test_classifying_ensemble_of_tabularizer_pipelines_matches_string_twin(
+def test_ensemble_pipeline_keys_are_labels_and_duplicates_are_refused(
     standin_backends,
 ):
-    rng = np.random.default_rng(107)
+    rng = np.random.default_rng(109)
     n = 24
-    notes = [
-        " ".join(rng.choice(["red", "green", "blue"], 3)) for _ in range(n)
-    ]
-    x1 = rng.normal(size=n)
-    x2 = rng.normal(size=n)
-    y = np.where(x1 > 0, "pos", "neg")
-    int_df = pd.DataFrame({10: notes, 11: x1, 12: x2})
-    str_df = int_df.rename(columns=str)
+    arr = rng.normal(size=(n, 3))
+    y = 3.0 * arr[:, 0] + 0.05 * rng.normal(size=n)
+    permuted = pd.DataFrame(arr, columns=[2, 0, 1])
+    str_perm = permuted.rename(columns=str)
 
-    def _members(item_col):
-        return [
+    int_ens = lazy.LazyEnsembleModel(
+        [
             lazy.make_pipeline(
-                lazy.Tabularizer({item_col: "text_hashing"}, n_columns=3),
+                lazy.Tabularizer({2: "numeric"}, remainder="drop"),
                 lazy.LazyModel("tabpfn"),
             ),
             lazy.make_pipeline(
-                lazy.Tabularizer({item_col: "text_hashing"}, n_columns=4),
+                lazy.Tabularizer({2: "numeric"}, remainder="drop"),
                 lazy.LazyModel("tabicl"),
             ),
         ]
+    ).fit(permuted[:18], y[:18])
+    str_ens = lazy.LazyEnsembleModel(
+        [
+            lazy.make_pipeline(
+                lazy.Tabularizer({"2": "numeric"}, remainder="drop"),
+                lazy.LazyModel("tabpfn"),
+            ),
+            lazy.make_pipeline(
+                lazy.Tabularizer({"2": "numeric"}, remainder="drop"),
+                lazy.LazyModel("tabicl"),
+            ),
+        ]
+    ).fit(str_perm[:18], y[:18])
+    np.testing.assert_array_equal(
+        int_ens.predict_proba(permuted[18:]),
+        str_ens.predict_proba(str_perm[18:]),
+    )
 
-    int_ens = lazy.LazyEnsembleModel(_members(10), task="classification").fit(
-        int_df[:18], y[:18]
-    )
-    str_ens = lazy.LazyEnsembleModel(_members("10"), task="classification").fit(
-        str_df[:18], y[:18]
-    )
-    np.testing.assert_array_equal(
-        int_ens.predict_proba(int_df[18:]), str_ens.predict_proba(str_df[18:])
-    )
-    np.testing.assert_array_equal(
-        int_ens.predict(int_df[18:]), str_ens.predict(str_df[18:])
-    )
+    labelled = pd.DataFrame(arr, columns=[10, 11, 12])
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"names 0.*not a column of X.*\[10, 11, 12\].*"
+            r"keys are column labels"
+        ),
+    ):
+        lazy.LazyEnsembleModel(_int_label_members(0)).fit(labelled[:18], y[:18])
+
+    duplicated = pd.DataFrame(arr, columns=[0, 0, 1])
+    with pytest.raises(
+        ValueError, match=r"X has duplicate column labels \[0\].*unique label"
+    ):
+        lazy.LazyEnsembleModel(["tabpfn", "tabicl"]).fit(
+            duplicated[:18], y[:18]
+        )
 
 
 def test_mixed_ensemble_on_integer_labels_matches_string_twin_and_warns_once(

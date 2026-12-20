@@ -204,8 +204,8 @@ class BaseDensityRegressor(
     # Whether fit and the predict methods hand _fit and _predict_* the
     # features as float64, categorical columns as their codes. A model
     # whose members check their own features sets it False, and gets them
-    # as to_frame reads them, so that items (images, text) reach a member
-    # that encodes them.
+    # as to_frame reads them (keeping the column labels that to_frame reads),
+    # so that items (images, text) reach a member that encodes them.
     _numeric_features: ClassVar[bool] = True
 
     # ``y_grid`` is a call-time option, not per-sample metadata, so
@@ -1620,9 +1620,14 @@ class BaseDensityRegressor(
                 :func:`lazy._inputs.to_frame` accepts.
 
         Returns:
-            The features as a DataFrame with a fresh index, columns labeled
-            and ordered as at fit time: float64, categorical columns as
-            their codes, unless the model reads its features as given.
+            The features as a DataFrame with a fresh index, float64 with
+            categorical columns as their codes unless ``_numeric_features``
+            is ``False``. For models with ``_numeric_features = True`` (or
+            fitted with feature names), columns are labeled and ordered as at
+            fit time. For models with ``_numeric_features = False`` fitted
+            without feature names, non-string predict-time labels are kept as
+            given, and string-named frames are relabeled ``0, 1, ...`` after
+            warning.
 
         Raises:
             ValueError: If ``X`` has no rows or the wrong number of features.
@@ -1654,10 +1659,14 @@ class BaseDensityRegressor(
             )
 
     def _align_to_fit(self, frame: pd.DataFrame, named: bool) -> pd.DataFrame:
-        """Labels and orders predict-time columns as ``fit`` saw them.
+        """Labels and orders predict-time columns against ``fit``.
 
         Reads ``feature_names_in_`` from this object only, never through a
-        wrapper's attribute delegation.
+        wrapper's attribute delegation. When ``feature_names_in_`` is unset,
+        estimators with ``_numeric_features = True`` relabel columns to
+        ``x0, x1, ...``; those with ``_numeric_features = False`` keep
+        non-string predict-time labels as given and relabel string-named
+        frames to ``0, 1, ...`` after warning.
         """
         fitted = vars(self).get("feature_names_in_")
         if fitted is None:
