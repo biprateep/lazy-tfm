@@ -38,7 +38,7 @@ lazy's.
 | Mixed precision | on a GPU above 1,024 rows or 60 features | on for every CUDA GPU run, off on an Apple GPU (`mixed_precision=True`) |
 | Random seed | 42 | `random_state=0` |
 | Row subsampling | none | none (`bag_size=None`) |
-| Differentiable pass | not applicable | yes: own `"none"`/`"power"` recipe and clip; missing values supported |
+| Differentiable pass | not applicable | yes: own recipe; missing values supported ([How far a gradient reaches](../guide/interpretability.md#how-far-a-gradient-reaches)) |
 
 ## Built-in standardizations
 

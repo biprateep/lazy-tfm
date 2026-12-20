@@ -56,7 +56,7 @@ regression configuration shipped with LimiX, next to lazy's.
 | Precision | float16 autocast on a GPU, float32 on a CPU | float16 autocast on a CUDA GPU, float32 on a CPU or an Apple GPU (`mixed_precision=True`) |
 | Random seed | 0 | `random_state=0` |
 | Row subsampling | none | none (`bag_size=None`) |
-| Differentiable pass | not applicable | yes: own recipe (`transforms="auto"`); missing values supported |
+| Differentiable pass | not applicable | yes: own recipe; missing values supported ([How far a gradient reaches](../guide/interpretability.md#how-far-a-gradient-reaches)) |
 
 ## Built-in standardizations
 

@@ -63,7 +63,7 @@ TabFM that lazy uses, next to lazy's.
 | Precision | bfloat16, on a GPU and on a CPU | bfloat16 on a CUDA GPU, float32 on a CPU or an Apple GPU |
 | Random seed | 42 | `random_state=0` |
 | Row subsampling | none | none (`bag_size=None`) |
-| Differentiable pass | not applicable | yes: own recipe (`transforms="auto"`), `"none"`/`"power"`, and clip; missing values supported |
+| Differentiable pass | not applicable | yes: own recipe; missing values supported ([How far a gradient reaches](../guide/interpretability.md#how-far-a-gradient-reaches)) |
 
 ## Built-in standardizations
 

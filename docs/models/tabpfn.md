@@ -78,7 +78,7 @@ it from the installed `tabpfn` package.
 | Precision | autocast on a GPU, sometimes bfloat16 on a CPU | autocast on a CUDA GPU, float32 on a CPU or an Apple GPU |
 | Random seed | 0 | `random_state=0` |
 | Row subsampling | none | none (`bag_size=None`) |
-| Differentiable pass | not applicable | yes: v3.5/v3.5-fast own recipe (`transforms="auto"`, smoothed query ranks); earlier versions with `transforms=("none",)` and `outlier_threshold=None`; missing values supported |
+| Differentiable pass | not applicable | yes: v3.5/v3.5-fast own recipe up to 768 features (query ranks smoothed), earlier versions with `transforms=("none",)`; missing values supported ([How far a gradient reaches](../guide/interpretability.md#how-far-a-gradient-reaches)) |
 
 ## Built-in standardizations
 

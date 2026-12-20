@@ -15,6 +15,8 @@ distributions
 interface
 scikit_learn
 classification
+ensembles
+interpretability
 choosing
 related
 ```
@@ -25,7 +27,6 @@ related
 
 encoders
 augmentation
-interpretability
 adapter
 ```
 
@@ -33,7 +34,6 @@ adapter
 :maxdepth: 1
 :caption: Operations
 
-ensembles
 scaling
 hardware
 limits

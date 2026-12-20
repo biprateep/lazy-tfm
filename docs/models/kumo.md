@@ -79,7 +79,7 @@ default recipe, next to lazy's.
 | Mixed precision | float16 autocast on a GPU | the same on a CUDA GPU, float32 on an Apple GPU (`mixed_precision=True`) |
 | Random seed | none (42 in NVIDIA's benchmarks) | `random_state=0` |
 | Row subsampling | none | none (`bag_size=None`) |
-| Differentiable pass | not applicable | yes: own recipe (`transforms="auto"`) and `("none",)` on CPU/CUDA (MPS: `("none",)` with `outlier_threshold=None` only); missing values supported |
+| Differentiable pass | not applicable | yes: own recipe on CPU and CUDA (on MPS, `transforms=("none",)` with `outlier_threshold=None` only); missing values supported ([How far a gradient reaches](../guide/interpretability.md#how-far-a-gradient-reaches)) |
 
 ## Built-in standardizations
 

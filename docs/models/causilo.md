@@ -70,7 +70,7 @@ lazy's.
 | Mixed precision | float16 autocast on a CUDA GPU, always | the same (`mixed_precision=True`, which a CUDA GPU requires) |
 | Random seed | 42 | `random_state=0` |
 | Row subsampling | none (`max_context=None`) | none (`bag_size=None`) |
-| Differentiable pass | not applicable | yes: own recipe (`transforms="auto"`) and `("none",)` for v1.0 and v1.5 (v1.5 smooths query ranks); missing values supported |
+| Differentiable pass | not applicable | yes: own recipe for v1.0 and v1.5 (v1.5 smooths query ranks); missing values supported ([How far a gradient reaches](../guide/interpretability.md#how-far-a-gradient-reaches)) |
 
 ## Built-in standardizations
 
