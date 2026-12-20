@@ -333,11 +333,18 @@ def test_a_tabularizer_keeps_sources_unless_its_remainder_transforms():
     assert not _granularity.keeps_sources(mixing)
 
 
-def test_modalities_group_unnamed_columns_by_their_names_as_features():
+def test_modalities_group_integer_dataframe_and_unnamed_array_columns():
     tab = lazy.Tabularizer({1: lazy.image.Pixels(size=2, n_channels=1)})
     model = lazy.make_pipeline(tab, standins.HistogramStandIn())
     X = pd.DataFrame({0: [1.0], 1: pd.Series([np.zeros((2, 2))])})
     assert interp.groups_by(model, X) == {
+        "tabular": ["0"],
+        "image": ["1"],
+    }
+    arr = np.empty((1, 2), dtype=object)
+    arr[0, 0] = 1.0
+    arr[0, 1] = np.zeros((2, 2))
+    assert interp.groups_by(model, arr) == {
         "tabular": ["x0"],
         "image": ["x1"],
     }

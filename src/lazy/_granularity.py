@@ -354,14 +354,13 @@ def _through_tabularizer(
     else:
         inputs = [Described(name, name, "column") for name in own]
     items = _reading.item_positions(tab)
-    table_pos = getattr(tab, "_table_positions", None)
+    table_pos = tab._table_positions  # noqa: SLF001 - fitted table positions.
     if table_pos is not None:
         table = list(table_pos)
     elif isinstance(tab.remainder_, str) and tab.remainder_ == "drop":
         table = []
     else:
         table = [k for k in range(len(own)) if k not in items]
-    rest_names = getattr(tab, "_rest_names", ())
     one_to_one = (
         isinstance(tab.remainder_, str)
         and tab.remainder_ in ("passthrough", "drop")
@@ -369,9 +368,9 @@ def _through_tabularizer(
     table_pos_by_col = (
         {
             _schema.column_key(col): pos
-            for col, pos in zip(rest_names, table, strict=True)
+            for col, pos in zip(tab._rest_names, table, strict=True)  # noqa: SLF001 - fitted remainder names.
         }
-        if one_to_one and len(rest_names) == len(table)
+        if one_to_one
         else {}
     )
 
@@ -420,9 +419,7 @@ def _through_tabularizer(
             )
             continue
         known = (
-            inputs[pos]
-            if isinstance(pos, int) and pos < len(inputs)
-            else by_name.get(str(column))
+            inputs[pos] if isinstance(pos, int) else by_name.get(str(column))
         )
         mixed = of == "items" and tab.mixes_columns
         found.append(
@@ -455,6 +452,23 @@ def inside_tabularizer(
         A tuple (sources, kinds), one per name.
     """
     by_name = _sources(described)
+    orig_cols = _reading._orig_columns(tab)  # noqa: SLF001 - shared label helper.
+    tab_groups = getattr(tab, "_groups", {})
+    by_label = dict(by_name)
+    if (
+        described is not None
+        and orig_cols is not None
+        and len(described) == len(orig_cols)
+    ):
+        for idx, orig_col in enumerate(orig_cols):
+            by_label.setdefault(str(orig_col), described[idx])
+        for col, pos in zip(tab.encoders_, tab._positions, strict=True):  # noqa: SLF001 - fitted positions.
+            if (
+                col not in tab_groups
+                and isinstance(pos, int)
+                and pos < len(described)
+            ):
+                by_label.setdefault(tab._source_label(col), described[pos])  # noqa: SLF001 - shared label helper.
     owner = {}
     for column, embedded in tab.embedding_names_.items():
         owner.update(
@@ -464,11 +478,11 @@ def inside_tabularizer(
     for name in names:
         column = owner.get(name)
         if items or column is None:
-            known = by_name.get(name)
+            known = by_label.get(name)
             sources.append(known.source if known else name)
             kinds.append("items" if items else "column")
             continue
-        known = by_name.get(column)
+        known = by_label.get(column)
         sources.append(known.source if known else column)
         kinds.append("embedding")
     return tuple(sources), tuple(kinds)
@@ -938,7 +952,6 @@ class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         fill: npt.ArrayLike = (),
         before: Sequence[Hashable] = (),
         dtype: npt.DTypeLike = np.float64,
-        rename: Mapping[str, Hashable] | None = None,
     ) -> None:
         self.column = column
         self.names = names
@@ -946,7 +959,6 @@ class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self.fill = fill
         self.before = before
         self.dtype = dtype
-        self.rename = rename
 
     def fit(self, X: Any = None, y: Any = None) -> Assembled:  # noqa: GS030 - scikit-learn's X, y.
         """Learns nothing.
@@ -982,6 +994,12 @@ class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         if present:
             values[:, kept] = X[present].to_numpy(dtype=self.dtype)
         frame = X.drop(columns=present)
+        # _noise emits a string "noise" column on empty coalitions; relabel to
+        # avoid mixing str and non-str names beside self.column.
+        if not isinstance(self.column, str) and list(frame.columns) == [
+            "noise"
+        ]:
+            frame = frame.set_axis([0 if self.column != 0 else 1], axis=1)
         frame.insert(
             sum(name in frame.columns for name in self.before),
             self.column,
@@ -991,10 +1009,6 @@ class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 dtype=object,
             ),
         )
-        if self.rename:
-            frame = frame.set_axis(
-                [self.rename.get(col, col) for col in frame.columns], axis=1
-            )
         return frame
 
 

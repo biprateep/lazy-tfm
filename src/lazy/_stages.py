@@ -144,6 +144,18 @@ def _stage(  # noqa: GS030 - scikit-learn's X, y.
     """
     raw = _paths._columns(X)  # noqa: SLF001 - one naming of the columns.
     if at is None:
+        if refit and not isinstance(X, pd.DataFrame):
+            pipe = _paths.pipeline_of(model)
+            if pipe is not None and any(
+                _paths._opens(step)  # noqa: SLF001 - shared Tabularizer check.
+                for _, step in _paths._flattened(pipe)[0]  # noqa: SLF001 - shared step reader.
+            ):
+                raise ValueError(
+                    "exact=True with a Tabularizer requires a pandas DataFrame"
+                    " so column labels stay fixed as coalitions drop columns;"
+                    " wrap X and X_context in pd.DataFrame(...) or pass"
+                    " exact=False"
+                )
         described = [_granularity.Described(c, c, "column") for c in raw]
         return X, X_context, described, {}, None, None, None
     if not refit:
@@ -181,7 +193,11 @@ def _stage(  # noqa: GS030 - scikit-learn's X, y.
         tab, _granularity.describe(head, raw), list(queries.columns), False
     )
     described = [
-        _granularity.Described(str(name), source, kind)
+        _granularity.Described(
+            source if input_columns is None and kind == "column" else str(name),
+            source,
+            kind,
+        )
         for name, source, kind in zip(
             queries.columns, sources, kinds, strict=True
         )

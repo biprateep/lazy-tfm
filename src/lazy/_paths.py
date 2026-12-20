@@ -677,15 +677,19 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
             queries, context, items, steps[start][0], context_rows
         )
         described = _granularity.describe(head, _columns(X))
-        leaves = [
-            _described(
-                leaf,
-                *_granularity.inside_tabularizer(
-                    first, described, leaf.names, not leaf.per_column
-                ),
+        new_leaves = []
+        for leaf in leaves:
+            leaf_sources, leaf_kinds = _granularity.inside_tabularizer(
+                first, described, leaf.names, not leaf.per_column
             )
-            for leaf in leaves
-        ]
+            if (
+                not isinstance(X, pd.DataFrame)
+                and not leaf.grouped
+                and all(kind != "embedding" for kind in leaf_kinds)
+            ):
+                leaf = dataclasses.replace(leaf, names=leaf_sources)
+            new_leaves.append(_described(leaf, leaf_sources, leaf_kinds))
+        leaves = new_leaves
         barriers.extend(closed)
         for leaf in leaves:
             if not leaf.padded:

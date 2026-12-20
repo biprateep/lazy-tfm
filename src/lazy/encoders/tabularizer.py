@@ -1892,6 +1892,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             state.setdefault("statistics_", {})
             state.setdefault("noise_floor_", {})
             state.setdefault("_groups", {})
+            state.setdefault("_table_positions", None)
+            state.setdefault("_rest_names", [])
         if "history_" in state:
             state.setdefault("kept_", "network")
             state.setdefault("default_loss_", math.nan)
@@ -2905,6 +2907,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
     def _align_query(self, X: Any) -> Any:  # noqa: GS030 - scikit-learn's X.
         """Reorders a named DataFrame's columns to ``feature_names_in_``."""
+        if isinstance(X, pd.DataFrame):
+            inputs_lib._all_strings(X.columns)  # noqa: SLF001 - shared column-name validation.
         if isinstance(X, pd.DataFrame) and hasattr(self, "feature_names_in_"):
             expected = list(self.feature_names_in_)
             actual = list(X.columns)

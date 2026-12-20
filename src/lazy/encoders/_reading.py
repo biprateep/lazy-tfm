@@ -87,6 +87,8 @@ class Reading(tabularizer.Tabularizer):
         )
         self.embedded = embedded
         self.groups = groups
+        self._orig_rest_names: tuple[Hashable, ...] | None = None
+        self._packed_labels: dict[Hashable, Hashable] = {}
 
     def _is_declared_group(self, frame: pd.DataFrame, column: Hashable) -> bool:
         """Whether ``column`` is a grouped multi-channel tuple key."""
@@ -97,9 +99,8 @@ class Reading(tabularizer.Tabularizer):
     def _rest_frame(self, frame: pd.DataFrame) -> pd.DataFrame:
         """Restores original remainder labels for fitted sub-steps."""
         rest = super()._rest_frame(frame)
-        orig_rest = getattr(self, "_orig_rest_names", None)
-        if orig_rest is not None and len(orig_rest) == rest.shape[1]:
-            return rest.set_axis(orig_rest, axis=1)
+        if self._orig_rest_names is not None:
+            return rest.set_axis(self._orig_rest_names, axis=1)
         return rest
 
     @property
@@ -107,7 +108,7 @@ class Reading(tabularizer.Tabularizer):
         """Whether the fit had no column to read, and reads none."""
         return (
             not self.encoders_
-            and not getattr(self, "_table_positions", None)
+            and not self._table_positions
             and _drops(self.remainder_)
         )
 
@@ -157,6 +158,7 @@ class Reading(tabularizer.Tabularizer):
             )
             self._rest_columns = ()
             self._rest_names = []
+            self._table_positions = None
             table = frame.iloc[:, :0]
         else:
             table = super()._fit_table(X, y)
@@ -209,18 +211,18 @@ class Reading(tabularizer.Tabularizer):
         """Removes what a fit set, the generator of noise too."""
         super()._reset()
         self.__dict__.pop("_noise_rng", None)
-        self.__dict__.pop("_packed_labels", None)
+        self._orig_rest_names = None
+        self._packed_labels = {}
 
     def _column_positions(
         self, frame: pd.DataFrame, column: Hashable
     ) -> int | tuple[int | None, ...]:
         """Allows partially present grouped columns in removal coalitions."""
-        packed_labels = getattr(self, "_packed_labels", {})
-        if column in packed_labels and _has_single_column(
-            frame, packed_labels[column]
+        if column in self._packed_labels and _has_single_column(
+            frame, self._packed_labels[column]
         ):
             return tabularizer._position(  # noqa: SLF001 - shared lookup.
-                frame, packed_labels[column]
+                frame, self._packed_labels[column]
             )
         return tabularizer._positions_of(  # noqa: SLF001 - shared lookup.
             frame, column, allow_missing=True
@@ -287,7 +289,7 @@ class Reading(tabularizer.Tabularizer):
         return _packed(
             self.embedded,
             X,
-            known_labels=getattr(self, "_packed_labels", None),
+            known_labels=self._packed_labels,
         )[0]
 
     def _weights_of(
@@ -443,8 +445,11 @@ def _stage_aliases(
 
 def _orig_columns(tab: tabularizer.Tabularizer) -> list[Hashable] | None:
     """Original input column labels of ``tab``, or ``None`` if unfitted."""
+    if not hasattr(tab, "encoders_"):
+        return None
     if hasattr(tab, "feature_names_in_"):
         return list(tab.feature_names_in_)
+    # Legacy pickles saved before _input_dtypes was stored fall back below.
     input_dtypes = getattr(tab, "_input_dtypes", None)
     if input_dtypes is not None:
         return [col for col, _ in input_dtypes]
@@ -627,7 +632,11 @@ def reading(
     Returns:
         The clone, with ``tab``'s parameters, cloned, and ``embedded``.
     """
-    schema_tab = tab if fitted is None else fitted
+    schema_tab = (
+        tab
+        if tab.__dict__.get("_resolved_columns") is not None or fitted is None
+        else fitted
+    )
     resolved = schema_tab.__dict__.get("_resolved_columns")
     params = sklearn_base.clone(tab).get_params(deep=False)
     if resolved is not None:
@@ -762,7 +771,7 @@ def fitted_reading(
     )
     has_names = hasattr(tab, "feature_names_in_")
     if aliases and not has_names:
-        tab_table_positions = getattr(tab, "_table_positions", None)
+        tab_table_positions = tab._table_positions  # noqa: SLF001 - fitted positions.
         if tab_table_positions is not None:
             orig_rest = [orig_cols[p] for p in tab_table_positions]
         else:
@@ -837,7 +846,7 @@ def fitted_reading(
             )
             for col, pos in zip(tab.encoders_, tab._positions, strict=True)  # noqa: SLF001 - fitted positions.
         ]
-        table_positions = getattr(tab, "_table_positions", None)
+        table_positions = tab._table_positions  # noqa: SLF001 - fitted positions.
         if table_positions is not None:
             copied._table_positions = [  # noqa: SLF001 - remapped positions.
                 orig_to_new[p] for p in table_positions
@@ -953,8 +962,8 @@ def fit_embed(
 
     Each item is encoded once. ``tab`` is then fitted for :func:`embed` of
     ``columns`` alone: it has ``encoders_``, ``augmentations_``,
-    ``statistics_`` and ``embedding_names_`` of those columns, and nothing
-    else.
+    ``statistics_``, ``embedding_names_``, ``n_features_in_``,
+    ``_input_dtypes`` and ``_positions`` for those columns.
 
     Args:
         tab: A Tabularizer, which is fitted in place.
@@ -989,6 +998,11 @@ def fit_embed(
     ]
     fitted, blocks = tab._fit_items(frame, given, positions, y)  # noqa: SLF001 - as above.
     tab.__dict__.update(fitted)
+    tab._input_dtypes = tuple(  # noqa: SLF001 - fitted input layout.
+        zip(frame.columns, frame.dtypes, strict=True)
+    )
+    tab._positions = list(positions)  # noqa: SLF001 - fitted positions of embedded columns.
+    tab.n_features_in_ = frame.shape[1]
     return _spread(tab, frame, columns, blocks)
 
 
