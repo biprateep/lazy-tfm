@@ -35,7 +35,9 @@ __all__ = [
     "build_fitted",
     "encoder_name",
     "infer_schema",
+    "is_column_group",
     "scalar_role",
+    "source_label",
 ]
 
 _PROSE_MIN_UNIQUE_RATIO = 0.5
@@ -80,6 +82,24 @@ def column_key(name: Hashable) -> tuple[bool, Hashable]:
     return (isinstance(name, (bool, np.bool_)), name)
 
 
+def source_label(column: Hashable, *, grouped: bool = True) -> str:
+    """Returns ``'a+b'`` for a grouped tuple key, else ``str(column)``."""
+    if grouped and isinstance(column, tuple):
+        return "+".join(map(str, column))
+    return str(column)
+
+
+def is_column_group(frame: pd.DataFrame, key: Hashable) -> bool:
+    """Whether ``key`` is a tuple grouping multiple columns of ``frame``."""
+    if not isinstance(key, tuple):
+        return False
+    try:
+        frame.columns.get_loc(key)
+    except (KeyError, TypeError):
+        return True
+    return False
+
+
 def as_frame(X: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X.
     """Returns ``X`` as a DataFrame; unnamed arrays use integer labels."""
     if isinstance(X, pd.DataFrame):
@@ -109,6 +129,8 @@ class ColumnSchema:
             columns; ``None`` otherwise.
         output_columns: Every output column name produced by ``Tabularizer``
             that reads this input column, in output order.
+        group: Grouped tuple of member input columns when this column is
+            combined into one multi-channel item; ``None`` otherwise.
     """
 
     name: Hashable
@@ -117,9 +139,10 @@ class ColumnSchema:
     dropped: bool = False
     encoder: str | None = None
     output_columns: tuple[str, ...] = ()
+    group: tuple[Hashable, ...] | None = None
 
     def __post_init__(self) -> None:
-        """Validates fields and freezes ``output_columns`` as a tuple."""
+        """Validates fields and freezes tuple attributes."""
         if self.role is not None and (
             not isinstance(self.role, str) or not self.role
         ):
@@ -130,6 +153,8 @@ class ColumnSchema:
         object.__setattr__(self, "declared", bool(self.declared))
         object.__setattr__(self, "dropped", bool(self.dropped))
         object.__setattr__(self, "output_columns", tuple(self.output_columns))
+        if self.group is not None:
+            object.__setattr__(self, "group", tuple(self.group))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -218,6 +243,15 @@ class Schema:
     def dropped_columns(self) -> tuple[Hashable, ...]:
         """Names of columns dropped by ``remainder='drop'``."""
         return tuple(column.name for column in self.columns if column.dropped)
+
+    @property
+    def groups(self) -> tuple[tuple[Hashable, ...], ...]:
+        """Unique grouped multi-channel column tuples in first-seen order."""
+        seen: dict[tuple[Hashable, ...], None] = {}
+        for column in self.columns:
+            if column.group is not None:
+                seen.setdefault(column.group, None)
+        return tuple(seen)
 
     def output_columns_for(self, name: Hashable) -> tuple[str, ...]:
         """Returns the output column names traced to input column ``name``.
@@ -684,24 +718,76 @@ def _index_explicit_mapping(
     mapping: Mapping[Hashable, Any],
     *,
     source_name: str,
-) -> dict[tuple[bool, Hashable], tuple[Hashable, Any]]:
+) -> dict[
+    tuple[bool, Hashable], tuple[Hashable, Any, tuple[Hashable, ...] | None]
+]:
     """Validates and indexes an explicit ``columns`` mapping."""
     if not isinstance(mapping, Mapping):
         raise TypeError(
             f"{source_name} must map a column to a role, modality, encoder"
             f" name or encoder; got {type(mapping).__name__}"
         )
-    indexed: dict[tuple[bool, Hashable], tuple[Hashable, Any]] = {}
-    for col, spec in mapping.items():
+    indexed: dict[
+        tuple[bool, Hashable],
+        tuple[Hashable, Any, tuple[Hashable, ...] | None],
+    ] = {}
+
+    def _locate(
+        col_name: Hashable, *, group: tuple[Hashable, ...] | None = None
+    ) -> tuple[bool, Hashable]:
         try:
-            loc = frame.columns.get_loc(col)
+            loc = frame.columns.get_loc(col_name)
         except (KeyError, TypeError):
+            if group is not None:
+                raise ValueError(
+                    f"{source_name} group {group!r} names {col_name!r}, "
+                    "which is not a column of X"
+                ) from None
             raise ValueError(
-                f"{source_name} names {col!r}, which is not a column of X"
+                f"{source_name} names {col_name!r}, which is not a column of X"
             ) from None
         if not isinstance(loc, int):
-            raise ValueError(f"X has several columns named {col!r}")
-        indexed[column_key(frame.columns[loc])] = (col, spec)
+            raise ValueError(f"X has several columns named {col_name!r}")
+        key = column_key(frame.columns[loc])
+        if key in indexed:
+            raise ValueError(
+                f"{source_name} assigns column {col_name!r} more than once"
+            )
+        return key
+
+    for col, spec in mapping.items():
+        if is_column_group(frame, col):
+            assert isinstance(col, tuple)
+            if not col:
+                raise ValueError(
+                    f"{source_name} group {col!r} must name at least two "
+                    "columns"
+                )
+            if len(col) == 1:
+                raise ValueError(
+                    f"{source_name} group {col!r} has only one column; "
+                    f"pass {col[0]!r} directly"
+                )
+            if isinstance(spec, str) and spec in SCALAR_ROLES:
+                raise ValueError(
+                    f"{source_name} group {col!r} requires an item encoder, "
+                    f"not scalar role {spec!r}"
+                )
+            seen_members: set[tuple[bool, Hashable]] = set()
+            member_keys: list[tuple[bool, Hashable]] = []
+            for member in col:
+                key = _locate(member, group=col)
+                if key in seen_members:
+                    raise ValueError(
+                        f"{source_name} group {col!r} repeats column {member!r}"
+                    )
+                seen_members.add(key)
+                member_keys.append(key)
+            for key in member_keys:
+                indexed[key] = (col, spec, col)
+            continue
+        key = _locate(col)
+        indexed[key] = (col, spec, None)
     return indexed
 
 
@@ -734,6 +820,32 @@ def _infer_with_kinds(
         if columns is not None
         else {}
     )
+
+    group_cache: dict[tuple[Hashable, ...], tuple[str, str, str | None]] = {}
+
+    def _resolved_explicit(
+        declared_name: Hashable,
+        spec: Any,
+        series: pd.Series,
+        group: tuple[Hashable, ...] | None,
+    ) -> tuple[str, str, str | None]:
+        if group is not None:
+            if group not in group_cache:
+                kind, role, enc_label = _resolve_column_spec(
+                    declared_name, spec, None, role_source="columns"
+                )
+                if role not in ("time", "image"):
+                    raise ValueError(
+                        f"grouped column key {group!r} requires a "
+                        "multi-channel 'time' or 'image' encoder; got "
+                        f"modality {role!r}"
+                    )
+                group_cache[group] = (kind, role, enc_label)
+            return group_cache[group]
+        return _resolve_column_spec(
+            declared_name, spec, series, role_source="columns"
+        )
+
     infer_rest = isinstance(remainder, str) and remainder == "infer"
     if not infer_rest:
         records: list[ColumnSchema] = []
@@ -741,9 +853,9 @@ def _infer_with_kinds(
             key = column_key(name)
             series = frame.iloc[:, position]
             if key in explicit:
-                declared_name, spec = explicit[key]
-                _, role, enc_label = _resolve_column_spec(
-                    declared_name, spec, series, role_source="columns"
+                declared_name, spec, group = explicit[key]
+                _, role, enc_label = _resolved_explicit(
+                    declared_name, spec, series, group
                 )
                 records.append(
                     ColumnSchema(
@@ -752,6 +864,7 @@ def _infer_with_kinds(
                         declared=True,
                         dropped=False,
                         encoder=enc_label,
+                        group=group,
                     )
                 )
             else:
@@ -772,9 +885,9 @@ def _infer_with_kinds(
         key = column_key(name)
         series = frame.iloc[:, position]
         if key in explicit:
-            declared_name, spec = explicit[key]
-            _, role, enc_label = _resolve_column_spec(
-                declared_name, spec, series, role_source="columns"
+            declared_name, spec, group = explicit[key]
+            _, role, enc_label = _resolved_explicit(
+                declared_name, spec, series, group
             )
             records.append(
                 ColumnSchema(
@@ -783,6 +896,7 @@ def _infer_with_kinds(
                     declared=True,
                     dropped=False,
                     encoder=enc_label,
+                    group=group,
                 )
             )
             continue
@@ -903,10 +1017,27 @@ def _trace_outputs(
     sources: Sequence[tuple[str | None, Any]],
 ) -> dict[tuple[bool, Hashable], tuple[str, ...]]:
     """Traces each output column back to the input column(s) it reads."""
+    name_keys = {column_key(name) for name in column_names}
     buckets: dict[tuple[bool, Hashable], list[str]] = {
-        column_key(name): [] for name in column_names
+        key: [] for key in name_keys
     }
-    item_keys = {column_key(col): col for col in item_columns}
+    member_keys: dict[
+        tuple[bool, Hashable], tuple[tuple[bool, Hashable], ...]
+    ] = {}
+    all_item_keys: list[tuple[bool, Hashable]] = []
+    for col in item_columns:
+        key = column_key(col)
+        if isinstance(col, tuple) and key not in name_keys:
+            members = tuple(
+                mkey
+                for member in col
+                if (mkey := column_key(member)) in name_keys
+            )
+            member_keys[key] = members
+            all_item_keys.extend(members)
+        else:
+            member_keys[key] = (key,)
+            all_item_keys.append(key)
     rest_keys = [column_key(col) for col in rest_columns]
     table_dropped = (
         isinstance(remainder, str) and remainder == "drop" and not rest_columns
@@ -915,8 +1046,9 @@ def _trace_outputs(
     one_to_one = _one_to_one_lookup(remainder, rest_columns, rest_names)
 
     for out_name, (of, col) in zip(output_names, sources, strict=True):
-        if of == "items" and col is not None and column_key(col) in item_keys:
-            buckets[column_key(col)].append(out_name)
+        if of == "items" and col is not None and column_key(col) in member_keys:
+            for target_key in member_keys[column_key(col)]:
+                buckets[target_key].append(out_name)
         elif of == "table" and col is not None:
             if one_to_one is not None and column_key(col) in one_to_one:
                 target = one_to_one[column_key(col)]
@@ -928,7 +1060,7 @@ def _trace_outputs(
             for key in rest_keys:
                 buckets[key].append(out_name)
         elif of is None and col is None:
-            for key in item_keys:
+            for key in all_item_keys:
                 buckets[key].append(out_name)
             if not table_passes and not table_dropped:
                 for key in rest_keys:
@@ -973,9 +1105,19 @@ def build_fitted(
         drop markers, encoders, output column mappings, and warnings.
     """
     column_names = [name for name, _ in input_dtypes]
-    encoders_by_key = {
-        column_key(col): encoder for col, encoder in encoders.items()
-    }
+    name_keys = {column_key(name) for name in column_names}
+    encoders_by_key: dict[
+        tuple[bool, Hashable],
+        tuple[_base.BaseEncoder, tuple[Hashable, ...] | None],
+    ] = {}
+    for col, encoder in encoders.items():
+        key = column_key(col)
+        if isinstance(col, tuple) and key not in name_keys:
+            for member in col:
+                if (mkey := column_key(member)) in name_keys:
+                    encoders_by_key[mkey] = (encoder, col)
+        else:
+            encoders_by_key[key] = (encoder, None)
     is_drop = isinstance(remainder, str) and remainder == "drop"
     rest_key_set = {column_key(col) for col in rest_columns}
     outputs = _trace_outputs(
@@ -991,7 +1133,7 @@ def build_fitted(
     for name, dtype in input_dtypes:
         key = column_key(name)
         if key in encoders_by_key:
-            encoder = encoders_by_key[key]
+            encoder, group = encoders_by_key[key]
             role: str | None = encoder.modality
             declared = (
                 key in declared_columns
@@ -1001,6 +1143,7 @@ def build_fitted(
             dropped = False
             enc_label: str | None = encoder_name(encoder)
         else:
+            group = None
             role = (
                 declared_roles[key]
                 if declared_roles and key in declared_roles
@@ -1021,6 +1164,7 @@ def build_fitted(
                 dropped=dropped,
                 encoder=enc_label,
                 output_columns=outputs[key],
+                group=group,
             )
         )
     return Schema(columns=tuple(records), warnings=tuple(warnings))

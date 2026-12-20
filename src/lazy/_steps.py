@@ -111,6 +111,9 @@ class Leaf:
         kinds: The kind of each name, as
             :class:`lazy._granularity.Described` names them; ``None`` for
             ``"column"`` in a table and ``"items"`` otherwise.
+        grouped: Whether the leaf stacks multiple input columns along its
+            trailing channel axis, with ``names`` holding the channel labels
+            in order.
     """
 
     names: tuple[str, ...]
@@ -123,6 +126,7 @@ class Leaf:
     source: Any = None
     sources: tuple[str, ...] | None = None
     kinds: tuple[str, ...] | None = None
+    grouped: bool = False
 
 
 class BarrierError(ValueError):

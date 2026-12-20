@@ -48,6 +48,7 @@ from sklearn.utils import validation
 
 from lazy import _typing
 from lazy.encoders import _reading
+from lazy.encoders import _schema
 from lazy.encoders import tabularizer as tabularizer_lib
 
 __all__ = [
@@ -339,11 +340,14 @@ def _through_tabularizer(
     # The input columns by position, as the descriptions name them where
     # the steps before are known: by position, since an input without
     # column names leaves the Tabularizer only placeholders.
-    inputs = (
-        described
-        if described is not None and len(described) == len(own)
-        else [Described(name, name, "column") for name in own]
-    )
+    if described is not None and len(described) == len(own):
+        inputs = (
+            [by_name[name] for name in own]
+            if set(own) == set(by_name)
+            else described
+        )
+    else:
+        inputs = [Described(name, name, "column") for name in own]
     items = _reading.item_positions(tab)
     table = (
         []
@@ -365,6 +369,7 @@ def _through_tabularizer(
     every = read(items if passes else items + table)
     tabular = read(table)
     kind = "mixed" if tab.mixes_columns else "components"
+    pos_by_col = dict(zip(tab.encoders_, tab._positions, strict=True))  # noqa: SLF001 - fitted positions.
     found = []
     for name, (of, column) in zip(names, tab.sources_, strict=True):
         if column is None:
@@ -372,7 +377,21 @@ def _through_tabularizer(
             reads = every if of is None or tab.mixes_columns else tabular
             found.append(Described(name, source, "mixed", reads=reads))
             continue
-        known = by_name.get(str(column))
+        pos = pos_by_col.get(column) if of == "items" else None
+        if of == "items" and isinstance(pos, tuple):
+            group_reads = read([p for p in pos if p is not None])
+            found.append(
+                Described(
+                    name,
+                    _schema.source_label(column, grouped=True),
+                    kind,
+                    reads=every if tab.mixes_columns else group_reads,
+                )
+            )
+            continue
+        known = by_name.get(str(column)) or (
+            inputs[pos] if isinstance(pos, int) and pos < len(inputs) else None
+        )
         mixed = of == "items" and tab.mixes_columns
         found.append(
             Described(
@@ -406,7 +425,9 @@ def inside_tabularizer(
     by_name = _sources(described)
     owner = {}
     for column, embedded in tab.embedding_names_.items():
-        owner.update(dict.fromkeys(embedded, str(column)))
+        owner.update(
+            dict.fromkeys(embedded, tab._source_label(column))  # noqa: SLF001 - shared label helper.
+        )
     sources, kinds = [], []
     for name in names:
         column = owner.get(name)
