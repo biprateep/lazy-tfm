@@ -16,13 +16,13 @@ registry: see the "Tables of the models" section there. -->
 {class}`~lazy.models.tabicl.TabICLQuantile`,
 {class}`~lazy.models.tabfm.TabFMHistogram`,
 {class}`~lazy.models.kumo.KumoQuantile`,
-{class}`~lazy.models.causilo.CausiloQuantile`) are the same models. The table
-below gives what each shared parameter means, and each class page gives what
-it does on that model and the model's own parameters. We recommend
-`LazyModel` when the backend is a configuration value, as in a benchmark
-loop. All backends write onto any requested {class}`~lazy.grid.Grid`, and
-each has a native grid on which it answers by default (see
-{doc}`distributions`).
+{class}`~lazy.models.causilo.CausiloQuantile`) are the same models.
+
+The table below gives what each shared parameter means, and each class page
+gives what it does on that model and the model's own parameters. We recommend
+`LazyModel` when the backend is a configuration value, as in a benchmark loop.
+All backends write onto any requested {class}`~lazy.grid.Grid`, and each has
+a native grid on which it answers by default (see {doc}`distributions`).
 
 ## Shared parameters and defaults
 
@@ -117,24 +117,26 @@ sees the rows of its bag that fall in that bin.
 Everything a member fits on the context is fitted on its own bag: a scaffolded
 transform, the outlier clip and the standardization of the target, along with
 each model's own preprocessing. TabICL, LimiX-2 and Kumo Tabular run each
-bagged member as a model of its own, and so does TabPFN, because its own row subsampling would
-standardize the target and place the buckets using the whole context. TabFM
-keeps the members of its own transforms (`none` and `power`) in one
-classifier, where they keep their column orders, class shifts and averaged
+bagged member as a model of its own, and so does TabPFN, because its own row
+subsampling would standardize the target and place the buckets using the whole
+context. TabFM keeps the members of its own transforms (`none` and `power`) in
+one classifier, where they keep their column orders, class shifts and averaged
 logits, and refits each member's standardization, norm method and clip on that
 member's rows. A member with a scaffolded transform is a model of its own on
-every backend. Since each member of TabPFN and LimiX-2 places its buckets from
-its own targets, their native grid under bagging is the union of every
-member's buckets, with up to `n_estimators` times as many bins as an unbagged
-one, so we recommend passing `y_grid` for a large query set. Two things are
-taken from the whole context rather than from a bag: TabFM's equal-mass bins
-and their number, so that its members answer over the same classes (a
-constructor grid whose bins TabFM takes gives every member those bins), and
-the range of the native grids of TabICL and Kumo Tabular, which span every
-context target. Kumo Tabular's trimmed mean is also taken over every member of
-the ensemble, so that a bagged ensemble is combined in the same way as one
-whose members share the context. Each
-member is also seeded on its own (see {doc}`reproducibility`).
+every backend.
+
+Since each member of TabPFN and LimiX-2 places its buckets from its own
+targets, their native grid under bagging is the union of every member's
+buckets, with up to `n_estimators` times as many bins as an unbagged one, so
+we recommend passing `y_grid` for a large query set. Two things are taken from
+the whole context rather than from a bag: TabFM's equal-mass bins and their
+number, so that its members answer over the same classes (a constructor grid
+whose bins TabFM takes gives every member those bins), and the range of the
+native grids of TabICL and Kumo Tabular, which span every context target. Kumo
+Tabular's trimmed mean is also taken over every member of the ensemble, so
+that a bagged ensemble is combined in the same way as one whose members share
+the context. Each member is also seeded on its own (see
+{doc}`reproducibility`).
 
 ## Transforms
 
@@ -230,16 +232,17 @@ columns they are; TabICL and TabFM read the codes as numbers (see
 [Categorical columns](limits.md#categorical-columns)). A column of pandas'
 ordered `category` type, such as a quality from poor to good, is not
 categorical unless marked: its codes reach every model as numbers, in the
-order of its categories. Infinities, complex
-values, sparse matrices and columns that are neither numeric nor categorical,
-such as text, are rejected; a column of text goes through
-{class}`~lazy.Tabularizer` (see {doc}`encoders`). An array or list of
+order of its categories.
+
+Infinities, complex values, sparse matrices and columns that are neither
+numeric nor categorical, such as text, are rejected; a column of text goes
+through {class}`~lazy.Tabularizer` (see {doc}`encoders`). An array or list of
 strings (`str` or `bytes` dtype) that hold numbers raises `ValueError`, as in
 scikit-learn, which accepts a DataFrame column or an object array of such
-strings. The target is one finite, real value per row, validated as scikit-learn validates a regressor's target: a column
-vector of shape `(n_samples, 1)` is flattened with a
-`sklearn.exceptions.DataConversionWarning`, and a target with more columns
-raises `ValueError`.
+strings. The target is one finite, real value per row, validated as
+scikit-learn validates a regressor's target: a column vector of shape
+`(n_samples, 1)` is flattened with a `sklearn.exceptions.DataConversionWarning`,
+and a target with more columns raises `ValueError`.
 
 ## Inspecting model capabilities before loading weights
 

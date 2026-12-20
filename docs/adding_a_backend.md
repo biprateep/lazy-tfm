@@ -21,12 +21,16 @@ describes.
 A backend declares its model's capabilities as class attributes
 (`native_output`, `native_transforms`, `auto_tokens`,
 `supports_native_bagging`, `member_combination`, `kv_cache_modes`,
-`has_softmax`, `native_outlier_clipping` and the rest, documented on
-{class}`~lazy.models.ContextEnsembleEstimator`) and implements `_fit_group`,
-`_predict_group` and `_native_grid`. Its constructor takes every uniform
-parameter as a keyword with the shared default, stores each one verbatim, and
-takes nothing else positionally and gives every parameter a default, so that `cls()` builds a working estimator; `register` refuses a class that falls
-short of this.
+`kv_cache_rtol`, `has_softmax`, `native_outlier_clipping` and the rest,
+documented on {class}`~lazy.models.ContextEnsembleEstimator`) and implements
+`_fit_group`, `_predict_group` and `_native_grid`. Its constructor takes every
+uniform parameter as a keyword with the shared default, stores each one
+verbatim, and takes nothing else positionally and gives every parameter a
+default, so that `cls()` builds a working estimator; `register` refuses a class
+that falls short of this. `kv_cache_rtol` (default `1e-5`) sets how closely
+cached and uncached outputs agree on a CPU in conformance checks (`1e-4` for
+TabPFN, TabICL, TabFM, LimiX-2 and Causilo; `1e-3` for Kumo Tabular); under
+mixed precision on a GPU they agree to that precision's rounding instead.
 
 The backend also names its upstream package and pins its recipe as class
 attributes. `upstream_package` is the package that `_import_backend` imports,
@@ -72,7 +76,11 @@ What a backend must do around the whole fit goes in
 parameter is validated (TabFM clips the context targets to its bins' support
 there), and `_after_fit`, which runs once the fit has succeeded and
 `provenance_` is checked (LimiX records each member's pipeline there), rather
-than in an override of `_fit`.
+than in an override of `_fit`. Backend-specific parameter validation goes in
+`_check_backend_params`, which runs after uniform parameter validation and
+before the checkpoint loads for either task (and may record resolved parameters
+as fitted attributes); regression-only resolution runs right after it in
+`_check_regression_params`.
 
 `_predict_group` receives a chunk of prepared queries and must return a
 {mod}`lazy.distributions` object of the kind `native_output` declares (a
@@ -184,6 +192,16 @@ TabICL's and TabFM's fill it with its context column's mean
 fills it with the mean of the column's observed values. The networks of
 LimiX-2 and Kumo Tabular read a `NaN` themselves. Without the flag,
 `_differentiable_density` refuses a `NaN`.
+
+Inside `_differentiable.constant_context()`, a differentiable pass whose
+context needs no gradient may encode the context once without autograd and
+decode queries against it, keeping only the queries on the autograd graph.
+`ContextEnsembleEstimator._caches_context(X)` holds the shared condition: it
+returns `True` when `_differentiable.caches_constant_context()` is active,
+`self.kv_cache is not False`, and `not (torch.is_grad_enabled() and
+X.requires_grad)`. A backend combines `_caches_context(X)` with any checks
+specific to its own cache (LimiX-2 pairs it with
+`_limix_stream.cache_supported`).
 
 A backend that computes in bfloat16 under `mixed_precision` sets
 `mixed_precision_dtype = "bfloat16"`, as TabFM does; the default is
@@ -314,10 +332,14 @@ TabPFN's inference precision).
 Code shared by every backend never names one. Where a backend needs more than
 the contract above from the rest of the package, it overrides a hook that the
 package calls on every registered class, and each hook does nothing by
-default. The class attribute `cpu_note` is a clause that the warning about
-running on a CPU appends after "runs slowly on CPU" (TabPFN's says how many
-context rows it accepts there), and `context_limit_note` says what is known
-of the model's context limit, `recommended_max_context`, in the warning about
+default. The class attribute `cpu_friendly` (default `False`) marks a backend
+usable on a CPU for every version, and `cpu_friendly_versions` (default `()`)
+lists specific versions that run at a usable speed on a CPU (e.g.,
+`("v3.5-fast",)` for TabPFN, `("v1-small",)` for Kumo Tabular, `("v1.0",)` for
+Causilo); `_is_cpu_friendly(version)` drives the CPU slowness warnings.
+`cpu_note` is a clause that the warning about running on a CPU appends after
+"runs slowly on CPU" (TabPFN's says how many context rows it accepts there), and
+`context_limit_note` says what is known of the model's context limit, `recommended_max_context`, in the warning about
 a larger context (LimiX-2 degrades beyond it, while Kumo Tabular was only
 pretrained up to it); without one, the warning says the model degrades. The
 classmethod `prefetch` fetches what the

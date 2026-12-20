@@ -7,6 +7,7 @@ the tutorials, which point to this guide as the reference.
 
 ```{toctree}
 :maxdepth: 1
+:caption: Using the models
 
 philosophy
 tfm
@@ -14,13 +15,25 @@ distributions
 interface
 scikit_learn
 classification
-encoders
-augmentation
+ensembles
 interpretability
-adapter
 choosing
 related
-ensembles
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Beyond tables
+
+encoders
+augmentation
+adapter
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Operations
+
 scaling
 hardware
 limits

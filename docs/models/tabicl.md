@@ -38,6 +38,7 @@ lazy's.
 | Mixed precision | on a GPU above 1,024 rows or 60 features | on for every CUDA GPU run, off on an Apple GPU (`mixed_precision=True`) |
 | Random seed | 42 | `random_state=0` |
 | Row subsampling | none | none (`bag_size=None`) |
+| Differentiable pass | not applicable | yes: own recipe; missing values supported ([How far a gradient reaches](../guide/interpretability.md#how-far-a-gradient-reaches)) |
 
 ## Built-in standardizations
 
@@ -57,17 +58,19 @@ cannot form eight distinct combinations of column order and transform, it
 quietly runs fewer, and lazy adds members to make up the count. We also fix
 the order of the members, which upstream takes from a Python set and which can
 therefore change between sessions. We use the same seed (0) as every other
-model rather than TabICL's 42, and we treat every column as numeric. lazy also
-caches the context's keys and values and uses mixed precision on every CUDA
-GPU run rather than only for large tables, both of which change the predictions
-only by rounding. The distribution itself is the piecewise-linear cumulative
-distribution through the 999 quantiles, with the 0.1% of probability beyond
-each outermost quantile spread evenly over one quantile spacing past it,
+model rather than TabICL's 42, and we treat every column as numeric.
+
+lazy also caches the context's keys and values and uses mixed precision on
+every CUDA GPU run rather than only for large tables, both of which change the
+predictions only by rounding. The distribution itself is the piecewise-linear
+cumulative distribution through the 999 quantiles, with the 0.1% of probability
+beyond each outermost quantile spread evenly over one quantile spacing past it,
 rather than in the exponential tails TabICL uses for its own sampling. This
 keeps a fine grid free of a spike at the outermost quantile, and where the two
-outermost quantiles coincide, the nearest spacing that is not zero is used. Its native grid is 1,500 equal bins over the
-range of the context targets, padded by 25% on each side. Under an explicit
-`transforms`, the soft clip is off unless `outlier_threshold` is given.
+outermost quantiles coincide, the nearest spacing that is not zero is used. Its
+native grid is 1,500 equal bins over the range of the context targets, padded
+by 25% on each side. Under an explicit `transforms`, the soft clip is off
+unless `outlier_threshold` is given.
 
 ## Memory on a GPU
 
@@ -120,14 +123,15 @@ for the memory free on the GPU when the stage starts, and the chunk sizes
 change the rounding. Under a plan, lazy sizes them instead for a quarter of
 the allowance, raised to 2 GiB where that is more, but never for more than
 the room the plan leaves: the allowance less the network's weights, what the
-plan counts for the pass and 512 MiB for the CUDA context. The plan counts,
-from the data's shapes, the embeddings it keeps on the GPU, every key/value
-cache of the pass's regressor, which upstream allocates in full, and the
-caches the model recorded before it; for a prediction, every cache of the
-model. The allowance is the whole device's memory times the fraction, 1
-unless set, so it includes the CUDA context, which PyTorch does not count;
-the context took 329 MiB on the GPU below, and the 512 MiB is fixed, so that
-the chunks never depend on a measurement. Where the room is less than
+plan counts for the pass and 512 MiB for the CUDA context.
+
+The plan counts, from the data's shapes, the embeddings it keeps on the GPU,
+every key/value cache of the pass's regressor, which upstream allocates in
+full, and the caches the model recorded before it; for a prediction, every
+cache of the model. The allowance is the whole device's memory times the
+fraction, 1 unless set, so it includes the CUDA context, which PyTorch does not
+count; the context took 329 MiB on the GPU below, and the 512 MiB is fixed, so
+that the chunks never depend on a measurement. Where the room is less than
 upstream's smallest chunk needs, the chunks are sized for that chunk, and the
 model raises a `PerformanceWarning` with the figures (`kv_cache="repr"` or
 `kv_cache=False`, fewer context rows, or a larger allowance need less).
@@ -140,6 +144,7 @@ upstream moves embeddings that no longer fit to host memory, or a chunk runs
 out of memory and upstream runs the stage again in smaller chunks; either
 changes the answer by rounding. So can this process holding more on the GPU
 than the plan counts, such as another model's caches or tensors of its own.
+
 After upstream has recovered, a chunk that ran out of memory raises a
 `PerformanceWarning`, once per fit or prediction, so that a filter that turns
 the warning into an error still lets upstream recover first. On a CPU, an
@@ -154,11 +159,12 @@ an AMD Ryzen 7 9800X3D, the process capped at 0.85 of the GPU's memory, or at
 0.3 in the last row. Peak host memory is the process's peak resident memory
 during the fit. Every prediction ran 4 members per pass on the GPU, except in
 the last row. A second model fitted in the same process, after the first was
-only deleted, started from 1.9 to 2.1 GiB of host memory. On this GPU,
-capping the chunks cost no time: at 120 columns the fit took 2.1 s capped and
-2.5 s uncapped. Smaller allowances were not measured for that. In every row
-but the last, the chunks were sized for a quarter of the allowance, 3,464
-MB, beside 1.7 to 8.9 GB that the plans counted. In the last, the caches
+only deleted, started from 1.9 to 2.1 GiB of host memory.
+
+On this GPU, capping the chunks cost no time: at 120 columns the fit took 2.1 s
+capped and 2.5 s uncapped. Smaller allowances were not measured for that. In
+every row but the last, the chunks were sized for a quarter of the allowance,
+3,464 MB, beside 1.7 to 8.9 GB that the plans counted. In the last, the caches
 alone take 3.2 GB of a 5.1 GB allowance, and the chunks were sized for the
 1,226 MB the plan left; the process held up to 99.6% of its allowance on
 the GPU.
