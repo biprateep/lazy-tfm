@@ -710,7 +710,7 @@ def _infer_with_kinds(
     *,
     columns: Mapping[Hashable, Any] | None = None,
     remainder: Any = "infer",
-) -> tuple[Schema, tuple[tuple[str | None, str], ...]]:
+) -> tuple[Schema, tuple[tuple[tuple[bool, Hashable], str | None, str], ...]]:
     """Resolves a table's schema together with structured notice kinds."""
     plain = isinstance(remainder, str) and remainder in (
         "passthrough",
@@ -767,7 +767,7 @@ def _infer_with_kinds(
         return Schema(columns=tuple(records)), ()
 
     records = []
-    notices: list[tuple[str | None, str]] = []
+    notices: list[tuple[tuple[bool, Hashable], str | None, str]] = []
     for position, name in enumerate(frame.columns):
         key = column_key(name)
         series = frame.iloc[:, position]
@@ -800,7 +800,7 @@ def _infer_with_kinds(
             continue
         role_i, enc_i, notice, notice_kind = _infer_object_column(name, series)
         if notice is not None:
-            notices.append((notice_kind, notice))
+            notices.append((key, notice_kind, notice))
         records.append(
             ColumnSchema(
                 name=name,
@@ -813,7 +813,7 @@ def _infer_with_kinds(
     return (
         Schema(
             columns=tuple(records),
-            warnings=tuple(msg for _, msg in notices),
+            warnings=tuple(msg for _, _, msg in notices),
         ),
         tuple(notices),
     )

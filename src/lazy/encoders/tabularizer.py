@@ -323,6 +323,7 @@ _FITTED = (
     "_declared_columns",
     "_declared_roles",
     "_resolved_columns",
+    "_inferred_categoricals",
     "_categorical_dtypes",
     "_schema_warnings",
     "_positions",
@@ -1147,14 +1148,18 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             )
             self._table_positions = table_positions
             cat_dtypes: dict[tuple[bool, Hashable], pd.CategoricalDtype] = {}
+            inferred_cats = getattr(self, "_inferred_categoricals", None)
             if (
-                declared_roles
+                (declared_roles or inferred_cats)
                 and isinstance(step := self._remainder_step(), str)
                 and step == "passthrough"
             ):
                 for col_idx, col in enumerate(rest.columns):
                     key = _schema.column_key(col)
-                    if declared_roles.get(key) == "categorical":
+                    if (
+                        declared_roles
+                        and declared_roles.get(key) == "categorical"
+                    ) or (inferred_cats and key in inferred_cats):
                         series = rest.iloc[:, col_idx]
                         cat_dtypes[key] = (
                             series.dtype
@@ -1615,18 +1620,28 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         infer_rest = (
             isinstance(self.remainder, str) and self.remainder == "infer"
         )
+        inferred_categoricals: dict[tuple[bool, Hashable], Hashable] = {}
         if infer_rest:
             suppressed = _SUPPRESS_INFERRED_WARNING.get()
             inferred_items: list[str] = []
-            for entry in preview:
-                if not entry.declared and entry.encoder is not None:
+            for pos, entry in enumerate(preview):
+                if entry.declared:
+                    continue
+                if entry.encoder is not None:
                     resolved[entry.name] = entry.encoder
                     if _schema.column_key(entry.name) not in suppressed:
                         inferred_items.append(
                             f"{entry.name!r} -> {entry.role!r}"
                             f" ({entry.encoder})"
                         )
-            path_notices = [msg for kind, msg in notices if kind == "path"]
+                elif (
+                    entry.role == "categorical"
+                    and not inputs_lib.is_scalar_dtype(frame.iloc[:, pos].dtype)
+                ):
+                    inferred_categoricals[_schema.column_key(entry.name)] = (
+                        entry.name
+                    )
+            path_notices = [msg for _, kind, msg in notices if kind == "path"]
             parts = []
             if inferred_items:
                 parts.append(
@@ -1641,6 +1656,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     _warnings.LazyWarning,
                 )
         self._resolved_columns: dict[Hashable, Any] = resolved
+        self._inferred_categoricals: dict[tuple[bool, Hashable], Hashable] = (
+            inferred_categoricals
+        )
         self._declared_columns: frozenset[tuple[bool, Hashable]] = declared_keys
         self._declared_roles: dict[tuple[bool, Hashable], str] = declared_roles
         self._schema_warnings: tuple[str, ...] = preview.warnings
@@ -3740,9 +3758,6 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             out = rest.copy()
             for col_idx, col in enumerate(out.columns):
                 dtype = cat_dtypes.get(_schema.column_key(col))
-                if dtype is None:
-                    # Compatibility for pickles keyed by raw label.
-                    dtype = cat_dtypes.get(col)
                 if dtype is not None:
                     series = out.iloc[:, col_idx]
                     known = series.isin(dtype.categories)

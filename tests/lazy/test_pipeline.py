@@ -2251,3 +2251,109 @@ def test_interrupt_in_fit_categories_leaves_auto_classifier_unfitted(
         warnings.simplefilter("ignore", lazy.LazyWarning)
         clf.fit(mixed.iloc[:36], y_cls.iloc[:36])
     assert not [name for name in vars(clf) if name.endswith("_")]
+
+
+@pytest.mark.parametrize("backend", ["limix", "tabpfn"])
+def test_auto_and_explicit_pipeline_agree_on_image_and_low_cardinality_strings(
+    monkeypatch, backend
+):
+    fakes.install(backend, monkeypatch)
+    monkeypatch.setitem(
+        encoders.registry.DEFAULT_ENCODERS, "image", "image_statistics"
+    )
+    mixed, y_reg, _ = _image_mixed_tables(n_rows=32)
+    colors = np.array(["red", "green", "blue"])[np.arange(len(mixed)) % 3]
+    frame = mixed.drop(columns=["cat"]).assign(
+        c=pd.Series(colors, dtype=object)
+    )
+    X_train = frame.iloc[:24].copy()
+    X_query = frame.iloc[24:].copy()
+    X_unseen = X_query.copy()
+    X_unseen.iloc[0, X_unseen.columns.get_loc("c")] = "yellow"
+    y_train, y_query = y_reg[:24], y_reg[24:]
+    settings = {
+        **fakes.settings(backend),
+        "n_estimators": 2,
+        "device": "cpu",
+        "progress": False,
+        "transforms": ("none",),
+        "outlier_threshold": None,
+        "random_state": 0,
+    }
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        auto = lazy.LazyModel(backend, **settings).fit(X_train, y_train)
+    cast_warnings = [
+        str(w.message)
+        for w in caught
+        if issubclass(w.category, lazy.LazyWarning)
+        and "are cast to pandas 'category' dtype" in str(w.message)
+    ]
+    assert len(cast_warnings) == 1
+    assert "'c'" in cast_warnings[0]
+    assert "cutout" not in cast_warnings[0]
+    assert "image" not in cast_warnings[0]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        explicit = lazy.make_pipeline(
+            lazy.Tabularizer(),
+            lazy.LazyModel(backend, **settings),
+        ).fit(X_train, y_train)
+
+    assert isinstance(
+        explicit.steps[0][1].transform(X_train)["remainder__c"].dtype,
+        pd.CategoricalDtype,
+    )
+    for query in (X_query, X_unseen):
+        np.testing.assert_array_equal(
+            auto.predict_proba(query, GRID),
+            explicit.predict_proba(query, GRID),
+        )
+        np.testing.assert_array_equal(
+            auto.predict_quantiles(query, [0.1, 0.5, 0.9]),
+            explicit.predict_quantiles(query, [0.1, 0.5, 0.9]),
+        )
+        assert auto.score(query, y_query) == explicit.score(query, y_query)
+
+    if backend == "limix":
+        res = interp.explain(
+            explicit,
+            X_query,
+            y_query,
+            X_train,
+            y_train,
+            method="loco",
+            exact=True,
+            y_grid=GRID,
+        )
+        assert "c" in res.feature_names
+
+
+def test_auto_fallback_prose_does_not_mutate_params_with_explicit_cat(
+    monkeypatch,
+):
+    fakes.install("limix", monkeypatch)
+
+    def _missing(_self):
+        raise ImportError("pip install 'lazy-tfm[encoders]'")
+
+    monkeypatch.setattr(lazy.text.Pretrained, "_import", _missing)
+    mixed, y_reg, _ = _image_mixed_tables(n_rows=32)
+    prose = _prose_notes(len(mixed))
+    frame = mixed.drop(columns=["cutout"]).assign(
+        notes=pd.Series(prose, dtype=object)
+    )
+    model = lazy.LazyModel(
+        "limix",
+        categorical_features=["cat"],
+        **fakes.settings("limix"),
+    )
+    original_params = model._params
+    original_copy = dict(original_params)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        model.fit(frame.iloc[:24], y_reg[:24])
+    assert model._params is original_params
+    assert model._params == original_copy
+    assert model.is_categorical_.tolist() == [False, False, True, True]

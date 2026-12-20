@@ -102,9 +102,10 @@ change the API.
   `ImportError` with the install hint. Under
   `categorical_features="from_dtype"`, undeclared string or object columns
   inferred as categorical are cast to pandas `category` dtype with a
-  `LazyWarning` carrying any schema notices. `Tabularizer` also emits columns
-  declared `"categorical"` as pandas `category` dtype when they pass through
-  unchanged. Opt out with `.astype("category")`, `categorical_features=None`
+  `LazyWarning` carrying any schema notices for those columns. `Tabularizer`
+  also emits columns declared `"categorical"`, and undeclared string or object
+  columns inferred as categorical under `remainder="infer"`, as pandas
+  `category` dtype when they pass through unchanged. Opt out with `.astype("category")`, `categorical_features=None`
   or an explicit list/mask, or an explicit `Tabularizer`
   ([#736](https://github.com/biprateep/lazy-tfm/issues/736)).
 - `Tabularizer.remainder` now defaults to `"infer"` (and `Tabularizer.columns`

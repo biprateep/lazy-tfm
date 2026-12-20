@@ -98,9 +98,9 @@ class LazyModel(base.BaseDensityRegressor):
     ``categorical_features=None``). Under
     ``categorical_features="from_dtype"``, undeclared string/object columns
     inferred as categorical are cast to pandas ``category`` dtype with a
-    :class:`~lazy.LazyWarning` carrying any schema notices. Inferred
-    image/array columns without the extra raise ``ImportError`` with the
-    install hint. Opt out with pandas ``category`` dtype,
+    :class:`~lazy.LazyWarning` carrying any schema notices for those columns.
+    Inferred image/array columns without the extra raise ``ImportError`` with
+    the install hint. Opt out with pandas ``category`` dtype,
     ``categorical_features=None`` or an explicit list/mask, or an explicit
     :class:`~lazy.Tabularizer`.
 
@@ -246,7 +246,9 @@ class LazyModel(base.BaseDensityRegressor):
                 dtypes.iloc[i]
             ):
                 declared[frame.columns[i]] = "categorical"
-        schema = _schema.infer_schema(frame, columns=declared or None)
+        schema, notices = _schema._infer_with_kinds(  # noqa: SLF001 - shared schema logic.
+            frame, columns=declared or None
+        )
         inferred_items: list[tuple[int, Any]] = []
         inferred_categoricals: list[tuple[int, Any]] = []
         from_dtype = _is_from_dtype(raw_cat)
@@ -263,6 +265,10 @@ class LazyModel(base.BaseDensityRegressor):
                 inferred_categoricals.append((pos, col))
         if not inferred_items and not inferred_categoricals:
             return None
+        cat_keys = {
+            _schema.column_key(col.name) for _, col in inferred_categoricals
+        }
+        cat_warnings = tuple(msg for key, _, msg in notices if key in cat_keys)
         return _InferredColumns(
             frame,
             named,
@@ -271,7 +277,7 @@ class LazyModel(base.BaseDensityRegressor):
             declared,
             inferred_items,
             inferred_categoricals,
-            tuple(schema.warnings),
+            cat_warnings,
         )
 
     def fit(self, X: Any, y: Any) -> LazyModel:  # noqa: GS030 - scikit-learn's X, y.
@@ -316,7 +322,6 @@ class LazyModel(base.BaseDensityRegressor):
             inferred_categoricals,
             schema_warnings,
         ) = found
-        orig_params = self._params
         try:
             # Validate backend name, params, and task before touching encoders.
             requested = self._requested_task()
@@ -394,11 +399,9 @@ class LazyModel(base.BaseDensityRegressor):
                 # available_* list is set, so cast_cols (hence X_fit) is set.
                 assert X_fit is not None
                 if _is_explicit_cat(raw_cat):
-                    self._params = {
-                        **orig_params,
-                        "categorical_features": raw_is_cat,
-                    }
-                super().fit(X_fit, y)
+                    self._fit_tabular(X_fit, y, categorical_features=raw_is_cat)
+                else:
+                    super().fit(X_fit, y)
                 return self
             if plan.available_text:
                 details = ", ".join(
@@ -426,7 +429,7 @@ class LazyModel(base.BaseDensityRegressor):
             tab_columns: dict[Any, str] = dict(declared)
             for pos, _ in cast_cols:
                 tab_columns[frame.columns[pos]] = "categorical"
-            delegate_params = dict(orig_params)
+            delegate_params = dict(self._params)
             if _is_explicit_cat(raw_cat):
                 encoded_positions = {
                     pos for pos, _ in plan.available_non_text
@@ -484,8 +487,6 @@ class LazyModel(base.BaseDensityRegressor):
         except Exception:
             self._clear_fitted()
             raise
-        finally:
-            self._params = orig_params
         self.is_fitted_ = True
         return self
 

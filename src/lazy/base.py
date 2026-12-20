@@ -86,6 +86,8 @@ __all__ = [
 DEFAULT_N_BINS = 200
 """Bins of the default grid of a model without a native grid."""
 
+_UNSET: Any = object()
+
 DEFAULT_COVERAGE = 0.95
 """The probability that :meth:`BaseDensityRegressor.predict_interval` and
 :meth:`BaseDensityRegressor.predict_set` hold by default."""
@@ -400,6 +402,26 @@ class BaseDensityRegressor(
             LazyWarning: If ``task="auto"`` reads integers that look like
                 classes as numbers.
         """
+        return self._fit_tabular(X, y)
+
+    def _fit_tabular(  # noqa: GS030 - scikit-learn's X, y.
+        self,
+        X: _Features,
+        y: npt.ArrayLike,
+        *,
+        categorical_features: Any = _UNSET,
+    ) -> BaseDensityRegressor:
+        """Fits tabular inputs, optionally overriding ``categorical_features``.
+
+        Args:
+            X: Features as accepted by :meth:`fit`.
+            y: Targets as accepted by :meth:`fit`.
+            categorical_features: Override for ``self.categorical_features``;
+                reads the estimator attribute when omitted.
+
+        Returns:
+            The fitted estimator itself.
+        """
         self._clear_fitted()
         frame, named = _inputs.to_frame(X)
         self._check_not_empty(frame)
@@ -413,9 +435,12 @@ class BaseDensityRegressor(
             target = _inputs.encode_classes(y, len(frame))
         else:
             values = _inputs.check_target(y, len(frame))
-        is_categorical = _inputs.categorical_mask(
-            getattr(self, "categorical_features", "from_dtype"), frame, named
+        cat_spec = (
+            getattr(self, "categorical_features", "from_dtype")
+            if categorical_features is _UNSET
+            else categorical_features
         )
+        is_categorical = _inputs.categorical_mask(cat_spec, frame, named)
         categories = _inputs.fit_categories(frame, is_categorical)
         X = (
             _inputs.numeric_frame(frame, named, categories)
