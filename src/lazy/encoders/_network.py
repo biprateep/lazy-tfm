@@ -211,6 +211,25 @@ class Network(_base.BaseEncoder):
         return "differentiable" if differentiable else "barrier"
 
     @property
+    def group_member_ndim(self) -> int | None:  # type: ignore[override]  # By modality.
+        """Required member rank for grouped column keys, or ``None``."""
+        if self.modality == "time":
+            return 1
+        if self.modality == "image":
+            return 2
+        return None
+
+    @property
+    def group_allows_missing_channel(self) -> bool:  # type: ignore[override]  # By modality.
+        """Whether partially observed grouped rows fill missing channels."""
+        return self.modality == "time"
+
+    @property
+    def group_preserves_uint8(self) -> bool:  # type: ignore[override]  # By modality.
+        """Whether all-``uint8`` grouped rows keep dtype ``uint8``."""
+        return self.modality == "image"
+
+    @property
     def barrier_reason(self) -> str:  # type: ignore[override]  # By fit.
         """Why no gradient reaches the items."""
         if self.modality == "text":

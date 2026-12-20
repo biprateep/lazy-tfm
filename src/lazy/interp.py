@@ -2163,6 +2163,11 @@ def _explain(
             classes=run.classes,
         )
     else:
+        column_input_groups = (
+            _frozen_input_groups(prepared.model, prepared.described, groups)
+            if prepared.exact is False and at is None
+            else groups
+        )
         described, names, levels, origins, distribution_of = _removal(
             prepared,
             *run.context,
@@ -2192,7 +2197,14 @@ def _explain(
                 value_function, n_features, n_permutations, rng
             )
 
-    rerun, column_groups = _column_run(described, groups, names, at)
+    rerun, column_groups = _column_run(
+        described,
+        column_input_groups
+        if run.context is not None and method not in _GRADIENT_METHODS
+        else groups,
+        names,
+        at,
+    )
     values, full, empty, draws = attributions()
     explanation = Explanation(
         method,
@@ -3030,22 +3042,11 @@ def _member_columns(
     """Expands a grouped tuple key into member columns unless literal."""
     if not isinstance(column, tuple):
         return (column,)
-    if raw_frame is not None:
-        return (
-            column if _schema.is_column_group(raw_frame, column) else (column,)
-        )
-    if hasattr(tab, "_positions") and hasattr(tab, "encoders_"):
-        target = _schema.column_key(column)
-        for col, pos in zip(tab.encoders_, tab._positions, strict=True):  # noqa: SLF001 - fitted positions.
-            if _schema.column_key(col) == target:
-                return column if isinstance(pos, tuple) else (column,)
-    input_dtypes = getattr(tab, "_input_dtypes", ())
-    if any(name == column for name, _ in input_dtypes):
-        return (column,)
-    fit_names = getattr(tab, "feature_names_in_", ())
-    if any(name == column for name in fit_names):
-        return (column,)
-    return column
+    if hasattr(tab, "_groups"):
+        return tab._groups.get(column, (column,))  # noqa: SLF001 - fitted group record.
+    if raw_frame is not None and _schema.is_column_group(raw_frame, column):
+        return column
+    return (column,)
 
 
 def _new_encoders(
@@ -3913,6 +3914,82 @@ def _distribution_metrics(
     ]
 
 
+def _input_group_members(
+    tab: tabularizer_lib.Tabularizer,
+    pos: tuple[int | None, ...],
+    described: Sequence[_granularity.Described],
+) -> list[str]:
+    """Input-stage member names for a grouped column, immune to query order."""
+    if hasattr(tab, "feature_names_in_"):
+        fit_names = [str(name) for name in tab.feature_names_in_]
+        return [
+            fit_names[p] for p in pos if p is not None and p < len(fit_names)
+        ]
+    return [
+        described[p].source for p in pos if p is not None and p < len(described)
+    ]
+
+
+def _frozen_input_groups(
+    model: Any,
+    described: Sequence[_granularity.Described],
+    groups: Mapping[str, Sequence[str]] | None,
+) -> Mapping[str, Sequence[str]] | None:
+    """Merges ungrouped multi-channel columns into ``<c0>+<c1>+...`` features.
+
+    Under ``exact=False`` at the input stage, keeping a grouped source together
+    matches ``at='tabularizer'``. User-supplied groups that already keep all
+    members together are preserved, and explicit splits are left untouched so
+    :func:`_frozen_distributions` raises a clear error.
+    """
+    pipe = _paths.pipeline_of(model)
+    if pipe is None:
+        return groups
+    steps, _ = _paths._flattened(pipe)  # noqa: SLF001 - one reading of a pipeline's steps.
+    fitted = [
+        step
+        for _, step in steps
+        if not isinstance(step, _granularity.Assembled)
+    ]
+    if not fitted or not isinstance(fitted[0], tabularizer_lib.Tabularizer):
+        return groups
+    tab = fitted[0]
+    tab_groups = getattr(tab, "_groups", {})
+    if (
+        not tab_groups
+        or not hasattr(tab, "_positions")
+        or len(described) != tab.n_features_in_
+    ):
+        return groups
+    owner: dict[str, str] = {}
+    for name, members in (groups or {}).items():
+        for member in members:
+            owner[member] = name
+    effective: dict[str, Sequence[str]] = (
+        {name: list(members) for name, members in groups.items()}
+        if groups is not None
+        else {}
+    )
+    changed = False
+    for column, pos in zip(tab.encoders_, tab._positions, strict=True):  # noqa: SLF001 - fitted positions.
+        if column not in tab_groups or not isinstance(pos, tuple):
+            continue
+        members = _input_group_members(tab, pos, described)
+        if len(members) <= 1:
+            continue
+        if any(member in owner for member in members):
+            continue
+        label = tab._source_label(column)  # noqa: SLF001 - shared label helper.
+        if label in effective:
+            raise ValueError(
+                f"groups[{label!r}] collides with grouped column {column!r};"
+                f" rename the group or include {members} in it"
+            )
+        effective[label] = members
+        changed = True
+    return effective if changed else groups
+
+
 def _removal(
     prepared: _Prepared,
     context: pd.DataFrame,
@@ -3948,8 +4025,13 @@ def _removal(
     model, X, context, described = _open_elements(
         prepared.model, prepared.X, context, prepared.described, expansions, at
     )
+    effective_groups = (
+        _frozen_input_groups(model, described, groups)
+        if prepared.exact is False and at is None
+        else groups
+    )
     names, levels, feature_of, origins = _granularity.features(
-        described, expansions, groups, at
+        described, expansions, effective_groups, at
     )
     shared = (
         context,
@@ -4233,16 +4315,15 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
             step, "_positions"
         ):
             continue
+        tab_groups = getattr(step, "_groups", {})
+        if not tab_groups:
+            continue
         at_input = step is fitted[0] and len(described) == step.n_features_in_
         for column, pos in zip(step.encoders_, step._positions, strict=True):  # noqa: SLF001 - fitted positions.
-            if not isinstance(pos, tuple):
+            if column not in tab_groups or not isinstance(pos, tuple):
                 continue
             if at_input:
-                members = {
-                    described[p].source
-                    for p in pos
-                    if p is not None and p < len(described)
-                }
+                members = set(_input_group_members(step, pos, described))
             else:
                 members = {str(member) for member in column}
             group_features = {
@@ -4252,23 +4333,18 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
             }
             if len(group_features) <= 1:
                 continue
-            is_image = step.encoders_[column].modality == "image"
-            is_reduced = any(
-                how != "pass"
-                for (_, col), (how, _) in step.methods_.items()
-                if col == column
+            encoder = step.encoders_[column]
+            reason = (
+                f"{type(encoder).__name__} requires all channels of an"
+                " observed row"
+                if not encoder.group_allows_missing_channel
+                else "its columns are encoded together"
             )
-            if is_image or is_reduced:
-                reason = (
-                    "image encoders require all channels of an observed row"
-                    if is_image
-                    else "its columns are reduced together"
-                )
-                raise ValueError(
-                    f"exact=False cannot split grouped column {column!r} "
-                    f"across separate features because {reason}; pass "
-                    "groups=interp.groups_by(model, X) or exact=True"
-                )
+            raise ValueError(
+                f"exact=False cannot split grouped column {column!r} "
+                f"across separate features because {reason}; keep its "
+                "members in one group or pass exact=True"
+            )
     is_categorical = _categorical_mask(end, context_full, named_out)
     elements = np.array([one.kind == "elements" for one in described])
     stage_sources = np.array([one.source for one in described], dtype=object)

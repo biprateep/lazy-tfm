@@ -80,7 +80,7 @@ tabular column):
 
 | Encoder | What normalization or framing removes | Retained scale or summary columns |
 | ------- | ------------------------------------- | --------------------------------- |
-| {class}`lazy.image.Pretrained` | `stretch="item"` removes brightness and colour across images; `stretch="context"` clips bright cores above the upper percentile; framing crops, pads, or resizes away raw dimensions and aspect ratio | Per-band `low0`, `high0`, ... (`stretch="item"`), or `mean0`, `std0`, `clipped0`, ... (`stretch="context"`); beside a statistics block, `"item"` moves `low`/`high` to `stretch_low*`/`stretch_high*` and `"context"` moves `clipped` to `stretch_clipped*` while `mean`/`std` come from `Statistics` |
+| {class}`lazy.image.Pretrained` | `stretch="item"` removes brightness and colour across images; `stretch="context"` clips bright cores; framing drops raw dimensions and aspect ratio | Per-band `low*`/`high*` (`"item"`), or `mean*`/`std*`/`clipped*` (`"context"`); beside a statistics block, stretch stats move to `stretch_*` |
 | {class}`lazy.image.Pixels` | Cell averaging removes fine spatial detail and raw pixel dimensions | Spatial cell means per channel (overall brightness and colour stay) |
 | {class}`lazy.image.Statistics` | Drops spatial layout, orientation, and raw pixel dimensions | Per-channel `mean`, `std`, `min`, `q25`, `median`, `q75`, `max`, `gradient` |
 | {class}`lazy.time.Pretrained` | Per-window/channel normalization, TiRex layer norm, TimesFM cumulative/first-patch normalization, and trailing context cutoff drop raw amplitude, leading/trailing `NaN`s, prefix outside the context window, raw length, and irregular timestamps | `mean` and `scale` of the window actually read (per channel) |
@@ -95,10 +95,10 @@ tabular column):
 
 {class}`lazy.Tabularizer` also standardizes every source column over the
 context before applying `"pca"`, `"pls"`, `"random"`, `"qr"`, `"leverage"`,
-`"mlp"`, or a custom PyTorch module reducer. Appended scale columns reduced inside a wide embedding's PCA can
-lose variance to embedding dimensions; use a separate statistics block (see
-[A block of statistics](#a-block-of-statistics)) or a tabular column to keep
-them explicit.
+`"mlp"`, or a custom PyTorch module reducer. Appended scale columns reduced
+inside a wide embedding's PCA can lose variance to embedding dimensions; use a
+separate statistics block (see [A block of statistics](#a-block-of-statistics))
+or a tabular column to keep them explicit.
 
 ## Pretrained encoders
 
@@ -1397,18 +1397,28 @@ item (for example separate passband light-curve columns), pass a tuple key in
 tab = lazy.Tabularizer({("g", "r", "i"): "time_cross_channel"})
 ```
 
-Each tuple must name at least two distinct columns of `X` and use a `"time"`
-(1-D member arrays stacked to `(length, n_channels)`) or `"image"` (2-D member
-arrays stacked to `(height, width, n_channels)`) encoder. Missing cells in one
-member of a partially observed row become `NaN` channels for `"time"` groups;
-`"image"` encoders require all channels of an observed row to be present and
-finite. A row where every member is missing is treated as a missing item.
-Output columns are prefixed with `<c0>+<c1>+...__` (for example
-`g+r+i__time_crosschannel_pair0_1_corr0`, or `g+r+i__pc0` when reduced),
-`ColumnSchema.group` records the tuple on each member column, and
-`Schema.groups` lists all unique grouped tuples. Grouping is preserved through
-reduction, `interp.groups_by`, grouped removal, and gradient attribution (which
-reports per-channel `item_values[member]` slices).
+Each tuple must name at least two distinct columns of `X` and use an encoder
+that accepts grouped channels: `"time"` encoders (1-D member arrays stacked to
+`(length, n_channels)`) and `"image"` encoders (2-D member arrays stacked to
+`(height, width, n_channels)`), including {class}`lazy.encoders.Network` for
+those modalities. All present members of a row must share the same shape;
+unequal lengths raise `ValueError` rather than padding silently (pad shorter
+series with `NaN` to a common length before grouping). Member cells must be
+plain 1-D or 2-D arrays; irregular long-format DataFrames (`time`, `channel`,
+`value`) are not accepted as tuple members and raise `ValueError`. Missing
+cells in one member of a partially observed row become `NaN` channels for
+encoders with `group_allows_missing_channel=True` (`"time"`), while `"image"`
+encoders require all channels of an observed row to be present, finite, and
+either all `uint8` or all non-`uint8` numeric. A row where every member is
+missing is treated as a missing item. Output columns are prefixed with
+`<c0>+<c1>+...__` (for example `g+r+i__time_crosschannel_pair0_1_corr0`, or
+`g+r+i__pc0` when reduced), `ColumnSchema.group` records the tuple on each
+member column, and `Schema.groups` lists all unique grouped tuples. Grouping is
+preserved through reduction, `interp.groups_by`, and stage attributions (all
+reporting `<c0>+<c1>+...`). Under default removal (`exact=False`) at the input
+stage, grouped sources are attributed as one feature `<c0>+<c1>+...`; passing
+`exact=True` or using gradient methods reports per-member attributions (with
+`item_values[member]` slices).
 
 After fitting, `tab.schema_` returns a read-only {class}`~lazy.Schema`
 containing one {class}`~lazy.ColumnSchema` per input column in input order

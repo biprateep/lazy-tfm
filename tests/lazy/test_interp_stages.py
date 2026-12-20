@@ -1457,7 +1457,7 @@ def _multichannel_light_curve_data(layout: str):
 
 @pytest.mark.parametrize("layout", ["array", "tuple"])
 @pytest.mark.parametrize("reducer", ["pca", "pls"])
-def test_grouped_multichannel_light_curve_schema_reduction_and_removal(
+def test_grouped_light_curve_keeps_group_through_reduction_and_removal(
     backend, layout, reducer
 ):
     data = _multichannel_light_curve_data(layout)
@@ -1569,7 +1569,7 @@ def test_grouped_multichannel_light_curve_gradients_and_ig_completeness(
     )
 
 
-def test_grouped_multichannel_stage_attributions_and_elements_refusal(backend):
+def test_grouped_light_curve_uses_joined_source_name_across_stages(backend):
     data = _multichannel_light_curve_data("tuple")
     X_ctx, y_ctx, _, _ = data
     model = lazy.make_pipeline(
@@ -1586,6 +1586,21 @@ def test_grouped_multichannel_stage_attributions_and_elements_refusal(backend):
         backend(),
     ).fit(X_ctx, y_ctx)
 
+    for method in ("loco", "gradient"):
+        input_exp = _explain(
+            model,
+            data,
+            method=method,
+            exact=False if method == "loco" else None,
+        )
+        assert np.isfinite(input_exp.values).all()
+        if method == "loco":
+            assert input_exp.feature_names == ("g+r+i", "mag", "noise")
+            assert input_exp.sources == ("g+r+i", "mag", "noise")
+        else:
+            assert input_exp.feature_names == ("g", "r", "i", "mag", "noise")
+            assert input_exp.sources == ("g", "r", "i", "mag", "noise")
+
     for stage in (
         "tabularizer",
         "tabularizer[('g', 'r', 'i')]",
@@ -1593,11 +1608,91 @@ def test_grouped_multichannel_stage_attributions_and_elements_refusal(backend):
     ):
         staged_loco = _explain(model, data, method="loco", at=stage)
         assert np.isfinite(staged_loco.values).all()
+        assert "('g', 'r', 'i')" not in staged_loco.sources
+        assert "g+r+i" in staged_loco.sources
         staged_grad = _explain(model, data, method="gradient", at=stage)
         assert np.isfinite(staged_grad.values).all()
+        assert "('g', 'r', 'i')" not in staged_grad.sources
+        assert "g+r+i" in staged_grad.sources
 
+
+def test_grouped_light_curve_refuses_element_expansion(backend):
+    data = _multichannel_light_curve_data("tuple")
+    X_ctx, y_ctx, _, _ = data
+    model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {
+                ("g", "r", "i"): lazy.Source(
+                    "time_cross_channel", statistics=True
+                )
+            },
+            n_columns=6,
+            reducer="pca",
+            table="keep",
+        ),
+        backend(),
+    ).fit(X_ctx, y_ctx)
     with pytest.raises(ValueError, match="elements"):
         _explain(model, data, method="gradient", expand={"g": "elements"})
+
+
+@pytest.mark.parametrize("method", ["loco", "shapley"])
+@pytest.mark.parametrize("n_columns", [6, None])
+def test_default_removal_merges_grouped_light_curve_into_one_feature(
+    backend, method, n_columns
+):
+    data = _multichannel_light_curve_data("tuple")
+    X_ctx, y_ctx, X, y = data
+    model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {
+                ("g", "r", "i"): lazy.Source(
+                    "time_cross_channel", statistics=True
+                )
+            },
+            n_columns=n_columns,
+            reducer="pca",
+            table="keep",
+        ),
+        backend(),
+    ).fit(X_ctx, y_ctx)
+    kwargs = {"n_permutations": 4} if method == "shapley" else {}
+    default_exp = interp.explain(
+        model, X, y, X_ctx, y_ctx, method=method, **kwargs
+    )
+    explicit_exp = interp.explain(
+        model,
+        X,
+        y,
+        X_ctx,
+        y_ctx,
+        method=method,
+        groups={"g+r+i": ["g", "r", "i"]},
+        **kwargs,
+    )
+    assert default_exp.feature_names == ("g+r+i", "mag", "noise")
+    assert default_exp.sources == ("g+r+i", "mag", "noise")
+    assert np.isfinite(default_exp.values).all()
+    assert default_exp.columns is None
+    np.testing.assert_allclose(default_exp.values, explicit_exp.values)
+
+    with pytest.raises(ValueError, match="exact=False cannot split"):
+        interp.explain(
+            model,
+            X,
+            y,
+            X_ctx,
+            y_ctx,
+            method=method,
+            groups={"pair": ["g", "r"], "other": ["i", "mag", "noise"]},
+            **kwargs,
+        )
+
+    exact_exp = interp.explain(
+        model, X, y, X_ctx, y_ctx, method=method, exact=True, **kwargs
+    )
+    assert exact_exp.feature_names == ("g", "r", "i", "mag", "noise")
+    assert np.isfinite(exact_exp.values).all()
 
 
 def test_grouped_removal_separates_embedding_and_statistics_origins(backend):
@@ -1720,8 +1815,17 @@ def test_masked_light_curves_stay_finite_in_removal_and_gradient(backend):
         ),
         backend(),
     ).fit(*data_tup[:2])
+    default_tup = _explain(model_tup, data_tup, method="loco", exact=False)
+    assert default_tup.feature_names == ("g+r", "mag")
+    assert np.isfinite(default_tup.values).all()
     with pytest.raises(ValueError, match="exact=False cannot split grouped"):
-        _explain(model_tup, data_tup, method="loco", exact=False)
+        _explain(
+            model_tup,
+            data_tup,
+            method="loco",
+            exact=False,
+            groups={"first": ["g"]},
+        )
     loco_tup = _explain(model_tup, data_tup, method="loco", exact=True)
     assert np.isfinite(loco_tup.values).all()
     grouped_tup = _explain(
@@ -1947,7 +2051,9 @@ def test_unnamed_array_tuple_group_works_at_embedding_star_stage(backend):
     assert np.isfinite(loco_frozen.values).all()
 
 
-def test_grouped_image_removal_gradient_and_crops(backend, monkeypatch):
+def test_grouped_image_preserves_group_across_removal_gradients_and_crops(
+    backend, monkeypatch
+):
     rng = np.random.default_rng(28)
     n = N_CONTEXT + N_ROWS
     imgs = rng.uniform(size=(n, 4, 6, 2))
@@ -1974,11 +2080,20 @@ def test_grouped_image_removal_gradient_and_crops(backend, monkeypatch):
         ),
         backend(),
     ).fit(*data[:2])
+    default_loco = _explain(model, data, method="loco", exact=False)
+    assert default_loco.feature_names == ("u+g", "mag")
+    assert default_loco.sources == ("u+g", "mag")
+    assert np.isfinite(default_loco.values).all()
+    default_shapley = _explain(
+        model, data, method="shapley", exact=False, n_permutations=4
+    )
+    assert default_shapley.feature_names == ("u+g", "mag")
+    assert np.isfinite(default_shapley.values).all()
     with pytest.raises(ValueError, match="exact=False cannot split grouped"):
-        _explain(model, data, method="loco", exact=False)
-    assert np.isfinite(
-        _explain(model, data, method="loco", exact=True).values
-    ).all()
+        _explain(model, data, method="loco", exact=False, groups={"u_g": ["u"]})
+    exact_loco = _explain(model, data, method="loco", exact=True)
+    assert exact_loco.feature_names == ("u", "g", "mag")
+    assert np.isfinite(exact_loco.values).all()
     assert np.isfinite(
         _explain(
             model,

@@ -100,6 +100,15 @@ def is_column_group(frame: pd.DataFrame, key: Hashable) -> bool:
     return False
 
 
+def check_group_encoder(group: Hashable, encoder: _base.BaseEncoder) -> None:
+    """Validates that ``encoder`` accepts grouped multi-channel columns."""
+    if encoder.group_member_ndim is None:
+        raise ValueError(
+            f"grouped column key {group!r} is not supported by "
+            f"{type(encoder).__name__} (modality {encoder.modality!r})"
+        )
+
+
 def as_frame(X: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X.
     """Returns ``X`` as a DataFrame; unnamed arrays use integer labels."""
     if isinstance(X, pd.DataFrame):
@@ -756,8 +765,7 @@ def _index_explicit_mapping(
         return key
 
     for col, spec in mapping.items():
-        if is_column_group(frame, col):
-            assert isinstance(col, tuple)
+        if isinstance(col, tuple) and is_column_group(frame, col):
             if not col:
                 raise ValueError(
                     f"{source_name} group {col!r} must name at least two "
@@ -831,16 +839,18 @@ def _infer_with_kinds(
     ) -> tuple[str, str, str | None]:
         if group is not None:
             if group not in group_cache:
-                kind, role, enc_label = _resolve_column_spec(
-                    declared_name, spec, None, role_source="columns"
+                _, encoder = parse_item_spec(
+                    declared_name,
+                    spec,
+                    role_source="columns",
+                    allow_scalar=True,
                 )
-                if role not in ("time", "image"):
-                    raise ValueError(
-                        f"grouped column key {group!r} requires a "
-                        "multi-channel 'time' or 'image' encoder; got "
-                        f"modality {role!r}"
-                    )
-                group_cache[group] = (kind, role, enc_label)
+                check_group_encoder(group, encoder)
+                group_cache[group] = (
+                    "item",
+                    encoder.modality,
+                    encoder_name(encoder),
+                )
             return group_cache[group]
         return _resolve_column_spec(
             declared_name, spec, series, role_source="columns"
@@ -1015,6 +1025,8 @@ def _trace_outputs(
     rest_names: Sequence[Any],
     output_names: Sequence[str],
     sources: Sequence[tuple[str | None, Any]],
+    *,
+    groups: Mapping[Hashable, tuple[Hashable, ...]] | None = None,
 ) -> dict[tuple[bool, Hashable], tuple[str, ...]]:
     """Traces each output column back to the input column(s) it reads."""
     name_keys = {column_key(name) for name in column_names}
@@ -1027,10 +1039,16 @@ def _trace_outputs(
     all_item_keys: list[tuple[bool, Hashable]] = []
     for col in item_columns:
         key = column_key(col)
-        if isinstance(col, tuple) and key not in name_keys:
+        if groups is not None:
+            raw_members = groups.get(col)
+        elif isinstance(col, tuple) and key not in name_keys:
+            raw_members = col
+        else:
+            raw_members = None
+        if raw_members is not None:
             members = tuple(
                 mkey
-                for member in col
+                for member in raw_members
                 if (mkey := column_key(member)) in name_keys
             )
             member_keys[key] = members
@@ -1079,6 +1097,7 @@ def build_fitted(
     *,
     declared_columns: frozenset[tuple[bool, Hashable]] | None = None,
     declared_roles: Mapping[tuple[bool, Hashable], str] | None = None,
+    groups: Mapping[Hashable, tuple[Hashable, ...]] | None = None,
     warnings: Sequence[str] = (),
 ) -> Schema:
     """Builds the read-only :class:`Schema` from a fitted Tabularizer's state.
@@ -1098,6 +1117,9 @@ def build_fitted(
             declared (matching older pickles).
         declared_roles: Optional mapping of :func:`column_key` to explicit
             scalar role override.
+        groups: Optional fitted mapping from grouped tuple key to member
+            column tuple. When ``None``, falls back to checking tuple keys
+            absent from ``input_dtypes`` (for legacy pickles).
         warnings: Inference warnings collected during ``fit``.
 
     Returns:
@@ -1112,10 +1134,16 @@ def build_fitted(
     ] = {}
     for col, encoder in encoders.items():
         key = column_key(col)
-        if isinstance(col, tuple) and key not in name_keys:
-            for member in col:
+        if groups is not None:
+            raw_members = groups.get(col)
+        elif isinstance(col, tuple) and key not in name_keys:
+            raw_members = col
+        else:
+            raw_members = None
+        if raw_members is not None:
+            for member in raw_members:
                 if (mkey := column_key(member)) in name_keys:
-                    encoders_by_key[mkey] = (encoder, col)
+                    encoders_by_key[mkey] = (encoder, raw_members)
         else:
             encoders_by_key[key] = (encoder, None)
     is_drop = isinstance(remainder, str) and remainder == "drop"
@@ -1128,6 +1156,7 @@ def build_fitted(
         rest_names,
         output_names,
         sources,
+        groups=groups,
     )
     records = []
     for name, dtype in input_dtypes:
