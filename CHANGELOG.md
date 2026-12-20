@@ -9,6 +9,11 @@ change the API.
 
 ### Added
 
+- Added internal support for validating, normalizing, and batching irregular
+  long-format time-series DataFrames (`('time', 'channel', 'value')`) in
+  `(values, times, mask)` layout, preserving native datetime precision and
+  integer offsets before shifting to relative times
+  ([#516](https://github.com/biprateep/lazy-tfm/issues/516), P11-01).
 - Added `lazy.testing.encoder_checks` to validate registered and custom
   encoders across contract rules, input and parameter non-mutation, row
   alignment, cloning and pickling, embedding cache replay, and forward or
@@ -83,6 +88,11 @@ change the API.
 
 ### Changed
 
+- `lazy.time` encoders now reserve the column names `'time'`, `'channel'`, and
+  `'value'`: DataFrames containing two or more of those names are treated as
+  irregular long-format series and raise `ValueError` in `fit`, `transform`,
+  and `_stacked` until resampled
+  ([#516](https://github.com/biprateep/lazy-tfm/issues/516), P11-01).
 - `lazy.time.Pretrained` with `model="chronos-2"` or `model="timesfm-3.0"` now
   attends jointly across all observed channels of each multi-channel item
   instead of encoding each channel independently, while still emitting one

@@ -1438,3 +1438,70 @@ def test_cross_channel_supports_tabularizer_gradient_explanations(monkeypatch):
     assert exp.item_values["curve"].shape == (1, 8, 12, 3)
     assert np.isfinite(exp.item_values["curve"]).all()
     assert float(np.abs(exp.item_values["curve"]).sum()) > 0
+
+
+def test_time_encoders_reject_unresampled_and_malformed_irregular_frames(
+    tmp_path,
+):
+    numeric_long = pd.DataFrame(
+        {
+            "time": [0.0, 1.0, 2.0],
+            "channel": [0, 1, 0],
+            "value": [1.0, 2.0, 3.0],
+        }
+    )
+    str_long = pd.DataFrame(
+        {
+            "time": [0.0, 1.0, 2.0],
+            "channel": ["g", "r", "g"],
+            "value": [1.0, 2.0, 3.0],
+        }
+    )
+    missing_channel = pd.DataFrame({"time": [0.0, 1.0], "value": [1.0, 2.0]})
+    wide_1ch = pd.DataFrame({"g": [1.0, 2.0, 3.0]})
+    wide_2ch = pd.DataFrame({"g": [1.0, 2.0, 3.0], "r": [4.0, 5.0, 6.0]})
+    wide_3ch = pd.DataFrame(
+        {"g": [1.0, 2.0, 3.0], "r": [4.0, 5.0, 6.0], "i": [7.0, 8.0, 9.0]}
+    )
+
+    for encoder in (
+        lazy.time.Statistics(),
+        lazy.time.PowerSpectrum(n_octaves=3),
+        lazy.time.CrossChannel(n_octaves=2),
+    ):
+        with pytest.raises(ValueError, match="resampled before encoding"):
+            encoder.fit([numeric_long])
+        with pytest.raises(ValueError, match="resampled before encoding"):
+            encoder.fit([wide_2ch, str_long])
+        with pytest.raises(ValueError, match="missing.*'channel'"):
+            encoder.fit([missing_channel])
+
+        # Explicit n_channels still rejects irregular frames during fit.
+        explicit = sklearn_base.clone(encoder).set_params(n_channels=2)
+        with pytest.raises(ValueError, match="resampled before encoding"):
+            explicit.fit([numeric_long])
+
+        # Wide DataFrames remain accepted; transform rejects irregular frames.
+        fit_2ch = sklearn_base.clone(encoder).fit([wide_2ch])
+        with pytest.raises(ValueError, match="resampled before encoding"):
+            fit_2ch.transform([numeric_long])
+        with pytest.raises(ValueError, match="missing.*'channel'"):
+            fit_2ch.transform([missing_channel])
+
+        # Cached 1-channel transform rejects before _item_bytes float cast.
+        cached_1ch = sklearn_base.clone(encoder).set_params(cache=tmp_path)
+        cached_1ch.fit([wide_1ch])
+        with pytest.raises(ValueError, match="resampled before encoding"):
+            cached_1ch.transform([str_long])
+
+        # _stacked refuses numeric irregular frames instead of reading 3 ch.
+        fit_3ch = sklearn_base.clone(encoder).fit([wide_3ch])
+        with pytest.raises(ValueError, match="resampled before encoding"):
+            fit_3ch._stacked([numeric_long])
+
+        # Empty valid irregular frame behaves as a missing row.
+        empty_irr = pd.DataFrame({"time": [], "channel": [], "value": []})
+        assert np.isnan(cached_1ch.transform([empty_irr])).all()
+
+        out = fit_2ch.transform([wide_2ch])
+        assert out.shape[0] == 1 and np.isfinite(out).all()
