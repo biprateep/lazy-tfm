@@ -166,7 +166,8 @@ the section of `CHANGELOG.md` where the entry belongs: `added`, `changed`,
 prose, without a link to the issue, which the release step adds. A second
 entry for the same issue and section is `<issue>.<type>.2.md`, and an entry
 with no issue is `+<name>.<type>.md`. Pull requests do not edit
-`CHANGELOG.md`, so two of them never conflict there.
+`CHANGELOG.md`, so two of them never conflict there, and the check below
+fails one that does.
 
 A check on every pull request fails when it adds no fragment. A pull request
 with no user-visible change, such as one that changes only tests or CI, takes
@@ -335,7 +336,8 @@ and `uv.lock`. Collate the changelog with
 which writes the version's section into `CHANGELOG.md`, below
 `[Unreleased]`, and deletes the fragments. At the foot of `CHANGELOG.md`,
 add the version's compare link and point `[Unreleased]`'s at the new tag.
-Commit these changes. As an
+Commit these changes, on a pull request with the label
+`no-changelog`, since it edits `CHANGELOG.md`. As an
 optional dry run, run the **Publish** workflow by hand from the Actions tab,
 which uploads to TestPyPI, and check that the result installs with
 `pip install -i https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ lazy-tfm`.
