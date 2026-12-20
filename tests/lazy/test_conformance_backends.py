@@ -27,22 +27,22 @@ def test_every_backend_has_checkpoint_test_settings(name):
 
 CASES = []
 for _name in NAMES:
+    _default = backend_settings.BACKEND_SETTINGS[_name]
     CASES.extend(
-        pytest.param(_name, label, id=f"{_name}-{label}")
+        pytest.param(_name, _default, label, id=f"{_name}-{label}")
         for label in testing.backend_checks(_name)
     )
+    for _settings in backend_settings.EXTRA_VERSIONS.get(_name, ()):
+        _version = _settings["version"]
+        CASES.extend(
+            pytest.param(
+                _name, _settings, label, id=f"{_name}-{_version}-{label}"
+            )
+            for label in testing.backend_checks(_name)
+        )
 
 
 @pytest.mark.checkpoint
-@pytest.mark.parametrize(("name", "label"), CASES)
-def test_the_exported_checks_pass(name, label):
-    settings = backend_settings.BACKEND_SETTINGS[name]
+@pytest.mark.parametrize(("name", "settings", "label"), CASES)
+def test_the_exported_checks_pass(name, settings, label):
     testing.backend_checks(name, **settings)[label]()
-
-
-@pytest.mark.checkpoint
-@pytest.mark.parametrize("label", list(testing.backend_checks("causilo")))
-def test_the_exported_checks_pass_for_causilo_v1_5(label):
-    testing.backend_checks(
-        "causilo", version="v1.5", n_estimators=2, chunk_size=7
-    )[label]()
