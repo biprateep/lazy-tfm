@@ -32,6 +32,7 @@ import dataclasses
 import functools
 import os
 import pathlib
+import types
 from typing import Any, ClassVar
 
 import numpy as np
@@ -1146,6 +1147,8 @@ class _Recipe:
         states: The width of the pooled states.
         patch: The number of values in one token.
         context: The most values of a series, its last ones, that it reads.
+        joint_channels: Whether multi-channel items are encoded together in
+            :meth:`pooled_groups`.
         quantized: Whether the network reads each value as one of a set of
             tokens, which have no gradient: Chronos-T5's.
         package: The module that loads the network.
@@ -1154,6 +1157,7 @@ class _Recipe:
     states: int
     patch: int
     context: int
+    joint_channels: bool = False
     quantized: ClassVar[bool] = False
     package: ClassVar[str]
 
@@ -1187,6 +1191,42 @@ class _Recipe:
             The pooled states, a float torch tensor of shape (len(series),
             states) under ``"mean"`` or (len(series), n_bins * min(n_groups,
             states)) under ``"spatial"``.
+        """
+        raise NotImplementedError
+
+    def pooled_groups(
+        self,
+        network: Any,
+        groups: list[list[Any]],
+        *,
+        pooling: str = "mean",
+        n_bins: int = 16,
+        n_groups: int = 64,
+    ) -> Any:
+        """Pooled states for grouped multi-channel items.
+
+        Keeps torch's autograd graph unless the network is quantized. Groups
+        must be non-empty; ``_TimesFm3.pooled_groups`` also expects equal
+        channel counts across groups in one call and equal raw lengths across
+        channels within each group.
+
+        Args:
+            network: What :meth:`load` returned.
+            groups: Non-empty list of per-item channel lists; each channel is
+                a float torch tensor of shape (length,) with ``NaN`` for
+                missing values.
+            pooling: Pooling strategy (``"mean"`` or ``"spatial"``).
+            n_bins: Number of sequence bins when ``pooling="spatial"``.
+            n_groups: Target number of channel groups under ``"spatial"``.
+
+        Returns:
+            Pooled states in group-then-channel order, shape
+            ``(sum(len(g) for g in groups), width)`` where ``width`` is
+            ``states`` under ``"mean"`` or ``n_bins * min(n_groups, states)``
+            under ``"spatial"``.
+
+        Raises:
+            NotImplementedError: For recipes with ``joint_channels=False``.
         """
         raise NotImplementedError
 
@@ -1238,15 +1278,50 @@ class _Chronos(_Recipe):
         n_groups: int = 64,
     ) -> Any:
         """Pooled state over the observed tokens and the summary token."""
+        return self.pooled_groups(
+            network,
+            [[item] for item in series],
+            pooling=pooling,
+            n_bins=n_bins,
+            n_groups=n_groups,
+        )
+
+    def pooled_groups(
+        self,
+        network: Any,
+        groups: list[list[Any]],
+        *,
+        pooling: str = "mean",
+        n_bins: int = 16,
+        n_groups: int = 64,
+    ) -> Any:
+        """Pools channels jointly via ``group_ids`` attention (Chronos-2)."""
+        windows: list[Any] = []
+        group_ids_list: list[int] = []
+        for idx, group in enumerate(groups):
+            for values in group:
+                windows.append(_steady(values[-self.context :].float()))
+                group_ids_list.append(idx)
+        group_ids = (
+            group_ids_list if any(len(group) > 1 for group in groups) else None
+        )
+        states = self._states(network, windows, group_ids=group_ids)
+        return self._pool_states(
+            windows, states, pooling=pooling, n_bins=n_bins, n_groups=n_groups
+        )
+
+    def _pool_states(
+        self,
+        windows: list[Any],
+        states: Any,
+        *,
+        pooling: str,
+        n_bins: int,
+        n_groups: int,
+    ) -> Any:
+        """Pools Chronos token states and summary token per channel row."""
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
-        # The model's instance norm takes the square root of a constant
-        # window's variance, 0, whose gradient is not finite: such a window
-        # reaches the network without one, as in the classical encoders.
-        windows = [
-            _steady(values[-self.context :].float()) for values in series
-        ]
-        states = self._states(network, windows)
         rows = []
         for values, state in zip(windows, states, strict=True):
             # Chronos-2 gives each series' states as one variate.
@@ -1254,6 +1329,15 @@ class _Chronos(_Recipe):
             # A batch pads on the left: a series' own tokens and its one
             # summary token come last, before the output tokens.
             flags = _tokens(_arrays.detached(values), self.patch)
+            if not flags.any():
+                # Peer channel left this channel unobserved inside context.
+                width = (
+                    n_bins * min(n_groups, self.states)
+                    if pooling == "spatial"
+                    else self.states
+                )
+                rows.append(tokens.new_zeros(width))
+                continue
             observed = torch.as_tensor(np.append(flags, True))
             end = len(tokens) - self.outputs
             own = tokens[end - len(observed) : end][observed.to(tokens.device)]
@@ -1263,13 +1347,21 @@ class _Chronos(_Recipe):
                 rows.append(own.mean(dim=0))
         return torch.stack(rows)
 
-    def _states(self, network: Any, windows: list[Any]) -> Any:
+    def _states(
+        self,
+        network: Any,
+        windows: list[Any],
+        *,
+        group_ids: list[int] | None = None,
+    ) -> Any:
         """The token states of each window, on torch's autograd graph.
 
         Args:
             network: What :meth:`load` returned.
             windows: The windows, float32 torch tensors of shape (length,),
                 with ``NaN`` for a missing value.
+            group_ids: Optional per-row group indices for cross-channel
+                attention on recipes that support it (Chronos-2).
 
         Returns:
             Each window's states, padded on the left to the batch's longest
@@ -1277,9 +1369,17 @@ class _Chronos(_Recipe):
             sequence of len(windows) tensors with ``tokens * states``
             values each.
         """
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
         model = network.model
-        context = _left_padded(windows, max(map(len, windows)))
-        states = model.encode(context=context.to(model.device))[0]
+        context = _left_padded(windows, max(map(len, windows))).to(model.device)
+        if group_ids is not None:
+            gid = torch.as_tensor(
+                group_ids, dtype=torch.long, device=model.device
+            )
+            states = model.encode(context=context, group_ids=gid)[0]
+        else:
+            states = model.encode(context=context)[0]
         # Chronos-2 gives the states in an output of the encoder.
         return getattr(states, "last_hidden_state", states)
 
@@ -1294,8 +1394,15 @@ class _ChronosT5(_Chronos):
 
     quantized: ClassVar[bool] = True
 
-    def _states(self, network: Any, windows: list[Any]) -> Any:
+    def _states(
+        self,
+        network: Any,
+        windows: list[Any],
+        *,
+        group_ids: list[int] | None = None,
+    ) -> Any:
         """The token states of each window, from the pipeline's ``embed``."""
+        del group_ids  # Unused: Chronos-T5 encodes each series independently.
         states, _ = network.embed([values.cpu() for values in windows])
         return states
 
@@ -1340,8 +1447,6 @@ class _TimesFm(_Recipe):
         n_groups: int = 64,
     ) -> Any:
         """Pooled state over the observed patches, on the device."""
-        import torch  # noqa: PLC0415 - an optional, heavy extra.
-
         # Filled before the window is cut, so that a missing value at its
         # start is filled from the value before it.
         filled = [_interpolated(values)[-self.context :] for values in series]
@@ -1358,19 +1463,13 @@ class _TimesFm(_Recipe):
         observed = _observed_tokens(windows, self.patch, length // self.patch)
         values = _left_padded(rows, length, fill=0.0)
         states = self._states(network, values, padding)
-        # Summed in float64, except on an Apple GPU, which has none.
-        dtype = torch.float32 if states.device.type == "mps" else torch.float64
-        states = states.to(dtype)
-        if pooling == "spatial":
-            return torch.stack(
-                [
-                    _pretrained.spatial_pool(row, n_bins, n_groups)
-                    for row in _observed_rows(states, observed)
-                ]
-            )
-        mask = torch.as_tensor(observed, dtype=dtype, device=states.device)
-        mask = mask[..., None]
-        return (states * mask).sum(dim=1) / mask.sum(dim=1)
+        return _pool_observed(
+            states,
+            observed,
+            pooling=pooling,
+            n_bins=n_bins,
+            n_groups=n_groups,
+        )
 
     def _states(
         self, network: Any, values: Any, padding: npt.NDArray[np.float32]
@@ -1400,18 +1499,214 @@ class _TimesFm(_Recipe):
         return network(**inputs).last_hidden_state
 
 
+def _pool_observed(
+    states: Any,
+    observed: npt.NDArray[np.float64],
+    *,
+    pooling: str,
+    n_bins: int,
+    n_groups: int,
+) -> Any:
+    """Pools observed patch states per row in float64 (float32 on MPS)."""
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+    dtype = torch.float32 if states.device.type == "mps" else torch.float64
+    states = states.to(dtype)
+    if pooling == "spatial":
+        # A peer channel can leave this channel unobserved in context.
+        width = n_bins * min(n_groups, states.shape[-1])
+        return torch.stack(
+            [
+                _pretrained.spatial_pool(row, n_bins, n_groups)
+                if len(row)
+                else states.new_zeros(width)
+                for row in _observed_rows(states, observed)
+            ]
+        )
+    mask = torch.as_tensor(observed, dtype=dtype, device=states.device)[
+        ..., None
+    ]
+    count = mask.sum(dim=1)
+    # Clamp denominator so zero-count rows do not emit NaN gradients in where.
+    return torch.where(
+        count > 0, (states * mask).sum(dim=1) / count.clamp(min=1), 0.0
+    )
+
+
+def _timesfm3_update_running_stats(
+    n: Any, mu: Any, sigma: Any, x: Any, mask: Any
+) -> tuple[Any, Any, Any]:
+    """Autograd-safe ``timesfm3.torch.util.update_running_stats``.
+
+    Uses safe denominators and square roots inside ``torch.where`` so constant
+    and fully-masked patches produce zero/finite derivatives instead of NaN.
+    """
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+    is_legit = ~mask
+    inc_n = is_legit.float().sum(dim=-1)
+    has_inc = inc_n > 0
+    safe_inc_n = torch.where(has_inc, inc_n, 1.0)
+    x_masked = torch.where(is_legit, x, 0.0)
+    inc_mu = torch.where(has_inc, x_masked.sum(dim=-1) / safe_inc_n, 0.0)
+    x_diff_sq = torch.where(is_legit, (x - inc_mu.unsqueeze(-1)).square(), 0.0)
+    inc_var = torch.where(has_inc, x_diff_sq.sum(dim=-1) / safe_inc_n, 0.0)
+    inc_sigma = _arrays.deviation(inc_var, 0.0)
+
+    new_n = n + inc_n
+    has_new = new_n > 0
+    safe_new_n = torch.where(has_new, new_n, 1.0)
+    new_mu = torch.where(has_new, (n * mu + inc_mu * inc_n) / safe_new_n, 0.0)
+    new_var_num = (
+        n * sigma * sigma
+        + inc_n * inc_sigma * inc_sigma
+        + n * (mu - new_mu).square()
+        + inc_n * (inc_mu - new_mu).square()
+    )
+    new_var = torch.where(has_new, new_var_num / safe_new_n, 0.0)
+    new_sigma = _arrays.deviation(new_var, 0.0)
+    return new_n, new_mu, new_sigma
+
+
+def _timesfm3_running_stats(values: Any, masks: Any) -> tuple[Any, Any, Any]:
+    """Cumulative patch running stats matching TimesFM-3 with finite grads."""
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+    b, v, n, _ = values.shape
+    device = values.device
+    cur_n = cur_mu = cur_sigma = torch.zeros(
+        (b, v), dtype=torch.float32, device=device
+    )
+    all_n = []
+    all_mu = []
+    all_sigma = []
+    for i in range(n):
+        cur_n, cur_mu, cur_sigma = _timesfm3_update_running_stats(
+            cur_n, cur_mu, cur_sigma, values[:, :, i, :], masks[:, :, i, :]
+        )
+        all_n.append(cur_n)
+        all_mu.append(cur_mu)
+        all_sigma.append(cur_sigma)
+    return (
+        torch.stack(all_n, dim=2),
+        torch.stack(all_mu, dim=2),
+        torch.stack(all_sigma, dim=2),
+    )
+
+
+def _timesfm3_wrap_preprocess(network: Any) -> Any:
+    """Binds autograd-safe running stats onto one TimesFM-3 network instance."""
+    if not hasattr(network, "_preprocess"):
+        return network
+    from timesfm3.torch import util as tfm3_util  # noqa: PLC0415
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+    orig_preprocess = network._preprocess  # noqa: SLF001 - wrap instance only.
+
+    # Mirrors upstream TimesFM3Torch._preprocess with one change: replaces
+    # util.get_running_stats with _timesfm3_running_stats for finite grads.
+    def _safe_preprocess(
+        self: Any,
+        values: Any,
+        masks: Any,
+        patch_is_target: Any,
+        freeze_after: int | None = None,
+        patch_cpm_mask: Any = None,
+    ) -> Any:
+        if not torch.is_grad_enabled():
+            return orig_preprocess(
+                values,
+                masks,
+                patch_is_target,
+                freeze_after=freeze_after,
+                patch_cpm_mask=patch_cpm_mask,
+            )
+        running_n, running_mean, running_std = _timesfm3_running_stats(
+            values, masks
+        )
+        if freeze_after is not None and 0 <= freeze_after < values.shape[2] - 1:
+            running_mean = running_mean.clone()
+            running_std = running_std.clone()
+            running_mean[:, :, freeze_after + 1 :] = running_mean[
+                :, :, freeze_after : freeze_after + 1
+            ]
+            running_std[:, :, freeze_after + 1 :] = running_std[
+                :, :, freeze_after : freeze_after + 1
+            ]
+        if patch_cpm_mask is not None:
+            cpm_bvnp = patch_cpm_mask[:, None, :, None]
+            masks = masks | (cpm_bvnp & patch_is_target.unsqueeze(-1))
+        values_bvnp = torch.where(
+            masks,
+            0.0,
+            tfm3_util.revin(values, running_mean, running_std, reverse=False),
+        )
+        values_fcov, wrap_mask = tfm3_util.get_output_patch_via_roll(
+            values, self.rolls
+        )
+        values_fcov = tfm3_util.revin(
+            values_fcov, running_mean, running_std, reverse=False
+        )
+        masks_fcov_raw, _ = tfm3_util.get_output_patch_via_roll(
+            masks, self.rolls
+        )
+        masks_fcov = masks_fcov_raw | patch_is_target.unsqueeze(-1) | wrap_mask
+        values_fcov = torch.where(masks_fcov, 0.0, values_fcov)
+        values_cat = torch.cat([values_bvnp, values_fcov], dim=-1)
+        masks_cat = torch.cat([masks, masks_fcov], dim=-1)
+        resblock_input = torch.cat([values_cat, masks_cat.float()], dim=-1)
+        resblock_output = self.pre_transformer_resblock(resblock_input)
+        patch_mask_bvn = masks_cat.all(dim=3)
+        return (
+            resblock_input,
+            resblock_output,
+            patch_mask_bvn,
+            (running_mean, running_std),
+            running_n,
+        )
+
+    network._preprocess = types.MethodType(_safe_preprocess, network)  # noqa: SLF001
+    return network
+
+
+def _timesfm3_decode(
+    network: Any,
+    target: Any,
+    *,
+    mask: Any = None,
+    target_mask: Any = None,
+) -> Any:
+    """Calls TimesFM-3 ``decode``, bypassing ``@no_grad`` for autograd."""
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+    kwargs: dict[str, Any] = {"horizon": 1, "return_aux_outputs": True}
+    if target.shape[1] == 1 and mask is not None:
+        kwargs["mask"] = mask
+    else:
+        kwargs["target_mask"] = target_mask
+    if not torch.is_grad_enabled():
+        return network.decode(target, **kwargs)
+    wrapped = getattr(network.decode, "__wrapped__", None)
+    if wrapped is None:
+        raise RuntimeError(
+            "TimesFM3Torch.decode has no __wrapped__ attribute; cannot"
+            " run with autograd enabled"
+        )
+    return wrapped(network, target, **kwargs)
+
+
 @dataclasses.dataclass(frozen=True)
-class _TimesFm3(_TimesFm):
+class _TimesFm3(_Recipe):
     """TimesFM 3, which reads a series from its first patch.
 
     TimesFM 3 normalizes its queries and keys after their rotary position
     embedding, so its states depend on the patch that a series starts at,
-    not only on the order of its patches. Each series therefore starts at
-    the first patch, as when TimesFM 3's forecast reads it alone, and is
-    padded on the right, which its causal attention keeps from the
-    series' own patches; their states then move back to the end. The
-    network reads the series through its ``decode``, as its forecast does,
-    with a horizon of one value.
+    not only on the order of its patches. Each item therefore starts at the
+    earliest observed patch across its channels (as when TimesFM 3's
+    forecast reads a 1-D series alone) and is padded on the right, which
+    its causal attention keeps from the observed patches; their states then
+    move back to the end. The network reads the series through its
+    ``decode``, as its forecast does, with a horizon of one value.
     """
 
     package: ClassVar[str] = "timesfm3"
@@ -1426,35 +1721,124 @@ class _TimesFm3(_TimesFm):
             network = timesfm3.torch.TimesFM3Torch.from_pretrained(
                 os.fspath(path)
             )
-        return network.to(device, torch.float32).eval()
+        network = network.to(device, torch.float32).eval()
+        return _timesfm3_wrap_preprocess(network)
 
-    def _states(
-        self, network: Any, values: Any, padding: npt.NDArray[np.float32]
+    def pooled(
+        self,
+        network: Any,
+        series: list[Any],
+        *,
+        pooling: str = "mean",
+        n_bins: int = 16,
+        n_groups: int = 64,
     ) -> Any:
-        """The final states over each series' patches, read from the start."""
+        """Pooled states for 1-D series via the unified ``(B, C, L)`` path."""
+        return self.pooled_groups(
+            network,
+            [[item] for item in series],
+            pooling=pooling,
+            n_bins=n_bins,
+            n_groups=n_groups,
+        )
+
+    def pooled_groups(
+        self,
+        network: Any,
+        groups: list[list[Any]],
+        *,
+        pooling: str = "mean",
+        n_bins: int = 16,
+        n_groups: int = 64,
+    ) -> Any:
+        """Pools 1-D or multi-channel items via TimesFM-3 variate attention."""
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
-        length = values.shape[1]
+        channels = len(groups[0])
+        batch = len(groups)
+        max_len = max(min(len(group[0]), self.context) for group in groups)
+        length = self.patch * -(-max_len // self.patch)
         tokens = length // self.patch
-        # Each series moves left by its whole patches of padding.
-        shifts = padding.argmin(axis=1) // self.patch
+        padding = np.ones((batch, channels, length), dtype=bool)
+        padded_rows = []
+        windows: list[_typing.FloatArray] = []
+        for i, group in enumerate(groups):
+            raw_len = len(group[0])
+            item_len = min(raw_len, self.context)
+            win_start = raw_len - item_len
+            pad_left = length - item_len
+            ch_rows = []
+            for ch, raw_ch in enumerate(group):
+                detached = _arrays.detached(raw_ch)
+                finite = np.flatnonzero(np.isfinite(detached))
+                row_vals = None
+                if finite.size:
+                    first_finite = int(finite[0])
+                    last_finite = int(finite[-1])
+                    ov_start = max(first_finite, win_start)
+                    ov_end = min(last_finite + 1, raw_len)
+                    if ov_start < ov_end:
+                        # Interpolate over the finite span before slicing so a
+                        # gap at win_start uses the prior finite value only.
+                        filled_span = _interpolated(
+                            raw_ch[first_finite : last_finite + 1]
+                        )
+                        own = filled_span[
+                            ov_start - first_finite : ov_end - first_finite
+                        ]
+                        mean, scale = _spread(own, constant=1.0)
+                        normed = ((own - mean) / scale).float()
+                        dst_start = pad_left + (ov_start - win_start)
+                        dst_end = pad_left + (ov_end - win_start)
+                        row_vals = torch.cat(
+                            [
+                                normed.new_zeros(dst_start),
+                                normed,
+                                normed.new_zeros(length - dst_end),
+                            ]
+                        )
+                        padding[i, ch, dst_start:dst_end] = False
+                if row_vals is None:
+                    row_vals = raw_ch.new_zeros(length, dtype=torch.float32)
+                ch_rows.append(row_vals)
+                windows.append(detached[win_start:])
+            padded_rows.append(torch.stack(ch_rows))
+        observed = _observed_tokens(windows, self.patch, tokens)
+        values = torch.stack(padded_rows)
+
+        # Shift by the earliest observed patch across all channels of the item.
+        item_pad = padding.all(axis=1)
+        shifts = item_pad.argmin(axis=1) // self.patch
         order = (np.arange(length) + self.patch * shifts[:, None]) % length
-        values = torch.take_along_dim(
-            values, torch.as_tensor(order, device=values.device), dim=1
-        )
-        padded = np.take_along_axis(padding.astype(bool), order, axis=1)
+        order_bc = order[:, None, :]
+        order_t = torch.as_tensor(order_bc, device=values.device)
+        shifted_vals = torch.take_along_dim(values, order_t, dim=2)
+        shifted_mask = np.take_along_axis(padding, order_bc, axis=2)
+
         device = next(network.parameters()).device
-        _, outputs = network.decode(
-            values[:, None].to(device),
-            horizon=1,
-            mask=torch.from_numpy(padded).to(device),
-            return_aux_outputs=True,
+        # Upstream decode expects mask (B, L) for 1-D and target_mask (B, C, L).
+        mask_t = torch.from_numpy(shifted_mask).to(device)
+        _, outputs = _timesfm3_decode(
+            network,
+            shifted_vals.to(device),
+            mask=mask_t[:, 0] if channels == 1 else None,
+            target_mask=None if channels == 1 else mask_t,
         )
-        states = outputs["__call__:transformer_output"][:, 0, :tokens]
-        # Each series' states move back to the end, where pooled reads them.
+
+        # Shift states back so each item's observed patches end at the right.
+        states = outputs["__call__:transformer_output"][:, :, :tokens]
         back = (np.arange(tokens) - shifts[:, None]) % tokens
-        back = torch.as_tensor(back, device=states.device)[..., None]
-        return torch.take_along_dim(states, back, dim=1)
+        back_t = torch.as_tensor(back, device=states.device)[:, None, :, None]
+        states = torch.take_along_dim(states, back_t, dim=2).reshape(
+            batch * channels, tokens, -1
+        )
+        return _pool_observed(
+            states,
+            observed,
+            pooling=pooling,
+            n_bins=n_bins,
+            n_groups=n_groups,
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1602,10 +1986,13 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
     ``pooling="spatial"``, observed token states are pooled into ``n_bins``
     sequence regions and ``n_groups`` channel groups. In both modes, ``mean``
     and ``scale`` follow: the mean and the standard deviation of the observed
-    values in the window it read, missing values left out. The network scales
-    each series by its own level, so these two columns keep what it removes. A
-    value that is not finite is a missing value: Chronos and TiRex mask
-    it, and TimesFM reads it filled in by linear interpolation, as
+    values in the window it read, missing values left out (on joint
+    multi-channel models, if a peer channel leaves one channel completely
+    unobserved inside the trailing context window, its pooled state is zero
+    and its ``mean`` and ``scale`` fall back to that channel's full span).
+    The network scales each series by its own level, so these two columns keep
+    what it removes. A value that is not finite is a missing value: Chronos and
+    TiRex mask it, and TimesFM reads it filled in by linear interpolation, as
     TimesFM's own forecasts fill it.
 
     The encoder's ``forward`` gives the embeddings of series on torch's
@@ -1613,7 +2000,11 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
     value. Series of other lengths are stacked padded on the left with
     ``NaN``, which, as a missing value, has no gradient. It does so for
     every network but Chronos-T5, which reads each value as one of a set of
-    tokens and is a barrier to gradients.
+    tokens and is a barrier to gradients. For multi-channel series,
+    ``"chronos-2"`` and ``"timesfm-3.0"`` read all observed channels of an
+    item jointly so they attend across channels and propagate cross-channel
+    gradients in ``forward``, while still emitting one embedding per channel
+    in channel order; the other models encode each channel independently.
 
     Attributes:
         model: The network; ``"chronos-t5-tiny"`` by default.
@@ -1626,7 +2017,10 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
             default) takes the first non-missing fit item's channels (1 for
             1-D or when all fit items are missing).
         device: ``"auto"``, or a torch device such as ``"cpu"``.
-        batch_size: The most series in one forward pass.
+        batch_size: The most series in one forward pass (on joint
+            multi-channel models, whole items stay together with at least one
+            item per pass, so a pass holds ``n_channels`` series when
+            ``n_channels > batch_size``).
         cache: Whether, or where, to file the embeddings on disk; see
             :class:`~lazy.encoders.BaseEncoder`.
         n_channels_: The number of channels read: ``n_channels``, or the
@@ -1651,7 +2045,9 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
         "chronos-t5-mini": _ChronosT5(384, 1, 512),
         "chronos-t5-small": _ChronosT5(512, 1, 512),
         "chronos-bolt-small": _Chronos(512, 16, 2048),
-        "chronos-2": _Chronos(768, 16, 8192, outputs=1, pinned=True),
+        "chronos-2": _Chronos(
+            768, 16, 8192, joint_channels=True, outputs=1, pinned=True
+        ),
         # Each TimesFM's patch and context come from its config.json. The
         # states are the decoder stack's, before the forecast heads. A
         # missing value is filled as the timesfm package's forecast fills
@@ -1664,7 +2060,7 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
         # The context is the longest that TimesFM 3's forecast reads
         # (_MAX_CONTEXT_LENGTH in timesfm3_forecaster.py), which fills a
         # missing value as TimesFM 2.5's does.
-        "timesfm-3.0": _TimesFm3(1280, 32, 15360),
+        "timesfm-3.0": _TimesFm3(1280, 32, 15360, joint_channels=True),
         # 12 layers of 512 states, patches of 32 values and the context of
         # 2,048 (train_ctx_len), from the checkpoint's hyper-parameters.
         "tirex": _TiRex(12 * 512, 32, 2048),
@@ -1767,9 +2163,7 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
             return None
         if not np.isfinite(raw).any(axis=0).all():
             return None
-        finite_rows = np.flatnonzero(np.isfinite(raw).any(axis=1))
-        window = raw[finite_rows[0] : finite_rows[-1] + 1]
-        return np.where(np.isfinite(window), window, np.nan)
+        return _observed_2d(raw)
 
     def _encode_1d(
         self, series: list[_typing.FloatArray]
@@ -1793,11 +2187,78 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
             result[original] = packed[rank]
         return result
 
+    def _in_group_passes(self, network: Any, groups: list[list[Any]]) -> Any:
+        """Encodes whole multi-channel items without splitting them."""
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+        size = _base.positive_integer("batch_size", self.batch_size)
+        step = max(1, size // max(1, len(groups[0])))
+        parts = [
+            self._embedded_groups(network, groups[start : start + step])
+            for start in range(0, len(groups), step)
+        ]
+        return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+    def _embed_group_arrays(
+        self, network: Any, arrays: list[_typing.FloatArray]
+    ) -> _typing.FloatArray:
+        """Encodes 2-D channel arrays jointly into a numpy array."""
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+        groups = [
+            [torch.from_numpy(arr[:, ch]) for ch in range(arr.shape[1])]
+            for arr in (_observed_2d(raw) for raw in arrays)
+        ]
+        return self._in_group_passes(network, groups).cpu().numpy()
+
+    def _fill_partial_channels(
+        self,
+        embeddings: _typing.FloatArray,
+        partial: list[tuple[int, _typing.FloatArray, npt.NDArray[np.bool_]]],
+        expected: int,
+    ) -> None:
+        """Fills observed channel slices, jointly when supported."""
+        if not self._recipe().joint_channels:
+            super()._fill_partial_channels(embeddings, partial, expected)
+            return
+        torch = self._import()
+        network = self._network()
+        per_channel = self._n_features_out // expected
+        # pooled_groups requires every item in one batch to share channel count.
+        by_count: dict[
+            int, list[tuple[int, _typing.FloatArray, npt.NDArray[np.intp]]]
+        ] = {}
+        for row_idx, arr, observed in partial:
+            obs_chs = np.flatnonzero(observed)
+            by_count.setdefault(len(obs_chs), []).append(
+                (row_idx, arr, obs_chs)
+            )
+        with torch.inference_mode():
+            for count, entries in by_count.items():
+                encoded = self._embed_group_arrays(
+                    network, [arr[:, obs_chs] for _, arr, obs_chs in entries]
+                ).reshape(len(entries), count, per_channel)
+                for item_idx, (row_idx, _, obs_chs) in enumerate(entries):
+                    for pos, ch in enumerate(obs_chs):
+                        start = int(ch) * per_channel
+                        embeddings[row_idx, start : start + per_channel] = (
+                            encoded[item_idx, pos]
+                        )
+
     def _embed(self, network: Any, items: list[Any]) -> _typing.FloatArray:
         """The pooled embeddings, mean and scale per channel."""
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
         expected = self._count()
+        if (
+            expected is not None
+            and expected > 1
+            and self._recipe().joint_channels
+        ):
+            encoded = self._embed_group_arrays(
+                network, [_as_2d_channels(item, expected) for item in items]
+            )
+            return encoded.reshape(len(items), -1)
         series: list[Any] = []
         if expected == 1:
             for item in items:
@@ -1816,7 +2277,9 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
         """The embeddings of stacked series, on torch's autograd graph.
 
         It runs the network on its ``device``, without the cache, in
-        passes of at most ``batch_size`` channel series.
+        passes of at most ``batch_size`` channel series (on joint
+        multi-channel models, whole items stay together with at least one
+        item per pass).
 
         Args:
             items: Series padded on the left with ``NaN``, shape (n,
@@ -1834,6 +2297,15 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
             raise _steps.BarrierError(self.barrier_reason)
         stacked = self._stack(items)
         network = self._network()
+        if stacked.shape[2] > 1 and self._recipe().joint_channels:
+            groups = []
+            for row in stacked:
+                trimmed = _trimmed_2d(row)
+                groups.append(
+                    [trimmed[:, ch] for ch in range(trimmed.shape[1])]
+                )
+            embeddings = self._in_group_passes(network, groups)
+            return embeddings.reshape(len(stacked), -1).to(items)
         series: list[Any] = []
         for row in stacked:
             for ch in range(stacked.shape[2]):
@@ -1842,6 +2314,38 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
             series, lambda part: self._embedded(network, part)
         )
         return embeddings.reshape(len(stacked), -1).to(items)
+
+    def _embedded_groups(self, network: Any, groups: list[list[Any]]) -> Any:
+        """Joint embeddings, mean and scale for grouped multi-channel items.
+
+        Returns:
+            A float64 tensor of shape ``(sum(len(g) for g in groups), width)``
+            in group-then-channel order.
+        """
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+        recipe = self._recipe()
+        spread_rows = []
+        for group in groups:
+            for col in group:
+                tail = col[-recipe.context :]
+                # Fall back to the full channel if a peer channel keeps it
+                # unobserved inside the trailing context window.
+                window = (
+                    tail
+                    if len(col) <= recipe.context or bool(tail.isfinite().any())
+                    else col
+                )
+                spread_rows.append(torch.stack(_spread(window, constant=0.0)))
+        spread = torch.stack(spread_rows).double()
+        pooled = recipe.pooled_groups(
+            network,
+            groups,
+            pooling=self.pooling,
+            n_bins=self.n_bins,
+            n_groups=self.n_groups,
+        )
+        return torch.cat([pooled.to(spread), spread], dim=1)
 
     def _embedded(self, network: Any, series: list[Any]) -> Any:
         """The embeddings of series, on torch's autograd graph.
@@ -1899,10 +2403,13 @@ def _steady(values: Any) -> Any:
             shape (length,), with ``NaN`` for a missing value.
 
     Returns:
-        ``values``, without a gradient if its finite values are all equal.
+        ``values``, without a gradient if it has no finite values or they are
+        all equal.
     """
     observed = values[values.isfinite()]
-    return values.detach() if bool((observed == observed[0]).all()) else values
+    if observed.numel() == 0 or bool((observed == observed[0]).all()):
+        return values.detach()
+    return values
 
 
 def _left_padded(windows: list[Any], length: int, fill: float = np.nan) -> Any:
@@ -1976,6 +2483,19 @@ def _trimmed(row: Any) -> Any:
     if not finite.size:
         raise _steps.BarrierError("a series has no finite value")
     return row[finite[0] : finite[-1] + 1]
+
+
+def _trimmed_2d(row: Any) -> Any:
+    """A padded multi-channel series trimmed to its first/last finite row.
+
+    Raises:
+        lazy._steps.BarrierError: If any channel has no finite value.
+    """
+    finite = np.isfinite(_arrays.detached(row))
+    if not finite.any(axis=0).all():
+        raise _steps.BarrierError("a channel has no finite value")
+    finite_rows = np.flatnonzero(finite.any(axis=1))
+    return row[finite_rows[0] : finite_rows[-1] + 1]
 
 
 def _masked_norm(norm: Any) -> Any:
@@ -2214,3 +2734,13 @@ def _observed(item: Any) -> _typing.FloatArray:
         raise ValueError("a time series has no finite value")
     series = series[finite[0] : finite[-1] + 1]
     return np.where(np.isfinite(series), series, np.nan)
+
+
+def _observed_2d(arr: _typing.FloatArray) -> _typing.FloatArray:
+    """A 2-D series trimmed to its first/last finite row; gaps become NaN."""
+    is_finite = np.isfinite(arr)
+    finite = np.flatnonzero(is_finite.any(axis=1))
+    if not finite.size:
+        raise ValueError("a time series has no finite value")
+    start, stop = finite[0], finite[-1] + 1
+    return np.where(is_finite[start:stop], arr[start:stop], np.nan)
