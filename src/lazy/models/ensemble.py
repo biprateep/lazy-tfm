@@ -456,6 +456,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         ]
         self._check_member_tasks("regression", None, members)
         _warn_if_small(len(X), int(np.count_nonzero(weights)))
+        _check_unique_columns(X)
         # Before any member fits, so that a column that only a pipeline can
         # read fails at once.
         contexts = self._member_features(X, [m for _, m in members])
@@ -512,6 +513,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             ):
                 end.set_params(task="classification")
         _warn_if_small(len(X), int(np.count_nonzero(weights)))
+        _check_unique_columns(X)
         contexts = self._member_features(X, [m for _, m in members])
         labels = pd.Categorical.from_codes(
             y, categories=pd.Index(self.classes_), ordered=self.ordered_
@@ -661,11 +663,14 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
     ) -> list[pd.DataFrame]:
         """The features each member gets, in the order of ``members``.
 
-        A pipeline gets the table as given, to encode its items. Every other
-        member gets it as numbers, each categorical column as the codes of
-        this ensemble's categories, so that a member fitted on codes keeps
-        reading codes. Unnamed features reach the members unnamed, as in
-        ``LazyModel``.
+        A pipeline gets the table as :meth:`_align_to_fit` passed it
+        (preserving non-string DataFrame labels, and positional ``0, 1, ...``
+        when an unnamed ensemble predicts on a string-named frame), to encode
+        its items. Every other member gets it as numbers, each categorical
+        column as the codes of this ensemble's categories, so that a member
+        fitted on codes keeps reading codes. Unnamed features reach the
+        members unnamed while preserving non-string DataFrame labels for
+        ``_paths._pooled``, as in ``LazyModel``.
 
         Args:
             X: The features as this ensemble read them, its columns in the
@@ -680,16 +685,25 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 that is not numeric or categorical.
         """
         named = "feature_names_in_" in vars(self)
-        raw = _labeled(X, named)
         if all(isinstance(m, pipeline.LazyPipeline) for m in members):
-            return [raw] * len(members)
-        numbers = _labeled(
-            _inputs.numeric_frame(X, named, self.categories_), named
-        )
+            return [X] * len(members)
+        numbers = _inputs.numeric_frame(X, named, self.categories_)
+        if not named:
+            numbers = numbers.set_axis(X.columns, axis=1)
         return [
-            raw if isinstance(m, pipeline.LazyPipeline) else numbers
+            X if isinstance(m, pipeline.LazyPipeline) else numbers
             for m in members
         ]
+
+
+def _check_unique_columns(X: pd.DataFrame) -> None:
+    """Refuses duplicate column labels before passing frames to members."""
+    if X.columns.has_duplicates:
+        dups = list(dict.fromkeys(X.columns[X.columns.duplicated()]))
+        raise ValueError(
+            f"X has duplicate column labels {dups}; give every column a"
+            " unique label before fitting"
+        )
 
 
 def _as_items(models: object) -> list[Any]:
@@ -697,11 +711,6 @@ def _as_items(models: object) -> list[Any]:
     if isinstance(models, list | tuple):
         return list(models)
     return []
-
-
-def _labeled(X: pd.DataFrame, named: bool) -> pd.DataFrame:
-    """A table as named, or with its columns labeled 0, 1, ..., as unnamed."""
-    return X if named else X.set_axis(range(X.shape[1]), axis=1)
 
 
 def _model(member: Any) -> Any:

@@ -747,13 +747,16 @@ def _index_explicit_mapping(
         try:
             loc = frame.columns.get_loc(col_name)
         except (KeyError, TypeError):
+            labels = list(frame.columns)
             if group is not None:
                 raise ValueError(
                     f"{source_name} group {group!r} names {col_name!r}, "
-                    "which is not a column of X"
+                    "which is not a column of X "
+                    f"(columns are {labels}; keys are column labels)"
                 ) from None
             raise ValueError(
-                f"{source_name} names {col_name!r}, which is not a column of X"
+                f"{source_name} names {col_name!r}, which is not a column of X "
+                f"(columns are {labels}; keys are column labels)"
             ) from None
         if not isinstance(loc, int):
             raise ValueError(f"X has several columns named {col_name!r}")
