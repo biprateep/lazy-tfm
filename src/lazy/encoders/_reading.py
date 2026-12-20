@@ -12,7 +12,7 @@ fitted Tabularizer. None of this is public API.
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Iterable, Mapping, Sequence
+from collections.abc import Container, Hashable, Iterable, Mapping, Sequence
 import itertools
 from typing import Any
 
@@ -87,6 +87,8 @@ class Reading(tabularizer.Tabularizer):
         )
         self.embedded = embedded
         self.groups = groups
+        self._orig_rest_names: tuple[Hashable, ...] | None = None
+        self._packed_labels: dict[Hashable, Hashable] = {}
 
     def _is_declared_group(self, frame: pd.DataFrame, column: Hashable) -> bool:
         """Whether ``column`` is a grouped multi-channel tuple key."""
@@ -94,12 +96,19 @@ class Reading(tabularizer.Tabularizer):
             return column in self.groups
         return _schema.is_column_group(frame, column)
 
+    def _rest_frame(self, frame: pd.DataFrame) -> pd.DataFrame:
+        """Restores original remainder labels for fitted sub-steps."""
+        rest = super()._rest_frame(frame)
+        if self._orig_rest_names is not None:
+            return rest.set_axis(self._orig_rest_names, axis=1)
+        return rest
+
     @property
     def _idle(self) -> bool:
         """Whether the fit had no column to read, and reads none."""
         return (
             not self.encoders_
-            and not getattr(self, "_table_positions", None)
+            and not self._table_positions
             and _drops(self.remainder_)
         )
 
@@ -149,6 +158,7 @@ class Reading(tabularizer.Tabularizer):
             )
             self._rest_columns = ()
             self._rest_names = []
+            self._table_positions = None
             table = frame.iloc[:, :0]
         else:
             table = super()._fit_table(X, y)
@@ -201,18 +211,18 @@ class Reading(tabularizer.Tabularizer):
         """Removes what a fit set, the generator of noise too."""
         super()._reset()
         self.__dict__.pop("_noise_rng", None)
-        self.__dict__.pop("_packed_labels", None)
+        self._orig_rest_names = None
+        self._packed_labels = {}
 
     def _column_positions(
         self, frame: pd.DataFrame, column: Hashable
     ) -> int | tuple[int | None, ...]:
         """Allows partially present grouped columns in removal coalitions."""
-        packed_labels = getattr(self, "_packed_labels", {})
-        if column in packed_labels and _has_single_column(
-            frame, packed_labels[column]
+        if column in self._packed_labels and _has_single_column(
+            frame, self._packed_labels[column]
         ):
             return tabularizer._position(  # noqa: SLF001 - shared lookup.
-                frame, packed_labels[column]
+                frame, self._packed_labels[column]
             )
         return tabularizer._positions_of(  # noqa: SLF001 - shared lookup.
             frame, column, allow_missing=True
@@ -279,7 +289,7 @@ class Reading(tabularizer.Tabularizer):
         return _packed(
             self.embedded,
             X,
-            known_labels=getattr(self, "_packed_labels", None),
+            known_labels=self._packed_labels,
         )[0]
 
     def _weights_of(
@@ -398,27 +408,123 @@ def _drops(remainder: Any) -> bool:
     return isinstance(remainder, str) and remainder == "drop"
 
 
-def _packed_label(column: Hashable, remaining: Sequence[Hashable]) -> Hashable:
-    """Column label for a packed embedding matching ``remaining`` types."""
-    if not isinstance(column, tuple):
-        return column
-    used = set(remaining)
-    if (remaining and all(type(name) is int for name in remaining)) or (
-        not remaining and all(type(member) is int for member in column)
-    ):
-        candidate = 0
-        while candidate in used:
-            candidate += 1
-        return candidate
-    if remaining and all(isinstance(name, tuple) for name in remaining):
-        return column
-    base = _schema.source_label(column, grouped=True)
+def _unique_name(base: str, used: Container[str]) -> str:
+    """Returns ``base`` or ``f'{base}_{k}'`` not present in ``used``."""
     name = base
     suffix = 0
     while name in used:
         suffix += 1
         name = f"{base}_{suffix}"
     return name
+
+
+def _alias_of(
+    aliases: Mapping[tuple[bool, Hashable], str], column: Hashable
+) -> Hashable:
+    """Looks up ``column`` in ``aliases`` using ``_schema.column_key``."""
+    return aliases.get(_schema.column_key(column), column)
+
+
+def _stage_aliases(
+    columns: Sequence[Hashable], reserved: Iterable[str]
+) -> dict[tuple[bool, Hashable], str]:
+    """Maps non-string column labels to unique string names for mixed stages."""
+    if all(isinstance(col, str) for col in columns):
+        return {}
+    used = set(reserved) | {col for col in columns if isinstance(col, str)}
+    aliases: dict[tuple[bool, Hashable], str] = {}
+    for col in columns:
+        key = _schema.column_key(col)
+        if isinstance(col, str) or key in aliases:
+            continue
+        name = _unique_name(str(col), used)
+        aliases[key] = name
+        used.add(name)
+    return aliases
+
+
+def _orig_columns(tab: tabularizer.Tabularizer) -> list[Hashable] | None:
+    """Original input column labels of ``tab``, or ``None`` if unfitted."""
+    if not hasattr(tab, "encoders_"):
+        return None
+    if hasattr(tab, "feature_names_in_"):
+        return list(tab.feature_names_in_)
+    # Legacy pickles saved before _input_dtypes was stored fall back below.
+    input_dtypes = getattr(tab, "_input_dtypes", None)
+    if input_dtypes is not None:
+        return [col for col, _ in input_dtypes]
+    if hasattr(tab, "n_features_in_"):
+        return list(range(tab.n_features_in_))
+    return None
+
+
+def _remaining_columns(
+    tab: tabularizer.Tabularizer,
+    embedded_cols: Iterable[Hashable],
+    *,
+    orig_cols: Sequence[Hashable] | None = None,
+) -> list[Hashable]:
+    """Input columns of ``tab`` not replaced by ``embedded_cols``."""
+    orig = _orig_columns(tab)
+    if orig is None:
+        orig = list(orig_cols) if orig_cols is not None else None
+    if orig is None:
+        return []
+    embedded_keys = {_schema.column_key(col) for col in embedded_cols}
+    if hasattr(tab, "encoders_") and hasattr(tab, "_positions"):
+        replaced: set[int] = set()
+        pos_by_key = {
+            _schema.column_key(col): pos
+            for col, pos in zip(tab.encoders_, tab._positions, strict=True)  # noqa: SLF001 - fitted positions.
+        }
+        for key in embedded_keys:
+            pos = pos_by_key.get(key)
+            if isinstance(pos, tuple):
+                replaced.update(p for p in pos if p is not None)
+            elif isinstance(pos, int):
+                replaced.add(pos)
+        return [col for idx, col in enumerate(orig) if idx not in replaced]
+    groups = getattr(tab, "_groups", {})
+    group_by_key = {_schema.column_key(col): g for col, g in groups.items()}
+    excluded_keys: set[tuple[bool, Hashable]] = set()
+    for key in embedded_keys:
+        if key in group_by_key:
+            excluded_keys.update(
+                _schema.column_key(member) for member in group_by_key[key]
+            )
+        else:
+            excluded_keys.add(key)
+    return [col for col in orig if _schema.column_key(col) not in excluded_keys]
+
+
+def _packed_label(
+    column: Hashable,
+    remaining: Sequence[Hashable],
+    *,
+    prefer_str: bool = False,
+) -> Hashable:
+    """Column label for a packed embedding matching ``remaining`` types."""
+    if isinstance(column, str):
+        return column
+    used_keys = {_schema.column_key(name) for name in remaining}
+    used_strs = {name for name in remaining if isinstance(name, str)}
+    if prefer_str:
+        return _unique_name(
+            _schema.source_label(column, grouped=isinstance(column, tuple)),
+            used_strs,
+        )
+    if not isinstance(column, tuple):
+        return column
+    if (remaining and all(type(name) is int for name in remaining)) or (
+        not remaining and all(type(member) is int for member in column)
+    ):
+        candidate = 0
+        while _schema.column_key(candidate) in used_keys:
+            candidate += 1
+        return candidate
+    if remaining and all(isinstance(name, tuple) for name in remaining):
+        return column
+    return _unique_name(_schema.source_label(column, grouped=True), used_strs)
 
 
 def _packed(
@@ -458,9 +564,15 @@ def _packed(
     ]
     if not present_keys:
         return frame, present, packed_labels
-    final_labels: list[Hashable] = [
-        col for col in frame.columns if col not in all_embedded
-    ] + [col for col in present_keys if not isinstance(col, tuple)]
+    remaining_cols = [col for col in frame.columns if col not in all_embedded]
+    prefer_str = any(isinstance(col, str) for col in remaining_cols) or any(
+        isinstance(col, str) for col in present_keys
+    )
+    final_labels: list[Hashable] = list(remaining_cols)
+    if not prefer_str:
+        final_labels.extend(
+            col for col in present_keys if not isinstance(col, tuple)
+        )
     for column, names in embedded.items():
         kept = tuple(name for name in names if name in frame.columns)
         if not kept:
@@ -473,8 +585,10 @@ def _packed(
         if known_labels and column in known_labels:
             col_label = known_labels[column]
         else:
-            col_label = _packed_label(column, final_labels)
-        if isinstance(column, tuple):
+            col_label = _packed_label(
+                column, final_labels, prefer_str=prefer_str
+            )
+        if prefer_str or isinstance(column, tuple):
             final_labels.append(col_label)
         packed_labels[column] = col_label
         frame.insert(
@@ -495,7 +609,11 @@ def _packed(
 
 
 def reading(
-    tab: tabularizer.Tabularizer, embedded: Mapping[Hashable, Sequence[str]]
+    tab: tabularizer.Tabularizer,
+    embedded: Mapping[Hashable, Sequence[str]],
+    *,
+    fitted: tabularizer.Tabularizer | None = None,
+    input_columns: Sequence[Hashable] | None = None,
 ) -> Reading:
     """An unfitted clone of a Tabularizer that reads the columns it is given.
 
@@ -503,23 +621,32 @@ def reading(
     :mod:`lazy.interp` refits on tables with some columns left out.
 
     Args:
-        tab: The Tabularizer.
+        tab: The Tabularizer to copy parameters from.
         embedded: Columns of items -> the columns of their embeddings,
             ``<column>__<name>``, in order; empty for none.
+        fitted: Optional fitted Tabularizer carrying resolved schema and
+            original column labels when ``tab`` itself is unfitted.
+        input_columns: Optional original input column labels when ``fitted``
+            was only partially fitted via :func:`fit_embed`.
 
     Returns:
         The clone, with ``tab``'s parameters, cloned, and ``embedded``.
     """
-    resolved = tab.__dict__.get("_resolved_columns")
+    schema_tab = (
+        tab
+        if tab.__dict__.get("_resolved_columns") is not None or fitted is None
+        else fitted
+    )
+    resolved = schema_tab.__dict__.get("_resolved_columns")
     params = sklearn_base.clone(tab).get_params(deep=False)
     if resolved is not None:
         carried = dict(resolved)
-        declared_roles = tab.__dict__.get("_declared_roles") or {}
-        if declared_roles and isinstance(tab.columns, Mapping):
-            for col, spec in tab.columns.items():
+        declared_roles = schema_tab.__dict__.get("_declared_roles") or {}
+        if declared_roles and isinstance(schema_tab.columns, Mapping):
+            for col, spec in schema_tab.columns.items():
                 if _schema.column_key(col) in declared_roles:
                     carried[col] = spec
-        inferred_cats = tab.__dict__.get("_inferred_categoricals") or {}
+        inferred_cats = schema_tab.__dict__.get("_inferred_categoricals") or {}
         for key, col in inferred_cats.items():
             if key not in declared_roles:
                 carried[col] = "categorical"
@@ -532,8 +659,54 @@ def reading(
     params["embedded"] = {
         column: tuple(names) for column, names in embedded.items()
     }
-    if hasattr(tab, "_groups"):
-        params["groups"] = tuple(tab._groups)  # noqa: SLF001 - fitted groups.
+    orig_cols = _orig_columns(schema_tab)
+    if orig_cols is None and input_columns is not None:
+        orig_cols = list(input_columns)
+    orig_keys = (
+        {_schema.column_key(c) for c in orig_cols}
+        if orig_cols is not None
+        else set()
+    )
+    aliases = (
+        _stage_aliases(
+            _remaining_columns(schema_tab, embedded, orig_cols=orig_cols),
+            itertools.chain.from_iterable(embedded.values()),
+        )
+        if embedded
+        else {}
+    )
+    tab_groups = getattr(schema_tab, "_groups", {})
+    # Pass None when tab_groups is empty so _is_declared_group infers tuple
+    # keys from the frame when schema_tab has not been fitted yet.
+    groups_out: tuple[tuple[Hashable, ...], ...] | None = (
+        tuple(tab_groups) if tab_groups else None
+    )
+    if aliases and isinstance(params.get("columns"), Mapping):
+        remapped_cols: dict[Hashable, Any] = {}
+        remapped_groups: list[tuple[Hashable, ...]] = []
+        for col, spec in params["columns"].items():
+            is_group = isinstance(col, tuple) and (
+                col in tab_groups
+                or (
+                    orig_cols is not None
+                    and _schema.column_key(col) not in orig_keys
+                )
+            )
+            if col in embedded:
+                remapped_cols[col] = spec
+                if is_group:
+                    remapped_groups.append(col)
+            elif is_group:
+                new_col = tuple(_alias_of(aliases, m) for m in col)
+                remapped_cols[new_col] = spec
+                remapped_groups.append(new_col)
+            else:
+                remapped_cols[_alias_of(aliases, col)] = spec
+        params["columns"] = remapped_cols
+        if remapped_groups:
+            groups_out = tuple(remapped_groups)
+    if groups_out is not None:
+        params["groups"] = groups_out
     return Reading(**params)
 
 
@@ -588,38 +761,74 @@ def fitted_reading(
         for column, encoder in tab.statistics_.items()
         if column not in embedded
     }
-    grouped = [column for column in columns if column in tab_groups]
-    if grouped:
-        has_names = hasattr(tab, "feature_names_in_")
+    has_grouped = any(column in tab_groups for column in columns)
+    orig_cols = _orig_columns(tab) or []
+    aliases = (
+        _stage_aliases(
+            _remaining_columns(tab, columns),
+            itertools.chain.from_iterable(embedded.values()),
+        )
+        if columns
+        else {}
+    )
+    has_names = hasattr(tab, "feature_names_in_")
+    if aliases and not has_names:
+        tab_table_positions = tab._table_positions  # noqa: SLF001 - fitted positions.
+        if tab_table_positions is not None:
+            orig_rest = [orig_cols[p] for p in tab_table_positions]
+        else:
+            item_pos = set(item_positions(tab))
+            orig_rest = [
+                col for idx, col in enumerate(orig_cols) if idx not in item_pos
+            ]
+        copied._orig_rest_names = tuple(orig_rest)  # noqa: SLF001 - fitted Reading attribute.
+    else:
+        copied._orig_rest_names = None  # noqa: SLF001 - fitted Reading attribute.
+    if has_grouped or aliases:
+        prefer_str = has_names or bool(aliases)
         slots: list[tuple[str, Any]] = [
             ("orig", idx) for idx in range(tab.n_features_in_)
         ]
-        labels: list[Hashable] = (
-            list(tab.feature_names_in_)
-            if has_names
-            else list(range(tab.n_features_in_))
-        )
+        labels: list[Hashable] = [_alias_of(aliases, col) for col in orig_cols]
         packed_labels: dict[Hashable, Hashable] = {}
-        for col in grouped:
-            members = pos_by_col[col]
-            if not isinstance(members, tuple):
-                continue
-            member_set = set(members)
-            idxs = [
-                idx
-                for idx, (kind, val) in enumerate(slots)
-                if kind == "orig" and val in member_set
-            ]
-            drop_set = set(idxs)
-            slots = [s for idx, s in enumerate(slots) if idx not in drop_set]
-            labels = [
-                lb for idx, lb in enumerate(labels) if idx not in drop_set
-            ]
-            packed_label = _packed_label(col, labels)
-            insert_at = min(*idxs, len(slots))
-            slots.insert(insert_at, ("group", col))
-            labels.insert(insert_at, packed_label)
-            packed_labels[col] = packed_label
+        for col in columns:
+            if col in tab_groups:
+                members = pos_by_col[col]
+                if not isinstance(members, tuple):
+                    continue
+                member_set = set(members)
+                idxs = [
+                    idx
+                    for idx, (kind, val) in enumerate(slots)
+                    if kind == "orig" and val in member_set
+                ]
+                drop_set = set(idxs)
+                slots = [
+                    s for idx, s in enumerate(slots) if idx not in drop_set
+                ]
+                labels = [
+                    lb for idx, lb in enumerate(labels) if idx not in drop_set
+                ]
+                packed_label = _packed_label(col, labels, prefer_str=prefer_str)
+                insert_at = min(*idxs, len(slots))
+                slots.insert(insert_at, ("group", col))
+                labels.insert(insert_at, packed_label)
+                packed_labels[col] = packed_label
+            elif prefer_str and not isinstance(col, str):
+                orig_idx = pos_by_col.get(col)
+                if not isinstance(orig_idx, int):
+                    continue
+                slot_idx = next(
+                    idx
+                    for idx, (kind, val) in enumerate(slots)
+                    if kind == "orig" and val == orig_idx
+                )
+                other_labels = [
+                    lb for idx, lb in enumerate(labels) if idx != slot_idx
+                ]
+                packed_label = _packed_label(col, other_labels, prefer_str=True)
+                labels[slot_idx] = packed_label
+                packed_labels[col] = packed_label
         orig_to_new = {
             val: idx for idx, (kind, val) in enumerate(slots) if kind == "orig"
         }
@@ -627,7 +836,7 @@ def fitted_reading(
             val: idx for idx, (kind, val) in enumerate(slots) if kind == "group"
         }
         copied.n_features_in_ = len(slots)
-        if has_names:
+        if has_names or all(isinstance(lb, str) for lb in labels):
             copied.feature_names_in_ = np.asarray(labels, dtype=object)
         copied._positions = [  # noqa: SLF001 - remapped for packed groups.
             group_to_new[col]
@@ -639,7 +848,7 @@ def fitted_reading(
             )
             for col, pos in zip(tab.encoders_, tab._positions, strict=True)  # noqa: SLF001 - fitted positions.
         ]
-        table_positions = getattr(tab, "_table_positions", None)
+        table_positions = tab._table_positions  # noqa: SLF001 - fitted positions.
         if table_positions is not None:
             copied._table_positions = [  # noqa: SLF001 - remapped positions.
                 orig_to_new[p] for p in table_positions
@@ -755,8 +964,8 @@ def fit_embed(
 
     Each item is encoded once. ``tab`` is then fitted for :func:`embed` of
     ``columns`` alone: it has ``encoders_``, ``augmentations_``,
-    ``statistics_`` and ``embedding_names_`` of those columns, and nothing
-    else.
+    ``statistics_``, ``embedding_names_``, ``n_features_in_``,
+    ``_input_dtypes`` and ``_positions`` for those columns.
 
     Args:
         tab: A Tabularizer, which is fitted in place.
@@ -791,6 +1000,11 @@ def fit_embed(
     ]
     fitted, blocks = tab._fit_items(frame, given, positions, y)  # noqa: SLF001 - as above.
     tab.__dict__.update(fitted)
+    tab._input_dtypes = tuple(  # noqa: SLF001 - fitted input layout.
+        zip(frame.columns, frame.dtypes, strict=True)
+    )
+    tab._positions = list(positions)  # noqa: SLF001 - fitted positions of embedded columns.
+    tab.n_features_in_ = frame.shape[1]
     return _spread(tab, frame, columns, blocks)
 
 
@@ -833,6 +1047,15 @@ def _spread(
                 tab.embedding_names_[column],
                 block,
             )
+    embedded_set: set[str] = set()
+    for column in columns:
+        embedded_set.update(tab.embedding_names_[column])
+    remaining_cols = [col for col in frame.columns if col not in embedded_set]
+    aliases = _stage_aliases(remaining_cols, embedded_set)
+    if aliases:
+        frame = frame.set_axis(
+            [_alias_of(aliases, col) for col in frame.columns], axis=1
+        )
     return frame
 
 

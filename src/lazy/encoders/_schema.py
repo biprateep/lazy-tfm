@@ -817,6 +817,8 @@ def _infer_with_kinds(
             f" transformer: {remainder=}"
         )
     frame = as_frame(X)
+    if isinstance(X, pd.DataFrame):
+        _inputs._all_strings(frame.columns)  # noqa: SLF001 - shared column-name validation.
     drops = isinstance(remainder, str) and remainder == "drop"
     if drops and columns is None:
         raise ValueError(

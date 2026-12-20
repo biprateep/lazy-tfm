@@ -1404,7 +1404,7 @@ class ContextExplanation:
             ValueError: If it has fewer rows than the context rows
                 explained need.
         """
-        context, _ = _frame(X_context)
+        context = _display_frame(X_context)
         if len(context) <= self.context_rows.max():
             raise ValueError(
                 f"X_context has {len(context)} rows, but context row"
@@ -1886,6 +1886,15 @@ def _prepare(
     _check_kept(model, at, expansions)
     exact = _check_exact(exact, method, model, at)
     described: list[_granularity.Described] = []
+    if (
+        method not in _GRADIENT_METHODS
+        and method != "permutation"
+        and at is not None
+        and X_context is not None
+        and isinstance(X, pd.DataFrame)
+        and isinstance(X_context, pd.DataFrame)
+    ):
+        _check_context_columns(X_context, X, ctx_is_df=True, x_is_df=True)
     if method not in _GRADIENT_METHODS:
         model, X, X_context, described, rows = _stages.cut(
             model,
@@ -2047,7 +2056,11 @@ def _checked_run(
             classes, ordered = _fitted_class_info(model)
         else:
             context = _context(
-                prepared.X_context, y_context, prepared.X, classifies=True
+                prepared.X_context,
+                y_context,
+                prepared.X,
+                classifies=True,
+                x_is_df=prepared.named,
             )
             cat = context[1]
             classes = np.asarray(cat.categories)
@@ -2063,7 +2076,12 @@ def _checked_run(
             context = None
             grid = _grid(y_grid, model)
         else:
-            context = _context(prepared.X_context, y_context, prepared.X)
+            context = _context(
+                prepared.X_context,
+                y_context,
+                prepared.X,
+                x_is_df=prepared.named,
+            )
             grid = _grid(y_grid, model, checked_y, context[1])
     return _Run(
         prepared,
@@ -2415,7 +2433,11 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     if X.empty:
         raise ValueError("X has no rows to explain")
     context, context_targets = _context(
-        X_context, y_context, X, classifies=classifies
+        X_context,
+        y_context,
+        X,
+        classifies=classifies,
+        x_is_df=named,
     )
     classes: npt.NDArray[Any] | None = None
     checked_y: Any
@@ -3299,7 +3321,7 @@ def _grouped(  # noqa: GS030 - scikit-learn's X.
     """
     groups: dict[str, list[str]] = {}
     raw, _ = _inputs.to_frame(X)
-    for column, name in zip(raw.columns, _frame(X)[0].columns, strict=True):
+    for column, name in zip(raw.columns, _paths._columns(X), strict=True):  # noqa: SLF001 - shared column naming.
         group = group_of.get(str(column), "tabular")
         groups.setdefault(group, []).append(name)
     return groups
@@ -3425,12 +3447,35 @@ def _warn_of_fits(
         )
 
 
+def _check_context_columns(
+    context: pd.DataFrame,
+    X: pd.DataFrame,  # noqa: GS030 - scikit-learn's X.
+    *,
+    ctx_is_df: bool,
+    x_is_df: bool,
+) -> pd.DataFrame:
+    """Checks ``X_context`` columns against ``X``, aligning unnamed pairs."""
+    if not (ctx_is_df and x_is_df) and not (
+        all(isinstance(col, str) for col in X.columns)
+        and all(isinstance(col, str) for col in context.columns)
+    ):
+        if context.shape[1] == X.shape[1]:
+            return context.set_axis(X.columns, axis=1)
+    elif context.columns.equals(X.columns):
+        return context
+    raise ValueError(
+        "X_context must have the columns of X:"
+        f" {list(context.columns)} != {list(X.columns)}"
+    )
+
+
 def _context(  # noqa: GS030 - scikit-learn's X, y.
     X_context: Any,
     y_context: Any,
     X: pd.DataFrame,
     *,
     classifies: bool = False,
+    x_is_df: bool = False,
 ) -> tuple[pd.DataFrame, Any]:
     """The context, checked against the rows.
 
@@ -3439,6 +3484,7 @@ def _context(  # noqa: GS030 - scikit-learn's X, y.
         y_context: Their targets, as given.
         X: The rows to explain, shape (n, n_columns).
         classifies: Whether to encode ``y_context`` as classes.
+        x_is_df: Whether ``X`` originated from a pandas DataFrame.
 
     Returns:
         A tuple (X_context, y_context): the context as a frame, shape
@@ -3448,6 +3494,7 @@ def _context(  # noqa: GS030 - scikit-learn's X, y.
         ValueError: If the targets are invalid, their number is not the
             context's, or the context has other columns than ``X``.
     """
+    ctx_is_df = isinstance(X_context, pd.DataFrame)
     context, _ = _frame(X_context)
     targets: Any
     if classifies:
@@ -3466,11 +3513,9 @@ def _context(  # noqa: GS030 - scikit-learn's X, y.
         targets = _inputs.check_target(
             y_context, len(context), names=("X_context", "y_context")
         )
-    if not context.columns.equals(X.columns):
-        raise ValueError(
-            "X_context must have the columns of X:"
-            f" {list(context.columns)} != {list(X.columns)}"
-        )
+    context = _check_context_columns(
+        context, X, ctx_is_df=ctx_is_df, x_is_df=x_is_df
+    )
     return context, targets
 
 
@@ -3736,19 +3781,26 @@ def _count(
 
 
 def _frame(features: Any) -> tuple[pd.DataFrame, bool]:
-    """Features as a DataFrame of their own types, named ``x0, ...`` if not.
+    """Features as a DataFrame; arrays get placeholder names ``x0, ...``.
 
     Args:
         features: Features, shape (n, p), in any form a model accepts.
 
     Returns:
-        A tuple (frame, named), as :func:`lazy._inputs.to_frame` returns it,
-        with placeholder names for a table without names.
+        A tuple (frame, named): DataFrames keep their own labels with
+        ``named=True``; unnamed arrays get ``x0, ...`` with ``named=False``.
     """
+    as_frame = isinstance(features, pd.DataFrame)
     frame, named = _inputs.to_frame(features)
-    if not named:
+    if not named and not as_frame:
         frame.columns = _inputs._default_names(frame.shape[1])  # noqa: SLF001 - the shared placeholder names.
-    return frame, named
+    return frame, named or as_frame
+
+
+def _display_frame(features: Any) -> pd.DataFrame:
+    """Features as a DataFrame whose columns match ``explain`` names."""
+    frame, _ = _frame(features)
+    return frame.set_axis(_paths._columns(features), axis=1)  # noqa: SLF001 - shared column naming.
 
 
 def _index(features: Any) -> pd.Index | None:
@@ -4221,7 +4273,9 @@ def _categorical_mask(
     if "categorical_features" not in params:
         return None
     return _inputs.categorical_mask(
-        params["categorical_features"], table, named
+        params["categorical_features"],
+        table,
+        named and all(isinstance(col, str) for col in table.columns),
     )
 
 

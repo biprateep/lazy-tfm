@@ -1057,7 +1057,7 @@ def plot_neighbors(  # noqa: GS030 - scikit-learn's X.
     _figures.check_most("max_neighbors", max_neighbors)
     if X is None:
         raise ValueError("X must hold the explained rows: None")
-    X, _ = interp._frame(X)  # noqa: SLF001 - the names explain_context gives.
+    X = interp._display_frame(X)  # noqa: SLF001 - the names explain_context gives.
     if len(X) != n_rows:
         raise ValueError(
             f"X must hold the {n_rows} explained rows, in order: {len(X)}"

@@ -17,6 +17,7 @@ import standins
 import lazy
 from lazy import _steps
 from lazy import interp
+from lazy import plotting
 
 torch = pytest.importorskip("torch")
 
@@ -2179,10 +2180,16 @@ def test_literal_multiindex_tuple_column_in_groups_by_and_gradient(backend):
         backend(),
     )
     unfitted_groups = interp.groups_by(pipe, data[2])
-    assert unfitted_groups == {"time": ["x0"], "tabular": ["x1"]}
+    assert unfitted_groups == {
+        "time": ["('obs', 'g')"],
+        "tabular": ["('meta', 'mag')"],
+    }
     pipe.fit(*data[:2])
     fitted_groups = interp.groups_by(pipe, data[2])
-    assert fitted_groups == {"time": ["x0"], "tabular": ["x1"]}
+    assert fitted_groups == {
+        "time": ["('obs', 'g')"],
+        "tabular": ["('meta', 'mag')"],
+    }
     grad = _explain(pipe, data, method="gradient")
     assert "('obs', 'g')" in grad.item_values
     assert np.isfinite(grad.values).all()
@@ -2218,3 +2225,987 @@ def test_permutation_shuffles_grouped_light_curve_members_together(backend):
     assert perm.sources == ("g+r+i", "mag", "noise")
     assert perm.columns is None
     assert np.isfinite(perm.values).all()
+
+
+def _integer_time_data(seed, cols, *, layout="single", explicit_index=False):
+    rng = np.random.default_rng(seed)
+    n = N_CONTEXT + N_ROWS
+    series = [rng.normal(size=(16, 2)) for _ in range(n)]
+    x1 = rng.normal(size=n)
+    x2 = rng.normal(size=n)
+    y = x1 + 0.1 * rng.normal(size=n)
+    if layout == "grouped":
+        df = pd.DataFrame(
+            {
+                cols[0]: [s[:, 0] for s in series],
+                cols[1]: [s[:, 1] for s in series],
+                cols[2]: x2,
+            }
+        )
+    elif layout == "two_items":
+        df = pd.DataFrame(
+            {
+                cols[0]: [s[:, 0] for s in series],
+                cols[1]: series,
+                cols[2]: x2,
+            }
+        )
+    else:
+        df = pd.DataFrame({cols[0]: series, cols[1]: x1, cols[2]: x2})
+    if explicit_index:
+        df.columns = pd.Index(cols)
+    return df[:N_CONTEXT], y[:N_CONTEXT], df[N_CONTEXT:], y[N_CONTEXT:]
+
+
+def _as_string_data(data):
+    x_ctx, y_ctx, x_q, y_q = data
+    return (
+        x_ctx.rename(columns=str),
+        y_ctx,
+        x_q.rename(columns=str),
+        y_q,
+    )
+
+
+def _feature_name_warnings(caught):
+    return [
+        str(w.message)
+        for w in caught
+        if "fitted without feature names" in str(w.message)
+        or "has feature names" in str(w.message)
+    ]
+
+
+def _assert_matches_string_explanation(int_exp, str_exp):
+    assert int_exp.feature_names == str_exp.feature_names
+    assert int_exp.sources == str_exp.sources
+    np.testing.assert_allclose(
+        int_exp.values, str_exp.values, atol=1e-12, rtol=1e-12
+    )
+
+
+def test_explain_matches_string_columns_on_integer_labeled_dataframes(backend):
+    data = _integer_time_data(41, [10, 20, 30], explicit_index=True)
+    str_data = _as_string_data(data)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model = lazy.make_pipeline(
+            lazy.Tabularizer({10: "time_cross_channel"}, n_columns=4),
+            backend(),
+        ).fit(*data[:2])
+        str_model = lazy.make_pipeline(
+            lazy.Tabularizer({"10": "time_cross_channel"}, n_columns=4),
+            backend(),
+        ).fit(*str_data[:2])
+        cases = (
+            {"method": "loco", "exact": False},
+            {"method": "loco", "exact": True},
+            {"method": "shapley", "exact": False, "n_permutations": 4},
+            {"method": "permutation", "n_repeats": 2},
+            {"method": "gradient"},
+            {"method": "loco", "exact": True, "at": "tabularizer"},
+            {"method": "loco", "exact": True, "at": "tabularizer[*]"},
+            {"method": "permutation", "n_repeats": 2, "at": "tabularizer[*]"},
+            {"method": "gradient", "at": "tabularizer[*]"},
+            {"method": "loco", "exact": True, "at": "tabularizer[10]"},
+            {"method": "permutation", "n_repeats": 2, "at": "tabularizer[10]"},
+            {"method": "gradient", "at": "tabularizer[10]"},
+            {
+                "method": "loco",
+                "exact": True,
+                "at": "tabularizer[*]",
+                "expand": {"10": "embedding"},
+            },
+        )
+        for kw in cases:
+            str_kw = (
+                {**kw, "at": kw["at"].replace("[10]", "['10']")}
+                if "at" in kw
+                else kw
+            )
+            _assert_matches_string_explanation(
+                _explain(model, data, **kw),
+                _explain(str_model, str_data, **str_kw),
+            )
+    assert not _feature_name_warnings(caught)
+
+
+def test_explain_preserves_noncontiguous_and_reordered_integer_column_labels(
+    backend,
+):
+    for cols in ([10, 20, 30], [1, 0, 2]):
+        data = _integer_time_data(42 + cols[0], cols)
+        str_data = _as_string_data(data)
+        item_col = cols[0]
+        expected_names = tuple(str(c) for c in cols)
+        model = lazy.make_pipeline(
+            lazy.Tabularizer({item_col: "time_cross_channel"}, n_columns=4),
+            backend(),
+        ).fit(*data[:2])
+        str_model = lazy.make_pipeline(
+            lazy.Tabularizer(
+                {str(item_col): "time_cross_channel"}, n_columns=4
+            ),
+            backend(),
+        ).fit(*str_data[:2])
+        for kw in (
+            {"method": "loco", "exact": False},
+            {"method": "loco", "exact": True},
+            {"method": "permutation", "n_repeats": 2},
+            {"method": "gradient"},
+            {"method": "loco", "exact": True, "at": "tabularizer[*]"},
+            {"method": "permutation", "n_repeats": 2, "at": "tabularizer[*]"},
+            {"method": "gradient", "at": "tabularizer[*]"},
+        ):
+            int_exp = _explain(model, data, **kw)
+            str_exp = _explain(str_model, str_data, **kw)
+            assert int_exp.feature_names == expected_names
+            _assert_matches_string_explanation(int_exp, str_exp)
+
+
+def test_unfitted_pipelines_and_partial_stages_match_string_labels(backend):
+    data = _integer_time_data(43, [10, 20, 30], explicit_index=True)
+    str_data = _as_string_data(data)
+    unfitted_int = lazy.make_pipeline(
+        lazy.Tabularizer({10: "time_cross_channel"}, n_columns=4),
+        backend(),
+    )
+    unfitted_str = lazy.make_pipeline(
+        lazy.Tabularizer({"10": "time_cross_channel"}, n_columns=4),
+        backend(),
+    )
+    _assert_matches_string_explanation(
+        _explain(
+            unfitted_int, data, method="loco", exact=True, at="tabularizer[*]"
+        ),
+        _explain(
+            unfitted_str,
+            str_data,
+            method="loco",
+            exact=True,
+            at="tabularizer[*]",
+        ),
+    )
+
+    two_data = _integer_time_data(
+        44, [10, 20, 30], layout="two_items", explicit_index=True
+    )
+    two_str = _as_string_data(two_data)
+    two_model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {10: "time_statistics", 20: "time_cross_channel"}, n_columns=4
+        ),
+        backend(),
+    ).fit(*two_data[:2])
+    two_str_model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"10": "time_statistics", "20": "time_cross_channel"}, n_columns=4
+        ),
+        backend(),
+    ).fit(*two_str[:2])
+    for kw in (
+        {"method": "loco", "exact": True, "at": "tabularizer[10]"},
+        {"method": "permutation", "n_repeats": 2, "at": "tabularizer[10]"},
+        {"method": "gradient", "at": "tabularizer[10]"},
+    ):
+        int_exp = _explain(two_model, two_data, **kw)
+        assert int_exp.feature_names == ("10", "20", "30")
+        str_kw = {**kw, "at": kw["at"].replace("[10]", "['10']")}
+        _assert_matches_string_explanation(
+            int_exp, _explain(two_str_model, two_str, **str_kw)
+        )
+
+    grp_data = _integer_time_data(
+        45, [10, 20, 30], layout="grouped", explicit_index=True
+    )
+    grp_ctx_two = grp_data[0].copy()
+    grp_ctx_two[30] = grp_data[0][10]
+    grp_q_two = grp_data[2].copy()
+    grp_q_two[30] = grp_data[2][10]
+    grp_data_two = (grp_ctx_two, grp_data[1], grp_q_two, grp_data[3])
+    grp_str_two = _as_string_data(grp_data_two)
+    grp_unfitted = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {(10, 20): "time_cross_channel", 30: "time_statistics"}
+        ),
+        backend(),
+    )
+    grp_str_unfitted = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {("10", "20"): "time_cross_channel", "30": "time_statistics"}
+        ),
+        backend(),
+    )
+    _assert_matches_string_explanation(
+        _explain(
+            grp_unfitted,
+            grp_data_two,
+            method="loco",
+            exact=True,
+            at="tabularizer[30]",
+        ),
+        _explain(
+            grp_str_unfitted,
+            grp_str_two,
+            method="loco",
+            exact=True,
+            at="tabularizer['30']",
+        ),
+    )
+
+
+def test_grouped_integer_keys_and_elements_expansion_match_string_labels(
+    backend,
+):
+    grp_data = _integer_time_data(
+        46, [10, 20, 30], layout="grouped", explicit_index=True
+    )
+    grp_str = _as_string_data(grp_data)
+    grp_model = lazy.make_pipeline(
+        lazy.Tabularizer({(10, 20): "time_cross_channel"}, n_columns=4),
+        backend(),
+    ).fit(*grp_data[:2])
+    grp_str_model = lazy.make_pipeline(
+        lazy.Tabularizer({("10", "20"): "time_cross_channel"}, n_columns=4),
+        backend(),
+    ).fit(*grp_str[:2])
+    grp_frozen = _explain(grp_model, grp_data, method="loco", exact=False)
+    assert grp_frozen.feature_names == ("10+20", "30")
+    _assert_matches_string_explanation(
+        grp_frozen, _explain(grp_str_model, grp_str, method="loco", exact=False)
+    )
+    for kw in (
+        {"method": "loco", "exact": True},
+        {"method": "permutation", "n_repeats": 2},
+        {"method": "gradient"},
+        {"method": "loco", "exact": True, "at": "tabularizer[*]"},
+        {"method": "permutation", "n_repeats": 2, "at": "tabularizer[*]"},
+        {"method": "gradient", "at": "tabularizer[*]"},
+    ):
+        _assert_matches_string_explanation(
+            _explain(grp_model, grp_data, **kw),
+            _explain(grp_str_model, grp_str, **kw),
+        )
+
+    elem_data = _integer_time_data(47, [10, 20, 30], explicit_index=True)
+    elem_str = _as_string_data(elem_data)
+    elem_model = lazy.make_pipeline(
+        lazy.Tabularizer({10: "time_cross_channel"}, n_columns=4),
+        backend(),
+    ).fit(*elem_data[:2])
+    elem_str_model = lazy.make_pipeline(
+        lazy.Tabularizer({"10": "time_cross_channel"}, n_columns=4),
+        backend(),
+    ).fit(*elem_str[:2])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for kw in (
+            {"method": "loco", "exact": False, "expand": {"10": "elements"}},
+            {"method": "loco", "exact": True, "expand": {"10": "elements"}},
+            {
+                "method": "shapley",
+                "exact": True,
+                "n_permutations": 2,
+                "expand": {"10": "elements"},
+            },
+            {
+                "method": "permutation",
+                "n_repeats": 2,
+                "expand": {"10": "elements"},
+            },
+        ):
+            _assert_matches_string_explanation(
+                _explain(elem_model, elem_data, **kw),
+                _explain(elem_str_model, elem_str, **kw),
+            )
+    assert not _feature_name_warnings(caught)
+
+
+def test_remainder_drop_scaler_and_categorical_integers_match_string_labels(
+    backend,
+):
+    data = _integer_time_data(48, [10, 20, 30], explicit_index=True)
+    str_data = _as_string_data(data)
+    drop_model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {10: "time_cross_channel", 20: "numeric"},
+            remainder="drop",
+            n_columns=4,
+        ),
+        backend(),
+    ).fit(*data[:2])
+    drop_str = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"10": "time_cross_channel", "20": "numeric"},
+            remainder="drop",
+            n_columns=4,
+        ),
+        backend(),
+    ).fit(*str_data[:2])
+    _assert_matches_string_explanation(
+        _explain(drop_model, data, method="loco", exact=False),
+        _explain(drop_str, str_data, method="loco", exact=False),
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        scaled_model = lazy.make_pipeline(
+            lazy.Tabularizer(
+                {10: "time_statistics"},
+                remainder=preprocessing.StandardScaler(),
+                n_columns=4,
+            ),
+            backend(),
+        ).fit(*data[:2])
+        scaled_str = lazy.make_pipeline(
+            lazy.Tabularizer(
+                {"10": "time_statistics"},
+                remainder=preprocessing.StandardScaler(),
+                n_columns=4,
+            ),
+            backend(),
+        ).fit(*str_data[:2])
+        with pytest.raises(ValueError, match="not known to keep each column"):
+            _explain(scaled_model, data, method="loco", exact=False)
+        for kw in (
+            {"method": "loco", "exact": True},
+            {"method": "permutation", "n_repeats": 2, "at": "tabularizer[*]"},
+            {"method": "gradient", "at": "tabularizer[*]"},
+        ):
+            _assert_matches_string_explanation(
+                _explain(scaled_model, data, **kw),
+                _explain(scaled_str, str_data, **kw),
+            )
+    assert not _feature_name_warnings(caught)
+    scaled_tab = scaled_model.named_steps["tabularizer"]
+    scaled_desc = lazy._granularity.describe([scaled_tab], ["10", "20", "30"])
+    rem_sources = [
+        one.source for one in scaled_desc if one.name.startswith("remainder__")
+    ]
+    assert rem_sources == ["20", "30"]
+
+    cat_ctx = data[0].copy()
+    cat_ctx[20] = pd.Categorical([("a", "b")[i % 2] for i in range(N_CONTEXT)])
+    cat_q = data[2].copy()
+    cat_q[20] = pd.Categorical([("a", "b")[i % 2] for i in range(N_ROWS)])
+    cat_data = (cat_ctx, data[1], cat_q, data[3])
+    with warnings.catch_warnings(record=True) as cat_caught:
+        warnings.simplefilter("always")
+        cat_model = lazy.make_pipeline(
+            lazy.Tabularizer({10: "time_statistics"}, n_columns=4),
+            backend(),
+        ).fit(*cat_data[:2])
+        exp_cat = _explain(
+            cat_model,
+            cat_data,
+            method="permutation",
+            n_repeats=2,
+            at="tabularizer[*]",
+        )
+    assert exp_cat.feature_names == ("10", "20", "30")
+    assert np.isfinite(exp_cat.values).all()
+    assert not _feature_name_warnings(cat_caught)
+
+
+def test_stage_refit_keeps_declared_scalar_under_remainder_drop(backend):
+    rng = np.random.default_rng(52)
+    n = N_CONTEXT + N_ROWS
+    series = [rng.normal(size=(16, 2)) for _ in range(n)]
+    number = np.linspace(-2.0, 2.0, n)
+    noise = rng.normal(size=n)
+    y = 3.0 * number + 0.05 * rng.normal(size=n)
+    str_df = pd.DataFrame({"lc": series, "number": number, "x2": noise})
+    int_df = pd.DataFrame({10: series, 20: number, 30: noise})
+    int_df.columns = pd.Index([10, 20, 30])
+
+    for df, item_col, num_col, stages in (
+        (
+            str_df,
+            "lc",
+            "number",
+            ("tabularizer[*]", "tabularizer['lc']"),
+        ),
+        (int_df, 10, 20, ("tabularizer[*]", "tabularizer[10]")),
+    ):
+        x_ctx, y_ctx = df[:N_CONTEXT], y[:N_CONTEXT]
+        x_q, y_q = df[N_CONTEXT:], y[N_CONTEXT:]
+        model = lazy.make_pipeline(
+            lazy.Tabularizer(
+                {item_col: "time_cross_channel", num_col: "numeric"},
+                remainder="drop",
+                n_columns=4,
+            ),
+            backend(),
+        ).fit(x_ctx, y_ctx)
+        # Direct oracle: without the declared numeric column, the pipeline
+        # keeps only the time embedding.
+        without_num = lazy.make_pipeline(
+            lazy.Tabularizer({item_col: "time_cross_channel"}, n_columns=4),
+            backend(),
+        ).fit(x_ctx[[item_col]], y_ctx)
+        full_pred = model.predict_distribution(x_q)
+        drop_pred = without_num.predict_distribution(x_q[[item_col]])
+        grid = lazy.grid.Grid.linear(-8.0, 8.0, 200)
+        expected_num = (
+            lazy.metrics._row_terms(
+                y_q, grid, drop_pred.on_grid(grid), ("crps",)
+            )[1]["crps"]
+            - lazy.metrics._row_terms(
+                y_q, grid, full_pred.on_grid(grid), ("crps",)
+            )[1]["crps"]
+        )
+        for stage in stages:
+            exp = interp.explain(
+                model,
+                x_q,
+                y_q,
+                x_ctx,
+                y_ctx,
+                method="loco",
+                exact=True,
+                at=stage,
+                metric="crps",
+                y_grid=grid,
+            )
+            idx = exp.feature_names.index(str(num_col))
+            num_attr = exp.values[0, :, idx]
+            assert np.abs(num_attr).mean() > 0.05
+            np.testing.assert_allclose(
+                num_attr, expected_num, atol=1e-12, rtol=1e-12
+            )
+
+
+def test_explain_rejects_mismatched_or_reordered_integer_context_columns(
+    backend,
+):
+    data = _integer_time_data(49, [10, 20, 30])
+    x_ctx, y_ctx, x_q, y_q = data
+    model = lazy.make_pipeline(
+        lazy.Tabularizer({10: "time_cross_channel"}, n_columns=4),
+        backend(),
+    ).fit(x_ctx, y_ctx)
+    for bad_q in (x_q[[20, 10, 30]], x_q.set_axis([0, 1, 2], axis=1)):
+        with pytest.raises(ValueError, match="X_context must have the columns"):
+            interp.explain(model, bad_q, y_q, x_ctx, y_ctx, method="loco")
+        for stage in ("tabularizer[*]", "tabularizer"):
+            with pytest.raises(
+                ValueError, match="X_context must have the columns"
+            ):
+                interp.explain(
+                    model,
+                    bad_q,
+                    y_q,
+                    x_ctx,
+                    y_ctx,
+                    method="loco",
+                    at=stage,
+                )
+        with pytest.raises(ValueError, match="X_context must have the columns"):
+            interp.explain_context(
+                model, bad_q, y_q, x_ctx, y_ctx, method="loo"
+            )
+
+    rng = np.random.default_rng(57)
+    arr = rng.normal(size=(N_CONTEXT + N_ROWS, 2))
+    y_plain = arr[:, 0] + 0.1 * rng.normal(size=len(arr))
+    plain_ctx = pd.DataFrame(arr[:N_CONTEXT], columns=[5, 7])
+    plain_q = pd.DataFrame(arr[N_CONTEXT:], columns=[7, 5])
+    plain_model = backend().fit(plain_ctx, y_plain[:N_CONTEXT])
+    with pytest.raises(ValueError, match="X_context must have the columns"):
+        interp.explain(
+            plain_model,
+            plain_q,
+            y_plain[N_CONTEXT:],
+            plain_ctx,
+            y_plain[:N_CONTEXT],
+            method="loco",
+        )
+    with pytest.raises(ValueError, match="X_context must have the columns"):
+        interp.explain_context(
+            plain_model,
+            plain_q,
+            y_plain[N_CONTEXT:],
+            plain_ctx,
+            y_plain[:N_CONTEXT],
+            method="loo",
+        )
+
+
+def test_explain_context_matches_string_columns_on_integer_labeled_dataframes(
+    backend,
+):
+    data = _integer_time_data(50, [10, 20, 30])
+    str_data = _as_string_data(data)
+    model = lazy.make_pipeline(
+        lazy.Tabularizer({10: "time_cross_channel"}, n_columns=4),
+        backend(),
+    ).fit(*data[:2])
+    str_model = lazy.make_pipeline(
+        lazy.Tabularizer({"10": "time_cross_channel"}, n_columns=4),
+        backend(),
+    ).fit(*str_data[:2])
+    for kw in (
+        {"method": "loo", "exact": False, "rows": 2},
+        {"method": "loo", "exact": True, "rows": 2},
+        {"method": "gradient"},
+    ):
+        int_exp = interp.explain_context(
+            model, data[2], data[3], data[0], data[1], **kw
+        )
+        str_exp = interp.explain_context(
+            str_model, str_data[2], str_data[3], str_data[0], str_data[1], **kw
+        )
+        np.testing.assert_allclose(
+            int_exp.values, str_exp.values, atol=1e-12, rtol=1e-12
+        )
+
+
+def test_unnamed_array_and_dataframe_pairs_succeed_without_tabularizer(
+    backend,
+):
+    rng = np.random.default_rng(53)
+    n = N_CONTEXT + N_ROWS
+    arr = rng.normal(size=(n, 3))
+    y = 2.0 * arr[:, 1] + 0.1 * rng.normal(size=n)
+    x_ctx, y_ctx = arr[:N_CONTEXT], y[:N_CONTEXT]
+    x_q, y_q = arr[N_CONTEXT:], y[N_CONTEXT:]
+    model = backend().fit(x_ctx, y_ctx)
+    baseline = interp.explain(model, x_q, y_q, x_ctx, y_ctx, method="loco")
+    baseline_ctx = interp.explain_context(
+        model, x_q, y_q, x_ctx, y_ctx, method="loo", rows=2
+    )
+    pairs = (
+        (pd.DataFrame(x_q), x_ctx),
+        (x_q, pd.DataFrame(x_ctx, columns=[10, 20, 30])),
+        (pd.DataFrame(x_q, columns=[10, 20, 30]), x_ctx),
+    )
+    for q_pair, ctx_pair in pairs:
+        exp = interp.explain(model, q_pair, y_q, ctx_pair, y_ctx, method="loco")
+        np.testing.assert_allclose(
+            exp.values, baseline.values, atol=1e-12, rtol=1e-12
+        )
+        ctx_exp = interp.explain_context(
+            model, q_pair, y_q, ctx_pair, y_ctx, method="loo", rows=2
+        )
+        np.testing.assert_allclose(
+            ctx_exp.values, baseline_ctx.values, atol=1e-12, rtol=1e-12
+        )
+
+
+def test_unnamed_object_arrays_refuse_exact_refit_and_keep_x_names(backend):
+    rng = np.random.default_rng(51)
+    n = N_CONTEXT + N_ROWS
+    s0 = [rng.normal(size=16) for _ in range(n)]
+    x0 = rng.normal(size=n)
+    x2 = rng.normal(size=n)
+    y = 2.0 * x0 + 0.1 * rng.normal(size=n)
+    arr = np.empty((n, 3), dtype=object)
+    for i in range(n):
+        arr[i, 0] = x0[i]
+        arr[i, 1] = s0[i]
+        arr[i, 2] = x2[i]
+    df_str = pd.DataFrame({"x0": x0, "x1": s0, "x2": x2})
+    arr_data = (arr[:N_CONTEXT], y[:N_CONTEXT], arr[N_CONTEXT:], y[N_CONTEXT:])
+    str_data = (
+        df_str[:N_CONTEXT],
+        y[:N_CONTEXT],
+        df_str[N_CONTEXT:],
+        y[N_CONTEXT:],
+    )
+    arr_model = lazy.make_pipeline(
+        lazy.Tabularizer({1: "time_statistics"}, n_columns=4),
+        backend(),
+    ).fit(*arr_data[:2])
+    str_model = lazy.make_pipeline(
+        lazy.Tabularizer({"x1": "time_statistics"}, n_columns=4),
+        backend(),
+    ).fit(*str_data[:2])
+    with pytest.raises(ValueError, match="DataFrame"):
+        _explain(arr_model, arr_data, method="loco", exact=True)
+    for kw in (
+        {"method": "loco", "exact": False},
+        {"method": "permutation", "n_repeats": 2},
+        {"method": "gradient"},
+        {"method": "loco", "exact": True, "at": "tabularizer[*]"},
+        {"method": "permutation", "n_repeats": 2, "at": "tabularizer[*]"},
+        {"method": "gradient", "at": "tabularizer[*]"},
+    ):
+        arr_exp = _explain(arr_model, arr_data, **kw)
+        str_exp = _explain(str_model, str_data, **kw)
+        expected = (
+            ("x1", "x0", "x2")
+            if kw["method"] == "gradient"
+            else ("x0", "x1", "x2")
+        )
+        assert arr_exp.feature_names == expected
+        assert arr_exp.sources == expected
+        assert arr_exp.feature_names == str_exp.feature_names
+        np.testing.assert_allclose(
+            arr_exp.values, str_exp.values, atol=1e-12, rtol=1e-12
+        )
+
+
+def test_stage_aliases_disambiguate_bool_and_int_labels_from_reserved_names():
+    aliases = lazy.encoders._reading._stage_aliases(
+        [False, 0, True, 1, "0"], reserved=["1"]
+    )
+    assert aliases[(True, False)] == "False"
+    assert aliases[(False, 0)] == "0_1"
+    assert aliases[(True, True)] == "True"
+    assert aliases[(False, 1)] == "1_1"
+
+
+def test_mixed_string_and_integer_columns_raise_type_error():
+    frame = pd.DataFrame({"lc": [np.ones(4), np.ones(4)], 1: [1.0, 2.0]})
+    with pytest.raises(TypeError, match="Feature names must all be strings"):
+        lazy.infer_schema(frame, columns={"lc": "time_statistics"})
+    with pytest.raises(TypeError, match="Feature names must all be strings"):
+        lazy.Tabularizer({"lc": "time_statistics"}).fit(frame)
+
+
+def test_default_range_index_keeps_x_names_while_non_default_labels_use_str(
+    backend,
+):
+    rng = np.random.default_rng(54)
+    n = N_CONTEXT + N_ROWS
+    arr = rng.normal(size=(n, 3))
+    y = 2.0 * arr[:, 1] + 0.1 * rng.normal(size=n)
+
+    # Default RangeIndex on a plain backend keeps x0, x1, x2 everywhere.
+    plain_df = pd.DataFrame(arr)
+    plain_model = backend().fit(plain_df[:N_CONTEXT], y[:N_CONTEXT])
+    for kw in ({"method": "loco"}, {"method": "gradient"}):
+        exp = _explain(
+            plain_model,
+            (
+                plain_df[:N_CONTEXT],
+                y[:N_CONTEXT],
+                plain_df[N_CONTEXT:],
+                y[N_CONTEXT:],
+            ),
+            **kw,
+        )
+        assert exp.feature_names == ("x0", "x1", "x2")
+    ctx_exp = interp.explain_context(
+        plain_model,
+        plain_df[N_CONTEXT:],
+        y[N_CONTEXT:],
+        plain_df[:N_CONTEXT],
+        y[:N_CONTEXT],
+        method="loo",
+        rows=2,
+    )
+    drawn = plotting.plot_neighbors(
+        ctx_exp, 0, X=plain_df[N_CONTEXT:], X_context=plain_df[:N_CONTEXT]
+    )
+    assert list(drawn.table.columns[-3:]) == ["x0", "x1", "x2"]
+
+    # Default RangeIndex with a Tabularizer keeps x0, x1, x2 and matches its
+    # string twin.
+    range_data = _integer_time_data(55, [0, 1, 2], explicit_index=False)
+    x_str = (
+        range_data[0].set_axis(["x0", "x1", "x2"], axis=1),
+        range_data[1],
+        range_data[2].set_axis(["x0", "x1", "x2"], axis=1),
+        range_data[3],
+    )
+    range_model = lazy.make_pipeline(
+        lazy.Tabularizer({0: "time_cross_channel"}, n_columns=4), backend()
+    ).fit(*range_data[:2])
+    str_model = lazy.make_pipeline(
+        lazy.Tabularizer({"x0": "time_cross_channel"}, n_columns=4), backend()
+    ).fit(*x_str[:2])
+    assert interp.groups_by(range_model, range_data[2]) == {
+        "time": ["x0"],
+        "tabular": ["x1", "x2"],
+    }
+    for kw in (
+        {"method": "loco", "exact": False},
+        {"method": "loco", "exact": True},
+        {"method": "permutation", "n_repeats": 2},
+        {"method": "gradient"},
+        {"method": "loco", "exact": True, "at": "tabularizer"},
+        {"method": "loco", "exact": True, "at": "tabularizer[*]"},
+        {"method": "loco", "exact": False, "expand": {"x0": "elements"}},
+    ):
+        r_exp = _explain(range_model, range_data, **kw)
+        s_exp = _explain(str_model, x_str, **kw)
+        _assert_matches_string_explanation(r_exp, s_exp)
+
+    # Non-default non-string labels use str(label) across explain, groups_by,
+    # and plot_neighbors.
+    explicit_int_df = pd.DataFrame(arr, columns=pd.Index([0, 1, 2]))
+    explicit_int_model = backend().fit(
+        explicit_int_df[:N_CONTEXT], y[:N_CONTEXT]
+    )
+    assert _explain(
+        explicit_int_model,
+        (
+            explicit_int_df[:N_CONTEXT],
+            y[:N_CONTEXT],
+            explicit_int_df[N_CONTEXT:],
+            y[N_CONTEXT:],
+        ),
+        method="loco",
+    ).feature_names == ("x0", "x1", "x2")
+    for cols, expected in (
+        ([1, 0, 2], ("1", "0", "2")),
+        ([10, 20, 30], ("10", "20", "30")),
+        (pd.RangeIndex(1, 4), ("1", "2", "3")),
+    ):
+        labeled_df = pd.DataFrame(arr, columns=cols)
+        labeled_model = backend().fit(labeled_df[:N_CONTEXT], y[:N_CONTEXT])
+        for kw in ({"method": "loco"}, {"method": "gradient"}):
+            exp = _explain(
+                labeled_model,
+                (
+                    labeled_df[:N_CONTEXT],
+                    y[:N_CONTEXT],
+                    labeled_df[N_CONTEXT:],
+                    y[N_CONTEXT:],
+                ),
+                **kw,
+            )
+            assert exp.feature_names == expected
+        ctx_labeled = interp.explain_context(
+            labeled_model,
+            labeled_df[N_CONTEXT:],
+            y[N_CONTEXT:],
+            labeled_df[:N_CONTEXT],
+            y[:N_CONTEXT],
+            method="loo",
+            rows=2,
+        )
+        drawn_labeled = plotting.plot_neighbors(
+            ctx_labeled,
+            0,
+            X=labeled_df[N_CONTEXT:],
+            X_context=labeled_df[:N_CONTEXT],
+        )
+        assert list(drawn_labeled.table.columns[-3:]) == list(expected)
+        labeled_data = _integer_time_data(56, list(cols), explicit_index=True)
+        tab_model = lazy.make_pipeline(
+            lazy.Tabularizer({cols[0]: "time_cross_channel"}, n_columns=4),
+            backend(),
+        ).fit(*labeled_data[:2])
+        assert interp.groups_by(tab_model, labeled_data[2]) == {
+            "time": [expected[0]],
+            "tabular": list(expected[1:]),
+        }
+        tab_exp = _explain(
+            tab_model,
+            labeled_data,
+            method="loco",
+            exact=True,
+            at="tabularizer[*]",
+        )
+        assert tab_exp.feature_names == expected
+
+
+def test_stage_refit_passthrough_and_grouped_match_direct_refit_oracles(
+    backend,
+):
+    rng = np.random.default_rng(58)
+    n = N_CONTEXT + N_ROWS
+    series = [rng.normal(size=(16, 2)) for _ in range(n)]
+    number = np.linspace(-2.0, 2.0, n)
+    noise = rng.normal(size=n)
+    y = 3.0 * number + 0.05 * rng.normal(size=n)
+    df = pd.DataFrame({10: series, 20: number, 30: noise})
+    x_ctx, y_ctx = df[:N_CONTEXT], y[:N_CONTEXT]
+    x_q, y_q = df[N_CONTEXT:], y[N_CONTEXT:]
+    grid = lazy.grid.Grid.linear(-8.0, 8.0, 200)
+
+    def _crps_diff(full_model, drop_model, drop_cols):
+        full_pred = full_model.predict_distribution(x_q)
+        drop_pred = drop_model.predict_distribution(drop_cols)
+        return (
+            lazy.metrics._row_terms(
+                y_q, grid, drop_pred.on_grid(grid), ("crps",)
+            )[1]["crps"]
+            - lazy.metrics._row_terms(
+                y_q, grid, full_pred.on_grid(grid), ("crps",)
+            )[1]["crps"]
+        )
+
+    pass_model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {10: "time_cross_channel"}, remainder="passthrough", n_columns=4
+        ),
+        backend(),
+    ).fit(x_ctx, y_ctx)
+    without_num = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {10: "time_cross_channel"}, remainder="passthrough", n_columns=4
+        ),
+        backend(),
+    ).fit(x_ctx[[10, 30]], y_ctx)
+    expected_num = _crps_diff(pass_model, without_num, x_q[[10, 30]])
+    for stage in (None, "tabularizer[*]"):
+        exp = interp.explain(
+            pass_model,
+            x_q,
+            y_q,
+            x_ctx,
+            y_ctx,
+            method="loco",
+            exact=True,
+            at=stage,
+            metric="crps",
+            y_grid=grid,
+        )
+        idx = exp.feature_names.index("20")
+        attr = exp.values[0, :, idx]
+        assert np.abs(attr).mean() > 0.05
+        np.testing.assert_allclose(attr, expected_num, rtol=1e-12, atol=1e-12)
+
+    grp_df = pd.DataFrame(
+        {
+            10: [s[:, 0] for s in series],
+            20: [s[:, 1] for s in series],
+            30: number,
+        }
+    )
+    gx_ctx, gx_q = grp_df[:N_CONTEXT], grp_df[N_CONTEXT:]
+    grp_model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {(10, 20): "time_cross_channel"},
+            remainder="passthrough",
+            n_columns=4,
+        ),
+        backend(),
+    ).fit(gx_ctx, y_ctx)
+    without_grp = backend().fit(gx_ctx[[30]], y_ctx)
+    full_pred = grp_model.predict_distribution(gx_q)
+    drop_pred = without_grp.predict_distribution(gx_q[[30]])
+    expected_grp = (
+        lazy.metrics._row_terms(y_q, grid, drop_pred.on_grid(grid), ("crps",))[
+            1
+        ]["crps"]
+        - lazy.metrics._row_terms(
+            y_q, grid, full_pred.on_grid(grid), ("crps",)
+        )[1]["crps"]
+    )
+    without_30 = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {(10, 20): "time_cross_channel"},
+            remainder="passthrough",
+            n_columns=4,
+        ),
+        backend(),
+    ).fit(gx_ctx[[10, 20]], y_ctx)
+    full_g = grp_model.predict_distribution(gx_q)
+    drop_30 = without_30.predict_distribution(gx_q[[10, 20]])
+    expected_30 = (
+        lazy.metrics._row_terms(y_q, grid, drop_30.on_grid(grid), ("crps",))[1][
+            "crps"
+        ]
+        - lazy.metrics._row_terms(y_q, grid, full_g.on_grid(grid), ("crps",))[
+            1
+        ]["crps"]
+    )
+    for stage in (None, "tabularizer[*]"):
+        exp = interp.explain(
+            grp_model,
+            gx_q,
+            y_q,
+            gx_ctx,
+            y_ctx,
+            method="loco",
+            exact=True,
+            at=stage,
+            metric="crps",
+            y_grid=grid,
+        )
+        idx_30 = exp.feature_names.index("30")
+        assert np.abs(exp.values[0, :, idx_30]).mean() > 0.05
+        np.testing.assert_allclose(
+            exp.values[0, :, idx_30], expected_30, rtol=1e-12, atol=1e-12
+        )
+        if stage == "tabularizer[*]":
+            grp_idx = exp.feature_names.index("10+20")
+            np.testing.assert_allclose(
+                exp.values[0, :, grp_idx], expected_grp, rtol=1e-12, atol=1e-12
+            )
+
+
+@pytest.mark.filterwarnings("ignore::lazy.EnsembleSizeWarning")
+def test_ensemble_with_tabularizer_refuses_exact_input_on_integer_dataframe(
+    backend,
+):
+    data = _integer_time_data(59, [0, 1, 2], explicit_index=True)
+    str_data = _as_string_data(data)
+    int_ens = lazy.LazyEnsembleModel(
+        [
+            lazy.make_pipeline(
+                lazy.Tabularizer({0: "time_cross_channel"}, n_columns=4),
+                backend(),
+            ),
+            lazy.make_pipeline(
+                lazy.Tabularizer({0: "time_cross_channel"}, n_columns=4),
+                backend(random_state=5),
+            ),
+        ]
+    ).fit(*data[:2])
+    str_ens = lazy.LazyEnsembleModel(
+        [
+            lazy.make_pipeline(
+                lazy.Tabularizer({"0": "time_cross_channel"}, n_columns=4),
+                backend(),
+            ),
+            lazy.make_pipeline(
+                lazy.Tabularizer({"0": "time_cross_channel"}, n_columns=4),
+                backend(random_state=5),
+            ),
+        ]
+    ).fit(*str_data[:2])
+    for kw in (
+        {"method": "loco", "exact": True},
+        {"method": "shapley", "exact": True, "n_permutations": 2},
+    ):
+        with pytest.raises(
+            ValueError, match="does not support DataFrames with non-string"
+        ):
+            _explain(int_ens, data, **kw)
+    for kw in (
+        {"method": "loco", "exact": True, "at": "tabularizer"},
+        {"method": "loco", "exact": True, "at": "tabularizer[*]"},
+        {"method": "permutation", "n_repeats": 2},
+    ):
+        int_exp = _explain(int_ens, data, **kw)
+        str_exp = _explain(str_ens, str_data, **kw)
+        if kw.get("at") != "tabularizer":
+            assert int_exp.feature_names == ("x0", "x1", "x2")
+        np.testing.assert_allclose(
+            int_exp.values, str_exp.values, rtol=1e-12, atol=1e-12
+        )
+
+
+def test_integer_fitted_pipeline_uses_x_names_when_explained_with_array(
+    backend,
+):
+    for cols in ([10, 20, 30], [1, 0, 2]):
+        data = _integer_time_data(60 + cols[0], cols, explicit_index=True)
+        str_data = _as_string_data(data)
+        item_col = cols[0]
+        model = lazy.make_pipeline(
+            lazy.Tabularizer({item_col: "time_cross_channel"}, n_columns=4),
+            backend(),
+        ).fit(*data[:2])
+        str_model = lazy.make_pipeline(
+            lazy.Tabularizer(
+                {str(item_col): "time_cross_channel"}, n_columns=4
+            ),
+            backend(),
+        ).fit(*str_data[:2])
+        arr_ctx = data[0].to_numpy(dtype=object)
+        arr_q = data[2].to_numpy(dtype=object)
+        arr_data = (arr_ctx, data[1], arr_q, data[3])
+        for kw in ({"method": "gradient"}, {"method": "loco", "exact": False}):
+            int_exp = _explain(model, arr_data, **kw)
+            str_exp = _explain(str_model, arr_data, **kw)
+            assert int_exp.feature_names == ("x0", "x1", "x2")
+            assert np.isfinite(int_exp.values).all()
+            np.testing.assert_allclose(
+                int_exp.values, str_exp.values, rtol=1e-12, atol=1e-12
+            )

@@ -48,6 +48,7 @@ from sklearn.utils import validation
 
 from lazy import _typing
 from lazy.encoders import _reading
+from lazy.encoders import _schema
 from lazy.encoders import tabularizer as tabularizer_lib
 
 __all__ = [
@@ -332,26 +333,45 @@ def _through_tabularizer(
         One description per output column.
     """
     by_name = _sources(described)
+    fitted_names = getattr(tab, "feature_names_in_", None)
     own = [
         str(name)
-        for name in getattr(tab, "feature_names_in_", range(tab.n_features_in_))
+        for name in (
+            fitted_names
+            if fitted_names is not None
+            else range(tab.n_features_in_)
+        )
     ]
     # The input columns by position, as the descriptions name them where
     # the steps before are known: by position, since an input without
-    # column names leaves the Tabularizer only placeholders.
+    # string column names leaves the Tabularizer only placeholders.
     if described is not None and len(described) == len(own):
         inputs = (
             [by_name[name] for name in own]
-            if set(own) == set(by_name)
+            if fitted_names is not None and set(own) == set(by_name)
             else described
         )
     else:
         inputs = [Described(name, name, "column") for name in own]
     items = _reading.item_positions(tab)
-    table = (
-        []
-        if isinstance(tab.remainder_, str) and tab.remainder_ == "drop"
-        else [k for k in range(len(own)) if k not in items]
+    table_pos = tab._table_positions  # noqa: SLF001 - fitted table positions.
+    if table_pos is not None:
+        table = list(table_pos)
+    elif isinstance(tab.remainder_, str) and tab.remainder_ == "drop":
+        table = []
+    else:
+        table = [k for k in range(len(own)) if k not in items]
+    one_to_one = (
+        isinstance(tab.remainder_, str)
+        and tab.remainder_ in ("passthrough", "drop")
+    ) or isinstance(tab.remainder_, sklearn_base.OneToOneFeatureMixin)
+    table_pos_by_col = (
+        {
+            _schema.column_key(col): pos
+            for col, pos in zip(tab._rest_names, table, strict=True)  # noqa: SLF001 - fitted remainder names.
+        }
+        if one_to_one
+        else {}
     )
 
     def read(positions: list[int]) -> frozenset[str]:
@@ -377,7 +397,11 @@ def _through_tabularizer(
             reads = every if of is None or tab.mixes_columns else tabular
             found.append(Described(name, source, "mixed", reads=reads))
             continue
-        pos = pos_by_col.get(column) if of == "items" else None
+        pos = (
+            pos_by_col.get(column)
+            if of == "items"
+            else table_pos_by_col.get(_schema.column_key(column))
+        )
         if of == "items" and column in tab_groups:
             if isinstance(pos, tuple):
                 group_reads = read([p for p in pos if p is not None])
@@ -394,8 +418,8 @@ def _through_tabularizer(
                 )
             )
             continue
-        known = by_name.get(str(column)) or (
-            inputs[pos] if isinstance(pos, int) and pos < len(inputs) else None
+        known = (
+            inputs[pos] if isinstance(pos, int) else by_name.get(str(column))
         )
         mixed = of == "items" and tab.mixes_columns
         found.append(
@@ -428,6 +452,23 @@ def inside_tabularizer(
         A tuple (sources, kinds), one per name.
     """
     by_name = _sources(described)
+    orig_cols = _reading._orig_columns(tab)  # noqa: SLF001 - shared label helper.
+    tab_groups = getattr(tab, "_groups", {})
+    by_label = dict(by_name)
+    if (
+        described is not None
+        and orig_cols is not None
+        and len(described) == len(orig_cols)
+    ):
+        for idx, orig_col in enumerate(orig_cols):
+            by_label.setdefault(str(orig_col), described[idx])
+        for col, pos in zip(tab.encoders_, tab._positions, strict=True):  # noqa: SLF001 - fitted positions.
+            if (
+                col not in tab_groups
+                and isinstance(pos, int)
+                and pos < len(described)
+            ):
+                by_label.setdefault(tab._source_label(col), described[pos])  # noqa: SLF001 - shared label helper.
     owner = {}
     for column, embedded in tab.embedding_names_.items():
         owner.update(
@@ -437,11 +478,11 @@ def inside_tabularizer(
     for name in names:
         column = owner.get(name)
         if items or column is None:
-            known = by_name.get(name)
+            known = by_label.get(name)
             sources.append(known.source if known else name)
             kinds.append("items" if items else "column")
             continue
-        known = by_name.get(column)
+        known = by_label.get(column)
         sources.append(known.source if known else column)
         kinds.append("embedding")
     return tuple(sources), tuple(kinds)
@@ -953,6 +994,12 @@ class Assembled(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         if present:
             values[:, kept] = X[present].to_numpy(dtype=self.dtype)
         frame = X.drop(columns=present)
+        # _noise emits a string "noise" column on empty coalitions; relabel to
+        # avoid mixing str and non-str names beside self.column.
+        if not isinstance(self.column, str) and list(frame.columns) == [
+            "noise"
+        ]:
+            frame = frame.set_axis([0 if self.column != 0 else 1], axis=1)
         frame.insert(
             sum(name in frame.columns for name in self.before),
             self.column,

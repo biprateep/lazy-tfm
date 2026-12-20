@@ -177,7 +177,13 @@ def build(  # noqa: GS030 - scikit-learn's X, y.
     )
     aligned = backend._align_to_fit(positions, named)  # noqa: SLF001 - predict's rule.
     order = aligned.to_numpy()[0].copy()
-    leaf = _leaf(queries, context, named, label)
+    leaf = _leaf(
+        queries,
+        context,
+        named,
+        label,
+        keep_names=_inputs._has_explicit_labels(X),  # noqa: SLF001 - shared label check.
+    )
     return Path(
         (leaf,),
         None,
@@ -421,15 +427,19 @@ def _leaf(
     context: pd.DataFrame,
     named: bool,
     label: str,
+    *,
+    keep_names: bool = False,
 ) -> _steps.Leaf:
     """A table of numbers as one leaf, each column a feature.
 
     Args:
         queries: The rows to explain, shape (n_rows, n_columns).
         context: The context rows, shape (n_context, n_columns).
-        named: Whether the table names its columns; if not, they are named
-            ``x0`` onwards.
+        named: Whether the table names its columns; if not and
+            ``keep_names`` is ``False``, they are named ``x0`` onwards.
         label: What takes the gradient, for the errors.
+        keep_names: Whether to stringify ``queries.columns`` even when
+            ``named`` is ``False`` (for non-string DataFrame labels).
 
     Returns:
         The leaf, ``NaN`` where a value is missing.
@@ -439,7 +449,7 @@ def _leaf(
     """
     names = (
         tuple(str(column) for column in queries.columns)
-        if named
+        if named or keep_names
         else tuple(f"x{i}" for i in range(queries.shape[1]))
     )
     return _steps.Leaf(
@@ -586,6 +596,8 @@ def _columns(table: Any) -> list[str]:
     """A table's column names as the leaves name them, ``x0`` onwards."""
     frame, named = _inputs.to_frame(table)
     if not named:
+        if _inputs._has_explicit_labels(table):  # noqa: SLF001 - shared label check.
+            return [str(column) for column in table.columns]
         return _inputs._default_names(frame.shape[1])  # noqa: SLF001 - the shared placeholder names.
     return [str(column) for column in frame.columns]
 
@@ -669,15 +681,19 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
             queries, context, items, steps[start][0], context_rows
         )
         described = _granularity.describe(head, _columns(X))
-        leaves = [
-            _described(
-                leaf,
-                *_granularity.inside_tabularizer(
-                    first, described, leaf.names, not leaf.per_column
-                ),
+        new_leaves = []
+        for leaf in leaves:
+            leaf_sources, leaf_kinds = _granularity.inside_tabularizer(
+                first, described, leaf.names, not leaf.per_column
             )
-            for leaf in leaves
-        ]
+            if (
+                not _inputs._has_explicit_labels(X)  # noqa: SLF001 - shared label check.
+                and not leaf.grouped
+                and all(kind != "embedding" for kind in leaf_kinds)
+            ):
+                leaf = dataclasses.replace(leaf, names=leaf_sources)
+            new_leaves.append(_described(leaf, leaf_sources, leaf_kinds))
+        leaves = new_leaves
         barriers.extend(closed)
         for leaf in leaves:
             if not leaf.padded:
@@ -692,10 +708,11 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
             """The Tabularizer's columns, from its leaves."""
             return first._forward_leaves(tensors, through)  # noqa: SLF001 - as above.
     else:
+        keep_names = _inputs._has_explicit_labels(queries)  # noqa: SLF001 - shared label check.
         (queries, named), (context, _) = (
             _inputs.to_frame(part) for part in (queries, context)
         )
-        leaves = [_leaf(queries, context, named, label)]
+        leaves = [_leaf(queries, context, named, label, keep_names=keep_names)]
         described = _granularity.described_as(
             _granularity.describe(head, _columns(X)), leaves[0].names
         )

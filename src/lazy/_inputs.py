@@ -990,6 +990,24 @@ def is_scalar_dtype(dtype: Any) -> bool:
     )
 
 
+def _has_explicit_labels(table: Any) -> bool:
+    """Whether ``table`` is a DataFrame with labels beyond 0, 1, ..., n - 1."""
+    if not isinstance(table, pd.DataFrame):
+        return False
+    cols = table.columns
+    if cols.name is not None:
+        return True
+    if isinstance(cols, pd.RangeIndex) and cols.start == 0 and cols.step == 1:
+        return False
+    # pandas 2.x turns pd.DataFrame({0: ..., 1: ...}) into an Int64 Index.
+    return not all(
+        isinstance(col, numbers.Integral)
+        and not isinstance(col, (bool, np.bool_))
+        and col == idx
+        for idx, col in enumerate(cols)
+    )
+
+
 def _default_names(n_columns: int) -> list[str]:
     """The internal column names of an unnamed table: x0, x1, ..."""
     return [f"x{i}" for i in range(n_columns)]

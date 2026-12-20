@@ -1892,6 +1892,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             state.setdefault("statistics_", {})
             state.setdefault("noise_floor_", {})
             state.setdefault("_groups", {})
+            state.setdefault("_table_positions", None)
+            state.setdefault("_rest_names", [])
         if "history_" in state:
             state.setdefault("kept_", "network")
             state.setdefault("default_loss_", math.nan)
@@ -2905,6 +2907,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
     def _align_query(self, X: Any) -> Any:  # noqa: GS030 - scikit-learn's X.
         """Reorders a named DataFrame's columns to ``feature_names_in_``."""
+        if isinstance(X, pd.DataFrame):
+            inputs_lib._all_strings(X.columns)  # noqa: SLF001 - shared column-name validation.
         if isinstance(X, pd.DataFrame) and hasattr(self, "feature_names_in_"):
             expected = list(self.feature_names_in_)
             actual = list(X.columns)
@@ -3615,9 +3619,20 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     " OneHotEncoder(sparse_output=False) to stop the gradient"
                     " at its numeric output"
                 )
+            leaf_names = (
+                tuple(
+                    f"x{int(column)}"
+                    if isinstance(column, numbers.Integral)
+                    and not isinstance(column, (bool, np.bool_))
+                    else str(column)
+                    for column in rest[0].columns
+                )
+                if closed is None and not inputs_lib._has_explicit_labels(X)  # noqa: SLF001 - shared label check.
+                else tuple(str(column) for column in rest[0].columns)
+            )
             leaves.append(
                 _steps.Leaf(
-                    tuple(str(column) for column in rest[0].columns),
+                    leaf_names,
                     _numeric_values(rest[0], "a gradient", remedy=remedy),
                     rest[1].to_numpy(dtype=np.float64),
                 )
