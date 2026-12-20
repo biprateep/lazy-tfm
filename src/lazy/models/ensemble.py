@@ -661,11 +661,13 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
     ) -> list[pd.DataFrame]:
         """The features each member gets, in the order of ``members``.
 
-        A pipeline gets the table as given, to encode its items. Every other
-        member gets it as numbers, each categorical column as the codes of
-        this ensemble's categories, so that a member fitted on codes keeps
-        reading codes. Unnamed features reach the members unnamed, as in
-        ``LazyModel``.
+        A pipeline gets the table with its column labels preserved
+        (including non-string DataFrame labels), to encode its items. Every
+        other member gets it as numbers, each categorical column as the codes
+        of this ensemble's categories, so that a member fitted on codes keeps
+        reading codes. Unnamed features reach the members unnamed (while
+        preserving non-string DataFrame labels for callers that inspect
+        them), as in ``LazyModel``.
 
         Args:
             X: The features as this ensemble read them, its columns in the
@@ -680,12 +682,12 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 that is not numeric or categorical.
         """
         named = "feature_names_in_" in vars(self)
-        raw = _labeled(X, named)
+        raw = X
         if all(isinstance(m, pipeline.LazyPipeline) for m in members):
             return [raw] * len(members)
-        numbers = _labeled(
-            _inputs.numeric_frame(X, named, self.categories_), named
-        )
+        numbers = _inputs.numeric_frame(X, named, self.categories_)
+        if not named:
+            numbers = numbers.set_axis(X.columns, axis=1)
         return [
             raw if isinstance(m, pipeline.LazyPipeline) else numbers
             for m in members
@@ -697,11 +699,6 @@ def _as_items(models: object) -> list[Any]:
     if isinstance(models, list | tuple):
         return list(models)
     return []
-
-
-def _labeled(X: pd.DataFrame, named: bool) -> pd.DataFrame:
-    """A table as named, or with its columns labeled 0, 1, ..., as unnamed."""
-    return X if named else X.set_axis(range(X.shape[1]), axis=1)
 
 
 def _model(member: Any) -> Any:

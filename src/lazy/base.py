@@ -1667,7 +1667,10 @@ class BaseDensityRegressor(
                     "fitted without feature names; using columns by position",
                     _warnings.LazyWarning,
                 )
-            frame.columns = [f"x{i}" for i in range(frame.shape[1])]
+            if self._numeric_features:
+                frame.columns = _inputs._default_names(frame.shape[1])  # noqa: SLF001 - shared placeholder names.
+            elif named:
+                frame = frame.set_axis(range(frame.shape[1]), axis=1)
             return frame
         if not named:
             _warnings.warn(
