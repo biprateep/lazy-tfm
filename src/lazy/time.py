@@ -142,6 +142,8 @@ class _SeriesEncoder(_base.BaseEncoder):
             ValueError: If a parameter is not valid, ``X`` has more than
                 one column, or ``X`` contains irregular long DataFrames.
         """
+        for attr in ("n_channels_", "_n_features_out"):
+            self.__dict__.pop(attr, None)
         items = self._reject_irregular(X)
         channels = self.n_channels
         if channels is not None:
@@ -156,16 +158,12 @@ class _SeriesEncoder(_base.BaseEncoder):
         )
         if channels is None:
             channels = 1 if first is None else _inferred_channels(first)
-        had_previous = "n_channels_" in self.__dict__
-        previous = self.__dict__.get("n_channels_")
         self.n_channels_ = channels
         try:
             super().fit(X, y)
         except BaseException:
-            if had_previous:
-                self.__dict__["n_channels_"] = previous
-            else:
-                self.__dict__.pop("n_channels_", None)
+            self.__dict__.pop("n_channels_", None)
+            self.__dict__.pop("_n_features_out", None)
             raise
         if first is not None:
             raw = _raw_series(first)

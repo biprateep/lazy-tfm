@@ -11,6 +11,7 @@ from PIL import Image
 import pytest
 from scipy import stats
 from sklearn import base as sklearn_base
+from sklearn import exceptions
 
 import lazy
 from lazy import _steps
@@ -868,7 +869,10 @@ def test_a_failed_time_encoder_fit_does_not_set_n_channels():
     fitted.set_params(batch_size=0)
     with pytest.raises(ValueError, match="batch_size"):
         fitted.fit([np.ones((4, 3))])
-    assert fitted.n_channels_ == 2
+    assert not hasattr(fitted, "n_channels_")
+    assert not hasattr(fitted, "_n_features_out")
+    with pytest.raises(exceptions.NotFittedError):
+        fitted.transform([np.ones((4, 2))])
 
 
 def test_fitting_a_transposed_multi_channel_series_warns():
@@ -1477,9 +1481,61 @@ def test_classical_time_encoders_refuse_irregular_dataframes_naming_resample(
     for bad in (irr, [None, irr], pd.DataFrame({"lc": [irr]})):
         with pytest.raises(ValueError, match=r"lazy\.time\.Resample"):
             fitted.transform(bad)
-        with pytest.raises(ValueError, match=r"lazy\.time\.Resample"):
-            fitted.fit(bad)
         assert fitted.n_channels_ == 2
+    for bad in (irr, [None, irr], pd.DataFrame({"lc": [irr]})):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", lazy.LazyWarning)
+            refit_target = _make().fit([reg])
+        with pytest.raises(ValueError, match=r"lazy\.time\.Resample"):
+            refit_target.fit(bad)
+        assert not hasattr(refit_target, "n_channels_")
+        assert not hasattr(refit_target, "_n_features_out")
+        with pytest.raises(exceptions.NotFittedError):
+            refit_target.transform([reg])
+
+
+@pytest.mark.parametrize(
+    "kind", ["statistics", "power_spectrum", "spectrum", "cross_channel"]
+)
+def test_a_failed_refit_leaves_a_classical_time_encoder_unfitted(kind):
+    def _make():
+        if kind == "statistics":
+            return lazy.time.Statistics()
+        if kind == "power_spectrum":
+            return lazy.time.PowerSpectrum(n_octaves=3)
+        if kind == "spectrum":
+            with pytest.warns(FutureWarning, match="PowerSpectrum"):
+                return lazy.time.Spectrum(n_octaves=3)
+        return lazy.time.CrossChannel(n_octaves=3)
+
+    reg = np.ones((8, 2))
+    irr = pd.DataFrame(
+        {
+            "time": [0.0, 1.0, 0.5, 1.5],
+            "channel": ["g", "g", "r", "r"],
+            "value": [1.0, 2.0, 3.0, 4.0],
+        }
+    )
+    two_col_table = pd.DataFrame({"a": [reg], "b": [reg]})
+    cases = (
+        ("n_channels", {"n_channels": 0}, [reg]),
+        ("batch_size", {"batch_size": 0}, [reg]),
+        ("irregular", {}, [irr]),
+        ("shape", {}, two_col_table),
+    )
+    for label, params, bad_X in cases:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", lazy.LazyWarning)
+            enc = _make().fit([reg])
+        if params:
+            enc.set_params(**params)
+        with pytest.raises(ValueError), warnings.catch_warnings():
+            warnings.simplefilter("ignore", lazy.LazyWarning)
+            enc.fit(bad_X)
+        assert not hasattr(enc, "n_channels_"), label
+        assert not hasattr(enc, "_n_features_out"), label
+        with pytest.raises(exceptions.NotFittedError):
+            enc.transform([reg])
 
 
 def test_classical_time_encoders_keep_wide_frames_and_array_returns_none():
