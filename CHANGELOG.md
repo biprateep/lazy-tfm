@@ -91,6 +91,12 @@ change the API.
 
 ### Changed
 
+- LimiX-2 now encodes the columns that `categorical_features` marks with
+  LimiX's own categorical encoder fitted on the context alone (matching
+  LimiX's trained recipe, with no heuristic categorical detection), which
+  changes its predictions on tables with categorical columns. All-numeric
+  tables and `limix.npz` goldens are unchanged
+  ([#353](https://github.com/biprateep/lazy-tfm/issues/353)).
 - For tables with undeclared prose text or undeclared string/object columns
   inferred as categorical, `LazyModel` and `LazyClassifier` now auto-route
   prose to the default text encoder (`text_pretrained`) with a `LazyWarning`
