@@ -676,6 +676,8 @@ def reading(
         else {}
     )
     tab_groups = getattr(schema_tab, "_groups", {})
+    # Pass None when tab_groups is empty so _is_declared_group infers tuple
+    # keys from the frame when schema_tab has not been fitted yet.
     groups_out: tuple[tuple[Hashable, ...], ...] | None = (
         tuple(tab_groups) if tab_groups else None
     )

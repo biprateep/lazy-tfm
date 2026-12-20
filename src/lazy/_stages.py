@@ -336,6 +336,26 @@ def _cut_members(  # noqa: GS030 - scikit-learn's X, y.
     else:
         validation.check_is_fitted(model)
         members = list(model.named_estimators_.items())
+    if (
+        at is None
+        and refit
+        and isinstance(X, pd.DataFrame)
+        and not all(isinstance(col, str) for col in X.columns)
+        and any(
+            (pipe := _paths.pipeline_of(member)) is not None
+            and any(
+                _paths._opens(step)  # noqa: SLF001 - shared Tabularizer check.
+                for _, step in _paths._flattened(pipe)[0]  # noqa: SLF001 - shared step reader.
+            )
+            for _, member in members
+        )
+    ):
+        raise ValueError(
+            "exact=True at the input stage on a LazyEnsembleModel containing"
+            " a Tabularizer does not support DataFrames with non-string column"
+            " labels yet (#824); rename the columns to strings, or explain at"
+            " a stage such as at='tabularizer[*]'"
+        )
     stages: list[
         tuple[
             Any,

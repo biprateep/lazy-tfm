@@ -1887,15 +1887,14 @@ def _prepare(
     exact = _check_exact(exact, method, model, at)
     described: list[_granularity.Described] = []
     if (
-        X_context is not None
+        method not in _GRADIENT_METHODS
+        and method != "permutation"
+        and at is not None
+        and X_context is not None
         and isinstance(X, pd.DataFrame)
         and isinstance(X_context, pd.DataFrame)
-        and not X_context.columns.equals(X.columns)
     ):
-        raise ValueError(
-            "X_context must have the columns of X:"
-            f" {list(X_context.columns)} != {list(X.columns)}"
-        )
+        _check_context_columns(X_context, X, ctx_is_df=True, x_is_df=True)
     if method not in _GRADIENT_METHODS:
         model, X, X_context, described, rows = _stages.cut(
             model,
@@ -3456,28 +3455,18 @@ def _check_context_columns(
     x_is_df: bool,
 ) -> pd.DataFrame:
     """Checks ``X_context`` columns against ``X``, aligning unnamed pairs."""
-    if ctx_is_df and x_is_df:
-        if not context.columns.equals(X.columns):
-            raise ValueError(
-                "X_context must have the columns of X:"
-                f" {list(context.columns)} != {list(X.columns)}"
-            )
-        return context
-    if not all(isinstance(col, str) for col in X.columns) or not all(
-        isinstance(col, str) for col in context.columns
+    if not (ctx_is_df and x_is_df) and not (
+        all(isinstance(col, str) for col in X.columns)
+        and all(isinstance(col, str) for col in context.columns)
     ):
-        if context.shape[1] != X.shape[1]:
-            raise ValueError(
-                "X_context must have the columns of X:"
-                f" {list(context.columns)} != {list(X.columns)}"
-            )
-        return context.set_axis(X.columns, axis=1)
-    if not context.columns.equals(X.columns):
-        raise ValueError(
-            "X_context must have the columns of X:"
-            f" {list(context.columns)} != {list(X.columns)}"
-        )
-    return context
+        if context.shape[1] == X.shape[1]:
+            return context.set_axis(X.columns, axis=1)
+    elif context.columns.equals(X.columns):
+        return context
+    raise ValueError(
+        "X_context must have the columns of X:"
+        f" {list(context.columns)} != {list(X.columns)}"
+    )
 
 
 def _context(  # noqa: GS030 - scikit-learn's X, y.

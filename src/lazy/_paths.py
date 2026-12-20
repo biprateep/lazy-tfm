@@ -592,17 +592,7 @@ def _start(
     return start, column
 
 
-def _has_explicit_labels(table: Any) -> bool:
-    """Whether ``table`` is a DataFrame beyond a default RangeIndex."""
-    if not isinstance(table, pd.DataFrame):
-        return False
-    cols = table.columns
-    return not (
-        isinstance(cols, pd.RangeIndex)
-        and cols.start == 0
-        and cols.step == 1
-        and cols.name is None
-    )
+_has_explicit_labels = _inputs._has_explicit_labels  # noqa: SLF001 - shared label check.
 
 
 def _columns(table: Any) -> list[str]:

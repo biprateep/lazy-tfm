@@ -3619,9 +3619,20 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     " OneHotEncoder(sparse_output=False) to stop the gradient"
                     " at its numeric output"
                 )
+            leaf_names = (
+                tuple(
+                    f"x{int(column)}"
+                    if isinstance(column, numbers.Integral)
+                    and not isinstance(column, (bool, np.bool_))
+                    else str(column)
+                    for column in rest[0].columns
+                )
+                if closed is None and not inputs_lib._has_explicit_labels(X)  # noqa: SLF001 - shared label check.
+                else tuple(str(column) for column in rest[0].columns)
+            )
             leaves.append(
                 _steps.Leaf(
-                    tuple(str(column) for column in rest[0].columns),
+                    leaf_names,
                     _numeric_values(rest[0], "a gradient", remedy=remedy),
                     rest[1].to_numpy(dtype=np.float64),
                 )
