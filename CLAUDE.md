@@ -34,7 +34,7 @@ lazy asks the user to do as little as possible. `docs/guide/philosophy.md` state
   - `_cli.py` is the `lazy` command.
 - `tests/lazy/`: the test suite. `fakes/` stands in for each backend's upstream package. `golden/` holds densities, and encoder embeddings, recorded on a CPU from the real checkpoints by `record_golden.py`.
 - `docs/`: the Sphinx site in MyST Markdown, built by Read the Docs. `docs/tutorials/*.py` are py:percent sources; the executed notebooks live on the orphan branch `tutorials`. `docs/conf.py` writes the model tables and the tutorial gallery at build time.
-- `CHANGELOG.md`: user-visible changes, in Keep a Changelog format.
+- `CHANGELOG.md`: user-visible changes, in Keep a Changelog format. `changelog.d/` holds the entries for the next release, one fragment per change, which the release step collates into it.
 
 ### Commands
 
@@ -60,7 +60,7 @@ Run the checks that `CONTRIBUTING.md` lists before every push.
 - Follow the Google Python Style Guide as `pyproject.toml` configures ruff and mypy: 80 columns, module imports, annotations on every signature. The feature matrix is `X` and the target `y`, as scikit-learn names them. The code-style skill in `.claude/skills/code-style/` (checks GS001 to GS030) applies too; where it and this section disagree, the skill wins.
 - Estimators follow scikit-learn: `__init__` stores its arguments verbatim and validates nothing, `fit` validates and does the work, fitted attributes end in `_`, and `get_params`, `set_params` and `clone` behave as scikit-learn's do (`clone` round-trips).
 - Every backend meets the contract on `ContextEnsembleEstimator`. Shared code never names a backend; a backend's needs are class attributes or hooks.
-- Until 1.0, a minor release may change the API, as `CHANGELOG.md` states. Every change to something users rely on (a name, a default, a return value, a saved-file format) needs a decision and a `CHANGELOG.md` line.
+- Until 1.0, a minor release may change the API, as `CHANGELOG.md` states. Every change to something users rely on (a name, a default, a return value, a saved-file format) needs a decision and a changelog entry.
 
 ### Numerics
 
@@ -83,8 +83,8 @@ Run the checks that `CONTRIBUTING.md` lists before every push.
 
 ### Output changes
 
-- An output change alters a result for the same inputs and seed, including through a recipe, a checkpoint pin or a default version: a density, a quantile, a point estimate, a score, a default, or what a saved model or cache file holds. A new or corrected field of `provenance_` needs a `CHANGELOG.md` line.
-- It needs a test that shows the new result, golden densities re-recorded with `tests/lazy/record_golden.py` in the same change, and a `CHANGELOG.md` line that says so.
+- An output change alters a result for the same inputs and seed, including through a recipe, a checkpoint pin or a default version: a density, a quantile, a point estimate, a score, a default, or what a saved model or cache file holds. A new or corrected field of `provenance_` needs a changelog entry.
+- It needs a test that shows the new result, golden densities re-recorded with `tests/lazy/record_golden.py` in the same change, and a changelog entry that says so.
 - Data and checkpoints that a released version downloads are never deleted or moved.
 
 ### Documentation
@@ -105,7 +105,7 @@ Run the checks that `CONTRIBUTING.md` lists before every push.
 ### Commits and the changelog
 
 - A commit makes one small change and passes every test that passed before it. Its subject is an imperative sentence of at most 72 characters that describes behaviour; a body explains why.
-- Each user-visible change gets a line under "Unreleased" in `CHANGELOG.md`, in prose.
+- Each user-visible change gets a changelog entry in prose: a fragment `changelog.d/<issue>.<type>.md`, as `CONTRIBUTING.md` describes. A pull request never edits `CHANGELOG.md`; one with no user-visible change takes the label `no-changelog`.
 
 ## Part 2: Sessions working through `joshspeagle`
 
