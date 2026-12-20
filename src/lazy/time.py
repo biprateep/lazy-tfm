@@ -5,9 +5,6 @@
 A time series is one row of a numeric array, or a sequence of numbers of
 any length, read as evenly sampled. A series with no finite value, such as
 one of ``NaN``, is a missing item, as ``None`` is: its row is ``NaN``.
-DataFrames containing two or more of the reserved column names ``'time'``,
-``'channel'``, and ``'value'`` are treated as irregular long-format series
-and rejected until resampled.
 
 :class:`Pretrained`
     A frozen Chronos, TimesFM or TiRex network, chosen by ``model``: the
@@ -45,7 +42,6 @@ from sklearn.utils import validation
 
 from lazy import _arrays
 from lazy import _steps
-from lazy import _time_irregular
 from lazy import _typing
 from lazy import _warnings
 from lazy.encoders import _base
@@ -115,11 +111,6 @@ class _SeriesEncoder(_base.BaseEncoder):
                 one column.
         """
         items = _base._as_items(X)  # noqa: SLF001 - the encoders' reading.
-        for item in items:
-            if _time_irregular.looks_like_irregular_frame(
-                item
-            ) and not _time_irregular.is_missing_irregular(item):
-                _reject_irregular(item)
         channels = self.n_channels
         if channels is not None:
             channels = _base.positive_integer("n_channels", channels)
@@ -195,10 +186,6 @@ class _SeriesEncoder(_base.BaseEncoder):
 
     def _item_bytes(self, item: Any) -> bytes:
         """Key DataFrame cells by their float values like numeric arrays."""
-        if _time_irregular.looks_like_irregular_frame(
-            item
-        ) and not _time_irregular.is_missing_irregular(item):
-            _reject_irregular(item)
         if isinstance(item, pd.DataFrame):
             return super()._item_bytes(
                 item.to_numpy(dtype=float, na_value=np.nan)
@@ -237,21 +224,12 @@ class _SeriesEncoder(_base.BaseEncoder):
                 or not any(isinstance(item, pd.DataFrame) for item in items)
             ):
                 return super().transform(items)
-            cleaned: list[Any] = []
-            for item in items:
-                if _time_irregular.looks_like_irregular_frame(item):
-                    if _time_irregular.is_missing_irregular(item):
-                        cleaned.append(None)
-                        continue
-                    _reject_irregular(item)
-                cleaned.append(
-                    None
-                    if (
-                        isinstance(item, pd.DataFrame)
-                        and _is_missing_series(item)
-                    )
-                    else item
-                )
+            cleaned = [
+                None
+                if (isinstance(item, pd.DataFrame) and _is_missing_series(item))
+                else item
+                for item in items
+            ]
             return super().transform(cleaned)
 
         raw = list(_base._as_items(X))  # noqa: SLF001 - the encoders' reading.
@@ -2608,26 +2586,8 @@ def _tokens(values: _typing.FloatArray, patch: int) -> npt.NDArray[np.bool_]:
     return np.isfinite(padded.reshape(-1, patch)).any(axis=1)
 
 
-def _reject_irregular(item: Any) -> None:
-    """Validates an irregular-looking DataFrame and rejects it before encode."""
-    _time_irregular.parse_irregular(item)
-    raise ValueError(
-        "irregular long DataFrame time series ('time', 'channel', 'value')"
-        " must be resampled before encoding"
-    )
-
-
 def _raw_series(item: Any) -> _typing.FloatArray | None:
-    """Converts ``item`` (including DataFrames) to float array, or ``None``.
-
-    Raises:
-        ValueError: If ``item`` is a malformed or unresampled irregular
-            long-format DataFrame.
-    """
-    if _time_irregular.looks_like_irregular_frame(item):
-        if _time_irregular.is_missing_irregular(item):
-            return None
-        _reject_irregular(item)
+    """Converts ``item`` (including DataFrames) to float array, or ``None``."""
     try:
         raw = (
             item.to_numpy(dtype=float, na_value=np.nan)
@@ -2640,12 +2600,18 @@ def _raw_series(item: Any) -> _typing.FloatArray | None:
 
 
 def _is_missing_series(item: Any) -> bool:
-    """Whether ``item`` is missing, validating irregular-looking DataFrames.
-
-    Raises:
-        ValueError: If ``item`` is a malformed irregular-looking DataFrame.
-    """
-    return _time_irregular.is_missing_series(item)
+    """Whether ``item`` is missing, including empty or NaN DataFrames."""
+    if _base._is_missing(item):  # noqa: SLF001 - shared missing semantics.
+        return True
+    if isinstance(item, pd.DataFrame):
+        if item.size == 0:
+            return True
+        try:
+            values = item.to_numpy(dtype=float, na_value=np.nan)
+        except (TypeError, ValueError):
+            return False
+        return not bool(np.isfinite(values).any())
+    return False
 
 
 def _series_length(item: Any) -> int:
@@ -2660,14 +2626,7 @@ def _series_length(item: Any) -> int:
 
 
 def _inferred_channels(item: Any) -> int:
-    """Channel count inferred from the first non-missing item.
-
-    Raises:
-        ValueError: If ``item`` is a malformed or unresampled irregular
-            long-format DataFrame.
-    """
-    if _time_irregular.looks_like_irregular_frame(item):
-        _reject_irregular(item)
+    """Channel count inferred from the first non-missing item."""
     if isinstance(item, pd.DataFrame):
         return (
             int(item.shape[1]) if item.ndim == 2 and item.shape[1] >= 1 else 1
@@ -2714,12 +2673,9 @@ def _as_2d_channels(item: Any, expected: int | None) -> _typing.FloatArray:
     """Reads a 1-D or 2-D series into shape (length, n_channels).
 
     Raises:
-        ValueError: If ``item`` is a malformed or unresampled irregular
-            long-format DataFrame, cannot read as floats, has rank other than
+        ValueError: If ``item`` cannot read as floats, has rank other than
             1 or 2, has zero channels, or disagrees with ``expected``.
     """
-    if _time_irregular.looks_like_irregular_frame(item):
-        _reject_irregular(item)
     try:
         series = (
             item.to_numpy(dtype=float, na_value=np.nan)

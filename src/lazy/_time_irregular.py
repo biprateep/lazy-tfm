@@ -7,7 +7,9 @@ an irregularly sampled multi-channel series whose channels may be observed
 at different times. This module validates those frames early, converts both
 irregular frames and regular 1-D/2-D arrays or wide DataFrames into one
 ``(values, times, mask)`` layout, and pads batches into
-``(n, n_channels, length)`` arrays (or torch tensors) for ``forward``.
+``(n, n_channels, length)`` arrays (or torch tensors).
+
+Public time-series encoders do not call this module yet.
 """
 
 from __future__ import annotations
@@ -53,7 +55,7 @@ class IrregularSeries:
         span: Non-negative float64 duration ``t_max - t_min`` across observed
             entries, in ``time_unit`` units.
         time_unit: ``"numeric"`` for numeric/index times or ``"seconds"`` for
-            datetime timestamps.
+            datetime and timedelta timestamps.
     """
 
     values: _typing.FloatArray
@@ -68,6 +70,9 @@ class IrregularSeries:
 class IrregularBatch:
     """A padded batch of irregular time series for vectorized or torch ops.
 
+    Missing items stay in place with an all-``False`` mask row, ``NaN``
+    values and times, and a ``NaN`` entry in ``spans``.
+
     Attributes:
         values: Float64 values, shape ``(n, n_channels, length)``, ``NaN``
             where ``~mask``.
@@ -75,11 +80,11 @@ class IrregularBatch:
             ``(n, n_channels, length)``, ``NaN`` where ``~mask``.
         mask: Boolean mask of observed entries, shape
             ``(n, n_channels, length)``.
-        channels: Shared channel identifiers, length ``n_channels``.
+        channels: Fixed channel vocabulary, length ``n_channels``.
         spans: Non-negative float64 durations in ``time_unit`` units, shape
-            ``(n,)``.
+            ``(n,)``, with ``NaN`` for missing items.
         time_unit: ``"numeric"`` for numeric/index times or ``"seconds"`` for
-            datetime timestamps.
+            datetime and timedelta timestamps.
     """
 
     values: _typing.FloatArray
@@ -130,12 +135,12 @@ class IrregularBatch:
 
 @dataclasses.dataclass(frozen=True)
 class _ParsedTimes:
-    """Exact pre-shift timestamp array with unit metadata."""
+    """Pre-shift timestamp array with unit metadata."""
 
-    raw: Any
+    raw: _typing.IntArray | _typing.FloatArray
     unit: _TimeUnit
     scale: float
-    kind: Literal["datetime", "int64", "uint64", "float64", "object_int"]
+    kind: Literal["int64", "float64"]
 
 
 def _empty_buffers(
@@ -147,11 +152,6 @@ def _empty_buffers(
         np.full(shape, np.nan, dtype=np.float64),
         np.zeros(shape, dtype=bool),
     )
-
-
-def _channel_key(label: Any) -> tuple[bool, Any]:
-    """Hashable key separating booleans from numeric channel identifiers."""
-    return (type(label) is bool, label)
 
 
 def _normalize_channel(raw: Any, *, source: str) -> Any:
@@ -171,18 +171,6 @@ def _normalize_channel(raw: Any, *, source: str) -> Any:
     return label
 
 
-def _check_no_bool_numeric_mix(labels: Sequence[Any], *, source: str) -> None:
-    """Rejects mixing boolean and real-numeric channel identifiers."""
-    has_bool = any(isinstance(c, bool) for c in labels)
-    has_num = any(
-        isinstance(c, numbers.Real) and not isinstance(c, bool) for c in labels
-    )
-    if has_bool and has_num:
-        raise ValueError(
-            f"{source} cannot mix boolean and numeric channel identifiers"
-        )
-
-
 def _validated_channels(
     channels: Sequence[Any], *, source: str = "channel vocabulary"
 ) -> tuple[Any, ...]:
@@ -195,57 +183,39 @@ def _validated_channels(
     resolved = tuple(_normalize_channel(c, source=source) for c in channels)
     if not resolved:
         raise ValueError(f"{source} must not be empty")
-    _check_no_bool_numeric_mix(resolved, source=source)
-    seen: dict[tuple[bool, Any], Any] = {}
+    seen: set[Any] = set()
     dupes: list[str] = []
     for label in resolved:
-        key = _channel_key(label)
-        if key in seen:
+        if label in seen:
             dupes.append(repr(label))
         else:
-            seen[key] = label
+            seen.add(label)
     if dupes:
-        unique_dupes = sorted(set(dupes))
         raise ValueError(
             f"{source} contains duplicate identifier(s): "
-            f"{', '.join(unique_dupes)}"
+            f"{', '.join(sorted(set(dupes)))}"
         )
     return resolved
 
 
 def _sort_channels(labels: Sequence[Any], *, source: str) -> tuple[Any, ...]:
     """Deduplicates and deterministically sorts channel identifiers."""
-    unique: dict[tuple[bool, Any], Any] = {}
-    for label in labels:
-        unique.setdefault(_channel_key(label), label)
-    values = list(unique.values())
-    _check_no_bool_numeric_mix(values, source=source)
+    unique = list(dict.fromkeys(labels))
     try:
-        return tuple(sorted(values))
+        return tuple(sorted(unique))
     except TypeError as error:
-        types = sorted({type(c).__name__ for c in values})
+        types = sorted({type(c).__name__ for c in unique})
         raise ValueError(
-            f"{source} identifiers must be mutually comparable to sort "
-            f"consistently; got {types}"
+            f"{source} identifiers must be mutually comparable; got {types}"
         ) from error
-
-
-def _check_expected_channels(actual: int, expected: int | None) -> None:
-    """Checks ``actual`` channel count against ``expected`` when provided."""
-    if expected is not None and actual != expected:
-        raise ValueError(
-            f"time series has {actual} channel(s), expected {expected}"
-        )
 
 
 def _check_known_channels(
     observed: Sequence[Any], target: tuple[Any, ...], *, source: str
 ) -> None:
     """Verifies every label in ``observed`` belongs to ``target``."""
-    known = {_channel_key(c) for c in target}
-    unknown = sorted(
-        {repr(c) for c in observed if _channel_key(c) not in known}
-    )
+    known = set(target)
+    unknown = sorted({repr(c) for c in observed if c not in known})
     if unknown:
         raise ValueError(
             f"unknown channel(s) in {source}: {', '.join(unknown)}; "
@@ -254,44 +224,20 @@ def _check_known_channels(
 
 
 def is_irregular_frame(item: Any) -> bool:
-    """Whether ``item`` is a long DataFrame with exact irregular columns.
-
-    Args:
-        item: Candidate time-series item.
-
-    Returns:
-        ``True`` if ``item`` is a DataFrame with unique columns equal to
-        ``('time', 'channel', 'value')`` as a set.
-    """
-    if not isinstance(item, pd.DataFrame) or item.columns.has_duplicates:
-        return False
-    try:
-        return set(item.columns) == _IRREGULAR_COLUMN_SET
-    except TypeError:
-        return False
+    """Whether ``item`` is a long DataFrame with exact irregular columns."""
+    return (
+        isinstance(item, pd.DataFrame)
+        and not item.columns.has_duplicates
+        and set(item.columns) == _IRREGULAR_COLUMN_SET
+    )
 
 
 def looks_like_irregular_frame(item: Any) -> bool:
-    """Whether ``item`` appears to be an irregular long DataFrame.
-
-    Matches exact ``('time', 'channel', 'value')`` DataFrames and DataFrames
-    sharing at least two of those column names (catching missing, extra, or
-    duplicated required columns while leaving wide multi-channel DataFrames
-    untouched).
-
-    Args:
-        item: Candidate time-series item.
-
-    Returns:
-        ``True`` if ``item`` is a DataFrame sharing at least two names with
-        ``('time', 'channel', 'value')``.
-    """
-    if not isinstance(item, pd.DataFrame):
-        return False
-    try:
-        return len(_IRREGULAR_COLUMN_SET.intersection(item.columns)) >= 2
-    except TypeError:
-        return False
+    """Whether ``item`` shares at least two names with irregular columns."""
+    return (
+        isinstance(item, pd.DataFrame)
+        and len(_IRREGULAR_COLUMN_SET.intersection(item.columns)) >= 2
+    )
 
 
 def validate_irregular_frame(frame: pd.DataFrame) -> None:
@@ -325,35 +271,23 @@ def validate_irregular_frame(frame: pd.DataFrame) -> None:
         )
 
 
-def _parse_datetime_times(series: pd.Series) -> _ParsedTimes:
-    """Parses datetime timestamps preserving native resolution."""
-    if bool(series.isna().any()):
-        raise ValueError(
-            "column 'time' in an irregular time series contains missing "
-            "timestamps (NaT)"
-        )
-    try:
-        index = pd.DatetimeIndex(series)
-        if index.tz is not None:
-            index = index.tz_convert("UTC").tz_localize(None)
-        unit = getattr(index, "unit", "ns")
-        if unit not in _UNIT_SCALES:
-            index = index.as_unit("ns")
-            unit = "ns"
-        raw_i64 = index.to_numpy(dtype=f"datetime64[{unit}]").view(np.int64)
-    except (TypeError, ValueError, OverflowError) as error:
-        raise ValueError(
-            "column 'time' in an irregular time series could not be "
-            "converted to integer timestamps"
-        ) from error
+def _index_to_int64_seconds(
+    index: pd.DatetimeIndex | pd.TimedeltaIndex,
+) -> _ParsedTimes:
+    """Converts a datetime or timedelta index to int64 with unit scale."""
+    unit = getattr(index, "unit", "ns")
+    if unit not in _UNIT_SCALES:
+        index = index.as_unit("ns")
+        unit = "ns"
+    raw_i64 = index.to_numpy().view(np.int64)
     return _ParsedTimes(
-        raw=raw_i64, unit="seconds", scale=_UNIT_SCALES[unit], kind="datetime"
+        raw=raw_i64, unit="seconds", scale=_UNIT_SCALES[unit], kind="int64"
     )
 
 
 def _parse_real_object(
     series: pd.Series, name: str, *, allow_missing: bool
-) -> list[Any]:
+) -> _typing.FloatArray:
     """Validates scalar real entries in an ``object``-dtype column."""
     cleaned: list[Any] = []
     for val in series.tolist():
@@ -378,23 +312,43 @@ def _parse_real_object(
                 f"only real numbers; got {type(val).__name__}"
             )
         cleaned.append(val)
-    return cleaned
+    try:
+        return np.asarray(cleaned, dtype=np.float64)
+    except OverflowError as error:
+        raise ValueError(
+            f"column {name!r} in an irregular time series overflows float64"
+        ) from error
 
 
 def _parse_times(series: pd.Series) -> _ParsedTimes:
-    """Validates ``'time'`` column, retaining exact precision before shift."""
+    """Validates ``'time'`` column as numeric, datetime, or timedelta."""
     dtype = series.dtype
     if pd.api.types.is_bool_dtype(dtype):
         raise ValueError(
-            "column 'time' in an irregular time series must be numeric or "
-            "datetime, not boolean"
+            "column 'time' in an irregular time series must be numeric, "
+            "datetime, or timedelta, not boolean"
         )
     if pd.api.types.is_datetime64_any_dtype(dtype):
-        return _parse_datetime_times(series)
+        if bool(series.isna().any()):
+            raise ValueError(
+                "column 'time' in an irregular time series contains missing "
+                "timestamps (NaT)"
+            )
+        index = pd.DatetimeIndex(series)
+        if index.tz is not None:
+            index = index.tz_convert("UTC").tz_localize(None)
+        return _index_to_int64_seconds(index)
+    if pd.api.types.is_timedelta64_dtype(dtype):
+        if bool(series.isna().any()):
+            raise ValueError(
+                "column 'time' in an irregular time series contains missing "
+                "timestamps (NaT)"
+            )
+        return _index_to_int64_seconds(pd.TimedeltaIndex(series))
     if pd.api.types.is_complex_dtype(dtype):
         raise ValueError(
-            "column 'time' in an irregular time series must be real numeric "
-            "or datetime, not complex"
+            "column 'time' in an irregular time series must be real numeric, "
+            "datetime, or timedelta, not complex"
         )
     if pd.api.types.is_integer_dtype(dtype):
         if bool(series.isna().any()):
@@ -402,16 +356,12 @@ def _parse_times(series: pd.Series) -> _ParsedTimes:
                 "column 'time' in an irregular time series must contain only "
                 "finite values"
             )
-        np_dtype = (
-            np.uint64
-            if pd.api.types.is_unsigned_integer_dtype(dtype)
-            else np.int64
+        return _ParsedTimes(
+            raw=series.to_numpy(dtype=np.int64),
+            unit="numeric",
+            scale=1.0,
+            kind="int64",
         )
-        raw_int = series.to_numpy(dtype=np_dtype)
-        kind: Literal["uint64", "int64"] = (
-            "uint64" if np_dtype is np.uint64 else "int64"
-        )
-        return _ParsedTimes(raw=raw_int, unit="numeric", scale=1.0, kind=kind)
     if pd.api.types.is_numeric_dtype(dtype):
         times = series.to_numpy(dtype=np.float64, na_value=np.nan)
         if not bool(np.isfinite(times).all()):
@@ -423,32 +373,7 @@ def _parse_times(series: pd.Series) -> _ParsedTimes:
             raw=times, unit="numeric", scale=1.0, kind="float64"
         )
     if pd.api.types.is_object_dtype(dtype):
-        raw_obj = _parse_real_object(series, "time", allow_missing=False)
-        if raw_obj and all(isinstance(v, (int, np.integer)) for v in raw_obj):
-            try:
-                span_val = float(max(raw_obj) - min(raw_obj))
-            except OverflowError as error:
-                raise ValueError(
-                    "column 'time' duration in an irregular time series "
-                    "overflows float64"
-                ) from error
-            if not np.isfinite(span_val):
-                raise ValueError(
-                    "column 'time' duration in an irregular time series "
-                    "overflows float64"
-                )
-            return _ParsedTimes(
-                raw=np.asarray(raw_obj, dtype=object),
-                unit="numeric",
-                scale=1.0,
-                kind="object_int",
-            )
-        try:
-            times = np.asarray(raw_obj, dtype=np.float64)
-        except OverflowError as error:
-            raise ValueError(
-                "column 'time' in an irregular time series overflows float64"
-            ) from error
+        times = _parse_real_object(series, "time", allow_missing=False)
         if not bool(np.isfinite(times).all()):
             raise ValueError(
                 "column 'time' in an irregular time series must contain only "
@@ -458,8 +383,8 @@ def _parse_times(series: pd.Series) -> _ParsedTimes:
             raw=times, unit="numeric", scale=1.0, kind="float64"
         )
     raise ValueError(
-        "column 'time' in an irregular time series must be numeric or "
-        f"datetime; got dtype {dtype}"
+        "column 'time' in an irregular time series must be numeric, datetime, "
+        f"or timedelta; got dtype {dtype}"
     )
 
 
@@ -479,106 +404,91 @@ def _parse_values(series: pd.Series) -> _typing.FloatArray:
     if pd.api.types.is_numeric_dtype(dtype):
         return series.to_numpy(dtype=np.float64, na_value=np.nan)
     if pd.api.types.is_object_dtype(dtype):
-        cleaned = _parse_real_object(series, "value", allow_missing=True)
-        try:
-            return np.asarray(cleaned, dtype=np.float64)
-        except OverflowError as error:
-            raise ValueError(
-                "column 'value' in an irregular time series overflows float64"
-            ) from error
+        return _parse_real_object(series, "value", allow_missing=True)
     raise ValueError(
         "column 'value' in an irregular time series must be real numeric; "
         f"got dtype {dtype}"
     )
 
 
-def _parse_channels(series: pd.Series) -> list[Any]:
-    """Validates ``'channel'`` and returns normalized hashable labels."""
-    return [
-        _normalize_channel(raw, source="column 'channel'")
-        for raw in series.tolist()
+def _parse_channels(
+    series: pd.Series,
+) -> tuple[npt.NDArray[np.intp], list[Any]]:
+    """Factorizes ``'channel'`` and validates non-missing hashable labels."""
+    if bool(series.isna().any()):
+        raise ValueError(
+            "column 'channel' in an irregular time series contains missing "
+            "identifiers"
+        )
+    try:
+        codes, uniques = pd.factorize(series, sort=False)
+    except TypeError as error:
+        raise ValueError(
+            "column 'channel' in an irregular time series must contain "
+            "hashable identifiers"
+        ) from error
+    unique_labels = [
+        _normalize_channel(label, source="column 'channel'")
+        for label in uniques.tolist()
     ]
+    return np.asarray(codes, dtype=np.intp), unique_labels
 
 
 def _relative_times(
     parsed: _ParsedTimes, observed: _typing.BoolArray
 ) -> tuple[npt.NDArray[Any], _typing.FloatArray, float]:
-    """Computes exact sort keys, float64 relative times, and item span."""
+    """Computes sort keys, float64 relative times from first finite, span."""
     obs_raw = parsed.raw[observed]
-    if parsed.kind in ("datetime", "int64"):
-        t0_i64 = obs_raw.min()
-        sort_keys = obs_raw.view(np.uint64) - np.int64(t0_i64).view(np.uint64)
+    if parsed.kind == "int64":
+        sort_keys: npt.NDArray[Any] = obs_raw - obs_raw.min()
         rel_times = sort_keys.astype(np.float64) / parsed.scale
-    elif parsed.kind == "uint64":
-        sort_keys = obs_raw - obs_raw.min()
-        rel_times = sort_keys.astype(np.float64)
-    elif parsed.kind == "object_int":
-        t0_obj = min(obs_raw)
-        diffs = [val - t0_obj for val in obs_raw]
-        try:
-            rel_times = np.asarray(diffs, dtype=np.float64)
-        except OverflowError as error:
-            raise ValueError(
-                "column 'time' duration in an irregular time series overflows "
-                "float64"
-            ) from error
-        sort_keys = np.asarray(diffs, dtype=object)
     else:
         t0 = float(obs_raw.min())
         with np.errstate(over="ignore"):
-            rel_times = obs_raw - t0
+            rel_times = np.asarray(obs_raw - t0, dtype=np.float64)
         sort_keys = rel_times
     if not bool(np.isfinite(rel_times).all()):
         raise ValueError(
             "column 'time' duration in an irregular time series overflows "
             "float64"
         )
-    span = float(rel_times.max())
-    return sort_keys, rel_times, span
+    return sort_keys, rel_times, float(rel_times.max())
 
 
 def _parse_columns(
     frame: pd.DataFrame,
 ) -> (
-    tuple[_typing.FloatArray, _ParsedTimes, list[Any], _typing.BoolArray] | None
+    tuple[
+        _typing.FloatArray,
+        _ParsedTimes,
+        npt.NDArray[np.intp],
+        list[Any],
+        _typing.BoolArray,
+    ]
+    | None
 ):
     """Validates frame columns/dtypes; returns ``None`` when no finite obs."""
     validate_irregular_frame(frame)
     values = _parse_values(frame["value"])
     times = _parse_times(frame["time"])
-    channels = _parse_channels(frame["channel"])
+    codes, unique_labels = _parse_channels(frame["channel"])
     if frame.empty:
         return None
     observed = np.isfinite(values)
     if not bool(observed.any()):
         return None
-    return values, times, channels, observed
-
-
-def is_missing_irregular(item: pd.DataFrame) -> bool:
-    """Whether an irregular long DataFrame is empty or has no finite value.
-
-    Validates columns and column dtypes/content even on 0-row or all-NaN
-    frames so malformed frames fail early.
-
-    Args:
-        item: Candidate irregular long-format DataFrame.
-
-    Returns:
-        ``True`` if empty or containing no finite ``'value'`` entries.
-
-    Raises:
-        ValueError: If columns, dtypes, timestamps, or channels are invalid.
-    """
-    return _parse_columns(item) is None
+    return values, times, codes, unique_labels, observed
 
 
 def is_missing_series(item: Any) -> bool:
     """Whether any time-series item is missing, including irregular frames.
 
+    Malformed irregular-looking DataFrames fail early even when empty or
+    all-NaN.
+
     Args:
-        item: Candidate 1-D/2-D array, wide DataFrame, ``IrregularSeries``,
-            or irregular long DataFrame.
+        item: Candidate 1-D/2-D array, wide DataFrame, or irregular long
+            DataFrame.
 
     Returns:
         ``True`` if ``item`` is missing, empty, or has no finite value.
@@ -588,10 +498,8 @@ def is_missing_series(item: Any) -> bool:
     """
     if _base._is_missing(item):  # noqa: SLF001 - shared missing semantics.
         return True
-    if isinstance(item, IrregularSeries):
-        return not bool(item.mask.any())
     if looks_like_irregular_frame(item):
-        return is_missing_irregular(item)
+        return _parse_columns(item) is None
     if isinstance(item, pd.DataFrame):
         if item.empty:
             return True
@@ -604,33 +512,29 @@ def is_missing_series(item: Any) -> bool:
 
 
 def _fill_irregular_arrays(
-    obs_channels: list[Any],
+    obs_codes: npt.NDArray[np.intp],
+    unique_labels: list[Any],
     channel_order: tuple[Any, ...],
     sort_keys: npt.NDArray[Any],
     rel_times: _typing.FloatArray,
     obs_values: _typing.FloatArray,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.BoolArray]:
-    """Groups observations by channel and sorts stably by unrounded key."""
-    pos_map = {_channel_key(ch): idx for idx, ch in enumerate(channel_order)}
-    groups: list[list[int]] = [[] for _ in channel_order]
-    for obs_idx, ch in enumerate(obs_channels):
-        groups[pos_map[_channel_key(ch)]].append(obs_idx)
-    longest = max(len(g) for g in groups)
+    """Groups observations by channel and sorts stably with ``np.lexsort``."""
+    pos_map = {ch: idx for idx, ch in enumerate(channel_order)}
+    code_to_row = np.array(
+        [pos_map.get(ch, -1) for ch in unique_labels], dtype=np.intp
+    )
+    row_idx = code_to_row[obs_codes]
+    order = np.lexsort((sort_keys, row_idx))
+    sorted_rows = row_idx[order]
+    counts = np.bincount(sorted_rows, minlength=len(channel_order))
+    longest = int(counts.max())
+    starts = np.cumsum(counts) - counts
+    col_idx = np.arange(len(sorted_rows), dtype=np.intp) - starts[sorted_rows]
     values, times, mask = _empty_buffers((len(channel_order), longest))
-    for row, idx_list in enumerate(groups):
-        if not idx_list:
-            continue
-        idx_arr = np.asarray(idx_list, dtype=np.intp)
-        row_keys = sort_keys[idx_arr]
-        if row_keys.dtype == object:
-            order = sorted(range(len(idx_arr)), key=lambda i: row_keys[i])
-        else:
-            order = np.argsort(row_keys, kind="mergesort").tolist()
-        ordered = idx_arr[order]
-        count = len(ordered)
-        times[row, :count] = rel_times[ordered]
-        values[row, :count] = obs_values[ordered]
-        mask[row, :count] = True
+    values[sorted_rows, col_idx] = obs_values[order]
+    times[sorted_rows, col_idx] = rel_times[order]
+    mask[sorted_rows, col_idx] = True
     return values, times, mask
 
 
@@ -638,6 +542,10 @@ def parse_irregular(
     frame: pd.DataFrame, *, channels: Sequence[Any] | None = None
 ) -> IrregularSeries:
     """Parses one irregular long DataFrame into :class:`IrregularSeries`.
+
+    Duplicate ``(time, channel)`` rows are retained in input order, non-finite
+    ``'value'`` entries (including ``inf``) are dropped as unobserved, and
+    ``t0`` is the earliest timestamp with a finite ``'value'``.
 
     Args:
         frame: DataFrame with columns ``('time', 'channel', 'value')``.
@@ -658,23 +566,25 @@ def parse_irregular(
             "column 'value' in an irregular time series has no finite "
             "observation"
         )
-    raw_values, parsed_times, raw_channels, observed = parsed
+    raw_values, parsed_times, codes, unique_labels, observed = parsed
     obs_values = raw_values[observed]
-    obs_channels = [
-        ch
-        for ch, keep in zip(raw_channels, observed.tolist(), strict=True)
-        if keep
-    ]
+    obs_codes = codes[observed]
+    obs_unique = [unique_labels[c] for c in np.unique(obs_codes).tolist()]
     if channels is None:
-        channel_order = _sort_channels(obs_channels, source="column 'channel'")
+        channel_order = _sort_channels(obs_unique, source="column 'channel'")
     else:
         channel_order = _validated_channels(channels)
         _check_known_channels(
-            obs_channels, channel_order, source="column 'channel'"
+            obs_unique, channel_order, source="column 'channel'"
         )
     sort_keys, rel_times, span = _relative_times(parsed_times, observed)
     values, times, mask = _fill_irregular_arrays(
-        obs_channels, channel_order, sort_keys, rel_times, obs_values
+        obs_codes,
+        unique_labels,
+        channel_order,
+        sort_keys,
+        rel_times,
+        obs_values,
     )
     return IrregularSeries(
         values=values,
@@ -686,63 +596,20 @@ def parse_irregular(
     )
 
 
-def _reindex_series(
-    series: IrregularSeries, target: tuple[Any, ...]
-) -> IrregularSeries:
-    """Maps an :class:`IrregularSeries` onto channel vocabulary ``target``."""
-    src_keys = tuple(_channel_key(c) for c in series.channels)
-    dst_keys = tuple(_channel_key(c) for c in target)
-    _check_known_channels(
-        series.channels, target, source="IrregularSeries.channels"
-    )
-    if src_keys == dst_keys:
-        if (
-            series.values.dtype == np.float64
-            and series.times.dtype == np.float64
-        ):
-            return series
-        return IrregularSeries(
-            values=np.asarray(series.values, dtype=np.float64),
-            times=np.asarray(series.times, dtype=np.float64),
-            mask=series.mask,
-            channels=target,
-            span=series.span,
-            time_unit=series.time_unit,
-        )
-    src_pos = {key: i for i, key in enumerate(src_keys)}
-    values, times, mask = _empty_buffers((len(target), series.values.shape[1]))
-    for dst, key in enumerate(dst_keys):
-        if key in src_pos:
-            src = src_pos[key]
-            values[dst] = series.values[src]
-            times[dst] = series.times[src]
-            mask[dst] = series.mask[src]
-    return IrregularSeries(
-        values=values,
-        times=times,
-        mask=mask,
-        channels=target,
-        span=series.span,
-        time_unit=series.time_unit,
-    )
-
-
 def from_regular(
-    item: Any,
-    *,
-    channels: Sequence[Any] | None = None,
-    expected_channels: int | None = None,
+    item: Any, *, channels: Sequence[Any] | None = None
 ) -> IrregularSeries:
     """Converts a 1-D/2-D regular series or wide DataFrame to layout.
 
-    Named wide DataFrames are aligned by column name when ``channels`` is
-    provided instead of relabeling columns positionally.
+    Wide DataFrames keep positional column order (matching the regular time
+    encoders' ``to_numpy`` reading) and receive integer positional labels
+    ``0, 1, ...`` unless ``channels`` supplies names for those positions.
 
     Args:
         item: 1-D array ``(length,)``, 2-D array ``(length, n_channels)``,
             or wide DataFrame with channels as columns.
-        channels: Optional target channel vocabulary.
-        expected_channels: Optional expected channel count.
+        channels: Optional ordered channel vocabulary whose length must match
+            the item's channel count.
 
     Returns:
         An :class:`IrregularSeries` with ``time_unit="numeric"`` and index
@@ -750,8 +617,7 @@ def from_regular(
 
     Raises:
         ValueError: If ``item`` is unreadable, has rank other than 1 or 2,
-            has no finite value, or disagrees with ``channels`` or
-            ``expected_channels``.
+            has no finite value, or disagrees with ``len(channels)``.
     """
     try:
         arr = (
@@ -773,13 +639,15 @@ def from_regular(
             f"(length, n_channels); got shape {arr.shape}"
         )
     n_channels = int(arr.shape[1])
-    if isinstance(item, pd.DataFrame):
-        native_channels = _validated_channels(
-            list(item.columns), source="DataFrame columns"
-        )
+    if channels is None:
+        out_channels: tuple[Any, ...] = tuple(range(n_channels))
     else:
-        native_channels = tuple(range(n_channels))
-
+        out_channels = _validated_channels(channels)
+        if n_channels != len(out_channels):
+            raise ValueError(
+                f"time series has {n_channels} channel(s), expected "
+                f"{len(out_channels)}"
+            )
     finite = np.isfinite(arr)
     finite_rows = np.flatnonzero(finite.any(axis=1))
     if not finite_rows.size:
@@ -790,77 +658,13 @@ def from_regular(
     mask = finite.T.copy()
     values = np.where(mask, arr.T, np.nan)
     times = np.where(mask, time_axis[np.newaxis, :], np.nan)
-    series = IrregularSeries(
-        values=values,
-        times=times,
-        mask=mask,
-        channels=native_channels,
-        span=span,
-        time_unit="numeric",
-    )
-    if channels is None:
-        _check_expected_channels(n_channels, expected_channels)
-        return series
-    target = _validated_channels(channels)
-    _check_expected_channels(len(target), expected_channels)
-    if isinstance(item, pd.DataFrame):
-        return _reindex_series(series, target)
-    _check_expected_channels(n_channels, len(target))
     return IrregularSeries(
         values=values,
         times=times,
         mask=mask,
-        channels=target,
+        channels=out_channels,
         span=span,
         time_unit="numeric",
-    )
-
-
-def as_irregular(
-    item: Any,
-    *,
-    channels: Sequence[Any] | None = None,
-    expected_channels: int | None = None,
-) -> IrregularSeries:
-    """Converts or reindexes any supported series into :class:`IrregularSeries`.
-
-    Args:
-        item: An :class:`IrregularSeries`, irregular long DataFrame, or
-            regular 1-D/2-D array / wide DataFrame.
-        channels: Optional target channel vocabulary.
-        expected_channels: Optional expected channel count.
-
-    Returns:
-        An :class:`IrregularSeries` in float64 ``(values, times, mask)`` layout.
-
-    Raises:
-        ValueError: If validation, channel alignment, or channel counts fail.
-    """
-    if isinstance(item, IrregularSeries):
-        if channels is None:
-            _check_expected_channels(len(item.channels), expected_channels)
-            if (
-                item.values.dtype == np.float64
-                and item.times.dtype == np.float64
-            ):
-                return item
-            return IrregularSeries(
-                values=np.asarray(item.values, dtype=np.float64),
-                times=np.asarray(item.times, dtype=np.float64),
-                mask=item.mask,
-                channels=item.channels,
-                span=item.span,
-                time_unit=item.time_unit,
-            )
-        target = _validated_channels(channels)
-        _check_expected_channels(len(target), expected_channels)
-        return _reindex_series(item, target)
-    if looks_like_irregular_frame(item):
-        series = parse_irregular(item, channels=channels)
-        _check_expected_channels(len(series.channels), expected_channels)
-        return series
-    return from_regular(
-        item, channels=channels, expected_channels=expected_channels
     )
 
 
@@ -875,14 +679,17 @@ def infer_channels(items: Sequence[Any]) -> tuple[Any, ...]:
         item is missing or empty.
 
     Raises:
-        ValueError: If any item is invalid or channel labels are incomparable
-            or mix booleans with numbers.
+        ValueError: If any item is invalid or channel labels are incomparable.
     """
     labels: list[Any] = []
     for item in items:
         if is_missing_series(item):
             continue
-        series = as_irregular(item)
+        series = (
+            parse_irregular(item)
+            if looks_like_irregular_frame(item)
+            else from_regular(item)
+        )
         labels.extend(series.channels)
     if not labels:
         return (0,)
@@ -890,95 +697,66 @@ def infer_channels(items: Sequence[Any]) -> tuple[Any, ...]:
 
 
 def stack_irregular(
-    items: Sequence[Any],
-    *,
-    channels: Sequence[Any] | None = None,
-    expected_channels: int | None = None,
-) -> IrregularBatch | None:
-    """Pads a sequence of series into an :class:`IrregularBatch` in one pass.
+    items: Sequence[Any], channels: Sequence[Any]
+) -> IrregularBatch:
+    """Pads a sequence of series onto a fixed channel vocabulary.
 
-    Validates every item (including irregular-looking frames, explicit
-    ``channels``, ``expected_channels``, and uniform ``time_unit`` across
-    non-missing items) even when another item is missing. Returns ``None``
-    when ``items`` is empty or any item is missing.
+    Every item is validated even when other items are missing. Missing items
+    stay in place as rows with an all-``False`` mask, ``NaN`` values and
+    times, and ``NaN`` span.
 
     Args:
         items: Sequence of series items.
-        channels: Optional shared channel vocabulary.
-        expected_channels: Optional expected channel count.
+        channels: Required ordered channel vocabulary (typically recorded at
+            ``fit`` with :func:`infer_channels`).
 
     Returns:
         An :class:`IrregularBatch` with shapes ``(n, n_channels, length)`` and
-        ``spans`` of shape ``(n,)``, or ``None`` if empty or any item is
-        missing.
+        ``spans`` of shape ``(n,)``.
 
     Raises:
-        ValueError: If any item, channel vocabulary, channel count, or mixed
-            ``time_unit`` is invalid.
+        ValueError: If ``channels``, any item, or mixed ``time_unit`` values
+            are invalid.
     """
-    if not items:
-        return None
-    explicit_channels = (
-        None if channels is None else _validated_channels(channels)
-    )
-    if explicit_channels is not None:
-        _check_expected_channels(len(explicit_channels), expected_channels)
-
-    has_missing = False
-    parsed: list[IrregularSeries] = []
+    target = _validated_channels(channels)
+    parsed: list[IrregularSeries | None] = []
     for item in items:
         if is_missing_series(item):
-            has_missing = True
-            continue
-        if explicit_channels is not None and not isinstance(
-            item, (pd.DataFrame, IrregularSeries)
-        ):
-            parsed.append(from_regular(item, channels=explicit_channels))
+            parsed.append(None)
+        elif looks_like_irregular_frame(item):
+            parsed.append(parse_irregular(item, channels=target))
         else:
-            parsed.append(as_irregular(item))
+            parsed.append(from_regular(item, channels=target))
 
-    if parsed:
-        time_unit = parsed[0].time_unit
-        for series in parsed[1:]:
+    valid = [series for series in parsed if series is not None]
+    if valid:
+        time_unit: _TimeUnit = valid[0].time_unit
+        for series in valid[1:]:
             if series.time_unit != time_unit:
                 raise ValueError(
-                    "column 'time' cannot mix numeric/index and datetime "
-                    "timestamps within one batch"
+                    "column 'time' cannot mix numeric/index and datetime/"
+                    "timedelta timestamps within one batch"
                 )
-        if explicit_channels is None:
-            observed_labels: list[Any] = []
-            for series in parsed:
-                observed_labels.extend(series.channels)
-            shared_channels = _sort_channels(
-                observed_labels, source="channel vocabulary"
-            )
-        else:
-            shared_channels = explicit_channels
-        _check_expected_channels(len(shared_channels), expected_channels)
-        reindexed = [_reindex_series(s, shared_channels) for s in parsed]
+        max_width = max(series.values.shape[1] for series in valid)
     else:
-        return None
+        time_unit = "numeric"
+        max_width = 0
 
-    if has_missing:
-        return None
-
-    n_items = len(reindexed)
-    length = max(series.values.shape[1] for series in reindexed)
-    values, times, mask = _empty_buffers(
-        (n_items, len(shared_channels), length)
-    )
-    spans = np.empty(n_items, dtype=np.float64)
-    for idx, series in enumerate(reindexed):
-        width = series.values.shape[1]
-        values[idx, :, :width] = series.values
-        times[idx, :, :width] = series.times
-        mask[idx, :, :width] = series.mask
-        spans[idx] = series.span
+    values, times, mask = _empty_buffers((len(items), len(target), max_width))
+    spans = np.full(len(items), np.nan, dtype=np.float64)
+    for idx, entry in enumerate(parsed):
+        if entry is None:
+            continue
+        width = entry.values.shape[1]
+        values[idx, :, :width] = entry.values
+        times[idx, :, :width] = entry.times
+        mask[idx, :, :width] = entry.mask
+        spans[idx] = entry.span
     return IrregularBatch(
         values=values,
         times=times,
         mask=mask,
-        channels=shared_channels,
+        channels=target,
         spans=spans,
         time_unit=time_unit,
     )
