@@ -42,6 +42,7 @@ import dataclasses
 import random
 import types
 from typing import Any
+import warnings
 
 import numpy as np
 import numpy.typing as npt
@@ -277,6 +278,16 @@ class MemberPipeline:
         self.token = token
         self.seeds = seeds
         self.shuffle = shuffle
+        self._categorical: Any = None
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restores pickled state, upgrading pre-categorical 2-tuple seeds."""
+        self.__dict__.update(state)
+        self.__dict__.setdefault("_categorical", None)
+        seeds = self.__dict__.get("seeds")
+        if isinstance(seeds, tuple) and len(seeds) == 2:
+            rebalance_seed, shuffle_seed = seeds
+            self.seeds = (rebalance_seed, 0, shuffle_seed)
 
     def fit(
         self,
@@ -331,24 +342,14 @@ class MemberPipeline:
                 categorical_mask[self.keep_]
             ).tolist()
         kept = context[:, self.keep_]
-        if len(self.seeds) == 2:
-            # Support legacy pickled MemberPipelines with (rebalance, shuffle).
-            if kept_categorical:
-                raise ValueError(
-                    "legacy 2-tuple MemberPipeline seeds cannot fit "
-                    "categorical columns"
-                )
-            rebalance_seed, shuffle_seed = self.seeds
-            categorical_seed = 0
-        else:
-            rebalance_seed, categorical_seed, shuffle_seed = self.seeds
+        rebalance_seed, categorical_seed, shuffle_seed = self.seeds
         self._rebalance = preprocess.RebalanceFeatureDistribution(
             **PIPELINES[self.token], enable_parallel=False
         )
         self._rebalance.fit(kept, kept_categorical, rebalance_seed)
         rebalanced, rebalanced_categorical = self._rebalance.transform(kept)
         if rebalanced_categorical:
-            self._categorical: Any = preprocess.CategoricalFeatureEncoder(
+            self._categorical = preprocess.CategoricalFeatureEncoder(
                 **CATEGORICAL_ENCODERS[self.token],
                 onehot_size_fallback=RECIPE.onehot_size_fallback,
             )
@@ -392,8 +393,7 @@ class MemberPipeline:
         Raises:
             ValueError: If the pipeline was fitted with categorical columns.
         """
-        # getattr handles pipelines pickled without _categorical.
-        if getattr(self, "_categorical", None) is not None:
+        if self._categorical is not None:
             raise ValueError(
                 "MemberPipeline.forward does not support categorical columns"
             )
@@ -442,11 +442,18 @@ class MemberPipeline:
         ``transformer`` and ``category_mappings`` attributes, since upstream
         provides no standalone ``transform`` method.
         """
-        # getattr handles pipelines pickled without _categorical.
-        encoder = getattr(self, "_categorical", None)
+        encoder = self._categorical
         if encoder is None or encoder.transformer is None:
             return features
-        encoded = np.asarray(encoder.transformer.transform(features))
+        # Unseen query categories map to missing values by lazy's interface;
+        # suppress sklearn's per-member unknown-category warning.
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r"Found unknown categories in columns",
+                category=UserWarning,
+            )
+            encoded = np.asarray(encoder.transformer.transform(features))
         mappings = getattr(encoder, "category_mappings", None)
         if mappings:
             # Apply upstream's category permutations; transformer.transform

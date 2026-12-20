@@ -83,11 +83,12 @@ change the API.
 
 ### Changed
 
-- `LimiXBarDistribution` now sets `native_categorical = True` and encodes
-  columns marked by `categorical_features` with LimiX's own
-  `CategoricalFeatureEncoder` fitted on the context alone (no heuristic
-  categorical detection). All-numeric tables and `limix.npz` goldens are
-  unchanged ([#353](https://github.com/biprateep/lazy-tfm/issues/353)).
+- LimiX-2 now encodes the columns that `categorical_features` marks with
+  LimiX's own categorical encoder fitted on the context alone (matching
+  LimiX's trained recipe, with no heuristic categorical detection), which
+  changes its predictions on tables with categorical columns. All-numeric
+  tables and `limix.npz` goldens are unchanged
+  ([#353](https://github.com/biprateep/lazy-tfm/issues/353)).
 - `Tabularizer.remainder` now defaults to `"infer"` (and `Tabularizer.columns`
   defaults to `None`), so `Tabularizer(columns={...})` without `remainder=`
   infers undeclared columns (prose strings can become `"text"`, and path

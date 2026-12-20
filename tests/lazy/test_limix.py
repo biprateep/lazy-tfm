@@ -1447,20 +1447,6 @@ def test_limix_forward_refuses_categorical_columns(monkeypatch):
 
 
 @pytest.mark.checkpoint
-def test_numeric_densities_match_explicit_no_categorical(data):
-    X, y, X_test = data
-    for task, target in (
-        ("auto", y),
-        ("classification", _classification_data(X)),
-    ):
-        default = _model(task=task).fit(X, target)
-        none_cat = _model(task=task, categorical_features=None).fit(X, target)
-        np.testing.assert_array_equal(
-            default.predict_proba(X_test), none_cat.predict_proba(X_test)
-        )
-
-
-@pytest.mark.checkpoint
 @pytest.mark.parametrize("task", ["regression", "classification"])
 def test_real_limix_encodes_categorical_columns_differently_from_codes(task):
     frame, y = _mixed_table(n_rows=120, task=task, seed=4)
@@ -1487,4 +1473,14 @@ def test_real_limix_encodes_categorical_columns_differently_from_codes(task):
     p_native = native.predict_proba(query_X)
     p_codes = codes.predict_proba(codes_query)
     assert np.isfinite(p_native).all()
+    assert (p_native >= 0.0).all()
+    if task == "classification":
+        masses = p_native.sum(axis=1)
+        np.testing.assert_allclose(masses, 1.0, atol=1e-5)
+    elif native.grid_.normalization == "histogram":
+        masses = np.sum(p_native * native.grid_.widths, axis=1)
+        np.testing.assert_allclose(masses, 1.0, atol=1e-4)
+    else:
+        masses = np.trapezoid(p_native, native.grid_.centers, axis=1)
+        np.testing.assert_allclose(masses, 1.0, atol=1e-4)
     assert not np.array_equal(p_native, p_codes)

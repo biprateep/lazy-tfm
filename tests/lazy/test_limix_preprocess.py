@@ -8,6 +8,7 @@ import inspect
 import json
 import pickle
 import random
+import warnings
 
 import limix_skip
 import numpy as np
@@ -601,7 +602,14 @@ def test_onehot_tokens_encode_categories_row_independently(token):
     ).fit(ctx, categorical=cat)
     # Binary drops to 1 col; 3-level expands to 3 cols -> 4 encoded cols.
     out_ctx = pipe.transform(ctx)
-    out_q = pipe.transform(query)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out_q = pipe.transform(query)
+    assert not any(
+        issubclass(w.category, UserWarning)
+        and "Found unknown categories" in str(w.message)
+        for w in caught
+    )
     expected_width = 8 if token == "none+original" else 6
     assert out_ctx.shape[1] == pipe.n_features_out_ == expected_width
     assert np.isfinite(out_ctx).all()
@@ -654,24 +662,6 @@ def test_onehot_size_fallback_returns_rebalanced_features_unchanged():
     np.testing.assert_array_equal(
         pipe.transform(query), pipe._rebalance.transform(query)[0]
     )
-
-
-@needs_limix
-def test_legacy_two_tuple_seeds_fit_numeric_and_refuse_categorical(features):
-    ctx, query = features[:80], features[80:90]
-    modern = _limix_preprocess.MemberPipeline(
-        "auto_power", (11, 22, 33), shuffle=True
-    ).fit(ctx)
-    legacy = _limix_preprocess.MemberPipeline(
-        "auto_power", (11, 33), shuffle=True
-    ).fit(ctx)
-    np.testing.assert_array_equal(
-        legacy.transform(query), modern.transform(query)
-    )
-    with pytest.raises(ValueError, match="legacy 2-tuple"):
-        _limix_preprocess.MemberPipeline(
-            "auto_power", (11, 33), shuffle=True
-        ).fit(ctx, categorical=np.array([True] + [False] * (ctx.shape[1] - 1)))
 
 
 @needs_limix
@@ -729,8 +719,11 @@ def test_legacy_unpickled_pipeline_without_categorical_transforms_numeric(
         "none", (1, 2, 3), shuffle=False
     ).fit(ctx)
     expected = pipe.transform(query)
+    del pipe._categorical
+    pipe.seeds = (pipe.seeds[0], pipe.seeds[2])
     restored = pickle.loads(pickle.dumps(pipe))
-    del restored._categorical
+    assert restored._categorical is None
+    assert restored.seeds == (1, 0, 3)
     np.testing.assert_array_equal(restored.transform(query), expected)
 
 

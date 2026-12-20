@@ -50,7 +50,7 @@ regression configuration shipped with LimiX, next to LAZY's.
 | Feature shuffling | a shuffle, a rotation or none, by member | a shuffle (`feature_shuffle=True`) |
 | Softmax temperature | 0.9, then the members' probabilities averaged | the same (`softmax_temperature="auto"`) |
 | Outlier clipping | none | none (`outlier_threshold="auto"`) |
-| Categorical columns | detected (fewer than 4 distinct values in at least 100 rows) and encoded | declared only (`categorical_features`), encoded on the context only |
+| Categorical columns | detected (fewer than 4 distinct values in at least 100 rows) and encoded | marked by `categorical_features` (unordered `category` columns by default), encoded on the context only |
 | Preprocessing fitted on | the context only | the context only |
 | Key/value cache | none | on, ported from LimiX (`kv_cache=True`) |
 | Precision | float16 autocast on a GPU, float32 on a CPU | float16 autocast on a CUDA GPU, float32 on a CPU or an Apple GPU (`mixed_precision=True`) |
