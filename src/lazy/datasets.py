@@ -55,8 +55,10 @@ through the same code, either via :meth:`Catalog.from_frame` or by calling
 For trying a model on something other than photometry, :func:`load_dataset`
 loads a regression or classification dataset by name -- DC1, OpenML datasets
 pinned to their ids, TabArena's 51 tasks, OpenML-CTR23's 35 tasks,
-MulTaBench's 80 tables with text or images, PLAsTiCC's light curves
-(``"plasticc_ddf"`` and ``"plasticc_ddf_classes"``), or ``"chirp"``, a
+MulTaBench's 80 tables with text or images, PYRREGULAR's 34 irregular
+time-series classification datasets (``"pyrregular/<name>"``), PLAsTiCC's
+light curves (``"plasticc_ddf"`` and ``"plasticc_ddf_classes"``), or
+``"chirp"``, a
 one-feature toy curve with chunks cut out, generated on the spot --
 downloading it once and caching it under :func:`data_home`, and
 :func:`list_datasets` lists them without downloading anything::
@@ -99,6 +101,7 @@ from lazy import _inputs
 from lazy import _multabench
 from lazy import _openml_tasks
 from lazy import _plasticc
+from lazy import _pyrregular
 from lazy import _tabarena
 from lazy import _typing
 from lazy import _warnings
@@ -1566,6 +1569,7 @@ class _Entry:
     parser: Literal["auto", "liac-arff"] = "auto"
     multabench: _multabench.Table | None = None
     openml_task: _openml_tasks.Task | None = None
+    pyrregular: _pyrregular.Table | None = None
     zenodo: int | None = None
     options: frozenset[str] = frozenset()
     has_split: bool = False
@@ -1578,6 +1582,8 @@ class _Entry:
             return "Generated"
         if self.multabench is not None:
             return f"Hugging Face multabench/{self.multabench.repo}"
+        if self.pyrregular is not None:
+            return f"Hugging Face {_pyrregular.REPO_ID}"
         if self.zenodo is not None:
             return f"Zenodo {self.zenodo}"
         if self.openml_task is not None:
@@ -1596,6 +1602,8 @@ class _Entry:
                 "https://huggingface.co/datasets/multabench/"
                 + self.multabench.repo
             )
+        if self.pyrregular is not None:
+            return self.pyrregular.url
         if self.zenodo is not None:
             return f"https://zenodo.org/records/{self.zenodo}"
         if self.openml_task is not None:
@@ -1861,6 +1869,28 @@ def _suite(suite: types.ModuleType) -> dict[str, _Entry]:
 for _entries in map(_suite, _SUITES):
     _REGISTRY.update(_entries)
 
+# PYRREGULAR's 34 ICLR 2026 irregular time-series benchmark datasets.
+_REGISTRY.update(
+    {
+        f"{_pyrregular.PREFIX}{name}": _Entry(
+            data_id=None,
+            target=table.target,
+            n_rows=table.n_rows,
+            n_features=1,
+            description=(
+                f"PYRREGULAR: {table.title} ({table.n_channels} channels,"
+                f" {table.n_classes} classes)"
+            ),
+            license=table.license,
+            citation=_pyrregular.CITATION,
+            pyrregular=table,
+            has_split=True,
+            task=table.task,
+        )
+        for name, table in _pyrregular.DATASETS.items()
+    }
+)
+
 
 def list_datasets() -> pd.DataFrame:
     """Lists the datasets :func:`load_dataset` knows, without downloading any.
@@ -1972,6 +2002,16 @@ def load_dataset(
     ids and to the OpenML tasks that fix their splits. The user guide's page
     on datasets describes them.
 
+    The datasets named ``"pyrregular/<name>"`` are the 34 irregular
+    time-series classification datasets of the PYRREGULAR ICLR 2026 benchmark,
+    pinned to the ``data-v1`` commit on Hugging Face Hub
+    (``splandi/pyrregular``), verified against pinned SHA-256 digests, and
+    cached under ``data_home()/"pyrregular"``. Each returns a single feature
+    column ``"series"`` of irregular long-format DataFrames with columns
+    ``("time", "channel", "value")`` (``modalities={"series": "time"}``) and
+    an unordered :class:`pandas.Categorical` target, using only base
+    dependencies (``h5py`` and ``huggingface-hub``).
+
     ``"plasticc_ddf"`` is PLAsTiCC's simulated LSST light curves of the
     extragalactic objects in the Deep Drilling Fields, from Zenodo record
     2539456, with the target ``true_z``. Each ``flux_<band>`` column, one
@@ -2016,8 +2056,9 @@ def load_dataset(
     Args:
         name: A dataset's name, one of the index of :func:`list_datasets`.
         split: When ``True``, return the dataset's own train/test split:
-            DC1's challenge split, the chirp's gaps as the test rows, or
-            the split ``fold`` of MulTaBench, TabArena or OpenML-CTR23.
+            DC1's challenge split, the chirp's gaps as the test rows,
+            PYRREGULAR's default train/test split, or the split ``fold`` of
+            MulTaBench, TabArena or OpenML-CTR23.
             The other OpenML datasets have none.
             When ``False``, the training and test rows come concatenated,
             in that order.
@@ -2088,6 +2129,8 @@ def load_dataset(
     parts: list[tuple[pd.DataFrame, _Target]]
     if entry.multabench is not None:
         parts, modalities = _load_multabench(entry, split, data_home, **options)
+    elif entry.pyrregular is not None:
+        parts, modalities = _load_pyrregular(entry, split, data_home)
     elif entry.openml_task is not None:
         parts = _load_openml_task(entry, name, split, data_home, **options)
     elif entry.generated:
@@ -2209,6 +2252,43 @@ def _load_multabench(
         for rows in _multabench.split(len(y), fold, size, y=split_y)
     ]
     return parts, modalities
+
+
+def _load_pyrregular(
+    entry: _Entry,
+    split: bool,
+    root: str | pathlib.Path | None,
+) -> tuple[list[tuple[pd.DataFrame, _Target]], dict[str, str]]:
+    """Loads a PYRREGULAR dataset, whole or split by its default split.
+
+    Args:
+        entry: The dataset's registry entry.
+        split: Whether to split into train and test Datasets.
+        root: The ``data_home`` argument.
+
+    Returns:
+        The parts, ``(X, y)`` each, and ``modalities``.
+
+    Raises:
+        OSError: If the file cannot be fetched, fails SHA-256 verification,
+            has an unexpected HDF5 schema, or lacks both train and test rows.
+    """
+    table = entry.pyrregular
+    assert table is not None
+    X, y, is_test, modalities = _pyrregular.load(table, _resolve_home(root))
+    if not split:
+        return [(X, y)], modalities
+    train_idx = np.flatnonzero(~is_test)
+    test_idx = np.flatnonzero(is_test)
+    if len(train_idx) == 0 or len(test_idx) == 0:
+        raise OSError(
+            f"{table.filename}: split coordinate {table.split!r} did not"
+            " separate train and test rows"
+        )
+    return [
+        (X.iloc[train_idx], y[train_idx]),
+        (X.iloc[test_idx], y[test_idx]),
+    ], modalities
 
 
 def _fetch_openml(
