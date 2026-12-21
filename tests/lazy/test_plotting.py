@@ -368,6 +368,27 @@ def test_asking_for_no_pdf_is_refused(predictions, arguments):
         plotting.plot_pdfs(lazy.datasets.DC1_GRID, pdfs, **arguments)
 
 
+def test_plot_pdfs_index_and_axes_validation(predictions):
+    _, pdfs, _ = predictions
+    int_axes = plotting.plot_pdfs(lazy.datasets.DC1_GRID, pdfs, indices=[1, 2])
+    float_axes = plotting.plot_pdfs(
+        lazy.datasets.DC1_GRID, pdfs, indices=[1.0, 2.0]
+    )
+    for a, b in zip(int_axes, float_axes, strict=True):
+        np.testing.assert_array_equal(
+            a.lines[0].get_ydata(), b.lines[0].get_ydata()
+        )
+    with pytest.raises(ValueError, match="integer row positions"):
+        plotting.plot_pdfs(lazy.datasets.DC1_GRID, pdfs, indices=[True, False])
+    with pytest.raises(ValueError, match="indices must lie in"):
+        plotting.plot_pdfs(lazy.datasets.DC1_GRID, pdfs, indices=[999])
+    _, two_axes = plt.subplots(1, 2)
+    with pytest.raises(ValueError, match="at least 3"):
+        plotting.plot_pdfs(
+            lazy.datasets.DC1_GRID, pdfs, indices=[0, 1, 2], axes=two_axes
+        )
+
+
 @pytest.mark.parametrize(
     ("name", "written"),
     [

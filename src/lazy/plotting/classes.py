@@ -293,6 +293,7 @@ def plot_class_probabilities(
     if y_true is not None:
         truth_codes = _validate_y_true(y_true, cls_arr, probs.shape[0])
 
+    created = axes is None
     flat_axes = diagnostics._panel_axes(  # noqa: SLF001 - shared helper.
         axes, chosen.size, layout="constrained"
     )
@@ -332,8 +333,19 @@ def plot_class_probabilities(
         ax.set_ylim(0.0, 1.05)
         ax.set_xlabel("class")
         ax.set_ylabel("probability")
-        if ordered or truth_codes is not None:
-            ax.legend(loc="best", fontsize="x-small")
+    if ordered or truth_codes is not None:
+        if created:
+            handles, legend_labels = flat_axes[0].get_legend_handles_labels()
+            flat_axes[0].figure.legend(
+                handles,
+                legend_labels,
+                loc="outside upper center",
+                ncol=len(legend_labels),
+                frameon=False,
+                fontsize="small",
+            )
+        else:
+            flat_axes[0].legend(loc="best", fontsize="x-small")
     for ax in flat_axes[chosen.size :]:
         ax.set_visible(False)
     return flat_axes

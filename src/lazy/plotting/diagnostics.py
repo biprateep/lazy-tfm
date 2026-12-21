@@ -865,7 +865,12 @@ def _rows_to_draw(
         raise ValueError("indices must be a non-empty 1-D sequence")
     if selected.size == 0:
         raise ValueError(f"indices: {empty_message}")
-    if selected.dtype.kind not in ("i", "u"):
+    if selected.dtype.kind == "f":
+        if not np.isfinite(selected).all() or not np.all(
+            selected == np.floor(selected)
+        ):
+            raise ValueError("indices must contain integer row positions")
+    elif selected.dtype.kind not in ("i", "u"):
         raise ValueError("indices must contain integer row positions")
     out = selected.astype(int)
     if (out < -n_rows).any() or (out >= n_rows).any():

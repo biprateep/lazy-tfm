@@ -238,7 +238,8 @@ def test_plot_class_probabilities_preserves_class_order_and_truth(classes):
         np.testing.assert_array_equal(truth_lines[0].get_xdata(), [pos, pos])
         assert ax.get_xlabel()
         assert ax.get_ylabel()
-        assert ax.get_legend() is not None
+        assert ax.get_legend() is None
+    assert len(axes[0].figure.legends) == 1
     axes[0].figure.canvas.draw()
 
 
@@ -293,7 +294,8 @@ def test_plot_class_probabilities_ordered_cdf_and_single_row_input():
     assert cdf_line.get_drawstyle() == "steps-mid"
     truth_line = next(line for line in ax.lines if line.get_label() == "truth")
     np.testing.assert_array_equal(truth_line.get_xdata(), [1, 1])
-    assert ax.get_legend() is not None
+    assert ax.get_legend() is None
+    assert len(ax.figure.legends) == 1
     assert ax.get_xlabel()
     assert ax.get_ylabel()
     ax.figure.canvas.draw()
@@ -344,10 +346,17 @@ def test_plot_class_probabilities_random_draw_negative_index_and_errors():
 
     fig, grid = plt.subplots(2, 2)
     supplied = plotting.plot_class_probabilities(
-        probs, classes, indices=[0, 2, 4], axes=grid
+        probs,
+        classes,
+        indices=[0, 2, 4],
+        y_true=["neg", "neg", "pos", "pos", "pos"],
+        axes=grid,
     )
     assert supplied.shape == (4,)
     assert sum(bool(ax.get_visible()) for ax in supplied) == 3
+    assert not fig.legends
+    assert supplied[0].get_legend() is not None
+    assert all(ax.get_legend() is None for ax in supplied[1:])
     fig.canvas.draw()
 
     with pytest.raises(ValueError, match="1-D with length"):
