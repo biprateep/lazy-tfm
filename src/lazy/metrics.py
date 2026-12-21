@@ -1040,76 +1040,14 @@ def _crps_terms(rows: _Rows) -> Any:
     """The CRPS of each row, by its grid's convention, shape (n,)."""
     truth, centers, density = rows.truth, rows.centers, rows.density
     if rows.edges is None:
-        return _crps_piecewise_linear(
+        return _arrays.crps_piecewise_linear(
             truth, centers, _grid_cdf(centers, None, density)
         )
     xp = array_api_compat.array_namespace(density)
     edges = np.asarray(rows.edges, dtype=float)
     mass = density * xp.asarray(_bin_widths(edges, centers.size))
     cdf = xp.cumulative_sum(mass, axis=1, include_initial=True)
-    return _crps_piecewise_linear(truth, edges, cdf)
-
-
-def _crps_piecewise_linear(
-    truth: _typing.FloatArray,
-    nodes: _typing.FloatArray,
-    cdf: _typing.FloatArray,
-) -> _typing.FloatArray:
-    """Exact CRPS of a CDF linear between nodes, 0 before and 1 after them.
-
-    On a piece of width ``w`` where ``F - c`` runs linearly from ``u`` to
-    ``v``, ``integral (F - c)^2 = w (u^2 + u v + v^2) / 3``; ``c`` is 0
-    below the truth and 1 above it, and the piece holding the truth is split
-    there.
-
-    Args:
-        truth: True values, shape (n,).
-        nodes: Strictly increasing nodes, shape (m,), m >= 2.
-        cdf: The CDF at the nodes, shape (n, m), a numpy array or a torch
-            tensor.
-
-    Returns:
-        The CRPS of each row, of ``cdf``'s kind and shape (n,).
-    """
-    xp = array_api_compat.array_namespace(cdf)
-    widths = np.diff(nodes)
-    lower, upper = cdf[:, :-1], cdf[:, 1:]
-    below = xp.asarray(widths) * (lower**2 + lower * upper + upper**2) / 3.0
-    lower, upper = lower - 1.0, upper - 1.0
-    above = xp.asarray(widths) * (lower**2 + lower * upper + upper**2) / 3.0
-    below_before = xp.cumulative_sum(below, axis=1, include_initial=True)
-    above_before = xp.cumulative_sum(above, axis=1, include_initial=True)
-    rows = np.arange(truth.size)
-    index = np.clip(
-        np.searchsorted(nodes, truth, side="right") - 1, 0, widths.size - 1
-    )
-    start, stop = nodes[index], nodes[index + 1]
-    split = np.clip(truth, start, stop)
-    cdf_start, cdf_stop = cdf[rows, index], cdf[rows, index + 1]
-    cdf_split = cdf_start + (cdf_stop - cdf_start) * xp.asarray(
-        split - start
-    ) / xp.asarray(stop - start)
-    left = (
-        xp.asarray(split - start)
-        * (cdf_start**2 + cdf_start * cdf_split + cdf_split**2)
-        / 3.0
-    )
-    right = (
-        xp.asarray(stop - split)
-        * (
-            (cdf_split - 1.0) ** 2
-            + (cdf_split - 1.0) * (cdf_stop - 1.0)
-            + (cdf_stop - 1.0) ** 2
-        )
-        / 3.0
-    )
-    after = above_before[:, -1] - above_before[rows, index + 1]
-    outside = np.maximum(nodes[0] - truth, 0.0) + np.maximum(
-        truth - nodes[-1], 0.0
-    )
-    return (
-        below_before[rows, index] + left + right + after + xp.asarray(outside)
-    )
+    return _arrays.crps_piecewise_linear(truth, edges, cdf)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1286,7 +1224,9 @@ classifier's ``score`` and :func:`density_scorer` score by these.
 """
 
 ECE_BINS = 15
-"""The equal-count bins :func:`expected_calibration_error` uses by default."""
+"""The equal-count bins :func:`reliability` and
+:func:`expected_calibration_error` use by default.
+"""
 
 
 def class_cde_loss(
@@ -1527,6 +1467,50 @@ def balanced_accuracy(
     return _balanced_accuracy(_correct(checked, codes), y_true)
 
 
+def reliability(
+    y_true: npt.ArrayLike,
+    probabilities: npt.ArrayLike,
+    classes: npt.ArrayLike | None = None,
+    *,
+    n_bins: int = ECE_BINS,
+    unseen: Unseen = "raise",
+) -> pd.DataFrame:
+    """Confidence and accuracy per equal-count bin of the top class.
+
+    The objects are sorted by the probability of their most probable class
+    and split into at most ``n_bins`` bins of about equal count: each edge
+    of :func:`numpy.array_split`'s equal split moves down to the first
+    object of its probability, so that objects of equal probability share
+    a bin, and the table does not depend on the order of the rows.
+    :func:`expected_calibration_error` is the count-weighted mean of
+    ``|accuracy - confidence|`` over this table.
+
+    Args:
+        y_true: The true labels, shape (n,): labels of ``classes``.
+        probabilities: Each row's probability of each class, shape (n, K);
+            each row is normalized here.
+        classes: The label of each column, shape (K,); None for the codes
+            0 to K - 1.
+        n_bins: The number of bins, a positive int; fewer objects give
+            one bin each.
+        unseen: What to do with a label outside ``classes``; see
+            :data:`UNSEEN`.
+
+    Returns:
+        A DataFrame with ``RangeIndex(0, B)`` (``1 <= B <= min(n_bins, n)``)
+        and columns ``n`` (``int64``), ``confidence`` (``float64``) and
+        ``accuracy`` (``float64``), sorted by ascending confidence.
+
+    Raises:
+        ValueError: If ``n_bins`` is not a positive int, ``probabilities``
+            has no rows or no classes, a label is outside ``classes`` under
+            ``unseen="raise"``, or the shapes disagree.
+    """
+    _check_n_bins(n_bins)
+    codes, checked = _class_rows(y_true, probabilities, classes, unseen)
+    return _reliability(checked, codes, n_bins)
+
+
 def expected_calibration_error(
     y_true: npt.ArrayLike,
     probabilities: npt.ArrayLike,
@@ -1561,12 +1545,11 @@ def expected_calibration_error(
         The calibration error, in [0, 1].
 
     Raises:
-        ValueError: If ``n_bins`` is not a positive int, a label is
-            outside ``classes`` under ``unseen="raise"``, or the shapes
-            disagree.
+        ValueError: If ``n_bins`` is not a positive int, ``probabilities``
+            has no rows or no classes, a label is outside ``classes`` under
+            ``unseen="raise"``, or the shapes disagree.
     """
-    if isinstance(n_bins, bool) or not isinstance(n_bins, int) or n_bins < 1:
-        raise ValueError(f"n_bins must be a positive int: {n_bins=}")
+    _check_n_bins(n_bins)
     codes, checked = _class_rows(y_true, probabilities, classes, unseen)
     return _calibration_error(checked, codes, n_bins)
 
@@ -1603,8 +1586,8 @@ def summarize_classes(
         The one-row table.
 
     Raises:
-        ValueError: If a label is outside ``classes`` under
-            ``unseen="raise"``, or the shapes disagree.
+        ValueError: If ``probabilities`` has no rows, a label is outside
+            ``classes`` under ``unseen="raise"``, or the shapes disagree.
     """
     codes, checked = _class_rows(y_true, probabilities, classes, unseen)
     names = CLASS_SCORES if ordered else CLASS_SCORES[:-1]
@@ -1639,26 +1622,60 @@ def _balanced_accuracy(
     return float(np.mean(recall))
 
 
-def _calibration_error(
+def _check_n_bins(n_bins: int) -> None:
+    """Refuses a bin count that is not a positive int."""
+    if isinstance(n_bins, bool) or not isinstance(n_bins, int) or n_bins < 1:
+        raise ValueError(f"n_bins must be a positive int: {n_bins=}")
+
+
+def _reliability(
     probabilities: _typing.FloatArray, codes: _typing.IntArray, n_bins: int
-) -> float:
-    """:func:`expected_calibration_error` of checked rows."""
+) -> pd.DataFrame:
+    """The reliability table of checked class probability rows."""
+    n_rows = len(codes)
+    if n_rows == 0 or probabilities.shape[1] == 0:
+        raise ValueError(
+            f"probabilities must be non-empty: {probabilities.shape=}"
+        )
     top = np.argmax(probabilities, axis=1)
-    confidence = probabilities[np.arange(len(top)), top]
+    confidence = probabilities[np.arange(n_rows), top]
     correct = (top == codes).astype(np.float64)
     order = np.argsort(confidence, kind="stable")
     ranked = confidence[order]
-    n_rows = len(order)
     # array_split's edges, each moved to the start of its run of ties.
     size, extra = divmod(n_rows, min(n_bins, n_rows))
     edges = np.arange(1, min(n_bins, n_rows)) * size + np.minimum(
         np.arange(1, min(n_bins, n_rows)), extra
     )
     edges = np.unique(np.searchsorted(ranked, ranked[edges], side="left"))
+    bins = np.split(order, edges[edges > 0])
+    return pd.DataFrame(
+        {
+            "n": np.array([len(rows) for rows in bins], dtype=np.int64),
+            "confidence": np.array(
+                [float(confidence[rows].mean()) for rows in bins],
+                dtype=np.float64,
+            ),
+            "accuracy": np.array(
+                [float(correct[rows].mean()) for rows in bins],
+                dtype=np.float64,
+            ),
+        }
+    )
+
+
+def _calibration_error(
+    probabilities: _typing.FloatArray, codes: _typing.IntArray, n_bins: int
+) -> float:
+    """:func:`expected_calibration_error` of checked rows."""
+    table = _reliability(probabilities, codes, n_bins)
+    # Sequential loop matches the summation order of the direct computation.
     error = 0.0
-    for rows in np.split(order, edges[edges > 0]):
-        error += len(rows) * abs(correct[rows].mean() - confidence[rows].mean())
-    return error / n_rows
+    for count, acc, conf in zip(
+        table["n"], table["accuracy"], table["confidence"], strict=True
+    ):
+        error += int(count) * abs(float(acc) - float(conf))
+    return float(error / len(codes))
 
 
 def _class_terms(
@@ -1919,6 +1936,41 @@ def pit_statistics(pit: npt.ArrayLike, n_bins: int = 20) -> dict[str, float]:
             np.mean((values < PIT_EXTREME) | (values > 1.0 - PIT_EXTREME))
         ),
     }
+
+
+def pit_coverage(
+    pit: npt.ArrayLike, levels: npt.ArrayLike
+) -> _typing.FloatArray:
+    """Empirical coverage of central credible intervals from PIT values.
+
+    For each nominal level ``q`` in ``levels``, this is the fraction of PIT
+    values satisfying ``|pit - 0.5| <= 0.5 * q``. Finite PIT values outside
+    ``[0, 1]`` are kept and fall outside every central interval for
+    ``q <= 1``.
+
+    Args:
+        pit: Finite PIT values, non-empty, shape (n,).
+        levels: Nominal central coverage levels in [0, 1], a scalar or
+            1-D array of shape (k,).
+
+    Returns:
+        Empirical coverage at each level, float64 array of shape (k,)
+        (shape ``(1,)`` for a scalar level, ``(0,)`` for empty ``levels``).
+
+    Raises:
+        ValueError: If ``pit`` is empty, not 1-D, or contains non-finite
+            values, or if ``levels`` is not a scalar or 1-D array within
+            [0, 1].
+    """
+    values = _check_nonempty_1d(pit, "pit")
+    if not np.isfinite(values).all():
+        raise ValueError("pit contains non-finite values")
+    nominal = _inputs.check_levels(levels, name="levels")
+    ordered = np.sort(np.abs(values - 0.5))
+    return np.asarray(
+        np.searchsorted(ordered, 0.5 * nominal, side="right") / values.size,
+        dtype=np.float64,
+    )
 
 
 def pdf_metrics(

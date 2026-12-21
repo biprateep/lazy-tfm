@@ -920,6 +920,25 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
     prior_weights = (
         getattr(model, "class_prior_weights_", None) if classifies else None
     )
+    member_perms: list[npt.NDArray[np.intp] | None] = []
+    if classifies:
+        classes = np.asarray(model.classes_)
+        for name, member in zip(model.named_estimators_, members, strict=True):
+            spec = ensemble._member_class_spec(member, ordered)  # noqa: SLF001 - shared alignment check.
+            if spec is None:
+                member_perms.append(None)
+                continue
+            member_classes, member_ordered = spec
+            if ensemble._check_class_order(  # noqa: SLF001 - shared alignment check.
+                member_classes, member_ordered, classes, ordered, member=name
+            ):
+                member_perms.append(None)
+            else:
+                member_perms.append(
+                    ensemble._class_permutation(  # noqa: SLF001 - shared alignment check.
+                        member_classes, classes, member=name
+                    )
+                )
 
     def density(query: list[Any], context: list[Any]) -> Any:
         """The members' densities, pooled as the ensemble pools them."""
@@ -929,7 +948,11 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
         ]
         if classifies:
             pooled = _pool_classes(
-                parts, model.weights_, model.pooling_, ordered=ordered
+                parts,
+                model.weights_,
+                model.pooling_,
+                ordered=ordered,
+                permutations=member_perms,
             )
             if prior_weights is not None:
                 return pooled.reweighted(prior_weights)
@@ -1053,15 +1076,24 @@ def _pool_classes(
     pooling: str,
     *,
     ordered: bool = False,
+    permutations: Sequence[npt.NDArray[np.intp] | None] | None = None,
 ) -> differentiable.TorchCategorical:
     """The members' categorical distributions, pooled on the graph."""
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
+    perms = [None] * len(parts) if permutations is None else permutations
     categoricals: list[differentiable.TorchCategorical] = []
-    for part in parts:
+    for part, perm in zip(parts, perms, strict=True):
         if not isinstance(part, differentiable.TorchCategorical):
             raise RuntimeError(
                 "a classifying pool expected TorchCategorical from every member"
+            )
+        if perm is not None:
+            idx = torch.as_tensor(
+                perm, dtype=torch.long, device=part.log_probabilities.device
+            )
+            part = differentiable.TorchCategorical(
+                part.log_probabilities.index_select(1, idx), ordered=ordered
             )
         categoricals.append(part)
     if pooling == "linear":

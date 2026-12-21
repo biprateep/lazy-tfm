@@ -412,10 +412,18 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     selected keeps its columns' types likewise.
 
     Each reduced column of an embedding belongs to one column of items. A
-    missing item is therefore ``NaN`` in its own columns alone, which the
-    models read as missing features, and its row keeps what its other
-    items say. It is left out of the fit of its embedding. A missing or
-    infinite value of a reduced table is read as its column's mean.
+    completely missing item (every column of its block ``NaN``) is therefore
+    ``NaN`` in its own columns alone, which the models read as missing
+    features, and its row keeps what its other items say; it is left out of
+    the fit of its embedding. For a partly missing item block, ``"pca"``,
+    ``"pls"``, ``"random"``, and ``"mlp"`` impute only its ``NaN`` cells to
+    ``0`` (their column mean) after per-column standardization, while
+    ``"corr"``, ``"qr"``, and ``"leverage"`` pass the selected columns
+    through as they are so missing cells stay ``NaN`` for the model to read
+    as missing. Scaling, ``"pls"``, and ``"corr"`` fit each column on its
+    present entries, and ``"qr"`` and ``"leverage"`` select from the
+    standardized block with missing cells set to ``0``. A missing or infinite
+    value of a reduced table is read as its column's mean.
 
     The output is a DataFrame with the index of ``X`` and the names of
     :meth:`get_feature_names_out`. The reduced columns are float64, and a
@@ -1053,9 +1061,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 budgets of the sources with their own exceed ``n_columns``
                 or leave the others none, a module is given a
                 :class:`Source` with a method or a budget of its own, or
-                ``"mlp"`` a column of items with ``columns=None``, the
-                embeddings to reduce have fewer than two rows with an item
-                that is not missing, ``"pls"`` or ``"corr"`` reduces and
+                ``"mlp"`` a column of items with ``columns=None``, an
+                embedding to reduce has fewer than two rows with at least one
+                defined cell, ``"pls"`` or ``"corr"`` reduces and
                 ``y`` is given but is not one finite target per row,
                 ``"pls"`` reduces without ``y``, an adaptive reducer passes
                 the table unchanged and a column of it is not numeric, or
@@ -1989,14 +1997,19 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         The sources are each embedding, each block of statistics and the
         table, reduced as :doc:`/guide/encoders` states. An embedding or a
-        block is fitted on its rows that have an item, and their targets
-        for ``"pls"`` and ``"corr"``; the table on every row, with a value
-        that is not finite at its column's mean.
+        block is fitted on rows with at least one finite entry (and their
+        targets for ``"pls"`` and ``"corr"``); ``"pca"``, ``"pls"``,
+        ``"random"``, ``"mlp"``, ``"qr"``, and ``"leverage"`` read missing
+        cells as ``0`` (their column mean) after per-column standardization
+        while ``"corr"`` scores each column on its present rows, and selected
+        columns (``"corr"``, ``"qr"``, ``"leverage"``) pass raw so missing
+        cells stay ``NaN`` in the output. The table is fitted on every row,
+        with a value that is not finite at its column's mean.
 
         Args:
             blocks: Each source's columns of the context, in the order of
-                :meth:`_item_keys`, shape (n_rows, width), a missing item's
-                row all ``NaN``.
+                :meth:`_item_keys`, shape (n_rows, width), a completely
+                missing item's row all ``NaN``.
             others: The columns of the table, shape (n_rows, n_tabular).
             weights: ``weights``, of the columns of ``blocks``.
             y: The targets of the rows, shape (n_rows,), or ``None``; only
@@ -2010,12 +2023,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         Raises:
             ValueError: If ``weights`` or ``reducer`` is not valid, an
-                embedding to reduce has fewer than two rows with an item,
-                a module gives more columns than the budget it is left,
-                ``"pls"`` reduces and ``y`` is not one finite target per
-                row, or ``"corr"`` reduces and ``y`` is given but is not.
+                embedding to reduce has fewer than two rows with at least one
+                defined cell, a module gives more columns than the budget it
+                is left, ``"pls"`` reduces and ``y`` is not one finite target
+                per row, or ``"corr"`` reduces and ``y`` is given but is not.
         """
-        present = [~np.isnan(block).any(axis=1) for block in blocks]
+        present = [~np.isnan(block).all(axis=1) for block in blocks]
         widths = [block.shape[1] for block in blocks]
         keys = self._item_keys()
         # Each source rounds at its own precision: an embedding or a block
@@ -2135,16 +2148,22 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         ]
         pooled = [index for index in reduced if index not in plan.own]
         sources: dict[int, _typing.FloatArray] = {}
+        observed_of: dict[int, npt.NDArray[np.bool_] | None] = {}
         for index in reduced:
             rows = rows_of_source[index]
             if index < len(blocks):
                 mean, scale, _ = moments[index]
-                sources[index] = (blocks[index][rows] - mean) / scale
+                block_rows = blocks[index][rows]
+                obs = ~np.isnan(block_rows)
+                safe = np.where(obs, block_rows, 0.0)
+                sources[index] = np.where(obs, (safe - mean) / scale, 0.0)
+                observed_of[index] = None if bool(obs.all()) else obs
             else:
                 standardized = (others - table_mean) / table_scale
                 sources[index] = np.where(
                     np.isfinite(standardized), standardized, 0.0
                 )
+                observed_of[index] = None
         # The number of columns each source passes whole: the table's as
         # remainder gives them.
         sizes = [*widths, len(self._rest_names)]
@@ -2187,6 +2206,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     (factors[index], totals[index]),
                     seeds[index],
                     varying[index] if floored else None,
+                    observed=observed_of[index],
                 )
                 # A copy, which frees the rest of the decomposition.
                 found[index, kind, cap, floored] = (
@@ -2273,6 +2293,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     int((owned[kept] == index).sum()),
                     None if targets is None else targets[rows_of_source[index]],
                     moments[index][2] if index < len(blocks) else varies,
+                    observed=observed_of[index],
                 )
                 for index in reduced
                 if methods[index] in _SELECT
@@ -2444,6 +2465,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         k: int,
         y: _typing.FloatArray | _typing.IntArray | None,
         varies: npt.NDArray[np.bool_],
+        *,
+        observed: npt.NDArray[np.bool_] | None = None,
     ) -> tuple[int, ...]:
         """The ``k`` columns of a source that a selection keeps.
 
@@ -2456,6 +2479,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             y: Their targets, shape (n_rows,), for ``"corr"``.
             varies: Whether each column of ``source`` varies, as
                 :func:`_finite_moments` finds it, shape (width,).
+            observed: Optional boolean presence mask for item-block columns
+                with missing entries, shape (n_rows, width).
 
         Returns:
             The positions of the columns kept, in the embedding or in the
@@ -2469,7 +2494,17 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             grouped = {position for position, _, _ in self.table_encoders_}
             width = len(self._rest_names)
         return tuple(
-            _selection(method, source, owners, grouped, k, y, width, varies)
+            _selection(
+                method,
+                source,
+                owners,
+                grouped,
+                k,
+                y,
+                width,
+                varies,
+                observed=observed,
+            )
         )
 
     def _table_owners(self) -> _typing.IntArray:
@@ -2732,6 +2767,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         weight: tuple[float, float],
         place: tuple[int, ...],
         floor: int | None = None,
+        *,
+        observed: npt.NDArray[np.bool_] | None = None,
     ) -> tuple[
         _typing.FloatArray,
         _typing.FloatArray,
@@ -2759,6 +2796,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 source's columns that vary, whose components are then cut
                 at their noise edge (:func:`_above_noise`); ``None`` for no
                 floor.
+            observed: Optional boolean mask marking present entries of each
+                column for item blocks with missing cells.
 
         Returns:
             A tuple (mean, directions, scores, cut): the mean of the rows,
@@ -2804,7 +2843,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             return mean, directions, variances * factor**2, cut
         assert y is not None  # Given for "pls".
         mean, directions, gains = _partial_least_squares(
-            source, y, most, eps, rng
+            source, y, most, eps, rng, observed=observed
         )
         return mean, directions, gains * total, None
 
@@ -4255,6 +4294,8 @@ def _partial_least_squares(
     n_components: int,
     eps: float,
     rng: np.random.Generator,
+    *,
+    observed: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
     """The partial least squares directions of one source that predict.
 
@@ -4274,6 +4315,8 @@ def _partial_least_squares(
         eps: The machine epsilon of the precision the source was
             computed in.
         rng: The generator that shuffles the rows into folds.
+        observed: Optional boolean mask marking present entries of each
+            column, shape ``(n_rows, n_columns)``.
 
     Returns:
         The column means, shape ``(n_columns,)``; the rotations, shape
@@ -4284,13 +4327,18 @@ def _partial_least_squares(
         fewer than ``_PLS_MIN_ROWS`` rows, keeps one rotation of zeros,
         of gain 0.
     """
-    mean = standardized.mean(axis=0)
-    centred = standardized - mean
+    if observed is None:
+        mean = standardized.mean(axis=0)
+        centred = standardized - mean
+    else:
+        count = np.maximum(observed.sum(axis=0), 1)
+        mean = np.where(observed, standardized, 0.0).sum(axis=0) / count
+        centred = np.where(observed, standardized - mean, 0.0)
     target = _unit_target(y)
     gains = np.zeros(0)
     if len(centred) >= _PLS_MIN_ROWS:
         press, sizes = _cross_validated_press(
-            centred, target, n_components, eps, rng
+            centred, target, n_components, eps, rng, observed=observed
         )
         gains = _concave_slopes(_chosen_q2(press, sizes))
     found = list(itertools.islice(_nipals(centred, target, eps), len(gains)))
@@ -4385,6 +4433,8 @@ def _cross_validated_press(
     n_components: int,
     eps: float,
     rng: np.random.Generator,
+    *,
+    observed: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
     """The squared errors of PLS1 out of fold, by fold and component.
 
@@ -4401,6 +4451,8 @@ def _cross_validated_press(
         n_components: The most components.
         eps: The machine epsilon of the precision of the rows.
         rng: The generator that shuffles the rows into folds.
+        observed: Optional boolean mask marking present entries of each
+            column, shape ``(n_rows, n_columns)``.
 
     Returns:
         A tuple (press, sizes): the sum of each fold's squared errors
@@ -4411,7 +4463,7 @@ def _cross_validated_press(
         ``n_folds`` fits of PLS1 on most of the rows.
     """
     folds = [
-        _Fold.of(centred, target, held, eps)
+        _Fold.of(centred, target, held, eps, observed=observed)
         for held in _folds(len(centred), rng)
     ]
     press = [[fold.press() for fold in folds]]
@@ -4528,6 +4580,8 @@ class _Fold:
         target: _typing.FloatArray,
         held: _typing.IntArray,
         eps: float,
+        *,
+        observed: npt.NDArray[np.bool_] | None = None,
     ) -> _Fold:
         """The fold that holds out some rows, with no component yet.
 
@@ -4537,6 +4591,8 @@ class _Fold:
             target: Their targets, shape ``(n_rows,)``.
             held: The positions of the rows held out.
             eps: The machine epsilon of the precision of the rows.
+            observed: Optional boolean mask marking present entries of each
+                column, shape ``(n_rows, n_columns)``.
 
         Returns:
             The fold, whose predictions are the other rows' mean target.
@@ -4544,13 +4600,25 @@ class _Fold:
         others = np.ones(len(centred), dtype=bool)
         others[held] = False
         rows, values = centred[others], target[others]
-        # Standardized on these rows alone, as the fit on all rows is on
-        # all of them.
-        mean, scale, _ = _finite_moments(rows, eps)
         level = float(values.mean())
+        if observed is None:
+            # Standardized on these rows alone, as the fit on all rows is on
+            # all of them.
+            mean, scale, _ = _finite_moments(rows, eps)
+            scaled_train = (rows - mean) / scale
+            scaled_held = (centred[held] - mean) / scale
+        else:
+            obs_train = observed[others]
+            obs_held = observed[held]
+            raw_train = np.where(obs_train, rows, np.nan)
+            mean, scale, _ = _finite_moments(raw_train, eps)
+            safe_train = np.where(obs_train, rows, 0.0)
+            safe_held = np.where(obs_held, centred[held], 0.0)
+            scaled_train = np.where(obs_train, (safe_train - mean) / scale, 0.0)
+            scaled_held = np.where(obs_held, (safe_held - mean) / scale, 0.0)
         return cls(
-            _nipals((rows - mean) / scale, values - level, eps),
-            (centred[held] - mean) / scale,
+            _nipals(scaled_train, values - level, eps),
+            scaled_held,
             target[held],
             np.full(len(held), level),
         )
@@ -4736,6 +4804,8 @@ def _selection(
     y: _typing.FloatArray | _typing.IntArray | None,
     width: int,
     varies: npt.NDArray[np.bool_],
+    *,
+    observed: npt.NDArray[np.bool_] | None = None,
 ) -> list[int]:
     """The ``k`` columns of a source that a selection keeps, in its order.
 
@@ -4762,6 +4832,8 @@ def _selection(
             read as no column comes last.
         varies: Whether each column read varies, shape (n_read,); a column
             that does not, ``"corr"`` puts last.
+        observed: Optional boolean mask marking present entries of each
+            column for item blocks with missing cells.
 
     Returns:
         The positions of the columns kept, from the first chosen; ties
@@ -4769,7 +4841,9 @@ def _selection(
     """
     if method == "corr":
         assert y is not None  # Given for "corr".
-        log_p = _association(source, owners, grouped, y, width, varies)
+        log_p = _association(
+            source, owners, grouped, y, width, varies, observed=observed
+        )
         return np.argsort(log_p, kind="stable")[:k].tolist()
     units, unit_of, dimensions = _units(source, owners, grouped, width)
     if method == "qr":
@@ -4901,6 +4975,8 @@ def _association(
     y: _typing.FloatArray | _typing.IntArray,
     width: int,
     varies: npt.NDArray[np.bool_],
+    *,
+    observed: npt.NDArray[np.bool_] | None = None,
 ) -> _typing.FloatArray:
     """The log p-value of each column's association with the targets' ranks.
 
@@ -4928,6 +5004,8 @@ def _association(
             integer classes.
         width: The number of columns.
         varies: Whether each column read varies, shape (n_read,).
+        observed: Optional boolean mask marking present entries of each
+            column for item blocks with missing cells.
 
     Returns:
         The natural log of each column's p-value, in [-inf, 0], or
@@ -4936,7 +5014,7 @@ def _association(
     if np.issubdtype(y.dtype, np.integer):
         classes = y.astype(np.intp, copy=False)
         return _class_association(
-            source, owners, grouped, classes, width, varies
+            source, owners, grouped, classes, width, varies, observed=observed
         )
     n_rows = len(y)
     ranked = stats.rankdata(y)
@@ -4946,21 +5024,46 @@ def _association(
     if spread == 0 or n_rows < 3:
         return log_p
     numeric = ~np.isin(owners, list(grouped)) & varies
-    ranks = stats.rankdata(source[:, numeric], axis=0)
-    ranks -= ranks.mean(axis=0)
-    norms = np.sqrt((ranks**2).sum(axis=0) * spread)
-    products = ranks.T @ ranked
-    rho = np.clip(
-        np.divide(
-            products, norms, out=np.zeros_like(products), where=norms > 0
-        ),
-        -1.0,
-        1.0,
+    col_complete = (
+        np.ones(source.shape[1], dtype=bool)
+        if observed is None
+        else observed.all(axis=0)
     )
-    log_p[owners[numeric]] = [
-        _log_t_tail(r**2, n_rows - 2) if norm > 0 else np.inf
-        for r, norm in zip(rho.tolist(), norms.tolist(), strict=True)
-    ]
+    complete = numeric & col_complete
+    if bool(complete.any()):
+        ranks = stats.rankdata(source[:, complete], axis=0)
+        ranks -= ranks.mean(axis=0)
+        norms = np.sqrt((ranks**2).sum(axis=0) * spread)
+        products = ranks.T @ ranked
+        rho = np.clip(
+            np.divide(
+                products, norms, out=np.zeros_like(products), where=norms > 0
+            ),
+            -1.0,
+            1.0,
+        )
+        log_p[owners[complete]] = [
+            _log_t_tail(r**2, n_rows - 2) if norm > 0 else np.inf
+            for r, norm in zip(rho.tolist(), norms.tolist(), strict=True)
+        ]
+    if observed is not None:
+        for col_pos in np.flatnonzero(numeric & ~col_complete):
+            mask = observed[:, col_pos]
+            n_obs = int(mask.sum())
+            if n_obs < 3:
+                continue
+            y_sub = stats.rankdata(y[mask])
+            y_sub -= y_sub.mean()
+            spread_sub = float(y_sub @ y_sub)
+            if spread_sub == 0.0:
+                continue
+            x_sub = stats.rankdata(source[mask, col_pos])
+            x_sub -= x_sub.mean()
+            norm_sub = math.sqrt(float(x_sub @ x_sub) * spread_sub)
+            if norm_sub <= 0.0:
+                continue
+            rho_sub = float(np.clip((x_sub @ y_sub) / norm_sub, -1.0, 1.0))
+            log_p[owners[col_pos]] = _log_t_tail(rho_sub**2, n_obs - 2)
     for owner in grouped:
         mine = owners == owner
         if not varies[mine].any():
@@ -4983,6 +5086,8 @@ def _class_association(
     y: _typing.IntArray,
     width: int,
     varies: npt.NDArray[np.bool_],
+    *,
+    observed: npt.NDArray[np.bool_] | None = None,
 ) -> _typing.FloatArray:
     """The log p-value of each column's association with classes.
 
@@ -5005,6 +5110,8 @@ def _class_association(
         y: The class of each row, integers, shape (n_rows,).
         width: The number of columns.
         varies: Whether each column read varies, shape (n_read,).
+        observed: Optional boolean mask marking present entries of each
+            column for item blocks with missing cells.
 
     Returns:
         The natural log of each column's p-value, in [-inf, 0], or
@@ -5019,22 +5126,52 @@ def _class_association(
     if len(sizes) < 2 or n_rows < 3:
         return log_p
     numeric = ~np.isin(owners, list(grouped)) & varies
-    ranks = stats.rankdata(source[:, numeric], axis=0)
-    ranks -= ranks.mean(axis=0)
-    spread = (ranks**2).sum(axis=0)
-    indicators = np.zeros((n_rows, len(sizes)))
-    indicators[np.arange(n_rows), classes] = 1.0
-    means = indicators.T @ ranks / sizes[:, None]
-    between = (n_rows - 1) * (sizes @ means**2)
-    statistics = np.divide(
-        between, spread, out=np.zeros_like(between), where=spread > 0
+    col_complete = (
+        np.ones(source.shape[1], dtype=bool)
+        if observed is None
+        else observed.all(axis=0)
     )
-    log_p[owners[numeric]] = [
-        _log_chi2_tail(statistic, len(sizes) - 1) if total > 0 else np.inf
-        for statistic, total in zip(
-            statistics.tolist(), spread.tolist(), strict=True
+    complete = numeric & col_complete
+    if bool(complete.any()):
+        ranks = stats.rankdata(source[:, complete], axis=0)
+        ranks -= ranks.mean(axis=0)
+        spread = (ranks**2).sum(axis=0)
+        indicators = np.zeros((n_rows, len(sizes)))
+        indicators[np.arange(n_rows), classes] = 1.0
+        means = indicators.T @ ranks / sizes[:, None]
+        between = (n_rows - 1) * (sizes @ means**2)
+        statistics = np.divide(
+            between, spread, out=np.zeros_like(between), where=spread > 0
         )
-    ]
+        log_p[owners[complete]] = [
+            _log_chi2_tail(statistic, len(sizes) - 1) if total > 0 else np.inf
+            for statistic, total in zip(
+                statistics.tolist(), spread.tolist(), strict=True
+            )
+        ]
+    if observed is not None:
+        for col_pos in np.flatnonzero(numeric & ~col_complete):
+            mask = observed[:, col_pos]
+            n_obs = int(mask.sum())
+            if n_obs < 3:
+                continue
+            _, cls_sub = np.unique(y[mask], return_inverse=True)
+            cls_sub = cls_sub.ravel()
+            sizes_sub = np.bincount(cls_sub).astype(np.float64)
+            if len(sizes_sub) < 2:
+                continue
+            x_sub = stats.rankdata(source[mask, col_pos])
+            x_sub -= x_sub.mean()
+            spread_sub = float(x_sub @ x_sub)
+            if spread_sub <= 0.0:
+                continue
+            means_sub = np.bincount(cls_sub, weights=x_sub) / sizes_sub
+            stat_sub = (
+                (n_obs - 1) * float(sizes_sub @ means_sub**2) / spread_sub
+            )
+            log_p[owners[col_pos]] = _log_chi2_tail(
+                stat_sub, len(sizes_sub) - 1
+            )
     for owner in grouped:
         mine = owners == owner
         if not varies[mine].any():
@@ -5688,28 +5825,31 @@ def _standardized(
     Returns:
         A tuple (joined, absent): the embeddings less ``mean`` and over
         ``scale``, side by side, then the table less ``table_mean`` and
-        over ``table_scale``, a missing item's columns and a value of the
-        table that is not finite 0, their mean, of the kind of ``others``
-        and of shape (n_rows, n_embedding_columns + n_tabular); and which
-        items a row lacks, bool of that kind and of shape (n_rows,
-        n_item_sources), one column per source of items, an embedding or a
-        block of statistics.
+        over ``table_scale``, any ``NaN`` entry of an item block and any
+        value of the table that is not finite set to ``0`` (their column
+        mean), of the kind of ``others`` and of shape (n_rows,
+        n_embedding_columns + n_tabular); and which items a row lacks (every
+        column of the item block ``NaN``), bool of that kind and of shape
+        (n_rows, n_item_sources), one column per source of items, an
+        embedding or a block of statistics.
     """
     wide = _side_by_side(blocks, others)
     xp = array_api_compat.array_namespace(wide)
     absent = (
-        xp.stack([xp.any(xp.isnan(block), axis=1) for block in blocks], axis=1)
+        xp.stack([xp.all(xp.isnan(block), axis=1) for block in blocks], axis=1)
         if blocks
         else xp.isnan(wide[:, :0])
     )
     zero = _constant(np.zeros(()), wide)
-    scaled = (wide - _constant(mean, wide)) / _constant(scale, wide)
+    missing = xp.isnan(wide)
+    safe_wide = xp.where(missing, zero, wide)
+    scaled = (safe_wide - _constant(mean, wide)) / _constant(scale, wide)
     table = (others - _constant(table_mean, wide)) / _constant(
         table_scale, wide
     )
     joined = xp.concat(
         [
-            xp.where(absent[:, _owners(blocks)], zero, scaled),
+            xp.where(missing, zero, scaled),
             xp.where(xp.isfinite(table), table, zero),
         ],
         axis=1,

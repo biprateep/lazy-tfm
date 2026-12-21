@@ -56,7 +56,7 @@ pretrained encoder, as `LazyModel()` picks TabPFN.
 | `"text_pretrained"` (`"text"`) | {class}`lazy.text.Pretrained` | by `model` |
 | `"image_pretrained"` (`"image"`) | {class}`lazy.image.Pretrained` | by `model` and `layer`, and 6 at `stretch="item"` |
 | `"spectrum_pretrained"` (`"spectrum"`) | {class}`lazy.spectrum.Pretrained` | by `model` and `pooling` (1026) |
-| `"time_pretrained"` (`"time"`) | {class}`lazy.time.Pretrained` | by `model`, `pooling` and `n_channels` |
+| `"time_pretrained"` (`"time"`) | {class}`lazy.time.Pretrained` | by `model`, `pooling` and `n_channels`, plus 1 (`span`) on irregular fits |
 | `"spectrum_statistics"` | {class}`lazy.spectrum.Statistics` | `13 + 2 * n_bins + 3 * (n_peaks + n_troughs)` (60) |
 | `"time_statistics"` | {class}`lazy.time.Statistics` | `13 * n_channels` (13 for regular 1-D); `(12 + n_lags) * n_channels + 1` (17 for irregular 1-D) |
 | `"time_power_spectrum"` | {class}`lazy.time.PowerSpectrum` | `(n_octaves + 3) * n_channels` (11 for regular 1-D); `(n_octaves + 3) * n_channels + 1` (12 for irregular 1-D) |
@@ -83,7 +83,7 @@ tabular column):
 | {class}`lazy.image.Pretrained` | `stretch="item"` removes brightness and colour across images; `stretch="context"` clips bright cores; framing drops raw dimensions and aspect ratio | Per-band `low*`/`high*` (`"item"`), or `mean*`/`std*`/`clipped*` (`"context"`); beside a statistics block, stretch stats move to `stretch_*` |
 | {class}`lazy.image.Pixels` | Cell averaging removes fine spatial detail and raw pixel dimensions | Spatial cell means per channel (overall brightness and colour stay) |
 | {class}`lazy.image.Statistics` | Drops spatial layout, orientation, and raw pixel dimensions | Per-channel `mean`, `std`, `min`, `q25`, `median`, `q75`, `max`, `gradient` |
-| {class}`lazy.time.Pretrained` | Per-window/channel normalization, TiRex layer norm, TimesFM cumulative/first-patch normalization, and trailing context cutoff drop raw amplitude, leading/trailing `NaN`s, prefix outside the context window, raw length, and irregular timestamps | `mean` and `scale` of the window actually read (per channel) |
+| {class}`lazy.time.Pretrained` | Per-window/channel normalization, TiRex layer norm, TimesFM cumulative/first-patch normalization, and trailing context cutoff drop raw amplitude, leading/trailing `NaN`s, prefix outside the context window, raw length, and irregular timestamps | `mean` and `scale` of the window actually read (per channel), plus trailing `span` on irregular fits |
 | {class}`lazy.time.PowerSpectrum` | Variance shares remove DC offset and amplitude, phase, raw length, and regular gap positions; keeps timestamps on irregular long DataFrames | `mean` and `scale` per channel, plus trailing `span` on irregular fits |
 | {class}`lazy.time.CrossChannel` | Zero-mean unit-variance cross-correlation and Welch coherence remove per-channel amplitude; pairwise features compress `NaN` gaps across jointly finite pairs | Per-channel `mean` and `scale` (`channel{c}_mean`, `channel{c}_scale` when `n_channels > 1`) |
 | {class}`lazy.time.Statistics` | Drops gap positions and phase on regular series; keeps timestamps on irregular long DataFrames | Per-channel `mean`, `std`, `min`, `q25`, `median`, `q75`, `max`, `skewness`, `kurtosis`, `slope`, `autocorrelation` (or `structure_function0..` on irregular fits), `roughness`, `length`, plus trailing `span` on irregular fits |
@@ -260,11 +260,12 @@ and time series are not yet measured there.
   forecasting networks they compared (0.79 for TimesFM 2.0, 0.77 for
   Chronos-Bolt), against 0.75 for the last layer alone. No general network
   reads observation times or uncertainties, so the encoder reads an irregular
-  light curve as evenly sampled. By default (`pooling="mean"`), it averages
-  observed token states over time (`states + 2` columns, including `mean` and
-  `scale`). With `pooling="spatial"`, it pools observed tokens into `n_bins` (16)
-  sequence regions and `n_groups` (64) channel groups (`1026` total columns at
-  defaults).
+  light curve as evenly sampled after auto-resampling and appends one trailing
+  `span` column (`t_max - t_min` across observed entries). By default
+  (`pooling="mean"`), it averages observed token states over time (`states + 2`
+  columns per channel, including `mean` and `scale`). With `pooling="spatial"`,
+  it pools observed tokens into `n_bins` (16) sequence regions and `n_groups`
+  (64) channel groups (`1026` columns per channel at defaults).
 - **Spectra.** `lazy.spectrum.Pretrained` runs `moment-1-small` (the default) or
   `mantis-v2` directly in PyTorch from pinned `safetensors` weights. Neither
   model needs extra wrapper packages. Each spectrum has missing values filled
@@ -547,9 +548,19 @@ $v_k$:
 | a list | its entry $k$ | Each source counts as given: one entry per column of items, in the order of `columns`, then one for the table. |
 
 Each reduced column of an embedding belongs to one column of items, and is
-named after it, as `notes__pc0`. So a missing item is `NaN` in its own columns
-alone: the model reads those as missing, and the row keeps what its other
-items say. A missing item is left out of the fit of its embedding.
+named after it, as `notes__pc0`. So a missing item (every column of its block
+`NaN`) is `NaN` in its own columns alone: the model reads those as missing, and
+the row keeps what its other items say. A completely missing item is left out
+of the fit of its embedding. When only some columns of an item block are `NaN`
+(for example, a multi-channel time series with one unobserved channel),
+`"pca"`, `"pls"`, `"random"`, and `"mlp"` impute only those missing cells to
+`0` (their column mean) after per-column standardization while keeping the
+item's defined cells. With `"corr"`, `"qr"`, and `"leverage"`, the selected
+columns pass through as they are, so a missing cell stays `NaN` in the output
+for the model to read as missing. Scaling, `"pls"` (per fold), and `"corr"` fit
+each column on its present entries, `"qr"` and `"leverage"` select from the
+standardized block with missing cells set to `0`, and stage explanations
+(`lazy.interp.explain(..., at=...)`) apply the same rule.
 
 A source keeps only the components that its $n_k$ rows in the context span.
 These are at most $n_k - 1$, and only those whose singular value
@@ -1642,16 +1653,23 @@ mask)` directly or perturbation explanations (`loco`, `permutation`, `shapley`).
 
 Passing irregular long DataFrames directly to `"time"` or
 {class}`lazy.time.Pretrained` automatically fits and applies a default
-`Resample()` instance stored on `resampler_`. It shares the embedding cache
-with `[lazy.time.Resample(), lazy.time.Pretrained()]`, rejects the opposite
-layout in `transform`, and rejects a bare single irregular DataFrame in `fit`
-or `transform`. Irregular-fitted `Pretrained` exposes
+`Resample()` instance stored on `resampler_`. Irregular fits append one
+trailing item-level `span` column (`time_pretrained_span`, computed as
+$t_{\max} - t_{\min}$ across all channels' finite observations, in seconds
+for datetime or timedelta timestamps, `0.0` for one observation, and `NaN`
+for missing items). Because `span` is appended after the cache lookup,
+irregular fits still share the embedding cache with
+`[lazy.time.Resample(), lazy.time.Pretrained()]`, which omits `span` just
+like regular fits.
+
+Irregular fits reject the opposite layout in `transform` and reject a bare
+single irregular DataFrame in `fit` or `transform`. They expose
 `forward(values, times, mask)` for tensors of shape `(n, n_channels_, length)`
-and reports `gradient_kind == "barrier"` with a reason pointing to
-`forward(values, times, mask)` or perturbation explanations. `chronos-t5-*`
-keeps `gradient_kind == "barrier"` with its tokenization reason in every mode,
-while unfitted and regular-fitted differentiable models remain
-`"differentiable"` with `barrier_reason == ""`.
+with zero gradient through `span` and report `gradient_kind == "barrier"`
+with a reason pointing to `forward(values, times, mask)` or perturbation
+explanations. `chronos-t5-*` keeps `gradient_kind == "barrier"` with its
+tokenization reason in every mode, while unfitted and regular-fitted
+differentiable models remain `"differentiable"` with `barrier_reason == ""`.
 
 {class}`lazy.time.Statistics` reads irregular long DataFrames with columns
 `('time', 'channel', 'value')` directly, without resampling (including via

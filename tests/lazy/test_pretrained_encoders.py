@@ -13,6 +13,7 @@ import dataclasses
 from importlib import metadata
 import itertools
 import json
+import pickle
 import sys
 import types
 import warnings
@@ -30,6 +31,7 @@ from sklearn import exceptions
 import lazy
 from lazy import _steps as steps
 from lazy import encoders
+from lazy.encoders import _base
 from lazy.encoders import _pretrained
 
 
@@ -3868,10 +3870,12 @@ def test_pretrained_auto_resamples_irregular_frames_matching_pipeline_and_cache(
 
         auto = _encoder(f"time:{model}", cache=cache_dir)
         got = auto.fit_transform(col)
-        np.testing.assert_array_equal(got, expected)
-        assert list(auto.get_feature_names_out()) == list(
-            explicit.get_feature_names_out()
-        )
+        np.testing.assert_array_equal(got[:, :-1], expected)
+        np.testing.assert_array_equal(got[:, -1], np.array([3.0, np.nan, 4.0]))
+        assert list(auto.get_feature_names_out()) == [
+            *explicit.get_feature_names_out(),
+            "time_pretrained_span",
+        ]
         assert auto.n_channels_ == resampler.n_channels_
         assert auto.resampler_.channels_ == resampler.channels_
         assert auto.resampler_.step_ == resampler.step_
@@ -3899,10 +3903,15 @@ def test_tabularizer_default_time_auto_resamples_and_statistics_all_refuses(
     encoded = tab.transform(frame)
     lc_cols = [col for col in encoded.columns if col.startswith("lc__")]
     assert tab.encoders_["lc"].resampler_ is not None
+    assert lc_cols[-1] == "lc__time_pretrained_span"
 
     resampled = lazy.time.Resample().fit_transform(items)
     expected = lazy.time.Pretrained(cache=False).fit_transform(resampled)
-    np.testing.assert_array_equal(encoded[lc_cols].to_numpy(float), expected)
+    lc_values = encoded[lc_cols].to_numpy(float)
+    np.testing.assert_array_equal(lc_values[:, :-1], expected)
+    np.testing.assert_array_equal(
+        lc_values[:, -1], np.array([3.0, np.nan, 4.0])
+    )
 
     tab_stats = lazy.Tabularizer(
         {"lc": "time"}, n_columns=None, statistics="all", table="keep"
@@ -3911,6 +3920,12 @@ def test_tabularizer_default_time_auto_resamples_and_statistics_all_refuses(
     stat_cols = [
         col for col in encoded_stats.columns if "__statistics__" in col
     ]
+    assert "lc__time_pretrained_span" in encoded_stats.columns
+    assert "lc__statistics__span" in encoded_stats.columns
+    np.testing.assert_array_equal(
+        encoded_stats["lc__time_pretrained_span"].to_numpy(float),
+        encoded_stats["lc__statistics__span"].to_numpy(float),
+    )
     expected_stats = lazy.time.Statistics().fit_transform(items)
     np.testing.assert_array_equal(
         encoded_stats[stat_cols].to_numpy(float), expected_stats
@@ -3963,6 +3978,7 @@ def test_a_failed_pretrained_refit_leaves_the_encoder_unfitted(fakes):
     with pytest.raises(ValueError, match="n_channels=3 does not match"):
         matched.set_params(n_channels=3).fit(items)
     assert not hasattr(matched, "resampler_")
+    assert not hasattr(matched, "_append_span")
     assert not hasattr(matched, "n_channels_")
     with pytest.raises(exceptions.NotFittedError):
         matched.transform(items)
@@ -3971,9 +3987,17 @@ def test_a_failed_pretrained_refit_leaves_the_encoder_unfitted(fakes):
     with pytest.raises(ValueError, match="batch_size"):
         matched.set_params(batch_size=0).fit(reg)
     assert not hasattr(matched, "resampler_")
+    assert not hasattr(matched, "_append_span")
     assert not hasattr(matched, "n_channels_")
     with pytest.raises(exceptions.NotFittedError):
         matched.transform(reg)
+
+    matched = _encoder("time:chronos-bolt-small", n_channels=2).fit(items)
+    with pytest.raises(ValueError, match="batch_size"):
+        matched.set_params(batch_size=0).fit(items)
+    assert not hasattr(matched, "resampler_")
+    assert not hasattr(matched, "_append_span")
+    assert not hasattr(matched, "n_channels_")
 
 
 def test_a_regular_fit_refuses_an_irregular_query_and_skips_missing_frames(
@@ -4103,18 +4127,26 @@ def test_pretrained_irregular_forward_matches_transform_and_finite_differences(
         mask_np[row, :, :width] = entry.mask
 
     vals = torch.tensor(vals_np, dtype=torch.float64, requires_grad=True)
-    times = torch.tensor(times_np, dtype=torch.float64)
+    times = torch.tensor(times_np, dtype=torch.float64, requires_grad=True)
     mask = torch.tensor(mask_np, dtype=torch.bool)
     fwd = enc.forward(vals, times, mask)
     np.testing.assert_allclose(
         fwd.detach().numpy(), expected, rtol=1e-6, atol=1e-6
     )
+    np.testing.assert_array_equal(
+        fwd[:, -1].detach().numpy(), np.array([3.0, 4.0])
+    )
+    fwd[0, -1].backward(retain_graph=True)
+    assert vals.grad is not None and bool((vals.grad == 0).all())
+    assert times.grad is None
+    vals.grad = None
 
     weights = torch.tensor(
         np.random.default_rng(11).normal(size=fwd.shape), dtype=torch.float64
     )
     loss = (fwd * weights).sum()
     loss.backward()
+    assert times.grad is None
     assert vals.grad is not None and bool(vals.grad.isfinite().all())
     assert bool((vals.grad[~mask] == 0).all())
     assert float(vals.grad[mask].abs().sum()) > 0
@@ -4152,3 +4184,346 @@ def test_pretrained_irregular_forward_matches_transform_and_finite_differences(
     # Unfitted forward with times/mask raises NotFittedError, not ValueError.
     with pytest.raises(exceptions.NotFittedError):
         _encoder(f"time:{model}").forward(vals.detach(), times, mask)
+
+
+def test_pretrained_irregular_span_handles_single_empty_and_non_finite_frames(
+    fakes,
+):
+    single = pd.DataFrame({"time": [42.0], "channel": ["g"], "value": [3.0]})
+    empty = pd.DataFrame(columns=["time", "channel", "value"])
+    all_nan = pd.DataFrame(
+        {"time": [0.0, 5.0], "channel": ["g", "g"], "value": [np.nan, np.nan]}
+    )
+    all_inf = pd.DataFrame(
+        {"time": [0.0, 5.0], "channel": ["g", "g"], "value": [-np.inf, np.inf]}
+    )
+    mixed = pd.DataFrame(
+        {
+            "time": [-100.0, 2.0, 5.5, 1000.0],
+            "channel": ["g", "g", "g", "g"],
+            "value": [np.nan, 1.0, 2.0, np.inf],
+        }
+    )
+    items = [single, empty, all_nan, all_inf, mixed]
+    enc = _encoder("time:chronos-bolt-small").fit(items)
+    got = enc.transform(items)
+    assert got[0, -1] == 0.0
+    assert np.isfinite(got[0, :-1]).all()
+    assert np.isnan(got[1]).all()
+    assert np.isnan(got[2]).all()
+    assert np.isnan(got[3]).all()
+    assert got[4, -1] == 3.5
+    assert np.isfinite(got[4, :-1]).all()
+
+
+@pytest.mark.parametrize("model", ["chronos-bolt-small", "chronos-2"])
+def test_pretrained_irregular_span_handles_staggered_and_partial_channels(
+    fakes, model
+):
+    staggered = pd.DataFrame(
+        {
+            "time": [1.0, 2.0, 0.5, 5.5],
+            "channel": ["g", "g", "r", "r"],
+            "value": [1.0, 2.0, 3.0, 4.0],
+        }
+    )
+    partial_nan = pd.DataFrame(
+        {
+            "time": [1.0, 3.0, 0.0, 10.0],
+            "channel": ["g", "g", "r", "r"],
+            "value": [2.0, 4.0, np.nan, np.nan],
+        }
+    )
+    enc = _encoder(f"time:{model}").fit([staggered, partial_nan])
+    names = list(enc.get_feature_names_out())
+    assert names[-1] == "time_pretrained_span"
+    ch0_cols = [idx for idx, name in enumerate(names) if "_channel0_" in name]
+    ch1_cols = [idx for idx, name in enumerate(names) if "_channel1_" in name]
+    with pytest.warns(lazy.LazyWarning, match="unobserved channel"):
+        got = enc.transform([staggered, partial_nan])
+    assert got[0, -1] == 5.0
+    assert np.isfinite(got[0]).all()
+    assert got[1, -1] == 2.0
+    assert np.isfinite(got[1, ch0_cols]).all()
+    assert np.isnan(got[1, ch1_cols]).all()
+
+
+def test_pretrained_irregular_span_uses_seconds_spatial_and_omits_in_pipeline(
+    fakes,
+):
+    dt_items = [
+        pd.DataFrame(
+            {
+                "time": pd.to_datetime(
+                    [
+                        "2025-01-01T00:00:00Z",
+                        "2025-01-01T00:00:30Z",
+                        "2025-01-01T00:01:30Z",
+                    ]
+                ),
+                "channel": ["g", "g", "g"],
+                "value": [1.0, 2.0, 3.0],
+            }
+        )
+    ]
+    dt_enc = _encoder("time:chronos-bolt-small").fit(dt_items)
+    dt_out = dt_enc.transform(dt_items)
+    assert dt_out[0, -1] == 90.0
+
+    td_items = [
+        pd.DataFrame(
+            {
+                "time": pd.to_timedelta([0.0, 5.0, 12.5], unit="s"),
+                "channel": ["g", "g", "g"],
+                "value": [1.0, 2.0, 3.0],
+            }
+        )
+    ]
+    td_enc = _encoder("time:chronos-bolt-small").fit(td_items)
+    td_out = td_enc.transform(td_items)
+    assert td_out[0, -1] == 12.5
+
+    spatial_enc = _encoder(
+        "time:chronos-bolt-small", pooling="spatial", n_bins=2, n_groups=4
+    ).fit(td_items)
+    spatial_out = spatial_enc.transform(td_items)
+    names = list(spatial_enc.get_feature_names_out())
+    expected_embed = 2 * 4 + 2
+    assert spatial_out.shape == (1, expected_embed + 1)
+    assert len(names) == expected_embed + 1
+    assert names[-1] == "time_pretrained_span"
+    assert spatial_out[0, -1] == 12.5
+
+    resampled = lazy.time.Resample().fit_transform(td_items)
+    pipe_enc = _encoder("time:chronos-bolt-small").fit(resampled)
+    pipe_out = pipe_enc.transform(resampled)
+    assert "time_pretrained_span" not in list(pipe_enc.get_feature_names_out())
+    assert pipe_out.shape[1] == td_out.shape[1] - 1
+    np.testing.assert_array_equal(pipe_out, td_out[:, :-1])
+
+
+def test_pretrained_irregular_bin_cache_keeps_distinct_spans_for_shared_bins(
+    fakes, monkeypatch, tmp_path
+):
+    df_a = pd.DataFrame(
+        {
+            "time": [0.0, 1.0, 2.0],
+            "channel": [0, 0, 0],
+            "value": [1.0, 2.0, 3.0],
+        }
+    )
+    df_b = pd.DataFrame(
+        {
+            "time": [0.0, 1.0, 2.4],
+            "channel": [0, 0, 0],
+            "value": [1.0, 2.0, 3.0],
+        }
+    )
+    encode_calls = []
+    orig_encode = lazy.time.Pretrained._encode
+
+    def count_encode(self, batch):
+        encode_calls.append(len(batch))
+        return orig_encode(self, batch)
+
+    monkeypatch.setattr(lazy.time.Pretrained, "_encode", count_encode)
+    enc = _encoder("time:chronos-bolt-small", cache=tmp_path / "cache")
+    first = enc.fit_transform([df_a])
+    assert encode_calls == [1]
+    assert first[0, -1] == 2.0
+    assert enc.resampler_.method == "bin"
+    assert enc.resampler_.step_ == 1.0
+    resampled = enc.resampler_.transform([df_a, df_b])
+    np.testing.assert_array_equal(resampled[0], resampled[1])
+    got = enc.transform([df_a, df_b])
+    assert encode_calls == [1]
+    np.testing.assert_array_equal(got[0, :-1], got[1, :-1])
+    np.testing.assert_array_equal(got[:, -1], np.array([2.0, 2.4]))
+
+
+def test_pretrained_span_round_trips_clone_pickle_and_legacy_09_pickles(fakes):
+    torch = pytest.importorskip("torch")
+    items = [df for df in _irregular_series_items() if df is not None]
+    reg = [np.ones((4, 2)), np.full((4, 2), 2.0)]
+    enc = _encoder("time:chronos-bolt-small").fit(items)
+    expected = enc.transform(items)
+    expected_names = list(enc.get_feature_names_out())
+
+    cloned = sklearn_base.clone(enc)
+    assert not hasattr(cloned, "resampler_")
+    assert not hasattr(cloned, "_append_span")
+    assert not hasattr(cloned, "_n_features_out")
+
+    channels = enc.resampler_.channels_
+    parsed = [
+        lazy._time_irregular.parse_irregular(df, channels=channels)
+        for df in items
+    ]
+    longest = max(entry.values.shape[1] for entry in parsed)
+    vals_np = np.full((len(parsed), len(channels), longest), np.nan)
+    times_np = np.full_like(vals_np, np.nan)
+    mask_np = np.zeros(vals_np.shape, dtype=bool)
+    for row, entry in enumerate(parsed):
+        width = entry.values.shape[1]
+        vals_np[row, :, :width] = entry.values
+        times_np[row, :, :width] = entry.times
+        mask_np[row, :, :width] = entry.mask
+    vals = torch.tensor(vals_np, dtype=torch.float64)
+    times = torch.tensor(times_np, dtype=torch.float64)
+    mask = torch.tensor(mask_np, dtype=torch.bool)
+
+    restored = pickle.loads(pickle.dumps(enc))
+    assert list(restored.get_feature_names_out()) == expected_names
+    np.testing.assert_array_equal(restored.transform(items), expected)
+    np.testing.assert_allclose(
+        restored.forward(vals, times, mask).detach().numpy(),
+        expected,
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+    legacy_irr = pickle.loads(pickle.dumps(enc))
+    legacy_irr.__dict__.pop("_append_span")
+    legacy_irr._n_features_out = expected.shape[1] - 1
+    assert list(legacy_irr.get_feature_names_out()) == expected_names[:-1]
+    legacy_out = legacy_irr.transform(items)
+    np.testing.assert_array_equal(legacy_out, expected[:, :-1])
+    np.testing.assert_allclose(
+        legacy_irr.forward(vals, times, mask).detach().numpy(),
+        legacy_out,
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+    reg_enc = _encoder("time:chronos-bolt-small").fit(reg)
+    reg_expected = reg_enc.transform(reg)
+    reg_names = list(reg_enc.get_feature_names_out())
+    legacy_reg = pickle.loads(pickle.dumps(reg_enc))
+    legacy_reg.__dict__.pop("_append_span")
+    legacy_reg.__dict__.pop("resampler_")
+    assert list(legacy_reg.get_feature_names_out()) == reg_names
+    np.testing.assert_array_equal(legacy_reg.transform(reg), reg_expected)
+
+
+@pytest.mark.parametrize("model", ["chronos-bolt-small", "chronos-2"])
+def test_pretrained_irregular_forward_float32_values_large_float64_times(
+    fakes, model
+):
+    torch = pytest.importorskip("torch")
+    offset = 1e9
+    items = [
+        pd.DataFrame(
+            {
+                "time": [offset, offset + 1.0, offset + 3.0],
+                "channel": ["g", "g", "g"],
+                "value": [1.0, 2.0, 3.0],
+            }
+        ),
+        pd.DataFrame(
+            {
+                "time": [offset + 10.0, offset + 12.0, offset + 14.0],
+                "channel": ["g", "g", "g"],
+                "value": [4.0, 5.0, 6.0],
+            }
+        ),
+    ]
+    enc = _encoder(f"time:{model}").fit(items)
+    vals = torch.tensor(
+        [[[1.0, 2.0, 3.0]], [[4.0, 5.0, 6.0]]],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    times = torch.tensor(
+        [
+            [[offset, offset + 1.0, offset + 3.0]],
+            [[offset + 10.0, offset + 12.0, offset + 14.0]],
+        ],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    mask = torch.ones_like(vals, dtype=torch.bool)
+    fwd = enc.forward(vals, times, mask)
+    assert fwd.dtype == torch.float32
+    np.testing.assert_array_equal(
+        fwd[:, -1].detach().numpy(), np.array([3.0, 4.0], dtype=np.float32)
+    )
+    fwd[0, -1].backward()
+    assert vals.grad is not None and bool((vals.grad == 0).all())
+    assert times.grad is None
+
+    empty_out = enc.forward(
+        torch.empty((0, 1, 3), dtype=torch.float32),
+        torch.empty((0, 1, 3), dtype=torch.float64),
+        torch.empty((0, 1, 3), dtype=torch.bool),
+    )
+    assert empty_out.shape == (0, enc._n_features_out)
+    assert empty_out.dtype == torch.float32
+
+
+def test_base_encoder_transform_rejects_mismatched_cached_width():
+    class _MismatchedEncoder(_base.BaseEncoder):
+        modality = "time"
+
+        def __init__(self, batch_size=8, cache=False):
+            self.batch_size = batch_size
+            self.cache = cache
+
+        def _width(self):
+            return 4
+
+        def _cached_width(self):
+            return 3
+
+        def _encode(self, items):
+            return np.zeros((len(items), 3), dtype=np.float64)
+
+    enc = _MismatchedEncoder(cache=False).fit(np.array([1.0, 2.0]))
+    with pytest.raises(ValueError, match="_cached_width"):
+        enc.transform(np.array([1.0, 2.0]))
+
+
+def test_pretrained_irregular_partial_channels_ignore_caller_autocast(
+    fakes, monkeypatch
+):
+    torch = pytest.importorskip("torch")
+    fit_items = [
+        pd.DataFrame(
+            {
+                "time": [0.0, 1.0, 0.0, 1.0],
+                "channel": ["g", "g", "r", "r"],
+                "value": [1.0, 2.0, 3.0, 4.0],
+            }
+        ),
+        pd.DataFrame(
+            {
+                "time": [0.0, 2.0, 0.0, 2.0],
+                "channel": ["g", "g", "r", "r"],
+                "value": [2.0, 3.0, 4.0, 5.0],
+            }
+        ),
+    ]
+    partial = [
+        pd.DataFrame(
+            {
+                "time": [0.0, 1.0, 2.0],
+                "channel": ["g", "g", "g"],
+                "value": [1.0, 2.0, 3.0],
+            }
+        )
+    ]
+    enc = _encoder("time:chronos-bolt-small", cache=False).fit(fit_items)
+    expected = enc.transform(partial)
+
+    seen_autocast = []
+    orig_embedded = enc._embedded
+
+    def spy_embedded(network, part):
+        seen_autocast.append(torch.is_autocast_enabled("cpu"))
+        return orig_embedded(network, part)
+
+    monkeypatch.setattr(enc, "_embedded", spy_embedded)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        actual = enc.transform(partial)
+    assert seen_autocast
+    assert all(flag is False for flag in seen_autocast)
+    np.testing.assert_array_equal(actual, expected)

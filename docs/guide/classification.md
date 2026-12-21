@@ -120,6 +120,12 @@ being better except the accuracies:
 | Balanced accuracy | {func}`~lazy.metrics.balanced_accuracy` | The mean of each true class's recall. |
 | Expected calibration error | {func}`~lazy.metrics.expected_calibration_error` | Of the top class, in 15 bins of equal counts. |
 
+{func}`~lazy.metrics.reliability` returns the per-bin table behind
+{func}`~lazy.metrics.expected_calibration_error`: one row per
+tie-preserving equal-count bin of the top class, with columns `n`,
+`confidence`, and `accuracy` (`n_bins` defaults to 15). Its count-weighted
+mean of `|accuracy - confidence|` equals the expected calibration error.
+
 {func}`~lazy.metrics.summarize_classes` tabulates them all, and
 {func}`~lazy.metrics.density_scorer` scores a classifier with the
 counterpart of the density score it names. A test label that the context

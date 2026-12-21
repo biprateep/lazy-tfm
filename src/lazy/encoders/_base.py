@@ -291,9 +291,20 @@ class BaseEncoder(
         """The length of what :meth:`_encode` gives and the cache holds.
 
         By default the length of the output, as ``fit`` found it; an
-        encoder with :meth:`_output_columns` may cache more.
+        encoder with :meth:`_output_columns` may cache more, and an
+        encoder with :meth:`_post_cache_width` may cache fewer.
         """
         return self._n_features_out
+
+    def _post_cache_width(self) -> int:
+        """Columns appended by the subclass after :meth:`transform`.
+
+        Zero by default; an encoder that appends uncached columns (such as
+        an irregular ``Pretrained`` fit's ``span`` column) overrides this
+        so :meth:`transform` still catches a mismatched
+        :meth:`_cached_width`.
+        """
+        return 0
 
     def _output_columns(self) -> list[int] | None:
         """The cached columns that the output gives, in its order.
@@ -735,7 +746,16 @@ class BaseEncoder(
         items = _as_items(X)
         width = self._cached_width()
         columns = self._columns()
-        embeddings = np.full((len(items), self._n_features_out), np.nan)
+        n_out = self._n_features_out - self._post_cache_width()
+        if columns is None and width != n_out:
+            raise ValueError(
+                f"{type(self).__name__}._cached_width() gave {width}; "
+                f"expected {n_out}"
+            )
+        embeddings = np.full(
+            (len(items), len(columns) if columns is not None else n_out),
+            np.nan,
+        )
         present = np.array(
             [i for i, item in enumerate(items) if not _is_missing(item)],
             dtype=np.intp,
