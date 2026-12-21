@@ -418,6 +418,7 @@ _DEFAULT_MAX_FREQUENCIES = 4096
 _GLS_MIN_DISTINCT_TIMES = 4
 _GLS_EIG_TOL = 1e-12
 _GLS_MAX_BLOCK_ELEMENTS = 1_000_000
+_GRID_STEP_RTOL = 1e-9
 
 
 def _scan_fit_layout(items: Any) -> tuple[bool, bool]:
@@ -2311,7 +2312,8 @@ def _infer_frequency_grid(
         if not math.isfinite(t_ref) or t_ref <= 0.0:
             t_ref = 1.0 / f_min
     df = 1.0 / (float(oversampling) * t_ref)
-    n_steps = max(1, int(math.ceil((f_max - f_min) / df)))
+    ratio = (f_max - f_min) / df
+    n_steps = max(1, int(math.ceil(ratio - _GRID_STEP_RTOL * max(1.0, ratio))))
     n_freqs = min(n_steps + 1, max_frequencies)
     if n_freqs == 1:
         freqs = np.array([f_max], dtype=np.float64)
@@ -2324,7 +2326,9 @@ def _irregular_octave_bins(
     frequencies: _typing.FloatArray, f_max: float, n_octaves: int
 ) -> npt.NDArray[np.intp]:
     """Maps positive frequencies to octaves downward from ``f_max``."""
-    octave = np.floor(-np.log2(frequencies / f_max)).astype(int)
+    octave = np.floor(-np.log2(frequencies / f_max) + _GRID_STEP_RTOL).astype(
+        int
+    )
     return np.clip(octave, 0, n_octaves - 1).astype(np.intp)
 
 
@@ -2425,8 +2429,11 @@ def _irregular_spectrum_undefined_mask(
             undef[start : start + per_channel] = True
             continue
         t_ch = series.times[ch, obs]
-        if np.unique(t_ch).size < _GLS_MIN_DISTINCT_TIMES or (
-            not _gls_has_active_frequency(t_ch, frequencies)
+        v_ch = series.values[ch, obs]
+        if (
+            np.unique(t_ch).size < _GLS_MIN_DISTINCT_TIMES
+            or _is_constant(v_ch)
+            or not _gls_has_active_frequency(t_ch, frequencies)
         ):
             undef[start : start + n_octaves + 1] = True
             continue
@@ -2450,17 +2457,11 @@ def _irregular_channel_power_spectrum(
     scale = 0.0 if is_const else float(values.std())
     out[-2] = mean
     out[-1] = scale
-    if np.unique(times).size < _GLS_MIN_DISTINCT_TIMES:
+    if is_const or np.unique(times).size < _GLS_MIN_DISTINCT_TIMES:
         undef[: n_octaves + 1] = True
         return out, undef
     octaves = _irregular_octave_bins(frequencies, f_max, n_octaves)
     empty_octaves = np.bincount(octaves, minlength=n_octaves) == 0
-    if is_const:
-        if not _gls_has_active_frequency(times, frequencies):
-            undef[: n_octaves + 1] = True
-            return out, undef
-        undef[:n_octaves] = empty_octaves
-        return out, undef
     if not (math.isfinite(scale) and scale > 0.0):
         undef[: n_octaves + 1] = True
         return out, undef
@@ -2472,7 +2473,7 @@ def _irregular_channel_power_spectrum(
         return out, undef
     total = float(power.sum())
     if total <= 0.0:
-        undef[:n_octaves] = empty_octaves
+        undef[: n_octaves + 1] = True
         return out, undef
     octave_power = np.bincount(octaves, weights=power, minlength=n_octaves)
     out[:n_octaves] = np.where(empty_octaves, 0.0, octave_power / total)
@@ -2594,10 +2595,13 @@ def _forward_irregular_channel_power_spectrum(
         )
 
     zero_total = constant | (total_power <= 0.0)
-    total_safe = torch.where(zero_total, one, total_power)
-    shares = torch.where(zero_total, zero, octave_power / total_safe)
-    peak_val = 0.0 if bool(zero_total.detach().item()) else best_freq
-    peak_t = v.new_tensor(peak_val).reshape(1)
+    if bool(zero_total.detach().item()):
+        nans = nan_scalar.expand(n_octaves + 1)
+        return torch.cat([nans, mean.reshape(1), scale.reshape(1)], dim=0).to(
+            out_dtype
+        )
+    shares = octave_power / total_power
+    peak_t = v.new_tensor(best_freq).reshape(1)
     octave_vals = [
         nan_scalar if bin_counts[j] == 0 else shares[j]
         for j in range(n_octaves)
@@ -2633,10 +2637,12 @@ class PowerSpectrum(_SeriesEncoder):
     periodogram with rank-aware 2x2 diagonalization, aggregates power shares
     into octaves downward from ``f_max_``, records ``peak``, ``mean``, and
     ``scale``, and appends one trailing unprefixed item-level ``span``
-    column. Empty octaves, channels with fewer than four distinct
-    timestamps, and fully aliased grids are ``NaN`` for octave shares and
-    ``peak`` while keeping ``mean`` and ``scale``.
-    :doc:`/guide/encoders` gives the equations.
+    column. Empty octaves, constant channels, channels with fewer than four
+    distinct timestamps, and fully aliased grids are ``NaN`` for octave
+    shares and ``peak`` while keeping ``mean`` and ``scale``. One irregular
+    transform costs ``O(n_observations * n_frequencies)`` per channel
+    (capped by ``max_frequencies``). :doc:`/guide/encoders` gives the
+    equations.
 
     On irregular fits, :attr:`gradient_kind` is ``"barrier"`` while
     :meth:`forward` accepts ``(values, times, mask)`` of shape
@@ -3061,8 +3067,10 @@ class PowerSpectrum(_SeriesEncoder):
         ``transform``. For irregular fits, pass ``(values, times, mask)`` of
         shape ``(n, n_channels_, length)``; gradients flow through ``values``
         only while ``times`` and ``mask`` are detached, and ``peak``,
-        ``span``, empty octaves, ``< 4`` distinct-time channels, and
-        masked/``NaN`` entries carry zero gradient.
+        ``span``, empty octaves, constant channels, ``< 4`` distinct-time
+        channels, and masked/``NaN`` entries carry zero gradient. Pass
+        ``float64`` ``times`` to preserve offset precision before subtracting
+        each item's earliest timestamp.
 
         Args:
             items: For regular fits, float tensor of shape ``(n, length)``

@@ -1739,7 +1739,11 @@ context median consecutive distinct within-channel gap, falling back to pooled
 distinct gaps), `f_min_` is $\min(1 / T_{\text{ref}},\, f_{\max}/2)$ (where
 $T_{\text{ref}}$ is the median positive within-channel context span), and the
 spacing is $\Delta f = 1 / (\text{oversampling} \cdot T_{\text{ref}})$
-(`oversampling=5`), capped at `max_frequencies=4096` grid points. Pass
+(`oversampling=5`), with step count
+$\max(1, \lceil (f_{\max} - f_{\min}) / \Delta f - 10^{-9}\max(1, r) \rceil)$
+where $r = (f_{\max} - f_{\min}) / \Delta f$, capped at `max_frequencies=4096`
+grid points. Subtracting the relative tolerance keeps evenly sampled series
+from shifting grid size under floating-point offset rounding. Pass
 `frequency_range=(f_min, f_max)` (numeric cycles per time unit) to override
 the bounds; an all-missing irregular context requires `frequency_range` and
 sets `channels_=(0,)` and `time_unit_="numeric"`, matching `Resample`, so later
@@ -1766,29 +1770,37 @@ P_{\text{GLS}}(f) =
 $$
 
 This rank-aware diagonalization prevents division by zero at Nyquist or alias
-frequencies and matches regular `PowerSpectrum` variance shares (including the
-Nyquist $1/2$ weight) on exact DFT frequencies of an evenly spaced grid.
+frequencies; near an alias, the $\epsilon n$ threshold drops a degenerate
+direction within roughly $10^{-8}$ in relative frequency. Through the public
+API, irregular `PowerSpectrum` matches regular `PowerSpectrum` variance
+shares (including the Nyquist $1/2$ weight) for an evenly spaced unit-step
+series of even length $n$ with `frequency_range=(1/n, 0.5)` and
+`oversampling=1` (the default context-fitted grid differs from the DFT bins).
 Octave $j$ ($0 \le j < K - 1$) holds frequencies in
-$[f_{\max} 2^{-j-1},\, f_{\max} 2^{-j})$ (with $f_{\max}$ included in octave
-0), and octave $K - 1$ holds all frequencies below
-$f_{\max} 2^{-(K-1)}$. Each `octave{j}` column is its
-share of $\sum_{f \in \text{frequencies\_}} P_{\text{GLS}}(f)$, followed by
-`peak` (the frequency with largest active $P_{\text{GLS}}(f)$), `mean`,
-`scale`, and one trailing unprefixed item-level `span`.
+$(f_{\max} 2^{-j-1},\, f_{\max} 2^{-j}]$ (with $f_{\max}$ in octave 0 and,
+for example, $f_{\max} / 2$ in octave 1), and octave $K - 1$ holds all
+frequencies at or below $f_{\max} 2^{-(K-1)}$, using a $10^{-9}$ tolerance
+inside $\lfloor -\log_2(f / f_{\max}) + 10^{-9} \rfloor$ so exact edge
+frequencies keep the lower octave under float rounding. Each `octave{j}`
+column is its share of $\sum_{f \in \text{frequencies\_}} P_{\text{GLS}}(f)$,
+followed by `peak` (the frequency with largest active $P_{\text{GLS}}(f)$),
+`mean`, `scale`, and one trailing unprefixed item-level `span`.
 
-Empty octaves, channels with fewer than four distinct timestamps, fully aliased
-grids (no active frequency), and unobserved channels (one
-{class}`~lazy.LazyWarning` per call) are `NaN` for octave shares and `peak`
-while keeping `mean` and `scale` for observed channels. Finite placeholders
-pass through `_encode` first so caching and finiteness checks inspect every
-non-missing row, then undefined cells are masked to `NaN`. Constant series with
-at least four distinct timestamps and an active frequency remain `0` for
-populated octaves and `peak`. Regular fits keep
-`gradient_kind == "differentiable"` and reject non-default `frequency_range`,
-`oversampling`, or `max_frequencies`. Irregular fits report
+Empty octaves, constant channels, channels with fewer than four distinct
+timestamps, fully aliased grids (no active frequency), and unobserved channels
+(one {class}`~lazy.LazyWarning` per call) are `NaN` for octave shares and
+`peak` while keeping `mean` and `scale` for observed channels. (Regular
+`PowerSpectrum` keeps `0` for a constant series.) Finite placeholders pass
+through `_encode` first so caching and finiteness checks inspect every
+non-missing row, then undefined cells are masked to `NaN`. One irregular
+transform costs $O(n_{\text{obs}} \cdot n_{\text{freqs}})$ per channel.
+Regular fits keep `gradient_kind == "differentiable"` and reject non-default
+`frequency_range`, `oversampling`, or `max_frequencies`. Irregular fits report
 `gradient_kind == "barrier"` while `forward(values, times, mask)` keeps
 gradients in `values` only (with zero gradient on `peak`, `span`, empty
-octaves, `< 4` distinct-time channels, and masked entries).
+octaves, constant channels, `< 4` distinct-time channels, and masked entries).
+Pass `float64` `times` to `forward` to preserve offset precision before
+subtracting each item's earliest timestamp.
 
 {class}`lazy.time.CrossChannel` does not read irregular long DataFrames
 directly and raises `ValueError` instructing callers to resample first with

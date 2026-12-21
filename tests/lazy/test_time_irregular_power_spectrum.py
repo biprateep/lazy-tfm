@@ -123,6 +123,85 @@ def test_regular_grid_gls_matches_power_spectrum_dft_shares(length):
     np.testing.assert_allclose(out[4:], reg[4:], rtol=1e-12, atol=1e-12)
 
 
+@pytest.mark.parametrize("length", [16, 64])
+def test_public_api_matches_regular_power_spectrum_for_even_dft_grid(length):
+    rng = np.random.default_rng(200 + length)
+    y = rng.normal(size=length)
+    reg = lazy_time.PowerSpectrum(n_octaves=4).fit_transform([y])[0]
+    irr = _irr_frame([(float(i), "a", float(v)) for i, v in enumerate(y)])
+    enc = lazy_time.PowerSpectrum(
+        n_octaves=4, frequency_range=(1.0 / length, 0.5), oversampling=1
+    ).fit([irr])
+    out = enc.transform([irr])[0]
+    np.testing.assert_allclose(out[:-1], reg, rtol=1e-12, atol=1e-12)
+    assert out[-1] == pytest.approx(float(length - 1))
+
+
+def test_grid_size_and_octave_edges_are_shift_invariant():
+    offsets = (0.0, 0.7, 1e3, 1e6 + 0.1)
+    for n in (11, 15, 21, 33, 101):
+        for step in (1.0, 0.1, 0.3, 1.0 / 3.0, 0.01):
+            t0 = np.arange(n, dtype=np.float64) * step
+            y = np.sin(2.0 * np.pi * t0 / (4.0 * step)) + 0.3 * np.cos(
+                2.0 * np.pi * t0 / (7.0 * step)
+            )
+            base_df = _irr_frame(
+                [(float(t), "a", float(v)) for t, v in zip(t0, y)]
+            )
+            base_enc = lazy_time.PowerSpectrum(n_octaves=4).fit([base_df])
+            base_out = base_enc.transform([base_df])[0]
+            if n == 15 and step == 1.0:
+                assert base_enc.frequencies_.size == 31
+            for off in offsets:
+                shifted_df = _irr_frame(
+                    [(float(t + off), "a", float(v)) for t, v in zip(t0, y)]
+                )
+                enc = lazy_time.PowerSpectrum(n_octaves=4).fit([shifted_df])
+                assert enc.frequencies_.size == base_enc.frequencies_.size
+                np.testing.assert_allclose(
+                    enc.frequencies_, base_enc.frequencies_, rtol=1e-8, atol=0
+                )
+                got = enc.transform([shifted_df])[0]
+                np.testing.assert_allclose(
+                    got, base_out, rtol=1e-7, atol=1e-7, equal_nan=True
+                )
+
+    # Exact edge frequencies land in (f_max * 2^{-j-1}, f_max * 2^{-j}].
+    edge_freqs = np.array(
+        [0.5, 0.25 + 1e-15, 0.25, 0.25 - 1e-15, 0.125 + 1e-15, 0.125],
+        dtype=np.float64,
+    )
+    assert lazy_time._irregular_octave_bins(edge_freqs, 0.5, 4).tolist() == [
+        0,
+        1,
+        1,
+        1,
+        2,
+        2,
+    ]
+
+
+def test_gls_matches_astropy_lomb_scargle():
+    timeseries = pytest.importorskip("astropy.timeseries")
+    rng = np.random.default_rng(854)
+    freqs = np.linspace(0.05, 1.5, 120, dtype=np.float64)
+    for _ in range(20):
+        n = int(rng.integers(8, 80))
+        t = np.sort(rng.uniform(0.0, 15.0, size=n))
+        if n >= 10:
+            t[3] = t[2]
+        y = rng.normal(loc=2.5, scale=1.7, size=n)
+        centred = y - y.mean()
+        gls, active = lazy_time._gls_power_np(
+            t, centred, float(centred @ centred), freqs
+        )
+        assert bool(active.all())
+        ls_power = timeseries.LombScargle(
+            t, y, fit_mean=True, center_data=True
+        ).power(freqs, normalization="standard")
+        np.testing.assert_allclose(gls, ls_power, rtol=0, atol=1e-12)
+
+
 def test_rank_one_nyquist_alias_and_chunked_gls_parity():
     t = np.arange(16, dtype=np.float64)
     alt = np.where(np.arange(16) % 2 == 0, 1.0, -1.0)
@@ -151,7 +230,7 @@ def test_rank_one_nyquist_alias_and_chunked_gls_parity():
     np.testing.assert_allclose(p_chunk, p_full, rtol=0, atol=1e-14)
 
 
-def test_undefined_entries_return_nan_and_constant_returns_zero():
+def test_undefined_and_constant_entries_return_nan():
     # Six rows at only three distinct timestamps -> < 4 distinct times -> NaN.
     three_t = _irr_frame(
         [
@@ -181,10 +260,8 @@ def test_undefined_entries_return_nan_and_constant_returns_zero():
     assert np.isnan(out[2, :5]).all()
     assert out[2, 5] == 5.0 and out[2, 6] == 0.0
 
-    # Constant with >= 4 distinct times: populated octave0 & peak 0, empty NaN.
-    assert out[1, 0] == 0.0
-    assert np.isnan(out[1, 1:4]).all()
-    assert out[1, 4] == 0.0
+    # Constant with >= 4 distinct times: 0/0 shares and peak are NaN.
+    assert np.isnan(out[1, :5]).all()
     assert out[1, 5] == 5.0 and out[1, 6] == 0.0
     assert out[1, 7] == 3.0
     assert np.isnan(out[3]).all()
@@ -374,6 +451,24 @@ def test_clone_pickle_alias_legacy_cache_and_tabularizer(tmp_path):
             sp_hit = enc_b.transform([sparse])
         assert calls == 2
         np.testing.assert_array_equal(sp_hit, sp_out)
+        # Constant channel caches finite placeholders and stays NaN on hit.
+        const_ch = _irr_frame(
+            [
+                (0.0, "g", 5.0),
+                (1.0, "g", 5.0),
+                (2.0, "g", 5.0),
+                (3.0, "g", 5.0),
+            ]
+        )
+        with pytest.warns(lazy_warnings.LazyWarning, match="unobserved"):
+            cc_out = enc_b.transform([const_ch])
+        assert calls == 3
+        assert np.isnan(cc_out[0, :4]).all()
+        assert cc_out[0, 4] == 5.0 and cc_out[0, 5] == 0.0
+        with pytest.warns(lazy_warnings.LazyWarning, match="unobserved"):
+            cc_hit = enc_b.transform([const_ch])
+        assert calls == 3
+        np.testing.assert_array_equal(cc_hit, cc_out)
     finally:
         enc_b._encode = orig_encode
 
@@ -553,7 +648,8 @@ def test_forward_matches_transform_and_jacobian_matches_finite_diff():
     )
     mc = torch.ones((1, 2, 4), dtype=torch.bool)
     yc = enc_empty.forward(vc, tc, mc)[0]
-    assert torch.isnan(yc[1]) and torch.isnan(yc[2])
+    assert torch.isnan(yc[:4]).all()
+    assert yc[4] == 5.0 and yc[5] == 0.0
     assert torch.isnan(yc[6:10]).all()
     yc[torch.isfinite(yc)].sum().backward()
     assert torch.isfinite(vc.grad).all()
