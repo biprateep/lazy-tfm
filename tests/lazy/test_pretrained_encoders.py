@@ -685,7 +685,9 @@ def test_a_crop_records_no_window_when_every_pixel_sets_the_stretch(
     fraction clipped always do.
     """
     flux = np.random.default_rng(2).lognormal(size=(24, 16, 3))
-    encoder = _encoder("image:dinov2-with-registers-small", **options)
+    encoder = _encoder(
+        "image:dinov2-with-registers-small", framing="crop", **options
+    )
     assert (encoder.fit([flux])._crop(flux.shape) is not None) == cropped
 
 
@@ -1282,8 +1284,8 @@ def test_an_image_is_cached_by_the_version_of_its_preprocessing():
 def test_only_a_framing_other_than_crop_enters_the_cache_key():
     """A cache filed before ``framing`` existed stays valid for "crop"."""
     pytest.importorskip("transformers")
-    crop = json.loads(lazy.image.Pretrained()._cache_identity())
-    pad = json.loads(lazy.image.Pretrained(framing="pad")._cache_identity())
+    crop = json.loads(lazy.image.Pretrained(framing="crop")._cache_identity())
+    pad = json.loads(lazy.image.Pretrained()._cache_identity())
     assert "framing" not in crop[-1]
     assert pad[-1] == {**crop[-1], "framing": "pad"}
     assert pad[:-1] == crop[:-1]
@@ -1291,14 +1293,14 @@ def test_only_a_framing_other_than_crop_enters_the_cache_key():
     from lazy import _granularity  # noqa: PLC0415 - used here alone.
 
     assert _granularity.structure(
-        lazy.image.Pretrained()
-    ) != _granularity.structure(lazy.image.Pretrained(framing="pad"))
+        lazy.image.Pretrained(framing="crop")
+    ) != _granularity.structure(lazy.image.Pretrained())
 
 
-def test_the_default_image_encoder_is_clip_with_crop():
+def test_the_default_image_encoder_is_clip_with_pad():
     encoder = encoders.get_encoder("image")
     assert isinstance(encoder, lazy.image.Pretrained)
-    assert (encoder.model, encoder.framing) == ("clip-vit-base-patch16", "crop")
+    assert (encoder.model, encoder.framing) == ("clip-vit-base-patch16", "pad")
 
 
 def test_native_framing_keeps_a_long_image_within_four_squares():
@@ -2007,7 +2009,11 @@ def test_an_explanation_records_the_pixels_a_networks_crop_reads(
     # After the backend's, whose download the encoders' replaces.
     fake_encoders.install(monkeypatch, tmp_path)
     tab = lazy.Tabularizer(
-        {"cutout": _encoder("image:dinov2-with-registers-small")},
+        {
+            "cutout": _encoder(
+                "image:dinov2-with-registers-small", framing="crop"
+            )
+        },
         n_columns=4,
         remainder="drop",
         table="reduce",
