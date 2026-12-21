@@ -5480,7 +5480,10 @@ def _has_autograd_error(grad_fn: Any) -> bool:
         if node in seen:
             continue
         seen.add(node)
-        if node.name() == "torch::autograd::Error":
+        if (
+            node.name().removeprefix("struct ").removeprefix("class ")
+            == "torch::autograd::Error"
+        ):
             return True
         for nxt, _ in node.next_functions:
             if nxt is not None:

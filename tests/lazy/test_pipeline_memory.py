@@ -361,6 +361,23 @@ def test_first_order_only_encoder_raises_barrier_error_in_context_gradients(
         )
     assert boom_calls == 1
 
+    class _FakeNode:
+        next_functions = ()
+
+        def __init__(self, node_name: str):
+            self._name = node_name
+
+        def name(self) -> str:
+            return self._name
+
+    for error_name in (
+        "torch::autograd::Error",
+        "struct torch::autograd::Error",
+        "class torch::autograd::Error",
+    ):
+        assert interp._has_autograd_error(_FakeNode(error_name))
+    assert not interp._has_autograd_error(_FakeNode("AddBackward0"))
+
 
 def test_context_gradients_through_sparse_resize_and_sdpa_match_unchunked(
     monkeypatch, tmp_path
