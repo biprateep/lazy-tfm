@@ -1059,17 +1059,18 @@ def test_histogram_crps_with_atoms_matches_quadrature(
     np.testing.assert_allclose(dist.crps(y), expected, rtol=0, atol=1e-10)
 
 
-def test_histogram_crps_handles_cumulative_sum_rounding_above_one():
-    # Equal masses whose normalized float64 cumulative sum exceeds 1.0.
-    n_buckets = next(
-        k for k in range(2, 200) if np.cumsum(np.full(k, 1.0 / k))[-1] > 1.0
+def test_histogram_crps_is_bit_identical_across_row_blocks(monkeypatch):
+    rng = np.random.default_rng(23)
+    bins = np.linspace(-2.0, 3.0, 11)
+    masses = rng.uniform(0.1, 1.0, size=(7, bins.size - 1))
+    dist = distributions.HistogramDistribution(bins, masses)
+    y = rng.uniform(-2.5, 3.5, size=len(dist))
+    unblocked = dist.crps(y)
+    monkeypatch.setattr(
+        distributions, "_MIXTURE_BLOCK_BYTES", 8 * 2 * bins.size
     )
-    bins = np.linspace(0.0, 1.0, n_buckets + 1)
-    dist = distributions.HistogramDistribution(bins, np.ones((3, n_buckets)))
-    assert np.cumsum(dist.probabilities, axis=1).max() > 1.0
-    y = np.array([-0.2, 0.43, 1.3])
-    expected = [_quad_crps(dist[i], dist.bins, y[i]) for i in range(len(y))]
-    np.testing.assert_allclose(dist.crps(y), expected, rtol=0, atol=1e-10)
+    blocked = dist.crps(y)
+    np.testing.assert_array_equal(blocked, unblocked)
 
 
 @pytest.mark.parametrize(

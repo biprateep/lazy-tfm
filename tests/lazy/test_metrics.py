@@ -328,6 +328,7 @@ def _reference_crps_piecewise_linear(truth, nodes, cdf):
 
 
 def test_per_object_crps_is_bit_identical_to_the_reference_formula():
+    """Pins bits to guard the CRPS refactor; other tests check correctness."""
     hist_grid, hist_pdfs, hist_true = _histogram_case()
     hist_true[:3] = [-0.5, hist_grid.y_max + 0.3, hist_grid.edges[7]]
     hist_density = hist_grid.normalize(hist_pdfs)

@@ -690,6 +690,11 @@ class _Base:
         (including point masses from repeated edges or tied quantiles) without
         a grid. Units match the target.
 
+        Cost is ``O(n_rows * n_knots)`` time. :class:`HistogramDistribution`
+        and :class:`MixtureDistribution` evaluate rows in fixed-size blocks so
+        working memory stays bounded independently of ``n_rows``, whereas
+        :class:`QuantileDistribution` evaluates all rows at its per-row knots.
+
         Args:
             values: One value per row, e.g. the true targets, shape
                 (n_rows,); infinite values give ``+inf``.
@@ -989,12 +994,22 @@ class HistogramDistribution(_Base):
     def _crps_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
         # Cumulative masses keep both limits at each zero-width atom bucket;
         # self.cdf(self.bins) is right-continuous and loses the left limit.
-        probabilities = self.probabilities
-        xp = array_api_compat.array_namespace(probabilities)
-        cdf = _unit(
-            xp.cumulative_sum(probabilities, axis=1, include_initial=True)
-        )
-        return _arrays.crps_piecewise_linear(values, self.bins, cdf)
+        # Process rows in blocks so working memory stays bounded for wide grids.
+        if self.npdf == 0:
+            return np.empty(0, dtype=np.float64)
+        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * self.bins.size))
+        out = np.empty(self.npdf, dtype=np.float64)
+        for start in range(0, self.npdf, size):
+            rows = slice(start, start + size)
+            probabilities = _probabilities(self.masses[rows], self.widths)
+            xp = array_api_compat.array_namespace(probabilities)
+            cdf = _unit(
+                xp.cumulative_sum(probabilities, axis=1, include_initial=True)
+            )
+            out[rows] = _arrays.crps_piecewise_linear(
+                values[rows], self.bins, cdf
+            )
+        return out
 
     def _atoms(self, values: _typing.FloatArray) -> _typing.FloatArray | None:
         return _histogram_atoms(self.bins, self.probabilities, values)

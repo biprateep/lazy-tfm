@@ -322,7 +322,11 @@ def crps_piecewise_linear(
     below the truth and 1 above it, and the piece holding the truth is split
     there. Repeated nodes encode point-mass jumps whose zero widths add
     nothing inside the interval while keeping left and right CDF limits
-    distinct on either side of the jump.
+    distinct on either side of the jump. Because the upper tail subtracts two
+    prefix sums (``above_before[:, -1] - above_before[rows, index + 1]``),
+    cancellation grows absolute error with the support width when empty outer
+    buckets are far wider than the CRPS; this formula is retained for
+    bit-identity with :func:`lazy.metrics.per_object_crps`.
 
     Args:
         truth: True values, shape (n,); infinite values return ``+inf``.

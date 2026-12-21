@@ -57,11 +57,11 @@ Since the operations are exact, `predict_quantiles(X, q)` equals
 a grid, and
 `predict_interval(X, coverage)` gives the bounds of the central interval in the
 same way. The `pdf` and `cdf` methods evaluate every row at every value, so
-`dist.cdf(y_true)` has shape `(n, n)`. The `pit` method instead evaluates each row at its own value, $F_i(y_i)$, which
-is the diagonal of that array, and `predict_pit(X, y)` equals
-`predict_distribution(X).pit(y)` in the same way. The `crps` method returns
-each row's exact continuous ranked probability score directly from the native
-distribution, without a grid.
+`dist.cdf(y_true)` has shape `(n, n)`. The `pit` method instead evaluates each
+row at its own value, $F_i(y_i)$, which is the diagonal of that array, and
+`predict_pit(X, y)` equals `predict_distribution(X).pit(y)` in the same way.
+The `crps` method returns each row's exact continuous ranked probability score
+directly from the native distribution, without a grid.
 
 For RAIL and other qp users, `to_qp` converts any of the three kinds to a
 `qp.Ensemble`, and {func}`~lazy.distributions.from_qp` converts a histogram or
