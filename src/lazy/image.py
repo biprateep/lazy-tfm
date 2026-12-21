@@ -926,13 +926,13 @@ class Pretrained(_pretrained.PretrainedEncoder):
     without rounding to 8 bits in between.
 
     ``framing`` sets how an image fills the network's input, a square of
-    224 by 224 pixels. ``"crop"``, the default, is the network's own
-    preprocessing above, which cuts the edges of an image that is not
-    square. ``"pad"`` keeps the whole image: its longer side is resized to
-    224 pixels, its shorter side keeps the aspect ratio, and the square is
-    padded evenly on both sides of the shorter one with the network's mean
-    colour, which normalizes to 0; Zoobot, which does not normalize, is
-    padded with mid-grey, 0.5.
+    224 by 224 pixels. ``"pad"``, the default, keeps the whole image: its
+    longer side is resized to 224 pixels, its shorter side keeps the aspect
+    ratio, and the square is padded evenly on both sides of the shorter one
+    with the network's mean colour, which normalizes to 0; Zoobot, which does
+    not normalize, is padded with mid-grey, 0.5. ``"crop"`` is the network's
+    own preprocessing above, which cuts the edges of an image that is not
+    square (for DINOv2, CLIP and Zoobot; SigLIP 2 resizes the whole image).
     ``"native"`` keeps the aspect ratio and every pixel without padding:
     the shorter side is resized to 224 pixels, or less if the longer side
     would then span more than four squares (896 pixels), and each side to
@@ -1014,8 +1014,8 @@ class Pretrained(_pretrained.PretrainedEncoder):
         layer: The network stage extracted: ``"last"`` (the default),
             ``"mid"`` for the middle block, or ``"concat_mid_last"`` to join
             both.
-        framing: How an image fills the network's input: ``"crop"`` (the
-            default), ``"pad"`` or ``"native"``; it changes the
+        framing: How an image fills the network's input: ``"pad"`` (the
+            default), ``"crop"`` or ``"native"``; it changes the
             embeddings, and is part of the cache's key.
         bands: How an image's bands reach the network: ``"auto"`` (the
             default), ``"rgb"`` or ``"each"``, as above; part of the
@@ -1127,7 +1127,7 @@ class Pretrained(_pretrained.PretrainedEncoder):
         self,
         *,
         model: str = "clip-vit-base-patch16",
-        framing: str = "crop",
+        framing: str = "pad",
         bands: str = "auto",
         stretch: str = "item",
         append: tuple[str, ...] | None = None,

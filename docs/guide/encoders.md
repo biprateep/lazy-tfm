@@ -124,7 +124,7 @@ its `model` parameter names, as a backend's `version` does:
 ```python
 lazy.text.Pretrained()  # e5-small-v2
 lazy.text.Pretrained(model="gte-modernbert-base")  # a larger network
-lazy.image.Pretrained()  # clip-vit-base-patch16, framing="crop"
+lazy.image.Pretrained()  # clip-vit-base-patch16, framing="pad"
 lazy.Tabularizer(
     {"cutout": lazy.image.Pretrained(model="dinov2-with-registers-small")}
 )
@@ -196,9 +196,9 @@ and time series are not yet measured there.
   its card compares. It reads 8,192 tokens, with no instruction, as its card
   embeds a document: an instruction names a task, which an encoder of a
   column does not know.
-- **Images.** The default, CLIP ViT-B/16 at `framing="crop"`, gave a lower
-  CRPS than DINOv2-small with registers, also at `"crop"`, on each of the four
-  tables of images of MulTaBench it was compared on. The setup: MulTaBench's
+- **Images.** In the comparison that picked CLIP ViT-B/16 over DINOv2-small
+  with registers, both at `framing="crop"`, CLIP gave a lower CRPS on each of
+  the four tables of images of MulTaBench it was compared on. The setup: MulTaBench's
   split `10k`, fold 0, at most 5,000 training and 2,000 test rows; TabPFN v3.5
   and TabICL v2 at their defaults; the embeddings reduced by PCA to 120
   columns; seeds 42, 43 and 44; an RTX 5080 GPU. The mean change in CRPS,
@@ -382,12 +382,14 @@ square, as DINOv2's and CLIP's processors do; resizes the whole image, as
 SigLIP 2's does; or resizes the central square of a set share of the shorter
 side, as Zoobot's preprocessing does. Its filter is bilinear or bicubic.
 
-That is the default, `framing="crop"`, which cuts the edges of an image that
-is not square. Two other framings keep the whole image, and give other
-embeddings. `framing="pad"` resizes the longer side to the network's square,
-224 pixels, keeps the aspect ratio, and pads the shorter side evenly on both
-ends with the network's mean colour, which normalizes to 0 (mid-grey, 0.5, for
-Zoobot, which has no normalization). `framing="native"` pads nothing: it
+That is `framing="crop"`, which cuts the edges of an image that is not
+square. By default, lazy uses `framing="pad"`, which keeps the whole image:
+it resizes the longer side to the network's square, 224 pixels, keeps the
+aspect ratio, and pads the shorter side evenly on both ends with the network's
+mean colour, which normalizes to 0 (mid-grey, 0.5, for Zoobot, which has no
+normalization). On DINOv2-small with registers across 16 MulTaBench regression
+tables (fold 0, RTX 5080), `"pad"` outperformed `"crop"` on 13 of 16 tables
+by CRPS (mean rank 1.81 vs 2.69). `framing="native"` pads nothing: it
 resizes the shorter side to 224 pixels (less if the longer side would then
 pass 896 pixels, four squares) and each side to the nearest multiple of the
 network's patch (14 pixels for DINOv2, 16 for SigLIP 2 and CLIP, 32
@@ -407,7 +409,7 @@ the third; the change in CRPS against DINOv2-small with registers at
 | painting_price | -3.7% | -2.0% | -4.4% |
 
 ```python
-lazy.image.Pretrained(framing="pad")
+lazy.image.Pretrained(framing="crop")
 ```
 
 Each axis is resampled with the weights of Pillow's resampling. The span
