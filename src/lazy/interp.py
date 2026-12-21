@@ -6405,12 +6405,37 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     return values, full
 
 
+def _refuses_full_precision(backend: Any) -> bool:
+    """Whether ``backend`` rejects ``mixed_precision=False`` on its device."""
+    device = getattr(backend, "device_", None)
+    if (
+        device is None
+        or not hasattr(backend, "_device_problem")
+        or not hasattr(backend, "get_params")
+        or "mixed_precision" not in backend.get_params(deep=False)
+    ):
+        return False
+    if (
+        backend._device_problem(device)  # noqa: SLF001 - lazy's own backends.
+        is not None
+    ):
+        return False
+    without = sklearn_base.clone(backend).set_params(mixed_precision=False)
+    return (
+        without._device_problem(device)  # noqa: SLF001 - lazy's own backends.
+        is not None
+    )
+
+
 def _precision_remedy(model: Any) -> str:
     """What a context error suggests for a model in mixed precision.
 
     Under ``mixed_precision`` on a GPU, a model's forward pass and its
     ``predict`` both compute in float16 or bfloat16, along different paths,
     so their means can differ by more than the context check's tolerance.
+    Backends whose ``_device_problem`` refuses ``mixed_precision=False`` on
+    ``device_`` get ``device='cpu'`` instead of ``mixed_precision=False``;
+    an ensemble mixing both kinds names both options.
 
     Args:
         model: The fitted model, a pipeline that ends with one, or an
@@ -6420,11 +6445,24 @@ def _precision_remedy(model: Any) -> str:
         The suggestion, from ``"; "``, or ``""`` if no backend of the model
         runs in mixed precision.
     """
-    if not any(getattr(b, "mixed_precision_", False) for b in _backends(model)):
+    mixed = [
+        b for b in _backends(model) if getattr(b, "mixed_precision_", False)
+    ]
+    if not mixed:
         return ""
+    must_use_cpu = [b for b in mixed if _refuses_full_precision(b)]
+    if len(must_use_cpu) == len(mixed):
+        action = "fit it with device='cpu'"
+    elif must_use_cpu:
+        action = (
+            "fit it with mixed_precision=False, or device='cpu' for"
+            " models that require mixed precision on CUDA"
+        )
+    else:
+        action = "fit it with mixed_precision=False"
     return (
         "; the model predicts in mixed precision, whose rounding can exceed"
-        " this check: fit it with mixed_precision=False"
+        f" this check: {action}"
     )
 
 
