@@ -113,8 +113,8 @@ the bit, run after run. On a GPU, TabICL's answer does not depend on what
 other processes hold, as long as the memory its plan counts on is actually
 free at each stage (see {doc}`../models/tabicl`). On another machine they can differ, because the
 processor and the libraries' code paths round differently. For most backends
-this is float rounding; for TabPFN on a CPU, and for any backend in bfloat16,
-it is a few percent of a density's peak:
+this is float rounding; for any backend in bfloat16, it is a few percent of a
+density's peak:
 
 | Backend | Another thread count, kernel set or BLAS path, on a CPU | Cause |
 |---|---:|---|
@@ -123,27 +123,29 @@ it is a few percent of a density's peak:
 | LimiX-2 | within $10^{-4}$ relatively | float32 rounding |
 | TabFM, float32 (the CPU default) | up to $6 \times 10^{-6}$ of the peak | float32 rounding |
 | TabFM, bfloat16 | 2% to 4% of the peak | bfloat16 keeps 8 bits of mantissa |
-| TabPFN | about $10^{-5}$ of the peak | float32 rounding (fingerprint disabled below) |
+| TabPFN | up to $5 \times 10^{-6}$ of the peak | float32 rounding (fingerprint disabled below) |
 
 The figures are the largest difference, over 50 rows and 200 bins of
 `DC1_GRID`, between two runs on one 4-core x86 CPU that differed in one thing:
 the torch thread count (one or four), torch's vector kernels
 (`ATEN_CPU_CAPABILITY`), or MKL's code path (`MKL_CBWR`). Two processors
 differ in the same ways: that CPU differed by the same amounts from a GitHub
-runner (TabPFN, TabFM) and from a maintainer's machine (Kumo, TabICL). For
-LimiX-2, the figure is not a measured difference but the tolerance that
-densities recorded on a maintainer's machine meet on GitHub's runners.
+runner (TabFM) and from a maintainer's machine (Kumo, TabICL). For TabPFN, the
+row above was measured the same way on one 16-core AMD CPU after disabling the
+fingerprint feature (4.6e-6 across threads, 4.4e-6 for AVX2 vs AVX-512, and
+4.6e-6 for `MKL_CBWR=COMPATIBLE`). For LimiX-2, the figure is not a measured
+difference but the tolerance that densities recorded on a maintainer's machine
+meet on GitHub's runners.
 
 Upstream TabPFN adds a *fingerprint* feature: a hash of each row of its
-preprocessed data, which helps the model tell identical rows apart. The data
-it hashes is float32, so a difference in its last bit (from another
-processor's arithmetic, or from a pretrained encoder running at a different
-batch size) gives that row a different hash and moves its density by several
-percent of the peak (4% to 8% across CPU vendors on GitHub's runners: AMD
-EPYC 7763, 9V74 and 9V45 vs Intel Xeon 6975P-C and Platinum 8573C). lazy
-disables the fingerprint feature in its pinned TabPFN recipe, so TabPFN
-differs across machines by about $10^{-5}$ of the peak and a row's prediction
-does not flip with its batch.
+preprocessed data, which helps the model tell identical rows apart. Because the
+hashed data is float32, a difference in its last bit gives that row a different
+hash. Previously, that moved TabPFN's density by 4% to 8% of the peak on one
+CPU when a setting differed, and by about 4% between AMD and Intel GitHub
+runners (AMD EPYC 7763, 9V74 and 9V45 vs Intel Xeon 6975P-C and Platinum
+8573C). A pretrained encoder running at another batch size triggered the same
+flip. lazy disables the fingerprint feature in its pinned TabPFN recipes, so
+predictions no longer flip with last-bit rounding.
 
 So compare results from different machines with scores over many rows (the
 CDE loss, CRPS or NLL), not density by density.

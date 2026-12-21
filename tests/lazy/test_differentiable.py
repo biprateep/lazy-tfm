@@ -318,7 +318,7 @@ def test_a_transform_of_the_models_own_package_is_refused(monkeypatch, params):
         {"transforms": ("none",), "outlier_threshold": 3.0},
     ],
 )
-def test_tabpfns_fingerprint_and_soft_clip_run_as_predict_runs_them(
+def test_tabpfns_default_recipe_and_soft_clip_run_as_predict_runs_them(
     monkeypatch, params
 ):
     model, X, y, queries = _fake("tabpfn", monkeypatch, **params)

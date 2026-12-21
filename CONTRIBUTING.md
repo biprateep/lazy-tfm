@@ -89,9 +89,12 @@ with the locked backend packages, and downloads the TabPFN v3.5-fast weights.
 The golden tests compare each backend's densities with files in
 `tests/lazy/golden/`, at four torch threads. TabPFN has two files, one for
 GitHub's AMD runners (`tabpfn.npz`) and one for its Intel runners
-(`tabpfn_intel.npz`), since the two vendors move TabPFN by a few percent of
-the peak; the test picks the file for the processor it runs on, and skips
-TabPFN on any other processor, such as Apple silicon. `encoders.npz` holds
+(`tabpfn_intel.npz`), originally separated because TabPFN's row fingerprint
+feature moved densities by a few percent of the peak across vendors; the
+fingerprint is now disabled in lazy's pinned recipes, and the two files stay
+until re-recorded and consolidated in a follow-up. The test picks the file for
+the processor it runs on, and skips TabPFN on any other processor, such as
+Apple silicon. `encoders.npz` holds
 the embeddings of each pinned network of the pretrained encoders. To re-record
 golden files, which needs Biprateep's approval, run the workflow by hand with
 `record` naming the backends, and commit those backends' files from its

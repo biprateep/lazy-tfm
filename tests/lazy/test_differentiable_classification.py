@@ -270,7 +270,9 @@ def test_backend_differentiable_class_parity_and_gradients(
 def test_backend_class_moves_members_and_prior(backend, monkeypatch, tmp_path):
     _skip_if_missing(backend)
     _install_backend(backend, monkeypatch, tmp_path)
-    X, y, X_test, _ = _class_data()
+    # Six features (two full TabPFN groups of 3) avoids a 3! = 6 permutation
+    # collision between members under class_shuffle=False without fingerprint.
+    X, y, X_test, _ = _class_data(n_features=6)
     model = _build_backend(
         backend,
         kv_cache=False,
@@ -278,9 +280,10 @@ def test_backend_class_moves_members_and_prior(backend, monkeypatch, tmp_path):
         class_prior="uniform",
     ).fit(X, y)
     # 1. Context moves parity vs refitted estimator (including prior!).
-    moved = np.column_stack(
-        [np.exp(0.5 * X[:, 0]), X[:, 1] ** 3 + X[:, 0], 2.0 * X[:, 2]]
-    )
+    moved = X.copy()
+    moved[:, 0] = np.exp(0.5 * X[:, 0])
+    moved[:, 1] = X[:, 1] ** 3 + X[:, 0]
+    moved[:, 2] = 2.0 * X[:, 2]
     refitted = _build_backend(
         backend,
         kv_cache=False,

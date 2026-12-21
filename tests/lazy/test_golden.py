@@ -134,8 +134,10 @@ def test_blas_reads_mkl_s_version_or_else_the_build_s_blas(config, expected):
 MPS_GAP = {"tabpfn": 0.1}
 """Largest change of a row's 5%, 50% and 95% quantiles from the CPU to MPS,
 as a fraction of its 5% to 95% range; 1e-3 for the others, which moved by
-under 2e-5 on an Apple M3 Ultra. TabPFN moved by 0.039 there, through its
-fingerprint feature (see ``RTOL``); a wrong MPS kernel moves a model by over 1.
+under 2e-5 on an Apple M3 Ultra. TabPFN previously moved by 0.039 there
+through upstream's fingerprint feature, which lazy now disables in its pinned
+recipes; ``MPS_GAP`` stays at 0.1 until re-measured on Apple silicon after
+the golden re-record.
 """
 
 

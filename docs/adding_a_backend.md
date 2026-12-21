@@ -142,7 +142,7 @@ A pass that runs the transforms and the clip of its own package returns
 True from `_differentiates_own_recipe` for the fits it covers, and
 `_check_differentiable` then accepts them; without it, a fit with a transform
 or a clip of the package is refused. TabPFN's covers v3.5's recipe and its
-soft clip: it adds the fingerprint and softly clips the raw columns as
+soft clip: it softly clips the raw columns as
 upstream's `predict` does, before upstream's differentiable input. TabICL's
 covers its `"none"` and `"power"` members and its clip: it writes them in
 torch, and fits a `"power"` member's Yeo-Johnson powers again for a context

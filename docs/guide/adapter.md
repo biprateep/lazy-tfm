@@ -382,7 +382,7 @@ none, and its model read every row.
   default recipe on CPU (TabPFN v3.5, TabICL, TabFM, LimiX-2, Causilo 1.0,
   Causilo 1.5, and Kumo Tabular; Kumo's MPS path does not qualify because
   upstream runs it in float32). Their passes recompute each backend's
-  context-dependent steps (such as TabPFN's fingerprint and soft clip,
+  context-dependent steps (such as TabPFN's soft clip,
   TabICL's and TabFM's Yeo-Johnson powers and clips, LimiX-2's pipelines,
   Causilo's version-specific recipes, and Kumo's member features) from the
   mapped context at each step, as `predict` would, with gradients through

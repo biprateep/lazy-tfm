@@ -483,11 +483,10 @@ or TabICL.
 
 On TabPFN, so do its own soft clip at any `outlier_threshold` and
 v3.5's own recipe, its default, unless its members read subsets of the
-columns (above 768): the pass adds the fingerprint, a hash of each row, and
-softly clips the columns as `predict` does, and runs each member's transform
-of the target. The fingerprint takes no gradient. Along a path of
-integrated gradients, each point keeps its own row's fingerprint, so the path
-moves the features alone.
+columns (above 768): the pass softly clips the columns as `predict` does,
+and runs each member's transform of the target. lazy disables TabPFN's row
+fingerprint feature in its pinned recipes, and models fitted earlier with
+that feature must be refitted before running a differentiable pass.
 
 On TabICL, its own
 recipe, its default, qualifies, and so does its own soft clip at any

@@ -24,6 +24,7 @@ import pytest
 import threads
 
 import lazy
+from lazy import interp
 from lazy.models import _device
 from lazy.models import _differentiable
 from lazy.models import _hub
@@ -1230,7 +1231,7 @@ def test_the_differentiable_pass_matches_predict_on_the_checkpoint(
 def test_the_default_recipe_runs_on_the_graph_as_predict_runs_it(
     small, version, params
 ):
-    """Its fingerprint, its soft clip and its members' target transforms."""
+    """Its soft clip and its members' target transforms."""
     X, y, X_test = small
     rng = np.random.default_rng(8)
     X, X_test = fakes.with_gaps(rng, X), fakes.with_gaps(rng, X_test)
@@ -1485,16 +1486,7 @@ def test_tabpfn_with_a_constant_context_gives_the_densities_of_a_whole_pass(
     torch.testing.assert_close(*(r[1] for r in results), rtol=1e-3, atol=1e-4)
 
 
-def test_default_recipes_disable_fingerprint_and_stay_smooth_under_one_ulp(
-    monkeypatch,
-):
-    for version in VERSIONS:
-        for class_shuffle in (None, True):
-            settings = tabpfn._upstream_settings(
-                version, _group("auto"), None, 1, class_shuffle
-            )
-            assert settings["FINGERPRINT_FEATURE"] is False
-
+def test_default_recipe_stays_smooth_under_one_float32_ulp(monkeypatch):
     cls = fakes.install("tabpfn", monkeypatch)
     rng = np.random.default_rng(834)
     X = rng.normal(size=(25, 4))
@@ -1504,10 +1496,32 @@ def test_default_recipes_disable_fingerprint_and_stay_smooth_under_one_ulp(
     ).fit(X[:24], y[:24])
     q0 = X[24:25].copy()
     q1 = q0.copy()
-    q1[0, 0] += 1e-7
+    q1[0, 0] = float(np.nextafter(np.float32(q0[0, 0]), np.float32(np.inf)))
     m0 = float(model.predict_distribution(q0).mean()[0])
     m1 = float(model.predict_distribution(q1).mean()[0])
     assert abs(m1 - m0) < 1e-4
+
+
+def test_differentiable_pass_rejects_model_fitted_with_fingerprint(
+    monkeypatch,
+):
+    torch = pytest.importorskip("torch")
+    cls = fakes.install("tabpfn", monkeypatch)
+    rng = np.random.default_rng(835)
+    X = rng.normal(size=(25, 4))
+    y = X[:, 0] - 0.5 * X[:, 1]
+    model = cls(
+        version="v3.5-fast", n_estimators=1, device="cpu", progress=False
+    ).fit(X[:24], y[:24])
+    handle = model.handles_[0]
+    handle.ensemble_configs_ = [
+        dataclasses.replace(config, add_fingerprint_feature=True)
+        for config in handle.ensemble_configs_
+    ]
+    with pytest.raises(ValueError, match="refit"):
+        model._differentiable_density(
+            torch.tensor(X[24:25]), torch.tensor(X[:24]), y[:24]
+        )
 
 
 @pytest.mark.checkpoint
@@ -1515,7 +1529,6 @@ def test_default_tabpfn_with_pretrained_encoder_is_independent_of_query_batch(
     monkeypatch, tmp_path
 ):
     pytest.importorskip("torch")
-    from lazy import interp  # noqa: PLC0415 - optional checkpoint test.
 
     monkeypatch.setenv("LAZY_DATA_HOME", str(tmp_path / "lazy_home"))
     rng = np.random.default_rng(7415)
@@ -1546,6 +1559,7 @@ def test_default_tabpfn_with_pretrained_encoder_is_independent_of_query_batch(
     ).fit(x_ctx, y_ctx)
     m_single = float(model.predict_distribution(x_q[:1]).mean()[0])
     m_pair = float(model.predict_distribution(x_q[:2]).mean()[0])
+    # On CPU, gap is 8.2e-3 with fingerprint vs 2.6e-8 without (spread 0.11).
     np.testing.assert_allclose(m_single, m_pair, rtol=1e-4, atol=1e-5)
     explanation = interp.explain(
         model, x_q[:1], y_q[:1], x_ctx, y_ctx, method="gradient", metric="mean"
