@@ -49,10 +49,30 @@ are skipped by default. To run them:
 LAZY_RUN_CHECKPOINT_TESTS=1 uv run pytest
 ```
 
-The checkpoint-tests workflow runs them on a CPU on request: from the Actions
-tab, optionally with a `pytest -k` expression and a macOS or Windows runner,
-or by adding the label `checkpoints` to a pull request, which runs on Linux;
-removing the label and adding it back runs it again.
+The checkpoint-tests workflow runs them on a CPU on request. Adding the label
+`checkpoints` to a pull request (or running "Checkpoint tests" from the Actions
+tab with the default `part=all`) splits the suite across eight parallel Linux
+CPU jobs (`causilo`, `kumo`, `limix`, `tabfm`, `tabicl`, `tabpfn`, `encoders`,
+and `shared`), each with a 90-minute timeout; removing the label and adding it
+back runs it again. On a single 4-core CPU runner the full suite exceeds 90 minutes
+(`test_conformance_backends.py` alone took about 56 minutes). In the first
+eight-part matrix run (run `50729921956`), every job finished inside the
+90-minute timeout, with `tabfm` slowest at 25 min 17 s (job wall-clock times:
+`tabfm` 25 min 17 s, `shared` 15 min 24 s, `limix` 8 min 32 s, `causilo`
+5 min 34 s, `tabpfn` 4 min 22 s, `encoders` 4 min 15 s, `kumo` 2 min 09 s,
+`tabicl` 1 min 12 s; in that run `limix` skipped `test_limix.py` and `shared`
+skipped one LimiX test because LimiX's source was not yet downloaded, which
+the workflow now orders and prefetches).
+
+To run only a part of the suite in GitHub Actions, choose one value for `part`
+under "Checkpoint tests" -> Run workflow, or pass a `pytest -k` expression in
+`select` to run a single job (overriding `part`, and enforced by the `plan` job
+on macOS or Windows). Locally, pass a test file or `-k` expression:
+
+```bash
+LAZY_RUN_CHECKPOINT_TESTS=1 uv run pytest -m checkpoint tests/lazy/test_tabpfn.py
+LAZY_RUN_CHECKPOINT_TESTS=1 uv run pytest -m checkpoint -k tabpfn
+```
 
 The Apple-GPU workflow runs them on the GPU (MPS) of a maintainer's Apple
 silicon Mac, on request. By default it runs
