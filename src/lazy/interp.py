@@ -186,7 +186,7 @@ Barrier = _steps.Barrier
 :attr:`Explanation.barriers`."""
 
 # The query points on one autograd graph at a time, about.
-_QUERY_BUDGET = 64
+_QUERY_BUDGET = 128
 
 # Target raw float64 item tensor bytes per micro-batch in gradient passes.
 _ITEM_LEAF_BYTES_BUDGET = 32 * 1024 * 1024
