@@ -5602,11 +5602,11 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
 
     def _cached_width(self) -> int:
         """Cached embedding width without the trailing ``span`` column."""
-        return (
-            self._n_features_out - 1
-            if self._has_span()
-            else self._n_features_out
-        )
+        return self._n_features_out - self._post_cache_width()
+
+    def _post_cache_width(self) -> int:
+        """Number of uncached columns appended after cache lookup."""
+        return 1 if self._has_span() else 0
 
     def _names(self) -> list[str]:
         """Feature names per channel, plus trailing ``span`` if irregular."""

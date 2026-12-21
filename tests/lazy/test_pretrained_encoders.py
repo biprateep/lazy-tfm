@@ -31,6 +31,7 @@ from sklearn import exceptions
 import lazy
 from lazy import _steps as steps
 from lazy import encoders
+from lazy.encoders import _base
 from lazy.encoders import _pretrained
 
 
@@ -4457,3 +4458,72 @@ def test_pretrained_irregular_forward_float32_values_large_float64_times(
     )
     assert empty_out.shape == (0, enc._n_features_out)
     assert empty_out.dtype == torch.float32
+
+
+def test_base_encoder_transform_rejects_mismatched_cached_width():
+    class _MismatchedEncoder(_base.BaseEncoder):
+        modality = "time"
+
+        def __init__(self, batch_size=8, cache=False):
+            self.batch_size = batch_size
+            self.cache = cache
+
+        def _width(self):
+            return 4
+
+        def _cached_width(self):
+            return 3
+
+        def _encode(self, items):
+            return np.zeros((len(items), 3), dtype=np.float64)
+
+    enc = _MismatchedEncoder(cache=False).fit(np.array([1.0, 2.0]))
+    with pytest.raises(ValueError, match="_cached_width"):
+        enc.transform(np.array([1.0, 2.0]))
+
+
+def test_pretrained_irregular_partial_channels_ignore_caller_autocast(
+    fakes, monkeypatch
+):
+    torch = pytest.importorskip("torch")
+    fit_items = [
+        pd.DataFrame(
+            {
+                "time": [0.0, 1.0, 0.0, 1.0],
+                "channel": ["g", "g", "r", "r"],
+                "value": [1.0, 2.0, 3.0, 4.0],
+            }
+        ),
+        pd.DataFrame(
+            {
+                "time": [0.0, 2.0, 0.0, 2.0],
+                "channel": ["g", "g", "r", "r"],
+                "value": [2.0, 3.0, 4.0, 5.0],
+            }
+        ),
+    ]
+    partial = [
+        pd.DataFrame(
+            {
+                "time": [0.0, 1.0, 2.0],
+                "channel": ["g", "g", "g"],
+                "value": [1.0, 2.0, 3.0],
+            }
+        )
+    ]
+    enc = _encoder("time:chronos-bolt-small", cache=False).fit(fit_items)
+    expected = enc.transform(partial)
+
+    seen_autocast = []
+    orig_embedded = enc._embedded
+
+    def spy_embedded(network, part):
+        seen_autocast.append(torch.is_autocast_enabled("cpu"))
+        return orig_embedded(network, part)
+
+    monkeypatch.setattr(enc, "_embedded", spy_embedded)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        actual = enc.transform(partial)
+    assert seen_autocast
+    assert all(flag is False for flag in seen_autocast)
+    np.testing.assert_array_equal(actual, expected)
