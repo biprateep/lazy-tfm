@@ -207,8 +207,8 @@ A backend that computes in bfloat16 under `mixed_precision` sets
 `mixed_precision_dtype = "bfloat16"`, as TabFM does; the default is
 `"float16"`. Under `mixed_precision`, a forward pass and `predict` round
 along different paths, and `_context_rounding` allows the context check of
-`lazy.interp` 8 unit roundoffs of that type (2^-8 of the targets' scale for
-float16, 2^-5 for bfloat16) in place of 1e-3.
+`lazy.interp` 32 unit roundoffs of that type (2^-6 of the targets' scale for
+float16, 2^-3 for bfloat16) in place of 1e-3.
 
 Every prediction reaches the model through those two methods. The base class
 cuts the queries into chunks, under one progress bar per call, and works

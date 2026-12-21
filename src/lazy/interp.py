@@ -6540,8 +6540,8 @@ def _rounding(model: Any) -> float:
     """The context check's tolerance, as a fraction of the targets' scale.
 
     The largest any backend of the model allows
-    (``_context_rounding``): under ``mixed_precision``, 2**-8 for float16
-    and 2**-5 for bfloat16; else 1e-3.
+    (``_context_rounding``): under ``mixed_precision``, 2**-6 for float16
+    and 2**-3 for bfloat16; else 1e-3.
 
     Args:
         model: The fitted model, a pipeline that ends with one, or an
