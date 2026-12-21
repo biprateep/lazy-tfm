@@ -31,7 +31,9 @@ from lazy.plotting.diagnostics import plot_pdfs
 from lazy.plotting.diagnostics import plot_pit
 from lazy.plotting.diagnostics import plot_pit_qq
 from lazy.plotting.diagnostics import plot_residuals
+from lazy.plotting.diagnostics import plot_slices
 from lazy.plotting.diagnostics import plot_stacked_pdfs
+from lazy.plotting.diagnostics import plot_width_vs_error
 from lazy.plotting.row import plot_row
 from lazy.plotting.row import RowPlot
 from lazy.plotting.rows import plot_neighbors
@@ -74,6 +76,8 @@ __all__ = [
     "plot_pit",
     "plot_pit_qq",
     "plot_residuals",
+    "plot_slices",
+    "plot_width_vs_error",
     "plot_actual_vs_predicted",
     "plot_buildup",
     "plot_context_density",
