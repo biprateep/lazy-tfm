@@ -776,7 +776,9 @@ def test_scalar_table_and_chunked_predict_without_hidden_cache(
     for method in (None, *lazy.POINT_ESTIMATORS):
         kwargs = {} if method is None else {"method": method}
         table = wrapped.evaluate(X, y, **kwargs)
-        assert table["cde_loss"].iloc[0] == -wrapped.score(X, y)
+        assert wrapped.evaluate(X, y, y_grid=wrapped.grid_, **kwargs)[
+            "cde_loss"
+        ].iloc[0] == -wrapped.score(X, y)
         pd.testing.assert_frame_equal(
             table.drop(columns=["model"]),
             wrapped.estimator_.evaluate(X, y, **kwargs).drop(columns=["model"]),
@@ -791,9 +793,9 @@ def test_scalar_table_and_chunked_predict_without_hidden_cache(
     )
     for method in (None, *lazy.POINT_ESTIMATORS):
         kwargs = {} if method is None else {"method": method}
-        assert hist_chunked.evaluate(X, y, **kwargs)["cde_loss"].iloc[
-            0
-        ] == -hist_chunked.score(X, y)
+        assert hist_chunked.evaluate(X, y, y_grid=hist_chunked.grid_, **kwargs)[
+            "cde_loss"
+        ].iloc[0] == -hist_chunked.score(X, y)
 
     default_table = wrapped.evaluate(X, y)
     assert default_table["model"].iloc[0] == wrapped.name_
@@ -810,7 +812,9 @@ def test_scalar_table_and_chunked_predict_without_hidden_cache(
         X, y, y_grid=wrapped.native_grid_
     )
     pd.testing.assert_frame_equal(
-        wrapped.evaluate(X, y)[["cde_loss", "crps", "nll", "pit_ks"]],
+        wrapped.evaluate(X, y, y_grid=wrapped.native_grid_)[
+            ["cde_loss", "crps", "nll", "pit_ks"]
+        ],
         expected_native_grid_table[["cde_loss", "crps", "nll", "pit_ks"]],
     )
 

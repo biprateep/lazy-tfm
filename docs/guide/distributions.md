@@ -246,7 +246,14 @@ density (lower is better, and `score` returns its negative). The probability
 integral transform (PIT) of an object is its predicted CDF at the true value,
 and the PIT values of a well-calibrated set of densities are uniform on [0,
 1]. The metrics compute it from the densities on a grid, while
-`predict_pit` computes it exactly from the native distribution.
+`predict_pit` computes it exactly from the native distribution. With
+`y_grid=None`, `evaluate` and {func}`~lazy.metrics.density_scorer` also score
+regression models (`crps`, `nll`, `cde_loss`, and PIT values) directly on the
+native distribution rather than on the default grid; pass an explicit `y_grid`
+(such as `model.grid_`) to keep grid scoring. On distributions with a point
+mass at the true value, `nll` and `cde_loss` are undefined: requesting them by
+name raises `ValueError`, while `evaluate` sets them to `NaN` with one
+`LazyWarning`.
 {func}`~lazy.metrics.pit_statistics` measures their departure from
 uniformity in the ways DC1 quotes, each sensitive to a different departure:
 the Kolmogorov-Smirnov statistic (and its p-value), the Cramér-von Mises
