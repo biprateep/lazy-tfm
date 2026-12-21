@@ -1,12 +1,15 @@
 # On request, run the tests that download and load the pinned checkpoints, on
 # a CPU: from the Actions tab ("Checkpoint tests" -> Run workflow, optionally
-# with a pytest -k expression and a macOS or Windows runner), or by adding the
-# label "checkpoints" to a pull request, which runs on Linux; to run it again
-# on a pull request, remove the label and add it back. Nothing runs on a
-# schedule. Run by hand with "record" naming backends, it re-records their
-# golden densities instead of testing, and uploads them as the artifact
-# "golden". No login is needed: every pinned checkpoint downloads
-# anonymously from Hugging Face.
+# with a matrix part, a pytest -k expression and a macOS or Windows runner), or
+# by adding the label "checkpoints" to a pull request, which runs all eight
+# matrix parts in parallel on Linux (causilo, kumo, limix, tabfm, tabicl,
+# tabpfn, encoders, shared) so each part stays inside the 90-minute limit; to
+# run it again on a pull request, remove the label and add it back. Nothing runs
+# on a schedule. Selecting `part` runs that leg alone, `select` runs one `-k`
+# job (overriding `part`), and `record` naming backends re-records their golden
+# densities in one job instead of testing, uploading them as the artifact
+# "golden". No login is needed: every pinned checkpoint downloads anonymously
+# from Hugging Face.
 #
 # The pinned checkpoints come to about 11 GB (their size_bytes in
 # src/lazy/models/_hub.py), more than an Actions cache holds, so every run
@@ -17,12 +20,26 @@ name: Checkpoint tests
 on:
   workflow_dispatch:
     inputs:
+      part:
+        description: "matrix part to run when select and record are empty"
+        type: choice
+        options:
+          - all
+          - causilo
+          - kumo
+          - limix
+          - tabfm
+          - tabicl
+          - tabpfn
+          - encoders
+          - shared
+        default: all
       select:
-        description: "pytest -k expression; empty runs every checkpoint test"
+        description: "pytest -k expression; runs one job (overrides part)"
         required: false
         default: ""
       record:
-        description: "backends to re-record golden densities for, space-separated, instead of testing (select is then ignored)"
+        description: "backends to re-record golden densities for, space-separated, instead of testing (select and part are then ignored)"
         required: false
         default: ""
       os:
@@ -37,20 +54,68 @@ permissions:
   contents: read
 
 jobs:
-  checkpoints:
+  plan:
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'checkpoints'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      parts: ${{ steps.choose.outputs.parts }}
+    steps:
+    - name: Choose matrix parts
+      id: choose
+      env:
+        RECORD: ${{ inputs.record }}
+        SELECT: ${{ inputs.select }}
+        PART: ${{ inputs.part || 'all' }}
+      run: |
+        python3 - <<'PY'
+        import json
+        import os
+
+        record = os.environ["RECORD"].strip()
+        select = os.environ["SELECT"].strip()
+        part = os.environ["PART"].strip()
+        if record:
+            parts = ["record"]
+        elif select:
+            parts = ["selected"]
+        elif part in ("", "all"):
+            parts = [
+                "causilo",
+                "kumo",
+                "limix",
+                "tabfm",
+                "tabicl",
+                "tabpfn",
+                "encoders",
+                "shared",
+            ]
+        else:
+            parts = [part]
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            out.write(f"parts={json.dumps(parts)}\n")
+        PY
+
+  checkpoints:
+    needs: plan
+    name: checkpoints (${{ matrix.part }})
     runs-on: ${{ inputs.os || 'ubuntu-latest' }}
     timeout-minutes: 90
-    # On the job, so that a run another label starts, which skips the job,
-    # cancels nothing: a new request replaces the one still running on the
-    # same operating system.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJson(needs.plan.outputs.parts) }}
+    # On the job and keyed by matrix part, so parallel legs never cancel one
+    # another and a run another label starts (which skips `plan`) cancels
+    # nothing: a new request replaces the one still running on the same OS.
     concurrency:
-      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.os }}
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.os || 'ubuntu-latest' }}-${{ matrix.part }}
       cancel-in-progress: true
     env:
       LAZY_RUN_CHECKPOINT_TESTS: "1"
       SELECT: ${{ inputs.select }}
       RECORD: ${{ inputs.record }}
+      PART: ${{ matrix.part }}
       # Torch's AVX-512 kernels move TabPFN's cached densities away from its
       # uncached ones by more than float rounding; its AVX2 kernels, on every
       # runner, do not. On an AVX2 runner this changes nothing.
@@ -96,9 +161,78 @@ jobs:
     - name: Run the checkpoint tests
       if: env.RECORD == ''
       run: |
-        args=(-m checkpoint -rs)
-        if [[ -n "$SELECT" ]]; then args+=(-k "$SELECT"); fi
-        uv run --no-sync python -m pytest "${args[@]}"
+        case "$PART" in
+          selected)
+            uv run --no-sync python -m pytest -m checkpoint -rs -k "$SELECT"
+            ;;
+          causilo)
+            uv run --no-sync python -m pytest -m checkpoint -rs \
+              tests/lazy/test_causilo.py \
+              tests/lazy/test_conformance_backends.py \
+              -k causilo
+            ;;
+          kumo)
+            uv run --no-sync python -m pytest -m checkpoint -rs \
+              tests/lazy/test_kumo.py \
+              tests/lazy/test_conformance_backends.py \
+              -k kumo
+            ;;
+          limix)
+            uv run --no-sync python -m pytest -m checkpoint -rs \
+              tests/lazy/test_limix.py \
+              tests/lazy/test_conformance_backends.py \
+              -k limix
+            ;;
+          tabfm)
+            uv run --no-sync python -m pytest -m checkpoint -rs \
+              tests/lazy/test_tabfm.py \
+              tests/lazy/test_tabfm_bins.py \
+              tests/lazy/test_conformance_backends.py \
+              -k tabfm
+            ;;
+          tabicl)
+            uv run --no-sync python -m pytest -m checkpoint -rs \
+              tests/lazy/test_tabicl.py \
+              tests/lazy/test_conformance_backends.py \
+              -k tabicl
+            ;;
+          tabpfn)
+            uv run --no-sync python -m pytest -m checkpoint -rs \
+              tests/lazy/test_tabpfn.py \
+              tests/lazy/test_conformance_backends.py \
+              -k tabpfn
+            ;;
+          encoders)
+            uv run --no-sync python -m pytest -m checkpoint -rs \
+              tests/lazy/test_pretrained_encoders.py \
+              tests/lazy/test_pipeline_memory.py
+            ;;
+          shared)
+            uv run --no-sync python -m pytest -m checkpoint -rs \
+              --ignore=tests/lazy/test_causilo.py \
+              --ignore=tests/lazy/test_kumo.py \
+              --ignore=tests/lazy/test_limix.py \
+              --ignore=tests/lazy/test_tabfm.py \
+              --ignore=tests/lazy/test_tabfm_bins.py \
+              --ignore=tests/lazy/test_tabicl.py \
+              --ignore=tests/lazy/test_tabpfn.py \
+              --ignore=tests/lazy/test_pretrained_encoders.py \
+              --ignore=tests/lazy/test_pipeline_memory.py \
+              --ignore=tests/lazy/test_conformance_backends.py
+            # Catch any backend added to the registry without its own matrix part yet.
+            set +e
+            uv run --no-sync python -m pytest -m checkpoint -rs \
+              tests/lazy/test_conformance_backends.py \
+              -k "not (causilo or kumo or limix or tabfm or tabicl or tabpfn)"
+            rc=$?
+            set -e
+            if [[ $rc -ne 0 && $rc -ne 5 ]]; then exit "$rc"; fi
+            ;;
+          *)
+            echo "::error::Unknown checkpoint matrix part: $PART"
+            exit 1
+            ;;
+        esac
     - name: Record the golden densities
       if: env.RECORD != ''
       # Unquoted, so that each name is its own argument.
