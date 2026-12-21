@@ -9,8 +9,9 @@ judged by, and ``lazy.plotting.attribution`` the figures of the attributions
 of :func:`lazy.interp.explain` and the density build-up of
 :func:`lazy.interp.buildup`, and ``lazy.plotting.row`` the card of one
 explained row's attributions, and ``lazy.plotting.rows`` a preview of rows
-of a table and of an explained row's most influential context rows. All are
-re-exported here. Requires the optional ``plotting`` extra
+of a table and of an explained row's most influential context rows, and
+``lazy.plotting.classes`` the reliability and class-probability plots for
+classifiers. All are re-exported here. Requires the optional ``plotting`` extra
 (``pip install 'lazy-tfm[plotting]'``).
 """
 
@@ -24,6 +25,8 @@ from lazy.plotting.attribution import ImportancePlot
 from lazy.plotting.attribution import plot_buildup
 from lazy.plotting.attribution import plot_context_density
 from lazy.plotting.attribution import plot_importance
+from lazy.plotting.classes import plot_class_probabilities
+from lazy.plotting.classes import plot_reliability
 from lazy.plotting.diagnostics import diagnostic_panel
 from lazy.plotting.diagnostics import plot_actual_vs_predicted
 from lazy.plotting.diagnostics import plot_coverage
@@ -80,9 +83,11 @@ __all__ = [
     "plot_width_vs_error",
     "plot_actual_vs_predicted",
     "plot_buildup",
+    "plot_class_probabilities",
     "plot_context_density",
     "plot_importance",
     "plot_neighbors",
+    "plot_reliability",
     "plot_row",
     "plot_rows",
     "register_journal",

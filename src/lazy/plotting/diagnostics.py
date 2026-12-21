@@ -841,29 +841,54 @@ def _rows_to_draw(
     indices: npt.ArrayLike | None,
     n_objects: int,
     random_state: int,
+    *,
+    empty_message: str = "there is no object to draw",
 ) -> npt.NDArray[np.int_]:
-    """The rows :func:`plot_pdfs` draws: ``indices``, or a random few.
+    """Selects row indices to plot: ``indices``, or a reproducible draw.
 
     Raises:
-        ValueError: If ``n_objects`` is not a positive integer, or there is
-            no row to draw.
+        ValueError: If ``n_objects`` is not a positive integer, there is no
+            row to draw, or ``indices`` is empty, non-integer, or out of
+            range.
     """
+    if n_rows < 1:
+        raise ValueError(empty_message)
     if indices is None:
         n_objects = _validate_positive_int(n_objects, "n_objects")
         rng = np.random.default_rng(random_state)
-        indices = rng.choice(n_rows, size=min(n_objects, n_rows), replace=False)
-    indices = np.atleast_1d(np.asarray(indices, dtype=int))
-    if not indices.size or not n_rows:
-        raise ValueError("there is no PDF to draw")
-    return indices
+        return np.asarray(
+            rng.choice(n_rows, size=min(n_objects, n_rows), replace=False),
+            dtype=int,
+        )
+    selected = np.atleast_1d(np.asarray(indices))
+    if selected.ndim != 1:
+        raise ValueError("indices must be a non-empty 1-D sequence")
+    if selected.size == 0:
+        raise ValueError(f"indices: {empty_message}")
+    if selected.dtype.kind == "f":
+        if not np.isfinite(selected).all() or not np.all(
+            selected == np.floor(selected)
+        ):
+            raise ValueError("indices must contain integer row positions")
+    elif selected.dtype.kind not in ("i", "u"):
+        raise ValueError("indices must contain integer row positions")
+    out = selected.astype(int)
+    if (out < -n_rows).any() or (out >= n_rows).any():
+        raise ValueError(
+            f"indices must lie in [{-n_rows}, {n_rows - 1}], got {out.tolist()}"
+        )
+    return out % n_rows
 
 
-def _pdf_axes(
+def _panel_axes(
     axes: mpl_axes.Axes
     | Sequence[mpl_axes.Axes]
     | npt.NDArray[np.object_]
     | None,
     n_panels: int,
+    *,
+    sharex: bool = False,
+    layout: str | None = None,
 ) -> npt.NDArray[np.object_]:
     """``axes`` flattened, or a new grid of up to three columns of them."""
     if axes is None:
@@ -874,9 +899,18 @@ def _pdf_axes(
             ncols,
             figsize=style.figsize(width="text", aspect=0.33 * nrows),
             squeeze=False,
-            sharex=True,
+            sharex=sharex,
+            layout=layout,
         )
-    return np.atleast_1d(np.asarray(axes, dtype=object)).ravel()
+    flat = np.atleast_1d(np.asarray(axes, dtype=object)).ravel()
+    if flat.size < n_panels:
+        raise ValueError(
+            f"axes must contain at least {n_panels} matplotlib Axes, "
+            f"got {flat.size}"
+        )
+    if not all(isinstance(ax, mpl_axes.Axes) for ax in flat):
+        raise ValueError("axes must contain only matplotlib Axes")
+    return flat
 
 
 def plot_pdfs(
@@ -930,8 +964,14 @@ def plot_pdfs(
         raise ValueError(
             f"pdfs must have shape (n_objects, {centers.size}): {pdfs.shape=}"
         )
-    indices = _rows_to_draw(len(pdfs), indices, n_objects, random_state)
-    axes_array = _pdf_axes(axes, len(indices))
+    indices = _rows_to_draw(
+        len(pdfs),
+        indices,
+        n_objects,
+        random_state,
+        empty_message="there is no PDF to draw",
+    )
+    axes_array = _panel_axes(axes, len(indices), sharex=True)
     truth = (
         None
         if y_true is None
