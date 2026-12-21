@@ -1751,9 +1751,11 @@ $$
 Because each channel is normalized globally by its full-series $(m, s)$ and
 bins are unclipped, a DCF bin value can fall outside $[-1, 1]$. Duplicate
 timestamps within a channel are retained without collapsing. On evenly spaced
-grids, bin 0 (`corr0`) matches regular `CrossChannel` while nonzero linear bins
-are unbiased averages over overlapping pairs rather than biased $1/n$ FFT
-correlations.
+grids, bin 0 (`corr0`) matches regular `CrossChannel` as long as `lag_step_`
+stays below twice the sampling step (up to `n = 512` evenly spaced samples at
+the default `max_lag_bins=128`; above that, the cap widens bin 0 so `corr0`
+averages lags up to `lag_step_ / 2`). Nonzero linear bins are unbiased averages
+over overlapping pairs rather than biased $1/n$ FFT correlations.
 
 With `lag_range=None`, $\tau_{\text{lo}}$ is the context median consecutive
 distinct within-channel gap (falling back to pooled distinct gaps), and
@@ -1773,14 +1775,18 @@ and sets `channels_=(0,)`, matching `Resample` and `Statistics`.
    $\Delta\tau = \tau_{\max} / \text{max\_lag\_bins}$ if capped). The central
    bin gives `corr0`, while `xcorr_peak` and `xcorr_lag` pick the signed bin
    maximizing $\lvert \mathrm{DCF}_k \rvert$ (ties break toward smaller
-   $\lvert \tau_k \rvert$, positive before negative).
+   $\lvert \tau_k \rvert$, positive before negative; an exact tie between $+k$
+   and $-k$ therefore picks $+k$, so `xcorr_lag` is not mirrored under channel
+   swap at exact ties even though bin counts and DCF values are).
 2. `n_lags` signed geometric profile bins per side (`lag_edges_` of length
    `n_lags + 1`, `n_lags=4` by default) from $e_0 = \Delta\tau / 2$ up to
    $\tau_{\max}$ (starting the geometric spacing at $1.5\,\Delta\tau$ when
-   $\tau_{\max} > 1.5\,\Delta\tau$), yielding `dcf_neg0..{n_lags - 1}` and
-   `dcf_pos0..{n_lags - 1}` ordered outward from lag 0. Unlike `Statistics`'s
-   open last bin, these profile bins stop at half the median span because few
-   pairs remain beyond that lag and the estimate becomes noisy.
+   $\tau_{\max} > 1.5\,\Delta\tau$, so `dcf_pos0` and `dcf_neg0` overlap the
+   linear bins at $+\Delta\tau$ and $-\Delta\tau$), yielding
+   `dcf_neg0..{n_lags - 1}` and `dcf_pos0..{n_lags - 1}` ordered outward from
+   lag 0. Unlike `Statistics`'s open last bin, these profile bins stop at half
+   the median span because few pairs remain beyond that lag and the estimate
+   becomes noisy.
 
 For every positive edge $e > 0$, positive and negative bin boundaries compare
 with swap-symmetric tolerances
@@ -1799,12 +1805,13 @@ Unobserved channels (with one {class}`~lazy.LazyWarning` per call), constant
 or single-point channels (for pairs only, because the unbinned DCF is $0/0$;
 regular `CrossChannel` keeps `0`), and bins with fewer than `min_pairs` pairs
 are `NaN`; if no linear bin meets `min_pairs`, `xcorr_peak` and `xcorr_lag` are
-`NaN`. Populated bins with true zero correlation stay `0`. Finite placeholders
-pass through `_encode` first so caching and finiteness checks inspect every
-non-missing row, then undefined cells are masked to `NaN`. Single-channel
-irregular fits emit a {class}`~lazy.LazyWarning` and return only `mean`,
-`scale`, and `span`. One irregular transform costs
-$O(C^2 (K + n_{\text{lags}})\,n \log n)$ per item. Regular fits keep
+`NaN`. Populated bins with true zero correlation stay `0`. Every non-missing
+row is cached and checked for overflow before undefined cells become `NaN`.
+Single-channel irregular fits emit a {class}`~lazy.LazyWarning` and return only
+`mean`, `scale`, and `span`. One irregular transform costs
+$O(C^2 (K + n_{\text{lags}})\,n \log n)$ time per item and
+$O((K + n_{\text{lags}})\,n_a)$ memory per pair (bounded and linear in $n$,
+not $O(n^2)$). Regular fits keep
 `gradient_kind == "differentiable"` and reject non-default `n_lags`,
 `lag_range`, `max_lag_bins`, or `min_pairs`; irregular fits reject non-default
 `n_octaves` and report `gradient_kind == "barrier"` while

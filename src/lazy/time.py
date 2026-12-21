@@ -3059,9 +3059,15 @@ class CrossChannel(_SeriesEncoder):
     ``scale``, and one trailing item-level ``span``. Unobserved channels (one
     :class:`~lazy.LazyWarning` per call), constant channels (pairs only;
     regular fits keep ``0``), and bins with fewer than ``min_pairs`` pairs
-    return ``NaN``. One irregular transform costs
-    ``O(C^2 * (K + n_lags) * n log n)`` per item. :doc:`/guide/encoders`
-    gives the equations.
+    return ``NaN``.
+
+    On evenly spaced grids, ``corr0`` matches the regular encoder only while
+    ``lag_step_`` stays below twice the sampling step (up to 512 evenly spaced
+    samples at the default ``max_lag_bins=128``; above that, the cap widens bin
+    0 so ``corr0`` averages lags up to ``lag_step_ / 2``). One irregular
+    transform costs ``O(C^2 * (K + n_lags) * n log n)`` time per item and
+    ``O((K + n_lags) * n_a)`` memory per pair (linear in ``n``).
+    :doc:`/guide/encoders` gives the equations.
 
     Total output width is ``(n_octaves + 3) * C * (C - 1) // 2 + 2 * C`` on
     regular fits and ``(2 * n_lags + 3) * C * (C - 1) // 2 + 2 * C + 1`` on
