@@ -410,6 +410,251 @@ _IRREGULAR_BARRIER_TAIL = (
     " forward(values, times, mask) directly or use perturbation explanations"
     " (loco, permutation, shapley)"
 )
+_DEFAULT_N_LAGS = 4
+
+
+def _check_time_unit_match(
+    series_unit: str,
+    expected_unit: str,
+    *,
+    param: str | None = None,
+) -> None:
+    """Checks timestamp-unit compatibility against a parameter or fit."""
+    if series_unit == expected_unit:
+        return
+    if param is not None:
+        if expected_unit == "seconds":
+            raise ValueError(
+                f"timedelta {param} requires datetime or timedelta "
+                "timestamps, not numeric times"
+            )
+        raise ValueError(
+            f"datetime or timedelta timestamps require a timedelta {param} "
+            "(for example pd.Timedelta('1s')), not a plain number"
+        )
+    raise ValueError(
+        f"series time unit {series_unit!r} does not match fitted "
+        f"time_unit_={expected_unit!r}"
+    )
+
+
+def _within_channel_gaps_and_spans(
+    valid: Sequence[_time_irregular.IrregularSeries],
+) -> tuple[_typing.FloatArray, _typing.FloatArray]:
+    """Collects consecutive distinct gaps and positive spans per channel.
+
+    Falls back to pooled distinct timestamps across channels if no single
+    channel in ``valid`` has at least two distinct timestamps.
+    """
+    gaps: list[_typing.FloatArray] = []
+    spans: list[float] = []
+    for series in valid:
+        for ch in range(series.times.shape[0]):
+            ch_mask = series.mask[ch]
+            if int(ch_mask.sum()) < 2:
+                continue
+            distinct = np.unique(series.times[ch, ch_mask])
+            if distinct.size >= 2:
+                gaps.append(np.diff(distinct))
+                spans.append(float(distinct[-1] - distinct[0]))
+    if not gaps:
+        for series in valid:
+            distinct = np.unique(series.times[series.mask])
+            if distinct.size >= 2:
+                gaps.append(np.diff(distinct))
+                spans.append(float(distinct[-1] - distinct[0]))
+    gap_arr = (
+        np.concatenate(gaps).astype(np.float64, copy=False)
+        if gaps
+        else np.empty(0, dtype=np.float64)
+    )
+    span_arr = (
+        np.asarray(spans, dtype=np.float64)
+        if spans
+        else np.empty(0, dtype=np.float64)
+    )
+    return gap_arr, span_arr
+
+
+def _parse_lag_range(
+    lag_range: Any,
+) -> tuple[float, float, Literal["numeric", "seconds"]]:
+    """Validates ``lag_range=(low, high)`` and returns ``(lo, hi, unit)``."""
+    if (
+        isinstance(lag_range, (str, bytes))
+        or not isinstance(lag_range, Sequence)
+        or len(lag_range) != 2
+    ):
+        raise ValueError(
+            "lag_range must be None or a 2-tuple (low, high) of positive "
+            f"finite numbers or timedeltas; got {lag_range!r}"
+        )
+    try:
+        lo, lo_unit = _parse_resample_step(lag_range[0])
+        hi, hi_unit = _parse_resample_step(lag_range[1])
+    except ValueError as error:
+        raise ValueError(
+            "lag_range must be None or a 2-tuple (low, high) of positive "
+            f"finite numbers or timedeltas; got {lag_range!r}"
+        ) from error
+    if lo_unit != hi_unit:
+        raise ValueError(
+            "lag_range endpoints must share one time unit (both numeric or "
+            f"both timedeltas); got {lag_range!r}"
+        )
+    if lo >= hi:
+        raise ValueError(
+            f"lag_range must satisfy low < high; got {lag_range!r}"
+        )
+    return lo, hi, lo_unit
+
+
+def _infer_lag_edges(
+    valid: Sequence[_time_irregular.IrregularSeries],
+    n_lags: int,
+    parsed_range: tuple[float, float, Literal["numeric", "seconds"]] | None,
+) -> _typing.FloatArray:
+    """Computes ``n_lags - 1`` strictly increasing interior lag cutoffs."""
+    if n_lags == 1:
+        return np.empty(0, dtype=np.float64)
+    if parsed_range is not None:
+        lo, hi, _ = parsed_range
+        if n_lags == 2:
+            return np.array([math.sqrt(lo * hi)], dtype=np.float64)
+        return np.geomspace(lo, hi, n_lags - 1, dtype=np.float64)
+    gaps, spans = _within_channel_gaps_and_spans(valid)
+    if not gaps.size:
+        raise ValueError(
+            "cannot infer structure-function lag bins: no context series has "
+            "two distinct timestamps; pass lag_range explicitly"
+        )
+    tau_lo = float(np.median(gaps))
+    if not math.isfinite(tau_lo) or tau_lo <= 0.0:
+        raise ValueError(
+            "inferred lag lower bound must be positive and finite; "
+            f"got {tau_lo!r}"
+        )
+    tau_hi = 0.5 * float(np.median(spans)) if spans.size else tau_lo
+    if tau_hi <= tau_lo:
+        return tau_lo * (2.0 ** np.arange(n_lags - 1, dtype=np.float64))
+    if n_lags == 2:
+        return np.array([math.sqrt(tau_lo * tau_hi)], dtype=np.float64)
+    return np.geomspace(tau_lo, tau_hi, n_lags - 1, dtype=np.float64)
+
+
+def _irregular_item_bytes(series: _time_irregular.IrregularSeries) -> bytes:
+    """Canonical cache bytes for one parsed :class:`IrregularSeries`."""
+    values = np.ascontiguousarray(
+        np.where(series.mask, series.values, np.nan), dtype="<f8"
+    )
+    times = np.ascontiguousarray(
+        np.where(series.mask, series.times, np.nan), dtype="<f8"
+    )
+    mask = np.ascontiguousarray(series.mask, dtype=np.bool_)
+    header = (
+        f"irregular:{series.time_unit}:{series.channels!r}:"
+        f"{series.span!r}:{values.shape}:"
+    ).encode()
+    return header + values.tobytes() + times.tobytes() + mask.tobytes()
+
+
+def _normalize_irregular_forward_inputs(
+    owner: str,
+    values: Any,
+    times: Any,
+    mask: Any,
+    expected_channels: int,
+) -> tuple[Any, Any, _typing.FloatArray, _typing.BoolArray]:
+    """Validates 3-tensor irregular ``forward`` inputs and detaches times."""
+    import torch  # noqa: PLC0415 - optional heavy dependency.
+
+    if not torch.is_tensor(values) or not values.is_floating_point():
+        detail = (
+            f"dtype {values.dtype}"
+            if torch.is_tensor(values)
+            else type(values).__name__
+        )
+        raise ValueError(
+            f"values in {owner}.forward must be a floating-point torch "
+            f"tensor; got {detail}"
+        )
+    if times is None or mask is None:
+        raise ValueError(
+            f"{owner} was fitted on irregular long DataFrames and requires "
+            "times and mask in forward"
+        )
+    if not (torch.is_tensor(times) and times.is_floating_point()):
+        detail = (
+            f"dtype {times.dtype}"
+            if torch.is_tensor(times)
+            else type(times).__name__
+        )
+        raise ValueError(
+            f"times in {owner}.forward must be a floating-point torch "
+            f"tensor; got {detail}"
+        )
+    if not (torch.is_tensor(mask) and mask.dtype == torch.bool):
+        detail = (
+            f"dtype {mask.dtype}"
+            if torch.is_tensor(mask)
+            else type(mask).__name__
+        )
+        raise ValueError(
+            f"mask in {owner}.forward must be a boolean torch tensor; "
+            f"got {detail}"
+        )
+    if values.ndim != 3:
+        raise ValueError(
+            f"irregular values in {owner}.forward must have shape "
+            f"(n, n_channels, length); got {tuple(values.shape)}"
+        )
+    if times.shape != values.shape or mask.shape != values.shape:
+        raise ValueError(
+            f"values, times, and mask in {owner}.forward must have matching "
+            f"shapes; got {tuple(values.shape)}, {tuple(times.shape)}, and "
+            f"{tuple(mask.shape)}"
+        )
+    if times.device != values.device or mask.device != values.device:
+        raise ValueError(
+            f"values, times, and mask in {owner}.forward must reside on the "
+            f"same device; got {values.device}, {times.device}, and "
+            f"{mask.device}"
+        )
+    if int(values.shape[1]) != expected_channels:
+        raise ValueError(
+            f"expected {expected_channels} channel(s); got "
+            f"{int(values.shape[1])}"
+        )
+    mask_t = (mask & values.isfinite()).detach()
+    times_np = times.detach().to(device="cpu", dtype=torch.float64).numpy()
+    mask_np = mask_t.cpu().numpy()
+    return values, mask_t, times_np, mask_np
+
+
+def _irregular_row_plans(
+    owner: str,
+    times_np: _typing.FloatArray,
+    mask_np: _typing.BoolArray,
+) -> list[tuple[float, float] | None]:
+    """Computes ``(t0, span)`` per row from detached timestamps and masks."""
+    plans: list[tuple[float, float] | None] = []
+    for row in range(mask_np.shape[0]):
+        row_mask = mask_np[row]
+        if not bool(row_mask.any()):
+            plans.append(None)
+            continue
+        obs_times = times_np[row][row_mask]
+        if not bool(np.isfinite(obs_times).all()):
+            raise ValueError(
+                f"observed times in {owner}.forward must be finite"
+            )
+        t0 = float(obs_times.min())
+        with np.errstate(over="ignore"):
+            rel_all = obs_times - t0
+        if not bool(np.isfinite(rel_all).all()):
+            raise ValueError(f"time span in {owner}.forward overflows float64")
+        plans.append((t0, float(rel_all.max())))
+    return plans
 
 
 def _parse_resample_step(
@@ -1135,43 +1380,346 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 class Statistics(_SeriesEncoder):
     """Summary statistics of each channel of each time series.
 
-    For each channel, the columns are those of :data:`STATISTICS`:
-    location, spread, shape, trend, lag-1 autocorrelation, roughness and
-    length. :doc:`/guide/encoders` defines each. A statistic that a series
-    does not define (the skewness of a constant series, the slope of one
-    value) is 0. With one channel, column names carry no channel prefix;
-    with more than one, each channel's columns are prefixed
-    ``channel0_``, ``channel1_``, and so on.
+    For regular 1-D/2-D arrays and wide DataFrames, each channel emits the
+    13 columns of :data:`STATISTICS`: location, spread, shape, trend, lag-1
+    autocorrelation, roughness and length.
+
+    For irregular long-format DataFrames with columns
+    ``('time', 'channel', 'value')``, ``fit`` locks the encoder to irregular
+    inputs and infers ``channels_``, ``n_channels_``, ``time_unit_``, and
+    ``lag_edges_``. Each channel replaces ``autocorrelation`` with ``n_lags``
+    normalized structure-function bins (``structure_function0`` ..
+    ``structure_function{n_lags - 1}``), computes time-aware ``slope`` and
+    duplicate-collapsed ``roughness`` per unit time, and appends one trailing
+    item-level ``span`` column. Empty structure-function bins and
+    ``slope``/``roughness`` with fewer than two distinct timestamps are
+    ``NaN``; populated bins and slopes of a constant series are ``0``.
+    :doc:`/guide/encoders` gives the equations.
+
+    On irregular fits, :attr:`gradient_kind` is ``"barrier"`` while
+    :meth:`forward` accepts ``(values, times, mask)`` of shape
+    ``(n, n_channels_, length)`` and keeps gradients in ``values`` only.
+    Regular fits keep ``gradient_kind == "differentiable"`` and reject
+    non-default ``n_lags`` or ``lag_range``. With one channel, column names
+    carry no channel prefix; with more than one, each channel's columns are
+    prefixed ``channel0_``, ``channel1_``, and so on (trailing ``span`` is
+    unprefixed).
 
     Attributes:
         n_channels: The number of channels per series; ``None`` (the
             default) takes the number of the first non-missing item in
-            ``fit`` (1 for 1-D or when all fit items are missing).
+            ``fit`` (1 for regular 1-D or when all regular fit items are
+            missing).
+        n_lags: Number of log-spaced structure-function lag bins for
+            irregular fits (default 4). Must stay at 4 for regular fits.
+        lag_range: Optional ``(low, high)`` bounds for the interior
+            structure-function lag cutoffs on irregular fits (positive
+            finite numbers for numeric times, or positive timedeltas for
+            datetime/timedelta times). Must stay ``None`` for regular fits.
         batch_size: The most series encoded in one batch.
         cache: Whether, or where, to file the embeddings on disk; see
             :class:`~lazy.encoders.BaseEncoder`.
         n_channels_: The number of channels read: ``n_channels``, or the
-            first series'.
+            context's.
+        channels_: Fitted ordered channel vocabulary on irregular fits.
+        time_unit_: ``"numeric"`` or ``"seconds"`` on irregular fits.
+        lag_edges_: Fitted float64 interior lag bin edges, shape
+            ``(n_lags - 1,)``, on irregular fits.
     """
+
+    _UNKEYED: ClassVar[tuple[str, ...]] = (
+        *_base.BASE_PARAMS,
+        "lag_range",
+    )
+    _KEYED_UNLESS: ClassVar[dict[str, Any]] = {
+        "n_channels": None,
+        "n_lags": _DEFAULT_N_LAGS,
+        "lag_range": None,
+    }
+    _IRREGULAR_ITEM_ERROR: ClassVar[str] = (
+        "Statistics was fitted on regular time series and cannot transform"
+        " irregular long DataFrames; fit on irregular DataFrames or resample"
+        " first with [lazy.time.Resample(), ...]. If this is a regular wide"
+        " time series using two of ('time', 'channel', 'value'), rename its"
+        " columns or pass frame.to_numpy()"
+    )
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
         *,
         n_channels: int | None = None,
+        n_lags: int = _DEFAULT_N_LAGS,
+        lag_range: tuple[Any, Any] | None = None,
         batch_size: int = 64,
         cache: bool | str | os.PathLike[str] = False,
     ) -> None:
         self.n_channels = n_channels
+        self.n_lags = n_lags
+        self.lag_range = lag_range
         self.batch_size = batch_size
         self.cache = cache
 
+    @property
+    def gradient_kind(self) -> str:  # type: ignore[override]  # By fit.
+        """``"barrier"`` for irregular fits, else ``"differentiable"``."""
+        if getattr(self, "_from_regular", None) is False:
+            return "barrier"
+        return "differentiable"
+
+    @property
+    def barrier_reason(self) -> str:  # type: ignore[override]  # By fit.
+        """Reason for irregular fits, else ``""``."""
+        if getattr(self, "_from_regular", None) is False:
+            return f"Statistics {_IRREGULAR_BARRIER_TAIL}"
+        return ""
+
+    def _is_irregular(self) -> bool:
+        """Whether this encoder was fitted on irregular long DataFrames."""
+        return getattr(self, "_from_regular", True) is False
+
     def _width(self) -> int:
-        """The number of statistics per channel times channels."""
+        """The number of statistics per channel times channels (+ span)."""
+        if self._is_irregular():
+            n_lags = _base.positive_integer("n_lags", self.n_lags)
+            return (12 + n_lags) * self._width_channels() + 1
         return len(STATISTICS) * self._width_channels()
 
     def _names(self) -> list[str]:
-        """The names of the statistics, per channel."""
+        """The names of the statistics, per channel (plus trailing span)."""
+        if self._is_irregular():
+            n_lags = _base.positive_integer("n_lags", self.n_lags)
+            per_channel = (
+                *STATISTICS[:10],
+                *(f"structure_function{i}" for i in range(n_lags)),
+                "roughness",
+                "length",
+            )
+            return [*self._channel_names(per_channel), "span"]
         return self._channel_names(STATISTICS)
+
+    def _identity_head(self) -> list[str]:
+        """Adds fitted irregular vocabulary, unit, and lag edges to cache."""
+        head = super()._identity_head()
+        if not self._is_irregular():
+            return head
+        return [
+            *head,
+            f"irregular:{self.time_unit_}:{self.channels_!r}:"
+            f"{self.lag_edges_.tolist()}",
+        ]
+
+    def _item_bytes(self, item: Any) -> bytes:
+        """Hashes parsed irregular series canonically alongside regular."""
+        if isinstance(item, _time_irregular.IrregularSeries):
+            return _irregular_item_bytes(item)
+        return super()._item_bytes(item)
+
+    def _array(self, item: Any) -> _typing.FloatArray | None:
+        """Returns ``None`` on irregular fits; regular path otherwise."""
+        if self._is_irregular():
+            return None
+        return super()._array(item)
+
+    def _as_block_beside(
+        self, encoder: _base.BaseEncoder, items: Any
+    ) -> _base.BaseEncoder:
+        """Accepts irregular long DataFrames as a Tabularizer stats block."""
+        if any(
+            _time_irregular.looks_like_irregular_frame(item) for item in items
+        ):
+            channels = getattr(encoder, "n_channels", None)
+            if isinstance(channels, int) and not isinstance(channels, bool):
+                return self.set_params(n_channels=int(channels))
+            return self
+        return super()._as_block_beside(encoder, items)
+
+    def _clear_fitted(self) -> None:
+        """Clears all fitted attributes so failed refits stay unfitted."""
+        for attr in (
+            "n_channels_",
+            "channels_",
+            "time_unit_",
+            "lag_edges_",
+            "_from_regular",
+            "_n_features_out",
+        ):
+            self.__dict__.pop(attr, None)
+
+    def fit(self, X: Any, y: Any = None) -> Statistics:  # noqa: GS030 - sklearn X, y.
+        """Validates parameters and fits regular or irregular layout state.
+
+        Args:
+            X: One column of regular time series (1-D/2-D arrays or wide
+                DataFrames) or irregular long DataFrames with columns
+                ``('time', 'channel', 'value')``.
+            y: Ignored; scikit-learn passes it.
+
+        Returns:
+            The fitted encoder.
+
+        Raises:
+            TypeError: If ``X`` is not a column of items.
+            ValueError: If parameters, items, units, or channel counts are
+                invalid, regular and irregular items are mixed, or ``X`` is
+                a single irregular DataFrame.
+        """
+        self._clear_fitted()
+        try:
+            n_lags = _base.positive_integer("n_lags", self.n_lags)
+            parsed_range = (
+                _parse_lag_range(self.lag_range)
+                if self.lag_range is not None
+                else None
+            )
+            items = _extract_series_items(X, owner="Statistics")
+            has_irregular = False
+            has_regular = False
+            for item in items:
+                is_irr = _time_irregular.looks_like_irregular_frame(item)
+                is_miss = _time_irregular.is_missing_series(item)
+                if is_irr:
+                    has_irregular = True
+                elif not is_miss:
+                    has_regular = True
+            if has_irregular and has_regular:
+                raise ValueError(
+                    "cannot mix regular arrays (index time) and irregular "
+                    "time-series DataFrames in one fit context"
+                )
+            if has_irregular or (parsed_range is not None and not has_regular):
+                self._fit_irregular(items, n_lags, parsed_range)
+                return self
+            if n_lags != _DEFAULT_N_LAGS or parsed_range is not None:
+                raise ValueError(
+                    "n_lags and lag_range apply only to irregular long "
+                    "DataFrames; leave them at their defaults for regular "
+                    "time series"
+                )
+            super().fit(X, y)
+            self._from_regular = True
+            return self
+        except BaseException:
+            self._clear_fitted()
+            raise
+
+    def _fit_irregular(
+        self,
+        items: Any,
+        n_lags: int,
+        parsed_range: tuple[float, float, Literal["numeric", "seconds"]] | None,
+    ) -> None:
+        """Fits irregular channel vocabulary, time unit, and lag bin edges."""
+        _base.positive_integer("batch_size", self.batch_size)
+        if not isinstance(self.cache, (bool, str, os.PathLike)) or (
+            isinstance(self.cache, str) and not self.cache
+        ):
+            raise ValueError(
+                "cache must be False, True or the path of a directory:"
+                f" {self.cache=}"
+            )
+        channels_param = self.n_channels
+        if channels_param is not None:
+            channels_param = _base.positive_integer(
+                "n_channels", channels_param
+            )
+        valid, regular_flags, channels = _time_irregular.parse_items(items)
+        if any(regular_flags):
+            raise ValueError(
+                "cannot mix regular arrays (index time) and irregular "
+                "time-series DataFrames in one fit context"
+            )
+        if valid:
+            time_unit = _time_irregular.check_same_time_unit(valid)
+            if parsed_range is not None:
+                _check_time_unit_match(
+                    time_unit, parsed_range[2], param="lag_range"
+                )
+        elif parsed_range is not None:
+            time_unit = parsed_range[2]
+        else:
+            raise ValueError(
+                "cannot infer structure-function lag bins: no context series "
+                "has two distinct timestamps; pass lag_range explicitly"
+            )
+        if channels_param is not None and channels_param != len(channels):
+            raise ValueError(
+                f"n_channels={channels_param} does not match the "
+                f"{len(channels)} channel(s) inferred from irregular "
+                f"DataFrames ({channels})"
+            )
+        lag_edges = _infer_lag_edges(valid, n_lags, parsed_range)
+        self.channels_ = channels
+        self.n_channels_ = len(channels)
+        self.time_unit_ = time_unit
+        self.lag_edges_ = lag_edges
+        self._from_regular = False
+        self._n_features_out = int(self._width())
+
+    @_ensemble.own_precision()
+    def transform(self, X: Any) -> _typing.FloatArray:  # noqa: GS030 - sklearn X.
+        """The statistics of each series; ``NaN`` for missing or undefined.
+
+        Args:
+            X: One column of time series matching the fitted regular or
+                irregular layout.
+
+        Returns:
+            Float64 array of shape ``(n, n_features_out)``.
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If called before :meth:`fit`.
+            ValueError: If an item is invalid, does not match the fitted
+                layout or time unit, or is a single irregular DataFrame.
+        """
+        validation.check_is_fitted(self, "_n_features_out")
+        if self._is_irregular():
+            items = _extract_series_items(X, owner="Statistics")
+            return self._transform_irregular(items)
+        return super().transform(X)
+
+    def _transform_irregular(self, items: Any) -> _typing.FloatArray:
+        """Encodes irregular series, routing undefined cells via ``NaN``."""
+        raw = list(items)
+        full_or_missing: list[Any] = []
+        partial: list[tuple[int, _time_irregular.IrregularSeries]] = []
+        n_unobserved_items = 0
+        for index, item in enumerate(raw):
+            is_irr = _time_irregular.looks_like_irregular_frame(item)
+            if not is_irr and not _time_irregular.is_missing_series(item):
+                raise ValueError(
+                    "Statistics was fitted on irregular long DataFrames and "
+                    "cannot transform a regular time series"
+                )
+            series = _time_irregular.parse_optional_item(
+                item, channels=self.channels_
+            )
+            if series is None:
+                full_or_missing.append(None)
+                continue
+            _check_time_unit_match(series.time_unit, self.time_unit_)
+            has_unobserved = not bool(series.mask.any(axis=1).all())
+            if has_unobserved:
+                n_unobserved_items += 1
+            if has_unobserved or _has_undefined_irregular_stats(
+                series, self.lag_edges_
+            ):
+                full_or_missing.append(None)
+                partial.append((index, series))
+            else:
+                full_or_missing.append(series)
+        embeddings = _base.BaseEncoder.transform(self, full_or_missing)
+        if n_unobserved_items:
+            _warnings.warn(
+                f"Statistics sets unobserved channel columns to NaN for "
+                f"{n_unobserved_items} of {len(raw)} series that have a "
+                "channel with no finite value.",
+                _warnings.LazyWarning,
+            )
+        for index, series in partial:
+            embeddings[index] = _encode_irregular_stats_row(
+                series, self.lag_edges_
+            )
+        return embeddings
 
     def _encode_1d(
         self, series: list[_typing.FloatArray]
@@ -1181,6 +1729,14 @@ class Statistics(_SeriesEncoder):
 
     def _encode(self, items: list[Any]) -> _typing.FloatArray:
         """The statistics of each series across channels."""
+        if self._is_irregular():
+            return np.array(
+                [
+                    _encode_irregular_stats_row(item, self.lag_edges_)
+                    for item in items
+                ],
+                dtype=np.float64,
+            )
         expected = self._count()
         if expected == 1:
             return np.array([_statistics(_values_1d(item)) for item in items])
@@ -1193,27 +1749,377 @@ class Statistics(_SeriesEncoder):
             rows.append(row)
         return np.array(rows)
 
-    def forward(self, items: Any) -> Any:
-        """The statistics of stacked series, on torch's autograd graph.
+    def forward(
+        self,
+        items: Any,
+        times: Any = None,
+        mask: Any = None,
+    ) -> Any:
+        """The statistics of stacked or irregular series on torch's graph.
 
-        A quartile's gradient goes to the values it is interpolated from,
-        and the length has none.
+        For regular fits, a quartile's gradient goes to the values it is
+        interpolated from, and ``length`` has none. For irregular fits,
+        pass ``(values, times, mask)`` of shape ``(n, n_channels_, length)``;
+        gradients flow through ``values`` only while ``times`` and ``mask``
+        are detached, and ``length``, ``span``, empty lag bins, and
+        masked/``NaN`` entries carry zero gradient.
 
         Args:
-            items: Series of one length, a float torch tensor of shape (n,
-                length) or (n, length, n_channels).
+            items: For regular fits, float tensor of shape ``(n, length)``
+                or ``(n, length, n_channels)``. For irregular fits, float
+                tensor of values of shape ``(n, n_channels_, length)``.
+            times: Optional floating-point timestamp tensor matching
+                ``items`` in shape and device (required with ``mask`` for
+                irregular fits).
+            mask: Optional boolean observation mask matching ``items`` in
+                shape and device (required with ``times`` for irregular
+                fits).
 
         Returns:
-            What ``transform`` gives, shape (n, 13 * n_channels).
+            What ``transform`` gives, shape ``(n, n_features_out)``, of the
+            dtype and on the device of ``items``.
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If called with ``times`` or
+                ``mask`` before :meth:`fit`, or on an unfitted irregular
+                call.
+            ValueError: If irregular inputs are invalid or ``times`` /
+                ``mask`` are passed to a regular-fitted encoder.
         """
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
+        if self._is_irregular():
+            validation.check_is_fitted(
+                self,
+                (
+                    "_n_features_out",
+                    "channels_",
+                    "n_channels_",
+                    "time_unit_",
+                    "lag_edges_",
+                ),
+            )
+            return self._forward_irregular(items, times, mask)
+        if times is not None or mask is not None:
+            validation.check_is_fitted(self, "_n_features_out")
+            raise ValueError(
+                "Statistics was fitted on regular time series and does not "
+                "accept times or mask"
+            )
         stacked = self._stack(items)
         parts = [
             _forward_statistics(stacked[:, :, ch])
             for ch in range(stacked.shape[2])
         ]
         return torch.cat(parts, dim=1)
+
+    def _forward_irregular(self, values: Any, times: Any, mask: Any) -> Any:
+        """Computes autograd irregular stats for ``(values, times, mask)``."""
+        import torch  # noqa: PLC0415 - optional heavy dependency.
+
+        vals_t, mask_t, times_np, mask_np = _normalize_irregular_forward_inputs(
+            "Statistics", values, times, mask, self.n_channels_
+        )
+        n, n_channels, _ = vals_t.shape
+        out_dtype = vals_t.dtype
+        per_channel = 12 + self.lag_edges_.size + 1
+        if n == 0:
+            return torch.empty(
+                (0, self._n_features_out),
+                dtype=out_dtype,
+                device=vals_t.device,
+            )
+        safe_vals = torch.where(mask_t, vals_t, 0.0)
+        plans = _irregular_row_plans("Statistics", times_np, mask_np)
+        nan_scalar = torch.tensor(
+            float("nan"), dtype=out_dtype, device=vals_t.device
+        )
+        nan_channel = nan_scalar.expand(per_channel)
+        nan_row = nan_scalar.expand(self._n_features_out)
+        rows = []
+        for row, plan in enumerate(plans):
+            if plan is None:
+                rows.append(nan_row)
+                continue
+            t0, span = plan
+            parts = []
+            for ch in range(n_channels):
+                obs_pos = np.flatnonzero(mask_np[row, ch])
+                if not obs_pos.size:
+                    parts.append(nan_channel)
+                    continue
+                rel_t = times_np[row, ch, obs_pos] - t0
+                order = np.argsort(rel_t, kind="mergesort")
+                pos_t = torch.as_tensor(
+                    obs_pos[order], dtype=torch.long, device=vals_t.device
+                )
+                v_sorted = safe_vals[row, ch].index_select(0, pos_t)
+                parts.append(
+                    _forward_irregular_channel_statistics(
+                        v_sorted, rel_t[order], self.lag_edges_, out_dtype
+                    )
+                )
+            parts.append(
+                torch.tensor([span], dtype=out_dtype, device=vals_t.device)
+            )
+            rows.append(torch.cat(parts, dim=0))
+        return torch.stack(rows, dim=0)
+
+
+def _collapse_duplicate_times_np(
+    times: _typing.FloatArray, values: _typing.FloatArray
+) -> tuple[_typing.FloatArray, _typing.FloatArray]:
+    """Averages ``values`` sharing exact timestamps in sorted ``times``."""
+    if times.size < 2 or bool((np.diff(times) > 0.0).all()):
+        return times, values
+    unique_t, inv = np.unique(times, return_inverse=True)
+    sums = np.bincount(inv, weights=values)
+    counts = np.bincount(inv)
+    return unique_t, sums / counts
+
+
+def _structure_function_windows(
+    times: _typing.FloatArray, lag_edges: _typing.FloatArray
+) -> list[tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], int]]:
+    """Returns ``(left, right, total_pairs)`` per lag bin for sorted times."""
+    n = int(times.size)
+    with np.errstate(over="ignore"):
+        bounds = [
+            np.searchsorted(times, times + float(edge), side="right")
+            for edge in (0.0, *lag_edges.tolist())
+        ]
+    bounds.append(np.full(n, n, dtype=np.intp))
+    windows: list[tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], int]] = []
+    for idx in range(len(bounds) - 1):
+        left = bounds[idx]
+        right = np.maximum(bounds[idx + 1], left)
+        windows.append((left, right, int((right - left).sum())))
+    return windows
+
+
+def _has_undefined_irregular_stats(
+    series: _time_irregular.IrregularSeries,
+    lag_edges: _typing.FloatArray,
+) -> bool:
+    """Whether any observed channel yields ``NaN`` slope, roughness, or SF."""
+    for ch in range(series.times.shape[0]):
+        obs = series.mask[ch]
+        if not bool(obs.any()):
+            continue
+        t_ch = series.times[ch, obs]
+        if t_ch.size < 2 or t_ch[0] == t_ch[-1]:
+            return True
+        if any(
+            total == 0
+            for _, _, total in _structure_function_windows(t_ch, lag_edges)
+        ):
+            return True
+    return False
+
+
+def _structure_function_np(
+    times: _typing.FloatArray,
+    values: _typing.FloatArray,
+    mean: float,
+    std: float,
+    is_const: bool,
+    lag_edges: _typing.FloatArray,
+) -> _typing.FloatArray:
+    """Normalized structure function ``1 - rho(tau)`` in ``O(B n log n)``."""
+    windows = _structure_function_windows(times, lag_edges)
+    out = np.full(len(windows), np.nan, dtype=np.float64)
+    if is_const:
+        for idx, (_, _, total) in enumerate(windows):
+            if total > 0:
+                out[idx] = 0.0
+        return out
+    z = (values - mean) / std
+    s1 = np.concatenate(([0.0], np.cumsum(z)))
+    s2 = np.concatenate(([0.0], np.cumsum(z * z)))
+    z_sq = z * z
+    for idx, (left, right, total) in enumerate(windows):
+        if total == 0:
+            continue
+        counts = right - left
+        sum_sq = float(
+            np.sum(
+                (s2[right] - s2[left])
+                - 2.0 * z * (s1[right] - s1[left])
+                + counts * z_sq
+            )
+        )
+        out[idx] = max(0.0, sum_sq) / (2.0 * total)
+    return out
+
+
+def _irregular_channel_statistics(
+    times: _typing.FloatArray,
+    values: _typing.FloatArray,
+    lag_edges: _typing.FloatArray,
+) -> _typing.FloatArray:
+    """Computes ``12 + n_lags`` irregular statistics for one sorted channel."""
+    n = int(values.size)
+    mean = float(values.mean())
+    is_const = _is_constant(values)
+    quartiles = np.quantile(values, _QUARTILES)
+    if is_const:
+        std = 0.0
+        skewness = 0.0
+        kurtosis = 0.0
+    else:
+        std = float(values.std())
+        scaled = (values - mean) / std
+        skewness = float(np.mean(scaled**3))
+        kurtosis = float(np.mean(scaled**4) - 3.0)
+    unique_t, mean_v = _collapse_duplicate_times_np(times, values)
+    if unique_t.size < 2:
+        slope = np.nan
+        roughness = np.nan
+    elif is_const:
+        slope = 0.0
+        roughness = 0.0
+    else:
+        dt = times - times.mean()
+        denom = float(dt @ dt)
+        slope = (
+            np.nan if denom == 0.0 else float((dt @ (values - mean)) / denom)
+        )
+        roughness = float(np.mean(np.abs(np.diff(mean_v)) / np.diff(unique_t)))
+    sf = _structure_function_np(times, values, mean, std, is_const, lag_edges)
+    return np.array(
+        [
+            mean,
+            std,
+            *quartiles,
+            skewness,
+            kurtosis,
+            slope,
+            *sf,
+            roughness,
+            float(n),
+        ],
+        dtype=np.float64,
+    )
+
+
+def _encode_irregular_stats_row(
+    series: _time_irregular.IrregularSeries,
+    lag_edges: _typing.FloatArray,
+) -> _typing.FloatArray:
+    """Encodes all channels of one :class:`IrregularSeries` plus ``span``."""
+    n_channels = series.values.shape[0]
+    per_channel = 12 + int(lag_edges.size) + 1
+    row = np.full(per_channel * n_channels + 1, np.nan, dtype=np.float64)
+    for ch in range(n_channels):
+        obs = series.mask[ch]
+        if not bool(obs.any()):
+            continue
+        start = ch * per_channel
+        row[start : start + per_channel] = _irregular_channel_statistics(
+            series.times[ch, obs], series.values[ch, obs], lag_edges
+        )
+    row[-1] = series.span
+    return row
+
+
+def _forward_irregular_channel_statistics(
+    values_1d: Any,
+    times_np: _typing.FloatArray,
+    lag_edges: _typing.FloatArray,
+    out_dtype: Any,
+) -> Any:
+    """Computes autograd irregular statistics for one sorted channel."""
+    import torch  # noqa: PLC0415 - optional heavy dependency.
+
+    work_dtype = (
+        torch.float32 if values_1d.device.type == "mps" else torch.float64
+    )
+    v = values_1d.to(work_dtype)
+    n = int(v.numel())
+    zero = v.new_zeros(())
+    one = v.new_ones(())
+    nan_scalar = v.new_tensor(float("nan"))
+
+    mean = v.mean()
+    constant = v.min() == v.max()
+    centred = v - mean
+    variance = centred.square().mean()
+    std_safe = torch.where(constant, one, variance).sqrt()
+    std = torch.where(constant, zero, std_safe)
+    scaled = centred / std_safe
+    skewness = torch.where(constant, zero, scaled.pow(3).mean())
+    kurtosis = torch.where(constant, zero, scaled.pow(4).mean() - 3.0)
+    quartiles = torch.quantile(v, v.new_tensor(_QUARTILES))
+
+    if times_np.size < 2 or bool((np.diff(times_np) > 0.0).all()):
+        unique_t = times_np
+        mean_v = v
+    else:
+        unique_t, inv = np.unique(times_np, return_inverse=True)
+        inv_t = torch.as_tensor(inv, dtype=torch.long, device=v.device)
+        counts_np = np.bincount(inv)
+        cnt_t = torch.as_tensor(counts_np, dtype=work_dtype, device=v.device)
+        mean_v = v.new_zeros(unique_t.size).index_add(0, inv_t, v) / cnt_t
+
+    if unique_t.size < 2:
+        slope = nan_scalar
+        roughness = nan_scalar
+    else:
+        t_t = torch.as_tensor(times_np, dtype=work_dtype, device=v.device)
+        dt = t_t - t_t.mean()
+        dt_np = times_np - times_np.mean()
+        denom_np = float(np.dot(dt_np, dt_np))
+        if denom_np == 0.0:
+            slope = nan_scalar
+        else:
+            denom = (dt * dt).sum().clamp(min=torch.finfo(work_dtype).tiny)
+            slope = torch.where(constant, zero, (dt * centred).sum() / denom)
+        dt_u = torch.as_tensor(
+            np.diff(unique_t), dtype=work_dtype, device=v.device
+        )
+        rough_raw = (mean_v.diff().abs() / dt_u).mean()
+        roughness = torch.where(constant, zero, rough_raw)
+
+    windows = _structure_function_windows(times_np, lag_edges)
+    z = scaled
+    z_sq = z * z
+    s1 = torch.cat([zero.reshape(1), torch.cumsum(z, dim=0)], dim=0)
+    s2 = torch.cat([zero.reshape(1), torch.cumsum(z_sq, dim=0)], dim=0)
+    sf_parts = []
+    for left_np, right_np, total in windows:
+        if total == 0:
+            sf_parts.append(nan_scalar)
+            continue
+        left_t = torch.as_tensor(left_np, dtype=torch.long, device=v.device)
+        right_t = torch.as_tensor(right_np, dtype=torch.long, device=v.device)
+        cnt_t = torch.as_tensor(
+            right_np - left_np, dtype=work_dtype, device=v.device
+        )
+        sum_sq = (
+            (s2.index_select(0, right_t) - s2.index_select(0, left_t))
+            - 2.0
+            * z
+            * (s1.index_select(0, right_t) - s1.index_select(0, left_t))
+            + cnt_t * z_sq
+        ).sum()
+        sf_val = sum_sq.clamp(min=0.0) / (2.0 * float(total))
+        sf_parts.append(torch.where(constant, zero, sf_val))
+
+    out = torch.cat(
+        [
+            mean.reshape(1),
+            std.reshape(1),
+            quartiles,
+            skewness.reshape(1),
+            kurtosis.reshape(1),
+            slope.reshape(1),
+            torch.stack(sf_parts, dim=0),
+            roughness.reshape(1),
+            v.new_tensor([float(n)]),
+        ],
+        dim=0,
+    )
+    return out.to(out_dtype)
 
 
 def _forward_statistics(items: Any) -> Any:

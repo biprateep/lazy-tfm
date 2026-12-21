@@ -3904,8 +3904,19 @@ def test_tabularizer_default_time_auto_resamples_and_statistics_all_refuses(
     expected = lazy.time.Pretrained(cache=False).fit_transform(resampled)
     np.testing.assert_array_equal(encoded[lc_cols].to_numpy(float), expected)
 
+    tab_stats = lazy.Tabularizer(
+        {"lc": "time"}, n_columns=None, statistics="all", table="keep"
+    ).fit(frame, y)
+    encoded_stats = tab_stats.transform(frame)
+    stat_cols = [
+        col for col in encoded_stats.columns if "__statistics__" in col
+    ]
+    expected_stats = lazy.time.Statistics().fit_transform(items)
+    np.testing.assert_array_equal(
+        encoded_stats[stat_cols].to_numpy(float), expected_stats
+    )
     with pytest.raises(ValueError, match=r"lazy\.time\.Resample"):
-        lazy.Tabularizer({"lc": "time"}, statistics="all").fit(frame, y)
+        lazy.time.CrossChannel().fit(items)
 
 
 def test_pretrained_refuses_single_irregular_frame_and_mismatched_channels(

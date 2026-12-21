@@ -58,7 +58,7 @@ pretrained encoder, as `LazyModel()` picks TabPFN.
 | `"spectrum_pretrained"` (`"spectrum"`) | {class}`lazy.spectrum.Pretrained` | by `model` and `pooling` (1026) |
 | `"time_pretrained"` (`"time"`) | {class}`lazy.time.Pretrained` | by `model`, `pooling` and `n_channels` |
 | `"spectrum_statistics"` | {class}`lazy.spectrum.Statistics` | `13 + 2 * n_bins + 3 * (n_peaks + n_troughs)` (60) |
-| `"time_statistics"` | {class}`lazy.time.Statistics` | `13 * n_channels` (13 for 1-D) |
+| `"time_statistics"` | {class}`lazy.time.Statistics` | `13 * n_channels` (13 for regular 1-D); `(12 + n_lags) * n_channels + 1` (17 for irregular 1-D) |
 | `"time_power_spectrum"` | {class}`lazy.time.PowerSpectrum` | `(n_octaves + 3) * n_channels` (11 for 1-D) |
 | `"time_cross_channel"` | {class}`lazy.time.CrossChannel` | `(n_octaves + 3) * n_channels * (n_channels - 1) / 2 + 2 * n_channels` (2 for 1-D, 27 for 3-channel) |
 | `"image_statistics"` | {class}`lazy.image.Statistics` | `8 * n_channels` (24 for RGB) |
@@ -86,7 +86,7 @@ tabular column):
 | {class}`lazy.time.Pretrained` | Per-window/channel normalization, TiRex layer norm, TimesFM cumulative/first-patch normalization, and trailing context cutoff drop raw amplitude, leading/trailing `NaN`s, prefix outside the context window, raw length, and irregular timestamps | `mean` and `scale` of the window actually read (per channel) |
 | {class}`lazy.time.PowerSpectrum` | Variance shares remove DC offset and amplitude, phase, raw length, and gap positions | `mean` and `scale` per channel |
 | {class}`lazy.time.CrossChannel` | Zero-mean unit-variance cross-correlation and Welch coherence remove per-channel amplitude; pairwise features compress `NaN` gaps across jointly finite pairs | Per-channel `mean` and `scale` (`channel{c}_mean`, `channel{c}_scale` when `n_channels > 1`) |
-| {class}`lazy.time.Statistics` | Drops gap positions and phase | Per-channel `mean`, `std`, `min`, `q25`, `median`, `q75`, `max`, `skewness`, `kurtosis`, `slope`, `autocorrelation`, `roughness`, `length` |
+| {class}`lazy.time.Statistics` | Drops gap positions and phase on regular series; keeps timestamps on irregular long DataFrames | Per-channel `mean`, `std`, `min`, `q25`, `median`, `q75`, `max`, `skewness`, `kurtosis`, `slope`, `autocorrelation` (or `structure_function0..` on irregular fits), `roughness`, `length`, plus trailing `span` on irregular fits |
 | {class}`lazy.spectrum.Pretrained` | Linear gap fill, resampling to 512 bins, and standardization remove raw length, mask coverage, and fine spectral resolution | `mean` and `scale` of finite entries ({class}`lazy.Tabularizer` also adds {class}`lazy.spectrum.Statistics` by default via `statistics=True`) |
 | {class}`lazy.spectrum.Statistics` | Normalizes regional `bin{i}_mean`/`bin{i}_std` by global `median` and `max(iqr, std)`, and normalizes continuum-subtracted peak/trough heights and prominences by `max(1.4826 * MAD(residual), 0.05 * max(iqr, std))` | Global `valid_frac`, `valid_span`, `mean`, `std`, `median`, `iqr`, `dynamic_range`, `skewness`, `kurtosis`, `log_rms`, `slope`, `curvature`, `roughness` on the original grid |
 | {class}`lazy.text.Pretrained` | Unit-norm pooled embedding and token truncation drop exact length, character/word counts, and truncated tail | None automatically (opt in via `statistics="all"` or {class}`lazy.Source` with `statistics=True`) |
@@ -1653,17 +1653,78 @@ keeps `gradient_kind == "barrier"` with its tokenization reason in every mode,
 while unfitted and regular-fitted differentiable models remain
 `"differentiable"` with `barrier_reason == ""`.
 
-Classical encoders ({class}`lazy.time.Statistics`,
-{class}`lazy.time.PowerSpectrum`, and {class}`lazy.time.CrossChannel`) do not
-read irregular long DataFrames directly (including via
-`Tabularizer(..., statistics="all")`) and raise `ValueError` instructing
+{class}`lazy.time.Statistics` reads irregular long DataFrames with columns
+`('time', 'channel', 'value')` directly, without resampling (including via
+`Tabularizer(..., statistics="all")`). Fitting on irregular items locks the
+layout to irregular frames, infers sorted `channels_`, `n_channels_`,
+`time_unit_` (`"numeric"` or `"seconds"`), and interior lag bin cutoffs
+`lag_edges_` of length `n_lags - 1` (`n_lags=4` by default). For each channel,
+let $(t_1, x_1), \dots, (t_n, x_n)$ be its finite observations sorted by
+ascending relative time $t_1 \le \dots \le t_n$, with mean $m$ and population
+standard deviation $s$.
+
+The location, spread, quartile, skewness, kurtosis, and `length` columns match
+the regular definitions above. The time-aware columns replace
+`autocorrelation` with `n_lags` normalized structure-function bins
+(`structure_function0` to `structure_function{n_lags - 1}`), and one unprefixed
+`span` column ($t_{\max} - t_{\min}$ across all observed entries of the item)
+closes the row:
+
+$$
+\text{slope} =
+\frac{\sum_{i=1}^n (t_i - \bar t)(x_i - m)}{\sum_{i=1}^n (t_i - \bar t)^2},
+\qquad
+\text{roughness} =
+\frac{1}{r - 1} \sum_{j=0}^{r-2}
+\frac{\lvert \tilde x_{j+1} - \tilde x_j \rvert}{\tilde t_{j+1} - \tilde t_j},
+$$
+
+where $(\tilde t_0, \tilde x_0), \dots, (\tilde t_{r-1}, \tilde x_{r-1})$ with
+$\tilde t_0 < \dots < \tilde t_{r-1}$ collapses exact duplicate timestamps in
+the channel by averaging their values (matching `Resample(method="linear")`).
+For lag bins $(0, e_1], (e_1, e_2], \dots, (e_{B-1}, \infty)$ partitioning all
+positive-lag pairs $P_b = \{(i, j) : t_j > t_i,\; t_j - t_i \in I_b\}$, the
+normalized structure function is:
+
+$$
+\tilde D_b =
+\frac{1}{2 s^2 \lvert P_b \rvert}
+\sum_{(i, j) \in P_b} (x_j - x_i)^2 = 1 - \hat\rho(\tau_b).
+$$
+
+With `lag_range=None`, interior cutoffs $e_1, \dots, e_{B-1}$ are geometrically
+spaced from $\tau_{\text{lo}}$ (the context median consecutive distinct
+within-channel gap, falling back to pooled distinct gaps) to
+$\tau_{\text{hi}} = \max(0.5 \cdot \text{median positive within-channel span},
+\tau_{\text{lo}})$, falling back to octave multiples
+$\tau_{\text{lo}}\,2^{k-1}$ when $\tau_{\text{hi}} \le \tau_{\text{lo}}$.
+Pass `lag_range=(low, high)` (numeric or timedelta matching `time_unit_`) to
+set the interior bounds explicitly; an all-missing irregular context requires
+`lag_range`.
+
+Undefined entries return `NaN`: empty structure-function bins ($P_b =
+\emptyset$, even for constant values), `slope` and `roughness` when a channel
+has fewer than two distinct timestamps, and all columns of an unobserved
+channel (with one {class}`~lazy.LazyWarning` per call). Quantities that are
+defined and zero, such as `slope`, `roughness`, and populated
+structure-function bins of a constant series, remain `0`. Regular fits keep
+`gradient_kind == "differentiable"` and reject non-default `n_lags` or
+`lag_range`. Irregular fits report `gradient_kind == "barrier"` while
+`forward(values, times, mask)` of shape `(n, n_channels_, length)` keeps
+gradients in `values` only (with zero gradient on `length`, `span`, empty bins,
+and masked entries).
+
+{class}`lazy.time.PowerSpectrum` and {class}`lazy.time.CrossChannel` do not
+read irregular long DataFrames directly and raise `ValueError` instructing
 callers to resample first with `[lazy.time.Resample(), ...]`. After
-`Resample(method="bin")`, those encoders drop or compress non-finite entries in
-`transform`, so the time-based columns of `Statistics` (`slope`,
-`autocorrelation`, and `roughness`) are computed over observed bins with empty
-bins removed. In `forward()`, those encoders raise `BarrierError` on
-non-finite values, while {class}`lazy.time.Pretrained` accepts interior `NaN`
-gaps and trims trailing `NaN` right-padding per channel.
+`Resample(method="bin")`, downstream classical encoders (including
+`Statistics` in `[Resample(), Statistics()]`) drop or compress non-finite
+entries in `transform`, so the time-based columns of regular `Statistics`
+(`slope`, `autocorrelation`, and `roughness`) are computed over observed bins
+with empty bins removed. In `forward()`, regular classical encoders raise
+`BarrierError` on non-finite values, while {class}`lazy.time.Pretrained`
+accepts interior `NaN` gaps and trims trailing `NaN` right-padding per
+channel.
 
 ### Spectra
 
