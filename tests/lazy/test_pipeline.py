@@ -4,6 +4,7 @@
 
 import inspect
 import pickle
+from typing import ClassVar
 import warnings
 
 import fakes
@@ -2357,3 +2358,79 @@ def test_auto_fallback_prose_does_not_mutate_params_with_explicit_cat(
     assert model._params is original_params
     assert model._params == original_copy
     assert model.is_categorical_.tolist() == [False, False, True, True]
+
+
+class _CachedImageStatistics(lazy.image.Statistics):
+    """Image statistics encoder that enables disk caching and counts calls."""
+
+    calls: ClassVar[int] = 0
+
+    def __init__(self, *, n_channels=None, batch_size=64, cache=True):
+        super().__init__(
+            n_channels=n_channels, batch_size=batch_size, cache=cache
+        )
+
+    def _encode(self, items):
+        type(self).calls += len(items)
+        return super()._encode(items)
+
+
+def test_automatic_and_explicit_pipelines_agree_across_cache_reuse(
+    monkeypatch, tmp_path
+):
+    fakes.install("limix", monkeypatch)
+    monkeypatch.setitem(
+        encoders.registry.ENCODERS, "image_statistics", _CachedImageStatistics
+    )
+    monkeypatch.setitem(
+        encoders.registry.DEFAULT_ENCODERS, "image", "image_statistics"
+    )
+    mixed, y_reg, _ = _image_mixed_tables()
+    X_train, X_test = mixed.iloc[:36], mixed.iloc[36:]
+    y_train, y_test = y_reg[:36], y_reg[36:]
+    settings = {
+        **fakes.settings("limix"),
+        "n_estimators": 2,
+        "device": "cpu",
+        "progress": False,
+        "transforms": ("none",),
+        "outlier_threshold": None,
+        "random_state": 0,
+    }
+
+    # Disk embedding cache: cold explicit -> warm auto and warm clone.
+    fwd = tmp_path / "fwd"
+    monkeypatch.setenv("LAZY_DATA_HOME", str(fwd))
+    _CachedImageStatistics.calls = 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        cold_explicit = lazy.make_pipeline(
+            lazy.Tabularizer(), lazy.LazyModel("limix", **settings)
+        ).fit(X_train, y_train)
+        cold_explicit.predict(X_test)
+    assert list((fwd / "embeddings" / "v1").rglob("*.npy"))
+    assert _CachedImageStatistics.calls == len(mixed)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        warm_auto = lazy.LazyModel("limix", **settings).fit(X_train, y_train)
+        warm_clone = sklearn_base.clone(warm_auto).fit(X_train, y_train)
+    _assert_same_predictions(cold_explicit, warm_auto, X_test, y_test)
+    _assert_same_predictions(cold_explicit, warm_clone, X_test, y_test)
+    assert _CachedImageStatistics.calls == len(mixed)
+
+    # Reverse direction: cold auto -> warm explicit.
+    rev = tmp_path / "rev"
+    monkeypatch.setenv("LAZY_DATA_HOME", str(rev))
+    _CachedImageStatistics.calls = 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        cold_auto = lazy.LazyModel("limix", **settings).fit(X_train, y_train)
+        cold_auto.predict(X_test)
+    assert _CachedImageStatistics.calls == len(mixed)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        warm_explicit = lazy.make_pipeline(
+            lazy.Tabularizer(), lazy.LazyModel("limix", **settings)
+        ).fit(X_train, y_train)
+    _assert_same_predictions(cold_auto, warm_explicit, X_test, y_test)
+    assert _CachedImageStatistics.calls == len(mixed)
