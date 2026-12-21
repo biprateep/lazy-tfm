@@ -1206,8 +1206,24 @@ class TorchMixture(_OnGrid):
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
         terms = torch.stack([part.log_prob(y) for part in self.parts])
-        log_weights = torch.log(torch.as_tensor(self.weights))
-        return torch.logsumexp(terms + log_weights[:, None], dim=0)
+        log_weights = torch.log(
+            torch.as_tensor(
+                self.weights, dtype=terms.dtype, device=terms.device
+            )
+        )
+        weighted = terms + log_weights[:, None]
+        # Mask non-finite terms (-inf) before logsumexp so rows where some or
+        # all members place zero density keep finite (zero) gradients.
+        finite = weighted.isfinite()
+        any_finite = finite.any(dim=0)
+        safe = torch.where(finite, weighted, 0.0)
+        masked = torch.where(finite, safe, -math.inf)
+        peak = masked.max(dim=0, keepdim=True).values
+        peak = torch.where(peak.isfinite(), peak, 0.0)
+        shifted = torch.where(finite, safe - peak, 0.0)
+        summed = torch.where(finite, shifted.exp(), 0.0).sum(dim=0)
+        log_z = torch.log(torch.where(any_finite, summed, 1.0))
+        return torch.where(any_finite, peak[0] + log_z, -math.inf)
 
     def _bin_densities(self, grid: grid_lib.Grid) -> Any:
         """The parts' unnormalized densities on ``grid``, weighted.

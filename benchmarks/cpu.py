@@ -127,9 +127,9 @@ def _data(seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     return X[:N_CONTEXT], y[:N_CONTEXT], X[N_CONTEXT:], y[N_CONTEXT:]
 
 
-MODELS = ("buckets", "bagged", "quantiles", "pooled")
-"""The models: one bar model, four bagged ones, a quantile model, and the
-first and third pooled by ``LazyEnsembleModel``."""
+MODELS = ("buckets", "bagged", "quantiles", "pooled", "linear_pooled")
+"""The models: one bar model, four bagged ones, a quantile model, the
+first and third pooled geometrically, and all three pooled linearly."""
 
 METHODS = (
     "predict_proba",
@@ -148,7 +148,16 @@ def _model(name: str) -> Any:
     """The named model, fitted on the context rows."""
     X, y, _, _ = _data(0)
     common = {"progress": False, "random_state": 0}
-    if name == "pooled":
+    if name == "linear_pooled":
+        model = ensemble.LazyEnsembleModel(
+            [
+                Buckets(n_estimators=1, **common),
+                Buckets(n_estimators=4, bag_size=600, **common),
+                Quantiles(n_estimators=1, **common),
+            ],
+            pooling="linear",
+        )
+    elif name == "pooled":
         model = ensemble.LazyEnsembleModel(
             [
                 Buckets(n_estimators=1, **common),
@@ -256,7 +265,11 @@ def _run_once(tree: pathlib.Path, case: str) -> tuple[float, float]:
     return seconds, peak
 
 
-def _run(trees: dict[str, pathlib.Path], repeats: int) -> dict[str, Any]:
+def _run(
+    trees: dict[str, pathlib.Path],
+    repeats: int,
+    cases: tuple[str, ...] = CASES,
+) -> dict[str, Any]:
     """Every case on every tree, the trees taking turns within each repeat.
 
     Prints one row per case: each tree's median seconds and peak MiB, and
@@ -268,7 +281,7 @@ def _run(trees: dict[str, pathlib.Path], repeats: int) -> dict[str, Any]:
     header += [" speed-up"] * two + [f"{name + ' MiB':>9s}" for name in trees]
     print(*header)
     results: dict[str, Any] = {}
-    for case in CASES:
+    for case in cases:
         runs: dict[str, list[tuple[float, float]]] = {
             name: [] for name in trees
         }
@@ -293,6 +306,12 @@ def main() -> int:
     parser.add_argument("--against", help="a commit to compare with")
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--json", type=pathlib.Path, help="write results")
+    parser.add_argument(
+        "--models",
+        nargs="+",
+        choices=MODELS,
+        help="subset of models to run",
+    )
     parser.add_argument("--case", choices=CASES, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.case:
@@ -300,6 +319,9 @@ def main() -> int:
         return 0
     if args.repeats < 1:
         parser.error("--repeats must be at least 1")
+    selected = tuple(
+        c for c in CASES if not args.models or c.split(".")[0] in args.models
+    )
     setup = _setup()
     print(json.dumps(setup, indent=1))
     with (
@@ -308,7 +330,7 @@ def main() -> int:
     ):
         commits = {name: _commit(tree) for name, tree in trees.items()}
         print(json.dumps(commits, indent=1))
-        results = _run(trees, args.repeats)
+        results = _run(trees, args.repeats, selected)
     if args.json:
         record = {"setup": setup, "commits": commits, "results": results}
         args.json.write_text(json.dumps(record, indent=1))

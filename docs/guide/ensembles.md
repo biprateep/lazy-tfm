@@ -113,7 +113,17 @@ pool keeps the second mode but moves it toward the second member.
 ```
 
 The members are first evaluated exactly, each on its own native distribution.
-For the geometric and the linear pool, we then compute the probability that
+For the linear pool (`pooling="linear"`), regression returns a native
+{class}`~lazy.distributions.MixtureDistribution` of the positive-weight
+members (nested mixtures are flattened, and zero-weight members are dropped),
+so its CDF, quantiles, mean, variance, PIT, and CRPS are computed exactly on
+the union of the members' knots rather than restricted to `native_grid_`.
+Densities evaluated on `native_grid_` still average the components' bin
+masses before renormalizing. Gradient attributions through a linear pool
+(`lazy._paths`) also pool as a `TorchMixture` of the positive-weight members'
+own densities, matching `predict_distribution`'s mean and density.
+
+For the geometric pool (`pooling="geometric"`), we compute the probability that
 each member places in every bin of one fine grid of equal bins (the
 `native_grid_` of the pooled model), pool these bin by bin and renormalize, so
 that the pooled model answers with a histogram on that grid. The grid spans the
