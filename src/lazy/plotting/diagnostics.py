@@ -959,6 +959,17 @@ def plot_pdfs(
     return axes_array
 
 
+def _root_figure(ax: mpl_axes.Axes) -> mpl_figure.Figure | None:
+    """The top-level Figure enclosing ``ax``, walking out of any SubFigure."""
+    fig: Any = ax.figure
+    while fig is not None and not isinstance(fig, mpl_figure.Figure):
+        parent = fig.figure
+        if parent is fig:
+            break
+        fig = parent
+    return fig if isinstance(fig, mpl_figure.Figure) else None
+
+
 def diagnostic_panel(
     y_true: npt.ArrayLike,
     y_grid: _GridLike,
@@ -1023,7 +1034,7 @@ def diagnostic_panel(
             )
         if len({id(ax) for ax in supplied}) != 4:
             raise ValueError("axes must contain 4 distinct matplotlib Axes")
-        figs = {ax.get_figure(root=True) for ax in supplied}
+        figs = {_root_figure(ax) for ax in supplied}
         if len(figs) != 1 or None in figs:
             raise ValueError("all 4 axes must belong to the same Figure")
         fig = figs.pop()
