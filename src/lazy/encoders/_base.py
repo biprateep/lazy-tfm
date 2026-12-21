@@ -735,7 +735,8 @@ class BaseEncoder(
         items = _as_items(X)
         width = self._cached_width()
         columns = self._columns()
-        embeddings = np.full((len(items), self._n_features_out), np.nan)
+        n_out = len(columns) if columns is not None else width
+        embeddings = np.full((len(items), n_out), np.nan)
         present = np.array(
             [i for i, item in enumerate(items) if not _is_missing(item)],
             dtype=np.intp,

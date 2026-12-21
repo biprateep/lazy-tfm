@@ -325,7 +325,7 @@ class _SeriesEncoder(_base.BaseEncoder):
         expected: int,
     ) -> None:
         """Fills observed channel slices for partially missing items."""
-        per_channel = self._n_features_out // expected
+        per_channel = embeddings.shape[1] // expected
         locations: list[tuple[int, int]] = []
         channel_series: list[_typing.FloatArray] = []
         for index, arr, observed in partial:
@@ -1119,25 +1119,11 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         )
         return self
 
-    def transform(
+    def _transform_with_spans(
         self,
         X: Any,  # noqa: GS030 - scikit-learn's X.
-    ) -> list[_typing.FloatArray | None]:
-        """Resamples each series independently using the fitted ``step_``.
-
-        Args:
-            X: One column of time series matching the fitted ``channels_``
-                and ``time_unit_``.
-
-        Returns:
-            List of float64 arrays of shape ``(grid_len, n_channels_)``, or
-            ``None`` for missing items.
-
-        Raises:
-            sklearn.exceptions.NotFittedError: If called before :meth:`fit`.
-            ValueError: If an item is invalid, exceeds ``max_length``, or
-                does not match the fitted regular or irregular layout.
-        """
+    ) -> tuple[list[_typing.FloatArray | None], _typing.FloatArray]:
+        """Resamples each series and returns per-item observed spans."""
         validation.check_is_fitted(
             self, ("step_", "channels_", "n_channels_", "time_unit_")
         )
@@ -1145,7 +1131,8 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         items = self._extract_items(X)
         from_regular = getattr(self, "_from_regular", None)
         out: list[_typing.FloatArray | None] = []
-        for item in items:
+        spans = np.full(len(items), np.nan, dtype=np.float64)
+        for row, item in enumerate(items):
             if from_regular is not None:
                 is_irregular = _time_irregular.looks_like_irregular_frame(item)
                 if (
@@ -1175,10 +1162,32 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             self._check_unit_match(
                 series.time_unit, self.time_unit_, from_step=False
             )
+            spans[row] = series.span
             out.append(
                 _resample_series(series, self.step_, self.method, max_length)
             )
-        return out
+        return out, spans
+
+    def transform(
+        self,
+        X: Any,  # noqa: GS030 - scikit-learn's X.
+    ) -> list[_typing.FloatArray | None]:
+        """Resamples each series independently using the fitted ``step_``.
+
+        Args:
+            X: One column of time series matching the fitted ``channels_``
+                and ``time_unit_``.
+
+        Returns:
+            List of float64 arrays of shape ``(grid_len, n_channels_)``, or
+            ``None`` for missing items.
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If called before :meth:`fit`.
+            ValueError: If an item is invalid, exceeds ``max_length``, or
+                does not match the fitted regular or irregular layout.
+        """
+        return self._transform_with_spans(X)[0]
 
     def _normalize_forward_inputs(
         self, values: Any, times: Any, mask: Any
@@ -1287,9 +1296,9 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         times_np: _typing.FloatArray,
         mask_np: _typing.BoolArray,
         max_length: int,
-    ) -> tuple[list[tuple[int, float] | None], int]:
-        """Computes per-item grid length and ``t0`` from detached times."""
-        item_plans: list[tuple[int, float] | None] = []
+    ) -> tuple[list[tuple[int, float, float] | None], int]:
+        """Computes per-item grid length, ``t0``, and span from times."""
+        item_plans: list[tuple[int, float, float] | None] = []
         max_grid_len = 0
         for row in range(mask_np.shape[0]):
             row_mask = mask_np[row]
@@ -1308,12 +1317,79 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 raise ValueError(
                     "time span in Resample.forward overflows float64"
                 )
+            span = float(rel_all.max())
             length = _resample_grid_length(
-                float(rel_all.max()), self.step_, self.method, max_length
+                span, self.step_, self.method, max_length
             )
             max_grid_len = max(max_grid_len, length)
-            item_plans.append((length, t0))
+            item_plans.append((length, t0, span))
         return item_plans, max_grid_len
+
+    def _forward_with_spans(
+        self, values: Any, times: Any = None, mask: Any = None
+    ) -> tuple[Any, _typing.FloatArray]:
+        """Resamples stacked series tensors and returns detached spans."""
+        import torch  # noqa: PLC0415 - optional heavy dependency.
+
+        validation.check_is_fitted(
+            self, ("step_", "channels_", "n_channels_", "time_unit_")
+        )
+        max_length, _ = self._validate_params(parse_step=False)
+        vals_t, mask_t, times_np, mask_np = self._normalize_forward_inputs(
+            values, times, mask
+        )
+        n, n_channels, _ = vals_t.shape
+        safe_vals = torch.where(mask_t, vals_t, 0.0)
+        item_plans, max_grid_len = self._plan_forward_grids(
+            times_np, mask_np, max_length
+        )
+        spans = np.full(n, np.nan, dtype=np.float64)
+        if n == 0 or max_grid_len == 0:
+            return (
+                torch.empty(
+                    (n, 0, n_channels),
+                    dtype=vals_t.dtype,
+                    device=vals_t.device,
+                ),
+                spans,
+            )
+        out_dtype = vals_t.dtype
+        nan_scalar = torch.tensor(
+            float("nan"), dtype=out_dtype, device=vals_t.device
+        )
+        nan_full = nan_scalar.expand(max_grid_len)
+        nan_row = nan_scalar.expand(max_grid_len, n_channels)
+        row_tensors = []
+        for row, plan in enumerate(item_plans):
+            if plan is None:
+                row_tensors.append(nan_row)
+                continue
+            length, t0, span = plan
+            spans[row] = span
+            ch_tensors = []
+            for ch in range(n_channels):
+                obs_pos = np.flatnonzero(mask_np[row, ch])
+                if not obs_pos.size:
+                    ch_tensors.append(nan_full)
+                    continue
+                rel_t = times_np[row, ch, obs_pos] - t0
+                order = np.argsort(rel_t, kind="mergesort")
+                pos_t = torch.as_tensor(
+                    obs_pos[order], dtype=torch.long, device=vals_t.device
+                )
+                v_sorted = safe_vals[row, ch].index_select(0, pos_t)
+                ch_tensors.append(
+                    _resample_channel(
+                        v_sorted,
+                        rel_t[order],
+                        length,
+                        max_grid_len,
+                        self.step_,
+                        self.method,
+                    )
+                )
+            row_tensors.append(torch.stack(ch_tensors, dim=1))
+        return torch.stack(row_tensors, dim=0), spans
 
     def forward(self, values: Any, times: Any = None, mask: Any = None) -> Any:
         """Resamples stacked series tensors on torch's autograd graph.
@@ -1347,62 +1423,7 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ValueError: If shapes, dtypes, devices, units, times, or grid
                 lengths are invalid.
         """
-        import torch  # noqa: PLC0415 - optional heavy dependency.
-
-        validation.check_is_fitted(
-            self, ("step_", "channels_", "n_channels_", "time_unit_")
-        )
-        max_length, _ = self._validate_params(parse_step=False)
-        vals_t, mask_t, times_np, mask_np = self._normalize_forward_inputs(
-            values, times, mask
-        )
-        n, n_channels, _ = vals_t.shape
-        safe_vals = torch.where(mask_t, vals_t, 0.0)
-        item_plans, max_grid_len = self._plan_forward_grids(
-            times_np, mask_np, max_length
-        )
-        if n == 0 or max_grid_len == 0:
-            return torch.empty(
-                (n, 0, n_channels),
-                dtype=vals_t.dtype,
-                device=vals_t.device,
-            )
-        out_dtype = vals_t.dtype
-        nan_scalar = torch.tensor(
-            float("nan"), dtype=out_dtype, device=vals_t.device
-        )
-        nan_full = nan_scalar.expand(max_grid_len)
-        nan_row = nan_scalar.expand(max_grid_len, n_channels)
-        row_tensors = []
-        for row, plan in enumerate(item_plans):
-            if plan is None:
-                row_tensors.append(nan_row)
-                continue
-            length, t0 = plan
-            ch_tensors = []
-            for ch in range(n_channels):
-                obs_pos = np.flatnonzero(mask_np[row, ch])
-                if not obs_pos.size:
-                    ch_tensors.append(nan_full)
-                    continue
-                rel_t = times_np[row, ch, obs_pos] - t0
-                order = np.argsort(rel_t, kind="mergesort")
-                pos_t = torch.as_tensor(
-                    obs_pos[order], dtype=torch.long, device=vals_t.device
-                )
-                v_sorted = safe_vals[row, ch].index_select(0, pos_t)
-                ch_tensors.append(
-                    _resample_channel(
-                        v_sorted,
-                        rel_t[order],
-                        length,
-                        max_grid_len,
-                        self.step_,
-                        self.method,
-                    )
-                )
-            row_tensors.append(torch.stack(ch_tensors, dim=1))
-        return torch.stack(row_tensors, dim=0)
+        return self._forward_with_spans(values, times, mask)[0]
 
 
 class Statistics(_SeriesEncoder):
@@ -5463,9 +5484,14 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
 
     Irregular long-format DataFrames with columns ``('time', 'channel',
     'value')`` are auto-resampled in :meth:`fit` and :meth:`transform` with
-    a default :class:`Resample` instance stored in ``resampler_``; regular
-    and irregular representations cannot be mixed between ``fit`` and
-    ``transform``, and a bare single irregular DataFrame is rejected.
+    a default :class:`Resample` instance stored in ``resampler_``, and one
+    trailing item-level ``span`` column is appended (``t_max - t_min`` across
+    all channels' finite observations, in seconds for datetime or timedelta
+    timestamps, ``0.0`` for one observation, and ``NaN`` for missing items).
+    Regular fits and ``[Resample(), Pretrained()]`` omit ``span`` and share
+    the embedding cache with irregular fits. Regular and irregular
+    representations cannot be mixed between ``fit`` and ``transform``, and a
+    bare single irregular DataFrame is rejected.
 
     The encoder's ``forward`` gives the embeddings of series on torch's
     autograd graph, without the cache, so that an attribution reaches each
@@ -5561,13 +5587,31 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
         self.batch_size = batch_size
         self.cache = cache
 
+    def _is_irregular(self) -> bool:
+        """Whether fitted on irregular long DataFrames."""
+        return getattr(self, "resampler_", None) is not None
+
+    def _has_span(self) -> bool:
+        """Whether fitted output includes a trailing ``span`` column."""
+        return bool(getattr(self, "_append_span", False))
+
     def _width(self) -> int:
-        """Embedding width per channel times the number of channels."""
-        return super()._width() * self._width_channels()
+        """Embedding width per channel times channels, plus ``span``."""
+        width = super()._width() * self._width_channels()
+        return width + 1 if self._has_span() else width
+
+    def _cached_width(self) -> int:
+        """Cached embedding width without the trailing ``span`` column."""
+        return (
+            self._n_features_out - 1
+            if self._has_span()
+            else self._n_features_out
+        )
 
     def _names(self) -> list[str]:
-        """Feature names per channel."""
-        return self._channel_names(super()._names())
+        """Feature names per channel, plus trailing ``span`` if irregular."""
+        names = self._channel_names(super()._names())
+        return [*names, "span"] if self._has_span() else names
 
     def _length(self, item: Any) -> int:
         """The number of values, which the tokens grow with."""
@@ -5607,9 +5651,7 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
     @property
     def gradient_kind(self) -> str:  # type: ignore[override]  # By model/fit.
         """``"barrier"`` for Chronos-T5/irregular, else ``"differentiable"``."""
-        if self._recipe().quantized:
-            return "barrier"
-        if getattr(self, "resampler_", None) is not None:
+        if self._recipe().quantized or self._is_irregular():
             return "barrier"
         return "differentiable"
 
@@ -5618,7 +5660,7 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
         """Reason for Chronos-T5 or irregular fits, else ``""``."""
         if self._recipe().quantized:
             return _CHRONOS_T5_BARRIER
-        if getattr(self, "resampler_", None) is not None:
+        if self._is_irregular():
             return f"Pretrained {_IRREGULAR_BARRIER_TAIL}"
         return ""
 
@@ -5650,34 +5692,42 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
                 invalid, or if ``X`` is a single irregular DataFrame.
             RuntimeError: If ``device`` names an unavailable accelerator.
         """
-        for attr in ("n_channels_", "resampler_", "_n_features_out"):
+        attrs = ("n_channels_", "resampler_", "_append_span", "_n_features_out")
+        for attr in attrs:
             self.__dict__.pop(attr, None)
-        items = _extract_series_items(X, owner="Pretrained")
-        resampler: Resample | None = None
-        fit_items: Any = items
-        if _contains_irregular_item(items):
-            channels = self.n_channels
-            if channels is not None:
-                channels = _base.positive_integer("n_channels", channels)
-            resampler = Resample().fit(items)
-            if channels is not None and channels != resampler.n_channels_:
-                raise ValueError(
-                    f"n_channels={channels} does not match the"
-                    f" {resampler.n_channels_} channel(s) inferred from"
-                    f" irregular DataFrames ({resampler.channels_})"
-                )
-            # Shape (c, c) sets n_channels_ without triggering short-series
-            # warnings or resampling the full context during fit.
-            fit_items = [
-                np.zeros(
-                    (resampler.n_channels_, resampler.n_channels_),
-                    dtype=np.float64,
-                )
-            ]
-        super().fit(fit_items, y)
-        self.resampler_ = resampler
+        try:
+            items = _extract_series_items(X, owner="Pretrained")
+            resampler: Resample | None = None
+            fit_items: Any = items
+            if _contains_irregular_item(items):
+                channels = self.n_channels
+                if channels is not None:
+                    channels = _base.positive_integer("n_channels", channels)
+                resampler = Resample().fit(items)
+                if channels is not None and channels != resampler.n_channels_:
+                    raise ValueError(
+                        f"n_channels={channels} does not match the"
+                        f" {resampler.n_channels_} channel(s) inferred from"
+                        f" irregular DataFrames ({resampler.channels_})"
+                    )
+                # Shape (c, c) sets n_channels_ without triggering short-series
+                # warnings or resampling the full context during fit.
+                fit_items = [
+                    np.zeros(
+                        (resampler.n_channels_, resampler.n_channels_),
+                        dtype=np.float64,
+                    )
+                ]
+            self.resampler_ = resampler
+            self._append_span = resampler is not None
+            super().fit(fit_items, y)
+        except BaseException:
+            for attr in attrs:
+                self.__dict__.pop(attr, None)
+            raise
         return self
 
+    @_ensemble.own_precision()
     def transform(self, X: Any) -> _typing.FloatArray:  # noqa: GS030 - scikit-learn's X.
         """Encodes each series, auto-resampling irregular long DataFrames.
 
@@ -5686,7 +5736,8 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
                 and channel count.
 
         Returns:
-            The embeddings, shape ``(n, n_features_out)``.
+            The embeddings, shape ``(n, n_features_out)``, with a trailing
+            ``span`` column on irregular fits.
 
         Raises:
             sklearn.exceptions.NotFittedError: If called before :meth:`fit`.
@@ -5697,6 +5748,10 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
         resampler = getattr(self, "resampler_", None)
         if resampler is not None:
             items = _extract_series_items(X, owner="Pretrained")
+            if self._has_span():
+                resampled, spans = resampler._transform_with_spans(items)  # noqa: SLF001 - same-module Resample helper.
+                embeddings = self._transform_regular(resampled)
+                return np.concatenate([embeddings, spans[:, None]], axis=1)
             return self._transform_regular(resampler.transform(items))
         return super().transform(X)
 
@@ -5787,7 +5842,7 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
             return
         torch = self._import()
         network = self._network()
-        per_channel = self._n_features_out // expected
+        per_channel = embeddings.shape[1] // expected
         # pooled_groups requires every item in one batch to share channel count.
         by_count: dict[
             int, list[tuple[int, _typing.FloatArray, npt.NDArray[np.intp]]]
@@ -5860,8 +5915,10 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
                 shape and device (required with ``times`` for irregular fits).
 
         Returns:
-            What ``transform`` gives, shape (n, width * n_channels), of the
-            type and on the device of ``items``.
+            What ``transform`` gives, shape (n, width * n_channels) on regular
+            fits or (n, width * n_channels + 1) with a zero-gradient trailing
+            ``span`` column on irregular fits, of the type and on the device
+            of ``items``.
 
         Raises:
             sklearn.exceptions.NotFittedError: If called with ``times`` or
@@ -5874,8 +5931,20 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
         if self._recipe().quantized:
             raise _steps.BarrierError(self.barrier_reason)
         resampler = getattr(self, "resampler_", None)
+        spans: _typing.FloatArray | None = None
         if resampler is not None:
-            items = resampler.forward(items, times, mask)
+            if self._has_span():
+                items, spans = resampler._forward_with_spans(items, times, mask)  # noqa: SLF001 - same-module Resample helper.
+            else:
+                items = resampler.forward(items, times, mask)
+            if items.shape[0] == 0:
+                import torch  # noqa: PLC0415 - optional heavy dependency.
+
+                return torch.empty(
+                    (0, self._n_features_out),
+                    dtype=items.dtype,
+                    device=items.device,
+                )
         elif times is not None or mask is not None:
             validation.check_is_fitted(self, "_n_features_out")
             raise ValueError(
@@ -5892,15 +5961,23 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
                     [trimmed[:, ch] for ch in range(trimmed.shape[1])]
                 )
             embeddings = self._in_group_passes(network, groups)
-            return embeddings.reshape(len(stacked), -1).to(items)
-        series: list[Any] = []
-        for row in stacked:
-            for ch in range(stacked.shape[2]):
-                series.append(_trimmed(row[:, ch]))
-        embeddings = self._in_passes(
-            series, lambda part: self._embedded(network, part)
-        )
-        return embeddings.reshape(len(stacked), -1).to(items)
+        else:
+            series: list[Any] = []
+            for row in stacked:
+                for ch in range(stacked.shape[2]):
+                    series.append(_trimmed(row[:, ch]))
+            embeddings = self._in_passes(
+                series, lambda part: self._embedded(network, part)
+            )
+        out = embeddings.reshape(len(stacked), -1).to(items)
+        if spans is not None:
+            import torch  # noqa: PLC0415 - optional heavy dependency.
+
+            span_t = torch.tensor(
+                spans, dtype=out.dtype, device=out.device
+            ).unsqueeze(1)
+            return torch.cat([out, span_t], dim=1)
+        return out
 
     def _embedded_groups(self, network: Any, groups: list[list[Any]]) -> Any:
         """Joint embeddings, mean and scale for grouped multi-channel items.
