@@ -102,6 +102,24 @@ def test_coverage_is_monotone_and_ends_at_one(predictions):
     assert empirical[-1] == pytest.approx(1.0)
 
 
+def test_plot_coverage_matches_direct_formula_with_and_without_nans(
+    predictions,
+):
+    _, _, pit = predictions
+    nominal = np.linspace(0.0, 1.0, 101)
+    ref_empirical = np.array(
+        [np.mean(np.abs(pit - 0.5) <= 0.5 * q) for q in nominal]
+    )
+    expected = np.column_stack([nominal, ref_empirical])
+    np.testing.assert_array_equal(
+        plotting.plot_coverage(pit).lines[0].get_xydata(), expected
+    )
+    dirty = np.r_[pit, [np.nan, np.inf, -np.inf]]
+    np.testing.assert_array_equal(
+        plotting.plot_coverage(dirty).lines[0].get_xydata(), expected
+    )
+
+
 @pytest.mark.parametrize("plot", [plotting.plot_pit_qq, plotting.plot_coverage])
 def test_calibration_plots_ignore_nan_pit_values(predictions, plot):
     """A NaN PIT is an object with no answer, not one at the top of [0, 1]."""
