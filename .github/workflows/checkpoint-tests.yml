@@ -171,6 +171,10 @@ jobs:
               done
               exclude_expr="${exclude_expr:+${exclude_expr} or }${b}"
             done
+            # Download LimiX's source before collection so tests needing it do
+            # not skip when test_conformance_backends.py runs in another part.
+            uv run --no-sync python -c \
+              "from lazy.models import _limix_source; _limix_source.locate(download=True)"
             uv run --no-sync python -m pytest -m checkpoint -rs "${ignores[@]}"
             # Catch any backend added to the registry without a matrix part yet.
             set +e
@@ -187,9 +191,11 @@ jobs:
               exit 1
             fi
             files=(tests/lazy/test_"$PART"*.py)
+            # Run conformance first so LimiX's source is present before
+            # test_limix.py checks for it.
             uv run --no-sync python -m pytest -m checkpoint -rs \
-              "${files[@]}" \
               tests/lazy/test_conformance_backends.py \
+              "${files[@]}" \
               -k "$PART"
             ;;
         esac

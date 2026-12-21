@@ -54,9 +54,15 @@ The checkpoint-tests workflow runs them on a CPU on request. Adding the label
 tab with the default `part=all`) splits the suite across eight parallel Linux
 CPU jobs (`causilo`, `kumo`, `limix`, `tabfm`, `tabicl`, `tabpfn`, `encoders`,
 and `shared`), each with a 90-minute timeout; removing the label and adding it
-back runs it again. On a single 4-core CPU runner the full suite exceeds 90
-minutes (`test_conformance_backends.py` alone took about 56 minutes); the
-wall-clock time of the split matrix is set by the slowest part.
+back runs it again. On a single 4-core CPU runner the full suite exceeds 90 minutes
+(`test_conformance_backends.py` alone took about 56 minutes). In the first
+eight-part matrix run (run `50729921956`), every job finished inside the
+90-minute timeout, with `tabfm` slowest at 25 min 17 s (job wall-clock times:
+`tabfm` 25 min 17 s, `shared` 15 min 24 s, `limix` 8 min 32 s, `causilo`
+5 min 34 s, `tabpfn` 4 min 22 s, `encoders` 4 min 15 s, `kumo` 2 min 09 s,
+`tabicl` 1 min 12 s; in that run `limix` skipped `test_limix.py` and `shared`
+skipped one LimiX test because LimiX's source was not yet downloaded, which
+the workflow now orders and prefetches).
 
 To run only a part of the suite in GitHub Actions, choose one value for `part`
 under "Checkpoint tests" -> Run workflow, or pass a `pytest -k` expression in
