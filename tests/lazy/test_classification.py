@@ -697,6 +697,11 @@ def test_reliability_is_invariant_to_row_order_and_matches_direct_ece(scored):
         assert got == ref
         table = metrics.reliability(labels, probs, cls, n_bins=n_bins)
         assert int(table["n"].sum()) == n_rows
+        table_ece = float(
+            (table["n"] * (table["accuracy"] - table["confidence"]).abs()).sum()
+            / n_rows
+        )
+        assert table_ece == pytest.approx(got, rel=0.0, abs=1e-15)
 
 
 def test_reliability_handles_overflowing_weights_and_unseen_labels():
@@ -752,16 +757,16 @@ def test_reliability_and_ece_refuse_invalid_n_bins(bad_bins):
 
 
 @pytest.mark.parametrize(
-    ("y", "p"),
+    ("y", "p", "match"),
     [
-        ([], np.empty((0, 2))),
-        ([0, 1], np.empty((2, 0))),
-        ([], np.empty((0, 0))),
+        ([], np.empty((0, 2)), "must be non-empty"),
+        ([0, 1], np.empty((2, 0)), "positive sum"),
+        ([], np.empty((0, 0)), "must be non-empty"),
     ],
 )
-def test_reliability_and_ece_refuse_empty_probabilities(y, p):
+def test_reliability_and_ece_refuse_empty_probabilities(y, p, match):
     for fn in (metrics.reliability, metrics.expected_calibration_error):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=match):
             fn(y, p)
 
 

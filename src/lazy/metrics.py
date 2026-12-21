@@ -1648,8 +1648,8 @@ def summarize_classes(
         The one-row table.
 
     Raises:
-        ValueError: If a label is outside ``classes`` under
-            ``unseen="raise"``, or the shapes disagree.
+        ValueError: If ``probabilities`` has no rows, a label is outside
+            ``classes`` under ``unseen="raise"``, or the shapes disagree.
     """
     codes, checked = _class_rows(y_true, probabilities, classes, unseen)
     names = CLASS_SCORES if ordered else CLASS_SCORES[:-1]
