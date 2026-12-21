@@ -547,9 +547,19 @@ $v_k$:
 | a list | its entry $k$ | Each source counts as given: one entry per column of items, in the order of `columns`, then one for the table. |
 
 Each reduced column of an embedding belongs to one column of items, and is
-named after it, as `notes__pc0`. So a missing item is `NaN` in its own columns
-alone: the model reads those as missing, and the row keeps what its other
-items say. A missing item is left out of the fit of its embedding.
+named after it, as `notes__pc0`. So a missing item (every column of its block
+`NaN`) is `NaN` in its own columns alone: the model reads those as missing, and
+the row keeps what its other items say. A completely missing item is left out
+of the fit of its embedding. When only some columns of an item block are `NaN`
+(for example, a multi-channel time series with one unobserved channel),
+`"pca"`, `"pls"`, `"random"`, and `"mlp"` impute only those missing cells to
+`0` (their column mean) after per-column standardization while keeping the
+item's defined cells. With `"corr"`, `"qr"`, and `"leverage"`, the selected
+columns pass through as they are, so a missing cell stays `NaN` in the output
+for the model to read as missing. Scaling, `"pls"` (per fold), and `"corr"` fit
+each column on its present entries, `"qr"` and `"leverage"` select from the
+standardized block with missing cells set to `0`, and stage explanations
+(`lazy.interp.explain(..., at=...)`) apply the same rule.
 
 A source keeps only the components that its $n_k$ rows in the context span.
 These are at most $n_k - 1$, and only those whose singular value
