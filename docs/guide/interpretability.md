@@ -964,7 +964,7 @@ prediction, to first order. It does not see the row's target, so a row whose
 target is wrong but whose features are typical can get a small value.
 
 Every metric of a row depends on the whole context, so each takes a
-backward pass of its own: the cost is one forward pass per 64 rows and one
+backward pass of its own: the cost is one forward pass per 128 rows and one
 backward pass per metric and row, each about as costly as a forward pass. The model must
 be fitted on `X_context` and `y_context` with a differentiable forward pass,
 as for the gradient methods of `explain`.
