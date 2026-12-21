@@ -1422,6 +1422,17 @@ def test_brier_and_log_loss_ignore_class_order_while_rps_follows_it():
             rtol=1e-12,
             atol=1e-12,
         )
+    expected_log_loss = -sklearn_metrics.log_loss(y_1, proba_1, labels=order_1)
+    log_loss_score = metrics.density_scorer("log_loss")(model_1, X, y_1)
+    np.testing.assert_allclose(
+        log_loss_score, expected_log_loss, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        log_loss_score,
+        metrics.density_scorer("nll")(model_1, X, y_1),
+        rtol=1e-12,
+        atol=1e-12,
+    )
     rps = metrics.density_scorer("rps")
     assert rps(model_1, X, y_1) != pytest.approx(rps(model_2, X, y_2))
 

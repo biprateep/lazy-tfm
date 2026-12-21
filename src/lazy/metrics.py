@@ -1148,7 +1148,11 @@ SCORER_NAMES: tuple[str, ...] = (
     "log_loss",
     "rps",
 )
-"""The score names :func:`density_scorer` accepts, each lower-is-better."""
+"""The score names :func:`density_scorer` accepts.
+
+``"auto"`` selects the default score by task; each remaining name is a
+lower-is-better score that :func:`density_scorer` negates so higher is better.
+"""
 
 
 def _row_terms(
@@ -1233,6 +1237,7 @@ def density_scorer(
             maps to ``"rps"`` on ordered classes.
         y_grid: The grid to score on; ``None`` for the estimator's default.
             Pass one grid to compare estimators whose default grids differ.
+            Classifiers refuse a grid and raise ``ValueError``.
 
     Returns:
         A picklable ``scorer(estimator, X, y)`` that returns minus the
@@ -1304,7 +1309,9 @@ CLASS_COUNTERPARTS: dict[str, str] = {
 Each is the density score under the counting measure on the classes: the
 CDE loss is ``sum_k p_k^2 - 2 p_y``, the NLL is the log loss, and the CRPS
 of the class CDF over ordered classes one unit apart is the RPS. A
-classifier's ``score`` and :func:`density_scorer` score by these.
+classifier's ``score`` uses these, and :func:`density_scorer` maps
+continuous score names through them while also accepting class score names
+directly.
 """
 
 ECE_BINS = 15

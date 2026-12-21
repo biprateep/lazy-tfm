@@ -131,9 +131,11 @@ mean of `|accuracy - confidence|` equals the expected calibration error.
 {data}`~lazy.metrics.SCORER_NAMES`: `"auto"` (the default: the full Brier
 score for nominal classes and RPS for ordered classes), `"brier"`,
 `"cde_loss"`, `"log_loss"`, `"nll"` (mapped to `"log_loss"`), and `"rps"` or
-`"crps"` (mapped to `"rps"`, ordered classes only). A test label that the
-context never held raises, unless `unseen="floor"` scores it as a class of
-probability 0, with a warning.
+`"crps"` (mapped to `"rps"`, ordered classes only). For
+{func}`~lazy.metrics.summarize_classes` and the class score functions, a test
+label that the context never held raises, unless `unseen="floor"` scores it as
+a class of probability 0, with a warning; {func}`~lazy.metrics.density_scorer`
+always raises on unseen test labels.
 
 ## With scikit-learn
 
