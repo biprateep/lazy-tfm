@@ -3425,3 +3425,195 @@ def test_explain_context_and_buildup_require_context_arguments(data, model):
             interp.explain_context(model, X, y, **kwargs)
         with pytest.raises(ValueError, match=r"X_context.*y_context"):
             interp.buildup(model, X, y, row=0, **kwargs)
+
+
+def test_explain_context_all_nan_column_masks_only_missing_cells(monkeypatch):
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(11)
+    n_ctx, n_q = 24, 4
+    X_ctx = pd.DataFrame(
+        {
+            "a": rng.normal(size=n_ctx),
+            "empty": np.full(n_ctx, np.nan),
+            "b": rng.normal(size=n_ctx),
+        }
+    )
+    y_ctx = X_ctx["a"].to_numpy() - 0.5 * X_ctx["b"].to_numpy()
+    X_q = pd.DataFrame(
+        {
+            "a": rng.normal(size=n_q),
+            "empty": rng.normal(size=n_q),
+            "b": rng.normal(size=n_q),
+        }
+    )
+    y_q = X_q["a"].to_numpy() - 0.5 * X_q["b"].to_numpy()
+    model = fakes.install("tabpfn", monkeypatch)(
+        version="v3.5-fast",
+        n_estimators=1,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    ).fit(X_ctx, y_ctx)
+
+    saw_empty_nan = False
+    real_accumulate = interp._accumulate_tangent_dot
+
+    def check_nan(table_grad, context_tangents, target, table_missing):
+        nonlocal saw_empty_nan
+        for grad_leaf in table_grad:
+            if grad_leaf is not None and bool(
+                torch.isnan(grad_leaf[:, 1]).any()
+            ):
+                saw_empty_nan = True
+        return real_accumulate(
+            table_grad, context_tangents, target, table_missing
+        )
+
+    monkeypatch.setattr(interp, "_accumulate_tangent_dot", check_nan)
+    got = interp.explain_context(
+        model, X_q, y_q, X_ctx, y_ctx, metric="crps", method="gradient"
+    )
+    assert saw_empty_nan
+    assert np.isfinite(got.values).all()
+
+    # Matches zeroing the all-NaN column gradient directly.
+    def zero_empty(table_grad, context_tangents, target, _missing):
+        cleaned = [
+            None
+            if g is None
+            else torch.cat(
+                [g[:, :1], torch.zeros_like(g[:, 1:2]), g[:, 2:]], dim=1
+            )
+            for g in table_grad
+        ]
+        return real_accumulate(
+            cleaned, context_tangents, target, [None] * len(table_grad)
+        )
+
+    monkeypatch.setattr(interp, "_accumulate_tangent_dot", zero_empty)
+    ref = interp.explain_context(
+        model, X_q, y_q, X_ctx, y_ctx, metric="crps", method="gradient"
+    )
+    np.testing.assert_allclose(got.values, ref.values, rtol=1e-12, atol=1e-12)
+
+    # Complete and partly missing contexts stay bit-identical without masking.
+    X_part = X_ctx.copy()
+    X_part["empty"] = rng.normal(size=n_ctx)
+    X_part.iloc[:6, 1] = np.nan
+    model_part = fakes.install("tabpfn", monkeypatch)(
+        version="v3.5-fast",
+        n_estimators=1,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    ).fit(X_part, y_ctx)
+    monkeypatch.setattr(interp, "_accumulate_tangent_dot", real_accumulate)
+    part_masked = interp.explain_context(
+        model_part, X_q, y_q, X_part, y_ctx, metric="crps", method="gradient"
+    )
+    assert np.isfinite(part_masked.values).all()
+
+    def unmasked(table_grad, context_tangents, target, _missing):
+        return real_accumulate(
+            table_grad, context_tangents, target, [None] * len(table_grad)
+        )
+
+    monkeypatch.setattr(interp, "_accumulate_tangent_dot", unmasked)
+    part_unmasked = interp.explain_context(
+        model_part, X_q, y_q, X_part, y_ctx, metric="crps", method="gradient"
+    )
+    np.testing.assert_array_equal(part_masked.values, part_unmasked.values)
+
+
+def test_explain_context_keeps_nan_gradient_on_observed_cell(monkeypatch):
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(13)
+    X_ctx = pd.DataFrame({"a": rng.normal(size=20), "b": rng.normal(size=20)})
+    y_ctx = X_ctx["a"].to_numpy() + X_ctx["b"].to_numpy()
+    X_q = pd.DataFrame({"a": rng.normal(size=3), "b": rng.normal(size=3)})
+    y_q = X_q["a"].to_numpy() + X_q["b"].to_numpy()
+    model = fakes.install("tabpfn", monkeypatch)(
+        version="v3.5-fast",
+        n_estimators=1,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    ).fit(X_ctx, y_ctx)
+
+    real_accumulate = interp._accumulate_tangent_dot
+
+    def poison_observed(table_grad, context_tangents, target, table_missing):
+        poisoned = []
+        for grad_leaf in table_grad:
+            if grad_leaf is None:
+                poisoned.append(None)
+            else:
+                copy_grad = grad_leaf.clone()
+                copy_grad[0, 0] = torch.nan
+                poisoned.append(copy_grad)
+        return real_accumulate(
+            poisoned, context_tangents, target, table_missing
+        )
+
+    monkeypatch.setattr(interp, "_accumulate_tangent_dot", poison_observed)
+    got = interp.explain_context(
+        model, X_q, y_q, X_ctx, y_ctx, metric="crps", method="gradient"
+    )
+    assert np.isnan(got.values[:, :, 0]).all()
+    assert np.isfinite(got.values[:, :, 1:]).all()
+
+
+def test_explain_context_pipeline_with_all_nan_encoder_column(monkeypatch):
+    pytest.importorskip("torch")
+    rng = np.random.default_rng(17)
+    n_ctx, n_q = 16, 3
+    times = np.linspace(0.0, 10.0, 12)
+    lcs = [
+        pd.DataFrame(
+            {
+                "time": np.tile(times, 2),
+                "channel": ["g"] * 12 + ["r"] * 12,
+                "value": np.concatenate(
+                    [rng.normal(size=12), np.full(12, np.nan)]
+                ),
+            }
+        )
+        for _ in range(n_ctx + n_q)
+    ]
+    X_all = pd.DataFrame({"lc": lcs, "x": rng.normal(size=n_ctx + n_q)})
+    y_all = rng.normal(size=n_ctx + n_q)
+    tabpfn_cls = fakes.install("tabpfn", monkeypatch)
+    pipe = lazy.LazyPipeline(
+        [
+            (
+                "tab",
+                lazy.Tabularizer({"lc": lazy.time.PowerSpectrum(n_octaves=3)}),
+            ),
+            (
+                "model",
+                tabpfn_cls(
+                    version="v3.5-fast",
+                    n_estimators=1,
+                    device="cpu",
+                    progress=False,
+                    transforms=("none",),
+                    outlier_threshold=None,
+                ),
+            ),
+        ]
+    ).fit(X_all.iloc[:n_ctx], y_all[:n_ctx])
+    got = interp.explain_context(
+        pipe,
+        X_all.iloc[n_ctx:],
+        y_all[n_ctx:],
+        X_all.iloc[:n_ctx],
+        y_all[:n_ctx],
+        metric="crps",
+        method="gradient",
+        through_encoders=False,
+    )
+    assert got.values.shape == (1, n_q, n_ctx)
+    assert np.isfinite(got.values).all()

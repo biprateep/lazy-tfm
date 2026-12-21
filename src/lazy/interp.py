@@ -5895,18 +5895,18 @@ def _accumulate_tangent_dot(
     table_grad: Sequence[Any],
     context_tangents: Sequence[Any],
     target: _typing.FloatArray,
+    table_missing: Sequence[Any],
 ) -> None:
     """Adds ``sum(table_grad * context_tangents)`` per context row to target."""
     n_context = len(target)
-    for grad_leaf, tangent in zip(table_grad, context_tangents, strict=True):
+    for grad_leaf, tangent, missing in zip(
+        table_grad, context_tangents, table_missing, strict=True
+    ):
         if grad_leaf is not None and tangent is not None:
-            target += (
-                (grad_leaf.detach() * tangent)
-                .reshape(n_context, -1)
-                .sum(dim=1)
-                .cpu()
-                .numpy()
-            )
+            product = grad_leaf.detach() * tangent
+            if missing is not None:
+                product = product.masked_fill(missing, 0.0)
+            target += product.reshape(n_context, -1).sum(dim=1).cpu().numpy()
 
 
 def _flatten_tables(tables: Any) -> list[Any]:
@@ -6448,6 +6448,12 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     context_init, context_tangents = _encode_context_with_tangents(
         path, path.leaves, origins, step, model=model
     )
+    table_missing = [
+        mask if bool(mask.any()) else None
+        for mask in (
+            torch.isnan(leaf.detach()) for leaf in _flatten_tables(context_init)
+        )
+    ]
     with torch.no_grad():
         ranked = path.ranked(context_init)
     if ranked:
@@ -6536,7 +6542,10 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
                 )
                 which, row = divmod(index, n_queries)
                 _accumulate_tangent_dot(
-                    table_grad, context_tangents, values[which, start + row]
+                    table_grad,
+                    context_tangents,
+                    values[which, start + row],
+                    table_missing,
                 )
                 del table_grad
     return values, full
