@@ -1444,9 +1444,7 @@ def test_cross_channel_supports_tabularizer_gradient_explanations(monkeypatch):
     assert float(np.abs(exp.item_values["curve"]).sum()) > 0
 
 
-@pytest.mark.parametrize(
-    "kind", ["power_spectrum", "spectrum", "cross_channel"]
-)
+@pytest.mark.parametrize("kind", ["power_spectrum", "spectrum"])
 def test_classical_time_encoders_refuse_irregular_dataframes_naming_resample(
     kind,
 ):
@@ -1520,7 +1518,11 @@ def test_a_failed_refit_leaves_a_classical_time_encoder_unfitted(kind):
     cases = (
         ("n_channels", {"n_channels": 0}, [reg]),
         ("batch_size", {"batch_size": 0}, [reg]),
-        ("irregular", {}, irr if kind == "statistics" else [irr]),
+        (
+            "irregular",
+            {},
+            irr if kind in ("statistics", "cross_channel") else [irr],
+        ),
         ("shape", {}, two_col_table),
     )
     for label, params, bad_X in cases:

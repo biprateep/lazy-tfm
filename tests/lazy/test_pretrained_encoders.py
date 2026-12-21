@@ -3915,8 +3915,9 @@ def test_tabularizer_default_time_auto_resamples_and_statistics_all_refuses(
     np.testing.assert_array_equal(
         encoded_stats[stat_cols].to_numpy(float), expected_stats
     )
-    with pytest.raises(ValueError, match=r"lazy\.time\.Resample"):
-        lazy.time.CrossChannel().fit(items)
+    cc = lazy.time.CrossChannel().fit(items)
+    assert cc.gradient_kind == "barrier"
+    assert cc.transform(items).shape[0] == len(items)
 
 
 def test_pretrained_refuses_single_irregular_frame_and_mismatched_channels(

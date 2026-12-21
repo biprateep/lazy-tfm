@@ -1726,17 +1726,110 @@ constant series, remain `0`. Regular fits keep
 gradients in `values` only (with zero gradient on `length`, `span`, empty bins,
 and masked entries).
 
-{class}`lazy.time.PowerSpectrum` and {class}`lazy.time.CrossChannel` do not
-read irregular long DataFrames directly and raise `ValueError` instructing
-callers to resample first with `[lazy.time.Resample(), ...]`. After
-`Resample(method="bin")`, downstream classical encoders (including
-`Statistics` in `[Resample(), Statistics()]`) drop or compress non-finite
-entries in `transform`, so the time-based columns of regular `Statistics`
-(`slope`, `autocorrelation`, and `roughness`) are computed over observed bins
-with empty bins removed. In `forward()`, regular classical encoders raise
-`BarrierError` on non-finite values, while {class}`lazy.time.Pretrained`
-accepts interior `NaN` gaps and trims trailing `NaN` right-padding per
-channel.
+{class}`lazy.time.CrossChannel` reads irregular long DataFrames with columns
+`('time', 'channel', 'value')` directly, without resampling. Fitting on
+irregular items locks the layout to irregular frames, infers sorted
+`channels_`, `n_channels_`, and `time_unit_` (`"numeric"` or `"seconds"`), and
+computes the global unclipped Edelson and Krolik (1988) discrete correlation
+function (DCF) directly from observation pairs.
+
+For each unordered channel pair $(a, b)$ with $0 \le a < b < C$, let channel
+$a$ have finite observations $(t_{a,i}, x_i)_{i=1}^{n_a}$ with mean $m_a$ and
+population standard deviation $s_a$, and channel $b$ have
+$(t_{b,j}, y_j)_{j=1}^{n_b}$ with $(m_b, s_b)$, standardized as
+$z_{a,i} = (x_i - m_a) / s_a$ and $z_{b,j} = (y_j - m_b) / s_b$. The lag sign
+convention matches regular `CrossChannel`: $\Delta t_{ij} = t_{b,j} - t_{a,i}$
+is positive when channel $b$ lags channel $a$. For any lag bin $I_k$ with pair
+set $P_k = \{(i, j) : \Delta t_{ij} \in I_k\}$ and count
+$M_k = \lvert P_k \rvert \ge \text{min\_pairs}$ (`min_pairs=2` by default):
+
+$$
+\mathrm{DCF}_k =
+\frac{1}{M_k} \sum_{(i, j) \in P_k} z_{a,i}\,z_{b,j}.
+$$
+
+Because each channel is normalized globally by its full-series $(m, s)$ and
+bins are unclipped, a DCF bin value can fall outside $[-1, 1]$. Duplicate
+timestamps within a channel are retained without collapsing. On evenly spaced
+grids, bin 0 (`corr0`) matches regular `CrossChannel` as long as `lag_step_`
+stays below twice the sampling step (up to `n = 512` evenly spaced samples at
+the default `max_lag_bins=128`; above that, the cap widens bin 0 so `corr0`
+averages lags up to `lag_step_ / 2`). Nonzero linear bins are unbiased averages
+over overlapping pairs rather than biased $1/n$ FFT correlations.
+
+With `lag_range=None`, $\tau_{\text{lo}}$ is the context median consecutive
+distinct within-channel gap (falling back to pooled distinct gaps), and
+$\tau_{\max} = \max(\tau_{\text{lo}},\, 0.5 \cdot T_{\text{ref}})$ where
+$T_{\text{ref}}$ is the median positive within-channel context span. Pass
+`lag_range=(low, high)` (numeric or timedeltas matching `time_unit_`) to
+override these bounds; an all-missing irregular context requires `lag_range`
+and sets `channels_=(0,)`, matching `Resample` and `Statistics`.
+
+`CrossChannel` fits two symmetric grids around lag 0:
+
+1. A fine linear grid (`lag_step_`, `lag_grid_`) with centers
+   $\tau_k = k\,\Delta\tau$ for $k = -K, \dots, 0, \dots, +K$ and half-edges
+   $e_k = (k + 0.5)\Delta\tau$, where
+   $K = \max(1, \min(\text{max\_lag\_bins}, \lfloor r + 10^{-9}\max(1, r) \rfloor))$
+   ($r = \tau_{\max} / \tau_{\text{lo}}$, `max_lag_bins=128`, widening
+   $\Delta\tau = \tau_{\max} / \text{max\_lag\_bins}$ if capped). The central
+   bin gives `corr0`, while `xcorr_peak` and `xcorr_lag` pick the signed bin
+   maximizing $\lvert \mathrm{DCF}_k \rvert$ (ties break toward smaller
+   $\lvert \tau_k \rvert$, positive before negative; an exact tie between $+k$
+   and $-k$ therefore picks $+k$, so `xcorr_lag` is not mirrored under channel
+   swap at exact ties even though bin counts and DCF values are).
+2. `n_lags` signed geometric profile bins per side (`lag_edges_` of length
+   `n_lags + 1`, `n_lags=4` by default) from $e_0 = \Delta\tau / 2$ up to
+   $\tau_{\max}$ (starting the geometric spacing at $1.5\,\Delta\tau$ when
+   $\tau_{\max} > 1.5\,\Delta\tau$, so `dcf_pos0` and `dcf_neg0` overlap the
+   linear bins at $+\Delta\tau$ and $-\Delta\tau$), yielding
+   `dcf_neg0..{n_lags - 1}` and `dcf_pos0..{n_lags - 1}` ordered outward from
+   lag 0. Unlike `Statistics`'s open last bin, these profile bins stop at half
+   the median span because few pairs remain beyond that lag and the estimate
+   becomes noisy.
+
+For every positive edge $e > 0$, positive and negative bin boundaries compare
+with swap-symmetric tolerances
+$\text{tol}_+(e, t_a) = 10^{-8} e + 8\varepsilon_{\text{f64}}\max(\lvert t_a \rvert, \lvert t_a + e \rvert)$
+and
+$\text{tol}_-(e, t_a) = 10^{-8} e + 8\varepsilon_{\text{f64}}\max(\lvert t_a \rvert, \lvert t_a - e \rvert)$
+so exact edge ties stay in the same bin across constant time shifts and under
+channel swap $(a, b) \leftrightarrow (b, a)$. Central bin 0 is closed
+$[-e_0, +e_0]$, positive bins are $(e_{k-1}, e_k]$, and negative bins are
+$[-e_k, -e_{k-1})$. Columns are emitted per pair, followed by per-channel
+`mean` and `scale` (unprefixed when $C = 1$), then one trailing unprefixed
+item-level `span` column; total width is
+$(2 n_{\text{lags}} + 3)\,C(C - 1) / 2 + 2C + 1$.
+
+Unobserved channels (with one {class}`~lazy.LazyWarning` per call), constant
+or single-point channels (for pairs only, because the unbinned DCF is $0/0$;
+regular `CrossChannel` keeps `0`), and bins with fewer than `min_pairs` pairs
+are `NaN`; if no linear bin meets `min_pairs`, `xcorr_peak` and `xcorr_lag` are
+`NaN`. Populated bins with true zero correlation stay `0`. Every non-missing
+row is cached and checked for overflow before undefined cells become `NaN`.
+Single-channel irregular fits emit a {class}`~lazy.LazyWarning` and return only
+`mean`, `scale`, and `span`. One irregular transform costs
+$O(C^2 (K + n_{\text{lags}})\,n \log n)$ time per item and
+$O((K + n_{\text{lags}})\,n_a)$ memory per pair (bounded and linear in $n$,
+not $O(n^2)$). Regular fits keep
+`gradient_kind == "differentiable"` and reject non-default `n_lags`,
+`lag_range`, `max_lag_bins`, or `min_pairs`; irregular fits reject non-default
+`n_octaves` and report `gradient_kind == "barrier"` while
+`forward(values, times, mask)` keeps gradients in `values` only (with zero
+gradient on `xcorr_lag`, `span`, empty bins, constant channels, and masked
+entries). Pass `float64` `times` to `forward` to preserve offset precision
+before subtracting each item's earliest timestamp.
+
+{class}`lazy.time.PowerSpectrum` does not read irregular long DataFrames
+directly and raises `ValueError` instructing callers to resample first with
+`[lazy.time.Resample(), ...]`. After `Resample(method="bin")`, downstream
+classical encoders (including `Statistics` and `CrossChannel` in
+`[Resample(), ...]`) drop or compress non-finite entries in `transform`, so
+the time-based columns of regular `Statistics` (`slope`, `autocorrelation`,
+and `roughness`) are computed over observed bins with empty bins removed. In
+`forward()`, regular classical encoders raise `BarrierError` on non-finite
+values, while {class}`lazy.time.Pretrained` accepts interior `NaN` gaps and
+trims trailing `NaN` right-padding per channel.
 
 ### Spectra
 
