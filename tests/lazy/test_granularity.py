@@ -640,7 +640,12 @@ class TestGradients:
             *films[:2]
         )
         for at in interp.stages(model):
-            explanation = _explain(model, films, method, at=at)
+            if at == "input":
+                with pytest.raises(ValueError, match="at='input'"):
+                    _explain(model, films, method, at=at)
+                explanation = _explain(model, films, method, at=None)
+            else:
+                explanation = _explain(model, films, method, at=at)
             assert dict(
                 zip(explanation.feature_names, explanation.levels)
             ) == _features_at(at)
@@ -824,7 +829,12 @@ class TestGradients:
         ]
         options = {"n_permutations": 2} if method == "shapley" else {}
         for at in interp.stages(model):
-            explanation = _explain(model, films, method, at=at, **options)
+            if at == "input" and method == "gradient":
+                with pytest.raises(ValueError, match="at='input'"):
+                    _explain(model, films, method, at=at, **options)
+                explanation = _explain(model, films, method, at=None, **options)
+            else:
+                explanation = _explain(model, films, method, at=at, **options)
             assert dict(
                 zip(explanation.feature_names, explanation.levels)
             ) == dict.fromkeys(SOURCES, "column")

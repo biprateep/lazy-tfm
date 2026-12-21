@@ -6,6 +6,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn import base as sklearn_base
 from sklearn import preprocessing
 import standins
 import tiny_classifiers
@@ -672,3 +673,138 @@ def test_explain_gradient_on_tiny_tabicl_classifier(
         method="gradient",
     )
     assert np.isfinite(ctx.values).all()
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["loco", "shapley", "permutation", "gradient", "integrated_gradients"],
+)
+def test_explain_class_probability_without_y_matches_with_y(class_data, method):
+    X_context, y_context, X, y = class_data
+    X_ctx, y_ctx = X_context.iloc[:24], y_context[:24]
+    X_q, y_q = X.iloc[:5], y[:5]
+    clf = standins.SoftKNNStandIn(n_estimators=2, progress=False)
+    fitted = clf.fit(X_ctx, y_ctx)
+    kwargs = {"metric": "p:hi", "method": method}
+    if method != "permutation":
+        kwargs["X_context"] = X_ctx
+        kwargs["y_context"] = y_ctx
+    if method == "integrated_gradients":
+        kwargs["n_steps"] = 4
+    with_y = interp.explain(fitted, X_q, y_q, **kwargs)
+    without_y = interp.explain(fitted, X_q, **kwargs)
+    assert without_y.y is None
+    np.testing.assert_array_equal(without_y.values, with_y.values)
+    np.testing.assert_array_equal(without_y.full_values, with_y.full_values)
+
+
+def test_explain_context_and_buildup_class_probability_without_y(class_data):
+    X_context, y_context, X, y = class_data
+    X_ctx, y_ctx = X_context.iloc[:20], y_context[:20]
+    X_q, y_q = X.iloc[:4], y[:4]
+    clf = standins.SoftKNNStandIn(n_estimators=2, progress=False)
+    fitted = clf.fit(X_ctx, y_ctx)
+    for method in ("gradient", "loo"):
+        kwargs = {"metric": "p:hi", "method": method}
+        if method == "loo":
+            kwargs["rows"] = [0, 3]
+        with_y = interp.explain_context(
+            fitted, X_q, y_q, X_ctx, y_ctx, **kwargs
+        )
+        without_y = interp.explain_context(
+            fitted, X_q, X_context=X_ctx, y_context=y_ctx, **kwargs
+        )
+        assert without_y.y is None
+        np.testing.assert_array_equal(without_y.values, with_y.values)
+        np.testing.assert_array_equal(without_y.full_values, with_y.full_values)
+    buildup_with_y = interp.buildup(
+        clf, X_q, y_q, X_ctx, y_ctx, row=1, order="row", metric="p:hi"
+    )
+    buildup_without_y = interp.buildup(
+        clf,
+        X_q,
+        X_context=X_ctx,
+        y_context=y_ctx,
+        row=1,
+        order="row",
+        metric="p:hi",
+    )
+    assert buildup_without_y.y is None
+    assert buildup_without_y.features_added == buildup_with_y.features_added
+    np.testing.assert_array_equal(
+        buildup_without_y.densities, buildup_with_y.densities
+    )
+    np.testing.assert_array_equal(
+        buildup_without_y.scores, buildup_with_y.scores
+    )
+
+
+def test_sklearn_classifier_without_task_attr_supports_p_label_without_y(
+    class_data,
+):
+    class _TasklessClassifier(
+        sklearn_base.ClassifierMixin, sklearn_base.BaseEstimator
+    ):
+        """Sklearn classifier exposing predict_distribution without task_."""
+
+        def fit(self, X, y):  # noqa: GS030 - sklearn API.
+            self.inner_ = standins.HistogramStandIn(
+                n_estimators=2, progress=False
+            ).fit(X, y)
+            self.classes_ = self.inner_.classes_
+            self.ordered_ = self.inner_.ordered_
+            return self
+
+        def predict_distribution(self, X):  # noqa: GS030 - lazy API.
+            return self.inner_.predict_distribution(X)
+
+    X_context, y_context, X, y = class_data
+    clf = _TasklessClassifier().fit(X_context.iloc[:30], y_context[:30])
+    assert not hasattr(clf, "task_")
+    with_y = interp.explain(
+        clf, X.iloc[:5], y[:5], metric="p:hi", method="permutation"
+    )
+    without_y = interp.explain(
+        clf, X.iloc[:5], metric="p:hi", method="permutation"
+    )
+    assert without_y.y is None
+    np.testing.assert_array_equal(without_y.values, with_y.values)
+    with pytest.raises(ValueError, match=r"'cde_loss'.*y.*'p:<label>'"):
+        interp.explain(clf, X.iloc[:5])
+
+
+@pytest.mark.parametrize(
+    ("metric", "expected"),
+    [
+        ("cde_loss", "cde_loss"),
+        ("brier", "brier"),
+        ("log_loss", "log_loss"),
+        ("rps", "rps"),
+        ("p_true", "p_true"),
+        (["p:hi", "p_true"], "p_true"),
+    ],
+)
+def test_omitting_y_raises_for_class_scores_and_p_true(
+    class_data, model, metric, expected
+):
+    X_context, y_context, X, _ = class_data
+    fitted = model.fit(X_context, y_context)
+    with pytest.raises(ValueError, match=rf"'{expected}'.*y.*'p:<label>'"):
+        interp.explain(fitted, X, metric=metric)
+    with pytest.raises(ValueError, match=rf"'{expected}'.*y.*'p:<label>'"):
+        interp.explain_context(
+            fitted,
+            X,
+            X_context=X_context,
+            y_context=y_context,
+            metric=metric,
+        )
+    with pytest.raises(ValueError, match=rf"'{expected}'.*y.*'p:<label>'"):
+        interp.buildup(
+            model,
+            X,
+            X_context=X_context,
+            y_context=y_context,
+            row=0,
+            metric=metric,
+        )

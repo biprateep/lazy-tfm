@@ -2007,39 +2007,45 @@ def _truth_in_view(
     axes: Sequence[mpl_axes.Axes],
     x: npt.NDArray[np.float64],
     densities: npt.NDArray[np.float64],
-    truth: float,
+    truth: float | None,
     *kept: float,
     zorder: float = 2.0,
 ) -> None:
     """Draws the true target as a dashed line, and trims the x axis.
 
-    The x axis keeps where any density exceeds ``_TRIM`` of their
-    peak, the true target and ``kept``, with a margin of 3% of the span;
-    with no density above zero, it is left as matplotlib scales it.
+    The x axis keeps where any density exceeds ``_TRIM`` of their peak,
+    ``truth`` when not ``None``, and ``kept``, with a margin of 3% of the
+    span; with no density above zero, it is left as matplotlib scales it.
 
     Args:
         axes: The axes to draw the line into, which share their x axis.
         x: The grid's centres, shape (n_bins,).
         densities: The densities on them, shape (n_bins,) or
             (n_densities, n_bins).
-        truth: The true target.
+        truth: The true target, or ``None`` to omit the line.
         *kept: Other targets to keep in view.
         zorder: The line's z-order.
     """
-    for ax in axes:
-        ax.axvline(
-            truth,
-            color=_interp_style.INK,
-            ls="--",
-            lw=0.8,
-            zorder=zorder,
-            gid="truth",
-        )
+    if truth is not None:
+        for ax in axes:
+            ax.axvline(
+                truth,
+                color=_interp_style.INK,
+                ls="--",
+                lw=0.8,
+                zorder=zorder,
+                gid="truth",
+            )
     peak = float(densities.max()) or 1.0
     shown = np.flatnonzero(np.atleast_2d(densities).max(axis=0) > _TRIM * peak)
     if not shown.size:
         return
-    ends = [truth, *kept, x[shown[0]], x[shown[-1]]]
+    ends = [
+        *([] if truth is None else [truth]),
+        *kept,
+        x[shown[0]],
+        x[shown[-1]],
+    ]
     low, high = min(ends), max(ends)
     pad = 0.03 * (high - low or 1.0)
     axes[0].set_xlim(low - pad, high + pad)
@@ -2146,7 +2152,7 @@ def _buildup_caption(buildup: interp.Buildup, log: bool) -> str:
         f" adding the features at {stage}{level} in order,"
         " from none at the top (the model's estimate of the target's"
         " marginal distribution) to all at the bottom.",
-        "Dashed line: the true value.",
+        *([] if buildup.y is None else ["Dashed line: the true value."]),
         "Bars: each step's change in the score, the feature's marginal"
         " contribution given the features above it in this order, not its"
         " attribution.",
