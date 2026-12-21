@@ -203,11 +203,172 @@ def test_detached_encoder_raises_barrier_error_in_chunked_context_gradients(
         )
 
 
+def test_first_order_only_encoder_raises_barrier_error_in_context_gradients(
+    monkeypatch,
+):
+    torch = pytest.importorskip("torch")
+    from torch.autograd import function as autograd_function  # noqa: PLC0415
+    from torch.nn import functional as nn_functional  # noqa: PLC0415
+
+    class _OnceIdentity(torch.autograd.Function):
+        @staticmethod  # noqa: GS011 - torch's autograd API.
+        def forward(ctx, x):
+            return x.clone()
+
+        @staticmethod  # noqa: GS011 - torch's autograd API.
+        @autograd_function.once_differentiable
+        def backward(ctx, grad_output):
+            return grad_output.clone()
+
+    class _NumpyIdentity(torch.autograd.Function):
+        @staticmethod  # noqa: GS011 - torch's autograd API.
+        def forward(ctx, x):
+            return x.clone()
+
+        @staticmethod  # noqa: GS011 - torch's autograd API.
+        def backward(ctx, grad_output):
+            arr = grad_output.detach().cpu().numpy().copy()
+            return torch.from_numpy(arr).to(
+                grad_output.device, grad_output.dtype
+            )
+
+    class _OncePixels(lazy.image.Pixels):
+        def forward(self, items):
+            return _OnceIdentity.apply(super().forward(items))
+
+    class _NumpyPixels(lazy.image.Pixels):
+        def forward(self, items):
+            return _NumpyIdentity.apply(super().forward(items))
+
+    ctc_calls = 0
+
+    class _CtcPixels(lazy.image.Pixels):
+        def forward(self, items):
+            nonlocal ctc_calls
+            ctc_calls += 1
+            out = super().forward(items)
+            n_rows = len(out)
+            log_probs = nn_functional.log_softmax(
+                out.reshape(n_rows, 4, 3), dim=2
+            ).transpose(0, 1)
+            loss = nn_functional.ctc_loss(
+                log_probs,
+                torch.ones(n_rows, dtype=torch.long),
+                torch.full((n_rows,), 4, dtype=torch.long),
+                torch.ones(n_rows, dtype=torch.long),
+            )
+            return out + 0.01 * loss
+
+    boom_calls = 0
+
+    class _BoomPixels(lazy.image.Pixels):
+        def forward(self, items):
+            nonlocal boom_calls
+            if torch.is_grad_enabled():
+                boom_calls += 1
+                raise RuntimeError("boom")
+            return super().forward(items)
+
+    rng = np.random.default_rng(7419)
+    n_ctx, n_q = 24, 4
+    n = n_ctx + n_q
+    imgs = [rng.uniform(0.0, 1.0, size=(8, 8, 3)) for _ in range(n)]
+    num = rng.normal(size=n)
+    y = np.array([im.mean() + 0.2 * x for im, x in zip(imgs, num, strict=True)])
+    frame = pd.DataFrame({"img": imgs, "num": num})
+    x_ctx, y_ctx, x_q, y_q = frame[:n_ctx], y[:n_ctx], frame[n_ctx:], y[n_ctx:]
+
+    def _fit(encoder, *, statistics: bool = False):
+        return lazy.make_pipeline(
+            lazy.Tabularizer(
+                {"img": encoder}, n_columns=None, statistics=statistics
+            ),
+            _make_fake_tabpfn(monkeypatch),
+        ).fit(x_ctx, y_ctx)
+
+    for statistics in (False, True):
+        model = _fit(_OncePixels(size=2, batch_size=4), statistics=statistics)
+        with (
+            warnings.catch_warnings(),
+            pytest.raises(
+                _steps.BarrierError,
+                match=r"_OncePixels.*twice differentiable",
+            ),
+        ):
+            warnings.simplefilter("ignore", lazy.LazyWarning)
+            interp.explain_context(
+                model,
+                x_q,
+                y_q,
+                x_ctx,
+                y_ctx,
+                method="gradient",
+                through_encoders=True,
+            )
+
+    numpy_model = _fit(_NumpyPixels(size=2, batch_size=4))
+    with (
+        warnings.catch_warnings(),
+        pytest.raises(
+            _steps.BarrierError,
+            match=r"_NumpyPixels.*twice differentiable",
+        ),
+    ):
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        interp.explain_context(
+            numpy_model,
+            x_q,
+            y_q,
+            x_ctx,
+            y_ctx,
+            method="gradient",
+            through_encoders=True,
+        )
+
+    ctc_model = _fit(_CtcPixels(size=2, batch_size=4))
+    ctc_calls = 0
+    with (
+        warnings.catch_warnings(),
+        pytest.raises(
+            _steps.BarrierError,
+            match=r"_CtcPixels.*twice differentiable.*_ctc_loss_backward",
+        ),
+    ):
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        interp.explain_context(
+            ctc_model,
+            x_q,
+            y_q,
+            x_ctx,
+            y_ctx,
+            method="gradient",
+            through_encoders=True,
+        )
+    assert ctc_calls == 1
+
+    boom_model = _fit(_BoomPixels(size=2, batch_size=4))
+    boom_calls = 0
+    with warnings.catch_warnings(), pytest.raises(RuntimeError, match="boom"):
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        interp.explain_context(
+            boom_model,
+            x_q,
+            y_q,
+            x_ctx,
+            y_ctx,
+            method="gradient",
+            through_encoders=True,
+        )
+    assert boom_calls == 1
+
+
 def test_context_gradients_through_sparse_resize_and_sdpa_match_unchunked(
     monkeypatch, tmp_path
 ):
-    pytest.importorskip("torch")
+    torch = pytest.importorskip("torch")
     from fakes import encoders as fake_encoders  # noqa: PLC0415
+
+    from lazy import _paths  # noqa: PLC0415
 
     cls = fakes.install("tabpfn", monkeypatch)
     fake_encoders.install(monkeypatch, tmp_path)
@@ -301,6 +462,51 @@ def test_context_gradients_through_sparse_resize_and_sdpa_match_unchunked(
             chunked.values, unchunked.values, rtol=1e-4, atol=1e-5
         )
         assert np.isfinite(chunked.values).all()
+
+        # Independent oracle: direct first-order autograd.grad of metric 0,
+        # query 0 times (context - origin), without the chunked JVP path.
+        path = _paths.build(
+            model,
+            interp._table(x_q, True, None),
+            interp._table(x_ctx, True, None),
+            y_ctx,
+            label="method='gradient'",
+            items=True,
+        )
+        origins = interp._origins(path.leaves, None, context=True)
+        with torch.enable_grad():
+            ctx_tensors = [
+                _paths.tensor(leaf.context).requires_grad_()
+                for leaf in path.leaves
+            ]
+            with torch.no_grad():
+                q_table = path.table(
+                    [_paths.tensor(leaf.queries[:1]) for leaf in path.leaves]
+                )
+            density = path.density(q_table, path.table(ctx_tensors))
+            val = interp._distribution_metrics(
+                density, y_q[:1], grid, interp._check_metric("cde_loss")
+            )[0][0]
+            grads = torch.autograd.grad(val, ctx_tensors, allow_unused=True)
+            direct = np.zeros(n_ctx)
+            for leaf, origin, grad in zip(
+                path.leaves, origins, grads, strict=True
+            ):
+                if grad is None:
+                    continue
+                offset = torch.from_numpy(
+                    np.nan_to_num(leaf.context - origin)
+                ).to(grad.dtype)
+                direct += (
+                    (grad.detach() * offset)
+                    .reshape(n_ctx, -1)
+                    .sum(dim=1)
+                    .cpu()
+                    .numpy()
+                )
+        np.testing.assert_allclose(
+            chunked.values[0, 0], direct, rtol=1e-4, atol=1e-5
+        )
 
 
 def test_item_sub_batch_respects_encoder_batch_size_and_item_byte_footprint(

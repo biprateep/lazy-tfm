@@ -5440,11 +5440,119 @@ def _detach_tables(tables: Any) -> Any:
     return tables.detach()
 
 
+_SDPA_BACKWARD_OPS: tuple[str, ...] = (
+    "_scaled_dot_product_flash_attention_backward",
+    "_scaled_dot_product_flash_attention_for_cpu_backward",
+    "_scaled_dot_product_efficient_attention_backward",
+    "_scaled_dot_product_cudnn_attention_backward",
+    "_scaled_dot_product_fused_attention_overrideable_backward",
+)
+
+
+def _missing_derivative_op(exc: RuntimeError) -> str | None:
+    """Returns the op name from a missing-derivative error, or ``None``."""
+    msg = str(exc)
+    prefix = "derivative for "
+    suffix = " is not implemented"
+    start = msg.find(prefix)
+    if start == -1:
+        return None
+    end = msg.find(suffix, start + len(prefix))
+    if end == -1:
+        return None
+    return msg[start + len(prefix) : end].strip() or None
+
+
+def _is_sdpa_double_backward_op(op_name: str) -> bool:
+    """Whether ``op_name`` is a fused SDPA backward op."""
+    bare = op_name.removeprefix("aten::").split(".", 1)[0]
+    return bare in _SDPA_BACKWARD_OPS
+
+
+def _has_autograd_error(grad_fn: Any) -> bool:
+    """Whether an autograd graph contains a non-differentiable Error node."""
+    if grad_fn is None:
+        return False
+    seen: set[Any] = set()
+    stack = [grad_fn]
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if node.name() == "torch::autograd::Error":
+            return True
+        for nxt, _ in node.next_functions:
+            if nxt is not None:
+                stack.append(nxt)
+    return False
+
+
+def _step_label(
+    leaf: _steps.Leaf | None,
+    leaves: Sequence[_steps.Leaf],
+    model: Any,
+) -> str:
+    """Names the encoder or preprocessing step for a leaf or path."""
+    if leaf is not None:
+        source = leaf.source
+        if isinstance(source, tuple) and source and isinstance(source[0], type):
+            return source[0].__name__
+    names: list[str] = []
+    for item in leaves:
+        source = item.source
+        if isinstance(source, tuple) and source and isinstance(source[0], type):
+            name = source[0].__name__
+            if name not in names:
+                names.append(name)
+    for enc in _iter_item_encoders(model):
+        name = type(enc).__name__
+        if name not in names:
+            names.append(name)
+    if not names and model is not None:
+        members = (
+            getattr(model, "estimators_", ())
+            if isinstance(model, ensemble.LazyEnsembleModel)
+            else (model,)
+        )
+        for member in members:
+            pipe = _paths.pipeline_of(member)
+            if pipe is not None:
+                for _, step in _paths._flattened(pipe)[0]:  # noqa: SLF001 - shared step reader.
+                    name = type(step).__name__
+                    if name not in names:
+                        names.append(name)
+    if names:
+        return ", ".join(names)
+    if leaf is not None and leaf.names:
+        return ", ".join(leaf.names)
+    return "context encoder"
+
+
+def _twice_differentiable_error(
+    step_name: str, op_name: str | None = None
+) -> _steps.BarrierError:
+    """Builds a BarrierError when a step lacks a second derivative."""
+    detail = (
+        f" (derivative for {op_name} is not implemented)"
+        if op_name is not None
+        else ""
+    )
+    return _steps.BarrierError(
+        f"{step_name} backward must be twice differentiable for"
+        f" method='gradient' context attributions{detail}"
+    )
+
+
 def _chunk_jvp_tangents(
     flat_out: Sequence[Any],
     c_sub: Sequence[Any],
     o_sub: Sequence[Any],
     m_sub: Sequence[Any],
+    leaves: Sequence[_steps.Leaf],
+    model: Any,
+    *,
+    allow_sdpa_retry: bool = False,
 ) -> list[Any]:
     """Computes ``J @ offset`` tangents for one chunk via double backward."""
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
@@ -5457,28 +5565,68 @@ def _chunk_jvp_tangents(
         return t_flat
     active_outs = [flat_out[i] for i in active_idx]
     cotangents = [torch.zeros_like(t, requires_grad=True) for t in active_outs]
-    vjps = torch.autograd.grad(
-        active_outs,
-        c_sub,
-        grad_outputs=cotangents,
-        create_graph=True,
-        allow_unused=True,
-    )
-    vjp_pairs = [
-        (grad.masked_fill(gone, 0.0), off.to(grad.dtype))
-        for grad, off, gone in zip(vjps, o_sub, m_sub, strict=True)
-        if grad is not None and grad.requires_grad
+    try:
+        vjps = torch.autograd.grad(
+            active_outs,
+            c_sub,
+            grad_outputs=cotangents,
+            create_graph=True,
+            allow_unused=True,
+        )
+    except RuntimeError as exc:
+        op_name = _missing_derivative_op(exc)
+        if op_name is not None and not (
+            allow_sdpa_retry and _is_sdpa_double_backward_op(op_name)
+        ):
+            raise _twice_differentiable_error(
+                _step_label(None, leaves, model), op_name
+            ) from exc
+        raise
+
+    used = [
+        (leaf, grad, off, gone)
+        for leaf, grad, off, gone in zip(
+            leaves, vjps, o_sub, m_sub, strict=True
+        )
+        if grad is not None
     ]
-    if not vjp_pairs:
-        return t_flat
-    tans = torch.autograd.grad(
-        [pair[0] for pair in vjp_pairs],
-        cotangents,
-        grad_outputs=[pair[1] for pair in vjp_pairs],
-        allow_unused=True,
-    )
-    for i, tan in zip(active_idx, tans, strict=True):
-        t_flat[i] = None if tan is None else tan.detach()
+    if not used:
+        raise _twice_differentiable_error(_step_label(None, leaves, model))
+
+    for pos, (leaf, grad, off, gone) in enumerate(used):
+        if not grad.requires_grad:
+            raise _twice_differentiable_error(_step_label(leaf, leaves, model))
+        try:
+            leaf_tans = torch.autograd.grad(
+                [grad.masked_fill(gone, 0.0)],
+                cotangents,
+                grad_outputs=[off.to(grad.dtype)],
+                retain_graph=pos < len(used) - 1,
+                allow_unused=True,
+            )
+        except RuntimeError as exc:
+            op_name = _missing_derivative_op(exc)
+            if op_name is not None and not (
+                allow_sdpa_retry and _is_sdpa_double_backward_op(op_name)
+            ):
+                raise _twice_differentiable_error(
+                    _step_label(leaf, leaves, model), op_name
+                ) from exc
+            raise
+        if all(tan is None for tan in leaf_tans) or _has_autograd_error(
+            grad.grad_fn
+        ):
+            raise _twice_differentiable_error(_step_label(leaf, leaves, model))
+        for i, tan in zip(active_idx, leaf_tans, strict=True):
+            if tan is not None:
+                detached = tan.detach()
+                t_flat[i] = (
+                    detached if t_flat[i] is None else t_flat[i] + detached
+                )
+
+    for i in active_idx:
+        if t_flat[i] is None:
+            raise _twice_differentiable_error(_step_label(None, leaves, model))
     return t_flat
 
 
@@ -5487,14 +5635,18 @@ def _encode_context_with_tangents(
     leaves: Sequence[Any],
     origins: Sequence[Any],
     step: int,
+    *,
+    model: Any = None,
 ) -> tuple[Any, list[Any]]:
     """Encodes context primals and JVP tangents once per context micro-batch.
 
     Uses double backward under ``torch.enable_grad()`` so detached encoders
     still raise :class:`~lazy._steps.BarrierError` and sparse or flash-attention
     encoders avoid per-value re-encoding. Retries tangents under math SDPA
-    when a CPU flash-attention backward lacks a second derivative, while
-    keeping exact default-SDPA primals for context parity checks.
+    only when a fused SDPA backward op lacks a second derivative, keeping
+    exact default-SDPA primals for context parity checks. Any other step
+    whose backward is not twice differentiable raises
+    :class:`~lazy._steps.BarrierError`.
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
     from torch.nn import attention  # noqa: PLC0415
@@ -5526,10 +5678,19 @@ def _encode_context_with_tangents(
                 primal_part = _detach_tables(out)
                 try:
                     t_flat = _chunk_jvp_tangents(
-                        _flatten_tables(out), c_sub, o_sub, m_sub
+                        _flatten_tables(out),
+                        c_sub,
+                        o_sub,
+                        m_sub,
+                        leaves,
+                        model,
+                        allow_sdpa_retry=True,
                     )
                 except RuntimeError as exc:
-                    if "not implemented" not in str(exc).lower():
+                    op_name = _missing_derivative_op(exc)
+                    if op_name is None or not _is_sdpa_double_backward_op(
+                        op_name
+                    ):
                         raise
                     use_math_sdpa = True
                     del out
@@ -5543,6 +5704,9 @@ def _encode_context_with_tangents(
                             c_sub,
                             o_sub,
                             m_sub,
+                            leaves,
+                            model,
+                            allow_sdpa_retry=False,
                         )
             else:
                 with torch.no_grad():
@@ -5555,6 +5719,9 @@ def _encode_context_with_tangents(
                         c_sub,
                         o_sub,
                         m_sub,
+                        leaves,
+                        model,
+                        allow_sdpa_retry=False,
                     )
             primal_parts.append(primal_part)
             tangent_parts.append(t_flat)
@@ -6144,7 +6311,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     step = max(1, n_context) if sub_batch is None else sub_batch
     origins = _origins(path.leaves, baseline, context=True)
     context_init, context_tangents = _encode_context_with_tangents(
-        path, path.leaves, origins, step
+        path, path.leaves, origins, step, model=model
     )
     with torch.no_grad():
         ranked = path.ranked(context_init)
