@@ -81,9 +81,8 @@ import hashlib
 import io
 import itertools
 import logging
-import os
+import os  # noqa: F401 - patched via datasets.os in test_datasets.py.
 import pathlib
-import time
 import types
 import typing
 from typing import Any, Literal, TypeAlias
@@ -95,6 +94,7 @@ import numpy.typing as npt
 import pandas as pd
 from sklearn import datasets as sklearn_datasets
 
+from lazy import _checksum
 from lazy import _ctr23
 from lazy import _home
 from lazy import _inputs
@@ -772,12 +772,12 @@ def _checked_file(
     return path
 
 
-_CHECKED: set[tuple[int, ...]] = set()
+_CHECKED: set[tuple[int, ...]] = _checksum.CHECKED
 """The files whose checksum this process has confirmed, by device, inode, size,
 and modification and change times.
 """
 
-_SETTLED_NS = 2_000_000_000
+_SETTLED_NS = _checksum.SETTLED_NS
 """How long ago, in nanoseconds, a file must have last changed for its
 confirmed checksum to be remembered. A file system stamps times from a clock
 that ticks every few milliseconds, or every 2 s on FAT, so a rewrite within
@@ -789,13 +789,6 @@ unchanged for longer than one tick gets a later change time.
 def _check_checksum(stream: io.BufferedReader, filename: str) -> None:
     """Raises unless the open file holds the published bytes of ``filename``.
 
-    Hashing reads the whole file, so each process hashes a file once, and
-    again whenever it is replaced or rewritten: a rename gives it a new
-    inode, and a write changes its change time, which no user can set. A
-    file that changed less than :data:`_SETTLED_NS` ago is not remembered,
-    since a rewrite within the same tick of the file system's clock would
-    keep its times; it is hashed again at its next check.
-
     Args:
         stream: The file, open for reading in binary mode.
         filename: Its published name, a key of the checksum table.
@@ -803,38 +796,12 @@ def _check_checksum(stream: io.BufferedReader, filename: str) -> None:
     Raises:
         OSError: If the file's SHA-256 is not the published one.
     """
-    key = _identity(os.fstat(stream.fileno()))
-    if key in _CHECKED:
-        return
-    digest = hashlib.file_digest(stream, "sha256")
-    if digest.hexdigest() != _SHA256[filename]:
-        raise OSError(
-            f"{stream.name} is not the published {filename}: its checksum "
-            "differs. Delete it, and load it again to download it."
-        )
-    # A file written while it was hashed has new times: what was hashed
-    # may not be what the key names.
-    after = os.fstat(stream.fileno())
-    settled = time.time_ns() - after.st_ctime_ns >= _SETTLED_NS
-    if settled and _identity(after) == key:
-        _CHECKED.add(key)
-
-
-def _identity(stat: os.stat_result) -> tuple[int, ...]:
-    """A file's device, inode, size, and modification and change times.
-
-    Args:
-        stat: The file's status, from ``os.fstat``.
-
-    Returns:
-        The five numbers; the times in nanoseconds.
-    """
-    return (
-        stat.st_dev,
-        stat.st_ino,
-        stat.st_size,
-        stat.st_mtime_ns,
-        stat.st_ctime_ns,
+    _checksum.verify_stream(
+        stream,
+        _SHA256[filename],
+        filename,
+        checked=_CHECKED,
+        settled_ns=_SETTLED_NS,
     )
 
 

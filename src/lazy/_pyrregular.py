@@ -12,15 +12,13 @@ honored) and reads them with :mod:`h5py`, adding no dependencies.
 from __future__ import annotations
 
 import dataclasses
-import hashlib
-import os
 import pathlib
-import time
 from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
 
+from lazy import _checksum
 from lazy import _typing
 
 REPO_ID = "splandi/pyrregular"
@@ -42,8 +40,6 @@ CITATION = (
 """Citation for the PYRREGULAR benchmark."""
 
 _REQUIRED_DIMS: frozenset[str] = frozenset({"ts_id", "signal_id", "time_id"})
-_SETTLED_NS = 2_000_000_000
-_CHECKED: set[tuple[int, ...]] = set()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -489,34 +485,9 @@ def _fetch(table: Table, folder: pathlib.Path) -> pathlib.Path:
     )
 
 
-def _identity(stat: os.stat_result) -> tuple[int, ...]:
-    """A file's device, inode, size, and modification and change times."""
-    return (
-        stat.st_dev,
-        stat.st_ino,
-        stat.st_size,
-        stat.st_mtime_ns,
-        stat.st_ctime_ns,
-    )
-
-
 def _verify_sha256(path: pathlib.Path, table: Table) -> None:
     """Verifies that ``path`` matches ``table.sha256``, caching settled hits."""
-    with path.open("rb") as handle:
-        key = _identity(os.fstat(handle.fileno()))
-        if key in _CHECKED:
-            return
-        actual = hashlib.file_digest(handle, "sha256").hexdigest()
-        if actual != table.sha256:
-            raise OSError(
-                f"{path} is not the published {table.filename}: expected"
-                f" SHA-256 {table.sha256}, got {actual}. Delete {path} and"
-                " load it again to re-download it."
-            )
-        after = os.fstat(handle.fileno())
-        settled = time.time_ns() - after.st_ctime_ns >= _SETTLED_NS
-        if settled and _identity(after) == key:
-            _CHECKED.add(key)
+    _checksum.verify_path(path, table.sha256, table.filename)
 
 
 def _decode_attr(value: Any) -> str:

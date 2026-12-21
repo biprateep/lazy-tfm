@@ -20,6 +20,7 @@ import pandas as pd
 import pytest
 
 import lazy
+from lazy import _checksum
 from lazy import _inputs
 from lazy import _pyrregular
 from lazy import datasets
@@ -366,8 +367,8 @@ def test_second_load_reads_cache_without_downloading(monkeypatch, tmp_path):
         split_vals=np.array(["train", "test"]),
     )
     calls = _install_fake_hub(monkeypatch, tmp_path, payload, table)
-    monkeypatch.setattr(_pyrregular, "_CHECKED", set())
-    monkeypatch.setattr(_pyrregular, "_SETTLED_NS", 0)
+    monkeypatch.setattr(_checksum, "CHECKED", set())
+    monkeypatch.setattr(_checksum, "SETTLED_NS", 0)
     digest_calls = 0
     real_digest = hashlib.file_digest
 
