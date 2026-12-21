@@ -1043,12 +1043,18 @@ def test_a_refused_context_suggests_float32_for_a_mixed_precision_model(
     "options",
     [{"method": "gradient"}, {"method": "integrated_gradients", "n_steps": 2}],
 )
-def test_a_refused_context_suggests_cpu_when_cuda_requires_mixed_precision(
+def test_a_refused_context_suggests_cpu_when_device_refuses_float32(
     differentiable, monkeypatch, options
 ):
     model, X_context, y_context, X, y = differentiable
-    model.mixed_precision_ = True
-    monkeypatch.setattr(type(model), "cuda_requires_mixed_precision", True)
+    monkeypatch.setattr(model, "mixed_precision_", True)
+    monkeypatch.setattr(
+        type(model),
+        "_device_problem",
+        lambda self, device: (
+            "float32 unsupported" if not self.mixed_precision else None
+        ),
+    )
     with pytest.raises(ValueError) as exc:
         interp.explain(model, X, y, X_context, y_context + 1.0, **options)
     assert "fit it with device='cpu'" in str(exc.value)

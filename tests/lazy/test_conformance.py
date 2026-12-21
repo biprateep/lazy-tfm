@@ -1439,14 +1439,6 @@ def test_registered_backends_take_the_uniform_parameters(cls):
 
 
 @pytest.mark.parametrize("cls", REGISTERED, ids=lambda c: c.__name__)
-def test_cuda_requires_mixed_precision_matches_device_problem(cls):
-    with_mixed = cls(mixed_precision=True)._device_problem("cuda")
-    without_mixed = cls(mixed_precision=False)._device_problem("cuda")
-    refuses_float32 = with_mixed is None and without_mixed is not None
-    assert cls.cuda_requires_mixed_precision is refuses_float32
-
-
-@pytest.mark.parametrize("cls", REGISTERED, ids=lambda c: c.__name__)
 @pytest.mark.parametrize(
     ("params", "match"),
     [

@@ -245,7 +245,6 @@ class CausiloQuantile(
     cpu_friendly_versions = ("v1.0",)
     ranking_versions = ("v1.5",)
     differentiable_missing = True
-    cuda_requires_mixed_precision = True
     recipes = _RECIPES
     # Beyond 10 classes, Causilo's classifier runs error-correcting codes.
     max_classes = dict.fromkeys(_RECIPES, 10)

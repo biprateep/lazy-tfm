@@ -205,11 +205,7 @@ specific to its own cache (LimiX-2 pairs it with
 
 A backend that computes in bfloat16 under `mixed_precision` sets
 `mixed_precision_dtype = "bfloat16"`, as TabFM does; the default is
-`"float16"`. A backend that cannot disable `mixed_precision` on CUDA sets
-`cuda_requires_mixed_precision = True` alongside its `_device_problem` check,
-as Causilo does, so `lazy.interp`'s context error suggests `device='cpu'`
-instead of `mixed_precision=False`. Under `mixed_precision`, a forward pass
-and `predict` round
+`"float16"`. Under `mixed_precision`, a forward pass and `predict` round
 along different paths, and `_context_rounding` allows the context check of
 `lazy.interp` 8 unit roundoffs of that type (2^-8 of the targets' scale for
 float16, 2^-5 for bfloat16) in place of 1e-3.
