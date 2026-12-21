@@ -81,7 +81,6 @@ import hashlib
 import io
 import itertools
 import logging
-import os  # noqa: F401 - patched via datasets.os in test_datasets.py.
 import pathlib
 import types
 import typing
@@ -772,20 +771,6 @@ def _checked_file(
     return path
 
 
-_CHECKED: set[tuple[int, ...]] = _checksum.CHECKED
-"""The files whose checksum this process has confirmed, by device, inode, size,
-and modification and change times.
-"""
-
-_SETTLED_NS = _checksum.SETTLED_NS
-"""How long ago, in nanoseconds, a file must have last changed for its
-confirmed checksum to be remembered. A file system stamps times from a clock
-that ticks every few milliseconds, or every 2 s on FAT, so a rewrite within
-one tick of the last change keeps every time. A rewrite after a file has been
-unchanged for longer than one tick gets a later change time.
-"""
-
-
 def _check_checksum(stream: io.BufferedReader, filename: str) -> None:
     """Raises unless the open file holds the published bytes of ``filename``.
 
@@ -796,13 +781,7 @@ def _check_checksum(stream: io.BufferedReader, filename: str) -> None:
     Raises:
         OSError: If the file's SHA-256 is not the published one.
     """
-    _checksum.verify_stream(
-        stream,
-        _SHA256[filename],
-        filename,
-        checked=_CHECKED,
-        settled_ns=_SETTLED_NS,
-    )
+    _checksum.verify_stream(stream, _SHA256[filename], filename)
 
 
 def _is_complete(path: pathlib.Path, size: int) -> bool:

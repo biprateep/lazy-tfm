@@ -43,12 +43,7 @@ def identity(stat: os.stat_result) -> tuple[int, ...]:
 
 
 def verify_stream(
-    stream: io.BufferedReader,
-    expected: str,
-    filename: str,
-    *,
-    checked: set[tuple[int, ...]] | None = None,
-    settled_ns: int | None = None,
+    stream: io.BufferedReader, expected: str, filename: str
 ) -> None:
     """Raises unless the open file holds the expected SHA-256 bytes.
 
@@ -63,18 +58,12 @@ def verify_stream(
         stream: The file, open for reading in binary mode.
         expected: Expected lowercase hex SHA-256 digest.
         filename: Published name of the file, used in error messages.
-        checked: Optional cache set to consult and update instead of
-            :data:`CHECKED`.
-        settled_ns: Optional settlement window in nanoseconds instead of
-            :data:`SETTLED_NS`.
 
     Raises:
         OSError: If the file's SHA-256 does not match ``expected``.
     """
-    cache = CHECKED if checked is None else checked
-    window = SETTLED_NS if settled_ns is None else settled_ns
     key = identity(os.fstat(stream.fileno()))
-    if key in cache:
+    if key in CHECKED:
         return
     actual = hashlib.file_digest(stream, "sha256").hexdigest()
     if actual != expected:
@@ -86,38 +75,21 @@ def verify_stream(
     # A file written while it was hashed has new times: what was hashed
     # may not be what the key names.
     after = os.fstat(stream.fileno())
-    settled = time.time_ns() - after.st_ctime_ns >= window
+    settled = time.time_ns() - after.st_ctime_ns >= SETTLED_NS
     if settled and identity(after) == key:
-        cache.add(key)
+        CHECKED.add(key)
 
 
-def verify_path(
-    path: pathlib.Path,
-    expected: str,
-    filename: str,
-    *,
-    checked: set[tuple[int, ...]] | None = None,
-    settled_ns: int | None = None,
-) -> None:
+def verify_path(path: pathlib.Path, expected: str, filename: str) -> None:
     """Verifies that ``path`` matches ``expected`` SHA-256, caching hits.
 
     Args:
         path: Path to the local file to verify.
         expected: Expected lowercase hex SHA-256 digest.
         filename: Published name of the file, used in error messages.
-        checked: Optional cache set to consult and update instead of
-            :data:`CHECKED`.
-        settled_ns: Optional settlement window in nanoseconds instead of
-            :data:`SETTLED_NS`.
 
     Raises:
         OSError: If the file's SHA-256 does not match ``expected``.
     """
     with path.open("rb") as stream:
-        verify_stream(
-            stream,
-            expected,
-            filename,
-            checked=checked,
-            settled_ns=settled_ns,
-        )
+        verify_stream(stream, expected, filename)

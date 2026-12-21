@@ -27,6 +27,7 @@ from sklearn import utils as sklearn_utils
 from sklearn.datasets import _openml as sklearn_openml
 
 import lazy
+from lazy import _checksum
 from lazy import _inputs as lazy_inputs
 from lazy import datasets
 
@@ -745,7 +746,7 @@ def test_a_copy_another_process_holds_open_is_kept(isolated_home, monkeypatch):
         pathlib.Path(dst).write_bytes(payload)  # The other process's copy.
         raise PermissionError(13, "Access is denied", str(dst))
 
-    monkeypatch.setattr(datasets.os, "replace", replace)
+    monkeypatch.setattr(os, "replace", replace)
     assert _fetch_fake(root).read_bytes() == payload
     assert sorted(p.name for p in root.iterdir()) == ["fake.bin"]
 
@@ -759,7 +760,7 @@ def test_a_refused_move_with_no_finished_copy_raises(
     def replace(src, dst):
         raise PermissionError(13, "Access is denied", str(dst))
 
-    monkeypatch.setattr(datasets.os, "replace", replace)
+    monkeypatch.setattr(os, "replace", replace)
     with pytest.raises(PermissionError):
         _fetch_fake(root)
     assert not list(root.iterdir())
@@ -1252,7 +1253,7 @@ def catalog_file(tmp_path, monkeypatch):
     path = tmp_path / "trainz_test.npz"
     digest = _write_catalog(path)
     monkeypatch.setattr(datasets, "_cached_path", lambda name, **kw: path)
-    monkeypatch.setattr(datasets, "_CHECKED", set())
+    monkeypatch.setattr(_checksum, "CHECKED", set())
     _UNPICKLED.clear()
     return path, digest
 
@@ -1281,7 +1282,7 @@ def test_a_file_is_remembered_only_once_it_has_settled(
 ):
     path, digest = catalog_file
     monkeypatch.setitem(datasets._SHA256, "trainz_test.npz", digest)
-    monkeypatch.setattr(datasets, "_SETTLED_NS", settled_ns)
+    monkeypatch.setattr(_checksum, "SETTLED_NS", settled_ns)
     hashed = []
     real = hashlib.file_digest
 
