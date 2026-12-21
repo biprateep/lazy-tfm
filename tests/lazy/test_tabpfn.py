@@ -272,7 +272,11 @@ def test_the_oldest_recipes_are_what_upstream_ships_for_them(version):
         )
     )
     recipe = tabpfn._RECIPES[version]
-    assert {k: shipped[k] for k in recipe} == recipe
+    # lazy intentionally disables FINGERPRINT_FEATURE in its pinned recipes.
+    assert recipe["FINGERPRINT_FEATURE"] is False
+    assert {k: shipped[k] for k in recipe if k != "FINGERPRINT_FEATURE"} == {
+        k: v for k, v in recipe.items() if k != "FINGERPRINT_FEATURE"
+    }
 
 
 _NOT_PINNED = {
@@ -1479,3 +1483,71 @@ def test_tabpfn_with_a_constant_context_gives_the_densities_of_a_whole_pass(
     # Float32 attention in another order: about 1e-5 apart.
     torch.testing.assert_close(*(r[0] for r in results), rtol=0, atol=1e-4)
     torch.testing.assert_close(*(r[1] for r in results), rtol=1e-3, atol=1e-4)
+
+
+def test_default_recipes_disable_fingerprint_and_stay_smooth_under_one_ulp(
+    monkeypatch,
+):
+    for version in VERSIONS:
+        for class_shuffle in (None, True):
+            settings = tabpfn._upstream_settings(
+                version, _group("auto"), None, 1, class_shuffle
+            )
+            assert settings["FINGERPRINT_FEATURE"] is False
+
+    cls = fakes.install("tabpfn", monkeypatch)
+    rng = np.random.default_rng(834)
+    X = rng.normal(size=(25, 4))
+    y = X[:, 0] - 0.5 * X[:, 1]
+    model = cls(
+        version="v3.5-fast", n_estimators=1, device="cpu", progress=False
+    ).fit(X[:24], y[:24])
+    q0 = X[24:25].copy()
+    q1 = q0.copy()
+    q1[0, 0] += 1e-7
+    m0 = float(model.predict_distribution(q0).mean()[0])
+    m1 = float(model.predict_distribution(q1).mean()[0])
+    assert abs(m1 - m0) < 1e-4
+
+
+@pytest.mark.checkpoint
+def test_default_tabpfn_with_pretrained_encoder_is_independent_of_query_batch(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("torch")
+    from lazy import interp  # noqa: PLC0415 - optional checkpoint test.
+
+    monkeypatch.setenv("LAZY_DATA_HOME", str(tmp_path / "lazy_home"))
+    rng = np.random.default_rng(7415)
+    seqs = [rng.normal(size=48).astype(np.float64) for _ in range(26)]
+    y = np.array([s.mean() for s in seqs], dtype=np.float64)
+    df = pd.DataFrame({"seq": seqs})
+    x_ctx, y_ctx, x_q, y_q = df[:24], y[:24], df[24:], y[24:]
+    model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {
+                "seq": lazy.time.Pretrained(
+                    model="chronos-bolt-small",
+                    device="auto",
+                    batch_size=4,
+                    cache=False,
+                )
+            },
+            n_columns=4,
+            statistics=False,
+        ),
+        tabpfn.TabPFNBarDistribution(
+            version="v3.5-fast",
+            mixed_precision=False,
+            n_estimators=1,
+            device="auto",
+            progress=False,
+        ),
+    ).fit(x_ctx, y_ctx)
+    m_single = float(model.predict_distribution(x_q[:1]).mean()[0])
+    m_pair = float(model.predict_distribution(x_q[:2]).mean()[0])
+    np.testing.assert_allclose(m_single, m_pair, rtol=1e-4, atol=1e-5)
+    explanation = interp.explain(
+        model, x_q[:1], y_q[:1], x_ctx, y_ctx, method="gradient", metric="mean"
+    )
+    assert np.isfinite(explanation.values).all()

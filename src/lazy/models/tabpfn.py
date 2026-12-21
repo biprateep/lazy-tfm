@@ -130,7 +130,7 @@ def _preprocessor(
 
 _SHARED_RECIPE: dict[str, Any] = {
     "FEATURE_SHIFT_METHOD": "shuffle",
-    "FINGERPRINT_FEATURE": True,
+    "FINGERPRINT_FEATURE": False,
     "FEATURE_SUBSAMPLING_CONSTANT_FEATURE_COUNT": 50,
     "SAMPLE_SUBSAMPLING_METHOD": "auto",
     "FIX_NAN_BORDERS_AFTER_TARGET_TRANSFORM": True,
@@ -1312,7 +1312,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         shared = regressor.znorm_space_bardist_.borders
         log_masses = _differentiable.mean_of_softmaxes(
             [
-                _shared_log_masses(tabpfn, output, border, shared)
+                _shared_log_masses(tabpfn, output, border, shared).double()
                 for output, border in zip(outputs, borders, strict=True)
             ]
         )
