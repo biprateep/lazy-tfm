@@ -1348,12 +1348,16 @@ def test_micro_batched_encoder_vjp_matches_single_pass_reference(
     for index, model in enumerate((pipe, ens)):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", lazy.LazyWarning)
-            monkeypatch.setattr(interp, "_item_sub_batch", lambda _: None)
+            monkeypatch.setattr(
+                interp, "_item_sub_batch", lambda _leaves, **_kw: None
+            )
             ref = _explain(model, data_sub, **options)
             call_sizes.clear()
             if index == 0:
                 monkeypatch.setattr(encoder, "forward", spy_forward)
-            monkeypatch.setattr(interp, "_item_sub_batch", lambda _: 2)
+            monkeypatch.setattr(
+                interp, "_item_sub_batch", lambda _leaves, **_kw: 2
+            )
             batched = _explain(model, data_sub, **options)
             if index == 0:
                 monkeypatch.setattr(encoder, "forward", orig_forward)
