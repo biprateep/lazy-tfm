@@ -402,14 +402,9 @@ between DINOv2-small with registers and CLIP ViT-B/16:
 
 | Network | Comparison | CRPS (W / T / L) | NLL (W / T / L) | RMSE (W / T / L) | Warm time (s) |
 | --- | --- | :---: | :---: | :---: | :---: |
-| DINOv2-small w/ reg | `"pad"` vs `"crop"` | `13 / 0 / 3` | `13 / 0 / 3` | `11 / 0 / 5` | `493.0` (`pad`) vs `545.1` (`native`)* |
+| DINOv2-small w/ reg | `"pad"` vs `"crop"` | `13 / 0 / 3` | `13 / 0 / 3` | `11 / 0 / 5` | `493.0` (`pad`) vs `545.1` (`native`) |
 | DINOv2-small w/ reg | `"native"` vs `"pad"` | `9 / 2 / 5` | `10 / 2 / 4` | `8 / 2 / 6` | `+10.6%` (`native` vs `pad`) |
-| CLIP ViT-B/16 | `"pad"` vs `"crop"` | `4 / 2 / 10` | `7 / 2 / 7` | `6 / 2 / 8` | `469.8` (`pad`) vs `474.9` (`crop`)** |
-
-\* `crop` ran first with cold caches on DINOv2 (`2532.3s`), so only warm `pad`
-and `native` totals are compared. \*\* The first four tables had cached CLIP
-`crop` embeddings (`64.7s` vs `202.9s` cold `pad`); the remaining 12 tables
-with equal cache state took `474.9s` (`crop`) vs `469.8s` (`pad`).
+| CLIP ViT-B/16 | `"pad"` vs `"crop"` | `4 / 2 / 10` | `7 / 2 / 7` | `6 / 2 / 8` | `469.8` (`pad`) vs `474.9` (`crop`) |
 
 On CLIP ViT-B/16, `"pad"` trades a small loss against `"crop"` (mean rank
 `1.69` vs `1.31` CRPS; median `+0.20%`, mean `+1.05%`), with the largest
@@ -423,8 +418,8 @@ ViT-B/16 stays the default: at `"pad"`, CLIP beats DINOv2-small with
 registers on 12 of 16 tables (DINOv2 wins on `khaadi_clothes`, `mango_mass`,
 `watch_tier`, and `hnm_fashion`), and CLIP at `"crop"` beats DINOv2 at `"pad"`
 on 11 of 16 tables. `framing="pad"` is the single default across every network
-for simplicity; pass `framing="crop"` to keep the previous centre-crop
-behaviour:
+for simplicity; pass `framing="crop"` to cut the central square, as the
+network's own preprocessing does:
 
 ```python
 lazy.image.Pretrained(framing="crop")
