@@ -46,6 +46,7 @@ conventions: residuals divided by ``1 + y_true``, and DC1's outlier boundary.
 from __future__ import annotations
 
 from collections.abc import Sequence
+import datetime
 from typing import Any, Literal
 
 from matplotlib import axes as mpl_axes
@@ -328,6 +329,89 @@ def plot_actual_vs_predicted(
     return ax
 
 
+def _equal_count_bin_percentiles(
+    x: npt.NDArray[np.float64],
+    y: npt.NDArray[np.float64],
+    n_bins: int,
+    quantiles: Sequence[float] = (16.0, 50.0, 84.0),
+    *,
+    x_mode: Literal["median", "midpoint"] = "median",
+    keep_empty: bool = False,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Bins ``(x, y)`` by equal-count quantiles without hiding tied values.
+
+    Every row of a tied ``x`` value stays in the same bin; a tied value that
+    fills one or more quantile bins (appearing at least twice in the quantile
+    edges) receives its own point bin, so ties can make bin counts unequal.
+
+    Args:
+        x: Finite horizontal values, shape (n_objects,).
+        y: Finite vertical values, shape (n_objects,).
+        n_bins: Target number of equal-count bins, a positive integer.
+        quantiles: Percentiles of ``y`` to compute per bin.
+        x_mode: ``"median"`` for each bin's median ``x``, or ``"midpoint"`` for
+            the bin edge midpoint (trimmed to data bounds beside a point bin).
+        keep_empty: Whether to emit ``NaN`` percentile rows for empty untied
+            intervals (matching ``plot_residuals``).
+
+    Returns:
+        Tuple ``(xs, stats)`` with ``xs`` of shape ``(n_out,)`` and ``stats``
+        of shape ``(n_out, len(quantiles))``.
+    """
+    n_bins = _validate_positive_int(n_bins, "n_bins")
+    raw_edges = np.quantile(x, np.linspace(0.0, 1.0, n_bins + 1))
+    unique_edges, counts = np.unique(raw_edges, return_counts=True)
+    if len(unique_edges) == 1:
+        return (
+            unique_edges.astype(float, copy=False),
+            np.percentile(y, quantiles)[None, :],
+        )
+
+    xs_list: list[float] = []
+    stats_list: list[npt.NDArray[np.float64]] = []
+    m = len(unique_edges)
+    for k in range(m):
+        if counts[k] >= 2:
+            rows = x == unique_edges[k]
+            if rows.any():
+                xs_list.append(float(unique_edges[k]))
+                stats_list.append(np.percentile(y[rows], quantiles))
+        if k < m - 1:
+            lo = float(unique_edges[k])
+            hi = float(unique_edges[k + 1])
+            lo_mask = (x > lo) if counts[k] >= 2 else (x >= lo)
+            hi_mask = (
+                (x <= hi) if (k == m - 2 and counts[k + 1] == 1) else (x < hi)
+            )
+            rows = lo_mask & hi_mask
+            if rows.any():
+                if x_mode == "median":
+                    x_val = float(np.median(x[rows]))
+                elif counts[k] == 1 and counts[k + 1] == 1:
+                    x_val = 0.5 * (lo + hi)
+                else:
+                    x_val = 0.5 * (float(x[rows].min()) + float(x[rows].max()))
+                xs_list.append(x_val)
+                stats_list.append(np.percentile(y[rows], quantiles))
+            elif keep_empty and counts[k] == 1 and counts[k + 1] == 1:
+                xs_list.append(0.5 * (lo + hi))
+                stats_list.append(np.full(len(quantiles), np.nan))
+    return np.asarray(xs_list, dtype=float), np.asarray(stats_list, dtype=float)
+
+
+def _format_slice_label(label: Any) -> str:
+    """Formats a slice tick label, omitting midnight times from dates."""
+    if isinstance(label, (pd.Timestamp, datetime.datetime)) and (
+        label.hour,
+        label.minute,
+        label.second,
+        label.microsecond,
+        getattr(label, "nanosecond", 0),
+    ) == (0, 0, 0, 0, 0):
+        return label.strftime("%Y-%m-%d")
+    return str(label)
+
+
 def plot_residuals(
     y_true: npt.ArrayLike,
     y_pred: npt.ArrayLike,
@@ -351,7 +435,9 @@ def plot_residuals(
         y_true: True values, shape (n_objects,).
         y_pred: Point estimates, shape (n_objects,).
         ax: The axes to draw into; a new column-width figure if None.
-        n_bins: Number of equal-count bins in the true value.
+        n_bins: Number of equal-count bins in the true value. Tied values stay
+            in the same bin; a tied value that fills a bin gets its own bin,
+            so ties make bin counts unequal.
         quantiles: Lower edge, center line and upper edge of the band, as
             percentiles between 0 and 100.
         scale: ``"1+y"`` to divide the residual by ``1 + y_true``, or
@@ -380,22 +466,22 @@ def plot_residuals(
         residual = y_pred - y_true
         ylabel = r"$y_{\rm pred} - y_{\rm true}$"
     ax = _axes(ax, width="column", aspect="tall")
-    edges = np.quantile(y_true, np.linspace(0, 1, n_bins + 1))
-    edges = np.unique(edges)
-    centers = 0.5 * (edges[1:] + edges[:-1])
-    index = np.clip(
-        np.searchsorted(edges, y_true, side="right") - 1, 0, len(centers) - 1
+    centers, stats = _equal_count_bin_percentiles(
+        y_true,
+        residual,
+        n_bins,
+        quantiles,
+        x_mode="midpoint",
+        keep_empty=True,
     )
-    stats = np.full((len(centers), 3), np.nan)
-    for i in range(len(centers)):
-        rows = index == i
-        if rows.any():
-            stats[i] = np.percentile(residual[rows], quantiles)
     ax.axhline(0.0, color="k", ls="--", lw=0.8)
     ax.fill_between(
         centers, stats[:, 0], stats[:, 2], alpha=0.3, lw=0, color="C0"
     )
-    ax.plot(centers, stats[:, 1], color="C0")
+    if len(centers) == 1:
+        ax.plot(centers, stats[:, 1], color="C0", marker="o", markersize=3)
+    else:
+        ax.plot(centers, stats[:, 1], color="C0")
     ax.set_xlabel(r"$y_{\rm true}$")
     ax.set_ylabel(ylabel)
     return ax
@@ -545,10 +631,12 @@ def plot_width_vs_error(
 ) -> mpl_axes.Axes:
     """Plots median absolute error against predicted interval width.
 
-    Objects are grouped into equal-count quantile bins of ``width``. In each
-    non-empty bin the median width is plotted against the median of
-    ``|error|``, with a shaded 16th-84th percentile band when at least two
-    bins are present. Non-finite ``(width, error)`` pairs are dropped first.
+    Objects are grouped into equal-count quantile bins of ``width``. Tied
+    values stay in the same bin, and a tied value that fills a bin gets its
+    own bin, so ties make bin counts unequal. In each non-empty bin the median
+    width is plotted against the median of ``|error|``, with a shaded
+    16th-84th percentile band when at least two bins are present. Non-finite
+    ``(width, error)`` pairs are dropped first.
 
     Args:
         width: Non-negative predicted interval widths, shape (n_objects,).
@@ -574,41 +662,29 @@ def plot_width_vs_error(
     )
     if (w < 0.0).any():
         raise ValueError("width must be non-negative")
-    abs_error = np.abs(err)
-    edges = np.unique(np.quantile(w, np.linspace(0.0, 1.0, n_bins + 1)))
-    if len(edges) == 1:
-        xs = edges.astype(float, copy=False)
-        q16, med, q84 = np.percentile(abs_error, [16.0, 50.0, 84.0])
-        low = np.array([q16], dtype=float)
-        median = np.array([med], dtype=float)
-        high = np.array([q84], dtype=float)
-    else:
-        index = np.clip(
-            np.searchsorted(edges, w, side="right") - 1,
-            0,
-            len(edges) - 2,
-        )
-        xs_list: list[float] = []
-        stats_list: list[npt.NDArray[np.float64]] = []
-        for i in range(len(edges) - 1):
-            rows = index == i
-            if rows.any():
-                xs_list.append(float(np.median(w[rows])))
-                stats_list.append(
-                    np.percentile(abs_error[rows], [16.0, 50.0, 84.0])
-                )
-        xs = np.asarray(xs_list, dtype=float)
-        stats = np.asarray(stats_list, dtype=float)
-        low, median, high = stats[:, 0], stats[:, 1], stats[:, 2]
+    xs, stats = _equal_count_bin_percentiles(
+        w,
+        np.abs(err),
+        n_bins,
+        (16.0, 50.0, 84.0),
+        x_mode="median",
+        keep_empty=False,
+    )
+    low, median, high = stats[:, 0], stats[:, 1], stats[:, 2]
 
     ax = _axes(ax, width="column", aspect="tall")
-    color = kwargs.setdefault("color", "C0")
-    if "markersize" not in kwargs:
-        kwargs.setdefault("ms", 3)
+    if "linestyle" not in kwargs and "ls" not in kwargs:
+        kwargs["linestyle"] = "-"
+    if "marker" not in kwargs:
+        kwargs["marker"] = "o"
+    if "markersize" not in kwargs and "ms" not in kwargs:
+        kwargs["markersize"] = 3
+    (line,) = ax.plot(xs, median, **kwargs)
     if len(xs) >= 2:
-        ax.fill_between(xs, low, high, alpha=0.3, lw=0, color=color)
-    ax.plot(xs, median, "-o", **kwargs)
-    ax.set_ylim(bottom=0)
+        ax.fill_between(xs, low, high, alpha=0.3, lw=0, color=line.get_color())
+    ax.set_autoscaley_on(True)
+    ax.autoscale_view(scalex=True, scaley=True)
+    ax.set_ylim(bottom=0.0)
     ax.set_xlabel("interval width")
     ax.set_ylabel("median absolute error")
     return ax
@@ -662,10 +738,27 @@ def plot_slices(
 
     ax = _axes(ax, width="column", aspect="golden")
     positions = np.arange(len(summary))
+    labels = [_format_slice_label(g) for g in summary.index]
     kwargs.setdefault("color", "C0")
     bars = ax.bar(positions, means, **kwargs)
-    ax.set_xticks(positions, [str(g) for g in summary.index])
-    ax.bar_label(bars, labels=[f"n={int(c)}" for c in counts], padding=2)
+    rotate = (
+        len(labels) > 6
+        or max(len(s) for s in labels) > 10
+        or sum(len(s) for s in labels) > 35
+    )
+    tick_kwargs: dict[str, Any] = {"parse_math": False}
+    if rotate:
+        tick_kwargs["rotation"] = 45
+        tick_kwargs["ha"] = "right"
+    if len(labels) >= 15:
+        tick_kwargs["fontsize"] = "x-small"
+    ax.set_xticks(positions, labels, **tick_kwargs)
+    label_kwargs: dict[str, Any] = {"padding": 2, "parse_math": False}
+    if len(labels) >= 15:
+        label_kwargs["rotation"] = 90
+        label_kwargs["fontsize"] = "x-small"
+    ax.bar_label(bars, labels=[f"n={int(c)}" for c in counts], **label_kwargs)
+    ax.margins(y=0.22 if len(labels) >= 15 else 0.14)
     if (means.min() < 0.0) and (means.max() > 0.0):
         ax.axhline(0.0, color="k", ls="--", lw=0.8)
     ax.set_xlabel("group")
@@ -894,24 +987,26 @@ def diagnostic_panel(
         point: Point estimate to use, a key of
             :func:`lazy.metrics.grid_point_estimates` (defaults to
             ``"median"``).
-        label: Legend label and figure title.
+        label: Legend label (and figure title when creating a new figure;
+            leaves any caller title untouched when ``axes`` is supplied).
         bin_edges: With bare centers, the bin edges of histogram densities,
             shape (n_grid + 1,).
         scale: ``"none"`` for plain residuals, or ``"1+y"`` for the
             photometric-redshift convention, which also draws DC1's
             outlier boundary on the first panel.
-        axes: Four :class:`matplotlib.axes.Axes` sharing one figure, drawn in
-            row-major order. When supplied, ``fig.tight_layout()`` is skipped
-            so the caller's layout is preserved. A new 2x2 figure is created
-            if None.
+        axes: Four distinct :class:`matplotlib.axes.Axes` sharing one root
+            figure, drawn in row-major order. When supplied,
+            ``fig.tight_layout()`` and ``fig.suptitle(label)`` are skipped so
+            the caller's layout and title are preserved. A new 2x2 figure is
+            created if None.
 
     Returns:
         The :class:`matplotlib.figure.Figure` containing the panels.
 
     Raises:
-        ValueError: If ``axes`` does not contain exactly four matplotlib
-            ``Axes`` from the same figure, or if bare centers are not
-            uniformly spaced (pass the Grid or ``bin_edges``).
+        ValueError: If ``axes`` does not contain exactly four distinct
+            matplotlib ``Axes`` from the same figure, or if bare centers are
+            not uniformly spaced (pass the Grid or ``bin_edges``).
     """
     panel_axes: npt.NDArray[np.object_] | None = None
     fig: mpl_figure.Figure | None = None
@@ -926,7 +1021,9 @@ def diagnostic_panel(
                 f"axes must contain 4 matplotlib Axes, got {supplied.size} "
                 "with a non-Axes element"
             )
-        figs = {ax.get_figure() for ax in supplied}
+        if len({id(ax) for ax in supplied}) != 4:
+            raise ValueError("axes must contain 4 distinct matplotlib Axes")
+        figs = {ax.get_figure(root=True) for ax in supplied}
         if len(figs) != 1 or None in figs:
             raise ValueError("all 4 axes must belong to the same Figure")
         fig = figs.pop()
@@ -955,7 +1052,7 @@ def diagnostic_panel(
         y_grid, pdfs, y_true=y_true, ax=panel_axes[3], bin_edges=bin_edges
     )
     panel_axes[3].legend(loc="upper right")
-    if label:
+    if label and own_figure:
         fig.suptitle(label)
     if own_figure:
         fig.tight_layout()
