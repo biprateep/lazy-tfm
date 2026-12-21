@@ -2007,39 +2007,45 @@ def _truth_in_view(
     axes: Sequence[mpl_axes.Axes],
     x: npt.NDArray[np.float64],
     densities: npt.NDArray[np.float64],
-    truth: float,
+    truth: float | None,
     *kept: float,
     zorder: float = 2.0,
 ) -> None:
     """Draws the true target as a dashed line, and trims the x axis.
 
-    The x axis keeps where any density exceeds ``_TRIM`` of their
-    peak, the true target and ``kept``, with a margin of 3% of the span;
-    with no density above zero, it is left as matplotlib scales it.
+    The x axis keeps where any density exceeds ``_TRIM`` of their peak,
+    ``truth`` when not ``None``, and ``kept``, with a margin of 3% of the
+    span; with no density above zero, it is left as matplotlib scales it.
 
     Args:
         axes: The axes to draw the line into, which share their x axis.
         x: The grid's centres, shape (n_bins,).
         densities: The densities on them, shape (n_bins,) or
             (n_densities, n_bins).
-        truth: The true target.
+        truth: The true target, or ``None`` to omit the line.
         *kept: Other targets to keep in view.
         zorder: The line's z-order.
     """
-    for ax in axes:
-        ax.axvline(
-            truth,
-            color=_interp_style.INK,
-            ls="--",
-            lw=0.8,
-            zorder=zorder,
-            gid="truth",
-        )
+    if truth is not None:
+        for ax in axes:
+            ax.axvline(
+                truth,
+                color=_interp_style.INK,
+                ls="--",
+                lw=0.8,
+                zorder=zorder,
+                gid="truth",
+            )
     peak = float(densities.max()) or 1.0
     shown = np.flatnonzero(np.atleast_2d(densities).max(axis=0) > _TRIM * peak)
     if not shown.size:
         return
-    ends = [truth, *kept, x[shown[0]], x[shown[-1]]]
+    ends = [
+        *([] if truth is None else [truth]),
+        *kept,
+        x[shown[0]],
+        x[shown[-1]],
+    ]
     low, high = min(ends), max(ends)
     pad = 0.03 * (high - low or 1.0)
     axes[0].set_xlim(low - pad, high + pad)
@@ -2146,7 +2152,7 @@ def _buildup_caption(buildup: interp.Buildup, log: bool) -> str:
         f" adding the features at {stage}{level} in order,"
         " from none at the top (the model's estimate of the target's"
         " marginal distribution) to all at the bottom.",
-        "Dashed line: the true value.",
+        *([] if buildup.y is None else ["Dashed line: the true value."]),
         "Bars: each step's change in the score, the feature's marginal"
         " contribution given the features above it in this order, not its"
         " attribution.",
@@ -2227,8 +2233,9 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
 
     Args:
         explanation: The attributions of
-            :func:`lazy.interp.explain_context`, which keep ``y_context``
-            and ``y``.
+            :func:`lazy.interp.explain_context`, which keeps ``y_context``
+            (and ``y``, omitted when ``None`` to draw without the dashed
+            truth line).
         row: The position of an explained row.
         model: The fitted model that was explained.
         X: The explained rows, as given to :func:`lazy.interp.explain_context`,
@@ -2243,17 +2250,17 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         The figure, its axes, the numbers drawn and a caption.
 
     Raises:
-        ValueError: If the explanation keeps no ``y_context`` or ``y``,
+        ValueError: If the explanation keeps no ``y_context``,
             ``row`` is not an explained row, ``X`` does not hold the
             explained rows, ``metric`` names no metric of the explanation
             or ``max_context`` is not a positive integer or ``None``.
         sklearn.exceptions.NotFittedError: If ``model`` is not fitted.
     """
-    if explanation.y_context is None or explanation.y is None:
+    if explanation.y_context is None:
         raise ValueError(
-            "plot_context_density needs the targets of the context and of"
-            " the explained rows, which explain_context keeps: this"
-            " ContextExplanation was made by hand or pickled before"
+            "plot_context_density needs the targets of the context,"
+            " which explain_context keeps: this ContextExplanation was made"
+            " by hand or pickled before"
         )
     n_rows = explanation.values.shape[1]
     _inputs.check_row("row", row, n_rows)
@@ -2295,11 +2302,11 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
             "plot_context_density draws continuous densities on a grid, which "
             "classifiers do not have; use explanation.as_explanation().plot()"
         )
-    truth = float(explanation.y[row])
+    truth = None if explanation.y is None else float(explanation.y[row])
     grid = explanation.grid
     if grid is None:
         grid = interp._grid(  # noqa: SLF001 - the model's own grid.
-            None, model, explanation.y_context, explanation.y
+            None, model, explanation.y, explanation.y_context
         )
     density = model.predict_distribution(query).on_grid(grid)[0]
     influence = explanation.values[position, row]
@@ -2385,9 +2392,10 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         f"predicted density and the context rows' targets,\nby influence"
         f" on {chosen.label}",
     )
+    truth_note = "" if truth is None else "; dashed line: its true target"
     caption = (
-        f"Line: explained row {row}'s predicted density; dashed line: its"
-        f" true target. Ticks: one per context row, at its target; the upper"
+        f"Line: explained row {row}'s predicted density{truth_note}."
+        f" Ticks: one per context row, at its target; the upper"
         f" lane holds the rows that {verbs[0]} the row's {chosen.label}"
         f" (positive influence), the lower those that {verbs[1]} it."
         " Colour: the influence, blue for positive and warm for negative,"

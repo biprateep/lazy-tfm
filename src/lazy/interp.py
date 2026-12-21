@@ -391,6 +391,33 @@ def _resolve_class_metrics(
     return tuple(resolved)
 
 
+def _metric_needs_y(metric: Metric | str) -> bool:
+    """Whether attributing ``metric`` requires the true targets ``y``."""
+    if isinstance(metric, Metric):
+        return metric.directed or metric.name == "p_true"
+    return metric in _CLASS_METRIC_INFO or metric == "p_true"
+
+
+def _check_y_for_metrics(
+    y: Any,
+    metric_spec: tuple[str, ...] | tuple[Metric, ...],
+    *,
+    classifies: bool,
+) -> None:
+    """Refuses ``y=None`` when any requested metric needs true targets."""
+    if y is not None:
+        return
+    for item in metric_spec:
+        if _metric_needs_y(item):
+            name = item.name if isinstance(item, Metric) else item
+            hint = "'p:<label>'" if classifies else "'mean'"
+            kind = " is a score and" if name != "p_true" else ""
+            raise ValueError(
+                f"metric {name!r}{kind} needs y, the true targets; "
+                f"pass y or choose a prediction such as {hint}"
+            )
+
+
 def _metric_index(chosen: tuple[Metric, ...], metric: str | None) -> int:
     """The position of ``metric`` among an explanation's metrics.
 
@@ -529,8 +556,9 @@ class Explanation:
             it is tabular. ``None`` for an explanation made by hand or
             pickled before it was kept.
         y: The explained rows' true targets, shape (n_rows,), in the
-            target's units; ``None`` for an explanation made by hand or
-            pickled before they were kept.
+            target's units; ``None`` when ``y`` was omitted (for prediction
+            metrics such as ``"mean"`` or ``"p:<label>"``), or for an
+            explanation made by hand or pickled before they were kept.
         element_grids: How each source column that ``expand`` opens into
             elements or patches opens, by the column's name: a tuple
             (shape, patch) of its items' shape and the size of a patch
@@ -1150,7 +1178,8 @@ class ContextExplanation:
             target's units; ``None`` for an explanation made by hand or
             pickled before they were kept.
         y: The explained rows' true targets, shape (n_rows,), in the
-            target's units; ``None`` as for ``y_context``.
+            target's units; ``None`` when ``y`` was omitted or as for
+            ``y_context``.
         modalities: The modality of each column of items that an encoder
             of the model reads, such as ``"image"``, as
             :attr:`Explanation.modalities` holds it; ``None`` for an
@@ -1451,7 +1480,7 @@ def _ranked(
 def explain(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X: Any,
-    y: npt.ArrayLike,
+    y: npt.ArrayLike | None = None,
     X_context: Any = None,
     y_context: npt.ArrayLike | None = None,
     *,
@@ -1613,7 +1642,10 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n_rows, n_columns), in any form the
             models take. They should not be rows of the context.
         y: Their true targets (finite numbers for regression; class labels
-            for classification), shape (n_rows,).
+            for classification), shape (n_rows,). May be ``None`` when
+            every requested metric is a prediction that does not use true
+            targets (``"mean"`` for regression, ``"p:<label>"`` for
+            classification); scores and ``"p_true"`` require ``y``.
         X_context: The context, shape (n_context, n_columns), with the
             columns of ``X``: the one to refit on for ``"shapley"`` and
             ``"loco"``, and the one ``model``'s last step was fitted on for
@@ -1660,8 +1692,9 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             ``grid_`` of the model or of a pipeline's last step, and,
             for a model that is not fitted,
             :func:`lazy.base.default_grid` over the targets of the rows and
-            of the context. Refused on classifiers, which answer on their
-            classes instead of a grid.
+            of the context (or the context alone when ``y`` is ``None``).
+            Refused on classifiers, which answer on their classes instead
+            of a grid.
         n_permutations: For ``method="shapley"``, which ``"auto"`` never
             is, the even number of permutations
             to sample, in antithetic pairs; ``None`` for exact values up to
@@ -1691,9 +1724,12 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             runs the model to the stage, removes or permutes the stage's
             columns, then runs the rest, which ``"shapley"`` and
             ``"loco"`` refit; a gradient method takes the gradient in
-            them, and every later step needs a forward. ``None`` or
-            ``"input"`` for the raw input, or, for a gradient method, as
-            far back as the gradient reaches.
+            them, and every later step needs a forward. ``None`` goes as
+            far back as the gradient reaches (stopping at the last barrier
+            with a warning); ``"input"`` requires a barrier-free path to
+            the raw input for a gradient method, and raises ``ValueError``
+            otherwise. Removal methods treat ``None`` and ``"input"``
+            alike, on the raw input.
         exact: For ``"shapley"`` and ``"loco"``: ``True`` to refit the
             whole model per coalition, ``False`` to refit only the model at
             the end of a pipeline behind its fitted steps, as described
@@ -1720,8 +1756,10 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             method's model has no differentiable forward pass, ``at`` is
             not one of the model's stages, the members of an ensemble
             differ up to it, ``at`` leaves a barrier between the stage
-            and a gradient method's model, or ``expand`` asks for what the
-            stage does not hold, such as the elements of texts.
+            (including explicit ``"input"``) and a gradient method's model,
+            ``y`` is ``None`` for a score or ``"p_true"``, or ``expand``
+            asks for what the stage does not hold, such as the elements of
+            texts.
         TypeError: If ``n_permutations``, ``n_repeats`` or ``n_steps`` is
             not an integer.
         sklearn.exceptions.NotFittedError: If ``method`` is
@@ -1744,6 +1782,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         if classifies
         else _check_metric(metric)
     )
+    _check_y_for_metrics(y, metric_spec, classifies=classifies)
     method = _check_method(method, X_context, y_context)
     _check_options(
         method,
@@ -1842,6 +1881,9 @@ class _Prepared:
         exact: ``exact`` as :func:`_check_exact` resolves it: ``False``
             when a pipeline's fitted steps stay as they are.
         labels: The caller's row labels of the context and of ``X``.
+        explicit_input: Whether the caller passed ``at="input"``
+            explicitly, kept separate from normalized ``at=None`` so
+            gradient methods refuse barriers instead of stopping at them.
     """
 
     model: Any
@@ -1854,6 +1896,7 @@ class _Prepared:
     at: str | None
     exact: bool | None
     labels: _Labels
+    explicit_input: bool = False
 
 
 def _prepare(
@@ -1886,6 +1929,7 @@ def _prepare(
     """
     labels = _Labels(_index(X_context), _index(X))
     expansions = _granularity.check_expand(expand)
+    explicit_input = at == _paths.INPUT
     at = _paths.check_stage(model, at)
     _check_kept(model, at, expansions)
     exact = _check_exact(exact, method, model, at)
@@ -1926,6 +1970,7 @@ def _prepare(
         at,
         exact,
         labels,
+        explicit_input=explicit_input,
     )
 
 
@@ -2069,12 +2114,18 @@ def _checked_run(
             cat = context[1]
             classes = np.asarray(cat.categories)
             ordered = bool(cat.ordered)
-        checked_y = _check_class_targets(y, len(prepared.X), classes)
+        checked_y = (
+            None
+            if y is None
+            else _check_class_targets(y, len(prepared.X), classes)
+        )
         attributed = _resolve_class_metrics(names, classes, ordered)
         grid = None
     else:
         attributed = typing.cast(tuple[Metric, ...], metric_spec)
-        checked_y = _inputs.check_target(y, len(prepared.X))
+        checked_y = (
+            None if y is None else _inputs.check_target(y, len(prepared.X))
+        )
         if method == "permutation":
             validation.check_is_fitted(prepared.model)
             context = None
@@ -2188,6 +2239,7 @@ def _explain(
             expansions,
             run.attributed,
             classes=run.classes,
+            explicit_input=prepared.explicit_input,
         )
     else:
         (
@@ -2302,9 +2354,9 @@ def _column_run(
 def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X: Any,
-    y: npt.ArrayLike,
-    X_context: Any,
-    y_context: npt.ArrayLike,
+    y: npt.ArrayLike | None = None,
+    X_context: Any = None,
+    y_context: npt.ArrayLike | None = None,
     *,
     metric: str | Sequence[str] = "cde_loss",
     method: str = "gradient",
@@ -2359,7 +2411,9 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n_rows, n_columns), in any form the
             models take. They should not be rows of the context.
         y: Their true targets (finite numbers for regression; class labels
-            for classifiers), shape (n_rows,).
+            for classifiers), shape (n_rows,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets
+            (``"mean"`` or ``"p:<label>"``).
         X_context: The context, shape (n_context, n_columns), with the
             columns of ``X``.
         y_context: Its true targets, shape (n_context,).
@@ -2367,7 +2421,8 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         method: One of :data:`CONTEXT_METHODS`.
         y_grid: The grid on which continuous density scores are computed;
             ``None`` for :func:`lazy.base.default_grid` over the targets of
-            the rows and of the context. Must be ``None`` for classifiers.
+            the rows and of the context (or the context alone when ``y`` is
+            ``None``). Must be ``None`` for classifiers.
         baseline: For ``"gradient"``, the finite row from which each context
             row's offset is measured, shape (n_columns,); ``None`` for the
             mean of ``X_context``, or the item of no content that an
@@ -2381,12 +2436,15 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         at: For ``"gradient"``, the stage (:func:`stages`) in whose
             columns each context row's gradient is taken, as
             :func:`explain` takes it; ``None`` for as far back as the
-            gradient reaches.
+            gradient reaches, or ``"input"`` to require a barrier-free path
+            to the raw input.
         through_encoders: For ``"gradient"``, whether the gradient goes
             through the encoders of a ``Tabularizer`` to the context's
             items, which encodes the whole context on the autograd graph
-            once per batch; ``None`` or ``False`` stops at the encoders'
-            outputs.
+            once per batch; ``None`` stops at the encoders' outputs when
+            ``at=None``, and goes through the encoders (raising at the
+            first barrier) when ``at="input"``. Passing ``False`` with
+            ``at="input"`` raises ``ValueError``.
         exact: For ``"loo"``: ``True`` to refit the whole model without
             each row, ``False`` to refit only the model at the end of a
             fitted pipeline behind its steps, as described above. ``None``
@@ -2399,11 +2457,13 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         The attributions.
 
     Raises:
-        ValueError: If an argument is not as described above, an option is
-            given to the method that does not use it, ``at`` is not one of
-            the model's stages, the model of ``"gradient"`` has no
-            differentiable forward pass, ``exact=False`` is given where
-            only the whole model refits, or the fitted pipeline of
+        ValueError: If an argument is not as described above, ``X_context``
+            or ``y_context`` is omitted, ``y`` is ``None`` for a score or
+            ``"p_true"``, an option is given to the method that does not
+            use it, ``at`` is not one of the model's stages or leaves a
+            barrier for explicit ``"input"``, the model of ``"gradient"``
+            has no differentiable forward pass, ``exact=False`` is given
+            where only the whole model refits, or the fitted pipeline of
             ``exact=False`` was not fitted on ``X_context``.
         sklearn.exceptions.NotFittedError: If ``method`` is ``"gradient"``
             and ``model`` is not fitted.
@@ -2413,8 +2473,16 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     )
     metric_names = _check_class_metric_syntax(metric) if classifies else None
     attributed = () if classifies else _check_metric(metric)
+    _check_y_for_metrics(
+        y,
+        typing.cast(tuple[str, ...], metric_names)
+        if classifies
+        else attributed,
+        classifies=classifies,
+    )
     if method not in CONTEXT_METHODS:
         raise ValueError(f"method must be one of {CONTEXT_METHODS}: {method=}")
+    _check_required_context(X_context, y_context, "explain_context")
     _check_options(
         method,
         baseline=baseline,
@@ -2424,6 +2492,13 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         through_encoders=through_encoders,
         exact=exact,
     )
+    if at == _paths.INPUT and through_encoders is False:
+        raise ValueError(
+            "at='input' cannot be combined with through_encoders=False: "
+            "at='input' requires differentiating through encoders to the raw "
+            "input; pass through_encoders=None or True, or use at=None to "
+            "stop at encoder outputs"
+        )
     if classifies:
         if y_grid is not None:
             raise ValueError(
@@ -2447,7 +2522,9 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     checked_y: Any
     if classifies:
         classes = np.asarray(context_targets.categories)
-        checked_y = _check_class_targets(y, len(X), classes)
+        checked_y = (
+            None if y is None else _check_class_targets(y, len(X), classes)
+        )
         attributed = _resolve_class_metrics(
             typing.cast(tuple[str, ...], metric_names),
             classes,
@@ -2455,7 +2532,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         )
         grid: grid_lib.Grid | None = None
     else:
-        y_numeric = _inputs.check_target(y, len(X))
+        y_numeric = None if y is None else _inputs.check_target(y, len(X))
         checked_y = y_numeric
         grid = _grid(y_grid, None, y_numeric, context_targets)
     # Read before the frozen path replaces the model by its last step.
@@ -2463,6 +2540,11 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     n_members = _n_members(model)
     if method == "gradient":
         chosen = np.arange(len(context))
+        go_through = (
+            True
+            if (at == _paths.INPUT and through_encoders is None)
+            else bool(through_encoders)
+        )
         values, full = _context_gradients(
             model,
             context,
@@ -2475,7 +2557,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             attributed,
             baseline,
             at,
-            bool(through_encoders),
+            go_through,
             classes=classes,
         )
     else:
@@ -2535,7 +2617,8 @@ class Buildup:
             step, shape (n_metrics, n_steps), in each metric's units: minus
             a score, so that higher is better, as :class:`Explanation`
             gives them.
-        y: The row's true target (float or class label).
+        y: The row's true target (float or class label), or ``None`` when
+            ``y`` was omitted.
         row: The row's position in the ``X`` given.
         exact: Whether each step refitted the whole model (``True``) or
             only the model at the end of a pipeline, behind its fitted
@@ -2612,9 +2695,9 @@ class Buildup:
 def buildup(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X: Any,
-    y: npt.ArrayLike,
-    X_context: Any,
-    y_context: npt.ArrayLike,
+    y: npt.ArrayLike | None = None,
+    X_context: Any = None,
+    y_context: npt.ArrayLike | None = None,
     *,
     row: int,
     order: Sequence[str] | str = "population",
@@ -2661,7 +2744,9 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         model: A model; fitted on ``X_context`` and ``y_context`` when
             ``exact=False`` on a pipeline.
         X: Rows, shape (n, n_columns), as the model takes them.
-        y: Their true targets, shape (n,).
+        y: Their true targets, shape (n,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets
+            (``"mean"`` or ``"p:<label>"``).
         X_context: The context, shape (n_context, n_columns).
         y_context: Its targets, shape (n_context,).
         row: The position of the row to build up, in ``X``.
@@ -2688,7 +2773,10 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         at: As :func:`explain` takes it.
         exact: As :func:`explain` takes it for ``"shapley"``.
         y_grid: The grid of the densities and the scores; ``None`` for the
-            fitted model's grid (must be ``None`` for classifiers).
+            fitted model's grid, or on an unfitted model
+            :func:`lazy.base.default_grid` over the targets of the rows and
+            of the context (or the context alone when ``y`` is ``None``).
+            Must be ``None`` for classifiers.
         metric: A name of :data:`METRICS` (or :data:`CLASS_METRICS` and
             :data:`CLASS_PREDICTIONS` for classifiers), or a list of
             distinct names.
@@ -2698,10 +2786,12 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         The steps' labels, densities and scores.
 
     Raises:
-        ValueError: If ``row`` is not a position in ``X``, ``order`` names
-            an unknown feature or one twice, ``explanation`` has other
-            features, stage or rows, ``max_features`` is not positive, or
-            as :func:`explain` raises for its other arguments.
+        ValueError: If ``X_context`` or ``y_context`` is omitted, ``y`` is
+            ``None`` for a score or ``"p_true"``, ``row`` is not a position
+            in ``X``, ``order`` names an unknown feature or one twice,
+            ``explanation`` has other features, stage or rows,
+            ``max_features`` is not positive, or as :func:`explain` raises
+            for its other arguments.
         TypeError: If ``row`` or ``max_features`` is not an integer.
         sklearn.exceptions.NotFittedError: If ``exact=False`` on a pipeline
             that is not fitted.
@@ -2712,7 +2802,8 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         if classifies
         else _check_metric(metric)
     )
-    _check_method("shapley", X_context, y_context)
+    _check_y_for_metrics(y, metric_spec, classifies=classifies)
+    _check_required_context(X_context, y_context, "buildup")
     if max_features is not None:
         validation.check_scalar(
             max_features, "max_features", numbers.Integral, min_val=1
@@ -2781,7 +2872,9 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         values, full = _loco(
             _value_function(
                 ranked_of,
-                targets[rows] if one_row else targets,
+                None
+                if targets is None
+                else (targets[rows] if one_row else targets),
                 grid,
                 attributed,
                 classes=classes,
@@ -2821,7 +2914,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
             np.stack(
                 _distribution_metrics(
                     distribution,
-                    targets[rows],
+                    None if targets is None else targets[rows],
                     grid,
                     attributed,
                     classes=classes,
@@ -2829,7 +2922,9 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
             )[:, 0]
         )
     row_target: Any = (
-        np.asarray(targets)[int(row)]
+        None
+        if targets is None
+        else np.asarray(targets)[int(row)]
         if classifies
         else float(targets[int(row)])
     )
@@ -3526,7 +3621,7 @@ def _context(  # noqa: GS030 - scikit-learn's X, y.
 def _grid(
     y_grid: grid_lib.Grid | npt.ArrayLike | None,
     model: Any,
-    *targets: _typing.FloatArray,
+    *targets: _typing.FloatArray | None,
 ) -> grid_lib.Grid:
     """The grid on which the scores are computed.
 
@@ -3535,7 +3630,7 @@ def _grid(
         model: The model as given; its fitted grid, ``grid_`` of the model
             or of an explicit or auto-built pipeline's last step, is the
             default.
-        *targets: Targets, each of shape (n,), whose range
+        *targets: Targets, each of shape (n,) or ``None``, whose range
             :func:`lazy.base.default_grid` covers when the model has no
             fitted grid.
 
@@ -3551,11 +3646,12 @@ def _grid(
     fitted = getattr(model, "grid_", None)
     if isinstance(fitted, grid_lib.Grid):
         return fitted
-    if not targets:
+    present = [target for target in targets if target is not None]
+    if not present:
         raise ValueError(
             "y_grid is needed: the model has no fitted grid (grid_)"
         )
-    both = np.concatenate(targets)
+    both = np.concatenate(present)
     return base.default_grid(float(both.min()), float(both.max()))
 
 
@@ -3592,6 +3688,16 @@ def _context_rows(
             f" X_context, of at least one: got shape {shape}"
         )
     return _inputs.check_rows(rows, n_context, name="rows")
+
+
+def _check_required_context(
+    X_context: Any,
+    y_context: Any,
+    label: str,  # noqa: GS030 - scikit-learn's X, y.
+) -> None:
+    """Requires both ``X_context`` and ``y_context`` for ``label``."""
+    if X_context is None or y_context is None:
+        raise ValueError(f"{label} needs X_context and y_context")
 
 
 def _check_method(method: str, X_context: Any, y_context: Any) -> str:  # noqa: GS030 - scikit-learn's X, y.
@@ -3868,7 +3974,9 @@ def _metric_values(
     Args:
         model: A fitted model.
         X: Query rows, shape (n, p).
-        y: Their true targets, shape (n,).
+        y: Their true targets, shape (n,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets
+            (``"mean"`` or ``"p:<label>"``).
         named: Whether the caller named the columns; see :func:`_table`.
         grid: The grid on which continuous scores are computed, or ``None``.
         attributed: The metrics.
@@ -3904,7 +4012,9 @@ def _distribution_metrics(
     Args:
         distribution: One distribution per row, with ``on_grid`` and
             ``mean`` (continuous) or ``CategoricalDistribution`` (classes).
-        y: Their true targets, shape (n,).
+        y: Their true targets, shape (n,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets
+            (``"mean"`` or ``"p:<label>"``).
         grid: The grid on which continuous scores are computed, or ``None``.
         attributed: The metrics.
         classes: Canonical ``classes_`` order when attributing a classifier,
@@ -3937,11 +4047,16 @@ def _distribution_metrics(
                 distribution, target_classes
             )
             n_rows = len(distribution)
-        codes = _class_codes(y, target_classes)
         score_names = [metric.name for metric in attributed if metric.directed]
+        codes = (
+            _class_codes(y, target_classes)
+            if score_names
+            or any(metric.name == "p_true" for metric in attributed)
+            else None
+        )
         terms = (
             metrics._class_terms(probabilities, codes, score_names)  # noqa: SLF001 - shared class terms.
-            if score_names
+            if score_names and codes is not None
             else {}
         )
         out = []
@@ -3950,6 +4065,7 @@ def _distribution_metrics(
             if metric.directed:
                 out.append(-terms[metric.name])
             elif metric.name == "p_true":
+                assert codes is not None
                 out.append(probabilities[rows, codes])
             else:
                 column = _resolve_class_label(metric.name[2:], target_classes)
@@ -4127,7 +4243,9 @@ def _value_function(
     Args:
         distribution_of: The distributions of the explained rows for a
             coalition.
-        y: Their true targets, shape (n,).
+        y: Their true targets, shape (n,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets
+            (``"mean"`` or ``"p:<label>"``).
         grid: The grid on which continuous scores are computed, or ``None``.
         attributed: The metrics.
         classes: Canonical ``classes_`` order when attributing a classifier.
@@ -4657,7 +4775,9 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
         X_context: The context, shape (n_context, n_columns).
         y_context: Its targets, shape (n_context,).
         X: The rows to explain, shape (n, n_columns).
-        y: Their true targets, shape (n,).
+        y: Their true targets, shape (n,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets
+            (``"mean"`` or ``"p:<label>"``).
         named: Whether the caller named the columns; see :func:`_table`.
         labels: The caller's labels of the context's and the rows' rows; a
             clone's context keeps the labels of its rows.
@@ -4867,7 +4987,9 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
     Args:
         model: A fitted model.
         X: The rows to explain, shape (n, n_columns).
-        y: Their true targets, shape (n,).
+        y: Their true targets, shape (n,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets
+            (``"mean"`` or ``"p:<label>"``).
         named: Whether the caller named the columns; see :func:`_table`.
         labels: The caller's labels of the rows; a shuffled row keeps its
             row's label.
@@ -4930,6 +5052,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     attributed: tuple[Metric, ...],
     *,
     classes: npt.NDArray[Any] | None = None,
+    explicit_input: bool = False,
 ) -> Explanation:
     """Gradient times input, or integrated gradients, of every metric.
 
@@ -4952,7 +5075,9 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         X_context: Its context, shape (n_context, n_columns).
         y_context: Its targets, shape (n_context,).
         X: The rows to explain, shape (n, n_columns).
-        y: Their true targets, shape (n,).
+        y: Their true targets, shape (n,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets
+            (``"mean"`` or ``"p:<label>"``).
         named: Whether the caller named the columns; see :func:`_table`.
         labels: The caller's labels of the context's and the rows' rows.
         grid: The grid on which the scores are computed.
@@ -4965,6 +5090,8 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         attributed: The metrics.
         classes: Canonical ``classes_`` order when explaining a classifier,
             or ``None``.
+        explicit_input: Whether the caller passed ``at="input"``
+            explicitly, forwarded to :func:`lazy._paths.build`.
 
     Returns:
         The explanation. Its ``base_values`` are the metrics at the
@@ -4988,7 +5115,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         _table(X_context, named, labels.context),
         y_context,
         label=label,
-        at=at,
+        at=_paths.INPUT if explicit_input else at,
         context_rows=False,
     )
     _warn_of_barriers(path, label)
@@ -5042,10 +5169,11 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         for delta, axes in zip(deltas, element_axes, strict=True)
     ]
     keys = list(described)
+    n_rows = len(X)
     # Half the gap, summed into the columns batch by batch, so that no
     # second gradient of every element is kept.
-    gap = np.zeros((n_metrics, len(y), len(keys)) if halved else 0)
-    full = np.empty((n_metrics, len(y)))
+    gap = np.zeros((n_metrics, n_rows, len(keys)) if halved else 0)
+    full = np.empty((n_metrics, n_rows))
     base = np.empty_like(full)
     distribution = model.predict_distribution(queries)
     remedy = _precision_remedy(model) + _rows_remedy(model)
@@ -5114,10 +5242,10 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         differentiable.smoothed_ranks(n_points),
         differentiable.constant_context(),
     ):
-        for start in range(0, len(y), chunk):
+        for start in range(0, n_rows, chunk):
             rows = slice(start, start + chunk)
             # Counted, not inferred: an empty leaf has no -1 to infer.
-            count = len(y[rows])
+            count = min(chunk, n_rows - start)
             points = []
             for origin, delta in zip(origins, deltas, strict=True):
                 steps = fractions.reshape(-1, *[1] * delta.ndim) * delta[rows]
@@ -5155,7 +5283,9 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                 density_input = path.table(points)
             density = path.density(density_input, context)
             targets = (
-                np.tile(np.asarray(y[rows], dtype=object), n_points)
+                None
+                if y is None
+                else np.tile(np.asarray(y[rows], dtype=object), n_points)
                 if classifies
                 else np.tile(y[rows], n_points)
             )
@@ -6269,7 +6399,9 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
         X_context: Its context, shape (n_context, n_columns).
         y_context: Its targets, shape (n_context,).
         X: The rows to explain, shape (n, n_columns).
-        y: Their true targets, shape (n,).
+        y: Their true targets, shape (n,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets
+            (``"mean"`` or ``"p:<label>"``).
         named: Whether the caller named the columns; see :func:`_table`.
         labels: The caller's labels of the context's and the rows' rows.
         grid: The grid on which the scores are computed.
@@ -6327,8 +6459,9 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
             " predictions too much",
             _warnings.LazyWarning,
         )
-    values = np.zeros((len(attributed), len(y), n_context))
-    full = np.empty((len(attributed), len(y)))
+    n_rows = len(X)
+    values = np.zeros((len(attributed), n_rows, n_context))
+    full = np.empty((len(attributed), n_rows))
     distribution = model.predict_distribution(queries)
     remedy = _precision_remedy(model) + _rows_remedy(model)
     rounding = _rounding(model)
@@ -6346,7 +6479,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     predicted = None if classifies else distribution.mean()
     # Inside torch.no_grad() too, which would build no graph.
     with torch.enable_grad():
-        for start in range(0, len(y), _QUERY_BUDGET):
+        for start in range(0, n_rows, _QUERY_BUDGET):
             rows = slice(start, start + _QUERY_BUDGET)
             with torch.no_grad():
                 query = _encode_table_chunked(
@@ -6380,7 +6513,11 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
                 )
             at_rows = torch.stack(
                 _distribution_metrics(
-                    density, y[rows], grid, attributed, classes=classes
+                    density,
+                    None if y is None else y[rows],
+                    grid,
+                    attributed,
+                    classes=classes,
                 )
             )
             full[:, rows] = at_rows.detach().numpy()
@@ -6670,8 +6807,11 @@ def _is_classification_run(
     probe = y if y_context is None else y_context
     if probe is None:
         return bool(
-            isinstance(end, base.BaseDensityRegressor)
-            and end._requested_task() == "classification"  # noqa: SLF001 - package-internal contract.
+            (
+                isinstance(end, base.BaseDensityRegressor)
+                and end._requested_task() == "classification"  # noqa: SLF001 - package-internal contract.
+            )
+            or sklearn_base.is_classifier(end)
         )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", (_warnings.LazyWarning, FutureWarning))

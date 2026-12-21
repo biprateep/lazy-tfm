@@ -3299,3 +3299,129 @@ def test_compact_ig_pickles_smaller_and_reads_legacy_states():
         pickle.dumps(_LegacyExplanationPickle({**base_state, "draws": None}))
     )
     assert legacy_none.draws is None and legacy_none._draws_half is None
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["loco", "shapley", "permutation", "gradient", "integrated_gradients"],
+)
+def test_explain_mean_without_y_matches_with_y(differentiable, method):
+    fitted, X_context, y_context, X, y = differentiable
+    kwargs = {"metric": "mean", "method": method}
+    if method != "permutation":
+        kwargs["X_context"] = X_context
+        kwargs["y_context"] = y_context
+    if method == "integrated_gradients":
+        kwargs["n_steps"] = 4
+    with_y = interp.explain(fitted, X, y, **kwargs)
+    without_y = interp.explain(fitted, X, **kwargs)
+    assert without_y.y is None
+    np.testing.assert_array_equal(without_y.values, with_y.values)
+    np.testing.assert_array_equal(without_y.full_values, with_y.full_values)
+    if with_y.base_values is not None:
+        np.testing.assert_array_equal(without_y.base_values, with_y.base_values)
+
+
+@pytest.mark.parametrize("method", ["gradient", "loo"])
+def test_explain_context_mean_without_y_matches_with_y(differentiable, method):
+    fitted, X_context, y_context, X, y = differentiable
+    X_q, y_q = X[:3], y[:3]
+    kwargs = {"metric": "mean", "method": method}
+    if method == "loo":
+        kwargs["rows"] = [0, 2]
+    with_y = interp.explain_context(
+        fitted, X_q, y_q, X_context, y_context, **kwargs
+    )
+    without_y = interp.explain_context(
+        fitted, X_q, X_context=X_context, y_context=y_context, **kwargs
+    )
+    assert without_y.y is None
+    np.testing.assert_array_equal(without_y.values, with_y.values)
+    np.testing.assert_array_equal(without_y.full_values, with_y.full_values)
+    drawn = without_y.plot_density(0, model=fitted, X=X_q)
+    try:
+        assert "dashed line" not in drawn.caption
+        for ax in drawn.axes:
+            assert "truth" not in [line.get_gid() for line in ax.lines]
+    finally:
+        plt.close(drawn.figure)
+
+
+@pytest.mark.parametrize("order", ["row", "population"])
+def test_buildup_mean_without_y_matches_with_y_and_plots(data, model, order):
+    X_context, y_context, X, y = data
+    X_q, y_q = X[:4], y[:4]
+    with_y = interp.buildup(
+        model, X_q, y_q, X_context, y_context, row=1, order=order, metric="mean"
+    )
+    without_y = interp.buildup(
+        model,
+        X_q,
+        X_context=X_context,
+        y_context=y_context,
+        row=1,
+        order=order,
+        metric="mean",
+    )
+    assert without_y.y is None
+    assert without_y.features_added == with_y.features_added
+    np.testing.assert_array_equal(without_y.densities, with_y.densities)
+    np.testing.assert_array_equal(without_y.scores, with_y.scores)
+    drawn = without_y.plot()
+    try:
+        assert "Dashed line: the true value." not in drawn.caption
+        gids = [line.get_gid() for line in drawn.axes[0].lines]
+        assert "truth" not in gids
+    finally:
+        plt.close(drawn.figure)
+
+
+@pytest.mark.parametrize(
+    ("metric", "expected"),
+    [
+        ("cde_loss", "cde_loss"),
+        ("crps", "crps"),
+        ("nll", "nll"),
+        (["mean", "cde_loss"], "cde_loss"),
+    ],
+)
+def test_omitting_y_raises_for_regression_scores(data, model, metric, expected):
+    X_context, y_context, X, _ = data
+    with pytest.raises(ValueError, match=rf"'{expected}'.*y.*'mean'"):
+        interp.explain(model, X, metric=metric)
+    with pytest.raises(ValueError, match=rf"'{expected}'.*y.*'mean'"):
+        interp.explain_context(
+            model, X, X_context=X_context, y_context=y_context, metric=metric
+        )
+    with pytest.raises(ValueError, match=rf"'{expected}'.*y.*'mean'"):
+        interp.buildup(
+            model,
+            X,
+            X_context=X_context,
+            y_context=y_context,
+            row=0,
+            metric=metric,
+        )
+
+
+def test_explain_without_y_default_raises_before_fit_check_while_mean_proceeds(
+    data, model
+):
+    _, _, X, _ = data
+    with pytest.raises(ValueError, match=r"'cde_loss'.*y.*'mean'"):
+        interp.explain(model, X)
+    with pytest.raises(exceptions.NotFittedError):
+        interp.explain(model, X, metric="mean")
+
+
+def test_explain_context_and_buildup_require_context_arguments(data, model):
+    X_context, y_context, X, y = data
+    for kwargs in (
+        {},
+        {"X_context": X_context},
+        {"y_context": y_context},
+    ):
+        with pytest.raises(ValueError, match=r"X_context.*y_context"):
+            interp.explain_context(model, X, y, **kwargs)
+        with pytest.raises(ValueError, match=r"X_context.*y_context"):
+            interp.buildup(model, X, y, row=0, **kwargs)
