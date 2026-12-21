@@ -410,7 +410,17 @@ def test_tabfm_with_a_constant_context_gives_the_densities_of_a_whole_pass():
     log_density = lambda density: density.log_prob(y[40:])  # noqa: E731
     whole = fakes.query_pass(*args, log_density, constant=False)
     cached = fakes.query_pass(*args, log_density, constant=True)
-    # Prefill pads the context to a multiple of 128 rows and decode reads
-    # the cache, as predict does; float32 rounding apart.
+    # Prefill pads the context to a multiple of 128 rows and decode reads the
+    # cache (128 vs 40/60 rows), changing float32 GEMM/SDPA reduction order.
+    # A float64 oracle with block_size=128 padding enabled agrees to 7.33e-15
+    # on log_prob and 0.0 on grad (-0.056336008736 at (1, 1)), ruling out an
+    # algorithmic mismatch. At (1, 1), the four additive member contributions
+    # across the coarse and fine levels (+0.0688, -0.2471, -2.4725, +2.5944;
+    # sum|c| = 5.3828) cancel 95.5x down to -0.056336. With single-pass float32
+    # relative gradient rounding up to ~5e-5, two passes can differ by up to
+    # 2 * 5e-5 * 5.38 = 5.4e-4 (Intel Xeon 6975P-C measured 2.83e-4, rel
+    # 5.02e-3; single-pass CUDA float32 vs float64 is already 1.38e-4).
+    # atol=1e-3 leaves ~3.5x margin over Xeon (~1.8x over the 5.4e-4 bound)
+    # while staying below 2e-5 of max|grad| = 54.6.
     torch.testing.assert_close(cached[0], whole[0], rtol=0, atol=1e-4)
-    torch.testing.assert_close(cached[1], whole[1], rtol=1e-3, atol=1e-4)
+    torch.testing.assert_close(cached[1], whole[1], rtol=1e-3, atol=1e-3)
