@@ -1704,9 +1704,7 @@ def test_predict_members_handles_single_class_without_loading(
         [0.5, 0.2, 0.3],
     ],
 )
-def test_nominal_permuted_classes_align_to_first_member_order(
-    pooling, class_prior
-):
+def test_nominal_permuted_classes_align_to_declared_order(pooling, class_prior):
     rng = np.random.default_rng(21)
     X_train = rng.normal(size=(40, 2))
     X_test = rng.normal(size=(6, 2))
@@ -1738,17 +1736,16 @@ def test_nominal_permuted_classes_align_to_first_member_order(
     ).fit(X_train, y_train)
 
     assert list(matched.classes_) == canonical
-    assert list(permuted.classes_) == first_order
-    back = np.array([first_order.index(label) for label in canonical])
+    assert list(permuted.classes_) == canonical
     np.testing.assert_allclose(
-        permuted.context_prior_[back],
+        permuted.context_prior_,
         matched.context_prior_,
         rtol=0,
         atol=1e-14,
     )
     if matched.class_prior_weights_ is not None:
         np.testing.assert_allclose(
-            permuted.class_prior_weights_[back],
+            permuted.class_prior_weights_,
             matched.class_prior_weights_,
             rtol=0,
             atol=1e-14,
@@ -1757,19 +1754,82 @@ def test_nominal_permuted_classes_align_to_first_member_order(
     matched_probs = matched.predict_proba(X_test)
     permuted_probs = permuted.predict_proba(X_test)
     np.testing.assert_allclose(
-        permuted_probs[:, back], matched_probs, rtol=0, atol=1e-12
+        permuted_probs, matched_probs, rtol=0, atol=1e-12
     )
 
     member_dists = permuted.predict_members(X_test)
     matched_dists = matched.predict_members(X_test)
     for name in permuted.named_estimators_:
-        assert list(member_dists[name].classes) == first_order
+        assert list(member_dists[name].classes) == canonical
         np.testing.assert_allclose(
-            member_dists[name].probabilities[:, back],
+            member_dists[name].probabilities,
             matched_dists[name].probabilities,
             rtol=0,
             atol=1e-12,
         )
+
+
+@pytest.mark.parametrize("pooling", ["linear", "geometric"])
+def test_nominal_class_prior_sequence_uses_declared_order_when_member0_permuted(
+    pooling,
+):
+    rng = np.random.default_rng(25)
+    X_train = rng.normal(size=(40, 2))
+    X_test = rng.normal(size=(5, 2))
+    declared = ["gamma", "alpha", "beta"]
+    y_train = pd.Categorical(
+        ["gamma"] * 8 + ["alpha"] * 12 + ["beta"] * 20,
+        categories=declared,
+        ordered=False,
+    )
+    probs_a = {"alpha": 0.2, "beta": 0.5, "gamma": 0.3}
+    probs_b = {"alpha": 0.6, "beta": 0.1, "gamma": 0.3}
+    target_prior = [1.0, 2.0, 4.0]  # for declared: gamma=1, alpha=2, beta=4
+
+    model = lazy.LazyEnsembleModel(
+        [
+            _FixedOrderClassifier(["beta", "gamma", "alpha"], probs_a),
+            _FixedOrderClassifier(["alpha", "beta", "gamma"], probs_b),
+        ],
+        pooling=pooling,
+        weights=[0.4, 0.6],
+        class_prior=target_prior,
+    ).fit(X_train, y_train)
+
+    assert list(model.classes_) == declared
+    dict_ref = lazy.LazyEnsembleModel(
+        [
+            _FixedOrderClassifier(["beta", "gamma", "alpha"], probs_a),
+            _FixedOrderClassifier(["alpha", "beta", "gamma"], probs_b),
+        ],
+        pooling=pooling,
+        weights=[0.4, 0.6],
+        class_prior={"gamma": 1.0, "alpha": 2.0, "beta": 4.0},
+    ).fit(X_train, y_train)
+    np.testing.assert_allclose(
+        model.predict_proba(X_test),
+        dict_ref.predict_proba(X_test),
+        rtol=0,
+        atol=1e-14,
+    )
+
+    member_dists = model.predict_members(X_test)
+    m0, m1 = list(model.named_estimators_)
+    pa = member_dists[m0].probabilities
+    pb = member_dists[m1].probabilities
+    if pooling == "linear":
+        raw_pool = 0.4 * pa + 0.6 * pb
+    else:
+        log_p = 0.4 * np.log(pa) + 0.6 * np.log(pb)
+        raw_pool = np.exp(log_p - log_p.max(axis=1, keepdims=True))
+        raw_pool /= raw_pool.sum(axis=1, keepdims=True)
+    ctx_prior = np.array([8.0, 12.0, 20.0]) / 40.0
+    weights = (np.asarray(target_prior) / 7.0) / ctx_prior
+    expected = raw_pool * weights
+    expected /= expected.sum(axis=1, keepdims=True)
+    np.testing.assert_allclose(
+        model.predict_proba(X_test), expected, rtol=0, atol=1e-12
+    )
 
 
 def test_nominal_alignment_handles_mixed_labels_and_unexposed_classes():
@@ -1842,6 +1902,7 @@ def test_ordered_class_order_mismatch_raises_naming_both_orders():
         pool.fit(X_train, y_train)
     assert str(swapped) in str(fit_err.value)
     assert str(declared) in str(fit_err.value)
+    assert "member '_fixedorderclassifier_2'" in str(fit_err.value)
     assert not hasattr(pool, "is_fitted_")
 
     with pytest.raises(ValueError) as pool_err:
@@ -1857,9 +1918,11 @@ def test_ordered_class_order_mismatch_raises_naming_both_orders():
             "linear",
             np.asarray(declared, dtype=object),
             True,
+            names=["m0"],
         )
     assert str(swapped) in str(pool_err.value)
     assert str(declared) in str(pool_err.value)
+    assert "member 'm0'" in str(pool_err.value)
 
     unexposed = lazy.LazyEnsembleModel(
         [
@@ -1873,6 +1936,7 @@ def test_ordered_class_order_mismatch_raises_naming_both_orders():
         unexposed.predict_members(X_test)
     assert str(swapped) in str(pred_err.value)
     assert str(list(unexposed.classes_)) in str(pred_err.value)
+    assert "member '_fixedorderclassifier'" in str(pred_err.value)
 
     with pytest.raises(ValueError) as flag_err:
         ensemble._pool_classes(
@@ -1887,9 +1951,11 @@ def test_ordered_class_order_mismatch_raises_naming_both_orders():
             "linear",
             np.asarray(declared, dtype=object),
             True,
+            names=["bad_flag"],
         )
     assert "ordered_" in str(flag_err.value)
     assert str(declared) in str(flag_err.value)
+    assert "member 'bad_flag'" in str(flag_err.value)
 
 
 def test_different_or_duplicate_class_sets_raise_naming_both_sets():
@@ -1897,30 +1963,49 @@ def test_different_or_duplicate_class_sets_raise_naming_both_sets():
     X_train = rng.normal(size=(30, 2))
     target = ["alpha", "beta", "gamma"]
     other = ["alpha", "beta", "delta"]
+    superset = ["alpha", "beta", "gamma", "delta"]
     y_train = np.array(np.resize(target, len(X_train)), dtype=object)
     probs_ok = {"alpha": 0.2, "beta": 0.5, "gamma": 0.3}
     probs_bad = {"alpha": 0.2, "beta": 0.5, "delta": 0.3}
+    probs_extra = {"alpha": 0.2, "beta": 0.4, "gamma": 0.3, "delta": 0.1}
 
-    for members in (
-        [_FixedOrderClassifier(other, probs_bad)],
-        [
-            _FixedOrderClassifier(target, probs_ok),
-            _FixedOrderClassifier(other, probs_bad),
-        ],
+    for members, expected_member, bad_labels in (
+        (
+            [_FixedOrderClassifier(other, probs_bad)],
+            "_fixedorderclassifier",
+            other,
+        ),
+        (
+            [
+                _FixedOrderClassifier(target, probs_ok),
+                _FixedOrderClassifier(other, probs_bad),
+            ],
+            "_fixedorderclassifier_2",
+            other,
+        ),
+        (
+            [
+                _FixedOrderClassifier(target, probs_ok),
+                _FixedOrderClassifier(superset, probs_extra),
+            ],
+            "_fixedorderclassifier_2",
+            superset,
+        ),
     ):
         with pytest.raises(ValueError) as fit_err:
             lazy.LazyEnsembleModel(members, pooling="linear").fit(
                 X_train, y_train
             )
-        assert str(other) in str(fit_err.value)
+        assert str(bad_labels) in str(fit_err.value)
         assert str(target) in str(fit_err.value)
+        assert f"member {expected_member!r}" in str(fit_err.value)
 
     with pytest.raises(ValueError) as pool_err:
         ensemble._pool_classes(
             [
                 distributions.CategoricalDistribution(
-                    [[0.2, 0.5, 0.3]],
-                    np.asarray(other, dtype=object),
+                    [[0.2, 0.4, 0.3, 0.1]],
+                    np.asarray(superset, dtype=object),
                     False,
                 )
             ],
@@ -1928,9 +2013,11 @@ def test_different_or_duplicate_class_sets_raise_naming_both_sets():
             "linear",
             np.asarray(target, dtype=object),
             False,
+            names=["extra_member"],
         )
-    assert str(other) in str(pool_err.value)
+    assert str(superset) in str(pool_err.value)
     assert str(target) in str(pool_err.value)
+    assert "member 'extra_member'" in str(pool_err.value)
 
     dups = np.array(["alpha", "alpha", "beta"], dtype=object)
     with pytest.raises(ValueError) as dup_err:

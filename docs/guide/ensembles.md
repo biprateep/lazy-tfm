@@ -94,10 +94,11 @@ zero-weight members), call `predict_members`:
 member_dists = model.predict_members(X_test)  # dict in named_estimators_ order
 ```
 
-For classifiers, `predict_members(X_test)` returns un-reweighted member
-distributions aligned to `classes_`; when `class_prior` is not `"context"`,
-`predict_proba` and `predict_distribution` reweight the pooled result by
-Bayes' rule.
+For classifiers, `predict_members(X_test)` returns member distributions
+aligned to `classes_`, before the pool's `class_prior`: when the pool's
+`class_prior` is not `"context"`, `predict_proba` and `predict_distribution`
+reweight the pooled result by Bayes' rule (a member with its own `class_prior`
+still applies it).
 
 ```{figure} ../figures/figs/pooling.svg
 :class: lazy-figure
@@ -132,11 +133,11 @@ bar distribution reach far into the tails), and answers with a
 
 On classes (`task="classification"` or class targets), members must agree on
 the set of class labels and on whether they are ordered (`ordered_`). For
-nominal classes, `fit` aligns `classes_` (along with `context_prior_` and
-`class_prior_weights_`) to the first member's `classes_` when it exposes one,
-and both pooling and `predict_members` permute every other member's probability
-columns by label to match `classes_`. For ordered classes, every member must share the
-exact declared order of `classes_`; a mismatch raises `ValueError`. No pooling
+nominal classes, every member's probability columns are aligned by label to
+match the ensemble's declared `classes_` from `fit` (including in gradient
+attributions). For ordered classes, every member must share the exact declared
+order of `classes_`; a mismatch raises `ValueError` naming the member and both
+orders. No pooling
 grid is used: `"geometric"` pools normalized class probabilities in log space
 (floored at $10^{-10} / K$) and `"linear"` averages them on the simplex, while
 `"quantile"` is refused (for ordered classes, averaging CDFs equals
