@@ -498,6 +498,8 @@ If you use a pretrained encoder, cite its network as well as lazy:
   Extractors for Time Series Classification. arXiv:2510.26777. TiRex's
   licence asks a product that uses it to display "Built with technology
   from NXAI".
+- t0: Meyer, L., et al. (2026). t0: A Time-Series Foundation Model for
+  Forecasting with Context. arXiv:2609.24559.
 - MOMENT: Goswami, M., et al. (2024). MOMENT: A Family of Open Time-series
   Foundation Models. ICML.
 - MantisV2: Feofanov, V., et al. (2026). MantisV2: Closing the Zero-Shot Gap in

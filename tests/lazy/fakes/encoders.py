@@ -598,7 +598,7 @@ class T0(Network):
             use_arcsinh=True,
             eps=0.01,
             eps_mode="std_clamp",
-            zero_no_value=True,
+            zero_no_value=False,
         )
         self.patcher = t0.patcher.Patcher(patch)
 

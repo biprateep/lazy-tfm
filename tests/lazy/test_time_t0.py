@@ -31,7 +31,7 @@ def _tiny_forecaster(eps_mode="std_clamp", use_arcsinh=True):
         scaler_use_arcsinh=use_arcsinh,
         scaler_eps=0.01,
         scaler_eps_mode=eps_mode,
-        scaler_zero_no_value=True,
+        scaler_zero_no_value=False,
     )
     torch.manual_seed(0)
     return t0.T0Forecaster.from_config(cfg).eval()
@@ -219,12 +219,13 @@ def test_t0_gamma_pretrained_with_fake_encoder(monkeypatch, tmp_path):
 
 
 def test_t0_gamma_hub_pin_is_verified():
-    """Blocks merge until unverified draft placeholders are replaced."""
+    """Checks the pinned Hugging Face metadata for t0-gamma."""
     from lazy.models import _hub  # noqa: PLC0415
 
     spec = _hub.get_checkpoint("time", "t0-gamma")
-    assert not spec.revision.startswith("UNVERIFIED")
+    assert spec.revision == "fef67abad3eed4f227c7b536a6e8ee4e9ab1080d"
     assert len(spec.revision) == 40
-    assert spec.size_bytes > 0
-    assert spec.parameters > 0
-    assert "unverified" not in spec.license_name.lower()
+    assert spec.size_bytes == 1_022_493_452
+    assert spec.parameters == 255_614_293
+    assert spec.license_name == "Apache-2.0"
+    assert spec.commercial_use is True
