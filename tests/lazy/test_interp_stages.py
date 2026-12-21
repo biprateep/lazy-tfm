@@ -799,7 +799,14 @@ def test_integrated_gradients_start_at_every_stage_and_sum_to_the_gain(
         backend, n_columns=n_columns, table="reduce", statistics=False
     ).fit(*series[:2])
     for at in interp.stages(model):
-        explanation = _integrated(model, series, at=at)
+        if at == "input":
+            with pytest.raises(
+                ValueError, match=r"tabularizer\['notes'\].*at=None"
+            ):
+                _integrated(model, series, at=at)
+            explanation = _integrated(model, series, at=None)
+        else:
+            explanation = _integrated(model, series, at=at)
         # Each source column is one feature at every stage, but the
         # number, which the table's reduced column mixes at the output.
         reduced = at == "tabularizer" and n_columns is not None
@@ -3372,3 +3379,409 @@ def test_integer_fitted_pipeline_uses_x_names_when_explained_with_array(
             np.testing.assert_allclose(
                 int_exp.values, str_exp.values, rtol=1e-12, atol=1e-12
             )
+
+
+class _BarrierStep(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
+    """Identity transformer with no registered differentiable forward."""
+
+    def fit(self, X, y=None):  # noqa: GS030 - sklearn API.
+        return self
+
+    def transform(self, X):  # noqa: GS030 - sklearn API.
+        return X
+
+
+def test_explicit_input_raises_on_step_barrier_while_none_warns(
+    backend, numbers
+):
+    X_context, y_context, X, y = numbers
+    pipe = lazy.LazyPipeline(
+        [("barrier", _BarrierStep()), ("model", backend())]
+    ).fit(X_context, y_context)
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"cannot start at at='input'.*'barrier'.*"
+            r"at=None.*'permutation', 'loco', or 'shapley'"
+        ),
+    ):
+        interp.explain(
+            pipe,
+            X,
+            y,
+            X_context,
+            y_context,
+            method="gradient",
+            at="input",
+        )
+    with pytest.warns(lazy.LazyWarning, match="barrier to gradients"):
+        stopped = interp.explain(
+            pipe, X, y, X_context, y_context, method="gradient", at=None
+        )
+    assert stopped.stage == "barrier"
+    assert [b.step for b in stopped.barriers] == ["barrier"]
+    # Removal methods still treat at="input" as the raw input.
+    for method in ("permutation", "loco", "shapley"):
+        kwargs = (
+            {"X_context": X_context, "y_context": y_context}
+            if method != "permutation"
+            else {}
+        )
+        removal = interp.explain(
+            pipe, X, y, method=method, at="input", **kwargs
+        )
+        assert removal.stage is None
+    with pytest.raises(ValueError, match=r"'barrier'"):
+        interp.explain_context(
+            pipe,
+            X[:2],
+            y[:2],
+            X_context,
+            y_context,
+            method="gradient",
+            at="input",
+        )
+
+
+def test_explicit_input_raises_on_tabularizer_after_step_zero(backend, images):
+    X_context, y_context, X, y = images
+    pipe = lazy.LazyPipeline(
+        [
+            ("identity", _BarrierStep()),
+            (
+                "tabularizer",
+                lazy.Tabularizer(
+                    {"cutout": lazy.image.Pixels(size=2, n_channels=1)}
+                ),
+            ),
+            ("model", backend()),
+        ]
+    ).fit(X_context, y_context)
+    with pytest.raises(
+        ValueError,
+        match=r"'identity'.*'tabularizer'.*at=None",
+    ):
+        interp.explain(
+            pipe,
+            X,
+            y,
+            X_context,
+            y_context,
+            method="gradient",
+            at="input",
+        )
+
+    # Even when step 0 is differentiable, a Tabularizer at step 1 is a barrier.
+    num_pipe = lazy.LazyPipeline(
+        [
+            (
+                "pass_num",
+                compose.ColumnTransformer(
+                    [("scale", preprocessing.StandardScaler(), ["number"])],
+                    remainder="passthrough",
+                    verbose_feature_names_out=False,
+                ).set_output(transform="pandas"),
+            ),
+            (
+                "tabularizer",
+                lazy.Tabularizer(
+                    {"cutout": lazy.image.Pixels(size=2, n_channels=1)}
+                ),
+            ),
+            ("model", backend()),
+        ]
+    ).fit(X_context, y_context)
+    with pytest.raises(ValueError, match=r"'tabularizer'.*at=None"):
+        interp.explain(
+            num_pipe,
+            X,
+            y,
+            X_context,
+            y_context,
+            method="gradient",
+            at="input",
+        )
+
+
+def test_explicit_input_raises_on_step_zero_tabularizer_internal_barriers(
+    backend, series, images
+):
+    X_context, y_context, X, y = series
+    pipe = _three_items(backend, statistics=False).fit(X_context, y_context)
+    with pytest.raises(ValueError, match=r"tabularizer\['notes'\].*at=None"):
+        interp.explain(
+            pipe,
+            X,
+            y,
+            X_context,
+            y_context,
+            method="gradient",
+            at="input",
+        )
+    with pytest.raises(ValueError, match=r"tabularizer\['notes'\].*at=None"):
+        interp.explain_context(
+            pipe,
+            X.iloc[:2],
+            y[:2],
+            X_context,
+            y_context,
+            method="gradient",
+            at="input",
+            through_encoders=True,
+        )
+
+    img_ctx, img_y_ctx, img_x, img_y = images
+    rem_pipe = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"cutout": lazy.image.Pixels(size=2, n_channels=1)},
+            remainder=_BarrierStep(),
+        ),
+        backend(),
+    ).fit(img_ctx, img_y_ctx)
+    with pytest.raises(ValueError, match=r"tabularizer\[remainder\].*at=None"):
+        interp.explain(
+            rem_pipe,
+            img_x,
+            img_y,
+            img_ctx,
+            img_y_ctx,
+            method="gradient",
+            at="input",
+        )
+
+
+@pytest.mark.filterwarnings("ignore::lazy.EnsembleSizeWarning")
+def test_explicit_input_raises_naming_member_on_partial_barrier_ensemble(
+    backend, numbers
+):
+    X_context, y_context, X, y = numbers
+    clean = lazy.LazyPipeline(
+        [("scale", preprocessing.StandardScaler()), ("model", backend())]
+    )
+    blocked = lazy.LazyPipeline(
+        [("barrier", _BarrierStep()), ("model", backend(random_state=1))]
+    )
+    ens = lazy.LazyEnsembleModel([clean, blocked]).fit(X_context, y_context)
+    blocked_name = list(ens.named_estimators_)[1]
+    with pytest.raises(
+        ValueError,
+        match=rf"{blocked_name}__barrier.*at=None",
+    ) as err:
+        interp.explain(
+            ens,
+            X,
+            y,
+            X_context,
+            y_context,
+            method="gradient",
+            at="input",
+        )
+    assert str(err.value).count(blocked_name) == 1
+    with pytest.warns(lazy.LazyWarning, match="barrier to gradients"):
+        stopped = interp.explain(
+            ens, X, y, X_context, y_context, method="gradient", at=None
+        )
+    assert [b.step for b in stopped.barriers] == [f"{blocked_name}__barrier"]
+
+
+def test_explicit_input_succeeds_on_barrier_free_pipelines(backend, images):
+    X_context, y_context, X, y = images
+    num_ctx, num_q = X_context[["number"]], X[["number"]]
+    scaled = lazy.LazyPipeline(
+        [("scale", preprocessing.StandardScaler()), ("model", backend())]
+    ).fit(num_ctx, y_context)
+    exp = interp.explain(
+        scaled,
+        num_q,
+        y,
+        num_ctx,
+        y_context,
+        method="gradient",
+        at="input",
+    )
+    assert exp.stage is None
+    assert exp.barriers == ()
+
+    tab_pipe = _tabularized(backend, statistics=False).fit(X_context, y_context)
+    tab_exp = interp.explain(
+        tab_pipe,
+        X,
+        y,
+        X_context,
+        y_context,
+        method="gradient",
+        at="input",
+    )
+    assert tab_exp.stage is None
+    assert tab_exp.barriers == ()
+
+
+def test_explain_context_explicit_input_through_encoders_rules(
+    backend, series, images
+):
+    X_context, y_context, X, y = series
+    barrier_pipe = _three_items(backend, statistics=False).fit(
+        X_context, y_context
+    )
+    for setting in (None, True):
+        with pytest.raises(ValueError, match=r"tabularizer\['notes'\]"):
+            interp.explain_context(
+                barrier_pipe,
+                X.iloc[:2],
+                y[:2],
+                X_context,
+                y_context,
+                method="gradient",
+                at="input",
+                through_encoders=setting,
+            )
+    with pytest.raises(ValueError, match=r"at='input'.*through_encoders=False"):
+        interp.explain_context(
+            barrier_pipe,
+            X.iloc[:2],
+            y[:2],
+            X_context,
+            y_context,
+            method="gradient",
+            at="input",
+            through_encoders=False,
+        )
+    for setting in (None, False):
+        stopped = interp.explain_context(
+            barrier_pipe,
+            X.iloc[:2],
+            y[:2],
+            X_context,
+            y_context,
+            method="gradient",
+            at=None,
+            through_encoders=setting,
+        )
+        assert np.isfinite(stopped.values).all()
+    with pytest.warns(lazy.LazyWarning, match=r"tabularizer\['notes'\]"):
+        warned = interp.explain_context(
+            barrier_pipe,
+            X.iloc[:2],
+            y[:2],
+            X_context,
+            y_context,
+            method="gradient",
+            at=None,
+            through_encoders=True,
+        )
+        assert np.isfinite(warned.values).all()
+
+    # Irregular PowerSpectrum also raises with default through_encoders=None.
+    rng = np.random.default_rng(7)
+    lcs = [
+        pd.DataFrame(
+            {
+                "time": np.sort(rng.uniform(0.0, 10.0, size=12)),
+                "channel": ["g"] * 12,
+                "value": rng.normal(size=12),
+            }
+        )
+        for _ in range(12)
+    ]
+    irr_X = pd.DataFrame({"lc": lcs, "x": rng.normal(size=12)})
+    irr_y = rng.normal(size=12)
+    irr_pipe = lazy.LazyPipeline(
+        [
+            (
+                "tab",
+                lazy.Tabularizer({"lc": lazy.time.PowerSpectrum(n_octaves=3)}),
+            ),
+            ("model", backend()),
+        ]
+    ).fit(irr_X, irr_y)
+    with pytest.raises(ValueError, match=r"tab\['lc'\]"):
+        interp.explain_context(
+            irr_pipe,
+            irr_X.iloc[:2],
+            irr_y[:2],
+            irr_X,
+            irr_y,
+            method="gradient",
+            at="input",
+        )
+
+    # Differentiable encoder: at="input" with None matches True.
+    img_ctx, img_y_ctx, img_x, img_y = images
+    diff_pipe = _tabularized(backend, statistics=False).fit(img_ctx, img_y_ctx)
+    args = (diff_pipe, img_x.iloc[:2], img_y[:2], img_ctx, img_y_ctx)
+    default_input = interp.explain_context(
+        *args, method="gradient", at="input", through_encoders=None
+    )
+    explicit_true = interp.explain_context(
+        *args, method="gradient", at="input", through_encoders=True
+    )
+    np.testing.assert_array_equal(default_input.values, explicit_true.values)
+    with pytest.raises(ValueError, match=r"at='input'.*through_encoders=False"):
+        interp.explain_context(
+            *args, method="gradient", at="input", through_encoders=False
+        )
+    at_none_default = interp.explain_context(
+        *args, method="gradient", at=None, through_encoders=None
+    )
+    at_none_false = interp.explain_context(
+        *args, method="gradient", at=None, through_encoders=False
+    )
+    np.testing.assert_array_equal(at_none_default.values, at_none_false.values)
+
+
+@pytest.mark.filterwarnings("ignore::lazy.EnsembleSizeWarning")
+def test_ensemble_mixed_stages_reports_all_barriers_and_title(backend, numbers):
+    X_context, y_context, X, y = numbers
+    m1 = lazy.LazyPipeline([("b1", _BarrierStep()), ("model", backend())])
+    m2 = lazy.LazyPipeline(
+        [("b2", _BarrierStep()), ("model", backend(random_state=1))]
+    )
+    ens = lazy.LazyEnsembleModel([m1, m2]).fit(X_context, y_context)
+    n1, n2 = list(ens.named_estimators_)
+    with pytest.raises(ValueError) as err:
+        interp.explain(
+            ens, X, y, X_context, y_context, method="gradient", at="input"
+        )
+    message = str(err.value)
+    assert f"{n1}__b1" in message
+    assert f"{n2}__b2" in message
+    assert message.count(f"{n1}__b1") == 1
+    assert message.count(f"{n2}__b2") == 1
+    assert "in member" not in message
+
+    with pytest.warns(lazy.LazyWarning, match="barrier to gradients"):
+        stopped = interp.explain(
+            ens, X, y, X_context, y_context, method="gradient", at=None
+        )
+    assert stopped.stage == f"{n1}__b1, {n2}__b2"
+    imp_plot = stopped.plot()
+    row_plot = stopped.plot_row(0)
+    try:
+        imp_title = imp_plot.figure._suptitle.get_text()
+        row_title = row_plot.figure._suptitle.get_text()
+        assert "at the input" not in imp_title
+        assert "at the input" not in row_title
+        assert "b1" in imp_title and "b2" in imp_title
+        assert "b1" in row_title and "b2" in row_title
+    finally:
+        plt.close(imp_plot.figure)
+        plt.close(row_plot.figure)
+
+    clean = lazy.LazyPipeline(
+        [
+            ("scale", preprocessing.StandardScaler()),
+            ("model", backend(random_state=1)),
+        ]
+    )
+    mixed = lazy.LazyEnsembleModel([m1, clean]).fit(X_context, y_context)
+    mn1, mn2 = list(mixed.named_estimators_)
+    with pytest.warns(lazy.LazyWarning, match="barrier to gradients"):
+        mixed_stopped = interp.explain(
+            mixed, X, y, X_context, y_context, method="gradient", at=None
+        )
+    assert mixed_stopped.stage == f"{mn1}__b1, {mn2}__input"
+    mixed_plot = mixed_stopped.plot()
+    try:
+        assert "at the input" not in mixed_plot.figure._suptitle.get_text()
+    finally:
+        plt.close(mixed_plot.figure)

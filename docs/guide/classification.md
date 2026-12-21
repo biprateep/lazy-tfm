@@ -127,10 +127,15 @@ tie-preserving equal-count bin of the top class, with columns `n`,
 mean of `|accuracy - confidence|` equals the expected calibration error.
 
 {func}`~lazy.metrics.summarize_classes` tabulates them all, and
-{func}`~lazy.metrics.density_scorer` scores a classifier with the
-counterpart of the density score it names. A test label that the context
-never held raises, unless `unseen="floor"` scores it as a class of
-probability 0, with a warning.
+{func}`~lazy.metrics.density_scorer` scores a classifier with any name in
+{data}`~lazy.metrics.SCORER_NAMES`: `"auto"` (the default: the full Brier
+score for nominal classes and RPS for ordered classes), `"brier"`,
+`"cde_loss"`, `"log_loss"`, `"nll"` (mapped to `"log_loss"`), and `"rps"` or
+`"crps"` (mapped to `"rps"`, ordered classes only). For
+{func}`~lazy.metrics.summarize_classes` and the class score functions, a test
+label that the context never held raises, unless `unseen="floor"` scores it as
+a class of probability 0, with a warning; {func}`~lazy.metrics.density_scorer`
+always raises on unseen test labels.
 
 ## With scikit-learn
 
@@ -160,8 +165,9 @@ category order, including ordinal targets such as `["c", "b", "a"]` or
 {func}`sklearn.metrics.log_loss` assume columns follow sorted label order
 (even passing `labels=model.classes_` warns in scikit-learn and still
 scores columns in sorted order), so they score non-sorted categories against
-the wrong columns. Use `metrics.density_scorer("nll")` (or `"cde_loss"`, or
-`"crps"` for ordinal RPS) in cross-validation and grid search, call
+the wrong columns. Use `metrics.density_scorer()` (or `"brier"`,
+`"log_loss"`, `"nll"`, `"cde_loss"`, and `"rps"` or `"crps"` for ordered
+classes) in cross-validation and grid search, call
 `metrics.log_loss(y, proba, classes=model.classes_)`, or reorder columns with
 `order = np.argsort(model.classes_)` (`proba[:, order]`,
 `labels=model.classes_[order]`) when passing probabilities to external

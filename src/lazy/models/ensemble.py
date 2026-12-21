@@ -48,6 +48,7 @@ import numpy.typing as npt
 import pandas as pd
 from sklearn import base as sklearn_base
 from sklearn import utils as sklearn_utils
+from sklearn.utils import validation
 
 from lazy import _arrays
 from lazy import _calibration
@@ -522,11 +523,29 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             if "categorical_features" in member.get_params(deep=False):
                 member.set_params(categorical_features=self.is_categorical_)
             member.fit(context, labels)
+        self._align_fitted_classes(members)
         self.estimators_ = [member for _, member in members]
         self.named_estimators_ = sklearn_utils.Bunch(**dict(members))
         self.weights_ = weights
         self.pooling_ = pooling
         self.provenance_ = self._provenance(members)
+
+    def _align_fitted_classes(self, members: list[tuple[str, Any]]) -> None:
+        """Validates member classes against ``self.classes_``."""
+        for name, member in members:
+            spec = _member_class_spec(member, self.ordered_)
+            if spec is None:
+                continue
+            member_classes, member_ordered = spec
+            if _check_class_order(
+                member_classes,
+                member_ordered,
+                self.classes_,
+                self.ordered_,
+                member=name,
+            ):
+                continue
+            _class_permutation(member_classes, self.classes_, member=name)
 
     def _provenance(self, members: list[tuple[str, Any]]) -> dict[str, Any]:
         """What answered, for ``provenance_``."""
@@ -594,6 +613,62 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
 
     # -- predicting --------------------------------------------------------
 
+    def predict_members(  # noqa: GS030 - scikit-learn's X.
+        self, X: Any
+    ) -> dict[
+        str, distributions.Distribution | distributions.CategoricalDistribution
+    ]:
+        """Each member's predicted distribution, before pooling.
+
+        Returns one entry per member in ``named_estimators_`` order, including
+        members of weight zero. For classifiers, nominal member distributions
+        are aligned by label to ``classes_``; ordered members must share the
+        exact declared order of ``classes_``. Returned class distributions are
+        un-reweighted before the pool's ``class_prior``: when the pool's
+        ``class_prior`` is not ``"context"``,
+        :meth:`~lazy.base.BaseDensityRegressor.predict_distribution` and
+        :meth:`~lazy.base.BaseDensityRegressor.predict_proba` apply
+        :func:`lazy._calibration.reweight_prior` after pooling (a member given
+        its own ``class_prior`` still applies it).
+
+        Every member's distribution for every row of ``X`` is held in memory at
+        once (the sum of the members' distributions across all rows), unlike
+        chunked :meth:`~lazy.base.BaseDensityRegressor.predict_distribution`.
+
+        Args:
+            X: Features with the columns ``fit`` saw, shape
+                (n_samples, n_features).
+
+        Returns:
+            Mapping from member name (``named_estimators_`` order) to that
+            member's per-row distribution.
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If the ensemble is not fitted.
+            ValueError: If ``X`` has no rows or wrong columns, or if a
+                classifying member disagrees on ``classes_`` or ``ordered_``.
+            RuntimeError: If a classifying member does not return a
+                :class:`~lazy.distributions.CategoricalDistribution`.
+        """
+        validation.check_is_fitted(self)
+        checked = self._check_features(X)
+        queries = self._member_features(checked, self.estimators_)
+        classifies = self._classifies()
+        result: dict[
+            str,
+            distributions.Distribution | distributions.CategoricalDistribution,
+        ] = {}
+        for name, member, query in zip(
+            self.named_estimators_, self.estimators_, queries, strict=True
+        ):
+            dist = member.predict_distribution(query)
+            if classifies:
+                dist = _align_member_distribution(
+                    dist, self.classes_, self.ordered_, member=name
+                )
+            result[name] = dist
+        return result
+
     def _predict_class_proba(self, X: pd.DataFrame) -> _typing.FloatArray:
         size = int(self.chunk_size) or len(X)
         chunks = []
@@ -612,6 +687,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                     self.pooling_,
                     self.classes_,
                     self.ordered_,
+                    names=list(self.named_estimators_),
                 )
             )
         return np.concatenate(chunks)
@@ -983,23 +1059,110 @@ def _pool(
     return distributions.HistogramDistribution(edges, pooled)
 
 
-def _checked_member_proba(
-    part: Any, classes: npt.NDArray[Any], ordered: bool
-) -> _typing.FloatArray:
-    """Checks one member's class distribution and returns its probabilities."""
-    if not isinstance(part, distributions.CategoricalDistribution):
-        raise RuntimeError(
-            "a classifying pool expected CategoricalDistribution from every "
-            f"member, got {type(part).__name__}"
+def _member_class_spec(
+    member: Any, default_ordered: bool
+) -> tuple[npt.NDArray[Any], bool] | None:
+    """A fitted member's ``(classes_, ordered_)``, if it exposes classes."""
+    classes = getattr(
+        member, "classes_", getattr(_model(member), "classes_", None)
+    )
+    if classes is None:
+        return None
+    ordered = bool(
+        getattr(
+            member,
+            "ordered_",
+            getattr(_model(member), "ordered_", default_ordered),
         )
-    if part.ordered != ordered or not np.array_equal(part.classes, classes):
+    )
+    return np.asarray(classes), ordered
+
+
+def _check_class_order(
+    member_classes: npt.NDArray[Any],
+    member_ordered: bool,
+    classes: npt.NDArray[Any],
+    ordered: bool,
+    *,
+    member: str | None = None,
+) -> bool:
+    """Checks ``ordered`` and order match; returns True if already aligned."""
+    who = "" if member is None else f" (member {member!r})"
+    if member_ordered != ordered:
         raise ValueError(
-            "every member of a classifying pool must share classes_ and "
-            "ordered_: "
-            f"{(list(part.classes), part.ordered)} "
+            f"every member of a classifying pool must share ordered_{who}: "
+            f"{(list(member_classes), member_ordered)} "
             f"!= {(list(classes), ordered)}"
         )
-    return part.probabilities
+    if np.array_equal(member_classes, classes):
+        return True
+    if ordered:
+        raise ValueError(
+            "every member of an ordered classifying pool must share the same "
+            f"declared class order{who}: "
+            f"{list(member_classes)} != {list(classes)}"
+        )
+    return False
+
+
+def _class_permutation(
+    source_classes: npt.NDArray[Any],
+    target_classes: npt.NDArray[Any],
+    *,
+    member: str | None = None,
+) -> npt.NDArray[np.intp]:
+    """Index permutation aligning ``source_classes`` to ``target_classes``."""
+    source = pd.Index(source_classes, dtype=object)
+    target = pd.Index(target_classes, dtype=object)
+    perm = (
+        source.get_indexer(target)
+        if source.is_unique and target.is_unique and source.size == target.size
+        else None
+    )
+    if perm is None or (perm < 0).any():
+        who = "" if member is None else f" (member {member!r})"
+        raise ValueError(
+            f"every member of a classifying pool must share the same classes_"
+            f"{who}: {list(source_classes)} != {list(target_classes)}"
+        )
+    return perm.astype(np.intp)
+
+
+def _align_member_distribution(
+    part: Any,
+    classes: npt.NDArray[Any],
+    ordered: bool,
+    *,
+    member: str | None = None,
+) -> distributions.CategoricalDistribution:
+    """Checks one member's class distribution and aligns it to ``classes``."""
+    if not isinstance(part, distributions.CategoricalDistribution):
+        who = "" if member is None else f" (member {member!r})"
+        raise RuntimeError(
+            "a classifying pool expected CategoricalDistribution from every "
+            f"member{who}, got {type(part).__name__}"
+        )
+    if _check_class_order(
+        part.classes, part.ordered, classes, ordered, member=member
+    ):
+        return part
+    perm = _class_permutation(part.classes, classes, member=member)
+    return distributions.CategoricalDistribution(
+        part.probabilities[:, perm], classes, False
+    )
+
+
+def _checked_member_proba(
+    part: Any,
+    classes: npt.NDArray[Any],
+    ordered: bool,
+    *,
+    member: str | None = None,
+) -> _typing.FloatArray:
+    """Checks and aligns one member's class distribution."""
+    return _align_member_distribution(
+        part, classes, ordered, member=member
+    ).probabilities
 
 
 def _pool_classes(
@@ -1008,32 +1171,43 @@ def _pool_classes(
     pooling: Pooling,
     classes: npt.NDArray[Any],
     ordered: bool,
+    *,
+    names: Sequence[str] | None = None,
 ) -> _typing.FloatArray:
     """Pools members' class probabilities on the K-simplex.
 
     Args:
         parts: One :class:`~lazy.distributions.CategoricalDistribution` per
-            member, all sharing ``classes`` and ``ordered``.
+            member; nominal classes are aligned by label to ``classes``, while
+            ordered classes must share the exact declared order of ``classes``.
         weights: Member weights, shape (n_members,), summing to one.
         pooling: ``"geometric"`` (normalized weighted log-pool, floored at
             ``LOG_FLOOR / n_classes``) or ``"linear"`` (weighted mixture).
         classes: The pool's ``classes_``.
         ordered: Whether the pool's classes are ordered.
+        names: Optional member names, matching ``parts``, for error messages.
 
     Returns:
         Pooled probabilities, shape (n_rows, n_classes).
     """
-    checked = functools.partial(
-        _checked_member_proba, classes=classes, ordered=ordered
-    )
+
+    def checked_iter() -> Iterator[_typing.FloatArray]:
+        if names is None:
+            for part in parts:
+                yield _checked_member_proba(part, classes, ordered)
+        else:
+            for name, part in zip(names, parts, strict=True):
+                yield _checked_member_proba(part, classes, ordered, member=name)
+
     if pooling == "linear":
-        return _pooled_sum(weights, map(checked, parts))
+        return _pooled_sum(weights, checked_iter())
     floor = LOG_FLOOR / classes.size
 
-    def log_probs(part: Any) -> _typing.FloatArray:
-        return np.log(np.maximum(checked(part), floor))
+    def log_probs() -> Iterator[_typing.FloatArray]:
+        for proba in checked_iter():
+            yield np.log(np.maximum(proba, floor))
 
-    log_pool = _pooled_sum(weights, map(log_probs, parts))
+    log_pool = _pooled_sum(weights, log_probs())
     log_pool -= np.max(log_pool, axis=1, keepdims=True)
     pooled = np.exp(log_pool, out=log_pool)
     return pooled / pooled.sum(axis=1, keepdims=True)

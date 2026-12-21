@@ -44,7 +44,7 @@ datasets.list_datasets()
 | `plasticc_ddf_classes` | 32,926 | 11 | `true_target` | `classification` | PLAsTiCC simulated LSST light curves in the Deep Drilling Fields, with their classes | [Zenodo 2539456](https://zenodo.org/records/2539456) | CC BY 4.0 |
 | `chirp` | 1,000 | 1 | `y` | `regression` | A noisy chirp with chunks cut out, generated on the spot | Generated | MIT |
 
-Every dataset except DC1, PLAsTiCC and the chirp comes from
+Every dataset except DC1, MulTaBench, PYRREGULAR, PLAsTiCC and the chirp comes from
 [OpenML](https://www.openml.org) and is pinned to its OpenML id, so a later
 upload under the same name never changes what is loaded. DC1 is
 {func}`~lazy.datasets.fetch_dc1` with both of its files concatenated and the
@@ -268,6 +268,93 @@ column then holds the files' names and is left out of `modalities`. Each dataset
 source, which the `license` column links. If you use them, cite MulTaBench:
 Arazi et al. 2026, *MulTaBench: Benchmarking Multimodal Tabular Learning with
 Text and Image*, NeurIPS, arXiv:2605.10616.
+
+## PYRREGULAR
+
+[PYRREGULAR](https://github.com/fspinna/pyrregular) is a benchmark of naturally
+irregular time-series classification datasets. Its 34 ICLR 2026 benchmark
+datasets load by name, as `"pyrregular/<name>"`, from the
+[Hugging Face Hub](https://huggingface.co/datasets/splandi/pyrregular),
+pinned to the `data-v1` commit (`f416b1b432f2`) and verified
+against pinned SHA-256 checksums. They use only base dependencies
+(`huggingface-hub` and `h5py`) and cache under
+{func}`~lazy.datasets.data_home`.
+
+Each dataset returns a single `object`-dtype feature column `"series"`, where
+each non-missing cell is a long-format DataFrame with columns
+`("time", "channel", "value")` (`"channel"` is a {class}`pandas.Categorical`),
+and `modalities={"series": "time"}`. Static covariates (such as age and sex in
+PhysioNet 2012 and 2019) are dropped. Time units vary by dataset: a step index
+for the UEA and UCR sets, seconds for `physionet2012`, hours for
+`physionet2019` and `mimic3`, `datetime64[ns]` timestamps for most others, and
+`[0, 1]` scaled to integers up to `100,000,000` for `abf`.
+
+The target is an unordered {class}`pandas.Categorical` of upstream's class
+codes, not human-readable names, and codes can differ from the original labels
+(for example, in `pickup_gesture_wiimote_z`, code `1` corresponds to label `10`
+and code `2` corresponds to label `2`). `split=True` returns the benchmark's
+default train/test split; `split=False` concatenates training rows followed by
+test rows.
+
+```python
+train, test = datasets.load_dataset("pyrregular/garment", split=True)
+model = lazy.make_pipeline(
+    lazy.Tabularizer({col: lazy.time.Statistics() for col in train.modalities}),
+    lazy.LazyModel(),
+)
+model.fit(train.X, train.y)
+```
+
+| Name | Rows | Channels | Classes | Target | Split | License |
+|---|---:|---:|---:|---|---|---|
+| `pyrregular/abf` | 930 | 1 | 3 | `class_default` | `split_default` | CC-BY-4.0 |
+| `pyrregular/all_gesture_wiimote_x` | 1,000 | 1 | 10 | `class_default` | `split_default` | unknown (https://timeseriesclassification.com/) |
+| `pyrregular/all_gesture_wiimote_y` | 1,000 | 1 | 10 | `class_default` | `split_default` | unknown (https://timeseriesclassification.com/) |
+| `pyrregular/all_gesture_wiimote_z` | 1,000 | 1 | 10 | `class_default` | `split_default` | unknown (https://timeseriesclassification.com/) |
+| `pyrregular/animals` | 102 | 2 | 3 | `class_default` | `split_default` | other (https://research.fs.usda.gov/pnw/projects/starkeyproject) |
+| `pyrregular/asphalt_obstacles_coordinates` | 781 | 3 | 4 | `class_default` | `split_default` | unknown (https://timeseriesclassification.com/) |
+| `pyrregular/asphalt_pavement_type_coordinates` | 2,111 | 3 | 3 | `class_default` | `split_default` | unknown (https://timeseriesclassification.com/) |
+| `pyrregular/asphalt_regularity_coordinates` | 1,502 | 3 | 2 | `class_default` | `split_default` | unknown (https://timeseriesclassification.com/) |
+| `pyrregular/character_trajectories` | 2,858 | 3 | 20 | `class_default` | `split_default` | CC-BY-4.0 |
+| `pyrregular/dodger_loop_day` | 158 | 1 | 7 | `class_default` | `split_default` | CC-BY-4.0 |
+| `pyrregular/dodger_loop_game` | 158 | 1 | 2 | `class_default` | `split_default` | CC-BY-4.0 |
+| `pyrregular/dodger_loop_weekend` | 158 | 1 | 2 | `class_default` | `split_default` | CC-BY-4.0 |
+| `pyrregular/garment` | 24 | 9 | 2 | `productivity_binary` | `split` | CC-BY-4.0 |
+| `pyrregular/geolife_supervised` | 5,977 | 2 | 11 | `class_default` | `split_default` | Microsoft Research License Agreement (non-commercial research only; https://www.microsoft.com/en-us/download/details.aspx?id=52367) |
+| `pyrregular/gesture_mid_air_d1` | 338 | 1 | 26 | `class_default` | `split_default` | unknown (https://timeseriesclassification.com/) |
+| `pyrregular/gesture_mid_air_d2` | 338 | 1 | 26 | `class_default` | `split_default` | unknown (https://timeseriesclassification.com/) |
+| `pyrregular/gesture_mid_air_d3` | 338 | 1 | 26 | `class_default` | `split_default` | unknown (https://timeseriesclassification.com/) |
+| `pyrregular/gesture_pebble_z1` | 304 | 1 | 6 | `class_default` | `split_default` | unknown (https://timeseriesclassification.com/) |
+| `pyrregular/gesture_pebble_z2` | 304 | 1 | 6 | `class_default` | `split_default` | unknown (https://timeseriesclassification.com/) |
+| `pyrregular/insect_wingbeat` | 50,000 | 200 | 10 | `class_default` | `split_default` | unknown (https://timeseriesclassification.com/) |
+| `pyrregular/japanese_vowels` | 640 | 12 | 9 | `class_default` | `split_default` | CC-BY-4.0 |
+| `pyrregular/ldfpa` | 273 | 12 | 11 | `Activity` | `split_default` | CC-BY-4.0 |
+| `pyrregular/melbourne_pedestrian` | 3,633 | 1 | 10 | `class_default` | `split_default` | CC-BY-4.0 |
+| `pyrregular/mimic3` | 57 | 17 | 2 | `y_true` | `split` | ODbL-1.0 |
+| `pyrregular/plaid` | 1,074 | 1 | 11 | `class_default` | `split_default` | CC-BY-4.0 (unconfirmed; https://doi.org/10.6084/m9.figshare.11605074) |
+| `pyrregular/pamap2` | 124 | 52 | 16 | `class_default` | `split_default` | CC-BY-4.0 |
+| `pyrregular/physionet2012` | 7,990 | 37 | 2 | `In-hospital_death` | `split_default` | ODC-By-1.0 |
+| `pyrregular/physionet2019` | 40,334 | 34 | 2 | `class_default` | `split_default` | CC-BY-4.0 |
+| `pyrregular/pickup_gesture_wiimote_z` | 100 | 1 | 10 | `class_default` | `split_default` | unknown (https://timeseriesclassification.com/) |
+| `pyrregular/seabirds` | 108 | 4 | 3 | `species` | `split_default` | CC0-1.0 |
+| `pyrregular/shake_gesture_wiimote_z` | 100 | 1 | 10 | `class_default` | `split_default` | unknown (https://timeseriesclassification.com/) |
+| `pyrregular/spoken_arabic_digits` | 8,798 | 13 | 10 | `class_default` | `split_default` | CC-BY-4.0 |
+| `pyrregular/taxi` | 121,312 | 2 | 3 | `class_default` | `split_default` | CC-BY-4.0 |
+| `pyrregular/vehicles` | 381 | 2 | 2 | `class_default` | `split_default` | unknown (https://dl.acm.org/doi/pdf/10.1145/3167132.3167225) |
+
+Dataset sizes come from Table 6 of Spinnato & Landi 2026 (*PYRREGULAR: A
+Unified Framework for Irregular Time Series, with Classification Benchmarks*,
+ICLR, arXiv:2505.06047). From Table 4 of that paper, `pamap2` (~0.83 GB) and
+`insect_wingbeat` (~0.36 GB) are the largest downloads; small sets such as
+`pickup_gesture_wiimote_z` are under 100 kB. Loading `taxi` constructs 121,312
+per-series DataFrames (about 18 s on CPU in synthetic tests).
+
+Each dataset remains subject to its upstream source's license and terms.
+`lazy` grants no rights to any dataset, and `unknown` is not permission to use
+or redistribute data. `pyrregular/geolife_supervised` is under the Microsoft
+Research License Agreement for non-commercial research only, and its raw traces
+must be obtained from Microsoft. `unknown` entries come mainly from the UEA &
+UCR archives and Vehicles.
 
 ## PLAsTiCC
 

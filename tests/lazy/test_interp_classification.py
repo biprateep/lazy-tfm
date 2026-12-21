@@ -6,6 +6,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn import base as sklearn_base
 from sklearn import preprocessing
 import standins
 import tiny_classifiers
@@ -671,4 +672,237 @@ def test_explain_gradient_on_tiny_tabicl_classifier(
         metric="log_loss",
         method="gradient",
     )
+    assert np.isfinite(ctx.values).all()
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["loco", "shapley", "permutation", "gradient", "integrated_gradients"],
+)
+def test_explain_class_probability_without_y_matches_with_y(class_data, method):
+    X_context, y_context, X, y = class_data
+    X_ctx, y_ctx = X_context.iloc[:24], y_context[:24]
+    X_q, y_q = X.iloc[:5], y[:5]
+    clf = standins.SoftKNNStandIn(n_estimators=2, progress=False)
+    fitted = clf.fit(X_ctx, y_ctx)
+    kwargs = {"metric": "p:hi", "method": method}
+    if method != "permutation":
+        kwargs["X_context"] = X_ctx
+        kwargs["y_context"] = y_ctx
+    if method == "integrated_gradients":
+        kwargs["n_steps"] = 4
+    with_y = interp.explain(fitted, X_q, y_q, **kwargs)
+    without_y = interp.explain(fitted, X_q, **kwargs)
+    assert without_y.y is None
+    np.testing.assert_array_equal(without_y.values, with_y.values)
+    np.testing.assert_array_equal(without_y.full_values, with_y.full_values)
+
+
+def test_explain_context_and_buildup_class_probability_without_y(class_data):
+    X_context, y_context, X, y = class_data
+    X_ctx, y_ctx = X_context.iloc[:20], y_context[:20]
+    X_q, y_q = X.iloc[:4], y[:4]
+    clf = standins.SoftKNNStandIn(n_estimators=2, progress=False)
+    fitted = clf.fit(X_ctx, y_ctx)
+    for method in ("gradient", "loo"):
+        kwargs = {"metric": "p:hi", "method": method}
+        if method == "loo":
+            kwargs["rows"] = [0, 3]
+        with_y = interp.explain_context(
+            fitted, X_q, y_q, X_ctx, y_ctx, **kwargs
+        )
+        without_y = interp.explain_context(
+            fitted, X_q, X_context=X_ctx, y_context=y_ctx, **kwargs
+        )
+        assert without_y.y is None
+        np.testing.assert_array_equal(without_y.values, with_y.values)
+        np.testing.assert_array_equal(without_y.full_values, with_y.full_values)
+    buildup_with_y = interp.buildup(
+        clf, X_q, y_q, X_ctx, y_ctx, row=1, order="row", metric="p:hi"
+    )
+    buildup_without_y = interp.buildup(
+        clf,
+        X_q,
+        X_context=X_ctx,
+        y_context=y_ctx,
+        row=1,
+        order="row",
+        metric="p:hi",
+    )
+    assert buildup_without_y.y is None
+    assert buildup_without_y.features_added == buildup_with_y.features_added
+    np.testing.assert_array_equal(
+        buildup_without_y.densities, buildup_with_y.densities
+    )
+    np.testing.assert_array_equal(
+        buildup_without_y.scores, buildup_with_y.scores
+    )
+
+
+def test_sklearn_classifier_without_task_attr_supports_p_label_without_y(
+    class_data,
+):
+    class _TasklessClassifier(
+        sklearn_base.ClassifierMixin, sklearn_base.BaseEstimator
+    ):
+        """Sklearn classifier exposing predict_distribution without task_."""
+
+        def fit(self, X, y):  # noqa: GS030 - sklearn API.
+            self.inner_ = standins.HistogramStandIn(
+                n_estimators=2, progress=False
+            ).fit(X, y)
+            self.classes_ = self.inner_.classes_
+            self.ordered_ = self.inner_.ordered_
+            return self
+
+        def predict_distribution(self, X):  # noqa: GS030 - lazy API.
+            return self.inner_.predict_distribution(X)
+
+    X_context, y_context, X, y = class_data
+    clf = _TasklessClassifier().fit(X_context.iloc[:30], y_context[:30])
+    assert not hasattr(clf, "task_")
+    with_y = interp.explain(
+        clf, X.iloc[:5], y[:5], metric="p:hi", method="permutation"
+    )
+    without_y = interp.explain(
+        clf, X.iloc[:5], metric="p:hi", method="permutation"
+    )
+    assert without_y.y is None
+    np.testing.assert_array_equal(without_y.values, with_y.values)
+    with pytest.raises(ValueError, match=r"'cde_loss'.*y.*'p:<label>'"):
+        interp.explain(clf, X.iloc[:5])
+
+
+@pytest.mark.parametrize(
+    ("metric", "expected"),
+    [
+        ("cde_loss", "cde_loss"),
+        ("brier", "brier"),
+        ("log_loss", "log_loss"),
+        ("rps", "rps"),
+        ("p_true", "p_true"),
+        (["p:hi", "p_true"], "p_true"),
+    ],
+)
+def test_omitting_y_raises_for_class_scores_and_p_true(
+    class_data, model, metric, expected
+):
+    X_context, y_context, X, _ = class_data
+    fitted = model.fit(X_context, y_context)
+    with pytest.raises(ValueError, match=rf"'{expected}'.*y.*'p:<label>'"):
+        interp.explain(fitted, X, metric=metric)
+    with pytest.raises(ValueError, match=rf"'{expected}'.*y.*'p:<label>'"):
+        interp.explain_context(
+            fitted,
+            X,
+            X_context=X_context,
+            y_context=y_context,
+            metric=metric,
+        )
+    with pytest.raises(ValueError, match=rf"'{expected}'.*y.*'p:<label>'"):
+        interp.buildup(
+            model,
+            X,
+            X_context=X_context,
+            y_context=y_context,
+            row=0,
+            metric=metric,
+        )
+
+
+class _PermutedSoftKNNStandIn(standins.SoftKNNStandIn):
+    """SoftKNNStandIn that fits with a caller-specified nominal class order."""
+
+    def __init__(self, class_order=None, **kwargs):
+        self.class_order = class_order
+        super().__init__(**kwargs)
+
+    def fit(self, X, y):
+        if self.class_order is not None:
+            y = pd.Categorical(
+                np.asarray(y, dtype=object),
+                categories=list(self.class_order),
+                ordered=False,
+            )
+        return super().fit(X, y)
+
+
+@pytest.mark.parametrize("pooling", ["linear", "geometric"])
+def test_explain_gradient_ensemble_with_permuted_nominal_member(
+    class_data, pooling
+):
+    pytest.importorskip("torch")
+    X_context, y_context, X, y = class_data
+    X_ctx = X_context.iloc[:24]
+    y_ctx = y_context[:24]
+    X_q = X.iloc[:4]
+    y_q = y[:4]
+    pool = lazy.LazyEnsembleModel(
+        [
+            _PermutedSoftKNNStandIn(
+                class_order=("mid", "hi", "lo"),
+                n_estimators=2,
+                random_state=0,
+                progress=False,
+            ),
+            standins.SoftKNNStandIn(
+                n_estimators=2, random_state=1, progress=False
+            ),
+        ],
+        pooling=pooling,
+        weights=[0.6, 0.4],
+        class_prior=[0.5, 0.2, 0.3],
+    ).fit(X_ctx, y_ctx)
+    assert list(pool.classes_) == ["hi", "lo", "mid"]
+    assert list(pool.estimators_[0].classes_) == ["mid", "hi", "lo"]
+
+    exp = interp.explain(
+        pool,
+        X_q,
+        y_q,
+        X_ctx,
+        y_ctx,
+        metric=("p:hi", "log_loss"),
+        method="gradient",
+        baseline=np.zeros(X_q.shape[1]),
+    )
+    arr = X_q.to_numpy(dtype=np.float64)
+    eps = 1e-6
+    expected = np.empty_like(exp.values)
+    for col in range(arr.shape[1]):
+        plus = X_q.copy()
+        minus = X_q.copy()
+        plus.iloc[:, col] += eps
+        minus.iloc[:, col] -= eps
+        p_plus = pool.predict_proba(plus)
+        p_minus = pool.predict_proba(minus)
+        s_plus = np.stack(
+            [
+                p_plus[:, 0],
+                -metrics.per_object_class_scores(
+                    y_q, p_plus, pool.classes_, ordered=False
+                )["log_loss"],
+            ]
+        )
+        s_minus = np.stack(
+            [
+                p_minus[:, 0],
+                -metrics.per_object_class_scores(
+                    y_q, p_minus, pool.classes_, ordered=False
+                )["log_loss"],
+            ]
+        )
+        expected[:, :, col] = ((s_plus - s_minus) / (2 * eps)) * arr[:, col]
+    np.testing.assert_allclose(exp.values, expected, rtol=1e-5, atol=1e-6)
+
+    ctx = interp.explain_context(
+        pool,
+        X_q,
+        y_q,
+        X_ctx,
+        y_ctx,
+        metric="p:hi",
+        method="gradient",
+    )
+    assert ctx.values.shape == (1, len(X_q), len(X_ctx))
     assert np.isfinite(ctx.values).all()

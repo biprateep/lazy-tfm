@@ -74,10 +74,26 @@ A search names a parameter of the model `<step>__<parameter>`, here
 
 scikit-learn's named scorers score `predict`, one number per row.
 {func}`~lazy.metrics.density_scorer` returns a scorer for the predicted
-distributions: minus the CDE loss, the CRPS or the NLL, so that higher is
-better. It works wherever scikit-learn takes `scoring=`, on a lazy model or
-a `LazyPipeline`, and computes only the score it returns. It does not work
-on a scikit-learn `Pipeline` or a search object:
+distributions, negated so that higher is better. It defaults to
+`score="auto"`, which picks CRPS for regression, the full (unhalved) Brier
+score for nominal classification, and the ranked probability score (RPS) for
+ordered classification.
+
+{data}`~lazy.metrics.SCORER_NAMES` lists all seven accepted names:
+
+| Name | Regression | Nominal classifier | Ordered classifier |
+| ---- | ---------- | ------------------ | ------------------ |
+| `"auto"` (default) | `-crps` | `-brier` | `-rps` |
+| `"crps"` | `-crps` | `ValueError` | `-rps` |
+| `"cde_loss"` | `-cde_loss` | `-class_cde_loss` | `-class_cde_loss` |
+| `"nll"` | `-nll` | `-log_loss` | `-log_loss` |
+| `"brier"` | `ValueError` | `-brier` | `-brier` |
+| `"log_loss"` | `ValueError` | `-log_loss` | `-log_loss` |
+| `"rps"` | `ValueError` | `ValueError` | `-rps` |
+
+The scorer works wherever scikit-learn takes `scoring=`, on a lazy model, a
+`LazyPipeline`, or a `CalibratedClassifier`, and computes only the score it
+returns. It does not work on a scikit-learn `Pipeline` or a search object:
 
 ```python
 from sklearn import inspection
@@ -85,7 +101,7 @@ from sklearn import inspection
 from lazy import metrics
 
 result = inspection.permutation_importance(
-    model, X_test, y_test, scoring=metrics.density_scorer("crps")
+    model, X_test, y_test, scoring=metrics.density_scorer()
 )
 ```
 

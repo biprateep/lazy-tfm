@@ -1017,16 +1017,17 @@ class BaseDensityRegressor(
         :func:`lazy.metrics.density_scorer` all score through this. When
         ``y_grid`` is ``None`` and ``method`` is in
         :data:`_NATIVE_POINT_ESTIMATORS`, densities and native point
-        estimates come from the same forecast block. A classifier gives each
-        name's class counterpart (:data:`lazy.metrics.CLASS_COUNTERPARTS`)
-        under the name, the codes of the labels as ``y`` and NaN as ``pit``.
+        estimates come from the same forecast block. ``"auto"`` resolves to
+        ``"crps"`` for regression, ``"rps"`` for ordered classification, and
+        ``"brier"`` for nominal classification. A classifier gives the codes
+        of the labels as ``y`` and NaN as ``pit``, and ``terms`` stays keyed
+        by the requested names.
 
         Args:
             X: Features, shape (n_samples, n_features).
             y: Finite true target values, shape (n_samples,).
             y_grid: The grid to score on; ``None`` for this model's default.
-            names: Names of scores, as :data:`lazy.metrics.DENSITY_SCORES`
-                lists them.
+            names: Names of scores from :data:`lazy.metrics.SCORER_NAMES`.
             method: A checked point estimate to add, or ``None``.
             unseen: What a classifier does with a label outside
                 ``classes_``, as in :meth:`score`.
@@ -1036,11 +1037,14 @@ class BaseDensityRegressor(
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
-            ValueError: If ``X`` has no rows.
+            ValueError: If ``X`` has no rows, or a requested score does not
+                apply to the fitted task.
         """
         validation.check_is_fitted(self)
         if self._classifies():
             return self._class_row_scores(X, y, y_grid, names, unseen)
+        resolved = [_resolve_regression_score(name) for name in names]
+        unique = tuple(dict.fromkeys(resolved))
         grid = self._resolve_grid(y_grid)
         X = self._check_features(X)
         y = _inputs.check_target(y, len(X))
@@ -1058,7 +1062,7 @@ class BaseDensityRegressor(
             density = self._checked_densities(
                 raw_pdfs, rows.stop - rows.start, grid
             )
-            pit, block = metrics._row_terms(y[rows], grid, density, names)  # noqa: SLF001 - the metric registry.
+            pit, block = metrics._row_terms(y[rows], grid, density, unique)  # noqa: SLF001 - the metric registry.
             pits.append(pit)
             terms.append(block)
             if method is not None:
@@ -1074,13 +1078,17 @@ class BaseDensityRegressor(
                         else metrics.grid_point_estimate(grid, density, method)
                     )
                 points.append(point)
+        joined = {
+            target: np.concatenate([block[target] for block in terms])
+            for target in unique
+        }
         return RowScores(
             y=y,
             point=np.concatenate(points) if points else None,
             pit=np.concatenate(pits),
             terms={
-                name: np.concatenate([block[name] for block in terms])
-                for name in names
+                name: joined[target]
+                for name, target in zip(names, resolved, strict=True)
             },
         )
 
@@ -1092,26 +1100,25 @@ class BaseDensityRegressor(
         names: Sequence[str],
         unseen: metrics.Unseen,
     ) -> RowScores:
-        """:meth:`_row_scores` of a classifier, by each name's counterpart.
+        """:meth:`_row_scores` of a classifier, resolving scorer names.
 
         Raises:
-            ValueError: If ``y_grid`` is given, a name has no class
-                counterpart for these classes, or a label is outside
-                ``classes_`` under ``unseen="raise"``.
+            ValueError: If ``y_grid`` is given, a name does not apply to
+                these classes (such as ``"rps"`` or ``"crps"`` on nominal
+                classes), or a label is outside ``classes_`` under
+                ``unseen="raise"``.
         """
         self._refuse_grid(y_grid)
-        counterparts = [metrics.CLASS_COUNTERPARTS[name] for name in names]
-        if "rps" in counterparts and not self.ordered_:
-            raise ValueError(
-                "the CRPS of classes is the RPS, which needs ordered classes;"
-                " these are nominal"
-            )
+        counterparts = [
+            _resolve_class_score(name, ordered=self.ordered_) for name in names
+        ]
+        unique = tuple(dict.fromkeys(counterparts))
         X = self._check_features(X)
         probabilities = self._checked_class_proba(X)
         codes, _ = metrics._class_rows(  # noqa: SLF001 - the class scores.
             y, probabilities, self.classes_, unseen
         )
-        terms = metrics._class_terms(probabilities, codes, counterparts)  # noqa: SLF001 - the class scores.
+        terms = metrics._class_terms(probabilities, codes, unique)  # noqa: SLF001 - the class scores.
         return RowScores(
             y=codes.astype(np.float64),
             point=None,
@@ -1759,6 +1766,49 @@ def _chunks_point_estimate(
     """Native point estimates concatenated across chunks."""
     return np.concatenate(
         [_native_point_estimate(chunk, method) for chunk in chunks]
+    )
+
+
+def _resolve_regression_score(name: str) -> str:
+    """Resolves a scorer name for a fitted regressor."""
+    if name == "auto":
+        return "crps"
+    if name in metrics.DENSITY_SCORES:
+        return name
+    if name in metrics.CLASS_SCORES:
+        raise ValueError(
+            f"score {name!r} is for classification and does not apply to "
+            "regression"
+        )
+    raise ValueError(
+        f"score must be one of {metrics.SCORER_NAMES}: score={name!r}"
+    )
+
+
+def _resolve_class_score(name: str, *, ordered: bool) -> str:
+    """Resolves a scorer name for a fitted classifier."""
+    if name == "auto":
+        return "rps" if ordered else "brier"
+    if name == "rps":
+        if not ordered:
+            raise ValueError(
+                "score 'rps' needs ordered classes; this classifier has "
+                "nominal classes"
+            )
+        return "rps"
+    if name == "crps":
+        if not ordered:
+            raise ValueError(
+                "score 'crps' maps to 'rps' for classification, which needs "
+                "ordered classes; this classifier has nominal classes"
+            )
+        return "rps"
+    if name in metrics.CLASS_SCORES:
+        return name
+    if name in metrics.CLASS_COUNTERPARTS:
+        return metrics.CLASS_COUNTERPARTS[name]
+    raise ValueError(
+        f"score must be one of {metrics.SCORER_NAMES}: score={name!r}"
     )
 
 

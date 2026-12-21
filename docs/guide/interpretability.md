@@ -55,9 +55,9 @@ members to read the same rows.
 
 A point prediction hides the features that change only the spread of a
 distribution. `explain` therefore attributes a score of each row's predicted
-distribution $\hat p_i$, given the true target $y_i$. By default it is the
-CDE loss, the score that `model.score` reports. `metric` names another
-metric, or a list of them:
+distribution $\hat p_i$, given the true target $y_i$, by default. The default
+metric is the CDE loss, the score that `model.score` reports. `metric` names
+another metric, or a list of them:
 
 | Metric | Value | Units |
 | ------ | ----- | ----- |
@@ -71,6 +71,13 @@ explanation = interp.explain(
     model, X_test, y_test, X_train, y_train, metric=["cde_loss", "nll", "mean"]
 )
 ```
+
+`y` defaults to `None` in `explain`, `explain_context`, and `buildup`. Omit `y`
+when every requested metric is a prediction that does not read the true target:
+`"mean"` for regression, or `"p:<label>"` for classification. Scores and
+`"p_true"` require `y`, and omitting `y` with any of them raises `ValueError`
+naming the metric and `y`. `plot_buildup` omits the dashed truth line when
+`buildup.y` is `None`.
 
 The scores come from the registry of {mod}`lazy.metrics`, which `score` and
 `evaluate` use too, and are negated, so that a positive attribution means that
@@ -657,12 +664,13 @@ values = explanation.item_values["note"]  # (n_metrics, n_rows, longest)
 words, sums = encoder.word_values(X_test["note"].iloc[row], values[0, row])
 ```
 
-A step that is a barrier ends the attribution: its output columns become the
-features. `explain` warns with the step's name and the reason, and lists them
-in `explanation.barriers`. The classical encoders of text are barriers, since
-characters have no gradient, as are {class}`lazy.spectrum.Statistics` (order
-statistics and peak positions) and Chronos-T5, which reads each value of a
-series as one of a set of tokens.
+Without `at`, a step that is a barrier ends the attribution: its output columns
+become the features. `explain` warns with the step's name and the reason, and
+lists them in `explanation.barriers`. Passing `at="input"` explicitly instead
+raises `ValueError` naming the barrier and reason. The classical encoders of
+text are barriers, since characters have no gradient, as are
+{class}`lazy.spectrum.Statistics` (order statistics and peak positions) and
+Chronos-T5, which reads each value of a series as one of a set of tokens.
 
 The other networks of `lazy.time.Pretrained` pass the gradient to each value of
 a series, those of `lazy.spectrum.Pretrained` to each value of a spectrum, those
@@ -716,10 +724,13 @@ column of noise stands in if there is no table.
 A gradient method takes the gradient in the stage's columns, so every later
 step needs a forward; at an embedding, the Tabularizer's other columns of
 items are entered as far as the gradient reaches. `explain_context` takes the
-same stages for `"gradient"`. Without `at`, or with `at="input"`, a removal
-method works on the raw columns, and a gradient method goes as far back as the
-gradient reaches. `explanation.stage` records the stage, or `None` for the
-input.
+same stages for `"gradient"`. Without `at`, a removal method works on the raw
+columns, and a gradient method goes as far back as the gradient reaches,
+stopping at the last barrier with a warning. With explicit `at="input"`, a
+removal method still works on the raw columns, while a gradient method requires
+a barrier-free path to the raw input and raises `ValueError` naming the
+barrier and reason if any barrier blocks it (suggesting `at=None` or a removal
+method). `explanation.stage` records the stage, or `None` for the input.
 
 ### Ensembles
 
@@ -1019,9 +1030,13 @@ be fitted on `X_context` and `y_context` with a differentiable forward pass,
 as for the gradient methods of `explain`.
 
 On a pipeline, the gradient is taken in the columns that the gradient reaches,
-as above, except that it stops at the outputs of a Tabularizer's encoders by
-default. `through_encoders=True` sends the gradient through the encoders, and
-`at` names a stage. When `through_encoders=True` runs on item leaves, it
+as above, except that with `at=None` it stops at the outputs of a Tabularizer's
+encoders by default. With `at="input"`, `through_encoders=None` goes through
+the encoders (encoding the whole context on the autograd graph and raising
+`ValueError` at the first barrier, naming the column), while
+`through_encoders=False` raises `ValueError` naming both arguments.
+`through_encoders=True` sends the gradient through the encoders, and
+`at` names a stage. When `through_encoders` goes through item leaves, it
 reuses detached context encodings across query batches and micro-batches the
 encoder forward and backward passes (bounded by encoder `batch_size` and raw
 item byte footprint), so the encoder's autograd graph is bounded to one
@@ -1071,7 +1086,8 @@ they read, at the stage `"the context"` and the level `"context row"`.
 `explanation.plot_density(i, model=model, X=X_test)`
 ({func}`lazy.plotting.plot_context_density`) draws explained row $i$'s
 predicted density, on the grid that scored it (`explanation.grid`), with its
-true target as a dashed line, and below it a tick
+true target as a dashed line when `y` was supplied (omitted when `y=None`), and
+below it a tick
 per context row at its target $y^{\mathrm{c}}_r$: in the upper lane the rows
 with $\psi_{ir} > 0$, which help its score, in the lower lane those with
 $\psi_{ir} < 0$. A tick's colour is $\psi_{ir}$ on a diverging map centred at

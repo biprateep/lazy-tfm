@@ -311,3 +311,26 @@ from lazy.plotting import diagnostic_panel
 fig = diagnostic_panel(y_true, grid, pdfs, label="TabPFN")
 fig = diagnostic_panel(y_true, grid, pdfs, point="mode", scale="1+y")
 ```
+
+Pass four distinct axes from one figure via `axes=` to place those four panels
+in row-major order inside an existing layout; `diagnostic_panel` then skips
+`fig.tight_layout()` and leaves any caller figure title untouched, returning
+that root figure. Two additional helpers inspect uncertainty sharpness and
+subgroup behavior:
+{func}`~lazy.plotting.plot_width_vs_error` bins finite, non-negative interval
+widths by equal-count quantiles (keeping tied values in the same bin, so a tie
+that fills a bin gets its own point bin) and plots the median absolute error
+with its 16th-84th percentile band, while
+{func}`~lazy.plotting.plot_slices` draws a bar chart of per-group means computed
+with pandas `groupby` (preserving declared `pd.Categorical` order), labels each
+bar with its finite sample count (`n=...`), and adds a dashed line at zero when
+group means cross zero:
+
+```python
+from lazy.plotting import plot_width_vs_error
+
+dist = model.predict_distribution(X_test)
+width = dist.ppf(0.84) - dist.ppf(0.16)
+error = dist.median() - y_test
+plot_width_vs_error(width, error)
+```

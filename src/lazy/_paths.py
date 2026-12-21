@@ -118,6 +118,33 @@ def pipeline_of(model: Any) -> pipeline.LazyPipeline | None:
     return None
 
 
+class _InputBarrierError(ValueError):
+    """Explicit ``at='input'`` encountered one or more gradient barriers."""
+
+    def __init__(
+        self, message: str, barriers: tuple[_steps.Barrier, ...]
+    ) -> None:
+        super().__init__(message)
+        self.barriers = barriers
+
+
+def _input_barrier_error(
+    label: str,
+    barriers: Sequence[_steps.Barrier],
+) -> _InputBarrierError:
+    """Builds a barrier error for explicit ``at='input'``."""
+    found = tuple(barriers)
+    details = "; ".join(
+        f"{barrier.step!r} ({barrier.reason})" for barrier in found
+    )
+    return _InputBarrierError(
+        f"{label} cannot start at at='input': the gradient does not cross"
+        f" {details}. Pass at=None to stop where the gradient ends, or use a"
+        " removal method ('permutation', 'loco', or 'shapley')",
+        found,
+    )
+
+
 def build(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X: Any,
@@ -139,8 +166,10 @@ def build(  # noqa: GS030 - scikit-learn's X, y.
         y_context: Its targets, shape (n_context,).
         label: What takes the gradient, for the errors, such as
             ``"method='gradient'"``.
-        at: The stage (:func:`stages`) to differentiate in; ``None`` or
-            :data:`INPUT` for as far back as a gradient reaches.
+        at: The stage (:func:`stages`) to differentiate in; ``None`` for as
+            far back as a gradient reaches, stopping at the last barrier,
+            or :data:`INPUT` to require a barrier-free path to the raw
+            input.
         items: Whether a path that reaches a ``Tabularizer`` goes through
             its encoders to the items; if not, it starts at the embeddings.
         context_rows: Whether the context rows are differentiated too. If
@@ -155,17 +184,35 @@ def build(  # noqa: GS030 - scikit-learn's X, y.
         sklearn.exceptions.NotFittedError: If the model is not fitted.
         ValueError: If the model has no differentiable forward pass, ``at``
             is not one of its stages, a barrier stands between the stage
-            and the model, or a leaf is not numeric and finite.
+            (including explicit :data:`INPUT`) and the model, or a leaf is
+            not numeric and finite.
     """
     validation.check_is_fitted(model)
+    explicit_input = at == INPUT
     at = check_stage(model, at)
     if isinstance(model, ensemble.LazyEnsembleModel):
         return _pooled(
-            model, X, X_context, y_context, label, at, items, context_rows
+            model,
+            X,
+            X_context,
+            y_context,
+            label,
+            at,
+            items,
+            context_rows,
+            explicit_input=explicit_input,
         )
     if (pipe := pipeline_of(model)) is not None:
         return _piped(
-            pipe, X, X_context, y_context, label, at, items, context_rows
+            pipe,
+            X,
+            X_context,
+            y_context,
+            label,
+            at,
+            items,
+            context_rows,
+            explicit_input=explicit_input,
         )
     backend = differentiable.backend(model, label)
     (queries, named), (context, _) = (
@@ -553,7 +600,11 @@ def _flattened(
 
 
 def _start(
-    steps: list[tuple[str, Any]], at: str | None, label: str
+    steps: list[tuple[str, Any]],
+    at: str | None,
+    label: str,
+    *,
+    explicit_input: bool = False,
 ) -> tuple[int, tuple[Hashable, ...] | None]:
     """The number of steps that run before the leaves, and the columns.
 
@@ -561,6 +612,8 @@ def _start(
         steps: A pipeline's named steps before its model.
         at: The stage, or ``None``.
         label: What takes the gradient, for the errors.
+        explicit_input: Whether the caller passed :data:`INPUT` explicitly,
+            so any barrier between the raw input and the model raises.
 
     Returns:
         A tuple (start, columns): the position of the first step that the
@@ -568,9 +621,20 @@ def _start(
         columns of items whose embeddings it holds, else ``None``.
 
     Raises:
-        ValueError: If a later step is a barrier.
+        ValueError: If a later step is a barrier, or ``explicit_input`` is
+            ``True`` and any step (other than an opened step 0) is one.
     """
     if at is None:
+        if explicit_input:
+            barriers = [
+                barrier
+                for offset, (name, step) in enumerate(steps)
+                if not (offset == 0 and _opens(step))
+                and (barrier := _steps.barrier(name, step)) is not None
+            ]
+            if barriers:
+                raise _input_barrier_error(label, barriers)
+            return 0, None
         for index in reversed(range(len(steps))):
             step = steps[index][1]
             # Such a step is entered leaf by leaf, from its table.
@@ -653,10 +717,12 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
     at: str | None,
     items: bool,
     context_rows: bool,
+    *,
+    explicit_input: bool = False,
 ) -> Path:
     """The path through a fitted pipeline; see :func:`build`."""
     steps, model = _flattened(pipe)
-    start, embedded = _start(steps, at, label)
+    start, embedded = _start(steps, at, label, explicit_input=explicit_input)
     barriers = []
     if at is None and start:
         # Where attribution ends; an earlier barrier is never reached.
@@ -680,6 +746,8 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
         leaves, through, closed = first._leaves(  # noqa: SLF001 - the step's hook, as _fit_through is.
             queries, context, items, steps[start][0], context_rows
         )
+        if explicit_input and closed:
+            raise _input_barrier_error(label, closed)
         described = _granularity.describe(head, _columns(X))
         new_leaves = []
         for leaf in leaves:
@@ -764,6 +832,8 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
     at: str | None,
     items: bool,
     context_rows: bool,
+    *,
+    explicit_input: bool = False,
 ) -> Path:
     """The path through a fitted ensemble; see :func:`build`.
 
@@ -785,19 +855,32 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
         model._member_features(model._check_features(part), members)  # noqa: SLF001 - predict's own reading.
         for part in (X, X_context)
     ]
-    paths = [
-        build(
-            member,
-            queries,
-            context,
-            y_context,
-            label=label,
-            at=at,
-            items=items,
-            context_rows=context_rows,
-        )
-        for member, queries, context in zip(members, *tables, strict=True)
-    ]
+    member_at = INPUT if explicit_input else at
+    paths: list[Path] = []
+    blocked: list[_steps.Barrier] = []
+    for name, member, queries, context in zip(
+        model.named_estimators_, members, *tables, strict=True
+    ):
+        try:
+            paths.append(
+                build(
+                    member,
+                    queries,
+                    context,
+                    y_context,
+                    label=label,
+                    at=member_at,
+                    items=items,
+                    context_rows=context_rows,
+                )
+            )
+        except _InputBarrierError as exc:
+            blocked.extend(
+                dataclasses.replace(barrier, step=f"{name}__{barrier.step}")
+                for barrier in exc.barriers
+            )
+    if blocked:
+        raise _input_barrier_error(label, blocked)
     # A member that stops at a barrier of its own has features of its
     # own, which share only their placeholder names with another member's.
     # At a stage named, the members are alike up to it, and a column of
@@ -837,6 +920,25 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
     prior_weights = (
         getattr(model, "class_prior_weights_", None) if classifies else None
     )
+    member_perms: list[npt.NDArray[np.intp] | None] = []
+    if classifies:
+        classes = np.asarray(model.classes_)
+        for name, member in zip(model.named_estimators_, members, strict=True):
+            spec = ensemble._member_class_spec(member, ordered)  # noqa: SLF001 - shared alignment check.
+            if spec is None:
+                member_perms.append(None)
+                continue
+            member_classes, member_ordered = spec
+            if ensemble._check_class_order(  # noqa: SLF001 - shared alignment check.
+                member_classes, member_ordered, classes, ordered, member=name
+            ):
+                member_perms.append(None)
+            else:
+                member_perms.append(
+                    ensemble._class_permutation(  # noqa: SLF001 - shared alignment check.
+                        member_classes, classes, member=name
+                    )
+                )
 
     def density(query: list[Any], context: list[Any]) -> Any:
         """The members' densities, pooled as the ensemble pools them."""
@@ -846,7 +948,11 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
         ]
         if classifies:
             pooled = _pool_classes(
-                parts, model.weights_, model.pooling_, ordered=ordered
+                parts,
+                model.weights_,
+                model.pooling_,
+                ordered=ordered,
+                permutations=member_perms,
             )
             if prior_weights is not None:
                 return pooled.reweighted(prior_weights)
@@ -862,12 +968,19 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
         return found
 
     stages = {path.stage for path in paths}
+    if len(stages) == 1:
+        stage = stages.pop()
+    else:
+        stage = ", ".join(
+            f"{name}__{path.stage or INPUT}"
+            for name, path in zip(model.named_estimators_, paths, strict=True)
+        )
     leaves: list[_steps.Leaf] = []
     for path in paths:
         leaves.extend(path.leaves)
     return Path(
         tuple(leaves),
-        stages.pop() if len(stages) == 1 else None,
+        stage,
         tuple(_named_barriers(model, paths)),
         table,
         density,
@@ -963,15 +1076,24 @@ def _pool_classes(
     pooling: str,
     *,
     ordered: bool = False,
+    permutations: Sequence[npt.NDArray[np.intp] | None] | None = None,
 ) -> differentiable.TorchCategorical:
     """The members' categorical distributions, pooled on the graph."""
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
+    perms = [None] * len(parts) if permutations is None else permutations
     categoricals: list[differentiable.TorchCategorical] = []
-    for part in parts:
+    for part, perm in zip(parts, perms, strict=True):
         if not isinstance(part, differentiable.TorchCategorical):
             raise RuntimeError(
                 "a classifying pool expected TorchCategorical from every member"
+            )
+        if perm is not None:
+            idx = torch.as_tensor(
+                perm, dtype=torch.long, device=part.log_probabilities.device
+            )
+            part = differentiable.TorchCategorical(
+                part.log_probabilities.index_select(1, idx), ordered=ordered
             )
         categoricals.append(part)
     if pooling == "linear":
