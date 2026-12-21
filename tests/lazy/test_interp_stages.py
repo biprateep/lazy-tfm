@@ -3815,9 +3815,16 @@ def test_importance_attrs_and_caption_record_barriers_sum_error_and_gap(
     assert imp.attrs["sum_error"] == {"nll": expected_se}
     drawn = ig.plot(metric="nll")
     try:
-        assert "barrier" in drawn.caption
-        assert f"nll={expected_se:.2g}" in drawn.caption
-        assert "Largest |sum_error|:" in drawn.caption
+        assert (
+            "The gradient stops at the step barrier, so the bars are for the"
+            " columns that enter the model after it." in drawn.caption
+        )
+        assert (
+            "On any row, the attributions miss the change of the metric by at"
+            f" most {expected_se:.2g} (NLL)." in drawn.caption
+        )
+        assert "sum_error" not in drawn.caption
+        assert "smoothing_gap" not in drawn.caption
     finally:
         plt.close(drawn.figure)
 
@@ -3845,15 +3852,34 @@ def test_importance_attrs_and_caption_record_barriers_sum_error_and_gap(
         None,
         None,
         levels=ig.levels,
-        barriers=(interp.Barrier("b_step", "no gradient"),),
+        barriers=(
+            interp.Barrier("b_step", "no gradient"),
+            interp.Barrier("c_step", "no gradient"),
+        ),
         smoothing_gap=np.array([[0.1, -0.25], [0.05, 0.0]]),
     )
     syn_imp = synthetic.importance(metric="cde_loss")
     assert syn_imp.attrs["smoothing_gap"] == {"cde_loss": 0.25}
-    syn_plot = synthetic.plot(metric="cde_loss")
+    syn_plot = synthetic.plot(metric="cde_loss", kind="violin")
     try:
-        assert "at the input" not in syn_plot.figure._suptitle.get_text()
-        assert "b_step" in syn_plot.caption
-        assert "Largest |smoothing_gap|: cde_loss=0.25." in syn_plot.caption
+        title = syn_plot.figure._suptitle.get_text()
+        assert "at different steps" in title
+        assert (
+            "The gradient stops at the steps b_step, c_step, so the violins"
+            " are for the columns that enter the model after each barrier."
+            in syn_plot.caption
+        )
+        assert (
+            "Smoothing the model's ranks moves the metric by at most 0.25"
+            " (CDE loss)." in syn_plot.caption
+        )
+        assert "smoothing_gap" not in syn_plot.caption
+        assert "cde_loss" not in syn_plot.caption
     finally:
         plt.close(syn_plot.figure)
+
+    bee_plot = synthetic.plot(metric="cde_loss", kind="beeswarm")
+    try:
+        assert "so the dots are for the columns" in bee_plot.caption
+    finally:
+        plt.close(bee_plot.figure)
