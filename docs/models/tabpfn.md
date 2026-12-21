@@ -88,8 +88,16 @@ probabilities are mapped back to the original units.
 
 Before the network, each ensemble member removes constant columns, applies its
 version's feature transform (none for v3.5, quantile or squashing transforms
-for earlier versions), adds a "fingerprint" feature that identifies duplicate
-rows, shuffles the columns and soft-clips outliers.
+for earlier versions), adds a "fingerprint" feature that hashes each row in
+float32 to identify duplicate rows, shuffles the columns and soft-clips
+outliers. Under {func}`lazy.interp.explain`, the fingerprint is computed once
+from the unperturbed row and held constant, so it takes no gradient (see
+[Reproducibility](../guide/reproducibility.md) for why last-bit float32
+differences flip the hash). Any finite-difference check of the differentiable
+pass must therefore hold the fingerprint fixed to the unperturbed row's hash,
+or fit with `transforms=("none",)` to turn it off; calling the forward pass
+separately on perturbed rows re-hashes each perturbation and produces
+discontinuous jumps.
 
 Inside the network, missing and infinite values get indicator features and are
 imputed with the context mean, and every feature is z-scored on the context and
