@@ -100,9 +100,8 @@ THREADS = 4
 """Torch threads the golden densities are recorded and checked at, as many as a
 GitHub Linux runner has CPUs. Lazy disables TabPFN's row fingerprint feature
 in its pinned recipes, so TabPFN's CPU densities vary with thread count and
-BLAS build only by float32 rounding (around 5e-6 of the peak). Each file
-records its BLAS (:func:`blas`), and a failed comparison names it beside this
-machine's.
+BLAS build only by float32 rounding. Each file records its BLAS
+(:func:`blas`), and a failed comparison names it beside this machine's.
 """
 
 
