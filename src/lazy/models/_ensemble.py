@@ -415,6 +415,12 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             ``mixed_precision``, ``"float16"`` or ``"bfloat16"``. The
             context check of :mod:`lazy.interp` allows the model's pass
             and ``predict`` to differ by 8 of its unit roundoffs.
+        cuda_requires_mixed_precision: Whether the backend cannot disable
+            ``mixed_precision`` on CUDA (as when upstream forces autocast
+            there and :meth:`_device_problem` rejects
+            ``mixed_precision=False`` on CUDA). :mod:`lazy.interp` then
+            suggests ``device='cpu'`` instead of ``mixed_precision=False``
+            when its context check fails under mixed precision.
         quantile_method: How the model expects a quantile transform's
             quantiles to be computed, a method of :func:`numpy.percentile`.
             lazy's quantile transforms take it, and so do upstream's where
@@ -478,6 +484,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     differentiable_missing: ClassVar[bool] = False
     members_pool_as_groups: ClassVar[bool] = True
     mixed_precision_dtype: ClassVar[Literal["float16", "bfloat16"]] = "float16"
+    cuda_requires_mixed_precision: ClassVar[bool] = False
     quantile_method: ClassVar[_compat.QuantileMethod] = "linear"
     cpu_note: ClassVar[str] = ""
     method_note: ClassVar[str] = ""

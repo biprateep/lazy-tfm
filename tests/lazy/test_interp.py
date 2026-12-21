@@ -1040,6 +1040,22 @@ def test_a_refused_context_suggests_float32_for_a_mixed_precision_model(
 
 
 @pytest.mark.parametrize(
+    "options",
+    [{"method": "gradient"}, {"method": "integrated_gradients", "n_steps": 2}],
+)
+def test_a_refused_context_suggests_cpu_when_cuda_requires_mixed_precision(
+    differentiable, monkeypatch, options
+):
+    model, X_context, y_context, X, y = differentiable
+    model.mixed_precision_ = True
+    monkeypatch.setattr(type(model), "cuda_requires_mixed_precision", True)
+    with pytest.raises(ValueError) as exc:
+        interp.explain(model, X, y, X_context, y_context + 1.0, **options)
+    assert "fit it with device='cpu'" in str(exc.value)
+    assert "mixed_precision=False" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
     ("mixed", "dtype", "rounding"),
     [
         (False, "bfloat16", 1e-3),
@@ -1093,6 +1109,34 @@ def test_an_ensemble_or_a_pipeline_takes_its_coarsest_members_rounding(
         assert interp._rounding(whole) == 2.0**-5
         assert "mixed_precision=False" in interp._precision_remedy(whole)
         members[0].mixed_precision_ = False
+
+
+def test_precision_remedy_for_causilo_and_mixed_ensembles_matches_cuda_limits(
+    differentiable, monkeypatch
+):
+    model = differentiable[0]
+    causilo = lazy.CausiloQuantile()
+    causilo.device_ = "cuda"
+    causilo.mixed_precision_ = True
+    remedy = interp._precision_remedy(causilo)
+    assert "fit it with device='cpu'" in remedy
+    assert "mixed_precision=False" not in remedy
+
+    pair = lazy.LazyEnsembleModel([model, causilo])
+    pair.estimators_ = [model, causilo]
+    for model_mixed, causilo_mixed, expect_fp32, expect_cpu in [
+        (False, False, False, False),
+        (True, False, True, False),
+        (False, True, False, True),
+        (True, True, True, True),
+    ]:
+        monkeypatch.setattr(model, "mixed_precision_", model_mixed)
+        monkeypatch.setattr(causilo, "mixed_precision_", causilo_mixed)
+        text = interp._precision_remedy(pair)
+        assert ("mixed_precision=False" in text) is expect_fp32
+        assert ("device='cpu'" in text) is expect_cpu
+        if not expect_fp32 and not expect_cpu:
+            assert text == ""
 
 
 def test_gradients_are_taken_inside_no_grad(differentiable):
