@@ -1692,22 +1692,34 @@ $$
 \sum_{(i, j) \in P_b} (x_j - x_i)^2 = 1 - \hat\rho(\tau_b).
 $$
 
+Positive interior cutoffs $e_k$ compare against $t_i + e_k + \text{tol}$ with
+$\text{tol} = 10^{-8} e_k + 8\varepsilon_{\text{f64}} \lvert t_i \rvert$ so
+that pairs whose lag equals an edge stay in the lower bin across constant time
+shifts, while exact duplicate timestamps ($t_j = t_i$) remain excluded.
+
 With `lag_range=None`, interior cutoffs $e_1, \dots, e_{B-1}$ are geometrically
 spaced from $\tau_{\text{lo}}$ (the context median consecutive distinct
 within-channel gap, falling back to pooled distinct gaps) to
-$\tau_{\text{hi}} = \max(0.5 \cdot \text{median positive within-channel span},
-\tau_{\text{lo}})$, falling back to octave multiples
-$\tau_{\text{lo}}\,2^{k-1}$ when $\tau_{\text{hi}} \le \tau_{\text{lo}}$.
-Pass `lag_range=(low, high)` (numeric or timedelta matching `time_unit_`) to
-set the interior bounds explicitly; an all-missing irregular context requires
-`lag_range`.
+$\tau_{\text{hi}} = 0.5 \cdot \text{median positive within-channel span}$. When
+`n_lags >= 3` and $\tau_{\text{hi}} < \tau_{\text{lo}}\,2^{B-2}$ (or `n_lags=2`
+and $\tau_{\text{hi}} \le \tau_{\text{lo}}$), cutoffs fall back to octave
+multiples $\tau_{\text{lo}}\,2^{k-1}$ so middle bins do not collapse. Pass
+`lag_range=(low, high)` (numeric or timedelta matching `time_unit_`) to set
+the interior bounds explicitly; with `n_lags=2`, the single interior edge sits
+at $\sqrt{\text{low} \cdot \text{high}}$ (or
+$\sqrt{\tau_{\text{lo}}\,\tau_{\text{hi}}}$ when inferred), so neither bound
+is itself an edge. An all-missing irregular context requires `lag_range` and
+sets `channels_=(0,)`, matching `Resample`, so later irregular frames must use
+channel `0`.
 
-Undefined entries return `NaN`: empty structure-function bins ($P_b =
-\emptyset$, even for constant values), `slope` and `roughness` when a channel
-has fewer than two distinct timestamps, and all columns of an unobserved
-channel (with one {class}`~lazy.LazyWarning` per call). Quantities that are
-defined and zero, such as `slope`, `roughness`, and populated
-structure-function bins of a constant series, remain `0`. Regular fits keep
+Undefined entries are `NaN`: empty structure-function bins ($P_b = \emptyset$,
+even for constant values), `slope` and `roughness` when a channel has fewer
+than two distinct timestamps, and all columns of an unobserved channel (with
+one {class}`~lazy.LazyWarning` per call). Finite placeholders pass through
+`_encode` first so caching and finiteness checks inspect every non-missing
+row, then undefined cells are masked to `NaN`. Quantities that are defined and
+zero, such as `slope`, `roughness`, and populated structure-function bins of a
+constant series, remain `0`. Regular fits keep
 `gradient_kind == "differentiable"` and reject non-default `n_lags` or
 `lag_range`. Irregular fits report `gradient_kind == "barrier"` while
 `forward(values, times, mask)` of shape `(n, n_channels_, length)` keeps

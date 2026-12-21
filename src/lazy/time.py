@@ -411,6 +411,8 @@ _IRREGULAR_BARRIER_TAIL = (
     " (loco, permutation, shapley)"
 )
 _DEFAULT_N_LAGS = 4
+_FLOAT64_EPS = float(np.finfo(np.float64).eps)
+_LAG_EDGE_RTOL = 1e-8
 
 
 def _check_time_unit_match(
@@ -535,10 +537,12 @@ def _infer_lag_edges(
             f"got {tau_lo!r}"
         )
     tau_hi = 0.5 * float(np.median(spans)) if spans.size else tau_lo
-    if tau_hi <= tau_lo:
-        return tau_lo * (2.0 ** np.arange(n_lags - 1, dtype=np.float64))
     if n_lags == 2:
+        if tau_hi <= tau_lo:
+            return np.array([tau_lo], dtype=np.float64)
         return np.array([math.sqrt(tau_lo * tau_hi)], dtype=np.float64)
+    if tau_hi < tau_lo * (2.0 ** (n_lags - 2)):
+        return tau_lo * (2.0 ** np.arange(n_lags - 1, dtype=np.float64))
     return np.geomspace(tau_lo, tau_hi, n_lags - 1, dtype=np.float64)
 
 
@@ -1382,16 +1386,21 @@ class Statistics(_SeriesEncoder):
 
     For regular 1-D/2-D arrays and wide DataFrames, each channel emits the
     13 columns of :data:`STATISTICS`: location, spread, shape, trend, lag-1
-    autocorrelation, roughness and length.
+    autocorrelation, roughness and length. A statistic that a regular series
+    does not define (the skewness of a constant series, the slope of one
+    value) is 0.
 
     For irregular long-format DataFrames with columns
     ``('time', 'channel', 'value')``, ``fit`` locks the encoder to irregular
     inputs and infers ``channels_``, ``n_channels_``, ``time_unit_``, and
-    ``lag_edges_``. Each channel replaces ``autocorrelation`` with ``n_lags``
-    normalized structure-function bins (``structure_function0`` ..
-    ``structure_function{n_lags - 1}``), computes time-aware ``slope`` and
-    duplicate-collapsed ``roughness`` per unit time, and appends one trailing
-    item-level ``span`` column. Empty structure-function bins and
+    ``lag_edges_``. An all-missing irregular context requires an explicit
+    ``lag_range`` and sets ``channels_=(0,)``, matching :class:`Resample`,
+    so later irregular frames must use channel ``0`` (named channels raise
+    ``ValueError``). Each channel replaces ``autocorrelation`` with
+    ``n_lags`` normalized structure-function bins (``structure_function0``
+    .. ``structure_function{n_lags - 1}``), computes time-aware ``slope``
+    and duplicate-collapsed ``roughness`` per unit time, and appends one
+    trailing item-level ``span`` column. Empty structure-function bins and
     ``slope``/``roughness`` with fewer than two distinct timestamps are
     ``NaN``; populated bins and slopes of a constant series are ``0``.
     :doc:`/guide/encoders` gives the equations.
@@ -1477,17 +1486,23 @@ class Statistics(_SeriesEncoder):
         """Whether this encoder was fitted on irregular long DataFrames."""
         return getattr(self, "_from_regular", True) is False
 
+    def _fitted_n_lags(self) -> int:
+        """Fitted lag bin count on irregular fits, else validated ``n_lags``."""
+        if hasattr(self, "lag_edges_"):
+            return int(self.lag_edges_.size) + 1
+        return _base.positive_integer("n_lags", self.n_lags)
+
     def _width(self) -> int:
         """The number of statistics per channel times channels (+ span)."""
         if self._is_irregular():
-            n_lags = _base.positive_integer("n_lags", self.n_lags)
+            n_lags = self._fitted_n_lags()
             return (12 + n_lags) * self._width_channels() + 1
         return len(STATISTICS) * self._width_channels()
 
     def _names(self) -> list[str]:
         """The names of the statistics, per channel (plus trailing span)."""
         if self._is_irregular():
-            n_lags = _base.positive_integer("n_lags", self.n_lags)
+            n_lags = self._fitted_n_lags()
             per_channel = (
                 *STATISTICS[:10],
                 *(f"structure_function{i}" for i in range(n_lags)),
@@ -1609,14 +1624,6 @@ class Statistics(_SeriesEncoder):
         parsed_range: tuple[float, float, Literal["numeric", "seconds"]] | None,
     ) -> None:
         """Fits irregular channel vocabulary, time unit, and lag bin edges."""
-        _base.positive_integer("batch_size", self.batch_size)
-        if not isinstance(self.cache, (bool, str, os.PathLike)) or (
-            isinstance(self.cache, str) and not self.cache
-        ):
-            raise ValueError(
-                "cache must be False, True or the path of a directory:"
-                f" {self.cache=}"
-            )
         channels_param = self.n_channels
         if channels_param is not None:
             channels_param = _base.positive_integer(
@@ -1653,7 +1660,7 @@ class Statistics(_SeriesEncoder):
         self.time_unit_ = time_unit
         self.lag_edges_ = lag_edges
         self._from_regular = False
-        self._n_features_out = int(self._width())
+        _base.BaseEncoder.fit(self, [None])
 
     @_ensemble.own_precision()
     def transform(self, X: Any) -> _typing.FloatArray:  # noqa: GS030 - sklearn X.
@@ -1678,12 +1685,11 @@ class Statistics(_SeriesEncoder):
         return super().transform(X)
 
     def _transform_irregular(self, items: Any) -> _typing.FloatArray:
-        """Encodes irregular series, routing undefined cells via ``NaN``."""
+        """Encodes irregular series, masking undefined cells to ``NaN``."""
         raw = list(items)
-        full_or_missing: list[Any] = []
-        partial: list[tuple[int, _time_irregular.IrregularSeries]] = []
+        parsed: list[_time_irregular.IrregularSeries | None] = []
         n_unobserved_items = 0
-        for index, item in enumerate(raw):
+        for item in raw:
             is_irr = _time_irregular.looks_like_irregular_frame(item)
             if not is_irr and not _time_irregular.is_missing_series(item):
                 raise ValueError(
@@ -1694,20 +1700,18 @@ class Statistics(_SeriesEncoder):
                 item, channels=self.channels_
             )
             if series is None:
-                full_or_missing.append(None)
+                parsed.append(None)
                 continue
             _check_time_unit_match(series.time_unit, self.time_unit_)
-            has_unobserved = not bool(series.mask.any(axis=1).all())
-            if has_unobserved:
+            if not bool(series.mask.any(axis=1).all()):
                 n_unobserved_items += 1
-            if has_unobserved or _has_undefined_irregular_stats(
-                series, self.lag_edges_
-            ):
-                full_or_missing.append(None)
-                partial.append((index, series))
-            else:
-                full_or_missing.append(series)
-        embeddings = _base.BaseEncoder.transform(self, full_or_missing)
+            parsed.append(series)
+        masks_by_id: dict[int, _typing.BoolArray] = {}
+        self._pending_undef_masks: dict[int, _typing.BoolArray] = masks_by_id
+        try:
+            embeddings = _base.BaseEncoder.transform(self, parsed)
+        finally:
+            self.__dict__.pop("_pending_undef_masks", None)
         if n_unobserved_items:
             _warnings.warn(
                 f"Statistics sets unobserved channel columns to NaN for "
@@ -1715,10 +1719,14 @@ class Statistics(_SeriesEncoder):
                 "channel with no finite value.",
                 _warnings.LazyWarning,
             )
-        for index, series in partial:
-            embeddings[index] = _encode_irregular_stats_row(
-                series, self.lag_edges_
-            )
+        for index, series in enumerate(parsed):
+            if series is None:
+                continue
+            undef = masks_by_id.get(id(series))
+            if undef is None:
+                undef = _irregular_stats_undefined_mask(series, self.lag_edges_)
+            if bool(undef.any()):
+                embeddings[index, undef] = np.nan
         return embeddings
 
     def _encode_1d(
@@ -1730,13 +1738,16 @@ class Statistics(_SeriesEncoder):
     def _encode(self, items: list[Any]) -> _typing.FloatArray:
         """The statistics of each series across channels."""
         if self._is_irregular():
-            return np.array(
-                [
-                    _encode_irregular_stats_row(item, self.lag_edges_)
-                    for item in items
-                ],
-                dtype=np.float64,
-            )
+            masks = self.__dict__.get("_pending_undef_masks")
+            rows_irr: list[_typing.FloatArray] = []
+            for item in items:
+                row_irr, undef = _encode_irregular_stats_row(
+                    item, self.lag_edges_
+                )
+                if masks is not None:
+                    masks[id(item)] = undef
+                rows_irr.append(row_irr)
+            return np.array(rows_irr, dtype=np.float64)
         expected = self._count()
         if expected == 1:
             return np.array([_statistics(_values_1d(item)) for item in items])
@@ -1883,11 +1894,13 @@ def _structure_function_windows(
 ) -> list[tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], int]]:
     """Returns ``(left, right, total_pairs)`` per lag bin for sorted times."""
     n = int(times.size)
+    bounds = [np.searchsorted(times, times, side="right")]
+    abs_t = np.abs(times)
     with np.errstate(over="ignore"):
-        bounds = [
-            np.searchsorted(times, times + float(edge), side="right")
-            for edge in (0.0, *lag_edges.tolist())
-        ]
+        for edge in lag_edges.tolist():
+            e = float(edge)
+            tol = _LAG_EDGE_RTOL * e + 8.0 * _FLOAT64_EPS * abs_t
+            bounds.append(np.searchsorted(times, times + e + tol, side="right"))
     bounds.append(np.full(n, n, dtype=np.intp))
     windows: list[tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], int]] = []
     for idx in range(len(bounds) - 1):
@@ -1897,24 +1910,31 @@ def _structure_function_windows(
     return windows
 
 
-def _has_undefined_irregular_stats(
+def _irregular_stats_undefined_mask(
     series: _time_irregular.IrregularSeries,
     lag_edges: _typing.FloatArray,
-) -> bool:
-    """Whether any observed channel yields ``NaN`` slope, roughness, or SF."""
-    for ch in range(series.times.shape[0]):
+) -> _typing.BoolArray:
+    """Boolean mask of undefined irregular statistics columns for one item."""
+    n_lags = int(lag_edges.size) + 1
+    n_channels = series.times.shape[0]
+    per_channel = 12 + n_lags
+    undef = np.zeros(per_channel * n_channels + 1, dtype=bool)
+    for ch in range(n_channels):
         obs = series.mask[ch]
+        start = ch * per_channel
         if not bool(obs.any()):
+            undef[start : start + per_channel] = True
             continue
         t_ch = series.times[ch, obs]
         if t_ch.size < 2 or t_ch[0] == t_ch[-1]:
-            return True
-        if any(
-            total == 0
-            for _, _, total in _structure_function_windows(t_ch, lag_edges)
+            undef[start + 9] = True
+            undef[start + 10 + n_lags] = True
+        for b, (_, _, total) in enumerate(
+            _structure_function_windows(t_ch, lag_edges)
         ):
-            return True
-    return False
+            if total == 0:
+                undef[start + 10 + b] = True
+    return undef
 
 
 def _structure_function_np(
@@ -1924,21 +1944,23 @@ def _structure_function_np(
     std: float,
     is_const: bool,
     lag_edges: _typing.FloatArray,
-) -> _typing.FloatArray:
-    """Normalized structure function ``1 - rho(tau)`` in ``O(B n log n)``."""
+) -> tuple[_typing.FloatArray, _typing.BoolArray]:
+    """Normalized structure function ``1 - rho(tau)`` with empty-bin mask."""
     windows = _structure_function_windows(times, lag_edges)
-    out = np.full(len(windows), np.nan, dtype=np.float64)
+    out = np.zeros(len(windows), dtype=np.float64)
+    empty = np.zeros(len(windows), dtype=bool)
     if is_const:
         for idx, (_, _, total) in enumerate(windows):
-            if total > 0:
-                out[idx] = 0.0
-        return out
+            if total == 0:
+                empty[idx] = True
+        return out, empty
     z = (values - mean) / std
     s1 = np.concatenate(([0.0], np.cumsum(z)))
     s2 = np.concatenate(([0.0], np.cumsum(z * z)))
     z_sq = z * z
     for idx, (left, right, total) in enumerate(windows):
         if total == 0:
+            empty[idx] = True
             continue
         counts = right - left
         sum_sq = float(
@@ -1949,16 +1971,18 @@ def _structure_function_np(
             )
         )
         out[idx] = max(0.0, sum_sq) / (2.0 * total)
-    return out
+    return out, empty
 
 
 def _irregular_channel_statistics(
     times: _typing.FloatArray,
     values: _typing.FloatArray,
     lag_edges: _typing.FloatArray,
-) -> _typing.FloatArray:
-    """Computes ``12 + n_lags`` irregular statistics for one sorted channel."""
+) -> tuple[_typing.FloatArray, _typing.BoolArray]:
+    """Computes finite stats plus undefined mask for one sorted channel."""
     n = int(values.size)
+    n_lags = int(lag_edges.size) + 1
+    undef = np.zeros(12 + n_lags, dtype=bool)
     mean = float(values.mean())
     is_const = _is_constant(values)
     quartiles = np.quantile(values, _QUARTILES)
@@ -1973,20 +1997,22 @@ def _irregular_channel_statistics(
         kurtosis = float(np.mean(scaled**4) - 3.0)
     unique_t, mean_v = _collapse_duplicate_times_np(times, values)
     if unique_t.size < 2:
-        slope = np.nan
-        roughness = np.nan
+        slope = 0.0
+        roughness = 0.0
+        undef[9] = True
+        undef[10 + n_lags] = True
     elif is_const:
         slope = 0.0
         roughness = 0.0
     else:
         dt = times - times.mean()
-        denom = float(dt @ dt)
-        slope = (
-            np.nan if denom == 0.0 else float((dt @ (values - mean)) / denom)
-        )
+        slope = float((dt @ (values - mean)) / (dt @ dt))
         roughness = float(np.mean(np.abs(np.diff(mean_v)) / np.diff(unique_t)))
-    sf = _structure_function_np(times, values, mean, std, is_const, lag_edges)
-    return np.array(
+    sf, sf_empty = _structure_function_np(
+        times, values, mean, std, is_const, lag_edges
+    )
+    undef[10 : 10 + n_lags] = sf_empty
+    row = np.array(
         [
             mean,
             std,
@@ -2000,26 +2026,31 @@ def _irregular_channel_statistics(
         ],
         dtype=np.float64,
     )
+    return row, undef
 
 
 def _encode_irregular_stats_row(
     series: _time_irregular.IrregularSeries,
     lag_edges: _typing.FloatArray,
-) -> _typing.FloatArray:
-    """Encodes all channels of one :class:`IrregularSeries` plus ``span``."""
+) -> tuple[_typing.FloatArray, _typing.BoolArray]:
+    """Encodes finite placeholders plus undefined mask for one item."""
     n_channels = series.values.shape[0]
     per_channel = 12 + int(lag_edges.size) + 1
-    row = np.full(per_channel * n_channels + 1, np.nan, dtype=np.float64)
+    row = np.zeros(per_channel * n_channels + 1, dtype=np.float64)
+    undef = np.zeros(per_channel * n_channels + 1, dtype=bool)
     for ch in range(n_channels):
         obs = series.mask[ch]
-        if not bool(obs.any()):
-            continue
         start = ch * per_channel
-        row[start : start + per_channel] = _irregular_channel_statistics(
+        if not bool(obs.any()):
+            undef[start : start + per_channel] = True
+            continue
+        ch_row, ch_undef = _irregular_channel_statistics(
             series.times[ch, obs], series.values[ch, obs], lag_edges
         )
+        row[start : start + per_channel] = ch_row
+        undef[start : start + per_channel] = ch_undef
     row[-1] = series.span
-    return row
+    return row, undef
 
 
 def _forward_irregular_channel_statistics(
@@ -2067,13 +2098,8 @@ def _forward_irregular_channel_statistics(
     else:
         t_t = torch.as_tensor(times_np, dtype=work_dtype, device=v.device)
         dt = t_t - t_t.mean()
-        dt_np = times_np - times_np.mean()
-        denom_np = float(np.dot(dt_np, dt_np))
-        if denom_np == 0.0:
-            slope = nan_scalar
-        else:
-            denom = (dt * dt).sum().clamp(min=torch.finfo(work_dtype).tiny)
-            slope = torch.where(constant, zero, (dt * centred).sum() / denom)
+        denom = (dt * dt).sum().clamp(min=torch.finfo(work_dtype).tiny)
+        slope = torch.where(constant, zero, (dt * centred).sum() / denom)
         dt_u = torch.as_tensor(
             np.diff(unique_t), dtype=work_dtype, device=v.device
         )

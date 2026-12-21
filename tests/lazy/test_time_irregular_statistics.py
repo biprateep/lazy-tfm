@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 import pickle
 
 import numpy as np
@@ -258,8 +259,146 @@ def test_irregular_statistics_supports_various_n_lags_and_fallback(n_lags):
     # tau_hi <= tau_lo fallback (two observations per channel -> span == gap).
     two_pt = _irr_frame([(0.0, "a", 1.0), (2.0, "a", 3.0)])
     enc_fb = lazy_time.Statistics(n_lags=n_lags).fit([two_pt])
-    expected = 2.0 * (2.0 ** np.arange(n_lags - 1, dtype=np.float64))
-    np.testing.assert_allclose(enc_fb.lag_edges_, expected, rtol=0, atol=1e-14)
+    expected_fallback = {
+        1: [],
+        2: [2.0],
+        3: [2.0, 4.0],
+        4: [2.0, 4.0, 8.0],
+    }[n_lags]
+    np.testing.assert_allclose(
+        enc_fb.lag_edges_, expected_fallback, rtol=0, atol=1e-14
+    )
+
+
+def test_default_lag_edges_octave_floor_prevents_collapsed_bins():
+    # Pooled gaps = [2, 2, 2, 3] (median 2.0); spans = [4.0, 5.0] (median 4.5)
+    # -> tau_lo = 2.0, tau_hi = 2.25.
+    # For n_lags >= 3, tau_hi < 2.0 * 2**(n_lags - 2) triggers octave fallback.
+    short_items = [
+        _irr_frame([(0.0, "a", 1.0), (2.0, "a", 2.0), (4.0, "a", 4.0)]),
+        _irr_frame([(0.0, "a", 1.0), (2.0, "a", 2.0), (5.0, "a", 4.0)]),
+    ]
+    enc4 = lazy_time.Statistics(n_lags=4).fit(short_items)
+    np.testing.assert_allclose(enc4.lag_edges_, [2.0, 4.0, 8.0], atol=1e-14)
+    enc3 = lazy_time.Statistics(n_lags=3).fit(short_items)
+    np.testing.assert_allclose(enc3.lag_edges_, [2.0, 4.0], atol=1e-14)
+    # n_lags=2 has tau_hi = 2.25 > tau_lo = 2.0, so it keeps sqrt(lo * hi).
+    enc2 = lazy_time.Statistics(n_lags=2).fit(short_items)
+    np.testing.assert_allclose(
+        enc2.lag_edges_, [math.sqrt(2.0 * 2.25)], atol=1e-14
+    )
+
+    # Median gap = 2.0, median span = 20.0 -> tau_hi = 10.0 >= 8.0 keeps geom.
+    wide_rows = [(float(2 * i), "a", float(i)) for i in range(11)]
+    wide_item = _irr_frame(wide_rows)
+    enc_wide = lazy_time.Statistics(n_lags=4).fit([wide_item])
+    np.testing.assert_allclose(
+        enc_wide.lag_edges_, [2.0, math.sqrt(20.0), 10.0], atol=1e-14
+    )
+
+
+def test_structure_function_is_shift_invariant_on_cadenced_data():
+    rng = np.random.default_rng(2026)
+    t0 = np.arange(25, dtype=np.float64) * 0.1
+    vals = rng.normal(size=25)
+    base = _irr_frame([(float(t), "a", float(v)) for t, v in zip(t0, vals)])
+    enc = lazy_time.Statistics().fit([base])
+    ref = enc.transform([base])[0, 10:14]
+
+    offsets = (0.0, 0.7, 1e3, 1000.3, 1e6, 1e6 + 0.1)
+    for offset in offsets:
+        shifted = _irr_frame(
+            [(float(t + offset), "a", float(v)) for t, v in zip(t0, vals)]
+        )
+        got = enc.transform([shifted])[0, 10:14]
+        np.testing.assert_allclose(
+            got, ref, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
+
+    # Fit on the 1e6 + 0.1 shifted item and transform both shifted & unshifted.
+    shifted_hi = _irr_frame(
+        [(float(t + 1e6 + 0.1), "a", float(v)) for t, v in zip(t0, vals)]
+    )
+    enc_hi = lazy_time.Statistics().fit([shifted_hi])
+    np.testing.assert_allclose(
+        enc_hi.transform([shifted_hi])[0, 10:14],
+        ref,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        enc_hi.transform([base])[0, 10:14],
+        ref,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
+    )
+
+    # Distinct lags separated by 1e-3 stay in distinct bins around edge 1.0.
+    sep = _irr_frame([(0.0, "a", 0.0), (1.0, "a", 1.0), (2.001, "a", 4.0)])
+    enc_sep = lazy_time.Statistics(n_lags=2, lag_range=(0.5, 2.0)).fit([sep])
+    assert enc_sep.lag_edges_[0] == pytest.approx(1.0)
+    out_sep = enc_sep.transform([sep])[0]
+    assert np.isfinite(out_sep[10]) and np.isfinite(out_sep[11])
+    assert out_sep[10] != pytest.approx(out_sep[11])
+
+    # forward() also matches on shifted relative timestamps.
+    torch = pytest.importorskip("torch")
+    batch = lazy._time_irregular.stack_irregular(
+        [shifted_hi], channels=enc.channels_
+    )
+    vt, tt, mt = batch.as_tensors(dtype=torch.float64)
+    np.testing.assert_allclose(
+        enc.forward(vt, tt, mt)[0, 10:14].detach().numpy(),
+        ref,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
+    )
+
+
+def test_overflow_in_sparse_and_unobserved_rows_raises():
+    items = _sample_irregular_items()
+    enc = lazy_time.Statistics(n_lags=4, lag_range=(0.5, 5.0)).fit(items)
+    # (a) Empty SF bins with 1e200 values in channel 'g'.
+    empty_sf = _irr_frame(
+        [
+            (0.0, "g", 1e200),
+            (1.0, "g", -1e200),
+            (0.0, "r", 1.0),
+            (1.0, "r", 2.0),
+            (2.0, "r", 3.0),
+        ]
+    )
+    # (b) Duplicate single timestamp (r < 2) with 1e200 values.
+    single_t = _irr_frame(
+        [
+            (0.0, "g", 1e200),
+            (0.0, "g", -1e200),
+            (0.0, "r", 1.0),
+            (1.0, "r", 2.0),
+            (2.0, "r", 3.0),
+        ]
+    )
+    # (c) Unobserved channel 'r' with 1e200 values in channel 'g'.
+    unobs = _irr_frame([(0.0, "g", 1e200), (1.0, "g", -1e200)])
+    for bad in (empty_sf, single_t):
+        with pytest.raises(ValueError, match="not finite"):
+            enc.transform([bad])
+    with pytest.raises(ValueError, match="not finite"):
+        enc.transform([unobs])
+
+
+def test_set_params_n_lags_without_refit_uses_fitted_edges():
+    items = _sample_irregular_items()
+    enc = lazy_time.Statistics(n_lags=4, lag_range=(0.75, 3.0)).fit(items)
+    names_before = list(enc.get_feature_names_out())
+    enc.set_params(n_lags=2)
+    names_after = list(enc.get_feature_names_out())
+    assert names_after == names_before
+    assert len(names_after) == 33
+    assert enc.transform(items).shape == (2, 33)
 
 
 def test_datetime_units_and_lag_range_validation():
@@ -330,7 +469,12 @@ def test_fit_layout_guards_all_missing_and_failed_refit():
     irr_miss = lazy_time.Statistics(lag_range=(1.0, 3.0)).fit([None])
     assert irr_miss.gradient_kind == "barrier"
     assert irr_miss.time_unit_ == "numeric"
+    assert irr_miss.channels_ == (0,)
     assert irr_miss.transform([None]).shape == (1, 17)
+    with pytest.raises(ValueError, match="unknown channel"):
+        irr_miss.transform([_irr_frame([(0.0, "g", 1.0), (1.0, "g", 2.0)])])
+    ch0_out = irr_miss.transform([_irr_frame([(0.0, 0, 1.0), (1.0, 0, 2.0)])])
+    assert ch0_out.shape == (1, 17)
 
     # Layout locks.
     enc_irr = lazy_time.Statistics().fit(items)
@@ -381,32 +525,56 @@ def test_clone_pickle_legacy_unpickle_and_cache_isolation(tmp_path):
         n_lags=3, lag_range=(0.5, 4.0), cache=tmp_path
     ).fit(items)
     assert enc._cache_identity() != enc_b._cache_identity()
-    first = enc.transform(items)
-    second = enc.transform(items)
-    np.testing.assert_array_equal(first, second)
-    # Changing times with identical values must yield a different cache key.
-    shifted_gap = _irr_frame(
-        [
-            (0.0, "g", 1.0),
-            (1.5, "g", 3.0),
-            (2.0, "g", 2.0),
-            (5.0, "g", 6.0),
-            (1.0, "r", 10.0),
-            (2.0, "r", 14.0),
-            (4.0, "r", 12.0),
-            (7.0, "r", 18.0),
-        ]
-    )
-    s0 = lazy._time_irregular.parse_irregular(items[0], channels=enc.channels_)
-    s1 = lazy._time_irregular.parse_irregular(
-        shifted_gap, channels=enc.channels_
-    )
-    assert enc._item_bytes(s0) != enc._item_bytes(s1)
-    # NaN-containing item works with caching enabled without crashing _checked.
-    single_pt = _irr_frame([(0.0, "g", 1.0)])
-    with pytest.warns(lazy_warnings.LazyWarning, match="unobserved channel"):
-        partial = enc.transform([single_pt])
-    assert np.isnan(partial[0, 9:14]).all()
+    calls = 0
+    orig_encode = enc_b._encode
+
+    def _counting_encode(batch):
+        nonlocal calls
+        calls += 1
+        return orig_encode(batch)
+
+    enc_b._encode = _counting_encode
+    try:
+        first = enc_b.transform(items)
+        assert calls == 1
+        second = enc_b.transform(items)
+        assert calls == 1
+        np.testing.assert_array_equal(first, second)
+
+        # Changing times with identical values must yield a different key.
+        shifted_gap = _irr_frame(
+            [
+                (0.0, "g", 1.0),
+                (1.5, "g", 3.0),
+                (2.0, "g", 2.0),
+                (5.0, "g", 6.0),
+                (1.0, "r", 10.0),
+                (2.0, "r", 14.0),
+                (4.0, "r", 12.0),
+                (7.0, "r", 18.0),
+            ]
+        )
+        s0 = lazy._time_irregular.parse_irregular(
+            items[0], channels=enc_b.channels_
+        )
+        s1 = lazy._time_irregular.parse_irregular(
+            shifted_gap, channels=enc_b.channels_
+        )
+        assert enc_b._item_bytes(s0) != enc_b._item_bytes(s1)
+
+        # Sparse/unobserved item caches finite placeholders and hits cache.
+        single_pt = _irr_frame([(0.0, "g", 1.0)])
+        with pytest.warns(lazy_warnings.LazyWarning, match="unobserved"):
+            partial = enc_b.transform([single_pt])
+        assert calls == 2
+        assert np.isnan(partial[0, 9:14]).all()
+        assert np.isnan(partial[0, 15:30]).all()
+        with pytest.warns(lazy_warnings.LazyWarning, match="unobserved"):
+            partial_hit = enc_b.transform([single_pt])
+        assert calls == 2
+        np.testing.assert_array_equal(partial_hit, partial)
+    finally:
+        enc_b._encode = orig_encode
 
     # Datetime lag_range caches cleanly (pd.Timedelta excluded from JSON).
     dt_item = pd.DataFrame(
