@@ -1391,3 +1391,56 @@ def test_pooled_atom_mixtures_preserve_native_median_and_mean(data, pooling):
             pool.grid_, pool.predict_proba(X[:4]), "mode"
         ),
     )
+
+
+class _MixedMixtureMember(lazy.base.BaseDensityRegressor):
+    """Returns a heterogeneous MixtureDistribution for every row."""
+
+    def __init__(self, y_grid=None):
+        self.y_grid = y_grid
+
+    def _fit(self, X, y):
+        return self
+
+    def _predict_distribution(self, X):
+        n = len(X)
+        hist = distributions.HistogramDistribution(
+            [0.0, 1.0, 2.0], np.tile([0.4, 0.6], (n, 1))
+        )
+        quant = distributions.QuantileDistribution(
+            [0.2, 0.5, 0.8], np.tile([-0.5, 0.8, 1.8], (n, 1))
+        )
+        return distributions.MixtureDistribution((hist, quant), [0.5, 0.5])
+
+    def _predict_pdf(self, X, grid):
+        return self._predict_distribution(X).on_grid(grid)
+
+
+@pytest.mark.parametrize("max_edges", [100_000, 1])
+def test_quantile_pool_handles_mixed_mixture_member(
+    data, monkeypatch, max_edges
+):
+    X, y = data
+    monkeypatch.setattr(ensemble, "_EXACT_PPF_MAX_EDGES", max_edges)
+    pool = lazy.LazyEnsembleModel(
+        [_MixedMixtureMember(), standins.HistogramStandIn(progress=False)],
+        pooling="quantile",
+    ).fit(X, y)
+    dist = pool.predict_distribution(X[:5])
+    assert np.isfinite(dist.ppf([0.1, 0.5, 0.9])).all()
+
+
+def test_bagged_histogram_mixture_rejects_quantile_component():
+    hist = distributions.HistogramDistribution([0.0, 1.0], [[1.0]])
+    quant = distributions.QuantileDistribution([0.25, 0.75], [[0.0, 1.0]])
+    mixed = distributions.MixtureDistribution((hist, quant), [0.5, 0.5])
+    with pytest.raises(
+        TypeError,
+        match="bagged histogram pooling requires HistogramDistribution",
+    ):
+        _ensemble._mixture([mixed], np.array([1.0]))
+    with pytest.raises(
+        TypeError,
+        match="bagged histogram pooling requires HistogramDistribution",
+    ):
+        _ensemble._mixture([quant], np.array([1.0]))

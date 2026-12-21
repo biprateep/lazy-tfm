@@ -1395,7 +1395,10 @@ class MixtureDistribution(_Base):
     knots. Operations that require shared edges across rows (``bins``,
     ``to_histogram()``, and ``to_qp()``) raise ``TypeError`` when any
     component is a :class:`QuantileDistribution`; use ``histogramize(bins)``
-    with explicit edges instead.
+    with explicit edges instead. Evaluating ``ppf``, ``mode``, or ``crps``
+    when any component is a :class:`QuantileDistribution` builds a per-row
+    histogram on the union of knots in memory-bounded blocks, which is
+    slower than the shared-edge histogram path on wide histograms.
 
     Attributes:
         components: The flattened continuous distributions, all with the
@@ -1574,7 +1577,12 @@ class MixtureDistribution(_Base):
     def _iter_row_histograms(
         self,
     ) -> Iterator[tuple[int, HistogramDistribution]]:
-        """Each row's exact histogram on the union of its components' knots."""
+        """Each row's exact histogram on the union of its components' knots.
+
+        Builds per-row histograms inside memory-bounded blocks; slower than
+        :meth:`_histogram_blocks` when wide histograms are mixed with a
+        :class:`QuantileDistribution`.
+        """
         if self.npdf == 0:
             return
         knots_per_row = 0
@@ -1729,7 +1737,14 @@ class MixtureDistribution(_Base):
         )
 
     def mode(self) -> _typing.FloatArray:
-        """The center of each row's densest union interval, shape (n_rows,)."""
+        """The mode of each row, shape (n_rows,).
+
+        A one-component mixture returns that component's mode directly. With
+        multiple components, returns the center of each row's densest union
+        interval, breaking ties by the first interval.
+        """
+        if len(self.components) == 1:
+            return self.components[0].mode()
         if self._all_histograms():
             return np.concatenate(
                 [block.mode() for _, block in self._histogram_blocks()]
