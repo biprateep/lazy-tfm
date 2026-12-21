@@ -971,9 +971,14 @@ be fitted on `X_context` and `y_context` with a differentiable forward pass,
 as for the gradient methods of `explain`.
 
 On a pipeline, the gradient is taken in the columns that the gradient reaches,
-as above, except that it stops at the outputs of a Tabularizer's encoders:
-going through an encoder would encode the whole context on the autograd graph
-for every batch. `through_encoders=True` asks for it, and `at` names a stage.
+as above, except that it stops at the outputs of a Tabularizer's encoders by
+default. `through_encoders=True` sends the gradient through the encoders, and
+`at` names a stage. When `through_encoders=True` runs on item leaves, it
+reuses detached context encodings across query batches and micro-batches the
+encoder forward and backward passes (bounded by encoder `batch_size` and raw
+item byte footprint), so the encoder's autograd graph is bounded to one
+micro-batch. Copies of the raw context still grow with the number of context
+rows.
 
 ### Leave one out
 
