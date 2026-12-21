@@ -2547,54 +2547,6 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
     ) -> _typing.FloatArray:
         return self._tabulate(self._distribution_chunks(X), grid)
 
-    def _pdf_and_point_blocks(
-        self,
-        X: pd.DataFrame,
-        grid: grid_lib.Grid,
-        size: int,
-        point_method: str | None,
-    ) -> Iterator[tuple[slice, _typing.FloatArray, _typing.FloatArray | None]]:
-        """Every block from one pass over the chunks, under one progress bar."""
-        if not self.chunks_queries:
-            yield from self._unchunked_pdf_and_point_blocks(
-                X, grid, size, point_method
-            )
-            return
-        chunk = int(self.chunk_size) or size
-        with contextlib.closing(self._distribution_chunks(X, chunk)) as chunks:
-            for start in range(0, len(X), size):
-                stop = min(start + size, len(X))
-                take = itertools.islice(chunks, -(-(stop - start) // chunk))
-                if point_method is None:
-                    pdfs, point = self._tabulate(take, grid), None
-                else:
-                    block = list(take)
-                    pdfs = self._tabulate(block, grid)
-                    point = base._chunks_point_estimate(block, point_method)  # noqa: SLF001 - shared helper.
-                yield slice(start, stop), pdfs, point
-
-    def _unchunked_pdf_and_point_blocks(
-        self,
-        X: pd.DataFrame,
-        grid: grid_lib.Grid,
-        size: int,
-        point_method: str | None,
-    ) -> Iterator[tuple[slice, _typing.FloatArray, _typing.FloatArray | None]]:
-        """Block iteration when ``chunks_queries`` is false."""
-        if point_method is None:
-            for rows, pdfs in super()._pdf_blocks(X, grid, size):
-                yield rows, pdfs, None
-            return
-        for start in range(0, len(X), size):
-            rows = slice(start, min(start + size, len(X)))
-            part = X.iloc[rows].reset_index(drop=True)
-            block = list(self._distribution_chunks(part))
-            yield (
-                rows,
-                self._tabulate(block, grid),
-                base._chunks_point_estimate(block, point_method),  # noqa: SLF001 - shared helper.
-            )
-
     def _pdf_blocks(
         self, X: pd.DataFrame, grid: grid_lib.Grid, size: int
     ) -> Iterator[tuple[slice, _typing.FloatArray]]:
@@ -2615,8 +2567,15 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
             Tuples (rows, pdfs): the slice of ``X`` a block covers, and its
             un-normalized densities, shape (rows, grid.n_bins).
         """
-        for rows, pdfs, _ in self._pdf_and_point_blocks(X, grid, size, None):
-            yield rows, pdfs
+        if not self.chunks_queries:
+            yield from super()._pdf_blocks(X, grid, size)
+            return
+        chunk = int(self.chunk_size) or size
+        with contextlib.closing(self._distribution_chunks(X, chunk)) as chunks:
+            for start in range(0, len(X), size):
+                stop = min(start + size, len(X))
+                take = itertools.islice(chunks, -(-(stop - start) // chunk))
+                yield slice(start, stop), self._tabulate(take, grid)
 
     def _tabulate(
         self,

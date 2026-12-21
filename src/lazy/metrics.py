@@ -88,6 +88,7 @@ from lazy import _arrays
 from lazy import _inputs
 from lazy import _typing
 from lazy import _warnings
+from lazy import distributions
 from lazy import grid as grid_lib
 
 Scale: TypeAlias = Literal["1+y", "none"]
@@ -1093,6 +1094,95 @@ lower-is-better score that :func:`density_scorer` negates so higher is better.
 """
 
 
+def _native_row_terms(
+    truth: _typing.FloatArray,
+    dist: distributions.Distribution,
+    names: Sequence[str],
+    *,
+    allow_atom_nan: bool = False,
+) -> tuple[_typing.FloatArray, dict[str, _typing.FloatArray], dict[str, int]]:
+    """Native PIT values and per-row score terms for one distribution chunk.
+
+    Args:
+        truth: Finite true target values, shape ``(n,)``.
+        dist: Continuous distribution chunk with ``n`` rows.
+        names: Unique regression score names from :data:`DENSITY_SCORES`.
+        allow_atom_nan: If ``True``, set ``nll`` to ``NaN`` on rows with an
+            atom at ``truth[i]`` and ``cde_loss`` to ``NaN`` on rows with an
+            atom anywhere, instead of raising.
+
+    Returns:
+        Tuple ``(pit, terms, atom_counts)`` where ``atom_counts`` maps each
+        affected score name (``"nll"``, ``"cde_loss"``) to its undefined row
+        count.
+
+    Raises:
+        ValueError: If ``allow_atom_nan`` is ``False`` and a requested
+            ``"nll"`` encounters an atom at truth or ``"cde_loss"``
+            encounters an atom anywhere.
+    """
+    pit = dist.pit(truth)
+    need_nll = "nll" in names
+    need_cde = "cde_loss" in names
+    nll_mask = np.zeros(dist.npdf, dtype=bool)
+    cde_mask = np.zeros(dist.npdf, dtype=bool)
+    atom_counts: dict[str, int] = {}
+    pdf_at_truth: _typing.FloatArray | None = None
+    if need_nll or need_cde:
+        if need_nll:
+            nll_mask = dist._atom_at_truth(truth)  # noqa: SLF001 - same package.
+            n_nll = int(nll_mask.sum())
+            if n_nll > 0:
+                atom_counts["nll"] = n_nll
+        if need_cde:
+            cde_mask = dist._has_atom()  # noqa: SLF001 - same package.
+            n_cde = int(cde_mask.sum())
+            if n_cde > 0:
+                atom_counts["cde_loss"] = n_cde
+        if atom_counts and not allow_atom_nan:
+            parts = []
+            if "nll" in atom_counts:
+                parts.append(
+                    f"nll is undefined on a distribution with a point mass"
+                    f" (atom) at the true value ({atom_counts['nll']} of"
+                    f" {dist.npdf} rows)"
+                )
+            if "cde_loss" in atom_counts:
+                parts.append(
+                    f"cde_loss is undefined on a distribution with a point"
+                    f" mass (atom) anywhere ({atom_counts['cde_loss']} of"
+                    f" {dist.npdf} rows)"
+                )
+            raise ValueError(
+                "; ".join(parts)
+                + "; pass an explicit y_grid to score on a grid, or use"
+                " 'crps'"
+            )
+        pdf_at_truth = dist._pdf_rows(truth)  # noqa: SLF001 - same package.
+    terms: dict[str, _typing.FloatArray] = {}
+    for name in names:
+        if name == "crps":
+            terms[name] = dist.crps(truth)
+        elif name == "nll":
+            assert pdf_at_truth is not None
+            nll = -np.log(np.maximum(pdf_at_truth, NLL_DENSITY_FLOOR))
+            if "nll" in atom_counts:
+                nll = np.where(nll_mask, np.nan, nll)
+            terms[name] = nll
+        elif name == "cde_loss":
+            assert pdf_at_truth is not None
+            cde = dist._integral_sq() - 2.0 * pdf_at_truth  # noqa: SLF001 - same package.
+            if "cde_loss" in atom_counts:
+                cde = np.where(cde_mask, np.nan, cde)
+            terms[name] = cde
+        else:
+            raise ValueError(
+                f"unknown regression score {name!r}; expected one of"
+                f" {DENSITY_SCORES}"
+            )
+    return pit, terms, atom_counts
+
+
 def _row_terms(
     truth: _typing.FloatArray,
     grid: grid_lib.Grid,
@@ -1156,8 +1246,12 @@ def density_scorer(
         )
 
     Each call of the scorer predicts ``X`` once, and computes only its own
-    score; for a classifier it indexes ``predict_proba`` by
-    ``estimator.classes_`` (see :doc:`/guide/classification`). The estimator
+    score. For regression with ``y_grid=None``, scores are computed directly
+    on the native distribution (raising ``ValueError`` if ``"nll"`` or
+    ``"cde_loss"`` encounters a point mass at the true value); pass an
+    explicit ``y_grid`` to score on a grid. For a classifier it indexes
+    ``predict_proba`` by ``estimator.classes_`` (see
+    :doc:`/guide/classification`). The estimator
     must be a model or a :class:`~lazy.pipeline.LazyPipeline`, not a
     scikit-learn ``Pipeline`` or a search object around one.
 
@@ -1173,8 +1267,10 @@ def density_scorer(
             (:func:`ranked_probability_score`, ordered classes only). For
             classifiers, ``"nll"`` maps to ``"log_loss"`` and ``"crps"``
             maps to ``"rps"`` on ordered classes.
-        y_grid: The grid to score on; ``None`` for the estimator's default.
-            Pass one grid to compare estimators whose default grids differ.
+        y_grid: The grid to score on; ``None`` scores regression models on the
+            native distribution (raising ``ValueError`` if ``"nll"`` hits an
+            atom at truth or ``"cde_loss"`` hits an atom anywhere). Pass one
+            grid to compare estimators whose default grids differ.
             Classifiers refuse a grid and raise ``ValueError``.
 
     Returns:
