@@ -59,7 +59,7 @@ pretrained encoder, as `LazyModel()` picks TabPFN.
 | `"time_pretrained"` (`"time"`) | {class}`lazy.time.Pretrained` | by `model`, `pooling` and `n_channels` |
 | `"spectrum_statistics"` | {class}`lazy.spectrum.Statistics` | `13 + 2 * n_bins + 3 * (n_peaks + n_troughs)` (60) |
 | `"time_statistics"` | {class}`lazy.time.Statistics` | `13 * n_channels` (13 for regular 1-D); `(12 + n_lags) * n_channels + 1` (17 for irregular 1-D) |
-| `"time_power_spectrum"` | {class}`lazy.time.PowerSpectrum` | `(n_octaves + 3) * n_channels` (11 for 1-D) |
+| `"time_power_spectrum"` | {class}`lazy.time.PowerSpectrum` | `(n_octaves + 3) * n_channels` (11 for regular 1-D); `(n_octaves + 3) * n_channels + 1` (12 for irregular 1-D) |
 | `"time_cross_channel"` | {class}`lazy.time.CrossChannel` | `(n_octaves + 3) * n_channels * (n_channels - 1) / 2 + 2 * n_channels` (2 for 1-D, 27 for 3-channel) |
 | `"image_statistics"` | {class}`lazy.image.Statistics` | `8 * n_channels` (24 for RGB) |
 | `"image_pixels"` | {class}`lazy.image.Pixels` | `size**2 * n_channels` (192 for RGB) |
@@ -84,7 +84,7 @@ tabular column):
 | {class}`lazy.image.Pixels` | Cell averaging removes fine spatial detail and raw pixel dimensions | Spatial cell means per channel (overall brightness and colour stay) |
 | {class}`lazy.image.Statistics` | Drops spatial layout, orientation, and raw pixel dimensions | Per-channel `mean`, `std`, `min`, `q25`, `median`, `q75`, `max`, `gradient` |
 | {class}`lazy.time.Pretrained` | Per-window/channel normalization, TiRex layer norm, TimesFM cumulative/first-patch normalization, and trailing context cutoff drop raw amplitude, leading/trailing `NaN`s, prefix outside the context window, raw length, and irregular timestamps | `mean` and `scale` of the window actually read (per channel) |
-| {class}`lazy.time.PowerSpectrum` | Variance shares remove DC offset and amplitude, phase, raw length, and gap positions | `mean` and `scale` per channel |
+| {class}`lazy.time.PowerSpectrum` | Variance shares remove DC offset and amplitude, phase, raw length, and regular gap positions; keeps timestamps on irregular long DataFrames | `mean` and `scale` per channel, plus trailing `span` on irregular fits |
 | {class}`lazy.time.CrossChannel` | Zero-mean unit-variance cross-correlation and Welch coherence remove per-channel amplitude; pairwise features compress `NaN` gaps across jointly finite pairs | Per-channel `mean` and `scale` (`channel{c}_mean`, `channel{c}_scale` when `n_channels > 1`) |
 | {class}`lazy.time.Statistics` | Drops gap positions and phase on regular series; keeps timestamps on irregular long DataFrames | Per-channel `mean`, `std`, `min`, `q25`, `median`, `q75`, `max`, `skewness`, `kurtosis`, `slope`, `autocorrelation` (or `structure_function0..` on irregular fits), `roughness`, `length`, plus trailing `span` on irregular fits |
 | {class}`lazy.spectrum.Pretrained` | Linear gap fill, resampling to 512 bins, and standardization remove raw length, mask coverage, and fine spectral resolution | `mean` and `scale` of finite entries ({class}`lazy.Tabularizer` also adds {class}`lazy.spectrum.Statistics` by default via `statistics=True`) |
@@ -1726,17 +1726,80 @@ constant series, remain `0`. Regular fits keep
 gradients in `values` only (with zero gradient on `length`, `span`, empty bins,
 and masked entries).
 
-{class}`lazy.time.PowerSpectrum` and {class}`lazy.time.CrossChannel` do not
-read irregular long DataFrames directly and raise `ValueError` instructing
-callers to resample first with `[lazy.time.Resample(), ...]`. After
-`Resample(method="bin")`, downstream classical encoders (including
-`Statistics` in `[Resample(), Statistics()]`) drop or compress non-finite
-entries in `transform`, so the time-based columns of regular `Statistics`
-(`slope`, `autocorrelation`, and `roughness`) are computed over observed bins
-with empty bins removed. In `forward()`, regular classical encoders raise
-`BarrierError` on non-finite values, while {class}`lazy.time.Pretrained`
-accepts interior `NaN` gaps and trims trailing `NaN` right-padding per
-channel.
+{class}`lazy.time.PowerSpectrum` (and its deprecated alias
+{class}`lazy.time.Spectrum`) also reads irregular long DataFrames with columns
+`('time', 'channel', 'value')` directly, without resampling. Fitting on
+irregular items locks the layout to irregular frames, infers sorted
+`channels_`, `n_channels_`, and `time_unit_`, and fits one fixed linear
+frequency grid `frequencies_` (cycles per unit time) over `[f_min_, f_max_]`
+so columns compare across items.
+
+With `frequency_range=None`, `f_max_` is $1 / (2\tau_{\text{lo}})$ (from the
+context median consecutive distinct within-channel gap, falling back to pooled
+distinct gaps), `f_min_` is $\min(1 / T_{\text{ref}},\, f_{\max}/2)$ (where
+$T_{\text{ref}}$ is the median positive within-channel context span), and the
+spacing is $\Delta f = 1 / (\text{oversampling} \cdot T_{\text{ref}})$
+(`oversampling=5`), capped at `max_frequencies=4096` grid points. Pass
+`frequency_range=(f_min, f_max)` (numeric cycles per time unit) to override
+the bounds; an all-missing irregular context requires `frequency_range` and
+sets `channels_=(0,)` and `time_unit_="numeric"`, matching `Resample`, so later
+irregular frames must use channel `0`.
+
+For each channel with at least four distinct timestamps, let $y_i = x_i - m$
+and at each frequency $f$ ($\omega = 2\pi f$) define the centered
+trigonometric basis $c_i = \cos(\omega t_i) - \bar c$,
+$s_i = \sin(\omega t_i) - \bar s$ with Gram entries
+$CC = \sum_i c_i^2$, $SS = \sum_i s_i^2$, and $CS = \sum_i c_i s_i$. Rotating
+by $\theta = \frac{1}{2}\operatorname{atan2}(2\,CS,\, CC - SS)$ gives
+orthogonal basis vectors
+$e_{1,i} = c_i \cos\theta + s_i \sin\theta$ and
+$e_{2,i} = -c_i \sin\theta + s_i \cos\theta$ with squared norms
+$\lambda_k = \sum_i e_{k,i}^2$. The floating-mean generalized Lomb-Scargle
+(GLS) power drops degenerate directions ($\lambda_k \le \epsilon n$,
+$\epsilon = 10^{-12}$):
+
+$$
+P_{\text{GLS}}(f) =
+\frac{1}{\sum_i y_i^2}
+\sum_{k : \lambda_k > \epsilon n}
+\frac{\bigl(\sum_i y_i e_{k,i}\bigr)^2}{\lambda_k}.
+$$
+
+This rank-aware diagonalization prevents division by zero at Nyquist or alias
+frequencies and matches regular `PowerSpectrum` variance shares (including the
+Nyquist $1/2$ weight) on exact DFT frequencies of an evenly spaced grid.
+Octave $j$ ($0 \le j < K - 1$) holds frequencies in
+$[f_{\max} 2^{-j-1},\, f_{\max} 2^{-j})$ (with $f_{\max}$ included in octave
+0), and octave $K - 1$ holds all frequencies below
+$f_{\max} 2^{-(K-1)}$. Each `octave{j}` column is its
+share of $\sum_{f \in \text{frequencies\_}} P_{\text{GLS}}(f)$, followed by
+`peak` (the frequency with largest active $P_{\text{GLS}}(f)$), `mean`,
+`scale`, and one trailing unprefixed item-level `span`.
+
+Empty octaves, channels with fewer than four distinct timestamps, fully aliased
+grids (no active frequency), and unobserved channels (one
+{class}`~lazy.LazyWarning` per call) are `NaN` for octave shares and `peak`
+while keeping `mean` and `scale` for observed channels. Finite placeholders
+pass through `_encode` first so caching and finiteness checks inspect every
+non-missing row, then undefined cells are masked to `NaN`. Constant series with
+at least four distinct timestamps and an active frequency remain `0` for
+populated octaves and `peak`. Regular fits keep
+`gradient_kind == "differentiable"` and reject non-default `frequency_range`,
+`oversampling`, or `max_frequencies`. Irregular fits report
+`gradient_kind == "barrier"` while `forward(values, times, mask)` keeps
+gradients in `values` only (with zero gradient on `peak`, `span`, empty
+octaves, `< 4` distinct-time channels, and masked entries).
+
+{class}`lazy.time.CrossChannel` does not read irregular long DataFrames
+directly and raises `ValueError` instructing callers to resample first with
+`[lazy.time.Resample(), ...]`. After `Resample(method="bin")`, downstream
+classical encoders (including `Statistics` and `PowerSpectrum` in
+`[Resample(), ...]`) drop or compress non-finite entries in `transform`, so
+the time-based columns of regular `Statistics` (`slope`, `autocorrelation`,
+and `roughness`) are computed over observed bins with empty bins removed. In
+`forward()`, regular classical encoders raise `BarrierError` on non-finite
+values, while {class}`lazy.time.Pretrained` accepts interior `NaN` gaps and
+trims trailing `NaN` right-padding per channel.
 
 ### Spectra
 
