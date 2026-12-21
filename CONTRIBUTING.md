@@ -55,14 +55,13 @@ tab with the default `part=all`) splits the suite across eight parallel Linux
 CPU jobs (`causilo`, `kumo`, `limix`, `tabfm`, `tabicl`, `tabpfn`, `encoders`,
 and `shared`), each with a 90-minute timeout; removing the label and adding it
 back runs it again. On a single 4-core CPU runner the full suite exceeds 90
-minutes (`test_conformance_backends.py` alone took about 56 minutes); split
-across the eight parallel jobs, each part is estimated to finish in roughly 10
-to 40 minutes, so wall-clock time is set by the slowest part.
+minutes (`test_conformance_backends.py` alone took about 56 minutes); the
+wall-clock time of the split matrix is set by the slowest part.
 
 To run only a part of the suite in GitHub Actions, choose one value for `part`
 under "Checkpoint tests" -> Run workflow, or pass a `pytest -k` expression in
-`select` to run a single job (overriding `part`, and required on macOS or
-Windows). Locally, pass a test file or `-k` expression:
+`select` to run a single job (overriding `part`, and enforced by the `plan` job
+on macOS or Windows). Locally, pass a test file or `-k` expression:
 
 ```bash
 LAZY_RUN_CHECKPOINT_TESTS=1 uv run pytest -m checkpoint tests/lazy/test_tabpfn.py

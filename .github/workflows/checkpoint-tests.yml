@@ -1,19 +1,6 @@
-# On request, run the tests that download and load the pinned checkpoints, on
-# a CPU: from the Actions tab ("Checkpoint tests" -> Run workflow, optionally
-# with a matrix part, a pytest -k expression and a macOS or Windows runner), or
-# by adding the label "checkpoints" to a pull request, which runs all eight
-# matrix parts in parallel on Linux (causilo, kumo, limix, tabfm, tabicl,
-# tabpfn, encoders, shared) so each part stays inside the 90-minute limit; to
-# run it again on a pull request, remove the label and add it back. Nothing runs
-# on a schedule. Selecting `part` runs that leg alone, `select` runs one `-k`
-# job (overriding `part`), and `record` naming backends re-records their golden
-# densities in one job instead of testing, uploading them as the artifact
-# "golden". No login is needed: every pinned checkpoint downloads anonymously
-# from Hugging Face.
-#
-# The pinned checkpoints come to about 11 GB (their size_bytes in
-# src/lazy/models/_hub.py), more than an Actions cache holds, so every run
-# downloads them.
+# On-request checkpoint tests and golden recording on CPU; see CONTRIBUTING.md
+# for usage, matrix parts, and durations. Nothing runs on a schedule, and
+# downloads are anonymous from Hugging Face (~11 GB across all checkpoints).
 
 name: Checkpoint tests
 
@@ -60,6 +47,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       parts: ${{ steps.choose.outputs.parts }}
+      backends: ${{ steps.choose.outputs.backends }}
     steps:
     - name: Choose matrix parts
       id: choose
@@ -67,33 +55,38 @@ jobs:
         RECORD: ${{ inputs.record }}
         SELECT: ${{ inputs.select }}
         PART: ${{ inputs.part || 'all' }}
+        OS_INPUT: ${{ inputs.os || 'ubuntu-latest' }}
       run: |
         python3 - <<'PY'
         import json
         import os
 
+        BACKENDS = ["causilo", "kumo", "limix", "tabfm", "tabicl", "tabpfn"]
+
         record = os.environ["RECORD"].strip()
         select = os.environ["SELECT"].strip()
         part = os.environ["PART"].strip()
+        runner_os = os.environ["OS_INPUT"].strip() or "ubuntu-latest"
+
+        if runner_os != "ubuntu-latest" and (record or not select):
+            print(
+                "::error::Off Linux, name the tests with select, and record on "
+                "ubuntu-latest."
+            )
+            raise SystemExit(1)
+
         if record:
             parts = ["record"]
         elif select:
             parts = ["selected"]
         elif part in ("", "all"):
-            parts = [
-                "causilo",
-                "kumo",
-                "limix",
-                "tabfm",
-                "tabicl",
-                "tabpfn",
-                "encoders",
-                "shared",
-            ]
+            parts = [*BACKENDS, "encoders", "shared"]
         else:
             parts = [part]
+
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
             out.write(f"parts={json.dumps(parts)}\n")
+            out.write(f"backends={' '.join(BACKENDS)}\n")
         PY
 
   checkpoints:
@@ -116,6 +109,7 @@ jobs:
       SELECT: ${{ inputs.select }}
       RECORD: ${{ inputs.record }}
       PART: ${{ matrix.part }}
+      BACKENDS: ${{ needs.plan.outputs.backends }}
       # Torch's AVX-512 kernels move TabPFN's cached densities away from its
       # uncached ones by more than float rounding; its AVX2 kernels, on every
       # runner, do not. On an AVX2 runner this changes nothing.
@@ -124,13 +118,6 @@ jobs:
       run:
         shell: bash
     steps:
-    # TabPFN's and TabFM's golden files match only Linux runners, and the
-    # golden files are recorded there. Said before any install.
-    - name: Refuse a run off Linux that needs the Linux golden files
-      if: runner.os != 'Linux' && (env.RECORD != '' || env.SELECT == '')
-      run: |
-        echo "::error::Off Linux, name the tests with select, and record on ubuntu-latest."
-        exit 1
     # TabPFN's golden file depends on the CPU vendor (tests/lazy/golden_data.py).
     - name: Report the processor
       if: runner.os == 'Linux'
@@ -161,46 +148,10 @@ jobs:
     - name: Run the checkpoint tests
       if: env.RECORD == ''
       run: |
+        shopt -s nullglob
         case "$PART" in
           selected)
             uv run --no-sync python -m pytest -m checkpoint -rs -k "$SELECT"
-            ;;
-          causilo)
-            uv run --no-sync python -m pytest -m checkpoint -rs \
-              tests/lazy/test_causilo.py \
-              tests/lazy/test_conformance_backends.py \
-              -k causilo
-            ;;
-          kumo)
-            uv run --no-sync python -m pytest -m checkpoint -rs \
-              tests/lazy/test_kumo.py \
-              tests/lazy/test_conformance_backends.py \
-              -k kumo
-            ;;
-          limix)
-            uv run --no-sync python -m pytest -m checkpoint -rs \
-              tests/lazy/test_limix.py \
-              tests/lazy/test_conformance_backends.py \
-              -k limix
-            ;;
-          tabfm)
-            uv run --no-sync python -m pytest -m checkpoint -rs \
-              tests/lazy/test_tabfm.py \
-              tests/lazy/test_tabfm_bins.py \
-              tests/lazy/test_conformance_backends.py \
-              -k tabfm
-            ;;
-          tabicl)
-            uv run --no-sync python -m pytest -m checkpoint -rs \
-              tests/lazy/test_tabicl.py \
-              tests/lazy/test_conformance_backends.py \
-              -k tabicl
-            ;;
-          tabpfn)
-            uv run --no-sync python -m pytest -m checkpoint -rs \
-              tests/lazy/test_tabpfn.py \
-              tests/lazy/test_conformance_backends.py \
-              -k tabpfn
             ;;
           encoders)
             uv run --no-sync python -m pytest -m checkpoint -rs \
@@ -208,29 +159,38 @@ jobs:
               tests/lazy/test_pipeline_memory.py
             ;;
           shared)
-            uv run --no-sync python -m pytest -m checkpoint -rs \
-              --ignore=tests/lazy/test_causilo.py \
-              --ignore=tests/lazy/test_kumo.py \
-              --ignore=tests/lazy/test_limix.py \
-              --ignore=tests/lazy/test_tabfm.py \
-              --ignore=tests/lazy/test_tabfm_bins.py \
-              --ignore=tests/lazy/test_tabicl.py \
-              --ignore=tests/lazy/test_tabpfn.py \
-              --ignore=tests/lazy/test_pretrained_encoders.py \
-              --ignore=tests/lazy/test_pipeline_memory.py \
+            ignores=(
+              --ignore=tests/lazy/test_pretrained_encoders.py
+              --ignore=tests/lazy/test_pipeline_memory.py
               --ignore=tests/lazy/test_conformance_backends.py
-            # Catch any backend added to the registry without its own matrix part yet.
+            )
+            exclude_expr=""
+            for b in $BACKENDS; do
+              for f in tests/lazy/test_"$b"*.py; do
+                ignores+=("--ignore=$f")
+              done
+              exclude_expr="${exclude_expr:+${exclude_expr} or }${b}"
+            done
+            uv run --no-sync python -m pytest -m checkpoint -rs "${ignores[@]}"
+            # Catch any backend added to the registry without a matrix part yet.
             set +e
             uv run --no-sync python -m pytest -m checkpoint -rs \
               tests/lazy/test_conformance_backends.py \
-              -k "not (causilo or kumo or limix or tabfm or tabicl or tabpfn)"
+              -k "not (${exclude_expr})"
             rc=$?
             set -e
             if [[ $rc -ne 0 && $rc -ne 5 ]]; then exit "$rc"; fi
             ;;
           *)
-            echo "::error::Unknown checkpoint matrix part: $PART"
-            exit 1
+            if [[ " $BACKENDS " != *" $PART "* ]]; then
+              echo "::error::Unknown checkpoint matrix part: $PART"
+              exit 1
+            fi
+            files=(tests/lazy/test_"$PART"*.py)
+            uv run --no-sync python -m pytest -m checkpoint -rs \
+              "${files[@]}" \
+              tests/lazy/test_conformance_backends.py \
+              -k "$PART"
             ;;
         esac
     - name: Record the golden densities
