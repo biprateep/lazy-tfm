@@ -87,7 +87,18 @@ model = lazy.LazyEnsembleModel(["tabpfn", "limix", "tabfm"], weights=[2, 1, 1])
 ```
 
 A member of weight zero has no influence on the pool or its grid, but is still fitted and
-evaluated.
+evaluated. To inspect each member's prediction before pooling (including
+zero-weight members), call `predict_members`:
+
+```python
+member_dists = model.predict_members(X_test)  # dict in named_estimators_ order
+```
+
+For classifiers, `predict_members(X_test)` returns member distributions
+aligned to `classes_`, before the pool's `class_prior`: when the pool's
+`class_prior` is not `"context"`, `predict_proba` and `predict_distribution`
+reweight the pooled result by Bayes' rule (a member with its own `class_prior`
+still applies it).
 
 ```{figure} ../figures/figs/pooling.svg
 :class: lazy-figure
@@ -121,9 +132,14 @@ bar distribution reach far into the tails), and answers with a
 {class}`~lazy.distributions.QuantileDistribution` that lies within the grid.
 
 On classes (`task="classification"` or class targets), members must agree on
-the class labels `classes_` and their ordering. No pooling grid is used:
-`"geometric"` pools normalized class probabilities in log space (floored at
-$10^{-10} / K$) and `"linear"` averages them on the simplex, while
+the set of class labels and on whether they are ordered (`ordered_`). For
+nominal classes, every member's probability columns are aligned by label to
+match the ensemble's declared `classes_` from `fit` (including in gradient
+attributions). For ordered classes, every member must share the exact declared
+order of `classes_`; a mismatch raises `ValueError` naming the member and both
+orders. No pooling
+grid is used: `"geometric"` pools normalized class probabilities in log space
+(floored at $10^{-10} / K$) and `"linear"` averages them on the simplex, while
 `"quantile"` is refused (for ordered classes, averaging CDFs equals
 `"linear"`). `class_prior` applies post-pooling by Bayes' rule.
 
@@ -168,7 +184,9 @@ about 50 times the wall-clock time of TabPFN-3.5 on the 50,000 test galaxies
 (4,000 s vs. 80 s), so at those settings the pool of the three models
 cost about 50 to 100 times as much as TabPFN-3.5 alone. The pool predicts `chunk_size`
 rows at a time (8,192 by default), calling each member once per chunk, and the
-members' distributions of one chunk set the peak memory.
+members' distributions of one chunk set the peak memory. In contrast,
+`predict_members(X)` holds every member's distribution for every row of `X` in
+memory at once (the sum of the members' distributions across all rows).
 
 The default weights are equal, and lazy does not fit them. In the same runs, fitted exponents lowered the
 CDE loss of the geometric pool by 0.378 ± 0.025 relative to TabPFN-3.5, but

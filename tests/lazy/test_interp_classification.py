@@ -672,3 +672,101 @@ def test_explain_gradient_on_tiny_tabicl_classifier(
         method="gradient",
     )
     assert np.isfinite(ctx.values).all()
+
+
+class _PermutedSoftKNNStandIn(standins.SoftKNNStandIn):
+    """SoftKNNStandIn that fits with a caller-specified nominal class order."""
+
+    def __init__(self, class_order=None, **kwargs):
+        self.class_order = class_order
+        super().__init__(**kwargs)
+
+    def fit(self, X, y):
+        if self.class_order is not None:
+            y = pd.Categorical(
+                np.asarray(y, dtype=object),
+                categories=list(self.class_order),
+                ordered=False,
+            )
+        return super().fit(X, y)
+
+
+@pytest.mark.parametrize("pooling", ["linear", "geometric"])
+def test_explain_gradient_ensemble_with_permuted_nominal_member(
+    class_data, pooling
+):
+    pytest.importorskip("torch")
+    X_context, y_context, X, y = class_data
+    X_ctx = X_context.iloc[:24]
+    y_ctx = y_context[:24]
+    X_q = X.iloc[:4]
+    y_q = y[:4]
+    pool = lazy.LazyEnsembleModel(
+        [
+            _PermutedSoftKNNStandIn(
+                class_order=("mid", "hi", "lo"),
+                n_estimators=2,
+                random_state=0,
+                progress=False,
+            ),
+            standins.SoftKNNStandIn(
+                n_estimators=2, random_state=1, progress=False
+            ),
+        ],
+        pooling=pooling,
+        weights=[0.6, 0.4],
+        class_prior=[0.5, 0.2, 0.3],
+    ).fit(X_ctx, y_ctx)
+    assert list(pool.classes_) == ["hi", "lo", "mid"]
+    assert list(pool.estimators_[0].classes_) == ["mid", "hi", "lo"]
+
+    exp = interp.explain(
+        pool,
+        X_q,
+        y_q,
+        X_ctx,
+        y_ctx,
+        metric=("p:hi", "log_loss"),
+        method="gradient",
+        baseline=np.zeros(X_q.shape[1]),
+    )
+    arr = X_q.to_numpy(dtype=np.float64)
+    eps = 1e-6
+    expected = np.empty_like(exp.values)
+    for col in range(arr.shape[1]):
+        plus = X_q.copy()
+        minus = X_q.copy()
+        plus.iloc[:, col] += eps
+        minus.iloc[:, col] -= eps
+        p_plus = pool.predict_proba(plus)
+        p_minus = pool.predict_proba(minus)
+        s_plus = np.stack(
+            [
+                p_plus[:, 0],
+                -metrics.per_object_class_scores(
+                    y_q, p_plus, pool.classes_, ordered=False
+                )["log_loss"],
+            ]
+        )
+        s_minus = np.stack(
+            [
+                p_minus[:, 0],
+                -metrics.per_object_class_scores(
+                    y_q, p_minus, pool.classes_, ordered=False
+                )["log_loss"],
+            ]
+        )
+        expected[:, :, col] = ((s_plus - s_minus) / (2 * eps)) * arr[:, col]
+    np.testing.assert_allclose(exp.values, expected, rtol=1e-5, atol=1e-6)
+
+    ctx = interp.explain_context(
+        pool,
+        X_q,
+        y_q,
+        X_ctx,
+        y_ctx,
+        metric="p:hi",
+        method="gradient",
+    )
+    assert ctx.values.shape == (1, len(X_q), len(X_ctx))
+    assert np.isfinite(ctx.values).all()
