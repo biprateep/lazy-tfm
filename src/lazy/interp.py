@@ -958,8 +958,11 @@ class Explanation:
             ``"metrics"`` (the :class:`Metric` of each), ``"signed"``,
             ``"uncertainty"``, ``"interval"``, ``"n_resamples"``,
             ``"n_draws"`` (the method's draws, or ``None``), ``"n_rows"``,
-            ``"method"``, ``"stage"``, ``"levels"`` and ``"exact"``, the
-            explanation's own.
+            ``"method"``, ``"stage"``, ``"levels"``, ``"exact"``,
+            ``"barriers"`` (the explanation's :attr:`barriers`),
+            ``"sum_error"`` (largest ``|sum_error|`` per selected metric, or
+            ``None``), and ``"smoothing_gap"`` (largest ``|smoothing_gap|``
+            per selected metric, or ``None``).
 
         Raises:
             ValueError: If ``metric`` names no metric of ``metrics``, or
@@ -1016,6 +1019,13 @@ class Explanation:
             "stage": self.stage,
             "levels": self.levels,
             "exact": self.exact,
+            "barriers": self.barriers,
+            "sum_error": _max_abs_by_metric(
+                self.metrics, chosen, self.sum_error
+            ),
+            "smoothing_gap": _max_abs_by_metric(
+                self.metrics, chosen, self.smoothing_gap
+            ),
         }
         return frame
 
@@ -1151,6 +1161,24 @@ def _check_importance(
             "interval must be two quantiles, 0 < lower < 0.5 < upper < 1,"
             f" for uncertainty='method': {interval=}"
         )
+
+
+def _max_abs_by_metric(
+    metrics: tuple[Metric, ...],
+    chosen: list[int],
+    values: _typing.FloatArray | None,
+) -> dict[str, float] | None:
+    """Largest absolute value per selected metric, or ``None`` if absent."""
+    if values is None:
+        return None
+    out: dict[str, float] = {}
+    for index in chosen:
+        slice_abs = np.abs(values[index])
+        if slice_abs.size == 0 or not np.isfinite(slice_abs).any():
+            out[metrics[index].name] = float("nan")
+        else:
+            out[metrics[index].name] = float(np.nanmax(slice_abs))
+    return out
 
 
 @dataclasses.dataclass(frozen=True)

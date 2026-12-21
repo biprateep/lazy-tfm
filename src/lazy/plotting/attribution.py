@@ -414,7 +414,9 @@ def plot_importance(
             )
             for r, source in enumerate(opening.source for opening in opened)
         }
-        stage = frame.attrs["stage"] or "the input"
+        stage = frame.attrs["stage"] or (
+            "a barrier" if frame.attrs.get("barriers") else "the input"
+        )
         label = _figures.METHOD_LABELS.get(
             frame.attrs["method"], frame.attrs["method"]
         )
@@ -1558,6 +1560,19 @@ def _caption(
             else f" Each {fit} refit the final model alone; the"
             " pipeline's steps, any reducer included, stayed as fitted."
         )
+    barriers = attrs.get("barriers") or ()
+    if barriers:
+        steps = list(dict.fromkeys(b.step for b in barriers))
+        noun_b = "barriers" if len(steps) > 1 else "barrier"
+        caption += f" Stopped at gradient {noun_b}: {', '.join(steps)}."
+    sum_error = attrs.get("sum_error")
+    if sum_error:
+        parts = [f"{k}={v:.2g}" for k, v in sum_error.items()]
+        caption += f" Largest |sum_error|: {', '.join(parts)}."
+    smoothing_gap = attrs.get("smoothing_gap")
+    if smoothing_gap:
+        parts = [f"{k}={v:.2g}" for k, v in smoothing_gap.items()]
+        caption += f" Largest |smoothing_gap|: {', '.join(parts)}."
     zero, beyond = hidden
     if zero or beyond:
         parts = [f"{zero:,} with no effect"] if zero else []
