@@ -7,6 +7,7 @@ import warnings
 
 import numpy as np
 import pytest
+from scipy import integrate
 from scipy import stats
 
 import lazy
@@ -931,6 +932,294 @@ def test_pit_takes_one_value_per_row(histogram, values, match):
 
 def test_pit_of_no_rows_is_empty(histogram):
     assert histogram[:0].pit(np.zeros(0)).shape == (0,)
+
+
+# -- crps --------------------------------------------------------------------
+
+
+def _quad_crps(dist, knots, y):
+    """Integrate (F(x) - 1{x >= y})^2 piecewise over sorted breakpoints."""
+    lo = min(float(knots[0]), float(y))
+    hi = max(float(knots[-1]), float(y))
+    points = np.unique(np.concatenate([knots, [lo, hi, float(y)]]))
+    total = 0.0
+    for left, right in zip(points[:-1], points[1:], strict=True):
+        step = 1.0 if left >= y else 0.0
+        area, _ = integrate.quad(
+            lambda x, s=step: (dist.cdf([x])[0, 0] - s) ** 2,
+            left,
+            right,
+            epsabs=1e-13,
+            epsrel=1e-13,
+            limit=200,
+        )
+        total += area
+    return total
+
+
+def test_crps_matches_closed_form_uniform_and_point_mass():
+    y_in = np.array([0.0, 0.2, 0.5, 0.85, 1.0])
+    expected_in = y_in**3 / 3.0 + (1.0 - y_in) ** 3 / 3.0
+    unit_q = distributions.QuantileDistribution(
+        [0.0, 1.0], np.tile([[0.0, 1.0]], (y_in.size, 1))
+    )
+    unit_h = distributions.HistogramDistribution(
+        [0.0, 1.0], np.ones((y_in.size, 1))
+    )
+    np.testing.assert_allclose(
+        unit_h.crps(y_in), expected_in, rtol=0, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        unit_q.crps(y_in), expected_in, rtol=0, atol=1e-12
+    )
+
+    a, b = -1.5, 2.5
+    y_out = np.array([-4.0, -1.5, 2.5, 6.0])
+    expected_out = np.array(
+        [
+            (a - (-4.0)) + (b - a) / 3.0,
+            (b - a) / 3.0,
+            (b - a) / 3.0,
+            (6.0 - b) + (b - a) / 3.0,
+        ]
+    )
+    hist_ab = distributions.HistogramDistribution(
+        [a, b], np.ones((y_out.size, 1))
+    )
+    quant_ab = distributions.QuantileDistribution(
+        [0.0, 1.0], np.tile([[a, b]], (y_out.size, 1))
+    )
+    np.testing.assert_allclose(
+        hist_ab.crps(y_out), expected_out, rtol=0, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        quant_ab.crps(y_out), expected_out, rtol=0, atol=1e-12
+    )
+
+    c = 1.25
+    y_pt = np.array([-1.0, c - 1e-6, c, c + 0.3, 4.0])
+    expected_pt = np.abs(y_pt - c)
+    hist_pt = distributions.HistogramDistribution(
+        [c, c], np.ones((y_pt.size, 1))
+    )
+    quant_pt = distributions.QuantileDistribution(
+        [0.1, 0.5, 0.9], np.full((y_pt.size, 3), c)
+    )
+    mix_pt = distributions.MixtureDistribution.equal(
+        [
+            hist_pt,
+            distributions.HistogramDistribution(
+                [c, c], np.ones((y_pt.size, 1))
+            ),
+        ]
+    )
+    for dist in (hist_pt, quant_pt, mix_pt):
+        np.testing.assert_allclose(
+            dist.crps(y_pt), expected_pt, rtol=0, atol=1e-12
+        )
+
+
+@pytest.mark.parametrize(
+    ("bins", "masses", "probe_values"),
+    [
+        # Interior atom
+        (
+            [0.0, 1.0, 1.0, 2.0],
+            [0.2, 0.5, 0.3],
+            [-0.5, 0.0, 0.6, 1.0, 1.4, 2.0, 2.7],
+        ),
+        # Leading atom
+        (
+            [0.0, 0.0, 1.0, 2.0],
+            [0.4, 0.35, 0.25],
+            [-0.5, 0.0, 0.5, 1.0, 2.0, 2.5],
+        ),
+        # Trailing atom
+        (
+            [0.0, 1.0, 2.0, 2.0],
+            [0.3, 0.25, 0.45],
+            [-0.3, 0.0, 1.0, 1.8, 2.0, 2.9],
+        ),
+        # Repeated zero-width atom bucket
+        (
+            [0.0, 1.0, 1.0, 1.0, 2.0],
+            [0.15, 0.3, 0.25, 0.3],
+            [-0.4, 0.5, 1.0, 1.5, 2.4],
+        ),
+    ],
+)
+def test_histogram_crps_with_atoms_matches_quadrature(
+    bins, masses, probe_values
+):
+    dist = distributions.HistogramDistribution(
+        bins, np.tile([masses], (len(probe_values), 1))
+    )
+    y = np.asarray(probe_values, dtype=np.float64)
+    expected = [_quad_crps(dist[i], dist.bins, y[i]) for i in range(len(y))]
+    np.testing.assert_allclose(dist.crps(y), expected, rtol=0, atol=1e-10)
+
+
+def test_histogram_crps_handles_cumulative_sum_rounding_above_one():
+    # Equal masses whose normalized float64 cumulative sum exceeds 1.0.
+    n_buckets = next(
+        k for k in range(2, 200) if np.cumsum(np.full(k, 1.0 / k))[-1] > 1.0
+    )
+    bins = np.linspace(0.0, 1.0, n_buckets + 1)
+    dist = distributions.HistogramDistribution(bins, np.ones((3, n_buckets)))
+    assert np.cumsum(dist.probabilities, axis=1).max() > 1.0
+    y = np.array([-0.2, 0.43, 1.3])
+    expected = [_quad_crps(dist[i], dist.bins, y[i]) for i in range(len(y))]
+    np.testing.assert_allclose(dist.crps(y), expected, rtol=0, atol=1e-10)
+
+
+@pytest.mark.parametrize(
+    ("quants", "row", "probe_values"),
+    [
+        # Interior tie
+        (
+            [0.1, 0.3, 0.7, 0.9],
+            [0.0, 1.0, 1.0, 2.0],
+            [-1.5, 0.0, 0.5, 1.0, 1.6, 2.0, 3.5],
+        ),
+        # Leading tie
+        (
+            [0.1, 0.4, 0.7, 0.9],
+            [0.0, 0.0, 1.0, 2.0],
+            [-1.5, -0.3, 0.0, 0.5, 1.5, 2.0, 3.5],
+        ),
+        # Trailing tie
+        (
+            [0.1, 0.4, 0.7, 0.9],
+            [0.0, 1.0, 2.0, 2.0],
+            [-1.5, 0.0, 0.8, 1.5, 2.0, 2.6, 3.5],
+        ),
+        # Constant row (pure atom)
+        (
+            [0.1, 0.5, 0.9],
+            [1.2, 1.2, 1.2],
+            [-0.5, 1.2, 2.5],
+        ),
+    ],
+)
+def test_quantile_crps_with_atoms_matches_quadrature(quants, row, probe_values):
+    y = np.asarray(probe_values, dtype=np.float64)
+    dist = distributions.QuantileDistribution(
+        quants, np.tile([row], (len(y), 1))
+    )
+    _, knots = distributions._knots(dist.quants, dist.locs)
+    expected = [_quad_crps(dist[i], knots[i], y[i]) for i in range(len(y))]
+    np.testing.assert_allclose(dist.crps(y), expected, rtol=0, atol=1e-10)
+
+
+def test_mixture_crps_with_atoms_matches_quadrature_and_union_histogram():
+    comp_a = distributions.HistogramDistribution(
+        [0.0, 0.0, 1.0, 1.0, 2.0],
+        [[0.2, 0.3, 0.4, 0.1]] * 6,
+    )
+    comp_b = distributions.HistogramDistribution(
+        [0.0, 0.5, 1.0, 2.0, 2.0],
+        [[0.15, 0.25, 0.35, 0.25]] * 6,
+    )
+    mix = distributions.MixtureDistribution([comp_a, comp_b], [0.35, 0.65])
+    y = np.array([-0.5, 0.0, 0.5, 1.0, 2.0, 2.8])
+    expected = [_quad_crps(mix[i], mix.bins, y[i]) for i in range(len(y))]
+    np.testing.assert_allclose(mix.crps(y), expected, rtol=0, atol=1e-10)
+    np.testing.assert_array_equal(mix.crps(y), mix.to_histogram().crps(y))
+
+
+def test_histogram_crps_matches_per_object_crps_on_its_own_edges(histogram):
+    grid = lazy.Grid.from_edges(histogram.bins, normalization="histogram")
+    y = np.array([-0.5, 0.0, 0.7, 1.4, histogram.bins[-1], 9.0])
+    np.testing.assert_allclose(
+        histogram.crps(y),
+        lazy.metrics.per_object_crps(y, grid, histogram.on_grid(grid)),
+        rtol=1e-14,
+        atol=1e-14,
+    )
+
+
+@pytest.mark.parametrize("name", KINDS)
+def test_crps_of_no_rows_is_empty_float64(request, name):
+    dist = request.getfixturevalue(name)[:0]
+    out = dist.crps(np.zeros(0))
+    assert out.shape == (0,)
+    assert out.dtype == np.float64
+
+
+@pytest.mark.parametrize("name", KINDS)
+def test_crps_at_infinities_is_plus_inf_without_warnings(request, name):
+    dist = request.getfixturevalue(name)
+    y = np.zeros(len(dist))
+    y[0] = -np.inf
+    y[1] = np.inf
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = dist.crps(y)
+    assert out[0] == np.inf
+    assert out[1] == np.inf
+    assert not np.isnan(out).any()
+
+
+def test_crps_at_infinities_for_point_masses_has_no_warnings():
+    hist_pt = distributions.HistogramDistribution([1.0, 1.0], [[1.0], [1.0]])
+    quant_pt = distributions.QuantileDistribution(
+        [0.2, 0.5, 0.8], [[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]]
+    )
+    y = np.array([-np.inf, np.inf])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        np.testing.assert_array_equal(hist_pt.crps(y), [np.inf, np.inf])
+        np.testing.assert_array_equal(quant_pt.crps(y), [np.inf, np.inf])
+
+
+@pytest.mark.parametrize(
+    ("values", "match"),
+    [
+        (np.zeros(5), r"shape \(6,\)"),
+        (np.zeros((6, 1)), r"shape \(6,\)"),
+        (0.5, r"shape \(6,\)"),
+        (np.r_[np.zeros(5), np.nan], "NaN"),
+    ],
+)
+def test_crps_takes_one_value_per_row(histogram, values, match):
+    with pytest.raises(ValueError, match=match):
+        histogram.crps(values)
+
+
+def test_mixture_crps_matches_union_histogram_across_row_blocks(
+    mixture, monkeypatch
+):
+    mixture = distributions.MixtureDistribution.equal(mixture.components * 3)
+    expected = mixture.to_histogram()
+    y = np.random.default_rng(17).uniform(-0.5, 4.5, len(mixture))
+    monkeypatch.setattr(
+        distributions, "_MIXTURE_BLOCK_BYTES", 8 * 2 * mixture.bins.size
+    )
+    np.testing.assert_array_equal(mixture.crps(y), expected.crps(y))
+
+
+def test_histogram_crps_handles_empty_and_overflowing_mass_rows():
+    bins = [0.0, 1.0, 2.0]
+    y = np.array([0.4, 1.2, 0.8, 1.7])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        huge = distributions.HistogramDistribution(
+            bins, [[1e308, 1e308], [0.0, 0.0], [0.2, 0.8], [1e308, 0.0]]
+        )
+        out = huge.crps(y)
+    ordinary = distributions.HistogramDistribution(
+        bins, [[1.0, 1.0], [0.0, 0.0], [0.2, 0.8], [1.0, 0.0]]
+    )
+    np.testing.assert_array_equal(out, ordinary.crps(y))
+    # Empty row is U(0, 2).
+    assert out[1] == pytest.approx(
+        (y[1] ** 3 + (2.0 - y[1]) ** 3) / 12.0, abs=1e-12
+    )
+
+
+def test_categorical_distribution_has_no_crps():
+    dist = distributions.CategoricalDistribution([[0.3, 0.7]], ["a", "b"])
+    assert not hasattr(dist, "crps")
 
 
 # -- rows, metadata, concatenation ------------------------------------------

@@ -308,3 +308,79 @@ def normalize_probability_rows(
     if (totals <= 0.0).any():
         raise ValueError(zero_total_message)
     return np.asarray(scaled / totals, dtype=np.float64)
+
+
+def crps_piecewise_linear(
+    truth: _typing.FloatArray,
+    nodes: _typing.FloatArray,
+    cdf: Any,
+) -> Any:
+    """Exact CRPS of a CDF linear between nodes, 0 before and 1 after them.
+
+    On a piece of width ``w`` where ``F - c`` runs linearly from ``u`` to
+    ``v``, ``integral (F - c)^2 = w (u^2 + u v + v^2) / 3``; ``c`` is 0
+    below the truth and 1 above it, and the piece holding the truth is split
+    there. Repeated nodes encode point-mass jumps whose zero widths add
+    nothing inside the interval while keeping left and right CDF limits
+    distinct on either side of the jump.
+
+    Args:
+        truth: True values, shape (n,); infinite values return ``+inf``.
+        nodes: Non-decreasing nodes, shape (m,) shared across rows or shape
+            (n, m) per row, m >= 2.
+        cdf: The CDF at the nodes, shape (m,) shared across rows or shape
+            (n, m) per row, a numpy array or a torch tensor. At least one of
+            ``nodes`` and ``cdf`` must be 2-D.
+
+    Returns:
+        The CRPS of each row, of ``cdf``'s kind and shape (n,).
+    """
+    xp = array_api_compat.array_namespace(cdf)
+    widths = np.diff(nodes, axis=-1)
+    n_pieces = widths.shape[-1]
+    lower, upper = cdf[..., :-1], cdf[..., 1:]
+    below = xp.asarray(widths) * (lower**2 + lower * upper + upper**2) / 3.0
+    lower, upper = lower - 1.0, upper - 1.0
+    above = xp.asarray(widths) * (lower**2 + lower * upper + upper**2) / 3.0
+    below_before = xp.cumulative_sum(below, axis=1, include_initial=True)
+    above_before = xp.cumulative_sum(above, axis=1, include_initial=True)
+    rows = np.arange(truth.size)
+    if nodes.ndim == 1:
+        index = np.clip(
+            np.searchsorted(nodes, truth, side="right") - 1, 0, n_pieces - 1
+        )
+        start, stop = nodes[index], nodes[index + 1]
+        first, last = nodes[0], nodes[-1]
+    else:
+        index = np.clip(
+            (nodes <= truth[:, None]).sum(axis=1) - 1, 0, n_pieces - 1
+        )
+        start, stop = nodes[rows, index], nodes[rows, index + 1]
+        first, last = nodes[:, 0], nodes[:, -1]
+    split = np.clip(truth, start, stop)
+    cdf_start = cdf[index] if cdf.ndim == 1 else cdf[rows, index]
+    cdf_stop = cdf[index + 1] if cdf.ndim == 1 else cdf[rows, index + 1]
+    span = stop - start
+    safe_span = np.where(span > 0, span, 1.0)
+    cdf_split = cdf_start + (cdf_stop - cdf_start) * xp.asarray(
+        split - start
+    ) / xp.asarray(safe_span)
+    left = (
+        xp.asarray(split - start)
+        * (cdf_start**2 + cdf_start * cdf_split + cdf_split**2)
+        / 3.0
+    )
+    right = (
+        xp.asarray(stop - split)
+        * (
+            (cdf_split - 1.0) ** 2
+            + (cdf_split - 1.0) * (cdf_stop - 1.0)
+            + (cdf_stop - 1.0) ** 2
+        )
+        / 3.0
+    )
+    after = above_before[:, -1] - above_before[rows, index + 1]
+    outside = np.maximum(first - truth, 0.0) + np.maximum(truth - last, 0.0)
+    return (
+        below_before[rows, index] + left + right + after + xp.asarray(outside)
+    )
