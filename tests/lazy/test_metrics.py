@@ -768,3 +768,59 @@ def test_a_point_estimate_left_out_of_a_summary_uses_median_without_warning(
         pd.testing.assert_frame_equal(default, explicit)
         assert default["point_estimate"].iloc[0] == "median"
         assert mode_res["point_estimate"].iloc[0] == "mode"
+
+
+def test_pit_coverage_matches_closed_form_and_boundary_oracles():
+    # Dyadic points make |pit - 0.5| == 0.5 * q exact in IEEE-754 float64.
+    pit = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
+    # |pit - 0.5| is [0.5, 0.25, 0.0, 0.25, 0.5].
+    levels = np.array([0.0, 0.25, 0.5, 1.0])
+    got = metrics.pit_coverage(pit, levels)
+    np.testing.assert_array_equal(got, [0.2, 0.2, 0.6, 1.0])
+    assert got.dtype == np.float64
+
+    scalar = metrics.pit_coverage(pit, 0.5)
+    assert scalar.shape == (1,)
+    np.testing.assert_array_equal(scalar, [0.6])
+
+    empty = metrics.pit_coverage(pit, [])
+    assert empty.shape == (0,)
+    assert empty.dtype == np.float64
+
+    # Finite values outside [0, 1] are kept and miss every level in [0, 1].
+    outside = metrics.pit_coverage([-0.5, 0.5, 1.5], [0.0, 1.0])
+    np.testing.assert_array_equal(outside, [1.0 / 3.0, 1.0 / 3.0])
+    extreme = metrics.pit_coverage([-1e308, 1e308], [0.0, 1.0])
+    np.testing.assert_array_equal(extreme, [0.0, 0.0])
+
+
+def test_pit_coverage_is_bit_identical_to_the_direct_definition():
+    rng = np.random.default_rng(19)
+    pit = np.r_[rng.uniform(0.0, 1.0, 300), [0.0, 0.25, 0.5, 0.75, 1.0]]
+    levels = np.r_[rng.uniform(0.0, 1.0, 40), [0.0, 0.5, 0.5, 1.0]]
+    ref = np.array(
+        [np.mean(np.abs(pit - 0.5) <= 0.5 * q) for q in levels],
+        dtype=np.float64,
+    )
+    np.testing.assert_array_equal(metrics.pit_coverage(pit, levels), ref)
+
+
+@pytest.mark.parametrize(
+    ("pit", "levels", "pattern"),
+    [
+        ([], [0.5], "non-empty 1D"),
+        ([[0.2, 0.8]], [0.5], "non-empty 1D"),
+        (0.5, [0.5], "non-empty 1D"),
+        ([0.2, np.nan], [0.5], "non-finite"),
+        ([0.2, np.inf], [0.5], "non-finite"),
+        ([0.2, -np.inf], [0.5], "non-finite"),
+        ([0.2, 0.8], [-0.1], "within \\[0, 1\\]"),
+        ([0.2, 0.8], [1.1], "within \\[0, 1\\]"),
+        ([0.2, 0.8], [np.nan], "within \\[0, 1\\]"),
+        ([0.2, 0.8], [np.inf], "within \\[0, 1\\]"),
+        ([0.2, 0.8], [[0.5]], "within \\[0, 1\\]"),
+    ],
+)
+def test_pit_coverage_refuses_invalid_inputs(pit, levels, pattern):
+    with pytest.raises(ValueError, match=pattern):
+        metrics.pit_coverage(pit, levels)

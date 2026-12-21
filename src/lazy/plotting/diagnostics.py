@@ -501,9 +501,7 @@ def plot_coverage(
     pit = _finite_pit(pit)
     ax = _axes(ax, width="column", aspect="square")
     nominal = np.linspace(0.0, 1.0, 101)
-    empirical = np.array(
-        [np.mean(np.abs(pit - 0.5) <= 0.5 * q) for q in nominal]
-    )
+    empirical = metrics.pit_coverage(pit, nominal)
     ax.plot(nominal, empirical, label=label, **kwargs)
     style.one_to_one(ax, 0.0, 1.0)
     ax.set_xlim(0, 1)

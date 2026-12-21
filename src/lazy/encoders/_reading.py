@@ -361,6 +361,36 @@ class _Embedding(_base.BaseEncoder):
         """The vectors, stacked."""
         return np.stack([np.asarray(item, dtype=np.float64) for item in items])
 
+    def transform(self, X: Any) -> _typing.FloatArray:  # noqa: GS030 - sklearn X.
+        """Passes embedding vectors through, preserving cell-level ``NaN``.
+
+        Args:
+            X: One column of embedding vectors or missing items.
+
+        Returns:
+            The vectors, shape ``(n_items, n_features_out)``, with cell-level
+            ``NaN`` entries restored after ``BaseEncoder`` validation.
+        """
+        validation.check_is_fitted(self, "_n_features_out")
+        items = _base._as_items(X)  # noqa: SLF001 - shared item extraction.
+        cleaned: list[Any] = []
+        nan_masks: list[tuple[int, npt.NDArray[np.bool_]]] = []
+        for idx, item in enumerate(items):
+            if _base._is_missing(item):  # noqa: SLF001 - shared missing check.
+                cleaned.append(None)
+                continue
+            arr = np.asarray(item, dtype=np.float64)
+            mask = np.isnan(arr)
+            if bool(mask.any()):
+                nan_masks.append((idx, mask))
+                cleaned.append(np.where(mask, 0.0, arr))
+            else:
+                cleaned.append(arr)
+        rows = super().transform(cleaned)
+        for idx, mask in nan_masks:
+            rows[idx, mask] = np.nan
+        return rows
+
     def get_feature_names_out(
         self, input_features: npt.ArrayLike | None = None
     ) -> npt.NDArray[np.object_]:
@@ -538,7 +568,7 @@ def _packed(
     The columns of each column of items that the table has of its
     embedding are replaced, where the first of them was, by that column of
     items: the vector of their values in each row, or ``None`` for a row
-    that lacks one, which the encoders read as a missing item.
+    where every column is ``NaN``, which the encoders read as a missing item.
 
     Args:
         embedded: Columns of items -> the columns of their embeddings.
@@ -598,7 +628,7 @@ def _packed(
                 [
                     None if missing else row
                     for row, missing in zip(
-                        values, np.isnan(values).any(axis=1), strict=True
+                        values, np.isnan(values).all(axis=1), strict=True
                     )
                 ],
                 index=X.index,

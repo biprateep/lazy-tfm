@@ -594,6 +594,182 @@ def test_a_perfect_calibration_has_no_calibration_error():
     assert metrics.expected_calibration_error([0, 1, 0], p) == 0.0
 
 
+def _direct_ece(y_true, probabilities, classes=None, *, n_bins=15):
+    """Independent copy of the pre-refactor equal-count ECE formula."""
+    p = np.array(probabilities, dtype=np.float64)
+    with np.errstate(over="ignore"):
+        totals = p.sum(axis=1, keepdims=True)
+    overflow = ~np.isfinite(totals)
+    if overflow.any():
+        peak = p.max(axis=1, keepdims=True)
+        p = p / np.where(overflow, peak, 1.0)
+        totals = p.sum(axis=1, keepdims=True)
+    p = p / totals
+    labels = np.arange(p.shape[1]) if classes is None else np.asarray(classes)
+    codes = pd.Index(labels, dtype=object).get_indexer(
+        pd.Index(np.asarray(y_true), dtype=object)
+    )
+    top = np.argmax(p, axis=1)
+    confidence = p[np.arange(len(top)), top]
+    correct = (top == codes).astype(np.float64)
+    order = np.argsort(confidence, kind="stable")
+    ranked = confidence[order]
+    n_rows = len(order)
+    size, extra = divmod(n_rows, min(n_bins, n_rows))
+    edges = np.arange(1, min(n_bins, n_rows)) * size + np.minimum(
+        np.arange(1, min(n_bins, n_rows)), extra
+    )
+    edges = np.unique(np.searchsorted(ranked, ranked[edges], side="left"))
+    error = 0.0
+    for rows in np.split(order, edges[edges > 0]):
+        error += len(rows) * abs(correct[rows].mean() - confidence[rows].mean())
+    return float(error / n_rows)
+
+
+def test_reliability_returns_the_expected_schema_and_keeps_ties():
+    p = np.array([[0.6, 0.4]] * 4 + [[0.9, 0.1]] * 2)
+    y = np.array([0, 0, 1, 1, 0, 0])
+    table = metrics.reliability(y, p, n_bins=3)
+    assert list(table.columns) == ["n", "confidence", "accuracy"]
+    assert list(table.index) == list(range(len(table)))
+    assert table.dtypes.to_dict() == {
+        "n": np.dtype("int64"),
+        "confidence": np.dtype("float64"),
+        "accuracy": np.dtype("float64"),
+    }
+    assert table["n"].tolist() == [4, 2]
+    assert int(table["n"].sum()) == len(y)
+    np.testing.assert_allclose(table["confidence"], [0.6, 0.9], rtol=0, atol=0)
+    np.testing.assert_allclose(table["accuracy"], [0.5, 1.0], rtol=0, atol=0)
+    weighted = sum(
+        int(n) * abs(float(a) - float(c))
+        for n, a, c in zip(
+            table["n"], table["accuracy"], table["confidence"], strict=True
+        )
+    ) / len(y)
+    ece = metrics.expected_calibration_error(y, p, n_bins=3)
+    assert abs(ece - weighted) <= 1e-15
+
+
+def test_reliability_is_invariant_to_row_order_and_matches_direct_ece(scored):
+    y, p, classes = scored
+    rounded = np.round(p, 1) + 1e-3
+    base = metrics.reliability(y, rounded, classes, n_bins=10)
+    order = np.random.default_rng(17).permutation(len(y))
+    shuffled = metrics.reliability(y[order], rounded[order], classes, n_bins=10)
+    pd.testing.assert_frame_equal(shuffled, base)
+    # Permuted classes keep the same table when row sums are invariant.
+    perm = np.array([2, 0, 3, 1])
+    exact = np.array(
+        [
+            [0.5, 0.25, 0.125, 0.125],
+            [0.125, 0.5, 0.25, 0.125],
+            [0.25, 0.125, 0.5, 0.125],
+            [0.125, 0.125, 0.125, 0.625],
+        ]
+    )
+    y_exact = classes[[0, 1, 2, 3]]
+    pd.testing.assert_frame_equal(
+        metrics.reliability(y_exact, exact[:, perm], classes[perm], n_bins=2),
+        metrics.reliability(y_exact, exact, classes, n_bins=2),
+    )
+
+    rng = np.random.default_rng(23)
+    for trial in range(50):
+        n_rows = int(rng.choice([1, 2, 5, 14, 15, 16, 40, 120]))
+        n_classes = int(rng.integers(2, 6))
+        n_bins = int(rng.choice([1, 3, 7, 15, 30]))
+        probs = rng.dirichlet(np.ones(n_classes), size=n_rows)
+        if trial % 5 == 0:
+            probs = np.round(probs, 1) + 1e-2
+        if trial % 7 == 0:
+            probs[:] = probs[0]
+        labels = rng.integers(0, n_classes, size=n_rows)
+        cls = np.arange(n_classes)
+        if trial % 3 == 0:
+            col_perm = rng.permutation(n_classes)
+            probs = probs[:, col_perm]
+            cls = cls[col_perm]
+        got = metrics.expected_calibration_error(
+            labels, probs, cls, n_bins=n_bins
+        )
+        ref = _direct_ece(labels, probs, cls, n_bins=n_bins)
+        assert got == ref
+        table = metrics.reliability(labels, probs, cls, n_bins=n_bins)
+        assert int(table["n"].sum()) == n_rows
+        table_ece = float(
+            (table["n"] * (table["accuracy"] - table["confidence"]).abs()).sum()
+            / n_rows
+        )
+        assert table_ece == pytest.approx(got, rel=0.0, abs=1e-15)
+
+
+def test_reliability_handles_overflowing_weights_and_unseen_labels():
+    shares = np.array([[0.7, 0.3], [0.2, 0.8], [0.6, 0.4]])
+    huge = shares * 1e308
+    y = np.array([0, 1, 1])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        pd.testing.assert_frame_equal(
+            metrics.reliability(y, huge, n_bins=2),
+            metrics.reliability(y, shares, n_bins=2),
+        )
+    assert metrics.expected_calibration_error(y, huge, n_bins=2) == _direct_ece(
+        y, shares, n_bins=2
+    )
+
+    y_unseen = np.array(["a", "b", "c"])
+    classes = np.array(["a", "b"])
+    with pytest.raises(ValueError, match="unseen='floor'"):
+        metrics.reliability(y_unseen, shares, classes)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        table = metrics.reliability(
+            y_unseen, shares, classes, n_bins=2, unseen="floor"
+        )
+    assert len(caught) == 1
+    assert issubclass(caught[0].category, lazy.LazyWarning)
+    assert int(table["n"].sum()) == 3
+    with warnings.catch_warnings(record=True) as caught_ece:
+        warnings.simplefilter("always")
+        ece = metrics.expected_calibration_error(
+            y_unseen, shares, classes, n_bins=2, unseen="floor"
+        )
+    assert len(caught_ece) == 1
+    assert issubclass(caught_ece[0].category, lazy.LazyWarning)
+    assert ece == _direct_ece(y_unseen, shares, classes, n_bins=2)
+    with warnings.catch_warnings(record=True) as caught_summary:
+        warnings.simplefilter("always")
+        summary = metrics.summarize_classes(
+            y_unseen, shares, classes, unseen="floor"
+        )
+    assert len(caught_summary) == 1
+    assert issubclass(caught_summary[0].category, lazy.LazyWarning)
+    assert summary["ece"].iloc[0] == _direct_ece(y_unseen, shares, classes)
+
+
+@pytest.mark.parametrize("bad_bins", [True, False, 1.5, 0, -1])
+def test_reliability_and_ece_refuse_invalid_n_bins(bad_bins):
+    p = np.array([[0.6, 0.4], [0.3, 0.7]])
+    for fn in (metrics.reliability, metrics.expected_calibration_error):
+        with pytest.raises(ValueError, match="n_bins must be a positive int"):
+            fn([0, 1], p, n_bins=bad_bins)
+
+
+@pytest.mark.parametrize(
+    ("y", "p", "match"),
+    [
+        ([], np.empty((0, 2)), "must be non-empty"),
+        ([0, 1], np.empty((2, 0)), "positive sum"),
+        ([], np.empty((0, 0)), "must be non-empty"),
+    ],
+)
+def test_reliability_and_ece_refuse_empty_probabilities(y, p, match):
+    for fn in (metrics.reliability, metrics.expected_calibration_error):
+        with pytest.raises(ValueError, match=match):
+            fn(y, p)
+
+
 def test_an_unseen_label_raises_unless_floored(scored):
     _, p, classes = scored
     y = np.array(["w"] * 499 + ["q"])

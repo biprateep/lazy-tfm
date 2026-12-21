@@ -254,6 +254,11 @@ statistic, DC1's Anderson-Darling statistic on two cuts, (0.05, 0.95) and
 (0.01, 0.99), the RMS difference from the uniform quantiles, the KL divergence
 of the binned PIT histogram from uniform, and the fraction of PIT values
 within 1e-4 of 0 or 1, which marks catastrophic failures.
+{func}`~lazy.metrics.pit_coverage` computes the empirical coverage of central
+credible intervals at requested nominal levels `q` in `[0, 1]` as the fraction
+of finite PIT values with `|pit - 0.5| <= 0.5 * q`, and
+{func}`~lazy.plotting.plot_coverage` plots that curve after dropping non-finite
+PIT values.
 
 Three further scores also apply to any target. The continuous ranked
 probability score, {func}`~lazy.metrics.crps`, is the integral of the squared
