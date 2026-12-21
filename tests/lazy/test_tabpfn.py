@@ -343,7 +343,11 @@ def test_the_pinned_recipes_are_what_the_checkpoints_store(version):
     regressor = upstream.TabPFNRegressor(model_path=path, device="cpu")
     stored = _upstream_fields(regressor.get_inference_config())
     recipe = tabpfn._RECIPES[version]
-    assert {k: stored[k] for k in recipe} == recipe
+    # lazy disables FINGERPRINT_FEATURE in its pinned recipes.
+    assert recipe["FINGERPRINT_FEATURE"] is False
+    assert {k: stored[k] for k in recipe if k != "FINGERPRINT_FEATURE"} == {
+        k: v for k, v in recipe.items() if k != "FINGERPRINT_FEATURE"
+    }
 
 
 def test_concurrent_fits_share_one_network(monkeypatch):

@@ -1311,7 +1311,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         shared = regressor.znorm_space_bardist_.borders
         log_masses = _differentiable.mean_of_softmaxes(
             [
-                _shared_log_masses(tabpfn, output, border, shared)
+                _shared_log_masses(tabpfn, output, border, shared).double()
                 for output, border in zip(outputs, borders, strict=True)
             ]
         )
@@ -1409,8 +1409,8 @@ def _raw_steps(configs: list[Any], X: Any, query: Any) -> tuple[Any, Any]:
     As predict's: every column is softly clipped at ``outlier_removal_std``
     standard deviations, with bounds from the context (upstream's
     ``TorchSoftClipOutliers``). A missing value stays missing, with no
-    gradient. Models fitted with upstream's row fingerprint feature are no
-    longer supported on the differentiable pass and raise asking to refit.
+    gradient. Models fitted with upstream's row fingerprint feature are not
+    supported on the differentiable pass and raise asking to refit.
 
     Args:
         configs: The plain fit's ``ensemble_configs_``.
@@ -1477,18 +1477,17 @@ def _shared_log_masses(
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-    output_d = output.double()
-    border = torch.as_tensor(border, device=output.device, dtype=torch.float64)
-    shared = shared.to(output.device, torch.float64)
+    border = torch.as_tensor(border, device=output.device)
+    shared = shared.to(output.device)
     # predict's own test for a grid that needs no translation.
     if (
         border.shape == shared.shape
         and border.dtype == shared.dtype
         and torch.equal(border, shared)
     ):
-        return output_d.log_softmax(-1)
+        return output.log_softmax(-1)
     masses = tabpfn.regressor.translate_probs_across_borders(
-        output_d, frm=border, to=shared
+        output, frm=border, to=shared
     )
     # A bucket the translation leaves empty would put log(0) on the graph,
     # whose gradient is NaN; the smallest normal float stands in for 0.

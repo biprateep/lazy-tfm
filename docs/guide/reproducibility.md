@@ -140,12 +140,12 @@ meet on GitHub's runners.
 Upstream TabPFN adds a *fingerprint* feature: a hash of each row of its
 preprocessed data, which helps the model tell identical rows apart. Because the
 hashed data is float32, a difference in its last bit gives that row a different
-hash. Previously, that moved TabPFN's density by 4% to 8% of the peak on one
-CPU when a setting differed, and by about 4% between AMD and Intel GitHub
+hash. Without disabling it, that moves TabPFN's density by 4% to 8% of the peak
+on one CPU when a setting differs, and by about 4% between AMD and Intel GitHub
 runners (AMD EPYC 7763, 9V74 and 9V45 vs Intel Xeon 6975P-C and Platinum
-8573C). A pretrained encoder running at another batch size triggered the same
+8573C). A pretrained encoder running at another batch size triggers the same
 flip. lazy disables the fingerprint feature in its pinned TabPFN recipes, so
-predictions no longer flip with last-bit rounding.
+predictions do not flip with last-bit rounding.
 
 So compare results from different machines with scores over many rows (the
 CDE loss, CRPS or NLL), not density by density.

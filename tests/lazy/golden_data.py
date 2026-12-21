@@ -98,14 +98,11 @@ version 1.0 with four members, one per normalization its ensemble cycles.
 
 THREADS = 4
 """Torch threads the golden densities are recorded and checked at, as many as a
-GitHub Linux runner has CPUs. TabPFN's CPU densities previously moved with the
-count by up to 8% of the peak (audit finding TC-31) through upstream's
-fingerprint feature; lazy now disables that feature in its pinned recipes, and
-the per-vendor files remain until re-recorded and consolidated.
-
-They can still move slightly with the BLAS build that the torch wheel bundles
-through float32 rounding. Each file records its BLAS (:func:`blas`), and a
-failed comparison names it beside this machine's.
+GitHub Linux runner has CPUs. Lazy disables TabPFN's row fingerprint feature
+in its pinned recipes, so TabPFN's CPU densities vary with thread count and
+BLAS build only by float32 rounding (around 5e-6 of the peak). Each file
+records its BLAS (:func:`blas`), and a failed comparison names it beside this
+machine's.
 """
 
 
