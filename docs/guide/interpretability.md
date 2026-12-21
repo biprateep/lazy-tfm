@@ -83,13 +83,15 @@ it has a direction.
 For classifiers, `metric` takes names from {data}`lazy.interp.CLASS_METRICS`
 (`"cde_loss"`, `"brier"`, `"log_loss"`, and `"rps"` for ordered classes) or
 predicted probabilities from {data}`lazy.interp.CLASS_PREDICTIONS`
-(`"p_true"`, or `"p:<label>"` for a single class). Removal methods
-(`"shapley"`, `"loco"`, `"permutation"`), {func}`~lazy.interp.buildup`,
-{func}`~lazy.interp.explain_context` (`"loo"` and `"gradient"`), and the
-gradient methods (`"gradient"`, `"integrated_gradients"`) all support
-classifiers across all six classifying backends, `LazyClassifier`,
+(`"p_true"`, or `"p:<label>"` for a single class).
+
+Removal methods (`"shapley"`, `"loco"`, `"permutation"`),
+{func}`~lazy.interp.buildup`, {func}`~lazy.interp.explain_context` (`"loo"` and
+`"gradient"`), and the gradient methods (`"gradient"`, `"integrated_gradients"`)
+all support classifiers across all six classifying backends, `LazyClassifier`,
 `LazyEnsembleModel` (`"linear"` and `"geometric"` pooling), and `LazyPipeline`,
 including Kumo upstream ECOC and `class_extension="ecoc"` past `max_classes`.
+
 Upstream multi-class extensions without a differentiable class pass (TabICL
 hierarchical past 10 classes and Causilo upstream ECOC past 10 classes) raise
 `NotImplementedError` suggesting refitting with `class_extension="ecoc"` or
@@ -99,22 +101,27 @@ using `"permutation"`, `"loco"`, and `"shapley"` (see {doc}`classification`).
 one column per metric. `signed=False` averages their absolute values instead,
 for every metric: contributions to a prediction such as the mean cancel over
 rows, so its signed importance can be near zero for a feature that moves each
-row's prediction a lot. `uncertainty="bootstrap"` adds the columns
-`<metric>_lower` and `<metric>_upper`, the 16% and 84% quantiles (`interval`)
-of the importance over `n_resamples` resamples of the explained rows, drawn
-with `seed`. `uncertainty="method"` gives the error of the method itself, the
-rows fixed, from `explanation.draws`: `"permutation"` keeps each of its
-`n_repeats` shuffles, sampled Shapley values each antithetic pair of
-permutations, and integrated gradients of an even `n_steps` its two
-half-step Riemann sums (see [Gradients](#gradients)). The interval is normal around the importance, with the
-jackknife standard error over the draws, $\sqrt{(D-1)/D \sum_d
-(\hat\imath_{-d} - \bar\imath)^2}$ for $D$ draws, where $\hat\imath_{-d}$
-is the importance without draw $d$ and $\bar\imath$ their mean. For a
-signed importance this is the standard deviation of the draws' row means over
-$\sqrt{D}$, the error of their mean. Exact Shapley values, leave one out,
-`"gradient"`, integrated gradients of an odd `n_steps` and the context
-methods keep no draws, so they raise an error. The table's `attrs`
-record the metrics, the sign and the source of the interval.
+row's prediction a lot.
+
+`uncertainty="bootstrap"` adds the columns `<metric>_lower` and
+`<metric>_upper`, the 16% and 84% quantiles (`interval`) of the importance over
+`n_resamples` resamples of the explained rows, drawn with `seed`.
+
+`uncertainty="method"` gives the error of the method itself, the rows fixed,
+from `explanation.draws`: `"permutation"` keeps each of its `n_repeats`
+shuffles, sampled Shapley values each antithetic pair of permutations, and
+integrated gradients of an even `n_steps` its two half-step Riemann sums (see
+[Gradients](#gradients)).
+
+The interval is normal around the importance, with the jackknife standard error
+over the draws, $\sqrt{(D-1)/D \sum_d (\hat\imath_{-d} - \bar\imath)^2}$ for
+$D$ draws, where $\hat\imath_{-d}$ is the importance without draw $d$ and
+$\bar\imath$ their mean. For a signed importance this is the standard deviation
+of the draws' row means over $\sqrt{D}$, the error of their mean.
+
+Exact Shapley values, leave one out, `"gradient"`, integrated gradients of an
+odd `n_steps` and the context methods keep no draws, so they raise an error. The
+table's `attrs` record the metrics, the sign and the source of the interval.
 
 `explanation.plot()` draws the same numbers as horizontal bars, one panel per
 metric, with the features in one order across the panels: by default the
@@ -141,19 +148,22 @@ thick bar from their 25th to 75th percentile and the mean as a white dot.
 On a symlog axis the density is estimated in the axis's coordinates,
 $\hat f(t) = \frac{1}{nh}\sum_i \phi\big((t - T(a_i))/h\big)$ with $T$ the
 axis's transform and $a_i$ row $i$'s attribution, so its shape is true to
-the axis. A beeswarm draws one dot per row, spread across the feature's row
-without overlap at the figure's final size, and squeezed together when the
-dots would spill out of it; the rows whose attribution is exactly zero are a
-short tick at zero, labelled with their count. With `scale="auto"`, a panel
-of violins or dots is on a symlog axis when one feature's largest absolute
-attribution over the rows is over ten times the median of the others' that
-are not zero, and is linear up to that median. `color_by="value"` with `X=` the explained rows colours each dot by the
-rank of its row's value of the feature among the explained rows, ties
-sharing a rank, so a binary or a skewed column spans the colour map;
-columns of items, groups and mixed columns are grey. `highlight=12` marks
-explained row 12 in every kind, as a hollow bar, or as a dark diamond over
-the violins or the dots.
-Error bars and `example=` apply to bars only:
+the axis.
+
+A beeswarm draws one dot per row, spread across the feature's row without
+overlap at the figure's final size, and squeezed together when the dots would
+spill out of it; the rows whose attribution is exactly zero are a short tick at
+zero, labelled with their count. With `scale="auto"`, a panel of violins or dots
+is on a symlog axis when one feature's largest absolute attribution over the
+rows is over ten times the median of the others' that are not zero, and is
+linear up to that median.
+
+`color_by="value"` with `X=` the explained rows colours each dot by the rank of
+its row's value of the feature among the explained rows, ties sharing a rank, so
+a binary or a skewed column spans the colour map; columns of items, groups and
+mixed columns are grey. `highlight=12` marks explained row 12 in every kind, as
+a hollow bar, or as a dark diamond over the violins or the dots. Error bars and
+`example=` apply to bars only:
 
 ```python
 drawn = explanation.plot("crps", kind="beeswarm", color_by="value", X=X_test)
@@ -185,29 +195,31 @@ gives a row the noise that `explain` gives it.
 A {class}`~lazy.pipeline.LazyPipeline` can hold steps that learn from the
 context, such as the reduction of a `Tabularizer`, which `reducer="mlp"`
 trains through the model. By default (`exact=None`, which resolves to
-`exact=False` where it can, as below), Shapley values and
-`"loco"` keep the pipeline's fitted steps and refit only the model at its
-end, on the steps' output, so nothing trains per feature set. A column of the
-steps' output is dropped when every source column it reads is absent: one
-source column for a scaler's column or a reduced column of one embedding,
-and every column of the table for a reduced column of the table. A source
-column opened into elements is absent when all its elements are. A column
-that an adaptive reducer whose columns mix the sources reads goes in as
-missing instead, in the context and the queries, since each of its columns
-mixes every input column: a column of items as missing items, a tabular
-column as `NaN`. A
-reduced column stays while a source column it reads is present, even where
-the absent ones leave it the same in every row. The pipeline must then be
-fitted on `X_context` (the rows of `context_rows_` behind a trained adaptive
-network). This default holds where each step keeps every output
-column on one source column: a `Tabularizer` whose `remainder` is not a
-transformer, and scikit-learn's scalers and `OrdinalEncoder`. A step of your
-own opts in with a `keeps_sources` attribute that is `True`, a promise that
-each output column reads only the input column of its name. Behind any other
-step, such as a PCA or a `Normalizer`, which mix columns, on a pipeline that
-is not fitted, and at a later stage, the default is `exact=True`. It fits a
-clone of the whole pipeline on the columns that remain, which retrains every
-step for every feature set. `explanation.exact` records the mode.
+`exact=False` where it can, as below), Shapley values and `"loco"` keep the
+pipeline's fitted steps and refit only the model at its end, on the steps'
+output, so nothing trains per feature set.
+
+A column of the steps' output is dropped when every source column it reads is
+absent: one source column for a scaler's column or a reduced column of one
+embedding, and every column of the table for a reduced column of the table. A
+source column opened into elements is absent when all its elements are. A column
+that an adaptive reducer whose columns mix the sources reads goes in as missing
+instead, in the context and the queries, since each of its columns mixes every
+input column: a column of items as missing items, a tabular column as `NaN`. A
+reduced column stays while a source column it reads is present, even where the
+absent ones leave it the same in every row.
+
+The pipeline must then be fitted on `X_context` (the rows of `context_rows_`
+behind a trained adaptive network). This default holds where each step keeps
+every output column on one source column: a `Tabularizer` whose `remainder` is
+not a transformer, and scikit-learn's scalers and `OrdinalEncoder`. A step of
+your own opts in with a `keeps_sources` attribute that is `True`, a promise
+that each output column reads only the input column of its name.
+
+Behind any other step, such as a PCA or a `Normalizer`, which mix columns, on a
+pipeline that is not fitted, and at a later stage, the default is `exact=True`.
+It fits a clone of the whole pipeline on the columns that remain, which retrains
+every step for every feature set. `explanation.exact` records the mode.
 
 ## The methods
 
@@ -260,15 +272,18 @@ Neither refits; both need the context the model was fitted on, as `X_context`
 and `y_context` (the rows of `context_rows_` behind a trained adaptive
 network). They check it: the pass's means must match `predict`'s to
 1e-3 of the targets' scale (their standard deviation plus their absolute
-mean). For a model in mixed precision on a GPU, its pass and `predict` round
-along different paths, and the check allows 32 unit roundoffs of its type:
-2^-6 of the scale in float16, 2^-3 in bfloat16, such as TabFM's (for an
-ensemble, the coarsest of its members'). Under mixed precision on a GPU,
-attributions also shift at that precision's rounding with query batch size;
-fit with `mixed_precision=False` (or `device="cpu"` on Causilo) for float32
-precision. They compare the row with a baseline row
-$b$, which stands in for no feature at all: the mean of `X_context` by
-default, over the values it has, or the row that `baseline` gives.
+mean).
+
+For a model in mixed precision on a GPU, its pass and `predict` round along
+different paths, and the check allows 32 unit roundoffs of its type: 2^-6 of
+the scale in float16, 2^-3 in bfloat16, such as TabFM's (for an ensemble, the
+coarsest of its members'). Under mixed precision on a GPU, attributions also
+shift at that precision's rounding with query batch size; fit with
+`mixed_precision=False` (or `device="cpu"` on Causilo) for float32 precision.
+
+They compare the row with a baseline row $b$, which stands in for no feature at
+all: the mean of `X_context` by default, over the values it has, or the row
+that `baseline` gives.
 
 On NVIDIA Ampere and newer GPUs, PyTorch defaults
 `torch.backends.cudnn.allow_tf32` to `True`, so convolutions in pretrained
@@ -324,36 +339,41 @@ The context takes no gradient in either method, so every backend encodes the
 context once, without autograd, and the graph of a pass holds the points of
 the rows explained alone: TabPFN, TabICL, Kumo and Causilo through upstream's
 cache of attention keys and values, TabFM through upstream's prefill and
-decode, and LimiX through lazy's own cache of its layers. `kv_cache=False` turns this off.
-On a 16 GB GPU, one row's `method="gradient"` through a `Tabularizer` of
-images and text then TabPFN v3.5 peaks at 4.3 GiB of GPU memory against 250
-context rows, 7.3 GiB against 1,000 and 10.0 GiB against 3,000; without the
-cache, 2,000 context rows did not fit in 59 GiB. TabICL peaks at 6.9 GiB
-against 1,000 context rows and 13.4 GiB against 3,000; without the cache,
-1,000 did not fit in the GPU's memory. On a table of 10 numeric columns, with
-GPU memory capped at 13.5 GiB, one row's gradient against 3,000 context rows
-peaks at 8.3 GiB with TabFM in float32, 1.7 GiB with Kumo, and 5.8 GiB with
-LimiX-2, 5.1 GiB of it the model and the caches its fit keeps (4.3 and 4.0
-GiB under `transforms=("none",)`); without the cache, 1,000 rows did
-not fit with TabFM or Kumo, nor 250 with LimiX. `explain_context`
-differentiates with respect to the context, so it holds the context on the
-graph.
+decode, and LimiX through lazy's own cache of its layers. `kv_cache=False` turns
+this off.
+
+On a 16 GB GPU, one row's `method="gradient"` through a `Tabularizer` of images
+and text then TabPFN v3.5 peaks at 4.3 GiB of GPU memory against 250 context
+rows, 7.3 GiB against 1,000 and 10.0 GiB against 3,000; without the cache,
+2,000 context rows did not fit in 59 GiB. TabICL peaks at 6.9 GiB against
+1,000 context rows and 13.4 GiB against 3,000; without the cache, 1,000 did not
+fit in the GPU's memory. On a table of 10 numeric columns, with GPU memory
+capped at 13.5 GiB, one row's gradient against 3,000 context rows peaks at
+8.3 GiB with TabFM in float32, 1.7 GiB with Kumo, and 5.8 GiB with LimiX-2,
+5.1 GiB of it the model and the caches its fit keeps (4.3 and 4.0 GiB under
+`transforms=("none",)`); without the cache, 1,000 rows did not fit with TabFM
+or Kumo, nor 250 with LimiX.
+
+`explain_context` differentiates with respect to the context, so it holds the
+context on the graph.
 
 For an even $m$, the gradients at the points of odd $k$ and those at the
 points of even $k$ each make the sum with $m/2$ steps, $\phi^{\mathrm{odd}}_{ij}$
 and $\phi^{\mathrm{even}}_{ij}$, at no extra pass. Rather than storing both
 sums (twice the memory of `values`), `Explanation` stores only half their gap
 (the size of `values`) and rebuilds `explanation.draws`, whose mean is
-$\phi^{(m)}_{ij}$, on read. A right Riemann sum's error is $c/m$ to first
-order, so halving the steps doubles it, and Richardson's extrapolation gives
-the error of $\phi^{(m)}$ as
+$\phi^{(m)}_{ij}$, on read.
+
+A right Riemann sum's error is $c/m$ to first order, so halving the steps
+doubles it, and Richardson's extrapolation gives the error of $\phi^{(m)}$ as
 $(\phi^{(m)} - \phi^{\mathrm{even}}) / (2^1 - 1)
 = (\phi^{\mathrm{odd}} - \phi^{\mathrm{even}}) / 2$, half the gap between the
-two. `importance(uncertainty="method")` turns it into error bars: the
-jackknife over two draws is half their gap. The two half-sums are not
-independent samples, so their spread estimates the quadrature error, not a
-sampling error. On a model that ranks its inputs, both sums are of the same
-smoothed model.
+two.
+
+`importance(uncertainty="method")` turns it into error bars: the jackknife over
+two draws is half their gap. The two half-sums are not independent samples, so
+their spread estimates the quadrature error, not a sampling error. On a model
+that ranks its inputs, both sums are of the same smoothed model.
 
 ### When the sum error stays large
 
@@ -410,6 +430,7 @@ its view the same way, but holds none: its rank is 0 below the context's range
 and 1 above it, $r_{\min} = 0$ and $r_{\max} = 1$. It ranks a value among
 the present context values of its column only, so there $n$ is their number,
 and a missing value has no rank.
+
 The rank is a step function of the query: its gradient is zero between the
 context values, and it jumps at each of them. A gradient misses those jumps,
 and so does every step of integrated gradients. On TabPFN v3.5, integrated
@@ -438,14 +459,15 @@ the network ranks are an affine function of the features, as when the features
 are the model's own columns with `transforms=("none",)`, the path moves each
 column in equal steps, and one step crosses about $d/m$ gaps or fewer, so
 $h = dg/(2m)$ keeps $h \geq s/2$; at $h = g/2$ neighbouring steps overlap, and
-$\tilde r$ is linear between context values to 1.4%. Anything nonlinear before
-the network, such as a step of a pipeline, an encoder, or a transform that
-lazy or the model's own package applies, makes the path straight in the
-features but not in the ranked values: a column can move in uneven steps, and
-one step can cross many context values. The term $s_{\max}/2$ keeps
-$h \geq s/2$ wherever the ranked values move smoothly along the path, and so
-$s_{\max}$ shrinks as $m$ grows. Each row has its own $h$ in each column, set by
-its own path alone, and the same at every point of the path, the baseline
+$\tilde r$ is linear between context values to 1.4%.
+
+Anything nonlinear before the network, such as a step of a pipeline, an encoder,
+or a transform that lazy or the model's own package applies, makes the path
+straight in the features but not in the ranked values: a column can move in
+uneven steps, and one step can cross many context values. The term $s_{\max}/2$
+keeps $h \geq s/2$ wherever the ranked values move smoothly along the path, and
+so $s_{\max}$ shrinks as $m$ grows. Each row has its own $h$ in each column, set
+by its own path alone, and the same at every point of the path, the baseline
 included. As $m$ grows, $h$ shrinks, and the smoothed model tends to the model
 itself.
 
@@ -502,38 +524,43 @@ and runs each member's transform of the target. lazy disables TabPFN's row
 fingerprint feature in its pinned recipes, and models fitted earlier with
 that feature must be refitted before running a differentiable pass.
 
-On TabICL, its own
-recipe, its default, qualifies, and so does its own soft clip at any
-`outlier_threshold`: the pass runs its `"none"` and `"power"` members and
-its clip as `predict` does. A `"power"` member's Yeo-Johnson powers are the
-fit's; for a context that moves, as in `explain_context` and the adaptive
-reducer, they are fitted again, with the gradient of their fit from the
-implicit function theorem. On TabFM, its own recipe, its default,
-qualifies, and so does its own soft clip at any `outlier_threshold`: the pass
-fits each classifier of the hierarchy on the context it is given, and runs
-its `"none"` and `"power"` members, its clip and its members' subsets of the
-columns as `predict` does, the powers with the gradient of their fit. On
-Causilo 1.5, its own recipe, its default,
-qualifies: the pass computes its three views of the columns on the graph,
-flips the signs of each member's columns and target, and trims and averages
-the members' quantiles as `predict` does. Its Gaussian ranks of the context
-take no gradient, as they are steps; those of a query interpolate linearly
-between the context's values, which the gradient reaches. On Kumo Tabular,
-its own recipe, its default, qualifies, and so does its soft clip at any
-`outlier_threshold`: the pass runs each member's transform (none, a power
-transform, a robust scaling and a Gaussian rank transform) and the clip as
+On TabICL, its own recipe, its default, qualifies, and so does its own soft
+clip at any `outlier_threshold`: the pass runs its `"none"` and `"power"`
+members and its clip as `predict` does. A `"power"` member's Yeo-Johnson powers
+are the fit's; for a context that moves, as in `explain_context` and the
+adaptive reducer, they are fitted again, with the gradient of their fit from
+the implicit function theorem.
+
+On TabFM, its own recipe, its default, qualifies, and so does its own soft clip
+at any `outlier_threshold`: the pass fits each classifier of the hierarchy on
+the context it is given, and runs its `"none"` and `"power"` members, its clip
+and its members' subsets of the columns as `predict` does, the powers with the
+gradient of their fit.
+
+On Causilo 1.5, its own recipe, its default, qualifies: the pass computes its
+three views of the columns on the graph, flips the signs of each member's
+columns and target, and trims and averages the members' quantiles as `predict`
+does. Its Gaussian ranks of the context take no gradient, as they are steps;
+those of a query interpolate linearly between the context's values, which the
+gradient reaches.
+
+On Kumo Tabular, its own recipe, its default, qualifies, and so does its soft
+clip at any `outlier_threshold`: the pass runs each member's transform (none, a
+power transform, a robust scaling and a Gaussian rank transform) and the clip as
 `predict` does, and trims and averages the members' quantiles. A `"power"`
 member's Yeo-Johnson powers take the gradient of their fit, from the implicit
-function theorem. A Gaussian rank is linear between its knots, as on
-Causilo 1.5; rows of the context tied on a knot share its gradient equally,
-and past 8,192 distinct values a context value that is not a knot is ranked
-as a query value is. On LimiX-2, its
-own recipe, its default, qualifies: the pass fits each member's pipeline
-again on the context it is given and computes its quantile, power and SVD
-steps on the graph, with upstream's values. On Causilo 1.0,
-its own recipe qualifies too: the pass computes its four views of the
-columns on the graph, gives each member its own order of the columns, and
-averages the members' quantiles as `predict` does. A Yeo-Johnson power of
+function theorem. A Gaussian rank is linear between its knots, as on Causilo
+1.5; rows of the context tied on a knot share its gradient equally, and past
+8,192 distinct values a context value that is not a knot is ranked as a query
+value is.
+
+On LimiX-2, its own recipe, its default, qualifies: the pass fits each member's
+pipeline again on the context it is given and computes its quantile, power and
+SVD steps on the graph, with upstream's values.
+
+On Causilo 1.0, its own recipe qualifies too: the pass computes its four views
+of the columns on the graph, gives each member its own order of the columns,
+and averages the members' quantiles as `predict` does. A Yeo-Johnson power of
 its power view takes the gradient of its fit, from the implicit function
 theorem.
 
@@ -636,19 +663,22 @@ in `explanation.barriers`. The classical encoders of text are barriers, since
 characters have no gradient, as are {class}`lazy.spectrum.Statistics` (order
 statistics and peak positions) and Chronos-T5, which reads each value of a
 series as one of a set of tokens.
+
 The other networks of `lazy.time.Pretrained` pass the gradient to each value of
 a series, those of `lazy.spectrum.Pretrained` to each value of a spectrum, those
 of `lazy.text.Pretrained` to each token of a text, and every network of
 `lazy.image.Pretrained` to each pixel of an image of one size. For an image that
 is not 8-bit, the gradient reaches its raw values through the stretch
-({doc}`encoders`), behind augmentations too. A column of 8-bit images that an
-augmentation makes float, such as `Rescale`, is a barrier, since its items as
-they are given are not read as the encoder reads them. Behind augmentations, a
-column whose items are padded or lack some values is a barrier too, since the
-augmentations' forwards do not read the `NaN` that marks them: series of
-different lengths or with missing values. A text augmentation is a barrier in
-its own right, since words have no gradient. A scikit-learn transformer that lazy
-does not know is a barrier too, although it still predicts as before.
+({doc}`encoders`), behind augmentations too.
+
+A column of 8-bit images that an augmentation makes float, such as `Rescale`, is
+a barrier, since its items as they are given are not read as the encoder reads
+them. Behind augmentations, a column whose items are padded or lack some values
+is a barrier too, since the augmentations' forwards do not read the `NaN` that
+marks them: series of different lengths or with missing values. A text
+augmentation is a barrier in its own right, since words have no gradient. A
+scikit-learn transformer that lazy does not know is a barrier too, although it
+still predicts as before.
 
 ### Stages
 
@@ -699,14 +729,15 @@ methods take one backward pass from the pooled density, which gives each
 member's path its share: a feature's value is the sum over the members, and
 each member's barriers are reported under `<member>__<step>`. A member that
 stops at a barrier of its own, without `at`, contributes that stage's columns
-as features of their own, named `<member>__<column>`. A column of items is one
-feature whatever its members' encoders. Its `item_values` add up over the
-members into one entry where their elements line up: for seeded copies of one
-pipeline, and for encoders that read each number of an item at its place, as
-every image encoder reads the pixels of images of one size. Two networks of
-text with other tokenizers read other tokens, so the column keeps an entry
-per member, `<member>__<column>`.
-`pooling="quantile"` has no differentiable pass.
+as features of their own, named `<member>__<column>`.
+
+A column of items is one feature whatever its members' encoders. Its
+`item_values` add up over the members into one entry where their elements line
+up: for seeded copies of one pipeline, and for encoders that read each number of
+an item at its place, as every image encoder reads the pixels of images of one
+size. Two networks of text with other tokenizers read other tokens, so the
+column keeps an entry per member, `<member>__<column>`. `pooling="quantile"`
+has no differentiable pass.
 
 The members of an ensemble may have different pipelines. A stage other than
 the input means the same columns in every member only if the members are
@@ -714,6 +745,7 @@ alike up to it: each step before it has the same class and parameters, and so
 does the stage's own step, or, at an embedding, the encoder and the
 augmentations of each column of items it holds. Seeds, batch sizes, caches and
 devices are not compared, so seeded copies of one pipeline are alike.
+
 `interp.stages(ensemble)` lists the input and the stages up to which the
 members are alike. A stage that every member has, but up to which two members
 differ, raises an error that names the two members and the parameter. At a
@@ -812,23 +844,24 @@ ranked bars of the reduced columns, or of an embedding's dimensions, of
 largest importance, at most `max_expanded`. With `example=k` and
 `items={"poster": images}`, a heat map draws row `k`'s own attributions over
 its own image.
-For a gradient method, `patch=8` sums the
-attributions to each image's pixels (`Explanation.item_values`) into patches
-of 8 by 8 pixels as it draws, and draws a row per image column. An encoder
-that reads only a window of each image, as {class}`lazy.image.Pretrained`
-crops the central square of an image that is not square, gives the pixels
-outside none of the attribution: `explanation.crops` records the rows and
-columns that it reads, and the captions of `plot_importance` and `plot_row`
-name them. A column behind an augmentation that moves its pixels, such as a
-crop or a turn, gets no window, nor does an entry of `item_values` kept per
-member of an ensemble. Nor does a column with a block of statistics, the
-default for images, as the block reads every pixel; `statistics=False`
-restores the window.
+
+For a gradient method, `patch=8` sums the attributions to each image's pixels
+(`Explanation.item_values`) into patches of 8 by 8 pixels as it draws, and draws
+a row per image column. An encoder that reads only a window of each image, as
+{class}`lazy.image.Pretrained` crops the central square of an image that is not
+square, gives the pixels outside none of the attribution: `explanation.crops`
+records the rows and columns that it reads, and the captions of
+`plot_importance` and `plot_row` name them.
+
+A column behind an augmentation that moves its pixels, such as a crop or a turn,
+gets no window, nor does an entry of `item_values` kept per member of an
+ensemble. Nor does a column with a block of statistics, the default for images,
+as the block reads every pixel; `statistics=False` restores the window.
+
 {meth}`~lazy.interp.Explanation.patches` gives those patches as an
-`Explanation` of their own, whose `importance()` and bootstrap interval
-apply to each patch. A removal
-method raises an error for `patch`: removing a patch is not removing its
-pixels one by one, so the patch goes to `explain` as
+`Explanation` of their own, whose `importance()` and bootstrap interval apply to
+each patch. A removal method raises an error for `patch`: removing a patch is
+not removing its pixels one by one, so the patch goes to `explain` as
 `expand={"poster": ("elements", 8)}`.
 
 The figures draw their text in matplotlib's sans-serif font, whether or not
@@ -886,11 +919,11 @@ of each column in the group. An image renders under a heat map of its pixel
 attributions summed into square patches of `patch` pixels. A spectrum or time
 series renders as a line coloured point by point. Text renders as tokenizer
 pieces in shaded boxes, and tabular columns render as bars.
-A gradient method gives values below the column in `item_values`, and
-`expand` gives them for any method; a column without them draws its item
-alone. The text panel needs `model`, whose encoder splits the text into
-the pieces of its attributions; the prefix and the special tokens get none
-and are left out:
+
+A gradient method gives values below the column in `item_values`, and `expand`
+gives them for any method; a column without them draws its item alone. The text
+panel needs `model`, whose encoder splits the text into the pieces of its
+attributions; the prefix and the special tokens get none and are left out:
 
 ```python
 explanation = interp.explain(
@@ -914,11 +947,13 @@ feature and gives the model's marginal estimate, $v(\emptyset)$, and the
 last step gives $v(F)$. The change at step $k$ is
 $v(S_k) - v(S_{k-1})$, the marginal contribution of the features it adds
 given those before it. It depends on the order, so it is not an
-attribution. By default the order ranks the features as the bar plot
-does: by the absolute value of the mean of their leave-one-covariate-out
-values over the rows of `X`. `order="row"` ranks them by the row's own
-values, and a list of names, or an `explanation`, sets the order. `max_features=k`
-adds the first $k$ features alone and the rest together in one step:
+attribution.
+
+By default the order ranks the features as the bar plot does: by the absolute
+value of the mean of their leave-one-covariate-out values over the rows of `X`.
+`order="row"` ranks them by the row's own values, and a list of names, or an
+`explanation`, sets the order. `max_features=k` adds the first $k$ features
+alone and the rest together in one step:
 
 ```python
 built = interp.buildup(
@@ -1054,11 +1089,13 @@ row's followed by its difference from row $i$'s), its influence as a small
 bar on one scale, and one cell per column: an image as a thumbnail, a series
 as a sparkline, a text, and a tabular value: bold where it equals row $i$'s,
 in dark ink where a number is within 5% of its column's interquartile range,
-over the rows drawn, of row $i$'s, and grey otherwise. A long column name
-wraps at an underscore onto two lines. The columns of items are those that
-`explain_context` read from the model's encoders (`explanation.modalities`).
-With `explanation=` from {func}`lazy.interp.explain` of the same rows, the
-tabular columns are row $i$'s 4 of largest $|\phi_{ij}|$.
+over the rows drawn, of row $i$'s, and grey otherwise.
+
+A long column name wraps at an underscore onto two lines. The columns of items
+are those that `explain_context` read from the model's encoders
+(`explanation.modalities`). With `explanation=` from {func}`lazy.interp.explain`
+of the same rows, the tabular columns are row $i$'s 4 of largest
+$|\phi_{ij}|$.
 
 The three plots say "influence" for $\psi_{ir}$, and those of an ensemble
 name its number of members in their titles (`explanation.n_members`), as the
