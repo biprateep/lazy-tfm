@@ -500,18 +500,18 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
             differently preprocessed view of the data.
         transforms: Per-member feature transforms. ``"auto"`` is the
             version's own recipe, pinned in :data:`_RECIPES` and
-            :data:`_CLASS_RECIPES`: its preprocessors, including any SVD
-            components and original columns they append, the fingerprint
-            feature, polynomial features on v2.6 regression, the target
-            transforms, and any soft clip. An explicit value has no
-            fingerprint or polynomial features, no SVD and the identity
-            target transform, and encodes categorical columns as the recipe's
-            first preprocessor that encodes them does (ordinal codes, shuffled
-            per member; on v2 to v3 only for columns whose rarest category
-            has at least ten rows and that have fewer distinct values than a
-            tenth of the rows). TabPFN runs only ``none`` natively (its other
-            transforms are not the package's) and lazy applies the rest. What
-            runs whatever the recipe: the removal of constant columns and
+            :data:`_CLASS_RECIPES`, with TabPFN's row fingerprint feature
+            disabled: its preprocessors, including any SVD components and
+            original columns they append, polynomial features on v2.6
+            regression, the target transforms, and any soft clip. An explicit
+            value has no fingerprint or polynomial features, no SVD and the
+            identity target transform, and encodes categorical columns as the
+            recipe's first preprocessor that encodes them does (ordinal codes,
+            shuffled per member; on v2 to v3 only for columns whose rarest
+            category has at least ten rows and that have fewer distinct values
+            than a tenth of the rows). TabPFN runs only ``none`` natively (its
+            other transforms are not the package's) and lazy applies the rest.
+            What runs whatever the recipe: the removal of constant columns and
             TabPFN's internal standardization.
         feature_shuffle: TabPFN's own feature shuffling.
         bag_size: Context rows per member. Each member is then a model

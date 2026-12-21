@@ -213,7 +213,7 @@ for ax in axes:
 # `transforms` names what each member does to the features before the model
 # sees them, and the members take the names in round-robin order. The default,
 # `"auto"`, is the tuned recipe of the model, which for TabPFN-3.5 includes its
-# fingerprint feature, its target transforms and a 12-sigma outlier clip. An
+# target transforms and a 12-sigma outlier clip. An
 # explicit recipe is all the members see. With `("none", "quantile")`, half of
 # the members see the raw features and half see them mapped to a normal
 # distribution. An explicit recipe also turns off the extras of `"auto"`, the
