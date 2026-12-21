@@ -3116,14 +3116,24 @@ def _mixture(
     component_weights: list[float] = []
     for part, weight in zip(parts, weights, strict=True):
         if isinstance(part, distributions.MixtureDistribution):
-            components.extend(part.components)
+            for component in part.components:
+                if not isinstance(
+                    component, distributions.HistogramDistribution
+                ):
+                    raise TypeError(
+                        f"cannot mix a {type(component).__name__}; bagged"
+                        " histogram pooling requires HistogramDistribution"
+                        " components"
+                    )
+                components.append(component)
             component_weights.extend(weight * part.weights)
         elif isinstance(part, distributions.HistogramDistribution):
             components.append(part)
             component_weights.append(float(weight))
         else:
             raise TypeError(
-                f"cannot mix a {type(part).__name__}; mixtures take histograms"
+                f"cannot mix a {type(part).__name__}; bagged histogram"
+                " pooling requires HistogramDistribution components"
             )
     bins = components[0].bins
     if all(np.array_equal(c.bins, bins) for c in components):

@@ -486,9 +486,31 @@ def test_invalid_weights_raise(histogram, quantiles, weights):
         )
 
 
-def test_mixtures_take_histograms_only(histogram, quantiles):
-    with pytest.raises(TypeError, match="HistogramDistribution"):
-        distributions.MixtureDistribution((histogram, quantiles), [0.5, 0.5])
+def test_mixtures_take_continuous_components_only(histogram, quantiles):
+    categorical = distributions.CategoricalDistribution(
+        np.tile([0.4, 0.6], (len(histogram), 1)), classes=["a", "b"]
+    )
+    with pytest.raises(
+        TypeError,
+        match=(
+            "HistogramDistribution, QuantileDistribution, or"
+            " MixtureDistribution"
+        ),
+    ):
+        distributions.MixtureDistribution((histogram, categorical), [0.5, 0.5])
+    with pytest.raises(TypeError, match="mixture components"):
+        distributions.MixtureDistribution((quantiles, object()), [0.5, 0.5])
+    with pytest.raises(ValueError, match="at least one component"):
+        distributions.MixtureDistribution.equal([])
+    n = min(len(histogram), len(quantiles))
+    mixed = distributions.MixtureDistribution(
+        (histogram[:n], quantiles[:n]), [0.4, 0.6]
+    )
+    nested = distributions.MixtureDistribution.equal([mixed, histogram[:n]])
+    assert all(
+        not isinstance(c, distributions.MixtureDistribution)
+        for c in nested.components
+    )
 
 
 # -- on a grid, and per-row CDFs, for every kind ------------------------------
@@ -1450,3 +1472,337 @@ def test_a_quantile_distribution_of_no_rows_has_no_densities():
         [0.25, 0.5, 0.75], np.zeros((0, 3))
     )
     assert dist.pdf([0.0, 1.0]).shape == (0, 2)
+
+
+# -- heterogeneous and nested mixtures (742-2) -------------------------------
+
+
+def _heterogeneous_mixture():
+    hist = distributions.HistogramDistribution(
+        [0.0, 1.0, 3.0],
+        [[0.2, 0.8], [0.7, 0.3], [0.5, 0.5]],
+        ancil={"id": np.array([10, 20, 30])},
+    )
+    quant = distributions.QuantileDistribution(
+        [0.2, 0.5, 0.8],
+        [[-1.0, 0.5, 2.0], [0.0, 1.2, 4.0], [-0.5, 0.0, 0.5]],
+    )
+    weights = np.array([0.35, 0.65])
+    mix = distributions.MixtureDistribution(
+        (hist, quant), weights, ancil={"id": np.array([10, 20, 30])}
+    )
+    return hist, quant, weights, mix
+
+
+def test_heterogeneous_mixture_cdf_pdf_ppf_and_moments():
+    hist, quant, weights, mix = _heterogeneous_mixture()
+    grid = np.linspace(-2.5, 6.0, 171)
+
+    expected_cdf = weights[0] * hist.cdf(grid) + weights[1] * quant.cdf(grid)
+    expected_pdf = weights[0] * hist.pdf(grid) + weights[1] * quant.pdf(grid)
+    np.testing.assert_allclose(
+        mix.cdf(grid), expected_cdf, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        mix.pdf(grid), expected_pdf, rtol=1e-12, atol=1e-12
+    )
+
+    interior = np.array([-0.5, 0.25, 0.75, 1.5, 2.5])
+    cdfs = mix.cdf(interior)
+    for row in range(len(mix)):
+        strictly_inside = (cdfs[row] > 0.0) & (cdfs[row] < 1.0)
+        recovered = mix[row].ppf(cdfs[row, strictly_inside])[0]
+        np.testing.assert_allclose(
+            recovered, interior[strictly_inside], rtol=1e-12, atol=1e-12
+        )
+    np.testing.assert_allclose(
+        mix.ppf([0.5])[:, 0], mix.median(), rtol=0, atol=0
+    )
+    np.testing.assert_allclose(
+        mix.interval(0.5), mix.ppf([0.25, 0.75]), rtol=0, atol=0
+    )
+    # Endpoints match outer support of component union.
+    _, q_knots = distributions._knots(quant.quants, quant.locs)
+    expected_ends = np.column_stack(
+        [
+            np.minimum(hist.bins[0], q_knots[:, 0]),
+            np.maximum(hist.bins[-1], q_knots[:, -1]),
+        ]
+    )
+    np.testing.assert_allclose(
+        mix.ppf([0.0, 1.0]), expected_ends, rtol=1e-12, atol=1e-12
+    )
+
+    h_mean, q_mean = hist.mean(), quant.mean()
+    expected_mean = weights[0] * h_mean + weights[1] * q_mean
+    expected_var = weights[0] * (
+        hist.var() + (h_mean - expected_mean) ** 2
+    ) + weights[1] * (quant.var() + (q_mean - expected_mean) ** 2)
+    np.testing.assert_allclose(
+        mix.mean(), expected_mean, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(mix.var(), expected_var, rtol=1e-12, atol=1e-12)
+
+
+def test_heterogeneous_mixture_variance_far_from_zero():
+    offset = 1e8
+    edges = offset + np.linspace(-0.05, 0.05, 101)
+    centres = np.linspace(-0.0495, 0.0495, 100)
+    masses = np.exp(-0.5 * (centres / 0.01) ** 2)[None]
+    near_h = distributions.HistogramDistribution(edges - offset, masses)
+    far_h = distributions.HistogramDistribution(edges, masses)
+    near_q = distributions.QuantileDistribution(
+        [0.1, 0.5, 0.9], [[-0.0128, 0.0, 0.0128]]
+    )
+    far_q = distributions.QuantileDistribution(
+        [0.1, 0.5, 0.9], [[offset - 0.0128, offset, offset + 0.0128]]
+    )
+    near_mix = distributions.MixtureDistribution.equal([near_h, near_q])
+    far_mix = distributions.MixtureDistribution.equal([far_h, far_q])
+    np.testing.assert_allclose(far_mix.var(), near_mix.var(), rtol=1e-4)
+
+
+def test_heterogeneous_mixture_mode_finds_overlap_peak():
+    # Histogram has density 0.6 on [0, 1] and 0.4/3 on [1, 4]; quantile has
+    # 0.4 on [0.5, 1.5], 0.4/1.5 on [1.5, 3.0], and tails 0.1 on [-0.5, 0.5]
+    # and 0.1/1.5 on [3.0, 4.5]. Equal mixture peaks on [0.5, 1.0] (center
+    # 0.75) with density 0.5 * (0.6 + 0.4) = 0.50, while component modes are
+    # 0.5 and 1.0.
+    quant = distributions.QuantileDistribution(
+        [0.1, 0.5, 0.9], [[0.5, 1.5, 3.0]]
+    )
+    hist_shifted = distributions.HistogramDistribution(
+        [0.0, 1.0, 4.0], [[0.6, 0.4]]
+    )
+    mix_shifted = distributions.MixtureDistribution.equal([hist_shifted, quant])
+    assert hist_shifted.mode()[0] == pytest.approx(0.5)
+    assert quant.mode()[0] == pytest.approx(1.0)
+    np.testing.assert_allclose(mix_shifted.mode(), [0.75], atol=1e-12)
+
+
+def test_heterogeneous_mixture_crps_matches_quad_and_point_mass_oracles():
+    scipy_integrate = pytest.importorskip("scipy.integrate")
+    hist, quant, weights, mix = _heterogeneous_mixture()
+    y = np.array([0.3, 2.2, -0.2])
+    actual = mix.crps(y)
+    for row in range(len(mix)):
+        q_row = quant[row]
+        levels, q_knots = distributions._knots(q_row.quants, q_row.locs)
+        pts = np.unique(np.concatenate([hist.bins, q_knots[0], [y[row]]]))
+
+        def integrand(x, r=row, target=y[row]):
+            cdf_val = float(mix[r].cdf([x])[0, 0])
+            indicator = 1.0 if x >= target else 0.0
+            return (cdf_val - indicator) ** 2
+
+        expected, _ = scipy_integrate.quad(
+            integrand,
+            pts[0],
+            pts[-1],
+            points=pts[1:-1],
+            epsabs=1e-12,
+            epsrel=1e-11,
+            limit=200,
+        )
+        np.testing.assert_allclose(
+            actual[row], expected, rtol=1e-10, atol=1e-10
+        )
+
+    # Atom-bearing mixture: histogram atom at 0.0 + tied-quantile atom at 1.0.
+    hist_atom = distributions.HistogramDistribution(
+        [-1.0, 0.0, 0.0, 2.0], [[0.2, 0.5, 0.3]]
+    )
+    quant_atom = distributions.QuantileDistribution(
+        [0.2, 0.5, 0.8], [[0.0, 1.0, 1.0]]
+    )
+    mix_atom = distributions.MixtureDistribution(
+        (hist_atom, quant_atom), [0.4, 0.6]
+    )
+    targets = np.array([-0.3, 0.0, 1.0, 1.5])
+    _, q_knots = distributions._knots(quant_atom.quants, quant_atom.locs)
+    for target in targets:
+        pts = np.unique(np.concatenate([hist_atom.bins, q_knots[0], [target]]))
+
+        def atom_integrand(x, t=target):
+            cdf_val = float(mix_atom.cdf([x])[0, 0])
+            indicator = 1.0 if x >= t else 0.0
+            return (cdf_val - indicator) ** 2
+
+        expected, _ = scipy_integrate.quad(
+            atom_integrand,
+            pts[0],
+            pts[-1],
+            points=pts[1:-1],
+            epsabs=1e-12,
+            epsrel=1e-11,
+            limit=200,
+        )
+        np.testing.assert_allclose(
+            mix_atom.crps([target])[0], expected, rtol=1e-10, atol=1e-10
+        )
+
+    # Pure point-mass mixture: w at a, (1 - w) at b -> closed form.
+    # For y in [a, b]: w*(y - a) + (1 - w)*(b - y) - w*(1 - w)*(b - a).
+    # Identical point masses at c: |y - c|.
+    p_hist = distributions.HistogramDistribution([1.0, 1.0], [[1.0]])
+    p_quant = distributions.QuantileDistribution([0.25, 0.75], [[1.0, 1.0]])
+    same_pt = distributions.MixtureDistribution((p_hist, p_quant), [0.3, 0.7])
+    for target in (-1.5, 1.0, 4.2):
+        np.testing.assert_allclose(
+            same_pt.crps([target]), [abs(target - 1.0)], rtol=1e-12, atol=1e-12
+        )
+    p_quant_b = distributions.QuantileDistribution([0.25, 0.75], [[3.0, 3.0]])
+    two_pt = distributions.MixtureDistribution(
+        (p_hist, p_quant_b), [0.25, 0.75]
+    )
+    # y = 2.0 in [1, 3]: 0.25*1 + 0.75*1 - 0.25*0.75*2 = 1.0 - 0.375 = 0.625.
+    np.testing.assert_allclose(
+        two_pt.crps([2.0]), [0.625], rtol=1e-12, atol=1e-12
+    )
+
+
+def test_heterogeneous_mixture_on_grid_histogramize_and_shared_bin_errors():
+    hist_atom = distributions.HistogramDistribution(
+        [-1.0, 0.0, 0.0, 2.0], [[0.2, 0.5, 0.3]]
+    )
+    quant_atom = distributions.QuantileDistribution(
+        [0.2, 0.5, 0.8], [[0.0, 1.0, 1.0]]
+    )
+    weights = np.array([0.4, 0.6])
+    mix = distributions.MixtureDistribution((hist_atom, quant_atom), weights)
+
+    grid = lazy.Grid.linear(-1.0, 2.0, 12, normalization="histogram")
+    expected_dens = weights[0] * hist_atom._bin_densities(grid) + weights[
+        1
+    ] * quant_atom._bin_densities(grid)
+    np.testing.assert_allclose(
+        mix.on_grid(grid), grid.normalize(expected_dens), rtol=1e-12, atol=1e-12
+    )
+
+    edges = np.array([-1.0, 0.0, 0.0, 1.0, 1.0, 2.0])
+    expected_masses = (
+        weights[0] * hist_atom.histogramize(edges).masses
+        + weights[1] * quant_atom.histogramize(edges).masses
+    )
+    np.testing.assert_allclose(
+        mix.histogramize(edges).masses, expected_masses, rtol=1e-12, atol=1e-12
+    )
+
+    with pytest.raises(TypeError, match=r"histogramize\(bins\)"):
+        _ = mix.bins
+    with pytest.raises(TypeError, match=r"histogramize\(bins\)"):
+        mix.to_histogram()
+    with pytest.raises(TypeError, match=r"histogramize\(bins\)"):
+        mix.to_qp()
+
+
+def test_nested_mixtures_flatten_weights_and_match_flat_mixture():
+    h1 = distributions.HistogramDistribution([0.0, 1.0, 2.0], [[0.3, 0.7]])
+    h2 = distributions.HistogramDistribution([0.5, 1.5, 2.5], [[0.8, 0.2]])
+    q1 = distributions.QuantileDistribution([0.2, 0.5, 0.8], [[-0.2, 0.9, 1.8]])
+
+    inner_h = distributions.MixtureDistribution(
+        (h1, h2), [0.25, 0.75], ancil={"tag": np.array(["inner"])}
+    )
+    outer_h = distributions.MixtureDistribution(
+        (inner_h, h1), [0.4, 0.6], ancil={"tag": np.array(["outer"])}
+    )
+    assert outer_h.ancil is not None
+    np.testing.assert_array_equal(outer_h.ancil["tag"], ["outer"])
+    flat_h = distributions.MixtureDistribution((h1, h2, h1), [0.1, 0.3, 0.6])
+    assert all(
+        not isinstance(c, distributions.MixtureDistribution)
+        for c in outer_h.components
+    )
+    np.testing.assert_allclose(outer_h.weights, flat_h.weights, rtol=1e-15)
+    np.testing.assert_array_equal(outer_h.bins, flat_h.bins)
+    np.testing.assert_allclose(
+        outer_h.to_histogram().masses, flat_h.to_histogram().masses, atol=1e-15
+    )
+
+    level2 = distributions.MixtureDistribution((inner_h, q1), [0.5, 0.5])
+    level3 = distributions.MixtureDistribution.equal([level2, h2])
+    flat_3 = distributions.MixtureDistribution(
+        (h1, h2, q1, h2), [0.0625, 0.1875, 0.25, 0.5]
+    )
+    assert len(level3.components) == 4
+    assert all(
+        not isinstance(c, distributions.MixtureDistribution)
+        for c in level3.components
+    )
+    np.testing.assert_allclose(level3.weights, flat_3.weights, rtol=1e-15)
+    xs = np.linspace(-0.5, 2.6, 51)
+    np.testing.assert_allclose(level3.cdf(xs), flat_3.cdf(xs), rtol=1e-12)
+    np.testing.assert_allclose(level3.pdf(xs), flat_3.pdf(xs), rtol=1e-12)
+    np.testing.assert_allclose(
+        level3.ppf([0.1, 0.5, 0.9]), flat_3.ppf([0.1, 0.5, 0.9]), rtol=1e-12
+    )
+    np.testing.assert_allclose(level3.mean(), flat_3.mean(), rtol=1e-12)
+    np.testing.assert_allclose(level3.var(), flat_3.var(), rtol=1e-12)
+    np.testing.assert_allclose(level3.mode(), flat_3.mode(), rtol=1e-12)
+    np.testing.assert_allclose(
+        level3.crps([0.8]), flat_3.crps([0.8]), rtol=1e-12
+    )
+
+
+def test_heterogeneous_mixture_slicing_concat_empty_and_block_parity(
+    monkeypatch,
+):
+    _, _, _, mix = _heterogeneous_mixture()
+    levels = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
+    y = np.array([0.1, 1.3, 0.2])
+
+    # Slicing and concatenate preserve every output.
+    rebuilt = distributions.concatenate([mix[:2], mix[2:]])
+    np.testing.assert_array_equal(rebuilt.ppf(levels), mix.ppf(levels))
+    np.testing.assert_array_equal(rebuilt.mean(), mix.mean())
+    np.testing.assert_array_equal(rebuilt.var(), mix.var())
+    np.testing.assert_array_equal(rebuilt.mode(), mix.mode())
+    np.testing.assert_array_equal(rebuilt.crps(y), mix.crps(y))
+    np.testing.assert_array_equal(rebuilt.ancil["id"], mix.ancil["id"])
+    np.testing.assert_array_equal(mix[1].ppf(levels), mix.ppf(levels)[1:2])
+    np.testing.assert_array_equal(mix[1].mode(), mix.mode()[1:2])
+    np.testing.assert_array_equal(mix[1].crps(y[1:2]), mix.crps(y)[1:2])
+
+    # Block-boundary parity.
+    single_ppf = mix.ppf(levels)
+    single_mode = mix.mode()
+    single_crps = mix.crps(y)
+    monkeypatch.setattr(distributions, "_MIXTURE_BLOCK_BYTES", 1)
+    np.testing.assert_array_equal(mix.ppf(levels), single_ppf)
+    np.testing.assert_array_equal(mix.mode(), single_mode)
+    np.testing.assert_array_equal(mix.crps(y), single_crps)
+
+    # Empty heterogeneous mixture.
+    empty = mix[:0]
+    assert len(empty) == 0
+    assert empty.ppf(levels).shape == (0, levels.size)
+    assert empty.mode().shape == (0,)
+    assert empty.crps(np.empty(0)).shape == (0,)
+    assert empty.mean().shape == (0,)
+    assert empty.var().shape == (0,)
+    assert empty.cdf([0.0, 1.0]).shape == (0, 2)
+
+
+def test_single_component_quantile_mixture_preserves_component_mode():
+    quant = distributions.QuantileDistribution(
+        [0.25, 0.5, 0.75], [[0.0, 1.0, 2.0]]
+    )
+    single = distributions.MixtureDistribution((quant,), [1.0])
+    np.testing.assert_array_equal(single.mode(), quant.mode())
+    assert single.mode()[0] == pytest.approx(0.5)
+
+
+def test_heterogeneous_mixture_rvs_inverts_row_cdfs():
+    _, _, _, mix = _heterogeneous_mixture()
+    size = 12
+    draws = mix.rvs(size, random_state=17)
+    assert draws.shape == (len(mix), size)
+    expected_u = np.random.default_rng(17).uniform(size=(len(mix), size))
+    for row in range(len(mix)):
+        np.testing.assert_allclose(
+            mix[row].cdf(draws[row])[0],
+            expected_u[row],
+            rtol=1e-12,
+            atol=1e-12,
+        )

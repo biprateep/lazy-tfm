@@ -30,9 +30,13 @@ buckets, TabICL, Kumo Tabular and Causilo predict 999 quantiles, and TabFM predi
 probability of equal-mass bins, averaged over shifted copies of them. lazy keeps each of these
 as one of three kinds of distribution: {class}`~lazy.distributions.HistogramDistribution` (bucket
 masses, for TabPFN and LimiX), {class}`~lazy.distributions.QuantileDistribution`
-(for TabICL, Kumo Tabular and Causilo) and {class}`~lazy.distributions.MixtureDistribution` (histograms
-on different buckets, as from bagging or TabFM's shifted bins). Every
-operation is exact on the piecewise-linear CDF that the model implies.
+(for TabICL, Kumo Tabular and Causilo) and {class}`~lazy.distributions.MixtureDistribution`
+(weighted mixtures of histograms, quantiles, or nested mixtures flattened on
+construction, as from bagging or TabFM's shifted bins). Every operation is
+exact on the piecewise-linear CDF that the model implies. For a mixture that
+includes a {class}`~lazy.distributions.QuantileDistribution`, `bins`,
+`to_histogram()`, and `to_qp()` raise `TypeError` because knots can vary by
+row; call `histogramize(bins)` with explicit edges instead.
 
 `predict_distribution` returns this answer as it is, as a
 {mod}`lazy.distributions` object whose methods follow scipy.stats and LSST

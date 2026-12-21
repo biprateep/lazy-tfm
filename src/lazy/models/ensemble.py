@@ -1251,6 +1251,17 @@ def _log_density(
     return np.log(density, out=density)
 
 
+def _mixture_edge_count(part: distributions.MixtureDistribution) -> int:
+    """Total knot count across a mixture's components without calling bins."""
+    total = 0
+    for component in part.components:
+        if isinstance(component, distributions.HistogramDistribution):
+            total += component.bins.size
+        elif isinstance(component, distributions.QuantileDistribution):
+            total += component.quants.size + 2
+    return total
+
+
 def _quantiles(
     part: distributions.Distribution, grid: grid_lib.Grid
 ) -> _typing.FloatArray:
@@ -1264,11 +1275,30 @@ def _quantiles(
     ``_EXACT_PPF_MAX_EDGES`` (bagged buckets, each bag placing its own),
     which is read on the pooling grid's edges and its own outermost two.
     """
-    if (
-        isinstance(part, distributions.MixtureDistribution)
-        and part.bins.size > _EXACT_PPF_MAX_EDGES
-    ):
-        bins = part.bins
-        edges = np.unique(np.concatenate([bins[[0, -1]], grid.edges]))
-        part = part.histogramize(edges)
+    if isinstance(part, distributions.MixtureDistribution):
+        if all(
+            isinstance(c, distributions.HistogramDistribution)
+            for c in part.components
+        ):
+            if part.bins.size > _EXACT_PPF_MAX_EDGES:
+                bins = part.bins
+                edges = np.unique(np.concatenate([bins[[0, -1]], grid.edges]))
+                part = part.histogramize(edges)
+        elif _mixture_edge_count(part) > _EXACT_PPF_MAX_EDGES:
+            lows: list[float] = []
+            highs: list[float] = []
+            for component in part.components:
+                if isinstance(component, distributions.HistogramDistribution):
+                    lows.append(float(component.bins[0]))
+                    highs.append(float(component.bins[-1]))
+                elif isinstance(component, distributions.QuantileDistribution):
+                    _, q_knots = distributions._knots(  # noqa: SLF001 - same package.
+                        component.quants, component.locs
+                    )
+                    lows.append(float(q_knots.min()))
+                    highs.append(float(q_knots.max()))
+            edges = np.unique(
+                np.concatenate([[min(lows), max(highs)], grid.edges])
+            )
+            part = part.histogramize(edges)
     return np.clip(part.ppf(QUANTILE_LEVELS), grid.y_min, grid.y_max)
