@@ -1075,7 +1075,22 @@ the terms from here, and :func:`lazy.interp.explain` names and orients its
 attributions from here; :func:`summarize_scores` names its columns itself."""
 
 DENSITY_SCORES: tuple[str, ...] = tuple(_METRICS)
-"""The scores :func:`density_scorer` accepts, each lower-is-better."""
+"""The continuous density scores on a grid, each lower-is-better."""
+
+SCORER_NAMES: tuple[str, ...] = (
+    "auto",
+    "crps",
+    "cde_loss",
+    "nll",
+    "brier",
+    "log_loss",
+    "rps",
+)
+"""The score names :func:`density_scorer` accepts.
+
+``"auto"`` selects the default score by task; each remaining name is a
+lower-is-better score that :func:`density_scorer` negates so higher is better.
+"""
 
 
 def _row_terms(
@@ -1128,16 +1143,16 @@ def _negated_mean(terms: _typing.FloatArray) -> float:
 
 
 def density_scorer(
-    score: str = "crps", y_grid: grid_lib.GridLike = None
+    score: str = "auto", y_grid: grid_lib.GridLike = None
 ) -> Callable[[Any, Any, npt.ArrayLike], float]:
-    """A scikit-learn scorer for one score of the predicted densities.
+    """A scikit-learn scorer for one score of the predicted distributions.
 
     scikit-learn's own scorers score ``predict``, a point estimate. This
     one scores the whole distribution, for ``GridSearchCV(scoring=...)``,
     ``cross_val_score`` or ``permutation_importance``::
 
         inspection.permutation_importance(
-            model, X, y, scoring=metrics.density_scorer("crps")
+            model, X, y, scoring=metrics.density_scorer()
         )
 
     Each call of the scorer predicts ``X`` once, and computes only its own
@@ -1147,22 +1162,34 @@ def density_scorer(
     scikit-learn ``Pipeline`` or a search object around one.
 
     Args:
-        score: One of :data:`DENSITY_SCORES`: ``"cde_loss"``
-            (:func:`cde_loss`), ``"crps"`` (:func:`crps`) or ``"nll"``
-            (:func:`nll`).
+        score: One of :data:`SCORER_NAMES`. ``"auto"`` (the default) picks
+            :func:`crps` for regression, the full :func:`brier_score` for
+            nominal classification, and :func:`ranked_probability_score` for
+            ordered classification. The continuous density names are
+            ``"crps"`` (:func:`crps`), ``"cde_loss"`` (:func:`cde_loss`),
+            and ``"nll"`` (:func:`nll`). The class names are ``"brier"``
+            (:func:`brier_score`, the unhalved sum over all classes),
+            ``"log_loss"`` (:func:`log_loss`), and ``"rps"``
+            (:func:`ranked_probability_score`, ordered classes only). For
+            classifiers, ``"nll"`` maps to ``"log_loss"`` and ``"crps"``
+            maps to ``"rps"`` on ordered classes.
         y_grid: The grid to score on; ``None`` for the estimator's default.
             Pass one grid to compare estimators whose default grids differ.
+            Classifiers refuse a grid and raise ``ValueError``.
 
     Returns:
         A picklable ``scorer(estimator, X, y)`` that returns minus the
-        score, so that higher is better, as scikit-learn expects.
+        score, so that higher is better, as scikit-learn expects. Calling
+        the returned scorer raises ``ValueError`` if ``score`` does not
+        apply to the fitted estimator (a class-only score on a regressor,
+        or ``"rps"`` or ``"crps"`` on a nominal classifier).
 
     Raises:
-        ValueError: If ``score`` is not one of :data:`DENSITY_SCORES`, or
+        ValueError: If ``score`` is not one of :data:`SCORER_NAMES`, or
             ``y_grid`` is not a grid.
     """
-    if score not in DENSITY_SCORES:
-        raise ValueError(f"score must be one of {DENSITY_SCORES}: {score=}")
+    if score not in SCORER_NAMES:
+        raise ValueError(f"score must be one of {SCORER_NAMES}: {score=}")
     if y_grid is not None and not (
         isinstance(y_grid, str) and y_grid == grid_lib.NATIVE
     ):
@@ -1220,7 +1247,9 @@ CLASS_COUNTERPARTS: dict[str, str] = {
 Each is the density score under the counting measure on the classes: the
 CDE loss is ``sum_k p_k^2 - 2 p_y``, the NLL is the log loss, and the CRPS
 of the class CDF over ordered classes one unit apart is the RPS. A
-classifier's ``score`` and :func:`density_scorer` score by these.
+classifier's ``score`` uses these, and :func:`density_scorer` maps
+continuous score names through them while also accepting class score names
+directly.
 """
 
 ECE_BINS = 15

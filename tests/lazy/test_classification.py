@@ -1362,6 +1362,160 @@ def test_density_scorer_nll_matches_indexed_log_probs_on_ordered_folds(
         )
 
 
+class _FixedClassDummy(lazy.base.BaseDensityRegressor):
+    """Returns fixed class probabilities for closed-form scorer checks."""
+
+    def __init__(self, probabilities, y_grid=None):
+        self.probabilities = probabilities
+        self.y_grid = y_grid
+
+    def _fit(self, X, y):
+        del X, y
+        raise AssertionError("expected classification")
+
+    def _predict_pdf(self, X, grid):
+        del X, grid
+        raise AssertionError("expected classification")
+
+    def _fit_classes(self, X, y):
+        del X, y
+
+    def _predict_class_proba(self, X):
+        return np.asarray(self.probabilities, dtype=np.float64)[: len(X)]
+
+
+@pytest.mark.parametrize("categories", [["a", "b"], ["b", "a"]])
+def test_density_scorer_brier_matches_twice_sklearn_binary_loss(categories):
+    X = np.zeros((4, 2))
+    y = pd.Categorical(
+        [categories[0], categories[1], categories[0], categories[1]],
+        categories=categories,
+        ordered=False,
+    )
+    proba = np.array([[0.8, 0.2], [0.3, 0.7], [0.4, 0.6], [0.1, 0.9]])
+    model = _FixedClassDummy(proba).fit(X, y)
+    expected = -2.0 * sklearn_metrics.brier_score_loss(
+        y, proba[:, 1], pos_label=model.classes_[1]
+    )
+    actual = metrics.density_scorer("brier")(model, X, y)
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_brier_and_log_loss_ignore_class_order_while_rps_follows_it():
+    X = np.zeros((3, 2))
+    y_values = ["a", "b", "c"]
+    order_1 = ["a", "b", "c"]
+    order_2 = ["c", "a", "b"]
+    perm = [2, 0, 1]
+    proba_1 = np.array([[0.7, 0.2, 0.1], [0.1, 0.6, 0.3], [0.05, 0.25, 0.7]])
+    proba_2 = proba_1[:, perm]
+    y_1 = pd.Categorical(y_values, categories=order_1, ordered=True)
+    y_2 = pd.Categorical(y_values, categories=order_2, ordered=True)
+    model_1 = _FixedClassDummy(proba_1).fit(X, y_1)
+    model_2 = _FixedClassDummy(proba_2).fit(X, y_2)
+
+    for name in ("brier", "log_loss"):
+        scorer = metrics.density_scorer(name)
+        np.testing.assert_allclose(
+            scorer(model_1, X, y_1),
+            scorer(model_2, X, y_2),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+    expected_log_loss = -sklearn_metrics.log_loss(y_1, proba_1, labels=order_1)
+    log_loss_score = metrics.density_scorer("log_loss")(model_1, X, y_1)
+    np.testing.assert_allclose(
+        log_loss_score, expected_log_loss, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        log_loss_score,
+        metrics.density_scorer("nll")(model_1, X, y_1),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    rps = metrics.density_scorer("rps")
+    assert rps(model_1, X, y_1) != pytest.approx(rps(model_2, X, y_2))
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize(
+    ("forecast_class", "expected_brier", "expected_rps"),
+    [(1, -2.0, -1.0), (2, -2.0, -2.0)],
+)
+def test_three_class_closed_form_brier_rps_and_auto_oracles(
+    ordered, forecast_class, expected_brier, expected_rps
+):
+    categories = [0, 1, 2]
+    X = np.zeros((3, 2))
+    y_fit = pd.Categorical(categories, categories=categories, ordered=ordered)
+    proba = np.zeros((3, 3))
+    proba[:, forecast_class] = 1.0
+    model = _FixedClassDummy(proba).fit(X, y_fit)
+    y_eval = np.array([0])
+    X_eval = X[:1]
+
+    brier = metrics.density_scorer("brier")(model, X_eval, y_eval)
+    auto = pickle.loads(pickle.dumps(metrics.density_scorer()))(
+        model, X_eval, y_eval
+    )
+    assert brier == pytest.approx(expected_brier, abs=1e-12)
+    if ordered:
+        rps = metrics.density_scorer("rps")(model, X_eval, y_eval)
+        crps = metrics.density_scorer("crps")(model, X_eval, y_eval)
+        assert rps == pytest.approx(expected_rps, abs=1e-12)
+        assert crps == pytest.approx(expected_rps, abs=1e-12)
+        assert auto == pytest.approx(expected_rps, abs=1e-12)
+    else:
+        assert auto == pytest.approx(expected_brier, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("score", "expected_terms"),
+    [("rps", ("rps", "nominal")), ("crps", ("crps", "rps", "nominal"))],
+)
+def test_nominal_classifier_refuses_rps_and_crps_scorers(score, expected_terms):
+    X = np.zeros((3, 2))
+    y = pd.Categorical(["a", "b", "c"], categories=["a", "b", "c"])
+    model = _FixedClassDummy(np.full((3, 3), 1.0 / 3.0)).fit(X, y)
+    scorer = metrics.density_scorer(score)
+    pattern = "".join(f"(?=.*{term})" for term in expected_terms)
+    with pytest.raises(ValueError, match=pattern):
+        scorer(model, X, y)
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+def test_default_density_scorer_works_with_pipeline_and_calibrated_classifier(
+    ordered, monkeypatch
+):
+    X = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+    y = pd.Categorical(
+        ["c", "a", "b"], categories=["c", "a", "b"], ordered=ordered
+    )
+    proba = np.array([[0.6, 0.3, 0.1], [0.2, 0.5, 0.3], [0.1, 0.2, 0.7]])
+    pipe = lazy.make_pipeline(
+        preprocessing.StandardScaler(), _FixedClassDummy(proba)
+    ).fit(X, y)
+    cal = lazy.calibration.CalibratedClassifier.from_fitted(
+        pipe, method=None, conformal=None
+    )
+    expected_name = "rps" if ordered else "brier"
+    asked = []
+    class_terms = metrics._class_terms
+
+    def recorded(
+        probabilities, codes, names, *, floor=metrics.NLL_DENSITY_FLOOR
+    ):
+        asked.append(tuple(names))
+        return class_terms(probabilities, codes, names, floor=floor)
+
+    monkeypatch.setattr(metrics, "_class_terms", recorded)
+    auto = pickle.loads(pickle.dumps(metrics.density_scorer()))
+    explicit = metrics.density_scorer(expected_name)
+    for estimator in (pipe, cal):
+        assert auto(estimator, X, y) == explicit(estimator, X, y)
+    assert set(asked) == {(expected_name,)}
+
+
 # -- checkpoints -----------------------------------------------------------
 
 

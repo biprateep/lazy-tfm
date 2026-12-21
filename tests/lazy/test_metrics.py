@@ -747,6 +747,58 @@ def test_a_density_scorer_names_an_estimator_it_cannot_score():
         scorer(object(), np.zeros((2, 1)), np.zeros(2))
 
 
+def test_the_default_density_scorer_matches_crps_on_regression(monkeypatch):
+    rng = np.random.default_rng(5)
+    X = rng.normal(size=(30, 2))
+    y = X[:, 0] + rng.normal(0.0, 0.1, 30)
+    model = standins.HistogramStandIn(n_estimators=1, progress=False).fit(X, y)
+    asked = []
+    row_terms = metrics._row_terms
+
+    def recorded(truth, grid, density, names):
+        asked.append(tuple(names))
+        return row_terms(truth, grid, density, names)
+
+    monkeypatch.setattr(metrics, "_row_terms", recorded)
+    default_scorer = pickle.loads(pickle.dumps(metrics.density_scorer()))
+    crps_scorer = metrics.density_scorer("crps")
+    expected = crps_scorer(model, X, y)
+    assert default_scorer(model, X, y) == expected
+    assert set(asked) == {("crps",)}
+
+
+@pytest.mark.parametrize("score", ["brier", "log_loss", "rps"])
+def test_a_regressor_refuses_classification_only_scorers(score):
+    rng = np.random.default_rng(6)
+    X = rng.normal(size=(20, 2))
+    y = X[:, 0] + rng.normal(0.0, 0.1, 20)
+    model = standins.HistogramStandIn(n_estimators=1, progress=False).fit(X, y)
+    scorer = metrics.density_scorer(score)
+    with pytest.raises(ValueError, match=f"(?=.*{score})(?=.*regression)"):
+        scorer(model, X, y)
+
+
+def test_row_scores_deduplicates_alias_names_and_keeps_requested_keys(
+    monkeypatch,
+):
+    rng = np.random.default_rng(7)
+    X = rng.normal(size=(20, 2))
+    y = X[:, 0] + rng.normal(0.0, 0.1, 20)
+    model = standins.HistogramStandIn(n_estimators=1, progress=False).fit(X, y)
+    asked = []
+    row_terms = metrics._row_terms
+
+    def recorded(truth, grid, density, names):
+        asked.append(tuple(names))
+        return row_terms(truth, grid, density, names)
+
+    monkeypatch.setattr(metrics, "_row_terms", recorded)
+    rows = model._row_scores(X, y, None, ("auto", "crps"))
+    assert set(asked) == {("crps",)}
+    assert set(rows.terms) == {"auto", "crps"}
+    np.testing.assert_array_equal(rows.terms["auto"], rows.terms["crps"])
+
+
 @pytest.mark.parametrize(
     "function", [metrics.summarize, metrics.evaluate_grid_pdfs]
 )
