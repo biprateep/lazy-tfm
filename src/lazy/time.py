@@ -413,6 +413,25 @@ _IRREGULAR_BARRIER_TAIL = (
 _DEFAULT_N_LAGS = 4
 _FLOAT64_EPS = float(np.finfo(np.float64).eps)
 _LAG_EDGE_RTOL = 1e-8
+_GRID_STEP_RTOL = 1e-9
+_DEFAULT_N_OCTAVES_XCORR = 4
+_DEFAULT_MAX_LAG_BINS = 128
+_DEFAULT_MIN_PAIRS = 2
+_DCF_CHUNK_BINS = 64
+
+
+def _scan_fit_layout(items: Any) -> tuple[bool, bool]:
+    """Detects regular and irregular items while validating irregular frames."""
+    has_irregular = False
+    has_regular = False
+    for item in items:
+        is_irr = _time_irregular.looks_like_irregular_frame(item)
+        is_miss = _time_irregular.is_missing_series(item)
+        if is_irr:
+            has_irregular = True
+        elif not is_miss:
+            has_regular = True
+    return has_irregular, has_regular
 
 
 def _check_time_unit_match(
@@ -2433,6 +2452,8 @@ def _prescale_1d(
 ) -> tuple[float, float, _typing.FloatArray | None]:
     """Returns ``(mean, scale, z)`` rescaled by peak deviation."""
     mean = float(series.mean())
+    if not math.isfinite(mean):
+        return mean, 0.0, None
     if series.size < 2 or _is_constant(series):
         return mean, 0.0, None
     centred = series - mean
@@ -2595,65 +2616,713 @@ def _encode_cross_channel_item(
     return out
 
 
+def _infer_dcf_grids(
+    valid: Sequence[_time_irregular.IrregularSeries],
+    n_lags: int,
+    parsed_range: tuple[float, float, Literal["numeric", "seconds"]] | None,
+    max_lag_bins: int,
+) -> tuple[float, _typing.FloatArray, _typing.FloatArray]:
+    """Infers symmetric linear DCF grid and bounded geometric profile edges."""
+    if parsed_range is not None:
+        tau_lo, tau_max, _ = parsed_range
+    else:
+        gaps, spans = _within_channel_gaps_and_spans(valid)
+        if not gaps.size:
+            raise ValueError(
+                "cannot infer discrete correlation function lag bins: no "
+                "context series has two distinct timestamps; pass lag_range "
+                "explicitly"
+            )
+        tau_lo = float(np.median(gaps))
+        if not math.isfinite(tau_lo) or tau_lo <= 0.0:
+            raise ValueError(
+                "inferred lag lower bound must be positive and finite; "
+                f"got {tau_lo!r}"
+            )
+        tau_max = (
+            max(tau_lo, 0.5 * float(np.median(spans))) if spans.size else tau_lo
+        )
+    ratio = tau_max / tau_lo
+    n_steps_raw = max(
+        1, int(math.floor(ratio + _GRID_STEP_RTOL * max(1.0, ratio)))
+    )
+    if n_steps_raw > max_lag_bins:
+        n_steps = max_lag_bins
+        lag_step = tau_max / float(max_lag_bins)
+    else:
+        n_steps = n_steps_raw
+        lag_step = tau_lo
+    lag_grid = np.arange(-n_steps, n_steps + 1, dtype=np.float64) * lag_step
+    e0 = 0.5 * lag_step
+    if n_lags == 1:
+        lag_edges = np.array([e0, tau_max], dtype=np.float64)
+    elif tau_max > 1.5 * lag_step:
+        lag_edges = np.concatenate(
+            ([e0], np.geomspace(1.5 * lag_step, tau_max, n_lags))
+        ).astype(np.float64, copy=False)
+    else:
+        lag_edges = np.geomspace(e0, tau_max, n_lags + 1, dtype=np.float64)
+    return float(lag_step), lag_grid, lag_edges
+
+
+def _dcf_edge_bounds(
+    t_a: _typing.FloatArray,
+    t_b: _typing.FloatArray,
+    edges: _typing.FloatArray,
+) -> tuple[list[npt.NDArray[np.intp]], list[npt.NDArray[np.intp]]]:
+    """Swap-symmetric ``searchsorted`` bounds for positive edges ``edges``."""
+    abs_ta = np.abs(t_a)
+    pos_bounds: list[npt.NDArray[np.intp]] = []
+    neg_bounds: list[npt.NDArray[np.intp]] = []
+    with np.errstate(over="ignore"):
+        for edge in edges.tolist():
+            e = float(edge)
+            tol_pos = _LAG_EDGE_RTOL * e + 8.0 * _FLOAT64_EPS * np.maximum(
+                abs_ta, np.abs(t_a + e)
+            )
+            tol_neg = _LAG_EDGE_RTOL * e + 8.0 * _FLOAT64_EPS * np.maximum(
+                abs_ta, np.abs(t_a - e)
+            )
+            pos_bounds.append(
+                np.searchsorted(t_b, t_a + e + tol_pos, side="right")
+            )
+            neg_bounds.append(
+                np.searchsorted(t_b, t_a - e - tol_neg, side="left")
+            )
+    return pos_bounds, neg_bounds
+
+
+def _dcf_linear_windows_ordered(
+    t_a: _typing.FloatArray,
+    t_b: _typing.FloatArray,
+    lag_step: float,
+    n_steps: int,
+) -> list[tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], int, float]]:
+    """Linear DCF windows in tie-break order ``0, +1, -1, +2, -2, ...``."""
+    linear_edges = (np.arange(n_steps + 1, dtype=np.float64) + 0.5) * lag_step
+    pos, neg = _dcf_edge_bounds(t_a, t_b, linear_edges)
+    r0 = np.maximum(pos[0], neg[0])
+    windows: list[
+        tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], int, float]
+    ] = [(neg[0], r0, int((r0 - neg[0]).sum()), 0.0)]
+    for k in range(1, n_steps + 1):
+        p_left = pos[k - 1]
+        p_right = np.maximum(pos[k], p_left)
+        windows.append(
+            (p_left, p_right, int((p_right - p_left).sum()), k * lag_step)
+        )
+        n_right = neg[k - 1]
+        n_left = np.minimum(neg[k], n_right)
+        windows.append(
+            (n_left, n_right, int((n_right - n_left).sum()), -k * lag_step)
+        )
+    return windows
+
+
+def _dcf_profile_windows(
+    t_a: _typing.FloatArray,
+    t_b: _typing.FloatArray,
+    lag_edges: _typing.FloatArray,
+) -> tuple[
+    list[tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], int]],
+    list[tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], int]],
+]:
+    """Negative and positive geometric profile windows ordered outward."""
+    pos, neg = _dcf_edge_bounds(t_a, t_b, lag_edges)
+    neg_windows: list[
+        tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], int]
+    ] = []
+    pos_windows: list[
+        tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], int]
+    ] = []
+    for idx in range(int(lag_edges.size) - 1):
+        n_right = neg[idx]
+        n_left = np.minimum(neg[idx + 1], n_right)
+        neg_windows.append((n_left, n_right, int((n_right - n_left).sum())))
+        p_left = pos[idx]
+        p_right = np.maximum(pos[idx + 1], p_left)
+        pos_windows.append((p_left, p_right, int((p_right - p_left).sum())))
+    return neg_windows, pos_windows
+
+
+def _irregular_cross_channel_pair_np(
+    t_a: _typing.FloatArray,
+    z_a: _typing.FloatArray,
+    t_b: _typing.FloatArray,
+    z_b: _typing.FloatArray,
+    lag_step: float,
+    n_steps: int,
+    lag_edges: _typing.FloatArray,
+    min_pairs: int,
+) -> tuple[_typing.FloatArray, _typing.BoolArray]:
+    """Prefix-sum Edelson-Krolik DCF features plus undefined mask."""
+    n_lags = int(lag_edges.size) - 1
+    out = np.zeros(2 * n_lags + 3, dtype=np.float64)
+    undef = np.zeros(2 * n_lags + 3, dtype=bool)
+    s_b = np.concatenate(([0.0], np.cumsum(z_b)))
+
+    linear_windows = _dcf_linear_windows_ordered(t_a, t_b, lag_step, n_steps)
+    left0, right0, total0, _ = linear_windows[0]
+    if total0 >= min_pairs:
+        out[0] = float((z_a @ (s_b[right0] - s_b[left0])) / total0)
+    else:
+        undef[0] = True
+
+    has_peak = False
+    best_abs = -1.0
+    best_val = 0.0
+    best_lag = 0.0
+    for left, right, total, lag in linear_windows:
+        if total < min_pairs:
+            continue
+        val = float((z_a @ (s_b[right] - s_b[left])) / total)
+        abs_val = abs(val)
+        if not has_peak or abs_val > best_abs:
+            has_peak = True
+            best_abs = abs_val
+            best_val = val
+            best_lag = lag
+    if has_peak:
+        out[1] = best_val
+        out[2] = best_lag
+    else:
+        undef[1] = True
+        undef[2] = True
+
+    neg_windows, pos_windows = _dcf_profile_windows(t_a, t_b, lag_edges)
+    for idx, (left, right, total) in enumerate(neg_windows):
+        if total >= min_pairs:
+            out[3 + idx] = float((z_a @ (s_b[right] - s_b[left])) / total)
+        else:
+            undef[3 + idx] = True
+    for idx, (left, right, total) in enumerate(pos_windows):
+        if total >= min_pairs:
+            out[3 + n_lags + idx] = float(
+                (z_a @ (s_b[right] - s_b[left])) / total
+            )
+        else:
+            undef[3 + n_lags + idx] = True
+    return out, undef
+
+
+def _encode_irregular_cross_channel_row(
+    series: _time_irregular.IrregularSeries,
+    pairs: list[tuple[int, int]],
+    lag_step: float,
+    n_steps: int,
+    lag_edges: _typing.FloatArray,
+    min_pairs: int,
+) -> tuple[_typing.FloatArray, _typing.BoolArray]:
+    """Encodes finite DCF placeholders plus undefined mask for one item."""
+    n_channels = series.values.shape[0]
+    n_lags = int(lag_edges.size) - 1
+    per_pair = 2 * n_lags + 3
+    pair_offset = len(pairs) * per_pair
+    width = pair_offset + 2 * n_channels + 1
+    row = np.zeros(width, dtype=np.float64)
+    undef = np.zeros(width, dtype=bool)
+    cached: list[tuple[_typing.FloatArray, _typing.FloatArray] | None] = []
+    for ch in range(n_channels):
+        obs = series.mask[ch]
+        if not bool(obs.any()):
+            undef[pair_offset + 2 * ch : pair_offset + 2 * ch + 2] = True
+            cached.append(None)
+            continue
+        t_ch = series.times[ch, obs]
+        v_ch = series.values[ch, obs]
+        mean, scale, z_ch = _prescale_1d(v_ch)
+        row[pair_offset + 2 * ch] = mean
+        row[pair_offset + 2 * ch + 1] = scale
+        cached.append(None if z_ch is None else (t_ch, z_ch))
+    for pair_idx, (first, second) in enumerate(pairs):
+        start = pair_idx * per_pair
+        entry_a = cached[first]
+        entry_b = cached[second]
+        if entry_a is None or entry_b is None:
+            undef[start : start + per_pair] = True
+            continue
+        pair_row, pair_undef = _irregular_cross_channel_pair_np(
+            entry_a[0],
+            entry_a[1],
+            entry_b[0],
+            entry_b[1],
+            lag_step,
+            n_steps,
+            lag_edges,
+            min_pairs,
+        )
+        row[start : start + per_pair] = pair_row
+        undef[start : start + per_pair] = pair_undef
+    row[-1] = series.span
+    return row, undef
+
+
+def _irregular_cross_channel_undefined_mask(
+    series: _time_irregular.IrregularSeries,
+    pairs: list[tuple[int, int]],
+    lag_step: float,
+    n_steps: int,
+    lag_edges: _typing.FloatArray,
+    min_pairs: int,
+) -> _typing.BoolArray:
+    """Boolean mask of undefined irregular CrossChannel columns for one item."""
+    n_channels = series.values.shape[0]
+    n_lags = int(lag_edges.size) - 1
+    per_pair = 2 * n_lags + 3
+    pair_offset = len(pairs) * per_pair
+    undef = np.zeros(pair_offset + 2 * n_channels + 1, dtype=bool)
+    active_times: list[_typing.FloatArray | None] = []
+    for ch in range(n_channels):
+        obs = series.mask[ch]
+        if not bool(obs.any()):
+            undef[pair_offset + 2 * ch : pair_offset + 2 * ch + 2] = True
+            active_times.append(None)
+            continue
+        v_ch = series.values[ch, obs]
+        _, _, z_ch = _prescale_1d(v_ch)
+        active_times.append(None if z_ch is None else series.times[ch, obs])
+    for pair_idx, (first, second) in enumerate(pairs):
+        start = pair_idx * per_pair
+        t_a = active_times[first]
+        t_b = active_times[second]
+        if t_a is None or t_b is None:
+            undef[start : start + per_pair] = True
+            continue
+        linear_windows = _dcf_linear_windows_ordered(
+            t_a, t_b, lag_step, n_steps
+        )
+        if linear_windows[0][2] < min_pairs:
+            undef[start] = True
+        if not any(w[2] >= min_pairs for w in linear_windows):
+            undef[start + 1] = True
+            undef[start + 2] = True
+        neg_windows, pos_windows = _dcf_profile_windows(t_a, t_b, lag_edges)
+        for idx, (_, _, total) in enumerate(neg_windows):
+            if total < min_pairs:
+                undef[start + 3 + idx] = True
+        for idx, (_, _, total) in enumerate(pos_windows):
+            if total < min_pairs:
+                undef[start + 3 + n_lags + idx] = True
+    return undef
+
+
+def _prescale_torch_1d(v: Any) -> tuple[Any, Any, Any, Any]:
+    """Returns ``(mean, scale, z, active)`` for a 1-D torch tensor."""
+    import torch  # noqa: PLC0415 - optional heavy dependency.
+
+    zero = v.new_zeros(())
+    one = v.new_ones(())
+    if int(v.numel()) == 0:
+        nan_s = v.new_tensor(float("nan"))
+        return (
+            nan_s,
+            nan_s,
+            v,
+            torch.zeros((), dtype=torch.bool, device=v.device),
+        )
+    mean = v.mean()
+    if int(v.numel()) < 2:
+        return (
+            mean,
+            zero,
+            v.new_zeros(v.shape),
+            torch.zeros((), dtype=torch.bool, device=v.device),
+        )
+    const = v.min() == v.max()
+    centred = v - mean
+    peak = centred.detach().abs().max()
+    non_const = (~const) & (peak > 0.0)
+    safe_peak = torch.where(non_const, peak, one)
+    unit = torch.where(non_const, centred / safe_peak, zero)
+    var_unit = unit.square().mean()
+    active = non_const & (var_unit > 0.0)
+    std_unit = _arrays.deviation(torch.where(active, var_unit, zero), 0.0)
+    scale = torch.where(active, std_unit * safe_peak, zero)
+    safe_std = torch.where(active, std_unit, one)
+    z = torch.where(active, unit / safe_std, zero)
+    return mean, scale, z, active
+
+
+def _eval_dcf_windows_torch(
+    z_a: Any,
+    s_b: Any,
+    windows: Sequence[tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], int]],
+) -> Any:
+    """Evaluates populated DCF windows in chunks using detached indices."""
+    import torch  # noqa: PLC0415 - optional heavy dependency.
+
+    chunks = []
+    for start in range(0, len(windows), _DCF_CHUNK_BINS):
+        chunk = windows[start : start + _DCF_CHUNK_BINS]
+        left_t = torch.as_tensor(
+            np.stack([w[0] for w in chunk]), dtype=torch.long, device=z_a.device
+        )
+        right_t = torch.as_tensor(
+            np.stack([w[1] for w in chunk]), dtype=torch.long, device=z_a.device
+        )
+        totals_t = z_a.new_tensor([float(w[2]) for w in chunk])
+        diffs = s_b[right_t] - s_b[left_t]
+        chunks.append((diffs @ z_a) / totals_t)
+    return torch.cat(chunks, dim=0)
+
+
+def _forward_irregular_cross_channel_pair(
+    z_a: Any,
+    t_a_np: _typing.FloatArray,
+    z_b: Any,
+    t_b_np: _typing.FloatArray,
+    lag_step: float,
+    n_steps: int,
+    lag_edges: _typing.FloatArray,
+    min_pairs: int,
+) -> Any:
+    """Computes autograd DCF features for one active sorted channel pair."""
+    import torch  # noqa: PLC0415 - optional heavy dependency.
+
+    zero = z_a.new_zeros(())
+    nan_s = z_a.new_tensor(float("nan"))
+    s_b = torch.cat([zero.reshape(1), torch.cumsum(z_b, dim=0)], dim=0)
+
+    linear_windows = _dcf_linear_windows_ordered(
+        t_a_np, t_b_np, lag_step, n_steps
+    )
+    pop_linear = [
+        (w[0], w[1], w[2]) for w in linear_windows if w[2] >= min_pairs
+    ]
+    pop_lags = [w[3] for w in linear_windows if w[2] >= min_pairs]
+
+    if linear_windows[0][2] >= min_pairs:
+        corr0 = _eval_dcf_windows_torch(z_a, s_b, [linear_windows[0][:3]])[0]
+    else:
+        corr0 = nan_s
+
+    if pop_linear:
+        pop_dcfs = _eval_dcf_windows_torch(z_a, s_b, pop_linear)
+        best = int(np.argmax(np.abs(pop_dcfs.detach().cpu().numpy())))
+        xcorr_peak = pop_dcfs[best]
+        xcorr_lag = z_a.new_tensor(pop_lags[best])
+    else:
+        xcorr_peak = nan_s
+        xcorr_lag = nan_s
+
+    neg_windows, pos_windows = _dcf_profile_windows(t_a_np, t_b_np, lag_edges)
+    profile_parts: list[Any] = []
+    for group in (neg_windows, pos_windows):
+        pop_group = [w for w in group if w[2] >= min_pairs]
+        vals = (
+            _eval_dcf_windows_torch(z_a, s_b, pop_group) if pop_group else None
+        )
+        pos_idx = 0
+        for w in group:
+            if w[2] >= min_pairs:
+                assert vals is not None
+                profile_parts.append(vals[pos_idx].reshape(1))
+                pos_idx += 1
+            else:
+                profile_parts.append(nan_s.reshape(1))
+    return torch.cat(
+        [
+            corr0.reshape(1),
+            xcorr_peak.reshape(1),
+            xcorr_lag.reshape(1),
+            *profile_parts,
+        ],
+        dim=0,
+    )
+
+
 class CrossChannel(_SeriesEncoder):
     """Pairwise cross-channel dependence features for multi-channel series.
 
-    For each unordered channel pair ``(a, b)`` with ``a < b``, computes the
-    zero-lag Pearson correlation (``corr0``), the signed peak of the biased
-    linear cross-correlation (``xcorr_peak``) and its sample lag
-    (``xcorr_lag``, positive when channel ``b`` lags channel ``a``), and the
-    Welch segment-averaged magnitude-squared coherence averaged within each
-    frequency octave of :class:`PowerSpectrum` (``coherence_octave0`` through
-    ``coherence_octave{n_octaves - 1}``). Coherence uses 50%-overlapping
-    Hann-windowed segments of length ``max(4, n // 4)``, giving 7 segments for
-    ``n >= 16`` and an independent-noise baseline of about ``0.15`` across
-    populated octaves; empty octaves and series shorter than 6 samples return
-    ``0``. Trailing per-channel ``mean`` and ``scale`` columns follow so
-    callers retain the level and spread removed by normalization.
+    On regular evenly spaced inputs, for each unordered channel pair ``(a, b)``
+    with ``a < b``, computes the zero-lag Pearson correlation (``corr0``), the
+    signed peak of the biased linear cross-correlation (``xcorr_peak``) and its
+    sample lag (``xcorr_lag``, positive when channel ``b`` lags channel ``a``),
+    and the Welch segment-averaged magnitude-squared coherence averaged within
+    each frequency octave of :class:`PowerSpectrum` (``coherence_octave0``
+    through ``coherence_octave{n_octaves - 1}``). Coherence uses
+    50%-overlapping Hann-windowed segments of length ``max(4, n // 4)``,
+    giving 7 segments for ``n >= 16`` and an independent-noise baseline of
+    about ``0.15`` across populated octaves; empty octaves and series shorter
+    than 6 samples return ``0``. Trailing per-channel ``mean`` and ``scale``
+    columns follow so callers retain the level and spread removed by
+    normalization.
 
-    Total output width is ``(n_octaves + 3) * C * (C - 1) // 2 + 2 * C`` for
-    ``C`` channels. Single-channel series emit a :class:`~lazy.LazyWarning` on
-    ``fit`` and yield only ``mean`` and ``scale``. Pairs involving a channel
-    with no finite values (and that channel's ``mean`` and ``scale``) emit
-    ``NaN`` with one warning per call when another channel is observed. In
-    :meth:`forward`, ``xcorr_lag`` is computed from detached ``argmax`` indices
-    and has zero gradient, matching :class:`PowerSpectrum`'s ``peak``.
+    On irregular long-format DataFrames with columns
+    ``('time', 'channel', 'value')``, computes the global unclipped Edelson and
+    Krolik (1988) discrete correlation function (DCF) directly from
+    timestamps without resampling. Fits a fine symmetric linear grid
+    (``lag_step_``, ``lag_grid_``, up to ``max_lag_bins`` per side) for
+    ``corr0``, ``xcorr_peak``, and ``xcorr_lag``, plus ``n_lags`` signed
+    geometric profile bins per side (``dcf_neg0..``, ``dcf_pos0..``) bounded at
+    half the median positive within-channel span, per-channel ``mean`` and
+    ``scale``, and one trailing item-level ``span``. Unobserved channels (one
+    :class:`~lazy.LazyWarning` per call), constant channels (pairs only;
+    regular fits keep ``0``), and bins with fewer than ``min_pairs`` pairs
+    return ``NaN``. One irregular transform costs
+    ``O(C^2 * (K + n_lags) * n log n)`` per item. :doc:`/guide/encoders`
+    gives the equations.
+
+    Total output width is ``(n_octaves + 3) * C * (C - 1) // 2 + 2 * C`` on
+    regular fits and ``(2 * n_lags + 3) * C * (C - 1) // 2 + 2 * C + 1`` on
+    irregular fits for ``C`` channels. Single-channel series emit a
+    :class:`~lazy.LazyWarning` on ``fit`` and yield only ``mean`` and ``scale``
+    (plus ``span`` on irregular fits). On irregular fits, :attr:`gradient_kind`
+    is ``"barrier"`` while :meth:`forward` accepts ``(values, times, mask)``
+    of shape ``(n, n_channels_, length)`` with gradients in ``values`` only;
+    ``xcorr_lag``, ``span``, empty bins, constant channels, and
+    masked/``NaN`` entries carry zero gradient.
 
     Attributes:
-        n_octaves: The number of frequency octaves for coherence bands.
+        n_octaves: The number of frequency octaves for coherence bands on
+            regular fits. Must stay ``4`` on irregular fits.
         n_channels: The number of channels per series; ``None`` takes the
             first non-missing fit item's channels (1 for 1-D or all missing).
+        n_lags: Number of signed geometric DCF profile bins per side on
+            irregular fits. Must stay ``4`` on regular fits.
+        lag_range: Optional ``(low, high)`` lag range (numeric or timedeltas
+            matching ``time_unit_``) overriding inferred DCF lag bounds on
+            irregular fits. Must stay ``None`` on regular fits.
+        max_lag_bins: Maximum linear DCF grid bins per side on irregular fits.
+            Must stay ``128`` on regular fits.
+        min_pairs: Minimum observation pairs required for a DCF bin on irregular
+            fits. Must stay ``2`` on regular fits.
         batch_size: The most series encoded in one batch.
         cache: Whether, or where, to file the embeddings on disk; see
             :class:`~lazy.encoders.BaseEncoder`.
         n_channels_: The number of channels read: ``n_channels``, or the
-            first series'.
+            context's.
+        channels_: Fitted ordered channel vocabulary on irregular fits.
+        time_unit_: ``"numeric"`` or ``"seconds"`` on irregular fits.
+        lag_step_: Fitted linear DCF bin step on irregular fits.
+        lag_grid_: Fitted symmetric linear DCF lag centers on irregular fits.
+        lag_edges_: Fitted positive geometric profile edges, length
+            ``n_lags + 1``, on irregular fits.
     """
+
+    _UNKEYED: ClassVar[tuple[str, ...]] = (
+        *_base.BASE_PARAMS,
+        "lag_range",
+    )
+    _KEYED_UNLESS: ClassVar[dict[str, Any]] = {
+        "n_channels": None,
+        "n_lags": _DEFAULT_N_LAGS,
+        "lag_range": None,
+        "max_lag_bins": _DEFAULT_MAX_LAG_BINS,
+        "min_pairs": _DEFAULT_MIN_PAIRS,
+    }
+    _IRREGULAR_ITEM_ERROR: ClassVar[str] = (
+        "CrossChannel was fitted on regular time series and cannot transform"
+        " irregular long DataFrames; fit on irregular DataFrames or resample"
+        " first with [lazy.time.Resample(), ...]. If this is a regular wide"
+        " time series using two of ('time', 'channel', 'value'), rename its"
+        " columns or pass frame.to_numpy()"
+    )
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
         *,
-        n_octaves: int = 4,
+        n_octaves: int = _DEFAULT_N_OCTAVES_XCORR,
         n_channels: int | None = None,
+        n_lags: int = _DEFAULT_N_LAGS,
+        lag_range: tuple[Any, Any] | None = None,
+        max_lag_bins: int = _DEFAULT_MAX_LAG_BINS,
+        min_pairs: int = _DEFAULT_MIN_PAIRS,
         batch_size: int = 64,
         cache: bool | str | os.PathLike[str] = False,
     ) -> None:
         self.n_octaves = n_octaves
         self.n_channels = n_channels
+        self.n_lags = n_lags
+        self.lag_range = lag_range
+        self.max_lag_bins = max_lag_bins
+        self.min_pairs = min_pairs
         self.batch_size = batch_size
         self.cache = cache
 
-    def fit(self, X: Any, y: Any = None) -> CrossChannel:  # noqa: GS030 - scikit-learn's X, y.
-        """Validates parameters and warns when fitted on a single channel."""
-        super().fit(X, y)
-        if self.n_channels_ == 1:
-            _warnings.warn(
-                "CrossChannel computes pairwise features between channels and"
-                " received n_channels=1; emitting only mean and scale"
-                " columns.",
-                _warnings.LazyWarning,
+    @property
+    def gradient_kind(self) -> str:  # type: ignore[override]  # By fit.
+        """``"barrier"`` for irregular fits, else ``"differentiable"``."""
+        if getattr(self, "_from_regular", None) is False:
+            return "barrier"
+        return "differentiable"
+
+    @property
+    def barrier_reason(self) -> str:  # type: ignore[override]  # By fit.
+        """Reason for irregular fits, else ``""``."""
+        if getattr(self, "_from_regular", None) is False:
+            return f"CrossChannel {_IRREGULAR_BARRIER_TAIL}"
+        return ""
+
+    def _is_irregular(self) -> bool:
+        """Whether this encoder was fitted on irregular long DataFrames."""
+        return getattr(self, "_from_regular", True) is False
+
+    def _fitted_n_lags(self) -> int:
+        """Fitted geometric profile bin count per side on irregular fits."""
+        if hasattr(self, "lag_edges_"):
+            return int(self.lag_edges_.size) - 1
+        return _base.positive_integer("n_lags", self.n_lags)
+
+    def _fitted_min_pairs(self) -> int:
+        """Fitted minimum pair count on irregular fits."""
+        if hasattr(self, "_min_pairs_"):
+            return int(self._min_pairs_)
+        return _base.positive_integer("min_pairs", self.min_pairs)
+
+    def _fitted_n_octaves(self) -> int:
+        """Fitted octave count on regular fits (safe after ``set_params``)."""
+        if hasattr(self, "_n_octaves_"):
+            return int(self._n_octaves_)
+        return _base.positive_integer("n_octaves", self.n_octaves)
+
+    def _clear_fitted(self) -> None:
+        """Clears all fitted attributes so failed refits stay unfitted."""
+        for attr in (
+            "n_channels_",
+            "channels_",
+            "time_unit_",
+            "lag_step_",
+            "lag_grid_",
+            "lag_edges_",
+            "_n_lags_",
+            "_n_octaves_",
+            "_min_pairs_",
+            "_from_regular",
+            "_n_features_out",
+        ):
+            self.__dict__.pop(attr, None)
+
+    def fit(self, X: Any, y: Any = None) -> CrossChannel:  # noqa: GS030 - sklearn X, y.
+        """Validates parameters and fits regular or irregular layout state.
+
+        Emits a :class:`~lazy.LazyWarning` when fitted on a single channel.
+
+        Args:
+            X: One column of regular time series (1-D/2-D arrays or wide
+                DataFrames) or irregular long DataFrames with columns
+                ``('time', 'channel', 'value')``.
+            y: Ignored; scikit-learn passes it.
+
+        Returns:
+            The fitted encoder.
+
+        Raises:
+            TypeError: If ``X`` is not a column of items.
+            ValueError: If parameters, items, units, or channel counts are
+                invalid, regular and irregular items are mixed, or ``X`` is
+                a single irregular DataFrame.
+        """
+        self._clear_fitted()
+        try:
+            n_octaves = _base.positive_integer("n_octaves", self.n_octaves)
+            n_lags = _base.positive_integer("n_lags", self.n_lags)
+            max_lag_bins = _base.positive_integer(
+                "max_lag_bins", self.max_lag_bins
             )
-        return self
+            min_pairs = _base.positive_integer("min_pairs", self.min_pairs)
+            parsed_range = (
+                _parse_lag_range(self.lag_range)
+                if self.lag_range is not None
+                else None
+            )
+            items = _extract_series_items(X, owner="CrossChannel")
+            has_irregular, has_regular = _scan_fit_layout(items)
+            if has_irregular and has_regular:
+                raise ValueError(
+                    "cannot mix regular arrays (index time) and irregular "
+                    "time-series DataFrames in one fit context"
+                )
+            if has_irregular or (parsed_range is not None and not has_regular):
+                if n_octaves != _DEFAULT_N_OCTAVES_XCORR:
+                    raise ValueError(
+                        "n_octaves applies only to regular time series; use "
+                        "n_lags, lag_range, max_lag_bins, and min_pairs for "
+                        "irregular long DataFrames"
+                    )
+                self._fit_irregular(
+                    items, n_lags, parsed_range, max_lag_bins, min_pairs
+                )
+            else:
+                if (
+                    n_lags != _DEFAULT_N_LAGS
+                    or parsed_range is not None
+                    or max_lag_bins != _DEFAULT_MAX_LAG_BINS
+                    or min_pairs != _DEFAULT_MIN_PAIRS
+                ):
+                    raise ValueError(
+                        "n_lags, lag_range, max_lag_bins, and min_pairs apply "
+                        "only to irregular long DataFrames; leave them at "
+                        "their defaults for regular time series"
+                    )
+                super().fit(X, y)
+                self._n_octaves_ = n_octaves
+                self._from_regular = True
+            if self.n_channels_ == 1:
+                _warnings.warn(
+                    "CrossChannel computes pairwise features between channels"
+                    " and received n_channels=1; emitting only mean and scale"
+                    " columns.",
+                    _warnings.LazyWarning,
+                )
+            return self
+        except BaseException:
+            self._clear_fitted()
+            raise
+
+    def _fit_irregular(
+        self,
+        items: Any,
+        n_lags: int,
+        parsed_range: tuple[float, float, Literal["numeric", "seconds"]] | None,
+        max_lag_bins: int,
+        min_pairs: int,
+    ) -> None:
+        """Fits irregular channel vocabulary, time unit, and DCF lag grids."""
+        channels_param = self.n_channels
+        if channels_param is not None:
+            channels_param = _base.positive_integer(
+                "n_channels", channels_param
+            )
+        valid, regular_flags, channels = _time_irregular.parse_items(items)
+        if any(regular_flags):
+            raise ValueError(
+                "cannot mix regular arrays (index time) and irregular "
+                "time-series DataFrames in one fit context"
+            )
+        if valid:
+            time_unit = _time_irregular.check_same_time_unit(valid)
+            if parsed_range is not None:
+                _check_time_unit_match(
+                    time_unit, parsed_range[2], param="lag_range"
+                )
+        elif parsed_range is not None:
+            time_unit = parsed_range[2]
+        else:
+            raise ValueError(
+                "cannot infer discrete correlation function lag bins: no "
+                "context series has two distinct timestamps; pass lag_range "
+                "explicitly"
+            )
+        if channels_param is not None and channels_param != len(channels):
+            raise ValueError(
+                f"n_channels={channels_param} does not match the "
+                f"{len(channels)} channel(s) inferred from irregular "
+                f"DataFrames ({channels})"
+            )
+        lag_step, lag_grid, lag_edges = _infer_dcf_grids(
+            valid, n_lags, parsed_range, max_lag_bins
+        )
+        self.channels_ = channels
+        self.n_channels_ = len(channels)
+        self.time_unit_ = time_unit
+        self.lag_step_ = lag_step
+        self.lag_grid_ = lag_grid
+        self.lag_edges_ = lag_edges
+        self._n_lags_ = n_lags
+        self._min_pairs_ = min_pairs
+        self._from_regular = False
+        _base.BaseEncoder.fit(self, [None])
 
     def _pairs(self) -> list[tuple[int, int]]:
         """Ordered channel pairs ``(a, b)`` with ``0 <= a < b < n_channels``."""
@@ -2666,34 +3335,168 @@ class CrossChannel(_SeriesEncoder):
 
     def _per_pair(self) -> int:
         """Validated feature count per channel pair."""
-        return _base.positive_integer("n_octaves", self.n_octaves) + 3
+        if self._is_irregular():
+            return 2 * self._fitted_n_lags() + 3
+        return self._fitted_n_octaves() + 3
 
     def _width(self) -> int:
-        """Pairwise feature count plus per-channel ``mean`` and ``scale``."""
-        return (
+        """Pairwise feature count plus per-channel stats (and trailing span)."""
+        width = (
             len(self._pairs()) * self._per_pair() + 2 * self._width_channels()
         )
+        return width + 1 if self._is_irregular() else width
 
     def _names(self) -> list[str]:
         """Pairwise names in lexicographic order, then channel stats."""
         names: list[str] = []
+        irregular = self._is_irregular()
         for first, second in self._pairs():
             prefix = f"pair{first}_{second}_"
             names.append(f"{prefix}corr0")
             names.append(f"{prefix}xcorr_peak")
             names.append(f"{prefix}xcorr_lag")
-            for octave in range(self.n_octaves):
-                names.append(f"{prefix}coherence_octave{octave}")
+            if irregular:
+                n_lags = self._fitted_n_lags()
+                for idx in range(n_lags):
+                    names.append(f"{prefix}dcf_neg{idx}")
+                for idx in range(n_lags):
+                    names.append(f"{prefix}dcf_pos{idx}")
+            else:
+                for octave in range(self._fitted_n_octaves()):
+                    names.append(f"{prefix}coherence_octave{octave}")
         names.extend(self._channel_names(["mean", "scale"]))
+        if irregular:
+            names.append("span")
         return names
+
+    def _identity_head(self) -> list[str]:
+        """Adds fitted irregular vocabulary, unit, and DCF lag grids."""
+        head = super()._identity_head()
+        if not self._is_irregular():
+            return head
+        return [
+            *head,
+            f"irregular:{self.time_unit_}:{self.channels_!r}:"
+            f"{self.lag_step_!r}:{int(self.lag_grid_.size)}:"
+            f"{self.lag_edges_.tolist()}:{self._fitted_min_pairs()}",
+        ]
+
+    def _item_bytes(self, item: Any) -> bytes:
+        """Hashes parsed irregular series canonically alongside regular."""
+        if isinstance(item, _time_irregular.IrregularSeries):
+            return _irregular_item_bytes(item)
+        return super()._item_bytes(item)
+
+    def _array(self, item: Any) -> _typing.FloatArray | None:
+        """Returns ``None`` on irregular fits; regular path otherwise."""
+        if self._is_irregular():
+            return None
+        return super()._array(item)
+
+    @_ensemble.own_precision()
+    def transform(self, X: Any) -> _typing.FloatArray:  # noqa: GS030 - sklearn X.
+        """Cross-channel features; ``NaN`` for missing or undefined entries.
+
+        Args:
+            X: One column of time series matching the fitted regular or
+                irregular layout.
+
+        Returns:
+            Float64 array of shape ``(n, n_features_out)``.
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If called before :meth:`fit`.
+            ValueError: If an item is invalid, does not match the fitted
+                layout or time unit, or is a single irregular DataFrame.
+        """
+        validation.check_is_fitted(self, "_n_features_out")
+        if self._is_irregular():
+            items = _extract_series_items(X, owner="CrossChannel")
+            return self._transform_irregular(items)
+        return super().transform(X)
+
+    def _transform_irregular(self, items: Any) -> _typing.FloatArray:
+        """Encodes irregular series, masking undefined DCF cells to ``NaN``."""
+        raw = list(items)
+        parsed: list[_time_irregular.IrregularSeries | None] = []
+        n_unobserved_items = 0
+        for item in raw:
+            is_irr = _time_irregular.looks_like_irregular_frame(item)
+            if not is_irr and not _time_irregular.is_missing_series(item):
+                raise ValueError(
+                    "CrossChannel was fitted on irregular long DataFrames "
+                    "and cannot transform a regular time series"
+                )
+            series = _time_irregular.parse_optional_item(
+                item, channels=self.channels_
+            )
+            if series is None:
+                parsed.append(None)
+                continue
+            _check_time_unit_match(series.time_unit, self.time_unit_)
+            if not bool(series.mask.any(axis=1).all()):
+                n_unobserved_items += 1
+            parsed.append(series)
+        masks_by_id: dict[int, _typing.BoolArray] = {}
+        self._pending_undef_masks: dict[int, _typing.BoolArray] = masks_by_id
+        try:
+            embeddings = _base.BaseEncoder.transform(self, parsed)
+        finally:
+            self.__dict__.pop("_pending_undef_masks", None)
+        if n_unobserved_items:
+            _warnings.warn(
+                f"CrossChannel sets unobserved channel columns to NaN for "
+                f"{n_unobserved_items} of {len(raw)} series that have a "
+                "channel with no finite value.",
+                _warnings.LazyWarning,
+            )
+        pairs = self._pairs()
+        n_steps = int(self.lag_grid_.size) // 2
+        min_pairs = self._fitted_min_pairs()
+        for index, series in enumerate(parsed):
+            if series is None:
+                continue
+            undef = masks_by_id.get(id(series))
+            if undef is None:
+                undef = _irregular_cross_channel_undefined_mask(
+                    series,
+                    pairs,
+                    self.lag_step_,
+                    n_steps,
+                    self.lag_edges_,
+                    min_pairs,
+                )
+            if bool(undef.any()):
+                embeddings[index, undef] = np.nan
+        return embeddings
 
     def _encode(self, items: list[Any]) -> _typing.FloatArray:
         """Computes pairwise features and channel stats for one batch."""
+        if self._is_irregular():
+            masks = self.__dict__.get("_pending_undef_masks")
+            pairs = self._pairs()
+            n_steps = int(self.lag_grid_.size) // 2
+            min_pairs = self._fitted_min_pairs()
+            rows_irr: list[_typing.FloatArray] = []
+            for item in items:
+                row_irr, undef = _encode_irregular_cross_channel_row(
+                    item,
+                    pairs,
+                    self.lag_step_,
+                    n_steps,
+                    self.lag_edges_,
+                    min_pairs,
+                )
+                if masks is not None:
+                    masks[id(item)] = undef
+                rows_irr.append(row_irr)
+            return np.asarray(rows_irr, dtype=np.float64)
         expected = self._count()
         pairs = self._pairs()
+        n_octaves = self._fitted_n_octaves()
         rows = [
             _encode_cross_channel_item(
-                _as_2d_channels(item, expected), pairs, self.n_octaves
+                _as_2d_channels(item, expected), pairs, n_octaves
             )
             for item in items
         ]
@@ -2708,6 +3511,7 @@ class CrossChannel(_SeriesEncoder):
         """Fills observed pair features and channel stats for partial items."""
         pairs = self._pairs()
         per_pair = self._per_pair()
+        n_octaves = self._fitted_n_octaves()
         pair_offset = len(pairs) * per_pair
         for index, arr, observed in partial:
             for pair_idx, (first, second) in enumerate(pairs):
@@ -2715,7 +3519,7 @@ class CrossChannel(_SeriesEncoder):
                     start = pair_idx * per_pair
                     embeddings[index, start : start + per_pair] = (
                         _cross_channel_pair(
-                            arr[:, first], arr[:, second], self.n_octaves
+                            arr[:, first], arr[:, second], n_octaves
                         )
                     )
             for ch in range(expected):
@@ -2724,22 +3528,65 @@ class CrossChannel(_SeriesEncoder):
                     embeddings[index, pair_offset + 2 * ch] = mean
                     embeddings[index, pair_offset + 2 * ch + 1] = scale
 
-    def forward(self, items: Any) -> Any:
+    def forward(
+        self,
+        items: Any,
+        times: Any = None,
+        mask: Any = None,
+    ) -> Any:
         """Pairwise cross-channel features and stats on torch's autograd graph.
 
-        ``xcorr_lag`` is selected from detached ``argmax`` indices and has zero
-        gradient, matching :class:`PowerSpectrum`'s ``peak``.
+        For regular fits, ``xcorr_lag`` is selected from detached ``argmax``
+        indices and has zero gradient, matching :class:`PowerSpectrum`'s
+        ``peak``. For irregular fits, pass ``(values, times, mask)`` of shape
+        ``(n, n_channels_, length)``; gradients flow through ``values`` only
+        while ``times`` and ``mask`` are detached, and ``xcorr_lag``, ``span``,
+        empty bins, constant channels, and masked/``NaN`` entries carry zero
+        gradient. Pass ``float64`` ``times`` to preserve offset precision
+        before subtracting each item's earliest timestamp.
 
         Args:
-            items: Series of one length, a float torch tensor of shape
-                ``(n, length)`` or ``(n, length, n_channels)``.
+            items: For regular fits, float tensor of shape ``(n, length)`` or
+                ``(n, length, n_channels)``. For irregular fits, float tensor
+                of values of shape ``(n, n_channels_, length)``.
+            times: Optional floating-point timestamp tensor matching ``items``
+                in shape and device (required with ``mask`` for irregular
+                fits).
+            mask: Optional boolean observation mask matching ``items`` in shape
+                and device (required with ``times`` for irregular fits).
 
         Returns:
-            What ``transform`` gives, shape
-            ``(n, (n_octaves + 3) * C * (C - 1) // 2 + 2 * C)``.
+            What ``transform`` gives, shape ``(n, n_features_out)``, of the
+            dtype and on the device of ``items``.
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If called with ``times`` or
+                ``mask`` before :meth:`fit`, or on an unfitted irregular call.
+            ValueError: If irregular inputs are invalid or ``times`` / ``mask``
+                are passed to a regular-fitted encoder.
         """
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
+        if self._is_irregular():
+            validation.check_is_fitted(
+                self,
+                (
+                    "_n_features_out",
+                    "channels_",
+                    "n_channels_",
+                    "time_unit_",
+                    "lag_step_",
+                    "lag_grid_",
+                    "lag_edges_",
+                ),
+            )
+            return self._forward_irregular(items, times, mask)
+        if times is not None or mask is not None:
+            validation.check_is_fitted(self, "_n_features_out")
+            raise ValueError(
+                "CrossChannel was fitted on regular time series and does not "
+                "accept times or mask"
+            )
         stacked = self._stack(items)
         batch, n, channels = stacked.shape
         mean = stacked.mean(dim=1)
@@ -2766,6 +3613,7 @@ class CrossChannel(_SeriesEncoder):
             zeros = stacked.new_zeros((batch, len(pairs) * self._per_pair()))
             return torch.cat([zeros, stats], dim=1)
 
+        n_octaves = self._fitted_n_octaves()
         fft_len = 2 * n
         fx_pad = torch.fft.rfft(z, n=fft_len, dim=1)
         order, lags = _cross_correlation_order(n)
@@ -2781,8 +3629,8 @@ class CrossChannel(_SeriesEncoder):
             segs = (segs - segs.mean(dim=-1, keepdim=True)) * win
             fw = torch.fft.rfft(segs, dim=-1)[..., 1:]
             pxx = (fw.real.square() + fw.imag.square()).sum(dim=1)
-            bins = _octave_bins(nperseg, self.n_octaves)
-            counts = np.bincount(bins, minlength=self.n_octaves)
+            bins = _octave_bins(nperseg, n_octaves)
+            counts = np.bincount(bins, minlength=n_octaves)
             bins_t = torch.as_tensor(
                 bins, dtype=torch.long, device=stacked.device
             )
@@ -2822,12 +3670,12 @@ class CrossChannel(_SeriesEncoder):
                 cxy = torch.where(
                     coh_ok, (pxy_re.square() + pxy_im.square()) / safe_den, 0.0
                 )
-                sums = stacked.new_zeros((batch, self.n_octaves)).index_add(
+                sums = stacked.new_zeros((batch, n_octaves)).index_add(
                     1, bins_t, cxy
                 )
                 coherence = torch.where(has_bins, sums / counts_t[None, :], 0.0)
             else:
-                coherence = stacked.new_zeros((batch, self.n_octaves))
+                coherence = stacked.new_zeros((batch, n_octaves))
             pair_parts.append(
                 torch.cat(
                     [
@@ -2840,6 +3688,92 @@ class CrossChannel(_SeriesEncoder):
                 )
             )
         return torch.cat([*pair_parts, stats], dim=1)
+
+    def _forward_irregular(self, values: Any, times: Any, mask: Any) -> Any:
+        """Computes autograd irregular DCF for ``(values, times, mask)``."""
+        import torch  # noqa: PLC0415 - optional heavy dependency.
+
+        vals_t, mask_t, times_np, mask_np = _normalize_irregular_forward_inputs(
+            "CrossChannel", values, times, mask, self.n_channels_
+        )
+        n, n_channels, _ = vals_t.shape
+        out_dtype = vals_t.dtype
+        work_dtype = (
+            torch.float32 if vals_t.device.type == "mps" else torch.float64
+        )
+        if n == 0:
+            return torch.empty(
+                (0, self._n_features_out),
+                dtype=out_dtype,
+                device=vals_t.device,
+            )
+        safe_vals = torch.where(mask_t, vals_t, 0.0).to(work_dtype)
+        plans = _irregular_row_plans("CrossChannel", times_np, mask_np)
+        pairs = self._pairs()
+        per_pair = self._per_pair()
+        n_steps = int(self.lag_grid_.size) // 2
+        min_pairs = self._fitted_min_pairs()
+        nan_w = torch.tensor(
+            float("nan"), dtype=work_dtype, device=vals_t.device
+        )
+        nan_pair = nan_w.expand(per_pair)
+        nan_row = torch.tensor(
+            float("nan"), dtype=out_dtype, device=vals_t.device
+        ).expand(self._n_features_out)
+        rows = []
+        for row, plan in enumerate(plans):
+            if plan is None:
+                rows.append(nan_row)
+                continue
+            t0, span = plan
+            stats_parts: list[Any] = []
+            channels_z: list[tuple[Any, _typing.FloatArray] | None] = []
+            for ch in range(n_channels):
+                obs_pos = np.flatnonzero(mask_np[row, ch])
+                if not obs_pos.size:
+                    stats_parts.extend([nan_w.reshape(1), nan_w.reshape(1)])
+                    channels_z.append(None)
+                    continue
+                rel_t = times_np[row, ch, obs_pos] - t0
+                order = np.argsort(rel_t, kind="mergesort")
+                pos_t = torch.as_tensor(
+                    obs_pos[order], dtype=torch.long, device=vals_t.device
+                )
+                v_sorted = safe_vals[row, ch].index_select(0, pos_t)
+                mean, scale, z_ch, active = _prescale_torch_1d(v_sorted)
+                stats_parts.extend([mean.reshape(1), scale.reshape(1)])
+                if bool(active.detach().item()):
+                    channels_z.append((z_ch, rel_t[order]))
+                else:
+                    channels_z.append(None)
+            pair_parts: list[Any] = []
+            for first, second in pairs:
+                entry_a = channels_z[first]
+                entry_b = channels_z[second]
+                if entry_a is None or entry_b is None:
+                    pair_parts.append(nan_pair)
+                    continue
+                pair_parts.append(
+                    _forward_irregular_cross_channel_pair(
+                        entry_a[0],
+                        entry_a[1],
+                        entry_b[0],
+                        entry_b[1],
+                        self.lag_step_,
+                        n_steps,
+                        self.lag_edges_,
+                        min_pairs,
+                    )
+                )
+            span_t = torch.tensor(
+                [span], dtype=work_dtype, device=vals_t.device
+            )
+            rows.append(
+                torch.cat([*pair_parts, *stats_parts, span_t], dim=0).to(
+                    out_dtype
+                )
+            )
+        return torch.stack(rows, dim=0)
 
 
 def _observed_rows(states: Any, observed: _typing.FloatArray) -> list[Any]:
