@@ -136,4 +136,6 @@ LimiX-2 performs best in this regime (see {doc}`choosing`).
 {func}`~lazy.datasets.fetch_dc1_biased` provides such a training set, with a
 representative calibration sample and a representative test set, and
 {func}`~lazy.selection.grid_selection` applies the same selection to any
-photometry (see {doc}`datasets`).
+photometry (see {doc}`datasets`). For predicting missing entries in one
+partially observed column under the same selection caveat, see
+{doc}`missing_values`.
