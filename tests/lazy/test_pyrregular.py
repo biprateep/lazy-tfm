@@ -39,6 +39,8 @@ def _write_pyrregular_h5(
     target_vals: np.ndarray,
     split_name: str,
     split_vals: np.ndarray,
+    write_time_unit: bool = True,
+    write_time_type: bool = True,
 ) -> bytes:
     """Writes a synthetic HDF5 file matching pyrregular's layout."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -58,15 +60,18 @@ def _write_pyrregular_h5(
         for name, (coord_dims, raw_values) in coord_map.items():
             values = np.asarray(raw_values)
             if values.dtype.kind == "M":
-                unit = np.datetime_data(values.dtype)[0]
-                handle.attrs[f"__{name}/unit"] = unit
-                handle.attrs[f"__{name}/type"] = "M"
+                if write_time_unit:
+                    unit = np.datetime_data(values.dtype)[0]
+                    handle.attrs[f"__{name}/unit"] = unit
+                if write_time_type:
+                    handle.attrs[f"__{name}/type"] = "M"
                 stored = values.astype("int64")
             elif values.dtype.kind == "U":
                 handle.attrs[f"__{name}/type"] = "U"
                 stored = values.astype("S")
             else:
-                handle.attrs[f"__{name}/type"] = values.dtype.kind
+                if name != "time_id" or write_time_type:
+                    handle.attrs[f"__{name}/type"] = values.dtype.kind
                 stored = values
             handle.create_dataset(f"coords_xarray/{name}", data=stored)
             handle.create_dataset(
@@ -198,6 +203,7 @@ def test_loads_datetime_dataset_as_long_frames_and_passes_to_lazy_time(
     assert isinstance(first, pd.DataFrame)
     assert list(first.columns) == ["time", "channel", "value"]
     assert first["time"].dtype == np.dtype("datetime64[ns]")
+    assert isinstance(first["channel"].dtype, pd.CategoricalDtype)
     assert first["channel"].tolist() == ["temp", "flow", "temp"]
     np.testing.assert_array_equal(first["value"].to_numpy(), [1.0, 10.0, 2.5])
 
@@ -218,17 +224,22 @@ def test_loads_datetime_dataset_as_long_frames_and_passes_to_lazy_time(
     assert len(X_tr) == len(y_tr) == 3
     assert len(X_te) == len(y_te) == 2
 
-    tab = lazy.Tabularizer(
-        {col: lazy.time.Statistics() for col in train.modalities},
-        n_columns=None,
-    )
-    train_feats = tab.fit_transform(train.X, train.y)
-    test_feats = tab.transform(test.X)
-    assert train_feats.shape[0] == 3
-    assert test_feats.shape[0] == 2
-    assert np.isfinite(train_feats.iloc[0].to_numpy()).any()
-    assert np.isnan(train_feats.iloc[2].to_numpy()).all()
-    assert np.isfinite(test_feats.to_numpy()).any(axis=1).all()
+    for encoder in (
+        lazy.time.Statistics(),
+        lazy.time.PowerSpectrum(n_octaves=2),
+        lazy.time.CrossChannel(),
+    ):
+        tab = lazy.Tabularizer(
+            {col: encoder for col in train.modalities},
+            n_columns=None,
+        )
+        train_feats = tab.fit_transform(train.X, train.y)
+        test_feats = tab.transform(test.X)
+        assert train_feats.shape[0] == 3
+        assert test_feats.shape[0] == 2
+        assert np.isfinite(train_feats.iloc[0].to_numpy()).any()
+        assert np.isnan(train_feats.iloc[2].to_numpy()).all()
+        assert np.isfinite(test_feats.to_numpy()).any(axis=1).all()
 
 
 def test_loads_numeric_timestamp_dataset_and_non_default_dim_order(
@@ -269,6 +280,74 @@ def test_loads_numeric_timestamp_dataset_and_non_default_dim_order(
     np.testing.assert_array_equal(s1["time"].to_numpy(), [0.0, 1.5, 4.0])
     np.testing.assert_array_equal(s1["value"].to_numpy(), [4.0, 5.0, 6.0])
 
+    assert "non-commercial research only" in (
+        _pyrregular.DATASETS["geolife_supervised"].license
+    )
+    assert "unconfirmed" in _pyrregular.DATASETS["plaid"].license
+
+
+def test_split_false_orders_train_before_test_and_split_match_is_exact(
+    monkeypatch, tmp_path
+):
+    table = _pyrregular.DATASETS["abf"]
+    # Interleaved splits, plus uppercase "TEST" which must stay in train.
+    payload = _write_pyrregular_h5(
+        tmp_path / "src" / table.filename,
+        data=np.array([10.0, 20.0, 30.0, 40.0]),
+        coords=np.array([[0, 1, 2, 3], [0, 0, 0, 0], [0, 0, 0, 0]]),
+        shape=(4, 1, 1),
+        dims=("ts_id", "signal_id", "time_id"),
+        ts_ids=np.array([0, 1, 2, 3]),
+        signal_ids=np.array(["s"]),
+        time_ids=np.array([0], dtype=np.int64),
+        target_name=table.target,
+        target_vals=np.array([1, 2, 3, 4], dtype=np.int64),
+        split_name=table.split,
+        split_vals=np.array(["test", "train", "TEST", "train"]),
+        write_time_type=False,
+    )
+    _install_fake_hub(monkeypatch, tmp_path, payload, table)
+    whole = datasets.load_dataset("pyrregular/abf", split=False)
+    assert list(whole.y) == [2, 3, 4, 1]
+    assert [float(cell["value"].iloc[0]) for cell in whole.X["series"]] == [
+        20.0,
+        30.0,
+        40.0,
+        10.0,
+    ]
+    assert whole.X["series"].iloc[0]["time"].dtype == np.dtype("int64")
+
+
+def test_missing_time_unit_attr_defaults_datetime_to_ns(monkeypatch, tmp_path):
+    table = _pyrregular.DATASETS["garment"]
+    times = np.array(
+        ["2023-01-01T00:00:00", "2023-01-01T02:00:00"],
+        dtype="datetime64[ns]",
+    )
+    payload = _write_pyrregular_h5(
+        tmp_path / "src" / table.filename,
+        data=np.array([1.0, 2.0]),
+        coords=np.array([[0, 1], [0, 0], [0, 1]]),
+        shape=(2, 1, 2),
+        dims=("ts_id", "signal_id", "time_id"),
+        ts_ids=np.array(["s0", "s1"]),
+        signal_ids=np.array(["c0"]),
+        time_ids=times,
+        target_name=table.target,
+        target_vals=np.array([0, 1]),
+        split_name=table.split,
+        split_vals=np.array(["train", "test"]),
+        write_time_unit=False,
+    )
+    _install_fake_hub(monkeypatch, tmp_path, payload, table)
+    ds = datasets.load_dataset("pyrregular/garment")
+    np.testing.assert_array_equal(
+        ds.X["series"].iloc[0]["time"].to_numpy(), times[:1]
+    )
+    np.testing.assert_array_equal(
+        ds.X["series"].iloc[1]["time"].to_numpy(), times[1:]
+    )
+
 
 def test_second_load_reads_cache_without_downloading(monkeypatch, tmp_path):
     table = _pyrregular.DATASETS["abf"]
@@ -287,9 +366,35 @@ def test_second_load_reads_cache_without_downloading(monkeypatch, tmp_path):
         split_vals=np.array(["train", "test"]),
     )
     calls = _install_fake_hub(monkeypatch, tmp_path, payload, table)
+    monkeypatch.setattr(_pyrregular, "_CHECKED", set())
+    monkeypatch.setattr(_pyrregular, "_SETTLED_NS", 0)
+    digest_calls = 0
+    real_digest = hashlib.file_digest
+
+    def counting_digest(stream, alg):
+        nonlocal digest_calls
+        digest_calls += 1
+        return real_digest(stream, alg)
+
+    monkeypatch.setattr(hashlib, "file_digest", counting_digest)
     datasets.load_dataset("pyrregular/abf")
     datasets.load_dataset("pyrregular/abf")
     assert len(calls) == 1
+    assert digest_calls == 1
+
+    # Replacing the cached file changes its identity and triggers re-hashing.
+    cached = (
+        tmp_path
+        / "home"
+        / "pyrregular"
+        / _pyrregular.REVISION
+        / "data_final"
+        / table.filename
+    )
+    cached.write_bytes(b"replaced bytes")
+    with pytest.raises(OSError, match=r"Delete .* and load it again"):
+        datasets.load_dataset("pyrregular/abf")
+    assert digest_calls == 2
 
 
 def test_wrong_checksum_from_download_raises_naming_file_and_cleans_up(
@@ -307,7 +412,7 @@ def test_wrong_checksum_from_download_raises_naming_file_and_cleans_up(
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", hf_hub_download)
     monkeypatch.setenv("LAZY_DATA_HOME", str(tmp_path / "home"))
-    with pytest.raises(OSError, match="checksum mismatch for Garment\\.h5"):
+    with pytest.raises(OSError, match=r"Garment\.h5.*expected SHA-256"):
         datasets.load_dataset("pyrregular/garment")
     assert len(written) == 1
     assert not written[0].exists()
@@ -332,7 +437,9 @@ def test_corrupted_cached_file_raises_naming_file(monkeypatch, tmp_path):
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", no_call)
     monkeypatch.setenv("LAZY_DATA_HOME", str(tmp_path / "home"))
-    with pytest.raises(OSError, match="checksum mismatch for Garment\\.h5"):
+    with pytest.raises(
+        OSError, match=rf"{re.escape(str(cached))}.*Garment\.h5.*Delete"
+    ):
         datasets.load_dataset("pyrregular/garment")
 
 

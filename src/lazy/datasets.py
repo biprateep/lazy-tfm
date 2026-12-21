@@ -2130,7 +2130,7 @@ def load_dataset(
     if entry.multabench is not None:
         parts, modalities = _load_multabench(entry, split, data_home, **options)
     elif entry.pyrregular is not None:
-        parts, modalities = _load_pyrregular(entry, split, data_home)
+        parts, modalities = _load_pyrregular(entry, data_home)
     elif entry.openml_task is not None:
         parts = _load_openml_task(entry, name, split, data_home, **options)
     elif entry.generated:
@@ -2256,14 +2256,12 @@ def _load_multabench(
 
 def _load_pyrregular(
     entry: _Entry,
-    split: bool,
     root: str | pathlib.Path | None,
 ) -> tuple[list[tuple[pd.DataFrame, _Target]], dict[str, str]]:
-    """Loads a PYRREGULAR dataset, whole or split by its default split.
+    """Loads a PYRREGULAR dataset split into train and test parts.
 
     Args:
         entry: The dataset's registry entry.
-        split: Whether to split into train and test Datasets.
         root: The ``data_home`` argument.
 
     Returns:
@@ -2276,8 +2274,6 @@ def _load_pyrregular(
     table = entry.pyrregular
     assert table is not None
     X, y, is_test, modalities = _pyrregular.load(table, _resolve_home(root))
-    if not split:
-        return [(X, y)], modalities
     train_idx = np.flatnonzero(~is_test)
     test_idx = np.flatnonzero(is_test)
     if len(train_idx) == 0 or len(test_idx) == 0:
