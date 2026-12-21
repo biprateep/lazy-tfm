@@ -12,6 +12,267 @@ The entries for the next release are collected in
 
 <!-- towncrier release notes start -->
 
+## [0.9.0] - 2026-12-21
+
+### Added
+
+- Added `lazy.time.Resample` to resample irregular long-format or regular time
+  series onto an evenly spaced grid starting at each item's earliest observed
+  timestamp. It supports nearest-grid-point binning (`method="bin"`, provisional
+  default pending the irregular-series benchmark) and linear interpolation
+  (`method="linear"`), context-fitted median-gap spacing by default, a
+  `max_length` guard (default 16,384), and a differentiable `forward` method that
+  flows gradients through values only. After `fit`, `Resample` rejects
+  regular/irregular layout mismatches (skipping missing items and all-missing
+  explicit-step fits). Irregular-fitted `Resample` instances report
+  `gradient_kind == "barrier"` with a `barrier_reason` pointing to
+  `forward(values, times, mask)` or perturbation explanations (`loco`,
+  `permutation`, `shapley`). ([#516](https://github.com/biprateep/lazy-tfm/issues/516))
+- `Tabularizer` and `infer_schema` now accept tuple column keys such as
+  `columns={("g", "r", "i"): "time"}` to stack separate 1-D time-series or 2-D
+  image columns into one multi-channel item, recording `ColumnSchema.group` and
+  `Schema.groups` and preserving `<c0>+<c1>+...` source groups through reduction,
+  default removal (`exact=False`), and stage attribution (with per-member
+  attributions under `exact=True` and gradients). ([#737](https://github.com/biprateep/lazy-tfm/issues/737))
+- Added `lazy.infer_schema` (`lazy.encoders.infer_schema`) and
+  `Schema.warnings` to preview resolved column roles, encoders, and inference
+  warnings without loading weights or opening file paths or URLs
+  ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
+- Added `lazy.testing.encoder_checks` to validate registered and custom
+  encoders across contract rules, input and parameter non-mutation, row
+  alignment, cloning and pickling, embedding cache replay, and forward or
+  barrier gradient declarations. Also extended `lazy.testing.backend_checks`
+  with `row_alignment` and added disallowed-override and `gradient_kind` checks
+  to `registration` without altering `register()` behavior
+  ([#740](https://github.com/biprateep/lazy-tfm/issues/740)).
+- Added a differentiable forward pass for lazy's opt-in ECOC classification
+  (`class_extension="ecoc"` past `max_classes`), enabling gradient and
+  integrated-gradient attributions (`interp.explain` and
+  `interp.explain_context`) across classifying backends
+  ([#788](https://github.com/biprateep/lazy-tfm/issues/788)).
+- Added a read-only `context_` property (`lazy.models.ContextRecord`) on fitted
+  backend ensembles exposing which context rows each member saw, coverage, and
+  uncovered rows without changing any prediction
+  ([#739](https://github.com/biprateep/lazy-tfm/issues/739)).
+- Added a read-only `schema_` property (`lazy.Schema` holding `ColumnSchema`
+  entries) on fitted `Tabularizer` instances, recording each input column's
+  resolved `role` (or `None` for legacy pickles without stored dtypes),
+  `declared` flag, `dropped` flag, canonical encoder name, and traced
+  `output_columns` ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
+- Added an automatic `Tabularizer` path to `LazyModel` and `LazyClassifier`
+  reusing `infer_schema` for tables with undeclared item columns (unambiguous
+  `(H, W, C)` images, PIL images, and prose text), exposing `pipeline_`,
+  `tabularizer_`, `schema_`, flat `provenance_["steps"]` (unlike
+  `pipeline_.provenance_`), and truthful raw-column `is_categorical_` and
+  `categories_`, and matching explicit `LazyPipeline` attributions and stages
+  in `lazy.interp`. A table of scalar columns goes straight to the backend
+  ([#736](https://github.com/biprateep/lazy-tfm/issues/736)).
+- Added differentiable `lazy.time.CrossChannel` (registered as
+  `"time_cross_channel"`, default `n_octaves=4`) for multi-channel time series
+  ([#515](https://github.com/biprateep/lazy-tfm/issues/515), P10-03). For each
+  channel pair `(a, b)` with `a < b`, it computes zero-lag correlation
+  (`corr0`), biased signed peak linear cross-correlation (`xcorr_peak`) and
+  sample lag (`xcorr_lag`, zero gradient in `forward()`), and Welch
+  segment-averaged octave-band coherence (`coherence_octave{j}`) via
+  `torch.fft`, followed by per-channel `mean` and `scale` columns. Warns on
+  `fit` when `n_channels=1`.
+- Added explicit scalar role tokens (`"numeric"`, `"boolean"`, `"categorical"`,
+  `"ordered_categorical"`) in `columns=`, validating column dtypes without
+  silent coercion
+  ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
+- Added frozen `ModelCapabilities` (`lazy.models.capabilities`) and
+  `EncoderCapabilities` (`lazy.encoders.capabilities`) records for inspecting
+  supported tasks, limits, hardware guidance, checkpoint metadata,
+  missing-value support, native categorical support, and
+  gradient capabilities without downloading or loading weights, plus a
+  matching `capabilities` check in `lazy.testing.backend_checks`
+  ([#740](https://github.com/biprateep/lazy-tfm/issues/740)).
+- Made `augment.Crop` and `augment.Mask` channel-aware for 2-D multi-channel
+  time series via an optional keyword-only `modality` parameter (`"image"`,
+  `"time"`, `"spectrum"`, or `None`)
+  ([#515](https://github.com/biprateep/lazy-tfm/issues/515)). Inside
+  `Tabularizer`, the column encoder sets the modality automatically so 2-D
+  `(length, n_channels)` items are augmented along axis 0 only; standalone
+  callers pass `modality="time"` on 2-D arrays or `DataFrame` items (with
+  `modality=None`, standalone 2-D items are treated as greyscale images).
+  Unsupported or conflicting modalities raise `ValueError`.
+- Multi-channel time-series support in `lazy.time`
+  ([#515](https://github.com/biprateep/lazy-tfm/issues/515)). `Statistics`,
+  `PowerSpectrum` (`Spectrum`), and `Pretrained` now accept 2-D arrays,
+  nested lists, or `pandas.DataFrame` items of shape `(length, n_channels)`
+  alongside an `n_channels` parameter (`None` by default to infer from the
+  first non-missing item in `fit`), warn in `fit` when `n_channels` exceeds
+  series length (possible transposed shape), emit per-channel features in
+  channel-major order (`channel0_...`, `channel1_...`), accept `(n, length,
+  n_channels)` tensors in `forward()`, batch channel series in `Pretrained`
+  at `batch_size`, and warn once when a multi-channel item has a channel with
+  no finite values (setting only that channel's columns to `NaN` while
+  keeping observed channels). `augment.Dihedral` raises `ValueError` on time
+  columns. 1-D inputs, column names, gradient shapes, and cache keys stay
+  unchanged when `n_channels=1`.
+- `Tabularizer.transform` now aligns reordered named DataFrame queries to the
+  fitted column order instead of raising
+  ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
+
+### Changed
+
+- Change the default `framing` of `lazy.image.Pretrained` from `"crop"` to `"pad"` so non-square images are kept whole instead of cropped; pass `framing="crop"` to keep the previous embeddings and cache keys. ([#456](https://github.com/biprateep/lazy-tfm/issues/456))
+- `Explanation` now stores integrated gradients' half-step Riemann sums (with
+  an even `n_steps`) compactly as half their gap (1x the memory of `values`
+  instead of 2x) and rebuilds `explanation.draws` as a new array on each read.
+  `Explanation.draws` is now a read-only property rather than a dataclass
+  field (changing `dataclasses.fields`, `dataclasses.asdict`, and `repr`), and
+  writes to the array returned by `explanation.draws` no longer persist.
+  Legacy pickles saved with a `draws` attribute remain loadable; pickles saved
+  by this version load on `lazy` 0.8 with `draws` as `None`. ([#509](https://github.com/biprateep/lazy-tfm/issues/509))
+- Changed `lazy.time.Pretrained` (and the default `"time"` encoder) to
+  auto-resample irregular long-format time-series DataFrames with a default
+  `lazy.time.Resample()` stored on `resampler_`. It shares the embedding cache
+  with `[lazy.time.Resample(), lazy.time.Pretrained()]` and supports
+  `forward(values, times, mask)` for `(n, n_channels_, length)` tensors on
+  differentiable models. Irregular-fitted `Pretrained` reports
+  `gradient_kind == "barrier"` (pointing to `forward(values, times, mask)` or
+  perturbation explanations), while `chronos-t5-*` retains its tokenization
+  `barrier_reason` in every mode.
+
+  Classical time encoders (`Statistics`, `PowerSpectrum`, `CrossChannel`, and
+  `Tabularizer(..., statistics="all")` on irregular columns) now raise
+  `ValueError` naming `lazy.time.Resample` when given irregular long DataFrames.
+
+  Output changes for DataFrames that previously worked as regular wide frames:
+  1. Numeric long-format DataFrames with columns `('time', 'channel', 'value')`
+     were previously read as 3-channel regular series; `Pretrained` now
+     resamples them as irregular long series (one channel per distinct
+     `'channel'` label), and classical encoders now raise `ValueError`.
+  2. Regular wide DataFrames whose columns include two of `'time'`, `'channel'`,
+     and `'value'` (such as `('time', 'value')`) were previously read as
+     regular multi-channel series; they are now treated as irregular long frames
+     and raise `ValueError`.
+
+  To keep the previous wide-frame reading in either case, pass
+  `frame.to_numpy()` or rename those columns. ([#516](https://github.com/biprateep/lazy-tfm/issues/516))
+- Gradient explanations now batch 128 query points per pass instead of 64 (taking half as many forward passes), speeding up CUDA explanations with a modest rise in peak GPU memory on most backends (no rise on TabFM, +0.01 GiB on LimiX, up to +0.03 GiB on TabICL, +0.05 to +0.08 GiB on TabPFN, +0.11 to +0.12 GiB on Kumo, and +0.26 GiB on Causilo integrated gradients). Under mixed precision on a GPU, attributions can change at that precision's rounding; fit with `mixed_precision=False` for attributions invariant to query batching. ([#619](https://github.com/biprateep/lazy-tfm/issues/619))
+- `lazy.interp.explain_context(..., method="gradient", through_encoders=True)` now encodes the context in micro-batches, lowering its peak memory. ([#741](https://github.com/biprateep/lazy-tfm/issues/741))
+- Refreshed the project branding to lowercase `lazy` across the README,
+  documentation, and package prose, while keeping the distribution name
+  `lazy-tfm`, the import name `lazy`, environment variables, and API symbols
+  unchanged. Introduced the booktabs table logo suite (wordmark, header lockup,
+  icons, favicons, multi-size `favicon.ico`, and opaque white
+  `apple-touch-icon.png`) in light and dark palettes, kept `lazy-logo.svg` and
+  `lazy-logo-white.svg` as compatibility copies of the wordmarks for released
+  READMEs and PyPI pages, and rewrote `docs/logo/make_logo.py` as a deterministic
+  geometric script using Matplotlib and Pillow. Added self-hosted SIL Open Font
+  License variable fonts (`Archivo`, `Geist`, and `Geist Mono`) under
+  `docs/_static/fonts/` and light/dark brand tokens in `docs/_static/brand.css`. ([#809](https://github.com/biprateep/lazy-tfm/issues/809))
+- DataFrames whose column labels are unnamed non-boolean integers `0, 1, ..., n - 1` in order (including a default `RangeIndex` and `pd.DataFrame({0: ..., 1: ...})` on pandas 2.x) continue to count as unlabelled and keep `x0`, `x1`, ... (as unnamed NumPy arrays do). Explanations, `lazy.interp.groups_by`, and `lazy.plotting.plot_neighbors` on DataFrames with other non-string column labels (such as `[1, 0, 2]`, `[10, 20, 30]`, a non-default `RangeIndex`, boolean labels, or a named index) now name each feature by `str(label)` instead of `x0`, `x1`, ... Calling `exact=True` removal at the input stage on an unnamed NumPy array with a `Tabularizer` now raises a `ValueError` asking for a `pandas.DataFrame` (or `exact=False`). Passing an integer-labelled `X_context` whose column labels differ from `X` (such as `[7, 5]` against `[5, 7]`) now raises `ValueError: X_context must have the columns of X` instead of pairing columns by position. Unnamed NumPy arrays passed through a `Tabularizer` under `method="gradient"` now use `x0`, `x1`, ... (for example `x1, x0, x2`) instead of bare digit strings (`1, 0, 2`). To keep the previous `x0`, `x1`, ... names on a non-string DataFrame, relabel its columns with `df.columns = [f"x{i}" for i in range(df.shape[1])]`. ([#819](https://github.com/biprateep/lazy-tfm/issues/819))
+- `LazyEnsembleModel` containing pipeline members now reads non-string keys as DataFrame column labels instead of positional indices, matching a single `LazyPipeline`. On frames with permuted integer labels (such as `[2, 0, 1]`), predictions now read the labelled column instead of the column at that position; code that keyed a pipeline step by position on an ensemble (such as `{0: ...}` on columns `[10, 11, 12]`) now raises a `ValueError` naming the missing key and the frame's labels. To migrate, use the DataFrame's column labels as keys. `LazyEnsembleModel.fit` also now raises a `ValueError` naming `X` when a DataFrame has duplicate column labels; give every column a unique label before fitting. ([#824](https://github.com/biprateep/lazy-tfm/issues/824))
+- Raised the mixed-precision context-check tolerance for gradient explanations on CUDA from 8 to 32 unit roundoffs of the active precision (`2**-6` of target scale in float16, `2**-3` in bfloat16; CPU and `mixed_precision=False` remain `1e-3`), preventing spurious context-mismatch errors from reduced-precision batch rounding while still rejecting mismatched contexts. Documented CUDA mixed-precision and cuDNN TF32 rounding in the interpretability guide. ([#831](https://github.com/biprateep/lazy-tfm/issues/831))
+- Disable TabPFN's row fingerprint feature (`FINGERPRINT_FEATURE`) in the pinned `transforms="auto"` recipe so one-ULP float32 differences across batch sizes or CPUs do not flip predictions. Under `transforms="auto"`, this changes regression densities by 3% to 45% of the peak density (up to 86% in earlier checks) and classification probabilities by 3% to 22% of the largest probability across all six TabPFN versions. Gradient explanations (`lazy.interp.explain`) of TabPFN regressors also change at float rounding (including for explicit `transforms` recipes) because ensemble mixture log-masses are accumulated in float64 to match classification, while `predict` with explicit `transforms` is unchanged. No setting restores the fingerprint; stay on `lazy-tfm` 0.8 if you need the old outputs. Models pickled on 0.8 still `predict` with their fingerprint, and must be refitted before running a differentiable pass or gradient explanation (models fitted with the fingerprint raise asking to refit). ([#834](https://github.com/biprateep/lazy-tfm/issues/834))
+- Clarified TabPFN context-limit error remedies to list `bag_size`,
+  `n_estimators`, `ignore_pretraining_limits=True` (noting extrapolation beyond
+  the limit), and GPU `device='cuda'` ([#739](https://github.com/biprateep/lazy-tfm/issues/739)).
+- For tables with undeclared prose text or undeclared string/object columns
+  inferred as categorical, `LazyModel` and `LazyClassifier` now auto-route
+  prose to the default text encoder (`text_pretrained`) with a `LazyWarning`
+  (naming column, network, one-time download for pretrained encoders, and
+  opt-out) when the `encoders` extra is installed, instead of raising on string
+  columns. Without the extra, prose stays categorical with a `LazyWarning`
+  naming `lazy-tfm[encoders]` (or raises `ImportError` when
+  `categorical_features=None`), and inferred image or array columns raise
+  `ImportError` with the install hint. Under
+  `categorical_features="from_dtype"`, undeclared string or object columns
+  inferred as categorical are cast to pandas `category` dtype with a
+  `LazyWarning` carrying any schema notices for those columns. `Tabularizer`
+  also emits columns declared `"categorical"`, and undeclared string or object
+  columns inferred as categorical under `remainder="infer"`, as pandas
+  `category` dtype when they pass through unchanged (values `fit` never saw
+  become missing in `transform` output). Opt out with `.astype("category")`,
+  `categorical_features=None` or an explicit list/mask, or an explicit
+  `Tabularizer` ([#736](https://github.com/biprateep/lazy-tfm/issues/736)).
+- LimiX-2 now encodes the columns that `categorical_features` marks with
+  LimiX's own categorical encoder fitted on the context alone (matching
+  LimiX's trained recipe, with no heuristic categorical detection), which
+  changes its predictions on tables with categorical columns. All-numeric
+  tables and `limix.npz` goldens are unchanged
+  ([#353](https://github.com/biprateep/lazy-tfm/issues/353)).
+- Raised the `transformers` pin to `transformers>=5.27.1,<5.28` (locked at
+  `5.27.1`; floor raised from `5.24.0`) for pretrained encoders; all golden
+  embeddings and outputs are unchanged
+  ([#782](https://github.com/biprateep/lazy-tfm/issues/782)).
+- TabPFN runs on `tabpfn` 10.5 (`tabpfn>=10.5.0,<10.6`). Its predictions are
+  unchanged, bit for bit. The floor rose from `10.3.0` to `10.5.0`, so
+  environments on `10.3` or `10.4` must upgrade
+  ([#782](https://github.com/biprateep/lazy-tfm/issues/782)).
+- `TabICLQuantile` hierarchical classification and `CausiloQuantile` upstream
+  ECOC (beyond 10 classes) now cite
+  [#788](https://github.com/biprateep/lazy-tfm/issues/788) in their
+  `NotImplementedError` messages and suggest refitting with
+  `class_extension="ecoc"` or using non-gradient attribution methods
+  (`"permutation"`, `"loco"`, `"shapley"`).
+- `Tabularizer.remainder` now defaults to `"infer"` (and `Tabularizer.columns`
+  defaults to `None`), so `Tabularizer(columns={...})` without `remainder=`
+  infers undeclared columns (prose strings can become `"text"`, and path
+  objects or ambiguous arrays can warn or raise). Pass
+  `remainder="passthrough"` to keep the previous behavior
+  ([#737](https://github.com/biprateep/lazy-tfm/issues/737)).
+- `lazy.time.Pretrained` with `model="chronos-2"` or `model="timesfm-3.0"` now
+  attends jointly across all observed channels of each multi-channel item
+  instead of encoding each channel independently, while still emitting one
+  embedding per channel in channel order with cross-channel gradients in
+  `forward()`. This changes embeddings for multi-channel items on those two
+  models; 1-D `transform()` outputs and `encoders.npz` goldens are unchanged
+  ([#515](https://github.com/biprateep/lazy-tfm/issues/515), P10-04).
+
+### Fixed
+
+- Fixed `lazy.interp.explain` and `lazy.interp.explain_context` on DataFrames with non-string column labels (such as integer or `RangeIndex` labels), including single pipelines with `Tabularizer`, grouped keys, `remainder="drop"` with declared scalar roles, unfitted pipelines, and `expand={...: "elements"}`. Schema inference and `Tabularizer` now also raise a clear `TypeError` when a DataFrame mixes string and non-string column labels. ([#819](https://github.com/biprateep/lazy-tfm/issues/819))
+- Fixed `LazyEnsembleModel` containing `Tabularizer` pipelines failing on DataFrames with non-string column labels during `fit`, prediction, and `exact=True` `lazy.interp.explain` at the input stage. Such ensembles previously relabelled unnamed DataFrame columns to `0, 1, ..., n - 1` (reading a step's integer keys as positions instead of labels) and now read them as column labels, matching a single `LazyPipeline`. Prediction and attribution values match the same DataFrame with string column labels (`[0, 1, ..., n - 1]` still formats feature names as `x0, x1, ...` rather than `"0", "1", ...`). ([#824](https://github.com/biprateep/lazy-tfm/issues/824))
+- Fixed classical time-series encoders (`Statistics`, `PowerSpectrum`, `Spectrum`, and `CrossChannel`) retaining stale fitted attributes after a failed refit; a failed refit now leaves the encoder unfitted. ([#826](https://github.com/biprateep/lazy-tfm/issues/826))
+- When a gradient explanation's context check fails under CUDA mixed precision on a backend that cannot disable mixed precision on CUDA (such as Causilo), the error now suggests fitting with `device='cpu'` instead of `mixed_precision=False`. ([#831](https://github.com/biprateep/lazy-tfm/issues/831))
+- Fixed `lazy.time.Pretrained(model="timesfm-3.0").forward()` returning zero
+  gradients on all pooled columns (1-D and multi-channel) and producing `NaN`
+  gradients on constant or fully masked patches
+  ([#515](https://github.com/biprateep/lazy-tfm/issues/515)).
+- In constant-context differentiable passes (`_differentiable.constant_context()`),
+  LimiX-2 now uses a temporary per-member cache whenever one member's cache fits
+  (even if `fit` left members uncached because all members' caches exceeded the
+  budget), falls back to the whole pass only when a single cache does not fit,
+  and eliminates redundant encoder and decoder passes in `forward_graph_cached`;
+  LimiX-2 regression passes and all `predict` and `predict_proba` outputs are
+  unchanged ([#619](https://github.com/biprateep/lazy-tfm/issues/619)).
+- In constant-context differentiable passes, Kumo Tabular now reuses the fit's
+  key/value cache on its fitted context (recording a missing cache once after
+  unpickling) and skips redundant recipe fitting and discarded context feature
+  construction on cached passes, leaving Kumo outputs unchanged
+  ([#619](https://github.com/biprateep/lazy-tfm/issues/619)).
+- LimiX-2 classification's differentiable pass now fits each member's pipeline
+  on the `float32` scaled context (as `fit` does) and reuses the fit's caches
+  on the fit's context for both `transforms="auto"` and explicit transforms;
+  its log-probabilities then follow `log(predict_proba)` more closely
+  (reducing CPU discrepancy by roughly 3x-5x and matching on CUDA `fp16`), and
+  classification gradient attributions change slightly
+  ([#619](https://github.com/biprateep/lazy-tfm/issues/619)).
+- `BaseEncoder.__init_subclass__` wraps class-level `forward()` methods across
+  subclasses (whether declared differentiable or not) so that when autograd is
+  enabled a non-empty `requires_grad=True` tensor input producing a fully
+  detached non-empty output raises `BarrierError`. Partly detached outputs,
+  parameter-only graphs disconnected from `items`, `@staticmethod` forwards,
+  and forwards assigned after class definition are not caught
+  ([#741](https://github.com/biprateep/lazy-tfm/issues/741)).
+- `LazyPipeline` now aligns reordered named query columns to its fitted input
+  columns before running preprocessing steps (including behind
+  `"passthrough"` or `None` steps), and resets every step of the pipeline to
+  unfitted when `fit` fails so subsequent predictions raise `NotFittedError`
+  instead of mixing prior and partial refit state; refitting a classifier cleanly
+  resets class-prior provenance even after failed fits
+  ([#736](https://github.com/biprateep/lazy-tfm/issues/736)).
+- `augment.Mask` now leaves missing (`NaN`) values as `NaN` instead of
+  replacing them with zero on floating-point inputs, preserving unobserved
+  channels and their warning in multi-channel time series (this changes
+  outputs for 1-D series containing `NaN`;
+  [#515](https://github.com/biprateep/lazy-tfm/issues/515)).
+
+
 ## [0.8.0] - 2026-12-18
 
 ### Changed
@@ -3272,7 +3533,8 @@ The first release. Everything below is new.
   its documentation now says so. The chunking test checks that chunks are really
   formed.
 
-[Unreleased]: https://github.com/biprateep/lazy-tfm/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/biprateep/lazy-tfm/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/biprateep/lazy-tfm/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/biprateep/lazy-tfm/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/biprateep/lazy-tfm/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/biprateep/lazy-tfm/compare/v0.6.2...v0.6.3

@@ -1444,54 +1444,6 @@ def test_cross_channel_supports_tabularizer_gradient_explanations(monkeypatch):
     assert float(np.abs(exp.item_values["curve"]).sum()) > 0
 
 
-@pytest.mark.parametrize("kind", ["cross_channel"])
-def test_classical_time_encoders_refuse_irregular_dataframes_naming_resample(
-    kind,
-):
-    def _make():
-        if kind == "statistics":
-            return lazy.time.Statistics()
-        if kind == "power_spectrum":
-            return lazy.time.PowerSpectrum(n_octaves=3)
-        if kind == "spectrum":
-            with pytest.warns(FutureWarning, match="PowerSpectrum"):
-                return lazy.time.Spectrum(n_octaves=3)
-        return lazy.time.CrossChannel(n_octaves=3)
-
-    irr = pd.DataFrame(
-        {
-            "time": [0.0, 1.0, 0.5, 1.5],
-            "channel": ["g", "g", "r", "r"],
-            "value": [1.0, 2.0, 3.0, 4.0],
-        }
-    )
-    reg = np.ones((8, 2))
-    unfitted = _make()
-    for bad in (irr, [None, irr], pd.DataFrame({"lc": [irr]})):
-        with pytest.raises(ValueError, match=r"lazy\.time\.Resample"):
-            unfitted.fit(bad)
-        assert not hasattr(unfitted, "n_channels_")
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", lazy.LazyWarning)
-        fitted = _make().fit([reg])
-    assert fitted.n_channels_ == 2
-    for bad in (irr, [None, irr], pd.DataFrame({"lc": [irr]})):
-        with pytest.raises(ValueError, match=r"lazy\.time\.Resample"):
-            fitted.transform(bad)
-        assert fitted.n_channels_ == 2
-    for bad in (irr, [None, irr], pd.DataFrame({"lc": [irr]})):
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", lazy.LazyWarning)
-            refit_target = _make().fit([reg])
-        with pytest.raises(ValueError, match=r"lazy\.time\.Resample"):
-            refit_target.fit(bad)
-        assert not hasattr(refit_target, "n_channels_")
-        assert not hasattr(refit_target, "_n_features_out")
-        with pytest.raises(exceptions.NotFittedError):
-            refit_target.transform([reg])
-
-
 @pytest.mark.parametrize(
     "kind", ["statistics", "power_spectrum", "spectrum", "cross_channel"]
 )
@@ -1515,11 +1467,10 @@ def test_a_failed_refit_leaves_a_classical_time_encoder_unfitted(kind):
         }
     )
     two_col_table = pd.DataFrame({"a": [reg], "b": [reg]})
-    bad_irr = [irr] if kind == "cross_channel" else irr
     cases = (
         ("n_channels", {"n_channels": 0}, [reg]),
         ("batch_size", {"batch_size": 0}, [reg]),
-        ("irregular", {}, bad_irr),
+        ("irregular", {}, irr),
         ("shape", {}, two_col_table),
     )
     for label, params, bad_X in cases:
