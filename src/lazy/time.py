@@ -5495,12 +5495,14 @@ class _T0(_Recipe):
     Channels of one multi-channel item share a ``group_id`` so the transformer's
     group-attention layers mix observed channels jointly while emitting one
     pooled embedding per channel over observed patches. Each non-constant
-    window is divided by its population standard deviation in wide floating
-    point (without subtracting the mean) before upstream's causal scaling, so
-    small-amplitude series retain their shape and float32 does not overflow.
-    Each item is right-padded after its own patches so
-    ``xpos_scale_layout="halves"`` stays batch-independent up to float
-    rounding.
+    window (maximum unequal to minimum among finite values) is divided by its
+    population standard deviation in float64 on the CPU without subtracting
+    the mean, and upstream's causal scaling runs in float64 on the CPU before
+    converting to float32 for the network, so small-amplitude series and small
+    variations on large offsets keep their shape while constant windows stay
+    unscaled and float32 does not overflow. Each item is right-padded after
+    its own patches so ``xpos_scale_layout="halves"`` stays batch-independent
+    up to float rounding.
     """
 
     package: ClassVar[str] = "t0"
@@ -5553,7 +5555,6 @@ class _T0(_Recipe):
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
         device = network._device()  # noqa: SLF001 - upstream device helper.
-        wide_dtype = _device.widest_float(device)
         windows: list[tuple[Any, Any]] = []
         row_groups: list[int] = []
         group_patched_lens: list[int] = []
@@ -5561,16 +5562,18 @@ class _T0(_Recipe):
             group_len = 0
             for values in group:
                 raw = values[-self.context :]
-                wide = raw.to(device, wide_dtype)
+                wide = raw.to(device="cpu", dtype=torch.float64)
                 finite = torch.isfinite(wide)
                 clean_wide = wide.masked_fill(~finite, 0.0)
                 if bool(finite.any()):
-                    _, scale = _spread(wide, constant=1.0)
-                    scaled_window = (clean_wide / scale).to(
-                        device, torch.float32
-                    )
+                    observed_values = wide[finite]
+                    if bool(observed_values.max() != observed_values.min()):
+                        _, scale = _spread(wide, constant=1.0)
+                        scaled_window = clean_wide / scale
+                    else:
+                        scaled_window = clean_wide
                 else:
-                    scaled_window = clean_wide.to(device, torch.float32)
+                    scaled_window = clean_wide
                 windows.append((scaled_window, finite))
                 row_groups.append(idx)
                 group_len = max(group_len, len(scaled_window))
@@ -5582,13 +5585,13 @@ class _T0(_Recipe):
             (n_rows, total_len),
             int(t0.types.MaskType.PAD),
             dtype=torch.int8,
-            device=device,
+            device="cpu",
         )
         group_ids = torch.full(
-            (n_rows, total_len), -1, dtype=torch.int64, device=device
+            (n_rows, total_len), -1, dtype=torch.int64, device="cpu"
         )
         variate_type = torch.full(
-            (n_rows, total_len), -1, dtype=torch.int64, device=device
+            (n_rows, total_len), -1, dtype=torch.int64, device="cpu"
         )
         var_rows: list[Any] = []
         for i, (clean, finite) in enumerate(windows):
@@ -5626,6 +5629,13 @@ class _T0(_Recipe):
             variate_type=variate_type,
         )
         scaled, _ = _t0_scale_input(network.scaler, series)
+        scaled = dataclasses.replace(
+            scaled,
+            variates=scaled.variates.to(device=device, dtype=torch.float32),
+            mask=scaled.mask.to(device=device),
+            group_ids=scaled.group_ids.to(device=device),
+            variate_type=scaled.variate_type.to(device=device),
+        )
         padded = network.patcher.pad(scaled, context_end=scaled.seq_len)
         values, mask_p, vtype_p, gids_p = (
             network.patcher.patch(field)

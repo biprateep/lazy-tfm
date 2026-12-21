@@ -281,14 +281,17 @@ and time series are not yet measured there.
   8,192-step training window of the t0 paper), masks missing values without
   filling them, and attends jointly across observed channels of a multi-channel
   item. Before upstream's causal scaling (`eps=0.01`, which would erase shape
-  on small-amplitude series), lazy divides each non-constant window by its
-  population standard deviation in wide floating point without subtracting the
-  mean (keeping missing cells at zero and preventing float32 overflow); a
-  constant window is left unscaled. On the model card's reported leaderboards,
+  on small-amplitude series), lazy divides each non-constant window (maximum
+  unequal to minimum among finite values) by its population standard deviation
+  in float64 on the CPU without subtracting the mean, and runs the causal
+  scaling in float64 on the CPU before converting to float32 for the network
+  (keeping missing cells at zero, preserving small variations on large offsets,
+  and preventing float32 overflow); a constant window is left unscaled. On the
+  model card's reported leaderboards,
   `t0-gamma` scores 49.4 skill score on fev-bench, 0.4503 CRPS / 0.658 MASE on
   GIFT-Eval, and 0.534 CRPS / 0.637 MASE on TIME. On a CPU with 6 threads, it
-  takes about 18 ms per 512-step series and 140 ms per 4,096-step series (and
-  more at the full 8,192-step context).
+  takes about 18 ms per 512-step series, 140 ms per 4,096-step series, and
+  about 0.31 to 0.38 s per 8,192-step series.
 - **Spectra.** `lazy.spectrum.Pretrained` runs `moment-1-small` (the default) or
   `mantis-v2` directly in PyTorch from pinned `safetensors` weights. Neither
   model needs extra wrapper packages. Each spectrum has missing values filled

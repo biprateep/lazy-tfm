@@ -41,9 +41,9 @@ def _tiny_forecaster(*, use_arcsinh=True):
     return t0.T0Forecaster.from_config(cfg).eval()
 
 
-def _upstream_pooled_groups(network, groups, *, context, patch):
-    """Direct upstream reference using batch_series, scaler, and forward."""
-    # Pre-scale each trailing window by its float64 population SD (constant=1)
+def _upstream_pooled_groups(network, groups, *, context):
+    """Direct upstream reference using TimeSeries, scaler, and forward."""
+    # Pre-scale each trailing non-constant window by its float64 population SD
     # without subtracting the mean, matching _T0.pooled_groups.
     scaled_groups = []
     for group in groups:
@@ -52,9 +52,9 @@ def _upstream_pooled_groups(network, groups, *, context, patch):
             arr = np.asarray(values, dtype=np.float64)[-context:]
             finite = np.isfinite(arr)
             if finite.any():
-                sd = float(np.std(arr[finite], ddof=0))
-                if sd > 0.0:
-                    arr = arr / sd
+                obs = arr[finite]
+                if obs.max() != obs.min():
+                    arr = arr / float(np.std(obs, ddof=0))
             item_rows.append(arr.astype(np.float32))
         scaled_groups.append(item_rows)
 
@@ -177,18 +177,9 @@ def test_t0_recipe_matches_upstream_on_tiny_forecaster():
     ]
     with torch.no_grad():
         got = recipe.pooled_groups(network, groups)
-    ref = _upstream_pooled_groups(network, groups, context=context, patch=4)
+    ref = _upstream_pooled_groups(network, groups, context=context)
     assert got.shape == ref.shape == (5, 16)
     torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
-
-    # Also verify upstream batch_series layout matches pooled_groups on equal
-    # unpadded items of mixed channel counts.
-    item_a = torch.tensor(rng.normal(size=(1, 10)), dtype=torch.float32)
-    item_b = torch.tensor(rng.normal(size=(2, 10)), dtype=torch.float32)
-    batched_v, batched_m, batched_g = t0_data.batch_series([item_a, item_b])
-    assert batched_v.shape == (3, 10)
-    assert batched_m.shape == (3, 10)
-    assert batched_g.tolist() == [0, 1, 1]
 
 
 def test_t0_recipe_batch_independence_with_halves_xpos():
@@ -233,7 +224,7 @@ def test_t0_recipe_scale_invariance_and_large_values():
             got = recipe.pooled_groups(network, scaled_g)
         assert torch.isfinite(got).all()
         perturbs.append((factor, got))
-    # Compare against a 4-ULP float32 input perturbation passed through network.
+    # Compare against an 8-ULP float32 input perturbation through network.
     eps32 = float(np.finfo(np.float32).eps) * 8.0
     jittered = [
         [
@@ -253,6 +244,44 @@ def test_t0_recipe_scale_invariance_and_large_values():
     assert torch.isfinite(const_out).all()
     (const_grad,) = torch.autograd.grad(const_out.sum(), const)
     assert torch.isfinite(const_grad).all()
+
+
+def test_t0_recipe_inexact_constant_windows_stay_unscaled():
+    network = _tiny_forecaster()
+    recipe = lazy_time._T0(16, 4, 1024, joint_channels=True)
+    ref_series = torch.full((1000,), 7.0, dtype=torch.float64)
+    with torch.no_grad():
+        ref = recipe.pooled(network, [ref_series])
+        for value in (0.1, 3.3, 1e8):
+            got = recipe.pooled(
+                network, [torch.full((1000,), value, dtype=torch.float64)]
+            )
+            torch.testing.assert_close(got, ref, rtol=1e-6, atol=1e-6)
+
+    inexact = torch.full((1000,), 0.1, dtype=torch.float64, requires_grad=True)
+    out = recipe.pooled(network, [inexact])
+    assert torch.isfinite(out).all()
+    (grad,) = torch.autograd.grad(out.sum(), inexact)
+    assert torch.isfinite(grad).all()
+
+
+def test_t0_recipe_preserves_small_variation_on_large_offset():
+    network = _tiny_forecaster()
+    recipe = lazy_time._T0(16, 4, 128, joint_channels=True)
+    rng = np.random.default_rng(37)
+    base = torch.tensor(rng.normal(size=40), dtype=torch.float64)
+    with torch.no_grad():
+        ref = recipe.pooled(network, [base])
+        for offset in (1e6, 1e8):
+            got = recipe.pooled(network, [base + offset])
+            assert torch.isfinite(got).all()
+            torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
+
+    shifted = (base + 1e6).clone().requires_grad_(True)
+    out = recipe.pooled(network, [shifted])
+    assert torch.isfinite(out).all()
+    (grad,) = torch.autograd.grad(out.sum(), shifted)
+    assert torch.isfinite(grad).all()
 
 
 def test_t0_recipe_multichannel_group_isolation_and_spatial_pooling():
@@ -386,9 +415,7 @@ def test_t0_gamma_checkpoint_matches_upstream_and_load_hygiene(capsys):
     ]
     with torch.no_grad():
         got = recipe.pooled_groups(network, groups)
-    ref = _upstream_pooled_groups(
-        network, groups, context=recipe.context, patch=recipe.patch
-    )
+    ref = _upstream_pooled_groups(network, groups, context=recipe.context)
     assert got.shape == (5, 1024)
     assert torch.isfinite(got).all()
     torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
