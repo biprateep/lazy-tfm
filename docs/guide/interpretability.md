@@ -1030,9 +1030,13 @@ be fitted on `X_context` and `y_context` with a differentiable forward pass,
 as for the gradient methods of `explain`.
 
 On a pipeline, the gradient is taken in the columns that the gradient reaches,
-as above, except that it stops at the outputs of a Tabularizer's encoders by
-default. `through_encoders=True` sends the gradient through the encoders, and
-`at` names a stage. When `through_encoders=True` runs on item leaves, it
+as above, except that with `at=None` it stops at the outputs of a Tabularizer's
+encoders by default. With `at="input"`, `through_encoders=None` goes through
+the encoders (encoding the whole context on the autograd graph and raising
+`ValueError` at the first barrier, naming the column), while
+`through_encoders=False` raises `ValueError` naming both arguments.
+`through_encoders=True` sends the gradient through the encoders, and
+`at` names a stage. When `through_encoders` goes through item leaves, it
 reuses detached context encodings across query batches and micro-batches the
 encoder forward and backward passes (bounded by encoder `batch_size` and raw
 item byte footprint), so the encoder's autograd graph is bounded to one
@@ -1082,7 +1086,8 @@ they read, at the stage `"the context"` and the level `"context row"`.
 `explanation.plot_density(i, model=model, X=X_test)`
 ({func}`lazy.plotting.plot_context_density`) draws explained row $i$'s
 predicted density, on the grid that scored it (`explanation.grid`), with its
-true target as a dashed line, and below it a tick
+true target as a dashed line when `y` was supplied (omitted when `y=None`), and
+below it a tick
 per context row at its target $y^{\mathrm{c}}_r$: in the upper lane the rows
 with $\psi_{ir} > 0$, which help its score, in the lower lane those with
 $\psi_{ir} < 0$. A tick's colour is $\psi_{ir}$ on a diverging map centred at

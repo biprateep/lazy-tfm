@@ -3338,6 +3338,13 @@ def test_explain_context_mean_without_y_matches_with_y(differentiable, method):
     assert without_y.y is None
     np.testing.assert_array_equal(without_y.values, with_y.values)
     np.testing.assert_array_equal(without_y.full_values, with_y.full_values)
+    drawn = without_y.plot_density(0, model=fitted, X=X_q)
+    try:
+        assert "dashed line" not in drawn.caption
+        for ax in drawn.axes:
+            assert "truth" not in [line.get_gid() for line in ax.lines]
+    finally:
+        plt.close(drawn.figure)
 
 
 @pytest.mark.parametrize("order", ["row", "population"])

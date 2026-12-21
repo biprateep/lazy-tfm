@@ -2233,8 +2233,9 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
 
     Args:
         explanation: The attributions of
-            :func:`lazy.interp.explain_context`, which keep ``y_context``
-            and ``y``.
+            :func:`lazy.interp.explain_context`, which keeps ``y_context``
+            (and ``y``, omitted when ``None`` to draw without the dashed
+            truth line).
         row: The position of an explained row.
         model: The fitted model that was explained.
         X: The explained rows, as given to :func:`lazy.interp.explain_context`,
@@ -2249,17 +2250,17 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         The figure, its axes, the numbers drawn and a caption.
 
     Raises:
-        ValueError: If the explanation keeps no ``y_context`` or ``y``,
+        ValueError: If the explanation keeps no ``y_context``,
             ``row`` is not an explained row, ``X`` does not hold the
             explained rows, ``metric`` names no metric of the explanation
             or ``max_context`` is not a positive integer or ``None``.
         sklearn.exceptions.NotFittedError: If ``model`` is not fitted.
     """
-    if explanation.y_context is None or explanation.y is None:
+    if explanation.y_context is None:
         raise ValueError(
-            "plot_context_density needs the targets of the context and of"
-            " the explained rows, which explain_context keeps: this"
-            " ContextExplanation was made by hand or pickled before"
+            "plot_context_density needs the targets of the context,"
+            " which explain_context keeps: this ContextExplanation was made"
+            " by hand or pickled before"
         )
     n_rows = explanation.values.shape[1]
     _inputs.check_row("row", row, n_rows)
@@ -2301,11 +2302,11 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
             "plot_context_density draws continuous densities on a grid, which "
             "classifiers do not have; use explanation.as_explanation().plot()"
         )
-    truth = float(explanation.y[row])
+    truth = None if explanation.y is None else float(explanation.y[row])
     grid = explanation.grid
     if grid is None:
         grid = interp._grid(  # noqa: SLF001 - the model's own grid.
-            None, model, explanation.y_context, explanation.y
+            None, model, explanation.y, explanation.y_context
         )
     density = model.predict_distribution(query).on_grid(grid)[0]
     influence = explanation.values[position, row]
@@ -2391,9 +2392,10 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         f"predicted density and the context rows' targets,\nby influence"
         f" on {chosen.label}",
     )
+    truth_note = "" if truth is None else "; dashed line: its true target"
     caption = (
-        f"Line: explained row {row}'s predicted density; dashed line: its"
-        f" true target. Ticks: one per context row, at its target; the upper"
+        f"Line: explained row {row}'s predicted density{truth_note}."
+        f" Ticks: one per context row, at its target; the upper"
         f" lane holds the rows that {verbs[0]} the row's {chosen.label}"
         f" (positive influence), the lower those that {verbs[1]} it."
         " Colour: the influence, blue for positive and warm for negative,"

@@ -1692,8 +1692,9 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             ``grid_`` of the model or of a pipeline's last step, and,
             for a model that is not fitted,
             :func:`lazy.base.default_grid` over the targets of the rows and
-            of the context. Refused on classifiers, which answer on their
-            classes instead of a grid.
+            of the context (or the context alone when ``y`` is ``None``).
+            Refused on classifiers, which answer on their classes instead
+            of a grid.
         n_permutations: For ``method="shapley"``, which ``"auto"`` never
             is, the even number of permutations
             to sample, in antithetic pairs; ``None`` for exact values up to
@@ -2420,7 +2421,8 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         method: One of :data:`CONTEXT_METHODS`.
         y_grid: The grid on which continuous density scores are computed;
             ``None`` for :func:`lazy.base.default_grid` over the targets of
-            the rows and of the context. Must be ``None`` for classifiers.
+            the rows and of the context (or the context alone when ``y`` is
+            ``None``). Must be ``None`` for classifiers.
         baseline: For ``"gradient"``, the finite row from which each context
             row's offset is measured, shape (n_columns,); ``None`` for the
             mean of ``X_context``, or the item of no content that an
@@ -2439,8 +2441,10 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         through_encoders: For ``"gradient"``, whether the gradient goes
             through the encoders of a ``Tabularizer`` to the context's
             items, which encodes the whole context on the autograd graph
-            once per batch; ``None`` or ``False`` stops at the encoders'
-            outputs.
+            once per batch; ``None`` stops at the encoders' outputs when
+            ``at=None``, and goes through the encoders (raising at the
+            first barrier) when ``at="input"``. Passing ``False`` with
+            ``at="input"`` raises ``ValueError``.
         exact: For ``"loo"``: ``True`` to refit the whole model without
             each row, ``False`` to refit only the model at the end of a
             fitted pipeline behind its steps, as described above. ``None``
@@ -2488,6 +2492,13 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         through_encoders=through_encoders,
         exact=exact,
     )
+    if at == _paths.INPUT and through_encoders is False:
+        raise ValueError(
+            "at='input' cannot be combined with through_encoders=False: "
+            "at='input' requires differentiating through encoders to the raw "
+            "input; pass through_encoders=None or True, or use at=None to "
+            "stop at encoder outputs"
+        )
     if classifies:
         if y_grid is not None:
             raise ValueError(
@@ -2529,6 +2540,11 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     n_members = _n_members(model)
     if method == "gradient":
         chosen = np.arange(len(context))
+        go_through = (
+            True
+            if (at == _paths.INPUT and through_encoders is None)
+            else bool(through_encoders)
+        )
         values, full = _context_gradients(
             model,
             context,
@@ -2541,7 +2557,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             attributed,
             baseline,
             at,
-            bool(through_encoders),
+            go_through,
             classes=classes,
         )
     else:
@@ -2757,7 +2773,10 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         at: As :func:`explain` takes it.
         exact: As :func:`explain` takes it for ``"shapley"``.
         y_grid: The grid of the densities and the scores; ``None`` for the
-            fitted model's grid (must be ``None`` for classifiers).
+            fitted model's grid, or on an unfitted model
+            :func:`lazy.base.default_grid` over the targets of the rows and
+            of the context (or the context alone when ``y`` is ``None``).
+            Must be ``None`` for classifiers.
         metric: A name of :data:`METRICS` (or :data:`CLASS_METRICS` and
             :data:`CLASS_PREDICTIONS` for classifiers), or a list of
             distinct names.

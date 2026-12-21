@@ -131,20 +131,16 @@ class _InputBarrierError(ValueError):
 def _input_barrier_error(
     label: str,
     barriers: Sequence[_steps.Barrier],
-    *,
-    member: str | None = None,
 ) -> _InputBarrierError:
     """Builds a barrier error for explicit ``at='input'``."""
     found = tuple(barriers)
     details = "; ".join(
         f"{barrier.step!r} ({barrier.reason})" for barrier in found
     )
-    who = "" if member is None else f" in member {member!r}"
     return _InputBarrierError(
         f"{label} cannot start at at='input': the gradient does not cross"
-        f" {details}{who}. Pass at=None to stop at the barrier with a"
-        " warning, or use a removal method ('permutation', 'loco', or"
-        " 'shapley')",
+        f" {details}. Pass at=None to stop where the gradient ends, or use a"
+        " removal method ('permutation', 'loco', or 'shapley')",
         found,
     )
 
@@ -861,6 +857,7 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
     ]
     member_at = INPUT if explicit_input else at
     paths: list[Path] = []
+    blocked: list[_steps.Barrier] = []
     for name, member, queries, context in zip(
         model.named_estimators_, members, *tables, strict=True
     ):
@@ -878,11 +875,12 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
                 )
             )
         except _InputBarrierError as exc:
-            prefixed = tuple(
+            blocked.extend(
                 dataclasses.replace(barrier, step=f"{name}__{barrier.step}")
                 for barrier in exc.barriers
             )
-            raise _input_barrier_error(label, prefixed, member=name) from exc
+    if blocked:
+        raise _input_barrier_error(label, blocked)
     # A member that stops at a barrier of its own has features of its
     # own, which share only their placeholder names with another member's.
     # At a stage named, the members are alike up to it, and a column of
@@ -947,12 +945,19 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
         return found
 
     stages = {path.stage for path in paths}
+    if len(stages) == 1:
+        stage = stages.pop()
+    else:
+        stage = ", ".join(
+            f"{name}__{path.stage or INPUT}"
+            for name, path in zip(model.named_estimators_, paths, strict=True)
+        )
     leaves: list[_steps.Leaf] = []
     for path in paths:
         leaves.extend(path.leaves)
     return Path(
         tuple(leaves),
-        stages.pop() if len(stages) == 1 else None,
+        stage,
         tuple(_named_barriers(model, paths)),
         table,
         density,
