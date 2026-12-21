@@ -587,8 +587,10 @@ class T0(Network):
     """``T0Forecaster`` stand-in reusing upstream scaler, patcher, and masks."""
 
     def __init__(self, width, patch):
+        import t0.mask  # noqa: PLC0415
         import t0.patcher  # noqa: PLC0415
         import t0.scaler  # noqa: PLC0415
+        import t0.types  # noqa: PLC0415
         import torch  # noqa: PLC0415
 
         super().__init__(width)
@@ -602,6 +604,28 @@ class T0(Network):
         )
         self.patcher = t0.patcher.Patcher(patch)
 
+        def patch_encoder(values, mask, variate_type):
+            del variate_type
+            valid = (mask == t0.types.MaskType.VALID).to(values.dtype)
+            count = valid.sum(dim=-1, keepdim=True).clamp(min=1.0)
+            mean = (values * valid).sum(dim=-1, keepdim=True) / count
+            ramp = torch.linspace(
+                0.0, 1.0, self.width, device=values.device, dtype=values.dtype
+            )
+            return ramp + mean
+
+        def transformer(embedded, group_ids, variate_type, mask):
+            _, group_mask = t0.mask.build_attention_masks(
+                group_ids, variate_type, mask
+            )
+            weights = group_mask[:, 0].to(embedded.dtype)
+            denom = weights.sum(dim=-1, keepdim=True).clamp(min=1.0)
+            mixed = torch.einsum("pvu,upe->vpe", weights / denom, embedded)
+            return 0.5 * (embedded + mixed)
+
+        self.patch_encoder = patch_encoder
+        self.transformer = transformer
+
     def to(self, device):
         self._anchor = self._anchor.to(device)
         return self
@@ -611,31 +635,6 @@ class T0(Network):
 
     def parameters(self):
         return iter([self._anchor])
-
-    def patch_encoder(self, values, mask, variate_type):
-        import t0.types  # noqa: PLC0415
-        import torch  # noqa: PLC0415
-
-        del variate_type
-        valid = (mask == t0.types.MaskType.VALID).to(values.dtype)
-        count = valid.sum(dim=-1, keepdim=True).clamp(min=1.0)
-        mean = (values * valid).sum(dim=-1, keepdim=True) / count
-        ramp = torch.linspace(
-            0.0, 1.0, self.width, device=values.device, dtype=values.dtype
-        )
-        return ramp + mean
-
-    def transformer(self, embedded, group_ids, variate_type, mask):
-        import t0.mask  # noqa: PLC0415
-        import torch  # noqa: PLC0415
-
-        _, group_mask = t0.mask.build_attention_masks(
-            group_ids, variate_type, mask
-        )
-        weights = group_mask[:, 0].to(embedded.dtype)
-        denom = weights.sum(dim=-1, keepdim=True).clamp(min=1.0)
-        mixed = torch.einsum("pvu,upe->vpe", weights / denom, embedded)
-        return 0.5 * (embedded + mixed)
 
 
 def install(monkeypatch, tmp_path):
@@ -703,7 +702,8 @@ def install(monkeypatch, tmp_path):
         found = recipe(path.parent)
         return TiRex(found.states, found.patch, layers=12)
 
-    def t0_network(path):
+    def t0_network(path, *, strict=False):
+        assert strict is True
         found = recipe(path)
         return T0(found.states, found.patch)
 

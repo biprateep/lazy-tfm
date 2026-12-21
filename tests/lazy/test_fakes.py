@@ -43,6 +43,7 @@ STAND_INS = {
     "transformers.TimesFm2_5Model": fake_encoders.TimesFM,
     "timesfm3.torch.TimesFM3Torch": fake_encoders.TimesFM3,
     "tirex.TiRexZero": fake_encoders.TiRex,
+    "t0.T0Forecaster": fake_encoders.T0,
 }
 """Each fake class, by the dotted name of the upstream class it replaces."""
 

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""Offline tests for the t0-gamma time-series encoder recipe."""
+"""Tests for the t0-gamma time-series encoder recipe."""
 
-import os
+from importlib import metadata
+import json
 
 import numpy as np
 import pytest
@@ -10,15 +11,17 @@ import pytest
 t0 = pytest.importorskip("t0")
 torch = pytest.importorskip("torch")
 
+from safetensors import torch as safetensors_torch  # noqa: E402
 from t0 import config as t0_config  # noqa: E402
 from t0 import data as t0_data  # noqa: E402
 from t0 import scaler as t0_scaler  # noqa: E402
 from t0 import types as t0_types  # noqa: E402
 
+import lazy  # noqa: E402
 from lazy import time as lazy_time  # noqa: E402
 
 
-def _tiny_forecaster(eps_mode="std_clamp", use_arcsinh=True):
+def _tiny_forecaster(*, use_arcsinh=True):
     cfg = t0_config.T0Config(
         embed_dim=16,
         num_layers=2,
@@ -30,24 +33,70 @@ def _tiny_forecaster(eps_mode="std_clamp", use_arcsinh=True):
         quantile_levels=(0.1, 0.5, 0.9),
         scaler_use_arcsinh=use_arcsinh,
         scaler_eps=0.01,
-        scaler_eps_mode=eps_mode,
+        scaler_eps_mode="std_clamp",
         scaler_zero_no_value=False,
+        xpos_scale_layout="halves",
     )
     torch.manual_seed(0)
     return t0.T0Forecaster.from_config(cfg).eval()
 
 
-@pytest.mark.parametrize("eps_mode", ["variance_offset", "std_clamp"])
+def _upstream_pooled_groups(network, groups, *, context, patch):
+    """Direct upstream reference using batch_series, scaler, and forward."""
+    # Pre-scale each trailing window by its float64 population SD (constant=1)
+    # without subtracting the mean, matching _T0.pooled_groups.
+    scaled_groups = []
+    for group in groups:
+        item_rows = []
+        for values in group:
+            arr = np.asarray(values, dtype=np.float64)[-context:]
+            finite = np.isfinite(arr)
+            if finite.any():
+                sd = float(np.std(arr[finite], ddof=0))
+                if sd > 0.0:
+                    arr = arr / sd
+            item_rows.append(arr.astype(np.float32))
+        scaled_groups.append(item_rows)
+
+    captured = {}
+
+    def hook(_module, args, output):
+        captured["states"] = output
+        captured["mask"] = args[3]
+
+    handle = network.transformer.register_forward_hook(hook)
+    try:
+        rows = []
+        for item_rows in scaled_groups:
+            arr = np.stack(item_rows, axis=0)
+            series = t0_data.TimeSeries.from_array(
+                torch.from_numpy(arr[None]),
+                group_ids=torch.zeros(arr.shape[0], dtype=torch.int64),
+            )
+            scaled, _ = network.scaler.scale_input(series)
+            with torch.no_grad():
+                network.forward(scaled)
+            observed = (captured["mask"] == int(t0_types.MaskType.VALID)).any(
+                dim=-1
+            )
+            for i in range(captured["states"].shape[0]):
+                flags = observed[i]
+                if not bool(flags.any()):
+                    rows.append(torch.zeros(captured["states"].shape[-1]))
+                else:
+                    rows.append(captured["states"][i][flags].mean(dim=0))
+        return torch.stack(rows)
+    finally:
+        handle.remove()
+
+
 @pytest.mark.parametrize("use_arcsinh", [True, False])
-@pytest.mark.parametrize("zero_no_value", [True, False])
-def test_t0_scale_input_matches_upstream_forward(
-    eps_mode, use_arcsinh, zero_no_value
-):
+def test_t0_scale_input_matches_upstream_forward(use_arcsinh):
     scaler = t0_scaler.CausalScaler(
         use_arcsinh=use_arcsinh,
         eps=0.05,
-        eps_mode=eps_mode,
-        zero_no_value=zero_no_value,
+        eps_mode="std_clamp",
+        zero_no_value=False,
     )
     variates = torch.tensor(
         [
@@ -104,6 +153,108 @@ def test_t0_scale_input_matches_upstream_forward(
     )
 
 
+def test_t0_recipe_matches_upstream_on_tiny_forecaster():
+    assert lazy_time.Pretrained.recipes["t0-gamma"] == lazy_time._T0(
+        1024, 32, 8192, joint_channels=True
+    )
+    network = _tiny_forecaster()
+    context = 12
+    recipe = lazy_time._T0(16, 4, context, joint_channels=True)
+    rng = np.random.default_rng(19)
+    gap = rng.normal(loc=2.0, scale=0.5, size=10)
+    gap[[2, 7]] = np.nan
+    long_prefix = np.concatenate(
+        [np.full(10, 50.0), rng.normal(loc=-1.0, scale=0.3, size=context)]
+    )
+    groups = [
+        [torch.tensor(gap, dtype=torch.float32)],
+        [
+            torch.tensor(rng.normal(size=7), dtype=torch.float32),
+            torch.tensor(rng.normal(loc=1.5, size=7), dtype=torch.float32),
+            torch.full((7,), 4.0, dtype=torch.float32),
+        ],
+        [torch.tensor(long_prefix, dtype=torch.float32)],
+    ]
+    with torch.no_grad():
+        got = recipe.pooled_groups(network, groups)
+    ref = _upstream_pooled_groups(network, groups, context=context, patch=4)
+    assert got.shape == ref.shape == (5, 16)
+    torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
+
+    # Also verify upstream batch_series layout matches pooled_groups on equal
+    # unpadded items of mixed channel counts.
+    item_a = torch.tensor(rng.normal(size=(1, 10)), dtype=torch.float32)
+    item_b = torch.tensor(rng.normal(size=(2, 10)), dtype=torch.float32)
+    batched_v, batched_m, batched_g = t0_data.batch_series([item_a, item_b])
+    assert batched_v.shape == (3, 10)
+    assert batched_m.shape == (3, 10)
+    assert batched_g.tolist() == [0, 1, 1]
+
+
+def test_t0_recipe_batch_independence_with_halves_xpos():
+    rng = np.random.default_rng(23)
+    short = torch.tensor(rng.normal(size=70).cumsum(), dtype=torch.float64)
+    long = torch.tensor(rng.normal(size=1500).cumsum(), dtype=torch.float64)
+    recipe = lazy_time._T0(16, 4, 2048, joint_channels=True)
+
+    network = _tiny_forecaster()
+    with torch.no_grad():
+        alone = recipe.pooled(network, [short])
+        together = recipe.pooled(network, [short, long])[:1]
+    torch.testing.assert_close(together, alone, rtol=1e-5, atol=1e-5)
+
+    long2 = torch.tensor(rng.normal(size=300).cumsum(), dtype=torch.float64)
+    with torch.no_grad():
+        mid = recipe.pooled(network, [short, long2])[:1]
+    torch.testing.assert_close(mid, alone, rtol=1e-6, atol=1e-6)
+
+
+def test_t0_recipe_scale_invariance_and_large_values():
+    network = _tiny_forecaster()
+    recipe = lazy_time._T0(16, 4, 64, joint_channels=True)
+    rng = np.random.default_rng(31)
+    base = rng.normal(loc=1.5, scale=2.0, size=(2, 20))
+    base[0, 5] = np.nan
+    groups_base = [
+        [torch.tensor(base[c], dtype=torch.float64) for c in range(2)]
+    ]
+    with torch.no_grad():
+        ref = recipe.pooled_groups(network, groups_base)
+    # Derive tolerance from the float32 round-trip perturbation of scaling.
+    perturbs = []
+    for factor in (1e-6, 1e6, 1e37):
+        scaled_g = [
+            [
+                torch.tensor(base[c] * factor, dtype=torch.float64)
+                for c in range(2)
+            ]
+        ]
+        with torch.no_grad():
+            got = recipe.pooled_groups(network, scaled_g)
+        assert torch.isfinite(got).all()
+        perturbs.append((factor, got))
+    # Compare against a 4-ULP float32 input perturbation passed through network.
+    eps32 = float(np.finfo(np.float32).eps) * 8.0
+    jittered = [
+        [
+            torch.tensor(base[c] * (1.0 + eps32), dtype=torch.float64)
+            for c in range(2)
+        ]
+    ]
+    with torch.no_grad():
+        jref = recipe.pooled_groups(network, jittered)
+    bound = max(float((jref - ref).abs().max()) * 8.0, 1e-5)
+    for factor, got in perturbs:
+        max_diff = float((got - ref).abs().max())
+        assert max_diff <= bound, f"scale {factor}: {max_diff} > {bound}"
+
+    const = torch.full((8,), 3.0, dtype=torch.float64, requires_grad=True)
+    const_out = recipe.pooled(network, [const])
+    assert torch.isfinite(const_out).all()
+    (const_grad,) = torch.autograd.grad(const_out.sum(), const)
+    assert torch.isfinite(const_grad).all()
+
+
 def test_t0_recipe_multichannel_group_isolation_and_spatial_pooling():
     network = _tiny_forecaster()
     recipe = lazy_time._T0(16, 4, 32, joint_channels=True)
@@ -151,9 +302,8 @@ def test_t0_recipe_multichannel_group_isolation_and_spatial_pooling():
     assert torch.all(with_missing_ch[1] == 0.0)
 
 
-@pytest.mark.parametrize("eps_mode", ["variance_offset", "std_clamp"])
-def test_t0_recipe_gradients_are_finite_and_match_finite_diff(eps_mode):
-    network = _tiny_forecaster(eps_mode=eps_mode)
+def test_t0_recipe_gradients_are_finite_and_match_finite_diff():
+    network = _tiny_forecaster()
     recipe = lazy_time._T0(16, 4, 32, joint_channels=True)
     base_vals = torch.tensor(
         [1.0, 1.0, 2.5, float("nan"), 4.0, 3.2, 5.1, 4.8],
@@ -186,40 +336,85 @@ def test_t0_recipe_gradients_are_finite_and_match_finite_diff(eps_mode):
             float(grad[idx]), float(fd), rtol=5e-2, atol=5e-3
         )
 
-    const = torch.full((8,), 3.0, dtype=torch.float32, requires_grad=True)
-    const_out = recipe.pooled(network, [const]).sum()
-    (const_grad,) = torch.autograd.grad(const_out, const)
-    assert torch.isfinite(const_grad).all()
+
+def test_t0_load_is_strict_quiet_and_preserves_rng(tmp_path, capsys):
+    network = _tiny_forecaster()
+    model_dir = tmp_path / "tiny_t0"
+    network.save_pretrained(model_dir)
+    recipe = lazy_time._T0(16, 4, 32, joint_channels=True)
+
+    torch.manual_seed(42)
+    before = torch.get_rng_state()
+    loaded = recipe.load(model_dir, "cpu")
+    after = torch.get_rng_state()
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert torch.equal(before, after)
+    assert loaded is not None
+
+    weights_path = model_dir / "model.safetensors"
+    tensors = safetensors_torch.load_file(weights_path)
+    drop_key = next(iter(tensors))
+    tensors.pop(drop_key)
+    safetensors_torch.save_file(tensors, weights_path)
+    with pytest.raises(RuntimeError):
+        recipe.load(model_dir, "cpu")
 
 
-@pytest.mark.skipif(
-    os.environ.get("LAZY_RUN_CHECKPOINT_TESTS") != "1",
-    reason="requires LAZY_RUN_CHECKPOINT_TESTS=1 and real t0-gamma weights",
-)
-def test_t0_gamma_checkpoint_loads_and_matches_shape():
-    enc = lazy_time.Pretrained(model="t0-gamma").fit(
-        [np.linspace(0.0, 1.0, 64)]
+@pytest.mark.checkpoint
+def test_t0_gamma_checkpoint_matches_upstream_and_load_hygiene(capsys):
+    enc = lazy_time.Pretrained(model="t0-gamma", device="cpu", cache=False)
+    path = enc._checkpoint().download()
+    recipe = enc._recipe()
+    torch.manual_seed(123)
+    rng_before = torch.get_rng_state()
+    network = recipe.load(path, "cpu")
+    assert capsys.readouterr().out == ""
+    assert torch.equal(rng_before, torch.get_rng_state())
+
+    rng = np.random.default_rng(17)
+    gap = rng.normal(size=100)
+    gap[20:25] = np.nan
+    groups = [
+        [torch.tensor(rng.normal(size=64), dtype=torch.float32)],
+        [
+            torch.tensor(rng.normal(size=80), dtype=torch.float32),
+            torch.tensor(rng.normal(loc=2.0, size=80), dtype=torch.float32),
+            torch.full((80,), 3.0, dtype=torch.float32),
+        ],
+        [torch.tensor(gap, dtype=torch.float32)],
+    ]
+    with torch.no_grad():
+        got = recipe.pooled_groups(network, groups)
+    ref = _upstream_pooled_groups(
+        network, groups, context=recipe.context, patch=recipe.patch
     )
-    out = enc.transform([np.linspace(0.0, 1.0, 64)])
-    assert out.shape == (1, 1024 + 2)
-    assert np.isfinite(out).all()
+    assert got.shape == (5, 1024)
+    assert torch.isfinite(got).all()
+    torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
 
 
 def test_t0_gamma_pretrained_with_fake_encoder(monkeypatch, tmp_path):
     from fakes import encoders as fake_encoders  # noqa: PLC0415
 
     loads = fake_encoders.install(monkeypatch, tmp_path)
-    rng = np.random.default_rng(11)
-    series = [rng.normal(size=(40, 2)), rng.normal(size=(28, 2))]
-    enc = lazy_time.Pretrained(model="t0-gamma").fit(series)
-    out = enc.transform(series)
-    assert loads == {"time:t0-gamma": 1}
-    assert out.shape == (2, 2 * (1024 + 2))
-    assert np.isfinite(out).all()
+    lazy.clear_model_cache()
+    try:
+        rng = np.random.default_rng(11)
+        series = [rng.normal(size=(40, 2)), rng.normal(size=(28, 2))]
+        enc = lazy_time.Pretrained(
+            model="t0-gamma", device="cpu", cache=False
+        ).fit(series)
+        out = enc.transform(series)
+        assert loads == {"time:t0-gamma": 1}
+        assert out.shape == (2, 2 * (1024 + 2))
+        assert np.isfinite(out).all()
+    finally:
+        lazy.clear_model_cache()
 
 
-def test_t0_gamma_hub_pin_is_verified():
-    """Checks the pinned Hugging Face metadata for t0-gamma."""
+def test_t0_gamma_hub_pin_and_cache_identity():
+    """Checks the pinned Hugging Face metadata and cache key for t0-gamma."""
     from lazy.models import _hub  # noqa: PLC0415
 
     spec = _hub.get_checkpoint("time", "t0-gamma")
@@ -229,3 +424,8 @@ def test_t0_gamma_hub_pin_is_verified():
     assert spec.parameters == 255_614_293
     assert spec.license_name == "Apache-2.0"
     assert spec.commercial_use is True
+
+    identity = json.loads(
+        lazy_time.Pretrained(model="t0-gamma", cache=False)._cache_identity()
+    )
+    assert metadata.version("rotary-embedding-torch") in identity

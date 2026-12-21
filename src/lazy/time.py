@@ -5443,14 +5443,15 @@ class _TiRex(_Recipe):
 
 
 def _t0_scale_input(scaler: Any, series: Any) -> tuple[Any, Any]:
-    """Autograd-safe twin of ``t0.scaler.CausalScaler.scale_input``.
+    """Autograd-safe ``CausalScaler.scale_input`` twin for ``t0-gamma``.
 
-    Upstream ``compute_causal_stats`` computes ``sqrt(var).clamp(min=eps)`` for
-    ``eps_mode='std_clamp'``, whose backward at ``var == 0`` (always true at
-    the first step and on constant stretches) produces ``0 * inf = NaN``.
-    Clamping ``var`` to ``eps**2`` before the square root gives the same
-    forward values with finite gradients; ``masked_fill`` prevents ``NaN``
-    gradients from leaking through missing or padded cells.
+    Implements the causal ``TARGET`` path with ``eps_mode='std_clamp'`` and
+    ``zero_no_value=False`` used by ``t0-gamma``. Upstream
+    ``compute_causal_stats`` computes ``sqrt(var).clamp(min=eps)``, whose
+    backward at ``var == 0`` (always true at the first step and on constant
+    stretches) produces ``0 * inf = NaN``. Clamping ``var`` to ``eps**2``
+    before the square root preserves forward values with finite gradients, and
+    ``masked_fill`` keeps ``NaN`` gradients out of missing or padded cells.
     """
     import t0.types  # noqa: PLC0415 - an optional, heavy extra.
     import torch  # noqa: PLC0415 - an optional, heavy extra.
@@ -5471,47 +5472,16 @@ def _t0_scale_input(scaler: Any, series: Any) -> tuple[Any, Any]:
     )
     variance = m_2 / (count - 1.0).clamp(min=1.0)
     eps = float(scaler.eps)
-    if scaler.eps_mode == "variance_offset":
-        causal_scale = torch.sqrt(variance + eps)
-    else:
-        causal_scale = torch.sqrt(variance.clamp(min=eps * eps))
+    causal_scale = torch.sqrt(variance.clamp(min=eps * eps))
 
-    total = valid.sum(dim=-1, keepdim=True)
-    global_mean = masked.sum(dim=-1, keepdim=True) / total.clamp(min=1.0)
-    sq = ((masked - global_mean) * (masked - global_mean)).masked_fill(
-        invalid, 0.0
+    is_causal = (series.group_ids >= 0) & (
+        series.variate_type == t0.types.VariateType.TARGET
     )
-    global_var = sq.sum(dim=-1, keepdim=True) / total.clamp(min=2.0)
-    global_std = torch.sqrt(global_var.clamp(min=eps * eps))
-    future_loc = global_mean.expand_as(x)
-    future_scale = global_std.expand_as(x)
-
-    real = series.group_ids >= 0
-    is_future = real & (series.variate_type == t0.types.VariateType.FUTURE)
-    is_causal = real & (
-        (series.variate_type == t0.types.VariateType.TARGET)
-        | (series.variate_type == t0.types.VariateType.HISTORICAL)
-    )
-    loc = torch.where(
-        is_future,
-        future_loc,
-        torch.where(is_causal, means, torch.zeros_like(x)),
-    )
-    scale = torch.where(
-        is_future,
-        future_scale,
-        torch.where(is_causal, causal_scale, torch.ones_like(x)),
-    )
+    loc = torch.where(is_causal, means, torch.zeros_like(x))
+    scale = torch.where(is_causal, causal_scale, torch.ones_like(x))
     scaled = (masked - loc) / scale
     if scaler.use_arcsinh:
         scaled = torch.asinh(scaled)
-    if scaler.zero_no_value:
-        no_value = (
-            (mask == t0.types.MaskType.PAD)
-            | (mask == t0.types.MaskType.MISSING)
-            | (mask == t0.types.MaskType.WITHHELD)
-        )
-        scaled = scaled.masked_fill(no_value, 0.0)
     return (
         dataclasses.replace(series, variates=scaled),
         (loc, scale),
@@ -5524,16 +5494,30 @@ class _T0(_Recipe):
 
     Channels of one multi-channel item share a ``group_id`` so the transformer's
     group-attention layers mix observed channels jointly while emitting one
-    pooled embedding per channel over observed patches.
+    pooled embedding per channel over observed patches. Each non-constant
+    window is divided by its population standard deviation in wide floating
+    point (without subtracting the mean) before upstream's causal scaling, so
+    small-amplitude series retain their shape and float32 does not overflow.
+    Each item is right-padded after its own patches so
+    ``xpos_scale_layout="halves"`` stays batch-independent up to float
+    rounding.
     """
 
     package: ClassVar[str] = "t0"
+    requires: ClassVar[tuple[str, ...]] = ("rotary_embedding_torch",)
 
     def load(self, path: os.PathLike[str], device: str) -> Any:
-        """Loads ``T0Forecaster`` from a local snapshot directory."""
+        """Loads ``T0Forecaster`` strictly, quietly, and without RNG drift."""
         import t0  # noqa: PLC0415 - an optional, heavy extra.
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
 
-        network = t0.T0Forecaster.from_pretrained(os.fspath(path))
+        with (
+            contextlib.redirect_stdout(None),
+            torch.random.fork_rng(devices=[]),
+        ):
+            network = t0.T0Forecaster.from_pretrained(
+                os.fspath(path), strict=True
+            )
         return network.to(device).eval()
 
     def pooled(
@@ -5569,44 +5553,60 @@ class _T0(_Recipe):
         import torch  # noqa: PLC0415 - an optional, heavy extra.
 
         device = network._device()  # noqa: SLF001 - upstream device helper.
-        windows: list[Any] = []
+        wide_dtype = _device.widest_float(device)
+        windows: list[tuple[Any, Any]] = []
         row_groups: list[int] = []
+        group_patched_lens: list[int] = []
         for idx, group in enumerate(groups):
+            group_len = 0
             for values in group:
-                windows.append(
-                    values[-self.context :].to(device, torch.float32)
-                )
+                raw = values[-self.context :]
+                wide = raw.to(device, wide_dtype)
+                finite = torch.isfinite(wide)
+                clean_wide = wide.masked_fill(~finite, 0.0)
+                if bool(finite.any()):
+                    _, scale = _spread(wide, constant=1.0)
+                    scaled_window = (clean_wide / scale).to(
+                        device, torch.float32
+                    )
+                else:
+                    scaled_window = clean_wide.to(device, torch.float32)
+                windows.append((scaled_window, finite))
                 row_groups.append(idx)
-        max_len = max(len(w) for w in windows)
+                group_len = max(group_len, len(scaled_window))
+            group_patched_lens.append(self.patch * -(-group_len // self.patch))
+        total_len = max(group_patched_lens)
         n_rows = len(windows)
 
-        variates = torch.zeros(
-            (n_rows, max_len), dtype=torch.float32, device=device
-        )
         mask = torch.full(
-            (n_rows, max_len),
+            (n_rows, total_len),
             int(t0.types.MaskType.PAD),
             dtype=torch.int8,
             device=device,
         )
         group_ids = torch.full(
-            (n_rows, max_len), -1, dtype=torch.int64, device=device
+            (n_rows, total_len), -1, dtype=torch.int64, device=device
         )
         variate_type = torch.full(
-            (n_rows, max_len), -1, dtype=torch.int64, device=device
+            (n_rows, total_len), -1, dtype=torch.int64, device=device
         )
         var_rows: list[Any] = []
-        for i, window in enumerate(windows):
-            length = len(window)
-            start = max_len - length
-            finite = torch.isfinite(window)
-            clean = window.masked_fill(~finite, 0.0)
+        for i, (clean, finite) in enumerate(windows):
+            g_idx = row_groups[i]
+            own_len = group_patched_lens[g_idx]
+            length = len(clean)
+            start = own_len - length
+            pad_right = total_len - own_len
+            pieces = []
             if start > 0:
-                padded_row = torch.cat([clean.new_zeros(start), clean], dim=0)
-            else:
-                padded_row = clean
-            var_rows.append(padded_row)
-            mask[i, start:] = torch.where(
+                pieces.append(clean.new_zeros(start))
+            pieces.append(clean)
+            if pad_right > 0:
+                pieces.append(clean.new_zeros(pad_right))
+            var_rows.append(
+                pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
+            )
+            mask[i, start:own_len] = torch.where(
                 finite,
                 torch.full_like(
                     finite, int(t0.types.MaskType.VALID), dtype=torch.int8
@@ -5615,8 +5615,8 @@ class _T0(_Recipe):
                     finite, int(t0.types.MaskType.MISSING), dtype=torch.int8
                 ),
             )
-            group_ids[i, start:] = row_groups[i]
-            variate_type[i, start:] = int(t0.types.VariateType.TARGET)
+            group_ids[i, start:own_len] = g_idx
+            variate_type[i, start:own_len] = int(t0.types.VariateType.TARGET)
         variates = torch.stack(var_rows)
 
         series = t0.data.TimeSeries(
@@ -5672,7 +5672,7 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
     8,192. TimesFM reads patches of 32 values: TimesFM 2.0 the last 2,048,
     TimesFM 2.5 the last 16,384 and TimesFM 3 the last 15,360. TiRex reads
     patches of 32 values and the last 2,048. ``"t0-gamma"`` reads patches of
-    32 values and the last 4,096 (requiring the ``tfc-t0`` extra). TimesFM 3
+    32 values and the last 8,192 (requiring the ``tfc-t0`` extra). TimesFM 3
     and TiRex restrict commercial use, as their licences state.
     :doc:`/guide/encoders` lists the networks and gives the evidence behind
     the choice.
@@ -5785,8 +5785,8 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
         # 2,048 (train_ctx_len), from the checkpoint's hyper-parameters.
         "tirex": _TiRex(12 * 512, 32, 2048),
         # Apache-2.0 decoder patch transformer (tfc-t0). 1,024 hidden dim,
-        # 32-step patches, capped at 4,096 context steps (128 patches).
-        "t0-gamma": _T0(1024, 32, 4096, joint_channels=True),
+        # 32-step patches, and the 8,192-step training context (256 patches).
+        "t0-gamma": _T0(1024, 32, 8192, joint_channels=True),
     }
 
     def __init__(  # noqa: D107 - arguments documented on the class.

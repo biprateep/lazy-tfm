@@ -273,6 +273,22 @@ and time series are not yet measured there.
   columns per channel, including `mean` and `scale`). With `pooling="spatial"`,
   it pools observed tokens into `n_bins` (16) sequence regions and `n_groups`
   (64) channel groups (`1026` columns per channel at defaults).
+
+  `t0-gamma` (from The Forecasting Company, Apache-2.0, installed via the
+  `tfc-t0` extra, which `all` includes) is a 256M-parameter decoder patch
+  transformer with alternating causal time attention and cross-channel group
+  attention. It reads the last 8,192 values in patches of 32 (matching the
+  8,192-step training window of the t0 paper), masks missing values without
+  filling them, and attends jointly across observed channels of a multi-channel
+  item. Before upstream's causal scaling (`eps=0.01`, which would erase shape
+  on small-amplitude series), lazy divides each non-constant window by its
+  population standard deviation in wide floating point without subtracting the
+  mean (keeping missing cells at zero and preventing float32 overflow); a
+  constant window is left unscaled. On the model card's reported leaderboards,
+  `t0-gamma` scores 49.4 skill score on fev-bench, 0.4503 CRPS / 0.658 MASE on
+  GIFT-Eval, and 0.534 CRPS / 0.637 MASE on TIME. On a CPU with 6 threads, it
+  takes about 18 ms per 512-step series and 140 ms per 4,096-step series (and
+  more at the full 8,192-step context).
 - **Spectra.** `lazy.spectrum.Pretrained` runs `moment-1-small` (the default) or
   `mantis-v2` directly in PyTorch from pinned `safetensors` weights. Neither
   model needs extra wrapper packages. Each spectrum has missing values filled
@@ -499,7 +515,8 @@ If you use a pretrained encoder, cite its network as well as lazy:
   licence asks a product that uses it to display "Built with technology
   from NXAI".
 - t0: Meyer, L., et al. (2026). t0: A Time-Series Foundation Model for
-  Forecasting with Context. arXiv:2609.24559.
+  Forecasting with Context. arXiv:2609.24559 (presents t0-alpha and t0-beta;
+  cited for t0-gamma per its model card).
 - MOMENT: Goswami, M., et al. (2024). MOMENT: A Family of Open Time-series
   Foundation Models. ICML.
 - MantisV2: Feofanov, V., et al. (2026). MantisV2: Closing the Zero-Shot Gap in
