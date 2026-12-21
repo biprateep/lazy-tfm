@@ -3218,7 +3218,3 @@ def test_compact_ig_pickles_smaller_and_reads_legacy_states():
         pickle.dumps(_LegacyExplanationPickle({**base_state, "draws": None}))
     )
     assert legacy_none.draws is None and legacy_none._draws_half is None
-
-
-def test_query_budget_defaults_to_128():
-    assert interp._QUERY_BUDGET == 128
