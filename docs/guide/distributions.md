@@ -262,7 +262,10 @@ large positive `cde_loss`). On rows with a point mass (atom), `nll` is
 undefined only when the atom lies at the true value, while `cde_loss` is
 undefined whenever the distribution has an atom anywhere (its squared-density
 integral diverges): requesting an undefined score by name raises `ValueError`,
-and `evaluate` sets it to `NaN` with one `LazyWarning`.
+and `evaluate` sets it to `NaN` with one `LazyWarning`. On zero-heavy or
+point-mass targets (where quantile models can tie at zero and native
+`cde_loss` becomes `NaN`), use `crps` or pass an explicit `y_grid` (such as
+`model.grid_`).
 {func}`~lazy.metrics.pit_statistics` measures their departure from
 uniformity in the ways DC1 quotes, each sensitive to a different departure:
 the Kolmogorov-Smirnov statistic (and its p-value), the Cramér-von Mises
