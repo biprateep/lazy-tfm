@@ -414,7 +414,7 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
         mixed_precision_dtype: The type the model computes in under
             ``mixed_precision``, ``"float16"`` or ``"bfloat16"``. The
             context check of :mod:`lazy.interp` allows the model's pass
-            and ``predict`` to differ by 8 of its unit roundoffs.
+            and ``predict`` to differ by 32 of its unit roundoffs.
         quantile_method: How the model expects a quantile transform's
             quantiles to be computed, a method of :func:`numpy.percentile`.
             lazy's quantile transforms take it, and so do upstream's where
@@ -1284,15 +1284,28 @@ class ContextEnsembleEstimator(base.BaseDensityRegressor, abc.ABC):
 
         As a fraction of the targets' scale (their standard deviation plus
         their absolute mean), for the context check of :mod:`lazy.interp`:
-        :data:`CONTEXT_ROUNDING`, or, under ``mixed_precision``, 8 unit
-        roundoffs of the type the model computes in (2**-8 for float16,
-        2**-5 for bfloat16). Its forward pass and its ``predict`` then
-        round along different paths, through many layers: by about 3 of
-        float16's on TabICL and about 1 of bfloat16's on TabFM, measured
-        on a GPU.
+        :data:`CONTEXT_ROUNDING`, or, under ``mixed_precision``, 32 unit
+        roundoffs of the type the model computes in (2**-6 for float16,
+        2**-3 for bfloat16). Its forward pass and its ``predict`` then
+        round along different paths and batch shapes through many layers.
         """
         if getattr(self, "mixed_precision_", False):
-            return 8 * _UNIT_ROUNDOFF[self.mixed_precision_dtype]
+            # Measured on an NVIDIA GeForce RTX 5080 (n_estimators=1,
+            # transforms=("none",), mixed_precision=True, target scale
+            # std(y) + |mean(y)| = 2.4167; unit roundoffs u = 2**-11 for
+            # float16 and 2**-8 for bfloat16):
+            #
+            #   backend (dtype)      predict(64) vs (128)  explain gap
+            #   tabicl  (float16)    0.00401 ( 8.2 u)      0.0066  (13.5 u)
+            #   causilo (float16)    0.01051 (21.5 u)      0.01067 (21.9 u)
+            #   tabfm   (bfloat16)   0.03543 ( 9.1 u)      0.069   (17.7 u)
+            #
+            # With mixed_precision=False, gaps drop to 9.0e-7 (tabicl) and
+            # 2.9e-6 (tabfm), confirming reduced-precision rounding. Raising
+            # the multiplier from 8u to 32u (0.015625 float16, 0.125 bfloat16)
+            # leaves ~1.5x to 1.8x margin over the worst measured drift while
+            # still rejecting O(1) mismatched contexts.
+            return 32 * _UNIT_ROUNDOFF[self.mixed_precision_dtype]
         return CONTEXT_ROUNDING
 
     @property

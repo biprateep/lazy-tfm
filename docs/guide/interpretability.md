@@ -261,11 +261,25 @@ and `y_context` (the rows of `context_rows_` behind a trained adaptive
 network). They check it: the pass's means must match `predict`'s to
 1e-3 of the targets' scale (their standard deviation plus their absolute
 mean). For a model in mixed precision on a GPU, its pass and `predict` round
-along different paths, and the check allows 8 unit roundoffs of its type:
-2^-8 of the scale in float16, 2^-5 in bfloat16, such as TabFM's (for an
-ensemble, the coarsest of its members'). They compare the row with a baseline row
+along different paths, and the check allows 32 unit roundoffs of its type:
+2^-6 of the scale in float16, 2^-3 in bfloat16, such as TabFM's (for an
+ensemble, the coarsest of its members'). Under mixed precision on a GPU,
+attributions also shift at that precision's rounding with query batch size;
+fit with `mixed_precision=False` (or `device="cpu"` on Causilo) for float32
+precision. They compare the row with a baseline row
 $b$, which stands in for no feature at all: the mean of `X_context` by
 default, over the values it has, or the row that `baseline` gives.
+
+On NVIDIA Ampere and newer GPUs, PyTorch defaults
+`torch.backends.cudnn.allow_tf32` to `True`, so convolutions in pretrained
+image encoders (such as DINOv2) can round in TensorFloat-32 during both
+`predict` and `explain`. This rounding shifts finite-difference gradient checks
+(measured on an NVIDIA GeForce RTX 5080 with DINOv2 and TabPFN v2.5 at step
+size `0.01`: 10.7% discrepancy with `cudnn.allow_tf32=True`, 0.3% with
+`False`). `explain` leaves PyTorch's TF32 setting untouched so `explain` and
+`predict` run the same kernels; set `torch.backends.cudnn.allow_tf32 = False`
+around both `fit`/`predict` and `explain` if you need strict float32
+convolutions.
 
 A missing value, `NaN`, in the row or in the context, is read as `predict`
 reads it. A missing value of the row has no gradient, so its attribution is 0.

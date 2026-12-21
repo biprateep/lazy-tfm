@@ -1065,11 +1065,11 @@ def test_a_refused_context_suggests_cpu_when_device_refuses_float32(
     ("mixed", "dtype", "rounding"),
     [
         (False, "bfloat16", 1e-3),
-        (True, "float16", 2.0**-8),
-        (True, "bfloat16", 2.0**-5),
+        (True, "float16", 2.0**-6),
+        (True, "bfloat16", 2.0**-3),
     ],
 )
-def test_a_model_in_mixed_precision_is_allowed_8_of_its_roundoffs(
+def test_a_model_in_mixed_precision_is_allowed_32_of_its_roundoffs(
     differentiable, monkeypatch, mixed, dtype, rounding
 ):
     model = differentiable[0]
@@ -1080,15 +1080,46 @@ def test_a_model_in_mixed_precision_is_allowed_8_of_its_roundoffs(
 
 def test_the_context_check_refuses_a_mean_beyond_its_rounding():
     # Targets of scale 1 (standard deviation 1, mean 0): a mean off by
-    # 2e-3 passes under float16's 2**-8 and is refused under 1e-3.
+    # 2e-3 passes under float16's 2**-6 and is refused under 1e-3.
     y_context = np.array([-1.0, 1.0])
     means = np.zeros(3)
     check = functools.partial(
         interp._check_context, "test", y_context, means, means + 2e-3
     )
-    check(rounding=2.0**-8)
+    check(rounding=2.0**-6)
     with pytest.raises(ValueError, match="differ from predict's by up to"):
         check(rounding=1e-3)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "unit_roundoff"),
+    [("float16", 2.0**-11), ("bfloat16", 2.0**-8)],
+)
+def test_mixed_precision_check_accepts_above_8u_and_refuses_wrong_context(
+    differentiable, monkeypatch, dtype, unit_roundoff
+):
+    model, X_context, y_context, X, y = differentiable
+    monkeypatch.setattr(model, "mixed_precision_", True)
+    monkeypatch.setattr(type(model), "mixed_precision_dtype", dtype)
+    scale_one_y = np.array([-1.0, 1.0])
+    means = np.zeros(3)
+    rounding = interp._rounding(model)
+
+    interp._check_context(
+        "test",
+        scale_one_y,
+        means,
+        means + 12.0 * unit_roundoff,
+        rounding=rounding,
+    )
+    with pytest.raises(ValueError, match="differ from predict's by up to"):
+        interp._check_context(
+            "test", scale_one_y, means, means + 0.5, rounding=rounding
+        )
+    with pytest.raises(ValueError, match="differ from predict's by up to"):
+        interp.explain(
+            model, X, y, X_context, y_context + 1.0, method="gradient"
+        )
 
 
 def test_an_ensemble_or_a_pipeline_takes_its_coarsest_members_rounding(
@@ -1112,7 +1143,7 @@ def test_an_ensemble_or_a_pipeline_takes_its_coarsest_members_rounding(
             type(members[0]), "mixed_precision_dtype", "bfloat16"
         )
         members[0].mixed_precision_ = True
-        assert interp._rounding(whole) == 2.0**-5
+        assert interp._rounding(whole) == 2.0**-3
         assert "mixed_precision=False" in interp._precision_remedy(whole)
         members[0].mixed_precision_ = False
 
