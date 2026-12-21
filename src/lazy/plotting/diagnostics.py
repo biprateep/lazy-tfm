@@ -28,8 +28,11 @@ Two families of diagnostic, and they answer different questions:
   :func:`plot_residuals`. How close is the single value you would quote?
   Scatter, bias, outliers.
 * **Calibration** -- :func:`plot_pit`, :func:`plot_pit_qq`,
-  :func:`plot_coverage`. Are the *widths* honest? A model can have excellent
-  point accuracy and badly wrong error bars, and only these plots show it.
+  :func:`plot_coverage`, :func:`plot_width_vs_error`. Are the *widths* honest?
+  A model can have excellent point accuracy and badly wrong error bars, and
+  only these plots show it.
+* **Group slices** -- :func:`plot_slices`. Does a per-object quantity vary
+  systematically across categories?
 
 :func:`plot_stacked_pdfs` is a third thing again: whether the stacked PDFs
 recover the distribution of the target over the whole sample (for photometric
@@ -51,6 +54,7 @@ from matplotlib import figure as mpl_figure
 import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
+import pandas as pd
 
 from lazy import grid
 from lazy import metrics
@@ -64,6 +68,8 @@ __all__ = [
     "plot_pit",
     "plot_pit_qq",
     "plot_residuals",
+    "plot_slices",
+    "plot_width_vs_error",
     "plot_actual_vs_predicted",
 ]
 
@@ -195,24 +201,42 @@ def _central_range(
     return max(lo - margin, lo_grid), min(hi + margin, hi_grid)
 
 
+def _validate_positive_int(value: int, name: str) -> int:
+    """Validates that ``value`` is a positive integer (excluding ``bool``).
+
+    Raises:
+        ValueError: If ``value`` is a ``bool``, not an integer, or below 1.
+    """
+    if isinstance(value, bool) or not (
+        isinstance(value, int | np.integer) and value >= 1
+    ):
+        raise ValueError(f"{name} must be a positive integer: {name}={value!r}")
+    return int(value)
+
+
 def _finite_pairs(
-    y_true: npt.ArrayLike, y_pred: npt.ArrayLike
+    y_true: npt.ArrayLike,
+    y_pred: npt.ArrayLike,
+    *,
+    names: tuple[str, str] = ("y_true", "y_pred"),
+    empty_message: str = "no object has a finite true and predicted value",
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
-    """The (true, predicted) pairs where both are finite.
+    """The pairs where both arrays are finite.
 
     Raises:
         ValueError: If the shapes differ or no pair is finite.
     """
-    y_true = np.asarray(y_true, dtype=float).ravel()
-    y_pred = np.asarray(y_pred, dtype=float).ravel()
-    if y_true.shape != y_pred.shape:
+    first = np.asarray(y_true, dtype=float).ravel()
+    second = np.asarray(y_pred, dtype=float).ravel()
+    if first.shape != second.shape:
         raise ValueError(
-            f"y_true and y_pred differ in size: {y_true.size} != {y_pred.size}"
+            f"{names[0]} and {names[1]} differ in size: "
+            f"{first.size} != {second.size}"
         )
-    finite = np.isfinite(y_true) & np.isfinite(y_pred)
+    finite = np.isfinite(first) & np.isfinite(second)
     if not finite.any():
-        raise ValueError("no object has a finite true and predicted value")
-    return y_true[finite], y_pred[finite]
+        raise ValueError(empty_message)
+    return first[finite], second[finite]
 
 
 def _finite_pit(pit: npt.ArrayLike) -> npt.NDArray[np.float64]:
@@ -511,6 +535,144 @@ def plot_coverage(
     return ax
 
 
+def plot_width_vs_error(
+    width: npt.ArrayLike,
+    error: npt.ArrayLike,
+    *,
+    n_bins: int = 20,
+    ax: mpl_axes.Axes | None = None,
+    **kwargs: Any,
+) -> mpl_axes.Axes:
+    """Plots median absolute error against predicted interval width.
+
+    Objects are grouped into equal-count quantile bins of ``width``. In each
+    non-empty bin the median width is plotted against the median of
+    ``|error|``, with a shaded 16th-84th percentile band when at least two
+    bins are present. Non-finite ``(width, error)`` pairs are dropped first.
+
+    Args:
+        width: Non-negative predicted interval widths, shape (n_objects,).
+        error: Prediction errors (signed or absolute), shape (n_objects,).
+        n_bins: Number of equal-count quantile bins in ``width``, at least 1.
+        ax: The axes to draw into; a new column-width figure if None.
+        **kwargs: Passed to ``ax.plot`` for the median curve.
+
+    Returns:
+        The axes drawn into.
+
+    Raises:
+        ValueError: If ``n_bins`` is not a positive integer, ``width`` and
+            ``error`` differ in size, no pair is finite, or any finite width
+            is negative.
+    """
+    n_bins = _validate_positive_int(n_bins, "n_bins")
+    w, err = _finite_pairs(
+        width,
+        error,
+        names=("width", "error"),
+        empty_message="no object has a finite width and error",
+    )
+    if (w < 0.0).any():
+        raise ValueError("width must be non-negative")
+    abs_error = np.abs(err)
+    edges = np.unique(np.quantile(w, np.linspace(0.0, 1.0, n_bins + 1)))
+    if len(edges) == 1:
+        xs = edges.astype(float, copy=False)
+        q16, med, q84 = np.percentile(abs_error, [16.0, 50.0, 84.0])
+        low = np.array([q16], dtype=float)
+        median = np.array([med], dtype=float)
+        high = np.array([q84], dtype=float)
+    else:
+        index = np.clip(
+            np.searchsorted(edges, w, side="right") - 1,
+            0,
+            len(edges) - 2,
+        )
+        xs_list: list[float] = []
+        stats_list: list[npt.NDArray[np.float64]] = []
+        for i in range(len(edges) - 1):
+            rows = index == i
+            if rows.any():
+                xs_list.append(float(np.median(w[rows])))
+                stats_list.append(
+                    np.percentile(abs_error[rows], [16.0, 50.0, 84.0])
+                )
+        xs = np.asarray(xs_list, dtype=float)
+        stats = np.asarray(stats_list, dtype=float)
+        low, median, high = stats[:, 0], stats[:, 1], stats[:, 2]
+
+    ax = _axes(ax, width="column", aspect="tall")
+    color = kwargs.setdefault("color", "C0")
+    if "markersize" not in kwargs:
+        kwargs.setdefault("ms", 3)
+    if len(xs) >= 2:
+        ax.fill_between(xs, low, high, alpha=0.3, lw=0, color=color)
+    ax.plot(xs, median, "-o", **kwargs)
+    ax.set_ylim(bottom=0)
+    ax.set_xlabel("interval width")
+    ax.set_ylabel("median absolute error")
+    return ax
+
+
+def plot_slices(
+    values: npt.ArrayLike,
+    groups: npt.ArrayLike | pd.Series | pd.Categorical | pd.Index,
+    *,
+    ax: mpl_axes.Axes | None = None,
+    **kwargs: Any,
+) -> mpl_axes.Axes:
+    """Plots mean values across categorical or discrete groups as a bar chart.
+
+    Rows where ``values`` is not finite or ``groups`` is missing are dropped.
+    Group means and counts come from pandas ``groupby`` so they match a
+    direct grouped summary, and a declared :class:`pandas.Categorical`
+    preserves its category order.
+
+    Args:
+        values: Per-object numeric values to average, shape (n_objects,).
+        groups: Per-object group labels, shape (n_objects,).
+        ax: The axes to draw into; a new column-width figure if None.
+        **kwargs: Passed to ``ax.bar``.
+
+    Returns:
+        The axes drawn into.
+
+    Raises:
+        ValueError: If ``values`` and ``groups`` differ in size or no row has
+            a finite value and a non-missing group.
+    """
+    vals = np.asarray(values, dtype=float).ravel()
+    grp = pd.Series(groups).reset_index(drop=True)
+    if vals.size != len(grp):
+        raise ValueError(
+            f"values and groups differ in size: {vals.size} != {len(grp)}"
+        )
+    keep = np.isfinite(vals) & grp.notna().to_numpy()
+    if not keep.any():
+        raise ValueError("no object has a finite value and non-missing group")
+    filtered_vals = pd.Series(vals[keep])
+    filtered_grp = grp.iloc[np.flatnonzero(keep)].reset_index(drop=True)
+    # sort=True preserves declared Categorical category order in pandas
+    # (sort=False switches to first-appearance order) and sorts other dtypes.
+    summary = filtered_vals.groupby(filtered_grp, observed=True, sort=True).agg(
+        ["mean", "count"]
+    )
+    means = summary["mean"].to_numpy(dtype=float)
+    counts = summary["count"].to_numpy(dtype=int)
+
+    ax = _axes(ax, width="column", aspect="golden")
+    positions = np.arange(len(summary))
+    kwargs.setdefault("color", "C0")
+    bars = ax.bar(positions, means, **kwargs)
+    ax.set_xticks(positions, [str(g) for g in summary.index])
+    ax.bar_label(bars, labels=[f"n={int(c)}" for c in counts], padding=2)
+    if (means.min() < 0.0) and (means.max() > 0.0):
+        ax.axhline(0.0, color="k", ls="--", lw=0.8)
+    ax.set_xlabel("group")
+    ax.set_ylabel("mean value")
+    return ax
+
+
 def plot_stacked_pdfs(
     y_grid: _GridLike,
     pdfs: npt.ArrayLike,
@@ -594,12 +756,7 @@ def _rows_to_draw(
             no row to draw.
     """
     if indices is None:
-        if isinstance(n_objects, bool) or not (
-            isinstance(n_objects, int | np.integer) and n_objects >= 1
-        ):
-            raise ValueError(
-                f"n_objects must be a positive integer: {n_objects=}"
-            )
+        n_objects = _validate_positive_int(n_objects, "n_objects")
         rng = np.random.default_rng(random_state)
         indices = rng.choice(n_rows, size=min(n_objects, n_rows), replace=False)
     indices = np.atleast_1d(np.asarray(indices, dtype=int))
@@ -718,6 +875,7 @@ def diagnostic_panel(
     label: str | None = None,
     bin_edges: npt.ArrayLike | None = None,
     scale: Literal["1+y", "none"] = "none",
+    axes: Sequence[mpl_axes.Axes] | npt.NDArray[np.object_] | None = None,
 ) -> mpl_figure.Figure:
     """Draws the four-panel summary of one estimator.
 
@@ -742,32 +900,63 @@ def diagnostic_panel(
         scale: ``"none"`` for plain residuals, or ``"1+y"`` for the
             photometric-redshift convention, which also draws DC1's
             outlier boundary on the first panel.
+        axes: Four :class:`matplotlib.axes.Axes` sharing one figure, drawn in
+            row-major order. When supplied, ``fig.tight_layout()`` is skipped
+            so the caller's layout is preserved. A new 2x2 figure is created
+            if None.
 
     Returns:
-        The new :class:`matplotlib.figure.Figure`.
+        The :class:`matplotlib.figure.Figure` containing the panels.
 
     Raises:
-        ValueError: If bare centers are not uniformly spaced; pass the Grid
-            or ``bin_edges``.
+        ValueError: If ``axes`` does not contain exactly four matplotlib
+            ``Axes`` from the same figure, or if bare centers are not
+            uniformly spaced (pass the Grid or ``bin_edges``).
     """
+    panel_axes: npt.NDArray[np.object_] | None = None
+    fig: mpl_figure.Figure | None = None
+    if axes is not None:
+        supplied = np.asarray(axes, dtype=object).ravel()
+        if supplied.size != 4:
+            raise ValueError(
+                f"axes must contain 4 matplotlib Axes, got {supplied.size}"
+            )
+        if not all(isinstance(ax, mpl_axes.Axes) for ax in supplied):
+            raise ValueError(
+                f"axes must contain 4 matplotlib Axes, got {supplied.size} "
+                "with a non-Axes element"
+            )
+        figs = {ax.get_figure() for ax in supplied}
+        if len(figs) != 1 or None in figs:
+            raise ValueError("all 4 axes must belong to the same Figure")
+        fig = figs.pop()
+        panel_axes = supplied
+
     y_true = np.asarray(y_true, dtype=float)
     marked = _for_metrics(*_geometry(y_grid, bin_edges))
     y_pred = metrics.grid_point_estimate(marked, pdfs, point)
     _, pit = metrics.pdf_metrics(y_true, marked, pdfs)
 
-    fig, axes = plt.subplots(
-        2, 2, figsize=style.figsize(width="text", aspect=0.85)
-    )
+    if panel_axes is None or fig is None:
+        fig, grid_axes = plt.subplots(
+            2, 2, figsize=style.figsize(width="text", aspect=0.85)
+        )
+        panel_axes = np.asarray(grid_axes, dtype=object).ravel()
+        own_figure = True
+    else:
+        own_figure = False
+
     plot_actual_vs_predicted(
-        y_true, y_pred, ax=axes[0, 0], outlier_lines=scale == "1+y"
+        y_true, y_pred, ax=panel_axes[0], outlier_lines=scale == "1+y"
     )
-    plot_residuals(y_true, y_pred, ax=axes[0, 1], scale=scale)
-    plot_pit_qq(pit, ax=axes[1, 0], label=label)
+    plot_residuals(y_true, y_pred, ax=panel_axes[1], scale=scale)
+    plot_pit_qq(pit, ax=panel_axes[2], label=label)
     plot_stacked_pdfs(
-        y_grid, pdfs, y_true=y_true, ax=axes[1, 1], bin_edges=bin_edges
+        y_grid, pdfs, y_true=y_true, ax=panel_axes[3], bin_edges=bin_edges
     )
-    axes[1, 1].legend(loc="upper right")
+    panel_axes[3].legend(loc="upper right")
     if label:
         fig.suptitle(label)
-    fig.tight_layout()
+    if own_figure:
+        fig.tight_layout()
     return fig

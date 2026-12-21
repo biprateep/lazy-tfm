@@ -7,6 +7,7 @@ import warnings
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 import pytest
 
 import lazy
@@ -409,4 +410,299 @@ def test_bin_edges_out_of_order_are_refused_by_name():
     with pytest.raises(ValueError, match="bin_edges must be strictly"):
         plotting.plot_stacked_pdfs(
             [0.5, 1.5, 2.5], np.ones((1, 3)), bin_edges=[0, 2, 1, 3]
+        )
+
+
+def test_plot_width_vs_error_draws_into_given_axes_with_labels():
+    rng = np.random.default_rng(7)
+    width = rng.uniform(0.1, 2.0, 120)
+    error = rng.normal(0.0, 0.5 * width)
+    _, ax = plt.subplots()
+    returned = plotting.plot_width_vs_error(width, error, n_bins=6, ax=ax)
+    assert returned is ax
+    assert ax.get_xlabel() == "interval width"
+    assert ax.get_ylabel() == "median absolute error"
+    assert ax.get_ylim()[0] == 0.0
+    assert len(ax.lines) == 1
+    assert len(ax.collections) == 1
+
+
+def test_plot_width_vs_error_matches_numpy_quantile_bins():
+    rng = np.random.default_rng(11)
+    width = rng.uniform(0.05, 3.0, 200)
+    error = rng.normal(0.0, width)
+    n_bins = 5
+
+    edges = np.unique(np.quantile(width, np.linspace(0.0, 1.0, n_bins + 1)))
+    index = np.clip(
+        np.searchsorted(edges, width, side="right") - 1, 0, len(edges) - 2
+    )
+    abs_err = np.abs(error)
+    exp_x = np.array([np.median(width[index == i]) for i in range(n_bins)])
+    exp_stats = np.array(
+        [
+            np.percentile(abs_err[index == i], [16.0, 50.0, 84.0])
+            for i in range(n_bins)
+        ]
+    )
+
+    ax = plotting.plot_width_vs_error(width, error, n_bins=n_bins)
+    np.testing.assert_allclose(ax.lines[0].get_xdata(), exp_x)
+    np.testing.assert_allclose(ax.lines[0].get_ydata(), exp_stats[:, 1])
+
+    verts = ax.collections[0].get_paths()[0].vertices
+    for x_val, low_val, high_val in zip(
+        exp_x, exp_stats[:, 0], exp_stats[:, 2], strict=True
+    ):
+        ys = verts[np.isclose(verts[:, 0], x_val), 1]
+        np.testing.assert_allclose([ys.min(), ys.max()], [low_val, high_val])
+
+
+def test_plot_width_vs_error_drops_non_finite_pairs():
+    rng = np.random.default_rng(13)
+    width = rng.uniform(0.2, 1.5, 80)
+    error = rng.normal(0.0, 0.3 * width)
+    clean_ax = plotting.plot_width_vs_error(width, error, n_bins=4)
+    dirty_w = np.r_[width, [np.nan, np.inf, -np.inf, 0.5, -1.0]]
+    dirty_e = np.r_[error, [0.1, 0.2, 0.3, np.nan, np.inf]]
+    dirty_ax = plotting.plot_width_vs_error(dirty_w, dirty_e, n_bins=4)
+    np.testing.assert_array_equal(
+        dirty_ax.lines[0].get_xydata(), clean_ax.lines[0].get_xydata()
+    )
+    np.testing.assert_array_equal(
+        dirty_ax.collections[0].get_paths()[0].vertices,
+        clean_ax.collections[0].get_paths()[0].vertices,
+    )
+
+
+def test_plot_width_vs_error_handles_constant_width_as_one_bin():
+    width = np.full(25, 0.4)
+    error = np.linspace(-1.0, 1.0, 25)
+    ax = plotting.plot_width_vs_error(width, error, n_bins=5)
+    np.testing.assert_allclose(ax.lines[0].get_xdata(), [0.4])
+    np.testing.assert_allclose(
+        ax.lines[0].get_ydata(), [np.median(np.abs(error))]
+    )
+    assert len(ax.collections) == 0
+
+
+def test_plot_width_vs_error_matches_for_signed_and_unsigned_errors():
+    rng = np.random.default_rng(17)
+    width = rng.uniform(0.1, 2.0, 90)
+    error = rng.normal(0.0, 0.4 * width)
+    signed_ax = plotting.plot_width_vs_error(width, error, n_bins=6)
+    unsigned_ax = plotting.plot_width_vs_error(width, np.abs(error), n_bins=6)
+    np.testing.assert_array_equal(
+        signed_ax.lines[0].get_xydata(), unsigned_ax.lines[0].get_xydata()
+    )
+    np.testing.assert_array_equal(
+        signed_ax.collections[0].get_paths()[0].vertices,
+        unsigned_ax.collections[0].get_paths()[0].vertices,
+    )
+
+
+def test_plot_width_vs_error_forwards_style_kwargs_without_conflict():
+    width = np.linspace(0.1, 1.0, 40)
+    error = np.linspace(-0.2, 0.2, 40)
+    ax = plotting.plot_width_vs_error(
+        width, error, n_bins=4, color="C1", markersize=5, label="sharpness"
+    )
+    assert ax.lines[0].get_color() == "C1"
+    assert ax.lines[0].get_markersize() == 5
+    assert ax.lines[0].get_label() == "sharpness"
+
+
+@pytest.mark.parametrize("n_bins", [0, -1, True, 1.5])
+def test_plot_width_vs_error_refuses_invalid_n_bins(n_bins):
+    with pytest.raises(ValueError, match="n_bins"):
+        plotting.plot_width_vs_error([0.1, 0.2], [0.0, 0.1], n_bins=n_bins)
+
+
+def test_plot_width_vs_error_refuses_negative_mismatched_and_all_nan_inputs():
+    with pytest.raises(ValueError, match="width"):
+        plotting.plot_width_vs_error([-0.1, 0.5], [0.1, 0.2])
+    with pytest.raises(ValueError, match="width and error"):
+        plotting.plot_width_vs_error([0.1, 0.2], [0.1])
+    with pytest.raises(ValueError, match="finite"):
+        plotting.plot_width_vs_error([np.nan, np.inf], [1.0, 2.0])
+
+
+def test_plot_slices_matches_pandas_groupby_for_unsorted_strings():
+    values = np.array([1.0, 3.0, 2.0, 4.0, 10.0])
+    groups = ["zebra", "alpha", "zebra", "middle", "alpha"]
+    expected = pd.Series(values).groupby(groups).agg(["mean", "count"])
+
+    _, ax = plt.subplots()
+    returned = plotting.plot_slices(values, groups, ax=ax)
+    assert returned is ax
+    assert ax.get_xlabel() == "group"
+    assert ax.get_ylabel() == "mean value"
+    heights = np.array([patch.get_height() for patch in ax.patches])
+    np.testing.assert_array_equal(heights, expected["mean"].to_numpy())
+    assert [tick.get_text() for tick in ax.get_xticklabels()] == list(
+        expected.index
+    )
+    assert [txt.get_text() for txt in ax.texts] == [
+        f"n={int(c)}" for c in expected["count"]
+    ]
+    assert len(ax.lines) == 0
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+def test_plot_slices_preserves_declared_categorical_order(ordered):
+    values = np.array([1.0, 2.0, 5.0, 9.0, 11.0])
+    categories = ["high", "low", "unused", "mid"]
+    groups = pd.Categorical(
+        ["mid", "high", "low", "high", "low"],
+        categories=categories,
+        ordered=ordered,
+    )
+    expected = (
+        pd.Series(values)
+        .groupby(groups, observed=True, sort=True)
+        .agg(["mean", "count"])
+    )
+
+    ax = plotting.plot_slices(values, groups)
+    heights = np.array([patch.get_height() for patch in ax.patches])
+    np.testing.assert_array_equal(heights, expected["mean"].to_numpy())
+    assert [tick.get_text() for tick in ax.get_xticklabels()] == [
+        "high",
+        "low",
+        "mid",
+    ]
+    assert [txt.get_text() for txt in ax.texts] == [
+        f"n={int(c)}" for c in expected["count"]
+    ]
+
+
+def test_plot_slices_drops_non_finite_values_missing_groups_and_custom_index():
+    values = np.array([2.0, np.nan, np.inf, 6.0, 4.0, -2.0])
+    groups = pd.Series(
+        ["b", "b", "a", None, "a", np.nan], index=[10, 20, 30, 40, 50, 60]
+    )
+    ax = plotting.plot_slices(values, groups)
+    heights = np.array([patch.get_height() for patch in ax.patches])
+    np.testing.assert_array_equal(heights, [4.0, 2.0])
+    assert [tick.get_text() for tick in ax.get_xticklabels()] == ["a", "b"]
+    assert [txt.get_text() for txt in ax.texts] == ["n=1", "n=1"]
+
+
+def test_plot_slices_adds_zero_line_only_when_means_cross_zero():
+    cross_ax = plotting.plot_slices([-1.0, 2.0, -3.0], ["a", "b", "a"])
+    assert len(cross_ax.lines) == 1
+    np.testing.assert_array_equal(cross_ax.lines[0].get_ydata(), [0.0, 0.0])
+
+    pos_ax = plotting.plot_slices([1.0, 2.0], ["a", "b"])
+    neg_ax = plotting.plot_slices([-1.0, -2.0], ["a", "b"])
+    assert len(pos_ax.lines) == 0
+    assert len(neg_ax.lines) == 0
+
+
+def test_plot_slices_refuses_mismatched_and_empty_valid_inputs():
+    with pytest.raises(ValueError, match="values and groups"):
+        plotting.plot_slices([1.0, 2.0], ["a"])
+    with pytest.raises(ValueError, match="finite value"):
+        plotting.plot_slices([np.nan, 1.0], ["a", None])
+    with pytest.raises(ValueError, match="finite value"):
+        plotting.plot_slices([], [])
+
+
+def _panel_snapshot(ax):
+    lines = [line.get_xydata().copy() for line in ax.lines]
+    meshes = [
+        np.ma.filled(col.get_array(), np.nan)
+        for col in ax.collections
+        if hasattr(col, "get_array") and col.get_array() is not None
+    ]
+    polys = [
+        col.get_paths()[0].vertices.copy()
+        for col in ax.collections
+        if col.get_paths()
+    ]
+    patches = [patch.get_xy().copy() for patch in ax.patches]
+    return lines, meshes, polys, patches
+
+
+def test_diagnostic_panel_supplied_axes_match_default_and_skip_tight_layout(
+    predictions, monkeypatch
+):
+    y_true, pdfs, _ = predictions
+    centers = lazy.datasets.DC1_GRID.centers
+    default_fig = plotting.diagnostic_panel(
+        y_true, centers, pdfs, point="mode", label="model"
+    )
+    supplied_fig, supplied_axes = plt.subplots(2, 2, figsize=(7.0, 6.0))
+    tight_called = False
+
+    def fail_if_called(*args, **kwargs):
+        nonlocal tight_called
+        tight_called = True
+
+    monkeypatch.setattr(supplied_fig, "tight_layout", fail_if_called)
+    returned_fig = plotting.diagnostic_panel(
+        y_true,
+        centers,
+        pdfs,
+        point="mode",
+        label="model",
+        axes=supplied_axes,
+    )
+    assert returned_fig is supplied_fig
+    assert not tight_called
+    assert supplied_fig.axes == list(supplied_axes.ravel())
+    assert supplied_fig._suptitle.get_text() == "model"
+
+    for default_ax, supplied_ax in zip(
+        default_fig.axes, supplied_axes.ravel(), strict=True
+    ):
+        d_lines, d_meshes, d_polys, d_patches = _panel_snapshot(default_ax)
+        s_lines, s_meshes, s_polys, s_patches = _panel_snapshot(supplied_ax)
+        assert len(d_lines) == len(s_lines)
+        for dl, sl in zip(d_lines, s_lines, strict=True):
+            np.testing.assert_array_equal(dl, sl)
+        assert len(d_meshes) == len(s_meshes)
+        for dm, sm in zip(d_meshes, s_meshes, strict=True):
+            np.testing.assert_array_equal(dm, sm)
+        assert len(d_polys) == len(s_polys)
+        for dp, sp in zip(d_polys, s_polys, strict=True):
+            np.testing.assert_array_equal(dp, sp)
+        assert len(d_patches) == len(s_patches)
+        for dp, sp in zip(d_patches, s_patches, strict=True):
+            np.testing.assert_array_equal(dp, sp)
+
+
+@pytest.mark.parametrize("shape", [(1,), (3,), (2, 3)])
+def test_diagnostic_panel_refuses_wrong_number_of_axes(predictions, shape):
+    y_true, pdfs, _ = predictions
+    fig = plt.figure()
+    count = int(np.prod(shape))
+    bad_axes = np.array(
+        [fig.add_subplot(1, count, i + 1) for i in range(count)], dtype=object
+    ).reshape(shape)
+    with pytest.raises(ValueError, match=f"4.*{count}"):
+        plotting.diagnostic_panel(
+            y_true, lazy.datasets.DC1_GRID.centers, pdfs, axes=bad_axes
+        )
+
+
+def test_diagnostic_panel_refuses_non_axes_and_mixed_figures(predictions):
+    y_true, pdfs, _ = predictions
+    centers = lazy.datasets.DC1_GRID.centers
+    fig_a, axes_a = plt.subplots(2, 2)
+    with pytest.raises(ValueError, match="4.*non-Axes"):
+        plotting.diagnostic_panel(
+            y_true,
+            centers,
+            pdfs,
+            axes=[axes_a[0, 0], axes_a[0, 1], axes_a[1, 0], "not-an-axes"],
+        )
+    fig_b, ax_b = plt.subplots()
+    assert fig_a is not fig_b
+    with pytest.raises(ValueError, match="same Figure"):
+        plotting.diagnostic_panel(
+            y_true,
+            centers,
+            pdfs,
+            axes=[axes_a[0, 0], axes_a[0, 1], axes_a[1, 0], ax_b],
         )
