@@ -13,8 +13,9 @@ serves them all without approximation:
 * :class:`QuantileDistribution` -- values at fixed cumulative levels,
   linear in between, each tail beyond the outermost levels spread evenly
   over one quantile spacing (qp's ``quant``);
-* :class:`MixtureDistribution` -- a weighted mixture of histograms whose
-  buckets may differ, as bagged members and TabFM's dithers produce.
+* :class:`MixtureDistribution` -- a weighted mixture of continuous
+  distributions (histograms, quantiles, or nested mixtures, flattened on
+  construction), as bagged members and TabFM's dithers produce.
 
 The method names are those of :mod:`scipy.stats` and LSST DESC's ``qp``:
 ``pdf``, ``cdf``, ``ppf``, ``sf``, ``rvs``, ``mean``, ``median``, ``mode``,
@@ -50,7 +51,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 import dataclasses
 import operator
-from typing import Any, Literal, overload, TypeAlias
+from typing import Any, cast, Literal, overload, TypeAlias
 
 import array_api_compat
 import numpy as np
@@ -1381,21 +1382,29 @@ class QuantileDistribution(_Base):
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class MixtureDistribution(_Base):
-    """A weighted mixture of histogram distributions with their own buckets.
+    """A weighted mixture of continuous distributions.
 
-    Bagged ensemble members and TabFM's dithered hierarchies each put their
-    masses in different buckets, which cannot be added bucket by bucket; the
-    mixture keeps them apart, so its densities on any grid are the weighted
-    average of the components' (what averaging on the output grid always
-    meant), and its CDF is exact on the union of all the components' edges.
+    Components may be :class:`HistogramDistribution`,
+    :class:`QuantileDistribution`, or nested :class:`MixtureDistribution`
+    instances (flattened on construction with weights multiplied). Bagged
+    ensemble members and TabFM's dithered hierarchies each put their masses
+    in different buckets, which cannot be added bucket by bucket; the
+    mixture keeps components apart, so its densities on any grid are the
+    weighted average of the components' (what averaging on the output grid
+    always meant), and its CDF is exact on the union of the components'
+    knots. Operations that require shared edges across rows (``bins``,
+    ``to_histogram()``, and ``to_qp()``) raise ``TypeError`` when any
+    component is a :class:`QuantileDistribution`; use ``histogramize(bins)``
+    with explicit edges instead.
 
     Attributes:
-        components: The mixed distributions, all with the same rows.
+        components: The flattened continuous distributions, all with the
+            same rows.
         weights: Their weights, shape (n_components,), summing to one.
         ancil: Optional per-row metadata, each value of length n_rows.
     """
 
-    components: tuple[HistogramDistribution, ...]
+    components: tuple[Distribution, ...]
     weights: _typing.FloatArray
     ancil: dict[str, Any] | None = None
 
@@ -1403,11 +1412,36 @@ class MixtureDistribution(_Base):
         components = tuple(self.components)
         if not components:
             raise ValueError("a mixture needs at least one component")
-        if any(not isinstance(c, HistogramDistribution) for c in components):
-            raise TypeError("mixture components must be HistogramDistribution")
+        if any(
+            not isinstance(
+                c,
+                (
+                    HistogramDistribution,
+                    QuantileDistribution,
+                    MixtureDistribution,
+                ),
+            )
+            for c in components
+        ):
+            raise TypeError(
+                "mixture components must be HistogramDistribution, "
+                "QuantileDistribution, or MixtureDistribution"
+            )
         if len({c.npdf for c in components}) != 1:
             raise ValueError("every component must have the same rows")
         weights = _arrays.normalized_weights(self.weights, len(components))
+        if any(isinstance(c, MixtureDistribution) for c in components):
+            flat_components: list[Distribution] = []
+            flat_weights: list[float] = []
+            for comp, weight in zip(components, weights, strict=True):
+                if isinstance(comp, MixtureDistribution):
+                    flat_components.extend(comp.components)
+                    flat_weights.extend((weight * comp.weights).tolist())
+                else:
+                    flat_components.append(comp)
+                    flat_weights.append(float(weight))
+            components = tuple(flat_components)
+            weights = _arrays.normalized_weights(flat_weights, len(components))
         object.__setattr__(self, "components", components)
         object.__setattr__(self, "weights", _freeze(weights))
         object.__setattr__(
@@ -1417,10 +1451,12 @@ class MixtureDistribution(_Base):
     @classmethod
     def equal(
         cls,
-        components: Sequence[HistogramDistribution],
+        components: Sequence[Distribution],
         ancil: Ancil | None = None,
     ) -> MixtureDistribution:
         """An equal-weight mixture of ``components``."""
+        if not components:
+            raise ValueError("a mixture needs at least one component")
         return cls(
             tuple(components),
             np.full(len(components), 1.0 / len(components)),
@@ -1432,6 +1468,24 @@ class MixtureDistribution(_Base):
         """The number of rows (objects)."""
         return self.components[0].npdf
 
+    def _all_histograms(self) -> bool:
+        """Whether every stored component is a HistogramDistribution."""
+        return all(
+            isinstance(c, HistogramDistribution) for c in self.components
+        )
+
+    def _require_shared_bins(
+        self, operation: str
+    ) -> tuple[HistogramDistribution, ...]:
+        """Returns histogram components, or raises for per-row knots."""
+        if not self._all_histograms():
+            raise TypeError(
+                f"{operation} requires components with shared bins, not"
+                " per-row knots; call histogramize(bins) with explicit edges"
+                " instead"
+            )
+        return cast(tuple[HistogramDistribution, ...], self.components)
+
     @property
     def bins(self) -> _typing.FloatArray:
         """The union of the components' edges, shape (n_edges,).
@@ -1439,11 +1493,16 @@ class MixtureDistribution(_Base):
         Each atom location where any component has a zero-width bucket
         ``[x, x]`` is included twice so repeated identical atoms merge into a
         single zero-width bucket in the union.
+
+        Raises:
+            TypeError: If any component is a :class:`QuantileDistribution`
+                (call ``histogramize(bins)`` with explicit edges instead).
         """
-        edges = np.unique(np.concatenate([c.bins for c in self.components]))
+        components = self._require_shared_bins("bins")
+        edges = np.unique(np.concatenate([c.bins for c in components]))
         atoms = np.unique(
             np.concatenate(
-                [c.bins[:-1][np.diff(c.bins) == 0] for c in self.components]
+                [c.bins[:-1][np.diff(c.bins) == 0] for c in components]
             )
         )
         if atoms.size:
@@ -1458,7 +1517,7 @@ class MixtureDistribution(_Base):
 
     def _with_components(
         self,
-        components: tuple[HistogramDistribution, ...],
+        components: tuple[Distribution, ...],
         ancil: dict[str, Any] | None,
     ) -> MixtureDistribution:
         """A mixture of ``components`` with this one's weights, bit for bit.
@@ -1477,7 +1536,12 @@ class MixtureDistribution(_Base):
         The rows are built a block at a time, so the components' CDFs
         exist for one block at once. The result takes ``8 * n_rows *
         n_edges`` bytes, held twice while the constructor copies it.
+
+        Raises:
+            TypeError: If any component is a :class:`QuantileDistribution`
+                (call ``histogramize(bins)`` with explicit edges instead).
         """
+        self._require_shared_bins("to_histogram()")
         bins = self.bins
         masses = np.empty((self.npdf, bins.size - 1))
         for rows, block in self._histogram_blocks():
@@ -1506,6 +1570,61 @@ class MixtureDistribution(_Base):
         for start in range(0, max(self.npdf, 1), size):
             rows = slice(start, start + size)
             yield rows, self[rows].histogramize(bins)
+
+    def _iter_row_histograms(
+        self,
+    ) -> Iterator[tuple[int, HistogramDistribution]]:
+        """Each row's exact histogram on the union of its components' knots."""
+        if self.npdf == 0:
+            return
+        knots_per_row = 0
+        for comp in self.components:
+            if isinstance(comp, HistogramDistribution):
+                knots_per_row += comp.bins.size
+            elif isinstance(comp, QuantileDistribution):
+                knots_per_row += comp.quants.size + 2
+        block_size = max(1, _MIXTURE_BLOCK_BYTES // (8 * max(knots_per_row, 1)))
+        hist_static: dict[
+            int, tuple[_typing.FloatArray, _typing.FloatArray]
+        ] = {}
+        for k, comp in enumerate(self.components):
+            if isinstance(comp, HistogramDistribution):
+                hist_static[k] = (
+                    comp.bins,
+                    comp.bins[:-1][np.diff(comp.bins) == 0],
+                )
+        for start in range(0, self.npdf, block_size):
+            stop = min(start + block_size, self.npdf)
+            block = self[start:stop]
+            q_knots_by_comp: dict[int, _typing.FloatArray] = {}
+            for k, comp in enumerate(block.components):
+                if isinstance(comp, QuantileDistribution):
+                    _, q_knots_by_comp[k] = _knots(comp.quants, comp.locs)
+            for offset in range(stop - start):
+                row_knots: list[_typing.FloatArray] = []
+                row_atoms: list[_typing.FloatArray] = []
+                for k in range(len(block.components)):
+                    if k in hist_static:
+                        bins, atoms = hist_static[k]
+                        row_knots.append(bins)
+                        if atoms.size:
+                            row_atoms.append(atoms)
+                    else:
+                        knots = q_knots_by_comp[k][offset]
+                        row_knots.append(knots)
+                        atoms = knots[:-1][np.diff(knots) == 0]
+                        if atoms.size:
+                            row_atoms.append(atoms)
+                edges = np.unique(np.concatenate(row_knots))
+                if row_atoms:
+                    unique_atoms = np.unique(np.concatenate(row_atoms))
+                    row_bins = np.sort(np.concatenate([edges, unique_atoms]))
+                else:
+                    row_bins = edges
+                yield (
+                    start + offset,
+                    block[offset : offset + 1].histogramize(row_bins),
+                )
 
     def on_grid(self, grid: grid_lib.Grid) -> _typing.FloatArray:
         """Densities on ``grid`` as ``predict_proba`` gives them.
@@ -1548,12 +1667,17 @@ class MixtureDistribution(_Base):
         )
 
     def _crps_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
-        return np.concatenate(
-            [
-                block._crps_rows(values[rows])  # noqa: SLF001 - same module.
-                for rows, block in self._histogram_blocks()
-            ]
-        )
+        if self._all_histograms():
+            return np.concatenate(
+                [
+                    block._crps_rows(values[rows])  # noqa: SLF001 - same module.
+                    for rows, block in self._histogram_blocks()
+                ]
+            )
+        out = np.empty(self.npdf, dtype=np.float64)
+        for idx, row_hist in self._iter_row_histograms():
+            out[idx] = row_hist._crps_rows(values[idx : idx + 1])[0]  # noqa: SLF001 - same module.
+        return out
 
     def _atoms(self, values: _typing.FloatArray) -> _typing.FloatArray | None:
         atoms = [c._atoms(values) for c in self.components]  # noqa: SLF001 - same module.
@@ -1573,12 +1697,17 @@ class MixtureDistribution(_Base):
     def _ppf_rows(self, levels: _typing.FloatArray) -> _typing.FloatArray:
         # The union histogram is the same distribution, so its inverse is
         # this one's.
-        return np.concatenate(
-            [
-                block._ppf_rows(levels[rows])  # noqa: SLF001 - same module.
-                for rows, block in self._histogram_blocks()
-            ]
-        )
+        if self._all_histograms():
+            return np.concatenate(
+                [
+                    block._ppf_rows(levels[rows])  # noqa: SLF001 - same module.
+                    for rows, block in self._histogram_blocks()
+                ]
+            )
+        out = np.empty(levels.shape, dtype=np.float64)
+        for idx, row_hist in self._iter_row_histograms():
+            out[idx] = row_hist._ppf_rows(levels[idx : idx + 1])[0]  # noqa: SLF001 - same module.
+        return out
 
     def mean(self) -> _typing.FloatArray:
         """The mean of each row, shape (n_rows,)."""
@@ -1600,17 +1729,25 @@ class MixtureDistribution(_Base):
         )
 
     def mode(self) -> _typing.FloatArray:
-        """The center of each row's densest union bucket, shape (n_rows,)."""
-        return np.concatenate(
-            [block.mode() for _, block in self._histogram_blocks()]
-        )
+        """The center of each row's densest union interval, shape (n_rows,)."""
+        if self._all_histograms():
+            return np.concatenate(
+                [block.mode() for _, block in self._histogram_blocks()]
+            )
+        out = np.empty(self.npdf, dtype=np.float64)
+        for idx, row_hist in self._iter_row_histograms():
+            out[idx] = row_hist.mode()[0]
+        return out
 
     def to_qp(self) -> Any:
         """The mixture as a ``qp.Ensemble`` (``hist`` on the union edges).
 
         Raises:
             ImportError: If qp is not installed.
+            TypeError: If any component is a :class:`QuantileDistribution`
+                (call ``histogramize(bins)`` with explicit edges instead).
         """
+        self._require_shared_bins("to_qp()")
         return self.to_histogram().to_qp()
 
 

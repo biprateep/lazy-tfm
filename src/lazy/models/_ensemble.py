@@ -3116,7 +3116,15 @@ def _mixture(
     component_weights: list[float] = []
     for part, weight in zip(parts, weights, strict=True):
         if isinstance(part, distributions.MixtureDistribution):
-            components.extend(part.components)
+            for component in part.components:
+                if not isinstance(
+                    component, distributions.HistogramDistribution
+                ):
+                    raise TypeError(
+                        f"cannot mix a {type(component).__name__}; "
+                        "mixtures take histograms"
+                    )
+                components.append(component)
             component_weights.extend(weight * part.weights)
         elif isinstance(part, distributions.HistogramDistribution):
             components.append(part)
