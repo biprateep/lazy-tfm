@@ -660,6 +660,22 @@ class _Base:
         """
         raise NotImplementedError
 
+    def _pdf_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        """Each row's density at its own value, shape (n_rows,)."""
+        raise NotImplementedError
+
+    def _atom_at_truth(self, values: _typing.FloatArray) -> _typing.BoolArray:
+        """Whether each row places positive point mass at ``values[i]``."""
+        raise NotImplementedError
+
+    def _has_atom(self) -> _typing.BoolArray:
+        """Whether each row has a positive point mass anywhere."""
+        raise NotImplementedError
+
+    def _integral_sq(self) -> _typing.FloatArray:
+        """Exact ``integral p_i(x)^2 dx`` over each row's continuous pieces."""
+        raise NotImplementedError
+
     def _cdf_left(self, values: _typing.FloatArray) -> _typing.FloatArray:
         """Each row's left-limit CDF ``F(y-)`` at ``values``."""
         cdf = self.cdf(values)
@@ -1015,6 +1031,72 @@ class HistogramDistribution(_Base):
     def _atoms(self, values: _typing.FloatArray) -> _typing.FloatArray | None:
         return _histogram_atoms(self.bins, self.probabilities, values)
 
+    def _pdf_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        if self.npdf == 0:
+            return np.zeros(0, dtype=np.float64)
+        widths = self.widths
+        index = _closed_bucket(self.bins, values)
+        inside = (index >= 0) & (index < widths.size)
+        clipped = np.clip(index, 0, widths.size - 1)
+        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * self.bins.size))
+        out = np.zeros(self.npdf, dtype=np.float64)
+        for start in range(0, self.npdf, size):
+            stop = min(start + size, self.npdf)
+            probs = _probabilities(self.masses[start:stop], widths)
+            idx = clipped[start:stop]
+            rows = np.arange(stop - start)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                density = np.where(
+                    widths[idx] > 0, probs[rows, idx] / widths[idx], 0.0
+                )
+            out[start:stop] = np.where(inside[start:stop], density, 0.0)
+        return out
+
+    def _atom_at_truth(self, values: _typing.FloatArray) -> _typing.BoolArray:
+        if self.npdf == 0:
+            return np.zeros(0, dtype=bool)
+        zero = np.diff(self.bins) == 0
+        if not zero.any():
+            return np.zeros(self.npdf, dtype=bool)
+        atom_locs = self.bins[:-1][zero]
+        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * max(int(zero.sum()), 1)))
+        out = np.zeros(self.npdf, dtype=bool)
+        for start in range(0, self.npdf, size):
+            stop = min(start + size, self.npdf)
+            positive = self.masses[start:stop][:, zero] > 0
+            match = values[start:stop, None] == atom_locs[None, :]
+            out[start:stop] = (match & positive).any(axis=1)
+        return out
+
+    def _has_atom(self) -> _typing.BoolArray:
+        if self.npdf == 0:
+            return np.zeros(0, dtype=bool)
+        zero = np.diff(self.bins) == 0
+        if not zero.any():
+            return np.zeros(self.npdf, dtype=bool)
+        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * max(int(zero.sum()), 1)))
+        out = np.zeros(self.npdf, dtype=bool)
+        for start in range(0, self.npdf, size):
+            stop = min(start + size, self.npdf)
+            out[start:stop] = (self.masses[start:stop][:, zero] > 0).any(axis=1)
+        return out
+
+    def _integral_sq(self) -> _typing.FloatArray:
+        if self.npdf == 0:
+            return np.zeros(0, dtype=np.float64)
+        widths = self.widths
+        pos = widths > 0
+        if not pos.any():
+            return np.zeros(self.npdf, dtype=np.float64)
+        pos_widths = widths[pos]
+        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * self.bins.size))
+        out = np.empty(self.npdf, dtype=np.float64)
+        for start in range(0, self.npdf, size):
+            stop = min(start + size, self.npdf)
+            probs = _probabilities(self.masses[start:stop], widths)
+            out[start:stop] = (probs[:, pos] ** 2 / pos_widths).sum(axis=1)
+        return out
+
     def _cdf_left(self, values: _typing.FloatArray) -> _typing.FloatArray:
         return _histogram_cdf(self.bins, self.probabilities, values, left=True)
 
@@ -1288,8 +1370,82 @@ class QuantileDistribution(_Base):
         return _quantile_cdf(self.quants, self.locs, values[:, None])[:, 0]
 
     def _crps_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
-        levels, knots = _knots(self.quants, self.locs)
-        return _arrays.crps_piecewise_linear(values, knots, levels)
+        if self.npdf == 0:
+            return np.empty(0, dtype=np.float64)
+        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * max(self.locs.shape[1], 1)))
+        out = np.empty(self.npdf, dtype=np.float64)
+        for start in range(0, self.npdf, size):
+            stop = min(start + size, self.npdf)
+            levels, knots = _knots(self.quants, self.locs[start:stop])
+            out[start:stop] = _arrays.crps_piecewise_linear(
+                values[start:stop], knots, levels
+            )
+        return out
+
+    def _pdf_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        if self.npdf == 0:
+            return np.zeros(0, dtype=np.float64)
+        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * max(self.locs.shape[1], 1)))
+        out = np.empty(self.npdf, dtype=np.float64)
+        for start in range(0, self.npdf, size):
+            stop = min(start + size, self.npdf)
+            locs = self.locs[start:stop]
+            mass, gap = _quantile_pieces(
+                self.quants, locs, values[start:stop, None]
+            )
+            rows = np.arange(stop - start)
+            width = np.diff(locs, axis=1)[rows, gap[:, 0]]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                out[start:stop] = np.where(
+                    (mass[:, 0] > 0) & (width > 0), mass[:, 0] / width, 0.0
+                )
+        return out
+
+    def _atom_at_truth(self, values: _typing.FloatArray) -> _typing.BoolArray:
+        if self.npdf == 0:
+            return np.zeros(0, dtype=bool)
+        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * max(self.locs.shape[1], 1)))
+        out = np.zeros(self.npdf, dtype=bool)
+        for start in range(0, self.npdf, size):
+            stop = min(start + size, self.npdf)
+            locs = self.locs[start:stop]
+            if not (locs[:, 1:] == locs[:, :-1]).any():
+                continue
+            levels, knots = _knots(self.quants, locs)
+            tied = (np.diff(knots, axis=1) == 0) & (np.diff(levels) > 0)
+            match = knots[:, :-1] == values[start:stop, None]
+            out[start:stop] = (tied & match).any(axis=1)
+        return out
+
+    def _has_atom(self) -> _typing.BoolArray:
+        if self.npdf == 0:
+            return np.zeros(0, dtype=bool)
+        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * max(self.locs.shape[1], 1)))
+        out = np.zeros(self.npdf, dtype=bool)
+        for start in range(0, self.npdf, size):
+            stop = min(start + size, self.npdf)
+            locs = self.locs[start:stop]
+            if not (locs[:, 1:] == locs[:, :-1]).any():
+                continue
+            levels, knots = _knots(self.quants, locs)
+            tied = (np.diff(knots, axis=1) == 0) & (np.diff(levels) > 0)
+            out[start:stop] = tied.any(axis=1)
+        return out
+
+    def _integral_sq(self) -> _typing.FloatArray:
+        if self.npdf == 0:
+            return np.zeros(0, dtype=np.float64)
+        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * max(self.locs.shape[1], 1)))
+        out = np.empty(self.npdf, dtype=np.float64)
+        for start in range(0, self.npdf, size):
+            stop = min(start + size, self.npdf)
+            levels, knots = _knots(self.quants, self.locs[start:stop])
+            dx = np.diff(knots, axis=1)
+            dm = np.diff(levels)
+            pos = dx > 0
+            safe_dx = np.where(pos, dx, 1.0)
+            out[start:stop] = np.where(pos, (dm**2) / safe_dx, 0.0).sum(axis=1)
+        return out
 
     def pdf(self, values: npt.ArrayLike) -> _typing.FloatArray:
         """The density at ``values``, shape (n_rows, len(values)).
@@ -1693,6 +1849,45 @@ class MixtureDistribution(_Base):
             return None
         zero = np.zeros((self.npdf, values.size))
         return self._weighted(zero if a is None else a for a in atoms)
+
+    def _pdf_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        return self._weighted(
+            c._pdf_rows(values)  # noqa: SLF001 - same module.
+            for c in self.components
+        )
+
+    def _atom_at_truth(self, values: _typing.FloatArray) -> _typing.BoolArray:
+        present = np.zeros(self.npdf, dtype=bool)
+        for weight, component in zip(
+            self.weights, self.components, strict=True
+        ):
+            if weight > 0.0:
+                present |= component._atom_at_truth(values)  # noqa: SLF001 - same module.
+        return present
+
+    def _has_atom(self) -> _typing.BoolArray:
+        present = np.zeros(self.npdf, dtype=bool)
+        for weight, component in zip(
+            self.weights, self.components, strict=True
+        ):
+            if weight > 0.0:
+                present |= component._has_atom()  # noqa: SLF001 - same module.
+        return present
+
+    def _integral_sq(self) -> _typing.FloatArray:
+        if self.npdf == 0:
+            return np.zeros(0, dtype=np.float64)
+        if self._all_histograms():
+            return np.concatenate(
+                [
+                    block._integral_sq()  # noqa: SLF001 - same module.
+                    for _, block in self._histogram_blocks()
+                ]
+            )
+        out = np.empty(self.npdf, dtype=np.float64)
+        for idx, row_hist in self._iter_row_histograms():
+            out[idx] = row_hist._integral_sq()[0]  # noqa: SLF001 - same module.
+        return out
 
     def _cdf_left(self, values: _typing.FloatArray) -> _typing.FloatArray:
         return _unit(

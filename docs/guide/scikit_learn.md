@@ -105,9 +105,9 @@ result = inspection.permutation_importance(
 )
 ```
 
-Without a grid, each estimator is scored on its default grid. Pass one grid,
-`metrics.density_scorer("crps", grid)`, to compare estimators whose default
-grids differ.
+Without a grid, each regression estimator is scored on its native distribution
+(pass one grid, `metrics.density_scorer("crps", grid)`, to score on a shared
+grid instead).
 
 On a classifier, `density_scorer` indexes by `classes_`; for ordered
 categoricals, see [With scikit-learn](classification.md#with-scikit-learn).

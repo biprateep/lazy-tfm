@@ -1094,147 +1094,71 @@ lower-is-better score that :func:`density_scorer` negates so higher is better.
 """
 
 
-def _native_pdf_rows(
-    dist: distributions.Distribution, truth: _typing.FloatArray
-) -> _typing.FloatArray:
-    """Each row's native density ``p_i(truth[i])``, shape ``(n_rows,)``."""
-    if isinstance(dist, distributions.HistogramDistribution):
-        widths = dist.widths
-        index = distributions._closed_bucket(dist.bins, truth)  # noqa: SLF001 - same package.
-        inside = (index >= 0) & (index < widths.size)
-        clipped = np.clip(index, 0, widths.size - 1)
-        probs = dist.probabilities[np.arange(dist.npdf), clipped]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            return np.where(
-                inside & (widths[clipped] > 0), probs / widths[clipped], 0.0
-            )
-    if isinstance(dist, distributions.QuantileDistribution):
-        mass, gap = distributions._quantile_pieces(  # noqa: SLF001 - same package.
-            dist.quants, dist.locs, truth[:, None]
-        )
-        width = np.diff(dist.locs, axis=1)[np.arange(dist.npdf), gap[:, 0]]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            return np.where(
-                (mass[:, 0] > 0) & (width > 0), mass[:, 0] / width, 0.0
-            )
-    return _arrays.weighted_sum(
-        dist.weights, (_native_pdf_rows(c, truth) for c in dist.components)
-    )
-
-
-def _native_atom_at_truth(
-    dist: distributions.Distribution, truth: _typing.FloatArray
-) -> _typing.BoolArray:
-    """Whether each row places positive point mass at ``truth[i]``."""
-    if dist.npdf == 0:
-        return np.zeros(0, dtype=bool)
-    if isinstance(dist, distributions.HistogramDistribution):
-        zero = np.diff(dist.bins) == 0
-        if not zero.any():
-            return np.zeros(dist.npdf, dtype=bool)
-        atom_locs = dist.bins[:-1][zero]
-        probs_zero = dist.probabilities[:, zero]
-        return np.asarray(
-            ((truth[:, None] == atom_locs[None, :]) & (probs_zero > 0)).any(
-                axis=1
-            ),
-            dtype=bool,
-        )
-    if isinstance(dist, distributions.QuantileDistribution):
-        if not (dist.locs[:, 1:] == dist.locs[:, :-1]).any():
-            return np.zeros(dist.npdf, dtype=bool)
-        levels, knots = distributions._knots(dist.quants, dist.locs)  # noqa: SLF001 - same package.
-        tied = (np.diff(knots, axis=1) == 0) & (np.diff(levels) > 0)
-        return np.asarray(
-            (tied & (knots[:, :-1] == truth[:, None])).any(axis=1),
-            dtype=bool,
-        )
-    present = np.zeros(dist.npdf, dtype=bool)
-    for weight, component in zip(dist.weights, dist.components, strict=True):
-        if weight > 0.0:
-            present |= _native_atom_at_truth(component, truth)
-    return present
-
-
-def _histogram_integral_sq(
-    dist: distributions.HistogramDistribution,
-) -> _typing.FloatArray:
-    """Exact ``integral p_i(x)^2 dx`` for each row of a histogram."""
-    pos = dist.widths > 0
-    if not pos.any():
-        return np.zeros(dist.npdf, dtype=np.float64)
-    return np.asarray(
-        (dist.probabilities[:, pos] ** 2 / dist.widths[pos]).sum(axis=1),
-        dtype=np.float64,
-    )
-
-
-def _native_integral_sq(
-    dist: distributions.Distribution,
-) -> _typing.FloatArray:
-    """Exact ``integral p_i(x)^2 dx`` for each row of a continuous law."""
-    if isinstance(dist, distributions.HistogramDistribution):
-        return _histogram_integral_sq(dist)
-    if isinstance(dist, distributions.QuantileDistribution):
-        if dist.npdf == 0:
-            return np.zeros(0, dtype=np.float64)
-        levels, knots = distributions._knots(dist.quants, dist.locs)  # noqa: SLF001 - same package.
-        dx = np.diff(knots, axis=1)
-        dm = np.diff(levels)
-        pos = dx > 0
-        safe_dx = np.where(pos, dx, 1.0)
-        return np.asarray(
-            np.where(pos, (dm**2) / safe_dx, 0.0).sum(axis=1),
-            dtype=np.float64,
-        )
-    return np.concatenate(
-        [
-            _histogram_integral_sq(block)
-            for _, block in dist._histogram_blocks()  # noqa: SLF001 - same package.
-        ]
-    )
-
-
 def _native_row_terms(
     truth: _typing.FloatArray,
     dist: distributions.Distribution,
     names: Sequence[str],
     *,
     allow_atom_nan: bool = False,
-) -> tuple[_typing.FloatArray, dict[str, _typing.FloatArray], int]:
+) -> tuple[_typing.FloatArray, dict[str, _typing.FloatArray], dict[str, int]]:
     """Native PIT values and per-row score terms for one distribution chunk.
 
     Args:
         truth: Finite true target values, shape ``(n,)``.
         dist: Continuous distribution chunk with ``n`` rows.
         names: Unique regression score names from :data:`DENSITY_SCORES`.
-        allow_atom_nan: If ``True``, set ``nll`` and ``cde_loss`` to ``NaN``
-            on rows with a point mass at ``truth[i]`` instead of raising.
+        allow_atom_nan: If ``True``, set ``nll`` to ``NaN`` on rows with an
+            atom at ``truth[i]`` and ``cde_loss`` to ``NaN`` on rows with an
+            atom anywhere, instead of raising.
 
     Returns:
-        Tuple ``(pit, terms, atom_count)``.
+        Tuple ``(pit, terms, atom_counts)`` where ``atom_counts`` maps each
+        affected score name (``"nll"``, ``"cde_loss"``) to its undefined row
+        count.
 
     Raises:
         ValueError: If ``allow_atom_nan`` is ``False`` and a requested
-            ``"nll"`` or ``"cde_loss"`` encounters a point mass at truth.
+            ``"nll"`` encounters an atom at truth or ``"cde_loss"``
+            encounters an atom anywhere.
     """
     pit = dist.pit(truth)
-    bad = [name for name in names if name in ("nll", "cde_loss")]
-    atom_mask = np.zeros(dist.npdf, dtype=bool)
-    atom_count = 0
+    need_nll = "nll" in names
+    need_cde = "cde_loss" in names
+    nll_mask = np.zeros(dist.npdf, dtype=bool)
+    cde_mask = np.zeros(dist.npdf, dtype=bool)
+    atom_counts: dict[str, int] = {}
     pdf_at_truth: _typing.FloatArray | None = None
-    if bad:
-        atom_mask = _native_atom_at_truth(dist, truth)
-        atom_count = int(atom_mask.sum())
-        if atom_count > 0 and not allow_atom_nan:
-            joined = " and ".join(bad)
+    if need_nll or need_cde:
+        if need_nll:
+            nll_mask = dist._atom_at_truth(truth)  # noqa: SLF001 - same package.
+            n_nll = int(nll_mask.sum())
+            if n_nll > 0:
+                atom_counts["nll"] = n_nll
+        if need_cde:
+            cde_mask = dist._has_atom()  # noqa: SLF001 - same package.
+            n_cde = int(cde_mask.sum())
+            if n_cde > 0:
+                atom_counts["cde_loss"] = n_cde
+        if atom_counts and not allow_atom_nan:
+            parts = []
+            if "nll" in atom_counts:
+                parts.append(
+                    f"nll is undefined on a distribution with a point mass"
+                    f" (atom) at the true value ({atom_counts['nll']} of"
+                    f" {dist.npdf} rows)"
+                )
+            if "cde_loss" in atom_counts:
+                parts.append(
+                    f"cde_loss is undefined on a distribution with a point"
+                    f" mass (atom) anywhere ({atom_counts['cde_loss']} of"
+                    f" {dist.npdf} rows)"
+                )
             raise ValueError(
-                f"{joined} is undefined on a distribution with a point mass"
-                f" (atom) at the true value ({atom_count} of {dist.npdf}"
-                " rows); pass an explicit y_grid to score on a grid, or use"
+                "; ".join(parts)
+                + "; pass an explicit y_grid to score on a grid, or use"
                 " 'crps'"
             )
-        pdf_at_truth = _native_pdf_rows(dist, truth)
+        pdf_at_truth = dist._pdf_rows(truth)  # noqa: SLF001 - same package.
     terms: dict[str, _typing.FloatArray] = {}
     for name in names:
         if name == "crps":
@@ -1242,21 +1166,21 @@ def _native_row_terms(
         elif name == "nll":
             assert pdf_at_truth is not None
             nll = -np.log(np.maximum(pdf_at_truth, NLL_DENSITY_FLOOR))
-            if atom_count > 0:
-                nll = np.where(atom_mask, np.nan, nll)
+            if "nll" in atom_counts:
+                nll = np.where(nll_mask, np.nan, nll)
             terms[name] = nll
         elif name == "cde_loss":
             assert pdf_at_truth is not None
-            cde = _native_integral_sq(dist) - 2.0 * pdf_at_truth
-            if atom_count > 0:
-                cde = np.where(atom_mask, np.nan, cde)
+            cde = dist._integral_sq() - 2.0 * pdf_at_truth  # noqa: SLF001 - same package.
+            if "cde_loss" in atom_counts:
+                cde = np.where(cde_mask, np.nan, cde)
             terms[name] = cde
         else:
             raise ValueError(
                 f"unknown regression score {name!r}; expected one of"
                 f" {DENSITY_SCORES}"
             )
-    return pit, terms, atom_count
+    return pit, terms, atom_counts
 
 
 def _row_terms(
@@ -1343,8 +1267,10 @@ def density_scorer(
             (:func:`ranked_probability_score`, ordered classes only). For
             classifiers, ``"nll"`` maps to ``"log_loss"`` and ``"crps"``
             maps to ``"rps"`` on ordered classes.
-        y_grid: The grid to score on; ``None`` for the estimator's default.
-            Pass one grid to compare estimators whose default grids differ.
+        y_grid: The grid to score on; ``None`` scores regression models on the
+            native distribution (raising ``ValueError`` if ``"nll"`` hits an
+            atom at truth or ``"cde_loss"`` hits an atom anywhere). Pass one
+            grid to compare estimators whose default grids differ.
             Classifiers refuse a grid and raise ``ValueError``.
 
     Returns:

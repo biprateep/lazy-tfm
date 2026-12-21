@@ -747,8 +747,11 @@ class BaseDensityRegressor(
 
         Args:
             X: Features, shape (n_samples, n_features).
-            y_grid: The grid to evaluate on; ``None`` for this model's
-                default.
+            y_grid: The grid to evaluate on; ``None`` scores regression models
+                on the native distribution (and uses native point estimates
+                for ``"median"`` and ``"mean"``). Pass an explicit grid (such
+                as ``model.grid_``) for grid scoring. Classifiers refuse a
+                grid.
 
         Returns:
             Normalized densities, shape (n_samples, n_bins).
@@ -895,8 +898,11 @@ class BaseDensityRegressor(
             X: Features, shape (n_samples, n_features).
             y: Finite true target values, or a classifier's labels, shape
                 (n_samples,).
-            y_grid: The grid to evaluate on; ``None`` for this model's
-                default. A classifier takes none.
+            y_grid: The grid to evaluate on; ``None`` scores regression models
+                on the native distribution (and uses native point estimates
+                for ``"median"`` and ``"mean"``). Pass an explicit grid (such
+                as ``model.grid_``) for grid scoring. Classifiers refuse a
+                grid. A classifier takes none.
             unseen: What a classifier does with a label outside
                 ``classes_``: ``"raise"``, or ``"floor"`` to score it as a
                 class of probability 0, with a warning.
@@ -913,7 +919,7 @@ class BaseDensityRegressor(
         """
         validation.check_is_fitted(self)
         resolved_grid = (
-            None if self._classifies() else self._resolve_grid(y_grid)
+            y_grid if self._classifies() else self._resolve_grid(y_grid)
         )
         rows = self._row_scores(
             X, y, resolved_grid, ("cde_loss",), unseen=unseen
@@ -949,8 +955,11 @@ class BaseDensityRegressor(
                 :data:`POINT_ESTIMATORS`. ``None`` (the default) uses
                 ``"median"`` for regression and ``"mode"`` for
                 classification.
-            y_grid: The grid to evaluate on; ``None`` for this model's
-                default.
+            y_grid: The grid to evaluate on; ``None`` scores regression models
+                on the native distribution (and uses native point estimates
+                for ``"median"`` and ``"mean"``). Pass an explicit grid (such
+                as ``model.grid_``) for grid scoring. Classifiers refuse a
+                grid.
             scale: How the point metrics (bias, scatter, outlier rates)
                 scale residuals. ``"none"``, the default, scores the plain
                 ``prediction - y``, in the target's units, outlier
@@ -1074,17 +1083,18 @@ class BaseDensityRegressor(
             point_grid = self._resolve_grid(None) if need_grid_point else None
             pits, terms, points = [], [], []
             start = 0
-            total_atoms = 0
+            atom_totals: dict[str, int] = {}
             with _closing_chunks(self._distribution_chunks(X)) as chunks:
                 for dist in chunks:
                     stop = start + len(dist)
-                    pit, block, n_atoms = metrics._native_row_terms(  # noqa: SLF001 - the metric registry.
+                    pit, block, counts = metrics._native_row_terms(  # noqa: SLF001 - the metric registry.
                         y[start:stop],
                         dist,
                         unique,
                         allow_atom_nan=allow_atom_nan,
                     )
-                    total_atoms += n_atoms
+                    for key, value in counts.items():
+                        atom_totals[key] = atom_totals.get(key, 0) + value
                     pits.append(pit)
                     terms.append(block)
                     if method is not None:
@@ -1097,11 +1107,23 @@ class BaseDensityRegressor(
                             )
                         points.append(point)
                     start = stop
-            if allow_atom_nan and total_atoms > 0:
+            if allow_atom_nan and atom_totals:
+                details = []
+                if "nll" in atom_totals:
+                    details.append(
+                        f"nll at an atom on {atom_totals['nll']} of {len(y)}"
+                        " rows"
+                    )
+                if "cde_loss" in atom_totals:
+                    details.append(
+                        f"cde_loss on distributions with an atom on"
+                        f" {atom_totals['cde_loss']} of {len(y)} rows"
+                    )
                 _warnings.warn(
-                    f"nll and cde_loss are undefined at point masses (atoms)"
-                    f" on {total_atoms} of {len(y)} rows and were set to NaN;"
-                    " pass an explicit y_grid to score on a grid or use crps",
+                    "undefined scores were set to NaN ("
+                    + "; ".join(details)
+                    + "); pass an explicit y_grid to score on a grid or use"
+                    " crps",
                     _warnings.LazyWarning,
                 )
             joined = {
@@ -1119,9 +1141,7 @@ class BaseDensityRegressor(
             )
         grid = self._resolve_grid(y_grid)
         pits, terms, points = [], [], []
-        for rows, raw_pdfs, grid_point in self._pdf_and_point_blocks(
-            X, grid, self._block_size(grid), None
-        ):
+        for rows, raw_pdfs in self._pdf_blocks(X, grid, self._block_size(grid)):
             density = self._checked_densities(
                 raw_pdfs, rows.stop - rows.start, grid
             )
@@ -1129,11 +1149,9 @@ class BaseDensityRegressor(
             pits.append(pit)
             terms.append(block)
             if method is not None:
-                if grid_point is None:
-                    grid_point = metrics.grid_point_estimate(
-                        grid, density, method
-                    )
-                points.append(grid_point)
+                points.append(
+                    metrics.grid_point_estimate(grid, density, method)
+                )
         joined = {
             target: np.concatenate([block[target] for block in terms])
             for target in unique
@@ -1440,48 +1458,6 @@ class BaseDensityRegressor(
             if chunk > 0:
                 size = max(chunk, size - size % chunk)
         return size
-
-    def _pdf_and_point_blocks(
-        self,
-        X: pd.DataFrame,
-        grid: grid_lib.Grid,
-        size: int,
-        point_method: str | None,
-    ) -> Iterator[tuple[slice, _typing.FloatArray, _typing.FloatArray | None]]:
-        """Un-normalized densities and optional native points per block."""
-        if point_method is None or (
-            type(self)._predict_distribution  # noqa: SLF001 - checks subclass override.
-            is BaseDensityRegressor._predict_distribution
-            and type(self)._distribution_chunks  # noqa: SLF001 - checks subclass override.
-            is BaseDensityRegressor._distribution_chunks
-        ):
-            for rows, pdfs in self._pdf_blocks(X, grid, size):
-                yield rows, pdfs, None
-            return
-        has_chunks = (
-            type(self)._distribution_chunks  # noqa: SLF001 - checks subclass override.
-            is not BaseDensityRegressor._distribution_chunks
-        )
-        for start in range(0, len(X), size):
-            rows = slice(start, min(start + size, len(X)))
-            block = X.iloc[rows].reset_index(drop=True)
-            if not has_chunks:
-                dist = self._predict_distribution(block)
-                pdfs = (
-                    dist._bin_densities(grid)  # noqa: SLF001 - caller normalizes.
-                    if type(self)._predict_pdf  # noqa: SLF001 - checks subclass override.
-                    is BaseDensityRegressor._predict_pdf
-                    else self._predict_pdf(block, grid)
-                )
-                yield rows, pdfs, _native_point_estimate(dist, point_method)
-                continue
-            with _closing_chunks(self._distribution_chunks(block)) as stream:
-                chunks = list(stream)
-            yield (
-                rows,
-                _tabulate_chunks(chunks, grid),
-                _chunks_point_estimate(chunks, point_method),
-            )
 
     def _density_blocks(
         self, X: pd.DataFrame, grid: grid_lib.Grid
@@ -1803,26 +1779,6 @@ def _native_point_estimate(
 ) -> _typing.FloatArray:
     """One native point summary of ``dist``, matching ``grid=None`` predict."""
     return dist.median() if method == "median" else dist.mean()
-
-
-def _tabulate_chunks(
-    chunks: Sequence[distributions.Distribution], grid: grid_lib.Grid
-) -> _typing.FloatArray:
-    """Un-normalized densities of chunks matching ``tabulate`` concatenation."""
-    blocks = [
-        chunk._bin_densities(grid)  # noqa: SLF001 - caller normalizes once.
-        for chunk in chunks
-    ]
-    return blocks[0] if len(blocks) == 1 else np.concatenate(blocks)
-
-
-def _chunks_point_estimate(
-    chunks: Sequence[distributions.Distribution], method: str
-) -> _typing.FloatArray:
-    """Native point estimates concatenated across chunks."""
-    return np.concatenate(
-        [_native_point_estimate(chunk, method) for chunk in chunks]
-    )
 
 
 def _resolve_regression_score(name: str) -> str:
