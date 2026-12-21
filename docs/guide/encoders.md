@@ -383,30 +383,48 @@ SigLIP 2's does; or resizes the central square of a set share of the shorter
 side, as Zoobot's preprocessing does. Its filter is bilinear or bicubic.
 
 That is `framing="crop"`, which cuts the edges of an image that is not
-square. By default, lazy uses `framing="pad"`, which keeps the whole image:
-it resizes the longer side to the network's square, 224 pixels, keeps the
-aspect ratio, and pads the shorter side evenly on both ends with the network's
-mean colour, which normalizes to 0 (mid-grey, 0.5, for Zoobot, which has no
-normalization). On DINOv2-small with registers across 16 MulTaBench regression
-tables (fold 0, RTX 5080), `"pad"` outperformed `"crop"` on 13 of 16 tables
-by CRPS (mean rank 1.81 vs 2.69). `framing="native"` pads nothing: it
-resizes the shorter side to 224 pixels (less if the longer side would then
-pass 896 pixels, four squares) and each side to the nearest multiple of the
-network's patch (14 pixels for DINOv2, 16 for SigLIP 2 and CLIP, 32
-for Zoobot's total stride), and the network reads that size with its
-position embeddings interpolated. A network trained on squares may read
-other sizes less well, so compare the framings on your own data. With CLIP
-ViT-B/16 and TabPFN v3.5, in the setup of [How the networks were
-chosen](#how-the-networks-were-chosen), `"crop"` gave the lowest CRPS of the
-three framings on two of these three tables of MulTaBench, and `"native"` on
-the third; the change in CRPS against DINOv2-small with registers at
-`"crop"` was:
+square. By default, lazy uses `framing="pad"` for every network (including
+Zoobot, which pads with mid-grey `0.5`, because it has no normalization),
+keeping the whole image: it resizes the longer side to the network's square,
+224 pixels, keeps the aspect ratio, and pads the shorter side evenly on both
+ends with the network's mean colour, which normalizes to 0.
+`framing="native"` pads nothing: it resizes the shorter side to 224 pixels
+(less if the longer side would then pass 896 pixels, four squares) and each
+side to the nearest multiple of the network's patch (14 pixels for DINOv2, 16
+for SigLIP 2 and CLIP, 32 for Zoobot's total stride), and the network reads
+that size with its position embeddings interpolated. A network trained on
+squares may read other sizes less well, so compare the framings on your own
+data.
 
-| Table | `"crop"` | `"pad"` | `"native"` |
-| ----- | -------: | ------: | ---------: |
-| mango_mass | -15.2% | +0.4% | +14.6% |
-| amazon_bestseller | -18.5% | -15.6% | -14.9% |
-| painting_price | -3.7% | -2.0% | -4.4% |
+On the 16 cached MulTaBench regression tables (fold 0, TabPFN v3.5, E5-small-v2
+text encoder, PCA to 120 columns, RTX 5080), the framing effect differs
+between DINOv2-small with registers and CLIP ViT-B/16:
+
+| Network | Comparison | CRPS (W / T / L) | NLL (W / T / L) | RMSE (W / T / L) | Warm time (s) |
+| --- | --- | :---: | :---: | :---: | :---: |
+| DINOv2-small w/ reg | `"pad"` vs `"crop"` | `13 / 0 / 3` | `13 / 0 / 3` | `11 / 0 / 5` | `493.0` (`pad`) vs `545.1` (`native`)* |
+| DINOv2-small w/ reg | `"native"` vs `"pad"` | `9 / 2 / 5` | `10 / 2 / 4` | `8 / 2 / 6` | `+10.6%` (`native` vs `pad`) |
+| CLIP ViT-B/16 | `"pad"` vs `"crop"` | `4 / 2 / 10` | `7 / 2 / 7` | `6 / 2 / 8` | `469.8` (`pad`) vs `474.9` (`crop`)** |
+
+\* `crop` ran first with cold caches on DINOv2 (`2532.3s`), so only warm `pad`
+and `native` totals are compared. \*\* The first four tables had cached CLIP
+`crop` embeddings (`64.7s` vs `202.9s` cold `pad`); the remaining 12 tables
+with equal cache state took `474.9s` (`crop`) vs `469.8s` (`pad`).
+
+On CLIP ViT-B/16, `"pad"` trades a small loss against `"crop"` (mean rank
+`1.69` vs `1.31` CRPS; median `+0.20%`, mean `+1.05%`), with the largest
+losses on `khaadi_clothes` (`+8.48%` CRPS, `+27.23%` RMSE),
+`amazon_bestseller` (`+3.76%`), `painting_price` (`+2.17%`), `mango_mass`
+(`+1.72%`), and `goias_houses` (`+1.63%`); `dvm_car` and `hnm_fashion` tie
+exactly, and `pad` wins on `mkphoto_bots` (`-1.36%`), `kamernet_size`
+(`-0.72%`), `letterboxd_movies` (`-0.22%`), and `watch_tier` (`-0.14%`).
+Cross-checking the two networks on the same 16 tables at fold 0 by CRPS, CLIP
+ViT-B/16 stays the default: at `"pad"`, CLIP beats DINOv2-small with
+registers on 12 of 16 tables (DINOv2 wins on `khaadi_clothes`, `mango_mass`,
+`watch_tier`, and `hnm_fashion`), and CLIP at `"crop"` beats DINOv2 at `"pad"`
+on 11 of 16 tables. `framing="pad"` is the single default across every network
+for simplicity; pass `framing="crop"` to keep the previous centre-crop
+behaviour:
 
 ```python
 lazy.image.Pretrained(framing="crop")
