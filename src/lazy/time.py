@@ -414,6 +414,11 @@ _DEFAULT_N_LAGS = 4
 _FLOAT64_EPS = float(np.finfo(np.float64).eps)
 _LAG_EDGE_RTOL = 1e-8
 _GRID_STEP_RTOL = 1e-9
+_DEFAULT_OVERSAMPLING = 5
+_DEFAULT_MAX_FREQUENCIES = 4096
+_GLS_MIN_DISTINCT_TIMES = 4
+_GLS_EIG_TOL = 1e-12
+_GLS_MAX_BLOCK_ELEMENTS = 1_000_000
 _DEFAULT_N_OCTAVES_XCORR = 4
 _DEFAULT_MAX_LAG_BINS = 128
 _DEFAULT_MIN_PAIRS = 2
@@ -1606,15 +1611,7 @@ class Statistics(_SeriesEncoder):
                 else None
             )
             items = _extract_series_items(X, owner="Statistics")
-            has_irregular = False
-            has_regular = False
-            for item in items:
-                is_irr = _time_irregular.looks_like_irregular_frame(item)
-                is_miss = _time_irregular.is_missing_series(item)
-                if is_irr:
-                    has_irregular = True
-                elif not is_miss:
-                    has_regular = True
+            has_irregular, has_regular = _scan_fit_layout(items)
             if has_irregular and has_regular:
                 raise ValueError(
                     "cannot mix regular arrays (index time) and irregular "
@@ -2235,54 +2232,749 @@ def _is_constant(series: _typing.FloatArray) -> bool:
     return bool(series.min() == series.max())
 
 
+def _parse_frequency_range(frequency_range: Any) -> tuple[float, float]:
+    """Validates ``frequency_range=(f_min, f_max)`` in cycles per time unit."""
+    if (
+        isinstance(frequency_range, (str, bytes))
+        or not isinstance(frequency_range, Sequence)
+        or len(frequency_range) != 2
+    ):
+        raise ValueError(
+            "frequency_range must be None or a 2-tuple (f_min, f_max) of "
+            f"positive finite numbers; got {frequency_range!r}"
+        )
+    low, high = frequency_range
+    if isinstance(low, (bool, np.bool_)) or isinstance(high, (bool, np.bool_)):
+        raise ValueError(
+            "frequency_range endpoints must be positive finite numbers; "
+            f"got {frequency_range!r}"
+        )
+    if not (isinstance(low, numbers.Real) and isinstance(high, numbers.Real)):
+        raise ValueError(
+            "frequency_range endpoints must be positive finite numbers; "
+            f"got {frequency_range!r}"
+        )
+    try:
+        f_min = float(low)
+        f_max = float(high)
+    except OverflowError as error:
+        raise ValueError(
+            "frequency_range endpoints must be positive finite numbers; "
+            f"got {frequency_range!r}"
+        ) from error
+    if not (math.isfinite(f_min) and math.isfinite(f_max) and 0.0 < f_min):
+        raise ValueError(
+            "frequency_range endpoints must be positive and finite; "
+            f"got {frequency_range!r}"
+        )
+    if f_min >= f_max:
+        raise ValueError(
+            "frequency_range must satisfy f_min < f_max; "
+            f"got {frequency_range!r}"
+        )
+    return f_min, f_max
+
+
+def _infer_frequency_grid(
+    valid: Sequence[_time_irregular.IrregularSeries],
+    parsed_range: tuple[float, float] | None,
+    oversampling: int,
+    max_frequencies: int,
+) -> tuple[float, float, _typing.FloatArray]:
+    """Fits a linear GLS frequency grid ``(f_min, f_max, frequencies)``."""
+    gaps, spans = (
+        _within_channel_gaps_and_spans(valid)
+        if valid
+        else (
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+        )
+    )
+    if parsed_range is None:
+        if not gaps.size:
+            raise ValueError(
+                "cannot infer periodogram frequencies: no context series has "
+                "two distinct timestamps; pass frequency_range explicitly"
+            )
+        tau_lo = float(np.median(gaps))
+        if not math.isfinite(tau_lo) or tau_lo <= 0.0:
+            raise ValueError(
+                "inferred median time gap must be positive and finite; "
+                f"got {tau_lo!r}"
+            )
+        f_max = 1.0 / (2.0 * tau_lo)
+        t_ref = float(np.median(spans))
+        if not math.isfinite(t_ref) or t_ref <= 0.0:
+            raise ValueError(
+                "inferred median time span must be positive and finite; "
+                f"got {t_ref!r}"
+            )
+        f_min = min(1.0 / t_ref, 0.5 * f_max)
+    else:
+        f_min, f_max = parsed_range
+        t_ref = float(np.median(spans)) if spans.size else 1.0 / f_min
+        if not math.isfinite(t_ref) or t_ref <= 0.0:
+            t_ref = 1.0 / f_min
+    df = 1.0 / (float(oversampling) * t_ref)
+    ratio = (f_max - f_min) / df
+    n_steps = max(1, int(math.ceil(ratio - _GRID_STEP_RTOL * max(1.0, ratio))))
+    n_freqs = min(n_steps + 1, max_frequencies)
+    if n_freqs == 1:
+        freqs = np.array([f_max], dtype=np.float64)
+    else:
+        freqs = np.linspace(f_min, f_max, n_freqs, dtype=np.float64)
+    return f_min, f_max, freqs
+
+
+def _irregular_octave_bins(
+    frequencies: _typing.FloatArray, f_max: float, n_octaves: int
+) -> npt.NDArray[np.intp]:
+    """Maps positive frequencies to octaves downward from ``f_max``."""
+    octave = np.floor(-np.log2(frequencies / f_max) + _GRID_STEP_RTOL).astype(
+        int
+    )
+    return np.clip(octave, 0, n_octaves - 1).astype(np.intp)
+
+
+def _gls_chunk_size(n_times: int, n_freqs: int) -> int:
+    """Chooses frequency block length capping workspace near 1M elements."""
+    return max(1, min(n_freqs, _GLS_MAX_BLOCK_ELEMENTS // max(n_times, 1)))
+
+
+def _gls_basis_block(
+    times: _typing.FloatArray, freqs: _typing.FloatArray
+) -> tuple[
+    _typing.FloatArray,
+    _typing.FloatArray,
+    _typing.FloatArray,
+    _typing.FloatArray,
+    _typing.FloatArray,
+    _typing.FloatArray,
+    _typing.BoolArray,
+]:
+    """Computes rank-aware 2x2 diagonalized floating-mean GLS basis block."""
+    phase = np.outer(2.0 * np.pi * freqs, times)
+    c_tilde = np.cos(phase)
+    c_tilde -= c_tilde.mean(axis=1, keepdims=True)
+    s_tilde = np.sin(phase)
+    s_tilde -= s_tilde.mean(axis=1, keepdims=True)
+    cc = np.einsum("ij,ij->i", c_tilde, c_tilde)
+    ss = np.einsum("ij,ij->i", s_tilde, s_tilde)
+    cs = np.einsum("ij,ij->i", c_tilde, s_tilde)
+    theta = 0.5 * np.arctan2(2.0 * cs, cc - ss)
+    c_th = np.cos(theta)
+    s_th = np.sin(theta)
+    lam1 = cc * (c_th * c_th) + 2.0 * cs * c_th * s_th + ss * (s_th * s_th)
+    lam2 = cc * (s_th * s_th) - 2.0 * cs * c_th * s_th + ss * (c_th * c_th)
+    tol = _GLS_EIG_TOL * float(times.size)
+    ok1 = lam1 > tol
+    ok2 = lam2 > tol
+    inv_lam1 = np.where(ok1, 1.0 / np.where(ok1, lam1, 1.0), 0.0)
+    inv_lam2 = np.where(ok2, 1.0 / np.where(ok2, lam2, 1.0), 0.0)
+    active = ok1 | ok2
+    return c_tilde, s_tilde, c_th, s_th, inv_lam1, inv_lam2, active
+
+
+def _gls_has_active_frequency(
+    times: _typing.FloatArray, frequencies: _typing.FloatArray
+) -> bool:
+    """Whether any frequency in ``frequencies`` has a non-degenerate basis."""
+    chunk = _gls_chunk_size(int(times.size), int(frequencies.size))
+    for start in range(0, int(frequencies.size), chunk):
+        *_, active = _gls_basis_block(times, frequencies[start : start + chunk])
+        if bool(active.any()):
+            return True
+    return False
+
+
+def _gls_power_np(
+    times: _typing.FloatArray,
+    centred: _typing.FloatArray,
+    yy: float,
+    frequencies: _typing.FloatArray,
+) -> tuple[_typing.FloatArray, _typing.BoolArray]:
+    """Computes chunked floating-mean GLS power in ``[0, 1]``."""
+    n_freqs = int(frequencies.size)
+    power = np.zeros(n_freqs, dtype=np.float64)
+    active = np.zeros(n_freqs, dtype=bool)
+    chunk = _gls_chunk_size(int(times.size), n_freqs)
+    for start in range(0, n_freqs, chunk):
+        stop = min(start + chunk, n_freqs)
+        c_tilde, s_tilde, c_th, s_th, inv1, inv2, act = _gls_basis_block(
+            times, frequencies[start:stop]
+        )
+        yc = c_tilde @ centred
+        ys = s_tilde @ centred
+        r1 = c_th * yc + s_th * ys
+        r2 = -s_th * yc + c_th * ys
+        raw = (inv1 * r1 * r1 + inv2 * r2 * r2) / yy
+        power[start:stop] = np.maximum(raw, 0.0)
+        active[start:stop] = act
+    return power, active
+
+
+def _irregular_spectrum_undefined_mask(
+    series: _time_irregular.IrregularSeries,
+    frequencies: _typing.FloatArray,
+    f_max: float,
+    n_octaves: int,
+) -> _typing.BoolArray:
+    """Boolean mask of undefined irregular spectrum columns for one item."""
+    n_channels = series.times.shape[0]
+    per_channel = n_octaves + 3
+    undef = np.zeros(per_channel * n_channels + 1, dtype=bool)
+    octaves = _irregular_octave_bins(frequencies, f_max, n_octaves)
+    bin_counts = np.bincount(octaves, minlength=n_octaves)
+    empty_octaves = bin_counts == 0
+    for ch in range(n_channels):
+        obs = series.mask[ch]
+        start = ch * per_channel
+        if not bool(obs.any()):
+            undef[start : start + per_channel] = True
+            continue
+        t_ch = series.times[ch, obs]
+        v_ch = series.values[ch, obs]
+        if (
+            np.unique(t_ch).size < _GLS_MIN_DISTINCT_TIMES
+            or _is_constant(v_ch)
+            or not _gls_has_active_frequency(t_ch, frequencies)
+        ):
+            undef[start : start + n_octaves + 1] = True
+            continue
+        undef[start : start + n_octaves] = empty_octaves
+    return undef
+
+
+def _irregular_channel_power_spectrum(
+    times: _typing.FloatArray,
+    values: _typing.FloatArray,
+    frequencies: _typing.FloatArray,
+    f_max: float,
+    n_octaves: int,
+) -> tuple[_typing.FloatArray, _typing.BoolArray]:
+    """Computes finite GLS placeholders plus undefined mask for one channel."""
+    per_channel = n_octaves + 3
+    out = np.zeros(per_channel, dtype=np.float64)
+    undef = np.zeros(per_channel, dtype=bool)
+    mean = float(values.mean())
+    is_const = _is_constant(values)
+    scale = 0.0 if is_const else float(values.std())
+    out[-2] = mean
+    out[-1] = scale
+    if is_const or np.unique(times).size < _GLS_MIN_DISTINCT_TIMES:
+        undef[: n_octaves + 1] = True
+        return out, undef
+    octaves = _irregular_octave_bins(frequencies, f_max, n_octaves)
+    empty_octaves = np.bincount(octaves, minlength=n_octaves) == 0
+    if not (math.isfinite(scale) and scale > 0.0):
+        undef[: n_octaves + 1] = True
+        return out, undef
+    z = (values - mean) / scale
+    zz = float(z @ z)
+    power, active = _gls_power_np(times, z, zz, frequencies)
+    if not bool(active.any()):
+        undef[: n_octaves + 1] = True
+        return out, undef
+    total = float(power.sum())
+    if total <= 0.0:
+        undef[: n_octaves + 1] = True
+        return out, undef
+    octave_power = np.bincount(octaves, weights=power, minlength=n_octaves)
+    out[:n_octaves] = np.where(empty_octaves, 0.0, octave_power / total)
+    undef[:n_octaves] = empty_octaves
+    masked_power = np.where(active, power, -np.inf)
+    out[-3] = float(frequencies[int(np.argmax(masked_power))])
+    return out, undef
+
+
+def _encode_irregular_spectrum_row(
+    series: _time_irregular.IrregularSeries,
+    frequencies: _typing.FloatArray,
+    f_max: float,
+    n_octaves: int,
+) -> tuple[_typing.FloatArray, _typing.BoolArray]:
+    """Encodes finite placeholders plus undefined mask for one item."""
+    n_channels = series.values.shape[0]
+    per_channel = n_octaves + 3
+    row = np.zeros(per_channel * n_channels + 1, dtype=np.float64)
+    undef = np.zeros(per_channel * n_channels + 1, dtype=bool)
+    for ch in range(n_channels):
+        obs = series.mask[ch]
+        start = ch * per_channel
+        if not bool(obs.any()):
+            undef[start : start + per_channel] = True
+            continue
+        ch_row, ch_undef = _irregular_channel_power_spectrum(
+            series.times[ch, obs],
+            series.values[ch, obs],
+            frequencies,
+            f_max,
+            n_octaves,
+        )
+        row[start : start + per_channel] = ch_row
+        undef[start : start + per_channel] = ch_undef
+    row[-1] = series.span
+    return row, undef
+
+
+def _forward_irregular_channel_power_spectrum(
+    values_1d: Any,
+    times_np: _typing.FloatArray,
+    frequencies: _typing.FloatArray,
+    f_max: float,
+    n_octaves: int,
+    out_dtype: Any,
+) -> Any:
+    """Computes autograd GLS power-spectrum columns for one sorted channel."""
+    import torch  # noqa: PLC0415 - optional heavy dependency.
+
+    work_dtype = (
+        torch.float32 if values_1d.device.type == "mps" else torch.float64
+    )
+    v = values_1d.to(work_dtype)
+    zero = v.new_zeros(())
+    one = v.new_ones(())
+    nan_scalar = v.new_tensor(float("nan"))
+
+    mean = v.mean()
+    constant = v.min() == v.max()
+    centred = v - mean
+    variance = centred.square().mean()
+    scale_safe = torch.where(constant, one, variance).sqrt()
+    scale = torch.where(constant, zero, scale_safe)
+
+    if np.unique(times_np).size < _GLS_MIN_DISTINCT_TIMES:
+        nans = nan_scalar.expand(n_octaves + 1)
+        return torch.cat([nans, mean.reshape(1), scale.reshape(1)], dim=0).to(
+            out_dtype
+        )
+
+    octaves_np = _irregular_octave_bins(frequencies, f_max, n_octaves)
+    bin_counts = np.bincount(octaves_np, minlength=n_octaves)
+    z = centred / scale_safe
+    zz_safe = torch.where(constant, one, z.square().sum())
+    octave_power = v.new_zeros(n_octaves)
+    total_power = zero
+    any_active = False
+    best_power = -np.inf
+    best_freq = float("nan")
+    n_freqs = int(frequencies.size)
+    chunk = _gls_chunk_size(int(times_np.size), n_freqs)
+    for start in range(0, n_freqs, chunk):
+        stop = min(start + chunk, n_freqs)
+        c_tilde, s_tilde, c_th, s_th, inv1, inv2, act = _gls_basis_block(
+            times_np, frequencies[start:stop]
+        )
+        if not bool(act.any()):
+            continue
+        any_active = True
+        c_t = torch.as_tensor(c_tilde, dtype=work_dtype, device=v.device)
+        s_t = torch.as_tensor(s_tilde, dtype=work_dtype, device=v.device)
+        c_th_t = torch.as_tensor(c_th, dtype=work_dtype, device=v.device)
+        s_th_t = torch.as_tensor(s_th, dtype=work_dtype, device=v.device)
+        inv1_t = torch.as_tensor(inv1, dtype=work_dtype, device=v.device)
+        inv2_t = torch.as_tensor(inv2, dtype=work_dtype, device=v.device)
+        yc = c_t @ z
+        ys = s_t @ z
+        r1 = c_th_t * yc + s_th_t * ys
+        r2 = -s_th_t * yc + c_th_t * ys
+        p_chunk = (inv1_t * r1.square() + inv2_t * r2.square()) / zz_safe
+        p_chunk = p_chunk.clamp(min=0.0)
+        p_masked = np.where(act, _arrays.detached(p_chunk), -np.inf)
+        idx_max = int(np.argmax(p_masked))
+        cand = float(p_masked[idx_max])
+        if cand > best_power:
+            best_power = cand
+            best_freq = float(frequencies[start + idx_max])
+        bins_t = torch.as_tensor(
+            octaves_np[start:stop], dtype=torch.long, device=v.device
+        )
+        octave_power = octave_power.index_add(0, bins_t, p_chunk)
+        total_power = total_power + p_chunk.sum()
+
+    if not any_active:
+        nans = nan_scalar.expand(n_octaves + 1)
+        return torch.cat([nans, mean.reshape(1), scale.reshape(1)], dim=0).to(
+            out_dtype
+        )
+
+    zero_total = constant | (total_power <= 0.0)
+    if bool(zero_total.detach().item()):
+        nans = nan_scalar.expand(n_octaves + 1)
+        return torch.cat([nans, mean.reshape(1), scale.reshape(1)], dim=0).to(
+            out_dtype
+        )
+    shares = octave_power / total_power
+    peak_t = v.new_tensor(best_freq).reshape(1)
+    octave_vals = [
+        nan_scalar if bin_counts[j] == 0 else shares[j]
+        for j in range(n_octaves)
+    ]
+    return torch.cat(
+        [
+            torch.stack(octave_vals, dim=0),
+            peak_t,
+            mean.reshape(1),
+            scale.reshape(1),
+        ],
+        dim=0,
+    ).to(out_dtype)
+
+
 class PowerSpectrum(_SeriesEncoder):
     """The share of each series' variance in each octave of frequency.
 
-    The values of a series that are not finite are dropped first.
+    For regular 1-D/2-D arrays and wide DataFrames, non-finite values are
+    dropped first and octave ``j`` holds the frequencies above
+    :math:`2^{-j-2}` and up to :math:`2^{-j-1}` cycles per sample, with the
+    last octave holding everything below. A constant regular series gives
+    zeros but for its mean.
 
-    Octave ``j`` holds the frequencies above :math:`2^{-j-2}` and up to
-    :math:`2^{-j-1}` cycles per sample, and the last octave everything
-    below. The columns are each octave's share of the variance, from the
-    highest frequencies to the lowest; ``peak``, the frequency that holds
-    the most; and ``mean`` and ``scale``, the mean and the standard
-    deviation of the values, which the shares leave out.
-    :doc:`/guide/encoders` gives the equations. The octaves do not depend
-    on the length, so series of different lengths compare. A constant
-    series gives zeros but for its mean.
+    For irregular long-format DataFrames with columns
+    ``('time', 'channel', 'value')``, ``fit`` locks the encoder to irregular
+    inputs and fits a linear frequency grid ``frequencies_`` (cycles per
+    time unit) spanning ``[f_min_, f_max_]``. An all-missing irregular
+    context requires ``frequency_range`` and sets ``channels_=(0,)`` and
+    ``time_unit_="numeric"``, matching :class:`Resample`, so later irregular
+    frames must use channel ``0`` (named channels raise ``ValueError``).
+    Each channel computes the floating-mean generalized Lomb-Scargle (GLS)
+    periodogram with rank-aware 2x2 diagonalization, aggregates power shares
+    into octaves downward from ``f_max_``, records ``peak``, ``mean``, and
+    ``scale``, and appends one trailing unprefixed item-level ``span``
+    column. Empty octaves, constant channels, channels with fewer than four
+    distinct timestamps, and fully aliased grids are ``NaN`` for octave
+    shares and ``peak`` while keeping ``mean`` and ``scale``. One irregular
+    transform costs ``O(n_observations * n_frequencies)`` per channel
+    (capped by ``max_frequencies``). :doc:`/guide/encoders` gives the
+    equations.
+
+    On irregular fits, :attr:`gradient_kind` is ``"barrier"`` while
+    :meth:`forward` accepts ``(values, times, mask)`` of shape
+    ``(n, n_channels_, length)`` and keeps gradients in ``values`` only.
+    Regular fits keep ``gradient_kind == "differentiable"`` and reject
+    non-default ``frequency_range``, ``oversampling``, or
+    ``max_frequencies``.
 
     Attributes:
         n_octaves: The number of octaves.
         n_channels: The number of channels per series; ``None`` takes the
-            first non-missing fit item's channels (1 for 1-D or all missing).
+            context's channels (1 for regular 1-D or all missing).
+        frequency_range: Optional ``(f_min, f_max)`` bounds in cycles per
+            time unit for irregular fits. Must stay ``None`` for regular
+            fits.
+        oversampling: Linear frequency-grid oversampling factor relative to
+            the context median span for irregular fits (default 5). Must
+            stay at 5 for regular fits.
+        max_frequencies: Upper bound on the number of GLS grid frequencies
+            for irregular fits (default 4,096). Must stay at 4,096 for
+            regular fits.
         batch_size: The most series encoded in one batch.
         cache: Whether, or where, to file the embeddings on disk; see
             :class:`~lazy.encoders.BaseEncoder`.
         n_channels_: The number of channels read: ``n_channels``, or the
-            first series'.
+            context's.
+        channels_: Fitted ordered channel vocabulary on irregular fits.
+        time_unit_: ``"numeric"`` or ``"seconds"`` on irregular fits.
+        f_min_: Fitted lower frequency bound (cycles per time unit).
+        f_max_: Fitted upper frequency bound (cycles per time unit).
+        frequencies_: Fitted float64 linear GLS frequency grid.
     """
+
+    _UNKEYED: ClassVar[tuple[str, ...]] = (
+        *_base.BASE_PARAMS,
+        "frequency_range",
+    )
+    _KEYED_UNLESS: ClassVar[dict[str, Any]] = {
+        "n_channels": None,
+        "frequency_range": None,
+        "oversampling": _DEFAULT_OVERSAMPLING,
+        "max_frequencies": _DEFAULT_MAX_FREQUENCIES,
+    }
+    _IRREGULAR_ITEM_ERROR: ClassVar[str] = (
+        "PowerSpectrum was fitted on regular time series and cannot transform"
+        " irregular long DataFrames; fit on irregular DataFrames or resample"
+        " first with [lazy.time.Resample(), ...]. If this is a regular wide"
+        " time series using two of ('time', 'channel', 'value'), rename its"
+        " columns or pass frame.to_numpy()"
+    )
 
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
         *,
         n_octaves: int = 8,
         n_channels: int | None = None,
+        frequency_range: tuple[float, float] | None = None,
+        oversampling: int = _DEFAULT_OVERSAMPLING,
+        max_frequencies: int = _DEFAULT_MAX_FREQUENCIES,
         batch_size: int = 64,
         cache: bool | str | os.PathLike[str] = False,
     ) -> None:
         self.n_octaves = n_octaves
         self.n_channels = n_channels
+        self.frequency_range = frequency_range
+        self.oversampling = oversampling
+        self.max_frequencies = max_frequencies
         self.batch_size = batch_size
         self.cache = cache
 
+    @property
+    def gradient_kind(self) -> str:  # type: ignore[override]  # By fit.
+        """``"barrier"`` for irregular fits, else ``"differentiable"``."""
+        if getattr(self, "_from_regular", None) is False:
+            return "barrier"
+        return "differentiable"
+
+    @property
+    def barrier_reason(self) -> str:  # type: ignore[override]  # By fit.
+        """Reason for irregular fits, else ``""``."""
+        if getattr(self, "_from_regular", None) is False:
+            return f"PowerSpectrum {_IRREGULAR_BARRIER_TAIL}"
+        return ""
+
+    def _is_irregular(self) -> bool:
+        """Whether this encoder was fitted on irregular long DataFrames."""
+        return getattr(self, "_from_regular", True) is False
+
+    def _fitted_n_octaves(self) -> int:
+        """Fitted octave count once fitted, else validated ``n_octaves``."""
+        if hasattr(self, "_n_octaves_"):
+            return int(self._n_octaves_)
+        return _base.positive_integer("n_octaves", self.n_octaves)
+
     def _width(self) -> int:
-        """Columns per channel times channels."""
-        per_channel = _base.positive_integer("n_octaves", self.n_octaves) + 3
-        return per_channel * self._width_channels()
+        """Columns per channel times channels (plus trailing span)."""
+        per_channel = self._fitted_n_octaves() + 3
+        width = per_channel * self._width_channels()
+        return width + 1 if self._is_irregular() else width
 
     def _names(self) -> list[str]:
         """``octave0`` (the highest frequencies) onwards, per channel."""
-        octaves = (f"octave{j}" for j in range(self.n_octaves))
-        return self._channel_names([*octaves, "peak", "mean", "scale"])
+        n_octaves = self._fitted_n_octaves()
+        octaves = (f"octave{j}" for j in range(n_octaves))
+        names = self._channel_names([*octaves, "peak", "mean", "scale"])
+        return [*names, "span"] if self._is_irregular() else names
+
+    def _identity_head(self) -> list[str]:
+        """Adds fitted irregular vocabulary, unit, and frequency grid."""
+        head = super()._identity_head()
+        if not self._is_irregular():
+            return head
+        return [
+            *head,
+            f"irregular:{self.time_unit_}:{self.channels_!r}:"
+            f"{self.f_min_!r}:{self.f_max_!r}:{int(self.frequencies_.size)}",
+        ]
+
+    def _item_bytes(self, item: Any) -> bytes:
+        """Hashes parsed irregular series canonically alongside regular."""
+        if isinstance(item, _time_irregular.IrregularSeries):
+            return _irregular_item_bytes(item)
+        return super()._item_bytes(item)
+
+    def _array(self, item: Any) -> _typing.FloatArray | None:
+        """Returns ``None`` on irregular fits; regular path otherwise."""
+        if self._is_irregular():
+            return None
+        return super()._array(item)
+
+    def _clear_fitted(self) -> None:
+        """Clears all fitted attributes so failed refits stay unfitted."""
+        for attr in (
+            "n_channels_",
+            "channels_",
+            "time_unit_",
+            "f_min_",
+            "f_max_",
+            "frequencies_",
+            "_n_octaves_",
+            "_from_regular",
+            "_n_features_out",
+        ):
+            self.__dict__.pop(attr, None)
+
+    def fit(self, X: Any, y: Any = None) -> PowerSpectrum:  # noqa: GS030 - sklearn X, y.
+        """Validates parameters and fits regular or irregular layout state.
+
+        Args:
+            X: One column of regular time series (1-D/2-D arrays or wide
+                DataFrames) or irregular long DataFrames with columns
+                ``('time', 'channel', 'value')``.
+            y: Ignored; scikit-learn passes it.
+
+        Returns:
+            The fitted encoder.
+
+        Raises:
+            TypeError: If ``X`` is not a column of items.
+            ValueError: If parameters, items, units, or channel counts are
+                invalid, regular and irregular items are mixed, or ``X`` is
+                a single irregular DataFrame.
+        """
+        self._clear_fitted()
+        try:
+            n_octaves = _base.positive_integer("n_octaves", self.n_octaves)
+            oversampling = _base.positive_integer(
+                "oversampling", self.oversampling
+            )
+            max_frequencies = _base.positive_integer(
+                "max_frequencies", self.max_frequencies
+            )
+            parsed_range = (
+                _parse_frequency_range(self.frequency_range)
+                if self.frequency_range is not None
+                else None
+            )
+            items = _extract_series_items(X, owner="PowerSpectrum")
+            has_irregular, has_regular = _scan_fit_layout(items)
+            if has_irregular and has_regular:
+                raise ValueError(
+                    "cannot mix regular arrays (index time) and irregular "
+                    "time-series DataFrames in one fit context"
+                )
+            if has_irregular or (parsed_range is not None and not has_regular):
+                self._fit_irregular(
+                    items,
+                    n_octaves,
+                    parsed_range,
+                    oversampling,
+                    max_frequencies,
+                )
+                return self
+            if (
+                parsed_range is not None
+                or oversampling != _DEFAULT_OVERSAMPLING
+                or max_frequencies != _DEFAULT_MAX_FREQUENCIES
+            ):
+                raise ValueError(
+                    "frequency_range, oversampling, and max_frequencies apply "
+                    "only to irregular long DataFrames; leave them at their "
+                    "defaults for regular time series"
+                )
+            super().fit(X, y)
+            self._n_octaves_ = n_octaves
+            self._from_regular = True
+            return self
+        except BaseException:
+            self._clear_fitted()
+            raise
+
+    def _fit_irregular(
+        self,
+        items: Any,
+        n_octaves: int,
+        parsed_range: tuple[float, float] | None,
+        oversampling: int,
+        max_frequencies: int,
+    ) -> None:
+        """Fits irregular channel vocabulary, time unit, and GLS grid."""
+        channels_param = self.n_channels
+        if channels_param is not None:
+            channels_param = _base.positive_integer(
+                "n_channels", channels_param
+            )
+        valid, regular_flags, channels = _time_irregular.parse_items(items)
+        if any(regular_flags):
+            raise ValueError(
+                "cannot mix regular arrays (index time) and irregular "
+                "time-series DataFrames in one fit context"
+            )
+        if valid:
+            time_unit = _time_irregular.check_same_time_unit(valid)
+        elif parsed_range is not None:
+            time_unit = "numeric"
+        else:
+            raise ValueError(
+                "cannot infer periodogram frequencies: no context series has "
+                "two distinct timestamps; pass frequency_range explicitly"
+            )
+        if channels_param is not None and channels_param != len(channels):
+            raise ValueError(
+                f"n_channels={channels_param} does not match the "
+                f"{len(channels)} channel(s) inferred from irregular "
+                f"DataFrames ({channels})"
+            )
+        f_min, f_max, frequencies = _infer_frequency_grid(
+            valid, parsed_range, oversampling, max_frequencies
+        )
+        self.channels_ = channels
+        self.n_channels_ = len(channels)
+        self.time_unit_ = time_unit
+        self.f_min_ = f_min
+        self.f_max_ = f_max
+        self.frequencies_ = frequencies
+        self._n_octaves_ = n_octaves
+        self._from_regular = False
+        _base.BaseEncoder.fit(self, [None])
+
+    @_ensemble.own_precision()
+    def transform(self, X: Any) -> _typing.FloatArray:  # noqa: GS030 - sklearn X.
+        """Power-spectrum columns of each series; ``NaN`` when undefined.
+
+        Args:
+            X: One column of time series matching the fitted regular or
+                irregular layout.
+
+        Returns:
+            Float64 array of shape ``(n, n_features_out)``.
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If called before :meth:`fit`.
+            ValueError: If an item is invalid, does not match the fitted
+                layout or time unit, or is a single irregular DataFrame.
+        """
+        validation.check_is_fitted(self, "_n_features_out")
+        if self._is_irregular():
+            items = _extract_series_items(X, owner="PowerSpectrum")
+            return self._transform_irregular(items)
+        return super().transform(X)
+
+    def _transform_irregular(self, items: Any) -> _typing.FloatArray:
+        """Encodes irregular series, masking undefined cells to ``NaN``."""
+        raw = list(items)
+        parsed: list[_time_irregular.IrregularSeries | None] = []
+        n_unobserved_items = 0
+        for item in raw:
+            is_irr = _time_irregular.looks_like_irregular_frame(item)
+            if not is_irr and not _time_irregular.is_missing_series(item):
+                raise ValueError(
+                    "PowerSpectrum was fitted on irregular long DataFrames "
+                    "and cannot transform a regular time series"
+                )
+            series = _time_irregular.parse_optional_item(
+                item, channels=self.channels_
+            )
+            if series is None:
+                parsed.append(None)
+                continue
+            _check_time_unit_match(series.time_unit, self.time_unit_)
+            if not bool(series.mask.any(axis=1).all()):
+                n_unobserved_items += 1
+            parsed.append(series)
+        masks_by_id: dict[int, _typing.BoolArray] = {}
+        self._pending_undef_masks: dict[int, _typing.BoolArray] = masks_by_id
+        try:
+            embeddings = _base.BaseEncoder.transform(self, parsed)
+        finally:
+            self.__dict__.pop("_pending_undef_masks", None)
+        if n_unobserved_items:
+            _warnings.warn(
+                f"PowerSpectrum sets unobserved channel columns to NaN for "
+                f"{n_unobserved_items} of {len(raw)} series that have a "
+                "channel with no finite value.",
+                _warnings.LazyWarning,
+            )
+        n_octaves = self._fitted_n_octaves()
+        for index, series in enumerate(parsed):
+            if series is None:
+                continue
+            undef = masks_by_id.get(id(series))
+            if undef is None:
+                undef = _irregular_spectrum_undefined_mask(
+                    series, self.frequencies_, self.f_max_, n_octaves
+                )
+            if bool(undef.any()):
+                embeddings[index, undef] = np.nan
+        return embeddings
 
     def _encode_1d(
         self, series: list[_typing.FloatArray]
@@ -2314,6 +3006,18 @@ class PowerSpectrum(_SeriesEncoder):
 
     def _encode(self, items: list[Any]) -> _typing.FloatArray:
         """The shares, peak, mean and scale across each series' channels."""
+        if self._is_irregular():
+            n_octaves = self._fitted_n_octaves()
+            masks = self.__dict__.get("_pending_undef_masks")
+            rows_irr: list[_typing.FloatArray] = []
+            for item in items:
+                row_irr, undef = _encode_irregular_spectrum_row(
+                    item, self.frequencies_, self.f_max_, n_octaves
+                )
+                if masks is not None:
+                    masks[id(item)] = undef
+                rows_irr.append(row_irr)
+            return np.array(rows_irr, dtype=np.float64)
         expected = self._count()
         if expected == 1:
             return self._encode_channel([_as_1d(item) for item in items])
@@ -2355,27 +3059,131 @@ class PowerSpectrum(_SeriesEncoder):
         scale = _arrays.deviation(torch.where(constant, 0.0, variance), 0.0)
         return torch.cat([shares, encoded[:, -3:-2], mean, scale], dim=1)
 
-    def forward(self, items: Any) -> Any:
-        """The spectrum of stacked series, on torch's autograd graph.
+    def forward(
+        self,
+        items: Any,
+        times: Any = None,
+        mask: Any = None,
+    ) -> Any:
+        """The spectrum of stacked or irregular series on torch's graph.
 
-        The peak frequency is a choice among frequencies, so it has no
-        gradient: it is that of ``transform``, computed off the graph.
+        For regular fits, ``peak`` has no gradient and comes from
+        ``transform``. For irregular fits, pass ``(values, times, mask)`` of
+        shape ``(n, n_channels_, length)``; gradients flow through ``values``
+        only while ``times`` and ``mask`` are detached, and ``peak``,
+        ``span``, empty octaves, constant channels, ``< 4`` distinct-time
+        channels, and masked/``NaN`` entries carry zero gradient. Pass
+        ``float64`` ``times`` to preserve offset precision before subtracting
+        each item's earliest timestamp.
 
         Args:
-            items: Series of one length, a float torch tensor of shape (n,
-                length) or (n, length, n_channels).
+            items: For regular fits, float tensor of shape ``(n, length)``
+                or ``(n, length, n_channels)``. For irregular fits, float
+                tensor of values of shape ``(n, n_channels_, length)``.
+            times: Optional floating-point timestamp tensor matching
+                ``items`` in shape and device (required with ``mask`` for
+                irregular fits).
+            mask: Optional boolean observation mask matching ``items`` in
+                shape and device (required with ``times`` for irregular
+                fits).
 
         Returns:
-            What ``transform`` gives, shape (n, (n_octaves + 3) * n_channels).
+            What ``transform`` gives, shape ``(n, n_features_out)``, of the
+            dtype and on the device of ``items``.
+
+        Raises:
+            sklearn.exceptions.NotFittedError: If called with ``times`` or
+                ``mask`` before :meth:`fit`, or on an unfitted irregular
+                call.
+            ValueError: If irregular inputs are invalid or ``times`` /
+                ``mask`` are passed to a regular-fitted encoder.
         """
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
+        if self._is_irregular():
+            validation.check_is_fitted(
+                self,
+                (
+                    "_n_features_out",
+                    "channels_",
+                    "n_channels_",
+                    "time_unit_",
+                    "f_min_",
+                    "f_max_",
+                    "frequencies_",
+                ),
+            )
+            return self._forward_irregular(items, times, mask)
+        if times is not None or mask is not None:
+            validation.check_is_fitted(self, "_n_features_out")
+            raise ValueError(
+                "PowerSpectrum was fitted on regular time series and does not "
+                "accept times or mask"
+            )
         stacked = self._stack(items)
         parts = [
             self._forward_channel(stacked[:, :, ch])
             for ch in range(stacked.shape[2])
         ]
         return torch.cat(parts, dim=1)
+
+    def _forward_irregular(self, values: Any, times: Any, mask: Any) -> Any:
+        """Computes autograd GLS spectrum for ``(values, times, mask)``."""
+        import torch  # noqa: PLC0415 - optional heavy dependency.
+
+        vals_t, mask_t, times_np, mask_np = _normalize_irregular_forward_inputs(
+            "PowerSpectrum", values, times, mask, self.n_channels_
+        )
+        n, n_channels, _ = vals_t.shape
+        out_dtype = vals_t.dtype
+        n_octaves = self._fitted_n_octaves()
+        per_channel = n_octaves + 3
+        if n == 0:
+            return torch.empty(
+                (0, self._n_features_out),
+                dtype=out_dtype,
+                device=vals_t.device,
+            )
+        safe_vals = torch.where(mask_t, vals_t, 0.0)
+        plans = _irregular_row_plans("PowerSpectrum", times_np, mask_np)
+        nan_scalar = torch.tensor(
+            float("nan"), dtype=out_dtype, device=vals_t.device
+        )
+        nan_channel = nan_scalar.expand(per_channel)
+        nan_row = nan_scalar.expand(self._n_features_out)
+        rows = []
+        for row, plan in enumerate(plans):
+            if plan is None:
+                rows.append(nan_row)
+                continue
+            t0, span = plan
+            parts = []
+            for ch in range(n_channels):
+                obs_pos = np.flatnonzero(mask_np[row, ch])
+                if not obs_pos.size:
+                    parts.append(nan_channel)
+                    continue
+                rel_t = times_np[row, ch, obs_pos] - t0
+                order = np.argsort(rel_t, kind="mergesort")
+                pos_t = torch.as_tensor(
+                    obs_pos[order], dtype=torch.long, device=vals_t.device
+                )
+                v_sorted = safe_vals[row, ch].index_select(0, pos_t)
+                parts.append(
+                    _forward_irregular_channel_power_spectrum(
+                        v_sorted,
+                        rel_t[order],
+                        self.frequencies_,
+                        self.f_max_,
+                        n_octaves,
+                        out_dtype,
+                    )
+                )
+            parts.append(
+                torch.tensor([span], dtype=out_dtype, device=vals_t.device)
+            )
+            rows.append(torch.cat(parts, dim=0))
+        return torch.stack(rows, dim=0)
 
 
 class Spectrum(PowerSpectrum):
@@ -2390,6 +3198,9 @@ class Spectrum(PowerSpectrum):
         *,
         n_octaves: int = 8,
         n_channels: int | None = None,
+        frequency_range: tuple[float, float] | None = None,
+        oversampling: int = _DEFAULT_OVERSAMPLING,
+        max_frequencies: int = _DEFAULT_MAX_FREQUENCIES,
         batch_size: int = 64,
         cache: bool | str | os.PathLike[str] = False,
     ) -> None:
@@ -2401,6 +3212,9 @@ class Spectrum(PowerSpectrum):
         super().__init__(
             n_octaves=n_octaves,
             n_channels=n_channels,
+            frequency_range=frequency_range,
+            oversampling=oversampling,
+            max_frequencies=max_frequencies,
             batch_size=batch_size,
             cache=cache,
         )
