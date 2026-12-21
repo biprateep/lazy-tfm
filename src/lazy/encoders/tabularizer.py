@@ -415,11 +415,15 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     completely missing item (every column of its block ``NaN``) is therefore
     ``NaN`` in its own columns alone, which the models read as missing
     features, and its row keeps what its other items say; it is left out of
-    the fit of its embedding. For a partly missing item block, only its
-    ``NaN`` cells are imputed to ``0`` (their column mean) after per-column
-    standardization, while scaling, ``"pls"``, and ``"corr"`` fit each column
-    on its present entries. A missing or infinite value of a reduced table is
-    read as its column's mean.
+    the fit of its embedding. For a partly missing item block, ``"pca"``,
+    ``"pls"``, ``"random"``, and ``"mlp"`` impute only its ``NaN`` cells to
+    ``0`` (their column mean) after per-column standardization, while
+    ``"corr"``, ``"qr"``, and ``"leverage"`` pass the selected columns
+    through as they are so missing cells stay ``NaN`` for the model to read
+    as missing. Scaling, ``"pls"``, and ``"corr"`` fit each column on its
+    present entries, and ``"qr"`` and ``"leverage"`` select from the
+    standardized block with missing cells set to ``0``. A missing or infinite
+    value of a reduced table is read as its column's mean.
 
     The output is a DataFrame with the index of ``X`` and the names of
     :meth:`get_feature_names_out`. The reduced columns are float64, and a
@@ -1057,9 +1061,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 budgets of the sources with their own exceed ``n_columns``
                 or leave the others none, a module is given a
                 :class:`Source` with a method or a budget of its own, or
-                ``"mlp"`` a column of items with ``columns=None``, the
-                embeddings to reduce have fewer than two rows with an item
-                that is not missing, ``"pls"`` or ``"corr"`` reduces and
+                ``"mlp"`` a column of items with ``columns=None``, an
+                embedding to reduce has fewer than two rows with at least one
+                defined cell, ``"pls"`` or ``"corr"`` reduces and
                 ``y`` is given but is not one finite target per row,
                 ``"pls"`` reduces without ``y``, an adaptive reducer passes
                 the table unchanged and a column of it is not numeric, or
@@ -1994,10 +1998,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         The sources are each embedding, each block of statistics and the
         table, reduced as :doc:`/guide/encoders` states. An embedding or a
         block is fitted on rows with at least one finite entry (and their
-        targets for ``"pls"`` and ``"corr"``), with per-column standardization
-        and ``0`` imputation for missing cells inside partly observed blocks;
-        the table is fitted on every row, with a value that is not finite at
-        its column's mean.
+        targets for ``"pls"`` and ``"corr"``); ``"pca"``, ``"pls"``,
+        ``"random"``, ``"mlp"``, ``"qr"``, and ``"leverage"`` read missing
+        cells as ``0`` (their column mean) after per-column standardization
+        while ``"corr"`` scores each column on its present rows, and selected
+        columns (``"corr"``, ``"qr"``, ``"leverage"``) pass raw so missing
+        cells stay ``NaN`` in the output. The table is fitted on every row,
+        with a value that is not finite at its column's mean.
 
         Args:
             blocks: Each source's columns of the context, in the order of
@@ -2016,10 +2023,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
         Raises:
             ValueError: If ``weights`` or ``reducer`` is not valid, an
-                embedding to reduce has fewer than two rows with an item,
-                a module gives more columns than the budget it is left,
-                ``"pls"`` reduces and ``y`` is not one finite target per
-                row, or ``"corr"`` reduces and ``y`` is given but is not.
+                embedding to reduce has fewer than two rows with at least one
+                defined cell, a module gives more columns than the budget it
+                is left, ``"pls"`` reduces and ``y`` is not one finite target
+                per row, or ``"corr"`` reduces and ``y`` is given but is not.
         """
         present = [~np.isnan(block).all(axis=1) for block in blocks]
         widths = [block.shape[1] for block in blocks]

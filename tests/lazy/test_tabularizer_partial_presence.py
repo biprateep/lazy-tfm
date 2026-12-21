@@ -136,12 +136,16 @@ def test_grouped_tuple_and_alternating_unobserved_channels_fit():
 
 
 @pytest.mark.parametrize("method", ["pca", "random", "qr", "leverage", "pls"])
-def test_partial_presence_across_reduction_methods(method):
+def test_partly_missing_item_blocks_reduce_to_finite_projections_or_raw_nans(
+    method,
+):
     rng = np.random.default_rng(855)
     n_rows = 40
     mat = rng.normal(size=(n_rows, 5))
     y = 2.0 * mat[:, 0] - 1.5 * mat[:, 1] + 0.1 * rng.normal(size=n_rows)
-    # Remove column 4 on first 12 rows, column 3 on next 6, all on last row.
+    # Remove cells across every column so qr/leverage select partial columns.
+    for col in range(5):
+        mat[col, col] = np.nan
     mat[:12, 4] = np.nan
     mat[12:18, 3] = np.nan
     mat[-1, :] = np.nan
@@ -150,24 +154,44 @@ def test_partial_presence_across_reduction_methods(method):
     tab = lazy.Tabularizer({"emb": src}, n_columns=2, remainder="drop")
     tab.fit(frame, y)
     out = tab.transform(frame)
-    assert np.isfinite(out.iloc[:-1].to_numpy(float)).all()
+    # Independent moment oracle via numpy nanmean/nanstd (ddof=0).
+    obs_fit = ~np.isnan(mat[:-1])
+    mean_oracle = np.nanmean(mat[:-1], axis=0)
+    scale_oracle = np.nanstd(mat[:-1], axis=0, ddof=0)
+    np.testing.assert_allclose(tab.mean_, mean_oracle, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(tab.scale_, scale_oracle, rtol=1e-12, atol=1e-12)
+
     assert out.iloc[-1].isna().all()
-    # Confirm mean imputation: missing cell == 0.0 after standardization.
-    if method in ("pca", "random"):
-        blocks, _ = tab._encoded(frame)
-        raw = blocks[0]
-        obs = ~np.isnan(raw)
-        scaled = np.where(
-            obs, (np.where(obs, raw, 0.0) - tab.mean_) / tab.scale_, 0.0
-        )
-        expected = scaled @ tab.components_.T - tab.offset_
-        expected[-1] = np.nan
+    if method in ("qr", "leverage"):
+        selected = [int(c.rsplit("_", 1)[1]) for c in out.columns]
+        expected = mat[:, selected]
+        assert np.isnan(expected[:-1]).any()
         np.testing.assert_allclose(
             out.to_numpy(float),
             expected,
             rtol=1e-12,
             atol=1e-12,
             equal_nan=True,
+        )
+        return
+
+    assert np.isfinite(out.iloc[:-1].to_numpy(float)).all()
+    scaled_fit = np.where(
+        obs_fit,
+        (np.where(obs_fit, mat[:-1], 0.0) - mean_oracle) / scale_oracle,
+        0.0,
+    )
+    if method == "pca":
+        centred = scaled_fit - scaled_fit.mean(axis=0)
+        u_mat, s_vals, _ = np.linalg.svd(centred, full_matrices=False)
+        oracle = u_mat[:, :2] * s_vals[:2]
+        got = out.iloc[:-1].to_numpy(float)
+        signs = np.where((got * oracle).sum(axis=0) < 0, -1.0, 1.0)
+        np.testing.assert_allclose(got, oracle * signs, rtol=1e-12, atol=1e-12)
+    elif method == "random":
+        expected = scaled_fit @ tab.components_.T - tab.offset_
+        np.testing.assert_allclose(
+            out.iloc[:-1].to_numpy(float), expected, rtol=1e-12, atol=1e-12
         )
 
 
@@ -258,11 +282,22 @@ def test_pls_fold_local_scaling_matches_manual_zero_imputed_nipals():
     )
     # Fold moments use only training-fold observed values (no leakage).
     train_raw = np.where(obs[others], raw[others], np.nan)
-    mean, scale, _ = tabularizer._finite_moments(train_raw, eps)
+    mean = np.nanmean(train_raw, axis=0)
+    scale = np.nanstd(train_raw, axis=0, ddof=0)
     expected_held = np.where(
         obs[held], (np.where(obs[held], raw[held], 0.0) - mean) / scale, 0.0
     )
     np.testing.assert_allclose(fold.held, expected_held, rtol=0, atol=1e-13)
+    # Perturbing held-out rows leaves the fold's first NIPALS step unchanged.
+    raw_pert = raw.copy()
+    raw_pert[held] += 100.0
+    fold_pert = tabularizer._Fold.of(
+        np.where(obs, raw_pert, 0.0), y, held, eps, observed=obs
+    )
+    step_a = next(fold.steps)
+    step_b = next(fold_pert.steps)
+    for arr_a, arr_b in zip(step_a, step_b, strict=True):
+        np.testing.assert_array_equal(arr_a, arr_b)
 
 
 def test_standardized_forward_parity_and_zero_nan_gradient_leakage():
@@ -335,7 +370,7 @@ def test_reading_packed_and_embedding_keep_partly_missing_rows():
     assert stage_out.iloc[1][lc_cols].isna().all()
 
 
-def test_components_forward_jacobian_and_adaptive_initial_with_partial_nan():
+def test_components_forward_matches_transform_with_zero_nan_gradients():
     torch = pytest.importorskip("torch")
     from lazy.encoders import _adaptive  # noqa: PLC0415
 
@@ -430,3 +465,45 @@ def test_all_nan_column_inside_partial_block_has_zero_loading_and_inf_corr(
         out = tab.transform(frame)
         assert not any(c.endswith("_4") for c in out.columns)
         assert out.iloc[-1].isna().all()
+
+
+def test_reduction_requires_at_least_two_rows_with_any_defined_cell():
+    one_defined = pd.DataFrame(
+        {
+            "emb": [
+                np.array([1.0, np.nan, 3.0, np.nan]),
+                np.full(4, np.nan),
+                np.full(4, np.nan),
+                np.full(4, np.nan),
+                np.full(4, np.nan),
+            ]
+        }
+    )
+    tab_one = lazy.Tabularizer(
+        {"emb": _PartialEncoder(n_cols=4)}, n_columns=2, remainder="drop"
+    )
+    with pytest.raises(
+        ValueError,
+        match=(
+            "has 1 rows with an item that is not missing; it needs at least 2"
+        ),
+    ):
+        tab_one.fit(one_defined)
+
+    two_defined = pd.DataFrame(
+        {
+            "emb": [
+                np.array([1.0, np.nan, 3.0, 4.0]),
+                np.array([2.0, 5.0, np.nan, 6.0]),
+                np.full(4, np.nan),
+                np.full(4, np.nan),
+                np.full(4, np.nan),
+            ]
+        }
+    )
+    tab_two = lazy.Tabularizer(
+        {"emb": _PartialEncoder(n_cols=4)}, n_columns=2, remainder="drop"
+    )
+    out = tab_two.fit_transform(two_defined)
+    assert np.isfinite(out.iloc[:2].to_numpy(float)).all()
+    assert out.iloc[2:].isna().all(axis=None)
