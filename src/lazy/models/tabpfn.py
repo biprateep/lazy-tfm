@@ -130,7 +130,7 @@ def _preprocessor(
 
 _SHARED_RECIPE: dict[str, Any] = {
     "FEATURE_SHIFT_METHOD": "shuffle",
-    "FINGERPRINT_FEATURE": True,
+    "FINGERPRINT_FEATURE": False,
     "FEATURE_SUBSAMPLING_CONSTANT_FEATURE_COUNT": 50,
     "SAMPLE_SUBSAMPLING_METHOD": "auto",
     "FIX_NAN_BORDERS_AFTER_TARGET_TRANSFORM": True,
@@ -393,7 +393,6 @@ def _upstream_settings(
             _preprocessor(name, encoding, original, limit, None)
             for name, original in _shortest_period(group.native_transforms)
         )
-        settings["FINGERPRINT_FEATURE"] = False
         settings["POLYNOMIAL_FEATURES"] = "no"
         settings["REGRESSION_Y_PREPROCESS_TRANSFORMS"] = (None,)
     elif group.rows is not None:
@@ -500,18 +499,18 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
             differently preprocessed view of the data.
         transforms: Per-member feature transforms. ``"auto"`` is the
             version's own recipe, pinned in :data:`_RECIPES` and
-            :data:`_CLASS_RECIPES`: its preprocessors, including any SVD
-            components and original columns they append, the fingerprint
-            feature, polynomial features on v2.6 regression, the target
-            transforms, and any soft clip. An explicit value has no
-            fingerprint or polynomial features, no SVD and the identity
-            target transform, and encodes categorical columns as the recipe's
-            first preprocessor that encodes them does (ordinal codes, shuffled
-            per member; on v2 to v3 only for columns whose rarest category
-            has at least ten rows and that have fewer distinct values than a
-            tenth of the rows). TabPFN runs only ``none`` natively (its other
-            transforms are not the package's) and lazy applies the rest. What
-            runs whatever the recipe: the removal of constant columns and
+            :data:`_CLASS_RECIPES`, with TabPFN's row fingerprint feature
+            disabled: its preprocessors, including any SVD components and
+            original columns they append, polynomial features on v2.6
+            regression, the target transforms, and any soft clip. An explicit
+            value has no fingerprint or polynomial features, no SVD and the
+            identity target transform, and encodes categorical columns as the
+            recipe's first preprocessor that encodes them does (ordinal codes,
+            shuffled per member; on v2 to v3 only for columns whose rarest
+            category has at least ten rows and that have fewer distinct values
+            than a tenth of the rows). TabPFN runs only ``none`` natively (its
+            other transforms are not the package's) and lazy applies the rest.
+            What runs whatever the recipe: the removal of constant columns and
             TabPFN's internal standardization.
         feature_shuffle: TabPFN's own feature shuffling.
         bag_size: Context rows per member. Each member is then a model
@@ -1216,8 +1215,8 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         # Upstream's differentiable path z-normalizes the features where a
         # plain fit's "none" leaves them, which its network reads alike. It
         # runs the plain fit's own members (shuffles, target transforms),
-        # with the fingerprint and the soft clip, which read the raw
-        # values, computed here; see _differentiable_members.
+        # with the soft clip, which reads the raw values, computed here; see
+        # _differentiable_members.
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
         # Unused: upstream's differentiable fit runs on X, moved or not.
@@ -1312,7 +1311,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
         shared = regressor.znorm_space_bardist_.borders
         log_masses = _differentiable.mean_of_softmaxes(
             [
-                _shared_log_masses(tabpfn, output, border, shared)
+                _shared_log_masses(tabpfn, output, border, shared).double()
                 for output, border in zip(outputs, borders, strict=True)
             ]
         )
@@ -1326,7 +1325,7 @@ class TabPFNBarDistribution(_ensemble.ContextEnsembleEstimator):
 
     def _differentiates_own_recipe(self) -> bool:
         # The pass runs a plain fit's members (_differentiable_members) and
-        # its fingerprint and clip (_raw_steps), not its preprocessors: each
+        # its soft clip (_raw_steps), not its preprocessors: each
         # must be "none" (v3.5's own), adding no column (no originals, SVD
         # or polynomial features), and read every column (v3.5 subsamples
         # above 768).
@@ -1367,10 +1366,9 @@ def _differentiable_members(configs: list[Any]) -> list[Any]:
     """A plain fit's members, for upstream's differentiable path.
 
     Each keeps its shuffle and its target transform; its preprocessor is
-    upstream's differentiable "none", and its fingerprint and soft clip are
-    left to :func:`_raw_steps`, since upstream's differentiable path would
-    apply them to z-normalized features, not to the raw ones that predict
-    reads.
+    upstream's differentiable "none", and its soft clip is left to
+    :func:`_raw_steps`, since upstream's differentiable path would apply it
+    to z-normalized features, not to the raw ones that predict reads.
 
     Args:
         configs: The plain fit's ``ensemble_configs_``, whose preprocessors
@@ -1406,17 +1404,13 @@ def _differentiable_members(configs: list[Any]) -> list[Any]:
 
 
 def _raw_steps(configs: list[Any], X: Any, query: Any) -> tuple[Any, Any]:
-    """The fingerprint and the soft clip of a plain fit, on the raw features.
+    """The soft clip of a plain fit, on the raw features.
 
-    As predict's: after the constant context columns are dropped, each
-    row's fingerprint, a hash of its values in float32, is appended as a
-    column, with no gradient; then every column is softly clipped at
-    ``outlier_removal_std`` standard deviations, with bounds from the
-    context (upstream's ``TorchSoftClipOutliers``). Inside
-    :func:`lazy.models._differentiable.smoothed_ranks`, each point of a
-    row's path takes the row's own fingerprint, the last block's, so that
-    the path changes the features alone. A missing value stays missing,
-    with no gradient.
+    As predict's: every column is softly clipped at ``outlier_removal_std``
+    standard deviations, with bounds from the context (upstream's
+    ``TorchSoftClipOutliers``). A missing value stays missing, with no
+    gradient. Models fitted with upstream's row fingerprint feature are not
+    supported on the differentiable pass and raise asking to refit.
 
     Args:
         configs: The plain fit's ``ensemble_configs_``.
@@ -1425,53 +1419,29 @@ def _raw_steps(configs: list[Any], X: Any, query: Any) -> tuple[Any, Any]:
         query: The query features, shape (n_queries, n_features).
 
     Returns:
-        A tuple (context, query), float32, with the fingerprint as the last
-        column if the members have one.
+        A tuple (context, query), float32.
     """
-    from tabpfn.preprocessing.steps import (  # noqa: PLC0415 - optional extra.
-        add_fingerprint_features_step,
-    )
     from tabpfn.preprocessing.torch import (  # noqa: PLC0415 - optional extra.
         torch_soft_clip_outliers,
     )
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
+    if any(config.add_fingerprint_feature for config in configs):
+        raise ValueError(
+            "a differentiable forward pass does not support TabPFN models"
+            " fitted with the row fingerprint feature; refit the model"
+        )
     first = configs[0]
     if any(
-        config.add_fingerprint_feature != first.add_fingerprint_feature
-        or config.outlier_removal_std != first.outlier_removal_std
+        config.outlier_removal_std != first.outlier_removal_std
         for config in configs
     ):
         raise ValueError(
             "a differentiable forward pass needs every TabPFN member to share"
-            " its fingerprint and its soft clip"
+            " its soft clip"
         )
     context = X.float()
     query = query.to(context.device, torch.float32)
-    if first.add_fingerprint_feature:
-        # Upstream decides which columns are constant in the fit's float64.
-        wide = X.detach().double()
-        kept = (wide[:1] != wide).any(dim=0) & ~wide.isnan().all(dim=0)
-        step = add_fingerprint_features_step.AddFingerprintFeaturesStep()
-        step.n_cells_ = int(len(context) * kept.sum())
-
-        def hashed(rows: Any, is_test: bool) -> Any:
-            """Each row's fingerprint, a column of shape (n_rows, 1)."""
-            _, values, _ = step._transform(  # noqa: SLF001 - upstream's.
-                rows.detach()[:, kept].cpu(), is_test=is_test
-            )
-            return torch.as_tensor(values, dtype=torch.float32).reshape(-1, 1)
-
-        n_points = _differentiable.rank_smoothing() or 1
-        if len(query) % n_points:
-            raise ValueError(
-                f"{len(query)} queries are not {n_points} points of each row"
-            )
-        rows = query[len(query) - len(query) // n_points :]
-        context = torch.cat([context, hashed(context, False).to(context)], 1)
-        query = torch.cat(
-            [query, hashed(rows, True).repeat(n_points, 1).to(query)], 1
-        )
     n_sigma = first.outlier_removal_std
     if n_sigma is not None:
         soft_clip = torch_soft_clip_outliers.TorchSoftClipOutliers(n_sigma)

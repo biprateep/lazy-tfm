@@ -24,6 +24,7 @@ import pytest
 import threads
 
 import lazy
+from lazy import interp
 from lazy.models import _device
 from lazy.models import _differentiable
 from lazy.models import _hub
@@ -272,7 +273,11 @@ def test_the_oldest_recipes_are_what_upstream_ships_for_them(version):
         )
     )
     recipe = tabpfn._RECIPES[version]
-    assert {k: shipped[k] for k in recipe} == recipe
+    # lazy intentionally disables FINGERPRINT_FEATURE in its pinned recipes.
+    assert recipe["FINGERPRINT_FEATURE"] is False
+    assert {k: shipped[k] for k in recipe if k != "FINGERPRINT_FEATURE"} == {
+        k: v for k, v in recipe.items() if k != "FINGERPRINT_FEATURE"
+    }
 
 
 _NOT_PINNED = {
@@ -338,7 +343,11 @@ def test_the_pinned_recipes_are_what_the_checkpoints_store(version):
     regressor = upstream.TabPFNRegressor(model_path=path, device="cpu")
     stored = _upstream_fields(regressor.get_inference_config())
     recipe = tabpfn._RECIPES[version]
-    assert {k: stored[k] for k in recipe} == recipe
+    # lazy disables FINGERPRINT_FEATURE in its pinned recipes.
+    assert recipe["FINGERPRINT_FEATURE"] is False
+    assert {k: stored[k] for k in recipe if k != "FINGERPRINT_FEATURE"} == {
+        k: v for k, v in recipe.items() if k != "FINGERPRINT_FEATURE"
+    }
 
 
 def test_concurrent_fits_share_one_network(monkeypatch):
@@ -1226,7 +1235,7 @@ def test_the_differentiable_pass_matches_predict_on_the_checkpoint(
 def test_the_default_recipe_runs_on_the_graph_as_predict_runs_it(
     small, version, params
 ):
-    """Its fingerprint, its soft clip and its members' target transforms."""
+    """Its soft clip and its members' target transforms."""
     X, y, X_test = small
     rng = np.random.default_rng(8)
     X, X_test = fakes.with_gaps(rng, X), fakes.with_gaps(rng, X_test)
@@ -1479,3 +1488,84 @@ def test_tabpfn_with_a_constant_context_gives_the_densities_of_a_whole_pass(
     # Float32 attention in another order: about 1e-5 apart.
     torch.testing.assert_close(*(r[0] for r in results), rtol=0, atol=1e-4)
     torch.testing.assert_close(*(r[1] for r in results), rtol=1e-3, atol=1e-4)
+
+
+def test_default_recipe_stays_smooth_under_one_float32_ulp(monkeypatch):
+    cls = fakes.install("tabpfn", monkeypatch)
+    rng = np.random.default_rng(834)
+    X = rng.normal(size=(25, 4))
+    y = X[:, 0] - 0.5 * X[:, 1]
+    model = cls(
+        version="v3.5-fast", n_estimators=1, device="cpu", progress=False
+    ).fit(X[:24], y[:24])
+    q0 = X[24:25].copy()
+    q1 = q0.copy()
+    q1[0, 0] = float(np.nextafter(np.float32(q0[0, 0]), np.float32(np.inf)))
+    m0 = float(model.predict_distribution(q0).mean()[0])
+    m1 = float(model.predict_distribution(q1).mean()[0])
+    assert abs(m1 - m0) < 1e-4
+
+
+def test_differentiable_pass_rejects_model_fitted_with_fingerprint(
+    monkeypatch,
+):
+    torch = pytest.importorskip("torch")
+    cls = fakes.install("tabpfn", monkeypatch)
+    rng = np.random.default_rng(835)
+    X = rng.normal(size=(25, 4))
+    y = X[:, 0] - 0.5 * X[:, 1]
+    model = cls(
+        version="v3.5-fast", n_estimators=1, device="cpu", progress=False
+    ).fit(X[:24], y[:24])
+    handle = model.handles_[0]
+    handle.ensemble_configs_ = [
+        dataclasses.replace(config, add_fingerprint_feature=True)
+        for config in handle.ensemble_configs_
+    ]
+    with pytest.raises(ValueError, match="refit"):
+        model._differentiable_density(
+            torch.tensor(X[24:25]), torch.tensor(X[:24]), y[:24]
+        )
+
+
+@pytest.mark.checkpoint
+def test_default_tabpfn_with_pretrained_encoder_is_independent_of_query_batch(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("torch")
+
+    monkeypatch.setenv("LAZY_DATA_HOME", str(tmp_path / "lazy_home"))
+    rng = np.random.default_rng(7415)
+    seqs = [rng.normal(size=48).astype(np.float64) for _ in range(26)]
+    y = np.array([s.mean() for s in seqs], dtype=np.float64)
+    df = pd.DataFrame({"seq": seqs})
+    x_ctx, y_ctx, x_q, y_q = df[:24], y[:24], df[24:], y[24:]
+    model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {
+                "seq": lazy.time.Pretrained(
+                    model="chronos-bolt-small",
+                    device="auto",
+                    batch_size=4,
+                    cache=False,
+                )
+            },
+            n_columns=4,
+            statistics=False,
+        ),
+        tabpfn.TabPFNBarDistribution(
+            version="v3.5-fast",
+            mixed_precision=False,
+            n_estimators=1,
+            device="auto",
+            progress=False,
+        ),
+    ).fit(x_ctx, y_ctx)
+    m_single = float(model.predict_distribution(x_q[:1]).mean()[0])
+    m_pair = float(model.predict_distribution(x_q[:2]).mean()[0])
+    # On CPU, gap is 8.2e-3 with fingerprint vs 2.6e-8 without (spread 0.11).
+    np.testing.assert_allclose(m_single, m_pair, rtol=1e-4, atol=1e-5)
+    explanation = interp.explain(
+        model, x_q[:1], y_q[:1], x_ctx, y_ctx, method="gradient", metric="mean"
+    )
+    assert np.isfinite(explanation.values).all()

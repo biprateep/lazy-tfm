@@ -68,7 +68,7 @@ it from the installed `tabpfn` package.
 | Setting | Creators' default (v3.5) | lazy default |
 | ------- | ------------------------ | ------------ |
 | Ensemble members | 8 (4 for v3.5-fast), raised automatically up to 32 for wide tables | `n_estimators=8`, exactly, for every version |
-| Feature preprocessing | the version's recipe (v3.5: none, features shuffled) | the same recipe (`transforms="auto"`) |
+| Feature preprocessing | the version's recipe (v3.5: none, features shuffled) | the same recipe (`transforms="auto"`), without the row fingerprint feature |
 | Feature shuffling | on | on (`feature_shuffle=True`) |
 | Softmax temperature | 1.0 for v3.5 and v3.5-fast, 0.9 before | the same (`softmax_temperature="auto"`) |
 | Outlier clipping | soft clip at 12 standard deviations for v3.5 regression (none before), and for classification except v2.6 (none) | the same (`outlier_threshold="auto"`) |
@@ -88,8 +88,10 @@ probabilities are mapped back to the original units.
 
 Before the network, each ensemble member removes constant columns, applies its
 version's feature transform (none for v3.5, quantile or squashing transforms
-for earlier versions), adds a "fingerprint" feature that identifies duplicate
-rows, shuffles the columns and soft-clips outliers.
+for earlier versions), shuffles the columns and soft-clips outliers. Upstream
+TabPFN also appends a "fingerprint" feature (a float32 hash of each row) to
+identify duplicate rows; lazy disables that feature in its pinned recipes (see
+[Reproducibility](../guide/reproducibility.md)).
 
 Inside the network, missing and infinite values get indicator features and are
 imputed with the context mean, and every feature is z-scored on the context and
@@ -113,13 +115,16 @@ TabPFN does, so that a member count means the same thing for every model.
 We also turn off TabPFN's automatic detection of categorical columns (which
 treats a numeric column with few distinct values as categorical): a column is
 categorical only when `categorical_features` marks it, and TabPFN then
-encodes it with its version's own encoding. We cache the context's keys and
-values at full precision, which makes repeated predictions faster and changes
-them only by rounding, and we always compute in float32 on a CPU.
+encodes it with its version's own encoding. We disable TabPFN's row fingerprint
+feature in every pinned recipe so last-bit float32 differences across batch
+sizes, thread counts or BLAS builds do not flip predictions
+([Reproducibility](../guide/reproducibility.md)). We cache the context's keys
+and values at full precision, which makes repeated predictions faster and
+changes them only by rounding, and we always compute in float32 on a CPU.
 
 lazy's density is also constant within each bucket, while TabPFN gives its two
 outermost buckets half-normal tails; this only matters about 128 standard
 deviations from the mean of the context targets. When `transforms` is set
-explicitly rather than to `"auto"`, lazy also turns off the fingerprint
-feature, the dimensionality reduction and the target transform, so that the
-named transforms are the only ones applied.
+explicitly rather than to `"auto"`, lazy also turns off the dimensionality
+reduction and the target transform, so that the named transforms are the only
+ones applied.
