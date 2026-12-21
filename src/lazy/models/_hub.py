@@ -1520,6 +1520,22 @@ ENCODER_CHECKPOINTS: dict[str, Checkpoint] = {
             # encoders extra nor all installs it.
             extra="tirex",
         ),
+        # UNVERIFIED PLACEHOLDER (draft): revision, size_bytes, parameters,
+        # files, and weight license must be checked on Hugging Face before
+        # merge (offline draft; no Hub read performed).
+        _encoder(
+            "time",
+            "t0-gamma",
+            repo_id="theforecastingcompany/t0-gamma",
+            revision="UNVERIFIED-t0-gamma-revision-placeholder",
+            files=("config.json", "model.safetensors"),
+            size_bytes=0,
+            parameters=0,
+            display_name="t0-gamma",
+            license_name="Apache-2.0 (unverified weights)",
+            package="tfc-t0",
+            extra="tfc-t0",
+        ),
         _encoder(
             "spectrum",
             "moment-1-small",

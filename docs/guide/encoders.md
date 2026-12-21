@@ -118,6 +118,13 @@ nor `all` installs it:
 pip install 'lazy-tfm[tirex]'
 ```
 
+`t0-gamma` needs the `tfc-t0` extra (Apache-2.0, included in `all`), which
+adds `tfc-t0[torch]`:
+
+```console
+pip install 'lazy-tfm[tfc-t0]'
+```
+
 Each modality's pretrained encoder runs one of several frozen networks, which
 its `model` parameter names, as a backend's `version` does:
 
@@ -1507,9 +1514,10 @@ channels. When `n_channels == 1`, column names are unchanged (`mean`,
 `octave0`, ...). When `n_channels > 1`, each encoder outputs every channel's
 columns in order under `channel{j}_<name>` (for example `channel0_mean`), and
 `forward()` accepts `(n, length, n_channels)` tensors. For
-{class}`lazy.time.Pretrained`, `"chronos-2"` and `"timesfm-3.0"` read all
-observed channels of an item jointly and keep cross-channel gradients in
-`forward()`, while still emitting one embedding per channel in channel order;
+{class}`lazy.time.Pretrained`, `"chronos-2"`, `"timesfm-3.0"` and `"t0-gamma"`
+read all observed channels of an item jointly and keep cross-channel gradients
+in `forward()`, while still emitting one embedding per channel in channel
+order;
 if a longer peer channel leaves another channel completely unobserved inside
 the trailing context window, that channel's pooled state is zero and its
 `mean` and `scale` fall back to its full observed span. The other pretrained
