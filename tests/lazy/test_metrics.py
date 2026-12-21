@@ -283,6 +283,88 @@ def test_crps_prefers_the_correct_width():
         assert right < wrong
 
 
+def _reference_crps_piecewise_linear(truth, nodes, cdf):
+    """Independent copy of the pre-refactor 1-D-node CRPS formula."""
+    widths = np.diff(nodes)
+    lower, upper = cdf[:, :-1], cdf[:, 1:]
+    below = widths * (lower**2 + lower * upper + upper**2) / 3.0
+    lower, upper = lower - 1.0, upper - 1.0
+    above = widths * (lower**2 + lower * upper + upper**2) / 3.0
+    below_before = np.concatenate(
+        [np.zeros((len(cdf), 1)), np.cumsum(below, axis=1)], axis=1
+    )
+    above_before = np.concatenate(
+        [np.zeros((len(cdf), 1)), np.cumsum(above, axis=1)], axis=1
+    )
+    rows = np.arange(truth.size)
+    index = np.clip(
+        np.searchsorted(nodes, truth, side="right") - 1, 0, widths.size - 1
+    )
+    start, stop = nodes[index], nodes[index + 1]
+    split = np.clip(truth, start, stop)
+    cdf_start, cdf_stop = cdf[rows, index], cdf[rows, index + 1]
+    cdf_split = cdf_start + (cdf_stop - cdf_start) * (split - start) / (
+        stop - start
+    )
+    left = (
+        (split - start)
+        * (cdf_start**2 + cdf_start * cdf_split + cdf_split**2)
+        / 3.0
+    )
+    right = (
+        (stop - split)
+        * (
+            (cdf_split - 1.0) ** 2
+            + (cdf_split - 1.0) * (cdf_stop - 1.0)
+            + (cdf_stop - 1.0) ** 2
+        )
+        / 3.0
+    )
+    after = above_before[:, -1] - above_before[rows, index + 1]
+    outside = np.maximum(nodes[0] - truth, 0.0) + np.maximum(
+        truth - nodes[-1], 0.0
+    )
+    return below_before[rows, index] + left + right + after + outside
+
+
+def test_per_object_crps_is_bit_identical_to_the_reference_formula():
+    """Pins bits to guard the CRPS refactor; other tests check correctness."""
+    hist_grid, hist_pdfs, hist_true = _histogram_case()
+    hist_true[:3] = [-0.5, hist_grid.y_max + 0.3, hist_grid.edges[7]]
+    hist_density = hist_grid.normalize(hist_pdfs)
+    hist_mass = hist_density * hist_grid.widths
+    hist_cdf = np.concatenate(
+        [np.zeros((len(hist_density), 1)), np.cumsum(hist_mass, axis=1)], axis=1
+    )
+    np.testing.assert_array_equal(
+        metrics.per_object_crps(hist_true, hist_grid, hist_pdfs),
+        _reference_crps_piecewise_linear(hist_true, hist_grid.edges, hist_cdf),
+    )
+
+    trap_grid = grid_lib.Grid.from_centers(GRID)
+    rng = np.random.default_rng(19)
+    centres = rng.uniform(0.3, 1.7, 12)
+    trap_pdfs = _gaussian_grid_pdfs(centres, 0.08)
+    trap_true = rng.uniform(-0.2, 2.2, 12)
+    trap_true[:3] = [-0.2, 2.2, trap_grid.centers[17]]
+    trap_density = trap_grid.normalize(trap_pdfs)
+    increments = (
+        0.5
+        * (trap_density[:, :-1] + trap_density[:, 1:])
+        * np.diff(trap_grid.centers)
+    )
+    trap_cdf = np.concatenate(
+        [np.zeros((len(trap_density), 1)), np.cumsum(increments, axis=1)],
+        axis=1,
+    )
+    np.testing.assert_array_equal(
+        metrics.per_object_crps(trap_true, trap_grid, trap_pdfs),
+        _reference_crps_piecewise_linear(
+            trap_true, trap_grid.centers, trap_cdf
+        ),
+    )
+
+
 def test_nll_of_a_gaussian_is_minus_its_log_density():
     sigma = 0.05
     centres = np.array([0.5, 1.0, 1.4])

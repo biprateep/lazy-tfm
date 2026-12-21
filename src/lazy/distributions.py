@@ -19,7 +19,9 @@ serves them all without approximation:
 The method names are those of :mod:`scipy.stats` and LSST DESC's ``qp``:
 ``pdf``, ``cdf``, ``ppf``, ``sf``, ``rvs``, ``mean``, ``median``, ``mode``,
 ``std``, ``var``, ``interval``. ``pit`` gives each row's CDF at its own
-value, ``F_i(y_i)``, without the full ``cdf(values)`` table.
+value, ``F_i(y_i)``, without the full ``cdf(values)`` table. ``crps`` gives
+each row's exact continuous ranked probability score at its own value,
+without a grid.
 :meth:`~HistogramDistribution.on_grid` gives the densities on a
 :class:`~lazy.grid.Grid` exactly as ``predict_proba`` returns them, and
 ``to_qp`` / :func:`from_qp` convert to and from qp ensembles (install
@@ -40,6 +42,7 @@ Typical usage example:
   low, median, high = dist.ppf([0.16, 0.5, 0.84]).T
   samples = dist.rvs(100, random_state=0)
   pit = dist.pit(y_test)
+  crps = dist.crps(y_test)
 """
 
 from __future__ import annotations
@@ -644,6 +647,10 @@ class _Base:
         """Each row's CDF at its own value, shape (n_rows,)."""
         raise NotImplementedError
 
+    def _crps_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        """Each row's exact CRPS at its own value, shape (n_rows,)."""
+        raise NotImplementedError
+
     def _atoms(self, values: _typing.FloatArray) -> _typing.FloatArray | None:
         """Each row's point mass at ``values``, shape (n_rows, len(values)).
 
@@ -674,6 +681,32 @@ class _Base:
             The cumulative probabilities, within [0, 1], shape (n_rows,).
         """
         return self._cdf_rows(_as_row_values(values, self.npdf))
+
+    def crps(self, values: npt.ArrayLike) -> _typing.FloatArray:
+        """The exact continuous ranked probability score of each row.
+
+        Row ``i`` gives ``integral (F_i(x) - 1{x >= values[i]})^2 dx`` over
+        the real line, computed directly on the native piecewise-linear CDF
+        (including point masses from repeated edges or tied quantiles) without
+        a grid. Units match the target.
+
+        Cost is ``O(n_rows * n_knots)`` time. :class:`HistogramDistribution`
+        and :class:`MixtureDistribution` evaluate rows in fixed-size blocks so
+        working memory stays bounded independently of ``n_rows``, whereas
+        :class:`QuantileDistribution` evaluates all rows at its per-row knots.
+
+        Args:
+            values: One value per row, e.g. the true targets, shape
+                (n_rows,); infinite values give ``+inf``.
+
+        Returns:
+            Non-negative CRPS values, shape (n_rows,), float64.
+
+        Raises:
+            ValueError: If ``values`` does not have shape (n_rows,) or
+                contains NaN.
+        """
+        return self._crps_rows(_as_row_values(values, self.npdf))
 
     def sf(self, values: npt.ArrayLike) -> _typing.FloatArray:
         """The survival function 1 - CDF, shape (n_rows, len(values))."""
@@ -958,6 +991,26 @@ class HistogramDistribution(_Base):
         value[values >= self.bins[-1]] = 1.0
         return _unit(value)
 
+    def _crps_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        # Cumulative masses keep both limits at each zero-width atom bucket;
+        # self.cdf(self.bins) is right-continuous and loses the left limit.
+        # Process rows in blocks so working memory stays bounded for wide grids.
+        if self.npdf == 0:
+            return np.empty(0, dtype=np.float64)
+        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * self.bins.size))
+        out = np.empty(self.npdf, dtype=np.float64)
+        for start in range(0, self.npdf, size):
+            rows = slice(start, start + size)
+            probabilities = _probabilities(self.masses[rows], self.widths)
+            xp = array_api_compat.array_namespace(probabilities)
+            cdf = _unit(
+                xp.cumulative_sum(probabilities, axis=1, include_initial=True)
+            )
+            out[rows] = _arrays.crps_piecewise_linear(
+                values[rows], self.bins, cdf
+            )
+        return out
+
     def _atoms(self, values: _typing.FloatArray) -> _typing.FloatArray | None:
         return _histogram_atoms(self.bins, self.probabilities, values)
 
@@ -1233,6 +1286,10 @@ class QuantileDistribution(_Base):
     def _cdf_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
         return _quantile_cdf(self.quants, self.locs, values[:, None])[:, 0]
 
+    def _crps_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        levels, knots = _knots(self.quants, self.locs)
+        return _arrays.crps_piecewise_linear(values, knots, levels)
+
     def pdf(self, values: npt.ArrayLike) -> _typing.FloatArray:
         """The density at ``values``, shape (n_rows, len(values)).
 
@@ -1488,6 +1545,14 @@ class MixtureDistribution(_Base):
                 c._cdf_rows(values)  # noqa: SLF001 - same module.
                 for c in self.components
             )
+        )
+
+    def _crps_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        return np.concatenate(
+            [
+                block._crps_rows(values[rows])  # noqa: SLF001 - same module.
+                for rows, block in self._histogram_blocks()
+            ]
         )
 
     def _atoms(self, values: _typing.FloatArray) -> _typing.FloatArray | None:

@@ -43,6 +43,7 @@ dist = model.predict_distribution(X_test)   # one per row
 dist.pdf(y)            # densities at any values of y
 dist.cdf(y)            # cumulative probabilities
 dist.pit(y_true)       # each row's CDF at its own value
+dist.crps(y_true)      # each row's CRPS, exact
 dist.ppf([0.16, 0.5, 0.84])                # quantiles, exact
 dist.mean(), dist.median(), dist.mode(), dist.std()
 dist.interval(0.68)    # central credible interval
@@ -56,13 +57,15 @@ Since the operations are exact, `predict_quantiles(X, q)` equals
 a grid, and
 `predict_interval(X, coverage)` gives the bounds of the central interval in the
 same way. The `pdf` and `cdf` methods evaluate every row at every value, so
-`dist.cdf(y_true)` has shape `(n, n)`. The `pit` method instead evaluates
-each row at its own value, $F_i(y_i)$, which is the diagonal of that array,
-and `predict_pit(X, y)` equals `predict_distribution(X).pit(y)` in the same
-way. For RAIL and
-other qp users, `to_qp` converts any of the three kinds to a `qp.Ensemble`, and
-{func}`~lazy.distributions.from_qp` converts a histogram or quantile ensemble
-back (both need the `qp` extra, see {doc}`../installation`).
+`dist.cdf(y_true)` has shape `(n, n)`. The `pit` method instead evaluates each
+row at its own value, $F_i(y_i)$, which is the diagonal of that array, and
+`predict_pit(X, y)` equals `predict_distribution(X).pit(y)` in the same way.
+The `crps` method returns each row's exact continuous ranked probability score
+directly from the native distribution, without a grid.
+
+For RAIL and other qp users, `to_qp` converts any of the three kinds to a
+`qp.Ensemble`, and {func}`~lazy.distributions.from_qp` converts a histogram or
+quantile ensemble back (both need the `qp` extra, see {doc}`../installation`).
 
 ## The grid belongs to the prediction
 
@@ -257,14 +260,16 @@ of finite PIT values with `|pit - 0.5| <= 0.5 * q`, and
 {func}`~lazy.plotting.plot_coverage` plots that curve after dropping non-finite
 PIT values.
 
-Three further scores also apply to any target. The continuous ranked probability score,
-{func}`~lazy.metrics.crps`, is the integral of the squared difference between
-the predicted CDF and the step function at the true value. The negative log
-likelihood, {func}`~lazy.metrics.nll`, is the mean of minus the logarithm of
-the density at the true value. The pinball loss,
-{func}`~lazy.metrics.pinball_loss`, scores a predicted quantile at level
-$\tau$ by $\tau$ times the residual when the truth lies above it and $1 -
-\tau$ times it when the truth lies below. Lower is better for all three.
+Three further scores also apply to any target. The continuous ranked
+probability score, {func}`~lazy.metrics.crps`, is the integral of the squared
+difference between the predicted CDF and the step function at the true value;
+`dist.crps(y_true)` computes each row's score directly from the native
+distribution, without a grid. The negative log likelihood,
+{func}`~lazy.metrics.nll`, is the mean of minus the logarithm of the density
+at the true value. The pinball loss, {func}`~lazy.metrics.pinball_loss`, scores
+a predicted quantile at level $\tau$ by $\tau$ times the residual when the
+truth lies above it and $1 - \tau$ times it when the truth lies below. Lower is
+better for all three.
 
 The point metrics measure plain residuals, `y_pred - y_true`, in the units of
 the target: the bias (their median), $\sigma_{\rm IQR}$ (the interquartile

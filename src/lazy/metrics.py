@@ -1040,76 +1040,14 @@ def _crps_terms(rows: _Rows) -> Any:
     """The CRPS of each row, by its grid's convention, shape (n,)."""
     truth, centers, density = rows.truth, rows.centers, rows.density
     if rows.edges is None:
-        return _crps_piecewise_linear(
+        return _arrays.crps_piecewise_linear(
             truth, centers, _grid_cdf(centers, None, density)
         )
     xp = array_api_compat.array_namespace(density)
     edges = np.asarray(rows.edges, dtype=float)
     mass = density * xp.asarray(_bin_widths(edges, centers.size))
     cdf = xp.cumulative_sum(mass, axis=1, include_initial=True)
-    return _crps_piecewise_linear(truth, edges, cdf)
-
-
-def _crps_piecewise_linear(
-    truth: _typing.FloatArray,
-    nodes: _typing.FloatArray,
-    cdf: _typing.FloatArray,
-) -> _typing.FloatArray:
-    """Exact CRPS of a CDF linear between nodes, 0 before and 1 after them.
-
-    On a piece of width ``w`` where ``F - c`` runs linearly from ``u`` to
-    ``v``, ``integral (F - c)^2 = w (u^2 + u v + v^2) / 3``; ``c`` is 0
-    below the truth and 1 above it, and the piece holding the truth is split
-    there.
-
-    Args:
-        truth: True values, shape (n,).
-        nodes: Strictly increasing nodes, shape (m,), m >= 2.
-        cdf: The CDF at the nodes, shape (n, m), a numpy array or a torch
-            tensor.
-
-    Returns:
-        The CRPS of each row, of ``cdf``'s kind and shape (n,).
-    """
-    xp = array_api_compat.array_namespace(cdf)
-    widths = np.diff(nodes)
-    lower, upper = cdf[:, :-1], cdf[:, 1:]
-    below = xp.asarray(widths) * (lower**2 + lower * upper + upper**2) / 3.0
-    lower, upper = lower - 1.0, upper - 1.0
-    above = xp.asarray(widths) * (lower**2 + lower * upper + upper**2) / 3.0
-    below_before = xp.cumulative_sum(below, axis=1, include_initial=True)
-    above_before = xp.cumulative_sum(above, axis=1, include_initial=True)
-    rows = np.arange(truth.size)
-    index = np.clip(
-        np.searchsorted(nodes, truth, side="right") - 1, 0, widths.size - 1
-    )
-    start, stop = nodes[index], nodes[index + 1]
-    split = np.clip(truth, start, stop)
-    cdf_start, cdf_stop = cdf[rows, index], cdf[rows, index + 1]
-    cdf_split = cdf_start + (cdf_stop - cdf_start) * xp.asarray(
-        split - start
-    ) / xp.asarray(stop - start)
-    left = (
-        xp.asarray(split - start)
-        * (cdf_start**2 + cdf_start * cdf_split + cdf_split**2)
-        / 3.0
-    )
-    right = (
-        xp.asarray(stop - split)
-        * (
-            (cdf_split - 1.0) ** 2
-            + (cdf_split - 1.0) * (cdf_stop - 1.0)
-            + (cdf_stop - 1.0) ** 2
-        )
-        / 3.0
-    )
-    after = above_before[:, -1] - above_before[rows, index + 1]
-    outside = np.maximum(nodes[0] - truth, 0.0) + np.maximum(
-        truth - nodes[-1], 0.0
-    )
-    return (
-        below_before[rows, index] + left + right + after + xp.asarray(outside)
-    )
+    return _arrays.crps_piecewise_linear(truth, edges, cdf)
 
 
 @dataclasses.dataclass(frozen=True)
