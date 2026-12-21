@@ -125,7 +125,8 @@ being better except the accuracies:
 tie-preserving equal-count bin of the top class, with columns `n`,
 `confidence`, and `accuracy` (`n_bins` defaults to 15). Its count-weighted
 mean of `|accuracy - confidence|` equals the expected calibration error.
-{func}`~lazy.plotting.plot_reliability` plots that table with per-bin counts,
+{func}`~lazy.plotting.plot_reliability` plots that table as count-sized points
+joined by a thin line with the bin-count range stated once in the axes,
 and {func}`~lazy.plotting.plot_class_probabilities` plots individual objects'
 probabilities in the exact order of `classes` (overlaying the cumulative
 distribution when `ordered=True`).

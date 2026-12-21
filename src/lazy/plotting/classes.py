@@ -15,112 +15,67 @@ from collections.abc import Sequence
 from typing import Any
 
 from matplotlib import axes as mpl_axes
-import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
+from lazy import _arrays
 from lazy.plotting import _guard  # noqa: F401 - checks matplotlib on import.
+from lazy.plotting import diagnostics
 from lazy.plotting import style
 
 __all__ = ["plot_class_probabilities", "plot_reliability"]
 
 _REQUIRED_RELIABILITY_COLUMNS = frozenset({"n", "confidence", "accuracy"})
+_MIN_MARKER_AREA = 16.0
+_MAX_MARKER_AREA = 90.0
+_DEFAULT_MARKER_AREA = 36.0
+_DIAGONAL_GID = "lazy_one_to_one"
+_COUNTS_GID = "lazy_reliability_counts"
 
 
-def _axes(ax: mpl_axes.Axes | None, **kwargs: Any) -> mpl_axes.Axes:
-    """Returns ``ax``, or the axes of a new figure of ``style.figsize``."""
-    if ax is not None:
-        return ax
-    return plt.subplots(figsize=style.figsize(**kwargs))[1]
+def _marker_areas(counts: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
+    """Maps bin counts linearly to marker areas in fixed bounds."""
+    peak = float(counts.max())
+    if peak <= 0.0:
+        return np.full(counts.size, _DEFAULT_MARKER_AREA, dtype=np.float64)
+    return np.clip(
+        _MAX_MARKER_AREA * (counts.astype(np.float64) / peak),
+        _MIN_MARKER_AREA,
+        _MAX_MARKER_AREA,
+    )
 
 
-def _validate_positive_int(value: int, name: str) -> int:
-    """Checks that ``value`` is a positive non-bool integer."""
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise ValueError(f"{name} must be a positive integer, got {value!r}")
-    parsed = int(value)
-    if parsed < 1:
-        raise ValueError(f"{name} must be a positive integer, got {parsed}")
-    return parsed
+def _format_count_range(
+    counts: npt.NDArray[np.int64], label: str | None
+) -> str:
+    """Formats a single summary string for bin counts."""
+    lo = int(counts.min())
+    hi = int(counts.max())
+    summary = f"n = {lo} per bin" if lo == hi else f"n = {lo} to {hi} per bin"
+    return f"{label}: {summary}" if label else summary
 
 
-def _rows_to_draw(
-    n_rows: int,
-    indices: npt.ArrayLike | None,
-    n_objects: int,
-    random_state: int,
-) -> npt.NDArray[np.int_]:
-    """Selects row indices to plot from ``indices`` or a reproducible draw."""
-    if n_rows < 1:
-        raise ValueError("there is no object to draw")
-    if indices is None:
-        n_objects = _validate_positive_int(n_objects, "n_objects")
-        rng = np.random.default_rng(random_state)
-        return np.asarray(
-            rng.choice(n_rows, size=min(n_objects, n_rows), replace=False),
-            dtype=int,
+def _update_counts_text(
+    ax: mpl_axes.Axes, counts: npt.NDArray[np.int64], label: str | None
+) -> None:
+    """Writes or appends bin counts once in the upper-left corner of ``ax``."""
+    entry = _format_count_range(counts, label)
+    existing = next((t for t in ax.texts if t.get_gid() == _COUNTS_GID), None)
+    if existing is None:
+        ax.text(
+            0.04,
+            0.96,
+            entry,
+            transform=ax.transAxes,
+            va="top",
+            ha="left",
+            fontsize="x-small",
+            parse_math=False,
+            gid=_COUNTS_GID,
         )
-    selected = np.atleast_1d(np.asarray(indices))
-    if selected.ndim != 1 or selected.size == 0:
-        raise ValueError("indices must be a non-empty 1-D sequence")
-    if selected.dtype.kind not in ("i", "u"):
-        raise ValueError("indices must contain integer row positions")
-    out = selected.astype(int)
-    if (out < -n_rows).any() or (out >= n_rows).any():
-        raise ValueError(
-            f"indices must lie in [{-n_rows}, {n_rows - 1}], got {out.tolist()}"
-        )
-    return out % n_rows
-
-
-def _panel_axes(
-    axes: mpl_axes.Axes
-    | Sequence[mpl_axes.Axes]
-    | npt.NDArray[np.object_]
-    | None,
-    n_panels: int,
-) -> npt.NDArray[np.object_]:
-    """Flattens supplied ``axes`` or allocates a grid of up to 3 columns."""
-    if axes is None:
-        ncols = min(3, n_panels)
-        nrows = int(np.ceil(n_panels / ncols))
-        _, axes = plt.subplots(
-            nrows,
-            ncols,
-            figsize=style.figsize(width="text", aspect=0.33 * nrows),
-            squeeze=False,
-        )
-    flat = np.atleast_1d(np.asarray(axes, dtype=object)).ravel()
-    if flat.size < n_panels:
-        raise ValueError(
-            f"axes must contain at least {n_panels} matplotlib Axes, "
-            f"got {flat.size}"
-        )
-    if not all(isinstance(ax, mpl_axes.Axes) for ax in flat):
-        raise ValueError("axes must contain only matplotlib Axes")
-    return flat
-
-
-def _bar_widths(confidence: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
-    """Computes non-overlapping bar widths capped at 0.08."""
-    if confidence.size <= 1:
-        return np.full(confidence.size, 0.08, dtype=np.float64)
-    order = np.argsort(confidence, kind="mergesort")
-    sorted_conf = confidence[order]
-    gaps = np.diff(sorted_conf)
-    widths_sorted = np.empty(confidence.size, dtype=np.float64)
-    for i in range(confidence.size):
-        neighbors = []
-        if i > 0:
-            neighbors.append(gaps[i - 1])
-        if i < confidence.size - 1:
-            neighbors.append(gaps[i])
-        gap = min(neighbors)
-        widths_sorted[i] = min(0.08, 0.9 * gap) if gap > 0.0 else 0.005
-    widths = np.empty_like(widths_sorted)
-    widths[order] = widths_sorted
-    return widths
+    else:
+        existing.set_text(f"{existing.get_text()}\n{entry}")
 
 
 def plot_reliability(
@@ -132,16 +87,19 @@ def plot_reliability(
 ) -> mpl_axes.Axes:
     """Plots observed accuracy against mean predicted confidence per bin.
 
-    Draws bars directly from a table produced by
-    :func:`lazy.metrics.reliability`, with each bin's count annotated above
-    its bar and the ideal calibration diagonal for reference.
+    Draws each bin from :func:`lazy.metrics.reliability` as a point at
+    ``(confidence, accuracy)`` joined by a thin line over the ideal
+    calibration diagonal. Point areas scale with bin count within fixed
+    bounds, and the count range is stated once inside the axes so dense
+    high-confidence bins and multiple models on the same axes remain readable.
 
     Args:
         table: Non-empty DataFrame with columns ``n``, ``confidence``, and
             ``accuracy`` (as :func:`lazy.metrics.reliability` returns).
         ax: Axes to draw into; a new square column-width figure if ``None``.
-        label: Optional legend label for the bars.
-        **kwargs: Passed to ``ax.bar``.
+        label: Optional legend label for the curve.
+        **kwargs: Passed to ``ax.plot`` (``marker`` and ``s``, if given, are
+            forwarded to ``ax.scatter`` instead).
 
     Returns:
         The axes drawn into.
@@ -183,25 +141,33 @@ def plot_reliability(
         raise ValueError("table['accuracy'] must be finite and within [0, 1]")
 
     counts = counts_arr.astype(np.int64)
-    widths = _bar_widths(confidence)
-    ax = _axes(ax, width="column", aspect=1.0)
-    style.one_to_one(ax, 0.0, 1.0)
-    bars = ax.bar(
-        confidence,
-        accuracy,
-        width=widths,
-        label=label,
-        **kwargs,
+    order = np.argsort(confidence, kind="mergesort")
+    x_vals = confidence[order]
+    y_vals = accuracy[order]
+    sizes = _marker_areas(counts[order])
+
+    ax = diagnostics._axes(ax, width="column", aspect=1.0)  # noqa: SLF001 - shared helper.
+    if not any(line.get_gid() == _DIAGONAL_GID for line in ax.lines):
+        style.one_to_one(ax, 0.0, 1.0, gid=_DIAGONAL_GID)
+
+    plot_kwargs = dict(kwargs)
+    marker = plot_kwargs.pop("marker", "o")
+    override_size = plot_kwargs.pop("s", None)
+    if "linewidth" not in plot_kwargs and "lw" not in plot_kwargs:
+        plot_kwargs["linewidth"] = 1.0
+    (line,) = ax.plot(x_vals, y_vals, label=label, **plot_kwargs)
+    ax.scatter(
+        x_vals,
+        y_vals,
+        s=sizes if override_size is None else override_size,
+        color=line.get_color(),
+        alpha=line.get_alpha(),
+        marker=marker,
+        zorder=line.get_zorder() + 0.1,
     )
-    label_kwargs: dict[str, Any] = {"padding": 2, "parse_math": False}
-    if counts.size >= 10:
-        label_kwargs["rotation"] = 90
-        label_kwargs["fontsize"] = "x-small"
-    ax.bar_label(bars, labels=[f"n={int(c)}" for c in counts], **label_kwargs)
-    left = min(-0.04, float((confidence - 0.5 * widths).min()) - 0.02)
-    right = max(1.04, float((confidence + 0.5 * widths).max()) + 0.02)
-    ax.set_xlim(left, right)
-    ax.set_ylim(0.0, 1.14)
+    _update_counts_text(ax, counts, label)
+    ax.set_xlim(-0.04, 1.04)
+    ax.set_ylim(-0.04, 1.04)
     ax.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
     ax.set_xlabel("mean predicted confidence")
     ax.set_ylabel("observed accuracy")
@@ -220,11 +186,12 @@ def _check_probabilities(
         )
     if probs.shape[0] == 0 or probs.shape[1] == 0:
         raise ValueError("probabilities must be non-empty")
-    if not np.isfinite(probs).all() or (probs < 0.0).any():
-        raise ValueError("probabilities must be finite and non-negative")
-    row_sums = probs.sum(axis=1, keepdims=True)
-    if (row_sums <= 0.0).any():
-        raise ValueError("every row of probabilities must have a positive sum")
+    normed = _arrays.normalize_probability_rows(
+        probs,
+        zero_total_message=(
+            "every row of probabilities must have a positive sum"
+        ),
+    )
     cls_arr = np.asarray(classes)
     if cls_arr.ndim != 1 or cls_arr.size != probs.shape[1]:
         raise ValueError(
@@ -233,7 +200,45 @@ def _check_probabilities(
         )
     if not pd.Index(cls_arr, dtype=object).is_unique:
         raise ValueError("classes must be distinct")
-    return probs / row_sums, cls_arr
+    return normed, cls_arr
+
+
+def _validate_y_true(
+    y_true: npt.ArrayLike, cls_arr: npt.NDArray[Any], n_rows: int
+) -> npt.NDArray[np.intp]:
+    """Maps ``y_true`` labels to ``cls_arr`` positions and checks them."""
+    truth = np.atleast_1d(np.asarray(y_true, dtype=object))
+    if truth.ndim != 1 or truth.size != n_rows:
+        raise ValueError(
+            f"y_true must have length {n_rows}, got shape {truth.shape}"
+        )
+    if pd.isna(truth).any():
+        raise ValueError(
+            "y_true contains missing labels (None or NaN); each label must be "
+            "one of classes"
+        )
+    cls_index = pd.Index(cls_arr, dtype=object)
+    codes = cls_index.get_indexer(pd.Index(truth, dtype=object))
+    # Reject bool vs int confusion (e.g. False matching 0).
+    for i, code in enumerate(codes):
+        if code >= 0 and isinstance(truth[i], (bool, np.bool_)) != isinstance(
+            cls_arr[code], (bool, np.bool_)
+        ):
+            codes[i] = -1
+    outside = codes < 0
+    if outside.any():
+        found = list(dict.fromkeys(truth[outside].tolist()))
+        raise ValueError(
+            f"y_true has labels {found} outside classes {cls_arr.tolist()}"
+        )
+    return codes.astype(np.intp)
+
+
+def _format_class_label(value: Any) -> str:
+    """Formats a class label, omitting midnight times from dates."""
+    if isinstance(value, np.datetime64):
+        value = pd.Timestamp(value)
+    return diagnostics._format_slice_label(value)  # noqa: SLF001 - shared helper.
 
 
 def plot_class_probabilities(
@@ -254,7 +259,7 @@ def plot_class_probabilities(
 
     Bars preserve the exact order of ``classes`` without sorting. For ordinal
     targets (``ordered=True``), the cumulative probability is overlaid as a
-    step curve on the same axis.
+    step curve on the same axis in a distinct color.
 
     Args:
         probabilities: Class probabilities, shape (n_objects, n_classes) or
@@ -263,14 +268,15 @@ def plot_class_probabilities(
             (n_classes,).
         ordered: If ``True``, overlay the cumulative probability (CDF) curve.
         y_true: Optional true class labels, shape (n_objects,) or a scalar for
-            a single object, marked with a dashed vertical line.
+            a single object, marked with a dashed vertical line. Every label
+            must appear in ``classes``.
         indices: Integer row indices to plot; ``n_objects`` random rows if
             ``None``.
         n_objects: Number of random rows drawn when ``indices`` is ``None``.
         random_state: Seed for random row selection.
         axes: Axes to draw into (at least one per selected row); a new
-            text-width grid of up to three columns if ``None``. Spare axes
-            are hidden.
+            text-width constrained-layout grid of up to three columns if
+            ``None``. Spare axes are hidden.
 
     Returns:
         Flattened array of axes.
@@ -280,21 +286,19 @@ def plot_class_probabilities(
             ``n_objects``, or ``axes`` are invalid.
     """
     probs, cls_arr = _check_probabilities(probabilities, classes)
-    chosen = _rows_to_draw(probs.shape[0], indices, n_objects, random_state)
-    truth: npt.NDArray[Any] | None = None
-    cls_index = pd.Index(cls_arr, dtype=object)
+    chosen = diagnostics._rows_to_draw(  # noqa: SLF001 - shared helper.
+        probs.shape[0], indices, n_objects, random_state
+    )
+    truth_codes: npt.NDArray[np.intp] | None = None
     if y_true is not None:
-        truth = np.atleast_1d(np.asarray(y_true, dtype=object))
-        if truth.ndim != 1 or truth.size != probs.shape[0]:
-            raise ValueError(
-                f"y_true must have length {probs.shape[0]}, "
-                f"got shape {truth.shape}"
-            )
+        truth_codes = _validate_y_true(y_true, cls_arr, probs.shape[0])
 
-    flat_axes = _panel_axes(axes, chosen.size)
+    flat_axes = diagnostics._panel_axes(  # noqa: SLF001 - shared helper.
+        axes, chosen.size, layout="constrained"
+    )
     positions = np.arange(cls_arr.size)
-    labels = [str(c) for c in cls_arr]
-    tick_kwargs: dict[str, Any] = {}
+    labels = [_format_class_label(c) for c in cls_arr]
+    tick_kwargs: dict[str, Any] = {"parse_math": False}
     if cls_arr.size >= 6 or max(len(lbl) for lbl in labels) > 8:
         tick_kwargs["rotation"] = 45
         tick_kwargs["ha"] = "right"
@@ -310,20 +314,25 @@ def plot_class_probabilities(
                 positions,
                 cdf,
                 where="mid",
+                color="C1",
                 marker="o",
                 markersize=3,
                 lw=1.2,
                 label="CDF",
             )
-        if truth is not None:
-            match = int(cls_index.get_indexer([truth[row]])[0])
-            if match >= 0:
-                ax.axvline(match, color="k", ls="--", lw=0.8, label="truth")
+        if truth_codes is not None:
+            ax.axvline(
+                int(truth_codes[row]),
+                color="k",
+                ls="--",
+                lw=0.8,
+                label="truth",
+            )
         ax.set_xticks(positions, labels, **tick_kwargs)
         ax.set_ylim(0.0, 1.05)
         ax.set_xlabel("class")
         ax.set_ylabel("probability")
-        if ordered or truth is not None:
+        if ordered or truth_codes is not None:
             ax.legend(loc="best", fontsize="x-small")
     for ax in flat_axes[chosen.size :]:
         ax.set_visible(False)

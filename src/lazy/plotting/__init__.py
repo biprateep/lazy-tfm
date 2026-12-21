@@ -11,8 +11,7 @@ of :func:`lazy.interp.explain` and the density build-up of
 explained row's attributions, and ``lazy.plotting.rows`` a preview of rows
 of a table and of an explained row's most influential context rows, and
 ``lazy.plotting.classes`` the reliability and class-probability plots for
-classifiers. All are
-re-exported here. Requires the optional ``plotting`` extra
+classifiers. All are re-exported here. Requires the optional ``plotting`` extra
 (``pip install 'lazy-tfm[plotting]'``).
 """
 
