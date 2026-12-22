@@ -4551,3 +4551,193 @@ def test_pretrained_irregular_partial_channels_ignore_caller_autocast(
     assert seen_autocast
     assert all(flag is False for flag in seen_autocast)
     np.testing.assert_array_equal(actual, expected)
+
+
+def test_constant_windows_zeroed_for_time_and_moment_normalizers():
+    torch = pytest.importorskip("torch")
+    from lazy import _spectrum_moment  # noqa: PLC0415
+
+    for dtype in (torch.float32, torch.float64):
+        for length in (100, 1000):
+            for value in (0.1, 0.7, 3.3, 7.0, 0.0, -7.0):
+                clean = torch.full(
+                    (length,), value, dtype=dtype, requires_grad=True
+                )
+                assert lazy.time._is_constant_tensor(clean)
+                zeroed = lazy.time._steady(clean)
+                assert not zeroed.requires_grad
+                assert torch.all(zeroed == 0.0)
+                kept = lazy.time._steady(clean, detach=False)
+                assert torch.all(kept == 0.0)
+                (grad,) = torch.autograd.grad(kept.sum(), clean)
+                assert torch.isfinite(grad).all()
+                assert torch.all(grad == 0.0)
+
+                gappy = torch.full((length,), value, dtype=dtype)
+                gappy[10:15] = float("nan")
+                assert lazy.time._is_constant_tensor(gappy)
+                out_gap = lazy.time._steady(gappy)
+                assert torch.all(out_gap[10:15].isnan())
+                assert torch.all(out_gap[:10] == 0.0)
+                assert torch.all(out_gap[15:] == 0.0)
+
+        varying = torch.tensor([1.0, 2.0, float("nan"), 1.0], dtype=dtype)
+        assert not lazy.time._is_constant_tensor(varying)
+        assert lazy.time._steady(varying) is varying
+
+    # TiRex._scaled directly on float32 and float64 (with and without NaN).
+    tirex_rec = lazy.time.Pretrained.recipes["tirex"]
+    const_vals = (0.1, 0.7, 3.3, 7.0, 0.0, -7.0)
+    for dtype in (torch.float32, torch.float64):
+        for length in (100, 1000):
+            ctx = torch.full(
+                (len(const_vals), tirex_rec.context), float("nan"), dtype=dtype
+            )
+            for row, value in enumerate(const_vals):
+                ctx[row, -length:] = value
+            ctx.requires_grad_(True)
+            scaled = tirex_rec._scaled(ctx)
+            valid = scaled.isfinite()
+            assert torch.all(scaled[valid] == 0.0)
+            (grad,) = torch.autograd.grad(scaled[valid].sum(), ctx)
+            assert torch.isfinite(grad).all()
+
+    # MOMENT _revin_normalize directly (with and without mask).
+    for length in (100, 512):
+        batch = torch.stack(
+            [
+                torch.full((1, length), value, dtype=torch.float32)
+                for value in const_vals
+            ]
+        ).requires_grad_(True)
+        normed = _spectrum_moment._revin_normalize(batch, 1e-5)
+        assert torch.all(normed == 0.0)
+        (grad,) = torch.autograd.grad(normed.sum(), batch)
+        assert torch.isfinite(grad).all()
+
+        mask = torch.ones((len(const_vals), length), dtype=torch.float32)
+        mask[:, 10:15] = 0.0
+        masked_normed = _spectrum_moment._revin_normalize(
+            batch, 1e-5, mask=mask
+        )
+        assert torch.all(masked_normed == 0.0)
+        (mgrad,) = torch.autograd.grad(masked_normed.sum(), batch)
+        assert torch.isfinite(mgrad).all()
+
+
+def test_constant_window_cache_tag_only_bumps_affected_recipes(monkeypatch):
+    monkeypatch.setattr(
+        _pretrained.metadata, "version", lambda pkg: f"0.0-{pkg}"
+    )
+    for model in (
+        "chronos-t5-tiny",
+        "chronos-t5-mini",
+        "chronos-t5-small",
+        "chronos-bolt-small",
+        "chronos-2",
+        "tirex",
+        "t0-gamma",
+    ):
+        identity = json.loads(
+            lazy.time.Pretrained(model=model, cache=False)._cache_identity()
+        )
+        assert "const-zero-v1" in identity
+    for model in ("timesfm-2.0-500m", "timesfm-2.5-200m", "timesfm-3.0"):
+        identity = json.loads(
+            lazy.time.Pretrained(model=model, cache=False)._cache_identity()
+        )
+        assert "const-zero-v1" not in identity
+
+    moment_id = json.loads(
+        lazy.spectrum.Pretrained(
+            model="moment-1-small", cache=False
+        )._cache_identity()
+    )
+    assert "const-zero-v1" in moment_id
+    mantis_id = json.loads(
+        lazy.spectrum.Pretrained(
+            model="mantis-v2", cache=False
+        )._cache_identity()
+    )
+    assert "const-zero-v1" not in mantis_id
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize(
+    "model",
+    [
+        "chronos-t5-tiny",
+        "chronos-t5-mini",
+        "chronos-t5-small",
+        "chronos-bolt-small",
+        "chronos-2",
+        "timesfm-2.0-500m",
+        "timesfm-2.5-200m",
+        "timesfm-3.0",
+        "t0-gamma",
+    ],
+)
+def test_checkpoint_constant_series_share_one_embedding(model):
+    torch = pytest.importorskip("torch")
+    enc = lazy.time.Pretrained(model=model, device="cpu", cache=False)
+    recipe = enc._recipe()
+    try:
+        pytest.importorskip(recipe.package)
+        path = enc._checkpoint().download()
+    except (OSError, FileNotFoundError) as exc:
+        pytest.skip(f"{model} checkpoint not cached offline: {exc}")
+    net = recipe.load(path, "cpu")
+    values = (0.1, 0.7, 3.3, 7.0, 0.0, -7.0)
+    for length in (100, 1000):
+        for with_nan in (False, True):
+            series = []
+            for value in values:
+                arr = np.full(length, value, dtype=np.float64)
+                if with_nan:
+                    arr[10:15] = np.nan
+                series.append(torch.from_numpy(arr))
+            with torch.no_grad():
+                pooled = recipe.pooled(net, series)
+            ref = pooled[values.index(7.0)]
+            for row in pooled:
+                torch.testing.assert_close(row, ref, rtol=0.0, atol=0.0)
+    if recipe.joint_channels:
+        rng = np.random.default_rng(888)
+        vary = torch.from_numpy(rng.normal(size=100))
+        with torch.no_grad():
+            ref = recipe.pooled_groups(
+                net, [[vary, torch.full((100,), 7.0, dtype=torch.float64)]]
+            )
+            for value in (0.1, 0.7, 3.3, 0.0, -7.0):
+                got = recipe.pooled_groups(
+                    net,
+                    [[vary, torch.full((100,), value, dtype=torch.float64)]],
+                )
+                torch.testing.assert_close(got, ref, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.checkpoint
+def test_checkpoint_moment_constant_spectra_share_one_embedding():
+    torch = pytest.importorskip("torch")
+    values = (0.1, 0.7, 3.3, 7.0, 0.0, -7.0)
+    enc = lazy.spectrum.Pretrained(
+        model="moment-1-small", device="cpu", cache=False
+    )
+    try:
+        path = enc._checkpoint().download()
+    except (OSError, FileNotFoundError) as exc:
+        pytest.skip(f"moment-1-small checkpoint not cached offline: {exc}")
+    net = enc._load(path, "cpu")
+    for length in (100, 512):
+        for with_nan in (False, True):
+            items = []
+            for value in values:
+                arr = np.full(length, value, dtype=np.float64)
+                if with_nan:
+                    arr[10:15] = np.nan
+                items.append(arr)
+            with torch.no_grad():
+                out = enc.fit(items)._embed(net, items)[:, :-2]
+            ref = out[values.index(7.0)]
+            for row in out:
+                np.testing.assert_array_equal(row, ref)

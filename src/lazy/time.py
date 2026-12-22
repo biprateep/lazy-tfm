@@ -4642,6 +4642,8 @@ class _Recipe:
         quantized: Whether the network reads each value as one of a set of
             tokens, which have no gradient: Chronos-T5's.
         package: The module that loads the network.
+        cache_tag: Optional tag appended to the embedding cache identity when
+            a recipe's preprocessing changes outputs.
     """
 
     states: int
@@ -4649,6 +4651,7 @@ class _Recipe:
     context: int
     joint_channels: bool = False
     quantized: ClassVar[bool] = False
+    cache_tag: ClassVar[str] = ""
     package: ClassVar[str]
 
     def load(self, path: os.PathLike[str], device: str) -> Any:
@@ -4738,6 +4741,7 @@ class _Chronos(_Recipe):
 
     outputs: int = 0
     pinned: bool = False
+    cache_tag: ClassVar[str] = "const-zero-v1"
     package: ClassVar[str] = "chronos"
 
     def load(self, path: os.PathLike[str], device: str) -> Any:
@@ -4944,8 +4948,11 @@ class _TimesFm(_Recipe):
         padding = np.ones((len(filled), length), dtype=np.float32)
         rows = []
         for pad, own in zip(padding, filled, strict=True):
-            mean, scale = _spread(own, constant=1.0)
-            rows.append(((own - mean) / scale).float())
+            if _is_constant_tensor(own):
+                rows.append((own * 0.0 + 0.0).float())
+            else:
+                mean, scale = _spread(own, constant=1.0)
+                rows.append(((own - mean) / scale).float())
             pad[length - len(own) :] = 0
         windows = [
             _arrays.detached(values[-self.context :]) for values in series
@@ -5276,8 +5283,11 @@ class _TimesFm3(_Recipe):
                         own = filled_span[
                             ov_start - first_finite : ov_end - first_finite
                         ]
-                        mean, scale = _spread(own, constant=1.0)
-                        normed = ((own - mean) / scale).float()
+                        if _is_constant_tensor(own):
+                            normed = (own * 0.0 + 0.0).float()
+                        else:
+                            mean, scale = _spread(own, constant=1.0)
+                            normed = ((own - mean) / scale).float()
                         dst_start = pad_left + (ov_start - win_start)
                         dst_end = pad_left + (ov_end - win_start)
                         row_vals = torch.cat(
@@ -5345,6 +5355,7 @@ class _TiRex(_Recipe):
     them. A row then depends on its batch only by float rounding.
     """
 
+    cache_tag: ClassVar[str] = "const-zero-v1"
     package: ClassVar[str] = "tirex"
 
     def load(self, path: os.PathLike[str], device: str) -> Any:
@@ -5375,7 +5386,7 @@ class _TiRex(_Recipe):
 
         weight = next(network.parameters())
         windows = [
-            values[-self.context :].to(weight.device, weight.dtype)
+            _steady(values[-self.context :].to(weight.device, weight.dtype))
             for values in series
         ]
         context = _left_padded(windows, self.context)
@@ -5432,8 +5443,19 @@ class _TiRex(_Recipe):
         observed = context.isfinite()
         values = torch.where(observed, context, 0.0)
         count = observed.sum(dim=1, keepdim=True)
+        lo = torch.where(observed, context, float("inf")).amin(
+            dim=1, keepdim=True
+        )
+        hi = torch.where(observed, context, float("-inf")).amax(
+            dim=1, keepdim=True
+        )
+        const = (count <= 1) | (hi == lo)
         loc = values.sum(dim=1, keepdim=True) / count
-        centred = torch.where(observed, values - loc, 0.0)
+        centred = torch.where(
+            observed,
+            torch.where(const, values * 0.0 + 0.0, values - loc),
+            0.0,
+        )
         variance = centred.square().sum(dim=1, keepdim=True) / count
         # tirex-ts's StandardScaler: a constant window is scaled by its
         # level, plus its epsilon.
@@ -5505,6 +5527,7 @@ class _T0(_Recipe):
     up to float rounding.
     """
 
+    cache_tag: ClassVar[str] = "const-zero-v1"
     package: ClassVar[str] = "t0"
     requires: ClassVar[tuple[str, ...]] = ("rotary_embedding_torch",)
 
@@ -5566,12 +5589,13 @@ class _T0(_Recipe):
                 finite = torch.isfinite(wide)
                 clean_wide = wide.masked_fill(~finite, 0.0)
                 if bool(finite.any()):
-                    observed_values = wide[finite]
-                    if bool(observed_values.max() != observed_values.min()):
+                    if _is_constant_tensor(wide):
+                        scaled_window = _steady(wide, detach=False).masked_fill(
+                            ~finite, 0.0
+                        )
+                    else:
                         _, scale = _spread(wide, constant=1.0)
                         scaled_window = clean_wide / scale
-                    else:
-                        scaled_window = clean_wide
                 else:
                     scaled_window = clean_wide
                 windows.append((scaled_window, finite))
@@ -5876,6 +5900,12 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
     def _package(self) -> str:
         """The module that loads ``model``, which its family names."""
         return self._recipe().package
+
+    def _identity_head(self) -> list[str]:
+        """Appends a recipe's cache tag when constant-window scaling changed."""
+        head = super()._identity_head()
+        tag = self._recipe().cache_tag
+        return [*head, tag] if tag else head
 
     def _load(self, path: os.PathLike[str], device: str) -> Any:
         """The network of ``model``, on ``device``, in float32."""
@@ -6292,20 +6322,38 @@ def _spread(values: Any, constant: float) -> tuple[Any, Any]:
     return observed.mean(), _arrays.deviation(variance, constant)
 
 
-def _steady(values: Any) -> Any:
-    """A window, detached from the autograd graph if its values are equal.
+def _is_constant_tensor(values: Any) -> bool:
+    """Whether ``values`` has no finite values or equal min and max."""
+    observed = values[values.isfinite()]
+    return observed.numel() == 0 or bool(observed.max() == observed.min())
+
+
+def _steady(values: Any, *, detach: bool = True) -> Any:
+    """A window with constant finite values zeroed out (preserving ``NaN``).
 
     Args:
         values: The window a network normalizes, a float torch tensor of
             shape (length,), with ``NaN`` for a missing value.
+        detach: Whether to detach a constant window from the autograd graph.
 
     Returns:
-        ``values``, without a gradient if it has no finite values or they are
-        all equal.
+        ``values`` unchanged if non-constant; otherwise finite entries are
+        replaced with ``0.0`` (preserving non-finite markers), detached when
+        ``detach`` is ``True`` or keeping finite zero gradients when ``False``.
     """
-    observed = values[values.isfinite()]
-    if observed.numel() == 0 or bool((observed == observed[0]).all()):
-        return values.detach()
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+    finite = values.isfinite()
+    observed = values[finite]
+    if observed.numel() == 0:
+        return values.detach() if detach else values
+    if bool(observed.max() == observed.min()):
+        if detach:
+            return torch.where(
+                finite, values.new_zeros(()), values.detach()
+            ).detach()
+        clean = values.masked_fill(~finite, 0.0)
+        return torch.where(finite, clean * 0.0 + 0.0, values)
     return values
 
 

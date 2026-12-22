@@ -224,20 +224,9 @@ def test_t0_recipe_scale_invariance_and_large_values():
             got = recipe.pooled_groups(network, scaled_g)
         assert torch.isfinite(got).all()
         perturbs.append((factor, got))
-    # Compare against an 8-ULP float32 input perturbation through network.
-    eps32 = float(np.finfo(np.float32).eps) * 8.0
-    jittered = [
-        [
-            torch.tensor(base[c] * (1.0 + eps32), dtype=torch.float64)
-            for c in range(2)
-        ]
-    ]
-    with torch.no_grad():
-        jref = recipe.pooled_groups(network, jittered)
-    bound = max(float((jref - ref).abs().max()) * 8.0, 1e-5)
-    for factor, got in perturbs:
-        max_diff = float((got - ref).abs().max())
-        assert max_diff <= bound, f"scale {factor}: {max_diff} > {bound}"
+    # Plain float32 rounding tolerance across the scaled forward pass.
+    for _, got in perturbs:
+        torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
 
     const = torch.full((8,), 3.0, dtype=torch.float64, requires_grad=True)
     const_out = recipe.pooled(network, [const])
@@ -252,11 +241,27 @@ def test_t0_recipe_inexact_constant_windows_stay_unscaled():
     ref_series = torch.full((1000,), 7.0, dtype=torch.float64)
     with torch.no_grad():
         ref = recipe.pooled(network, [ref_series])
-        for value in (0.1, 3.3, 1e8):
+        for value in (0.1, 3.3, 1e8, 0.0, -7.0):
             got = recipe.pooled(
                 network, [torch.full((1000,), value, dtype=torch.float64)]
             )
             torch.testing.assert_close(got, ref, rtol=1e-6, atol=1e-6)
+        ref_nan = torch.full((100,), 7.0, dtype=torch.float64)
+        ref_nan[10:15] = float("nan")
+        nan_ref = recipe.pooled(network, [ref_nan])
+        for value in (0.1, 3.3, 1e8, 0.0, -7.0):
+            arr = torch.full((100,), value, dtype=torch.float64)
+            arr[10:15] = float("nan")
+            got = recipe.pooled(network, [arr])
+            torch.testing.assert_close(got, nan_ref, rtol=1e-6, atol=1e-6)
+
+    inexact_nan = torch.full((100,), 0.1, dtype=torch.float64)
+    inexact_nan[10:15] = float("nan")
+    inexact_nan.requires_grad_(True)
+    nan_out = recipe.pooled(network, [inexact_nan])
+    assert torch.isfinite(nan_out).all()
+    (nan_grad,) = torch.autograd.grad(nan_out.sum(), inexact_nan)
+    assert torch.isfinite(nan_grad).all()
 
     inexact = torch.full((1000,), 0.1, dtype=torch.float64, requires_grad=True)
     out = recipe.pooled(network, [inexact])
