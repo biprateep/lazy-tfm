@@ -53,6 +53,7 @@ from sklearn.utils import validation
 
 from lazy import _inputs
 from lazy import _typing
+from lazy import _unseen
 from lazy import _warnings
 from lazy import base
 from lazy import distributions
@@ -345,7 +346,8 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
         """
-        return self.steps[-1][1].predict(self._features(X), method, y_grid)
+        with _unseen.collect():
+            return self.steps[-1][1].predict(self._features(X), method, y_grid)
 
     @metaestimators.available_if(_last_step_has("predict_proba"))
     def predict_proba(  # noqa: GS030 - scikit-learn's X, y.
@@ -368,7 +370,8 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
         """
-        return self.steps[-1][1].predict_proba(self._features(X), y_grid)
+        with _unseen.collect():
+            return self.steps[-1][1].predict_proba(self._features(X), y_grid)
 
     @metaestimators.available_if(_last_step_has("predict_log_proba"))
     def predict_log_proba(self, X: _Features) -> _typing.FloatArray:  # noqa: GS030 - scikit-learn's X, y.
@@ -384,7 +387,8 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
         """
-        return self.steps[-1][1].predict_log_proba(self._features(X))
+        with _unseen.collect():
+            return self.steps[-1][1].predict_log_proba(self._features(X))
 
     @metaestimators.available_if(_last_step_has("predict_set"))
     def predict_set(  # noqa: GS030 - scikit-learn's X, y.
@@ -403,7 +407,8 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
         """
-        return self.steps[-1][1].predict_set(self._features(X), coverage)
+        with _unseen.collect():
+            return self.steps[-1][1].predict_set(self._features(X), coverage)
 
     @metaestimators.available_if(_last_step_has("predict_pdf"))
     def predict_pdf(  # noqa: GS030 - scikit-learn's X, y.
@@ -425,7 +430,8 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
         """
-        return self.steps[-1][1].predict_pdf(self._features(X), y_grid)
+        with _unseen.collect():
+            return self.steps[-1][1].predict_pdf(self._features(X), y_grid)
 
     @metaestimators.available_if(_last_step_has("predict_cdf"))
     def predict_cdf(  # noqa: GS030 - scikit-learn's X, y.
@@ -444,7 +450,8 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
         """
-        return self.steps[-1][1].predict_cdf(self._features(X), y_grid)
+        with _unseen.collect():
+            return self.steps[-1][1].predict_cdf(self._features(X), y_grid)
 
     @metaestimators.available_if(_last_step_has("predict_distribution"))
     def predict_distribution(  # noqa: GS030 - scikit-learn's X, y.
@@ -461,7 +468,8 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
         """
-        return self.steps[-1][1].predict_distribution(self._features(X))
+        with _unseen.collect():
+            return self.steps[-1][1].predict_distribution(self._features(X))
 
     @metaestimators.available_if(_last_step_has("predict_quantiles"))
     def predict_quantiles(  # noqa: GS030 - scikit-learn's X, y.
@@ -485,7 +493,10 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         """
         validation.check_is_fitted(self)
         quantiles = _inputs.check_levels(quantiles, name="quantiles")
-        return self.steps[-1][1].predict_quantiles(self._features(X), quantiles)
+        with _unseen.collect():
+            return self.steps[-1][1].predict_quantiles(
+                self._features(X), quantiles
+            )
 
     @metaestimators.available_if(_last_step_has("predict_interval"))
     def predict_interval(  # noqa: GS030 - scikit-learn's X, y.
@@ -506,7 +517,10 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         """
         validation.check_is_fitted(self)
         _inputs.check_coverage(coverage, name="coverage")
-        return self.steps[-1][1].predict_interval(self._features(X), coverage)
+        with _unseen.collect():
+            return self.steps[-1][1].predict_interval(
+                self._features(X), coverage
+            )
 
     @metaestimators.available_if(_last_step_has("predict_pit"))
     def predict_pit(  # noqa: GS030 - scikit-learn's X, y.
@@ -532,12 +546,13 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             ValueError: If ``X`` has no rows; no step has run.
         """
         last = self.steps[-1][1]
-        features = self._features(X)
-        if isinstance(last, (base.BaseDensityRegressor, LazyPipeline)) or (
-            "random_state" in inspect.signature(last.predict_pit).parameters
-        ):
-            return last.predict_pit(features, y, random_state=random_state)
-        return last.predict_pit(features, y)
+        with _unseen.collect():
+            features = self._features(X)
+            if isinstance(last, (base.BaseDensityRegressor, LazyPipeline)) or (
+                "random_state" in inspect.signature(last.predict_pit).parameters
+            ):
+                return last.predict_pit(features, y, random_state=random_state)
+            return last.predict_pit(features, y)
 
     @metaestimators.available_if(_last_step_has("evaluate"))
     @overload
@@ -667,15 +682,16 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             extra["random_state"] = random_state
         if rows is not False:
             extra["rows"] = rows
-        result = self.steps[-1][1].evaluate(
-            self._features(X),
-            y,
-            method,
-            y_grid,
-            scale=scale,
-            unseen=unseen,
-            **extra,
-        )
+        with _unseen.collect():
+            result = self.steps[-1][1].evaluate(
+                self._features(X),
+                y,
+                method,
+                y_grid,
+                scale=scale,
+                unseen=unseen,
+                **extra,
+            )
         summary = result.summary if rows else result
         if (
             isinstance(summary, pd.DataFrame)
@@ -722,9 +738,10 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
         """
-        return self.steps[-1][1].score(
-            self._features(X), y, y_grid, unseen=unseen
-        )
+        with _unseen.collect():
+            return self.steps[-1][1].score(
+                self._features(X), y, y_grid, unseen=unseen
+            )
 
     @metaestimators.available_if(_last_step_has("_row_scores"))
     def _row_scores(  # noqa: GS030 - scikit-learn's X, y.
@@ -737,9 +754,10 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         unseen: metrics_lib.Unseen = "raise",
     ) -> base.RowScores:
         """The model's per-row scores of ``X``, for ``density_scorer``."""
-        return self.steps[-1][1]._row_scores(  # noqa: SLF001 - delegate.
-            self._features(X), y, y_grid, names, unseen=unseen
-        )
+        with _unseen.collect():
+            return self.steps[-1][1]._row_scores(  # noqa: SLF001 - delegate.
+                self._features(X), y, y_grid, names, unseen=unseen
+            )
 
 
 def _final_model(estimator: Any) -> Any:

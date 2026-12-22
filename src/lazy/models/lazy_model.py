@@ -51,6 +51,7 @@ from sklearn import base as sklearn_base
 
 from lazy import _inputs
 from lazy import _typing
+from lazy import _unseen
 from lazy import _warnings
 from lazy import base
 from lazy import distributions
@@ -461,6 +462,13 @@ class LazyModel(base.BaseDensityRegressor):
                 pipe.fit(X_in, y)
             cat_frame = X_fit if X_fit is not None else frame
             categories = _inputs.fit_categories(cat_frame, raw_is_cat)
+            self._unseen_summary_ = _unseen.fit_summary(
+                cat_frame,
+                raw_is_cat,
+                categories,
+                named=named,
+                numeric_values=None,
+            )
             self.pipeline_ = pipe
             self.tabularizer_ = pipe.steps[0][1]
             self.estimator_ = delegate.__dict__["estimator_"]
@@ -495,11 +503,16 @@ class LazyModel(base.BaseDensityRegressor):
         state = vars(self)
         if "pipeline_" not in state:
             return super()._check_features(X)
-        frame, _ = _inputs.to_frame(X)
+        frame, named = _inputs.to_frame(X)
         self._check_not_empty(frame)
+        summary = state.get("_unseen_summary_")
+        if summary is not None and not _unseen.is_suppressed():
+            aligned = self._align_to_fit(frame, named)
+            _unseen.check_raw_frame(aligned, state["categories_"], summary)
         pipe = state["pipeline_"]
-        transformed = pipe._features(X)  # noqa: SLF001 - match explicit pipeline.
-        return pipe[-1]._check_features(transformed)  # noqa: SLF001 - delegate validation.
+        with _unseen.suppress():
+            transformed = pipe._features(X)  # noqa: SLF001 - match explicit pipeline.
+            return pipe[-1]._check_features(transformed)  # noqa: SLF001 - delegate validation.
 
     @property
     def schema_(self) -> _schema.Schema:

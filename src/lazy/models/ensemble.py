@@ -56,6 +56,7 @@ from lazy import _arrays
 from lazy import _calibration
 from lazy import _inputs
 from lazy import _typing
+from lazy import _unseen
 from lazy import _warnings
 from lazy import base
 from lazy import distributions
@@ -666,38 +667,42 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             str,
             distributions.Distribution | distributions.CategoricalDistribution,
         ] = {}
-        for name, member, query in zip(
-            self.named_estimators_, self.estimators_, queries, strict=True
-        ):
-            dist = member.predict_distribution(query)
-            if classifies:
-                dist = _align_member_distribution(
-                    dist, self.classes_, self.ordered_, member=name
-                )
-            result[name] = dist
+        with _unseen.suppress():
+            for name, member, query in zip(
+                self.named_estimators_, self.estimators_, queries, strict=True
+            ):
+                dist = member.predict_distribution(query)
+                if classifies:
+                    dist = _align_member_distribution(
+                        dist, self.classes_, self.ordered_, member=name
+                    )
+                result[name] = dist
         return result
 
     def _predict_class_proba(self, X: pd.DataFrame) -> _typing.FloatArray:
         size = int(self.chunk_size) or len(X)
         chunks = []
-        for start in range(0, len(X), size):
-            queries = self._member_features(
-                X.iloc[start : start + size], self.estimators_
-            )
-            parts = (
-                member.predict_distribution(query)
-                for member, query in zip(self.estimators_, queries, strict=True)
-            )
-            chunks.append(
-                _pool_classes(
-                    parts,
-                    self.weights_,
-                    self.pooling_,
-                    self.classes_,
-                    self.ordered_,
-                    names=list(self.named_estimators_),
+        with _unseen.suppress():
+            for start in range(0, len(X), size):
+                queries = self._member_features(
+                    X.iloc[start : start + size], self.estimators_
                 )
-            )
+                parts = (
+                    member.predict_distribution(query)
+                    for member, query in zip(
+                        self.estimators_, queries, strict=True
+                    )
+                )
+                chunks.append(
+                    _pool_classes(
+                        parts,
+                        self.weights_,
+                        self.pooling_,
+                        self.classes_,
+                        self.ordered_,
+                        names=list(self.named_estimators_),
+                    )
+                )
         return np.concatenate(chunks)
 
     def _predict_distribution(
@@ -732,16 +737,24 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             queries = self._member_features(
                 X.iloc[start : start + size], self.estimators_
             )
-            # Through each member's public method, which checks the features
+            # Through each member's public method, which checks features
             # against what the member was fitted on, one member at a time.
             # Geometric and quantile pools free each member's distribution
-            # once pooled; a linear pool retains every positive-weight member
-            # inside the returned MixtureDistribution.
-            parts = (
-                member.predict_distribution(query)
-                for member, query in zip(self.estimators_, queries, strict=True)
-            )
-            yield _pool(parts, self.weights_, self.pooling_, self.native_grid_)
+            # once pooled; a linear pool retains positive-weight members
+            # inside the returned MixtureDistribution. Suppress only around
+            # eager member evaluation + pooling so the context resets before
+            # yielding to the caller.
+            with _unseen.suppress():
+                parts = (
+                    member.predict_distribution(query)
+                    for member, query in zip(
+                        self.estimators_, queries, strict=True
+                    )
+                )
+                pooled = _pool(
+                    parts, self.weights_, self.pooling_, self.native_grid_
+                )
+            yield pooled
 
     def _member_features(
         self, X: pd.DataFrame, members: Sequence[Any]

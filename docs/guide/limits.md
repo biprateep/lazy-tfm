@@ -20,6 +20,44 @@ distribution is not a reliable warning of extrapolation, and we recommend
 identifying queries outside the range of the context before they are
 predicted.
 
+## Values outside the fitted context
+
+At prediction time, lazy emits one combined {class}`~lazy.LazyWarning` per
+public call when query features fall outside the context seen at `fit`,
+without changing predictions:
+
+- **Unseen nominal categories:** Non-missing values absent from the context's
+  categories (unordered pandas `category` columns or columns marked via
+  `categorical_features`) are read as missing (`NaN`). The warning names each
+  affected column, up to five sorted unseen values (plus `(+N more)`), and the
+  affected row count.
+- **Ordered categorical levels absent from the context:** For an ordered pandas
+  `category` column, levels that were declared in the fit-time dtype but never
+  appeared in the context are currently read as missing (`NaN`) and reported
+  with a warning. They are not also checked as far-outside numbers.
+- **Ordered categorical levels outside the declared order:** Non-missing values
+  not present in the fit-time declared category order have no position in that
+  order, so they are read as missing (`NaN`) and reported in the same column
+  entry when both ordered cases occur together.
+- **Numeric values far outside the context:** Numeric columns are checked
+  against `[min - 5 * span, max + 5 * span]`, where `span = max - min` in the
+  fitted context. This range-span threshold was calibrated across the 81 cached
+  OpenML-CTR23 and TabArena fold-0 splits with varying numeric columns against
+  a row-level budget (at most 0.1% of query rows on average with 1,000 or more
+  context rows), warning on 0.010% of rows (6.2% of datasets) at full context,
+  0.040% at 1,000 rows, and 0.148% at 200 rows, while catching 85% of columns
+  under a 10x unit error at full context. Columns that are constant in the
+  context (`span == 0`) or all-`NaN` are skipped, and `NaN` query values never
+  warn. Infinities (`±inf`) continue to raise `ValueError`.
+
+Wrappers that call members or pipelines internally (such as
+{class}`~lazy.models.ensemble.LazyEnsembleModel`, auto-pipeline
+{class}`~lazy.LazyModel`, and {class}`~lazy.calibration.CalibratedClassifier`)
+warn once on the raw input table and never on reduced or embedding columns.
+Internal reference and perturbation predictions inside {mod}`lazy.interp`
+suppress these warnings, while direct `predict*`, `score`, and `evaluate` calls
+warn once per call (including on constant-target fits).
+
 ## Context and feature limits
 
 Each model was pretrained on contexts and tables up to a maximum size, beyond

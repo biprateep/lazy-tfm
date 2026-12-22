@@ -47,6 +47,7 @@ from sklearn.utils import validation
 from lazy import _calibration
 from lazy import _inputs
 from lazy import _typing
+from lazy import _unseen
 from lazy import base
 from lazy import grid as grid_lib
 from lazy import metrics
@@ -1234,6 +1235,12 @@ class CalibratedClassifier(
         else:
             wrapper.is_categorical_ = np.zeros(n_features, dtype=bool)
             wrapper.categories_ = [None] * n_features
+        raw_summary = getattr(estimator, "_unseen_summary_", None)
+        wrapper._unseen_summary_ = (
+            raw_summary
+            if raw_summary is not None and len(raw_summary.lower) == n_features
+            else None
+        )
         recorded_prior = getattr(
             estimator, "context_prior_", getattr(end, "context_prior_", None)
         )
@@ -1285,9 +1292,15 @@ class CalibratedClassifier(
         features: Any = (
             frame if "feature_names_in_" in vars(self) else frame.to_numpy()
         )
-        raw = np.asarray(
-            self.estimator_.predict_proba(features), dtype=np.float64
-        )
+        if getattr(self, "_unseen_summary_", None) is not None:
+            with _unseen.suppress():
+                raw = np.asarray(
+                    self.estimator_.predict_proba(features), dtype=np.float64
+                )
+        else:
+            raw = np.asarray(
+                self.estimator_.predict_proba(features), dtype=np.float64
+            )
         expected = (len(frame), self.n_classes_)
         if raw.shape != expected:
             raise RuntimeError(

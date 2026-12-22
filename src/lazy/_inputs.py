@@ -251,7 +251,12 @@ def fit_categories(
 
 
 def numeric_frame(
-    frame: pd.DataFrame, named: bool, categories: list[pd.Index | None]
+    frame: pd.DataFrame,
+    named: bool,
+    categories: list[pd.Index | None],
+    *,
+    unseen_out: list[tuple[int, npt.NDArray[np.bool_]]] | None = None,
+    minmax_out: list[npt.NDArray[np.float64]] | None = None,
 ) -> pd.DataFrame:
     """The features as float64, each categorical column as its codes.
 
@@ -264,6 +269,12 @@ def numeric_frame(
         named: Whether the column names came from the input.
         categories: For each column, its categories, or ``None`` if it is
             not categorical (:func:`fit_categories`).
+        unseen_out: Optional list populated with ``(position, neg_mask)``
+            pairs for categorical columns where ``get_indexer`` returned
+            at least one negative code (missing or unseen).
+        minmax_out: Optional list populated with ``[col_min, col_max]``
+            (NaN-ignoring, shape (n_features,) each) computed in the same
+            pass as the infinity check.
 
     Returns:
         A float64 DataFrame with a fresh index, named by the input's names
@@ -286,7 +297,10 @@ def numeric_frame(
             column = frame.iloc[:, position]
             if found is not None:
                 codes = found.get_indexer(pd.Index(column))
-                values[:, position] = np.where(codes < 0, np.nan, codes)
+                neg = codes < 0
+                if unseen_out is not None and neg.any():
+                    unseen_out.append((position, neg))
+                values[:, position] = np.where(neg, np.nan, codes)
                 continue
             try:
                 values[:, position] = column.to_numpy(
@@ -305,7 +319,25 @@ def numeric_frame(
                 " time series with lazy.Tabularizer; convert a date to"
                 " numbers, such as days since a reference date"
             )
-    infinite = np.isinf(values).any(axis=0)
+    if values.shape[0] > 0:
+        if minmax_out is None:
+            infinite = np.isinf(values).any(axis=0)
+        else:
+            # Column min/max catches ±inf and feeds the far-outside check in
+            # one pass (NaN-containing columns fall back to IEEE fmin/fmax).
+            cmin = values.min(axis=0)
+            cmax = values.max(axis=0)
+            nan_cols = np.flatnonzero(np.isnan(cmin))
+            if nan_cols.size:
+                sub = values[:, nan_cols]
+                cmin = cmin.copy()
+                cmax = cmax.copy()
+                cmin[nan_cols] = np.fmin.reduce(sub, axis=0)
+                cmax[nan_cols] = np.fmax.reduce(sub, axis=0)
+            infinite = (cmin == -np.inf) | (cmax == np.inf)
+            minmax_out.extend((cmin, cmax))
+    else:
+        infinite = np.zeros(values.shape[1], dtype=bool)
     if infinite.any():
         names = [str(name) for name in frame.columns[infinite]]
         raise ValueError(

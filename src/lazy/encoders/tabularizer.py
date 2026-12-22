@@ -43,6 +43,7 @@ from sklearn.utils import validation
 from lazy import _inputs as inputs_lib
 from lazy import _steps
 from lazy import _typing
+from lazy import _unseen
 from lazy import _warnings
 from lazy.encoders import _adaptive
 from lazy.encoders import _base
@@ -3907,11 +3908,17 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             if not cat_dtypes:
                 return rest
             out = rest.copy()
+            unseen_entries: list[
+                tuple[str, pd.Series, pd.CategoricalDtype, pd.Series]
+            ] = []
+            check_unseen = not _unseen.is_suppressed()
             for col_idx, col in enumerate(out.columns):
                 dtype = cat_dtypes.get(_schema.column_key(col))
                 if dtype is not None:
                     series = out.iloc[:, col_idx]
                     known = series.isin(dtype.categories)
+                    if check_unseen:
+                        unseen_entries.append((str(col), series, dtype, known))
                     # Cast to object so pandas Categorical queries with extra
                     # categories do not trigger Pandas4Warning.
                     out.isetitem(
@@ -3920,6 +3927,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                             series.where(known).astype(object), dtype=dtype
                         ),
                     )
+            if unseen_entries:
+                _unseen.check_kept_categoricals(unseen_entries)
             return out
         made = step.transform(rest)
         if isinstance(made, pd.DataFrame):
