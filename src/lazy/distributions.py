@@ -29,13 +29,13 @@ without a grid.
 ``lazy-tfm[qp]``) for RAIL.
 
 The private functions that put a distribution on a grid, and compute its
-mean, take numpy arrays or torch tensors (through ``array_api_compat``), so
-that :mod:`lazy.models._differentiable` runs the same code on torch's
-autograd graph. Gradients pass through the arithmetic on the masses and on
-the quantile values. Every search for an index (a bucket, a knot, a tie)
-runs in numpy on detached values, carries no gradient, and gathers from the
-arrays with the indices it finds. The point masses of tied quantile values
-are steps between fixed levels, so they carry none either.
+mean and variance, take numpy arrays or torch tensors (through
+``array_api_compat``), so that :mod:`lazy.models._differentiable` runs the
+same code on torch's autograd graph. Gradients pass through the arithmetic
+on the masses and on the quantile values. Every search for an index (a
+bucket, a knot, a tie) runs in numpy on detached values, carries no gradient,
+and gathers from the arrays with the indices it finds. The point masses of tied
+quantile values are steps between fixed levels, so they carry none either.
 
 Typical usage example:
 
@@ -429,6 +429,25 @@ def _quantile_mean(quants: _typing.FloatArray, locs: Any) -> Any:
     )
 
 
+def _quantile_var(quants: _typing.FloatArray, locs: Any) -> Any:
+    """The variance of each quantile row, of ``locs``'s kind, shape (n_rows,).
+
+    About each row's mean, not as E[x^2] - mean^2, which cancels when the
+    values sit far from zero.
+    """
+    xp = array_api_compat.array_namespace(locs)
+    levels, knots = _knots(quants, locs)
+    step = np.diff(levels)
+    mean = xp.sum(
+        xp.asarray(step * 0.5) * (knots[:, :-1] + knots[:, 1:]), axis=1
+    )
+    shifted = knots - mean[:, None]
+    low, high = shifted[:, :-1], shifted[:, 1:]
+    return xp.sum(
+        xp.asarray(step) * (low**2 + low * high + high**2) / 3.0, axis=1
+    )
+
+
 def _probabilities(masses: Any, widths: _typing.FloatArray) -> Any:
     """Histogram rows' masses renormalized to sum to one per row.
 
@@ -593,6 +612,27 @@ def _histogram_mean(bins: _typing.FloatArray, probabilities: Any) -> Any:
     """The mean of each histogram row, of ``probabilities``'s kind."""
     xp = array_api_compat.array_namespace(probabilities)
     return probabilities @ xp.asarray(0.5 * (bins[:-1] + bins[1:]))
+
+
+def _histogram_var(bins: _typing.FloatArray, probabilities: Any) -> Any:
+    """The variance of each histogram row, of ``probabilities``'s kind.
+
+    About each row's mean, not as E[x^2] - mean^2, which cancels when the
+    values sit far from zero: a bucket centered ``d`` from the mean and ``w``
+    wide contributes ``d^2 + w^2 / 12``.
+    """
+    widths = np.diff(bins)
+    centres = 0.5 * (bins[:-1] + bins[1:])
+    mean = _histogram_mean(bins, probabilities)
+    if array_api_compat.is_numpy_array(probabilities):
+        offset = centres - mean[:, None]
+        offset **= 2
+        spread = probabilities @ (widths**2 / 12.0)
+        return np.einsum("ij,ij->i", probabilities, offset) + spread
+    xp = array_api_compat.array_namespace(probabilities)
+    offset = xp.asarray(centres) - mean[:, None]
+    spread = probabilities @ xp.asarray(widths**2 / 12.0)
+    return xp.sum(probabilities * (offset**2), axis=1) + spread
 
 
 def _masses_from(cdf: Any, atoms: Any) -> tuple[Any, Any]:
@@ -1142,12 +1182,7 @@ class HistogramDistribution(_Base):
         the values sit far from zero: a bucket centered ``d`` from the mean
         and ``w`` wide contributes ``d^2 + w^2 / 12``.
         """
-        probabilities = self.probabilities
-        centres = 0.5 * (self.bins[:-1] + self.bins[1:])
-        offset = centres - self.mean()[:, None]
-        offset **= 2
-        spread = probabilities @ (self.widths**2 / 12.0)
-        return np.einsum("ij,ij->i", probabilities, offset) + spread
+        return _histogram_var(self.bins, self.probabilities)
 
     def mode(self) -> _typing.FloatArray:
         """The center of each row's densest bucket, shape (n_rows,).
@@ -1480,11 +1515,7 @@ class QuantileDistribution(_Base):
         About each row's mean, not as E[x^2] - mean^2, which cancels when
         the values sit far from zero.
         """
-        levels, locs = _knots(self.quants, self.locs)
-        locs = locs - self.mean()[:, None]
-        low, high = locs[:, :-1], locs[:, 1:]
-        step = np.diff(levels)
-        return (step * (low**2 + low * high + high**2) / 3.0).sum(axis=1)
+        return _quantile_var(self.quants, self.locs)
 
     def mode(self) -> _typing.FloatArray:
         """The center of each row's densest segment, shape (n_rows,).
