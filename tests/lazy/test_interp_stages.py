@@ -645,9 +645,39 @@ def test_the_pass_pools_members_with_mass_off_the_grid_as_predict_does(
         pooling,
         grid,
     )
-    np.testing.assert_allclose(
-        pooled._probabilities().numpy(), expected.probabilities, rtol=1e-12
-    )
+    if pooling == "linear":
+        assert isinstance(pooled, _differentiable.TorchMixture)
+        np.testing.assert_allclose(
+            pooled.on_grid(grid).detach().numpy(),
+            expected.on_grid(grid),
+            rtol=1e-12,
+        )
+        np.testing.assert_allclose(
+            pooled.mean().detach().numpy(), expected.mean(), rtol=1e-12
+        )
+        y_probe = np.array([-5.0, 2.5, 15.0])
+        normed = _paths._pool(
+            [
+                _differentiable.TorchHistogram(
+                    edges,
+                    torch.log(torch.tensor(m / m.sum(axis=1, keepdims=True))),
+                )
+                for m in masses
+            ],
+            weights,
+            pooling,
+            grid,
+        )
+        np.testing.assert_allclose(
+            normed.log_prob(y_probe).detach().numpy(),
+            np.log(np.diag(expected.pdf(y_probe))),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+    else:
+        np.testing.assert_allclose(
+            pooled._probabilities().numpy(), expected.probabilities, rtol=1e-12
+        )
 
 
 def test_an_ensemble_of_backends_takes_a_baseline_of_the_tables_columns(
@@ -3788,6 +3818,225 @@ def test_ensemble_mixed_stages_reports_all_barriers_and_title(backend, numbers):
         assert f"{mn1}__b1" in mixed_plot.caption
     finally:
         plt.close(mixed_plot.figure)
+
+
+def test_linear_pool_path_drops_zero_weight_flattens_and_matches_ensemble():
+    from lazy import _paths  # noqa: PLC0415 - beside torch.
+    from lazy.models import _differentiable  # noqa: PLC0415 - as above.
+    from lazy.models import ensemble  # noqa: PLC0415 - as above.
+
+    edges_a = np.array([0.0, 2.0, 4.0])
+    edges_b = np.array([1.0, 3.0, 6.0])
+    edges_c = np.array([2.0, 5.0, 8.0])
+    masses_a = np.array([[0.3, 0.7], [0.8, 0.2]])
+    masses_b = np.array([[0.4, 0.6], [0.1, 0.9]])
+    masses_c = np.array([[0.9, 0.1], [0.5, 0.5]])
+    grid = lazy.Grid.linear(0.0, 8.0, 16, normalization="histogram")
+
+    ha = _differentiable.TorchHistogram(
+        edges_a, torch.log(torch.tensor(masses_a))
+    )
+    hb = _differentiable.TorchHistogram(
+        edges_b, torch.log(torch.tensor(masses_b))
+    )
+    hc = _differentiable.TorchHistogram(
+        edges_c, torch.log(torch.tensor(masses_c))
+    )
+    nested = _differentiable.TorchMixture((hb, hc), np.array([0.25, 0.75]))
+    zero = _differentiable.TorchHistogram(
+        np.array([10.0, 12.0, 14.0]),
+        torch.log(torch.tensor([[0.5, 0.5], [0.5, 0.5]])),
+    )
+    weights = np.array([0.4, 0.6, 0.0])
+    pooled = _paths._pool((ha, nested, zero), weights, "linear", grid)
+    assert isinstance(pooled, _differentiable.TorchMixture)
+    assert len(pooled.parts) == 3
+    assert all(
+        not isinstance(p, _differentiable.TorchMixture) for p in pooled.parts
+    )
+    np.testing.assert_allclose(pooled.weights, [0.4, 0.15, 0.45], rtol=1e-12)
+
+    da = lazy.distributions.HistogramDistribution(edges_a, masses_a)
+    db = lazy.distributions.HistogramDistribution(edges_b, masses_b)
+    dc = lazy.distributions.HistogramDistribution(edges_c, masses_c)
+    d_nested = lazy.distributions.MixtureDistribution(
+        (db, dc), np.array([0.25, 0.75])
+    )
+    d_zero = lazy.distributions.HistogramDistribution(
+        np.array([10.0, 12.0, 14.0]), np.array([[0.5, 0.5], [0.5, 0.5]])
+    )
+    expected = ensemble._pool((da, d_nested, d_zero), weights, "linear", grid)
+    np.testing.assert_allclose(
+        pooled.mean().detach().numpy(), expected.mean(), rtol=1e-12, atol=1e-12
+    )
+    y = np.array([1.5, 3.5])
+    np.testing.assert_allclose(
+        pooled.log_prob(y).detach().numpy(),
+        np.log(np.diag(expected.pdf(y))),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+
+def test_torch_mixture_log_prob_gradients_partial_and_all_zero_density():
+    from lazy.models import _differentiable  # noqa: PLC0415 - beside torch.
+
+    # Histograms: row 0 hits both, row 1 hits only first, row 2 hits neither.
+    edges_a = np.array([0.0, 2.0, 4.0])
+    edges_b = np.array([2.0, 4.0, 6.0])
+    log_a = torch.log(
+        torch.tensor([[0.4, 0.6], [0.7, 0.3], [0.5, 0.5]], dtype=torch.float64)
+    ).requires_grad_(True)
+    log_b = torch.log(
+        torch.tensor([[0.2, 0.8], [0.3, 0.7], [0.5, 0.5]], dtype=torch.float64)
+    ).requires_grad_(True)
+    y = np.array([3.0, 1.0, 9.0])
+    weights = np.array([0.3, 0.7])
+    mix_h = _differentiable.TorchMixture(
+        (
+            _differentiable.TorchHistogram(edges_a, log_a),
+            _differentiable.TorchHistogram(edges_b, log_b),
+        ),
+        weights,
+    )
+    lp = mix_h.log_prob(y)
+    assert torch.isfinite(lp[:2]).all()
+    assert lp[2] == -np.inf
+    grad_a, grad_b = torch.autograd.grad(lp.sum(), (log_a, log_b))
+    assert torch.isfinite(grad_a).all() and torch.isfinite(grad_b).all()
+    assert torch.all(grad_b[1] == 0.0)
+    assert torch.all(grad_a[2] == 0.0) and torch.all(grad_b[2] == 0.0)
+
+    eps = 1e-6
+    for row in (0, 1):
+        for col in range(2):
+            for idx, (param, grad) in enumerate(
+                ((log_a, grad_a), (log_b, grad_b))
+            ):
+                plus = param.detach().clone()
+                minus = param.detach().clone()
+                plus[row, col] += eps
+                minus[row, col] -= eps
+                pair_plus = (
+                    (plus, log_b.detach())
+                    if idx == 0
+                    else (log_a.detach(), plus)
+                )
+                pair_minus = (
+                    (minus, log_b.detach())
+                    if idx == 0
+                    else (log_a.detach(), minus)
+                )
+                with torch.no_grad():
+                    f_plus = _differentiable.TorchMixture(
+                        (
+                            _differentiable.TorchHistogram(
+                                edges_a, pair_plus[0]
+                            ),
+                            _differentiable.TorchHistogram(
+                                edges_b, pair_plus[1]
+                            ),
+                        ),
+                        weights,
+                    ).log_prob(y)[row]
+                    f_minus = _differentiable.TorchMixture(
+                        (
+                            _differentiable.TorchHistogram(
+                                edges_a, pair_minus[0]
+                            ),
+                            _differentiable.TorchHistogram(
+                                edges_b, pair_minus[1]
+                            ),
+                        ),
+                        weights,
+                    ).log_prob(y)[row]
+                fd = (f_plus - f_minus) / (2.0 * eps)
+                np.testing.assert_allclose(
+                    float(grad[row, col]), float(fd), rtol=1e-6, atol=1e-7
+                )
+
+    # Quantiles: row 0 hits both, row 1 hits only first, row 2 hits neither.
+    levels = np.array([0.0, 0.5, 1.0])
+    qa = torch.tensor(
+        [[0.0, 2.0, 4.0], [0.0, 2.0, 4.0], [0.0, 2.0, 4.0]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    qb = torch.tensor(
+        [[1.0, 3.0, 5.0], [2.5, 4.0, 6.0], [2.0, 4.0, 6.0]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    yq = np.array([2.5, 1.0, 9.0])
+    mix_q = _differentiable.TorchMixture(
+        (
+            _differentiable.TorchQuantiles(levels, qa),
+            _differentiable.TorchQuantiles(levels, qb),
+        ),
+        weights,
+    )
+    lpq = mix_q.log_prob(yq)
+    assert torch.isfinite(lpq[:2]).all()
+    assert lpq[2] == -np.inf
+    gqa, gqb = torch.autograd.grad(lpq.sum(), (qa, qb))
+    assert torch.isfinite(gqa).all() and torch.isfinite(gqb).all()
+    assert torch.all(gqb[1] == 0.0)
+    assert torch.all(gqa[2] == 0.0) and torch.all(gqb[2] == 0.0)
+
+    for row in (0, 1):
+        for col in range(3):
+            for idx, (param, grad) in enumerate(((qa, gqa), (qb, gqb))):
+                plus = param.detach().clone()
+                minus = param.detach().clone()
+                plus[row, col] += eps
+                minus[row, col] -= eps
+                pair_plus = (
+                    (plus, qb.detach()) if idx == 0 else (qa.detach(), plus)
+                )
+                pair_minus = (
+                    (minus, qb.detach()) if idx == 0 else (qa.detach(), minus)
+                )
+                with torch.no_grad():
+                    fq_plus = _differentiable.TorchMixture(
+                        (
+                            _differentiable.TorchQuantiles(
+                                levels, pair_plus[0]
+                            ),
+                            _differentiable.TorchQuantiles(
+                                levels, pair_plus[1]
+                            ),
+                        ),
+                        weights,
+                    ).log_prob(yq)[row]
+                    fq_minus = _differentiable.TorchMixture(
+                        (
+                            _differentiable.TorchQuantiles(
+                                levels, pair_minus[0]
+                            ),
+                            _differentiable.TorchQuantiles(
+                                levels, pair_minus[1]
+                            ),
+                        ),
+                        weights,
+                    ).log_prob(yq)[row]
+                fd = (fq_plus - fq_minus) / (2.0 * eps)
+                np.testing.assert_allclose(
+                    float(grad[row, col]), float(fd), rtol=1e-6, atol=1e-7
+                )
+
+
+def test_explain_gradient_linear_pool_with_zero_weight_member(backend, numbers):
+    ens = lazy.LazyEnsembleModel(
+        [
+            backend(random_state=0),
+            backend(random_state=1),
+            backend(random_state=2),
+        ],
+        weights=[0.3, 0.7, 0.0],
+        pooling="linear",
+    ).fit(*numbers[:2])
+    grad = _explain(ens, numbers, method="gradient")
+    assert np.isfinite(grad.values).all()
 
 
 def test_importance_attrs_and_caption_record_barriers_sum_error_and_gap(

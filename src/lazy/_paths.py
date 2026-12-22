@@ -1110,53 +1110,72 @@ def _pool_classes(
     return differentiable.TorchCategorical(log_pool, ordered=ordered)
 
 
+def _flatten_linear_parts(
+    parts: Sequence[differentiable.TorchDensity],
+    weights: npt.NDArray[np.float64],
+) -> tuple[tuple[differentiable.TorchDensity, ...], npt.NDArray[np.float64]]:
+    """Drops zero-weight members and flattens nested ``TorchMixture`` parts."""
+    kept_parts: list[differentiable.TorchDensity] = []
+    kept_weights: list[float] = []
+    for part, weight in zip(parts, weights, strict=True):
+        w = float(weight)
+        if w <= 0.0:
+            continue
+        if isinstance(part, differentiable.TorchMixture):
+            sub_parts, sub_weights = _flatten_linear_parts(
+                part.parts, part.weights
+            )
+            kept_parts.extend(sub_parts)
+            kept_weights.extend(float(w * sw) for sw in sub_weights)
+        else:
+            kept_parts.append(part)
+            kept_weights.append(w)
+    arr = np.asarray(kept_weights, dtype=np.float64)
+    return tuple(kept_parts), arr / arr.sum()
+
+
 def _pool(
     parts: Sequence[differentiable.TorchDistribution],
     weights: npt.NDArray[np.float64],
     pooling: str,
     grid: grid_lib.Grid,
-) -> differentiable.TorchHistogram:
-    """The members' densities pooled on the pooling grid, on the graph.
+) -> differentiable.TorchDensity:
+    """Pools continuous member densities on the autograd graph.
 
-    As :func:`lazy.models.ensemble._pool` pools their numpy twins: each
-    member's masses in the grid's bins, not renormalized, then their
-    weighted mean (``"linear"``) or the weighted mean of the logarithms of
-    their floored densities (``"geometric"``); the histogram renormalizes
-    the pooled row.
+    For ``"linear"``, returns a
+    :class:`~lazy.models._differentiable.TorchMixture` of the positive-weight
+    members' own densities (flattening nested mixtures), matching
+    :func:`lazy.models.ensemble._pool`. For ``"geometric"``, pools
+    floored log-densities on ``grid`` and returns a ``TorchHistogram``.
 
     Args:
         parts: One density per member, all with the same rows.
         weights: The members' weights, shape (n_members,), summing to one.
         pooling: ``"geometric"`` or ``"linear"``.
-        grid: The pooling grid.
+        grid: The pooling grid (used by ``"geometric"``).
 
     Returns:
-        The pooled histogram on the grid's bins.
+        The pooled ``TorchMixture`` (``"linear"``) or ``TorchHistogram``
+        (``"geometric"``).
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-    widths = torch.as_tensor(grid.widths)
-    floor = ensemble.LOG_FLOOR / (grid.y_max - grid.y_min)
-    densities = []
+    density_parts: list[differentiable.TorchDensity] = []
     for part in parts:
         if isinstance(part, differentiable.TorchCategorical):
             raise RuntimeError(
                 "a continuous pool expected TorchDensity from every member"
             )
-        densities.append(part._bin_densities(grid))  # noqa: SLF001 - one implementation.
+        density_parts.append(part)
     if pooling == "linear":
-        total = _arrays.weighted_total(
-            weights, [density * widths for density in densities]
-        )
-        # A bin that no member fills: log(0) there would make the
-        # gradient of the whole row NaN.
-        filled = total > 0
-        log_total = torch.where(
-            filled,
-            torch.log(torch.where(filled, total, torch.ones_like(total))),
-            torch.full_like(total, -torch.inf),
-        )
-        return differentiable.TorchHistogram(grid.edges, log_total)
+        kept_parts, kept_weights = _flatten_linear_parts(density_parts, weights)
+        return differentiable.TorchMixture(kept_parts, kept_weights)
+    widths = torch.as_tensor(grid.widths)
+    floor = ensemble.LOG_FLOOR / (grid.y_max - grid.y_min)
+    densities = [
+        part._bin_densities(grid)  # noqa: SLF001 - one implementation.
+        for part in density_parts
+    ]
     total = _arrays.weighted_total(
         weights, [torch.log(density + floor) for density in densities]
     )

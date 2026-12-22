@@ -16,6 +16,7 @@ from fakes import tabpfn as fake_tabpfn
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import optimize
 from scipy import stats
 from sklearn import base as sklearn_base
 from sklearn import exceptions
@@ -132,13 +133,14 @@ def test_the_linear_pool_of_two_gaussians_is_their_mixture(gaussian_data):
     model = _fit_gaussians("linear", gaussian_data)
     query = gaussian_data[2]
     dist = model.predict_distribution(query)
+    assert isinstance(dist, distributions.MixtureDistribution)
     means = np.stack([query[:, 0], query[:, 0] + 0.4])
     variances = np.array([[0.5**2], [0.8**2]])
     mean = means.mean(axis=0)
     variance = (variances + means**2).mean(axis=0) - mean**2
-    # The mixture is cut at the grid's ends, 4.9 and 6.4 sd from the wider
-    # member's mean, which moves it by about 1e-6.
-    np.testing.assert_allclose(dist.mean(), mean, atol=1e-5)
+    # Each member's histogram covers 8 sd around its mean, far wider than the
+    # pooling grid, so the exact mixture matches the Gaussian moments tightly.
+    np.testing.assert_allclose(dist.mean(), mean, atol=1e-6)
     np.testing.assert_allclose(dist.var(), variance, rtol=1e-5)
 
 
@@ -184,14 +186,13 @@ def test_weights_pool_two_gaussians_as_their_direct_formulas(gaussian_data):
     np.testing.assert_allclose(
         dist.var(), 1 / (precision_a + precision_b), rtol=1e-4
     )
-    # The linear pool: the mixture of weights 1/4 and 3/4.
+    # The linear pool: the exact mixture of weights 1/4 and 3/4.
     dist = fit("linear")
+    assert isinstance(dist, distributions.MixtureDistribution)
     mean = w_a * mean_a + w_b * mean_b
     second = w_a * (0.5**2 + mean_a**2) + w_b * (0.8**2 + mean_b**2)
-    np.testing.assert_allclose(dist.mean(), mean, atol=1e-5)
-    # The grid cuts the wider member 4.9 sd from its mean; at weight 3/4,
-    # that narrows the mixture by up to 1.2e-5 of its variance.
-    np.testing.assert_allclose(dist.var(), second - mean**2, rtol=1e-4)
+    np.testing.assert_allclose(dist.mean(), mean, atol=1e-6)
+    np.testing.assert_allclose(dist.var(), second - mean**2, rtol=1e-5)
     # The quantile pool: a Gaussian of the weighted means and sds.
     levels = np.array([0.01, 0.16, 0.5, 0.84, 0.99])
     expected = stats.norm.ppf(
@@ -215,6 +216,23 @@ def test_a_member_of_weight_zero_leaves_the_pool_unchanged(
     alone = lazy.LazyEnsembleModel([_Coarse(0.0, 0.5)], pooling=pooling)
     alone.fit(X, y)
     assert np.array_equal(pair.predict_proba(query), alone.predict_proba(query))
+    if pooling == "linear":
+        pair_dist = pair.predict_distribution(query)
+        alone_dist = alone.predict_distribution(query)
+        assert np.array_equal(pair_dist.mean(), alone_dist.mean())
+        assert np.array_equal(pair_dist.var(), alone_dist.var())
+        assert np.array_equal(pair_dist.median(), alone_dist.median())
+        assert np.array_equal(
+            pair_dist.cdf([0.0, 1.0]), alone_dist.cdf([0.0, 1.0])
+        )
+        assert np.array_equal(
+            pair.predict_quantiles(query, [0.1, 0.5, 0.9]),
+            alone.predict_quantiles(query, [0.1, 0.5, 0.9]),
+        )
+        assert np.array_equal(
+            pair_dist.crps(np.zeros(len(query))),
+            alone_dist.crps(np.zeros(len(query))),
+        )
 
 
 def test_a_pickle_from_before_weights_loads_with_equal_weights(
@@ -375,15 +393,25 @@ def test_pooling_matches_a_plain_weighted_sum_to_the_bit(pooling):
         return
     edges = grid.edges
     if pooling == "linear":
+        assert isinstance(pooled, distributions.MixtureDistribution)
+        assert len(pooled.components) == 2
+        np.testing.assert_array_equal(pooled.weights, weights)
         expected = sum(w * p.histogramize(edges).masses for w, p in pairs)
-    else:
-        floor = ensemble.LOG_FLOOR / (grid.y_max - grid.y_min)
-        log_pool = sum(
-            w * np.log(p.histogramize(edges).masses / grid.widths + floor)
-            for w, p in pairs
+        expected_pdf = expected / grid.widths
+        expected_pdf /= (expected_pdf * grid.widths).sum(axis=1, keepdims=True)
+        # On native_grid_, MixtureDistribution.on_grid averages the same
+        # component masses before renormalizing (differs only by rounding).
+        np.testing.assert_allclose(
+            pooled.on_grid(grid), expected_pdf, rtol=1e-14, atol=1e-14
         )
-        expected = np.exp(log_pool - log_pool.max(axis=1, keepdims=True))
-        expected = expected * grid.widths
+        return
+    floor = ensemble.LOG_FLOOR / (grid.y_max - grid.y_min)
+    log_pool = sum(
+        w * np.log(p.histogramize(edges).masses / grid.widths + floor)
+        for w, p in pairs
+    )
+    expected = np.exp(log_pool - log_pool.max(axis=1, keepdims=True))
+    expected = expected * grid.widths
     assert pooled.masses.tobytes() == expected.tobytes()
 
 
@@ -2125,3 +2153,108 @@ def test_predict_members_accepts_single_row_and_refuses_empty(
     assert [len(dist) for dist in single_clf.values()] == [1, 1]
     with pytest.raises(ValueError, match="0 sample"):
         clf.predict_members(X_te[:0])
+
+
+def _normal_histogram(loc, scale, n_bins=4000, n_sigma=8.0):
+    edges = np.linspace(
+        loc - n_sigma * scale, loc + n_sigma * scale, n_bins + 1
+    )
+    masses = np.diff(stats.norm.cdf(edges, loc=loc, scale=scale))[None, :]
+    return distributions.HistogramDistribution(edges, masses)
+
+
+def test_linear_pool_bimodal_normals_moments_cdf_and_ppf_inversion():
+    grid = grid_lib.Grid.linear(-5.0, 5.0, 200, normalization="histogram")
+    left = _normal_histogram(-3.0, 1.0)
+    right = _normal_histogram(3.0, 1.0)
+    pooled = ensemble._pool([left, right], np.array([0.5, 0.5]), "linear", grid)
+    assert isinstance(pooled, distributions.MixtureDistribution)
+
+    np.testing.assert_allclose(pooled.mean(), [0.0], atol=1e-12)
+    expected_var = 0.5 * (left.var() + right.var()) + 9.0
+    np.testing.assert_allclose(
+        pooled.var(), expected_var, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(pooled.var(), [10.0], rtol=1e-4)
+
+    thresholds = np.array([-6.0, -3.0, 0.0, 3.0, 6.0])
+    direct_cdf = 0.5 * left.cdf(thresholds) + 0.5 * right.cdf(thresholds)
+    np.testing.assert_allclose(
+        pooled.cdf(thresholds), direct_cdf, rtol=0.0, atol=1e-15
+    )
+
+    levels = np.array([0.05, 0.25, 0.5, 0.75, 0.95])
+    qs = pooled.ppf(levels)[0]
+    np.testing.assert_allclose(pooled.cdf(qs)[0], levels, rtol=0.0, atol=1e-12)
+
+
+def test_linear_pool_unequal_weights_median_matches_brentq():
+    grid = grid_lib.Grid.linear(-5.0, 5.0, 200, normalization="histogram")
+    left = _normal_histogram(-3.0, 1.0)
+    right = _normal_histogram(3.0, 1.0)
+    weights = np.array([0.7, 0.3])
+    pooled = ensemble._pool([left, right], weights, "linear", grid)
+    assert isinstance(pooled, distributions.MixtureDistribution)
+
+    root = optimize.brentq(
+        lambda x: (
+            float(
+                weights[0] * left.cdf([x])[0, 0]
+                + weights[1] * right.cdf([x])[0, 0]
+            )
+            - 0.5
+        ),
+        -6.0,
+        6.0,
+        xtol=1e-13,
+    )
+    median = float(pooled.ppf([0.5])[0, 0])
+    np.testing.assert_allclose(median, root, rtol=0.0, atol=1e-12)
+    weighted_member_median = float(
+        weights[0] * left.median()[0] + weights[1] * right.median()[0]
+    )
+    assert abs(median - weighted_member_median) > 0.5
+
+
+def test_linear_pool_atom_jump_disjoint_flat_and_nested_flattening():
+    grid = grid_lib.Grid.linear(0.0, 10.0, 100, normalization="histogram")
+    atom = distributions.HistogramDistribution(
+        np.array([2.0, 2.0]), np.array([[1.0]])
+    )
+    uniform = distributions.HistogramDistribution(
+        np.array([0.0, 4.0]), np.array([[1.0]])
+    )
+    pooled_atom = ensemble._pool(
+        [atom, uniform], np.array([0.25, 0.75]), "linear", grid
+    )
+    left_cdf = pooled_atom.cdf([2.0 - 1e-9])[0, 0]
+    right_cdf = pooled_atom.cdf([2.0])[0, 0]
+    assert right_cdf - left_cdf == pytest.approx(0.25, abs=1e-9)
+
+    first = distributions.HistogramDistribution(
+        np.array([0.0, 1.0]), np.array([[1.0]])
+    )
+    second = distributions.HistogramDistribution(
+        np.array([5.0, 6.0]), np.array([[1.0]])
+    )
+    disjoint = ensemble._pool(
+        [first, second], np.array([0.4, 0.6]), "linear", grid
+    )
+    np.testing.assert_allclose(
+        disjoint.cdf([1.0, 2.5, 4.99])[0], [0.4, 0.4, 0.4], atol=1e-15
+    )
+
+    nested = distributions.MixtureDistribution(
+        (first, second), np.array([0.25, 0.75])
+    )
+    quant = distributions.QuantileDistribution(
+        np.array([0.1, 0.5, 0.9]), np.array([[2.0, 3.0, 4.0]])
+    )
+    flat = ensemble._pool([nested, quant], np.array([0.6, 0.4]), "linear", grid)
+    assert isinstance(flat, distributions.MixtureDistribution)
+    assert len(flat.components) == 3
+    assert all(
+        not isinstance(c, distributions.MixtureDistribution)
+        for c in flat.components
+    )
+    np.testing.assert_allclose(flat.weights, [0.15, 0.45, 0.4], atol=1e-15)

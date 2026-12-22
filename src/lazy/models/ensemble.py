@@ -14,9 +14,11 @@ Three pools are available. ``"geometric"`` (the default) is the normalized
 product of the members' densities, each raised to its weight (a log pool);
 ``"linear"`` is their mixture; ``"quantile"`` averages their quantile
 functions (Vincentization). The members are evaluated exactly, each on its
-own native distribution, and pooled on one fine internal grid
-(``native_grid_``) that covers the training targets with a margin on either
-side, at least as finely as the finest member resolves them.
+own native distribution. For regression, ``"linear"`` returns a native
+:class:`~lazy.distributions.MixtureDistribution` of the positive-weight
+members directly, while ``"geometric"`` and ``"quantile"`` pool on one fine
+internal grid (``native_grid_``) that covers the training targets with a margin
+on either side, at least as finely as the finest member resolves them.
 
 A member may also be a :class:`~lazy.pipeline.LazyPipeline` that ends in a
 model, so that members see different views of the same table: a pipeline
@@ -156,10 +158,12 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             member gets them as numbers, each categorical column as the
             codes of its categories.
         pooling: ``"geometric"``, the normalized product of the members'
-            densities each raised to its weight (a log pool); ``"linear"``,
-            their mixture, each weighted by its weight; or ``"quantile"``,
-            the weighted average of their quantile functions at
-            :data:`QUANTILE_LEVELS`, clipped to the pooling grid.
+            densities each raised to its weight (a log pool), on the pooling
+            grid; ``"linear"``, their exact
+            :class:`~lazy.distributions.MixtureDistribution` (dropping
+            zero-weight members and flattening nested mixtures); or
+            ``"quantile"``, the weighted average of their quantile functions
+            at :data:`QUANTILE_LEVELS`, clipped to the pooling grid.
         weights: Each member's weight in the pool, in the order of
             ``models``: finite, non-negative numbers with a positive, finite
             sum, which ``fit`` divides by it; ``None`` weights the members
@@ -168,7 +172,8 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         pool_bins: The number of bins of the pooling grid, or ``None`` to
             choose it: as fine as the finest member's median bin width
             inside the grid's range, within :data:`MIN_POOL_BINS` and
-            :data:`MAX_POOL_BINS`.
+            :data:`MAX_POOL_BINS`. For ``pooling="linear"``, this sets only
+            the default output grid (``native_grid_``).
         chunk_size: Query rows pooled at a time, each member being called
             once per chunk (and chunking further by its own ``chunk_size``);
             0 pools every row at once. The members' distributions of one
@@ -633,7 +638,10 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
 
         Every member's distribution for every row of ``X`` is held in memory at
         once (the sum of the members' distributions across all rows), unlike
-        chunked :meth:`~lazy.base.BaseDensityRegressor.predict_distribution`.
+        chunked geometric and quantile
+        :meth:`~lazy.base.BaseDensityRegressor.predict_distribution` (for
+        ``pooling="linear"``, the returned ``MixtureDistribution`` also
+        retains every positive-weight member's distribution across all rows).
 
         Args:
             X: Features with the columns ``fit`` saw, shape
@@ -725,9 +733,10 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 X.iloc[start : start + size], self.estimators_
             )
             # Through each member's public method, which checks the features
-            # against what the member was fitted on, one member at a time,
-            # so that each member's distribution is freed once the pool has
-            # added it.
+            # against what the member was fitted on, one member at a time.
+            # Geometric and quantile pools free each member's distribution
+            # once pooled; a linear pool retains every positive-weight member
+            # inside the returned MixtureDistribution.
             parts = (
                 member.predict_distribution(query)
                 for member, query in zip(self.estimators_, queries, strict=True)
@@ -1031,11 +1040,24 @@ def _pool(
         grid: The pooling grid.
 
     Returns:
-        A :class:`~lazy.distributions.HistogramDistribution` on the pooling
-        grid, or for the quantile pool a
+        For ``"linear"``, a
+        :class:`~lazy.distributions.MixtureDistribution` of the members with
+        positive weight (nested mixtures flattened); for ``"geometric"``, a
+        :class:`~lazy.distributions.HistogramDistribution` on the pooling
+        grid; for ``"quantile"``, a
         :class:`~lazy.distributions.QuantileDistribution` at
         :data:`QUANTILE_LEVELS`.
     """
+    if pooling == "linear":
+        kept_parts: list[distributions.Distribution] = []
+        kept_weights: list[float] = []
+        for part, weight in zip(parts, weights, strict=True):
+            if weight > 0.0:
+                kept_parts.append(part)
+                kept_weights.append(float(weight))
+        return distributions.MixtureDistribution(
+            tuple(kept_parts), np.asarray(kept_weights, dtype=np.float64)
+        )
     # Through map, which holds no member's distribution once its term is
     # made, where a generator expression would hold the last one.
     if pooling == "quantile":
@@ -1043,13 +1065,6 @@ def _pool(
         locs = _pooled_sum(weights, map(quantiles, parts))
         return distributions.QuantileDistribution(QUANTILE_LEVELS, locs)
     edges = grid.edges
-    if pooling == "linear":
-        # The mixture restricted to the grid: the mass each member puts in
-        # each bin, averaged before the row is renormalized.
-        masses = functools.partial(_masses, edges=edges)
-        return distributions.HistogramDistribution(
-            edges, _pooled_sum(weights, map(masses, parts))
-        )
     floor = LOG_FLOOR / (grid.y_max - grid.y_min)
     log_density = functools.partial(_log_density, grid=grid, floor=floor)
     log_pool = _pooled_sum(weights, map(log_density, parts))
