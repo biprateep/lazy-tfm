@@ -116,10 +116,16 @@ def test_a_density_method_answers_as_the_model_on_transformed_features(
     X, y = regression
     piped, model, scaled = fitted
     args = FORWARDED[method](y)
-    np.testing.assert_array_equal(
-        np.asarray(getattr(piped, method)(X, *args)),
-        np.asarray(getattr(model, method)(scaled, *args)),
-    )
+    got = getattr(piped, method)(X, *args)
+    want = getattr(model, method)(scaled, *args)
+    if method == "evaluate":
+        assert got["model"].iloc[0] == piped.name_
+        assert want["model"].iloc[0] == model.name_
+        pd.testing.assert_frame_equal(
+            got.drop(columns="model"), want.drop(columns="model")
+        )
+    else:
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
 def test_the_native_distribution_is_the_models_on_transformed_features(
@@ -699,9 +705,13 @@ def _assert_same_predictions(first, second, X, y, *, grid=GRID):
     """Asserts bit-for-bit equality across LazyModel prediction methods."""
     np.testing.assert_array_equal(first.predict(X), second.predict(X))
     assert first.score(X, y) == second.score(X, y)
+    ev_first = first.evaluate(X, y).reset_index(drop=True)
+    ev_second = second.evaluate(X, y).reset_index(drop=True)
+    assert ev_first["model"].iloc[0] == first.name_
+    assert ev_second["model"].iloc[0] == second.name_
     pd.testing.assert_frame_equal(
-        first.evaluate(X, y).reset_index(drop=True),
-        second.evaluate(X, y).reset_index(drop=True),
+        ev_first.drop(columns="model"),
+        ev_second.drop(columns="model"),
     )
     dist_first = first.predict_distribution(X)
     dist_second = second.predict_distribution(X)
@@ -2434,3 +2444,40 @@ def test_automatic_and_explicit_pipelines_agree_across_cache_reuse(
         ).fit(X_train, y_train)
     _assert_same_predictions(cold_auto, warm_explicit, X_test, y_test)
     assert _CachedImageStatistics.calls == len(mixed)
+
+
+def test_pipeline_evaluate_uses_pipeline_name_():
+    pytest.importorskip("matplotlib")
+    from lazy import plotting  # noqa: PLC0415 - optional plotting extra.
+
+    rng = np.random.default_rng(90902)
+    X = pd.DataFrame(rng.normal(size=(40, 2)), columns=["a", "b"])
+    y_reg = X["a"].to_numpy() + 0.1 * rng.normal(size=40)
+    y_cls = np.where(X["a"].to_numpy() > 0.0, "pos", "neg")
+    X_tr, X_te = X.iloc[:30], X.iloc[30:]
+
+    reg_pipe = lazy.make_pipeline(
+        preprocessing.StandardScaler(),
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+    ).fit(X_tr, y_reg[:30])
+    cls_pipe = lazy.make_pipeline(
+        preprocessing.StandardScaler(),
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+    ).fit(X_tr, y_cls[:30])
+    nested_pipe = lazy.make_pipeline(
+        preprocessing.FunctionTransformer(),
+        reg_pipe,
+    ).fit(X_tr, y_reg[:30])
+
+    for pipe, y_te in (
+        (reg_pipe, y_reg[30:]),
+        (cls_pipe, y_cls[30:]),
+        (nested_pipe, y_reg[30:]),
+    ):
+        assert "+" in pipe.name_
+        df_ev = pipe.evaluate(X_te, y_te)
+        assert df_ev["model"].iloc[0] == pipe.name_
+        ev = pipe.evaluate(X_te, y_te, rows=True)
+        assert ev.summary["model"].iloc[0] == pipe.name_
+        disp = plotting.DiagnosticDisplay.from_estimator(pipe, X_te, y_te)
+        assert disp.evaluation_.summary["model"].iloc[0] == pipe.name_

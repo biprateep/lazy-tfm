@@ -1366,7 +1366,7 @@ def test_classifier_evaluate_matches_metrics_evaluate_and_single_pass(
     spy_target._fit_classes = count_fit
     spy_target._predict_class_proba = count_pred
 
-    expected_label = model[-1].name_ if kind == "pipeline" else model.name_
+    expected_label = model.name_
     got_default = model.evaluate(X_te, y_te)
     assert fit_calls == 0
     assert pred_calls == 1
@@ -1977,9 +1977,7 @@ def test_model_evaluate_matches_retained_and_single_pass(
         est.fit(X_tr, y_tr)
         dist = est.predict_distribution(X_te)
         dist_copy = copy.deepcopy(dist)
-        label = (
-            est[-1].name_ if isinstance(est, lazy.LazyPipeline) else est.name_
-        )
+        label = est.name_
         point = "mode" if y_grid_mode != "native" else "median"
         kw = {} if y_grid_mode == "native" else {"method": point}
         ev_model = est.evaluate(

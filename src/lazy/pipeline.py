@@ -639,7 +639,7 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             The result of
             :meth:`BaseDensityRegressor.evaluate
             <lazy.base.BaseDensityRegressor.evaluate>`, labeled with the
-            model's ``name_``.
+            pipeline's ``name_``.
 
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
@@ -676,6 +676,13 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             unseen=unseen,
             **extra,
         )
+        summary = result.summary if rows else result
+        if (
+            isinstance(summary, pd.DataFrame)
+            and "model" in summary.columns
+            and hasattr(self.steps[-1][1], "name_")
+        ):
+            summary["model"] = self.name_
         if rows:
             result.rows.index = (
                 row_index
