@@ -67,9 +67,9 @@ def _record_encoders(recorded: dict[str, object]) -> None:
 
     The embeddings already in the file are kept as they are, unless their
     model is no longer pinned (dropped), is pinned to another revision, or has
-    no provenance (both recorded again). The provenance lists every model; a recording that
-    adds to the file is listed under ``"added"``, with the models it
-    recorded.
+    no provenance (both recorded again). The provenance lists every model; a
+    recording that adds to the file is listed under ``"added"``, with the
+    models it recorded.
 
     Args:
         recorded: What :func:`_recording` returned.

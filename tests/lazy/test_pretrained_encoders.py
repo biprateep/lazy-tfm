@@ -1426,10 +1426,6 @@ def test_the_real_weights_give_the_golden_embeddings(key):
         golden_data.pinned_threads(),
     ):
         name = key.replace(":", "__")
-        if key == "time:t0-gamma" and name not in golden:
-            pytest.xfail(
-                "time:t0-gamma golden embeddings are not yet recorded (#515)"
-            )
         np.testing.assert_allclose(
             golden_data.embed(key),
             golden[name],
