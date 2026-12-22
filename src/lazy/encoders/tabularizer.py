@@ -3909,7 +3909,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 return rest
             out = rest.copy()
             unseen_entries: list[
-                tuple[str, pd.Series, pd.CategoricalDtype, pd.Series | None]
+                tuple[str, pd.Series, pd.CategoricalDtype, pd.Series]
             ] = []
             check_unseen = not _unseen.is_suppressed()
             for col_idx, col in enumerate(out.columns):

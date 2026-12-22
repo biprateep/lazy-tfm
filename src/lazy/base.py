@@ -1746,7 +1746,6 @@ class BaseDensityRegressor(
             n_features = state["n_features_in_"]
             state["is_categorical_"] = np.zeros(n_features, dtype=bool)
             state["categories_"] = [None] * n_features
-        state.setdefault("_unseen_summary_", None)
         super().__setstate__(state)
 
     def _clear_fitted(self) -> None:
@@ -1814,7 +1813,6 @@ class BaseDensityRegressor(
         _unseen.check_numeric_result(
             frame,
             result,
-            self.categories_,
             summary,
             unseen_cats,
             minmax,

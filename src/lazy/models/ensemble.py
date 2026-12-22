@@ -733,25 +733,28 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             yield _ensemble.point_masses(constant, len(X))
             return
         size = int(self.chunk_size) or len(X)
-        with _unseen.suppress():
-            for start in range(0, len(X), size):
-                queries = self._member_features(
-                    X.iloc[start : start + size], self.estimators_
-                )
-                # Through each member's public method, which checks features
-                # against what the member was fitted on, one member at a time.
-                # Geometric and quantile pools free each member's distribution
-                # once pooled; a linear pool retains positive-weight members
-                # inside the returned MixtureDistribution.
+        for start in range(0, len(X), size):
+            queries = self._member_features(
+                X.iloc[start : start + size], self.estimators_
+            )
+            # Through each member's public method, which checks features
+            # against what the member was fitted on, one member at a time.
+            # Geometric and quantile pools free each member's distribution
+            # once pooled; a linear pool retains positive-weight members
+            # inside the returned MixtureDistribution. Suppress only around
+            # eager member evaluation + pooling so the context resets before
+            # yielding to the caller.
+            with _unseen.suppress():
                 parts = (
                     member.predict_distribution(query)
                     for member, query in zip(
                         self.estimators_, queries, strict=True
                     )
                 )
-                yield _pool(
+                pooled = _pool(
                     parts, self.weights_, self.pooling_, self.native_grid_
                 )
+            yield pooled
 
     def _member_features(
         self, X: pd.DataFrame, members: Sequence[Any]

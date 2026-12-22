@@ -3,18 +3,15 @@
 """Warnings for predict-time values outside the fitted context.
 
 At ``fit`` time, :func:`fit_summary` stores compact 1-D float64 bounds for
-numeric columns (``[min - k * span, max + k * span]`` with ``k = 20.0``,
-calibrated offline on CTR23 and TabArena) and the fit-time declared categories
-of ordered ``pd.Categorical`` columns (without altering the codes produced by
-:mod:`lazy._inputs`). No raw training data is retained.
+numeric columns (``[min - k * span, max + k * span]`` with ``k = 5.0``,
+calibrated offline on CTR23 and TabArena) and fit-time declared categories of
+ordered ``pd.Categorical`` columns (without altering :mod:`lazy._inputs`
+codes). No raw training data is retained.
 
-At predict time, a single combined :class:`~lazy.LazyWarning` is emitted per
-public call, covering unseen nominal categories, declared-but-absent or
-undeclared levels of ordered ``pd.Categorical`` columns, and numeric values
-far outside the context range. Nested wrapper calls and internal
-interpretability calls suppress duplicates via :func:`suppress`, and
-:class:`~lazy.pipeline.LazyPipeline` combines transformer and estimator
-findings into one warning via :func:`collect`.
+At predict time, one combined :class:`~lazy.LazyWarning` is emitted per public
+call via a single ``contextvars`` state that handles both :func:`suppress`
+(wrappers and :mod:`lazy.interp`) and :func:`collect`
+(:class:`~lazy.pipeline.LazyPipeline`).
 """
 
 from __future__ import annotations
@@ -31,20 +28,18 @@ import pandas as pd
 
 from lazy import _warnings
 
-# Calibrated on all 86 cached CTR23 (35) and TabArena (51) fold-0 splits:
-# ordinary random-split dataset warning rate 2.33% at full context (<= 5%
-# budget) and 8.14% at 200 rows (<= 10% budget), with 99.42% (full) and
-# 99.95% (200 rows) column-level unit-error (x1000) sensitivity.
-FAR_RANGE_FACTOR: float = 20.0
+# Calibrated on the 81 cached CTR23 and TabArena fold-0 splits with varying
+# numeric columns (row-level budget <= 0.1% at >= 1,000 context rows): 0.010%
+# of rows (6.2% of datasets) at full context, 0.040% at 1,000 rows, 0.148% at
+# 200 rows; catches 85% of columns under a 10x unit error at full context.
+FAR_RANGE_FACTOR: float = 5.0
 MAX_LISTED_VALUES: int = 5
 
 _FindingKind = Literal["nominal", "ordered_absent", "ordered_undeclared", "far"]
 
-_SUPPRESSED: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "_UNSEEN_SUPPRESSED", default=False
-)
-_COLLECTOR: contextvars.ContextVar[list[_Finding] | None] = (
-    contextvars.ContextVar("_UNSEEN_COLLECTOR", default=None)
+# None = emit immediately, False = suppressed, list = collect into one warning.
+_STATE: contextvars.ContextVar[list[_Finding] | Literal[False] | None] = (
+    contextvars.ContextVar("_UNSEEN_STATE", default=None)
 )
 
 
@@ -69,17 +64,15 @@ class ContextSummary:
     Attributes:
         columns: Column names in fit order (``x0, x1, ...`` when unnamed).
         lower: Lower far-outside bound per column, shape (n_features,).
-            ``-inf`` disables checking for that column.
+            ``-inf`` disables checking.
         upper: Upper far-outside bound per column, shape (n_features,).
-            ``+inf`` disables checking for that column.
+            ``+inf`` disables checking.
         ctx_low: Fitted context minimum per active column, shape (n_features,).
-            ``nan`` for unchecked columns.
         ctx_high: Fitted context maximum per active column, shape (n_features,).
-            ``nan`` for unchecked columns.
-        active_indices: Column positions with at least one finite bound,
+        active_indices: Positions with at least one finite bound,
             shape (n_active,).
-        ordered_categories: Fit-time declared ``dtype.categories`` for each
-            ordered ``pd.Categorical`` column, keyed by fit position.
+        ordered_categories: Fit-time declared ``dtype.categories`` for ordered
+            ``pd.Categorical`` columns, keyed by fit position.
     """
 
     columns: tuple[str, ...]
@@ -93,39 +86,69 @@ class ContextSummary:
 
 def is_suppressed() -> bool:
     """Whether unseen/far-outside checks are suppressed in this context."""
-    return _SUPPRESSED.get()
+    return _STATE.get() is False
 
 
 @contextlib.contextmanager
 def suppress() -> Iterator[None]:
     """Suppresses unseen/far-outside checks and warnings in this block."""
-    token = _SUPPRESSED.set(True)
+    token = _STATE.set(False)
     try:
         yield
     finally:
-        _SUPPRESSED.reset(token)
+        _STATE.reset(token)
 
 
 @contextlib.contextmanager
 def collect() -> Iterator[None]:
-    """Combines findings across steps into one :class:`~lazy.LazyWarning`.
-
-    If checks are suppressed or an outer ``collect()`` block is already active,
-    this block is a no-op so the outermost public call emits the single warning.
-    """
-    if _SUPPRESSED.get() or _COLLECTOR.get() is not None:
+    """Combines findings across steps into one :class:`~lazy.LazyWarning`."""
+    if _STATE.get() is not None:
         yield
         return
     bucket: list[_Finding] = []
-    token = _COLLECTOR.set(bucket)
+    token = _STATE.set(bucket)
     succeeded = False
     try:
         yield
         succeeded = True
     finally:
-        _COLLECTOR.reset(token)
+        _STATE.reset(token)
         if succeeded and bucket:
             _emit(bucket)
+
+
+def _minmax_1d(col: npt.NDArray[np.float64]) -> tuple[float, float]:
+    """Returns NaN-ignoring ``(min, max)`` while preserving ``+/-inf``."""
+    with np.errstate(invalid="ignore"):
+        cmin = float(col.min())
+        cmax = float(col.max())
+        if np.isnan(cmin) or np.isnan(cmax):
+            cmin = float(np.fmin.reduce(col))
+            cmax = float(np.fmax.reduce(col))
+    return (cmin, cmax)
+
+
+def _column_bounds(
+    col: npt.NDArray[np.float64],
+) -> tuple[float, float, float, float]:
+    """Computes ``(lo, hi, ctx_low, ctx_high)``, skipping constant/NaN."""
+    if col.size == 0:
+        return (-np.inf, np.inf, np.nan, np.nan)
+    cmin, cmax = _minmax_1d(col)
+    if not (np.isfinite(cmin) and np.isfinite(cmax)):
+        return (-np.inf, np.inf, np.nan, np.nan)
+    with np.errstate(over="ignore", invalid="ignore"):
+        span = cmax - cmin
+        if not np.isfinite(span) or span <= 0.0:
+            return (-np.inf, np.inf, np.nan, np.nan)
+        lo = cmin - FAR_RANGE_FACTOR * span
+        hi = cmax + FAR_RANGE_FACTOR * span
+    return (
+        lo if np.isfinite(lo) else -np.inf,
+        hi if np.isfinite(hi) else np.inf,
+        cmin,
+        cmax,
+    )
 
 
 def fit_summary(
@@ -140,18 +163,15 @@ def fit_summary(
 
     Args:
         frame: Raw training frame, shape (n_samples, n_features).
-        is_categorical: Nominal categorical mask from
-            :func:`lazy._inputs.categorical_mask`, shape (n_features,).
+        is_categorical: Nominal categorical mask, shape (n_features,).
         categories: Present categories per column from
             :func:`lazy._inputs.fit_categories`.
         named: Whether column names came from the input.
-        numeric_values: Pre-converted float64 matrix matching ``frame`` when
-            already computed by :func:`lazy._inputs.numeric_frame`, shape
-            (n_samples, n_features). When ``None``, columns without categories
-            are converted individually and non-numeric/item columns are skipped.
+        numeric_values: Pre-converted float64 array matching ``frame``, shape
+            (n_samples, n_features), or ``None`` to convert columns one by one.
 
     Returns:
-        A pickle-safe :class:`ContextSummary` retaining no raw training rows.
+        Pickle-safe :class:`ContextSummary` retaining no raw training rows.
     """
     n_cols = frame.shape[1]
     columns = (
@@ -169,7 +189,6 @@ def fit_summary(
         series = frame.iloc[:, pos]
         dtype = series.dtype
         if isinstance(dtype, pd.CategoricalDtype) and dtype.ordered:
-            # Ordered columns warn under items 2/3, never item 4.
             ordered_categories[pos] = dtype.categories.copy()
             continue
         if bool(is_categorical[pos]) or categories[pos] is not None:
@@ -177,20 +196,15 @@ def fit_summary(
         if numeric_values is not None:
             col = numeric_values[:, pos]
         else:
-            if pd.api.types.is_bool_dtype(dtype):
+            try:
                 col = series.to_numpy(dtype=np.float64, na_value=np.nan)
-            else:
-                try:
-                    col = series.to_numpy(dtype=np.float64, na_value=np.nan)
-                except (TypeError, ValueError):
-                    continue
+            except (TypeError, ValueError):
+                continue
             if np.isinf(col).any():
                 continue
-        lo, hi, cmin, cmax = _column_bounds(col)
-        lower[pos] = lo
-        upper[pos] = hi
-        ctx_low[pos] = cmin
-        ctx_high[pos] = cmax
+        lower[pos], upper[pos], ctx_low[pos], ctx_high[pos] = _column_bounds(
+            col
+        )
 
     active = np.flatnonzero(np.isfinite(lower) | np.isfinite(upper))
     return ContextSummary(
@@ -204,66 +218,37 @@ def fit_summary(
     )
 
 
-def _column_bounds(
-    col: npt.NDArray[np.float64],
-) -> tuple[float, float, float, float]:
-    """Computes ``[min - k * span, max + k * span]``, skipping constant/NaN."""
-    if col.size == 0:
-        return (-np.inf, np.inf, np.nan, np.nan)
-    with np.errstate(over="ignore", invalid="ignore"):
-        cmin = float(np.min(col))
-        cmax = float(np.max(col))
-        if np.isnan(cmin) or np.isnan(cmax):
-            cmin = float(np.fmin.reduce(col))
-            cmax = float(np.fmax.reduce(col))
-        if not (np.isfinite(cmin) and np.isfinite(cmax)):
-            return (-np.inf, np.inf, np.nan, np.nan)
-        span = cmax - cmin
-        if not np.isfinite(span) or span <= 0.0:
-            return (-np.inf, np.inf, np.nan, np.nan)
-        lo = cmin - FAR_RANGE_FACTOR * span
-        hi = cmax + FAR_RANGE_FACTOR * span
-    if not np.isfinite(lo):
-        lo = -np.inf
-    if not np.isfinite(hi):
-        hi = np.inf
-    return (lo, hi, cmin, cmax)
-
-
 def check_numeric_result(
     frame: pd.DataFrame,
     result: pd.DataFrame | npt.NDArray[np.float64],
-    categories: Sequence[pd.Index | None],
     summary: ContextSummary,
     unseen_cats: Sequence[tuple[int, npt.NDArray[np.bool_]]],
-    minmax: Sequence[npt.NDArray[np.float64]] | None = None,
+    minmax: Sequence[npt.NDArray[np.float64]],
 ) -> None:
-    """Checks unseen categories and far-outside numeric values after coercion.
+    """Checks unseen categories and far-outside numerics using cached minmax.
 
     Args:
         frame: Aligned raw predict-time DataFrame, shape (n_rows, n_features).
-        result: Coerced float64 DataFrame or array from
-            :func:`lazy._inputs.numeric_frame`, shape (n_rows, n_features).
-        categories: Fit-time present categories per column.
+        result: Coerced float64 frame or array, shape (n_rows, n_features).
         summary: Fit-time :class:`ContextSummary`.
-        unseen_cats: Pairs ``(position, neg_mask)`` recorded during
-            :func:`lazy._inputs.numeric_frame` where ``codes < 0``.
-        minmax: Optional ``[col_min, col_max]`` arrays computed by
-            :func:`lazy._inputs.numeric_frame` during its infinity check,
-            avoiding a second scan over ``result`` on clean tables.
+        unseen_cats: ``(position, neg_mask)`` pairs where ``codes < 0``.
+        minmax: ``[col_min, col_max]`` from :func:`lazy._inputs.numeric_frame`.
     """
-    if _SUPPRESSED.get():
+    state = _STATE.get()
+    if state is False or frame.shape[0] == 0:
         return
-    # Fast path for clean tables: no allocations or pandas BlockManager access.
-    if not unseen_cats and minmax is not None and len(minmax) == 2:
-        if not summary.active_indices.size:
-            return
-        cmin, cmax = minmax
-        if not ((cmin < summary.lower).any() or (cmax > summary.upper).any()):
-            return
+    has_minmax = len(minmax) == 2 and summary.active_indices.size > 0
+    if has_minmax:
+        with np.errstate(invalid="ignore"):
+            bad = np.flatnonzero(
+                (minmax[0] < summary.lower) | (minmax[1] > summary.upper)
+            )
+    else:
+        bad = np.empty(0, dtype=np.intp)
+    if not unseen_cats and bad.size == 0:
+        return
+
     n_rows = frame.shape[0]
-    if n_rows == 0:
-        return
     findings: list[_Finding] = []
     for pos, neg in unseen_cats:
         findings.extend(
@@ -276,17 +261,25 @@ def check_numeric_result(
                 position=pos,
             )
         )
-    del categories  # Retained for signature symmetry with check_raw_frame.
-    if summary.active_indices.size:
+    if bad.size:
         values = (
             result.to_numpy(dtype=np.float64, copy=False)
             if isinstance(result, pd.DataFrame)
             else result
         )
-        findings.extend(
-            _numeric_findings(values, summary, skip_inf=False, minmax=minmax)
-        )
-    _emit_or_collect(findings)
+        for bad_pos in bad:
+            idx = int(bad_pos)
+            finding = _far_finding(
+                values[:, idx],
+                idx,
+                summary,
+                n_rows,
+                skip_inf=False,
+                prechecked=True,
+            )
+            if finding is not None:
+                findings.append(finding)
+    _emit_or_collect(findings, state)
 
 
 def check_raw_frame(
@@ -296,27 +289,21 @@ def check_raw_frame(
 ) -> None:
     """Checks raw input columns without converting non-numeric item columns.
 
-    Used by wrappers with ``_numeric_features = False`` (such as
-    ``LazyEnsembleModel`` and ``CalibratedClassifier``) and auto-pipeline
-    ``LazyModel`` fits so reduced/embedding columns are never checked.
-
     Args:
         frame: Aligned raw predict-time DataFrame, shape (n_rows, n_features).
         categories: Fit-time present categories per column.
         summary: Fit-time :class:`ContextSummary`.
     """
-    if _SUPPRESSED.get():
+    state = _STATE.get()
+    if state is False or frame.shape[0] == 0:
         return
     n_rows = frame.shape[0]
-    if n_rows == 0:
-        return
     findings: list[_Finding] = []
     for pos, found in enumerate(categories):
         if found is None:
             continue
         series = frame.iloc[:, pos]
-        codes = found.get_indexer(pd.Index(series))
-        neg = codes < 0
+        neg = found.get_indexer(pd.Index(series)) < 0
         if neg.any():
             findings.extend(
                 _category_findings(
@@ -328,61 +315,36 @@ def check_raw_frame(
                     position=pos,
                 )
             )
-    active = summary.active_indices
-    if active.size:
-        lower = summary.lower
-        upper = summary.upper
-        for pos in active:
-            series = frame.iloc[:, int(pos)]
-            try:
-                col = series.to_numpy(dtype=np.float64, na_value=np.nan)
-            except (TypeError, ValueError):
-                continue
-            finding = _check_column_bounds(
-                col,
-                float(lower[pos]),
-                float(upper[pos]),
-                float(summary.ctx_low[pos]),
-                float(summary.ctx_high[pos]),
-                summary.columns[int(pos)],
-                n_rows,
-                position=int(pos),
-                skip_inf=True,
-            )
-            if finding is not None:
-                findings.append(finding)
-    _emit_or_collect(findings)
+    for pos in summary.active_indices:
+        idx = int(pos)
+        try:
+            col = frame.iloc[:, idx].to_numpy(dtype=np.float64, na_value=np.nan)
+        except (TypeError, ValueError):
+            continue
+        finding = _far_finding(
+            col, idx, summary, n_rows, skip_inf=True, prechecked=False
+        )
+        if finding is not None:
+            findings.append(finding)
+    _emit_or_collect(findings, state)
 
 
 def check_kept_categoricals(
-    entries: Sequence[
-        tuple[str, pd.Series, pd.CategoricalDtype, pd.Series | None]
-    ],
+    entries: Sequence[tuple[str, pd.Series, pd.CategoricalDtype, pd.Series]],
 ) -> None:
     """Checks pass-through categoricals inside ``Tabularizer._kept``.
 
-    For nominal columns, reports values absent from ``dtype.categories``. For
-    ordered columns, reports only values outside ``dtype.categories`` (item 3,
-    which ``_kept`` replaces with ``NaN``); declared-but-absent levels (item 2)
-    remain intact for the downstream estimator.
-
     Args:
-        entries: Tuples ``(column_name, series, fit_dtype, known_mask)`` where
-            ``known_mask`` is computed via ``series.isin(dtype.categories)`` if
-            ``None``.
+        entries: Tuples ``(column_name, series, fit_dtype, known_mask)``.
     """
-    if _SUPPRESSED.get() or not entries:
+    state = _STATE.get()
+    if state is False or not entries:
         return
     findings: list[_Finding] = []
-    for name, series, dtype, known_mask in entries:
+    for name, series, dtype, known in entries:
         n_rows = len(series)
         if n_rows == 0:
             continue
-        known = (
-            known_mask
-            if known_mask is not None
-            else series.isin(dtype.categories)
-        )
         neg = (~known).to_numpy(dtype=bool, copy=False)
         if not neg.any():
             continue
@@ -390,20 +352,19 @@ def check_kept_categoricals(
         not_na = ~pd.isna(sub).to_numpy(dtype=bool, copy=False)
         if not not_na.any():
             continue
-        unseen_vals = _unique_values(sub.iloc[np.flatnonzero(not_na)])
         kind: _FindingKind = (
             "ordered_undeclared" if dtype.ordered else "nominal"
         )
         findings.append(
             _Finding(
-                column=str(name),
+                column=name,
                 kind=kind,
                 n_rows=int(not_na.sum()),
                 total_rows=n_rows,
-                values=unseen_vals,
+                values=_unique_values(sub.iloc[np.flatnonzero(not_na)]),
             )
         )
-    _emit_or_collect(findings)
+    _emit_or_collect(findings, state)
 
 
 def _category_findings(
@@ -415,7 +376,7 @@ def _category_findings(
     *,
     position: int,
 ) -> list[_Finding]:
-    """Extracts non-missing unseen categories, split for ordered columns."""
+    """Extracts non-missing unseen values, splitting ordered columns."""
     sub = series.iloc[np.flatnonzero(neg)]
     not_na = ~pd.isna(sub).to_numpy(dtype=bool, copy=False)
     if not not_na.any():
@@ -432,149 +393,46 @@ def _category_findings(
                 position=position,
             )
         ]
-    decl_codes = declared_order.get_indexer(pd.Index(unseen))
-    is_absent = decl_codes >= 0
-    is_undeclared = ~is_absent
+    is_absent = declared_order.get_indexer(pd.Index(unseen)) >= 0
     out: list[_Finding] = []
-    if is_absent.any():
-        out.append(
-            _Finding(
-                column=col_name,
-                kind="ordered_absent",
-                n_rows=int(is_absent.sum()),
-                total_rows=total_rows,
-                values=_unique_values(unseen.iloc[np.flatnonzero(is_absent)]),
-                position=position,
+    pairs: tuple[tuple[npt.NDArray[np.bool_], _FindingKind], ...] = (
+        (is_absent, "ordered_absent"),
+        (~is_absent, "ordered_undeclared"),
+    )
+    for mask, kind in pairs:
+        if mask.any():
+            out.append(
+                _Finding(
+                    column=col_name,
+                    kind=kind,
+                    n_rows=int(mask.sum()),
+                    total_rows=total_rows,
+                    values=_unique_values(unseen.iloc[np.flatnonzero(mask)]),
+                    position=position,
+                )
             )
-        )
-    if is_undeclared.any():
-        out.append(
-            _Finding(
-                column=col_name,
-                kind="ordered_undeclared",
-                n_rows=int(is_undeclared.sum()),
-                total_rows=total_rows,
-                values=_unique_values(
-                    unseen.iloc[np.flatnonzero(is_undeclared)]
-                ),
-                position=position,
-            )
-        )
     return out
 
 
-def _numeric_findings(
-    values: npt.NDArray[np.float64],
-    summary: ContextSummary,
-    *,
-    skip_inf: bool,
-    minmax: Sequence[npt.NDArray[np.float64]] | None = None,
-) -> list[_Finding]:
-    """Checks active numeric columns, short-circuiting on clean tables."""
-    active = summary.active_indices
-    n_rows, n_cols = values.shape
-    if active.size == 0 or n_rows == 0:
-        return []
-    lower = summary.lower
-    upper = summary.upper
-    if minmax is not None and len(minmax) == 2:
-        cmin, cmax = minmax
-        with np.errstate(invalid="ignore"):
-            bad = np.flatnonzero((cmin < lower) | (cmax > upper))
-        if bad.size == 0:
-            return []
-        findings: list[_Finding] = []
-        for pos in bad:
-            idx = int(pos)
-            finding = _check_column_bounds(
-                values[:, idx],
-                float(lower[idx]),
-                float(upper[idx]),
-                float(summary.ctx_low[idx]),
-                float(summary.ctx_high[idx]),
-                summary.columns[idx],
-                n_rows,
-                position=idx,
-                skip_inf=skip_inf,
-            )
-            if finding is not None:
-                findings.append(finding)
-        return findings
-    if active.size == n_cols:
-        with np.errstate(invalid="ignore"):
-            cmin = values.min(axis=0)
-            cmax = values.max(axis=0)
-        nan_cols = np.flatnonzero(np.isnan(cmin))
-        if nan_cols.size:
-            sub = values[:, nan_cols]
-            cmin = cmin.copy()
-            cmax = cmax.copy()
-            cmin[nan_cols] = np.fmin.reduce(sub, axis=0)
-            cmax[nan_cols] = np.fmax.reduce(sub, axis=0)
-        with np.errstate(invalid="ignore"):
-            bad = np.flatnonzero((cmin < lower) | (cmax > upper))
-        if bad.size == 0:
-            return []
-        findings = []
-        for pos in bad:
-            idx = int(pos)
-            finding = _check_column_bounds(
-                values[:, idx],
-                float(lower[idx]),
-                float(upper[idx]),
-                float(summary.ctx_low[idx]),
-                float(summary.ctx_high[idx]),
-                summary.columns[idx],
-                n_rows,
-                position=idx,
-                skip_inf=skip_inf,
-            )
-            if finding is not None:
-                findings.append(finding)
-        return findings
-
-    findings = []
-    for pos in active:
-        idx = int(pos)
-        finding = _check_column_bounds(
-            values[:, idx],
-            float(lower[idx]),
-            float(upper[idx]),
-            float(summary.ctx_low[idx]),
-            float(summary.ctx_high[idx]),
-            summary.columns[idx],
-            n_rows,
-            position=idx,
-            skip_inf=skip_inf,
-        )
-        if finding is not None:
-            findings.append(finding)
-    return findings
-
-
-def _check_column_bounds(
+def _far_finding(
     col: npt.NDArray[np.float64],
-    lo: float,
-    hi: float,
-    ctx_lo: float,
-    ctx_hi: float,
-    col_name: str,
+    position: int,
+    summary: ContextSummary,
     total_rows: int,
     *,
-    position: int,
     skip_inf: bool,
+    prechecked: bool,
 ) -> _Finding | None:
-    """Checks one float64 column against ``[lo, hi]`` with lazy allocation."""
+    """Checks one float64 column against ``[lower, upper]`` bounds."""
     if col.size == 0:
         return None
-    with np.errstate(invalid="ignore"):
-        cmin = float(col.min())
-        cmax = float(col.max())
-        if np.isnan(cmin) or np.isnan(cmax):
-            cmin = float(np.fmin.reduce(col))
-            cmax = float(np.fmax.reduce(col))
+    lo = float(summary.lower[position])
+    hi = float(summary.upper[position])
+    if not prechecked:
+        cmin, cmax = _minmax_1d(col)
         if not (cmin < lo or cmax > hi):
             return None
+    with np.errstate(invalid="ignore"):
         oob = (col < lo) | (col > hi)
         if skip_inf:
             oob &= np.isfinite(col)
@@ -582,87 +440,56 @@ def _check_column_bounds(
     if n_oob == 0:
         return None
     return _Finding(
-        column=col_name,
+        column=summary.columns[position],
         kind="far",
         n_rows=n_oob,
         total_rows=total_rows,
-        ctx_low=ctx_lo,
-        ctx_high=ctx_hi,
+        ctx_low=float(summary.ctx_low[position]),
+        ctx_high=float(summary.ctx_high[position]),
         position=position,
     )
 
 
 def _unique_values(series: pd.Series) -> tuple[Any, ...]:
     """Returns deterministically sorted distinct values from a non-NA Series."""
-    raw = pd.unique(series)
-    items = [v.item() if isinstance(v, np.generic) else v for v in raw]
+    items = [
+        v.item() if isinstance(v, np.generic) else v for v in pd.unique(series)
+    ]
     try:
-        ordered = sorted(items)
+        return tuple(sorted(items))
     except TypeError:
-        ordered = sorted(items, key=lambda v: (type(v).__name__, repr(v)))
-    return tuple(ordered)
+        return tuple(sorted(items, key=lambda v: (type(v).__name__, repr(v))))
 
 
 def _format_values(values: Sequence[Any]) -> str:
     """Formats up to ``MAX_LISTED_VALUES`` values plus ``(+N more)``."""
     shown = ", ".join(repr(v) for v in values[:MAX_LISTED_VALUES])
     extra = len(values) - MAX_LISTED_VALUES
-    if extra > 0:
-        return f"[{shown}] (+{extra} more)"
-    return f"[{shown}]"
+    return f"[{shown}] (+{extra} more)" if extra > 0 else f"[{shown}]"
 
 
-def _emit_or_collect(findings: list[_Finding]) -> None:
+def _emit_or_collect(
+    findings: list[_Finding],
+    state: list[_Finding] | Literal[False] | None,
+) -> None:
     if not findings:
         return
-    bucket = _COLLECTOR.get()
-    if bucket is not None:
-        bucket.extend(findings)
-        return
-    _emit(findings)
-
-
-def _normalize_col_key(name: str, known: set[str]) -> str:
-    """Merges ``Tabularizer``'s ``remainder__<col>`` with raw ``<col>``."""
-    prefix = "remainder__"
-    if name.startswith(prefix) and name[len(prefix) :] in known:
-        return name[len(prefix) :]
-    return name
+    if isinstance(state, list):
+        state.extend(findings)
+    elif state is not False:
+        _emit(findings)
 
 
 def _emit(findings: Sequence[_Finding]) -> None:
     """Formats and issues one combined :class:`~lazy.LazyWarning`."""
-    raw_names = {f.column for f in findings}
-    ordered_findings = sorted(
-        enumerate(findings),
-        key=lambda item: (
-            item[1].position is None,
-            item[1].position if item[1].position is not None else item[0],
-            item[0],
-        ),
-    )
     grouped: dict[str, dict[_FindingKind, _Finding]] = {}
-    order: list[str] = []
-    for _, f in ordered_findings:
-        key = _normalize_col_key(f.column, raw_names)
-        if key not in grouped:
-            grouped[key] = {}
-            order.append(key)
-        slot = grouped[key]
-        if f.kind not in slot:
-            slot[f.kind] = f
-            continue
-        prev = slot[f.kind]
-        merged_vals = tuple(dict.fromkeys((*prev.values, *f.values)))
-        slot[f.kind] = dataclasses.replace(
-            prev,
-            n_rows=max(prev.n_rows, f.n_rows),
-            values=merged_vals,
-        )
+    for f in sorted(
+        findings, key=lambda x: (x.position is None, x.position or 0)
+    ):
+        grouped.setdefault(f.column, {})[f.kind] = f
 
     clauses: list[str] = []
-    for col in order:
-        by_kind = grouped[col]
+    for col, by_kind in grouped.items():
         parts: list[str] = []
         if "nominal" in by_kind:
             f = by_kind["nominal"]
@@ -700,5 +527,7 @@ def _emit(findings: Sequence[_Finding]) -> None:
             )
         clauses.append(f"{col!r}: {'; '.join(parts)}")
 
-    message = "Input values outside the fitted context: " + "; ".join(clauses)
-    _warnings.warn(message, _warnings.LazyWarning)
+    _warnings.warn(
+        "Input values outside the fitted context: " + "; ".join(clauses),
+        _warnings.LazyWarning,
+    )

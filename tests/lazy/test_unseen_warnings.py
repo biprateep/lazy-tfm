@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import contextvars
+import copy
 import pickle
 import warnings
 
@@ -226,17 +228,17 @@ def test_ordered_items_two_and_three_combined_without_code_change():
 
 
 def test_far_numeric_boundaries_nan_quiet_and_inf_raises():
-    # Context in [0, 1] -> span = 1, bounds = [-20, 21].
+    # Context in [0, 1] -> span = 1, bounds = [-5, 6].
     X_tr = pd.DataFrame({"x": [0.0, 0.5, 1.0]})
     m = _FakeEstimator().fit(X_tr, np.array([0.0, 0.5, 1.0]))
 
     # Exact boundaries stay quiet; NaN stays quiet.
-    q_ok = pd.DataFrame({"x": [-20.0, 0.0, 21.0, np.nan]})
+    q_ok = pd.DataFrame({"x": [-5.0, 0.0, 6.0, np.nan]})
     _, warns_ok = _capture_lazy_warnings(lambda: m.predict(q_ok))
     assert warns_ok == []
 
     # Strictly beyond bounds warns once.
-    q_bad = pd.DataFrame({"x": [-20.001, 0.5, 50.0, np.nan]})
+    q_bad = pd.DataFrame({"x": [-5.001, 0.5, 50.0, np.nan]})
     _, warns_bad = _capture_lazy_warnings(lambda: m.predict(q_bad))
     assert len(warns_bad) == 1
     msg = str(warns_bad[0].message)
@@ -247,6 +249,17 @@ def test_far_numeric_boundaries_nan_quiet_and_inf_raises():
         m.predict(pd.DataFrame({"x": [0.5, np.inf]}))
     with pytest.raises(ValueError, match="infinite"):
         m.predict(pd.DataFrame({"x": [-np.inf, 0.5]}))
+
+
+def test_far_numeric_example_from_issue_921():
+    # Context within [-3, 3] -> span = 6, bounds = [-33, 33]; 50 warns.
+    X_tr = pd.DataFrame({"x": [-3.0, -1.0, 0.0, 1.5, 3.0]})
+    m = _FakeEstimator().fit(X_tr, np.array([0.0, 1.0, 2.0, 3.0, 4.0]))
+    q = pd.DataFrame({"x": [0.0, 50.0, 1.5]})
+    _, warns = _capture_lazy_warnings(lambda: m.predict(q))
+    assert len(warns) == 1
+    msg = str(warns[0].message)
+    assert "'x': values far outside context range [-3, 3] (1/3 rows)" in msg
 
 
 def test_far_numeric_extreme_float64_overflow_is_safe():
@@ -472,15 +485,18 @@ def test_constant_target_warns_on_direct_predict():
 
 
 def test_old_pickle_without_unseen_summary_loads_and_predicts():
+    copied = copy.deepcopy(_FakeEstimator())
+    assert not hasattr(copied, "_unseen_summary_")
+
     X_tr = pd.DataFrame({"x": [0.0, 0.5, 1.0]})
     m = _FakeEstimator().fit(X_tr, np.array([0.0, 1.0, 0.5]))
     state = m.__getstate__() if hasattr(m, "__getstate__") else dict(vars(m))
     state.pop("_unseen_summary_", None)
     restored = object.__new__(_FakeEstimator)
     restored.__setstate__(state)
-    assert restored._unseen_summary_ is None
+    assert not hasattr(restored, "_unseen_summary_")
     roundtripped = pickle.loads(pickle.dumps(restored))
-    assert roundtripped._unseen_summary_ is None
+    assert not hasattr(roundtripped, "_unseen_summary_")
     preds, warns = _capture_lazy_warnings(
         lambda: roundtripped.predict(pd.DataFrame({"x": [1000.0]}))
     )
@@ -592,3 +608,26 @@ def test_interp_internal_calls_suppress_unseen_warnings():
     with _unseen.suppress():
         _, sup_warns = _capture_lazy_warnings(lambda: m.predict_distribution(q))
     assert sup_warns == []
+
+
+def test_ensemble_distribution_chunks_does_not_leak_suppress_across_yield():
+    X_tr = pd.DataFrame({"x": [0.0, 0.5, 1.0]})
+    y_tr = np.array([0.0, 1.0, 2.0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ens = lazy.LazyEnsembleModel(
+            [_FakeEstimator(), _FakeEstimator()], chunk_size=2
+        ).fit(X_tr, y_tr)
+    other = _FakeEstimator().fit(X_tr, y_tr)
+    q = pd.DataFrame({"x": [0.1, 0.2, 0.3, 0.4]})
+
+    gen = ens._distribution_chunks(q)
+    next(gen)
+    assert not _unseen.is_suppressed()
+    _, warns = _capture_lazy_warnings(
+        lambda: other.predict(pd.DataFrame({"x": [50.0]}))
+    )
+    assert len(warns) == 1
+    assert "outside the fitted context" in str(warns[0].message)
+    # Closing the paused generator in a copied context must not raise.
+    contextvars.copy_context().run(gen.close)

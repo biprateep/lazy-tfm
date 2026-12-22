@@ -40,12 +40,13 @@ without changing predictions:
   order, so they are read as missing (`NaN`) and reported in the same column
   entry when both ordered cases occur together.
 - **Numeric values far outside the context:** Numeric columns are checked
-  against `[min - 20 * span, max + 20 * span]`, where `span = max - min` in the
-  fitted context. This range-span threshold was calibrated across all 86 cached
-  OpenML-CTR23 (35) and TabArena (51) fold-0 splits so ordinary random splits
-  warn on 2.33% of datasets at full context (<= 5% budget) and 8.14% at 200
-  context rows (<= 10% budget), while flagging 99.42% (full) and 99.95% (200
-  rows) of columns under a 1,000x unit error. Columns that are constant in the
+  against `[min - 5 * span, max + 5 * span]`, where `span = max - min` in the
+  fitted context. This range-span threshold was calibrated across the 81 cached
+  OpenML-CTR23 and TabArena fold-0 splits with varying numeric columns against
+  a row-level budget (at most 0.1% of query rows on average with 1,000 or more
+  context rows), warning on 0.010% of rows (6.2% of datasets) at full context,
+  0.040% at 1,000 rows, and 0.148% at 200 rows, while catching 85% of columns
+  under a 10x unit error at full context. Columns that are constant in the
   context (`span == 0`) or all-`NaN` are skipped, and `NaN` query values never
   warn. Infinities (`±inf`) continue to raise `ValueError`.
 
