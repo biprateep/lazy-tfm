@@ -29,8 +29,9 @@
 # count. To learn which features a prediction depends on, we change the inputs
 # and watch the outputs. `lazy.interp` does this for a whole predicted
 # distribution, not only for a point estimate. It attributes metrics of each
-# row's distribution to the features: by default the CDE loss, the model's own
-# score. Here we ask for three others, with `metric`: the CRPS and the negative
+# row's distribution to the features: by default the task's proper score
+# (CRPS on the model's grid for regression, matching `score`'s metric).
+# Here we ask for three others, with `metric`: the CRPS and the negative
 # log likelihood (NLL), which score the distribution against the true target,
 # and the predicted mean.
 #
@@ -358,7 +359,8 @@ pd.concat([top, neighbours], axis=1).round(2)
 # %% [markdown]
 # ## Summary
 #
-# `interp.explain` attributes the CDE loss, or on request the CRPS, the NLL
+# `interp.explain` attributes the task's proper score by default (CRPS on the
+# model's grid for regression), or on request the CDE loss, the NLL
 # and the predicted mean, of each row to the features, so it shows which
 # features drive the uncertainty of a prediction as well as its value.
 # Permutation importance keeps the fitted model and needs no context. Shapley

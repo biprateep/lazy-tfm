@@ -597,9 +597,12 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             y: Finite true target values, shape (n_samples,); a
                 classifier's true labels.
             y_grid: The grid to score on; ``None`` scores regression models
-                natively. Classifiers refuse a grid.
+                natively, ignoring any constructor ``y_grid``. Classifiers
+                refuse a grid.
             unseen: What a classifier does with a label outside its
-                classes, one of :data:`lazy.metrics.UNSEEN`.
+                classes, one of :data:`lazy.metrics.UNSEEN`. Under
+                ``"floor"``, ordered classes return ``NaN`` because the RPS
+                needs the label's rank.
 
         Returns:
             Minus :func:`lazy.metrics.crps` for regression, minus the full

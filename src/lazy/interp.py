@@ -3,8 +3,10 @@
 """Which features and context rows a model's predicted distributions rely on.
 
 :func:`explain` attributes metrics of each explained row's predicted
-distribution to the features: by default minus its CDE loss at the true
-target, the model's own score, and on request others of :data:`METRICS`:
+distribution to the features: by default minus the task's proper score
+(CRPS for regression, full Brier for nominal classes, RPS for ordered
+classes; computed on the model's grid for regression), and on request others
+of :data:`METRICS`:
 another score, or the distribution's mean. Its removal methods need only
 ``fit`` and ``predict_distribution``, so they work on every model::
 
@@ -1685,8 +1687,10 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             row's true target, or a prediction of :data:`PREDICTIONS` /
             ``"p_true"`` / ``"p:<label>"``, which has no direction.
             ``"auto"``, the default, picks the task's proper score matching
-            ``score``: ``"crps"`` for regression, ``"brier"`` for nominal
-            classes, and ``"rps"`` for ordered classes.
+            ``score``'s metric: ``"crps"`` for regression (evaluated on the
+            model's grid here, whereas ``score`` uses the native distribution
+            unless ``y_grid`` is passed), ``"brier"`` for nominal classes, and
+            ``"rps"`` for ordered classes.
         method: One of :data:`METHODS`, or ``"auto"``: ``"loco"`` when a
             context is given, the fastest that refits, with ``p + 1``
             fits; and ``"permutation"`` otherwise. Unlike Shapley values, LOCO's
@@ -2800,7 +2804,8 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
             :func:`lazy.base.default_grid` over the targets of the rows and
             of the context (or the context alone when ``y`` is ``None``).
             Must be ``None`` for classifiers.
-        metric: ``"auto"`` (the task's proper score, matching ``score``), a
+        metric: ``"auto"`` (the task's proper score, matching ``score``'s
+            metric; evaluated on the model's grid for regression), a
             name of :data:`METRICS` (or :data:`CLASS_METRICS` and
             :data:`CLASS_PREDICTIONS` for classifiers), or a list of
             distinct names.

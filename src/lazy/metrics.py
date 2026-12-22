@@ -1342,10 +1342,9 @@ CLASS_COUNTERPARTS: dict[str, str] = {
 
 Each is the density score under the counting measure on the classes: the
 CDE loss is ``sum_k p_k^2 - 2 p_y``, the NLL is the log loss, and the CRPS
-of the class CDF over ordered classes one unit apart is the RPS. A
-classifier's ``score`` uses these, and :func:`density_scorer` maps
-continuous score names through them while also accepting class score names
-directly.
+of the class CDF over ordered classes one unit apart is the RPS.
+:func:`density_scorer` maps continuous score names through these while also
+accepting class score names directly.
 """
 
 ECE_BINS = 15
@@ -1365,8 +1364,9 @@ def class_cde_loss(
 
     The CDE loss of :func:`cde_loss` under the counting measure:
     ``mean_i [sum_k p_ik^2 - 2 p_i(y_i)]``, which is exactly the Brier
-    score minus 1 (:func:`brier_score`). A classifier's ``score`` is minus
-    this, as a regressor's is minus :func:`cde_loss`.
+    score minus 1 (:func:`brier_score`). Pass
+    ``density_scorer("cde_loss")`` to recover the pre-0.10 classifier
+    ``score`` ranking.
 
     Args:
         y_true: The true labels, shape (n,): labels of ``classes``.
@@ -1523,7 +1523,7 @@ def per_object_class_scores(
     """
     names = CLASS_SCORES if ordered else CLASS_SCORES[:-1]
     codes, probabilities = _class_rows(
-        y_true, probabilities, classes, unseen, floor
+        y_true, probabilities, classes, unseen, floor, has_rps=ordered
     )
     return _class_terms(probabilities, codes, names, floor=floor)
 
@@ -1714,7 +1714,9 @@ def summarize_classes(
         ValueError: If ``probabilities`` has no rows, a label is outside
             ``classes`` under ``unseen="raise"``, or the shapes disagree.
     """
-    codes, checked = _class_rows(y_true, probabilities, classes, unseen)
+    codes, checked = _class_rows(
+        y_true, probabilities, classes, unseen, has_rps=ordered
+    )
     names = CLASS_SCORES if ordered else CLASS_SCORES[:-1]
     terms = _class_terms(checked, codes, names)
     correct = _correct(checked, codes)
@@ -1872,6 +1874,8 @@ def _class_rows(
     classes: npt.ArrayLike | None,
     unseen: str,
     floor: float = NLL_DENSITY_FLOOR,
+    *,
+    has_rps: bool = False,
 ) -> tuple[_typing.IntArray, _typing.FloatArray]:
     """The class of each row, and the probabilities checked and normalized.
 
@@ -1881,6 +1885,8 @@ def _class_rows(
         classes: The labels of the columns, shape (K,), or None for codes.
         unseen: One of :data:`UNSEEN`.
         floor: The log loss's probability floor, checked here.
+        has_rps: Whether the caller also evaluates RPS, which produces ``NaN``
+            for unseen labels because they have no rank among the classes.
 
     Returns:
         A tuple (codes, probabilities): each row's column, -1 for a label
@@ -1925,10 +1931,15 @@ def _class_rows(
                 " pass unseen='floor' to score them as classes of probability"
                 " 0"
             )
+        detail = (
+            "they are scored as classes of probability 0 "
+            "(NaN for the RPS, which needs the label's rank)"
+            if has_rps
+            else "they are scored as classes of probability 0"
+        )
         _warnings.warn(
             f"{int(outside.sum())} rows have labels {found} outside the "
-            f"classes {labels.tolist()}; they are scored as classes of "
-            "probability 0",
+            f"classes {labels.tolist()}; {detail}",
             _warnings.LazyWarning,
         )
     return codes.astype(np.intp), p

@@ -90,12 +90,6 @@ _DELIBERATE = {
 }
 
 
-def _expected_failures(estimator):
-    """What scikit-learn's suite is expected to fail, and why."""
-    del estimator
-    return _DELIBERATE
-
-
 @estimator_checks.parametrize_with_checks(
     [
         standins.GaussianDummy(),
@@ -105,14 +99,19 @@ def _expected_failures(estimator):
             [standins.HistogramStandIn(), standins.QuantileStandIn()]
         ),
     ],
-    expected_failed_checks=_expected_failures,
+    expected_failed_checks=lambda _: _DELIBERATE,
 )
 def test_scikit_learns_whole_suite(estimator, check):
     check(estimator)
 
 
 def test_regressors_keep_r2_above_half_on_check_regressors_train_data():
-    """Quality check replacing check_regressors_train's score > 0.5 assert."""
+    """Quality check replacing check_regressors_train's score > 0.5 assert.
+
+    Evaluates ``r2_score`` on ``predict(X, method="mean")``, the right point
+    estimate for R^2; on this dataset the default median sits slightly below
+    0.5 for two of the three stand-ins.
+    """
     from sklearn import datasets as sk_datasets  # noqa: PLC0415
     from sklearn import metrics as sk_metrics  # noqa: PLC0415
     from sklearn.utils import _testing as sk_testing  # noqa: PLC0415

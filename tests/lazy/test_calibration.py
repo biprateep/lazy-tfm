@@ -1007,3 +1007,20 @@ def test_calibrated_classifier_rejects_nested_limits_before_fitting():
             )
         ).fit(X, y_12)
     assert calls == 0
+
+
+def test_calibrated_classifier_score_forwards_unseen():
+    rng = np.random.default_rng(744)
+    X = rng.normal(size=(40, 3))
+    y = np.array(["a", "b", "c"] * 13 + ["a"])
+    base = standins.HistogramStandIn(n_estimators=2, progress=False)
+    clf = lazy.CalibratedClassifier(base).fit(X[:30], y[:30])
+    y_unseen = np.array(["a", "unseen", *y[32:]])
+    with pytest.raises(ValueError, match="outside the classes"):
+        clf.score(X[30:], y_unseen)
+    with pytest.warns(lazy.LazyWarning, match="outside the classes"):
+        scored = clf.score(X[30:], y_unseen, unseen="floor")
+    expected = -lazy.metrics.brier_score(
+        y_unseen, clf.predict_proba(X[30:]), clf.classes_, unseen="floor"
+    )
+    assert scored == pytest.approx(expected, abs=1e-12)

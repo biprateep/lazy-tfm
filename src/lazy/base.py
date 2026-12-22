@@ -12,7 +12,7 @@ models is a conditional density of the target, not a number, so
 
     pdfs = model.predict_proba(X_test, y_grid)  # (n_test, n_bins) densities
     y_pred = model.predict(X_test, method="median")  # (n_test,)
-    model.score(X_test, y_test)  # negative CDE loss
+    model.score(X_test, y_test)  # minus native CRPS
 
 ``y_grid`` is an argument to the *prediction*, not to the constructor.
 Nothing about fitting depends on the output binning -- these models place
@@ -905,11 +905,14 @@ class BaseDensityRegressor(
             y: Finite true target values, or a classifier's labels, shape
                 (n_samples,).
             y_grid: The grid to evaluate on; ``None`` scores regression models
-                on the native distribution. Pass an explicit grid (such as
-                ``model.grid_``) for grid scoring. Classifiers refuse a grid.
+                on the native distribution, ignoring any constructor
+                ``y_grid``. Pass an explicit grid (such as ``model.grid_``)
+                for grid scoring. Classifiers refuse a grid.
             unseen: What a classifier does with a label outside
                 ``classes_``: ``"raise"``, or ``"floor"`` to score it as a
-                class of probability 0, with a warning.
+                class of probability 0 (with a warning). On ordered classes,
+                the RPS needs the label's rank among the classes, so an unseen
+                label produces ``NaN`` and makes ``score`` return ``NaN``.
 
         Returns:
             Minus :func:`lazy.metrics.crps` for regression, minus the full
@@ -1191,7 +1194,11 @@ class BaseDensityRegressor(
         X = self._check_features(X)
         probabilities = self._checked_class_proba(X)
         codes, _ = metrics._class_rows(  # noqa: SLF001 - the class scores.
-            y, probabilities, self.classes_, unseen
+            y,
+            probabilities,
+            self.classes_,
+            unseen,
+            has_rps="rps" in unique,
         )
         terms = metrics._class_terms(probabilities, codes, unique)  # noqa: SLF001 - the class scores.
         return RowScores(

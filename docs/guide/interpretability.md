@@ -56,9 +56,11 @@ members to read the same rows.
 A point prediction hides the features that change only the spread of a
 distribution. `explain` therefore attributes a score of each row's predicted
 distribution $\hat p_i$, given the true target $y_i$, by default. The default
-metric is `"auto"`, matching `model.score`: `"crps"` for regression,
-`"brier"` (full, unhalved) for nominal classes, and `"rps"` for ordered
-classes. `metric` names another metric, or a list of them:
+metric is `"auto"`, matching `model.score`'s metric: `"crps"` for regression
+(computed on the model's grid here, whereas `model.score` uses the native
+distribution unless `y_grid` is passed), `"brier"` (full, unhalved) for nominal
+classes, and `"rps"` for ordered classes. `metric` names another metric, or a
+list of them:
 
 | Metric | Value | Units |
 | ------ | ----- | ----- |
@@ -88,10 +90,11 @@ every feature set: the fitted model's grid by default, or `y_grid`
 prediction. `explanation.metrics` records each metric's name, units and whether
 it has a direction.
 
-For classifiers, `metric` takes `"auto"` (matching `model.score`), names from {data}`lazy.interp.CLASS_METRICS`
-(`"cde_loss"`, `"brier"`, `"log_loss"`, and `"rps"` for ordered classes) or
-predicted probabilities from {data}`lazy.interp.CLASS_PREDICTIONS`
-(`"p_true"`, or `"p:<label>"` for a single class).
+For classifiers, `metric` takes `"auto"` (matching `model.score`), names from
+{data}`lazy.interp.CLASS_METRICS` (`"cde_loss"`, `"brier"`, `"log_loss"`, and
+`"rps"` for ordered classes) or predicted probabilities from
+{data}`lazy.interp.CLASS_PREDICTIONS` (`"p_true"`, or `"p:<label>"` for a single
+class).
 
 Removal methods (`"shapley"`, `"loco"`, `"permutation"`),
 {func}`~lazy.interp.buildup`, {func}`~lazy.interp.explain_context` (`"loo"` and

@@ -992,7 +992,8 @@ class CalibratedClassifier(
             y: True labels, shape ``(n_samples,)``.
             y_grid: Must be ``None``.
             unseen: Handling of unseen labels, one of
-                :data:`lazy.metrics.UNSEEN`.
+                :data:`lazy.metrics.UNSEEN`. Under ``"floor"``, ordered
+                classes return ``NaN`` because the RPS needs the label's rank.
 
         Returns:
             Minus the full :func:`lazy.metrics.brier_score` for nominal

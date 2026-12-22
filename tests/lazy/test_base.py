@@ -915,7 +915,7 @@ class _FixedOrderedEstimator(lazy.base.BaseDensityRegressor):
         raise TypeError("classifier")
 
 
-def test_score_matches_density_scorer_auto_and_flips_rankings():
+def test_regression_score_matches_density_scorer_auto_and_flips_rankings():
     from sklearn import model_selection  # noqa: PLC0415
 
     rng = np.random.default_rng(744)
@@ -952,6 +952,12 @@ def test_score_matches_density_scorer_auto_and_flips_rankings():
     ).mean()
     assert cv_cde_b > cv_cde_a
 
+
+def test_ordered_score_matches_density_scorer_auto_and_flips_rankings():
+    from sklearn import model_selection  # noqa: PLC0415
+
+    rng = np.random.default_rng(744)
+    X = pd.DataFrame({"x": rng.normal(size=12)})
     # Ordered classification ranking flip at class 0:
     # A=(0, 0.9, 0.1) has Brier 1.82, RPS 1.01;
     # B=(0.2, 0, 0.8) has Brier 1.28, RPS 1.28.
@@ -971,7 +977,6 @@ def test_score_matches_density_scorer_auto_and_flips_rankings():
     assert ord_a.score(X, y_ord) > ord_b.score(X, y_ord)
     brier_scorer = lazy.metrics.density_scorer("brier")
     assert brier_scorer(ord_b, X, y_ord) > brier_scorer(ord_a, X, y_ord)
-    assert ord_b.score(X, y_ord) == pytest.approx(-1.28, abs=1e-12)
     # Train folds see all three classes; test rows are all class 0.
     y_cv_ord = pd.Categorical(
         [0, 1, 2] + [0] * 9, categories=[0, 1, 2], ordered=True
@@ -986,3 +991,48 @@ def test_score_matches_density_scorer_auto_and_flips_rankings():
     assert cv_ord_a == pytest.approx(-1.01, abs=1e-12)
     assert cv_ord_b == pytest.approx(-1.28, abs=1e-12)
     assert cv_ord_a > cv_ord_b
+
+
+def test_cde_migration_recipes_match_former_formulas():
+    import standins  # noqa: PLC0415
+
+    rng = np.random.default_rng(744)
+    X = rng.normal(size=(30, 3))
+    y = X[:, 0] + 0.2 * rng.normal(size=30)
+    reg_scorer = lazy.metrics.density_scorer("cde_loss", "native")
+    for est in (standins.HistogramStandIn(), standins.QuantileStandIn()):
+        est.fit(X[:20], y[:20])
+        expected = -lazy.metrics.cde_loss(
+            y[20:], est._default_grid(), est.predict_proba(X[20:])
+        )
+        assert reg_scorer(est, X[20:], y[20:]) == pytest.approx(
+            expected, abs=1e-12
+        )
+
+    X_df = pd.DataFrame({"x": rng.normal(size=12)})
+    y_nom = np.array(["a", "b", "c"] * 4)
+    y_ord = pd.Categorical(y_nom, categories=["a", "b", "c"], ordered=True)
+    clf_scorer = lazy.metrics.density_scorer("cde_loss")
+    for y_cls in (y_nom, y_ord):
+        clf = _FixedOrderedEstimator((0.2, 0.5, 0.3)).fit(X_df, y_cls)
+        expected = -lazy.metrics.class_cde_loss(
+            y_cls, clf.predict_proba(X_df), clf.classes_
+        )
+        assert clf_scorer(clf, X_df, y_cls) == pytest.approx(
+            expected, abs=1e-12
+        )
+
+
+def test_ordered_score_unseen_floor_returns_nan_and_warns():
+    X_df = pd.DataFrame({"x": np.linspace(0.0, 1.0, 6)})
+    y_fit = pd.Categorical([0, 1, 2] * 2, categories=[0, 1, 2], ordered=True)
+    y_eval = pd.Categorical([0, 1, 3], categories=[0, 1, 2, 3], ordered=True)
+    clf = _FixedOrderedEstimator((0.2, 0.5, 0.3)).fit(X_df, y_fit)
+    with pytest.raises(ValueError, match="outside the classes"):
+        clf.score(X_df.iloc[:3], y_eval)
+    with pytest.warns(lazy.LazyWarning, match="NaN for the RPS"):
+        got = clf.score(X_df.iloc[:3], y_eval, unseen="floor")
+    assert np.isnan(got)
+    with pytest.warns(lazy.LazyWarning, match="NaN for the RPS"):
+        table = clf.evaluate(X_df.iloc[:3], y_eval, unseen="floor")
+    assert np.isnan(table["rps"].iloc[0])

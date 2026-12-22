@@ -35,8 +35,10 @@ bag
 
 CDE loss
   The conditional density estimate loss: the mean over rows of the integral
-  of $p^2$ minus twice the density at the true value. Lower is better, and
-  `score` returns its negative. See {doc}`distributions`.
+  of $p^2$ minus twice the density at the true value. Lower is better. It was
+  the negative of `score` before 0.10; use `metrics.density_scorer("cde_loss",
+  "native")` (or `metrics.density_scorer("cde_loss")` for classifiers) to keep
+  that ranking. See {doc}`distributions`.
 
 checkpoint
   The pretrained weights, one file or a directory, at a pinned revision of its repository on

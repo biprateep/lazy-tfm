@@ -51,7 +51,7 @@ model.fit(X_train, y_train)  # stores the context; nothing trains
 pdfs = model.predict_proba(X_test)  # a density for each row, on model.grid
 low, median, high = model.predict_quantiles(X_test, [0.16, 0.5, 0.84]).T
 y_hat = model.predict(X_test)  # each row's median, from its distribution
-model.score(X_test, y_test)  # the negative CDE loss: higher is better
+model.score(X_test, y_test)  # minus the native CRPS: higher is better (<= 0)
 
 explanation = interp.explain(model, X_test, y_test, X_train, y_train)
 explanation.importance()  # how much each feature improves the prediction

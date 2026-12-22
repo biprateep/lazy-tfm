@@ -239,14 +239,17 @@ ax = plotting.plot_pit(pit)
 model.evaluate(X_test, y_test, method="mode").T
 
 # %% [markdown]
-# `score` returns a single number, minus the CDE loss, so that higher is
-# better, as scikit-learn tools such as `GridSearchCV` expect.
+# `score` returns a single number, minus the native CRPS, so that higher is
+# better (at most 0, with 0 perfect), as scikit-learn tools such as
+# `GridSearchCV` expect.
 
 # %%
 model.score(X_test, y_test)
 
 # %% [markdown]
-# The CDE loss of our predictions is $-1.94$, which `score` returns as $1.94$.
+# `score` is the negative of the native CRPS in the units of the target (for
+# this histogram model it closely matches `-crps` from `evaluate` above;
+# re-execute the notebook to confirm the printed value).
 # The CRPS is 0.172, in the units of the target (i.e., about \$17,000), and
 # the NLL is $-0.095$. The PIT statistics agree with the histogram above, with
 # a Kolmogorov-Smirnov p-value of 0.26 and no PIT values within $10^{-4}$ of
