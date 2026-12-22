@@ -276,8 +276,7 @@ pd.DataFrame(search.cv_results_)[
 # On 277 rows, compare the two settings' mean scores against their spreads
 # across the three folds (negative CRPS, closer to 0 is better). The search
 # keeps the setting with the higher mean score and refits that model on all of
-# the context rows. (Re-execute the notebook to fill in the exact scores and
-# chosen member count.)
+# the context rows.
 
 # %% [markdown]
 # ## Reproducibility

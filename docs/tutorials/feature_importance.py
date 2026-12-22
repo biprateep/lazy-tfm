@@ -31,9 +31,9 @@
 # distribution, not only for a point estimate. It attributes metrics of each
 # row's distribution to the features: by default the task's proper score
 # (CRPS on the model's grid for regression, matching `score`'s metric).
-# Here we ask for three others, with `metric`: the CRPS and the negative
-# log likelihood (NLL), which score the distribution against the true target,
-# and the predicted mean.
+# Here we ask for three metrics explicitly, with `metric`: the CRPS and the
+# negative log likelihood (NLL), which score the distribution against the true
+# target, and the predicted mean.
 #
 # In this tutorial, we use it on a small engineering dataset in four ways:
 # permutation importance, Shapley values by refit, integrated gradients, and
