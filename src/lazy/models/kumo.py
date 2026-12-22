@@ -95,7 +95,7 @@ REPOSITORY_COMMIT = "c4e648505c09bbd54768618223b0b8f91b296313"
 """The structured-data-models commit lazy's recipe was read from and tested on.
 """
 
-_VALIDATED_RELEASE = "structured-data-models==0.3.0"
+_VALIDATED_RELEASE = "structured-data-models==0.4.0"
 """The oldest structured-data-models release Kumo Tabular runs on."""
 
 _MPS_MACOS = (26, 6, 2)
@@ -2127,7 +2127,9 @@ def _load_network(
 
     The network is built without memory (on PyTorch's meta device) and the
     checkpoint's tensors become its parameters, as upstream loads its own;
-    the checkpoint is the pinned file rather than upstream's download.
+    the checkpoint is the pinned file rather than upstream's download. Old
+    ``.sdpa.query_scaling.`` attention keys are remapped to
+    ``.query_scaling.``, and any collision or remaining key mismatch raises.
 
     Args:
         sdm: The ``sdm`` package.
@@ -2138,14 +2140,37 @@ def _load_network(
 
     Returns:
         The ``sdm.models.KumoTabular``, in evaluation mode.
+
+    Raises:
+        RuntimeError: If remapping collides or the checkpoint keys do not
+            match the model's state dict.
     """
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
     network = sdm.models.KumoTabular(
         task=task, size=size, pretrained=False, device="meta"
     )
-    state = torch.load(path, map_location=device, weights_only=True)
-    network.models[task].load_state_dict(state, assign=True)
+    model = network.models[task]
+    raw_state = torch.load(path, map_location=device, weights_only=True)
+    state: dict[str, Any] = {}
+    for key, value in raw_state.items():
+        mapped = key.replace(".sdpa.query_scaling.", ".query_scaling.")
+        if mapped in state:
+            raise RuntimeError(
+                f"Kumo Tabular checkpoint {path} ({task}, {size}) maps more "
+                f"than one key to {mapped!r}"
+            )
+        state[mapped] = value
+    expected = set(model.state_dict())
+    missing = sorted(expected - state.keys())
+    unexpected = sorted(state.keys() - expected)
+    if missing or unexpected:
+        raise RuntimeError(
+            f"Kumo Tabular checkpoint {path} ({task}, {size}) does not match "
+            f"the model state dict: missing keys {missing}, "
+            f"unexpected keys {unexpected}"
+        )
+    model.load_state_dict(state, assign=True)
     if task == "classification":
         network.ecoc = _kumo_draws.ECOC(max_classes=10)
     return network.eval()

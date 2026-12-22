@@ -300,9 +300,11 @@ trimmed mean of the group's own members.
 
 `_network_loader` returns float32 and the module's `_load_network`, which
 `_read_network` calls. `_load_network` builds `sdm.models.KumoTabular` for
-the version's size on PyTorch's meta device, which allocates no memory, and
-assigns the tensors of the pinned checkpoint file to it, as upstream does for
-its own download. The base class's `_network` holds the network in
+the version's size on PyTorch's meta device, which allocates no memory,
+remaps old `.sdpa.query_scaling.` attention keys to `.query_scaling.`,
+checks that the resulting keys match the model's state dict (raising
+`RuntimeError` on collisions or mismatches), and assigns the tensors of
+the pinned checkpoint file to it, as upstream does for its own download. The base class's `_network` holds the network in
 `lazy.models._weights` under a key of the backend, version, file, revision,
 device, precision and loader, so every fit with the same weights runs on one
 network, and the estimator keeps its own reference, which pickling drops.
@@ -319,7 +321,7 @@ as NVIDIA runs the model.
 ### Installing the package
 
 The `kumo` extra in `pyproject.toml` requires
-`structured-data-models>=0.3.0,<0.4`, and joins the `all` extra. The backend
+`structured-data-models>=0.4.0,<0.5`, and joins the `all` extra. The backend
 keeps the default `setup` hook, which does nothing, since the extra installs
 everything it needs. `_import_backend` imports `upstream_package`, which tells a user without `sdm` to install the extra, and
 then refuses a package called `sdm` that has no `KumoTabular`. Since `sdm`

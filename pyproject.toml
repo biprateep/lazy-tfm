@@ -78,7 +78,7 @@ plotting = [
     "matplotlib>=3.8.4", # diagnostic, attribution, and publication figures
 ]
 kumo = [
-    "structured-data-models>=0.3.0,<0.4", # NVIDIA's package holding Kumo Tabular
+    "structured-data-models>=0.4.0,<0.5", # NVIDIA's package holding Kumo Tabular
 ]
 causilo = [
     "causilo>=1.5.1,<1.6", # Nums AI's package holding Causilo

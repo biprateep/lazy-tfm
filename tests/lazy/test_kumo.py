@@ -34,7 +34,9 @@ _CATEGORICAL = re.compile(r"\n( +)categorical=.*?\n\1\),", flags=re.DOTALL)
 
 def _upstream_recipe():
     sdm = fake_kumo.import_sdm()
-    return sdm.models.KumoTabular.default_recipe()
+    return sdm.models.KumoTabular(
+        task="regression", size="small", pretrained=False, device="meta"
+    ).default_recipe()
 
 
 def _auto_recipe():
@@ -473,19 +475,90 @@ def test_another_package_called_sdm_is_refused(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("release", "refused"), [("0.2.1", True), ("0+unknown", False)]
+    ("release", "refused"), [("0.3.0", True), ("0+unknown", False)]
 )
 def test_an_sdm_older_than_kumos_api_is_refused(monkeypatch, release, refused):
-    """Release 0.2.1's recipe steps differ from those Kumo's recipe uses."""
+    """Release 0.3.0's API differs from structured-data-models 0.4."""
     sdm = types.ModuleType("sdm")
     sdm.models = types.SimpleNamespace(KumoTabular=object)
     sdm.__version__ = release
     monkeypatch.setitem(sys.modules, "sdm", sdm)
     if refused:
-        with pytest.raises(ImportError, match="0.3.0 or later"):
+        with pytest.raises(ImportError, match="0.4.0 or later"):
             kumo.KumoQuantile()._import_backend()
     else:
         assert kumo.KumoQuantile()._import_backend() is sdm
+
+
+def test_load_network_remaps_old_attention_keys_and_rejects_mismatches(
+    monkeypatch, tmp_path
+):
+    torch = pytest.importorskip("torch")
+    ckpt = tmp_path / "regressor.pt"
+    expected_keys = {
+        "layer.attn.query_scaling.head_scale": torch.ones(2),
+        "other.weight": torch.zeros(2),
+    }
+
+    class _SubModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.loaded = None
+
+        def state_dict(self, *args, **kwargs):
+            return expected_keys
+
+        def load_state_dict(self, state, assign=False):
+            assert assign is True
+            self.loaded = state
+
+    class _Network:
+        def __init__(self, *, task, size, pretrained, device):
+            assert (task, size, pretrained, device) == (
+                "regression",
+                "small",
+                False,
+                "meta",
+            )
+            self.models = {"regression": _SubModel()}
+            self.evaluated = False
+
+        def eval(self):
+            self.evaluated = True
+            return self
+
+    fake_sdm = types.SimpleNamespace(
+        models=types.SimpleNamespace(KumoTabular=_Network)
+    )
+    saved = {
+        "layer.attn.sdpa.query_scaling.head_scale": torch.full((2,), 3.0),
+        "other.weight": torch.full((2,), 4.0),
+    }
+    monkeypatch.setattr(torch, "load", lambda *a, **kw: saved)
+    net = kumo._load_network(fake_sdm, ckpt, "small", "cpu", task="regression")
+    assert net.evaluated
+    loaded = net.models["regression"].loaded
+    assert set(loaded) == set(expected_keys)
+    assert torch.equal(
+        loaded["layer.attn.query_scaling.head_scale"], torch.full((2,), 3.0)
+    )
+
+    saved_bad = {
+        "layer.attn.sdpa.query_scaling.head_scale": torch.ones(2),
+        "unexpected.bias": torch.zeros(2),
+    }
+    monkeypatch.setattr(torch, "load", lambda *a, **kw: saved_bad)
+    with pytest.raises(RuntimeError, match="missing keys.*other.weight"):
+        kumo._load_network(fake_sdm, ckpt, "small", "cpu", task="regression")
+
+    saved_collision = {
+        "layer.attn.sdpa.query_scaling.head_scale": torch.ones(2),
+        "layer.attn.query_scaling.head_scale": torch.zeros(2),
+        "other.weight": torch.zeros(2),
+    }
+    monkeypatch.setattr(torch, "load", lambda *a, **kw: saved_collision)
+    with pytest.raises(RuntimeError, match="more than one key"):
+        kumo._load_network(fake_sdm, ckpt, "small", "cpu", task="regression")
 
 
 def test_the_trim_follows_the_versions_recipe(monkeypatch, data):
