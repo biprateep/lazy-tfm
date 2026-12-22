@@ -84,6 +84,7 @@ from lazy import _paths
 from lazy import _stages
 from lazy import _steps
 from lazy import _typing
+from lazy import _unseen
 from lazy import _warnings
 from lazy import base
 from lazy import distributions
@@ -4255,7 +4256,8 @@ def _metric_values(
     Returns:
         The metrics, in the order of ``attributed``, shape (n_metrics, n).
     """
-    distribution = model.predict_distribution(_table(X, named, labels))
+    with _unseen.suppress():
+        distribution = model.predict_distribution(_table(X, named, labels))
     return np.stack(
         _distribution_metrics(
             distribution,
@@ -4816,7 +4818,8 @@ def _fit_predict(
     clone = sklearn_base.clone(model)
     clone.set_params(**params)
     clone.fit(context, y_context)
-    return clone.predict_distribution(queries)
+    with _unseen.suppress():
+        return clone.predict_distribution(queries)
 
 
 def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
@@ -4964,9 +4967,10 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
     # The whole coalition first, so that a context the pipeline was not
     # fitted on fails before any other fit.
     full = play(np.ones(int(feature_of.max()) + 1, dtype=bool))
-    reference = end.predict_distribution(
-        _table(queries_full, named_out, labels.rows)
-    )
+    with _unseen.suppress():
+        reference = end.predict_distribution(
+            _table(queries_full, named_out, labels.rows)
+        )
     remedy = "; pass exact=True to refit the whole pipeline" + _rows_remedy(
         model
     )
@@ -5241,7 +5245,8 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
 
     full, distribution = metric_values(slice(None))
     if check:
-        reference = model.predict_distribution(queries[:_QUERY_BUDGET])
+        with _unseen.suppress():
+            reference = model.predict_distribution(queries[:_QUERY_BUDGET])
         remedy = "; pass exact=True to refit the whole pipeline" + _rows_remedy(
             model
         )
@@ -5615,7 +5620,8 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     gap = np.zeros((n_metrics, n_rows, len(keys)) if halved else 0)
     full = np.empty((n_metrics, n_rows))
     base = np.empty_like(full)
-    distribution = model.predict_distribution(queries)
+    with _unseen.suppress():
+        distribution = model.predict_distribution(queries)
     remedy = _precision_remedy(model) + _rows_remedy(model)
     rounding = _rounding(model)
     classifies = isinstance(distribution, distributions.CategoricalDistribution)
@@ -6941,7 +6947,8 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     n_rows = len(X)
     values = np.zeros((len(attributed), n_rows, n_context))
     full = np.empty((len(attributed), n_rows))
-    distribution = model.predict_distribution(queries)
+    with _unseen.suppress():
+        distribution = model.predict_distribution(queries)
     remedy = _precision_remedy(model) + _rows_remedy(model)
     rounding = _rounding(model)
     classifies = isinstance(distribution, distributions.CategoricalDistribution)

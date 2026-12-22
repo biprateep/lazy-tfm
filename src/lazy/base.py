@@ -69,6 +69,7 @@ from sklearn.utils import validation
 from lazy import _calibration
 from lazy import _inputs
 from lazy import _typing
+from lazy import _unseen
 from lazy import _warnings
 from lazy import distributions
 from lazy import grid as grid_lib
@@ -453,9 +454,23 @@ class BaseDensityRegressor(
             if self._numeric_features
             else frame
         )
+        unseen_summary = _unseen.fit_summary(
+            frame,
+            is_categorical,
+            categories,
+            named=named,
+            numeric_values=(
+                X.to_numpy(dtype=np.float64, copy=False)
+                if self._numeric_features
+                else None
+            ),
+        )
         try:
             self.is_categorical_ = is_categorical
             self.categories_ = categories
+            self._unseen_summary_: _unseen.ContextSummary | None = (
+                unseen_summary
+            )
             self.n_features_in_ = int(X.shape[1])
             if named:
                 self.feature_names_in_ = np.asarray(X.columns, dtype=object)
@@ -1731,6 +1746,7 @@ class BaseDensityRegressor(
             n_features = state["n_features_in_"]
             state["is_categorical_"] = np.zeros(n_features, dtype=bool)
             state["categories_"] = [None] * n_features
+        state.setdefault("_unseen_summary_", None)
         super().__setstate__(state)
 
     def _clear_fitted(self) -> None:
@@ -1779,9 +1795,31 @@ class BaseDensityRegressor(
             )
         self._check_not_empty(frame)
         frame = self._align_to_fit(frame, named)
+        summary = getattr(self, "_unseen_summary_", None)
         if not self._numeric_features:
+            if summary is not None and not _unseen.is_suppressed():
+                _unseen.check_raw_frame(frame, self.categories_, summary)
             return frame
-        return _inputs.numeric_frame(frame, True, self.categories_)
+        if summary is None or _unseen.is_suppressed():
+            return _inputs.numeric_frame(frame, True, self.categories_)
+        unseen_cats: list[tuple[int, npt.NDArray[np.bool_]]] = []
+        minmax: list[npt.NDArray[np.float64]] = []
+        result = _inputs.numeric_frame(
+            frame,
+            True,
+            self.categories_,
+            unseen_out=unseen_cats,
+            minmax_out=minmax,
+        )
+        _unseen.check_numeric_result(
+            frame,
+            result,
+            self.categories_,
+            summary,
+            unseen_cats,
+            minmax,
+        )
+        return result
 
     def _check_not_empty(self, X: pd.DataFrame) -> None:
         """Refuses a table with no rows, as scikit-learn does.
