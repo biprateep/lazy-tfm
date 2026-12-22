@@ -4625,20 +4625,23 @@ def test_constant_windows_zeroed_for_time_and_moment_normalizers():
         assert torch.isfinite(mgrad).all()
 
 
-def test_constant_window_cache_tag_only_bumps_affected_recipes():
+def test_constant_window_cache_tag_only_bumps_affected_recipes(monkeypatch):
+    monkeypatch.setattr(
+        _pretrained.metadata, "version", lambda pkg: f"0.0-{pkg}"
+    )
     for model in (
         "chronos-t5-tiny",
         "chronos-t5-mini",
         "chronos-t5-small",
         "chronos-bolt-small",
         "chronos-2",
+        "tirex",
         "t0-gamma",
     ):
         identity = json.loads(
             lazy.time.Pretrained(model=model, cache=False)._cache_identity()
         )
         assert "const-zero-v1" in identity
-    assert lazy.time.Pretrained.recipes["tirex"].cache_tag == "const-zero-v1"
     for model in ("timesfm-2.0-500m", "timesfm-2.5-200m", "timesfm-3.0"):
         identity = json.loads(
             lazy.time.Pretrained(model=model, cache=False)._cache_identity()
