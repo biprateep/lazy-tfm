@@ -955,3 +955,363 @@ def test_cli_auto_resume_retry_and_mismatch(
     )
     stop_df = summary_mod.read_results_csv(stop_csv)
     assert set(stop_df["stage"].unique()) == {"selection"}
+
+
+class _CountingCachedEncoder(lazy.encoders.BaseEncoder):
+    """Module-level cached encoder tracking calls to ``_encode``."""
+
+    modality = "text"
+    encode_calls = 0
+
+    def __init__(
+        self,
+        width: int = 6,
+        *,
+        batch_size: int = 64,
+        cache: bool | str = False,
+    ) -> None:
+        self.width = width
+        self.batch_size = batch_size
+        self.cache = cache
+
+    def _width(self) -> int:
+        return int(self.width)
+
+    def _encode(self, items: Any) -> np.ndarray[Any, Any]:
+        type(self).encode_calls += len(items)
+        rows = [np.asarray(item, dtype=np.float64).ravel() for item in items]
+        return np.stack(rows, axis=0)
+
+
+def test_preencode_outside_timing_and_arm_rotation(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No arm computes embeddings inside its timed block; arm order rotates."""
+    fake_tables = ("tbl_a", "tbl_b")
+    monkeypatch.setattr(study_mod, "SELECTION_TABLES", fake_tables)
+    monkeypatch.setattr(summary_mod, "SELECTION_TABLES", fake_tables)
+    monkeypatch.setattr(summary_mod, "REQUIRED_BACKENDS", ("fake",))
+    monkeypatch.setattr(summary_mod, "REQUIRED_FOLDS", (0, 1))
+    monkeypatch.setattr(summary_mod, "REQUIRED_CONTEXT_SIZES", (32,))
+    monkeypatch.setattr(study_mod, "_check_encoder_caches", lambda **_: None)
+    monkeypatch.setattr(_common, "check_backends", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        _common,
+        "model_identity",
+        lambda spec, params: ("fake", "fake-v1", "{}"),
+    )
+    monkeypatch.setattr(_common, "set_gpu_memory_limit", lambda *_: None)
+    monkeypatch.setattr(
+        _common,
+        "setup",
+        lambda *a, **kw: {"commit": "fakeabc", "machine": "test"},
+    )
+    monkeypatch.setattr(
+        _common, "make_model", lambda *a, **kw: _FakeEstimator(score_scale=1.0)
+    )
+    monkeypatch.setattr(
+        _common,
+        "score",
+        lambda est, X, y: {
+            "crps": 1.0,
+            "cde_loss": 0.0,
+            "nll": 0.0,
+            "rmse": 1.0,
+        },
+    )
+
+    def _fake_load(
+        table_name: str, data_home: str | None, *, images: bool = True
+    ) -> tuple[pd.DataFrame, np.ndarray[Any, Any], dict[str, str]]:
+        del data_home, images
+        rng = np.random.default_rng(hash(table_name) & 0xFFFF)
+        n_rows = 60
+        X = pd.DataFrame(
+            {
+                "f0": rng.normal(size=n_rows),
+                "f1": rng.normal(size=n_rows),
+                "txt": pd.Series(
+                    [list(rng.normal(size=6)) for _ in range(n_rows)],
+                    dtype=object,
+                ),
+            }
+        )
+        y = rng.normal(0.0, 0.5, size=n_rows)
+        return X, y, {"txt": "text"}
+
+    cache_dir = str(tmp_path / "emb_cache")
+    _CountingCachedEncoder.encode_calls = 0
+    monkeypatch.setattr(study_mod, "_load_multabench_cached", _fake_load)
+    monkeypatch.setattr(
+        study_mod,
+        "_build_column_encoders",
+        lambda mods: {
+            k: _CountingCachedEncoder(width=6, cache=cache_dir) for k in mods
+        },
+    )
+
+    orig_fit = study_mod._fit_and_score_row
+    recorded: list[tuple[str, int]] = []
+
+    def _spy_fit(**kwargs: Any) -> dict[str, Any]:
+        before = _CountingCachedEncoder.encode_calls
+        out = orig_fit(**kwargs)
+        delta = _CountingCachedEncoder.encode_calls - before
+        recorded.append((str(kwargs["arm"]), delta))
+        return out
+
+    monkeypatch.setattr(study_mod, "_fit_and_score_row", _spy_fit)
+
+    out_csv = tmp_path / "rot.csv"
+    study_mod.main(
+        [
+            "--stage",
+            "selection",
+            "--out",
+            str(out_csv),
+            "--models",
+            "fake:fake-v1",
+            "--folds",
+            "0",
+            "1",
+            "--context-sizes",
+            "32",
+            "--max-test",
+            "16",
+        ]
+    )
+    assert _CountingCachedEncoder.encode_calls > 0
+    assert recorded
+    assert all(delta == 0 for _, delta in recorded)
+    n_arms = len(
+        (summary_mod.BASELINE, *summary_mod.CANDIDATES, "tabular_only")
+    )
+    first_arms = [recorded[i * n_arms][0] for i in range(4)]
+    assert first_arms[0] == "default"
+    assert first_arms[1] != "default"
+    assert len(set(first_arms)) == 4
+
+
+def test_confirmation_checks_selection_winner_consistency(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Confirmation requires matching winning selection decision."""
+    sel_run = _make_manifest(
+        stage="selection",
+        tables=summary_mod.SELECTION_TABLES,
+        arms=(summary_mod.BASELINE, *summary_mod.CANDIDATES),
+        run_id="sel-1",
+    )
+    conf_floor_run = _make_manifest(
+        stage="confirmation",
+        tables=summary_mod.CONFIRMATION_TABLES,
+        arms=(summary_mod.BASELINE, "floor"),
+        candidate="floor",
+        run_id="conf-1",
+    )
+    conf_keep_run = _make_manifest(
+        stage="confirmation",
+        tables=summary_mod.CONFIRMATION_TABLES,
+        arms=(summary_mod.BASELINE, "keep"),
+        candidate="keep",
+        run_id="conf-2",
+    )
+    sel_floor = _sim_selection_rows(cand_ratios={"floor": 0.95})
+    conf_floor = _sim_confirmation_rows(candidate="floor", default_ratio=0.96)
+    conf_keep = _sim_confirmation_rows(candidate="keep", default_ratio=0.96)
+
+    # Matching winner adopts cleanly.
+    c_ok, m_ok = _write_csv_and_manifest(
+        tmp_path,
+        pd.concat([sel_floor, conf_floor], ignore_index=True),
+        [sel_run, conf_floor_run],
+        name="match.csv",
+    )
+    r_ok = summary_mod.summarize_csv(c_ok, manifest_path=m_ok)
+    assert r_ok.confirmation is not None
+    assert r_ok.confirmation.decision == "adopt:floor"
+
+    # Non-winner confirmation yields no_conclusion.
+    c_mis, m_mis = _write_csv_and_manifest(
+        tmp_path,
+        pd.concat([sel_floor, conf_keep], ignore_index=True),
+        [sel_run, conf_keep_run],
+        name="mismatch.csv",
+    )
+    r_mis = summary_mod.summarize_csv(c_mis, manifest_path=m_mis)
+    assert r_mis.confirmation is not None
+    assert r_mis.confirmation.decision == "no_conclusion"
+    joined = " ".join(r_mis.confirmation.completeness_issues)
+    assert "keep" in joined and "floor" in joined
+
+    # Incomplete selection yields no_conclusion.
+    sel_incomplete = sel_floor.iloc[1:].copy()
+    c_inc, m_inc = _write_csv_and_manifest(
+        tmp_path,
+        pd.concat([sel_incomplete, conf_floor], ignore_index=True),
+        [sel_run, conf_floor_run],
+        name="inc_sel.csv",
+    )
+    r_inc = summary_mod.summarize_csv(c_inc, manifest_path=m_inc)
+    assert r_inc.confirmation is not None
+    assert r_inc.confirmation.decision == "no_conclusion"
+    assert "no decision" in " ".join(r_inc.confirmation.completeness_issues)
+
+    # Selection kept default yields no_conclusion.
+    sel_default = _sim_selection_rows(cand_ratios={"floor": 1.01})
+    c_def, m_def = _write_csv_and_manifest(
+        tmp_path,
+        pd.concat([sel_default, conf_floor], ignore_index=True),
+        [sel_run, conf_floor_run],
+        name="def_sel.csv",
+    )
+    r_def = summary_mod.summarize_csv(c_def, manifest_path=m_def)
+    assert r_def.confirmation is not None
+    assert r_def.confirmation.decision == "no_conclusion"
+    assert "kept default" in " ".join(r_def.confirmation.completeness_issues)
+
+
+def test_cli_refuses_confirmation_for_non_winner(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI refuses confirmation unless candidate matches finished selection."""
+    fake_tables = ("tbl_a",)
+    conf_tables = ("conf_a",)
+    monkeypatch.setattr(study_mod, "SELECTION_TABLES", fake_tables)
+    monkeypatch.setattr(study_mod, "CONFIRMATION_TABLES", conf_tables)
+    monkeypatch.setattr(summary_mod, "SELECTION_TABLES", fake_tables)
+    monkeypatch.setattr(summary_mod, "CONFIRMATION_TABLES", conf_tables)
+    monkeypatch.setattr(summary_mod, "REQUIRED_BACKENDS", ("fake",))
+    monkeypatch.setattr(summary_mod, "REQUIRED_FOLDS", (0,))
+    monkeypatch.setattr(summary_mod, "REQUIRED_CONTEXT_SIZES", (32,))
+    monkeypatch.setattr(summary_mod, "IMAGE_TUNED_CONFIRMATION_7", ())
+    monkeypatch.setattr(summary_mod, "IMAGE_ALL_CONFIRMATION_12", ())
+    monkeypatch.setattr(study_mod, "_check_encoder_caches", lambda **_: None)
+    monkeypatch.setattr(_common, "check_backends", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        _common,
+        "model_identity",
+        lambda spec, params: ("fake", "fake-v1", "{}"),
+    )
+    monkeypatch.setattr(_common, "set_gpu_memory_limit", lambda *_: None)
+    monkeypatch.setattr(
+        _common,
+        "setup",
+        lambda *a, **kw: {"commit": "fakeabc", "machine": "test"},
+    )
+    monkeypatch.setattr(
+        _common, "make_model", lambda *a, **kw: _FakeEstimator(score_scale=1.0)
+    )
+
+    def _fake_load(
+        table_name: str, data_home: str | None, *, images: bool = True
+    ) -> tuple[pd.DataFrame, np.ndarray[Any, Any], dict[str, str]]:
+        del table_name, data_home, images
+        rng = np.random.default_rng(7)
+        n_rows = 60
+        X = pd.DataFrame(
+            {
+                "f0": rng.normal(size=n_rows),
+                "txt": pd.Series(
+                    [list(rng.normal(size=6)) for _ in range(n_rows)],
+                    dtype=object,
+                ),
+            }
+        )
+        return X, rng.normal(size=n_rows), {"txt": "text"}
+
+    monkeypatch.setattr(study_mod, "_load_multabench_cached", _fake_load)
+    monkeypatch.setattr(
+        study_mod,
+        "_build_column_encoders",
+        lambda mods: {
+            k: study_mod._FixedEmbeddingEncoder(width=6) for k in mods
+        },
+    )
+    monkeypatch.setattr(
+        _common,
+        "score",
+        lambda est, X, y: {
+            "crps": (
+                0.8
+                if (
+                    hasattr(est, "__getitem__")
+                    and est[0].noise_floor is True
+                    and est[0].table == "corr"
+                    and est[0].n_columns == 120
+                )
+                else 1.2
+            ),
+            "cde_loss": 0.0,
+            "nll": 0.0,
+            "rmse": 1.0,
+        },
+    )
+
+    out_csv = tmp_path / "sel_win.csv"
+    base_args = [
+        "--out",
+        str(out_csv),
+        "--models",
+        "fake:fake-v1",
+        "--folds",
+        "0",
+        "--context-sizes",
+        "32",
+        "--max-test",
+        "16",
+    ]
+    study_mod.main(["--stage", "selection", *base_args])
+
+    with pytest.raises(ValueError, match="winner is 'floor'"):
+        study_mod.main(
+            ["--stage", "confirmation", "--candidate", "keep", *base_args]
+        )
+
+    study_mod.main(
+        ["--stage", "confirmation", "--candidate", "floor", *base_args]
+    )
+    conf_df = summary_mod.read_results_csv(out_csv)
+    assert set(conf_df["stage"].unique()) == {"selection", "confirmation"}
+
+    # Selection that keeps default refuses confirmation for any candidate.
+    def_csv = tmp_path / "sel_def.csv"
+    monkeypatch.setattr(
+        _common,
+        "score",
+        lambda est, X, y: {
+            "crps": (
+                0.8
+                if (
+                    hasattr(est, "__getitem__")
+                    and est[0].noise_floor is False
+                    and est[0].table == "corr"
+                    and est[0].n_columns == 120
+                    and est[0].reducer == "pca"
+                )
+                else 1.2
+            ),
+            "cde_loss": 0.0,
+            "nll": 0.0,
+            "rmse": 1.0,
+        },
+    )
+    def_args = [
+        "--out",
+        str(def_csv),
+        "--models",
+        "fake:fake-v1",
+        "--folds",
+        "0",
+        "--context-sizes",
+        "32",
+        "--max-test",
+        "16",
+    ]
+    study_mod.main(["--stage", "selection", *def_args])
+    with pytest.raises(ValueError, match="no winning candidate"):
+        study_mod.main(
+            ["--stage", "confirmation", "--candidate", "floor", *def_args]
+        )

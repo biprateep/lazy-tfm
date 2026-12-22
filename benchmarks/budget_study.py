@@ -254,6 +254,39 @@ def _build_column_encoders(
     return {column: kind for column, kind in modalities.items()}
 
 
+def _resolve_encoder(spec: Any) -> encoders.BaseEncoder:
+    """Resolves a modality/encoder name or returns an encoder instance."""
+    if isinstance(spec, str):
+        return encoders.get_encoder(spec)
+    return spec
+
+
+def _preencode_table_items(
+    X: pd.DataFrame,
+    modalities: Mapping[str, str],
+) -> None:
+    """Encodes every item column once outside timed blocks to warm disk cache.
+
+    Evicts loaded pretrained encoder networks afterward so they do not hold
+    VRAM or memory during timed model runs while leaving disk-cached
+    embeddings intact.
+    """
+    col_encoders = _build_column_encoders(modalities)
+    for col, spec in col_encoders.items():
+        enc = _resolve_encoder(spec)
+        enc.fit(X[col])
+        enc.transform(X[col])
+    lazy.clear_model_cache()
+
+
+def _rotated_arms(arms: Sequence[str], slot_index: int) -> tuple[str, ...]:
+    """Rotates ``arms`` deterministically by ``slot_index``."""
+    if not arms:
+        return ()
+    shift = slot_index % len(arms)
+    return tuple(arms[shift:]) + tuple(arms[:shift])
+
+
 def _fit_and_score_row(
     *,
     model_spec: str,
@@ -537,12 +570,19 @@ def _run_stage(
     }
     _common.save_manifest(manifest, mpath)
 
+    slot_index = 0
+    active_model_spec: str | None = None
     for table_name in tables:
         X, y, modalities = _load_multabench_cached(
             table_name, args.data_home, images=not args.no_images
         )
         split_meta: dict[str, Any] = {}
         manifest["splits"][table_name] = split_meta
+        table_splits: dict[
+            tuple[int, int], tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]
+        ] = {}
+        used_parts: list[np.ndarray[Any, Any]] = []
+        needs_preencode = False
         for fold in args.folds:
             for ctx in args.context_sizes:
                 train_idx, test_idx = _make_split(
@@ -552,12 +592,41 @@ def _run_stage(
                     max_test=args.max_test,
                     seed=args.seed,
                 )
+                table_splits[(int(fold), int(ctx))] = (train_idx, test_idx)
+                used_parts.append(train_idx)
+                used_parts.append(test_idx)
                 split_meta[f"context_size={ctx},fold={fold}"] = {
                     "n_train": int(len(train_idx)),
                     "n_test": int(len(test_idx)),
                     "train_sha256": _indices_sha256(train_idx),
                     "test_sha256": _indices_sha256(test_idx),
                 }
+                for model_info in model_entries:
+                    backend = model_info["backend"]
+                    version = model_info["version"]
+                    for arm in arms:
+                        if arm == "tabular_only":
+                            continue
+                        key = (
+                            stage,
+                            table_name,
+                            int(fold),
+                            int(ctx),
+                            backend,
+                            version,
+                            arm,
+                            int(args.seed),
+                        )
+                        if key not in done:
+                            needs_preencode = True
+
+        if needs_preencode and modalities and used_parts:
+            used_idx = np.unique(np.concatenate(used_parts))
+            _preencode_table_items(X.iloc[used_idx], modalities)
+
+        for fold in args.folds:
+            for ctx in args.context_sizes:
+                train_idx, test_idx = table_splits[(int(fold), int(ctx))]
                 train = (X.iloc[train_idx], y[train_idx])
                 test = (X.iloc[test_idx], y[test_idx])
                 for model_info in model_entries:
@@ -565,7 +634,15 @@ def _run_stage(
                     backend = model_info["backend"]
                     version = model_info["version"]
                     params_json = model_info["params"]
-                    for arm in arms:
+                    if (
+                        active_model_spec is not None
+                        and active_model_spec != spec
+                    ):
+                        lazy.clear_model_cache()
+                    active_model_spec = spec
+                    ordered_arms = _rotated_arms(arms, slot_index)
+                    slot_index += 1
+                    for arm in ordered_arms:
                         key = (
                             stage,
                             table_name,
@@ -1101,6 +1178,24 @@ def main(argv: Sequence[str] | None = None) -> None:
         winner = sel.selected_candidate
     else:
         winner = str(args.candidate)
+        if args.out.exists():
+            existing_summary = _budget_study_summary.summarize_csv(
+                args.out, manifest_path=args.manifest_path
+            )
+            if existing_summary.selection is not None:
+                sel = existing_summary.selection
+                if sel.selected_candidate is None:
+                    raise ValueError(
+                        f"{args.out} holds a selection stage with decision "
+                        f"{sel.decision!r} (no winning candidate); refusing "
+                        f"to run confirmation for {winner!r}"
+                    )
+                if sel.selected_candidate != winner:
+                    raise ValueError(
+                        f"{args.out} holds a finished selection whose winner "
+                        f"is {sel.selected_candidate!r}, not {winner!r}; "
+                        "refusing to run confirmation"
+                    )
 
     conf_arms = (BASELINE, winner, *ref_arms)
     _run_stage(

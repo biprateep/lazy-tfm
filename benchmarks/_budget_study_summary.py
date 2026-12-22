@@ -825,6 +825,7 @@ def summarize_confirmation(
     manifest_runs: Sequence[Mapping[str, Any]] | None,
     *,
     candidate: str | None = None,
+    selection: SelectionSummary | None = None,
 ) -> ConfirmationSummary:
     """Evaluates Stage 2 confirmation on the 28 confirmation tables."""
     stage_df = frame.loc[frame["stage"] == "confirmation"]
@@ -886,6 +887,32 @@ def summarize_confirmation(
         )
 
     issues = list(manifest_issues)
+    has_selection = (
+        selection is not None
+        or bool((frame["stage"] == "selection").any())
+        or any(r.get("stage") == "selection" for r in manifest_runs)
+    )
+    if has_selection:
+        sel = (
+            selection
+            if selection is not None
+            else summarize_selection(frame, manifest_runs)
+        )
+        if sel.decision is None or sel.decision == "no_conclusion":
+            issues.append(
+                f"selection stage has no decision ({sel.decision!r}); "
+                f"cannot adopt confirmation candidate {chosen!r}"
+            )
+        elif sel.decision == "keep_default" or sel.selected_candidate is None:
+            issues.append(
+                f"selection stage kept default ({sel.decision!r}); "
+                f"cannot adopt confirmation candidate {chosen!r}"
+            )
+        elif sel.selected_candidate != chosen:
+            issues.append(
+                f"confirmed candidate {chosen!r} does not match "
+                f"selection winner {sel.selected_candidate!r}"
+            )
     issues.extend(
         _check_completeness(
             stage_df,
@@ -964,7 +991,9 @@ def summarize_csv(
         summarize_selection(frame, runs) if "selection" in stages else None
     )
     confirmation = (
-        summarize_confirmation(frame, runs, candidate=candidate)
+        summarize_confirmation(
+            frame, runs, candidate=candidate, selection=selection
+        )
         if "confirmation" in stages
         else None
     )
