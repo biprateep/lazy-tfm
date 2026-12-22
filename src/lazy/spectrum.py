@@ -423,6 +423,8 @@ class _Recipe:
         module: Lazy helper module in ``lazy`` holding the loader.
         loader: Name of the loader function inside ``module``.
         requires: Extra packages needed alongside ``package``.
+        cache_tag: Optional tag appended to the embedding cache identity when
+            a recipe's preprocessing changes outputs.
     """
 
     states: int
@@ -430,6 +432,7 @@ class _Recipe:
     module: str
     loader: str
     requires: tuple[str, ...] = ()
+    cache_tag: str = ""
 
 
 class Pretrained(_pretrained.SequencePretrainedEncoder, _SpectrumEncoder):
@@ -469,6 +472,7 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SpectrumEncoder):
             module="_spectrum_moment",
             loader="load_moment",
             requires=("safetensors",),
+            cache_tag="const-zero-v1",
         ),
         "mantis-v2": _Recipe(
             256,
@@ -500,6 +504,12 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SpectrumEncoder):
     def _package(self) -> str:
         """The primary distribution that constructs and loads ``model``."""
         return self._recipe().package
+
+    def _identity_head(self) -> list[str]:
+        """Appends a recipe's cache tag when constant-window scaling changed."""
+        head = super()._identity_head()
+        tag = self._recipe().cache_tag
+        return [*head, tag] if tag else head
 
     def _length(self, item: Any) -> int:
         """Number of spectral channels, grouping similar lengths in batches."""

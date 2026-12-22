@@ -35,8 +35,11 @@ def _revin_normalize(values: Any, eps: float, mask: Any = None) -> Any:
     """Overflow-safe differentiable reversible instance normalization."""
     torch, _, _ = _torch()
     if mask is None:
+        const = values.amax(dim=-1, keepdim=True) == values.amin(
+            dim=-1, keepdim=True
+        )
         mean = values.mean(dim=-1, keepdim=True)
-        centred = values - mean
+        centred = torch.where(const, values * 0.0 + 0.0, values - mean)
         scale = (
             centred.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e-30)
         )
@@ -44,11 +47,22 @@ def _revin_normalize(values: Any, eps: float, mask: Any = None) -> Any:
         stdev = scale * _arrays.deviation(variance, 0.0) + eps
         return centred / stdev
     observed = mask.unsqueeze(1).expand_as(values).bool()
-    count = observed.sum(dim=-1, keepdim=True).clamp(min=1)
-    mean = torch.where(observed, values, 0.0).sum(dim=-1, keepdim=True) / count
-    centred = torch.where(observed, values - mean, 0.0)
+    count = observed.sum(dim=-1, keepdim=True)
+    lo = torch.where(observed, values, float("inf")).amin(dim=-1, keepdim=True)
+    hi = torch.where(observed, values, float("-inf")).amax(dim=-1, keepdim=True)
+    const = (count <= 1) | (hi == lo)
+    safe_count = count.clamp(min=1)
+    mean = (
+        torch.where(observed, values, 0.0).sum(dim=-1, keepdim=True)
+        / safe_count
+    )
+    centred = torch.where(
+        observed,
+        torch.where(const, values * 0.0 + 0.0, values - mean),
+        0.0,
+    )
     scale = centred.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e-30)
-    variance = (centred / scale).square().sum(dim=-1, keepdim=True) / count
+    variance = (centred / scale).square().sum(dim=-1, keepdim=True) / safe_count
     stdev = scale * _arrays.deviation(variance, 0.0) + eps
     return torch.where(observed, centred / stdev, 0.0)
 
