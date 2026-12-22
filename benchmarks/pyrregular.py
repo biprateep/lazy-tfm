@@ -26,14 +26,19 @@ Pre-committed comparison rule (updated before any benchmark result exists):
   mean of per-dataset ratios so datasets have equal weight.
 * **Default-change criterion:** pair strictly on
   ``(dataset, network, backend, version, params, seed)`` before averaging.
-  Keep ``Resample(method="bin")`` unless ALL hold: (1) zero one-sided
-  failed/unpaired pairs, (2) at least 5 differing paired datasets (else
-  ``"no_conclusion"``), (3) mean ``dBSS > 0`` with 95% paired bootstrap CI
-  (10,000 resamples, seed 0) strictly above 0, (4) wins (``dBSS_d > 0``) on
-  strictly more than 50% of differing datasets, (5) geometric mean fit+score
-  runtime ratio ``< 2.0x``, and (6) geometric mean peak GPU memory ratio
-  ``< 1.5x`` (unmeasured ``NaN`` gives ``"no_conclusion"``). ``classical``
-  arms do not affect the decision and can run via ``--arms classical``.
+  Datasets that fail to load (``load_error``) are listed by name and force
+  ``"no_conclusion"`` until loaded or omitted via ``--datasets``. Pairs where
+  both ``"bin"`` and ``"linear"`` fail are listed with both errors, left out
+  of paired averages, and do not block; one-sided failures still block.
+  Keep ``Resample(method="bin")`` unless ALL hold: (1) zero ``load_error``
+  datasets and zero one-sided failed/unpaired pairs, (2) at least 5 differing
+  paired datasets (else ``"no_conclusion"``), (3) mean ``dBSS > 0`` with 95%
+  paired bootstrap CI (10,000 resamples, seed 0) strictly above 0, (4) wins
+  (``dBSS_d > 0``) on strictly more than 50% of differing datasets,
+  (5) geometric mean fit+score runtime ratio ``< 2.0x``, and (6) geometric mean
+  peak GPU memory ratio ``< 1.5x`` (unmeasured ``NaN`` gives
+  ``"no_conclusion"``). ``classical`` arms do not affect the decision and can
+  run via ``--arms classical``.
 * **Install and smoke run:**
   ``uv sync --extra tabpfn --extra encoders --extra tfc-t0 --extra tirex``
   (omit ``tirex`` via ``--networks`` if absent). Run a small real dataset

@@ -35,7 +35,9 @@ def _safe_log_ratio(num: float, den: float) -> float:
 
 def _check_csv_consistency(df: pd.DataFrame, path: pathlib.Path) -> None:
     """Refuses mixed column budgets or row caps inside one CSV."""
-    non_base = df.loc[df["arm"] != "no_series"]
+    non_base = df.loc[
+        (df["arm"] != "no_series") & (df["arm_group"] != "load_error")
+    ]
     for (bk, ver, pj), grp in non_base.groupby(
         ["backend", "version", "params"], dropna=False
     ):
@@ -52,8 +54,18 @@ def _check_csv_consistency(df: pd.DataFrame, path: pathlib.Path) -> None:
 def _collect_pairs(
     active: pd.DataFrame,
     baselines: Mapping[str, float],
-) -> tuple[list[dict[str, Any]], list[dict[str, str]], set[str]]:
-    """Pairs ``bin`` and ``linear`` rows on ``(dataset, network, seed)``."""
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, str]],
+    list[dict[str, str]],
+    set[str],
+]:
+    """Pairs ``bin`` and ``linear`` rows on ``(dataset, network, seed)``.
+
+    Pairs where both sides failed (or both have non-finite Brier) are placed in
+    ``both_failed`` so they are reported and excluded without blocking. Single
+    missing or one-sided failures are placed in ``unpaired`` and block.
+    """
     slots: dict[tuple[str, str, int], dict[str, dict[str, Any]]] = {}
     for rec in active.to_dict(orient="records"):
         slot = (str(rec["dataset"]), str(rec["network"]), int(rec["seed"]))
@@ -61,6 +73,7 @@ def _collect_pairs(
     base_excl: set[str] = set()
     ok_pairs: list[dict[str, Any]] = []
     unpaired: list[dict[str, str]] = []
+    both_failed: list[dict[str, str]] = []
     for (ds, net, sd), sides in sorted(slots.items()):
         rb, rl = sides.get("bin"), sides.get("linear")
         if rb is None or rl is None:
@@ -71,6 +84,17 @@ def _collect_pairs(
                     "network": net,
                     "seed": str(sd),
                     "reason": f"missing {miss}",
+                }
+            )
+            continue
+        if rb["status"] == "error" and rl["status"] == "error":
+            both_failed.append(
+                {
+                    "dataset": ds,
+                    "network": net,
+                    "seed": str(sd),
+                    "bin_error": str(rb.get("error", "")),
+                    "linear_error": str(rl.get("error", "")),
                 }
             )
             continue
@@ -93,6 +117,17 @@ def _collect_pairs(
             base_excl.add(ds)
             continue
         bb, bl = float(rb["brier"]), float(rl["brier"])
+        if not math.isfinite(bb) and not math.isfinite(bl):
+            both_failed.append(
+                {
+                    "dataset": ds,
+                    "network": net,
+                    "seed": str(sd),
+                    "bin_error": "non-finite brier",
+                    "linear_error": "non-finite brier",
+                }
+            )
+            continue
         if not (math.isfinite(bb) and math.isfinite(bl)):
             unpaired.append(
                 {
@@ -118,7 +153,7 @@ def _collect_pairs(
                 ),
             }
         )
-    return ok_pairs, unpaired, base_excl
+    return ok_pairs, unpaired, both_failed, base_excl
 
 
 def _summarize_group(
@@ -127,13 +162,27 @@ def _summarize_group(
     *,
     n_boot: int,
     seed: int,
+    global_load_errors: set[str] | None = None,
 ) -> dict[str, Any]:
     """Summarizes strictly paired ``linear`` vs ``bin`` for one model group."""
     res = group.loc[group["arm_group"] == "resample"]
+    recovered_ds = set(
+        res.loc[
+            res["status"].isin(["ok", "tie", "excluded"]), "dataset"
+        ].astype(str)
+    )
+    grp_load_err = set(
+        group.loc[group["arm_group"] == "load_error", "dataset"].astype(str)
+    )
+    load_err_ds = sorted(
+        (grp_load_err | (global_load_errors or set())) - recovered_ds
+    )
     excl_ds = sorted(res.loc[res["status"] == "excluded", "dataset"].unique())
     tie_ds = sorted(res.loc[res["status"] == "tie", "dataset"].unique())
     active = res.loc[~res["status"].isin(["excluded", "tie"])]
-    ok_pairs, unpaired, base_excl = _collect_pairs(active, baselines)
+    ok_pairs, unpaired, both_failed, base_excl = _collect_pairs(
+        active, baselines
+    )
     pdf = pd.DataFrame(ok_pairs)
     by_ds: list[dict[str, Any]] = []
     per_net: list[dict[str, Any]] = []
@@ -187,7 +236,7 @@ def _summarize_group(
         if not math.isfinite(gpu_r)
         else ("PASS" if gpu_r < 1.5 else "FAIL")
     )
-    if unpaired or n_diff < MIN_PAIRED_DATASETS:
+    if load_err_ds or unpaired or n_diff < MIN_PAIRED_DATASETS:
         rec = "no_conclusion"
     elif lo > 0.0 and win_f > 0.5 and math.isfinite(rt_r) and rt_r < 2.0:
         if not math.isfinite(gpu_r):
@@ -213,8 +262,10 @@ def _summarize_group(
         "n_ties": len(tie_ds),
         "tie_datasets": tie_ds,
         "excluded_datasets": excl_ds,
+        "load_error_datasets": load_err_ds,
         "baseline_excluded_datasets": sorted(base_excl),
         "unpaired_pairs": unpaired,
+        "both_failed_pairs": both_failed,
         "top_contributions": top,
         "per_network": per_net,
         "recommendation": rec,
@@ -229,6 +280,7 @@ def _summarize_group(
             "gpu_ratio": gpu_r,
         },
         "checks": {
+            "no_load_errors": not load_err_ds,
             "no_unpaired_failures": not unpaired,
             "min_datasets": n_diff >= MIN_PAIRED_DATASETS,
             "dbss_ci_low_gt_0": bool(math.isfinite(lo) and lo > 0.0),
@@ -261,13 +313,24 @@ def summarize(
         for r in base_df.to_dict(orient="records")
         if math.isfinite(float(r["brier"])) and float(r["brier"]) > 0.0
     }
+    blank_load_errs = set(
+        dedup.loc[
+            (dedup["arm_group"] == "load_error")
+            & (dedup["backend"].fillna("").astype(str) == ""),
+            "dataset",
+        ].astype(str)
+    )
     groups: dict[str, dict[str, Any]] = {}
     for (bk, ver, pj), grp in dedup.loc[dedup["arm"] != "no_series"].groupby(
         ["backend", "version", "params"], dropna=False
     ):
         lbl = f"{bk}:{ver}" if ver else str(bk)
         groups[lbl if pj == "{}" else f"{lbl} {pj}"] = _summarize_group(
-            grp, baselines, n_boot=n_boot, seed=seed
+            grp,
+            baselines,
+            n_boot=n_boot,
+            seed=seed,
+            global_load_errors=blank_load_errs,
         )
     return {"groups": groups, "n_boot": n_boot, "seed": seed}
 
@@ -284,14 +347,26 @@ def print_summary(summary: Mapping[str, Any]) -> None:
         print(
             f"Differing: {g['n_differing']} | Ties: {g['n_ties']} | "
             f"Excluded: {len(g['excluded_datasets'])} | "
+            f"Load errors: {len(g['load_error_datasets'])} | "
             f"Baseline-excluded: {len(g['baseline_excluded_datasets'])}"
         )
         for title, items in (
             ("Excluded names", g["excluded_datasets"]),
+            ("Load-error names", g["load_error_datasets"]),
             ("Baseline-excluded names", g["baseline_excluded_datasets"]),
         ):
             if items:
                 print(f"  {title}: {', '.join(items)}")
+        if g["both_failed_pairs"]:
+            print(
+                f"  Both-sides failed (excluded, non-blocking, "
+                f"{len(g['both_failed_pairs'])}):"
+            )
+            for it in g["both_failed_pairs"][:20]:
+                print(
+                    f"    {it['dataset']} {it['network']} s={it['seed']}: "
+                    f"bin={it['bin_error']}; linear={it['linear_error']}"
+                )
         if g["unpaired_pairs"]:
             print(
                 f"  Unpaired/one-sided failures ({len(g['unpaired_pairs'])}):"

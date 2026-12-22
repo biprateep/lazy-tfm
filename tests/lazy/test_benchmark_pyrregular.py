@@ -669,3 +669,53 @@ def test_summarize_geom_mean_outliers_unpaired_and_exit_codes(
     s_base = benchmark.summarize(base_csv, n_boot=500, seed=0)
     (g_base,) = s_base["groups"].values()
     assert g_base["baseline_excluded_datasets"] == ["ds_00"]
+
+    # Load-error dataset is listed by name and forces no_conclusion + exit 2.
+    load_csv = tmp_path / "load_err.csv"
+    df_load = pd.read_csv(win_csv)
+    df_load["error"] = df_load["error"].astype(object)
+    load_row = df_load.loc[df_load["arm"] != "no_series"].iloc[0].copy()
+    load_row["dataset"] = "ds_load_fail"
+    load_row["arm"] = "load_dataset"
+    load_row["arm_group"] = "load_error"
+    load_row["status"] = "error"
+    load_row["n_train"] = np.nan
+    load_row["n_test"] = np.nan
+    load_row["error"] = "OSError: download failed"
+    pd.concat([df_load, pd.DataFrame([load_row])], ignore_index=True).to_csv(
+        load_csv, index=False
+    )
+    s_load = benchmark.summarize(load_csv, n_boot=500, seed=0)
+    (g_load,) = s_load["groups"].values()
+    assert g_load["load_error_datasets"] == ["ds_load_fail"]
+    assert g_load["checks"]["no_load_errors"] is False
+    assert g_load["recommendation"] == "no_conclusion"
+    with pytest.raises(SystemExit) as exc_load:
+        benchmark.main(["--summarize", str(load_csv)])
+    assert exc_load.value.code == 2
+    assert "ds_load_fail" in capsys.readouterr().out
+
+    # Both-sides failure is listed with both errors, excluded, non-blocking.
+    both_csv = tmp_path / "both_fail.csv"
+    df_both = pd.read_csv(win_csv)
+    df_both["error"] = df_both["error"].astype(object)
+    mask_b = (df_both["dataset"] == "ds_00") & (df_both["method"] == "bin")
+    mask_l = (df_both["dataset"] == "ds_00") & (df_both["method"] == "linear")
+    df_both.loc[mask_b, "status"] = "error"
+    df_both.loc[mask_b, "error"] = "ValueError: bin failed"
+    df_both.loc[mask_l, "status"] = "error"
+    df_both.loc[mask_l, "error"] = "ValueError: linear failed"
+    df_both.to_csv(both_csv, index=False)
+    s_both = benchmark.summarize(both_csv, n_boot=1_000, seed=0)
+    (g_both,) = s_both["groups"].values()
+    assert g_both["unpaired_pairs"] == []
+    assert len(g_both["both_failed_pairs"]) == 1
+    bf = g_both["both_failed_pairs"][0]
+    assert bf["dataset"] == "ds_00"
+    assert "bin failed" in bf["bin_error"]
+    assert "linear failed" in bf["linear_error"]
+    assert g_both["n_differing"] == 5
+    assert g_both["recommendation"] == "linear"
+    benchmark.main(["--summarize", str(both_csv)])
+    out_both = capsys.readouterr().out
+    assert "bin failed" in out_both and "linear failed" in out_both
