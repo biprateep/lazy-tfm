@@ -22,6 +22,7 @@ import numpy.typing as npt
 import pandas as pd
 
 from lazy import _typing
+from lazy import _warnings
 from lazy.encoders import _base
 
 IRREGULAR_COLUMNS: tuple[str, str, str] = ("time", "channel", "value")
@@ -213,17 +214,55 @@ def _sort_channels(labels: Sequence[Any], *, source: str) -> tuple[Any, ...]:
         ) from error
 
 
-def _check_known_channels(
-    observed: Sequence[Any], target: tuple[Any, ...], *, source: str
-) -> None:
-    """Verifies every label in ``observed`` belongs to ``target``."""
+def _filter_known_channels(
+    obs_unique: Sequence[Any],
+    unique_labels: Sequence[Any],
+    codes: npt.NDArray[np.intp],
+    observed: _typing.BoolArray,
+    target: tuple[Any, ...],
+    *,
+    source: str,
+) -> tuple[_typing.BoolArray, tuple[str, ...]]:
+    """Drops finite rows in unknown channels; errors if no known row remains."""
     known = set(target)
-    unknown = sorted({repr(c) for c in observed if c not in known})
-    if unknown:
+    unknown = sorted({repr(c) for c in obs_unique if c not in known})
+    if not unknown:
+        return observed, ()
+    known_mask = np.array([ch in known for ch in unique_labels], dtype=bool)
+    keep = observed & known_mask[codes]
+    if not bool(keep.any()):
         raise ValueError(
             f"unknown channel(s) in {source}: {', '.join(unknown)}; "
             f"expected one of {target}"
         )
+    return keep, tuple(unknown)
+
+
+def warn_unknown_channels(
+    dropped_by_row: Sequence[tuple[str, ...]],
+    *,
+    channels: tuple[Any, ...],
+    n_rows: int,
+) -> None:
+    """Emits one :class:`~lazy.LazyWarning` for dropped unknown channels.
+
+    Args:
+        dropped_by_row: Per-row tuples of formatted unknown channel labels
+            dropped from irregular series with at least one known observation.
+        channels: Expected ordered channel vocabulary.
+        n_rows: Total number of items processed in the call.
+    """
+    if not dropped_by_row:
+        return
+    seen_labels: set[str] = set()
+    for row in dropped_by_row:
+        seen_labels.update(row)
+    labels = ", ".join(sorted(seen_labels))
+    _warnings.warn(
+        f"dropped unknown channel(s) {labels} in {len(dropped_by_row)} of "
+        f"{n_rows} irregular series; expected one of {channels}",
+        _warnings.LazyWarning,
+    )
 
 
 def looks_like_irregular_frame(item: Any) -> bool:
@@ -560,20 +599,28 @@ def _build_irregular_series(
     ],
     *,
     channels: Sequence[Any] | None = None,
-) -> IrregularSeries:
-    """Builds :class:`IrregularSeries` from already validated columns."""
+) -> tuple[IrregularSeries, tuple[str, ...]]:
+    """Builds :class:`IrregularSeries` and reports dropped unknown labels."""
     raw_values, parsed_times, codes, unique_labels, observed = parsed
-    obs_values = raw_values[observed]
-    obs_codes = codes[observed]
-    obs_unique = [unique_labels[c] for c in np.unique(obs_codes).tolist()]
+    obs_codes_all = codes[observed]
+    obs_unique = [unique_labels[c] for c in np.unique(obs_codes_all).tolist()]
     if channels is None:
         channel_order = _sort_channels(obs_unique, source="column 'channel'")
+        keep = observed
+        dropped: tuple[str, ...] = ()
     else:
         channel_order = _validated_channels(channels)
-        _check_known_channels(
-            obs_unique, channel_order, source="column 'channel'"
+        keep, dropped = _filter_known_channels(
+            obs_unique,
+            unique_labels,
+            codes,
+            observed,
+            channel_order,
+            source="column 'channel'",
         )
-    sort_keys, rel_times, span = _relative_times(parsed_times, observed)
+    obs_values = raw_values[keep]
+    obs_codes = codes[keep]
+    sort_keys, rel_times, span = _relative_times(parsed_times, keep)
     values, times, mask = _fill_irregular_arrays(
         obs_codes,
         unique_labels,
@@ -582,7 +629,7 @@ def _build_irregular_series(
         rel_times,
         obs_values,
     )
-    return IrregularSeries(
+    series = IrregularSeries(
         values=values,
         times=times,
         mask=mask,
@@ -590,6 +637,7 @@ def _build_irregular_series(
         span=span,
         time_unit=parsed_times.unit,
     )
+    return series, dropped
 
 
 def parse_irregular(
@@ -599,7 +647,11 @@ def parse_irregular(
 
     Duplicate ``(time, channel)`` rows are retained in input order, non-finite
     ``'value'`` entries (including ``inf``) are dropped as unobserved, and
-    ``t0`` is the earliest timestamp with a finite ``'value'``.
+    ``t0`` is the earliest timestamp with a finite ``'value'``. When
+    ``channels`` is provided, unknown channels are dropped with a
+    :class:`~lazy.LazyWarning` before computing ``t0`` and ``span`` if at
+    least one known channel has a finite observation; otherwise ``ValueError``
+    is raised.
 
     Args:
         frame: DataFrame with columns ``('time', 'channel', 'value')``.
@@ -612,7 +664,8 @@ def parse_irregular(
 
     Raises:
         ValueError: If columns, dtypes, timestamps, channels, or finite
-            ``'value'`` observations are invalid.
+            ``'value'`` observations are invalid, or if finite observations lie
+            only in unknown channels.
     """
     parsed = _parse_columns(frame)
     if parsed is None:
@@ -620,7 +673,10 @@ def parse_irregular(
             "column 'value' in an irregular time series has no finite "
             "observation"
         )
-    return _build_irregular_series(parsed, channels=channels)
+    series, dropped = _build_irregular_series(parsed, channels=channels)
+    if dropped:
+        warn_unknown_channels([dropped], channels=series.channels, n_rows=1)
+    return series
 
 
 def from_regular(
@@ -701,21 +757,33 @@ def from_regular(
 
 
 def parse_optional_item(
-    item: Any, *, channels: Sequence[Any] | None = None
+    item: Any,
+    *,
+    channels: Sequence[Any] | None = None,
+    dropped_unknown: list[tuple[str, ...]] | None = None,
 ) -> IrregularSeries | None:
     """Parses one series item in a single pass, returning ``None`` if missing.
+
+    For irregular frames with ``channels`` given, unknown channels alongside
+    at least one known channel with a finite observation are dropped before
+    computing ``t0`` and ``span``; when ``dropped_unknown`` is ``None``, emits
+    a :class:`~lazy.LazyWarning` directly, otherwise appends the formatted
+    dropped labels so batch callers can emit one warning per call.
 
     Args:
         item: Missing marker, irregular long DataFrame, 1-D/2-D regular
             array, or wide DataFrame.
         channels: Optional ordered channel vocabulary.
+        dropped_unknown: Optional collector list populated with per-item
+            tuples of formatted dropped unknown channel labels.
 
     Returns:
         An :class:`IrregularSeries`, or ``None`` when ``item`` is missing,
         empty, or has no finite observation.
 
     Raises:
-        ValueError: If ``item`` or ``channels`` is invalid.
+        ValueError: If ``item`` or ``channels`` is invalid, or if an irregular
+            item has finite observations only in unknown channels.
     """
     if _base._is_missing(item):  # noqa: SLF001 - shared missing semantics.
         return None
@@ -723,7 +791,15 @@ def parse_optional_item(
         parsed = _parse_columns(item)
         if parsed is None:
             return None
-        return _build_irregular_series(parsed, channels=channels)
+        series, dropped = _build_irregular_series(parsed, channels=channels)
+        if dropped:
+            if dropped_unknown is None:
+                warn_unknown_channels(
+                    [dropped], channels=series.channels, n_rows=1
+                )
+            else:
+                dropped_unknown.append(dropped)
+        return series
     if is_missing_series(item):
         return None
     return from_regular(item, channels=channels)
@@ -824,7 +900,13 @@ def stack_irregular(
             are invalid.
     """
     target = _validated_channels(channels)
-    parsed = [parse_optional_item(item, channels=target) for item in items]
+    dropped_unknown: list[tuple[str, ...]] = []
+    parsed = [
+        parse_optional_item(
+            item, channels=target, dropped_unknown=dropped_unknown
+        )
+        for item in items
+    ]
 
     valid = [series for series in parsed if series is not None]
     if valid:
@@ -844,6 +926,7 @@ def stack_irregular(
         times[idx, :, :width] = entry.times
         mask[idx, :, :width] = entry.mask
         spans[idx] = entry.span
+    warn_unknown_channels(dropped_unknown, channels=target, n_rows=len(items))
     return IrregularBatch(
         values=values,
         times=times,

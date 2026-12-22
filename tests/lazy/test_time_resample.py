@@ -971,3 +971,119 @@ def test_all_missing_explicit_step_fit_accepts_regular_and_irregular():
         torch.ones((1, 1, 2), dtype=torch.bool),
     )
     np.testing.assert_array_equal(fwd_reg.numpy(), fwd_irr.numpy())
+
+
+@pytest.mark.parametrize("method", ["bin", "linear"])
+def test_resample_drops_unknown_channels_once_without_shifting_t0_or_span(
+    method,
+):
+    train = [
+        _frame([(0.0, "g", 1.0), (2.0, "g", 3.0), (1.0, "r", 5.0)]),
+        _frame([(0.0, "g", 2.0), (1.0, "r", 4.0), (3.0, "r", 6.0)]),
+    ]
+    clean_a = _frame([(10.0, "g", 2.0), (12.0, "g", 6.0), (14.0, "r", 8.0)])
+    mixed_a = _frame(
+        [
+            (0.0, "Capillary refill rate", 99.0),
+            (10.0, "g", 2.0),
+            (12.0, "g", 6.0),
+            (14.0, "r", 8.0),
+            (30.0, "Capillary refill rate", 100.0),
+        ]
+    )
+    clean_b = _frame([(5.0, "g", 1.0), (8.0, "r", 5.0)])
+    mixed_b = _frame(
+        [
+            (-2.0, "extra", 42.0),
+            (5.0, "g", 1.0),
+            (8.0, "r", 5.0),
+            (19.0, "extra", 43.0),
+        ]
+    )
+    all_nan_unknown = _frame(
+        [(0.0, "Capillary refill rate", np.nan), (1.0, "g", np.nan)]
+    )
+    empty = _frame([])
+    fitted = lazy_time.Resample(method=method, step=1.0).fit(train)
+
+    expected_out, expected_spans = fitted._transform_with_spans(
+        [clean_a, clean_b, None, empty, all_nan_unknown]
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        got_out, got_spans = fitted._transform_with_spans(
+            [mixed_a, mixed_b, None, empty, all_nan_unknown]
+        )
+
+    assert len(caught) == 1
+    assert caught[0].category is lazy.LazyWarning
+    assert caught[0].filename == __file__
+    msg = str(caught[0].message)
+    assert "Capillary refill rate" in msg
+    assert "extra" in msg
+    assert "2 of 5" in msg
+    assert got_out[2] is None and got_out[3] is None and got_out[4] is None
+    np.testing.assert_array_equal(got_spans, expected_spans)
+    for got_row, exp_row in zip(got_out[:2], expected_out[:2], strict=True):
+        np.testing.assert_array_equal(got_row, exp_row)
+
+    # Known channel present only with NaN + unknown finite raises ValueError.
+    only_unknown = _frame(
+        [(0.0, "g", np.nan), (1.0, "Capillary refill rate", 2.0)]
+    )
+    with warnings.catch_warnings(record=True) as caught_err:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="unknown channel"):
+            fitted.transform([mixed_a, only_unknown])
+    assert not caught_err
+
+    # Datetime timestamps keep t0 and span invariant in seconds.
+    base = pd.Timestamp("2026-01-01T00:00:00Z")
+    dt_clean = pd.DataFrame(
+        {
+            "time": [
+                base + pd.Timedelta(seconds=10),
+                base + pd.Timedelta(seconds=12),
+            ],
+            "channel": ["g", "g"],
+            "value": [1.0, 3.0],
+        }
+    )
+    dt_mixed = pd.DataFrame(
+        {
+            "time": [
+                base,
+                base + pd.Timedelta(seconds=10),
+                base + pd.Timedelta(seconds=12),
+                base + pd.Timedelta(seconds=40),
+            ],
+            "channel": [
+                "Capillary refill rate",
+                "g",
+                "g",
+                "Capillary refill rate",
+            ],
+            "value": [9.0, 1.0, 3.0, 9.0],
+        }
+    )
+    dt_fit = lazy_time.Resample(method=method, step=pd.Timedelta("1s")).fit(
+        [dt_clean]
+    )
+    dt_exp, dt_exp_spans = dt_fit._transform_with_spans([dt_clean])
+    with pytest.warns(lazy.LazyWarning, match="Capillary refill rate"):
+        dt_got, dt_got_spans = dt_fit._transform_with_spans([dt_mixed])
+    np.testing.assert_array_equal(dt_got_spans, dt_exp_spans)
+    np.testing.assert_array_equal(dt_got[0], dt_exp[0])
+
+    # Regular wide DataFrame channel-count mismatch still raises ValueError.
+    wide_one = pd.DataFrame({"g": [1.0, 2.0, 3.0]})
+    wide_two = pd.DataFrame({"g": [1.0, 2.0, 3.0], "r": [4.0, 5.0, 6.0]})
+    wide_fit = lazy_time.Resample(method=method, step=1.0).fit([wide_one])
+    with warnings.catch_warnings(record=True) as caught_wide:
+        warnings.simplefilter("always")
+        with pytest.raises(
+            ValueError,
+            match=r"expected channels \(0,\), got positional \(0, 1\)",
+        ):
+            wide_fit.transform([wide_two])
+    assert not caught_wide

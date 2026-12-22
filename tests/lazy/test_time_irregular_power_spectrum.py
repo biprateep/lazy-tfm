@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import pickle
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -714,3 +715,91 @@ def test_set_params_n_octaves_without_refit_uses_fitted_width():
     assert list(enc.get_feature_names_out()) == names_before
     assert len(names_before) == 13
     assert enc.transform(items).shape == (2, 13)
+
+
+def test_power_spectrum_drops_unknown_channels_once_with_invariant_outputs():
+    train = _sample_irregular_items()
+    clean_a = _irr_frame(
+        [
+            (10.0, "g", 1.0),
+            (11.0, "g", 3.0),
+            (12.0, "g", 2.0),
+            (13.0, "g", 5.0),
+            (14.0, "g", 4.0),
+            (10.5, "r", 2.0),
+            (11.5, "r", 1.0),
+            (12.5, "r", 4.0),
+            (13.5, "r", 3.0),
+            (14.5, "r", 6.0),
+        ]
+    )
+    mixed_a = _irr_frame(
+        [
+            (0.0, "Capillary refill rate", 99.0),
+            *clean_a.itertuples(index=False, name=None),
+            (50.0, "Capillary refill rate", 100.0),
+        ]
+    )
+    clean_b = _irr_frame(
+        [
+            (5.0, "g", 2.0),
+            (6.0, "g", 4.0),
+            (7.0, "g", 1.0),
+            (8.0, "g", 3.0),
+            (5.5, "r", 3.0),
+            (6.5, "r", 1.0),
+            (7.5, "r", 5.0),
+            (8.5, "r", 2.0),
+        ]
+    )
+    mixed_b = _irr_frame(
+        [
+            (-5.0, "extra", 12.0),
+            *clean_b.itertuples(index=False, name=None),
+            (30.0, "extra", -12.0),
+        ]
+    )
+    all_nan_unknown = _irr_frame(
+        [(0.0, "Capillary refill rate", np.nan), (1.0, "g", np.nan)]
+    )
+    empty = _irr_frame([])
+
+    enc = lazy_time.PowerSpectrum().fit(train)
+    expected = enc.transform([clean_a, clean_b, None, empty, all_nan_unknown])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        got = enc.transform([mixed_a, mixed_b, None, empty, all_nan_unknown])
+
+    assert len(caught) == 1
+    assert caught[0].category is lazy.LazyWarning
+    assert caught[0].filename == __file__
+    msg = str(caught[0].message)
+    assert "Capillary refill rate" in msg
+    assert "extra" in msg
+    assert "2 of 5" in msg
+    np.testing.assert_array_equal(got, expected)
+    assert np.isnan(got[2:]).all()
+
+    only_unknown = _irr_frame(
+        [(0.0, "g", np.nan), (1.0, "Capillary refill rate", 2.0)]
+    )
+    with warnings.catch_warnings(record=True) as caught_err:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="unknown channel"):
+            enc.transform([mixed_a, only_unknown])
+    assert not caught_err
+
+    # Regular wide DataFrame channel-count mismatch still raises ValueError.
+    wide_one = pd.DataFrame({"g": [1.0, 2.0, 3.0, 4.0, 5.0]})
+    wide_two = pd.DataFrame(
+        {
+            "g": [1.0, 2.0, 3.0, 4.0, 5.0],
+            "r": [5.0, 4.0, 3.0, 2.0, 1.0],
+        }
+    )
+    reg_enc = lazy_time.PowerSpectrum().fit([wide_one])
+    with warnings.catch_warnings(record=True) as caught_reg:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="n_channels=1"):
+            reg_enc.transform([wide_two])
+    assert not caught_reg
