@@ -108,7 +108,11 @@ using `"permutation"`, `"loco"`, and `"shapley"` (see {doc}`classification`).
 one column per metric. `signed=False` averages their absolute values instead,
 for every metric: contributions to a prediction such as the mean cancel over
 rows, so its signed importance can be near zero for a feature that moves each
-row's prediction a lot.
+row's prediction a lot. Its `attrs` also record `"barriers"` (any gradient
+barriers hit), `"sum_error"` (the largest `|sum_error|` per selected metric,
+or `None`), and `"smoothing_gap"` (the largest `|smoothing_gap|` per selected
+metric, or `None`); {func}`~lazy.plotting.plot_importance` reports them in its
+caption.
 
 `uncertainty="bootstrap"` adds the columns `<metric>_lower` and
 `<metric>_upper`, the 16% and 84% quantiles (`interval`) of the importance over
