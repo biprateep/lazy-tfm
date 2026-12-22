@@ -73,6 +73,88 @@ For RAIL and other qp users, `to_qp` converts any of the three kinds to a
 `qp.Ensemble`, and {func}`~lazy.distributions.from_qp` converts a histogram or
 quantile ensemble back (both need the `qp` extra, see {doc}`../installation`).
 
+### Operations by distribution kind
+
+The table below lists every public attribute and method on the five
+distribution kinds: {class}`~lazy.distributions.HistogramDistribution` (Hist),
+{class}`~lazy.distributions.QuantileDistribution` (Quant),
+{class}`~lazy.distributions.MixtureDistribution` (Mix), nominal
+{class}`~lazy.distributions.CategoricalDistribution` (Nom), and ordered
+{class}`~lazy.distributions.CategoricalDistribution` (Ord). Cells say whether
+an operation is **Exact**, **Approx**, or what exception it raises.
+
+| Operation | Hist | Quant | Mix | Nom | Ord |
+| --- | --- | --- | --- | --- | --- |
+| `npdf`, `len(dist)` | Exact | Exact | Exact | Exact | Exact |
+| `dist[rows]`, `concatenate` | Exact | Exact | Exact (same components and weights) | Exact | Exact |
+| `pdf(values)` | Exact | Exact | Exact | `AttributeError` (use `pmf`) | `AttributeError` (use `pmf`) |
+| `pmf(values)` / `pmf(labels)` | Exact (atom masses) | Exact (atom masses) | Exact (atom masses) | Exact (`ValueError` unknown label) | Exact (`ValueError` unknown label) |
+| `cdf(values)` / `cdf(labels)` | Exact | Exact | Exact | `TypeError` | Exact |
+| `sf(values)` | Exact | Exact | Exact | `AttributeError` | `AttributeError` |
+| `ppf(levels)` | Exact | Exact | Exact | `TypeError` | Exact |
+| `quantiles(levels)` | Exact (alias of `ppf`) | Exact (alias of `ppf`) | Exact (alias of `ppf`) | `AttributeError` | `AttributeError` |
+| `median()` | Exact | Exact | Exact | `TypeError` | Exact |
+| `interval(coverage)` | Exact (central) | Exact (central) | Exact (central) | `TypeError` (use `credible_set`) | Exact (equal-tailed) |
+| `credible_set(coverage)` | `AttributeError` (use `interval`) | `AttributeError` (use `interval`) | `AttributeError` (use `interval`) | Exact | Exact |
+| `mean()` | Exact | Exact | Exact | `AttributeError` | `AttributeError` |
+| `var()`, `std()` | Exact | Exact | Exact | `AttributeError` | `AttributeError` |
+| `mode()` | Exact (densest bucket) | Exact (densest segment) | Exact (densest union interval) | Exact (first peak class) | Exact (first peak class) |
+| `pit(values, random_state=0)` | Exact; randomized at atoms | Exact; randomized at atoms | Exact; randomized at atoms | `TypeError` | Exact (randomized) |
+| `crps(values)` | Exact | Exact | Exact | `AttributeError` | `AttributeError` (use `metrics.ranked_probability_score`) |
+| `log_prob(y)` | `AttributeError` | `AttributeError` | `AttributeError` | Exact (`ValueError` unknown label) | Exact (`ValueError` unknown label) |
+| `entropy()` | `AttributeError` | `AttributeError` | `AttributeError` | Exact (nats) | Exact (nats) |
+| `codes(labels)`, `n_classes` | `AttributeError` | `AttributeError` | `AttributeError` | Exact (`ValueError` unknown label) | Exact (`ValueError` unknown label) |
+| `rvs(size, random_state=None)` | Exact | Exact | Exact | Exact | Exact |
+| `histogramize(bins)` | Exact (truncates outside) | Exact (truncates outside) | Exact (truncates outside) | `AttributeError` | `AttributeError` |
+| `on_grid(grid)` | Exact masses, grid norm | Exact masses, grid norm | Exact masses, grid norm | `AttributeError` | `AttributeError` |
+| `bins` | Exact | `AttributeError` | Exact (hist-only); `TypeError` if any Quant | `AttributeError` | `AttributeError` |
+| `to_histogram()` | `AttributeError` | `AttributeError` | Exact (hist-only); `TypeError` if any Quant | `AttributeError` | `AttributeError` |
+| `to_qp()` | Exact; `ValueError` pure atom | Approx between knots (exact at knots) | Exact (hist-only); `TypeError` if any Quant; `ValueError` pure atom | `AttributeError` | `AttributeError` |
+
+Class-specific factories include `QuantileDistribution.average`,
+`QuantileDistribution.trimmed_average`, `MixtureDistribution.equal`, and
+{func}`~lazy.distributions.from_qp` (all `to_qp` and `from_qp` calls raise
+`ImportError` if the `qp` extra is not installed). On `MixtureDistribution`,
+`mode()` ignores weight-zero components, skips union intervals at most 16 ULPs
+wide unless an active component has a positive-mass bucket that narrow covering
+the interval, and returns the center of the first eligible interval within
+relative `1e-12` of the row's peak density.
+
+### Conventions
+
+- **Bucket edges:** Positive-width buckets are half-open
+  `[bins[j], bins[j + 1])` with constant density `mass / width`, and `pdf` is
+  `0` outside support. Zero-width buckets `[x, x]` store point masses
+  reported by `pmf(values)` (never `pdf(values)`), and `cdf` is
+  right-continuous ($F(y) = P(Y \le y)$).
+- **The last edge:** `bins[-1]` belongs to the last positive-width bucket,
+  matching `np.histogram`, and the outermost knots and tail endpoints of a
+  `QuantileDistribution` belong to the segments or tails they end. `ppf(0)`
+  and `ppf(1)` remain inside the exact support even when trailing buckets are
+  empty or cumulative sums round slightly below `1`.
+- **Tails (`QuantileDistribution`):** Mass below `quants[0]` and above
+  `quants[-1]` is spread uniformly over one adjacent quantile spacing
+  (`[l_1 - (l_2 - l_1), l_1]` and `[l_n, l_n + (l_n - l_{n-1})]`). When
+  outermost knots are tied, the tail borrows the nearest positive spacing in
+  the row; only an all-equal row stays a pure point mass.
+- **Atoms on edges:** In `histogramize(bins)`, a zero-width target bucket
+  `[x, x]` receives the point mass at `x` (repeated `[x, x]` buckets after the
+  first receive `0`), while positive-width buckets carry continuous mass only.
+  On strictly increasing edges such as a {class}`~lazy.grid.Grid`, a point mass
+  on an interior edge enters the bin above it and one on the upper edge enters
+  the last bin. In `pit`, atom-free rows return exact `F(y)` for every seed,
+  while atom rows draw uniformly inside `[F(y-), F(y)]`.
+- **Explicit conversions:** `histogramize(bins)` and `on_grid(grid)` drop
+  mass outside the target range and renormalize each row (with `on_grid`
+  applying the grid's `"histogram"` or `"trapezoid"` normalization). On
+  mixtures containing a `QuantileDistribution`, `bins`, `to_histogram()`, and
+  `to_qp()` raise `TypeError`; call `histogramize(bins)` with explicit edges
+  instead. `HistogramDistribution.to_qp()` merges zero-width buckets into the
+  adjacent positive-width bin above (or the last bin at the upper edge).
+  `QuantileDistribution.to_qp()` exports the extrapolated knot endpoints so
+  `qp` matches at the knots, though `qp.quant` interpolates differently
+  between knots; export `histogramize(bins).to_qp()` for an exact copy.
+
 ## The grid belongs to the prediction
 
 Fitting does not depend on the output binning. The models place their
