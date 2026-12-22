@@ -3464,11 +3464,18 @@ def pit_statistics(pit: npt.ArrayLike, n_bins: int = 20) -> dict[str, float]:
     Returns:
         A dict with the :class:`PDFMetrics` PIT fields (``pit_ks``,
         ``pit_ks_pvalue``, ``pit_cvm``, ``pit_ad1``, ``pit_ad2``,
-        ``pit_rmse``, ``pit_kl``, ``pit_outlier_rate``).
+        ``pit_rmse``, ``pit_kl``, ``pit_outlier_rate``). ``pit_cvm`` is
+        ``NaN`` when ``n == 1`` without calling
+        :func:`scipy.stats.cramervonmises` (which requires at least two
+        observations).
     """
     values = _check_nonempty_1d(pit, "pit")
     ks = stats.kstest(values, "uniform")
-    cvm = stats.cramervonmises(values, "uniform")
+    pit_cvm = (
+        float("nan")
+        if values.size < 2
+        else float(stats.cramervonmises(values, "uniform").statistic)
+    )
     ordered = np.sort(values)
     ideal = (np.arange(1, values.size + 1) - 0.5) / values.size
     counts, _ = np.histogram(values, bins=n_bins, range=(0.0, 1.0))
@@ -3477,7 +3484,7 @@ def pit_statistics(pit: npt.ArrayLike, n_bins: int = 20) -> dict[str, float]:
     return {
         "pit_ks": float(ks.statistic),
         "pit_ks_pvalue": float(ks.pvalue),
-        "pit_cvm": float(cvm.statistic),
+        "pit_cvm": pit_cvm,
         "pit_ad1": anderson_darling_dc1(values, *AD_CUTS[0]),
         "pit_ad2": anderson_darling_dc1(values, *AD_CUTS[1]),
         "pit_rmse": float(np.sqrt(np.mean((ordered - ideal) ** 2))),
