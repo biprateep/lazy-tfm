@@ -1962,3 +1962,183 @@ def test_mixture_with_one_atom_component_randomizes_pit():
     np.testing.assert_allclose(p0, [expected0], rtol=0, atol=1e-15)
     np.testing.assert_allclose(p1, [expected1], rtol=0, atol=1e-15)
     assert p0[0] != p1[0]
+
+
+def _row_union_oracle(mix, row):
+    """Independent single-row histogram oracle via ``histogramize``."""
+    row_knots = []
+    row_atoms = []
+    for comp in mix.components:
+        if isinstance(comp, distributions.HistogramDistribution):
+            row_knots.append(comp.bins)
+            atoms = comp.bins[:-1][np.diff(comp.bins) == 0]
+            if atoms.size:
+                row_atoms.append(atoms)
+        else:
+            _, q_knots = distributions._knots(
+                comp.quants, comp.locs[row : row + 1]
+            )
+            knots = q_knots[0]
+            row_knots.append(knots)
+            atoms = knots[:-1][np.diff(knots) == 0]
+            if atoms.size:
+                row_atoms.append(atoms)
+    edges = np.unique(np.concatenate(row_knots))
+    if row_atoms:
+        atoms_u = np.unique(np.concatenate(row_atoms))
+        row_bins = np.sort(np.concatenate([edges, atoms_u]))
+    else:
+        row_bins = edges
+    return mix[row : row + 1].histogramize(row_bins)
+
+
+def _assert_matches_row_oracle(mix, y, levels):
+    """Checks ppf, mode, crps, and _integral_sq against the row oracle."""
+    # _mixed_blocks computes interval masses as density * width directly; the
+    # oracle subtracts CDF sums (error O(K * eps), <= 1e-12 for K <= 60).
+    exp_ppf = np.vstack(
+        [_row_union_oracle(mix, r).ppf(levels) for r in range(len(mix))]
+    )
+    exp_mode = np.array(
+        [_row_union_oracle(mix, r).mode()[0] for r in range(len(mix))]
+    )
+    exp_crps = np.array(
+        [
+            _row_union_oracle(mix, r).crps(y[r : r + 1])[0]
+            for r in range(len(mix))
+        ]
+    )
+    exp_isq = np.array(
+        [_row_union_oracle(mix, r)._integral_sq()[0] for r in range(len(mix))]
+    )
+    np.testing.assert_allclose(mix.ppf(levels), exp_ppf, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(mix.mode(), exp_mode, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(mix.crps(y), exp_crps, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        mix._integral_sq(), exp_isq, rtol=1e-11, atol=1e-12
+    )
+
+
+def test_mixed_blocks_match_row_oracle_across_edge_cases(monkeypatch):
+    rng = np.random.default_rng(889)
+    levels = np.array([0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0])
+    y = np.array([0.0, 1.0, 2.5, 5.0, -0.5, 1.5])
+
+    # Atoms (hist zero-width + quantile tie), gaps, tied knots, empty row.
+    h1 = distributions.HistogramDistribution(
+        [0.0, 1.0, 1.0, 2.0, 3.0, 4.0],
+        np.array(
+            [
+                [0.2, 0.3, 0.0, 0.4, 0.1],
+                [0.0, 0.5, 0.0, 0.0, 0.5],
+                [0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.3, 0.0, 0.2, 0.2, 0.3],
+                [0.1, 0.2, 0.3, 0.0, 0.4],
+                [0.4, 0.0, 0.3, 0.3, 0.0],
+            ]
+        ),
+    )
+    h2 = distributions.HistogramDistribution(
+        [1.0, 1.0, 2.0, 5.0],
+        rng.uniform(0.1, 1.0, size=(6, 3)),
+    )
+    q1 = distributions.QuantileDistribution(
+        [0.1, 0.3, 0.6, 0.9],
+        np.array(
+            [
+                [0.0, 1.0, 1.0, 2.0],
+                [1.0, 1.0, 1.0, 1.0],
+                [-1.0, 0.0, 2.0, 3.0],
+                [0.5, 1.0, 1.5, 4.0],
+                [-2.0, 1.0, 1.0, 6.0],
+                [0.0, 0.5, 2.0, 2.5],
+            ]
+        ),
+    )
+    # Weight-0 quantile + weight-0 atom + nested mixture.
+    q_zero = distributions.QuantileDistribution(
+        [0.25, 0.75], np.tile([[-50.0, 50.0]], (6, 1))
+    )
+    h_zero_atom = distributions.HistogramDistribution(
+        [100.0, 100.0], np.ones((6, 1))
+    )
+    nested = distributions.MixtureDistribution(
+        (
+            distributions.MixtureDistribution((h1, h2), [0.4, 0.6]),
+            distributions.MixtureDistribution((q1, q_zero), [1.0, 0.0]),
+            h_zero_atom,
+        ),
+        [0.5, 0.5, 0.0],
+    )
+    _assert_matches_row_oracle(nested, y, levels)
+
+    # Pure point-mass mixture (coinciding atoms across hist and quantile).
+    pure_h = distributions.HistogramDistribution(
+        [2.0, 2.0, 5.0, 5.0], np.array([[0.7, 0.0, 0.3], [0.2, 0.0, 0.8]])
+    )
+    pure_q = distributions.QuantileDistribution(
+        [0.25, 0.75], np.array([[2.0, 2.0], [5.0, 5.0]])
+    )
+    pure_mix = distributions.MixtureDistribution((pure_h, pure_q), [0.4, 0.6])
+    _assert_matches_row_oracle(pure_mix, np.array([2.0, 5.0]), levels)
+
+    # Zero-weight quantile component mixed with histograms only.
+    hist_only_plus_zero_q = distributions.MixtureDistribution(
+        (h1, h2, q_zero), [0.3, 0.7, 0.0]
+    )
+    _assert_matches_row_oracle(hist_only_plus_zero_q, y, levels)
+
+    # Empty (0-row) mixture.
+    empty_mix = nested[:0]
+    assert empty_mix.ppf(levels).shape == (0, levels.size)
+    assert empty_mix.mode().shape == (0,)
+    assert empty_mix.crps(np.empty(0)).shape == (0,)
+    assert empty_mix._integral_sq().shape == (0,)
+
+    # Small block budget produces bit-identical results across multiple blocks.
+    full_ppf = nested.ppf(levels)
+    full_mode = nested.mode()
+    full_crps = nested.crps(y)
+    full_isq = nested._integral_sq()
+    monkeypatch.setattr(distributions, "_MIXTURE_BLOCK_BYTES", 1)
+    np.testing.assert_array_equal(nested.ppf(levels), full_ppf)
+    np.testing.assert_array_equal(nested.mode(), full_mode)
+    np.testing.assert_array_equal(nested.crps(y), full_crps)
+    np.testing.assert_array_equal(nested._integral_sq(), full_isq)
+
+
+def test_histogram_only_mixture_is_bit_identical_to_histogram_blocks():
+    rng = np.random.default_rng(889)
+    h1 = distributions.HistogramDistribution(
+        np.linspace(0.0, 4.0, 9), rng.gamma(1.0, size=(12, 8))
+    )
+    h2 = distributions.HistogramDistribution(
+        np.array([-1.0, 0.5, 2.0, 2.0, 5.0]), rng.gamma(1.0, size=(12, 4))
+    )
+    mix = distributions.MixtureDistribution((h1, h2), [0.35, 0.65])
+    levels = np.array([0.0, 0.16, 0.5, 0.84, 1.0])
+    y = rng.normal(2.0, 1.0, size=12)
+
+    low, high = mix._support()
+    exp_ppf = np.concatenate(
+        [
+            block._ppf_rows(np.broadcast_to(levels, (block.npdf, levels.size)))
+            for _, block in mix._histogram_blocks()
+        ]
+    )
+    exp_ppf = np.clip(exp_ppf, low[:, None], high[:, None])
+    exp_ppf = np.where(levels <= 0.0, low[:, None], exp_ppf)
+    exp_ppf = np.where(levels >= 1.0, high[:, None], exp_ppf)
+    exp_mode = np.concatenate(
+        [block.mode() for _, block in mix._histogram_blocks()]
+    )
+    exp_crps = np.concatenate(
+        [block._crps_rows(y[rows]) for rows, block in mix._histogram_blocks()]
+    )
+    exp_isq = np.concatenate(
+        [block._integral_sq() for _, block in mix._histogram_blocks()]
+    )
+    np.testing.assert_array_equal(mix.ppf(levels), exp_ppf)
+    np.testing.assert_array_equal(mix.mode(), exp_mode)
+    np.testing.assert_array_equal(mix.crps(y), exp_crps)
+    np.testing.assert_array_equal(mix._integral_sq(), exp_isq)

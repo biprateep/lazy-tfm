@@ -1712,9 +1712,9 @@ class MixtureDistribution(_Base):
     ``to_histogram()``, and ``to_qp()``) raise ``TypeError`` when any
     component is a :class:`QuantileDistribution`; use ``histogramize(bins)``
     with explicit edges instead. Evaluating ``ppf``, ``mode``, or ``crps``
-    when any component is a :class:`QuantileDistribution` builds a per-row
-    histogram on the union of knots in memory-bounded blocks, which is
-    slower than the shared-edge histogram path on wide histograms.
+    when any component is a :class:`QuantileDistribution` builds the sorted
+    union of knots in memory-bounded blocks of rows, which is slower than the
+    shared-edge histogram path on wide histograms.
 
     Attributes:
         components: The flattened continuous distributions, all with the
@@ -1890,65 +1890,246 @@ class MixtureDistribution(_Base):
             rows = slice(start, start + size)
             yield rows, self[rows].histogramize(bins)
 
-    def _iter_row_histograms(
+    def _mixed_blocks(
         self,
-    ) -> Iterator[tuple[int, HistogramDistribution]]:
-        """Each row's exact histogram on the union of its components' knots.
+    ) -> Iterator[
+        tuple[
+            slice,
+            _typing.FloatArray,
+            _typing.FloatArray,
+            _typing.FloatArray,
+        ]
+    ]:
+        """Union edges, continuous densities, and masses in blocks of rows.
 
-        Builds per-row histograms inside memory-bounded blocks; slower than
-        :meth:`_histogram_blocks` when wide histograms are mixed with a
-        :class:`QuantileDistribution`.
+        Handles mixtures that contain at least one
+        :class:`QuantileDistribution` without per-row Python histogram loops.
+        Histogram-only mixtures stay on :meth:`_histogram_blocks` so they
+        remain bit-identical to shared-edge evaluation.
+
+        Yields:
+            Tuples ``(rows, edges, mix_density, masses)`` per block of ``B``
+            rows: ``edges`` of shape ``(B, K)``, ``mix_density`` of shape
+            ``(B, K - 1)`` (zero on zero-width intervals), and ``masses`` of
+            shape ``(B, K - 1)`` (including summed point masses on the first
+            zero-width interval at each atom location).
         """
         if self.npdf == 0:
             return
-        knots_per_row = 0
-        for comp in self.components:
+        hist_active: list[tuple[float, HistogramDistribution]] = []
+        quant_active: list[tuple[float, QuantileDistribution]] = []
+        for weight, comp in zip(self.weights, self.components, strict=True):
+            if weight <= 0.0:
+                continue
             if isinstance(comp, HistogramDistribution):
-                knots_per_row += comp.bins.size
+                hist_active.append((float(weight), comp))
             elif isinstance(comp, QuantileDistribution):
-                knots_per_row += comp.quants.size + 2
-        block_size = max(1, _MIXTURE_BLOCK_BYTES // (8 * max(knots_per_row, 1)))
-        hist_static: dict[
-            int, tuple[_typing.FloatArray, _typing.FloatArray]
-        ] = {}
-        for k, comp in enumerate(self.components):
-            if isinstance(comp, HistogramDistribution):
-                hist_static[k] = (
-                    comp.bins,
-                    comp.bins[:-1][np.diff(comp.bins) == 0],
+                quant_active.append((float(weight), comp))
+
+        # Precompute shared 1-D histogram union and index maps once.
+        hist_specs: list[
+            tuple[
+                float,
+                HistogramDistribution,
+                _typing.FloatArray,
+                _typing.BoolArray,
+                _typing.BoolArray,
+                _typing.IntArray,
+                _typing.BoolArray,
+                _typing.FloatArray,
+            ]
+        ] = []
+        hist_bins = np.empty(0, dtype=np.float64)
+        hist_widths = np.empty(0, dtype=np.float64)
+        hist_pos = np.empty(0, dtype=bool)
+        if hist_active:
+            all_edges = np.unique(
+                np.concatenate([c.bins for _, c in hist_active])
+            )
+            all_atoms = np.unique(
+                np.concatenate(
+                    [c.bins[:-1][np.diff(c.bins) == 0] for _, c in hist_active]
                 )
+            )
+            hist_bins = (
+                np.sort(np.concatenate([all_edges, all_atoms]))
+                if all_atoms.size
+                else all_edges
+            )
+            hist_widths = np.diff(hist_bins)
+            hist_pos = hist_widths > 0
+            for weight, comp in hist_active:
+                c_widths = comp.widths
+                c_pos = c_widths > 0
+                c_idx = (
+                    np.searchsorted(comp.bins, hist_bins[:-1], side="right") - 1
+                )
+                c_in = (c_idx >= 0) & (c_idx < c_widths.size)
+                c_clipped = np.clip(c_idx, 0, c_widths.size - 1)
+                zero_mask = ~c_pos
+                atom_locs = comp.bins[:-1][zero_mask]
+                hist_specs.append(
+                    (
+                        weight,
+                        comp,
+                        c_widths,
+                        c_pos,
+                        c_in,
+                        c_clipped,
+                        zero_mask,
+                        atom_locs,
+                    )
+                )
+
+        knots_per_row = int(hist_bins.size) + sum(
+            comp.quants.size
+            + int(comp.quants[0] > 0.0)
+            + int(comp.quants[-1] < 1.0)
+            for _, comp in quant_active
+        )
+        block_size = max(
+            1, _MIXTURE_BLOCK_BYTES // (64 * max(knots_per_row, 1))
+        )
+        hist_size = int(hist_bins.size)
+
         for start in range(0, self.npdf, block_size):
             stop = min(start + block_size, self.npdf)
-            block = self[start:stop]
-            q_knots_by_comp: dict[int, _typing.FloatArray] = {}
-            for k, comp in enumerate(block.components):
-                if isinstance(comp, QuantileDistribution):
-                    _, q_knots_by_comp[k] = _knots(comp.quants, comp.locs)
-            for offset in range(stop - start):
-                row_knots: list[_typing.FloatArray] = []
-                row_atoms: list[_typing.FloatArray] = []
-                for k in range(len(block.components)):
-                    if k in hist_static:
-                        bins, atoms = hist_static[k]
-                        row_knots.append(bins)
-                        if atoms.size:
-                            row_atoms.append(atoms)
-                    else:
-                        knots = q_knots_by_comp[k][offset]
-                        row_knots.append(knots)
-                        atoms = knots[:-1][np.diff(knots) == 0]
-                        if atoms.size:
-                            row_atoms.append(atoms)
-                edges = np.unique(np.concatenate(row_knots))
-                if row_atoms:
-                    unique_atoms = np.unique(np.concatenate(row_atoms))
-                    row_bins = np.sort(np.concatenate([edges, unique_atoms]))
-                else:
-                    row_bins = edges
-                yield (
-                    start + offset,
-                    block[offset : offset + 1].histogramize(row_bins),
+            n_block = stop - start
+            rows_idx = np.arange(n_block)[:, None]
+
+            hist_density = (
+                np.zeros((n_block, max(hist_size - 1, 0)), dtype=np.float64)
+                if hist_specs
+                else None
+            )
+            hist_atoms: list[tuple[_typing.FloatArray, _typing.FloatArray]] = []
+            for (
+                weight,
+                comp,
+                c_widths,
+                c_pos,
+                c_in,
+                c_clipped,
+                zero_mask,
+                atom_locs,
+            ) in hist_specs:
+                probs = _probabilities(comp.masses[start:stop], c_widths)
+                safe_w = np.where(c_pos, c_widths, 1.0)
+                c_dens = np.where(c_pos[None, :], probs / safe_w[None, :], 0.0)
+                assert hist_density is not None
+                hist_density += weight * np.where(
+                    c_in[None, :] & hist_pos[None, :], c_dens[:, c_clipped], 0.0
                 )
+                if atom_locs.size:
+                    atom_mass = weight * probs[:, zero_mask]
+                    if (atom_mass > 0.0).any():
+                        hist_atoms.append((atom_locs, atom_mass))
+
+            knot_blocks: list[_typing.FloatArray] = []
+            if hist_size:
+                knot_blocks.append(
+                    np.broadcast_to(hist_bins, (n_block, hist_size))
+                )
+            quant_data: list[
+                tuple[
+                    int,
+                    int,
+                    float,
+                    _typing.FloatArray,
+                    _typing.FloatArray,
+                    _typing.FloatArray,
+                    _typing.FloatArray,
+                ]
+            ] = []
+            col = hist_size
+            for weight, comp in quant_active:
+                levels, q_knots = _knots(comp.quants, comp.locs[start:stop])
+                step = np.diff(levels)
+                q_widths = np.diff(q_knots, axis=1)
+                q_pos = q_widths > 0
+                safe_qw = np.where(q_pos, q_widths, 1.0)
+                q_dens = np.where(q_pos, step[None, :] / safe_qw, 0.0)
+                n_q = int(q_knots.shape[1])
+                knot_blocks.append(q_knots)
+                quant_data.append(
+                    (col, col + n_q, weight, q_knots, step, q_widths, q_dens)
+                )
+                col += n_q
+
+            if not quant_data:
+                assert hist_density is not None
+                edges = np.broadcast_to(hist_bins, (n_block, hist_size)).copy()
+                widths = np.diff(edges, axis=1)
+                mix_density = hist_density
+                masses = np.where(widths > 0, mix_density * widths, 0.0)
+            else:
+                raw_knots = np.concatenate(knot_blocks, axis=1)
+                order = np.argsort(raw_knots, axis=1)
+                edges = np.take_along_axis(raw_knots, order, axis=1)
+                widths = np.diff(edges, axis=1)
+                pos = widths > 0
+                mix_density = np.zeros(
+                    (n_block, edges.shape[1] - 1), dtype=np.float64
+                )
+                order_head = order[:, :-1]
+                if hist_density is not None:
+                    h_idx = (
+                        np.cumsum(
+                            order_head < hist_size, axis=1, dtype=np.int32
+                        )
+                        - 1
+                    )
+                    h_valid = pos & (h_idx >= 0) & (h_idx < hist_size - 1)
+                    mix_density += np.where(
+                        h_valid,
+                        hist_density[
+                            rows_idx, np.clip(h_idx, 0, max(hist_size - 2, 0))
+                        ],
+                        0.0,
+                    )
+                for col_start, col_end, weight, _, _, _, q_dens in quant_data:
+                    n_q = col_end - col_start
+                    q_idx = (
+                        np.cumsum(
+                            (order_head >= col_start) & (order_head < col_end),
+                            axis=1,
+                            dtype=np.int32,
+                        )
+                        - 1
+                    )
+                    q_valid = pos & (q_idx >= 0) & (q_idx < n_q - 1)
+                    mix_density += np.where(
+                        q_valid,
+                        weight
+                        * q_dens[rows_idx, np.clip(q_idx, 0, max(n_q - 2, 0))],
+                        0.0,
+                    )
+                masses = np.where(pos, mix_density * widths, 0.0)
+
+            for atom_locs, atom_mass in hist_atoms:
+                for row_i, atom_i in zip(
+                    *np.nonzero(atom_mass > 0.0), strict=True
+                ):
+                    j = int(
+                        np.searchsorted(
+                            edges[row_i], atom_locs[atom_i], side="left"
+                        )
+                    )
+                    masses[row_i, j] += atom_mass[row_i, atom_i]
+            for _, _, weight, q_knots, step, q_widths, _ in quant_data:
+                tied = (q_widths == 0) & (step[None, :] > 0.0)
+                if tied.any():
+                    for row_i, knot_i in zip(*np.nonzero(tied), strict=True):
+                        j = int(
+                            np.searchsorted(
+                                edges[row_i],
+                                q_knots[row_i, knot_i],
+                                side="left",
+                            )
+                        )
+                        masses[row_i, j] += weight * step[knot_i]
+
+            yield slice(start, stop), edges, mix_density, masses
 
     def on_grid(self, grid: grid_lib.Grid) -> _typing.FloatArray:
         """Densities on ``grid`` as ``predict_proba`` gives them.
@@ -1999,8 +2180,14 @@ class MixtureDistribution(_Base):
                 ]
             )
         out = np.empty(self.npdf, dtype=np.float64)
-        for idx, row_hist in self._iter_row_histograms():
-            out[idx] = row_hist._crps_rows(values[idx : idx + 1])[0]  # noqa: SLF001 - same module.
+        for rows, edges, _, masses in self._mixed_blocks():
+            scaled, totals = _arrays.row_totals(masses)
+            probs = scaled / np.where(totals > 0.0, totals, 1.0)
+            cdf = _unit(np.cumsum(probs, axis=1))
+            cdf = np.concatenate(
+                [np.zeros((edges.shape[0], 1), dtype=np.float64), cdf], axis=1
+            )
+            out[rows] = _arrays.crps_piecewise_linear(values[rows], edges, cdf)
         return out
 
     def _atoms(self, values: _typing.FloatArray) -> _typing.FloatArray | None:
@@ -2045,8 +2232,11 @@ class MixtureDistribution(_Base):
                 ]
             )
         out = np.empty(self.npdf, dtype=np.float64)
-        for idx, row_hist in self._iter_row_histograms():
-            out[idx] = row_hist._integral_sq()[0]  # noqa: SLF001 - same module.
+        for rows, edges, mix_density, _ in self._mixed_blocks():
+            widths = np.diff(edges, axis=1)
+            out[rows] = np.where(
+                widths > 0, (mix_density**2) * widths, 0.0
+            ).sum(axis=1)
         return out
 
     def _cdf_left(self, values: _typing.FloatArray) -> _typing.FloatArray:
@@ -2102,8 +2292,39 @@ class MixtureDistribution(_Base):
             )
         else:
             out = np.empty(levels.shape, dtype=np.float64)
-            for idx, row_hist in self._iter_row_histograms():
-                out[idx] = row_hist._ppf_rows(levels[idx : idx + 1])[0]  # noqa: SLF001 - same module.
+            for rows, edges, _, masses in self._mixed_blocks():
+                scaled, totals = _arrays.row_totals(masses)
+                probs = scaled / np.where(totals > 0.0, totals, 1.0)
+                n_buckets = probs.shape[1]
+                carries = probs > 0.0
+                first = np.argmax(carries, axis=1)
+                last = n_buckets - 1 - np.argmax(carries[:, ::-1], axis=1)
+                cumulative = np.cumsum(probs, axis=1)
+                cumulative[np.arange(n_buckets)[None, :] >= last[:, None]] = 1.0
+                widths = np.diff(edges, axis=1)
+                block_levels = levels[rows]
+                block_out = np.empty(block_levels.shape, dtype=np.float64)
+                for row_i in range(probs.shape[0]):
+                    lv = block_levels[row_i]
+                    bucket = np.searchsorted(cumulative[row_i], lv, side="left")
+                    bucket = np.clip(bucket, 0, n_buckets - 1)
+                    mass = probs[row_i, bucket]
+                    below = cumulative[row_i, bucket] - mass
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        fraction = np.where(
+                            mass > 0.0, (lv - below) / mass, 0.0
+                        )
+                    value = (
+                        edges[row_i, bucket]
+                        + np.clip(fraction, 0.0, 1.0) * widths[row_i, bucket]
+                    )
+                    value = np.where(
+                        lv <= 0.0, edges[row_i, first[row_i]], value
+                    )
+                    block_out[row_i] = np.where(
+                        lv >= 1.0, edges[row_i, last[row_i] + 1], value
+                    )
+                out[rows] = block_out
         low, high = self._support()
         out = np.clip(out, low[:, None], high[:, None])
         out = np.where(levels <= 0.0, low[:, None], out)
@@ -2142,8 +2363,16 @@ class MixtureDistribution(_Base):
                 [block.mode() for _, block in self._histogram_blocks()]
             )
         out = np.empty(self.npdf, dtype=np.float64)
-        for idx, row_hist in self._iter_row_histograms():
-            out[idx] = row_hist.mode()[0]
+        for rows, edges, mix_density, masses in self._mixed_blocks():
+            widths = np.diff(edges, axis=1)
+            density = np.where(widths > 0, mix_density, -np.inf)
+            best = np.where(
+                np.any(density > 0.0, axis=1),
+                np.argmax(density, axis=1),
+                np.argmax(masses, axis=1),
+            )
+            r_idx = np.arange(edges.shape[0])
+            out[rows] = 0.5 * (edges[r_idx, best] + edges[r_idx, best + 1])
         return out
 
     def to_qp(self) -> Any:
