@@ -161,7 +161,9 @@ backend's extra; a GPU runs them in reasonable time. `benchmarks/encoders.py`
 compares a model on the tabular columns alone with the same model behind
 `lazy.Tabularizer`, with the classical and the pretrained encoders, on
 MulTaBench and PLAsTiCC. `benchmarks/categorical.py` compares a backend's own
-handling of categorical columns with their codes read as numbers. Each prints
+handling of categorical columns with their codes read as numbers.
+`benchmarks/fev_bench.py` compares classical and pretrained time encoders on
+the 35 multi-target `fev-bench` tasks. Each prints
 the commit, machine, GPU and versions first, and writes a row of scores per
 dataset and setting; its docstring gives the command.
 

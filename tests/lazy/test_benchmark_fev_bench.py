@@ -1,21 +1,23 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""Unit tests for the offline ``fev-bench`` benchmark script."""
+"""Offline unit tests for ``benchmarks/fev_bench.py``."""
 
 import dataclasses
 import importlib.util
-import json
 import pathlib
 import sys
 
+import fakes
+from fakes import encoders as fake_encoders
 import huggingface_hub
 import numpy as np
 import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 
 import lazy
+
+pa = pytest.importorskip("pyarrow")
+pq = pytest.importorskip("pyarrow.parquet")
 
 BENCHMARKS = pathlib.Path(__file__).resolve().parents[2] / "benchmarks"
 
@@ -36,7 +38,137 @@ def _bench(monkeypatch):
         sys.modules.pop(spec.name, None)
 
 
-def test_dry_run_lists_all_35_tasks_and_exact_unique_bytes_offline(
+def _make_clean_task_entities(bench, *, seed: int = 7):
+    """Builds synthetic entities whose values encode (entity, channel, t)."""
+    del seed
+    task = bench.TaskSpec(
+        task_id="leak_test",
+        source="synth",
+        dataset_config="leak_test",
+        parquet_path="leak.parquet",
+        download_bytes=0,
+        n_series=2,
+        targets=("y0", "y1"),
+        known_dynamic_columns=("k0",),
+        past_dynamic_columns=("p0",),
+        static_columns=("site",),
+        horizon=3,
+        num_windows=2,
+        seasonality=4,
+        source_url="synthetic://local",
+    )
+    ents = []
+    for ei, length in enumerate((40, 34)):
+        ts = pd.date_range("2024-01-01", periods=length, freq="h")
+        t = np.arange(length, dtype=np.float64)
+        vals = {
+            "y0": 1000.0 * ei + 10.0 + t + 0.1 * np.sin(t),
+            "y1": 1000.0 * ei + 100.0 + 2.0 * t + 0.2 * np.cos(t),
+            "p0": 1000.0 * ei + 200.0 + t,
+            "k0": 1000.0 * ei + 300.0 + t,
+        }
+        ents.append(bench.EntitySeries(f"e{ei}", ts, vals, {"site": float(ei)}))
+    return task, ents
+
+
+def _poison_after_cutoff(bench, ents, cutoff_ts):
+    """Corrupts every timestamp strictly after ``cutoff_ts`` with huge noise."""
+    poisoned = []
+    for e in ents:
+        assert e.timestamps is not None
+        mask = e.timestamps > cutoff_ts
+        new_vals = {}
+        for col, arr in e.values.items():
+            copy = arr.copy()
+            copy[mask] = 1e9 + copy[mask]
+            new_vals[col] = copy
+        poisoned.append(
+            bench.EntitySeries(e.entity_id, e.timestamps, new_vals, e.static)
+        )
+    return poisoned
+
+
+def _verify_no_leakage(
+    bench, task, ents, *, context_length=24, n_train=14, builder=None
+):
+    """Extended leakage check covering series, table, lags, y_train, scales."""
+    build = builder or bench.build_task_table
+    clean = build(task, ents, context_length=context_length, n_train=n_train)
+    bench._check_split_causality(clean, ents)
+    # Every test row must match a rebuild poisoned strictly after t0 (or t0+H
+    # for known future target covariates).
+    for ri in range(len(clean.X_test)):
+        ei = int(clean.test_entity_idx[ri])
+        t0 = int(clean.test_origins[ri])
+        ts_t0 = ents[ei].timestamps[t0]
+        ts_tgt = ents[ei].timestamps[t0 + task.horizon]
+        p_t0 = _poison_after_cutoff(bench, ents, ts_t0)
+        p_tgt = _poison_after_cutoff(bench, ents, ts_tgt)
+        re_t0 = build(
+            task, p_t0, context_length=context_length, n_train=n_train
+        )
+        re_tgt = build(
+            task, p_tgt, context_length=context_length, n_train=n_train
+        )
+        np.testing.assert_allclose(
+            clean.X_test["series"].iloc[ri],
+            re_t0.X_test["series"].iloc[ri],
+            equal_nan=True,
+            err_msg="future leakage detected in 'series'",
+        )
+        for col in task.targets:
+            assert np.isclose(
+                clean.target_last_test[col][ri],
+                re_t0.target_last_test[col][ri],
+                equal_nan=True,
+            ), f"future leakage in target_last_test[{col}]"
+            assert np.isclose(
+                clean.target_lag_test[col][ri],
+                re_t0.target_lag_test[col][ri],
+                equal_nan=True,
+            ), f"future leakage in target_lag_test[{col}]"
+        for col in clean.X_test.columns:
+            if col == "series":
+                continue
+            ref = re_tgt if col.startswith("known_target__") else re_t0
+            v1, v2 = clean.X_test[col].iloc[ri], ref.X_test[col].iloc[ri]
+            if isinstance(v1, (float, np.floating)):
+                assert np.isclose(v1, v2, equal_nan=True), (
+                    f"future leakage detected in column {col!r}"
+                )
+            else:
+                assert v1 == v2, f"future leakage detected in column {col!r}"
+    # Training targets, scales, and every training row must be invariant to
+    # poisoning strictly after the global cutoff timestamp.
+    global_cutoff = min(
+        ents[int(clean.test_entity_idx[ri])].timestamps[
+            int(clean.test_origins[ri])
+        ]
+        for ri in range(len(clean.X_test))
+    )
+    p_global = _poison_after_cutoff(bench, ents, global_cutoff)
+    re_g = build(task, p_global, context_length=context_length, n_train=n_train)
+    for col in task.targets:
+        assert np.isclose(
+            clean.scales[col][0], re_g.scales[col][0], equal_nan=True
+        ), f"future leakage detected in scales[{col!r}]"
+        np.testing.assert_allclose(
+            clean.y_train[col],
+            re_g.y_train[col],
+            equal_nan=True,
+            err_msg=f"future leakage detected in y_train[{col!r}]",
+        )
+    for ri in range(len(clean.X_train)):
+        np.testing.assert_allclose(
+            clean.X_train["series"].iloc[ri],
+            re_g.X_train["series"].iloc[ri],
+            equal_nan=True,
+            err_msg=f"future leakage detected in X_train['series'] row {ri}",
+        )
+    return clean
+
+
+def test_dry_run_loads_json_prints_licence_once_and_never_downloads(
     bench, monkeypatch, capsys
 ):
     def forbid_download(*args, **kwargs):
@@ -46,361 +178,445 @@ def test_dry_run_lists_all_35_tasks_and_exact_unique_bytes_offline(
     bench.main(["--dry-run"])
     out = capsys.readouterr().out
     assert len(bench.TASKS) == 35
+    assert len(set(bench.SOURCE_MAP.values())) == 8
     for task in bench.TASKS:
         assert task.task_id in out
     assert "Unique dataset configs: 31" in out
     assert "50,267,995 bytes / 50.27 MB / 47.94 MiB" in out
-    assert "other (research only; refer to upstream source:" in out
+    assert out.count("Licence note: other (research only;") == 1
+    assert "Total model fits:" in out
+    assert "Max raw float64 table:" in out
+    assert "ETT_1W" in out
 
 
-def test_table_split_causality_and_leakage_guard_pass_on_clean_task(bench):
-    task, entities = bench.make_synthetic_task("clean", seed=7)
-    table = bench.verify_no_future_leakage(
-        task, entities, context_length=48, n_train=20
-    )
-    assert len(table.X_train) == 20
-    assert len(table.X_test) == task.n_series * task.num_windows
-    assert table.modalities == {"series": "time"}
-    assert "entity_id" in table.X_train.columns
-    assert "site_factor" in table.X_train.columns
-    assert "known_target__known_driver" in table.X_train.columns
-    assert "origin_hour_sin" in table.X_train.columns
-    assert "target_hour_sin" in table.X_train.columns
-    for e_idx in range(task.n_series):
-        tr_mask = table.train_entity_idx == e_idx
-        te_mask = table.test_entity_idx == e_idx
-        assert np.max(table.train_target_idx[tr_mask]) <= np.min(
-            table.test_origins[te_mask]
-        )
-    for item in table.X_test["series"]:
-        assert item.ndim == 2
-        assert item.dtype == np.float64
-        assert item.shape[1] == task.n_channels
-        assert item.shape[0] <= 48
-    for col in task.targets:
-        scale, method = table.scales[col]
-        assert np.isfinite(scale) and scale > 0.0
-        assert method == "seasonal_naive"
+def test_extended_leakage_harness_catches_all_injected_leaks(bench):
+    task, ents = _make_clean_task_entities(bench)
+    _verify_no_leakage(bench, task, ents)
 
+    def leak_series(t, e, **kw):
+        tbl = bench.build_task_table(t, e, **kw)
+        ei, t0 = int(tbl.test_entity_idx[0]), int(tbl.test_origins[0])
+        X_te = tbl.X_test.copy()
+        arr = X_te["series"].iloc[0].copy()
+        arr[-1, 0] = e[ei].values["y0"][t0 + 1]
+        items = list(X_te["series"])
+        items[0] = arr
+        X_te["series"] = pd.Series(items, index=X_te.index, dtype=object)
+        return dataclasses.replace(tbl, X_test=X_te)
 
-def test_leakage_guard_catches_future_value_in_series(bench):
-    task, entities = bench.make_synthetic_task("leak_series", seed=11)
+    with pytest.raises(AssertionError, match="series"):
+        _verify_no_leakage(bench, task, ents, builder=leak_series)
 
-    def leaky_builder(t, ents, **kwargs):
-        table = bench.build_task_table(t, ents, **kwargs)
-        first_e = int(table.test_entity_idx[0])
-        first_t0 = int(table.test_origins[0])
-        leaked = table.X_test["series"].iloc[0].copy()
-        leaked[-1, 0] = ents[first_e].values[t.targets[0]][first_t0 + 1]
-        X_test = table.X_test.copy()
-        series_items = list(X_test["series"])
-        series_items[0] = leaked
-        X_test["series"] = pd.Series(
-            series_items, index=X_test.index, dtype=object
-        )
-        return dataclasses.replace(table, X_test=X_test)
+    def leak_tab(t, e, **kw):
+        tbl = bench.build_task_table(t, e, **kw)
+        ei, t0 = int(tbl.test_entity_idx[0]), int(tbl.test_origins[0])
+        X_te = tbl.X_test.copy()
+        X_te.loc[X_te.index[0], "known_target__k0"] = e[ei].values["k0"][
+            t0 + t.horizon + 1
+        ]
+        return dataclasses.replace(tbl, X_test=X_te)
 
-    with pytest.raises(
-        RuntimeError, match="future leakage detected in 'series'"
-    ):
-        bench.verify_no_future_leakage(
-            task, entities, context_length=32, n_train=16, builder=leaky_builder
-        )
+    with pytest.raises(AssertionError, match="known_target__k0"):
+        _verify_no_leakage(bench, task, ents, builder=leak_tab)
 
+    def leak_last(t, e, **kw):
+        tbl = bench.build_task_table(t, e, **kw)
+        ei, t0 = int(tbl.test_entity_idx[0]), int(tbl.test_origins[0])
+        last = dict(tbl.target_last_test)
+        arr = last["y0"].copy()
+        arr[0] = e[ei].values["y0"][t0 + 1]
+        last["y0"] = arr
+        return dataclasses.replace(tbl, target_last_test=last)
 
-def test_leakage_guard_catches_future_value_in_tabular_column(bench):
-    task, entities = bench.make_synthetic_task("leak_tab", seed=13)
+    with pytest.raises(AssertionError, match="target_last_test"):
+        _verify_no_leakage(bench, task, ents, builder=leak_last)
 
-    def leaky_builder(t, ents, **kwargs):
-        table = bench.build_task_table(t, ents, **kwargs)
-        first_e = int(table.test_entity_idx[0])
-        first_t0 = int(table.test_origins[0])
-        X_test = table.X_test.copy()
-        col = "known_target__known_driver"
-        X_test.iloc[0, X_test.columns.get_loc(col)] = ents[first_e].values[
-            "known_driver"
-        ][first_t0 + t.horizon + 1]
-        return dataclasses.replace(table, X_test=X_test)
+    def leak_y_train(t, e, **kw):
+        tbl = bench.build_task_table(t, e, **kw)
+        ys = dict(tbl.y_train)
+        arr = ys["y0"].copy()
+        arr[-1] = e[int(tbl.train_entity_idx[-1])].values["y0"][-1]
+        ys["y0"] = arr
+        return dataclasses.replace(tbl, y_train=ys)
 
-    with pytest.raises(
-        RuntimeError,
-        match="future leakage detected in column 'known_target__known_driver'",
-    ):
-        bench.verify_no_future_leakage(
-            task, entities, context_length=32, n_train=16, builder=leaky_builder
-        )
+    with pytest.raises(AssertionError, match="y_train"):
+        _verify_no_leakage(bench, task, ents, builder=leak_y_train)
 
+    def leak_scale(t, e, **kw):
+        tbl = bench.build_task_table(t, e, **kw)
+        sc = dict(tbl.scales)
+        full_mae = float(np.mean(np.abs(np.diff(e[0].values["y0"]))))
+        sc["y0"] = (full_mae, "leaked")
+        return dataclasses.replace(tbl, scales=sc)
 
-def test_leakage_guard_catches_split_overlap(bench):
-    task, entities = bench.make_synthetic_task("leak_split", seed=17)
+    with pytest.raises(AssertionError, match="scales"):
+        _verify_no_leakage(bench, task, ents, builder=leak_scale)
 
-    def overlapping_builder(t, ents, **kwargs):
-        table = bench.build_task_table(t, ents, **kwargs)
-        bad_target = table.train_target_idx.copy()
-        bad_target[-1] = int(np.min(table.test_origins)) + 1
-        return dataclasses.replace(table, train_target_idx=bad_target)
+    def leak_one_in_seven(t, e, **kw):
+        tbl = bench.build_task_table(t, e, **kw)
+        X_tr = tbl.X_train.copy()
+        items = list(X_tr["series"])
+        bad = items[6].copy()
+        bad[-1, 0] = e[0].values["y0"][-1]
+        items[6] = bad
+        X_tr["series"] = pd.Series(items, index=X_tr.index, dtype=object)
+        return dataclasses.replace(tbl, X_train=X_tr)
+
+    with pytest.raises(AssertionError, match="X_train"):
+        _verify_no_leakage(bench, task, ents, builder=leak_one_in_seven)
+
+    def leak_split(t, e, **kw):
+        tbl = bench.build_task_table(t, e, **kw)
+        bad_idx = tbl.train_target_idx.copy()
+        bad_idx[-1] = int(np.min(tbl.test_origins)) + 1
+        return dataclasses.replace(tbl, train_target_idx=bad_idx)
 
     with pytest.raises(RuntimeError, match="chronological split leakage"):
-        bench.verify_no_future_leakage(
-            task,
-            entities,
-            context_length=32,
-            n_train=16,
-            builder=overlapping_builder,
-        )
+        _verify_no_leakage(bench, task, ents, builder=leak_split)
 
 
-def test_load_fev_task_reads_local_parquet_offline(
+def test_load_fev_task_parquet_edge_cases_and_entity_skip(
     bench, monkeypatch, tmp_path
 ):
     task = bench.TaskSpec(
-        task_id="local_parquet_task",
-        dataset_config="local_parquet_task",
-        parquet_path="local/train.parquet",
+        task_id="edge_task",
+        source="synth",
+        dataset_config="edge_task",
+        parquet_path="edge.parquet",
         download_bytes=0,
-        dataset_bytes=0,
-        n_series=2,
-        targets=("y_a", "y_b"),
-        known_dynamic_columns=("k_0",),
-        past_dynamic_columns=("p_0",),
+        n_series=4,
+        targets=("y_ok", "y_const", "y_empty"),
+        known_dynamic_columns=("k0",),
+        past_dynamic_columns=(),
         static_columns=("site",),
         horizon=2,
         num_windows=2,
-        seasonality=2,
-        eval_metric="SQL",
+        seasonality=4,
         source_url="synthetic://local",
     )
-    ts = [pd.Timestamp(f"2024-01-01 0{i}:00:00") for i in range(6)]
-    arrow_table = pa.table(
-        {
-            "id": ["s0", "s1"],
-            "timestamp": [ts, ts],
-            "y_a": [[1.0, 2.0, None, 4.0, 5.0, 6.0], [2.0] * 6],
-            "y_b": [[10.0] * 6, [20.0] * 6],
-            "p_0": [[0.1] * 6, [0.2] * 6],
-            "k_0": [[1.1] * 6, [1.2] * 6],
-            "site": [0.5, 1.5],
-        }
-    )
-    parquet_file = tmp_path / "train.parquet"
-    pq.write_table(arrow_table, parquet_file)
-    monkeypatch.setattr(
-        huggingface_hub,
-        "hf_hub_download",
-        lambda **kwargs: str(parquet_file),
-    )
-    entities = bench.load_fev_task(task)
-    assert len(entities) == 2
-    assert entities[0].entity_id == "s0"
-    assert np.isnan(entities[0].values["y_a"][2])
-    assert entities[0].static == {"site": 0.5}
-    assert len(entities[0].timestamps) == 6
-
-
-def test_training_scale_fallbacks(bench):
-    scale_s, method_s = bench._training_scale(
-        [np.array([0.0, 2.0, 0.0, 2.0, 0.0, 2.0])], seasonality=1
-    )
-    assert method_s == "seasonal_naive" and np.isclose(scale_s, 2.0)
-
-    # Zero seasonal difference (period-2 repeating) falls back to MAD.
-    scale_m, method_m = bench._training_scale(
-        [np.array([1.0, 3.0, 1.0, 3.0])], seasonality=2
-    )
-    assert method_m == "mad" and np.isclose(scale_m, 1.4826)
-
-    # Values with 0 MAD (more than half equal to median) fall back to IQR.
-    scale_i, method_i = bench._training_scale(
-        [np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 4.0])], seasonality=8
-    )
-    assert method_i == "iqr" and np.isclose(scale_i, 1.0)
-
-    scale_u, method_u = bench._training_scale(
-        [np.array([5.0, 5.0, 5.0, 5.0])], seasonality=1
-    )
-    assert method_u == "unavailable" and np.isnan(scale_u)
-
-
-def test_synthetic_runs_all_arms_and_resumes_with_zero_duplicates(
-    bench, tmp_path, capsys
-):
-    pytest.importorskip("torch")
-    out = tmp_path / "fev_synth.csv"
-    argv = [
-        "--synthetic",
-        "--datasets",
-        "synth_one",
-        "--max-targets",
-        "2",
-        "--context-length",
-        "32",
-        "--n-train",
-        "16",
-        "--n-columns",
-        "6",
-        "--out",
-        str(out),
+    ts_long = [
+        pd.Timestamp("2024-01-01 00:00:00+00:00") + pd.Timedelta(hours=i)
+        for i in range(20)
     ]
-    bench.main(argv)
-    rows = pd.read_csv(out)
-    expected_arms = set(bench.DEFAULT_ARMS)
-    expected_recipes = set(lazy.time.Pretrained.recipes)
-    assert "t0-gamma" in expected_recipes
-    assert len(expected_recipes) == 10
-    assert set(rows["arm"]) == expected_arms
-    assert "pretrained:t0-gamma" in set(rows["arm"])
-    for recipe in expected_recipes:
-        assert f"pretrained:{recipe}" in set(rows["arm"])
-    assert {"tabular", *bench.CLASSICAL_ARMS} <= set(rows["arm"])
-    assert len(rows) == 2 * len(expected_arms)
-    assert rows["error"].isna().all(), rows["error"].dropna().tolist()
-    assert np.isfinite(rows["scaled_crps"].to_numpy()).all()
-    assert np.isfinite(rows["fit_seconds"].to_numpy()).all()
-    assert np.isfinite(rows["score_seconds"].to_numpy()).all()
-    manifest = json.loads(
-        out.with_name(out.name + ".manifest.json").read_text(encoding="utf-8")
+    ts_late = [
+        pd.Timestamp("2024-01-01 15:00:00+00:00") + pd.Timedelta(hours=i)
+        for i in range(6)
+    ]
+    ts_short = [
+        pd.Timestamp("2024-01-01 00:00:00+00:00") + pd.Timedelta(hours=i)
+        for i in range(4)
+    ]
+    y_gap = [float(i) for i in range(20)]
+    y_gap[3] = None
+    pfile = tmp_path / "edge.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                # Duplicate entity ID "dup" must not crash pd.Categorical.
+                "id": ["dup", "dup", "late", "short"],
+                "timestamp": [ts_long, ts_long, ts_late, ts_short],
+                "y_ok": [
+                    y_gap,
+                    [float(i * 2) for i in range(20)],
+                    [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                    [1.0, 2.0, 3.0, 4.0],
+                ],
+                "y_const": [[5.0] * 20, [5.0] * 20, [5.0] * 6, [5.0] * 4],
+                "y_empty": [[None] * 20, [None] * 20, [None] * 6, [None] * 4],
+                "k0": [[0.5] * 20, [1.5] * 20, [0.5] * 6, [0.5] * 4],
+                "site": [0.0, 1.0, 2.0, 3.0],
+            }
+        ),
+        pfile,
     )
-    assert manifest["runs"][0]["synthetic"] is True
-    assert manifest["runs"][0]["ended"] is not None
-
-    bench.main(argv)
-    rows_after = pd.read_csv(out)
-    assert len(rows_after) == len(rows)
-    resumed_out = capsys.readouterr().out
-    assert f"wrote 0 row(s), skipped {len(rows)} completed row(s)" in (
-        resumed_out
+    monkeypatch.setattr(
+        huggingface_hub, "hf_hub_download", lambda **kw: str(pfile)
     )
+    ents = bench.load_fev_task(task)
+    assert all(e.timestamps.tz is None for e in ents)
+    tbl = bench.build_task_table(task, ents, context_length=12, n_train=10)
+    assert "short" in tbl.skipped_entities
+    assert "late" in tbl.no_train_entities
+    assert "y_const" in tbl.excluded_targets
+    assert "y_empty" in tbl.excluded_targets
+    assert "y_ok" not in tbl.excluded_targets
+    X_tr_t, _ = bench._target_features(tbl, "y_ok")
+    assert "target_last_value" in X_tr_t.columns
+    assert "target_seasonal_lag" in X_tr_t.columns
 
-    bench.main(["--summarize", str(out)])
-    summary_out = capsys.readouterr().out
-    assert "n_boot=10000" in summary_out
-    assert "pretrained:t0-gamma" in summary_out
 
-
-def test_failed_arm_records_error_and_retry_errors_reruns_only_failed(
+def test_single_encode_cache_off_clear_cache_and_synthetic_run(
     bench, monkeypatch, tmp_path
 ):
     pytest.importorskip("torch")
-    out = tmp_path / "fev_err.csv"
-    real_make_encoder = bench._make_encoder
-    should_fail = {"flag": True}
+    fakes.install("tabpfn", monkeypatch)
+    fake_encoders.install(monkeypatch, tmp_path / "weights")
+    monkeypatch.setattr(lazy, "is_cached", lambda *a, **kw: True)
 
-    def flaky_encoder(arm, *, cache=True):
-        if arm == "classical_power_spectrum" and should_fail["flag"]:
-            raise RuntimeError("injected arm failure")
-        return real_make_encoder(arm, cache=cache)
+    t100 = bench.TaskSpec(
+        task_id="t100",
+        source="boom",
+        dataset_config="t100",
+        parquet_path="t.parquet",
+        download_bytes=0,
+        n_series=1,
+        targets=tuple(f"c{i}" for i in range(11)),
+        known_dynamic_columns=(),
+        past_dynamic_columns=(),
+        static_columns=(),
+        horizon=2,
+        num_windows=2,
+        seasonality=2,
+        source_url="synthetic://local",
+    )
+    assert bench.select_targets(t100, 5) == ("c0", "c2", "c5", "c7", "c10")
 
-    monkeypatch.setattr(bench, "_make_encoder", flaky_encoder)
+    enc_calls = 0
+    cache_flags: list[bool | str] = []
+    real_enc = bench._make_encoder
+
+    def _spy_make(arm):
+        enc = real_enc(arm)
+        if arm == "pretrained:chronos-t5-tiny":
+            cache_flags.append(enc.cache)
+            orig_ft = enc.fit_transform
+
+            def _counting_ft(X, y=None):
+                nonlocal enc_calls
+                enc_calls += 1
+                return orig_ft(X, y)
+
+            enc.fit_transform = _counting_ft
+        return enc
+
+    monkeypatch.setattr(bench, "_make_encoder", _spy_make)
+    clears = 0
+    real_clear = lazy.clear_model_cache
+
+    def _spy_clear():
+        nonlocal clears
+        clears += 1
+        return real_clear()
+
+    monkeypatch.setattr(lazy, "clear_model_cache", _spy_clear)
+
+    out = tmp_path / "syn.csv"
     argv = [
         "--synthetic",
-        "--datasets",
-        "synth_err",
-        "--arms",
-        "tabular",
-        "classical_statistics",
-        "classical_power_spectrum",
-        "--max-targets",
-        "1",
-        "--context-length",
-        "24",
-        "--n-train",
-        "12",
-        "--n-columns",
-        "4",
         "--out",
         str(out),
+        "--arms",
+        "seasonal_naive",
+        "tabular",
+        "classical_statistics",
+        "pretrained:chronos-t5-tiny",
+        "--seeds",
+        "0",
+        "1",
+        "--n-columns",
+        "4",
+        "--param",
+        "tabpfn.device=cpu",
+        "--param",
+        "tabpfn.n_estimators=2",
+        "--param",
+        "tabpfn.progress=false",
     ]
     bench.main(argv)
     rows = pd.read_csv(out)
-    assert len(rows) == 3
-    bad = rows.loc[rows["arm"] == "classical_power_spectrum"].iloc[0]
-    assert "RuntimeError: injected arm failure" in bad["error"]
-    good = rows.loc[rows["arm"] != "classical_power_spectrum"]
-    assert good["error"].isna().all()
-    assert np.isfinite(good["crps"].to_numpy()).all()
+    assert list(rows.columns) == list(bench.COLUMNS)
+    # Encoded ONCE per (task, arm) across 2 seeds.
+    assert enc_calls == 1
+    assert cache_flags == [False]
+    assert clears >= 2
+    assert set(rows.loc[rows["status"] == "excluded", "target"]) == {
+        "y_const",
+        "y_empty",
+    }
+    sn = rows.loc[rows["arm"] == "seasonal_naive"]
+    assert len(sn) == 1 and np.isfinite(float(sn["crps"].iloc[0]))
 
-    should_fail["flag"] = False
-    bench.main([*argv, "--retry-errors"])
-    retried = pd.read_csv(out)
-    assert len(retried) == 4
-    recovered = retried.loc[
-        (retried["arm"] == "classical_power_spectrum") & retried["error"].isna()
-    ]
-    assert len(recovered) == 1
-    assert np.isfinite(recovered["crps"].iloc[0])
+    # Identical resume writes 0 new rows.
+    bench.main(argv)
+    assert len(pd.read_csv(out)) == len(rows)
+
+    # Changed context length refuses to append.
+    with pytest.raises(ValueError, match="context_length"):
+        bench.main([*argv, "--context-length", "24"])
+
+    # Prior error row skipped with --no-retry-errors, retried by default.
+    err_out = tmp_path / "err.csv"
+    err_df = rows.copy()
+    mask = (err_df["arm"] == "tabular") & (err_df["seed"] == 0)
+    err_df.loc[mask, "status"] = "error"
+    err_df.loc[mask, "error"] = "RuntimeError: transient"
+    err_df.to_csv(err_out, index=False)
+    err_out.with_name(err_out.name + ".manifest.json").write_text(
+        out.with_name(out.name + ".manifest.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    bench.main(
+        [
+            *argv[: argv.index("--out") + 1],
+            str(err_out),
+            *argv[argv.index("--out") + 2 :],
+            "--no-retry-errors",
+        ]
+    )
+    assert (
+        pd.read_csv(err_out).loc[
+            (pd.read_csv(err_out)["arm"] == "tabular")
+            & (pd.read_csv(err_out)["seed"] == 0),
+            "status",
+        ]
+        == "error"
+    ).all()
+    bench.main(
+        [
+            *argv[: argv.index("--out") + 1],
+            str(err_out),
+            *argv[argv.index("--out") + 2 :],
+        ]
+    )
+    retried = pd.read_csv(err_out)
+    tab_s0 = retried.loc[(retried["arm"] == "tabular") & (retried["seed"] == 0)]
+    assert len(tab_s0) == 2 and tab_s0.iloc[-1]["status"] == "ok"
 
 
-def test_summarize_is_invariant_to_target_unit_rescaling(bench):
-    records = []
-    specs = [
-        ("task_a", "t0", 1.0, 0.50, 0.40, 0.30),
-        ("task_a", "t1", 10.0, 0.80, 0.60, 0.45),
-        ("task_b", "t0", 0.01, 1.20, 1.00, 0.70),
-        ("task_b", "t1", 50.0, 0.90, 0.85, 0.55),
-        ("task_c", "t0", 5.0, 0.70, 0.65, 0.40),
-        ("task_c", "t1", 2.0, 1.10, 0.95, 0.60),
-    ]
-    for dataset, target, scale, crps_ref, crps_base, crps_new in specs:
-        for arm, crps in (
-            ("classical_statistics", crps_ref),
-            ("pretrained:chronos-t5-tiny", crps_base),
-            ("pretrained:t0-gamma", crps_new),
-        ):
-            records.append(
-                {
-                    "dataset": dataset,
-                    "target": target,
-                    "arm": arm,
-                    "backend": "standin",
-                    "seed": 0,
-                    "scale": scale,
-                    "crps": crps,
-                    "scaled_crps": crps / scale,
-                    "fit_seconds": 0.1,
-                    "score_seconds": 0.01,
-                    "peak_gpu_mib": np.nan,
-                    "peak_rss_mib": 100.0,
-                    "error": np.nan,
-                }
-            )
-    df = pd.DataFrame(records)
+def test_preflight_stops_before_loading_first_task(
+    bench, monkeypatch, tmp_path
+):
+    def _forbid(*args, **kwargs):
+        raise AssertionError("must not load parquet before preflight")
+
+    monkeypatch.setattr(bench, "load_fev_task", _forbid)
+
+    def _missing_fit(self, X, y=None):
+        del X, y
+        raise ImportError("missing tirex")
+
+    monkeypatch.setattr(lazy.time.Pretrained, "fit", _missing_fit)
+    with pytest.raises(RuntimeError, match="uv sync --extra tirex"):
+        bench.main(
+            [
+                "--out",
+                str(tmp_path / "pf.csv"),
+                "--datasets",
+                "ETT_1W",
+                "--arms",
+                "pretrained:tirex",
+            ]
+        )
+
+
+def test_summarize_log_ratio_invariance_bootstrap_and_failure_refusals(bench):
+    # Build 4 sources x 2 targets with unit-invariance check.
+    source_map = {f"t{i}": f"src_{i}" for i in range(4)}
+    rows = []
+    for ti in range(4):
+        for tgt, mult in (("a", 1.0), ("b", 10.0)):
+            for sd in (0, 1):
+                for arm, c in (
+                    ("classical_statistics", 1.0 * mult),
+                    ("pretrained:chronos-t5-tiny", 0.9 * mult),
+                    ("pretrained:t0-gamma", 0.6 * mult),
+                    ("tabular", 0.5 * mult),
+                ):
+                    rows.append(
+                        {
+                            "dataset": f"t{ti}",
+                            "target": tgt,
+                            "arm": arm,
+                            "backend": "tabpfn",
+                            "version": "v3.5",
+                            "params": "{}",
+                            "seed": sd,
+                            "scale": mult,
+                            "status": "ok",
+                            "crps": c,
+                            "encode_seconds": 0.1,
+                            "fit_seconds": 0.2,
+                            "encode_peak_gpu_mib": np.nan,
+                            "peak_gpu_mib": np.nan,
+                            "error": "",
+                        }
+                    )
+    df = pd.DataFrame(rows)
     df_scaled = df.copy()
-    mask = df_scaled["target"] == "t1"
-    df_scaled.loc[mask, "scale"] *= 1000.0
-    df_scaled.loc[mask, "crps"] *= 1000.0
-    df_scaled["scaled_crps"] = df_scaled["crps"] / df_scaled["scale"]
+    mask_b = df_scaled["target"] == "b"
+    df_scaled.loc[mask_b, "crps"] *= 1000.0
+    df_scaled.loc[mask_b, "scale"] *= 1000.0
 
-    s1 = bench.summarize_results(df, n_boot=500, seed=42)
-    s2 = bench.summarize_results(df_scaled, n_boot=500, seed=42)
-    rows1 = {row["arm"]: row for row in s1["backends"]["standin"]}
-    rows2 = {row["arm"]: row for row in s2["backends"]["standin"]}
-    for arm in rows1:
-        for field in (
-            "mean_scaled_crps",
-            "mean_skill_vs_ref",
-            "skill_ci_low",
-            "skill_ci_high",
-            "win_rate_vs_ref",
-            "mean_skill_gain_vs_baseline",
-            "baseline_ci_low",
-            "baseline_ci_high",
-            "win_rate_vs_baseline",
-        ):
-            assert np.isclose(
-                rows1[arm][field], rows2[arm][field], rtol=0.0, atol=1e-12
-            )
-    assert rows1["pretrained:t0-gamma"]["win_rate_vs_ref"] == 1.0
-    assert rows1["pretrained:t0-gamma"]["skill_ci_low"] > 0.0
-    assert rows1["pretrained:t0-gamma"]["promote"] is True
+    fbs = bench._fev_bench_summary
 
-
-def test_repo_files_have_no_em_dashes_or_local_paths():
-    forbidden = ("/" + "home/", "/" + "mnt/")
-    for path in (
-        BENCHMARKS / "fev_bench.py",
-        pathlib.Path(__file__),
-    ):
-        text = path.read_text(encoding="utf-8")
-        assert "\u2014" not in text
-        for prefix in forbidden:
-            assert prefix not in text
+    s1 = fbs.summarize_results(
+        df, source_map, n_boot=500, seed=0, min_sources=4
+    )
+    s2 = fbs.summarize_results(
+        df_scaled, source_map, n_boot=500, seed=0, min_sources=4
+    )
+    g1 = {r["arm"]: r for r in s1["groups"]["tabpfn:v3.5"]}
+    g2 = {r["arm"]: r for r in s2["groups"]["tabpfn:v3.5"]}
+    assert np.isclose(
+        g1["pretrained:t0-gamma"]["vs_ref"]["gmr"], 0.6, atol=1e-12
+    )
+    assert np.isclose(
+        g1["pretrained:t0-gamma"]["vs_ref"]["gmr"],
+        g2["pretrained:t0-gamma"]["vs_ref"]["gmr"],
+        atol=1e-12,
+    )
+    assert g1["pretrained:t0-gamma"]["candidate_default"] is True
+    # Non-pretrained arm must never be promoted.
+    assert g1["tabular"]["candidate_default"] is False
+    # Failure case 1: missing hard target.
+    d_miss_tgt = df.loc[
+        ~(
+            (df["arm"] == "pretrained:t0-gamma")
+            & (df["dataset"] == "t0")
+            & (df["target"] == "b")
+        )
+    ]
+    g_mt = {
+        r["arm"]: r
+        for r in fbs.summarize_results(
+            d_miss_tgt, source_map, n_boot=200, seed=0, min_sources=4
+        )["groups"]["tabpfn:v3.5"]
+    }
+    assert g_mt["pretrained:t0-gamma"]["candidate_default"] is False
+    assert g_mt["pretrained:t0-gamma"]["missing_keys"] > 0
+    # Failure case 2: missing seed.
+    d_miss_sd = df.loc[
+        ~((df["arm"] == "pretrained:t0-gamma") & (df["seed"] == 1))
+    ]
+    g_ms = {
+        r["arm"]: r
+        for r in fbs.summarize_results(
+            d_miss_sd, source_map, n_boot=200, seed=0, min_sources=4
+        )["groups"]["tabpfn:v3.5"]
+    }
+    assert g_ms["pretrained:t0-gamma"]["candidate_default"] is False
+    # Failure case 3: missing baseline chronos-t5-tiny.
+    d_no_base = df.loc[df["arm"] != "pretrained:chronos-t5-tiny"]
+    g_nb = {
+        r["arm"]: r
+        for r in fbs.summarize_results(
+            d_no_base, source_map, n_boot=200, seed=0, min_sources=4
+        )["groups"]["tabpfn:v3.5"]
+    }
+    assert g_nb["pretrained:t0-gamma"]["candidate_default"] is False
+    # Failure case 4: too few sources (1 task / 1 source).
+    d_one = df.loc[df["dataset"] == "t0"]
+    g_one = {
+        r["arm"]: r
+        for r in fbs.summarize_results(
+            d_one, source_map, n_boot=200, seed=0, min_sources=4
+        )["groups"]["tabpfn:v3.5"]
+    }
+    assert g_one["pretrained:t0-gamma"]["candidate_default"] is False
+    # Failure case 5: version separation keeps v2 and v3.5 distinct.
+    df_v = df.copy()
+    df_v.loc[df_v["dataset"] == "t3", "version"] = "v2"
+    sv = fbs.summarize_results(
+        df_v, source_map, n_boot=200, seed=0, min_sources=4
+    )
+    assert set(sv["groups"]) == {"tabpfn:v2", "tabpfn:v3.5"}
