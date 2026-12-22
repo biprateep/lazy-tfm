@@ -66,8 +66,8 @@ def _record_encoders(recorded: dict[str, object]) -> None:
     """Records the embeddings of the encoder models the file lacks.
 
     The embeddings already in the file are kept as they are, unless their
-    model is no longer pinned (dropped) or is pinned to another revision
-    (recorded again). The provenance lists every model; a recording that
+    model is no longer pinned (dropped), is pinned to another revision, or has
+    no provenance (both recorded again). The provenance lists every model; a recording that
     adds to the file is listed under ``"added"``, with the models it
     recorded.
 
@@ -84,13 +84,14 @@ def _record_encoders(recorded: dict[str, object]) -> None:
             kept = {name: golden[name] for name in golden.files}
         provenance = json.loads(str(kept.pop("provenance")))
     checkpoints = lazy.encoders.CHECKPOINTS
-    # A model no longer pinned is dropped; one pinned to another revision
-    # is recorded again.
+    # A model no longer pinned is dropped; one pinned to another revision, or
+    # with no provenance, is recorded again.
     kept = {
         name: rows
         for name, rows in kept.items()
         if (key := name.replace("__", ":")) in checkpoints
-        and provenance["models"][key]["revision"] == checkpoints[key].revision
+        and provenance["models"].get(key, {}).get("revision")
+        == checkpoints[key].revision
     }
     provenance["models"] = {
         key: model
