@@ -93,13 +93,17 @@ The key/value cache changes a prediction only by rounding. Since queries only
 ever attend to the context and never to each other, the answer is the uncached
 one up to float rounding, on a CPU as on a GPU. Under mixed
 precision on a GPU the two agree to the rounding of that precision (for
-TabICL, about 1e-3 of the quantile spread). For TabFM in bfloat16 against
+TabICL, about 1e-3 of the quantile spread).
+
+For TabFM in bfloat16 against
 float32, with 8 members on `yacht` and on 1,000 context and 1,000 test rows of
 DC1, that rounding moved the median row's density by about 2% of its peak and
 single bins by up to 15%. The CRPS moved by 0.0002 on `yacht` and 0.00003 on
 DC1, and the NLL by 0.0018 and 0.0016 (see [Measurement
 setup](scaling.md#measurement-setup)), about as much as with a change of
-seed. TabPFN's own int8 cache, which
+seed.
+
+TabPFN's own int8 cache, which
 lazy uses only when asked with `kv_cache="int8"`, moves densities by about
 half a percent of the peak for a typical row, and up to 3% (see
 {doc}`scaling`). Precision changes a prediction by the same kind of

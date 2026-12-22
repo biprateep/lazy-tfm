@@ -90,11 +90,17 @@ TFMs have been shown to match or outperform tuned classical methods on many
 small and medium-sized tabular benchmarks ([Hollmann et al.
 2025](https://doi.org/10.1038/s41586-024-08328-6)), without any training or
 hyperparameter search on the user's side, and most of them can provide
-distributions rather than only point estimates. However, the cost of every
+distributions rather than only point estimates.
+
+However, the cost of every
 prediction grows with the size of the context, and each model supports
 contexts only up to a maximum number of rows and features (from 20,000 rows
 for LimiX-2 to a million for TabPFN-3), beyond which its performance is not
-guaranteed. Moreover, when the training datasets are very large ($\sim 10^6$), TFMs perform similarly to or worse than supervised machine learning. The real benefit of TFMs comes when training sets are small. Most of the models need a GPU to be practical, and several have
+guaranteed.
+
+Moreover, when the training datasets are very large ($\sim 10^6$), TFMs perform similarly to or worse than supervised machine learning. The real benefit of TFMs comes when training sets are small.
+
+Most of the models need a GPU to be practical, and several have
 weights released under non-commercial licenses. The models also inherit the
 assumptions of the prior they were pretrained on, so a dataset very unlike
 anything the prior generates may be predicted poorly. {doc}`../models/index`

@@ -69,7 +69,9 @@ default), and on TabFM's streaming path `query_block_rows` also bounds the
 host memory of a block of queries. We recommend lowering `chunk_size` on a
 small GPU, and setting it to `0` gives a single pass. With `kv_cache=False`,
 each forward pass processes the context again, so the context's cost is paid
-once per chunk, and a smaller `chunk_size` then takes longer. On the host, `predict`,
+once per chunk, and a smaller `chunk_size` then takes longer.
+
+On the host, `predict`,
 `score` and `evaluate` work through the query rows a block at a time, and
 `predict_quantiles`, `predict_interval` and `predict_pit` a chunk at a time
 (TabFM, which predicts all its queries together, excepted), so their memory

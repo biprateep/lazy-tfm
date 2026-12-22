@@ -199,11 +199,15 @@ things.
    arrays of a column (`_stacked`) when no item is missing and all have one
    shape. The attribution is then to the elements of that array. If a column
    does not stack, attribution ends at the encoder's embedding, as at a
-   barrier. An encoder whose items differ in length, or lack some elements,
+   barrier.
+
+   An encoder whose items differ in length, or lack some elements,
    sets `pads_items` to the side it aligns them on, `"left"` or `"right"`:
    its `_array` gives `NaN` for a missing element, and `_stacked` pads each
    array with `NaN` on that side to the longest along the first axis, as
-   `lazy.time.Pretrained` does on the left. An encoder's `_array` keeps an
+   `lazy.time.Pretrained` does on the left.
+
+   An encoder's `_array` keeps an
    item's values as they are read, and its `forward` does any mapping of
    them, such as a stretch by the item's percentiles: an augmentation's
    forward then runs before it, as the augmentation runs before `transform`.
@@ -237,7 +241,9 @@ An encoder whose element is a vector, such as `lazy.text.Pretrained`, whose
 forward takes each token's input embedding, sets `element_ndim` to the number
 of trailing axes that hold it, and an element's attribution is the sum over
 them. An attribution measures each element against a baseline, by default
-the mean of the context's items. An encoder that knows the item of no content
+the mean of the context's items.
+
+An encoder that knows the item of no content
 implements `_baseline(X, stacked)`: the baselines of stacked items, of their
 shape, as `lazy.text.Pretrained` puts the padding token in place of each of a
 text's own tokens. An encoder that reads only a window of each item
@@ -273,7 +279,9 @@ rules, output width/names, `None` handling, non-mutation of inputs and
 parameters, row alignment under permutation and `batch_size=1`, cloning and
 pickling, embedding cache replay, and the gradient path (checking `forward`
 parity and gradients for differentiable encoders, or checking that a barrier
-encoder reports a barrier reason). Classical and
+encoder reports a barrier reason).
+
+Classical and
 custom encoders run without downloading weights; pretrained encoders skip when
 their optional package is not installed, and download their pinned checkpoint
 when run. `cache_replays_embeddings` requires an importable class: an encoder

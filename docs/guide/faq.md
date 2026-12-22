@@ -17,7 +17,9 @@ states what runs there.
 (see {doc}`encoders`). On TabPFN, TabICL, LimiX-2 and Kumo Tabular it fits
 each member's preprocessing on the context and, with the key/value cache on
 (`kv_cache=True`, the default), also runs the context through the network and stores the result,
-so it costs one forward pass over the context per member. TabPFN builds this
+so it costs one forward pass over the context per member.
+
+TabPFN builds this
 cache with `fit_mode="fit_with_cache"`, TabICL with its own key/value cache,
 Kumo Tabular with the fitted context of its own `fit` and LimiX-2 with the
 cache that lazy ports. TabFM only stores the context at `fit`,
@@ -42,14 +44,18 @@ lazy itself is released under the MIT license, but the license of the weights
 decides. Only TabICLv2 (BSD-3-Clause), TabPFN-2 (Apache-2.0 with
 attribution) and Kumo Tabular (the OpenMDW License 1.1) have weights that
 allow commercial use, under the terms of their licenses, and the others are
-non-commercial. LimiX-2's weights are released under the
+non-commercial.
+
+LimiX-2's weights are released under the
 StableAI LimiX Non-Commercial License 1.0, which also requires distributions,
 derivatives and publications to display "Built with StableAI LimiX", while
 LimiX's code is under the Apache-2.0-based Stable AI Technology Co., Ltd.
 License 1.0. Causilo's weights (the Nums AI Model License for 1.5, the
 Causilo License v1.0 for 1.0) allow only research, testing and evaluation,
 and commercial or production use of the model's outputs also needs a
-separate license. The networks of the pretrained encoders have licenses of their
+separate license.
+
+The networks of the pretrained encoders have licenses of their
 own, which {doc}`encoders` lists: the default network of each modality allows
 commercial use, and TimesFM-3.0 and TiRex restrict it. Please check the
 license of each backend and network at its original source before use.

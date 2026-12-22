@@ -1089,7 +1089,9 @@ the encoders (encoding the whole context on the autograd graph and raising
 `ValueError` at the first barrier, naming the column), while
 `through_encoders=False` raises `ValueError` naming both arguments.
 `through_encoders=True` sends the gradient through the encoders, and
-`at` names a stage. When `through_encoders` goes through item leaves, it
+`at` names a stage.
+
+When `through_encoders` goes through item leaves, it
 reuses detached context encodings across query batches and micro-batches the
 encoder forward and backward passes (bounded by encoder `batch_size` and raw
 item byte footprint), so the encoder's autograd graph is bounded to one
