@@ -414,7 +414,15 @@ def plot_importance(
             )
             for r, source in enumerate(opening.source for opening in opened)
         }
-        stage = frame.attrs["stage"] or "the input"
+        barriers = frame.attrs.get("barriers") or ()
+        barrier_steps = dict.fromkeys(b.step for b in barriers)
+        stage = frame.attrs["stage"] or (
+            "different steps"
+            if len(barrier_steps) > 1
+            else "a barrier"
+            if barrier_steps
+            else "the input"
+        )
         label = _figures.METHOD_LABELS.get(
             frame.attrs["method"], frame.attrs["method"]
         )
@@ -485,8 +493,18 @@ def plot_importance(
             axis.collections for axis in panels
         )
     )
+    metric_labels = {
+        one.name: one.label.removeprefix("minus ") for one in chosen
+    }
     caption = _caption(
-        frame.attrs, what, hidden, any(logs), kind, coloured, ticked
+        frame.attrs,
+        what,
+        hidden,
+        any(logs),
+        kind,
+        coloured,
+        ticked,
+        metric_labels=metric_labels,
     )
     caption += _rows_caption(
         shapes,
@@ -1479,6 +1497,8 @@ def _caption(
     kind: str,
     coloured: bool | None,
     ticked: bool,
+    *,
+    metric_labels: Mapping[str, str] | None = None,
 ) -> str:
     """What the marks and their error bars are, and what is not drawn.
 
@@ -1494,6 +1514,7 @@ def _caption(
         coloured: Whether the dots are coloured by the rank of a value;
             ``None`` without ``color_by``.
         ticked: Whether a tick at zero counts a swarm's rows of zero.
+        metric_labels: Display label for each metric name, matching the panels.
 
     Returns:
         A caption of a few sentences.
@@ -1557,6 +1578,44 @@ def _caption(
             if exact
             else f" Each {fit} refit the final model alone; the"
             " pipeline's steps, any reducer included, stayed as fitted."
+        )
+    labels = metric_labels or {}
+    mark = (
+        "violins"
+        if kind == "violin"
+        else "dots"
+        if kind == "beeswarm"
+        else "bars"
+    )
+    barriers = attrs.get("barriers") or ()
+    if barriers:
+        steps = list(dict.fromkeys(b.step for b in barriers))
+        if len(steps) > 1:
+            caption += (
+                f" The gradient stops at the steps {', '.join(steps)}, so the"
+                f" {mark} are for the columns that enter the model after each"
+                " barrier."
+            )
+        else:
+            caption += (
+                f" The gradient stops at the step {steps[0]}, so the {mark}"
+                " are for the columns that enter the model after it."
+            )
+    sum_error = attrs.get("sum_error")
+    if sum_error:
+        parts = [f"{v:.2g} ({labels.get(k, k)})" for k, v in sum_error.items()]
+        caption += (
+            " On any row, the attributions miss the change of the metric by"
+            f" at most {', '.join(parts)}."
+        )
+    smoothing_gap = attrs.get("smoothing_gap")
+    if smoothing_gap:
+        parts = [
+            f"{v:.2g} ({labels.get(k, k)})" for k, v in smoothing_gap.items()
+        ]
+        caption += (
+            " Smoothing the model's ranks moves the metric by at most"
+            f" {', '.join(parts)}."
         )
     zero, beyond = hidden
     if zero or beyond:

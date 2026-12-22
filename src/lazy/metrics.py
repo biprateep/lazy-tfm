@@ -1100,6 +1100,7 @@ def _native_row_terms(
     names: Sequence[str],
     *,
     allow_atom_nan: bool = False,
+    random_state: int | np.random.Generator | None = 0,
 ) -> tuple[_typing.FloatArray, dict[str, _typing.FloatArray], dict[str, int]]:
     """Native PIT values and per-row score terms for one distribution chunk.
 
@@ -1110,6 +1111,8 @@ def _native_row_terms(
         allow_atom_nan: If ``True``, set ``nll`` to ``NaN`` on rows with an
             atom at ``truth[i]`` and ``cde_loss`` to ``NaN`` on rows with an
             atom anywhere, instead of raising.
+        random_state: Seed or NumPy Generator for randomized PIT draws at
+            atoms.
 
     Returns:
         Tuple ``(pit, terms, atom_counts)`` where ``atom_counts`` maps each
@@ -1121,7 +1124,7 @@ def _native_row_terms(
             ``"nll"`` encounters an atom at truth or ``"cde_loss"``
             encounters an atom anywhere.
     """
-    pit = dist.pit(truth)
+    pit = dist.pit(truth, random_state=random_state)
     need_nll = "nll" in names
     need_cde = "cde_loss" in names
     nll_mask = np.zeros(dist.npdf, dtype=bool)

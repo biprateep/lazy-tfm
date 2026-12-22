@@ -1806,3 +1806,159 @@ def test_heterogeneous_mixture_rvs_inverts_row_cdfs():
             rtol=1e-12,
             atol=1e-12,
         )
+
+
+def test_pmf_reports_atoms_for_histogram_quantile_and_mixture():
+    hist = distributions.HistogramDistribution(
+        [0.0, 1.0, 1.0, 3.0], [[0.2, 0.5, 0.3], [0.4, 0.0, 0.6]]
+    )
+    quant = distributions.QuantileDistribution(
+        [0.0, 0.2, 0.6, 1.0], [[0.0, 1.0, 1.0, 3.0], [0.0, 1.0, 2.0, 3.0]]
+    )
+    mix = distributions.MixtureDistribution((hist, quant), [0.4, 0.6])
+    probe = np.array([0.5, 1.0, 2.0])
+
+    np.testing.assert_allclose(
+        hist.pmf(probe), [[0.0, 0.5, 0.0], [0.0, 0.0, 0.0]], atol=1e-15
+    )
+    # pdf(1.0) reflects the right-open continuous bucket [1, 3], not the atom.
+    np.testing.assert_allclose(hist.pdf([1.0]), [[0.15], [0.3]], atol=1e-15)
+    np.testing.assert_allclose(
+        quant.pmf(probe), [[0.0, 0.4, 0.0], [0.0, 0.0, 0.0]], atol=1e-15
+    )
+    np.testing.assert_allclose(quant.pdf([1.0]), [[0.2], [0.4]], atol=1e-15)
+    np.testing.assert_allclose(
+        mix.pmf(probe), [[0.0, 0.44, 0.0], [0.0, 0.0, 0.0]], atol=1e-15
+    )
+    np.testing.assert_allclose(mix.pdf([1.0]), [[0.18], [0.36]], atol=1e-15)
+
+    pure_atom_h = distributions.HistogramDistribution([1.0, 1.0], [[1.0]])
+    pure_atom_q = distributions.QuantileDistribution(
+        [0.0, 0.5, 1.0], [[1.0, 1.0, 1.0]]
+    )
+    assert pure_atom_h.pmf([1.0])[0, 0] == 1.0
+    assert pure_atom_h.pdf([1.0])[0, 0] == 0.0
+    assert pure_atom_q.pmf([1.0])[0, 0] == 1.0
+    assert pure_atom_q.pdf([1.0])[0, 0] == 0.0
+
+    atom_free = distributions.HistogramDistribution([0.0, 1.0], [[1.0]])
+    np.testing.assert_array_equal(atom_free.pmf(probe), np.zeros((1, 3)))
+
+
+def test_randomized_pit_uniform_at_atoms_and_exact_without_atoms():
+    from scipy import stats  # noqa: PLC0415
+
+    n = 2000
+    # Histogram: F(1-) = 0.2, F(1) = 0.7 (atom mass 0.5 at 1.0).
+    hist = distributions.HistogramDistribution(
+        [0.0, 1.0, 1.0, 3.0], np.tile([[0.2, 0.5, 0.3]], (n, 1))
+    )
+    y_atom = np.ones(n)
+    p_hist = hist.pit(y_atom, random_state=42)
+    assert np.all((p_hist >= 0.2) & (p_hist <= 0.7))
+    assert stats.kstest(p_hist, "uniform", args=(0.2, 0.5)).pvalue > 0.01
+
+    # Quantile: F(1-) = 0.2, F(1) = 0.6 (atom mass 0.4 at 1.0).
+    quant = distributions.QuantileDistribution(
+        [0.0, 0.2, 0.6, 1.0], np.tile([[0.0, 1.0, 1.0, 3.0]], (n, 1))
+    )
+    p_quant = quant.pit(y_atom, random_state=42)
+    assert np.all((p_quant >= 0.2) & (p_quant <= 0.6))
+    assert stats.kstest(p_quant, "uniform", args=(0.2, 0.4)).pvalue > 0.01
+
+    # Mixture: F(1-) = 0.2, F(1) = 0.64 (atom mass 0.44 at 1.0).
+    mix = distributions.MixtureDistribution((hist, quant), [0.4, 0.6])
+    p_mix = mix.pit(y_atom, random_state=42)
+    assert np.all((p_mix >= 0.2) & (p_mix <= 0.64))
+    assert stats.kstest(p_mix, "uniform", args=(0.2, 0.44)).pvalue > 0.01
+
+    # Atom-free rows match exact F(y) identically across seeds.
+    y_free = np.full(n, 0.5)
+    expected = hist._cdf_rows(y_free)
+    for seed in (0, 7, 99):
+        np.testing.assert_array_equal(
+            hist.pit(y_free, random_state=seed), expected
+        )
+        np.testing.assert_array_equal(
+            quant.pit(y_free, random_state=seed), quant._cdf_rows(y_free)
+        )
+        np.testing.assert_array_equal(
+            mix.pit(y_free, random_state=seed), mix._cdf_rows(y_free)
+        )
+
+    # One block vs many blocks sharing a Generator are bit-identical.
+    full = hist.pit(y_atom, random_state=123)
+    rng = np.random.default_rng(123)
+    chunks = [
+        hist[start : start + 173].pit(y_atom[start : start + 173], rng)
+        for start in range(0, n, 173)
+    ]
+    np.testing.assert_array_equal(np.concatenate(chunks), full)
+
+
+def test_mixture_ppf_endpoints_stay_inside_support():
+    # 300 random mixtures of 2 to 5 histograms with empty first and last bins
+    # (reproducing the #881 setup where weighted CDF rounds below 1).
+    rng = np.random.default_rng(0)
+    bins = np.linspace(0.0, 3.2, 11)
+    for _ in range(300):
+        k = int(rng.integers(2, 6))
+        comps = []
+        for _ in range(k):
+            masses = rng.random((1, 10))
+            masses[:, 0] = 0.0
+            masses[:, -1] = 0.0
+            masses[:, -2] = 0.0
+            comps.append(distributions.HistogramDistribution(bins, masses))
+        weights = rng.random(k)
+        weights /= weights.sum()
+        mix = distributions.MixtureDistribution(tuple(comps), weights)
+        lo_expected = min(c._support()[0][0] for c in comps)
+        hi_expected = max(c._support()[1][0] for c in comps)
+        ends = mix.ppf([0.0, 1.0])
+        assert ends[0, 0] == lo_expected
+        assert ends[0, 1] == hi_expected
+        assert ends[0, 1] < bins[-1]
+
+    # Separate bins and nested mixtures.
+    h1 = distributions.HistogramDistribution(
+        [0.0, 1.0, 2.0, 5.0], [[0.0, 1.0, 0.0]]
+    )
+    h2 = distributions.HistogramDistribution(
+        [-2.0, 1.5, 3.0, 8.0], [[0.0, 1.0, 0.0]]
+    )
+    h3 = distributions.HistogramDistribution([1.0, 2.5, 4.0], [[0.0, 1.0]])
+    nested = distributions.MixtureDistribution(
+        (h1, distributions.MixtureDistribution((h2, h3), [0.5, 0.5])),
+        [0.3, 0.7],
+    )
+    np.testing.assert_array_equal(nested.ppf([0.0, 1.0]), [[1.0, 4.0]])
+
+    # Mixed histogram + quantile mixture.
+    q = distributions.QuantileDistribution([0.0, 0.5, 1.0], [[1.2, 2.0, 3.5]])
+    mixed = distributions.MixtureDistribution((h1, q), [0.4, 0.6])
+    np.testing.assert_array_equal(mixed.ppf([0.0, 1.0]), [[1.0, 3.5]])
+
+    # Weight-0 component with wider bounds does not widen support.
+    wide_zero = distributions.HistogramDistribution(
+        [-100.0, 0.0, 100.0], [[0.5, 0.5]]
+    )
+    weighted = distributions.MixtureDistribution((h1, wide_zero), [1.0, 0.0])
+    np.testing.assert_array_equal(weighted.ppf([0.0, 1.0]), [[1.0, 2.0]])
+
+
+def test_mixture_with_one_atom_component_randomizes_pit():
+    with_atom = distributions.HistogramDistribution(
+        [0.0, 1.0, 1.0, 2.0], [[0.2, 0.5, 0.3]]
+    )
+    atom_free = distributions.HistogramDistribution([0.0, 2.0], [[1.0]])
+    mix = distributions.MixtureDistribution((with_atom, atom_free), [0.4, 0.6])
+    y = np.array([1.0])
+    p0 = mix.pit(y, random_state=0)
+    p1 = mix.pit(y, random_state=7)
+    # F(1-) = 0.4 * 0.2 + 0.6 * 0.5 = 0.38; F(1) = 0.58.
+    expected0 = 0.38 + np.random.default_rng(0).uniform() * 0.20
+    expected1 = 0.38 + np.random.default_rng(7).uniform() * 0.20
+    np.testing.assert_allclose(p0, [expected0], rtol=0, atol=1e-15)
+    np.testing.assert_allclose(p1, [expected1], rtol=0, atol=1e-15)
+    assert p0[0] != p1[0]

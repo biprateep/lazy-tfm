@@ -113,6 +113,11 @@ tirex = [
     "lazy-tfm[encoders]",
     "tirex-ts>=1.4.2,<1.5",
 ]
+tfc-t0 = [
+    # t0-gamma's PyTorch runtime (Apache-2.0).
+    "lazy-tfm[encoders]",
+    "tfc-t0[torch]>=0.6.1,<0.7",
+]
 multabench = [
     # Reads the parquet tables of MulTaBench's datasets; 16 is the first
     # release that supports NumPy 2.
@@ -125,7 +130,7 @@ qp = [
 # joins this list too (tests/lazy/test_packaging.py checks it), except tirex,
 # whose package's own licence restricts commercial use.
 all = [
-    "lazy-tfm[causilo,encoders,kumo,limix,multabench,plotting,qp,tabfm,tabicl,tabpfn]",
+    "lazy-tfm[causilo,encoders,kumo,limix,multabench,plotting,qp,tabfm,tabicl,tabpfn,tfc-t0]",
 ]
 
 # PEP 735 groups: development tooling, never published in the wheel metadata.
@@ -310,7 +315,7 @@ disable_error_code = ["import-untyped"]
 # The optional backends and encoders: CI type-checks without the extras installed, so these
 # may be absent. Where they are installed, mypy still reads their types.
 [[tool.mypy.overrides]]
-module = ["causilo", "causilo.*", "chronos", "chronos.*", "matplotlib", "matplotlib.*", "pyarrow", "pyarrow.*", "qp", "qp.*", "safetensors", "safetensors.*", "sdm", "sdm.*", "tabfm", "tabfm.*", "tabicl", "tabicl.*", "tabpfn", "tabpfn.*", "timesfm3", "timesfm3.*", "tirex", "tirex.*", "torch", "torch.*", "torchvision", "torchvision.*", "transformers", "transformers.*"]
+module = ["causilo", "causilo.*", "chronos", "chronos.*", "matplotlib", "matplotlib.*", "pyarrow", "pyarrow.*", "qp", "qp.*", "safetensors", "safetensors.*", "sdm", "sdm.*", "t0", "t0.*", "tabfm", "tabfm.*", "tabicl", "tabicl.*", "tabpfn", "tabpfn.*", "timesfm3", "timesfm3.*", "tirex", "tirex.*", "torch", "torch.*", "torchvision", "torchvision.*", "transformers", "transformers.*"]
 ignore_missing_imports = true
 
 [tool.coverage.run]

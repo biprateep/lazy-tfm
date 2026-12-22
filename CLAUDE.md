@@ -177,7 +177,7 @@ Read the tracking issue "Audit and roadmap", the open phase issue and its decisi
 Two kinds of work go to the sessions working through `biprateep` on Biprateep's machines (Part 3):
 
 - A GPU step needs a GPU, real weights on a GPU, or a maintainer's local data, and no on-request workflow can run it. Examples are a GPU benchmark and a checkpoint run on a GPU. Checkpoint tests on a CPU run in the checkpoint-tests workflow instead.
-- A research item is on the research track (#31). Biprateep works on it interactively in a local session.
+- A research item is on the research track (#31). Biprateep works on it interactively in a local session. joshspeagle may also direct one in a Part 2 session, as "For a research item" below describes.
 
 Labels carry the work between the two kinds of session:
 
@@ -185,8 +185,8 @@ Labels carry the work between the two kinds of session:
 |---|---|---|
 | `needs-gpu` | A GPU step waits for a local session. | Part 2, or Part 3 when it releases a step |
 | `research` | The issue is on the research track. The label stays until the issue closes. | A maintainer, or Part 2 |
-| `local-running` | A local session has claimed the issue. | Part 3 |
-| `local-result` | A result or a finding is on the issue, unread by Part 2. | Part 3 |
+| `local-running` | A local session has claimed the issue. | Part 3, or a Part 2 session that joshspeagle directs |
+| `local-result` | A result or a finding is on the issue, unread by Part 2. | Part 3, or a Part 2 session that joshspeagle directs |
 
 For a GPU step:
 
@@ -197,6 +197,7 @@ For a GPU step:
 For a research item:
 
 - Do not work on an issue labelled `research`: no experiments, prototypes or pull requests for it. A comment that adds a source or a related finding is allowed.
+- The exception: joshspeagle asks, in the session, for work on a named research item. Then follow Part 3's "Research" steps, with joshspeagle in place of Biprateep, and run the work on joshspeagle's machine.
 - Open a new research question as an issue labelled `research`, and mention `@biprateep` in a comment.
 - A finding that changes `lazy` becomes a task issue without `research`, which Part 2 may take.
 

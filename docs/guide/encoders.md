@@ -118,6 +118,13 @@ nor `all` installs it:
 pip install 'lazy-tfm[tirex]'
 ```
 
+`t0-gamma` needs the `tfc-t0` extra (Apache-2.0, included in `all`), which
+adds `tfc-t0[torch]`:
+
+```console
+pip install 'lazy-tfm[tfc-t0]'
+```
+
 Each modality's pretrained encoder runs one of several frozen networks, which
 its `model` parameter names, as a backend's `version` does:
 
@@ -266,6 +273,25 @@ and time series are not yet measured there.
   columns per channel, including `mean` and `scale`). With `pooling="spatial"`,
   it pools observed tokens into `n_bins` (16) sequence regions and `n_groups`
   (64) channel groups (`1026` columns per channel at defaults).
+
+  `t0-gamma` (from The Forecasting Company, Apache-2.0, installed via the
+  `tfc-t0` extra, which `all` includes) is a 256M-parameter decoder patch
+  transformer with alternating causal time attention and cross-channel group
+  attention. It reads the last 8,192 values in patches of 32 (matching the
+  8,192-step training window of the t0 paper), masks missing values without
+  filling them, and attends jointly across observed channels of a multi-channel
+  item. Before upstream's causal scaling (`eps=0.01`, which would erase shape
+  on small-amplitude series), lazy divides each non-constant window (maximum
+  unequal to minimum among finite values) by its population standard deviation
+  in float64 on the CPU without subtracting the mean, and runs the causal
+  scaling in float64 on the CPU before converting to float32 for the network
+  (keeping missing cells at zero, preserving small variations on large offsets,
+  and preventing float32 overflow); a constant window is left unscaled. On the
+  model card's reported leaderboards,
+  `t0-gamma` scores 49.4 skill score on fev-bench, 0.4503 CRPS / 0.658 MASE on
+  GIFT-Eval, and 0.534 CRPS / 0.637 MASE on TIME. On a CPU with 6 threads, it
+  takes about 18 ms per 512-step series, 140 ms per 4,096-step series, and
+  about 0.31 to 0.38 s per 8,192-step series.
 - **Spectra.** `lazy.spectrum.Pretrained` runs `moment-1-small` (the default) or
   `mantis-v2` directly in PyTorch from pinned `safetensors` weights. Neither
   model needs extra wrapper packages. Each spectrum has missing values filled
@@ -491,6 +517,9 @@ If you use a pretrained encoder, cite its network as well as lazy:
   Extractors for Time Series Classification. arXiv:2510.26777. TiRex's
   licence asks a product that uses it to display "Built with technology
   from NXAI".
+- t0: Meyer, L., et al. (2026). t0: A Time-Series Foundation Model for
+  Forecasting with Context. arXiv:2609.24559 (presents t0-alpha and t0-beta;
+  cited for t0-gamma per its model card).
 - MOMENT: Goswami, M., et al. (2024). MOMENT: A Family of Open Time-series
   Foundation Models. ICML.
 - MantisV2: Feofanov, V., et al. (2026). MantisV2: Closing the Zero-Shot Gap in
@@ -1507,9 +1536,10 @@ channels. When `n_channels == 1`, column names are unchanged (`mean`,
 `octave0`, ...). When `n_channels > 1`, each encoder outputs every channel's
 columns in order under `channel{j}_<name>` (for example `channel0_mean`), and
 `forward()` accepts `(n, length, n_channels)` tensors. For
-{class}`lazy.time.Pretrained`, `"chronos-2"` and `"timesfm-3.0"` read all
-observed channels of an item jointly and keep cross-channel gradients in
-`forward()`, while still emitting one embedding per channel in channel order;
+{class}`lazy.time.Pretrained`, `"chronos-2"`, `"timesfm-3.0"` and `"t0-gamma"`
+read all observed channels of an item jointly and keep cross-channel gradients
+in `forward()`, while still emitting one embedding per channel in channel
+order;
 if a longer peer channel leaves another channel completely unobserved inside
 the trailing context window, that channel's pooled state is zero and its
 `mean` and `scale` fall back to its full observed span. The other pretrained

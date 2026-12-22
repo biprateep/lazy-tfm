@@ -1206,7 +1206,11 @@ class TorchMixture(_OnGrid):
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
         terms = torch.stack([part.log_prob(y) for part in self.parts])
-        log_weights = torch.log(torch.as_tensor(self.weights))
+        log_weights = torch.log(
+            torch.as_tensor(
+                self.weights, dtype=terms.dtype, device=terms.device
+            )
+        )
         return torch.logsumexp(terms + log_weights[:, None], dim=0)
 
     def _bin_densities(self, grid: grid_lib.Grid) -> Any:

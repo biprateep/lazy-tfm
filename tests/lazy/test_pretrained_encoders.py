@@ -1425,9 +1425,14 @@ def test_the_real_weights_give_the_golden_embeddings(key):
         np.load(golden_data.ENCODERS_PATH) as golden,
         golden_data.pinned_threads(),
     ):
+        name = key.replace(":", "__")
+        if key == "time:t0-gamma" and name not in golden:
+            pytest.xfail(
+                "time:t0-gamma golden embeddings are not yet recorded (#515)"
+            )
         np.testing.assert_allclose(
             golden_data.embed(key),
-            golden[key.replace(":", "__")],
+            golden[name],
             rtol=1e-4,
             atol=GOLDEN_ATOL.get(key, 1e-5),
         )
@@ -1443,6 +1448,7 @@ def test_the_real_weights_give_the_golden_embeddings(key):
             "timesfm-2.5-200m",
             "timesfm-3.0",
             "tirex",
+            "t0-gamma",
         )
     ],
 )
@@ -3062,6 +3068,7 @@ def test_image_pretrained_layers_forward_bands_and_cache(
             "timesfm-2.5-200m",
             "timesfm-3.0",
             "tirex",
+            "t0-gamma",
         )
     ],
 )
@@ -3183,6 +3190,7 @@ def test_real_image_layer_mid_and_concat_match_transform(key):
             "timesfm-2.5-200m",
             "timesfm-3.0",
             "tirex",
+            "t0-gamma",
         )
     ],
 )
@@ -3350,7 +3358,20 @@ def test_pretrained_time_unobserved_channel_sets_only_its_own_columns_to_nan(
     assert np.isnan(t5_rows[0, t5._n_features_out // 2 :]).all()
 
 
-@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+_JOINT_MODELS = (
+    "chronos-2",
+    "timesfm-3.0",
+    pytest.param(
+        "t0-gamma",
+        marks=pytest.mark.skipif(
+            not fake_encoders.installed("t0"),
+            reason="t0, which loads time:t0-gamma, is not installed",
+        ),
+    ),
+)
+
+
+@pytest.mark.parametrize("model", _JOINT_MODELS)
 def test_a_joint_model_lets_one_channel_change_another_channels_embedding(
     fakes, model
 ):
@@ -3376,7 +3397,7 @@ def test_a_joint_model_lets_one_channel_change_another_channels_embedding(
     )
 
 
-@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+@pytest.mark.parametrize("model", _JOINT_MODELS)
 def test_joint_pretrained_models_preserve_groups_across_batch_sizes_and_lengths(
     fakes, monkeypatch, model
 ):
@@ -3409,7 +3430,7 @@ def test_joint_pretrained_models_preserve_groups_across_batch_sizes_and_lengths(
         np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+@pytest.mark.parametrize("model", _JOINT_MODELS)
 @pytest.mark.parametrize("pooling", ["mean", "spatial"])
 def test_joint_pretrained_forward_matches_transform_with_cross_channel_grads(
     fakes, model, pooling
@@ -3435,7 +3456,7 @@ def test_joint_pretrained_forward_matches_transform_with_cross_channel_grads(
     assert float(grad[:, :, 1].abs().sum()) > 0
 
 
-@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+@pytest.mark.parametrize("model", _JOINT_MODELS)
 def test_joint_pretrained_handles_staggered_nans_partial_channels_and_cache(
     fakes, tmp_path, model
 ):
@@ -3599,13 +3620,15 @@ def test_real_timesfm3_late_starting_channel_matches_transform_and_backprops():
 
 
 @pytest.mark.checkpoint
-@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+@pytest.mark.parametrize("model", _JOINT_MODELS)
 def test_real_chronos2_and_timesfm3_attend_across_channels_and_backprop(model):
     torch = pytest.importorskip("torch")
     if model == "chronos-2":
         pytest.importorskip("chronos")
-    else:
+    elif model == "timesfm-3.0":
         pytest.importorskip("timesfm3")
+    else:
+        pytest.importorskip("t0")
 
     rng = np.random.default_rng(131)
     ch0 = rng.normal(size=64)
@@ -3633,7 +3656,7 @@ def test_real_chronos2_and_timesfm3_attend_across_channels_and_backprop(model):
     assert float(grad[:, :, 1].abs().sum()) > 0
 
 
-@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+@pytest.mark.parametrize("model", _JOINT_MODELS)
 @pytest.mark.parametrize("bad", [0, -5, True, 5.5])
 def test_joint_pretrained_rejects_invalid_batch_size_after_fit(
     fakes, model, bad
@@ -3671,6 +3694,7 @@ def test_spread_and_constant_series_scale_match_main(fakes, dtype_name):
             "timesfm-2.5-200m",
             "timesfm-3.0",
             "chronos-2",
+            *(("t0-gamma",) if fake_encoders.installed("t0") else ()),
         ):
             enc = _encoder(f"time:{model}").fit([arr])
             out = enc.transform([arr])
@@ -3703,7 +3727,7 @@ def test_spread_and_constant_series_scale_match_main(fakes, dtype_name):
             assert float(x.grad[0, :, 0].abs().max()) < 10.0
 
 
-@pytest.mark.parametrize("model", ["chronos-2", "timesfm-3.0"])
+@pytest.mark.parametrize("model", _JOINT_MODELS)
 @pytest.mark.parametrize("pooling", ["mean", "spatial"])
 def test_joint_pretrained_handles_channel_unobserved_in_trailing_context(
     fakes, model, pooling

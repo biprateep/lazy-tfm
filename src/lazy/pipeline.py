@@ -522,7 +522,8 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             X: Features as the first step takes them, n_samples rows.
             y: Finite target values or ordinal class labels, shape
                 (n_samples,).
-            random_state: Seed or NumPy generator for ordinal discrete PIT.
+            random_state: Seed or NumPy generator for randomized PIT at atoms
+                (continuous or ordinal).
 
         Returns:
             The PIT values, within [0, 1], shape (n_samples,).
