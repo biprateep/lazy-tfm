@@ -1520,6 +1520,22 @@ ENCODER_CHECKPOINTS: dict[str, Checkpoint] = {
             # encoders extra nor all installs it.
             extra="tirex",
         ),
+        # Weights and tfc-t0 are Apache-2.0; the forecast head is in the
+        # file but unused.
+        _encoder(
+            "time",
+            "t0-gamma",
+            repo_id="theforecastingcompany/t0-gamma",
+            revision="fef67abad3eed4f227c7b536a6e8ee4e9ab1080d",
+            files=("config.json", "model.safetensors"),
+            size_bytes=1_022_493_452,
+            parameters=255_614_293,
+            display_name="t0-gamma",
+            license_name="Apache-2.0",
+            package="tfc-t0",
+            commercial_use=True,
+            extra="tfc-t0",
+        ),
         _encoder(
             "spectrum",
             "moment-1-small",

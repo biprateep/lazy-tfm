@@ -40,12 +40,13 @@ _PACKAGES = (
     "pandas",
     "scikit-learn",
     "pyarrow",
-    # The packages of the encoders extra and TiRex's.
+    # The packages of the encoders extra, TiRex's and t0-gamma's.
     "transformers",
     "chronos-forecasting",
     "timm",
     "timesfm",
     "tirex-ts",
+    "tfc-t0",
     # The packages of the limix extra, whose backend has no upstream
     # package of its own.
     "einops",

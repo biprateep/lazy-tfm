@@ -7,9 +7,10 @@ any length, read as evenly sampled. A series with no finite value, such as
 one of ``NaN``, is a missing item, as ``None`` is: its row is ``NaN``.
 
 :class:`Pretrained`
-    A frozen Chronos, TimesFM or TiRex network, chosen by ``model``: the
-    default of the modality ``"time"``. Its weights download on first use;
-    it needs the ``encoders`` extra, and TiRex the ``tirex`` extra.
+    A frozen Chronos, TimesFM, TiRex or t0-gamma network, chosen by ``model``:
+    the default of the modality ``"time"``. Its weights download on first use;
+    it needs the ``encoders`` extra, TiRex the ``tirex`` extra, and t0-gamma
+    the ``tfc-t0`` extra.
 :class:`Statistics`
     Summary statistics of the values: location, spread, shape, trend and
     roughness.
@@ -5441,6 +5442,233 @@ class _TiRex(_Recipe):
         return scaled.unfold(-1, self.patch, self.patch)
 
 
+def _t0_scale_input(scaler: Any, series: Any) -> tuple[Any, Any]:
+    """Autograd-safe ``CausalScaler.scale_input`` twin for ``t0-gamma``.
+
+    Implements the causal ``TARGET`` path with ``eps_mode='std_clamp'`` and
+    ``zero_no_value=False`` used by ``t0-gamma``. Upstream
+    ``compute_causal_stats`` computes ``sqrt(var).clamp(min=eps)``, whose
+    backward at ``var == 0`` (always true at the first step and on constant
+    stretches) produces ``0 * inf = NaN``. Clamping ``var`` to ``eps**2``
+    before the square root preserves forward values with finite gradients, and
+    ``masked_fill`` keeps ``NaN`` gradients out of missing or padded cells.
+    """
+    import t0.types  # noqa: PLC0415 - an optional, heavy extra.
+    import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+    x = series.variates
+    mask = series.mask
+    invalid = (mask != t0.types.MaskType.VALID) | ~torch.isfinite(x)
+    masked = x.masked_fill(invalid, 0.0)
+    valid = (~invalid).to(x.dtype)
+
+    count = valid.cumsum(dim=-1).clamp(min=1.0)
+    means = masked.cumsum(dim=-1) / count
+    shifted = torch.cat([torch.zeros_like(means[:, :1]), means[:, :-1]], dim=-1)
+    m_2 = (
+        ((masked - shifted) * (masked - means) * valid)
+        .cumsum(dim=-1)
+        .clamp(min=0.0)
+    )
+    variance = m_2 / (count - 1.0).clamp(min=1.0)
+    eps = float(scaler.eps)
+    causal_scale = torch.sqrt(variance.clamp(min=eps * eps))
+
+    is_causal = (series.group_ids >= 0) & (
+        series.variate_type == t0.types.VariateType.TARGET
+    )
+    loc = torch.where(is_causal, means, torch.zeros_like(x))
+    scale = torch.where(is_causal, causal_scale, torch.ones_like(x))
+    scaled = (masked - loc) / scale
+    if scaler.use_arcsinh:
+        scaled = torch.asinh(scaled)
+    return (
+        dataclasses.replace(series, variates=scaled),
+        (loc, scale),
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _T0(_Recipe):
+    """t0-gamma, a decoder patch transformer with group attention.
+
+    Channels of one multi-channel item share a ``group_id`` so the transformer's
+    group-attention layers mix observed channels jointly while emitting one
+    pooled embedding per channel over observed patches. Each non-constant
+    window (maximum unequal to minimum among finite values) is divided by its
+    population standard deviation in float64 on the CPU without subtracting
+    the mean, and upstream's causal scaling runs in float64 on the CPU before
+    converting to float32 for the network, so small-amplitude series and small
+    variations on large offsets keep their shape while constant windows stay
+    unscaled and float32 does not overflow. Each item is right-padded after
+    its own patches so ``xpos_scale_layout="halves"`` stays batch-independent
+    up to float rounding.
+    """
+
+    package: ClassVar[str] = "t0"
+    requires: ClassVar[tuple[str, ...]] = ("rotary_embedding_torch",)
+
+    def load(self, path: os.PathLike[str], device: str) -> Any:
+        """Loads ``T0Forecaster`` strictly, quietly, and without RNG drift."""
+        import t0  # noqa: PLC0415 - an optional, heavy extra.
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+        with (
+            contextlib.redirect_stdout(None),
+            torch.random.fork_rng(devices=[]),
+        ):
+            network = t0.T0Forecaster.from_pretrained(
+                os.fspath(path), strict=True
+            )
+        return network.to(device).eval()
+
+    def pooled(
+        self,
+        network: Any,
+        series: list[Any],
+        *,
+        pooling: str = "mean",
+        n_bins: int = 16,
+        n_groups: int = 64,
+    ) -> Any:
+        """Pools transformer hidden states over observed patches."""
+        return self.pooled_groups(
+            network,
+            [[values] for values in series],
+            pooling=pooling,
+            n_bins=n_bins,
+            n_groups=n_groups,
+        )
+
+    def pooled_groups(
+        self,
+        network: Any,
+        groups: list[list[Any]],
+        *,
+        pooling: str = "mean",
+        n_bins: int = 16,
+        n_groups: int = 64,
+    ) -> Any:
+        """Pools per-channel hidden states with joint cross-channel groups."""
+        import t0.data  # noqa: PLC0415 - an optional, heavy extra.
+        import t0.types  # noqa: PLC0415 - an optional, heavy extra.
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+        device = network._device()  # noqa: SLF001 - upstream device helper.
+        windows: list[tuple[Any, Any]] = []
+        row_groups: list[int] = []
+        group_patched_lens: list[int] = []
+        for idx, group in enumerate(groups):
+            group_len = 0
+            for values in group:
+                raw = values[-self.context :]
+                wide = raw.to(device="cpu", dtype=torch.float64)
+                finite = torch.isfinite(wide)
+                clean_wide = wide.masked_fill(~finite, 0.0)
+                if bool(finite.any()):
+                    observed_values = wide[finite]
+                    if bool(observed_values.max() != observed_values.min()):
+                        _, scale = _spread(wide, constant=1.0)
+                        scaled_window = clean_wide / scale
+                    else:
+                        scaled_window = clean_wide
+                else:
+                    scaled_window = clean_wide
+                windows.append((scaled_window, finite))
+                row_groups.append(idx)
+                group_len = max(group_len, len(scaled_window))
+            group_patched_lens.append(self.patch * -(-group_len // self.patch))
+        total_len = max(group_patched_lens)
+        n_rows = len(windows)
+
+        mask = torch.full(
+            (n_rows, total_len),
+            int(t0.types.MaskType.PAD),
+            dtype=torch.int8,
+            device="cpu",
+        )
+        group_ids = torch.full(
+            (n_rows, total_len), -1, dtype=torch.int64, device="cpu"
+        )
+        variate_type = torch.full(
+            (n_rows, total_len), -1, dtype=torch.int64, device="cpu"
+        )
+        var_rows: list[Any] = []
+        for i, (clean, finite) in enumerate(windows):
+            g_idx = row_groups[i]
+            own_len = group_patched_lens[g_idx]
+            length = len(clean)
+            start = own_len - length
+            pad_right = total_len - own_len
+            pieces = []
+            if start > 0:
+                pieces.append(clean.new_zeros(start))
+            pieces.append(clean)
+            if pad_right > 0:
+                pieces.append(clean.new_zeros(pad_right))
+            var_rows.append(
+                pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
+            )
+            mask[i, start:own_len] = torch.where(
+                finite,
+                torch.full_like(
+                    finite, int(t0.types.MaskType.VALID), dtype=torch.int8
+                ),
+                torch.full_like(
+                    finite, int(t0.types.MaskType.MISSING), dtype=torch.int8
+                ),
+            )
+            group_ids[i, start:own_len] = g_idx
+            variate_type[i, start:own_len] = int(t0.types.VariateType.TARGET)
+        variates = torch.stack(var_rows)
+
+        series = t0.data.TimeSeries(
+            variates=variates,
+            mask=mask,
+            group_ids=group_ids,
+            variate_type=variate_type,
+        )
+        scaled, _ = _t0_scale_input(network.scaler, series)
+        scaled = dataclasses.replace(
+            scaled,
+            variates=scaled.variates.to(device=device, dtype=torch.float32),
+            mask=scaled.mask.to(device=device),
+            group_ids=scaled.group_ids.to(device=device),
+            variate_type=scaled.variate_type.to(device=device),
+        )
+        padded = network.patcher.pad(scaled, context_end=scaled.seq_len)
+        values, mask_p, vtype_p, gids_p = (
+            network.patcher.patch(field)
+            for field in (
+                padded.variates,
+                padded.mask,
+                padded.variate_type,
+                padded.group_ids,
+            )
+        )
+        embedded = network.patch_encoder(values, mask_p, vtype_p)
+        states = network.transformer(embedded, gids_p, vtype_p, mask_p)
+        observed = (mask_p == int(t0.types.MaskType.VALID)).any(dim=-1)
+
+        out_width = (
+            n_bins * min(n_groups, self.states)
+            if pooling == "spatial"
+            else self.states
+        )
+        rows = []
+        for i in range(n_rows):
+            flags = observed[i]
+            if not bool(flags.any()):
+                rows.append(states.new_zeros(out_width))
+                continue
+            own = states[i][flags]
+            if pooling == "spatial":
+                rows.append(_pretrained.spatial_pool(own, n_bins, n_groups))
+            else:
+                rows.append(own.mean(dim=0))
+        return torch.stack(rows)
+
+
 class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
     """The embedding of each time series, from a frozen pretrained network.
 
@@ -5448,13 +5676,14 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
     commit on the Hugging Face Hub: ``"chronos-t5-tiny"`` (the default),
     ``"chronos-t5-mini"``, ``"chronos-t5-small"``, ``"chronos-bolt-small"``,
     ``"chronos-2"``, ``"timesfm-2.0-500m"``, ``"timesfm-2.5-200m"``,
-    ``"timesfm-3.0"`` and ``"tirex"``. Chronos-T5 reads one value per token
-    and the last 512 values of a series; Chronos-Bolt reads one patch of 16
-    values per token and the last 2,048, and Chronos-2 the last 8,192.
-    TimesFM reads patches of 32 values: TimesFM 2.0 the last 2,048,
+    ``"timesfm-3.0"``, ``"tirex"`` and ``"t0-gamma"``. Chronos-T5 reads one
+    value per token and the last 512 values of a series; Chronos-Bolt reads one
+    patch of 16 values per token and the last 2,048, and Chronos-2 the last
+    8,192. TimesFM reads patches of 32 values: TimesFM 2.0 the last 2,048,
     TimesFM 2.5 the last 16,384 and TimesFM 3 the last 15,360. TiRex reads
-    patches of 32 values and the last 2,048. TimesFM 3 and TiRex restrict
-    commercial use, as their licences state.
+    patches of 32 values and the last 2,048. ``"t0-gamma"`` reads patches of
+    32 values and the last 8,192 (requiring the ``tfc-t0`` extra). TimesFM 3
+    and TiRex restrict commercial use, as their licences state.
     :doc:`/guide/encoders` lists the networks and gives the evidence behind
     the choice.
 
@@ -5503,7 +5732,8 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
     perturbation methods or direct ``forward(values, times, mask)`` calls.
     Chronos-T5 reads each value as one of a set of tokens and is always a
     barrier to gradients. For multi-channel series,
-    ``"chronos-2"`` and ``"timesfm-3.0"`` read all observed channels of an
+    ``"chronos-2"``, ``"timesfm-3.0"`` and ``"t0-gamma"`` read all observed
+    channels of an
     item jointly so they attend across channels and propagate cross-channel
     gradients in ``forward``, while still emitting one embedding per channel
     in channel order; the other models encode each channel independently.
@@ -5564,6 +5794,9 @@ class Pretrained(_pretrained.SequencePretrainedEncoder, _SeriesEncoder):
         # 12 layers of 512 states, patches of 32 values and the context of
         # 2,048 (train_ctx_len), from the checkpoint's hyper-parameters.
         "tirex": _TiRex(12 * 512, 32, 2048),
+        # Apache-2.0 decoder patch transformer (tfc-t0). 1,024 hidden dim,
+        # 32-step patches, and the 8,192-step training context (256 patches).
+        "t0-gamma": _T0(1024, 32, 8192, joint_channels=True),
     }
 
     def __init__(  # noqa: D107 - arguments documented on the class.
