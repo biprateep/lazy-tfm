@@ -11,8 +11,9 @@ of :func:`lazy.interp.explain` and the density build-up of
 explained row's attributions, and ``lazy.plotting.rows`` a preview of rows
 of a table and of an explained row's most influential context rows, and
 ``lazy.plotting.classes`` the reliability and class-probability plots for
-classifiers. All are re-exported here. Requires the optional ``plotting`` extra
-(``pip install 'lazy-tfm[plotting]'``).
+classifiers, and ``lazy.plotting.display`` the multi-panel
+:class:`DiagnosticDisplay` report. All are re-exported here. Requires the
+optional ``plotting`` extra (``pip install 'lazy-tfm[plotting]'``).
 """
 
 # The re-exports below define the package's public API, so they name members.
@@ -37,6 +38,7 @@ from lazy.plotting.diagnostics import plot_residuals
 from lazy.plotting.diagnostics import plot_slices
 from lazy.plotting.diagnostics import plot_stacked_pdfs
 from lazy.plotting.diagnostics import plot_width_vs_error
+from lazy.plotting.display import DiagnosticDisplay
 from lazy.plotting.row import plot_row
 from lazy.plotting.row import RowPlot
 from lazy.plotting.rows import plot_neighbors
@@ -65,6 +67,7 @@ __all__ = [
     "TEXT_WIDTH",
     "BuildupPlot",
     "ContextDensityPlot",
+    "DiagnosticDisplay",
     "ImportancePlot",
     "RowPlot",
     "RowsPlot",
