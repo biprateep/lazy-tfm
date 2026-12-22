@@ -856,3 +856,44 @@ def test_scalar_table_and_chunked_predict_without_hidden_cache(
     # Repeated call on the same X re-runs chunked inference (no hidden cache).
     np.testing.assert_array_equal(wrapped.predict(X), dist.median())
     assert calls == 5
+
+
+def test_predict_pit_and_evaluate_are_chunk_invariant_with_atoms(monkeypatch):
+    rng = np.random.default_rng(11)
+    n = 25
+    X = pd.DataFrame({"a": rng.normal(size=n)})
+    y = np.zeros(n)
+
+    class _AtomStandIn(standins.QuantileStandIn):
+        def _predict_quantiles(self, features, levels):
+            del levels
+            # Half mass tied at 0.0 for every row.
+            locs = np.tile(
+                np.array([0.0, 0.0, 0.0, 1.0, 2.0]), (len(features), 1)
+            )
+            return lazy.distributions.QuantileDistribution(
+                np.array([0.0, 0.25, 0.5, 0.75, 1.0]), locs
+            )
+
+    model = _AtomStandIn().fit(X, y)
+    model.chunk_size = 100
+    pit_default = model.predict_pit(X, y)
+    pit_one = model.predict_pit(X, y, random_state=7)
+    eval_one = model.evaluate(X, y)
+    expected_default = model.predict_distribution(X).pit(y, random_state=0)
+    expected_seven = model.predict_distribution(X).pit(y, random_state=7)
+    np.testing.assert_array_equal(pit_default, expected_default)
+    np.testing.assert_array_equal(pit_one, expected_seven)
+    assert not np.array_equal(pit_default, pit_one)
+    # evaluate() uses default seed 0, matching predict_pit(X, y).
+    pit_stats = lazy.metrics.pit_statistics(pit_default)
+    assert eval_one["pit_ks"].iloc[0] == pytest.approx(
+        pit_stats["pit_ks"], abs=1e-12
+    )
+
+    model.chunk_size = 6
+    pit_many = model.predict_pit(X, y, random_state=7)
+    eval_many = model.evaluate(X, y)
+
+    np.testing.assert_array_equal(pit_many, pit_one)
+    pd.testing.assert_frame_equal(eval_many, eval_one)

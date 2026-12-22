@@ -703,8 +703,9 @@ class BaseDensityRegressor(
         """Each row's probability integral transform (PIT), exactly.
 
         The PIT of a row is its predicted CDF at its own target value,
-        ``F_i(y_i)``. Computed on the native distribution
-        (:meth:`predict_distribution`), never on a grid, as in
+        ``F_i(y_i)``, randomized uniformly inside ``[F_i(y_i-), F_i(y_i)]`` at
+        any point mass (atom) using ``random_state``. Computed on the native
+        distribution (:meth:`predict_distribution`), never on a grid, as in
         :meth:`predict_quantiles`; the PIT values of a well-calibrated
         model are uniform on [0, 1] (:func:`lazy.metrics.pit_statistics`).
         An ordinal classifier returns the randomized discrete PIT
@@ -715,8 +716,8 @@ class BaseDensityRegressor(
                 (n_samples, n_features).
             y: Finite target values or ordinal class labels, one per row
                 of ``X``, shape (n_samples,).
-            random_state: Seed or NumPy generator for the randomized
-                discrete PIT on ordinal classes; unused for regression.
+            random_state: Seed or NumPy generator for the randomized PIT at
+                continuous atoms and on ordinal classes.
 
         Returns:
             The PIT values, within [0, 1], shape (n_samples,).
@@ -734,9 +735,12 @@ class BaseDensityRegressor(
             return self._categorical(X).pit(y, random_state=random_state)
         X = self._check_features(X)
         y = _inputs.check_target(y, len(X))
+        rng = np.random.default_rng(random_state)
         pits, start = [], 0
         for dist in self._distribution_chunks(X):
-            pits.append(dist.pit(y[start : start + len(dist)]))
+            pits.append(
+                dist.pit(y[start : start + len(dist)], random_state=rng)
+            )
             start += len(dist)
         return np.concatenate(pits)
 
@@ -1084,6 +1088,7 @@ class BaseDensityRegressor(
             pits, terms, points = [], [], []
             start = 0
             atom_totals: dict[str, int] = {}
+            pit_rng = np.random.default_rng(0)
             with _closing_chunks(self._distribution_chunks(X)) as chunks:
                 for dist in chunks:
                     stop = start + len(dist)
@@ -1092,6 +1097,7 @@ class BaseDensityRegressor(
                         dist,
                         unique,
                         allow_atom_nan=allow_atom_nan,
+                        random_state=pit_rng,
                     )
                     for key, value in counts.items():
                         atom_totals[key] = atom_totals.get(key, 0) + value
