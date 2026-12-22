@@ -57,7 +57,7 @@ import abc
 from collections.abc import Iterator, Sequence
 import contextlib
 import numbers
-from typing import Any, ClassVar, Literal, NamedTuple, TypeAlias
+from typing import Any, ClassVar, Literal, NamedTuple, overload, TypeAlias
 
 import numpy as np
 import numpy.typing as npt
@@ -72,7 +72,7 @@ from lazy import _typing
 from lazy import _warnings
 from lazy import distributions
 from lazy import grid as grid_lib
-from lazy import metrics
+from lazy import metrics as metrics_lib
 
 __all__ = [
     "DEFAULT_COVERAGE",
@@ -97,7 +97,7 @@ DEFAULT_PADDING = 0.05
 range on each side.
 """
 
-POINT_ESTIMATORS = metrics.POINT_ESTIMATORS
+POINT_ESTIMATORS = metrics_lib.POINT_ESTIMATORS
 """Reductions of a density to a single value.
 
 The ``method`` argument of :meth:`BaseDensityRegressor.predict` accepts these.
@@ -881,7 +881,7 @@ class BaseDensityRegressor(
         grid = self._resolve_grid(y_grid)
         return np.concatenate(
             [
-                metrics.grid_point_estimate(grid, density, resolved)
+                metrics_lib.grid_point_estimate(grid, density, resolved)
                 for _, density in self._density_blocks(checked, grid)
             ]
         )
@@ -892,7 +892,7 @@ class BaseDensityRegressor(
         y: npt.ArrayLike,
         y_grid: grid_lib.GridLike = None,
         *,
-        unseen: metrics.Unseen = "raise",
+        unseen: metrics_lib.Unseen = "raise",
     ) -> float:
         """Minus the task's proper score -- higher is better.
 
@@ -932,7 +932,55 @@ class BaseDensityRegressor(
         """
         validation.check_is_fitted(self)
         rows = self._row_scores(X, y, y_grid, ("auto",), unseen=unseen)
-        return metrics._negated_mean(rows.terms["auto"])  # noqa: SLF001 - the metric registry.
+        return metrics_lib._negated_mean(rows.terms["auto"])  # noqa: SLF001 - the metric registry.
+
+    @overload
+    def evaluate(  # noqa: GS030 - scikit-learn's X, y.
+        self,
+        X: _Features,
+        y: npt.ArrayLike,
+        method: str | None = None,
+        y_grid: grid_lib.GridLike = None,
+        *,
+        scale: metrics_lib.Scale = "none",
+        unseen: metrics_lib.Unseen = "raise",
+        metrics: str | Sequence[str] | None = None,
+        levels: Sequence[float] = metrics_lib.DEFAULT_LEVELS,
+        random_state: int | np.random.Generator | None = 0,
+        rows: Literal[False] = False,
+    ) -> pd.DataFrame: ...
+
+    @overload
+    def evaluate(  # noqa: GS030 - scikit-learn's X, y.
+        self,
+        X: _Features,
+        y: npt.ArrayLike,
+        method: str | None = None,
+        y_grid: grid_lib.GridLike = None,
+        *,
+        scale: metrics_lib.Scale = "none",
+        unseen: metrics_lib.Unseen = "raise",
+        metrics: str | Sequence[str] | None = None,
+        levels: Sequence[float] = metrics_lib.DEFAULT_LEVELS,
+        random_state: int | np.random.Generator | None = 0,
+        rows: Literal[True],
+    ) -> metrics_lib.Evaluation: ...
+
+    @overload
+    def evaluate(  # noqa: GS030 - scikit-learn's X, y.
+        self,
+        X: _Features,
+        y: npt.ArrayLike,
+        method: str | None = None,
+        y_grid: grid_lib.GridLike = None,
+        *,
+        scale: metrics_lib.Scale = "none",
+        unseen: metrics_lib.Unseen = "raise",
+        metrics: str | Sequence[str] | None = None,
+        levels: Sequence[float] = metrics_lib.DEFAULT_LEVELS,
+        random_state: int | np.random.Generator | None = 0,
+        rows: bool,
+    ) -> pd.DataFrame | metrics_lib.Evaluation: ...
 
     def evaluate(  # noqa: GS030 - scikit-learn's X, y.
         self,
@@ -941,9 +989,13 @@ class BaseDensityRegressor(
         method: str | None = None,
         y_grid: grid_lib.GridLike = None,
         *,
-        scale: metrics.Scale = "none",
-        unseen: metrics.Unseen = "raise",
-    ) -> pd.DataFrame:
+        scale: metrics_lib.Scale = "none",
+        unseen: metrics_lib.Unseen = "raise",
+        metrics: str | Sequence[str] | None = None,
+        levels: Sequence[float] = metrics_lib.DEFAULT_LEVELS,
+        random_state: int | np.random.Generator | None = 0,
+        rows: bool = False,
+    ) -> pd.DataFrame | metrics_lib.Evaluation:
         """Scores predictions for ``X`` in blocks using :mod:`lazy.metrics`.
 
         Rows are predicted and scored a block at a time, as in
@@ -955,6 +1007,8 @@ class BaseDensityRegressor(
         grid as :func:`lazy.metrics.summarize` does. When ``y_grid`` is
         ``None`` and ``method`` is ``"median"`` (the regression default) or
         ``"mean"``, point estimates come from the same native forecasts.
+        Classifiers delegate to :func:`lazy.metrics.evaluate` in one forward
+        pass.
 
         Args:
             X: Features, shape (n_samples, n_features).
@@ -976,17 +1030,28 @@ class BaseDensityRegressor(
                 See :func:`lazy.metrics.point_metrics`.
             unseen: What a classifier does with a label outside
                 ``classes_``, as in :meth:`score`.
+            metrics: Optional metric name or sequence of names for a
+                classifier (see :func:`lazy.metrics.evaluate`).
+            levels: Credible-set coverage levels in ``(0, 1)`` for a
+                classifier.
+            random_state: Seed or NumPy Generator for the randomized PIT of
+                ordered classes when ``rows=True``.
+            rows: If ``True``, return :class:`lazy.metrics.Evaluation` with
+                per-object rows (preserving ``X.index`` when ``X`` is a
+                pandas object).
 
         Returns:
             A one-row table labeled with :attr:`name_`; its ``scale``
-            column records the choice. A classifier gives instead the table
-            of :func:`lazy.metrics.summarize_classes`; it takes only
-            ``method=None`` or ``"mode"``, ``scale="none"`` and no
-            ``y_grid``.
+            column records the choice. A classifier gives the result of
+            :func:`lazy.metrics.evaluate` (with ``rows=True`` returning
+            ``Evaluation(summary, rows)``); it takes only ``method=None`` or
+            ``"mode"``, ``scale="none"`` and no ``y_grid``.
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
             ValueError: If ``X`` has no rows.
+            NotImplementedError: If ``metrics``, ``levels``, ``random_state``,
+                or ``rows=True`` are customized on a regressor.
         """
         validation.check_is_fitted(self)
         if self._classifies():
@@ -997,37 +1062,60 @@ class BaseDensityRegressor(
                     "scale scales the residuals of a regression; a "
                     f"classifier has none: {scale=}"
                 )
-            X = self._check_features(X)
-            return metrics.summarize_classes(
+            x_index = (
+                X.index.copy()
+                if isinstance(X, (pd.DataFrame, pd.Series))
+                else None
+            )
+            dist = self._class_distribution(X)
+            result = metrics_lib.evaluate(
                 y,
-                self._checked_class_proba(X),
-                self.classes_,
-                ordered=self.ordered_,
-                label=self.name_,
+                dist,
+                metrics=metrics,
+                levels=levels,
                 unseen=unseen,
+                random_state=random_state,
+                rows=rows,
+                label=self.name_,
+            )
+            if rows and x_index is not None:
+                assert isinstance(result, metrics_lib.Evaluation)
+                result.rows.index = x_index
+            return result
+        if (
+            metrics is not None
+            or rows
+            or tuple(levels) != metrics_lib.DEFAULT_LEVELS
+            or random_state != 0
+        ):
+            raise NotImplementedError(
+                "metrics, levels, random_state, and rows on regression"
+                " evaluate are not implemented yet"
             )
         resolved = _check_method("median" if method is None else method)
-        if scale not in metrics.SCALES:
-            raise ValueError(f"scale must be one of {metrics.SCALES}: {scale=}")
-        rows = self._row_scores(
+        if scale not in metrics_lib.SCALES:
+            raise ValueError(
+                f"scale must be one of {metrics_lib.SCALES}: {scale=}"
+            )
+        scores = self._row_scores(
             X,
             y,
             y_grid,
-            metrics.DENSITY_SCORES,
+            metrics_lib.DENSITY_SCORES,
             resolved,
             allow_atom_nan=True,
         )
-        assert rows.point is not None
-        return metrics.summarize_scores(
-            rows.y,
-            rows.point,
-            rows.terms["cde_loss"],
-            rows.pit,
+        assert scores.point is not None
+        return metrics_lib.summarize_scores(
+            scores.y,
+            scores.point,
+            scores.terms["cde_loss"],
+            scores.pit,
             point=resolved,
             label=self.name_,
             scale=scale,
-            crps_terms=rows.terms["crps"],
-            nll_terms=rows.terms["nll"],
+            crps_terms=scores.terms["crps"],
+            nll_terms=scores.terms["nll"],
         )
 
     # -- helpers -----------------------------------------------------------
@@ -1040,7 +1128,7 @@ class BaseDensityRegressor(
         names: Sequence[str],
         method: str | None = None,
         *,
-        unseen: metrics.Unseen = "raise",
+        unseen: metrics_lib.Unseen = "raise",
         allow_atom_nan: bool = False,
     ) -> RowScores:
         """Each row's terms of the named scores, a block of rows at a time.
@@ -1096,7 +1184,7 @@ class BaseDensityRegressor(
             with _closing_chunks(self._distribution_chunks(X)) as chunks:
                 for dist in chunks:
                     stop = start + len(dist)
-                    pit, block, counts = metrics._native_row_terms(  # noqa: SLF001 - the metric registry.
+                    pit, block, counts = metrics_lib._native_row_terms(  # noqa: SLF001 - the metric registry.
                         y[start:stop],
                         dist,
                         unique,
@@ -1112,7 +1200,7 @@ class BaseDensityRegressor(
                             point = _native_point_estimate(dist, method)
                         else:
                             assert point_grid is not None
-                            point = metrics.grid_point_estimate(
+                            point = metrics_lib.grid_point_estimate(
                                 point_grid, dist.on_grid(point_grid), method
                             )
                         points.append(point)
@@ -1155,12 +1243,12 @@ class BaseDensityRegressor(
             density = self._checked_densities(
                 raw_pdfs, rows.stop - rows.start, grid
             )
-            pit, block = metrics._row_terms(y[rows], grid, density, unique)  # noqa: SLF001 - the metric registry.
+            pit, block = metrics_lib._row_terms(y[rows], grid, density, unique)  # noqa: SLF001 - the metric registry.
             pits.append(pit)
             terms.append(block)
             if method is not None:
                 points.append(
-                    metrics.grid_point_estimate(grid, density, method)
+                    metrics_lib.grid_point_estimate(grid, density, method)
                 )
         joined = {
             target: np.concatenate([block[target] for block in terms])
@@ -1182,7 +1270,7 @@ class BaseDensityRegressor(
         y: npt.ArrayLike,
         y_grid: grid_lib.GridLike,
         names: Sequence[str],
-        unseen: metrics.Unseen,
+        unseen: metrics_lib.Unseen,
     ) -> RowScores:
         """:meth:`_row_scores` of a classifier, resolving scorer names.
 
@@ -1199,14 +1287,14 @@ class BaseDensityRegressor(
         unique = tuple(dict.fromkeys(counterparts))
         X = self._check_features(X)
         probabilities = self._checked_class_proba(X)
-        codes, _ = metrics._class_rows(  # noqa: SLF001 - the class scores.
+        codes, _ = metrics_lib._class_rows(  # noqa: SLF001 - the class scores.
             y,
             probabilities,
             self.classes_,
             unseen,
             has_rps="rps" in unique,
         )
-        terms = metrics._class_terms(probabilities, codes, unique)  # noqa: SLF001 - the class scores.
+        terms = metrics_lib._class_terms(probabilities, codes, unique)  # noqa: SLF001 - the class scores.
         return RowScores(
             y=codes.astype(np.float64),
             point=None,
@@ -1603,7 +1691,7 @@ class BaseDensityRegressor(
         validation.check_is_fitted(self)
         self._require_numbers("point_estimates")
         grid = self._resolve_grid(y_grid)
-        return metrics.grid_point_estimates(grid, pdfs)
+        return metrics_lib.grid_point_estimates(grid, pdfs)
 
     @property
     def grid(self) -> grid_lib.Grid:
@@ -1799,15 +1887,15 @@ def _resolve_regression_score(name: str) -> str:
     """Resolves a scorer name for a fitted regressor."""
     if name == "auto":
         return "crps"
-    if name in metrics.DENSITY_SCORES:
+    if name in metrics_lib.DENSITY_SCORES:
         return name
-    if name in metrics.CLASS_SCORES:
+    if name in metrics_lib.CLASS_SCORES:
         raise ValueError(
             f"score {name!r} is for classification and does not apply to "
             "regression"
         )
     raise ValueError(
-        f"score must be one of {metrics.SCORER_NAMES}: score={name!r}"
+        f"score must be one of {metrics_lib.SCORER_NAMES}: score={name!r}"
     )
 
 
@@ -1829,12 +1917,12 @@ def _resolve_class_score(name: str, *, ordered: bool) -> str:
                 "ordered classes; this classifier has nominal classes"
             )
         return "rps"
-    if name in metrics.CLASS_SCORES:
+    if name in metrics_lib.CLASS_SCORES:
         return name
-    if name in metrics.CLASS_COUNTERPARTS:
-        return metrics.CLASS_COUNTERPARTS[name]
+    if name in metrics_lib.CLASS_COUNTERPARTS:
+        return metrics_lib.CLASS_COUNTERPARTS[name]
     raise ValueError(
-        f"score must be one of {metrics.SCORER_NAMES}: score={name!r}"
+        f"score must be one of {metrics_lib.SCORER_NAMES}: score={name!r}"
     )
 
 

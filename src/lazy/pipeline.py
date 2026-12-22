@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 import inspect
-from typing import Any
+from typing import Any, Literal, overload
 import warnings
 
 import numpy as np
@@ -57,7 +57,7 @@ from lazy import _warnings
 from lazy import base
 from lazy import distributions
 from lazy import grid as grid_lib
-from lazy import metrics
+from lazy import metrics as metrics_lib
 
 __all__ = ["LazyPipeline", "make_pipeline"]
 
@@ -540,6 +540,7 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         return last.predict_pit(features, y)
 
     @metaestimators.available_if(_last_step_has("evaluate"))
+    @overload
     def evaluate(  # noqa: GS030 - scikit-learn's X, y.
         self,
         X: _Features,
@@ -547,9 +548,63 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         method: str | None = None,
         y_grid: grid_lib.GridLike = None,
         *,
-        scale: metrics.Scale = "none",
-        unseen: metrics.Unseen = "raise",
-    ) -> pd.DataFrame:
+        scale: metrics_lib.Scale = "none",
+        unseen: metrics_lib.Unseen = "raise",
+        metrics: str | Sequence[str] | None = None,
+        levels: Sequence[float] = metrics_lib.DEFAULT_LEVELS,
+        random_state: int | np.random.Generator | None = 0,
+        rows: Literal[False] = False,
+    ) -> pd.DataFrame: ...
+
+    @metaestimators.available_if(_last_step_has("evaluate"))
+    @overload
+    def evaluate(  # noqa: GS030 - scikit-learn's X, y.
+        self,
+        X: _Features,
+        y: npt.ArrayLike,
+        method: str | None = None,
+        y_grid: grid_lib.GridLike = None,
+        *,
+        scale: metrics_lib.Scale = "none",
+        unseen: metrics_lib.Unseen = "raise",
+        metrics: str | Sequence[str] | None = None,
+        levels: Sequence[float] = metrics_lib.DEFAULT_LEVELS,
+        random_state: int | np.random.Generator | None = 0,
+        rows: Literal[True],
+    ) -> metrics_lib.Evaluation: ...
+
+    @metaestimators.available_if(_last_step_has("evaluate"))
+    @overload
+    def evaluate(  # noqa: GS030 - scikit-learn's X, y.
+        self,
+        X: _Features,
+        y: npt.ArrayLike,
+        method: str | None = None,
+        y_grid: grid_lib.GridLike = None,
+        *,
+        scale: metrics_lib.Scale = "none",
+        unseen: metrics_lib.Unseen = "raise",
+        metrics: str | Sequence[str] | None = None,
+        levels: Sequence[float] = metrics_lib.DEFAULT_LEVELS,
+        random_state: int | np.random.Generator | None = 0,
+        rows: bool,
+    ) -> pd.DataFrame | metrics_lib.Evaluation: ...
+
+    @metaestimators.available_if(_last_step_has("evaluate"))
+    def evaluate(  # noqa: GS030 - scikit-learn's X, y.
+        self,
+        X: _Features,
+        y: npt.ArrayLike,
+        method: str | None = None,
+        y_grid: grid_lib.GridLike = None,
+        *,
+        scale: metrics_lib.Scale = "none",
+        unseen: metrics_lib.Unseen = "raise",
+        metrics: str | Sequence[str] | None = None,
+        levels: Sequence[float] = metrics_lib.DEFAULT_LEVELS,
+        random_state: int | np.random.Generator | None = 0,
+        rows: bool = False,
+    ) -> pd.DataFrame | metrics_lib.Evaluation:
         """Scores predictions for ``X`` with the full diagnostic metric set.
 
         Args:
@@ -568,9 +623,18 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 :func:`lazy.metrics.point_metrics`.
             unseen: What a classifier does with a label outside its
                 classes, one of :data:`lazy.metrics.UNSEEN`.
+            metrics: Optional metric name or sequence of names for a
+                classifier (see :func:`lazy.metrics.evaluate`).
+            levels: Credible-set coverage levels in ``(0, 1)`` for a
+                classifier.
+            random_state: Seed or NumPy Generator for the randomized PIT of
+                ordered classes when ``rows=True``.
+            rows: If ``True``, return :class:`lazy.metrics.Evaluation` with
+                per-object rows (preserving ``X.index`` when ``X`` is a
+                pandas object).
 
         Returns:
-            The one-row table of
+            The result of
             :meth:`BaseDensityRegressor.evaluate
             <lazy.base.BaseDensityRegressor.evaluate>`, labeled with the
             model's ``name_``.
@@ -578,9 +642,24 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
         """
-        return self.steps[-1][1].evaluate(
-            self._features(X), y, method, y_grid, scale=scale, unseen=unseen
+        x_index = (
+            X.index.copy() if isinstance(X, (pd.DataFrame, pd.Series)) else None
         )
+        result = self.steps[-1][1].evaluate(
+            self._features(X),
+            y,
+            method,
+            y_grid,
+            scale=scale,
+            unseen=unseen,
+            metrics=metrics,
+            levels=levels,
+            random_state=random_state,
+            rows=rows,
+        )
+        if rows and x_index is not None:
+            result.rows.index = x_index
+        return result
 
     @metaestimators.available_if(_last_step_has("score"))
     def score(  # noqa: GS030 - scikit-learn's X, y.
@@ -589,7 +668,7 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         y: npt.ArrayLike,
         y_grid: grid_lib.GridLike = None,
         *,
-        unseen: metrics.Unseen = "raise",
+        unseen: metrics_lib.Unseen = "raise",
     ) -> float:
         """Minus the task's proper score; higher is better.
 

@@ -131,16 +131,27 @@ and {func}`~lazy.plotting.plot_class_probabilities` plots individual objects'
 probabilities in the exact order of `classes` (overlaying the cumulative
 distribution when `ordered=True`).
 
-{func}`~lazy.metrics.summarize_classes` tabulates them all, and
-{func}`~lazy.metrics.density_scorer` scores a classifier with any name in
-{data}`~lazy.metrics.SCORER_NAMES`: `"auto"` (the default: the full Brier
-score for nominal classes and RPS for ordered classes), `"brier"`,
+{func}`~lazy.metrics.evaluate` scores a retained
+{class}`~lazy.distributions.CategoricalDistribution` without refitting and adds
+mean Shannon `entropy` plus per-level credible-set columns
+(`set_size_<level>`, `set_coverage_<level>`, defaulting to `levels=(0.68, 0.95)`).
+Pass `rows=True` to receive an {class}`~lazy.metrics.Evaluation` named tuple
+`(summary, rows)` containing one row per object (including the randomized `pit`
+for ordered classes, seeded by `random_state`).
+{func}`~lazy.metrics.metric_info` returns a metadata table listing each
+column's label, units, task, and direction. A classifier's `evaluate` method
+delegates to {func}`~lazy.metrics.evaluate` in a single forward pass, and
+adds `n_unseen` under `unseen="floor"`.
+{func}`~lazy.metrics.summarize_classes` remains available for raw probability
+arrays, and {func}`~lazy.metrics.density_scorer` scores a classifier with any
+name in {data}`~lazy.metrics.SCORER_NAMES`: `"auto"` (the default: the full
+Brier score for nominal classes and RPS for ordered classes), `"brier"`,
 `"cde_loss"`, `"log_loss"`, `"nll"` (mapped to `"log_loss"`), and `"rps"` or
 `"crps"` (mapped to `"rps"`, ordered classes only). For
-{func}`~lazy.metrics.summarize_classes` and the class score functions, a test
-label that the context never held raises, unless `unseen="floor"` scores it as
-a class of probability 0, with a warning; {func}`~lazy.metrics.density_scorer`
-always raises on unseen test labels.
+{func}`~lazy.metrics.evaluate`, {func}`~lazy.metrics.summarize_classes`, and
+the class score functions, a test label that the context never held raises,
+unless `unseen="floor"` scores it as a class of probability 0, with a warning;
+{func}`~lazy.metrics.density_scorer` always raises on unseen test labels.
 
 ## With scikit-learn
 
