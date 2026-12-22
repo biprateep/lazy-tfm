@@ -1133,6 +1133,7 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         from_regular = getattr(self, "_from_regular", None)
         out: list[_typing.FloatArray | None] = []
         spans = np.full(len(items), np.nan, dtype=np.float64)
+        dropped_unknown: list[tuple[str, ...]] = []
         for row, item in enumerate(items):
             if from_regular is not None:
                 is_irregular = _time_irregular.looks_like_irregular_frame(item)
@@ -1155,7 +1156,9 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                         f" transform {got_kind}"
                     )
             series = _time_irregular.parse_optional_item(
-                item, channels=self.channels_
+                item,
+                channels=self.channels_,
+                dropped_unknown=dropped_unknown,
             )
             if series is None:
                 out.append(None)
@@ -1167,6 +1170,9 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             out.append(
                 _resample_series(series, self.step_, self.method, max_length)
             )
+        _time_irregular.warn_unknown_channels(
+            dropped_unknown, channels=self.channels_, n_rows=len(items)
+        )
         return out, spans
 
     def transform(
@@ -1726,6 +1732,7 @@ class Statistics(_SeriesEncoder):
         """Encodes irregular series, masking undefined cells to ``NaN``."""
         raw = list(items)
         parsed: list[_time_irregular.IrregularSeries | None] = []
+        dropped_unknown: list[tuple[str, ...]] = []
         n_unobserved_items = 0
         for item in raw:
             is_irr = _time_irregular.looks_like_irregular_frame(item)
@@ -1735,7 +1742,9 @@ class Statistics(_SeriesEncoder):
                     "cannot transform a regular time series"
                 )
             series = _time_irregular.parse_optional_item(
-                item, channels=self.channels_
+                item,
+                channels=self.channels_,
+                dropped_unknown=dropped_unknown,
             )
             if series is None:
                 parsed.append(None)
@@ -1750,6 +1759,9 @@ class Statistics(_SeriesEncoder):
             embeddings = _base.BaseEncoder.transform(self, parsed)
         finally:
             self.__dict__.pop("_pending_undef_masks", None)
+        _time_irregular.warn_unknown_channels(
+            dropped_unknown, channels=self.channels_, n_rows=len(raw)
+        )
         if n_unobserved_items:
             _warnings.warn(
                 f"Statistics sets unobserved channel columns to NaN for "
@@ -2954,6 +2966,7 @@ class PowerSpectrum(_SeriesEncoder):
         """Encodes irregular series, masking undefined cells to ``NaN``."""
         raw = list(items)
         parsed: list[_time_irregular.IrregularSeries | None] = []
+        dropped_unknown: list[tuple[str, ...]] = []
         n_unobserved_items = 0
         for item in raw:
             is_irr = _time_irregular.looks_like_irregular_frame(item)
@@ -2963,7 +2976,9 @@ class PowerSpectrum(_SeriesEncoder):
                     "and cannot transform a regular time series"
                 )
             series = _time_irregular.parse_optional_item(
-                item, channels=self.channels_
+                item,
+                channels=self.channels_,
+                dropped_unknown=dropped_unknown,
             )
             if series is None:
                 parsed.append(None)
@@ -2978,6 +2993,9 @@ class PowerSpectrum(_SeriesEncoder):
             embeddings = _base.BaseEncoder.transform(self, parsed)
         finally:
             self.__dict__.pop("_pending_undef_masks", None)
+        _time_irregular.warn_unknown_channels(
+            dropped_unknown, channels=self.channels_, n_rows=len(raw)
+        )
         if n_unobserved_items:
             _warnings.warn(
                 f"PowerSpectrum sets unobserved channel columns to NaN for "
@@ -4261,6 +4279,7 @@ class CrossChannel(_SeriesEncoder):
         """Encodes irregular series, masking undefined DCF cells to ``NaN``."""
         raw = list(items)
         parsed: list[_time_irregular.IrregularSeries | None] = []
+        dropped_unknown: list[tuple[str, ...]] = []
         n_unobserved_items = 0
         for item in raw:
             is_irr = _time_irregular.looks_like_irregular_frame(item)
@@ -4270,7 +4289,9 @@ class CrossChannel(_SeriesEncoder):
                     "and cannot transform a regular time series"
                 )
             series = _time_irregular.parse_optional_item(
-                item, channels=self.channels_
+                item,
+                channels=self.channels_,
+                dropped_unknown=dropped_unknown,
             )
             if series is None:
                 parsed.append(None)
@@ -4285,6 +4306,9 @@ class CrossChannel(_SeriesEncoder):
             embeddings = _base.BaseEncoder.transform(self, parsed)
         finally:
             self.__dict__.pop("_pending_undef_masks", None)
+        _time_irregular.warn_unknown_channels(
+            dropped_unknown, channels=self.channels_, n_rows=len(raw)
+        )
         if n_unobserved_items:
             _warnings.warn(
                 f"CrossChannel sets unobserved channel columns to NaN for "

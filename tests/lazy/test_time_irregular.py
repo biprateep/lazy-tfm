@@ -2,10 +2,13 @@
 # Copyright (c) 2025 Biprateep Dey
 """Tests for internal irregular long-DataFrame time-series representation."""
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
 
+import lazy
 from lazy import _time_irregular as irr
 
 
@@ -565,3 +568,168 @@ def test_irregular_batch_as_tensors_returns_float64_and_bool_tensors():
     for bad_dtype in (torch.int64, torch.bool, torch.complex128):
         with pytest.raises(ValueError, match="floating-point"):
             batch.as_tensors(dtype=bad_dtype)
+
+
+def test_parse_irregular_drops_unknown_channels_before_t0_and_span():
+    clean = _numeric_frame(
+        [(10.0, "g", 1.0), (12.0, "g", 2.0), (16.0, "i", 4.0)]
+    )
+    mixed = _numeric_frame(
+        [
+            (-1e308, "Capillary refill rate", 9.0),
+            (10.0, "g", 1.0),
+            (12.0, "g", 2.0),
+            (16.0, "i", 4.0),
+            (1e308, "extra", -3.0),
+        ]
+    )
+    expected = irr.parse_irregular(clean, channels=("g", "i"))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        got = irr.parse_irregular(mixed, channels=("g", "i"))
+
+    assert len(caught) == 1
+    assert caught[0].category is lazy.LazyWarning
+    assert caught[0].filename == __file__
+    msg = str(caught[0].message)
+    assert "Capillary refill rate" in msg
+    assert "extra" in msg
+    assert "1 of 1" in msg
+    assert got.channels == expected.channels
+    assert got.span == expected.span == pytest.approx(6.0)
+    np.testing.assert_array_equal(got.values, expected.values)
+    np.testing.assert_array_equal(got.times, expected.times)
+    np.testing.assert_array_equal(got.mask, expected.mask)
+
+
+def test_parse_irregular_errors_when_only_unknown_channels_are_finite():
+    known_nan_only = _numeric_frame(
+        [
+            (0.0, "g", np.nan),
+            (1.0, "i", np.inf),
+            (2.0, "Capillary refill rate", 1.5),
+        ]
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="Capillary refill rate"):
+            irr.parse_irregular(known_nan_only, channels=("g", "i"))
+    assert not caught
+
+
+def test_parse_irregular_ignores_nan_in_unknown_channel_without_warning():
+    frame = _numeric_frame(
+        [(0.0, "Capillary refill rate", np.nan), (5.0, "g", 2.0)]
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        series = irr.parse_irregular(frame, channels=("g", "i"))
+    assert not caught
+    assert series.span == 0.0
+    assert series.times[0, 0] == 0.0
+    assert series.values[0, 0] == 2.0
+
+
+def test_parse_optional_item_collects_unknown_without_warning():
+    frame = _numeric_frame(
+        [(-5.0, "extra", 1.0), (2.0, "g", 3.0), (4.0, "g", 5.0)]
+    )
+    collected: list[tuple[str, ...]] = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        series = irr.parse_optional_item(
+            frame, channels=("g",), dropped_unknown=collected
+        )
+    assert not caught
+    assert collected == [("'extra'",)]
+    assert series is not None
+    assert series.span == pytest.approx(2.0)
+
+    with pytest.warns(lazy.LazyWarning, match="extra"):
+        direct = irr.parse_optional_item(frame, channels=("g",))
+    assert direct is not None
+    np.testing.assert_array_equal(direct.values, series.values)
+
+
+def test_stack_irregular_warns_once_and_preserves_missing_and_errors():
+    clean_a = _numeric_frame([(10.0, "g", 1.0), (14.0, "r", 3.0)])
+    mixed_a = _numeric_frame(
+        [
+            (0.0, "Capillary refill rate", 7.0),
+            (10.0, "g", 1.0),
+            (14.0, "r", 3.0),
+            (50.0, "Capillary refill rate", 8.0),
+        ]
+    )
+    clean_b = _numeric_frame([(2.0, "g", 4.0), (5.0, "g", 6.0)])
+    mixed_b = _numeric_frame(
+        [(-3.0, "extra", 9.0), (2.0, "g", 4.0), (5.0, "g", 6.0)]
+    )
+    all_nan_unknown = _numeric_frame(
+        [(1.0, "Capillary refill rate", np.nan), (2.0, "g", np.nan)]
+    )
+    empty = _numeric_frame([])
+
+    expected = irr.stack_irregular(
+        [clean_a, clean_b, None, empty, all_nan_unknown], channels=("g", "r")
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        got = irr.stack_irregular(
+            [mixed_a, mixed_b, None, empty, all_nan_unknown],
+            channels=("g", "r"),
+        )
+    assert len(caught) == 1
+    assert caught[0].category is lazy.LazyWarning
+    assert caught[0].filename == __file__
+    msg = str(caught[0].message)
+    assert "Capillary refill rate" in msg
+    assert "extra" in msg
+    assert "2 of 5" in msg
+    np.testing.assert_array_equal(got.values, expected.values)
+    np.testing.assert_array_equal(got.times, expected.times)
+    np.testing.assert_array_equal(got.mask, expected.mask)
+    np.testing.assert_array_equal(got.spans, expected.spans)
+
+    # All-missing items with unknown channels stay missing without warning.
+    with warnings.catch_warnings(record=True) as caught_miss:
+        warnings.simplefilter("always")
+        missing_batch = irr.stack_irregular(
+            [None, empty, all_nan_unknown], channels=("g", "r")
+        )
+    assert not caught_miss
+    assert not missing_batch.mask.any()
+    assert np.isnan(missing_batch.spans).all()
+
+    # No premature warning if a later row fails validation (time unit or ch).
+    dt_item = pd.DataFrame(
+        {
+            "time": pd.to_datetime(["2026-01-01", "2026-01-02"]),
+            "channel": ["g", "g"],
+            "value": [1.0, 2.0],
+        }
+    )
+    with warnings.catch_warnings(record=True) as caught_err:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="time"):
+            irr.stack_irregular([mixed_a, dt_item], channels=("g", "r"))
+    assert not caught_err
+
+    only_unknown = _numeric_frame(
+        [(0.0, "g", np.nan), (1.0, "Capillary refill rate", 2.0)]
+    )
+    with warnings.catch_warnings(record=True) as caught_err2:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="unknown channel"):
+            irr.stack_irregular([mixed_a, only_unknown], channels=("g", "r"))
+    assert not caught_err2
+
+    # Wide DataFrame / regular array mismatch still raises ValueError.
+    wide_two = pd.DataFrame({"g": [1.0, 2.0], "r": [3.0, 4.0]})
+    with warnings.catch_warnings(record=True) as caught_reg:
+        warnings.simplefilter("always")
+        with pytest.raises(
+            ValueError, match=r"expected channels \(0,\), got positional"
+        ):
+            irr.stack_irregular([wide_two], channels=(0,))
+    assert not caught_reg
