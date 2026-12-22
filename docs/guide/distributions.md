@@ -484,9 +484,13 @@ plot_width_vs_error(width, error)
 
 For a full single-pass diagnostic report over a fitted estimator or a retained
 distribution, use {class}`~lazy.plotting.DiagnosticDisplay`. It computes
-`evaluation_` once (with `rows=True`) without mutating the forecast and draws
-any subset of `actual_vs_predicted`, `residuals`, `pit`, `pit_qq`, `coverage`,
-`width_vs_error`, `laws`, `stacked`, and (when `groups` is supplied) `slices`:
+`evaluation_` once (with `rows=True`) without mutating the forecast, defers
+drawing until `.plot()`, and draws any subset of `actual_vs_predicted`,
+`residuals`, `pit`, `pit_qq`, `coverage`, `width_vs_error` (unscaled
+`|y_pred - y_true|` against the first level's interval width), `laws` (on a
+grid fitted to the drawn row), `stacked` (on a grid over the central 99% of
+predictive quantiles when no `grid` is supplied), and (when `groups` is
+supplied) `slices`:
 
 ```python
 from lazy.plotting import DiagnosticDisplay
