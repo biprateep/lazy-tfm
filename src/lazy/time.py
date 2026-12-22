@@ -4777,7 +4777,7 @@ class _Chronos(_Recipe):
         if self.pinned:
             settings = _pretrained.PINNED
         else:
-            settings = {"torch_dtype": torch.float32}
+            settings = {"dtype": torch.float32}
         pipeline = chronos.BaseChronosPipeline.from_pretrained(
             path, device_map=device, **settings
         )

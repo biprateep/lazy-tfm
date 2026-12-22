@@ -687,7 +687,7 @@ def install(monkeypatch, tmp_path):
         import torch  # noqa: PLC0415
 
         found = recipe(path)
-        float32 = {"torch_dtype": torch.float32}
+        float32 = {"dtype": torch.float32}
         assert settings == (_pretrained.PINNED if found.pinned else float32)
         cls = Chronos2 if found.outputs else Chronos
         return cls(found.states, found.patch)

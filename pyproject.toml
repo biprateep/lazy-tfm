@@ -102,7 +102,7 @@ encoders = [
     # release is built for one release of torch; 0.24.1 for torch 2.9.1.
     "torchvision>=0.24.1",
     "transformers>=5.27.1,<5.28",
-    "chronos-forecasting>=2.3.2,<2.4",
+    "chronos-forecasting>=3.0.0,<3.1",
     "timm>=1.0.32,<1.1", # Zoobot's network, through transformers' timm wrapper
     "timesfm[torch]>=3.0.2,<3.1", # TimesFM-3.0's network
     "safetensors>=0.4.3", # MantisV2 and MOMENT weights
