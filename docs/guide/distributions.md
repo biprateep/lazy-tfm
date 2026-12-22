@@ -481,3 +481,16 @@ width = dist.ppf(0.84) - dist.ppf(0.16)
 error = dist.median() - y_test
 plot_width_vs_error(width, error)
 ```
+
+For a full single-pass diagnostic report over a fitted estimator or a retained
+distribution, use {class}`~lazy.plotting.DiagnosticDisplay`. It computes
+`evaluation_` once (with `rows=True`) without mutating the forecast and draws
+any subset of `actual_vs_predicted`, `residuals`, `pit`, `pit_qq`, `coverage`,
+`width_vs_error`, `laws`, `stacked`, and (when `groups` is supplied) `slices`:
+
+```python
+from lazy.plotting import DiagnosticDisplay
+
+display = DiagnosticDisplay.from_estimator(model, X_test, y_test, groups=grp)
+display.plot()  # Full report; or display.plot(["pit_qq", "coverage"])
+```

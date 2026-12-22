@@ -132,7 +132,7 @@ def test_plotting_import_without_matplotlib_names_the_plotting_extra():
         "sys.meta_path.insert(0, Blocker())\n"
         "import lazy\n"
         "for mod in ('lazy.plotting', 'lazy.plotting.diagnostics', "
-        "'lazy.plotting.classes'):\n"
+        "'lazy.plotting.classes', 'lazy.plotting.display'):\n"
         "    try:\n"
         "        __import__(mod)\n"
         "    except ImportError as exc:\n"
