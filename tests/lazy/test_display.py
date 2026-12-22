@@ -1682,18 +1682,102 @@ def test_disagreement_edge_cases_and_validation():
         )
 
 
+def _assert_legend_disjoint_from_intervals(fig, ax):
+    """Asserts the disagreement legend never overlaps any interval bar."""
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    leg = ax.get_legend()
+    assert leg is not None
+    lb = leg.get_window_extent(renderer=renderer)
+    for cont in ax.containers:
+        data_line, caplines, barlinecols = cont
+        for seg in barlinecols[0].get_segments():
+            pts = ax.transData.transform(seg)
+            x0, x1 = float(pts[:, 0].min()), float(pts[:, 0].max())
+            y0, y1 = float(pts[:, 1].min()), float(pts[:, 1].max())
+            hits = x1 >= lb.x0 and x0 <= lb.x1 and y1 >= lb.y0 and y0 <= lb.y1
+            assert not hits, (
+                f"legend {(lb.x0, lb.y0, lb.x1, lb.y1)} overlaps "
+                f"interval {(x0, y0, x1, y1)}"
+            )
+            if x1 >= lb.x0 and x0 <= lb.x1:
+                assert y1 < lb.y0, f"interval top {y1} reaches legend {lb.y0}"
+        for artist in (data_line, *caplines):
+            xs = np.asarray(artist.get_xdata(), dtype=np.float64)
+            ys = np.asarray(artist.get_ydata(), dtype=np.float64)
+            if xs.size == 0:
+                continue
+            pts = ax.transData.transform(np.column_stack([xs, ys]))
+            for px, py in pts:
+                if lb.x0 <= px <= lb.x1:
+                    assert py < lb.y0, f"marker y={py} reaches legend {lb.y0}"
+
+
+@pytest.mark.parametrize("pooling", ["geometric", "linear", "quantile"])
+@pytest.mark.parametrize("use_pipeline", [False, True])
+def test_disagreement_chunks_predict_members_to_chunk_size(
+    pooling, use_pipeline
+):
+    chunk_size = 7
+    ens, X_tr, y_tr, X_te, y_te, _ = _regression_ensemble(
+        pooling=pooling, chunk_size=chunk_size
+    )
+    est = (
+        lazy.make_pipeline(preprocessing.StandardScaler(), ens).fit(X_tr, y_tr)
+        if use_pipeline
+        else ens
+    )
+    seen: list[list[int]] = [[] for _ in ens.estimators_]
+    for idx, member in enumerate(ens.estimators_):
+        orig_pred = member.predict_distribution
+
+        def _wrap(i, fn):
+            def _wrapped(X, *args, **kwargs):
+                seen[i].append(len(X))
+                return fn(X, *args, **kwargs)
+
+            return _wrapped
+
+        member.predict_distribution = _wrap(idx, orig_pred)
+
+    disp = plotting.DiagnosticDisplay.from_estimator(est, X_te, y_te)
+    for lengths in seen:
+        assert lengths
+        assert max(lengths) <= chunk_size
+        assert sum(lengths) == len(X_te)
+
+    ref_ev = metrics.evaluate(
+        y_te, est.predict_distribution(X_te), rows=True
+    ).rows
+    ref_ev.index = X_te.index.copy()
+    pd.testing.assert_frame_equal(disp.evaluation_.rows, ref_ev)
+
+
 def test_disagreement_reports_have_no_clipped_or_overlapping_text():
     ens, _X_tr, _y_tr, X_te, y_te, groups = _regression_ensemble(
         pooling="geometric", chunk_size=0
     )
-    # 9-panel default style (no groups) and 10-panel house style (with groups).
+    # 3-member: 9-panel default, 10-panel house, and standalone disagreement.
     disp9 = plotting.DiagnosticDisplay.from_estimator(ens, X_te, y_te).plot()
     try:
         assert len(disp9.axes_) == 9
         assert "disagreement" in disp9.axes_
         _assert_no_text_clipping_or_overlap(disp9.figure_)
+        _assert_legend_disjoint_from_intervals(
+            disp9.figure_, disp9.axes_["disagreement"]
+        )
     finally:
         plt.close(disp9.figure_)
+
+    d3_s = plotting.DiagnosticDisplay.from_estimator(ens, X_te, y_te).plot(
+        "disagreement"
+    )
+    try:
+        _assert_legend_disjoint_from_intervals(
+            d3_s.figure_, d3_s.axes_["disagreement"]
+        )
+    finally:
+        plt.close(d3_s.figure_)
 
     with plt.rc_context():
         plotting.use_style()
@@ -1704,27 +1788,39 @@ def test_disagreement_reports_have_no_clipped_or_overlapping_text():
             assert len(disp10.axes_) == 10
             assert "disagreement" in disp10.axes_
             _assert_no_text_clipping_or_overlap(disp10.figure_)
+            _assert_legend_disjoint_from_intervals(
+                disp10.figure_, disp10.axes_["disagreement"]
+            )
         finally:
             plt.close(disp10.figure_)
 
-    # 6-member ensemble with long ensemble label.
-    rng = np.random.default_rng(74642)
-    members6 = {
+    # 8-member ensemble: standalone and full report in default & house styles.
+    rng8 = np.random.default_rng(74642)
+    members8 = {
         f"model_{i}": _normal_quantile_dist(
-            rng.normal(0.0, 1.2, size=15) + 0.2 * i, np.full(15, 0.6)
+            rng8.normal(0.0, 1.0, size=12) + 0.1 * i, np.full(12, 0.5)
         )
-        for i in range(6)
+        for i in range(8)
     }
-    pool6 = distributions.MixtureDistribution(
-        tuple(members6.values()), np.full(6, 1.0 / 6.0)
+    pool8 = distributions.MixtureDistribution(
+        tuple(members8.values()), np.full(8, 1.0 / 8.0)
     )
-    disp6 = plotting.DiagnosticDisplay.from_predictions(
-        rng.normal(size=15),
-        pool6,
-        members=members6,
-        label="linear(model_0, model_1, model_2, model_3, model_4, model_5)",
-    ).plot()
-    try:
-        _assert_no_text_clipping_or_overlap(disp6.figure_)
-    finally:
-        plt.close(disp6.figure_)
+    y8 = rng8.normal(size=12)
+    for use_house in (False, True):
+        with plt.rc_context():
+            if use_house:
+                plotting.use_style()
+            for panels in ("disagreement", None):
+                d8 = plotting.DiagnosticDisplay.from_predictions(
+                    y8,
+                    pool8,
+                    members=members8,
+                    label="linear(8 members)",
+                ).plot(panels)
+                try:
+                    _assert_no_text_clipping_or_overlap(d8.figure_)
+                    _assert_legend_disjoint_from_intervals(
+                        d8.figure_, d8.axes_["disagreement"]
+                    )
+                finally:
+                    plt.close(d8.figure_)

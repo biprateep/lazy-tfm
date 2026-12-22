@@ -153,31 +153,97 @@ def _transform_for_final(estimator: Any, X: Any) -> Any:  # noqa: GS030 - scikit
     return Xt
 
 
-def _pool_member_predictions(
+def _slice_rows(X: Any, start: int, stop: int) -> Any:  # noqa: GS030 - scikit-learn's X.
+    """Slices rows ``[start:stop]`` from a DataFrame, Series, or array."""
+    if isinstance(X, (pd.DataFrame, pd.Series)):
+        return X.iloc[start:stop]
+    return X[start:stop]
+
+
+def _predict_and_pool_members(
     final: ensemble_mod.LazyEnsembleModel,
-    member_dists: Mapping[str, Any],
+    Xt: Any,  # noqa: GS030 - scikit-learn's X.
     n_rows: int,
-) -> distributions.Distribution:
-    """Pools ``member_dists`` with ``final``'s exact pooling settings."""
+    disagreement_level: float,
+) -> tuple[
+    distributions.Distribution,
+    tuple[
+        tuple[str, ...],
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+    ],
+]:
+    """Runs ``predict_members`` per chunk, pooling and releasing each chunk."""
     constant = getattr(final, "constant_target_", None)
-    if constant is not None:
-        return _ensemble.point_masses(constant, n_rows)
-    parts_all = list(member_dists.values())
     size = int(final.chunk_size) or n_rows
-    if size >= n_rows:
-        return ensemble_mod._pool(  # noqa: SLF001 - same package.
-            parts_all, final.weights_, final.pooling_, final.native_grid_
+    pooled_chunks: list[distributions.Distribution] = []
+    med_chunks: list[npt.NDArray[np.float64]] = []
+    lo_chunks: list[npt.NDArray[np.float64]] = []
+    hi_chunks: list[npt.NDArray[np.float64]] = []
+    member_names: tuple[str, ...] | None = None
+    for start in range(0, n_rows, size):
+        stop = min(start + size, n_rows)
+        chunk_len = stop - start
+        chunk_X = (
+            Xt
+            if (start == 0 and stop == n_rows)
+            else _slice_rows(Xt, start, stop)
         )
-    chunks = [
-        ensemble_mod._pool(  # noqa: SLF001 - same package.
-            (part[start : start + size] for part in parts_all),
-            final.weights_,
-            final.pooling_,
-            final.native_grid_,
+        chunk_members = final.predict_members(chunk_X)
+        c_names, c_med, c_lo, c_hi, _ = _extract_member_summaries(
+            chunk_members, chunk_len, disagreement_level
         )
-        for start in range(0, n_rows, size)
-    ]
-    return distributions.concatenate(chunks)
+        if constant is not None:
+            pooled_chunks.append(_ensemble.point_masses(constant, chunk_len))
+        else:
+            cont_parts: list[distributions.Distribution] = [
+                d
+                for d in chunk_members.values()
+                if isinstance(d, _CONTINUOUS_TYPES)
+            ]
+            pooled_chunks.append(
+                ensemble_mod._pool(  # noqa: SLF001 - same package.
+                    cont_parts,
+                    final.weights_,
+                    final.pooling_,
+                    final.native_grid_,
+                )
+            )
+        if member_names is None:
+            member_names = c_names
+        elif c_names != member_names:
+            raise ValueError(
+                f"chunk member names {c_names} disagree with {member_names}"
+            )
+        med_chunks.append(c_med)
+        lo_chunks.append(c_lo)
+        hi_chunks.append(c_hi)
+        del chunk_members
+    assert member_names is not None
+    y_pred = (
+        pooled_chunks[0]
+        if len(pooled_chunks) == 1
+        else distributions.concatenate(pooled_chunks)
+    )
+    med_arr = (
+        med_chunks[0]
+        if len(med_chunks) == 1
+        else np.concatenate(med_chunks, axis=1)
+    )
+    lo_arr = (
+        lo_chunks[0]
+        if len(lo_chunks) == 1
+        else np.concatenate(lo_chunks, axis=1)
+    )
+    hi_arr = (
+        hi_chunks[0]
+        if len(hi_chunks) == 1
+        else np.concatenate(hi_chunks, axis=1)
+    )
+    spread = np.std(med_arr, axis=0, ddof=0)
+    return y_pred, (member_names, med_arr, lo_arr, hi_arr, spread)
 
 
 def _extract_member_summaries(
@@ -251,10 +317,11 @@ class DiagnosticDisplay:
     ``random_state`` and print that row's position in their titles. For a
     regression :class:`~lazy.models.ensemble.LazyEnsembleModel` (or when
     ``members`` is passed to :meth:`from_predictions`), :meth:`from_estimator`
-    calls :meth:`~lazy.models.ensemble.LazyEnsembleModel.predict_members` once,
-    pools those member forecasts locally, and enables the ``"disagreement"``
-    panel showing each member's centered median and central interval (at the
-    first entry of ``levels``, or 68% when ``levels`` is empty) over the
+    calls :meth:`~lazy.models.ensemble.LazyEnsembleModel.predict_members` one
+    ``chunk_size`` chunk at a time, pooling and summarizing each chunk before
+    releasing member distributions, and enables the ``"disagreement"`` panel
+    showing each member's centered median and central interval (at the first
+    entry of ``levels``, or 68% when ``levels`` is empty) over the
     ``±std(medians)`` spread envelope across all rows.
 
     Attributes:
@@ -384,6 +451,50 @@ class DiagnosticDisplay:
             ValueError: If options are invalid for the task or ``groups``
                 length disagrees with ``y_pred``.
         """
+        return cls._from_predictions_impl(
+            y_true,
+            y_pred,
+            grid=grid,
+            levels=levels,
+            point=point,
+            scale=scale,
+            unseen=unseen,
+            random_state=random_state,
+            groups=groups,
+            label=label,
+            members=members,
+        )
+
+    @classmethod
+    def _from_predictions_impl(
+        cls,
+        y_true: npt.ArrayLike,
+        y_pred: distributions.Distribution
+        | distributions.CategoricalDistribution,
+        *,
+        grid: grid_lib.GridLike = None,
+        levels: Sequence[float] = metrics.DEFAULT_LEVELS,
+        point: str | None = None,
+        scale: metrics.Scale = "none",
+        unseen: metrics.Unseen = "raise",
+        random_state: int | np.random.Generator | None = 0,
+        groups: npt.ArrayLike
+        | pd.Series
+        | pd.Categorical
+        | pd.Index
+        | None = None,
+        label: str | None = None,
+        members: Mapping[str, distributions.Distribution] | None = None,
+        member_summary: tuple[
+            tuple[str, ...],
+            npt.NDArray[np.float64],
+            npt.NDArray[np.float64],
+            npt.NDArray[np.float64],
+            npt.NDArray[np.float64],
+        ]
+        | None = None,
+    ) -> DiagnosticDisplay:
+        """Shared constructor supporting pre-summarized chunked members."""
         checked_grid: grid_lib.Grid | None = None
         classes: npt.NDArray[Any] | None = None
         if isinstance(y_pred, distributions.CategoricalDistribution):
@@ -436,7 +547,19 @@ class DiagnosticDisplay:
             if checked_levels
             else _DEFAULT_DISAGREEMENT_LEVEL
         )
-        if members is not None:
+        if member_summary is not None:
+            if task != "regression":
+                raise ValueError(
+                    "members applies to regression, not classification"
+                )
+            (
+                member_names,
+                member_medians,
+                member_lows,
+                member_highs,
+                member_spread,
+            ) = member_summary
+        elif members is not None:
             if task != "regression":
                 raise ValueError(
                     "members applies to regression, not classification"
@@ -525,9 +648,11 @@ class DiagnosticDisplay:
 
         Validates task options, ``groups``, ``levels``, ``random_state``, and
         ``y`` before running inference. For a regression
-        :class:`~lazy.models.ensemble.LazyEnsembleModel`, calls
-        ``predict_members`` once and pools those forecasts locally to avoid a
-        second inference pass while enabling the ``"disagreement"`` panel.
+        :class:`~lazy.models.ensemble.LazyEnsembleModel`, loops over
+        ``chunk_size`` chunks, calling ``predict_members``, pooling, extracting
+        member medians and central intervals, and releasing each chunk's member
+        distributions so peak memory matches ``predict_distribution`` while
+        enabling the ``"disagreement"`` panel.
 
         Args:
             estimator: Fitted lazy estimator or pipeline exposing
@@ -621,18 +746,20 @@ class DiagnosticDisplay:
                 if isinstance(random_state, np.random.Generator)
                 else random_state
             )
-            metrics._validate_continuous_evaluate_args(  # noqa: SLF001 - same package.
-                point,
-                resolved_grid,
-                scale,
-                None,
-                levels,
-                unseen,
-                rng_check,
-                True,
-                has_default_grid=False,
-                point_arg_name="point",
-                allow_unseen=False,
+            _, _, checked_levels, _, _ = (
+                metrics._validate_continuous_evaluate_args(  # noqa: SLF001 - same package.
+                    point,
+                    resolved_grid,
+                    scale,
+                    None,
+                    levels,
+                    unseen,
+                    rng_check,
+                    True,
+                    has_default_grid=False,
+                    point_arg_name="point",
+                    allow_unseen=False,
+                )
             )
             _inputs.check_target(y, n_rows)
 
@@ -641,16 +768,31 @@ class DiagnosticDisplay:
             if label is None
             else label
         )
-        member_dists: Mapping[str, Any] | None = None
+        member_summary: (
+            tuple[
+                tuple[str, ...],
+                npt.NDArray[np.float64],
+                npt.NDArray[np.float64],
+                npt.NDArray[np.float64],
+                npt.NDArray[np.float64],
+            ]
+            | None
+        ) = None
         if not is_classifier and isinstance(
             final, ensemble_mod.LazyEnsembleModel
         ):
+            disagreement_level = (
+                checked_levels[0][0]
+                if checked_levels
+                else _DEFAULT_DISAGREEMENT_LEVEL
+            )
             Xt = _transform_for_final(estimator, X)
-            member_dists = final.predict_members(Xt)
-            y_pred = _pool_member_predictions(final, member_dists, n_rows)
+            y_pred, member_summary = _predict_and_pool_members(
+                final, Xt, n_rows, disagreement_level
+            )
         else:
             y_pred = estimator.predict_distribution(X)
-        display = cls.from_predictions(
+        display = cls._from_predictions_impl(
             y,
             y_pred,
             grid=resolved_grid,
@@ -661,7 +803,7 @@ class DiagnosticDisplay:
             random_state=random_state,
             groups=groups,
             label=resolved_label,
-            members=member_dists,
+            member_summary=member_summary,
         )
         if isinstance(X, (pd.DataFrame, pd.Series)):
             display.evaluation_.rows.index = X.index.copy()
@@ -1176,7 +1318,6 @@ class DiagnosticDisplay:
                 if n_members == 1
                 else np.linspace(-0.28, 0.28, n_members, dtype=np.float64)
             )
-            n_legend = 1
             for m_idx, m_name in enumerate(self._member_names):
                 med = medians[m_idx, picks] - mean_median
                 lo = lows[m_idx, picks] - mean_median
@@ -1186,10 +1327,9 @@ class DiagnosticDisplay:
                 if n_members > 6 and m_idx >= 5:
                     lbl = "_nolegend_"
                 else:
-                    lbl = m_name if len(m_name) <= 18 else f"{m_name[:15]}..."
+                    lbl = m_name if len(m_name) <= 16 else f"{m_name[:13]}..."
                     if lbl.startswith("_"):
                         lbl = f" {lbl}"
-                    n_legend += 1
                 ax.errorbar(
                     x_picks + offsets[m_idx],
                     med,
@@ -1202,7 +1342,24 @@ class DiagnosticDisplay:
                 )
             if n_members > 6:
                 ax.plot([], [], ls="none", label=f"+{n_members - 5} more")
-                n_legend += 1
+
+            all_lo_drawn = lows[:, picks] - mean_median
+            all_hi_drawn = highs[:, picks] - mean_median
+            max_spread = float(np.nanmax(sorted_spread))
+            data_lo = min(float(np.nanmin(all_lo_drawn)), -max_spread)
+            data_hi = max(float(np.nanmax(all_hi_drawn)), max_spread)
+            if np.isfinite(ax.dataLim.y0):
+                data_lo = min(data_lo, float(ax.dataLim.y0))
+            if np.isfinite(ax.dataLim.y1):
+                data_hi = max(data_hi, float(ax.dataLim.y1))
+            if (
+                not np.isfinite(data_lo)
+                or not np.isfinite(data_hi)
+                or data_hi <= data_lo
+            ):
+                center = float(data_lo) if np.isfinite(data_lo) else 0.0
+                data_lo, data_hi = center - 0.5, center + 0.5
+            data_span = data_hi - data_lo
 
             tick_labels = [str(int(idx)) for idx in picks]
             rotate = k >= 6 or max(len(t) for t in tick_labels) > 4
@@ -1215,6 +1372,15 @@ class DiagnosticDisplay:
             ax.set_xlim(
                 (-0.6, 0.6) if n_rows == 1 else (-0.55, float(k - 1) + 0.55)
             )
+            n_handles = max(1, len(ax.get_legend_handles_labels()[0]))
+            ncol = 2 if n_handles >= 3 else 1
+            n_leg_rows = int(np.ceil(n_handles / ncol))
+            fontsize = "xx-small" if n_handles > 6 else "x-small"
+            leg_frac = min(
+                0.46, 0.10 + n_leg_rows * (0.075 if n_handles > 6 else 0.095)
+            )
+            top_pad = data_span * leg_frac / (1.0 - leg_frac)
+            ax.set_ylim(data_lo - 0.06 * data_span, data_hi + top_pad)
             ax.set_xlabel(
                 "row (sorted by spread)"
                 if n_rows <= k
@@ -1225,13 +1391,9 @@ class DiagnosticDisplay:
                 "- mean median"
             )
             leg = ax.legend(
-                loc="best",
-                ncol=2 if n_legend > 4 else 1,
-                fontsize="xx-small" if n_legend > 6 else "x-small",
-                frameon=True,
-                facecolor=ax.get_facecolor(),
-                framealpha=0.9,
-                edgecolor="none",
+                loc="upper center",
+                ncol=ncol,
+                fontsize=fontsize,
             )
             for txt in leg.get_texts():
                 txt.set_parse_math(False)
