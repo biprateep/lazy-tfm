@@ -38,6 +38,7 @@ removes: {class}`lazy.time.Pretrained`, {class}`lazy.spectrum.Pretrained` and
 `norm` of a text's n-grams. A network's own normalization of its output,
 such as the unit length of a text network's embedding, is part of the
 embedding as its authors define it, and stays.
+
 {func}`lazy.encoders.list_encoders` lists the encoders by name,
 {func}`lazy.encoders.get_encoder` builds one from its name, and
 {func}`lazy.encoders.capabilities` returns a frozen
@@ -171,13 +172,17 @@ series' last values, from 512 for Chronos-T5 to 16,384 for TimesFM-2.5, or
 a text's first tokens, from 256 for all-MiniLM-L6-v2 to 8,192 for
 GTE-ModernBERT-base and Qwen3-Embedding-0.6B. An item longer than that is
 cut, and its embedding, the mean and the scale of a series included, is of
-the part read. Each `transform` that cuts an item, served by the cache or
+the part read.
+
+Each `transform` that cuts an item, served by the cache or
 not, issues one {class}`~lazy.LazyWarning`, which counts the items cut and
 gives the largest share of one that is dropped. The part dropped gets no
 attribution in {mod}`lazy.interp`: its gradient is 0 because the network
 does not read it, not because it does not matter. To read each item whole,
 resample or bin the series, or shorten the texts, to fit, or choose a
-network with a longer context. To count a text's tokens, the encoder loads a
+network with a longer context.
+
+To count a text's tokens, the encoder loads a
 tokenizer of its own, even when the cache serves every embedding, but never
 the network: it fetches only the tokenizer's files if they are not cached.
 If it cannot load the tokenizer, such as offline without those files, it
@@ -223,12 +228,15 @@ and time series are not yet measured there.
   astronomical images were measured. CLIP has 86 million parameters in the
   vision tower that lazy loads, against DINOv2-small's 22 million, and its
   download, which holds the text tower too, is 0.60 GB against 0.09 GB.
+
   DINOv2-small with registers matches DINOv3-small, the MulTaBench encoder, on
   ImageNet (87.3 against 87.0 ImageNet-ReaL linear accuracy); DINOv3 requires
   a sign-up to download. SigLIP 2 base is the strongest frozen network of its
   size there. CLIP ViT-B/16 is also the strongest general network in a study
   of galaxy redshifts from images (R² 0.43 on HSC and 0.47 on JWST, against
-  0.38 and 0.44 for DINOv3-base). A network trained on galaxies does better
+  0.38 and 0.44 for DINOv3-base).
+
+  A network trained on galaxies does better
   still. Zoobot ConvNeXt-Nano is one: it learned to
   answer every Galaxy Zoo question at once, from 820,000 images of galaxies
   and over 100 million volunteer answers, and is the network that Zoobot's
@@ -250,7 +258,9 @@ and time series are not yet measured there.
   card recommends for data up to daily ("high frequency"). Both read a
   missing value filled in by linear interpolation, as their own forecasts
   fill it. Their embedding is the mean of their states over the patches that
-  hold an observed value, since they have no summary token. TimesFM-3.0, the
+  hold an observed value, since they have no summary token.
+
+  TimesFM-3.0, the
   newest, ranks first among the foundation models on fev-bench, TIME and
   GIFT-Eval, as its repository reports, and its weights are non-commercial.
   It reads the last 15,360 values, and detrends a series that a line fits
@@ -265,7 +275,9 @@ and time series are not yet measured there.
   (6,144 columns). On the univariate datasets of the UCR archive, it gave
   TiRex a mean accuracy of 0.80 with a random forest, the highest of the
   forecasting networks they compared (0.79 for TimesFM 2.0, 0.77 for
-  Chronos-Bolt), against 0.75 for the last layer alone. No general network
+  Chronos-Bolt), against 0.75 for the last layer alone.
+
+  No general network
   reads observation times or uncertainties, so the encoder reads an irregular
   light curve as evenly sampled after auto-resampling and appends one trailing
   `span` column (`t_max - t_min` across observed entries). By default
@@ -280,13 +292,17 @@ and time series are not yet measured there.
   attention. It reads the last 8,192 values in patches of 32 (matching the
   8,192-step training window of the t0 paper), masks missing values without
   filling them, and attends jointly across observed channels of a multi-channel
-  item. Before upstream's causal scaling (`eps=0.01`, which would erase shape
+  item.
+
+  Before upstream's causal scaling (`eps=0.01`, which would erase shape
   on small-amplitude series), lazy divides each non-constant window (maximum
   unequal to minimum among finite values) by its population standard deviation
   in float64 on the CPU without subtracting the mean, and runs the causal
   scaling in float64 on the CPU before converting to float32 for the network
   (keeping missing cells at zero, preserving small variations on large offsets,
-  and preventing float32 overflow); a constant window is left unscaled. On the
+  and preventing float32 overflow); a constant window is left unscaled.
+
+  On the
   model card's reported leaderboards,
   `t0-gamma` scores 49.4 skill score on fev-bench, 0.4503 CRPS / 0.658 MASE on
   GIFT-Eval, and 0.534 CRPS / 0.637 MASE on TIME. On a CPU with 6 threads, it
@@ -415,6 +431,7 @@ Zoobot, which pads with mid-grey `0.5`, because it has no normalization),
 keeping the whole image: it resizes the longer side to the network's square,
 224 pixels, keeps the aspect ratio, and pads the shorter side evenly on both
 ends with the network's mean colour, which normalizes to 0.
+
 `framing="native"` pads nothing: it resizes the shorter side to 224 pixels
 (less if the longer side would then pass 896 pixels, four squares) and each
 side to the nearest multiple of the network's patch (14 pixels for DINOv2, 16
@@ -440,6 +457,7 @@ losses on `khaadi_clothes` (`+8.48%` CRPS, `+27.23%` RMSE),
 (`+1.72%`), and `goias_houses` (`+1.63%`); `dvm_car` and `hnm_fashion` tie
 exactly, and `pad` wins on `mkphoto_bots` (`-1.36%`), `kamernet_size`
 (`-0.72%`), `letterboxd_movies` (`-0.22%`), and `watch_tier` (`-0.14%`).
+
 Cross-checking the two networks on the same 16 tables at fold 0 by CRPS, CLIP
 ViT-B/16 stays the default: at `"pad"`, CLIP beats DINOv2-small with
 registers on 12 of 16 tables (DINOv2 wins on `khaadi_clothes`, `mango_mass`,
@@ -546,7 +564,9 @@ statistics, and *the table*, the other columns as `remainder` gives them
 have the columns
 $e_k \in \mathbb{R}^{w_k}$ of a row. Each column $j$ of each source is
 standardized with its mean $\mu_{kj}$ and standard deviation $\sigma_{kj}$
-over the context, $z_k = (e_k - \mu_k) / \sigma_k$. Source $k$ is computed
+over the context, $z_k = (e_k - \mu_k) / \sigma_k$.
+
+Source $k$ is computed
 in a precision of machine epsilon $\epsilon_k$: float32's, $2^{-23}$, for the
 pretrained encoders, whose networks compute in float32, and float64's,
 $2^{-52}$, for the classical encoders and the table. A column whose
@@ -580,7 +600,9 @@ Each reduced column of an embedding belongs to one column of items, and is
 named after it, as `notes__pc0`. So a missing item (every column of its block
 `NaN`) is `NaN` in its own columns alone: the model reads those as missing, and
 the row keeps what its other items say. A completely missing item is left out
-of the fit of its embedding. When only some columns of an item block are `NaN`
+of the fit of its embedding.
+
+When only some columns of an item block are `NaN`
 (for example, a multi-channel time series with one unobserved channel),
 `"pca"`, `"pls"`, `"random"`, and `"mlp"` impute only those missing cells to
 `0` (their column mean) after per-column standardization while keeping the
@@ -654,6 +676,7 @@ ignored. The table's columns follow the reduced columns unchanged, as
 type: a category reaches the model as a category, and a missing value as
 `NaN`, as they would without a Tabularizer. The model's width is then at most
 `n_columns` and the table's columns, so a wide table makes a wide context.
+
 `table="reduce"` makes the table a source that `reducer` projects. On two of
 MulTaBench's tables with images, texts and a table (fold 0, 5,000 training and
 2,000 test rows, seeds 42 to 44, the default encoders, `n_columns=120`, an RTX
@@ -1059,6 +1082,7 @@ The methods of each family, in detail:
     the targets' ranks over its values, $H = (n - 1)\,\eta^2$ with
     $\eta^2$ the share of the ranks' variance between its values (corrected
     for ties), under $\chi^2$ with $g - 1$ degrees of freedom, as `scipy.stats.kruskal` gives it.
+
     For targets that are classes, $c$ of them, a number takes the p-value of
     the Kruskal-Wallis test of its own ranks over the classes, under
     $\chi^2$ with $c - 1$ degrees of freedom, and a category the p-value of
@@ -1068,7 +1092,9 @@ The methods of each family, in detail:
     is ranked, so that a p-value below the smallest float64 still ranks: a
     continued fraction for the incomplete beta or gamma function gives it
     where scipy's log rounds to $-\infty$. Ties go in the columns' order,
-    and a column that standardizing reads as constant comes last. A
+    and a column that standardizing reads as constant comes last.
+
+    A
     category of two values has $H = (n - 1)\rho^2$ of its 0/1 column, under
     $\chi^2$ with 1 degree of freedom rather than $t$; the two p-values
     meet as $n$ grows. At $n = 80$ the category's is 1.01 times the
@@ -1115,7 +1141,9 @@ has tabular columns beside its columns of items: images in 4
 42 to 44, at most 5,000 training and 2,000 test rows (364 to 5,000 training
 rows), TabPFN v3.5 and TabICL v2, the embeddings of DINOv2-small with
 registers and of E5-small-v2 reduced by PCA, `n_columns=120`, equal
-weights, and an RTX 5080. The prototype's `"corr"` scored each column read as
+weights, and an RTX 5080.
+
+The prototype's `"corr"` scored each column read as
 numbers by its absolute Spearman correlation, a category by its columns'
 largest, and left unused the share of a table that passed whole, so that it
 gave 97 to 111 columns on three tables. The change in CRPS against
@@ -1187,7 +1215,9 @@ weighted, given a share of `n_columns` and cut to it. Its method is its
 method: by default, its principal components. Its weight is its `Source`'s, or else, if the block shares the
 budget, the column's `Source`'s `weight`, or else the column's entry of
 `weights`: a column's weight, given either way, weighs both its embedding
-and its block. Its columns are
+and its block.
+
+Its columns are
 named `<column>__statistics__<name>`, as `poster__statistics__mean0`, or
 `poster__statistics__pc0` onwards when projected, and reach the output
 where step 5 of [The default workflow](#the-default-workflow) puts a
@@ -1281,14 +1311,18 @@ where $\mathrm{PRESS}_{kaf}$ sums the squared errors of fold $f$'s $n_f$
 predictions, $\mathrm{PRESS}_{ka}$ those of all the folds, and
 $\mathrm{PRESS}_{k0}$ those of the other folds' mean target; $\sigma_{ka}$
 is the standard error of $Q^2_{ka}$, from the spread of the folds' mean
-squared errors. A source keeps its components $1$ to $a^*_k$, fitted on all
+squared errors.
+
+A source keeps its components $1$ to $a^*_k$, fitted on all
 its rows, by the one-standard-error rule: with $\hat a_k$ the $a$ of the
 largest $Q^2_{ka}$, $a^*_k$ is the fewest components with
 $Q^2_{ka} \ge Q^2_{k\hat a} - \sigma_{k\hat a}$, and the source keeps none
 unless $Q^2_{ka^*} > \sigma_{ka^*}$. Two
 components whose $Q^2$ differ by less than the folds can tell apart count as
 one, so the choice rarely follows the shuffle or a single row, and a source
-whose components predict by less than one standard error keeps nothing. Each
+whose components predict by less than one standard error keeps nothing.
+
+Each
 component's gain $g_{ki}$ is the slope of the least concave majorant of the
 points $(0, 0)$ and $(a, Q^2_{ka})$ for $a \le a^*_k$, over the component's
 step: the gains are positive, do not increase, add up to $Q^2_{ka^*}$, and a
@@ -1382,7 +1416,9 @@ undeclared columns are inferred (inferred scalar columns pass through as
 `remainder="drop"`, undeclared columns stay tabular or are dropped with no item
 inference and no inference warnings (so `columns=None, remainder="passthrough"`
 keeps every column as a table column, and `columns=None, remainder="drop"`
-raises `ValueError`). Explicit scalar role declarations (`"numeric"`,
+raises `ValueError`).
+
+Explicit scalar role declarations (`"numeric"`,
 `"boolean"`, `"categorical"`, `"ordered_categorical"`) require matching pandas
 dtypes without silently coercing types (`"categorical"` rejects numeric,
 boolean, and ordered categorical dtypes as well as array, PIL image, and
@@ -1418,7 +1454,9 @@ receives a table with undeclared item columns (such as unambiguous `(H, W, C)`
 arrays, PIL images, or prose text) or undeclared string or object columns
 inferred as categorical, inserting `Tabularizer(...)` automatically when item
 encoders are needed and exposing `pipeline_`, `tabularizer_`, and `schema_` on
-the fitted model. A table of scalar columns goes straight to the backend. For
+the fitted model. A table of scalar columns goes straight to the backend.
+
+For
 inferred prose text, the `encoders` extra routes the column to the default text
 encoder (`text_pretrained`) with a {class}`~lazy.LazyWarning` naming the
 column, network, one-time download (for pretrained encoders), and opt-out;
@@ -1428,7 +1466,9 @@ naming `lazy-tfm[encoders]` (or raises `ImportError` when
 undeclared string or object columns inferred as categorical are cast to pandas
 `category` dtype with a {class}`~lazy.LazyWarning` carrying any schema notices
 for those columns. Inferred image or array columns without the `encoders` extra
-raise `ImportError` hinting `pip install 'lazy-tfm[encoders]'`. Opt out by
+raise `ImportError` hinting `pip install 'lazy-tfm[encoders]'`.
+
+Opt out by
 casting the column to pandas `category` dtype (`.astype("category")`), passing
 `categorical_features=None` or an explicit column list/mask (which disables
 automatic string-to-categorical casting for unlisted columns), or passing an
@@ -1460,12 +1500,16 @@ those modalities. All present members of a row must share the same shape;
 unequal lengths raise `ValueError` rather than padding silently (pad shorter
 series with `NaN` to a common length before grouping). Member cells must be
 plain 1-D or 2-D arrays; irregular long-format DataFrames (`time`, `channel`,
-`value`) are not accepted as tuple members and raise `ValueError`. Missing
+`value`) are not accepted as tuple members and raise `ValueError`.
+
+Missing
 cells in one member of a partially observed row become `NaN` channels for
 encoders with `group_allows_missing_channel=True` (`"time"`), while `"image"`
 encoders require all channels of an observed row to be present, finite, and
 either all `uint8` or all non-`uint8` numeric. A row where every member is
-missing is treated as a missing item. Output columns are prefixed with
+missing is treated as a missing item.
+
+Output columns are prefixed with
 `<c0>+<c1>+...__` (for example `g+r+i__time_crosschannel_pair0_1_corr0`, or
 `g+r+i__pc0` when reduced), `ColumnSchema.group` records the tuple on each
 member column, and `Schema.groups` lists all unique grouped tuples. Grouping is
@@ -1535,7 +1579,9 @@ and sets only the unobserved channel's columns to `NaN`, keeping the observed
 channels. When `n_channels == 1`, column names are unchanged (`mean`,
 `octave0`, ...). When `n_channels > 1`, each encoder outputs every channel's
 columns in order under `channel{j}_<name>` (for example `channel0_mean`), and
-`forward()` accepts `(n, length, n_channels)` tensors. For
+`forward()` accepts `(n, length, n_channels)` tensors.
+
+For
 {class}`lazy.time.Pretrained`, `"chronos-2"`, `"timesfm-3.0"` and `"t0-gamma"`
 read all observed channels of an item jointly and keep cross-channel gradients
 in `forward()`, while still emitting one embedding per channel in channel
@@ -1544,6 +1590,7 @@ if a longer peer channel leaves another channel completely unobserved inside
 the trailing context window, that channel's pooled state is zero and its
 `mean` and `scale` fall back to its full observed span. The other pretrained
 time models encode each channel independently.
+
 Inside {class}`~lazy.encoders.Tabularizer`, {class}`lazy.augment.Crop` and
 {class}`lazy.augment.Mask` detect the `"time"` modality and augment only axis 0
 across all channels together (for standalone 2-D arrays or
@@ -1618,6 +1665,7 @@ of about 0.15 for independent white noise across populated octaves. Octaves
 with no frequency bin at the Welch segment resolution (for example, octaves 2
 and 3 at $n = 16$), and series shorter than 6 samples (fewer than two
 segments), return `0` for coherence.
+
 Fitting on a single-channel series emits a {class}`~lazy.LazyWarning` and
 returns only `mean` and `scale`. When some channel has no finite values while
 another is observed, `transform` warns once and sets pairs involving that
@@ -1637,6 +1685,7 @@ to the median gap between consecutive distinct observed timestamps pooled across
 all channels over the non-missing context series. Pass a positive finite number
 for numeric times or a positive timedelta for datetime/timedelta times; an
 all-missing context raises `ValueError` unless `step` is passed explicitly.
+
 Mixing regular arrays with irregular DataFrames, or numeric times with
 datetime/timedelta times, is rejected in `fit`. Once fitted on regular or
 irregular items, `transform` and `forward` reject the opposite layout (missing
@@ -1751,7 +1800,9 @@ within-channel gap, falling back to pooled distinct gaps) to
 $\tau_{\text{hi}} = 0.5 \cdot \text{median positive within-channel span}$. When
 `n_lags >= 3` and $\tau_{\text{hi}} < \tau_{\text{lo}}\,2^{B-2}$ (or `n_lags=2`
 and $\tau_{\text{hi}} \le \tau_{\text{lo}}$), cutoffs fall back to octave
-multiples $\tau_{\text{lo}}\,2^{k-1}$ so middle bins do not collapse. Pass
+multiples $\tau_{\text{lo}}\,2^{k-1}$ so middle bins do not collapse.
+
+Pass
 `lag_range=(low, high)` (numeric or timedelta matching `time_unit_`) to set
 the interior bounds explicitly; with `n_lags=2`, the single interior edge sits
 at $\sqrt{\text{low} \cdot \text{high}}$ (or
@@ -1767,7 +1818,9 @@ one {class}`~lazy.LazyWarning` per call). Finite placeholders pass through
 `_encode` first so caching and finiteness checks inspect every non-missing
 row, then undefined cells are masked to `NaN`. Quantities that are defined and
 zero, such as `slope`, `roughness`, and populated structure-function bins of a
-constant series, remain `0`. Regular fits keep
+constant series, remain `0`.
+
+Regular fits keep
 `gradient_kind == "differentiable"` and reject non-default `n_lags` or
 `lag_range`. Irregular fits report `gradient_kind == "barrier"` while
 `forward(values, times, mask)` of shape `(n, n_channels_, length)` keeps
@@ -1791,7 +1844,9 @@ spacing is $\Delta f = 1 / (\text{oversampling} \cdot T_{\text{ref}})$
 $\max(1, \lceil (f_{\max} - f_{\min}) / \Delta f - 10^{-9}\max(1, r) \rceil)$
 where $r = (f_{\max} - f_{\min}) / \Delta f$, capped at `max_frequencies=4096`
 grid points. Subtracting the relative tolerance keeps evenly sampled series
-from shifting grid size under floating-point offset rounding. Pass
+from shifting grid size under floating-point offset rounding.
+
+Pass
 `frequency_range=(f_min, f_max)` (numeric cycles per time unit) to override
 the bounds; an all-missing irregular context requires `frequency_range` and
 sets `channels_=(0,)` and `time_unit_="numeric"`, matching `Resample`, so later
@@ -1824,6 +1879,7 @@ API, irregular `PowerSpectrum` matches regular `PowerSpectrum` variance
 shares (including the Nyquist $1/2$ weight) for an evenly spaced unit-step
 series of even length $n$ with `frequency_range=(1/n, 0.5)` and
 `oversampling=1` (the default context-fitted grid differs from the DFT bins).
+
 Octave $j$ ($0 \le j < K - 1$) holds frequencies in
 $(f_{\max} 2^{-j-1},\, f_{\max} 2^{-j}]$ (with $f_{\max}$ in octave 0 and,
 for example, $f_{\max} / 2$ in octave 1), and octave $K - 1$ holds all
@@ -1842,6 +1898,7 @@ timestamps, fully aliased grids (no active frequency), and unobserved channels
 through `_encode` first so caching and finiteness checks inspect every
 non-missing row, then undefined cells are masked to `NaN`. One irregular
 transform costs $O(n_{\text{obs}} \cdot n_{\text{freqs}})$ per channel.
+
 Regular fits keep `gradient_kind == "differentiable"` and reject non-default
 `frequency_range`, `oversampling`, or `max_frequencies`. Irregular fits report
 `gradient_kind == "barrier"` while `forward(values, times, mask)` keeps
@@ -1935,7 +1992,9 @@ Single-channel irregular fits emit a {class}`~lazy.LazyWarning` and return only
 `mean`, `scale`, and `span`. One irregular transform costs
 $O(C^2 (K + n_{\text{lags}})\,n \log n)$ time per item and
 $O((K + n_{\text{lags}})\,n_a)$ memory per pair (bounded and linear in $n$,
-not $O(n^2)$). Regular fits keep
+not $O(n^2)$).
+
+Regular fits keep
 `gradient_kind == "differentiable"` and reject non-default `n_lags`,
 `lag_range`, `max_lag_bins`, or `min_pairs`; irregular fits reject non-default
 `n_octaves` and report `gradient_kind == "barrier"` while
@@ -1978,7 +2037,9 @@ may have any number of channels. A file is read as 8-bit values with 1 (grey),
 bits, such as a 16-bit or floating-point TIFF, which keeps its values and is
 read with one channel. Every image of a column has `n_channels` channels, and
 every pixel is finite, except in an image with no finite pixel, which is a
-missing item. By default, `n_channels=None`, each image is read with its own
+missing item.
+
+By default, `n_channels=None`, each image is read with its own
 channels, as {class}`lazy.image.Pretrained` reads it: an 8-bit file or
 Pillow image as RGB, grey included, a file of one channel of more than 8
 bits as one channel, and an array as it is, 1 channel for two dimensions and
@@ -2041,7 +2102,9 @@ lazy.Tabularizer({"cutout": encoder})
   it in its channel, and with an end held at the nearest finite value, as
   {func}`numpy.interp` fills it. Training and the gradient read the same
   filled series: a filled value is a fixed linear function of its finite
-  neighbours, so its attribution goes to them. A series of which a channel
+  neighbours, so its attribution goes to them.
+
+  A series of which a channel
   has no finite value, such as a light curve with no observation in one
   passband, has nothing to fill that channel from: it is a missing item,
   with a row of `NaN`, which `fit` and training pass over, and `transform`
