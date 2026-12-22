@@ -2585,6 +2585,28 @@ class MixtureDistribution(_Base):
         return self.to_histogram().to_qp()
 
 
+def _categorical_pit(
+    probabilities: _typing.FloatArray,
+    codes: _typing.IntArray,
+    random_state: int | np.random.Generator | None = 0,
+) -> _typing.FloatArray:
+    """Randomized PIT ``F(y-) + V p(y)`` for ordered class codes.
+
+    Rows with negative codes (unseen labels under ``unseen="floor"``) receive
+    ``NaN`` while still drawing one uniform per row to keep seed order fixed.
+    """
+    n = probabilities.shape[0]
+    rows = np.arange(n)
+    safe_codes = np.maximum(codes, 0)
+    below = np.cumsum(probabilities, axis=1)[rows, safe_codes]
+    mass = probabilities[rows, safe_codes]
+    draws = np.random.default_rng(random_state).uniform(size=n)
+    pit = _unit(below - mass + draws * mass)
+    if (codes < 0).any():
+        return np.where(codes >= 0, pit, np.nan)
+    return pit
+
+
 @dataclasses.dataclass(frozen=True, eq=False)
 class CategoricalDistribution:
     """Probabilities of a finite set of classes, one row per object.
@@ -2849,11 +2871,7 @@ class CategoricalDistribution:
         """
         self._require_order("pit")
         codes = self._row_codes(values)
-        rows = np.arange(self.npdf)
-        below = np.cumsum(self.probabilities, axis=1)[rows, codes]
-        mass = self.probabilities[rows, codes]
-        draws = np.random.default_rng(random_state).uniform(size=self.npdf)
-        return _unit(below - mass + draws * mass)
+        return _categorical_pit(self.probabilities, codes, random_state)
 
     def _row_codes(self, y: npt.ArrayLike) -> _typing.IntArray:
         """The column of each row's own label, checked to be one per row."""

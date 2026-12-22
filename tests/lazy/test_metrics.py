@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
 
+import copy
 import pickle
 import warnings
 
@@ -8,6 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from scipy import stats
+from sklearn import base as sklearn_base
 from sklearn import impute
 from sklearn import preprocessing
 import standins
@@ -1222,3 +1224,553 @@ def test_native_evaluate_and_auto_scorer_agree_across_chunks(chunk_size):
     assert metrics.density_scorer("auto")(chunked, X, y) == pytest.approx(
         metrics.density_scorer("auto")(ref, X, y), rel=1e-12, abs=1e-12
     )
+
+
+# --------------------------------------------------------------------------
+# Class distribution evaluation, rows=True, and metric_info
+# --------------------------------------------------------------------------
+
+
+def test_metrics_evaluate_two_class_entropy_and_credible_sets():
+    # Closed-form entropy for (p, 1 - p) and hand-counted credible sets
+    # including deterministic (1, 0), exact coverage tie (0.68 == 0.68), and
+    # equal probability tie (0.5, 0.5).
+    probs = np.array(
+        [
+            [0.8, 0.2],
+            [0.68, 0.32],
+            [0.5, 0.5],
+            [1.0, 0.0],
+        ]
+    )
+    classes = np.array(["neg", "pos"], dtype=object)
+    dist = distributions.CategoricalDistribution(probs, classes, ordered=False)
+    y_true = np.array(["neg", "pos", "pos", "neg"], dtype=object)
+    before = copy.deepcopy(dist)
+
+    ev = metrics.evaluate(
+        y_true, dist, levels=(0.5, 0.68, 0.9), rows=True, label="demo"
+    )
+    assert isinstance(ev, metrics.Evaluation)
+    p = probs[:, 0]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        expected_entropy = np.where(
+            (p > 0.0) & (p < 1.0),
+            -(p * np.log(p) + (1.0 - p) * np.log(1.0 - p)),
+            0.0,
+        )
+    np.testing.assert_allclose(
+        ev.rows["entropy"].to_numpy(), expected_entropy, rtol=1e-12, atol=1e-15
+    )
+    assert ev.summary["entropy"].iloc[0] == pytest.approx(
+        float(expected_entropy.mean()), rel=1e-12, abs=1e-15
+    )
+    # Level 0.5: [0.8] covers neg; [0.68] misses pos; [0.5] picks first tie neg
+    # (misses pos); [1.0] covers neg.
+    assert ev.rows["set_size_0.5"].tolist() == [1, 1, 1, 1]
+    assert ev.rows["set_coverage_0.5"].tolist() == [True, False, False, True]
+    # Level 0.68: [0.8] covers neg; [0.68] stops at exact match (misses pos);
+    # [0.5, 0.5] needs both (covers pos); [1.0] covers neg.
+    assert ev.rows["set_size_0.68"].tolist() == [1, 1, 2, 1]
+    assert ev.rows["set_coverage_0.68"].tolist() == [True, False, True, True]
+    # Level 0.9: row 3 deterministic needs only 1 class; others need both.
+    assert ev.rows["set_size_0.9"].tolist() == [2, 2, 2, 1]
+    assert ev.rows["set_coverage_0.9"].tolist() == [True, True, True, True]
+    assert ev.summary["set_size_0.68"].iloc[0] == pytest.approx(1.25)
+    assert ev.summary["set_coverage_0.68"].iloc[0] == pytest.approx(0.75)
+    assert ev.summary["model"].iloc[0] == "demo"
+    assert np.isnan(ev.summary["rps"].iloc[0])
+    assert "rps" not in ev.rows.columns
+    assert "pit" not in ev.rows.columns
+
+    # Forecast distribution is completely unchanged after evaluate.
+    np.testing.assert_array_equal(dist.probabilities, before.probabilities)
+    np.testing.assert_array_equal(dist.classes, before.classes)
+    assert dist.ordered == before.ordered
+    assert dist.ancil == before.ancil
+
+
+@pytest.mark.parametrize("ordered", [False, True], ids=["nominal", "ordered"])
+@pytest.mark.parametrize(
+    "kind",
+    ["standin", "pipeline", "calibrated"],
+    ids=["standin", "pipe", "cal"],
+)
+def test_classifier_evaluate_matches_metrics_evaluate_and_single_pass(
+    ordered, kind
+):
+    rng = np.random.default_rng(745)
+    X_arr = rng.normal(size=(90, 3))
+    idx_tr = [f"tr_{i}" for i in range(60)]
+    idx_te = [f"te_{i}" for i in range(30)]
+    X_tr = pd.DataFrame(X_arr[:60], columns=["a", "b", "c"], index=idx_tr)
+    X_te = pd.DataFrame(X_arr[60:], columns=["a", "b", "c"], index=idx_te)
+    cats = ["lo", "mid", "hi"]
+    raw_y = np.array([cats[i % 3] for i in range(90)], dtype=object)
+    y_tr = (
+        pd.Categorical(raw_y[:60], categories=cats, ordered=True)
+        if ordered
+        else raw_y[:60]
+    )
+    y_te = (
+        pd.Categorical(raw_y[60:], categories=cats, ordered=True)
+        if ordered
+        else raw_y[60:]
+    )
+
+    inner = standins.HistogramStandIn(n_estimators=2, progress=False)
+    if kind == "standin":
+        model = inner.fit(X_tr, y_tr)
+        spy_target = model
+    elif kind == "pipeline":
+        model = lazy.make_pipeline(preprocessing.StandardScaler(), inner).fit(
+            X_tr, y_tr
+        )
+        spy_target = model[-1]
+    else:
+        model = lazy.CalibratedClassifier(inner, conformal=None).fit(X_tr, y_tr)
+        spy_target = model.estimator_
+
+    dist = model.predict_distribution(X_te)
+    fit_calls = 0
+    pred_calls = 0
+    orig_fit = spy_target._fit_classes
+    orig_pred = spy_target._predict_class_proba
+
+    def count_fit(*args, **kwargs):
+        nonlocal fit_calls
+        fit_calls += 1
+        return orig_fit(*args, **kwargs)
+
+    def count_pred(*args, **kwargs):
+        nonlocal pred_calls
+        pred_calls += 1
+        return orig_pred(*args, **kwargs)
+
+    spy_target._fit_classes = count_fit
+    spy_target._predict_class_proba = count_pred
+
+    expected_label = model[-1].name_ if kind == "pipeline" else model.name_
+    got_default = model.evaluate(X_te, y_te)
+    assert fit_calls == 0
+    assert pred_calls == 1
+    expected_default = metrics.evaluate(y_te, dist, label=expected_label)
+    pd.testing.assert_frame_equal(
+        got_default, expected_default, rtol=1e-12, atol=1e-12
+    )
+
+    got_ev = model.evaluate(
+        X_te,
+        y_te,
+        levels=(0.5, 0.8),
+        random_state=17,
+        rows=True,
+    )
+    assert fit_calls == 0
+    assert pred_calls == 2
+    expected_ev = metrics.evaluate(
+        y_te,
+        dist,
+        levels=(0.5, 0.8),
+        random_state=17,
+        rows=True,
+        label=expected_label,
+    )
+    pd.testing.assert_frame_equal(
+        got_ev.summary, expected_ev.summary, rtol=1e-12, atol=1e-12
+    )
+    assert list(got_ev.rows.index) == idx_te
+    expected_ev.rows.index = got_ev.rows.index
+    pd.testing.assert_frame_equal(
+        got_ev.rows, expected_ev.rows, rtol=1e-12, atol=1e-12
+    )
+    if ordered:
+        np.testing.assert_array_equal(
+            got_ev.rows["pit"].to_numpy(),
+            dist.pit(y_te, random_state=17),
+        )
+        other_ev = model.evaluate(X_te, y_te, random_state=99, rows=True)
+        assert not np.array_equal(
+            got_ev.rows["pit"].to_numpy(), other_ev.rows["pit"].to_numpy()
+        )
+
+    # Subset metrics and family shorthands.
+    sub_cols = ["brier", "entropy", "set_size", "set_coverage"]
+    got_sub = model.evaluate(
+        X_te, y_te, metrics=sub_cols, levels=(0.6, 0.9), rows=True
+    )
+    expected_sub = metrics.evaluate(
+        y_te,
+        dist,
+        metrics=sub_cols,
+        levels=(0.6, 0.9),
+        rows=True,
+        label=expected_label,
+    )
+    pd.testing.assert_frame_equal(
+        got_sub.summary, expected_sub.summary, rtol=1e-12, atol=1e-12
+    )
+    assert "set_size_0.6" in got_sub.summary.columns
+    assert "set_coverage_0.9" in got_sub.rows.columns
+    assert "accuracy" not in got_sub.summary.columns
+
+
+def test_metrics_evaluate_pit_matches_categorical_pit_bit_for_bit():
+    rng = np.random.default_rng(74501)
+    probs = rng.gamma(1.0, size=(1000, 3))
+    classes = np.array(["lo", "mid", "hi"], dtype=object)
+    dist = distributions.CategoricalDistribution(probs, classes, ordered=True)
+    y = rng.choice(classes, size=1000)
+    ev = metrics.evaluate(y, dist, random_state=17, rows=True)
+    np.testing.assert_array_equal(
+        ev.rows["pit"].to_numpy(), dist.pit(y, random_state=17)
+    )
+
+
+def test_metrics_evaluate_summary_matches_direct_scores_multiclass():
+    rng = np.random.default_rng(74502)
+    classes = np.array(["c0", "c1", "c2", "c3"], dtype=object)
+    counts = [28, 16, 10, 6]
+    y = np.concatenate([np.full(c, lbl) for c, lbl in zip(counts, classes)])
+    rng.shuffle(y)
+    n = len(y)
+    # Mix sharp, moderate, and near-uniform rows so credible sets span sizes
+    # 1 through 4, losses are skewed (mean != median), and 10 != 15 ECE bins.
+    probs = rng.dirichlet([0.6, 0.7, 0.8, 0.9], size=n)
+    offsets = np.linspace(-0.015, 0.015, 8)[:, None]
+    probs[:8] = (
+        np.array([0.27, 0.26, 0.24, 0.23])
+        + np.array([1.0, -0.5, -0.25, -0.25]) * offsets
+    )
+    probs[8:16] = (
+        np.array([0.34, 0.30, 0.20, 0.16])
+        + np.array([1.0, -0.5, -0.25, -0.25]) * offsets
+    )
+    dist = distributions.CategoricalDistribution(probs, classes, ordered=True)
+
+    ev = metrics.evaluate(y, dist, random_state=3, rows=True, label="direct")
+    legacy = metrics.summarize_classes(
+        y, dist.probabilities, dist.classes, ordered=True, label="direct"
+    )
+    assert list(ev.summary.columns[: len(legacy.columns)]) == list(
+        legacy.columns
+    )
+    pd.testing.assert_frame_equal(
+        ev.summary[legacy.columns], legacy, rtol=1e-12, atol=1e-12
+    )
+
+    p = dist.probabilities
+    direct_checks = {
+        "cde_loss": metrics.class_cde_loss(y, p, classes),
+        "brier": metrics.brier_score(y, p, classes),
+        "log_loss": metrics.log_loss(y, p, classes),
+        "rps": metrics.ranked_probability_score(y, p, classes),
+        "accuracy": metrics.accuracy(y, p, classes),
+        "balanced_accuracy": metrics.balanced_accuracy(y, p, classes),
+        "ece": metrics.expected_calibration_error(y, p, classes, n_bins=15),
+    }
+    for col, expected_val in direct_checks.items():
+        assert ev.summary[col].iloc[0] == pytest.approx(
+            expected_val, rel=1e-12, abs=1e-12
+        )
+    assert ev.summary["accuracy"].iloc[0] != pytest.approx(
+        ev.summary["balanced_accuracy"].iloc[0], abs=1e-3
+    )
+    ece_10 = metrics.expected_calibration_error(y, p, classes, n_bins=10)
+    assert ev.summary["ece"].iloc[0] != pytest.approx(ece_10, abs=1e-5)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        expected_entropy = -np.where(p > 0.0, p * np.log(p), 0.0).sum(axis=1)
+    np.testing.assert_allclose(
+        ev.rows["entropy"].to_numpy(), expected_entropy, rtol=1e-12, atol=1e-15
+    )
+    codes = dist.codes(y)
+    for level in metrics.DEFAULT_LEVELS:
+        tag = repr(float(level))
+        cset = dist.credible_set(level)
+        expected_size = cset.sum(axis=1)
+        expected_cov = cset[np.arange(n), codes]
+        np.testing.assert_array_equal(
+            ev.rows[f"set_size_{tag}"].to_numpy(), expected_size
+        )
+        np.testing.assert_array_equal(
+            ev.rows[f"set_coverage_{tag}"].to_numpy(), expected_cov
+        )
+    assert ev.rows["set_size_0.95"].max() == 4
+    assert ev.rows["set_size_0.68"].max() >= 3
+
+    for col in (
+        "cde_loss",
+        "brier",
+        "log_loss",
+        "rps",
+        "entropy",
+        "set_size_0.68",
+        "set_coverage_0.68",
+        "set_size_0.95",
+        "set_coverage_0.95",
+    ):
+        assert ev.summary[col].iloc[0] == pytest.approx(
+            float(ev.rows[col].mean()), rel=1e-12, abs=1e-15
+        )
+    assert ev.summary["accuracy"].iloc[0] == pytest.approx(
+        float(ev.rows["correct"].mean()), rel=1e-12, abs=1e-15
+    )
+    assert ev.summary["brier"].iloc[0] != pytest.approx(
+        float(ev.rows["brier"].median()), abs=1e-3
+    )
+
+
+def test_metrics_evaluate_unseen_floor_and_index_preservation():
+    probs = np.array(
+        [
+            [0.7, 0.2, 0.1],
+            [0.8, 0.1, 0.1],
+            [0.2, 0.2, 0.6],
+            [0.8, 0.1, 0.1],
+        ]
+    )
+    classes = np.array(["a", "b", "c"], dtype=object)
+    dist = distributions.CategoricalDistribution(probs, classes, ordered=True)
+    y_series = pd.Series(
+        ["a", "unseen_1", "c", "unseen_2"],
+        index=["r0", "r1", "r2", "r3"],
+        dtype=object,
+    )
+    with pytest.raises(ValueError, match="unseen='floor'"):
+        metrics.evaluate(y_series, dist)
+    with pytest.warns(lazy.LazyWarning, match="outside the classes") as caught:
+        ev = metrics.evaluate(
+            y_series, dist, unseen="floor", random_state=5, rows=True
+        )
+    assert len(caught) == 1
+    assert ev.summary.columns[-1] == "n_unseen"
+    assert ev.summary["n_unseen"].iloc[0] == 2
+    assert list(ev.rows.index) == ["r0", "r1", "r2", "r3"]
+    for unseen_idx in ("r1", "r3"):
+        assert ev.rows["correct"].loc[unseen_idx] is np.bool_(False)
+        assert ev.rows["set_coverage_0.68"].loc[unseen_idx] is np.bool_(False)
+        assert ev.rows["set_coverage_0.95"].loc[unseen_idx] is np.bool_(False)
+        assert np.isnan(ev.rows["rps"].loc[unseen_idx])
+        assert np.isnan(ev.rows["pit"].loc[unseen_idx])
+    assert np.isfinite(ev.rows["pit"].loc["r0"])
+
+    # Pipeline forwards unseen properly for both "raise" and "floor".
+    rng = np.random.default_rng(74503)
+    X_tr = pd.DataFrame(rng.normal(size=(30, 2)), columns=["x0", "x1"])
+    y_tr = np.array([["a", "b", "c"][i % 3] for i in range(30)], dtype=object)
+    X_te = pd.DataFrame(rng.normal(size=(4, 2)), columns=["x0", "x1"])
+    pipe = lazy.make_pipeline(
+        preprocessing.StandardScaler(),
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+    ).fit(X_tr, y_tr)
+    with pytest.raises(ValueError, match="unseen='floor'"):
+        pipe.evaluate(X_te, y_series)
+    with pytest.warns(lazy.LazyWarning, match="outside the classes"):
+        pipe_ev = pipe.evaluate(X_te, y_series, unseen="floor")
+    assert isinstance(pipe_ev, pd.DataFrame)
+    assert pipe_ev.columns[-1] == "n_unseen"
+    assert int(pipe_ev["n_unseen"].iloc[0]) == 2
+
+
+def test_classifier_evaluate_validates_args_before_forward_pass():
+    rng = np.random.default_rng(74504)
+    X_tr = pd.DataFrame(rng.normal(size=(30, 2)), columns=["x0", "x1"])
+    y_tr = np.array(["a", "b"] * 15, dtype=object)
+    X_te = pd.DataFrame(rng.normal(size=(6, 2)), columns=["x0", "x1"])
+    y_te = np.array(["a", "b"] * 3, dtype=object)
+    model = standins.HistogramStandIn(n_estimators=2, progress=False).fit(
+        X_tr, y_tr
+    )
+    pred_calls = 0
+    orig_pred = model._predict_class_proba
+
+    def count_pred(*args, **kwargs):
+        nonlocal pred_calls
+        pred_calls += 1
+        return orig_pred(*args, **kwargs)
+
+    model._predict_class_proba = count_pred
+
+    for kwargs, err_type, match in (
+        ({"metrics": "brierr"}, ValueError, "unknown metric"),
+        ({"levels": (2,)}, ValueError, "levels"),
+        ({"metrics": "rps"}, ValueError, "ordered"),
+        ({"rows": "yes"}, TypeError, "rows"),
+        ({"unseen": "bad"}, ValueError, "unseen"),
+    ):
+        with pytest.raises(err_type, match=match):
+            model.evaluate(X_te, y_te, **kwargs)
+        assert pred_calls == 0
+
+    with pytest.raises(ValueError, match=r"X has 6 rows but y has 3 values"):
+        model.evaluate(X_te, y_te[:3])
+    assert pred_calls == 0
+
+
+def test_pipeline_evaluate_supports_legacy_last_step_signature():
+    class LegacyModel(sklearn_base.BaseEstimator):
+        def fit(self, X, y):
+            self.fitted_ = True
+            return self
+
+        def evaluate(
+            self,
+            X,
+            y,
+            method=None,
+            y_grid=None,
+            *,
+            scale="none",
+            unseen="raise",
+        ):
+            return pd.DataFrame([{"n": len(X), "scale": scale}])
+
+    X = pd.DataFrame({"x": [1.0, 2.0, 3.0]})
+    y = np.array([1.0, 2.0, 3.0])
+    pipe = lazy.make_pipeline(preprocessing.StandardScaler(), LegacyModel())
+    pipe.fit(X, y)
+    got = pipe.evaluate(X, y)
+    assert got["n"].iloc[0] == 3
+    assert got["scale"].iloc[0] == "none"
+
+
+def test_metrics_evaluate_validation_errors():
+    probs = np.array([[0.6, 0.4], [0.2, 0.8]])
+    classes = np.array(["a", "b"], dtype=object)
+    dist = distributions.CategoricalDistribution(probs, classes, ordered=False)
+    y = np.array(["a", "b"], dtype=object)
+
+    for bad_metrics, match in (
+        (["rps"], r"metrics.*rps.*ordered"),
+        ("rps", r"metrics.*rps.*ordered"),
+        (["crps"], r"metrics.*crps.*continuous"),
+        (["nll"], r"metrics.*nll.*continuous"),
+        (["nonexistent"], r"unknown metric.*metrics"),
+        ([], r"metrics must be non-empty"),
+        (["brier", "brier"], r"metrics.*duplicate"),
+        (["set_size", "set_size_0.68"], r"metrics.*duplicate"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            metrics.evaluate(y, dist, metrics=bad_metrics)
+
+    with pytest.raises(ValueError, match=r"y_true.*y_pred"):
+        metrics.evaluate(["a"], dist)
+    with pytest.raises(ValueError, match="non-empty"):
+        metrics.evaluate([], dist[:0])
+    for bad_levels in (
+        (0.0,),
+        (1.0,),
+        (1.2,),
+        (float("nan"),),
+        (0.5, 0.5),
+        ["a"],
+        [True],
+    ):
+        with pytest.raises(ValueError, match="levels"):
+            metrics.evaluate(y, dist, levels=bad_levels)
+    with pytest.raises(TypeError, match="rows"):
+        metrics.evaluate(y, dist, rows="yes")  # type: ignore[call-overload]
+    with pytest.raises(TypeError, match="y_pred"):
+        metrics.evaluate(y, probs)  # type: ignore[arg-type]
+
+    hist = distributions.HistogramDistribution(
+        np.array([0.0, 1.0, 2.0]), np.array([[0.4, 0.6], [0.5, 0.5]])
+    )
+    with pytest.raises(NotImplementedError, match="continuous"):
+        metrics.evaluate([0.5, 1.5], hist)  # type: ignore[arg-type]
+
+    rng = np.random.default_rng(74505)
+    X_reg = pd.DataFrame(rng.normal(size=(20, 2)), columns=["a", "b"])
+    y_reg = rng.normal(size=20)
+    reg = standins.HistogramStandIn(n_estimators=2, progress=False).fit(
+        X_reg, y_reg
+    )
+    for bad_kwargs in (
+        {"random_state": 1},
+        {"levels": 0.5},
+        {"random_state": np.array([1, 2])},
+    ):
+        with pytest.raises(NotImplementedError, match="regression"):
+            reg.evaluate(X_reg, y_reg, **bad_kwargs)
+    with pytest.raises(TypeError, match="rows"):
+        reg.evaluate(X_reg, y_reg, rows="yes")
+
+
+def test_metric_info_covers_every_evaluate_column():
+    probs = np.array([[0.7, 0.2, 0.1], [0.2, 0.6, 0.2]])
+    classes = np.array(["a", "b", "c"], dtype=object)
+    seen_cols: set[str] = set()
+    for ordered in (False, True):
+        dist = distributions.CategoricalDistribution(
+            probs, classes, ordered=ordered
+        )
+        y = np.array(["a", "z" if ordered else "b"], dtype=object)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", lazy.LazyWarning)
+            ev = metrics.evaluate(
+                y,
+                dist,
+                unseen="floor",
+                rows=True,
+                label="m",
+            )
+        seen_cols.update(ev.summary.columns)
+        seen_cols.update(ev.rows.columns)
+
+    reg_summary = metrics.summarize_scores(
+        np.array([0.0, 1.0, 2.0]),
+        np.array([0.1, 0.9, 2.2]),
+        np.array([-0.5, -0.4, -0.3]),
+        np.array([0.2, 0.5, 0.8]),
+        label="m",
+        crps_terms=np.array([0.1, 0.2, 0.3]),
+        nll_terms=np.array([0.5, 0.6, 0.7]),
+    )
+    seen_cols.update(reg_summary.columns)
+
+    info = metrics.metric_info()
+    assert info.index.name == "name"
+    assert list(info.columns) == ["label", "units", "task", "direction"]
+    assert set(info.index) == seen_cols
+    assert info["label"].str.len().gt(0).all()
+    assert info["units"].str.len().gt(0).all()
+    assert set(info["task"]).issubset(
+        {"both", "regression", "classification", "ordered_classification"}
+    )
+    assert set(info["direction"]).issubset(
+        {"lower", "higher", "zero", "at_least", "none"}
+    )
+    assert info.loc["accuracy", "direction"] == "higher"
+    assert info.loc["balanced_accuracy", "direction"] == "higher"
+    assert info.loc["correct", "direction"] == "higher"
+    for low_col in ("brier", "log_loss", "cde_loss", "crps", "nll"):
+        assert info.loc[low_col, "direction"] == "lower"
+    assert info.loc["set_coverage_0.68", "direction"] == "at_least"
+    assert info.loc["set_coverage_0.95", "direction"] == "at_least"
+    assert info.loc["log_loss", "units"] == "nats"
+    assert info.loc["entropy", "units"] == "nats"
+    assert info.loc["nll", "units"] == "nats"
+    assert info.loc["nll", "label"] == "NLL"
+    assert info.loc["crps", "label"] == "CRPS"
+    assert info.loc["pit", "task"] == "ordered_classification"
+    for future_col in (
+        "mae",
+        "rmse",
+        "coverage_0.5",
+        "width_0.9",
+        "residual",
+        "abs_error",
+    ):
+        assert future_col not in info.index
+
+    custom_levels = (0.5, 0.9)
+    dist = distributions.CategoricalDistribution(probs, classes, ordered=True)
+    ev_custom = metrics.evaluate(
+        ["a", "b"], dist, levels=custom_levels, rows=True
+    )
+    info_custom = metrics.metric_info(levels=custom_levels)
+    custom_cols = set(ev_custom.summary.columns) | set(ev_custom.rows.columns)
+    assert custom_cols.issubset(set(info_custom.index))
+    assert info_custom.loc["set_coverage_0.5", "direction"] == "at_least"
+    assert info_custom.loc["set_coverage_0.9", "direction"] == "at_least"
