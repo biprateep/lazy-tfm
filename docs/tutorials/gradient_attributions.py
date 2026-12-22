@@ -108,8 +108,10 @@ y = (
     + sigma * rng.normal(size=n_rows)
 )
 
-X_train, X_test, y_train, y_test = model_selection.train_test_split(
-    X, y, test_size=0.2, random_state=SEED
+X_train, X_test, y_train, y_test, _, sigma_test = (
+    model_selection.train_test_split(
+        X, y, sigma, test_size=0.2, random_state=SEED
+    )
 )
 print(f"{len(X_train):,} context rows, {len(X_test):,} test rows")
 
@@ -121,12 +123,16 @@ print(f"{len(X_train):,} context rows, {len(X_test):,} test rows")
 model = lazy.LazyModel("tabicl", random_state=SEED, progress=False)
 model.fit(X_train, y_train)
 
-low, high = model.predict_interval(X_test, coverage=0.68).T
+dist = model.predict_distribution(X_test)
+low, high = dist.interval(0.68).T
+pred_std = dist.std()
+std_corr = float(np.corrcoef(pred_std, sigma_test)[0, 1])
 coverage = np.mean((y_test >= low) & (y_test <= high))
 crps = -model.score(X_test, y_test)
 print(f"CRPS: {crps:.3f}")
 print(f"68% interval coverage: {coverage:.0%}")
 print(f"Median 68% interval width: {np.median(high - low):.2f}")
+print(f"Correlation of predicted std with true sigma: {std_corr:.2f}")
 
 # %% [markdown]
 # ## Gradient vs integrated gradients
@@ -137,9 +143,10 @@ print(f"Median 68% interval width: {np.median(high - low):.2f}")
 # and pass only the fitted context (`X_context` and `y_context`).
 #
 # `method="gradient"` computes gradient times input at each test row in one
-# forward and backward pass per metric. `method="integrated_gradients"`
-# averages the gradient along the straight path from the baseline (by default
-# the context mean) to each row over `n_steps` steps (128 by default).
+# forward pass and one backward pass for each metric.
+# `method="integrated_gradients"` averages the gradient along the straight path
+# from the baseline (by default the context mean) to each row over `n_steps`
+# steps (128 by default).
 
 # %%
 grad = interp.explain(
@@ -177,13 +184,12 @@ print(drawn.caption)
 # %% [markdown]
 # Comparing `method="gradient"` and `method="integrated_gradients"` side by
 # side shows how the two methods separate the five features:
-# `integrated_gradients` should put `location_linear` and `location_curved` on
-# top for `"median"`, `spread` on top for `"std"`, all three active for
-# `"quantile:0.9"`, and keep both noise columns small. Local
-# `method="gradient"` agrees on `"median"` and `"quantile:0.9"` but can give
-# extra weight to `location_curved` (and even place it above `spread` on
-# `"std"`), reflecting local curvature and sparser data in the tails rather
-# than the path-integrated shift from the baseline.
+# `integrated_gradients` puts `location_linear` and `location_curved` on top
+# for `"median"`, `spread` on top for `"std"`, all three active for
+# `"quantile:0.9"`, and keeps both noise columns small. Local
+# `method="gradient"` agrees on `"median"` and `"quantile:0.9"`, but on
+# `"std"` it ranks both `location_curved` and `location_linear` above
+# `spread`.
 
 # %%
 comparison = pd.concat(
@@ -194,6 +200,14 @@ comparison = pd.concat(
     axis=1,
 )
 comparison.round(3)
+
+# %% [markdown]
+# Notice that `integrated_gradients` also gives nonzero attribution to
+# `location_curved` and `location_linear` on `"std"`, even though their true
+# effect on $\sigma$ is zero. An attribution explains the fitted model's
+# prediction rather than the data-generating process, and with 320 context
+# rows the model's predicted spread is only an estimate of the true $\sigma$
+# (as the test correlation printed above shows).
 
 # %% [markdown]
 # Where the two methods differ most is on the curved term. For a pure quadratic
@@ -318,9 +332,10 @@ except ValueError as exc:
 #
 # Prediction targets (`"median"`, `"std"`, `"quantile:0.9"`) let
 # `interp.explain` separate location drivers from spread drivers without test
-# targets `y`. Local `method="gradient"` is fast and highlights the right
-# features, while `method="integrated_gradients"` corrects for curvature along
-# the path from the baseline and reports `sum_error` as a completeness check.
+# targets `y`. Use `method="gradient"` for a quick look (it ranks both
+# location features above `spread` on `"std"` here), and use
+# `method="integrated_gradients"` to rank drivers of the spread, correct for
+# curvature along the path from the baseline, and check `sum_error`.
 # In pipelines, differentiable steps such as `StandardScaler` let gradients
 # reach the raw inputs, whereas non-differentiable steps such as
 # `KBinsDiscretizer` record a `Barrier`, stop there by default with a warning
