@@ -7,7 +7,9 @@ distribution to the features: by default minus the task's proper score
 (CRPS for regression, full Brier for nominal classes, RPS for ordered
 classes; computed on the model's grid for regression), and on request others
 of :data:`METRICS`:
-another score, or the distribution's mean. Its removal methods need only
+another score, or a distribution summary such as ``"mean"``, ``"median"``,
+``"std"``, ``"entropy"``, ``"quantile:<q>"``, ``"width:<c>"``, ``"cdf:<t>"``,
+or ``"sf:<t>"``. Its removal methods need only
 ``fit`` and ``predict_distribution``, so they work on every model::
 
     explanation = interp.explain(
@@ -65,6 +67,7 @@ import typing
 from typing import Any
 import warnings
 
+import array_api_compat
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
@@ -120,18 +123,21 @@ __all__ = [
     "stages",
 ]
 
-PREDICTIONS: tuple[str, ...] = ("mean",)
-"""The quantities of each row's predicted distribution, other than its
-scores, that ``metric`` accepts. They have no direction."""
+PREDICTIONS: tuple[str, ...] = ("mean", "median", "std", "entropy")
+"""The fixed-name quantities of each row's predicted distribution, other than
+its scores, that ``metric`` accepts for regression, alongside the parametric
+targets ``"quantile:<q>"``, ``"width:<c>"``, ``"cdf:<t>"``, and ``"sf:<t>"``.
+They have no direction."""
 
 METRICS: tuple[str, ...] = (*metrics.DENSITY_SCORES, *PREDICTIONS)
-"""The accepted values of ``metric``: the scores of
+"""The accepted fixed values of ``metric``: the scores of
 :data:`lazy.metrics.DENSITY_SCORES`, each attributed as minus the score at
-each row's true target, then :data:`PREDICTIONS`."""
+each row's true target, then :data:`PREDICTIONS` (alongside
+``"quantile:<q>"``, ``"width:<c>"``, ``"cdf:<t>"``, and ``"sf:<t>"``)."""
 
-CLASS_PREDICTIONS: tuple[str, ...] = ("p_true",)
-"""Named class probability quantities accepted by ``metric`` for
-classifiers, alongside ``"p:<label>"`` for a single class."""
+CLASS_PREDICTIONS: tuple[str, ...] = ("p_true", "entropy")
+"""Named class quantities accepted by ``metric`` for classifiers, alongside
+``"p:<label>"`` for a single class."""
 
 CLASS_METRICS: tuple[str, ...] = (*metrics.CLASS_SCORES, *CLASS_PREDICTIONS)
 """The accepted named values of ``metric`` for classifiers: the scores of
@@ -257,57 +263,128 @@ _CLASS_METRIC_INFO: dict[str, tuple[str, str]] = {
 _CONTINUOUS_COUNTERPARTS: dict[str, str] = {
     "crps": "use 'rps' for ordered classes or 'brier'/'log_loss'",
     "nll": "use 'log_loss'",
-    "mean": "use 'p_true' or 'p:<label>'",
+    "mean": "use 'p_true', 'p:<label>', or 'entropy'",
+    "median": "use 'p_true', 'p:<label>', or 'entropy'",
+    "std": "use 'p_true', 'p:<label>', or 'entropy'",
+    "quantile": "use 'p_true', 'p:<label>', or 'entropy'",
+    "width": "use 'p_true', 'p:<label>', or 'entropy'",
+    "cdf": "use 'p_true', 'p:<label>', or 'entropy'",
+    "sf": "use 'p_true', 'p:<label>', or 'entropy'",
 }
+
+_PARAMETRIC_PREFIXES: tuple[str, ...] = ("quantile", "width", "cdf", "sf")
+
+_FIXED_PREDICTION_META: dict[str, tuple[str, str]] = {
+    "mean": ("mean", "target units"),
+    "median": ("median", "target units"),
+    "std": ("standard deviation", "target units"),
+    "entropy": ("entropy", "nats"),
+}
+
+
+def _parse_target(name: str) -> tuple[str, float, str] | None:
+    """Parses a parametric target ``<prefix>:<number>`` into canonical form.
+
+    Returns ``(prefix, value, canonical_name)`` for prefixes in
+    ``("quantile", "width", "cdf", "sf")``, or ``None`` if ``name`` does not
+    carry one of those prefixes.
+    """
+    if ":" not in name:
+        return None
+    prefix, raw = name.split(":", 1)
+    if prefix not in _PARAMETRIC_PREFIXES:
+        return None
+    if not raw or raw != raw.strip():
+        raise ValueError(
+            f"metric {name!r} needs a finite number after '{prefix}:'"
+        )
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"metric {name!r} needs a finite number after '{prefix}:'"
+        ) from exc
+    if not math.isfinite(value):
+        raise ValueError(
+            f"metric {name!r} needs a finite number after '{prefix}:'"
+        )
+    if prefix in ("quantile", "width") and not 0.0 < value < 1.0:
+        raise ValueError(
+            f"metric {name!r} needs a probability strictly in (0, 1)"
+        )
+    if value == 0.0:
+        value = 0.0
+    tag = repr(float(value))
+    return prefix, value, f"{prefix}:{tag}"
+
+
+def _parametric_metric(prefix: str, tag: str, canonical: str) -> Metric:
+    """Builds :class:`Metric` metadata for a parsed parametric target."""
+    if prefix == "quantile":
+        return Metric(canonical, f"quantile ({tag})", "target units", False)
+    if prefix == "width":
+        return Metric(canonical, f"width ({tag})", "target units", False)
+    if prefix == "cdf":
+        return Metric(canonical, f"CDF ({tag})", "probability", False)
+    return Metric(canonical, f"SF ({tag})", "probability", False)
 
 
 def _check_metric(metric: str | Sequence[str]) -> tuple[Metric, ...]:
     """The regression metrics that ``metric`` names, checked.
 
     Args:
-        metric: A name of :data:`METRICS`, or a sequence of distinct names.
+        metric: A name of :data:`METRICS` or a parametric target
+            (``"quantile:<q>"``, ``"width:<c>"``, ``"cdf:<t>"``,
+            ``"sf:<t>"``), or a sequence of distinct names.
 
     Returns:
-        Each metric, in the order given.
+        Each metric, in the order given, with canonical names.
 
     Raises:
-        ValueError: If a name is not one of :data:`METRICS`, a name
-            repeats, or there is none.
+        ValueError: If a name is invalid, a name repeats (including
+            equivalent numeric spellings such as ``"quantile:.9"`` and
+            ``"quantile:0.9"``), or there is none.
     """
+    hint = (
+        f"metric must be one of {METRICS} or 'quantile:<q>', 'width:<c>', "
+        f"'cdf:<t>', 'sf:<t>', or a list of them: {metric=}"
+    )
     if not isinstance(metric, (str, Sequence)):
-        raise ValueError(
-            f"metric must be one of {METRICS}, or a list of them: {metric=}"
-        )
+        raise ValueError(hint)
     names = (metric,) if isinstance(metric, str) else tuple(metric)
     if not names:
-        raise ValueError(
-            f"metric must be one of {METRICS}, or a list of them: {metric=}"
-        )
-    resolved = []
+        raise ValueError(hint)
+    built: list[Metric] = []
+    canonical_names: list[str] = []
     for name in names:
         if not isinstance(name, str):
-            raise ValueError(
-                f"metric must be one of {METRICS}, or a list of them: {metric=}"
-            )
+            raise ValueError(hint)
         target = "crps" if name == "auto" else name
-        if target not in METRICS:
-            raise ValueError(
-                f"metric must be one of {METRICS}, or a list of them: {metric=}"
+        parsed = _parse_target(target)
+        if parsed is not None:
+            prefix, _, canonical = parsed
+            tag = canonical.split(":", 1)[1]
+            built.append(_parametric_metric(prefix, tag, canonical))
+            canonical_names.append(canonical)
+        elif target in _FIXED_PREDICTION_META:
+            label, units = _FIXED_PREDICTION_META[target]
+            built.append(Metric(target, label, units, directed=False))
+            canonical_names.append(target)
+        elif target in metrics._METRICS:  # noqa: SLF001 - the metric registry.
+            built.append(
+                Metric(
+                    target,
+                    f"minus {metrics._METRICS[target].label}",  # noqa: SLF001 - the metric registry.
+                    metrics._METRICS[target].units,  # noqa: SLF001 - the metric registry.
+                    directed=True,
+                )
             )
-        resolved.append(target)
-    if len(set(resolved)) < len(resolved):
+            canonical_names.append(target)
+        else:
+            raise ValueError(hint)
+    if len(set(canonical_names)) < len(canonical_names):
         raise ValueError(f"metric names a metric twice: {metric=}")
-    return tuple(
-        Metric(name, "mean", "target units", directed=False)
-        if name in PREDICTIONS
-        else Metric(
-            name,
-            f"minus {metrics._METRICS[name].label}",  # noqa: SLF001 - the metric registry.
-            metrics._METRICS[name].units,  # noqa: SLF001 - the metric registry.
-            directed=True,
-        )
-        for name in resolved
-    )
+    return tuple(built)
 
 
 def _check_class_metric_syntax(
@@ -337,6 +414,12 @@ def _check_class_metric_syntax(
             raise ValueError(
                 f"regression metric {name!r} does not apply to classifiers; "
                 f"{_CONTINUOUS_COUNTERPARTS[name]}"
+            )
+        if ":" in name and name.split(":", 1)[0] in _PARAMETRIC_PREFIXES:
+            prefix = name.split(":", 1)[0]
+            raise ValueError(
+                f"regression metric {name!r} does not apply to classifiers; "
+                f"{_CONTINUOUS_COUNTERPARTS[prefix]}"
             )
         if name == "p:":
             raise ValueError(
@@ -404,6 +487,8 @@ def _resolve_class_metrics(
                     directed=False,
                 )
             )
+        elif target == "entropy":
+            resolved.append(Metric("entropy", "entropy", "nats", False))
         else:
             suffix = target[2:]
             _resolve_class_label(suffix, classes)
@@ -442,6 +527,19 @@ def _check_y_for_metrics(
             )
 
 
+def _canonical_lookup(name: str, available: list[str]) -> str:
+    """Maps equivalent parametric spellings to the stored metric name."""
+    if name in available:
+        return name
+    try:
+        parsed = _parse_target(name)
+    except ValueError:
+        return name
+    if parsed is not None and parsed[2] in available:
+        return parsed[2]
+    return name
+
+
 def _metric_index(chosen: tuple[Metric, ...], metric: str | None) -> int:
     """The position of ``metric`` among an explanation's metrics.
 
@@ -458,9 +556,10 @@ def _metric_index(chosen: tuple[Metric, ...], metric: str | None) -> int:
     if metric is None:
         return 0
     names = [one.name for one in chosen]
-    if metric not in names:
+    target = _canonical_lookup(metric, names)
+    if target not in names:
         raise ValueError(f"metric must be one of {names}: {metric=}")
-    return names.index(metric)
+    return names.index(target)
 
 
 def _metric_positions(
@@ -485,11 +584,13 @@ def _metric_positions(
     if not isinstance(metric, (str, Sequence)):
         raise ValueError(f"metric must name metrics: {metric=}")
     names = [metric] if isinstance(metric, str) else list(metric)
-    if not names or len(set(names)) < len(names):
+    available = [one.name for one in chosen]
+    resolved = [_canonical_lookup(name, available) for name in names]
+    if not resolved or len(set(resolved)) < len(resolved):
         raise ValueError(
             f"metric must name distinct metrics, at least one: {metric=}"
         )
-    return [_metric_index(chosen, name) for name in names]
+    return [_metric_index(chosen, name) for name in resolved]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1707,13 +1808,17 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             context, and fits the rest on the rows that its own training
             leaves.
         y_context: Its true targets, shape (n_context,).
-        metric: What to attribute, one name of :data:`METRICS` (or
-            :data:`CLASS_METRICS` and :data:`CLASS_PREDICTIONS` for
-            classifiers) or a list of them: a score of
+        metric: What to attribute, one name of :data:`METRICS`, a parametric
+            target (``"quantile:<q>"``, ``"width:<c>"``, ``"cdf:<t>"``, or
+            ``"sf:<t>"``), or for classifiers :data:`CLASS_METRICS` /
+            ``"p:<label>"``, or a list of them. Scores of
             :data:`lazy.metrics.DENSITY_SCORES` /
-            :data:`lazy.metrics.CLASS_SCORES`, as minus the score at each
-            row's true target, or a prediction of :data:`PREDICTIONS` /
-            ``"p_true"`` / ``"p:<label>"``, which has no direction.
+            :data:`lazy.metrics.CLASS_SCORES` are attributed as minus the
+            score at each row's true target; predictions (``"mean"``,
+            ``"median"``, ``"std"``, ``"entropy"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, ``"p_true"``,
+            ``"p:<label>"``) have no direction. Continuous ``"entropy"`` is
+            evaluated on ``y_grid``; classifier ``"entropy"`` is exact.
             ``"auto"``, the default, picks the task's proper score matching
             ``score``'s metric: ``"crps"`` for regression (evaluated on the
             model's grid here, whereas ``score`` uses the native distribution
@@ -2181,10 +2286,20 @@ def _checked_run(
         checked_y = (
             None if y is None else _inputs.check_target(y, len(prepared.X))
         )
+        needs_grid = any(m.directed or m.name == "entropy" for m in attributed)
         if method == "permutation":
             validation.check_is_fitted(prepared.model)
             context = None
-            grid = _grid(y_grid, model)
+            if (
+                needs_grid
+                or y_grid is not None
+                or isinstance(
+                    getattr(_final_model(model), "grid_", None), grid_lib.Grid
+                )
+            ):
+                grid = _grid(y_grid, model)
+            else:
+                grid = None
         else:
             context = _context(
                 prepared.X_context,
@@ -2833,10 +2948,11 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
             of the context (or the context alone when ``y`` is ``None``).
             Must be ``None`` for classifiers.
         metric: ``"auto"`` (the task's proper score, matching ``score``'s
-            metric; evaluated on the model's grid for regression), a
-            name of :data:`METRICS` (or :data:`CLASS_METRICS` and
-            :data:`CLASS_PREDICTIONS` for classifiers), or a list of
-            distinct names.
+            metric; evaluated on the model's grid for regression), a name of
+            :data:`METRICS` or parametric target (``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``), or for classifiers
+            :data:`CLASS_METRICS` / ``"p:<label>"``, or a list of distinct
+            names.
         random_state: The seed of the column of noise of the first step.
 
     Returns:
@@ -4051,6 +4167,20 @@ def _metric_values(
     )
 
 
+def _grid_entropy(grid: grid_lib.Grid, density: Any) -> Any:
+    """Differential entropy ``-integral p(y) log p(y) dy`` on ``grid``."""
+    xp = array_api_compat.array_namespace(density)
+    positive = density > 0.0
+    safe_p = xp.where(positive, density, 1.0)
+    integrand = xp.where(positive, -safe_p * xp.log(safe_p), 0.0)
+    if grid.histogram_edges is None:
+        return metrics._trapezoid(integrand, grid.centers)  # noqa: SLF001 - shared grid convention.
+    widths = metrics._bin_widths(  # noqa: SLF001 - shared grid convention.
+        grid.histogram_edges, grid.centers.size
+    )
+    return integrand @ xp.asarray(widths)
+
+
 def _distribution_metrics(
     distribution: Any,
     y: Any,
@@ -4063,16 +4193,19 @@ def _distribution_metrics(
 
     A score is minus its terms in :data:`lazy.metrics._METRICS` or
     :data:`lazy.metrics.CLASS_SCORES`, each lower-is-better; continuous
-    predictions return the distribution mean, and classifier predictions
-    return ``p_true`` or ``p:<label>``.
+    predictions return distribution summaries (``"mean"``, ``"median"``,
+    ``"std"``, ``"quantile:<q>"``, ``"width:<c>"``, ``"cdf:<t>"``,
+    ``"sf:<t>"``, and ``"entropy"`` on ``grid``), and classifier predictions
+    return ``p_true``, ``p:<label>``, or exact ``entropy``.
 
     Args:
         distribution: One distribution per row, with ``on_grid`` and
-            ``mean`` (continuous) or ``CategoricalDistribution`` (classes).
+            distribution summaries (continuous) or
+            ``CategoricalDistribution`` (classes).
         y: Their true targets, shape (n,). May be ``None`` when every
-            requested metric is a prediction that does not use true targets
-            (``"mean"`` or ``"p:<label>"``).
-        grid: The grid on which continuous scores are computed, or ``None``.
+            requested metric is a prediction that does not use true targets.
+        grid: The grid on which continuous scores and continuous entropy are
+            computed, or ``None``.
         attributed: The metrics.
         classes: Canonical ``classes_`` order when attributing a classifier,
             so refits missing a singleton class align cleanly.
@@ -4124,23 +4257,53 @@ def _distribution_metrics(
             elif metric.name == "p_true":
                 assert codes is not None
                 out.append(probabilities[rows, codes])
+            elif metric.name == "entropy":
+                out.append(distribution.entropy())
             else:
                 column = _resolve_class_label(metric.name[2:], target_classes)
                 out.append(probabilities[:, column])
         return out
-    checked_grid = typing.cast(grid_lib.Grid, grid)
     scores = [metric.name for metric in attributed if metric.directed]
-    terms = (
-        metrics._row_terms(  # noqa: SLF001 - the metric registry, for torch too.
-            y, checked_grid, distribution.on_grid(checked_grid), scores
-        )[1]
-        if scores
-        else {}
-    )
-    return [
-        -terms[metric.name] if metric.directed else distribution.mean()
-        for metric in attributed
-    ]
+    needs_entropy = any(metric.name == "entropy" for metric in attributed)
+    grid_density: Any = None
+    terms = {}
+    if scores or needs_entropy:
+        checked_grid = typing.cast(grid_lib.Grid, grid)
+        grid_density = distribution.on_grid(checked_grid)
+        if scores:
+            terms = metrics._row_terms(  # noqa: SLF001 - the metric registry, for torch too.
+                y, checked_grid, grid_density, scores
+            )[1]
+    out_cont: list[Any] = []
+    for metric in attributed:
+        name = metric.name
+        if metric.directed:
+            out_cont.append(-terms[name])
+        elif name == "mean":
+            out_cont.append(distribution.mean())
+        elif name == "median":
+            out_cont.append(distribution.median())
+        elif name == "std":
+            out_cont.append(distribution.std())
+        elif name == "entropy":
+            assert grid_density is not None
+            out_cont.append(
+                _grid_entropy(typing.cast(grid_lib.Grid, grid), grid_density)
+            )
+        else:
+            parsed = _parse_target(name)
+            assert parsed is not None
+            prefix, val, _ = parsed
+            if prefix == "quantile":
+                out_cont.append(distribution.ppf([val])[:, 0])
+            elif prefix == "width":
+                iv = distribution.interval(val)
+                out_cont.append(iv[:, 1] - iv[:, 0])
+            elif prefix == "cdf":
+                out_cont.append(distribution.cdf([val])[:, 0])
+            else:
+                out_cont.append(distribution.sf([val])[:, 0])
+    return out_cont
 
 
 def _input_group_members(

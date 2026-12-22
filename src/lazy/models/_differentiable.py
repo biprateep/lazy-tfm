@@ -8,8 +8,10 @@ Their :meth:`log_prob`, :meth:`on_grid`, :meth:`mean`, :meth:`var`,
 to the features the densities came from. ``on_grid``, ``mean``, ``var``, and
 ``cdf`` run the code of their numpy twins in :mod:`lazy.distributions`,
 which is written for any array, so they give what the twins give, to float
-rounding. ``ppf`` matches the numpy twin exactly and attaches the
-implicit-function gradient through one Newton step. As there, every search
+rounding. ``ppf`` matches the numpy twin exactly: ``TorchHistogram`` and
+``TorchMixture`` attach the implicit-function gradient through one Newton
+step, while ``TorchQuantiles`` interpolates directly between its knots. As
+there, every search
 for an index (a bucket, a piece of a quantile function) runs in numpy on
 detached values and carries no gradient; the gradients pass through the
 masses and the values.
@@ -1864,6 +1866,16 @@ class TorchCategorical:
     def probabilities(self) -> Any:
         """Each row's probabilities, a float64 tensor on the CPU, (n, K)."""
         return self._normalized().exp()
+
+    def entropy(self) -> Any:
+        """Each row's Shannon entropy in nats, float64 on CPU, shape (n,)."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        log_p = self._normalized()
+        finite = log_p.isfinite()
+        safe_log_p = torch.where(finite, log_p, 0.0)
+        p = torch.where(finite, safe_log_p.exp(), 0.0)
+        return -(p * safe_log_p).sum(dim=1)
 
     def log_prob(self, codes: Any) -> Any:
         """Each row's log-probability of its own class: minus the log loss.
