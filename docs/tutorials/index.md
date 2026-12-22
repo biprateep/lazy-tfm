@@ -1,7 +1,7 @@
 # Tutorials
 
 Worked examples of lazy, executed on a GPU with every output shown; each one
-also opens in Colab. "More than a point estimate" (`multimodal.py`) covers
+also opens in Colab. "Multimodal distributions: more than a point estimate" (`multimodal.py`) covers
 *multimodal distributions* (targets with more than one peak), not multimodal
 input data such as images or text.
 

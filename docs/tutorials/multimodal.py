@@ -5,7 +5,7 @@
 #     gpuType: T4
 #     provenance: []
 #   gallery:
-#     description: Bimodal densities, four point estimates, sampling, scores.
+#     description: Multimodal densities, four point estimates, sampling, scores.
 #   jupytext:
 #     formats: ipynb,py:percent
 #     notebook_metadata_filter: accelerator,colab,gallery
@@ -20,7 +20,7 @@
 # ---
 
 # %% [markdown]
-# # More than a point estimate
+# # Multimodal distributions: more than a point estimate
 #
 # [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/biprateep/lazy-tfm/blob/tutorials/multimodal.ipynb)
 # [![View on GitHub](https://img.shields.io/badge/View%20on-GitHub-181717?logo=github)](https://github.com/biprateep/lazy-tfm/blob/tutorials/multimodal.ipynb)
