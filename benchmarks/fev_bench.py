@@ -12,25 +12,30 @@ Pre-committed comparison rule (updated before any benchmark result exists):
   ``<= t0`` and its seasonal lag ``target_seasonal_lag`` at
   ``t0 + H - ceil(H / s) * s`` (strictly ``<= t0``, omitted if all-NaN in
   training). ``seasonal_naive`` reports the analytical point forecast (CRPS
-  equals MAE) with no model, seed, or GPU. Target remains ``target_c[t0 + H]``.
+  equals MAE) with no model, seed, or GPU, summarized as a log-ratio row
+  against ``classical_statistics`` like the other arms. Target remains
+  ``target_c[t0 + H]``.
 * **Constant-target exclusion rule:** compute training-only ``scale_c``
   (seasonal-naive MAE, else MAD, else IQR) and training ``std_train``. Exclude
   target ``c`` with ``status="excluded"`` if ``scale_c`` is non-finite,
-  ``<= 0``, or ``< 1e-6 * max(std_train, 1.0)``; excluded targets are listed in
-  the summary. Pairs with ``crps <= 1e-12 * max(scale_c, 1.0)`` are dropped
-  before taking log ratios.
+  ``<= 0``, or ``< 1e-6 * std_train`` (scale-free, independent of target
+  units); excluded targets are listed in the summary. Pairs with
+  ``crps <= 1e-12 * scale_c`` are dropped before taking log ratios.
 * **Primary score and cluster bootstrap:** average ``log(CRPS(arm) /
-  CRPS(classical_statistics))`` over paired seeds, targets, then tasks, and
-  report the geometric mean ratio (``GMR < 1.0`` beats reference; invariant to
-  target unit rescaling). Compute 95% CIs by 10,000-resample cluster bootstrap
-  over the 8 sources (seed 0) with a per-source breakdown.
+  CRPS(classical_statistics))`` over paired seeds, targets, tasks, then
+  sources, giving equal weight to each source for both the reported geometric
+  mean ratio (``GMR < 1.0`` beats reference; invariant to unit rescaling) and
+  its 95% cluster-bootstrap CI (10,000 resamples, seed 0). Task-weighted
+  ``task_gmr`` and per-source ``GMR/ref`` are reported alongside without CIs.
 * **Exploratory rule:** with 10 pretrained networks tested simultaneously,
   results are exploratory and name ``candidate_default`` only (never
-  auto-switching defaults). Memory and time budgets are removed from the rule
-  and reported alongside each arm. ``candidate_default`` requires a pretrained
-  arm, zero missing ``(task, target, seed)`` keys, both reference and
-  ``pretrained:chronos-t5-tiny`` complete, ``>= 4`` sources, CI upper bound
-  ``< 1.0``, and task win rate ``> 0.5`` vs both.
+  auto-switching defaults). Tasks that fail to load (``load_error``) are
+  recorded, listed by name, and block any candidate until fixed or omitted.
+  Memory and time budgets are removed from the rule and reported alongside
+  each arm. ``candidate_default`` requires a pretrained arm, zero
+  ``load_error`` tasks, zero missing ``(task, target, seed)`` keys, both
+  reference and ``pretrained:chronos-t5-tiny`` complete, ``>= 4`` sources, CI
+  upper bound ``< 1.0``, and source win rate ``> 0.5`` vs both.
 * **Cost and execution:** default ``--max-targets 5`` (evenly spaced),
   ``--n-train 512``, ``--context-length 512``, ``--n-columns 120``. Each task
   is encoded ONCE per arm with ``cache=False`` (timed in ``encode_seconds`` and
@@ -676,12 +681,10 @@ def build_task_table(
         scales[c] = (sc, meth)
         if not math.isfinite(sc) or sc <= 0.0:
             excluded[c] = f"non-positive scale ({meth})"
-        elif math.isfinite(std_tr) and sc < MIN_SCALE_REL_STD * max(
-            std_tr, 1.0
-        ):
+        elif math.isfinite(std_tr) and sc < MIN_SCALE_REL_STD * std_tr:
             excluded[c] = (
-                f"near-constant scale={sc:.3g} < {MIN_SCALE_REL_STD:.0e}"
-                f"*max(std={std_tr:.3g},1)"
+                f"near-constant scale={sc:.3g} < "
+                f"{MIN_SCALE_REL_STD:.0e}*std={std_tr:.3g}"
             )
     tbl = TaskTable(
         X_train=X_tr,
@@ -1193,21 +1196,62 @@ def _run_benchmark(
     _common.save_manifest(manifest, mpath)
     try:
         for task in tasks:
-            if args.synthetic:
-                with mock.patch(
-                    "huggingface_hub.hf_hub_download",
-                    return_value=str(pfiles[task.task_id]),
-                ):
-                    ents = load_fev_task(task)
-            else:
-                ents = load_fev_task(task, args.data_home)
-            table = build_task_table(
-                task,
-                ents,
-                context_length=ctx,
-                n_train=n_train,
-                n_test=args.n_test,
-            )
+            try:
+                if args.synthetic:
+                    with mock.patch(
+                        "huggingface_hub.hf_hub_download",
+                        return_value=str(pfiles[task.task_id]),
+                    ):
+                        ents = load_fev_task(task)
+                else:
+                    ents = load_fev_task(task, args.data_home)
+                table = build_task_table(
+                    task,
+                    ents,
+                    context_length=ctx,
+                    n_train=n_train,
+                    n_test=args.n_test,
+                )
+            except Exception as err:  # noqa: BLE001 - record load error.
+                traceback.print_exc()
+                msg = _common.message(err)
+                manifest["datasets"][task.task_id] = {
+                    "source": task.source,
+                    "load_error": msg,
+                }
+                _common.save_manifest(manifest, mpath)
+                specs = (
+                    args.models
+                    if any(a != "seasonal_naive" for a in args.arms)
+                    else [""]
+                )
+                for spec in specs:
+                    bk, ver, pj = (
+                        _common.model_identity(spec, params)
+                        if spec
+                        else ("", "", "{}")
+                    )
+                    _emit(
+                        out,
+                        done,
+                        None,
+                        {
+                            "dataset": task.task_id,
+                            "source": task.source,
+                            "target": "",
+                            "arm": "load_error",
+                            "backend": bk,
+                            "version": ver,
+                            "params": pj,
+                            "seed": 0,
+                            "context_length": ctx,
+                            "n_columns": args.n_columns,
+                            "status": "error",
+                            "run": run_id,
+                            "error": msg,
+                        },
+                    )
+                continue
             targets = select_targets(task, args.max_targets)
             manifest["datasets"][task.task_id] = {
                 "source": task.source,

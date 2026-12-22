@@ -620,3 +620,185 @@ def test_summarize_log_ratio_invariance_bootstrap_and_failure_refusals(bench):
         df_v, source_map, n_boot=200, seed=0, min_sources=4
     )
     assert set(sv["groups"]) == {"tabpfn:v2", "tabpfn:v3.5"}
+
+
+def test_source_weighted_gmr_seasonal_naive_row_and_unit_free_floor(bench):
+    fbs = bench._fev_bench_summary
+    # Imbalanced sources: 15 tasks in "boom" (0.5x better) vs 4 other sources
+    # (1 task each, 1.05x worse). Equal source weight must keep GMR inside CI!
+    src_map = {f"boom_{i}": "boom" for i in range(15)}
+    src_map |= {f"other_{i}": f"s{i}" for i in range(4)}
+    rows = []
+    for ds, src in src_map.items():
+        ratio = 0.5 if src == "boom" else 1.05
+        for arm, crps in (
+            ("classical_statistics", 1.0),
+            ("pretrained:chronos-t5-tiny", 0.95),
+            ("pretrained:t0-gamma", ratio),
+        ):
+            rows.append(
+                {
+                    "dataset": ds,
+                    "target": "y",
+                    "arm": arm,
+                    "backend": "tabpfn",
+                    "version": "v3.5",
+                    "params": "{}",
+                    "seed": 0,
+                    "scale": 1.0,
+                    "status": "ok",
+                    "crps": crps,
+                    "encode_seconds": 0.1,
+                    "fit_seconds": 0.2,
+                    "encode_peak_gpu_mib": np.nan,
+                    "peak_gpu_mib": np.nan,
+                    "error": "",
+                }
+            )
+        # Add seasonal_naive with huge raw scale on one task (must not dominate
+        # as a log-ratio row against classical_statistics).
+        rows.append(
+            {
+                "dataset": ds,
+                "target": "y",
+                "arm": "seasonal_naive",
+                "backend": "analytical",
+                "version": "",
+                "params": "{}",
+                "seed": 0,
+                "scale": 1.0,
+                "status": "ok",
+                "crps": 1.2,
+                "encode_seconds": 0.0,
+                "fit_seconds": 0.0,
+                "encode_peak_gpu_mib": np.nan,
+                "peak_gpu_mib": np.nan,
+                "error": "",
+            }
+        )
+    df = pd.DataFrame(rows)
+    res = fbs.summarize_results(
+        df, src_map, n_boot=1_000, seed=0, min_sources=4
+    )
+    assert "seasonal_naive_mean_crps" not in res
+    grp = {r["arm"]: r for r in res["groups"]["tabpfn:v3.5"]}
+    vr = grp["pretrained:t0-gamma"]["vs_ref"]
+    expected_src = np.exp(np.mean([np.log(0.5), *([np.log(1.05)] * 4)]))
+    expected_task = np.exp(
+        np.mean([*([np.log(0.5)] * 15), *([np.log(1.05)] * 4)])
+    )
+    assert np.isclose(vr["gmr"], expected_src, atol=1e-12)
+    assert np.isclose(vr["task_gmr"], expected_task, atol=1e-12)
+    assert vr["ci_low"] <= vr["gmr"] <= vr["ci_high"]
+    # seasonal_naive appears as a log-ratio row in the group table.
+    assert "seasonal_naive" in grp
+    assert np.isclose(grp["seasonal_naive"]["vs_ref"]["gmr"], 1.2, atol=1e-12)
+    assert grp["seasonal_naive"]["candidate_default"] is False
+
+    # Format summary shows taskGMR and seasonal_naive row cleanly.
+    txt = fbs.format_summary(res)
+    assert "seasonal_naive" in txt and "taskGMR" in txt
+
+    # Load error row is listed and blocks candidate_default.
+    df_le = pd.concat(
+        [
+            df,
+            pd.DataFrame(
+                [
+                    {
+                        "dataset": "boom_bad",
+                        "target": "",
+                        "arm": "load_error",
+                        "backend": "tabpfn",
+                        "version": "v3.5",
+                        "params": "{}",
+                        "seed": 0,
+                        "scale": np.nan,
+                        "status": "error",
+                        "crps": np.nan,
+                        "encode_seconds": np.nan,
+                        "fit_seconds": np.nan,
+                        "encode_peak_gpu_mib": np.nan,
+                        "peak_gpu_mib": np.nan,
+                        "error": "OSError: hub failed",
+                    }
+                ]
+            ),
+        ],
+        ignore_index=True,
+    )
+    # Force all winning so only load_error blocks candidate_default.
+    df_le.loc[df_le["arm"] == "pretrained:t0-gamma", "crps"] = 0.5
+    res_le = fbs.summarize_results(
+        df_le, src_map, n_boot=500, seed=0, min_sources=4
+    )
+    assert res_le["load_error_datasets"] == ["boom_bad"]
+    g_le = {r["arm"]: r for r in res_le["groups"]["tabpfn:v3.5"]}
+    assert g_le["pretrained:t0-gamma"]["candidate_default"] is False
+    assert "boom_bad" in fbs.format_summary(res_le)
+
+    # Unit-invariant constant-target exclusion (1e-9 scaling gives same result).
+    task, ents = _make_clean_task_entities(bench)
+    ents_small = [
+        bench.EntitySeries(
+            e.entity_id,
+            e.timestamps,
+            {k: v * 1e-9 for k, v in e.values.items()},
+            e.static,
+        )
+        for e in ents
+    ]
+    tbl_ref = bench.build_task_table(task, ents, context_length=24, n_train=14)
+    tbl_tiny = bench.build_task_table(
+        task, ents_small, context_length=24, n_train=14
+    )
+    assert tbl_ref.excluded_targets == tbl_tiny.excluded_targets == {}
+    # Also verify _valid_ok retains tiny-unit CRPS (1e-9 scale, 1e-9 crps).
+    df_tiny = pd.DataFrame(
+        [
+            {
+                "status": "ok",
+                "crps": 1e-9,
+                "scale": 1e-9,
+            }
+        ]
+    )
+    assert len(fbs._valid_ok(df_tiny)) == 1
+
+
+def test_load_error_continues_to_next_task(bench, monkeypatch, tmp_path):
+    pytest.importorskip("torch")
+    fakes.install("tabpfn", monkeypatch)
+    fake_encoders.install(monkeypatch, tmp_path / "weights")
+    monkeypatch.setattr(lazy, "is_cached", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        bench,
+        "load_fev_task",
+        lambda task, data_home=None: (_ for _ in ()).throw(
+            OSError("simulated hub failure")
+        ),
+    )
+    out = tmp_path / "load_err.csv"
+    bench.main(
+        [
+            "--out",
+            str(out),
+            "--datasets",
+            "ETT_1W",
+            "--arms",
+            "tabular",
+            "--param",
+            "tabpfn.device=cpu",
+            "--param",
+            "tabpfn.n_estimators=2",
+            "--param",
+            "tabpfn.progress=false",
+        ]
+    )
+    rows = pd.read_csv(out)
+    assert len(rows) == 1
+    assert rows.iloc[0]["arm"] == "load_error"
+    assert rows.iloc[0]["status"] == "error"
+    assert "simulated hub failure" in rows.iloc[0]["error"]
+    summary = bench._fev_bench_summary.summarize_csv(out, bench.SOURCE_MAP)
+    assert summary["load_error_datasets"] == ["ETT_1W"]
