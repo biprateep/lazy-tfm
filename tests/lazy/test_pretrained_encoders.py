@@ -4625,6 +4625,53 @@ def test_constant_windows_zeroed_for_time_and_moment_normalizers():
         assert torch.isfinite(mgrad).all()
 
 
+def test_tirex_recurrence_matches_upstream_where_its_sums_are_exact():
+    torch = pytest.importorskip("torch")
+    cell = pytest.importorskip("tirex.models.slstm.cell")
+    heads, head_dim, steps, batch = 2, 3, 5, 4
+    rng = torch.Generator().manual_seed(425)
+    # One nonzero entry per column, so that no sum has an order.
+    kernel = torch.zeros(heads, head_dim, 4 * head_dim)
+    rows = torch.randint(head_dim, (heads, 4 * head_dim), generator=rng)
+    values = torch.randn(heads, 1, 4 * head_dim, generator=rng)
+    kernel.scatter_(1, rows[:, None], values)
+    args = (
+        torch.randn(
+            steps, batch, 4 * heads * head_dim, generator=rng
+        ).bfloat16(),
+        torch.randn(4, batch, heads * head_dim, generator=rng).abs().bfloat16(),
+        kernel.bfloat16(),
+        torch.randn(4 * heads * head_dim, generator=rng),
+    )
+    ours = lazy.time._rounded_recurrence(torch.float64, *args)
+    for mine, theirs in zip(
+        ours, cell.sLSTMCellTorch.slstm_forward(*args), strict=True
+    ):
+        assert torch.equal(mine, theirs)
+
+
+def test_tirex_recurrence_sums_each_product_before_rounding_it():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("tirex")
+    # 2**30 + 1 - 2**30 is 1, and a float32 sum in this order gives 0.
+    column = torch.tensor([2.0**30, 1.0, -(2.0**30)])
+    kernel = column[None, :, None].expand(1, 3, 12).bfloat16()
+    zeros = torch.zeros(1, 1, 12)
+    states = torch.ones(4, 1, 3).bfloat16()
+    output, _ = lazy.time._rounded_recurrence(
+        torch.float64, zeros.bfloat16(), states, kernel, zeros[0, 0]
+    )
+    # The same step with the product, 1, moved into the inputs.
+    expected, _ = lazy.time._rounded_recurrence(
+        torch.float64,
+        (zeros + 1).bfloat16(),
+        states,
+        torch.zeros_like(kernel),
+        zeros[0, 0],
+    )
+    assert torch.equal(output, expected)
+
+
 def test_constant_window_cache_tag_only_bumps_affected_recipes(monkeypatch):
     monkeypatch.setattr(
         _pretrained.metadata, "version", lambda pkg: f"0.0-{pkg}"
@@ -4635,7 +4682,6 @@ def test_constant_window_cache_tag_only_bumps_affected_recipes(monkeypatch):
         "chronos-t5-small",
         "chronos-bolt-small",
         "chronos-2",
-        "tirex",
         "t0-gamma",
     ):
         identity = json.loads(
@@ -4647,6 +4693,11 @@ def test_constant_window_cache_tag_only_bumps_affected_recipes(monkeypatch):
             lazy.time.Pretrained(model=model, cache=False)._cache_identity()
         )
         assert "const-zero-v1" not in identity
+
+    tirex_id = json.loads(
+        lazy.time.Pretrained(model="tirex", cache=False)._cache_identity()
+    )
+    assert "const-zero-v1-recurrence-v1" in tirex_id
 
     moment_id = json.loads(
         lazy.spectrum.Pretrained(
