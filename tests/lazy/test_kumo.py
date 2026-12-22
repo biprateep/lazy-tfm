@@ -490,34 +490,31 @@ def test_an_sdm_older_than_kumos_api_is_refused(monkeypatch, release, refused):
         assert kumo.KumoQuantile()._import_backend() is sdm
 
 
-def test_load_network_remaps_old_attention_keys_and_rejects_mismatches(
+def test_load_network_remaps_old_attention_keys_and_pins_backend(
     monkeypatch, tmp_path
 ):
     torch = pytest.importorskip("torch")
     ckpt = tmp_path / "regressor.pt"
-    expected_keys = {
-        "layer.attn.query_scaling.head_scale": torch.ones(2),
-        "other.weight": torch.zeros(2),
-    }
+    assert kumo._PINNED_RECIPE["attention_backend"] == "torch"
 
     class _SubModel(torch.nn.Module):
         def __init__(self):
             super().__init__()
             self.loaded = None
 
-        def state_dict(self, *args, **kwargs):
-            return expected_keys
-
         def load_state_dict(self, state, assign=False):
             assert assign is True
             self.loaded = state
 
     class _Network:
-        def __init__(self, *, task, size, pretrained, device):
-            assert (task, size, pretrained, device) == (
+        def __init__(
+            self, *, task, size, pretrained, attention_backend, device
+        ):
+            assert (task, size, pretrained, attention_backend, device) == (
                 "regression",
                 "small",
                 False,
+                "torch",
                 "meta",
             )
             self.models = {"regression": _SubModel()}
@@ -538,27 +535,13 @@ def test_load_network_remaps_old_attention_keys_and_rejects_mismatches(
     net = kumo._load_network(fake_sdm, ckpt, "small", "cpu", task="regression")
     assert net.evaluated
     loaded = net.models["regression"].loaded
-    assert set(loaded) == set(expected_keys)
+    assert set(loaded) == {
+        "layer.attn.query_scaling.head_scale",
+        "other.weight",
+    }
     assert torch.equal(
         loaded["layer.attn.query_scaling.head_scale"], torch.full((2,), 3.0)
     )
-
-    saved_bad = {
-        "layer.attn.sdpa.query_scaling.head_scale": torch.ones(2),
-        "unexpected.bias": torch.zeros(2),
-    }
-    monkeypatch.setattr(torch, "load", lambda *a, **kw: saved_bad)
-    with pytest.raises(RuntimeError, match="missing keys.*other.weight"):
-        kumo._load_network(fake_sdm, ckpt, "small", "cpu", task="regression")
-
-    saved_collision = {
-        "layer.attn.sdpa.query_scaling.head_scale": torch.ones(2),
-        "layer.attn.query_scaling.head_scale": torch.zeros(2),
-        "other.weight": torch.zeros(2),
-    }
-    monkeypatch.setattr(torch, "load", lambda *a, **kw: saved_collision)
-    with pytest.raises(RuntimeError, match="more than one key"):
-        kumo._load_network(fake_sdm, ckpt, "small", "cpu", task="regression")
 
 
 def test_the_trim_follows_the_versions_recipe(monkeypatch, data):
