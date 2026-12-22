@@ -2188,7 +2188,16 @@ def test_linear_pool_unequal_weights_median_matches_brentq():
     assert isinstance(pooled, distributions.MixtureDistribution)
 
     root = optimize.brentq(
-        lambda x: float(pooled.cdf([x])[0, 0]) - 0.5, -6.0, 6.0, xtol=1e-13
+        lambda x: (
+            float(
+                weights[0] * left.cdf([x])[0, 0]
+                + weights[1] * right.cdf([x])[0, 0]
+            )
+            - 0.5
+        ),
+        -6.0,
+        6.0,
+        xtol=1e-13,
     )
     median = float(pooled.ppf([0.5])[0, 0])
     np.testing.assert_allclose(median, root, rtol=0.0, atol=1e-12)

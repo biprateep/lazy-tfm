@@ -161,8 +161,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             densities each raised to its weight (a log pool), on the pooling
             grid; ``"linear"``, their exact
             :class:`~lazy.distributions.MixtureDistribution` (dropping
-            zero-weight members and flattening nested mixtures; gradient
-            attributions in ``lazy._paths`` remain on the pooling grid); or
+            zero-weight members and flattening nested mixtures); or
             ``"quantile"``, the weighted average of their quantile functions
             at :data:`QUANTILE_LEVELS`, clipped to the pooling grid.
         weights: Each member's weight in the pool, in the order of
@@ -173,7 +172,8 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         pool_bins: The number of bins of the pooling grid, or ``None`` to
             choose it: as fine as the finest member's median bin width
             inside the grid's range, within :data:`MIN_POOL_BINS` and
-            :data:`MAX_POOL_BINS`.
+            :data:`MAX_POOL_BINS`. For ``pooling="linear"``, this sets only
+            the default output grid (``native_grid_``).
         chunk_size: Query rows pooled at a time, each member being called
             once per chunk (and chunking further by its own ``chunk_size``);
             0 pools every row at once. The members' distributions of one
@@ -638,7 +638,10 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
 
         Every member's distribution for every row of ``X`` is held in memory at
         once (the sum of the members' distributions across all rows), unlike
-        chunked :meth:`~lazy.base.BaseDensityRegressor.predict_distribution`.
+        chunked geometric and quantile
+        :meth:`~lazy.base.BaseDensityRegressor.predict_distribution` (for
+        ``pooling="linear"``, the returned ``MixtureDistribution`` also
+        retains every positive-weight member's distribution across all rows).
 
         Args:
             X: Features with the columns ``fit`` saw, shape
@@ -730,9 +733,10 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 X.iloc[start : start + size], self.estimators_
             )
             # Through each member's public method, which checks the features
-            # against what the member was fitted on, one member at a time,
-            # so that each member's distribution is freed once the pool has
-            # added it.
+            # against what the member was fitted on, one member at a time.
+            # Geometric and quantile pools free each member's distribution
+            # once pooled; a linear pool retains every positive-weight member
+            # inside the returned MixtureDistribution.
             parts = (
                 member.predict_distribution(query)
                 for member, query in zip(self.estimators_, queries, strict=True)

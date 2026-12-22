@@ -1111,7 +1111,7 @@ def _pool_classes(
 
 
 def _flatten_linear_parts(
-    parts: Sequence[differentiable.TorchDistribution],
+    parts: Sequence[differentiable.TorchDensity],
     weights: npt.NDArray[np.float64],
 ) -> tuple[tuple[differentiable.TorchDensity, ...], npt.NDArray[np.float64]]:
     """Drops zero-weight members and flattens nested ``TorchMixture`` parts."""
@@ -1121,10 +1121,6 @@ def _flatten_linear_parts(
         w = float(weight)
         if w <= 0.0:
             continue
-        if isinstance(part, differentiable.TorchCategorical):
-            raise RuntimeError(
-                "a continuous pool expected TorchDensity from every member"
-            )
         if isinstance(part, differentiable.TorchMixture):
             sub_parts, sub_weights = _flatten_linear_parts(
                 part.parts, part.weights
@@ -1164,20 +1160,21 @@ def _pool(
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
+    density_parts: list[differentiable.TorchDensity] = []
     for part in parts:
         if isinstance(part, differentiable.TorchCategorical):
             raise RuntimeError(
                 "a continuous pool expected TorchDensity from every member"
             )
+        density_parts.append(part)
     if pooling == "linear":
-        kept_parts, kept_weights = _flatten_linear_parts(parts, weights)
+        kept_parts, kept_weights = _flatten_linear_parts(density_parts, weights)
         return differentiable.TorchMixture(kept_parts, kept_weights)
     widths = torch.as_tensor(grid.widths)
     floor = ensemble.LOG_FLOOR / (grid.y_max - grid.y_min)
     densities = [
         part._bin_densities(grid)  # noqa: SLF001 - one implementation.
-        for part in parts
-        if not isinstance(part, differentiable.TorchCategorical)
+        for part in density_parts
     ]
     total = _arrays.weighted_total(
         weights, [torch.log(density + floor) for density in densities]

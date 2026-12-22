@@ -120,8 +120,7 @@ so its CDF, quantiles, mean, variance, PIT, and CRPS are computed exactly on
 the union of the members' knots rather than restricted to `native_grid_`.
 Densities evaluated on `native_grid_` still average the components' bin
 masses before renormalizing. Gradient attributions through a linear pool
-(`lazy._paths`) also pool as a `TorchMixture` of the positive-weight members'
-own densities, matching `predict_distribution`'s mean and density.
+explain the same exact mixture density that `predict_distribution` predicts.
 
 For the geometric pool (`pooling="geometric"`), we compute the probability that
 each member places in every bin of one fine grid of equal bins (the
@@ -192,11 +191,19 @@ time and memory, and the members run one after another. LimiX-2 (bagged, and
 without its cache, which fell back for lack of memory) and TabFM each took
 about 50 times the wall-clock time of TabPFN-3.5 on the 50,000 test galaxies
 (4,000 s vs. 80 s), so at those settings the pool of the three models
-cost about 50 to 100 times as much as TabPFN-3.5 alone. The pool predicts `chunk_size`
-rows at a time (8,192 by default), calling each member once per chunk, and the
-members' distributions of one chunk set the peak memory. In contrast,
-`predict_members(X)` holds every member's distribution for every row of `X` in
-memory at once (the sum of the members' distributions across all rows).
+cost about 50 to 100 times as much as TabPFN-3.5 alone. The pool predicts `chunk_size` rows at a time (8,192 by default), calling each
+member once per chunk. For geometric and quantile pools, the members'
+distributions of one chunk set the peak memory. For a linear pool, the returned
+{class}`~lazy.distributions.MixtureDistribution` retains every positive-weight
+member's distribution across all rows, as `predict_members(X)` does (which holds
+every member's distribution for every row of `X` in memory at once).
+
+Inverting a linear pool's mixture CDF row by row makes default median
+`predict` and `predict_quantiles` about 4 to 6 times slower when a quantile
+member is present, and slower still with many bagged members (for example,
+about 37 ms per row with one quantile member and one member of 32 bags). Pass
+`predict_proba` or `dist.histogramize(model.native_grid_.edges)` when speed
+matters more than exact off-grid quantiles.
 
 The default weights are equal, and lazy does not fit them. In the same runs, fitted exponents lowered the
 CDE loss of the geometric pool by 0.378 ± 0.025 relative to TabPFN-3.5, but
