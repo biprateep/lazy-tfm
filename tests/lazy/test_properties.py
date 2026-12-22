@@ -104,7 +104,7 @@ def test_a_histograms_moments_lie_within_its_support(dist):
 def test_a_quantile_distributions_cdf_inverts_its_ppf(dist, level):
     hypothesis.assume(np.ptp(dist.locs) > 0)
     values = dist.ppf([level])[:, 0]
-    pit = dist.pit(values)
+    cdf = np.diag(dist.cdf(values))
     atol = 1e-6 + np.array(
         [
             _resolution(locs, v)
@@ -112,9 +112,11 @@ def test_a_quantile_distributions_cdf_inverts_its_ppf(dist, level):
         ]
     )
     # Tied knots make an atom, at which the CDF jumps past the level.
-    assert np.all(pit >= level - atol)
+    assert np.all(cdf >= level - atol)
     untied = np.all(np.diff(dist.locs, axis=1) > 0, axis=1)
-    assert np.all(np.abs(pit - level)[untied] <= atol[untied])
+    assert np.all(np.abs(cdf - level)[untied] <= atol[untied])
+    pit = dist.pit(values)
+    assert np.all((pit >= 0.0) & (pit <= cdf + atol))
 
 
 @SETTINGS

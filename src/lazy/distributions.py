@@ -19,10 +19,12 @@ serves them all without approximation:
 
 The method names are those of :mod:`scipy.stats` and LSST DESC's ``qp``:
 ``pdf``, ``cdf``, ``ppf``, ``sf``, ``rvs``, ``mean``, ``median``, ``mode``,
-``std``, ``var``, ``interval``. ``pit`` gives each row's CDF at its own
-value, ``F_i(y_i)``, without the full ``cdf(values)`` table. ``crps`` gives
-each row's exact continuous ranked probability score at its own value,
-without a grid.
+``std``, ``var``, ``interval``. ``pmf`` gives each row's point masses (atoms)
+at the requested values, ``0`` where there is no atom. ``pit`` gives each
+row's CDF at its own value, ``F_i(y_i)``, without the full ``cdf(values)``
+table, randomized uniformly inside ``[F_i(y_i-), F_i(y_i)]`` at atoms.
+``crps`` gives each row's exact continuous ranked probability score at its own
+value, without a grid.
 :meth:`~HistogramDistribution.on_grid` gives the densities on a
 :class:`~lazy.grid.Grid` exactly as ``predict_proba`` returns them, and
 ``to_qp`` / :func:`from_qp` convert to and from qp ensembles (install
@@ -595,6 +597,42 @@ def _histogram_mean(bins: _typing.FloatArray, probabilities: Any) -> Any:
     return probabilities @ xp.asarray(0.5 * (bins[:-1] + bins[1:]))
 
 
+def _component_interval_densities(
+    component: Distribution, left_edges: _typing.FloatArray
+) -> _typing.FloatArray:
+    """Each row's constant density on open intervals starting at ``left_edges``.
+
+    Uses ``side="right" - 1`` so zero-width atom buckets are skipped directly,
+    avoiding CDF-subtraction slivers in :meth:`MixtureDistribution.mode`.
+    """
+    if isinstance(component, HistogramDistribution):
+        widths = component.widths
+        probs = component.probabilities
+        idx = np.searchsorted(component.bins, left_edges, side="right") - 1
+        valid = (idx >= 0) & (idx < widths.size)
+        clipped = np.clip(idx, 0, widths.size - 1)
+        pos = widths[clipped] > 0
+        safe_w = np.where(pos, widths[clipped], 1.0)
+        return np.where(valid & pos, probs[:, clipped] / safe_w, 0.0)
+    if isinstance(component, QuantileDistribution):
+        levels, knots = _knots(component.quants, component.locs)
+        dm = np.diff(levels)
+        out = np.zeros((component.npdf, left_edges.size), dtype=np.float64)
+        for row in range(component.npdf):
+            row_knots = knots[row]
+            dx = np.diff(row_knots)
+            idx = np.searchsorted(row_knots, left_edges, side="right") - 1
+            valid = (idx >= 0) & (idx < dx.size)
+            clipped = np.clip(idx, 0, dx.size - 1)
+            pos = dx[clipped] > 0
+            safe_dx = np.where(pos, dx[clipped], 1.0)
+            out[row] = np.where(valid & pos, dm[clipped] / safe_dx, 0.0)
+        return out
+    raise TypeError(
+        f"unsupported mixture component: {type(component).__name__}"
+    )
+
+
 def _masses_from(cdf: Any, atoms: Any) -> tuple[Any, Any]:
     """The mass in each bucket from the CDF at the bucket edges.
 
@@ -682,22 +720,74 @@ class _Base:
         atoms = self._atoms(values)
         return cdf if atoms is None else _unit(cdf - atoms)
 
-    def pit(self, values: npt.ArrayLike) -> _typing.FloatArray:
-        """The probability integral transform: each row's CDF at its value.
+    def _cdf_left_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        """Each row's left-limit CDF ``F_i(y_i-)``, shape (n_rows,)."""
+        raise NotImplementedError
 
-        Row ``i`` gives ``F_i(values[i])``, exactly, which is the diagonal of
-        ``cdf(values)`` without the (n_rows, n_rows) table. With the true
-        values, these are the PIT values that :mod:`lazy.metrics` computes
-        on a grid, here free of any grid.
+    def _pmf_rows(
+        self, values: _typing.FloatArray
+    ) -> _typing.FloatArray | None:
+        """Each row's point mass at ``values[i]``, or None if atom-free."""
+        raise NotImplementedError
+
+    def _support(self) -> tuple[_typing.FloatArray, _typing.FloatArray]:
+        """Each row's ``(low, high)`` support bounds, each shape (n_rows,)."""
+        raise NotImplementedError
+
+    def pmf(self, values: npt.ArrayLike) -> _typing.FloatArray:
+        """The point mass (atom) at ``values``, shape (n_rows, len(values)).
+
+        Returns ``0`` everywhere a row has no point mass (zero-width bucket or
+        tied quantiles). Continuous density remains in :meth:`pdf`, which is
+        ``0`` at atoms.
+
+        Args:
+            values: Scalar or 1-D values to query, shape (k,).
+
+        Returns:
+            Point masses in [0, 1], shape (n_rows, k), float64.
+        """
+        y = np.atleast_1d(np.asarray(values, dtype=np.float64))
+        atoms = self._atoms(y)
+        if atoms is None:
+            return np.zeros((self.npdf, y.size), dtype=np.float64)
+        return atoms
+
+    def pit(
+        self,
+        values: npt.ArrayLike,
+        random_state: int | np.random.Generator | None = 0,
+    ) -> _typing.FloatArray:
+        """The probability integral transform of each row at its own value.
+
+        Row ``i`` gives ``F_i(values[i])`` wherever row ``i`` has no point
+        mass at ``values[i]``. At a point mass (atom), it draws uniformly
+        inside ``[F_i(y_i-), F_i(y_i)]`` using ``random_state``, matching
+        :meth:`CategoricalDistribution.pit`, so calibrated laws with atoms
+        yield uniform PIT values. One vector of uniforms is drawn for all
+        rows so chunked callers sharing a ``Generator`` stay invariant.
 
         Args:
             values: One value per row, e.g. the true targets, shape
                 (n_rows,); infinite values give 0 or 1.
+            random_state: Seed or NumPy Generator for draws at atoms.
 
         Returns:
             The cumulative probabilities, within [0, 1], shape (n_rows,).
         """
-        return self._cdf_rows(_as_row_values(values, self.npdf))
+        y = _as_row_values(values, self.npdf)
+        right = self._cdf_rows(y)
+        draws = np.random.default_rng(random_state).uniform(size=self.npdf)
+        mass = self._pmf_rows(y)
+        if mass is None:
+            return right
+        has_atom = mass > 0.0
+        if not has_atom.any():
+            return right
+        left = self._cdf_left_rows(y)
+        step = np.maximum(right - left, 0.0)
+        randomized = _unit(left + draws * step)
+        return np.where(has_atom, randomized, right)
 
     def crps(self, values: npt.ArrayLike) -> _typing.FloatArray:
         """The exact continuous ranked probability score of each row.
@@ -1100,6 +1190,52 @@ class HistogramDistribution(_Base):
     def _cdf_left(self, values: _typing.FloatArray) -> _typing.FloatArray:
         return _histogram_cdf(self.bins, self.probabilities, values, left=True)
 
+    def _cdf_left_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        if self.npdf == 0:
+            return np.zeros(0, dtype=np.float64)
+        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * self.bins.size))
+        out = np.empty(self.npdf, dtype=np.float64)
+        for start in range(0, self.npdf, size):
+            stop = min(start + size, self.npdf)
+            probs = _probabilities(self.masses[start:stop], self.widths)
+            vals = values[start:stop]
+            index, fraction = _locate(self.bins, vals, side="left")
+            rows = np.arange(stop - start)
+            below = _mass_below(probs, rows, index)
+            part = probs[rows, index]
+            part *= fraction
+            part += below
+            part[vals <= self.bins[0]] = 0.0
+            part[vals > self.bins[-1]] = 1.0
+            out[start:stop] = _unit(part)
+        return out
+
+    def _pmf_rows(
+        self, values: _typing.FloatArray
+    ) -> _typing.FloatArray | None:
+        zero = np.diff(self.bins) == 0
+        if not zero.any():
+            return None
+        if self.npdf == 0:
+            return np.zeros(0, dtype=np.float64)
+        atom_locs = self.bins[:-1][zero]
+        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * self.bins.size))
+        out = np.zeros(self.npdf, dtype=np.float64)
+        for start in range(0, self.npdf, size):
+            stop = min(start + size, self.npdf)
+            probs = _probabilities(self.masses[start:stop], self.widths)
+            match = values[start:stop, None] == atom_locs[None, :]
+            out[start:stop] = (probs[:, zero] * match).sum(axis=1)
+        return out
+
+    def _support(self) -> tuple[_typing.FloatArray, _typing.FloatArray]:
+        probabilities = self.probabilities
+        n_buckets = probabilities.shape[1]
+        carries = probabilities > 0
+        first = np.argmax(carries, axis=1)
+        last = n_buckets - 1 - np.argmax(carries[:, ::-1], axis=1)
+        return self.bins[first], self.bins[last + 1]
+
     def _ppf_rows(self, levels: _typing.FloatArray) -> _typing.FloatArray:
         probabilities = self.probabilities
         n_buckets = probabilities.shape[1]
@@ -1368,6 +1504,63 @@ class QuantileDistribution(_Base):
 
     def _cdf_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
         return _quantile_cdf(self.quants, self.locs, values[:, None])[:, 0]
+
+    def _cdf_left_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        if self.npdf == 0:
+            return np.zeros(0, dtype=np.float64)
+        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * max(self.locs.shape[1], 1)))
+        out = np.empty(self.npdf, dtype=np.float64)
+        for start in range(0, self.npdf, size):
+            stop = min(start + size, self.npdf)
+            levels, knots = _knots(self.quants, self.locs[start:stop])
+            for offset in range(stop - start):
+                row_knots = knots[offset]
+                y_val = values[start + offset]
+                if y_val <= row_knots[0]:
+                    out[start + offset] = 0.0
+                elif y_val > row_knots[-1]:
+                    out[start + offset] = 1.0
+                else:
+                    idx = (
+                        int(np.searchsorted(row_knots, y_val, side="left")) - 1
+                    )
+                    dx = row_knots[idx + 1] - row_knots[idx]
+                    frac = (y_val - row_knots[idx]) / dx
+                    out[start + offset] = float(
+                        _unit(
+                            levels[idx] + frac * (levels[idx + 1] - levels[idx])
+                        )
+                    )
+        return out
+
+    def _pmf_rows(
+        self, values: _typing.FloatArray
+    ) -> _typing.FloatArray | None:
+        if self.npdf == 0:
+            return None
+        if not (self.locs[:, 1:] == self.locs[:, :-1]).any():
+            return None
+        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * max(self.locs.shape[1], 1)))
+        out = np.zeros(self.npdf, dtype=np.float64)
+        found = False
+        for start in range(0, self.npdf, size):
+            stop = min(start + size, self.npdf)
+            locs = self.locs[start:stop]
+            if not (locs[:, 1:] == locs[:, :-1]).any():
+                continue
+            levels, knots = _knots(self.quants, locs)
+            steps = np.diff(levels)
+            tied = (np.diff(knots, axis=1) == 0) & (steps > 0)
+            if not tied.any():
+                continue
+            found = True
+            match = knots[:, :-1] == values[start:stop, None]
+            out[start:stop] = ((tied & match) * steps[None, :]).sum(axis=1)
+        return out if found else None
+
+    def _support(self) -> tuple[_typing.FloatArray, _typing.FloatArray]:
+        _, locs = _knots(self.quants, self.locs)
+        return locs[:, 0], locs[:, -1]
 
     def _crps_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
         if self.npdf == 0:
@@ -1897,20 +2090,57 @@ class MixtureDistribution(_Base):
             )
         )
 
+    def _cdf_left_rows(self, values: _typing.FloatArray) -> _typing.FloatArray:
+        return _unit(
+            self._weighted(
+                c._cdf_left_rows(values)  # noqa: SLF001 - same module.
+                for c in self.components
+            )
+        )
+
+    def _pmf_rows(
+        self, values: _typing.FloatArray
+    ) -> _typing.FloatArray | None:
+        parts = [
+            c._pmf_rows(values)  # noqa: SLF001 - same module.
+            for c in self.components
+        ]
+        if all(part is None for part in parts):
+            return None
+        zero = np.zeros(self.npdf, dtype=np.float64)
+        return self._weighted(zero if part is None else part for part in parts)
+
+    def _support(self) -> tuple[_typing.FloatArray, _typing.FloatArray]:
+        lows: list[_typing.FloatArray] = []
+        highs: list[_typing.FloatArray] = []
+        for weight, component in zip(
+            self.weights, self.components, strict=True
+        ):
+            if weight > 0.0:
+                low, high = component._support()  # noqa: SLF001 - same module.
+                lows.append(low)
+                highs.append(high)
+        return np.minimum.reduce(lows), np.maximum.reduce(highs)
+
     def _ppf_rows(self, levels: _typing.FloatArray) -> _typing.FloatArray:
         # The union histogram is the same distribution, so its inverse is
-        # this one's.
+        # this one's for interior levels; clamp endpoints to exact support so
+        # weighted CDF sums rounding just below 1 cannot leak into empty bins.
         if self._all_histograms():
-            return np.concatenate(
+            out = np.concatenate(
                 [
                     block._ppf_rows(levels[rows])  # noqa: SLF001 - same module.
                     for rows, block in self._histogram_blocks()
                 ]
             )
-        out = np.empty(levels.shape, dtype=np.float64)
-        for idx, row_hist in self._iter_row_histograms():
-            out[idx] = row_hist._ppf_rows(levels[idx : idx + 1])[0]  # noqa: SLF001 - same module.
-        return out
+        else:
+            out = np.empty(levels.shape, dtype=np.float64)
+            for idx, row_hist in self._iter_row_histograms():
+                out[idx] = row_hist._ppf_rows(levels[idx : idx + 1])[0]  # noqa: SLF001 - same module.
+        low, high = self._support()
+        out = np.clip(out, low[:, None], high[:, None])
+        out = np.where(levels <= 0.0, low[:, None], out)
+        return np.where(levels >= 1.0, high[:, None], out)
 
     def mean(self) -> _typing.FloatArray:
         """The mean of each row, shape (n_rows,)."""
@@ -1935,19 +2165,80 @@ class MixtureDistribution(_Base):
         """The mode of each row, shape (n_rows,).
 
         A one-component mixture returns that component's mode directly. With
-        multiple components, returns the center of each row's densest union
-        interval, breaking ties by the first interval.
+        multiple components, evaluates the weighted sum of component densities
+        directly on each positive-width union interval (avoiding CDF-difference
+        rounding slivers) and returns the center of the densest interval,
+        breaking ties by the first interval. If every positive-width interval
+        has zero density, returns the heaviest atom location.
         """
         if len(self.components) == 1:
             return self.components[0].mode()
+        if self.npdf == 0:
+            return np.empty(0, dtype=np.float64)
         if self._all_histograms():
-            return np.concatenate(
-                [block.mode() for _, block in self._histogram_blocks()]
-            )
+            return self._histogram_mixture_mode()
         out = np.empty(self.npdf, dtype=np.float64)
         for idx, row_hist in self._iter_row_histograms():
-            out[idx] = row_hist.mode()[0]
+            row_edges = row_hist.bins
+            out[idx] = self[idx : idx + 1]._row_mixture_mode(row_edges)  # noqa: SLF001 - same module.
         return out
+
+    def _histogram_mixture_mode(self) -> _typing.FloatArray:
+        """Direct-density mode across row blocks for histogram mixtures."""
+        bins = self.bins
+        widths = np.diff(bins)
+        pos = widths > 0
+        left_pos = bins[:-1][pos]
+        right_pos = bins[1:][pos]
+        atom_locs = np.unique(bins[:-1][~pos])
+        out = np.empty(self.npdf, dtype=np.float64)
+        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * bins.size))
+        for start in range(0, self.npdf, size):
+            stop = min(start + size, self.npdf)
+            block = self[start:stop]
+            if pos.any():
+                density = _arrays.weighted_sum(
+                    block.weights,
+                    (
+                        _component_interval_densities(comp, left_pos)
+                        for comp in block.components
+                    ),
+                )
+                best = np.argmax(density, axis=1)
+                has_density = np.any(density > 0.0, axis=1)
+                centers = 0.5 * (left_pos[best] + right_pos[best])
+            else:
+                has_density = np.zeros(stop - start, dtype=bool)
+                centers = np.zeros(stop - start, dtype=np.float64)
+            if not has_density.all() and atom_locs.size:
+                masses = block.pmf(atom_locs)
+                atom_best = atom_locs[np.argmax(masses, axis=1)]
+                centers = np.where(has_density, centers, atom_best)
+            out[start:stop] = centers
+        return out
+
+    def _row_mixture_mode(self, edges: _typing.FloatArray) -> float:
+        """Direct-density mode of a single row on its union knot edges."""
+        widths = np.diff(edges)
+        pos = widths > 0
+        if pos.any():
+            left_pos = edges[:-1][pos]
+            right_pos = edges[1:][pos]
+            density = np.zeros(left_pos.size, dtype=np.float64)
+            for weight, comp in zip(self.weights, self.components, strict=True):
+                if weight > 0.0:
+                    density += (
+                        weight
+                        * _component_interval_densities(comp, left_pos)[0]
+                    )
+            if np.any(density > 0.0):
+                best = int(np.argmax(density))
+                return float(0.5 * (left_pos[best] + right_pos[best]))
+        atom_locs = np.unique(edges[:-1][~pos])
+        if atom_locs.size:
+            masses = self.pmf(atom_locs)[0]
+            return float(atom_locs[int(np.argmax(masses))])
+        return float(0.5 * (edges[0] + edges[-1]))
 
     def to_qp(self) -> Any:
         """The mixture as a ``qp.Ensemble`` (``hist`` on the union edges).

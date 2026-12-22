@@ -489,8 +489,20 @@ def _assert_a_point_mass(model, value, X_test):
     expected = np.zeros(grid.n_bins)
     expected[grid.bin_index(value)] = 1.0
     np.testing.assert_allclose(masses, np.tile(expected, (len(X_test), 1)))
+    dist = model.predict_distribution(X_test)
+    np.testing.assert_array_equal(dist.pmf(np.full(len(X_test), value)), 1.0)
+    np.testing.assert_array_equal(dist.cdf(np.array([value]))[:, 0], 1.0)
+    pit = model.predict_pit(X_test, np.full(len(X_test), value), random_state=0)
+    assert np.all((pit >= 0.0) & (pit <= 1.0))
     np.testing.assert_array_equal(
-        model.predict_pit(X_test, np.full(len(X_test), value)), 1.0
+        pit,
+        model.predict_pit(X_test, np.full(len(X_test), value), random_state=0),
+    )
+    np.testing.assert_array_equal(
+        model.predict_pit(X_test, np.full(len(X_test), value - 1.0)), 0.0
+    )
+    np.testing.assert_array_equal(
+        model.predict_pit(X_test, np.full(len(X_test), value + 1.0)), 1.0
     )
     restored = pickle.loads(pickle.dumps(model))
     np.testing.assert_array_equal(restored.predict_quantiles(X_test), value)
