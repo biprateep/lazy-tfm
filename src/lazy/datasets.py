@@ -1857,8 +1857,8 @@ _REGISTRY.update(
             n_features=task.default_n_features,
             description=(
                 f"fev-bench ({task.source}): {task.n_series} series,"
-                f" {len(task.targets)} targets, H={task.horizon},"
-                f" W={task.num_windows}, S={task.seasonality}"
+                f" {len(task.targets)} targets, horizon {task.horizon},"
+                f" {task.num_windows} windows, season {task.seasonality}"
             ),
             license=f"other (research only; source: {task.source_url})",
             citation=_fev_bench.CITATION,
@@ -2002,12 +2002,15 @@ def load_dataset(
     (``pyarrow``) to read parquet files. Each returns tabular origin/target
     features, ``target_last_value``, optional ``target_seasonal_lag``, and a
     ``"series"`` column of trailing float64 context windows
-    (``modalities={"series": "time"}``). Only the horizon-end step
-    ``t0 + H`` is predicted, and rows with missing or non-finite targets are
-    dropped, so row counts can differ from official ``fev-bench`` window
-    counts. Always pass ``split=True`` when evaluating: with ``split=False``,
-    later rows' context windows contain earlier rows' targets, so randomly
-    splitting the concatenated table leaks future information.
+    (``modalities={"series": "time"}``). Only the horizon-end step (forecast
+    origin plus horizon) is predicted, and rows with missing or non-finite
+    targets are dropped after ``n_train`` and ``n_test`` subsampling, so row
+    counts can differ from official ``fev-bench`` window counts. Always pass
+    ``split=True`` when evaluating: with ``split=False``, later rows' context
+    windows contain earlier rows' targets, so randomly splitting the
+    concatenated table leaks future information. Random cross-validation
+    inside ``train`` leaks too (on ``fev_bench/ett_1w``, 10 of 36 training
+    targets lie in the window of another training row), so validate by time.
 
     ``"plasticc_ddf"`` is PLAsTiCC's simulated LSST light curves of the
     extragalactic objects in the Deep Drilling Fields, from Zenodo record
@@ -2061,7 +2064,8 @@ def load_dataset(
             When ``False``, the training and test rows come concatenated,
             in that order. For ``"fev_bench/<name>"``, prefer ``split=True``
             because later rows' windows contain earlier rows' targets and
-            randomly splitting the joined table leaks.
+            randomly splitting the joined table or ``train`` leaks; validate
+            by time.
         data_home: Cache directory; see :func:`data_home`.
         return_X_y: When ``True``, return only the features and the target.
         **options: The chirp's options, which no other dataset takes:
@@ -2082,9 +2086,11 @@ def load_dataset(
             with ``split`` only. A ``fev-bench`` dataset's options:
             ``target`` (target column name, default the first listed target),
             ``context_length`` (trailing window length or ``None`` for full
-            history, default 512), ``n_train`` (training row cap or ``None``,
-            default 512), and ``n_test`` (test row cap or ``None``, default
-            ``None``). PLAsTiCC's option: ``raw`` (whether to
+            history, default 512), ``n_train`` (training row cap applied before
+            non-finite targets are dropped, or ``None``, default 512), and
+            ``n_test`` (test row cap applied before non-finite targets are
+            dropped, or ``None``, default ``None``). PLAsTiCC's option:
+            ``raw`` (whether to
             return every object and every column of the files, default
             ``False``).
 
@@ -2102,8 +2108,12 @@ def load_dataset(
         ValueError: If ``name`` is not a known dataset, ``split`` is asked of
             one without a split, the source's categories of an ordered column
             are not the expected ones, the chirp's gaps do not fit in
-            their segments or a count is negative, or ``fold`` or ``size``
-            is given without ``split`` or is not one of its values.
+            their segments or a count is negative, ``fold`` or ``size``
+            is given without ``split`` or is not one of its values, or for a
+            ``fev-bench`` dataset ``target`` is unknown, ``context_length``,
+            ``n_train`` or ``n_test`` is not a positive integer (booleans
+            rejected), or no finite training or test targets remain under
+            ``n_train`` or ``n_test``.
         ImportError: If a MulTaBench or ``fev-bench`` dataset is asked for
             without pyarrow.
         TypeError: If ``options`` holds a keyword that the dataset does

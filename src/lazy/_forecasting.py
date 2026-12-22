@@ -25,8 +25,6 @@ from lazy import _checksum
 SERIES_COLUMN = "series"
 """Feature column holding each row's past-observed context window."""
 
-_MIN_SCALE_REL_STD = 1e-6
-
 
 @dataclasses.dataclass(frozen=True)
 class ForecastTask:
@@ -138,7 +136,7 @@ class ForecastSplit:
         target_last_test: Same as ``target_last_train`` for test rows, shape
             ``(n_test,)``.
         target_lag_train: Mapping from target name to seasonal lag value
-            strictly ``<= t0``, shape ``(n_train,)``.
+            at or before ``t0``, shape ``(n_train,)``.
         target_lag_test: Same as ``target_lag_train`` for test rows, shape
             ``(n_test,)``.
         train_entity_idx: Entity index per training row, shape ``(n_train,)``.
@@ -150,9 +148,6 @@ class ForecastSplit:
         test_origins: Origin index ``t0`` per test row, shape ``(n_test,)``.
         test_target_idx: Target index ``t0 + H`` per test row, shape
             ``(n_test,)``.
-        scales: Mapping from target name to ``(scale, method)`` computed from
-            causal training histories only.
-        excluded_targets: Mapping from excluded target name to reason string.
         skipped_entities: Entity IDs shorter than ``horizon + 1``.
         no_train_entities: Kept entity IDs with no causal training origin.
         histories: Causal pre-cutoff slices per target and kept entity.
@@ -172,8 +167,6 @@ class ForecastSplit:
     test_entity_idx: np.ndarray
     test_origins: np.ndarray
     test_target_idx: np.ndarray
-    scales: dict[str, tuple[float, str]]
-    excluded_targets: dict[str, str]
     skipped_entities: tuple[str, ...]
     no_train_entities: tuple[str, ...]
     histories: dict[str, tuple[np.ndarray, ...]] = dataclasses.field(
@@ -424,48 +417,13 @@ def _last_observed(arr: np.ndarray, t0: int) -> float:
 def _seasonal_lag_value(
     arr: np.ndarray, t0: int, horizon: int, seasonality: int
 ) -> float:
-    """Value one or more full seasons before ``t0 + H`` (strictly <= ``t0``)."""
+    """Value full seasons before ``t0 + H`` (at or before ``t0``)."""
     s = max(1, int(seasonality))
     k = max(1, math.ceil(horizon / s))
     idx = t0 + horizon - k * s
     if 0 <= idx <= t0 and math.isfinite(arr[idx]):
         return float(arr[idx])
     return float("nan")
-
-
-def _training_scale(
-    histories: Sequence[np.ndarray], seasonality: int
-) -> tuple[float, str, float]:
-    """Computes training-only ``(scale, method, std_train)``."""
-    lag = max(1, int(seasonality))
-    pooled_parts = [h[np.isfinite(h)] for h in histories]
-    pooled = (
-        np.concatenate(pooled_parts)
-        if pooled_parts
-        else np.empty(0, dtype=np.float64)
-    )
-    std_tr = float(np.std(pooled)) if pooled.size else float("nan")
-    diffs: list[np.ndarray] = []
-    for h in histories:
-        if len(h) > lag:
-            d = np.abs(h[lag:] - h[:-lag])
-            f = d[np.isfinite(d)]
-            if f.size:
-                diffs.append(f)
-    if diffs:
-        mae = float(np.mean(np.concatenate(diffs)))
-        if math.isfinite(mae) and mae > 0.0:
-            return mae, "seasonal_naive", std_tr
-    if pooled.size:
-        med = float(np.median(pooled))
-        mad = float(1.4826 * np.median(np.abs(pooled - med)))
-        if math.isfinite(mad) and mad > 0.0:
-            return mad, "mad", std_tr
-        q25, q75 = np.quantile(pooled, [0.25, 0.75])
-        iqr = float(q75 - q25)
-        if math.isfinite(iqr) and iqr > 0.0:
-            return iqr, "iqr", std_tr
-    return float("nan"), "unavailable", std_tr
 
 
 def _entity_test_origins(
@@ -562,7 +520,7 @@ def build_split(
 
     Returns:
         Causal :class:`ForecastSplit` holding base features, targets, lags,
-        training scales, excluded targets, and causal histories.
+        and causal histories.
 
     Raises:
         ValueError: If options are invalid, timestamps are mixed across
@@ -717,8 +675,6 @@ def build_split(
 
     X_tr, y_tr, last_tr, lag_tr, tr_e, tr_o, tr_t = _split_part(tr_pairs)
     X_te, y_te, last_te, lag_te, te_e, te_o, te_t = _split_part(te_pairs)
-    scales: dict[str, tuple[float, str]] = {}
-    excluded: dict[str, str] = {}
     histories: dict[str, tuple[np.ndarray, ...]] = {}
     for c in task.targets:
         hists = tuple(
@@ -727,15 +683,6 @@ def build_split(
             if lim >= 0
         )
         histories[c] = hists
-        sc, meth, std_tr = _training_scale(hists, task.seasonality)
-        scales[c] = (sc, meth)
-        if not math.isfinite(sc) or sc <= 0.0:
-            excluded[c] = f"non-positive scale ({meth})"
-        elif math.isfinite(std_tr) and sc < _MIN_SCALE_REL_STD * std_tr:
-            excluded[c] = (
-                f"near-constant scale={sc:.3g} < "
-                f"{_MIN_SCALE_REL_STD:.0e}*std={std_tr:.3g}"
-            )
     split = ForecastSplit(
         X_train=X_tr,
         X_test=X_te,
@@ -751,8 +698,6 @@ def build_split(
         test_entity_idx=te_e,
         test_origins=te_o,
         test_target_idx=te_t,
-        scales=scales,
-        excluded_targets=excluded,
         skipped_entities=tuple(skipped),
         no_train_entities=tuple(no_train),
         histories=histories,
@@ -813,8 +758,9 @@ def load(
 ) -> tuple[list[tuple[pd.DataFrame, np.ndarray]], dict[str, str]]:
     """Loads one forecasting target as ``([(X_tr, y_tr), (X_te, y_te)], mod)``.
 
-    Rows with non-finite target values are dropped so downstream estimators
-    receive clean regression targets.
+    Rows with non-finite target values are dropped after ``n_train`` and
+    ``n_test`` subsampling so downstream estimators receive clean regression
+    targets.
 
     Args:
         task: Pinned task definition.
@@ -822,10 +768,11 @@ def load(
         target: Target column name, or ``None`` for ``task.targets[0]``.
         context_length: Trailing window length in time steps, or ``None`` for
             full history up to ``t0``.
-        n_train: Maximum number of training rows kept via ``np.linspace``, or
-            ``None`` for all causal training origins.
-        n_test: Maximum number of test rows kept via ``np.linspace``, or
-            ``None`` for all test origins.
+        n_train: Maximum number of training rows kept via ``np.linspace``
+            before non-finite targets are dropped, or ``None`` for all causal
+            training origins.
+        n_test: Maximum number of test rows kept via ``np.linspace`` before
+            non-finite targets are dropped, or ``None`` for all test origins.
 
     Returns:
         Tuple ``([(X_train, y_train), (X_test, y_test)], {"series": "time"})``.
@@ -833,7 +780,9 @@ def load(
     Raises:
         ImportError: If ``pyarrow`` is not installed.
         OSError: If downloading fails or SHA-256 verification fails.
-        ValueError: If ``target`` or any numeric option is invalid.
+        ValueError: If ``target`` or any numeric option is invalid, or if no
+            finite training or test targets remain under ``n_train`` or
+            ``n_test``.
     """
     chosen = _validate_target(task, target)
     split = load_split(
@@ -844,4 +793,16 @@ def load(
         n_test=n_test,
     )
     X_tr, X_te, y_tr, y_te = split.select_target(chosen, drop_nonfinite=True)
+    if len(y_tr) == 0:
+        raise ValueError(
+            f"no finite training targets remain for {task.name!r} target"
+            f" {chosen!r} with n_train={n_train!r}; increase n_train or pass"
+            " n_train=None"
+        )
+    if len(y_te) == 0:
+        raise ValueError(
+            f"no finite test targets remain for {task.name!r} target"
+            f" {chosen!r} with n_test={n_test!r}; increase n_test or pass"
+            " n_test=None"
+        )
     return [(X_tr, y_tr), (X_te, y_te)], {SERIES_COLUMN: "time"}

@@ -369,11 +369,14 @@ extra, which reads their parquet files:
 pip install 'lazy-tfm[multabench]'
 ```
 
-Each task returns a causal split of origin/target calendar features (or
+Each task uses four task parameters: `t0` is the forecast origin step, `H` is
+the forecast horizon in time steps, `W` is the number of non-overlapping
+evaluation windows, and `S` is the seasonal lag period in time steps. Each task
+returns a causal split of origin/target calendar features (or
 `origin_index`/`target_index` when no timestamps are present), static columns,
 `entity_id` (when multiple series exist), `known_target__*` covariates at
-`t0 + H`, the target's last finite observed value `target_last_value` at
-`<= t0`, `target_seasonal_lag` strictly `<= t0` (omitted if all-NaN in
+`t0 + H`, the target's last finite observed value `target_last_value` at or
+before `t0`, `target_seasonal_lag` at or before `t0` (omitted if all-NaN in
 training), and a `"series"` column of trailing float64 context windows
 (`modalities={"series": "time"}`).
 
@@ -389,7 +392,10 @@ model.fit(train.X, train.y)
 Always use `split=True` when evaluating on `fev_bench/<name>`. With
 `split=False`, the training and test windows are concatenated in order;
 later rows' `"series"` windows contain earlier rows' target values, so
-randomly splitting the concatenated table leaks future information.
+randomly splitting the concatenated table leaks future information. Random
+cross-validation inside `train` leaks too (on `fev_bench/ett_1w`, 10 of 36
+training targets lie in the window of another training row), so validate by
+time.
 ```
 
 Only the horizon-end step `t0 + H` is predicted (not steps `1..H`), and rows
@@ -402,9 +408,9 @@ published `fev-bench` tables.
 | Option | Default | What it sets |
 |---|---|---|
 | `target` | first target | Target column name to predict |
-| `context_length` | `512` | Trailing context window length (`None` for full history) |
-| `n_train` | `512` | Maximum training rows kept (`None` for all causal origins) |
-| `n_test` | `None` | Maximum test rows kept (`None` for all test origins) |
+| `context_length` | `512` | Trailing context window length (`None` for full history). Each row holds its own copy of all channels, so `context_length=None` or `n_train=None` can need several GB on the widest tasks |
+| `n_train` | `512` | Maximum training rows kept (`None` for all causal origins), applied before rows with missing or non-finite targets are dropped; raises `ValueError` if no finite training rows remain. Each row holds its own copy of all channels, so `n_train=None` can need several GB on the widest tasks |
+| `n_test` | `None` | Maximum test rows kept (`None` for all test origins), applied before rows with missing or non-finite targets are dropped; raises `ValueError` if no finite test rows remain |
 
 The table below lists default row and feature counts for each task's first
 target (`context_length=512`, `n_train=512`, `n_test=None`).

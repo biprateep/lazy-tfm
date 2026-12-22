@@ -10,6 +10,7 @@ causality test runs offline without network access.
 import dataclasses
 import hashlib
 import importlib.util
+import math
 import pathlib
 import re
 import subprocess
@@ -48,7 +49,7 @@ def _write_parquet(
     ids: list[str],
     timestamps: list[list[pd.Timestamp]] | None,
     columns: dict[str, list[list[float | None]]],
-    static: dict[str, list[float]] | None = None,
+    static: dict[str, list[object]] | None = None,
 ) -> bytes:
     """Writes a synthetic parquet file in ``fev_datasets`` layout."""
     data: dict[str, object] = {"id": ids}
@@ -382,6 +383,8 @@ def test_nonfinite_targets_dropped_and_tabularizer_fits_and_scores(
     split = _forecasting.load_split(
         _fev_bench.DATASETS["ett_1w"], tmp_path / "home"
     )
+    assert not hasattr(split, "scales")
+    assert not hasattr(split, "excluded_targets")
     hists = split.training_histories("HUFL")
     assert len(hists) == 2
     orig = hists[0][0]
@@ -389,6 +392,259 @@ def test_nonfinite_targets_dropped_and_tabularizer_fits_and_scores(
     assert split.training_histories("HUFL")[0][0] == orig
     with pytest.raises(ValueError, match="unknown target"):
         split.training_histories("missing")
+    desc = datasets.list_datasets().loc["fev_bench/ett_1w", "description"]
+    assert "horizon " in desc
+    assert " windows, season " in desc
+    assert "H=" not in desc and "W=" not in desc and "S=" not in desc
+
+
+def test_hand_computed_values_for_every_column_and_inf_target(
+    monkeypatch, tmp_path
+):
+    task = _forecasting.ForecastTask(
+        name="hand_check",
+        task_id="hand_check",
+        suite="fev_bench",
+        source="synth",
+        repo_id=_fev_bench.REPO_ID,
+        revision=_fev_bench.REVISION,
+        parquet_path="hand_check.parquet",
+        sha256="0" * 64,
+        size_bytes=0,
+        n_series=1,
+        targets=("y0",),
+        known_dynamic_columns=("k0",),
+        past_dynamic_columns=("p0",),
+        static_columns=("site",),
+        horizon=2,
+        num_windows=3,
+        seasonality=4,
+        source_url="https://example.invalid",
+    )
+    ts = [
+        pd.Timestamp("2024-03-01 22:00:00+00:00") + pd.Timedelta(hours=i)
+        for i in range(14)
+    ]
+    y0: list[float | None] = [
+        10.0,
+        11.0,
+        12.0,
+        13.0,
+        14.0,
+        float("nan"),
+        16.0,
+        17.0,
+        18.0,
+        19.0,
+        20.0,
+        21.0,
+        22.0,
+        float("inf"),
+    ]
+    k0: list[float | None] = [100.0 + t for t in range(14)]
+    p0: list[float | None] = [200.0 + t for t in range(14)]
+    payload = _write_parquet(
+        tmp_path / "src" / "hand_check.parquet",
+        ids=["e0"],
+        timestamps=[ts],
+        columns={"y0": [y0], "k0": [k0], "p0": [p0]},
+        static={"site": ["alpha"]},
+    )
+    entry_key = "fev_bench/hand_check"
+    monkeypatch.setitem(
+        datasets._REGISTRY,
+        entry_key,
+        datasets._Entry(
+            data_id=None,
+            target="y0",
+            n_rows=0,
+            n_features=19,
+            description="synthetic hand check",
+            license="other",
+            citation="test",
+            forecast=task,
+            options=frozenset(
+                {"target", "context_length", "n_train", "n_test"}
+            ),
+            has_split=True,
+            task="regression",
+        ),
+    )
+    _install_fake_hub(monkeypatch, tmp_path, payload, task)
+    train, test = datasets.load_dataset(
+        entry_key,
+        split=True,
+        target="y0",
+        context_length=4,
+        n_train=None,
+        n_test=None,
+    )
+    expected_cols = [
+        "site",
+        "origin_hour_sin",
+        "origin_hour_cos",
+        "origin_dow_sin",
+        "origin_dow_cos",
+        "origin_doy_sin",
+        "origin_doy_cos",
+        "origin_elapsed_days",
+        "target_hour_sin",
+        "target_hour_cos",
+        "target_dow_sin",
+        "target_dow_cos",
+        "target_doy_sin",
+        "target_doy_cos",
+        "target_elapsed_days",
+        "known_target__k0",
+        "target_last_value",
+        "target_seasonal_lag",
+        "series",
+    ]
+    assert list(train.X.columns) == expected_cols
+    assert list(test.X.columns) == expected_cols
+    # Train t0=3 (tt=5) is NaN and dropped; test t0=11 (tt=13) is +inf.
+    tr_origins = [0, 1, 2, 4, 5]
+    te_origins = [7, 9]
+    np.testing.assert_array_equal(train.y, [12.0, 13.0, 14.0, 16.0, 17.0])
+    np.testing.assert_array_equal(test.y, [19.0, 21.0])
+
+    def check_part(
+        frame: pd.DataFrame,
+        origins: list[int],
+        expected_last: list[float],
+        expected_lag: list[float],
+    ) -> None:
+        assert len(frame) == len(origins)
+        for row_idx, t0 in enumerate(origins):
+            tt = t0 + 2
+            row = frame.iloc[row_idx]
+            assert row["site"] == "alpha"
+            for prefix, step in (("origin", t0), ("target", tt)):
+                naive = ts[step].tz_convert("UTC").tz_localize(None)
+                hour = float(naive.hour)
+                dow = float(naive.day_of_week)
+                doy = float(naive.day_of_year - 1)
+                elapsed = (naive - pd.Timestamp(0)) / pd.Timedelta(days=1)
+                expected_cal = {
+                    f"{prefix}_hour_sin": math.sin(2.0 * math.pi * hour / 24.0),
+                    f"{prefix}_hour_cos": math.cos(2.0 * math.pi * hour / 24.0),
+                    f"{prefix}_dow_sin": math.sin(2.0 * math.pi * dow / 7.0),
+                    f"{prefix}_dow_cos": math.cos(2.0 * math.pi * dow / 7.0),
+                    f"{prefix}_doy_sin": math.sin(2.0 * math.pi * doy / 365.25),
+                    f"{prefix}_doy_cos": math.cos(2.0 * math.pi * doy / 365.25),
+                    f"{prefix}_elapsed_days": float(elapsed),
+                }
+                for col, val in expected_cal.items():
+                    np.testing.assert_allclose(
+                        row[col], val, rtol=0, atol=1e-12
+                    )
+            assert row["known_target__k0"] == 100.0 + tt
+            np.testing.assert_allclose(
+                row["target_last_value"],
+                expected_last[row_idx],
+                rtol=0,
+                atol=0,
+                equal_nan=True,
+            )
+            np.testing.assert_allclose(
+                row["target_seasonal_lag"],
+                expected_lag[row_idx],
+                rtol=0,
+                atol=0,
+                equal_nan=True,
+            )
+            start = max(0, t0 - 3)
+            expected_series = np.array(
+                [[y0[t], p0[t], k0[t]] for t in range(start, t0 + 1)],
+                dtype=np.float64,
+            )
+            actual_series = row["series"]
+            assert actual_series.dtype == np.float64
+            np.testing.assert_array_equal(actual_series, expected_series)
+
+    check_part(
+        train.X,
+        tr_origins,
+        [10.0, 11.0, 12.0, 14.0, 14.0],
+        [float("nan"), float("nan"), 10.0, 12.0, 13.0],
+    )
+    check_part(
+        test.X,
+        te_origins,
+        [17.0, 19.0],
+        [float("nan"), 17.0],
+    )
+
+
+def test_empty_finite_split_raises_value_error(monkeypatch, tmp_path):
+    task = _forecasting.ForecastTask(
+        name="empty_check",
+        task_id="empty_check",
+        suite="fev_bench",
+        source="synth",
+        repo_id=_fev_bench.REPO_ID,
+        revision=_fev_bench.REVISION,
+        parquet_path="empty_check.parquet",
+        sha256="0" * 64,
+        size_bytes=0,
+        n_series=1,
+        targets=("y0",),
+        known_dynamic_columns=(),
+        past_dynamic_columns=(),
+        static_columns=(),
+        horizon=2,
+        num_windows=2,
+        seasonality=4,
+        source_url="https://example.invalid",
+    )
+    ts = [pd.Timestamp("2024-01-01") + pd.Timedelta(hours=i) for i in range(12)]
+    # min_orig=1 (n_channels=1, max_tr=5): train t0=1 (tt=3) is NaN;
+    # test t0=7 (tt=9) is +inf.
+    y0: list[float | None] = [
+        1.0,
+        2.0,
+        3.0,
+        float("nan"),
+        5.0,
+        6.0,
+        7.0,
+        8.0,
+        9.0,
+        float("inf"),
+        11.0,
+        12.0,
+    ]
+    payload = _write_parquet(
+        tmp_path / "src" / "empty_check.parquet",
+        ids=["e0"],
+        timestamps=[ts],
+        columns={"y0": [y0]},
+    )
+    entry_key = "fev_bench/empty_check"
+    monkeypatch.setitem(
+        datasets._REGISTRY,
+        entry_key,
+        datasets._Entry(
+            data_id=None,
+            target="y0",
+            n_rows=0,
+            n_features=16,
+            description="synthetic empty finite check",
+            license="other",
+            citation="test",
+            forecast=task,
+            options=frozenset(
+                {"target", "context_length", "n_train", "n_test"}
+            ),
+            has_split=True,
+            task="regression",
+        ),
+    )
+    _install_fake_hub(monkeypatch, tmp_path, payload, task)
+    with pytest.raises(ValueError, match="n_train"):
+        datasets.load_dataset(entry_key, split=True, n_train=1)
+    with pytest.raises(ValueError, match="n_test"):
+        datasets.load_dataset(entry_key, split=True, n_test=1)
 
 
 def test_univariate_series_is_1d_and_multivariate_is_2d():

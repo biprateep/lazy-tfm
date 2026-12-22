@@ -10,7 +10,7 @@ Pre-committed comparison rule (updated before any benchmark result exists):
 * **Target features and baseline:** every arm (including ``tabular``) receives
   each scored target's last finite observed value ``target_last_value`` at
   ``<= t0`` and its seasonal lag ``target_seasonal_lag`` at
-  ``t0 + H - ceil(H / s) * s`` (strictly ``<= t0``, omitted if all-NaN in
+  ``t0 + H - ceil(H / s) * s`` (at or before ``t0``, omitted if all-NaN in
   training). ``seasonal_naive`` reports the analytical point forecast (CRPS
   equals MAE) with no model, seed, or GPU, summarized as a log-ratio row
   against ``classical_statistics`` like the other arms. Target remains
@@ -55,7 +55,9 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+import dataclasses
 import hashlib
+import math
 import pathlib
 import sys
 import tempfile
@@ -102,7 +104,7 @@ DEFAULT_ARMS: tuple[str, ...] = (
 REFERENCE_ARM = _fev_bench_summary.REFERENCE_ARM
 BASELINE_ARM = _fev_bench_summary.BASELINE_ARM
 KEY_COLUMNS = _fev_bench_summary.KEY_COLUMNS
-MIN_SCALE_REL_STD = _forecasting._MIN_SCALE_REL_STD  # noqa: SLF001
+MIN_SCALE_REL_STD = 1e-6
 COLUMNS = (
     "dataset",
     "source",
@@ -140,7 +142,92 @@ COLUMNS = (
 
 TaskSpec = _forecasting.ForecastTask
 EntitySeries = _forecasting.EntitySeries
-TaskTable = _forecasting.ForecastSplit
+
+
+@dataclasses.dataclass(frozen=True)
+class TaskTable(_forecasting.ForecastSplit):
+    """Causal split augmented with benchmark training scales and exclusions."""
+
+    scales: dict[str, tuple[float, str]] = dataclasses.field(
+        default_factory=dict
+    )
+    excluded_targets: dict[str, str] = dataclasses.field(default_factory=dict)
+
+
+def _training_scale(
+    histories: Sequence[np.ndarray], seasonality: int
+) -> tuple[float, str, float]:
+    """Computes training-only ``(scale, method, std_train)``."""
+    lag = max(1, int(seasonality))
+    pooled_parts = [h[np.isfinite(h)] for h in histories]
+    pooled = (
+        np.concatenate(pooled_parts)
+        if pooled_parts
+        else np.empty(0, dtype=np.float64)
+    )
+    std_tr = float(np.std(pooled)) if pooled.size else float("nan")
+    diffs: list[np.ndarray] = []
+    for h in histories:
+        if len(h) > lag:
+            d = np.abs(h[lag:] - h[:-lag])
+            f = d[np.isfinite(d)]
+            if f.size:
+                diffs.append(f)
+    if diffs:
+        mae = float(np.mean(np.concatenate(diffs)))
+        if math.isfinite(mae) and mae > 0.0:
+            return mae, "seasonal_naive", std_tr
+    if pooled.size:
+        med = float(np.median(pooled))
+        mad = float(1.4826 * np.median(np.abs(pooled - med)))
+        if math.isfinite(mad) and mad > 0.0:
+            return mad, "mad", std_tr
+        q25, q75 = np.quantile(pooled, [0.25, 0.75])
+        iqr = float(q75 - q25)
+        if math.isfinite(iqr) and iqr > 0.0:
+            return iqr, "iqr", std_tr
+    return float("nan"), "unavailable", std_tr
+
+
+def _attach_scales(
+    task: TaskSpec, split: _forecasting.ForecastSplit
+) -> TaskTable:
+    """Computes benchmark scales and exclusions from causal histories."""
+    scales: dict[str, tuple[float, str]] = {}
+    excluded: dict[str, str] = {}
+    for c in task.targets:
+        hists = split.training_histories(c)
+        sc, meth, std_tr = _training_scale(hists, task.seasonality)
+        scales[c] = (sc, meth)
+        if not math.isfinite(sc) or sc <= 0.0:
+            excluded[c] = f"non-positive scale ({meth})"
+        elif math.isfinite(std_tr) and sc < MIN_SCALE_REL_STD * std_tr:
+            excluded[c] = (
+                f"near-constant scale={sc:.3g} < "
+                f"{MIN_SCALE_REL_STD:.0e}*std={std_tr:.3g}"
+            )
+    return TaskTable(
+        X_train=split.X_train,
+        X_test=split.X_test,
+        y_train=split.y_train,
+        y_test=split.y_test,
+        target_last_train=split.target_last_train,
+        target_last_test=split.target_last_test,
+        target_lag_train=split.target_lag_train,
+        target_lag_test=split.target_lag_test,
+        train_entity_idx=split.train_entity_idx,
+        train_origins=split.train_origins,
+        train_target_idx=split.train_target_idx,
+        test_entity_idx=split.test_entity_idx,
+        test_origins=split.test_origins,
+        test_target_idx=split.test_target_idx,
+        skipped_entities=split.skipped_entities,
+        no_train_entities=split.no_train_entities,
+        histories=split.histories,
+        scales=scales,
+        excluded_targets=excluded,
+    )
+
 
 TASKS: tuple[TaskSpec, ...] = _fev_bench.TASKS
 TASKS_BY_ID: dict[str, TaskSpec] = _fev_bench.TASKS_BY_ID
@@ -258,14 +345,15 @@ def build_task_table(
     n_train: int | None = None,
     n_test: int | None = None,
 ) -> TaskTable:
-    """Builds a strictly causal split via :mod:`lazy._forecasting`."""
-    return _forecasting.build_split(
+    """Builds a strictly causal split with benchmark scales."""
+    split = _forecasting.build_split(
         task,
         entities,
         context_length=context_length,
         n_train=n_train,
         n_test=n_test,
     )
+    return _attach_scales(task, split)
 
 
 class _MatrixEncoder(_base.BaseEncoder):
@@ -767,20 +855,26 @@ def _run_benchmark(
                         "huggingface_hub.hf_hub_download",
                         return_value=str(pfiles[task.task_id]),
                     ):
-                        table = _forecasting.load_split(
+                        table = _attach_scales(
                             task,
-                            syn_home,
+                            _forecasting.load_split(
+                                task,
+                                syn_home,
+                                context_length=ctx,
+                                n_train=n_train,
+                                n_test=args.n_test,
+                            ),
+                        )
+                else:
+                    table = _attach_scales(
+                        task,
+                        _forecasting.load_split(
+                            task,
+                            datasets.data_home(args.data_home),
                             context_length=ctx,
                             n_train=n_train,
                             n_test=args.n_test,
-                        )
-                else:
-                    table = _forecasting.load_split(
-                        task,
-                        datasets.data_home(args.data_home),
-                        context_length=ctx,
-                        n_train=n_train,
-                        n_test=args.n_test,
+                        ),
                     )
             except Exception as err:  # noqa: BLE001 - record load error.
                 traceback.print_exc()
