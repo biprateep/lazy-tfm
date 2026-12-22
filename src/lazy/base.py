@@ -1038,7 +1038,9 @@ class BaseDensityRegressor(
                 ordered classes when ``rows=True``.
             rows: If ``True``, return :class:`lazy.metrics.Evaluation` with
                 per-object rows (preserving ``X.index`` when ``X`` is a
-                pandas object).
+                pandas object). When both ``X`` and ``y`` carry a pandas
+                index, rows are matched by position and ``rows`` takes the
+                index of ``X``.
 
         Returns:
             A one-row table labeled with :attr:`name_`; its ``scale``
@@ -1062,12 +1064,17 @@ class BaseDensityRegressor(
                     "scale scales the residuals of a regression; a "
                     f"classifier has none: {scale=}"
                 )
+            metrics_lib._validate_class_evaluate_args(  # noqa: SLF001 - same package.
+                metrics, levels, unseen, rows, ordered=self.ordered_
+            )
             x_index = (
                 X.index.copy()
                 if isinstance(X, (pd.DataFrame, pd.Series))
                 else None
             )
-            dist = self._class_distribution(X)
+            X_checked = self._check_features(X)
+            _inputs.class_values(y, n_rows=len(X_checked), warn=False)
+            dist = self._categorical(X_checked)
             result = metrics_lib.evaluate(
                 y,
                 dist,
@@ -1082,11 +1089,13 @@ class BaseDensityRegressor(
                 assert isinstance(result, metrics_lib.Evaluation)
                 result.rows.index = x_index
             return result
+        if not isinstance(rows, bool):
+            raise TypeError(f"rows must be a bool: {rows=}")
         if (
             metrics is not None
             or rows
-            or tuple(levels) != metrics_lib.DEFAULT_LEVELS
-            or random_state != 0
+            or not metrics_lib._is_default_levels(levels)  # noqa: SLF001 - same package.
+            or not metrics_lib._is_default_random_state(random_state)  # noqa: SLF001 - same package.
         ):
             raise NotImplementedError(
                 "metrics, levels, random_state, and rows on regression"

@@ -1399,8 +1399,54 @@ class Evaluation(NamedTuple):
 
 def _format_level(level: float) -> str:
     """Validates one coverage level in ``(0, 1)`` and formats its suffix."""
-    _inputs.check_coverage(level, name="levels")
-    return repr(float(level))
+    if isinstance(level, bool) or not isinstance(
+        level, (int, float, np.number)
+    ):
+        raise ValueError(
+            f"levels entries must be finite numbers in (0, 1): levels={level!r}"
+        )
+    value = float(level)
+    _inputs.check_coverage(value, name="levels")
+    return repr(value)
+
+
+def _is_default_levels(levels: Any) -> bool:
+    """Whether ``levels`` equals :data:`DEFAULT_LEVELS` without raising."""
+    if levels is DEFAULT_LEVELS:
+        return True
+    if isinstance(levels, (str, bytes)):
+        return False
+    try:
+        return tuple(levels) == DEFAULT_LEVELS
+    except TypeError:
+        return False
+
+
+def _is_default_random_state(random_state: Any) -> bool:
+    """Whether ``random_state`` is the default integer seed ``0``."""
+    return (
+        isinstance(random_state, int)
+        and not isinstance(random_state, bool)
+        and random_state == 0
+    )
+
+
+def _validate_class_evaluate_args(
+    metrics: str | Sequence[str] | None,
+    levels: Sequence[float],
+    unseen: str,
+    rows: Any,
+    *,
+    ordered: bool,
+) -> tuple[tuple[tuple[float, str], ...], list[str]]:
+    """Validates classification ``evaluate`` keyword arguments upfront."""
+    if not isinstance(rows, bool):
+        raise TypeError(f"rows must be a bool: {rows=}")
+    if unseen not in UNSEEN:
+        raise ValueError(f"unseen must be one of {UNSEEN}: {unseen=}")
+    checked_levels = _check_levels(levels)
+    selected = _resolve_class_metrics(metrics, checked_levels, ordered=ordered)
+    return checked_levels, selected
 
 
 def _check_levels(levels: Sequence[float]) -> tuple[tuple[float, str], ...]:
@@ -1425,18 +1471,34 @@ def _check_levels(levels: Sequence[float]) -> tuple[tuple[float, str], ...]:
 
 
 def metric_info(levels: Sequence[float] = DEFAULT_LEVELS) -> pd.DataFrame:
-    """Metadata table describing every column returned by :func:`evaluate`.
+    """Metadata table describing columns currently returned by :func:`evaluate`.
+
+    Covers classification summary and per-row columns and regression summary
+    columns currently produced by :func:`summarize_scores`. For point-error
+    metrics (``bias``, ``sigma_mad``, ``sigma_iqr``, ``outlier_threshold``,
+    and ``median_abs_error``), ``"target units"`` means the units of the
+    residual under the chosen ``scale`` (the target's units for
+    ``scale="none"``, dimensionless for ``scale="1+y"``).
+
+    Direction values:
+        * ``"lower"``: smaller values are better.
+        * ``"higher"``: larger values are better.
+        * ``"zero"``: closer to 0 is better.
+        * ``"at_least"``: a calibrated forecast achieves at least the nominal
+          coverage level (discrete credible sets include whole classes, so
+          exact calibration typically exceeds the level).
+        * ``"none"``: descriptive or identifier column with no optimization
+          direction.
 
     Args:
         levels: Coverage levels in ``(0, 1)`` whose per-level column names
-            (``set_size_<level>``, ``set_coverage_<level>``,
-            ``coverage_<level>``, ``width_<level>``) are included.
+            (``set_size_<level>``, ``set_coverage_<level>``) are included.
 
     Returns:
         A DataFrame indexed by ``"name"`` with columns ``label``, ``units``,
         ``task`` (``"both"``, ``"regression"``, ``"classification"``, or
         ``"ordered_classification"``), and ``direction`` (``"lower"``,
-        ``"higher"``, ``"zero"``, ``"nominal"``, or ``"none"``).
+        ``"higher"``, ``"zero"``, ``"at_least"``, or ``"none"``).
     """
     checked = _check_levels(levels)
     entries: list[tuple[str, str, str, str, str]] = [
@@ -1460,8 +1522,8 @@ def metric_info(levels: Sequence[float] = DEFAULT_LEVELS) -> pd.DataFrame:
         ("scale", "Residual scaling", "none", "regression", "none"),
         (
             "cde_loss",
-            "CDE loss",
-            "inverse target units (regression) / "
+            _METRICS["cde_loss"].label,
+            f"{_METRICS['cde_loss'].units} (regression) / "
             "dimensionless (classification)",
             "both",
             "lower",
@@ -1508,26 +1570,12 @@ def metric_info(levels: Sequence[float] = DEFAULT_LEVELS) -> pd.DataFrame:
                 f"Credible-set coverage ({tag})",
                 "probability",
                 "classification",
-                "nominal",
+                "at_least",
             )
         )
     entries.extend(
         [
             ("bias", "Median residual", "target units", "regression", "zero"),
-            (
-                "mae",
-                "Mean absolute error",
-                "target units",
-                "regression",
-                "lower",
-            ),
-            (
-                "rmse",
-                "Root mean squared error",
-                "target units",
-                "regression",
-                "lower",
-            ),
             ("sigma_mad", "MAD scatter", "target units", "regression", "lower"),
             ("sigma_iqr", "IQR scatter", "target units", "regression", "lower"),
             (
@@ -1558,8 +1606,20 @@ def metric_info(levels: Sequence[float] = DEFAULT_LEVELS) -> pd.DataFrame:
                 "regression",
                 "lower",
             ),
-            ("crps", "CRPS", "target units", "regression", "lower"),
-            ("nll", "Negative log likelihood", "nats", "regression", "lower"),
+            (
+                "crps",
+                _METRICS["crps"].label,
+                _METRICS["crps"].units,
+                "regression",
+                "lower",
+            ),
+            (
+                "nll",
+                _METRICS["nll"].label,
+                _METRICS["nll"].units,
+                "regression",
+                "lower",
+            ),
             (
                 "pit_ks",
                 "PIT KS statistic",
@@ -1604,31 +1664,8 @@ def metric_info(levels: Sequence[float] = DEFAULT_LEVELS) -> pd.DataFrame:
                 "regression",
                 "lower",
             ),
-        ]
-    )
-    for _, tag in checked:
-        entries.append(
-            (
-                f"coverage_{tag}",
-                f"Interval coverage ({tag})",
-                "probability",
-                "regression",
-                "nominal",
-            )
-        )
-        entries.append(
-            (
-                f"width_{tag}",
-                f"Interval width ({tag})",
-                "target units",
-                "regression",
-                "none",
-            )
-        )
-    entries.extend(
-        [
-            ("y_true", "True value or label", "none", "both", "none"),
-            ("y_pred", "Predicted value or label", "none", "both", "none"),
+            ("y_true", "True label", "none", "classification", "none"),
+            ("y_pred", "Predicted label", "none", "classification", "none"),
             (
                 "confidence",
                 "Top-class probability",
@@ -1647,16 +1684,8 @@ def metric_info(levels: Sequence[float] = DEFAULT_LEVELS) -> pd.DataFrame:
                 "pit",
                 "Probability integral transform",
                 "probability",
-                "both",
+                "ordered_classification",
                 "none",
-            ),
-            ("residual", "Residual", "target units", "regression", "zero"),
-            (
-                "abs_error",
-                "Absolute error",
-                "target units",
-                "regression",
-                "lower",
             ),
         ]
     )
@@ -1807,12 +1836,18 @@ def evaluate(
             summaries.
         levels: Distinct credible-set coverage levels in ``(0, 1)``.
         unseen: How to handle labels outside ``y_pred.classes``; see
-            :data:`UNSEEN`. Under ``"floor"``, the summary includes
-            ``n_unseen``.
+            :data:`UNSEEN`. Under ``"floor"``, the summary appends
+            ``n_unseen`` as its last column.
         random_state: Seed or NumPy Generator for the randomized PIT of
             ordered classes when ``rows=True``.
         rows: If ``True``, return ``Evaluation(summary, rows)`` with one row
             per forecast row; if ``False``, return the one-row ``summary``.
+            In ``rows``, ``"accuracy"`` and ``"balanced_accuracy"`` include
+            ``"correct"``, ``"ece"`` includes ``"confidence"``, score names
+            include their per-row loss, and ``"entropy"``,
+            ``"set_size_<level>"``, and ``"set_coverage_<level>"`` include
+            their per-row values. For ordered classes, ``rows`` always
+            includes ``"pit"`` alongside any requested metrics.
         label: Optional model name for a leading ``model`` column.
 
     Returns:
@@ -1842,7 +1877,9 @@ def evaluate(
     n = y_pred.npdf
     if n == 0:
         raise ValueError("y_pred must be non-empty: got 0 rows")
-    checked_levels = _check_levels(levels)
+    checked_levels, selected = _validate_class_evaluate_args(
+        metrics, levels, unseen, rows, ordered=y_pred.ordered
+    )
     row_index: pd.Index | None
     if isinstance(y_true, (pd.Series, pd.DataFrame)):
         row_index = y_true.index.copy()
@@ -1855,13 +1892,15 @@ def evaluate(
         raise ValueError(
             f"y_true has {len(y_values)} rows but y_pred has {n} rows"
         )
-    selected = _resolve_class_metrics(
-        metrics, checked_levels, ordered=y_pred.ordered
-    )
     selected_set = set(selected)
     want_rps = y_pred.ordered and ("rps" in selected_set)
     codes, checked_p = _class_rows(
-        y_values, y_pred.probabilities, y_pred.classes, unseen, has_rps=want_rps
+        y_values,
+        y_pred.probabilities,
+        y_pred.classes,
+        unseen,
+        has_rps=want_rps,
+        normalized=True,
     )
     score_names = [
         name
@@ -1872,16 +1911,15 @@ def evaluate(
     pred_idx = np.argmax(checked_p, axis=1)
     pred_labels = y_pred.classes[pred_idx]
     confidence = checked_p[np.arange(n), pred_idx]
-    correct = pred_idx == codes
+    correct = _correct(checked_p, codes)
     entropy_rows = y_pred.entropy() if "entropy" in selected_set else None
-    level_by_tag = {tag: lv for lv, tag in checked_levels}
     set_sizes: dict[str, npt.NDArray[np.int64]] = {}
     set_covs: dict[str, npt.NDArray[np.bool_]] = {}
-    for _, tag in checked_levels:
+    for lv, tag in checked_levels:
         size_col = f"set_size_{tag}"
         cov_col = f"set_coverage_{tag}"
         if size_col in selected_set or cov_col in selected_set:
-            cset = y_pred.credible_set(level_by_tag[tag])
+            cset = y_pred.credible_set(lv)
             if size_col in selected_set:
                 set_sizes[size_col] = cset.sum(axis=1).astype(np.int64)
             if cov_col in selected_set:
@@ -1892,8 +1930,6 @@ def evaluate(
         summary_row["model"] = label
     summary_row["n"] = n
     summary_row["n_classes"] = checked_p.shape[1]
-    if unseen == "floor":
-        summary_row["n_unseen"] = int((codes < 0).sum())
     for col in selected:
         if col in terms:
             summary_row[col] = float(np.mean(terms[col]))
@@ -1912,6 +1948,8 @@ def evaluate(
             summary_row[col] = float(np.mean(set_sizes[col]))
         elif col in set_covs:
             summary_row[col] = float(np.mean(set_covs[col]))
+    if unseen == "floor":
+        summary_row["n_unseen"] = int((codes < 0).sum())
     summary = pd.DataFrame([summary_row])
     if not rows:
         return summary
@@ -1935,13 +1973,9 @@ def evaluate(
         elif col in set_covs:
             row_data[col] = set_covs[col]
     if y_pred.ordered:
-        draws = np.random.default_rng(random_state).uniform(size=n)
-        seen = codes >= 0
-        safe_codes = np.maximum(codes, 0)
-        cum = np.cumsum(checked_p, axis=1)[np.arange(n), safe_codes]
-        mass = checked_p[np.arange(n), safe_codes]
-        pit_vals = np.clip(cum - mass + draws * mass, 0.0, 1.0)
-        row_data["pit"] = np.where(seen, pit_vals, np.nan)
+        row_data["pit"] = distributions._categorical_pit(  # noqa: SLF001 - same package.
+            checked_p, codes, random_state
+        )
     rows_df = pd.DataFrame(row_data, index=row_index)
     return Evaluation(summary=summary, rows=rows_df)
 
@@ -2286,7 +2320,9 @@ def summarize_classes(
     The columns are ``n``, ``n_classes``, the means of each of
     :data:`CLASS_SCORES` (``rps`` NaN unless ``ordered``), ``accuracy``,
     ``balanced_accuracy`` and ``ece`` (:func:`expected_calibration_error`).
-    A classifier's ``evaluate`` gives this table.
+    For a :class:`~lazy.distributions.CategoricalDistribution` (and a
+    classifier's ``evaluate``), use :func:`evaluate`, which adds entropy,
+    credible-set columns, and optional per-row output.
 
     Args:
         y_true: The true labels, shape (n,): labels of ``classes``.
@@ -2469,6 +2505,7 @@ def _class_rows(
     floor: float = NLL_DENSITY_FLOOR,
     *,
     has_rps: bool = False,
+    normalized: bool = False,
 ) -> tuple[_typing.IntArray, _typing.FloatArray]:
     """The class of each row, and the probabilities checked and normalized.
 
@@ -2480,6 +2517,9 @@ def _class_rows(
         floor: The log loss's probability floor, checked here.
         has_rps: Whether the caller also evaluates RPS, which produces ``NaN``
             for unseen labels because they have no rank among the classes.
+        normalized: If ``True``, skip copying and re-normalizing
+            ``probabilities`` (used when rows already come from a
+            :class:`~lazy.distributions.CategoricalDistribution`).
 
     Returns:
         A tuple (codes, probabilities): each row's column, -1 for a label
@@ -2494,13 +2534,24 @@ def _class_rows(
     if unseen not in UNSEEN:
         raise ValueError(f"unseen must be one of {UNSEEN}: {unseen=}")
     _check_floor(floor)
-    p = np.array(probabilities, dtype=np.float64)
-    if p.ndim != 2:
-        raise ValueError(f"probabilities must have shape (n, K): {p.shape=}")
-    p = _arrays.normalize_probability_rows(
-        p,
-        zero_total_message="every row of probabilities needs a positive sum",
-    )
+    if normalized:
+        p = np.asarray(probabilities, dtype=np.float64)
+        if p.ndim != 2:
+            raise ValueError(
+                f"probabilities must have shape (n, K): {p.shape=}"
+            )
+    else:
+        p = np.array(probabilities, dtype=np.float64)
+        if p.ndim != 2:
+            raise ValueError(
+                f"probabilities must have shape (n, K): {p.shape=}"
+            )
+        p = _arrays.normalize_probability_rows(
+            p,
+            zero_total_message=(
+                "every row of probabilities needs a positive sum"
+            ),
+        )
     labels = np.arange(p.shape[1]) if classes is None else np.asarray(classes)
     if labels.shape != (p.shape[1],):
         raise ValueError(

@@ -631,7 +631,9 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 ordered classes when ``rows=True``.
             rows: If ``True``, return :class:`lazy.metrics.Evaluation` with
                 per-object rows (preserving ``X.index`` when ``X`` is a
-                pandas object).
+                pandas object). When both ``X`` and ``y`` carry a pandas
+                index, rows are matched by position and ``rows`` takes the
+                index of ``X``.
 
         Returns:
             The result of
@@ -645,6 +647,15 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         x_index = (
             X.index.copy() if isinstance(X, (pd.DataFrame, pd.Series)) else None
         )
+        extra: dict[str, Any] = {}
+        if metrics is not None:
+            extra["metrics"] = metrics
+        if not metrics_lib._is_default_levels(levels):  # noqa: SLF001 - same package.
+            extra["levels"] = levels
+        if not metrics_lib._is_default_random_state(random_state):  # noqa: SLF001 - same package.
+            extra["random_state"] = random_state
+        if rows is not False:
+            extra["rows"] = rows
         result = self.steps[-1][1].evaluate(
             self._features(X),
             y,
@@ -652,10 +663,7 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             y_grid,
             scale=scale,
             unseen=unseen,
-            metrics=metrics,
-            levels=levels,
-            random_state=random_state,
-            rows=rows,
+            **extra,
         )
         if rows and x_index is not None:
             result.rows.index = x_index

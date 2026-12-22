@@ -79,7 +79,7 @@ probabilities, and `task_` the task that was read.
 | `predict_distribution` | A {class}`~lazy.distributions.CategoricalDistribution`: the probabilities with their labels, the mode, the entropy, sampling and credible sets; an ordinal one adds the CDF, quantiles and the PIT. |
 | `predict_set` | Each row's credible set, the most probable classes until their probability reaches `coverage`, as a boolean mask of shape `(n_samples, n_classes)`. |
 | `score` | Minus the task's proper score (higher is better): full Brier score ({func}`~lazy.metrics.brier_score`) for nominal classes, RPS ({func}`~lazy.metrics.ranked_probability_score`) for ordered classes. |
-| `evaluate` | The class scores below, as one row of a table. |
+| `evaluate` | A one-row table of the class scores below plus `entropy` and per-level credible-set columns (`set_size_<level>`, `set_coverage_<level>`), with optional `rows=True` returning `Evaluation(summary, rows)`. |
 
 The methods that need numbers (`predict_pdf`, `predict_cdf`,
 `predict_quantiles`, `predict_interval`, `predict_pit`) raise `TypeError` on
@@ -119,6 +119,9 @@ being better except the accuracies:
 | Accuracy | {func}`~lazy.metrics.accuracy` | Of the most probable class. |
 | Balanced accuracy | {func}`~lazy.metrics.balanced_accuracy` | The mean of each true class's recall. |
 | Expected calibration error | {func}`~lazy.metrics.expected_calibration_error` | Of the top class, in 15 bins of equal counts. |
+| Shannon entropy | {meth}`~lazy.distributions.CategoricalDistribution.entropy` | $-\sum_k p_k \log p_k$, in nats (mean in `evaluate`). |
+| Credible-set size | {func}`~lazy.metrics.evaluate` | `set_size_<level>`: mean number of classes in the smallest set holding `level` probability. |
+| Credible-set coverage | {func}`~lazy.metrics.evaluate` | `set_coverage_<level>`: share of rows covered; a lower bound for a calibrated forecast because discrete sets include whole classes. |
 
 {func}`~lazy.metrics.reliability` returns the per-bin table behind
 {func}`~lazy.metrics.expected_calibration_error`: one row per
@@ -135,13 +138,16 @@ distribution when `ordered=True`).
 {class}`~lazy.distributions.CategoricalDistribution` without refitting and adds
 mean Shannon `entropy` plus per-level credible-set columns
 (`set_size_<level>`, `set_coverage_<level>`, defaulting to `levels=(0.68, 0.95)`).
+Because discrete credible sets include whole classes, `set_coverage_<level>` is
+a lower bound for a calibrated forecast (direction `"at_least"` in
+{func}`~lazy.metrics.metric_info`).
 Pass `rows=True` to receive an {class}`~lazy.metrics.Evaluation` named tuple
 `(summary, rows)` containing one row per object (including the randomized `pit`
 for ordered classes, seeded by `random_state`).
 {func}`~lazy.metrics.metric_info` returns a metadata table listing each
 column's label, units, task, and direction. A classifier's `evaluate` method
 delegates to {func}`~lazy.metrics.evaluate` in a single forward pass, and
-adds `n_unseen` under `unseen="floor"`.
+appends `n_unseen` as the last summary column under `unseen="floor"`.
 {func}`~lazy.metrics.summarize_classes` remains available for raw probability
 arrays, and {func}`~lazy.metrics.density_scorer` scores a classifier with any
 name in {data}`~lazy.metrics.SCORER_NAMES`: `"auto"` (the default: the full
