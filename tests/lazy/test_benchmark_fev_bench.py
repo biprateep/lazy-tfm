@@ -3,6 +3,7 @@
 """Offline unit tests for ``benchmarks/fev_bench.py``."""
 
 import dataclasses
+import hashlib
 import importlib.util
 import pathlib
 import sys
@@ -42,11 +43,15 @@ def _make_clean_task_entities(bench, *, seed: int = 7):
     """Builds synthetic entities whose values encode (entity, channel, t)."""
     del seed
     task = bench.TaskSpec(
+        name="leak_test",
         task_id="leak_test",
+        suite="fev_bench",
         source="synth",
-        dataset_config="leak_test",
+        repo_id=bench.FEV_DATASETS_REPO,
+        revision=bench.FEV_DATASETS_REVISION,
         parquet_path="leak.parquet",
-        download_bytes=0,
+        sha256="0" * 64,
+        size_bytes=0,
         n_series=2,
         targets=("y0", "y1"),
         known_dynamic_columns=("k0",),
@@ -278,22 +283,6 @@ def test_extended_leakage_harness_catches_all_injected_leaks(bench):
 def test_load_fev_task_parquet_edge_cases_and_entity_skip(
     bench, monkeypatch, tmp_path
 ):
-    task = bench.TaskSpec(
-        task_id="edge_task",
-        source="synth",
-        dataset_config="edge_task",
-        parquet_path="edge.parquet",
-        download_bytes=0,
-        n_series=5,
-        targets=("y_ok", "y_const", "y_empty"),
-        known_dynamic_columns=("k0",),
-        past_dynamic_columns=(),
-        static_columns=("site",),
-        horizon=2,
-        num_windows=2,
-        seasonality=4,
-        source_url="synthetic://local",
-    )
     ts_long = [
         pd.Timestamp("2024-01-01 00:00:00+00:00") + pd.Timedelta(hours=i)
         for i in range(20)
@@ -349,10 +338,31 @@ def test_load_fev_task_parquet_edge_cases_and_entity_skip(
         ),
         pfile,
     )
+    digest = hashlib.sha256(pfile.read_bytes()).hexdigest()
+    task = bench.TaskSpec(
+        name="edge_task",
+        task_id="edge_task",
+        suite="fev_bench",
+        source="synth",
+        repo_id=bench.FEV_DATASETS_REPO,
+        revision=bench.FEV_DATASETS_REVISION,
+        parquet_path="edge.parquet",
+        sha256=digest,
+        size_bytes=pfile.stat().st_size,
+        n_series=5,
+        targets=("y_ok", "y_const", "y_empty"),
+        known_dynamic_columns=("k0",),
+        past_dynamic_columns=(),
+        static_columns=("site",),
+        horizon=2,
+        num_windows=2,
+        seasonality=4,
+        source_url="synthetic://local",
+    )
     monkeypatch.setattr(
         huggingface_hub, "hf_hub_download", lambda **kw: str(pfile)
     )
-    ents = bench.load_fev_task(task)
+    ents = bench.load_fev_task(task, str(tmp_path / "cache"))
     assert all(e.timestamps.tz is None for e in ents)
     tbl = bench.build_task_table(task, ents, context_length=12, n_train=10)
     assert "short" in tbl.skipped_entities
@@ -410,11 +420,15 @@ def test_entity_test_origins_matches_upstream_fev_slicing_and_short_series(
 
     # Short series with horizon + 1 <= length < 2 * horizon yields 1 window.
     short_task = bench.TaskSpec(
+        name="short_test",
         task_id="short_test",
+        suite="fev_bench",
         source="synth",
-        dataset_config="short_test",
+        repo_id=bench.FEV_DATASETS_REPO,
+        revision=bench.FEV_DATASETS_REVISION,
         parquet_path="short.parquet",
-        download_bytes=0,
+        sha256="0" * 64,
+        size_bytes=0,
         n_series=3,
         targets=("y0",),
         known_dynamic_columns=(),
@@ -473,11 +487,15 @@ def test_single_encode_cache_off_clear_cache_and_synthetic_run(
     monkeypatch.setattr(lazy, "is_cached", lambda *a, **kw: True)
 
     t100 = bench.TaskSpec(
+        name="t100",
         task_id="t100",
+        suite="fev_bench",
         source="boom",
-        dataset_config="t100",
+        repo_id=bench.FEV_DATASETS_REPO,
+        revision=bench.FEV_DATASETS_REVISION,
         parquet_path="t.parquet",
-        download_bytes=0,
+        sha256="0" * 64,
+        size_bytes=0,
         n_series=1,
         targets=tuple(f"c{i}" for i in range(11)),
         known_dynamic_columns=(),
@@ -608,7 +626,7 @@ def test_preflight_stops_before_loading_first_task(
     def _forbid(*args, **kwargs):
         raise AssertionError("must not load parquet before preflight")
 
-    monkeypatch.setattr(bench, "load_fev_task", _forbid)
+    monkeypatch.setattr(bench._forecasting, "load_split", _forbid)
 
     def _missing_fit(self, X, y=None):
         del X, y
@@ -891,9 +909,9 @@ def test_load_error_continues_to_next_task(bench, monkeypatch, tmp_path):
     fake_encoders.install(monkeypatch, tmp_path / "weights")
     monkeypatch.setattr(lazy, "is_cached", lambda *a, **kw: True)
     monkeypatch.setattr(
-        bench,
-        "load_fev_task",
-        lambda task, data_home=None: (_ for _ in ()).throw(
+        bench._forecasting,
+        "load_split",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
             OSError("simulated hub failure")
         ),
     )

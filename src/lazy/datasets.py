@@ -56,9 +56,10 @@ For trying a model on something other than photometry, :func:`load_dataset`
 loads a regression or classification dataset by name -- DC1, OpenML datasets
 pinned to their ids, TabArena's 51 tasks, OpenML-CTR23's 35 tasks,
 MulTaBench's 80 tables with text or images, PYRREGULAR's 34 irregular
-time-series classification datasets (``"pyrregular/<name>"``), PLAsTiCC's
-light curves (``"plasticc_ddf"`` and ``"plasticc_ddf_classes"``), or
-``"chirp"``, a
+time-series classification datasets (``"pyrregular/<name>"``),
+``fev-bench``'s 35 multi-target forecasting tasks (``"fev_bench/<name>"``),
+PLAsTiCC's light curves (``"plasticc_ddf"`` and ``"plasticc_ddf_classes"``),
+or ``"chirp"``, a
 one-feature toy curve with chunks cut out, generated on the spot --
 downloading it once and caching it under :func:`data_home`, and
 :func:`list_datasets` lists them without downloading anything::
@@ -95,6 +96,8 @@ from sklearn import datasets as sklearn_datasets
 
 from lazy import _checksum
 from lazy import _ctr23
+from lazy import _fev_bench
+from lazy import _forecasting
 from lazy import _home
 from lazy import _inputs
 from lazy import _multabench
@@ -1433,8 +1436,8 @@ class Dataset:
         description: What the dataset is, in one line.
         source: Where it comes from: ``"OpenML <data_id>"``,
             ``"OpenML task <task_id>"`` for a task of TabArena or
-            OpenML-CTR23, a Zenodo record, or a MulTaBench repository on
-            the Hugging Face Hub.
+            OpenML-CTR23, a Zenodo record, or a Hugging Face Hub repository
+            (MulTaBench, PYRREGULAR, or ``fev-bench``).
         license: The license the source states.
         url: The source's page for the dataset.
         citation: The reference to cite when using it, or ``""`` for none.
@@ -1484,8 +1487,10 @@ class _Entry:
             its categories from worst to best.
         generated: Whether the data is generated on the spot by
             :func:`_make_chirp` rather than downloaded.
+        forecast: The pinned forecasting task it is, or ``None``.
         multabench: The MulTaBench dataset it is, or ``None``.
         openml_task: The OpenML task that fixes its splits, or ``None``.
+        pyrregular: The PYRREGULAR dataset it is, or ``None``.
         zenodo: The Zenodo record it is published in, or ``None``.
         options: The keywords of :func:`load_dataset` that it takes beyond
             the common ones.
@@ -1513,6 +1518,7 @@ class _Entry:
 
     generated: bool = False
     parser: Literal["auto", "liac-arff"] = "auto"
+    forecast: _forecasting.ForecastTask | None = None
     multabench: _multabench.Table | None = None
     openml_task: _openml_tasks.Task | None = None
     pyrregular: _pyrregular.Table | None = None
@@ -1526,6 +1532,8 @@ class _Entry:
         """Where the data comes from."""
         if self.generated:
             return "Generated"
+        if self.forecast is not None:
+            return f"Hugging Face {self.forecast.repo_id}"
         if self.multabench is not None:
             return f"Hugging Face multabench/{self.multabench.repo}"
         if self.pyrregular is not None:
@@ -1543,6 +1551,8 @@ class _Entry:
             return (
                 "https://lazy-tfm.readthedocs.io/en/latest/guide/datasets.html"
             )
+        if self.forecast is not None:
+            return self.forecast.url
         if self.multabench is not None:
             return (
                 "https://huggingface.co/datasets/multabench/"
@@ -1837,6 +1847,32 @@ _REGISTRY.update(
     }
 )
 
+# fev-bench's 35 multi-target forecasting tasks.
+_REGISTRY.update(
+    {
+        f"{_fev_bench.PREFIX}{name}": _Entry(
+            data_id=None,
+            target=task.targets[0],
+            n_rows=task.default_n_rows,
+            n_features=task.default_n_features,
+            description=(
+                f"fev-bench ({task.source}): {task.n_series} series,"
+                f" {len(task.targets)} targets, horizon {task.horizon},"
+                f" {task.num_windows} windows, season {task.seasonality}"
+            ),
+            license=f"other (research only; source: {task.source_url})",
+            citation=_fev_bench.CITATION,
+            forecast=task,
+            options=frozenset(
+                {"target", "context_length", "n_train", "n_test"}
+            ),
+            has_split=True,
+            task="regression",
+        )
+        for name, task in _fev_bench.DATASETS.items()
+    }
+)
+
 
 def list_datasets() -> pd.DataFrame:
     """Lists the datasets :func:`load_dataset` knows, without downloading any.
@@ -1958,6 +1994,24 @@ def load_dataset(
     an unordered :class:`pandas.Categorical` target, using only base
     dependencies (``h5py`` and ``huggingface-hub``).
 
+    The datasets named ``"fev_bench/<name>"`` are the 35 multi-target
+    forecasting tasks of ``fev-bench`` (Shchur et al. 2025, arXiv:2509.26468),
+    pinned to a commit on Hugging Face Hub (``autogluon/fev_datasets``),
+    verified against pinned SHA-256 digests, and cached under
+    ``data_home()/"fev_bench"``. They need the ``multabench`` extra
+    (``pyarrow``) to read parquet files. Each returns tabular origin/target
+    features, ``target_last_value``, optional ``target_seasonal_lag``, and a
+    ``"series"`` column of trailing float64 context windows
+    (``modalities={"series": "time"}``). Only the horizon-end step (forecast
+    origin plus horizon) is predicted, and rows with missing or non-finite
+    targets are dropped after ``n_train`` and ``n_test`` subsampling, so row
+    counts can differ from official ``fev-bench`` window counts. Always pass
+    ``split=True`` when evaluating: with ``split=False``, later rows' context
+    windows contain earlier rows' targets, so randomly splitting the
+    concatenated table leaks future information. Random cross-validation
+    inside ``train`` leaks too (on ``fev_bench/ett_1w``, 10 of 36 training
+    targets lie in the window of another training row), so validate by time.
+
     ``"plasticc_ddf"`` is PLAsTiCC's simulated LSST light curves of the
     extragalactic objects in the Deep Drilling Fields, from Zenodo record
     2539456, with the target ``true_z``. Each ``flux_<band>`` column, one
@@ -2003,11 +2057,15 @@ def load_dataset(
         name: A dataset's name, one of the index of :func:`list_datasets`.
         split: When ``True``, return the dataset's own train/test split:
             DC1's challenge split, the chirp's gaps as the test rows,
-            PYRREGULAR's default train/test split, or the split ``fold`` of
-            MulTaBench, TabArena or OpenML-CTR23.
+            PYRREGULAR's default train/test split, ``fev-bench``'s causal
+            forecasting split, or the split ``fold`` of MulTaBench,
+            TabArena or OpenML-CTR23.
             The other OpenML datasets have none.
             When ``False``, the training and test rows come concatenated,
-            in that order.
+            in that order. For ``"fev_bench/<name>"``, prefer ``split=True``
+            because later rows' windows contain earlier rows' targets and
+            randomly splitting the joined table or ``train`` leaks; validate
+            by time.
         data_home: Cache directory; see :func:`data_home`.
         return_X_y: When ``True``, return only the features and the target.
         **options: The chirp's options, which no other dataset takes:
@@ -2025,7 +2083,14 @@ def load_dataset(
             download the images, default ``True``; without them an image
             column holds the files' names within the dataset). A TabArena or
             OpenML-CTR23 dataset's option: ``fold`` (its split, default 0),
-            with ``split`` only. PLAsTiCC's option: ``raw`` (whether to
+            with ``split`` only. A ``fev-bench`` dataset's options:
+            ``target`` (target column name, default the first listed target),
+            ``context_length`` (trailing window length or ``None`` for full
+            history, default 512), ``n_train`` (training row cap applied before
+            non-finite targets are dropped, or ``None``, default 512), and
+            ``n_test`` (test row cap applied before non-finite targets are
+            dropped, or ``None``, default ``None``). PLAsTiCC's option:
+            ``raw`` (whether to
             return every object and every column of the files, default
             ``False``).
 
@@ -2043,9 +2108,14 @@ def load_dataset(
         ValueError: If ``name`` is not a known dataset, ``split`` is asked of
             one without a split, the source's categories of an ordered column
             are not the expected ones, the chirp's gaps do not fit in
-            their segments or a count is negative, or ``fold`` or ``size``
-            is given without ``split`` or is not one of its values.
-        ImportError: If a MulTaBench dataset is asked for without pyarrow.
+            their segments or a count is negative, ``fold`` or ``size``
+            is given without ``split`` or is not one of its values, or for a
+            ``fev-bench`` dataset ``target`` is unknown, ``context_length``,
+            ``n_train`` or ``n_test`` is not a positive integer (booleans
+            rejected), or no finite training or test targets remain under
+            ``n_train`` or ``n_test``.
+        ImportError: If a MulTaBench or ``fev-bench`` dataset is asked for
+            without pyarrow.
         TypeError: If ``options`` holds a keyword that the dataset does
             not take, or ``images`` or ``raw`` is not a bool.
         OSError: If a download fails or does not match its checksum.
@@ -2072,11 +2142,16 @@ def load_dataset(
             " sklearn.model_selection.train_test_split"
         )
     modalities: dict[str, str] = {}
+    target_name = entry.target
     parts: list[tuple[pd.DataFrame, _Target]]
     if entry.multabench is not None:
         parts, modalities = _load_multabench(entry, split, data_home, **options)
     elif entry.pyrregular is not None:
         parts, modalities = _load_pyrregular(entry, data_home)
+    elif entry.forecast is not None:
+        parts, modalities, target_name = _load_forecast(
+            entry, data_home, **options
+        )
     elif entry.openml_task is not None:
         parts = _load_openml_task(entry, name, split, data_home, **options)
     elif entry.generated:
@@ -2134,7 +2209,7 @@ def load_dataset(
             name=name,
             X=X,
             y=y,
-            target=entry.target,
+            target=target_name,
             description=entry.description,
             source=entry.source,
             license=entry.license,
@@ -2231,6 +2306,43 @@ def _load_pyrregular(
         (X.iloc[train_idx], y[train_idx]),
         (X.iloc[test_idx], y[test_idx]),
     ], modalities
+
+
+def _load_forecast(
+    entry: _Entry,
+    root: str | pathlib.Path | None,
+    *,
+    target: str | None = None,
+    context_length: int | None = 512,
+    n_train: int | None = 512,
+    n_test: int | None = None,
+) -> tuple[list[tuple[pd.DataFrame, _Target]], dict[str, str], str]:
+    """Loads a forecasting dataset split into causal train and test parts.
+
+    Args:
+        entry: The dataset's registry entry.
+        root: The ``data_home`` argument.
+        target: Target column name, or ``None`` for the default first target.
+        context_length: Trailing context length, or ``None`` for full history.
+        n_train: Maximum training rows kept, or ``None`` for all.
+        n_test: Maximum test rows kept, or ``None`` for all.
+
+    Returns:
+        The parts, ``[(X_train, y_train), (X_test, y_test)]``, ``modalities``,
+        and the selected target column name.
+    """
+    task = entry.forecast
+    assert task is not None
+    parts, modalities = _forecasting.load(
+        task,
+        _resolve_home(root),
+        target=target,
+        context_length=context_length,
+        n_train=n_train,
+        n_test=n_test,
+    )
+    chosen_target = task.targets[0] if target is None else target
+    return list(parts), modalities, chosen_target
 
 
 def _fetch_openml(
