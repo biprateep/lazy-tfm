@@ -493,11 +493,12 @@ def _assert_a_point_mass(model, value, X_test):
     np.testing.assert_array_equal(dist.pmf(np.full(len(X_test), value)), 1.0)
     np.testing.assert_array_equal(dist.cdf(np.array([value]))[:, 0], 1.0)
     pit = model.predict_pit(X_test, np.full(len(X_test), value), random_state=0)
-    assert np.all((pit >= 0.0) & (pit <= 1.0))
-    np.testing.assert_array_equal(
-        pit,
-        model.predict_pit(X_test, np.full(len(X_test), value), random_state=0),
+    expected_pit = np.random.default_rng(0).uniform(size=len(X_test))
+    np.testing.assert_array_equal(pit, expected_pit)
+    pit_other = model.predict_pit(
+        X_test, np.full(len(X_test), value), random_state=7
     )
+    assert not np.array_equal(pit, pit_other)
     np.testing.assert_array_equal(
         model.predict_pit(X_test, np.full(len(X_test), value - 1.0)), 0.0
     )

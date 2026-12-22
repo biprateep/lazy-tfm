@@ -877,8 +877,19 @@ def test_predict_pit_and_evaluate_are_chunk_invariant_with_atoms(monkeypatch):
 
     model = _AtomStandIn().fit(X, y)
     model.chunk_size = 100
+    pit_default = model.predict_pit(X, y)
     pit_one = model.predict_pit(X, y, random_state=7)
     eval_one = model.evaluate(X, y)
+    expected_default = model.predict_distribution(X).pit(y, random_state=0)
+    expected_seven = model.predict_distribution(X).pit(y, random_state=7)
+    np.testing.assert_array_equal(pit_default, expected_default)
+    np.testing.assert_array_equal(pit_one, expected_seven)
+    assert not np.array_equal(pit_default, pit_one)
+    # evaluate() uses default seed 0, matching predict_pit(X, y).
+    pit_stats = lazy.metrics.pit_statistics(pit_default)
+    assert eval_one["pit_ks"].iloc[0] == pytest.approx(
+        pit_stats["pit_ks"], abs=1e-12
+    )
 
     model.chunk_size = 6
     pit_many = model.predict_pit(X, y, random_state=7)

@@ -18,7 +18,7 @@ returns:
 | `predict_distribution(X)`           | The model's own distributions, before any grid (see below). |
 | `predict_quantiles(X, quantiles)`   | `(n_samples, n_quantiles)` values, exact.                   |
 | `predict_interval(X, coverage)`     | `(n_samples, 2)` bounds of the central interval, exact.     |
-| `predict_pit(X, y)`                 | `(n_samples,)` PIT values (CDF at the true value), exact.   |
+| `predict_pit(X, y)`                 | `(n_samples,)` PIT values (randomized at atoms), exact.     |
 | `predict(X, method="median")`       | One value per row: `median`, `mean`, `mode` or `peak_mean`. |
 | `score(X, y)`                       | Negative CDE loss, so higher is better.                     |
 | `evaluate(X, y)`                    | A one-row table of every diagnostic metric.                 |
@@ -46,7 +46,7 @@ DESC's [qp](https://github.com/LSSTDESC/qp):
 dist = model.predict_distribution(X_test)   # one per row
 dist.pdf(y)            # densities at any values of y
 dist.cdf(y)            # cumulative probabilities
-dist.pit(y_true)       # each row's CDF at its own value
+dist.pit(y_true)       # each row's PIT (randomized at atoms)
 dist.crps(y_true)      # each row's CRPS, exact
 dist.ppf([0.16, 0.5, 0.84])                # quantiles, exact
 dist.mean(), dist.median(), dist.mode(), dist.std()
@@ -62,8 +62,10 @@ a grid, and
 `predict_interval(X, coverage)` gives the bounds of the central interval in the
 same way. The `pdf` and `cdf` methods evaluate every row at every value, so
 `dist.cdf(y_true)` has shape `(n, n)`. The `pit` method instead evaluates each
-row at its own value, $F_i(y_i)$, which is the diagonal of that array, and
-`predict_pit(X, y)` equals `predict_distribution(X).pit(y)` in the same way.
+row at its own value: $F_i(y_i)$ where there is no point mass (matching the
+diagonal of `dist.cdf(y_true)`), and a uniform draw on $[F_i(y_i-), F_i(y_i)]$
+at any atom, using `random_state`; `predict_pit(X, y, random_state=...)`
+delegates to it in the same way.
 The `crps` method returns each row's exact continuous ranked probability score
 directly from the native distribution, without a grid.
 
@@ -253,7 +255,8 @@ and the PIT values of a well-calibrated set of densities are uniform on [0,
 `predict_pit` and `dist.pit(values, random_state=0)` compute it directly from
 the native distribution (randomized uniformly within `[F(y-), F(y)]` at any
 point mass/atom, and equal to `F(y)` everywhere else; `dist.pmf(values)`
-returns the atom masses while `dist.pdf(values)` stays `0` at atoms). With
+returns the atom masses while `dist.pdf(values)` leaves point masses out and
+returns the continuous density at or immediately to the right of `values`). With
 `y_grid=None`, `evaluate` and {func}`~lazy.metrics.density_scorer` also score
 regression models (`crps`, `nll`, `cde_loss`, and PIT values) directly on the
 native distribution rather than on the default grid; pass an explicit `y_grid`

@@ -642,16 +642,7 @@ def test_mixture_to_histogram_matches_mixture_with_an_interior_atom():
     hist_ppf = hist.ppf(levels)
     np.testing.assert_allclose(hist_ppf, expected_ppf, rtol=0, atol=1e-10)
     np.testing.assert_array_equal(hist_ppf[:, [2, 3, 4]], 0.0)
-    # Direct-density mixture.mode() sees an exact 1/6 vs 1/6 tie across
-    # [-1, 0] and [0, 2] and returns the first interval (-0.5), whereas
-    # hist.to_histogram() rounds 1 - 2/3 up by 1 ULP and picks 1.0.
-    np.testing.assert_array_equal(mixture.mode(), [-0.5])
-    np.testing.assert_allclose(
-        hist.pdf(hist.mode()),
-        mixture.pdf(mixture.mode()),
-        rtol=0,
-        atol=1e-10,
-    )
+    np.testing.assert_allclose(hist.mode(), mixture.mode(), rtol=0, atol=1e-10)
     grid = lazy.Grid.linear(-1.0, 2.0, 6, normalization="histogram")
     np.testing.assert_allclose(
         hist.on_grid(grid), mixture.on_grid(grid), rtol=0, atol=1e-10
@@ -1948,23 +1939,26 @@ def test_mixture_ppf_endpoints_stay_inside_support():
     mixed = distributions.MixtureDistribution((h1, q), [0.4, 0.6])
     np.testing.assert_array_equal(mixed.ppf([0.0, 1.0]), [[1.0, 3.5]])
 
-
-def test_mixture_mode_ignores_one_ulp_rounding_sliver_and_handles_pure_atoms():
-    e1 = np.array([0.0, 0.001, 0.5, 0.51, 1.0])
-    e2 = np.array([0.0, np.nextafter(0.001, np.inf), 0.5, 0.51, 1.0])
-    probs = np.array([[0.5, 0.01, 0.29, 0.19]])
-    mix = distributions.MixtureDistribution(
-        (
-            distributions.HistogramDistribution(e1, probs),
-            distributions.HistogramDistribution(e2, probs),
-        ),
-        np.array([1.0 / 3.0, 2.0 / 3.0]),
+    # Weight-0 component with wider bounds does not widen support.
+    wide_zero = distributions.HistogramDistribution(
+        [-100.0, 0.0, 100.0], [[0.5, 0.5]]
     )
-    # True density on [0, 0.001] is 500; sliver density is ~333.34.
-    assert mix.mode()[0] == pytest.approx(0.0005, rel=0, abs=1e-15)
+    weighted = distributions.MixtureDistribution((h1, wide_zero), [1.0, 0.0])
+    np.testing.assert_array_equal(weighted.ppf([0.0, 1.0]), [[1.0, 2.0]])
 
-    # Pure point-mass mixture picks heaviest atom location.
-    a1 = distributions.HistogramDistribution([1.0, 1.0], [[1.0]])
-    a2 = distributions.HistogramDistribution([3.0, 3.0], [[1.0]])
-    pure = distributions.MixtureDistribution((a1, a2), [0.2, 0.8])
-    assert pure.mode()[0] == 3.0
+
+def test_mixture_with_one_atom_component_randomizes_pit():
+    with_atom = distributions.HistogramDistribution(
+        [0.0, 1.0, 1.0, 2.0], [[0.2, 0.5, 0.3]]
+    )
+    atom_free = distributions.HistogramDistribution([0.0, 2.0], [[1.0]])
+    mix = distributions.MixtureDistribution((with_atom, atom_free), [0.4, 0.6])
+    y = np.array([1.0])
+    p0 = mix.pit(y, random_state=0)
+    p1 = mix.pit(y, random_state=7)
+    # F(1-) = 0.4 * 0.2 + 0.6 * 0.5 = 0.38; F(1) = 0.58.
+    expected0 = 0.38 + np.random.default_rng(0).uniform() * 0.20
+    expected1 = 0.38 + np.random.default_rng(7).uniform() * 0.20
+    np.testing.assert_allclose(p0, [expected0], rtol=0, atol=1e-15)
+    np.testing.assert_allclose(p1, [expected1], rtol=0, atol=1e-15)
+    assert p0[0] != p1[0]

@@ -597,42 +597,6 @@ def _histogram_mean(bins: _typing.FloatArray, probabilities: Any) -> Any:
     return probabilities @ xp.asarray(0.5 * (bins[:-1] + bins[1:]))
 
 
-def _component_interval_densities(
-    component: Distribution, left_edges: _typing.FloatArray
-) -> _typing.FloatArray:
-    """Each row's constant density on open intervals starting at ``left_edges``.
-
-    Uses ``side="right" - 1`` so zero-width atom buckets are skipped directly,
-    avoiding CDF-subtraction slivers in :meth:`MixtureDistribution.mode`.
-    """
-    if isinstance(component, HistogramDistribution):
-        widths = component.widths
-        probs = component.probabilities
-        idx = np.searchsorted(component.bins, left_edges, side="right") - 1
-        valid = (idx >= 0) & (idx < widths.size)
-        clipped = np.clip(idx, 0, widths.size - 1)
-        pos = widths[clipped] > 0
-        safe_w = np.where(pos, widths[clipped], 1.0)
-        return np.where(valid & pos, probs[:, clipped] / safe_w, 0.0)
-    if isinstance(component, QuantileDistribution):
-        levels, knots = _knots(component.quants, component.locs)
-        dm = np.diff(levels)
-        out = np.zeros((component.npdf, left_edges.size), dtype=np.float64)
-        for row in range(component.npdf):
-            row_knots = knots[row]
-            dx = np.diff(row_knots)
-            idx = np.searchsorted(row_knots, left_edges, side="right") - 1
-            valid = (idx >= 0) & (idx < dx.size)
-            clipped = np.clip(idx, 0, dx.size - 1)
-            pos = dx[clipped] > 0
-            safe_dx = np.where(pos, dx[clipped], 1.0)
-            out[row] = np.where(valid & pos, dm[clipped] / safe_dx, 0.0)
-        return out
-    raise TypeError(
-        f"unsupported mixture component: {type(component).__name__}"
-    )
-
-
 def _masses_from(cdf: Any, atoms: Any) -> tuple[Any, Any]:
     """The mass in each bucket from the CDF at the bucket edges.
 
@@ -738,8 +702,9 @@ class _Base:
         """The point mass (atom) at ``values``, shape (n_rows, len(values)).
 
         Returns ``0`` everywhere a row has no point mass (zero-width bucket or
-        tied quantiles). Continuous density remains in :meth:`pdf`, which is
-        ``0`` at atoms.
+        tied quantiles). Continuous density remains in :meth:`pdf`, which leaves
+        point masses out and returns the density of the continuous interval at
+        or immediately to the right of the value.
 
         Args:
             values: Scalar or 1-D values to query, shape (k,).
@@ -765,7 +730,9 @@ class _Base:
         inside ``[F_i(y_i-), F_i(y_i)]`` using ``random_state``, matching
         :meth:`CategoricalDistribution.pit`, so calibrated laws with atoms
         yield uniform PIT values. One vector of uniforms is drawn for all
-        rows so chunked callers sharing a ``Generator`` stay invariant.
+        rows so chunked callers sharing a ``Generator`` stay invariant. Avoid
+        passing ``dist.rvs(1, random_state=seed)[:, 0]`` back with the same
+        ``seed``, which reuses the same uniform draws.
 
         Args:
             values: One value per row, e.g. the true targets, shape
@@ -2165,80 +2132,19 @@ class MixtureDistribution(_Base):
         """The mode of each row, shape (n_rows,).
 
         A one-component mixture returns that component's mode directly. With
-        multiple components, evaluates the weighted sum of component densities
-        directly on each positive-width union interval (avoiding CDF-difference
-        rounding slivers) and returns the center of the densest interval,
-        breaking ties by the first interval. If every positive-width interval
-        has zero density, returns the heaviest atom location.
+        multiple components, returns the center of each row's densest union
+        interval, breaking ties by the first interval.
         """
         if len(self.components) == 1:
             return self.components[0].mode()
-        if self.npdf == 0:
-            return np.empty(0, dtype=np.float64)
         if self._all_histograms():
-            return self._histogram_mixture_mode()
+            return np.concatenate(
+                [block.mode() for _, block in self._histogram_blocks()]
+            )
         out = np.empty(self.npdf, dtype=np.float64)
         for idx, row_hist in self._iter_row_histograms():
-            row_edges = row_hist.bins
-            out[idx] = self[idx : idx + 1]._row_mixture_mode(row_edges)  # noqa: SLF001 - same module.
+            out[idx] = row_hist.mode()[0]
         return out
-
-    def _histogram_mixture_mode(self) -> _typing.FloatArray:
-        """Direct-density mode across row blocks for histogram mixtures."""
-        bins = self.bins
-        widths = np.diff(bins)
-        pos = widths > 0
-        left_pos = bins[:-1][pos]
-        right_pos = bins[1:][pos]
-        atom_locs = np.unique(bins[:-1][~pos])
-        out = np.empty(self.npdf, dtype=np.float64)
-        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * bins.size))
-        for start in range(0, self.npdf, size):
-            stop = min(start + size, self.npdf)
-            block = self[start:stop]
-            if pos.any():
-                density = _arrays.weighted_sum(
-                    block.weights,
-                    (
-                        _component_interval_densities(comp, left_pos)
-                        for comp in block.components
-                    ),
-                )
-                best = np.argmax(density, axis=1)
-                has_density = np.any(density > 0.0, axis=1)
-                centers = 0.5 * (left_pos[best] + right_pos[best])
-            else:
-                has_density = np.zeros(stop - start, dtype=bool)
-                centers = np.zeros(stop - start, dtype=np.float64)
-            if not has_density.all() and atom_locs.size:
-                masses = block.pmf(atom_locs)
-                atom_best = atom_locs[np.argmax(masses, axis=1)]
-                centers = np.where(has_density, centers, atom_best)
-            out[start:stop] = centers
-        return out
-
-    def _row_mixture_mode(self, edges: _typing.FloatArray) -> float:
-        """Direct-density mode of a single row on its union knot edges."""
-        widths = np.diff(edges)
-        pos = widths > 0
-        if pos.any():
-            left_pos = edges[:-1][pos]
-            right_pos = edges[1:][pos]
-            density = np.zeros(left_pos.size, dtype=np.float64)
-            for weight, comp in zip(self.weights, self.components, strict=True):
-                if weight > 0.0:
-                    density += (
-                        weight
-                        * _component_interval_densities(comp, left_pos)[0]
-                    )
-            if np.any(density > 0.0):
-                best = int(np.argmax(density))
-                return float(0.5 * (left_pos[best] + right_pos[best]))
-        atom_locs = np.unique(edges[:-1][~pos])
-        if atom_locs.size:
-            masses = self.pmf(atom_locs)[0]
-            return float(atom_locs[int(np.argmax(masses))])
-        return float(0.5 * (edges[0] + edges[-1]))
 
     def to_qp(self) -> Any:
         """The mixture as a ``qp.Ensemble`` (``hist`` on the union edges).
