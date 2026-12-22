@@ -11,7 +11,7 @@ of the task's diagnostic panels by delegating to the public functions in
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 import matplotlib.axes as mpl_axes
@@ -30,6 +30,8 @@ from lazy import calibration
 from lazy import distributions
 from lazy import grid as grid_lib
 from lazy import metrics
+from lazy.models import _ensemble
+from lazy.models import ensemble as ensemble_mod
 from lazy.plotting import _guard  # noqa: F401 - checks matplotlib on import.
 from lazy.plotting import classes as classes_plot
 from lazy.plotting import diagnostics
@@ -48,6 +50,7 @@ _REGRESSION_PANELS: tuple[str, ...] = (
     "laws",
     "stacked",
     "slices",
+    "disagreement",
 )
 
 _CLASSIFICATION_PANELS: tuple[str, ...] = (
@@ -87,6 +90,8 @@ _CONTINUOUS_TYPES = (
 _STACK_CHUNK_ROWS = 4096
 _AUTO_GRID_BINS = 200
 _STACK_SAMPLE_LEVELS = np.linspace(0.005, 0.995, 21)
+_MAX_DISAGREEMENT_ROWS = 10
+_DEFAULT_DISAGREEMENT_LEVEL = 0.68
 
 
 def _grid_shape(n_panels: int) -> tuple[int, int]:
@@ -133,6 +138,236 @@ def _extend_edges_to_values(
     return np.concatenate(parts)
 
 
+def _transform_for_final(estimator: Any, X: Any) -> Any:  # noqa: GS030 - scikit-learn's X.
+    """Transforms ``X`` through any wrapping pipelines up to the final step."""
+    current = estimator
+    Xt = X
+    while hasattr(current, "steps"):
+        if hasattr(current, "_features"):
+            Xt = current._features(Xt)  # noqa: SLF001 - preserves LazyPipeline column alignment.
+        else:
+            for _, step in current.steps[:-1]:
+                if step is not None and step != "passthrough":
+                    Xt = step.transform(Xt)
+        current = current.steps[-1][1]
+    return Xt
+
+
+def _shorten_member_labels(
+    names: Sequence[str], max_len: int = 16
+) -> list[str]:
+    """Shorten long member names from the middle while keeping them distinct."""
+    ellipsis = "..."
+    avail = max_len - len(ellipsis)
+    head = avail // 2
+    tail = avail - head
+    labels = [
+        name
+        if len(name) <= max_len
+        else f"{name[:head]}{ellipsis}{name[-tail:]}"
+        for name in names
+    ]
+    for _ in range(len(names) + 4):
+        by_label: dict[str, list[int]] = {}
+        for idx, lbl in enumerate(labels):
+            by_label.setdefault(lbl, []).append(idx)
+        collisions = [idxs for idxs in by_label.values() if len(idxs) > 1]
+        if not collisions:
+            break
+        for idxs in collisions:
+            group = [names[i] for i in idxs]
+            min_len = min(len(g) for g in group)
+            p = 0
+            while p < min_len and len({g[p] for g in group}) == 1:
+                p += 1
+            s = 0
+            while (
+                s < min_len - p and len({g[len(g) - 1 - s] for g in group}) == 1
+            ):
+                s += 1
+            for i in idxs:
+                name = names[i]
+                if len(name) <= max_len:
+                    continue
+                mid_end = len(name) - s
+                mid_len = mid_end - p
+                left_ell = ellipsis if p > 0 else ""
+                right_ell = ellipsis if s > 0 else ""
+                rem = max_len - len(left_ell) - len(right_ell) - mid_len
+                if rem >= 0:
+                    h = min(p, rem // 2)
+                    t = min(s, rem - h)
+                    h = min(p, rem - t)
+                    left = name[:h] + (ellipsis if p > h else "")
+                    right = (ellipsis if s > t else "") + (
+                        name[-t:] if t > 0 else ""
+                    )
+                    labels[i] = f"{left}{name[p:mid_end]}{right}"
+                else:
+                    lead = ellipsis if p > 0 else ""
+                    budget = max_len - len(lead)
+                    if p + budget < len(name):
+                        budget -= len(ellipsis)
+                        trail = ellipsis
+                    else:
+                        trail = ""
+                    labels[i] = f"{lead}{name[p : p + budget]}{trail}"
+    seen: set[str] = set()
+    guarded: list[str] = []
+    for lbl in labels:
+        # Prefix leading underscores so Matplotlib does not hide the entry.
+        item = f" {lbl}" if lbl.startswith("_") else lbl
+        if item in seen:
+            k = 2
+            while f"{item}~{k}" in seen:
+                k += 1
+            item = f"{item}~{k}"
+        seen.add(item)
+        guarded.append(item)
+    return guarded
+
+
+def _slice_rows(X: Any, start: int, stop: int) -> Any:  # noqa: GS030 - scikit-learn's X.
+    """Slices rows ``[start:stop]`` from a DataFrame, Series, or array."""
+    if isinstance(X, (pd.DataFrame, pd.Series)):
+        return X.iloc[start:stop]
+    return X[start:stop]
+
+
+def _predict_and_pool_members(
+    final: ensemble_mod.LazyEnsembleModel,
+    Xt: Any,  # noqa: GS030 - scikit-learn's X.
+    n_rows: int,
+    disagreement_level: float,
+) -> tuple[
+    distributions.Distribution,
+    tuple[
+        tuple[str, ...],
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+    ],
+]:
+    """Runs ``predict_members`` per chunk, pooling and releasing each chunk."""
+    constant = getattr(final, "constant_target_", None)
+    size = int(final.chunk_size) or n_rows
+    pooled_chunks: list[distributions.Distribution] = []
+    med_chunks: list[npt.NDArray[np.float64]] = []
+    lo_chunks: list[npt.NDArray[np.float64]] = []
+    hi_chunks: list[npt.NDArray[np.float64]] = []
+    member_names: tuple[str, ...] | None = None
+    for start in range(0, n_rows, size):
+        stop = min(start + size, n_rows)
+        chunk_len = stop - start
+        chunk_X = (
+            Xt
+            if (start == 0 and stop == n_rows)
+            else _slice_rows(Xt, start, stop)
+        )
+        chunk_members = final.predict_members(chunk_X)
+        c_names, c_med, c_lo, c_hi, _ = _extract_member_summaries(
+            chunk_members, chunk_len, disagreement_level
+        )
+        if constant is not None:
+            pooled_chunks.append(_ensemble.point_masses(constant, chunk_len))
+        else:
+            cont_parts: list[distributions.Distribution] = [
+                d
+                for d in chunk_members.values()
+                if isinstance(d, _CONTINUOUS_TYPES)
+            ]
+            pooled_chunks.append(
+                ensemble_mod._pool(  # noqa: SLF001 - same package.
+                    cont_parts,
+                    final.weights_,
+                    final.pooling_,
+                    final.native_grid_,
+                )
+            )
+        if member_names is None:
+            member_names = c_names
+        elif c_names != member_names:
+            raise ValueError(
+                f"chunk member names {c_names} disagree with {member_names}"
+            )
+        med_chunks.append(c_med)
+        lo_chunks.append(c_lo)
+        hi_chunks.append(c_hi)
+        del chunk_members
+    assert member_names is not None
+    y_pred = (
+        pooled_chunks[0]
+        if len(pooled_chunks) == 1
+        else distributions.concatenate(pooled_chunks)
+    )
+    med_arr = (
+        med_chunks[0]
+        if len(med_chunks) == 1
+        else np.concatenate(med_chunks, axis=1)
+    )
+    lo_arr = (
+        lo_chunks[0]
+        if len(lo_chunks) == 1
+        else np.concatenate(lo_chunks, axis=1)
+    )
+    hi_arr = (
+        hi_chunks[0]
+        if len(hi_chunks) == 1
+        else np.concatenate(hi_chunks, axis=1)
+    )
+    spread = np.std(med_arr, axis=0, ddof=0)
+    return y_pred, (member_names, med_arr, lo_arr, hi_arr, spread)
+
+
+def _extract_member_summaries(
+    members: Mapping[str, Any], n_rows: int, level: float
+) -> tuple[
+    tuple[str, ...],
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+]:
+    """Extracts per-member medians, central intervals, and median spread."""
+    if not isinstance(members, Mapping) or not members:
+        raise ValueError(
+            "members must be a non-empty mapping of member names to "
+            "continuous distributions"
+        )
+    alpha = 0.5 * (1.0 - level)
+    levels = np.array([alpha, 0.5, 1.0 - alpha], dtype=np.float64)
+    names: list[str] = []
+    lows: list[npt.NDArray[np.float64]] = []
+    medians: list[npt.NDArray[np.float64]] = []
+    highs: list[npt.NDArray[np.float64]] = []
+    for name, dist in members.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"member names must be non-empty strings, got {name!r}"
+            )
+        if not isinstance(dist, _CONTINUOUS_TYPES):
+            raise TypeError(
+                f"member {name!r} must be a continuous distribution, "
+                f"got {type(dist).__name__}"
+            )
+        if len(dist) != n_rows:
+            raise ValueError(
+                f"member {name!r} has {len(dist)} rows but y_pred has "
+                f"{n_rows} rows"
+            )
+        qs = np.asarray(dist.ppf(levels), dtype=np.float64)
+        names.append(name)
+        lows.append(qs[:, 0])
+        medians.append(qs[:, 1])
+        highs.append(qs[:, 2])
+    med_arr = np.stack(medians, axis=0)
+    lo_arr = np.stack(lows, axis=0)
+    hi_arr = np.stack(highs, axis=0)
+    spread = np.std(med_arr, axis=0, ddof=0)
+    return tuple(names), med_arr, lo_arr, hi_arr, spread
+
+
 class DiagnosticDisplay:
     """Diagnostic evaluation and multi-panel report for one forecast.
 
@@ -153,7 +388,15 @@ class DiagnosticDisplay:
     ``HistogramDistribution`` with strictly increasing edges uses its own edges
     extended to cover ``y_true``. The single-row panels (``"laws"`` and
     ``"class_probabilities"``) select one row reproducibly from
-    ``random_state`` and print that row's position in their titles.
+    ``random_state`` and print that row's position in their titles. For a
+    regression :class:`~lazy.models.ensemble.LazyEnsembleModel` (or when
+    ``members`` is passed to :meth:`from_predictions`), :meth:`from_estimator`
+    calls :meth:`~lazy.models.ensemble.LazyEnsembleModel.predict_members` one
+    ``chunk_size`` chunk at a time, pooling and summarizing each chunk before
+    releasing member distributions, and enables the ``"disagreement"`` panel
+    showing each member's centered median and central interval (at the first
+    entry of ``levels``, or 68% when ``levels`` is empty) over the
+    ``±std(medians)`` spread envelope across all rows.
 
     Attributes:
         task: One of ``"regression"``, ``"classification"``, or
@@ -181,10 +424,15 @@ class DiagnosticDisplay:
         grid: grid_lib.Grid | None,
         checked_levels: tuple[tuple[float, str], ...],
         scale: metrics.Scale,
-        unseen: metrics.Unseen,
         plot_seed: int,
         groups: pd.Series | None,
         label: str | None,
+        member_names: tuple[str, ...] | None = None,
+        member_medians: npt.NDArray[Any] | None = None,
+        member_lows: npt.NDArray[Any] | None = None,
+        member_highs: npt.NDArray[Any] | None = None,
+        member_spread: npt.NDArray[Any] | None = None,
+        disagreement_level: float = _DEFAULT_DISAGREEMENT_LEVEL,
     ) -> None:
         """Initializes a display; prefer the ``from_*`` constructors."""
         self.task: Literal[
@@ -200,10 +448,15 @@ class DiagnosticDisplay:
         self._grid = grid
         self._checked_levels = checked_levels
         self._scale: metrics.Scale = scale
-        self._unseen: metrics.Unseen = unseen
         self._plot_seed = plot_seed
         self._groups = groups
         self._label = label
+        self._member_names = member_names
+        self._member_medians = member_medians
+        self._member_lows = member_lows
+        self._member_highs = member_highs
+        self._member_spread = member_spread
+        self._disagreement_level = disagreement_level
         self._laws_row: int | None = None
         self._laws_grid: grid_lib.Grid | None = None
         self._laws_pdf: npt.NDArray[np.float64] | None = None
@@ -229,6 +482,7 @@ class DiagnosticDisplay:
         | pd.Index
         | None = None,
         label: str | None = None,
+        members: Mapping[str, distributions.Distribution] | None = None,
     ) -> DiagnosticDisplay:
         """Builds a display from true targets and a retained distribution.
 
@@ -257,6 +511,11 @@ class DiagnosticDisplay:
                 panel.
             label: Optional model label shown in the figure title (never in
                 panel legends).
+            members: Optional mapping from member name to continuous per-row
+                distribution (as returned by
+                :meth:`~lazy.models.ensemble.LazyEnsembleModel.predict_members`)
+                enabling the ``"disagreement"`` panel. Never mutated. Only
+                their medians and central intervals are retained.
 
         Returns:
             A :class:`DiagnosticDisplay` ready for :meth:`plot`.
@@ -266,6 +525,50 @@ class DiagnosticDisplay:
             ValueError: If options are invalid for the task or ``groups``
                 length disagrees with ``y_pred``.
         """
+        return cls._from_predictions_impl(
+            y_true,
+            y_pred,
+            grid=grid,
+            levels=levels,
+            point=point,
+            scale=scale,
+            unseen=unseen,
+            random_state=random_state,
+            groups=groups,
+            label=label,
+            members=members,
+        )
+
+    @classmethod
+    def _from_predictions_impl(
+        cls,
+        y_true: npt.ArrayLike,
+        y_pred: distributions.Distribution
+        | distributions.CategoricalDistribution,
+        *,
+        grid: grid_lib.GridLike = None,
+        levels: Sequence[float] = metrics.DEFAULT_LEVELS,
+        point: str | None = None,
+        scale: metrics.Scale = "none",
+        unseen: metrics.Unseen = "raise",
+        random_state: int | np.random.Generator | None = 0,
+        groups: npt.ArrayLike
+        | pd.Series
+        | pd.Categorical
+        | pd.Index
+        | None = None,
+        label: str | None = None,
+        members: Mapping[str, distributions.Distribution] | None = None,
+        member_summary: tuple[
+            tuple[str, ...],
+            npt.NDArray[np.float64],
+            npt.NDArray[np.float64],
+            npt.NDArray[np.float64],
+            npt.NDArray[np.float64],
+        ]
+        | None = None,
+    ) -> DiagnosticDisplay:
+        """Shared constructor supporting pre-summarized chunked members."""
         checked_grid: grid_lib.Grid | None = None
         classes: npt.NDArray[Any] | None = None
         if isinstance(y_pred, distributions.CategoricalDistribution):
@@ -308,6 +611,43 @@ class DiagnosticDisplay:
             eval_rng = rng_for_plot
 
         checked_levels = metrics._check_levels(levels)  # noqa: SLF001 - same package.
+        member_names: tuple[str, ...] | None = None
+        member_medians: npt.NDArray[np.float64] | None = None
+        member_lows: npt.NDArray[np.float64] | None = None
+        member_highs: npt.NDArray[np.float64] | None = None
+        member_spread: npt.NDArray[np.float64] | None = None
+        disagreement_level = (
+            checked_levels[0][0]
+            if checked_levels
+            else _DEFAULT_DISAGREEMENT_LEVEL
+        )
+        if member_summary is not None:
+            if task != "regression":
+                raise ValueError(
+                    "members applies to regression, not classification"
+                )
+            (
+                member_names,
+                member_medians,
+                member_lows,
+                member_highs,
+                member_spread,
+            ) = member_summary
+        elif members is not None:
+            if task != "regression":
+                raise ValueError(
+                    "members applies to regression, not classification"
+                )
+            (
+                member_names,
+                member_medians,
+                member_lows,
+                member_highs,
+                member_spread,
+            ) = _extract_member_summaries(
+                members, len(y_pred), disagreement_level
+            )
+
         evaluation = metrics.evaluate(
             y_true,
             y_pred,
@@ -347,10 +687,15 @@ class DiagnosticDisplay:
             grid=checked_grid,
             checked_levels=checked_levels,
             scale=scale,
-            unseen=unseen,
             plot_seed=plot_seed,
             groups=checked_groups,
             label=label,
+            member_names=member_names,
+            member_medians=member_medians,
+            member_lows=member_lows,
+            member_highs=member_highs,
+            member_spread=member_spread,
+            disagreement_level=disagreement_level,
         )
 
     @classmethod
@@ -373,10 +718,15 @@ class DiagnosticDisplay:
         | None = None,
         label: str | None = None,
     ) -> DiagnosticDisplay:
-        """Builds a display by calling ``predict_distribution`` once.
+        """Builds a display by calling the estimator once for predictions.
 
         Validates task options, ``groups``, ``levels``, ``random_state``, and
-        ``y`` before calling ``predict_distribution``.
+        ``y`` before running inference. For a regression
+        :class:`~lazy.models.ensemble.LazyEnsembleModel`, loops over
+        ``chunk_size`` chunks, calling ``predict_members``, pooling, extracting
+        member medians and central intervals, and releasing each chunk's member
+        distributions so peak memory matches ``predict_distribution`` while
+        enabling the ``"disagreement"`` panel.
 
         Args:
             estimator: Fitted lazy estimator or pipeline exposing
@@ -470,18 +820,20 @@ class DiagnosticDisplay:
                 if isinstance(random_state, np.random.Generator)
                 else random_state
             )
-            metrics._validate_continuous_evaluate_args(  # noqa: SLF001 - same package.
-                point,
-                resolved_grid,
-                scale,
-                None,
-                levels,
-                unseen,
-                rng_check,
-                True,
-                has_default_grid=False,
-                point_arg_name="point",
-                allow_unseen=False,
+            _, _, checked_levels, _, _ = (
+                metrics._validate_continuous_evaluate_args(  # noqa: SLF001 - same package.
+                    point,
+                    resolved_grid,
+                    scale,
+                    None,
+                    levels,
+                    unseen,
+                    rng_check,
+                    True,
+                    has_default_grid=False,
+                    point_arg_name="point",
+                    allow_unseen=False,
+                )
             )
             _inputs.check_target(y, n_rows)
 
@@ -490,8 +842,31 @@ class DiagnosticDisplay:
             if label is None
             else label
         )
-        y_pred = estimator.predict_distribution(X)
-        display = cls.from_predictions(
+        member_summary: (
+            tuple[
+                tuple[str, ...],
+                npt.NDArray[np.float64],
+                npt.NDArray[np.float64],
+                npt.NDArray[np.float64],
+                npt.NDArray[np.float64],
+            ]
+            | None
+        ) = None
+        if not is_classifier and isinstance(
+            final, ensemble_mod.LazyEnsembleModel
+        ):
+            disagreement_level = (
+                checked_levels[0][0]
+                if checked_levels
+                else _DEFAULT_DISAGREEMENT_LEVEL
+            )
+            Xt = _transform_for_final(estimator, X)
+            y_pred, member_summary = _predict_and_pool_members(
+                final, Xt, n_rows, disagreement_level
+            )
+        else:
+            y_pred = estimator.predict_distribution(X)
+        display = cls._from_predictions_impl(
             y,
             y_pred,
             grid=resolved_grid,
@@ -502,6 +877,7 @@ class DiagnosticDisplay:
             random_state=random_state,
             groups=groups,
             label=resolved_label,
+            member_summary=member_summary,
         )
         if isinstance(X, (pd.DataFrame, pd.Series)):
             display.evaluation_.rows.index = X.index.copy()
@@ -658,6 +1034,12 @@ class DiagnosticDisplay:
         elif name in ("pit", "pit_qq", "coverage"):
             if not np.isfinite(rows["pit"].to_numpy(dtype=np.float64)).any():
                 return "no object has a finite PIT value"
+        elif name == "disagreement":
+            if (
+                self._member_spread is not None
+                and not np.isfinite(self._member_spread).any()
+            ):
+                return "no object has finite member medians"
         return None
 
     def _resolve_panels(self, panels: str | Sequence[str] | None) -> list[str]:
@@ -669,6 +1051,7 @@ class DiagnosticDisplay:
                 for name in valid
                 if (name != "slices" or self._groups is not None)
                 and (name != "width_vs_error" or bool(self._checked_levels))
+                and (name != "disagreement" or self._member_names is not None)
             ]
             chosen: list[str] = []
             omitted: list[str] = []
@@ -696,6 +1079,11 @@ class DiagnosticDisplay:
         seen: set[str] = set()
         chosen = []
         for name in names:
+            if name == "disagreement" and self.task != "regression":
+                raise ValueError(
+                    "panel 'disagreement' applies to regression ensembles, "
+                    "not classification"
+                )
             if name not in valid:
                 raise ValueError(
                     f"unknown panel {name!r} for task {self.task!r}; "
@@ -711,6 +1099,11 @@ class DiagnosticDisplay:
                 raise ValueError(
                     "panel 'width_vs_error' requires at least one level in "
                     "levels"
+                )
+            if name == "disagreement" and self._member_names is None:
+                raise ValueError(
+                    "panel 'disagreement' requires a LazyEnsembleModel or "
+                    "member predictions"
                 )
             reason = self._panel_unusable_reason(name)
             if reason is not None:
@@ -916,6 +1309,172 @@ class DiagnosticDisplay:
                 axes=ax,
             )
             ax.set_title(f"Class probabilities (row {row})")
+        elif name == "disagreement":
+            assert self._member_names is not None
+            assert self._member_medians is not None
+            assert self._member_lows is not None
+            assert self._member_highs is not None
+            assert self._member_spread is not None
+            medians = self._member_medians
+            lows = self._member_lows
+            highs = self._member_highs
+            spread = self._member_spread
+            n_members, n_rows = medians.shape
+            order = np.argsort(spread, kind="mergesort")
+            sorted_spread = spread[order]
+            k = min(n_rows, _MAX_DISAGREEMENT_ROWS)
+            if n_rows == 1:
+                pos = np.array([0], dtype=int)
+                x_all = np.array([0.0], dtype=np.float64)
+                x_picks = x_all
+            else:
+                pos = np.round(np.linspace(0, n_rows - 1, k)).astype(int)
+                x_picks = np.arange(k, dtype=np.float64)
+                x_all = np.interp(
+                    np.arange(n_rows, dtype=np.float64),
+                    pos.astype(np.float64),
+                    x_picks,
+                )
+            picks = order[pos]
+
+            ax.axhline(0.0, color="0.5", ls=":", lw=0.8)
+            if n_rows == 1:
+                s0 = float(sorted_spread[0])
+                ax.fill_between(
+                    [-0.38, 0.38],
+                    [-s0, -s0],
+                    [s0, s0],
+                    color="0.82",
+                    alpha=0.5,
+                    lw=0,
+                )
+                ax.plot(
+                    [0.0],
+                    [s0],
+                    color="0.3",
+                    ls="--",
+                    lw=1.0,
+                    marker="_",
+                    ms=10,
+                    label="±std(medians)",
+                )
+                ax.plot(
+                    [0.0],
+                    [-s0],
+                    color="0.3",
+                    ls="--",
+                    lw=1.0,
+                    marker="_",
+                    ms=10,
+                )
+            else:
+                ax.fill_between(
+                    x_all,
+                    -sorted_spread,
+                    sorted_spread,
+                    color="0.82",
+                    alpha=0.5,
+                    lw=0,
+                )
+                ax.plot(
+                    x_all,
+                    sorted_spread,
+                    color="0.3",
+                    ls="--",
+                    lw=1.0,
+                    label="±std(medians)",
+                )
+                ax.plot(x_all, -sorted_spread, color="0.3", ls="--", lw=1.0)
+
+            mean_median = np.mean(medians[:, picks], axis=0)
+            offsets = (
+                np.array([0.0], dtype=np.float64)
+                if n_members == 1
+                else np.linspace(-0.28, 0.28, n_members, dtype=np.float64)
+            )
+            shown_names = (
+                self._member_names[:5] if n_members > 6 else self._member_names
+            )
+            shown_labels = _shorten_member_labels(shown_names)
+            for m_idx in range(n_members):
+                med = medians[m_idx, picks] - mean_median
+                lo = lows[m_idx, picks] - mean_median
+                hi = highs[m_idx, picks] - mean_median
+                yerr_lo = np.maximum(0.0, med - lo)
+                yerr_hi = np.maximum(0.0, hi - med)
+                lbl = (
+                    "_nolegend_"
+                    if n_members > 6 and m_idx >= 5
+                    else shown_labels[m_idx]
+                )
+                ax.errorbar(
+                    x_picks + offsets[m_idx],
+                    med,
+                    yerr=[yerr_lo, yerr_hi],
+                    fmt="o",
+                    ms=3.0,
+                    elinewidth=1.1,
+                    capsize=1.8,
+                    label=lbl,
+                )
+            if n_members > 6:
+                ax.plot([], [], ls="none", label=f"+{n_members - 5} more")
+
+            all_lo_drawn = lows[:, picks] - mean_median
+            all_hi_drawn = highs[:, picks] - mean_median
+            max_spread = float(np.nanmax(sorted_spread))
+            data_lo = min(float(np.nanmin(all_lo_drawn)), -max_spread)
+            data_hi = max(float(np.nanmax(all_hi_drawn)), max_spread)
+            if np.isfinite(ax.dataLim.y0):
+                data_lo = min(data_lo, float(ax.dataLim.y0))
+            if np.isfinite(ax.dataLim.y1):
+                data_hi = max(data_hi, float(ax.dataLim.y1))
+            if (
+                not np.isfinite(data_lo)
+                or not np.isfinite(data_hi)
+                or data_hi <= data_lo
+            ):
+                center = float(data_lo) if np.isfinite(data_lo) else 0.0
+                data_lo, data_hi = center - 0.5, center + 0.5
+            data_span = data_hi - data_lo
+
+            tick_labels = [str(int(idx)) for idx in picks]
+            rotate = k >= 6 or max(len(t) for t in tick_labels) > 4
+            tick_kwargs: dict[str, Any] = {"parse_math": False}
+            if rotate:
+                tick_kwargs["rotation"] = 45
+                tick_kwargs["ha"] = "right"
+                tick_kwargs["rotation_mode"] = "anchor"
+            ax.set_xticks(x_picks, tick_labels, **tick_kwargs)
+            ax.set_xlim(
+                (-0.6, 0.6) if n_rows == 1 else (-0.55, float(k - 1) + 0.55)
+            )
+            n_handles = max(1, len(ax.get_legend_handles_labels()[0]))
+            ncol = 2 if n_handles >= 3 else 1
+            n_leg_rows = int(np.ceil(n_handles / ncol))
+            fontsize = "xx-small" if n_handles > 6 else "x-small"
+            leg_frac = min(
+                0.46, 0.10 + n_leg_rows * (0.075 if n_handles > 6 else 0.095)
+            )
+            top_pad = data_span * leg_frac / (1.0 - leg_frac)
+            ax.set_ylim(data_lo - 0.06 * data_span, data_hi + top_pad)
+            ax.set_xlabel(
+                "row (sorted by spread)"
+                if n_rows <= k
+                else f"row ({k} of {n_rows}, sorted by spread)"
+            )
+            ax.set_ylabel(
+                f"member {100.0 * self._disagreement_level:.6g}% CI "
+                "- mean median"
+            )
+            leg = ax.legend(
+                loc="upper center",
+                ncol=ncol,
+                fontsize=fontsize,
+            )
+            for txt in leg.get_texts():
+                txt.set_parse_math(False)
+            ax.set_title("Member disagreement")
 
     def plot(
         self,
@@ -931,10 +1490,11 @@ class DiagnosticDisplay:
         Args:
             panels: One panel name, a sequence of panel names, or ``None`` for
                 the task's full report (including ``"slices"`` only when
-                ``groups`` was supplied, and ``"width_vs_error"`` only when
-                ``levels`` is non-empty). Unusable panels are omitted with one
-                warning on the default report, or raise ``ValueError`` when
-                requested explicitly.
+                ``groups`` was supplied, ``"width_vs_error"`` only when
+                ``levels`` is non-empty, and ``"disagreement"`` only for a
+                regression ensemble or when ``members`` was supplied).
+                Unusable panels are omitted with one warning on the default
+                report, or raise ``ValueError`` when requested explicitly.
             axes: Optional Matplotlib axes matching ``len(chosen)`` exactly
                 (a single ``Axes`` when drawing one panel, or distinct axes
                 sharing one root figure). Leaves caller layout and title

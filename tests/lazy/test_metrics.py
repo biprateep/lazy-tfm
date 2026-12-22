@@ -2308,6 +2308,37 @@ def test_continuous_evaluate_chunk_invariance_with_atoms_exact():
     assert "pit" in crps_atom.rows.columns
 
 
+def test_evaluate_single_row_returns_nan_pit_cvm_without_scipy_warning(
+    monkeypatch,
+):
+    def _fail_cvm(*args, **kwargs):
+        raise AssertionError("cramervonmises must not be called for n < 2")
+
+    monkeypatch.setattr(stats, "cramervonmises", _fail_cvm)
+    dist = distributions.HistogramDistribution(
+        np.array([0.0, 1.0, 2.0]), np.array([[0.4, 0.6]])
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ev = metrics.evaluate(np.array([0.5]), dist)
+    scipy_warnings = [
+        w
+        for w in caught
+        if "/scipy/" in w.filename.replace("\\", "/")
+        or w.category.__module__.startswith("scipy")
+    ]
+    assert scipy_warnings == []
+    assert np.isnan(ev["pit_cvm"].iloc[0])
+
+    # n == 2 still calls SciPy and returns a finite statistic.
+    monkeypatch.undo()
+    dist_two = distributions.HistogramDistribution(
+        np.array([0.0, 1.0, 2.0]), np.array([[0.4, 0.6], [0.5, 0.5]])
+    )
+    ev_two = metrics.evaluate(np.array([0.5, 1.2]), dist_two)
+    assert np.isfinite(ev_two["pit_cvm"].iloc[0])
+
+
 @pytest.mark.checkpoint
 @pytest.mark.parametrize(
     ("backend", "kwargs"),

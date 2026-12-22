@@ -489,8 +489,9 @@ drawing until `.plot()`, and draws any subset of `actual_vs_predicted`,
 `residuals`, `pit`, `pit_qq`, `coverage`, `width_vs_error` (unscaled
 `|y_pred - y_true|` against the first level's interval width), `laws` (on a
 grid fitted to the drawn row), `stacked` (on a grid over the central 99% of
-predictive quantiles when no `grid` is supplied), and (when `groups` is
-supplied) `slices`:
+predictive quantiles when no `grid` is supplied), `slices` (when `groups` is
+supplied), and `disagreement` (for a regression
+{class}`~lazy.models.ensemble.LazyEnsembleModel` or when `members` is supplied):
 
 ```python
 from lazy.plotting import DiagnosticDisplay
