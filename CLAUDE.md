@@ -76,7 +76,7 @@ Run the checks that `CONTRIBUTING.md` lists before every push.
 - Hermetic, except the checkpoint tests (`LAZY_RUN_CHECKPOINT_TESTS=1`), which download pinned weights. A fake in `tests/lazy/fakes/` stands in for each upstream package.
 - Write a test only when it catches a plausible bug in this code that no other test catches.
 - Test contracts, invariants, agreement with a reference (each fast path against a direct computation, each fake against its upstream package), and regressions (each bug fix adds a test that fails without it). Do not test numpy's, scikit-learn's or torch's behaviour.
-- Regenerate the golden densities only when a change alters output on purpose, or when Biprateep approves re-recording them on the CI platform with a fixed thread count; never only to make a failing test pass.
+- Regenerate the golden densities only when a change alters output on purpose, or when either maintainer approves re-recording them on the CI platform with a fixed thread count; never only to make a failing test pass.
 - Statistical tests are seeded, with tolerances justified by the noise.
 - Name a test as a sentence that states the behaviour: `test_a_failed_fit_leaves_the_model_unfitted`.
 - When code changes, find the tests that call it directly, use it as a dependency or run it end to end, and update them in the same change.

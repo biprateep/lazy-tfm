@@ -115,7 +115,7 @@ rounding across vendors. The test picks the file for
 the processor it runs on, and skips TabPFN on any other processor, such as
 Apple silicon. `encoders.npz` holds
 the embeddings of each pinned network of the pretrained encoders. To re-record
-golden files, which needs Biprateep's approval, run the workflow by hand with
+golden files, which needs a maintainer's approval, run the workflow by hand with
 `record` naming the backends, and commit those backends' files from its
 `golden` artifact. The workflow's runner is AMD or Intel at random, so
 re-recording TabPFN takes a run on each. With `record` naming `encoders`, the
