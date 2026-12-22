@@ -2201,7 +2201,7 @@ requires-dist = [
     { name = "safetensors", marker = "extra == 'tabfm'", specifier = ">=0.4.3" },
     { name = "scikit-learn", specifier = ">=1.6" },
     { name = "scipy", specifier = ">=1.13" },
-    { name = "structured-data-models", marker = "extra == 'kumo'", specifier = ">=0.3.0,<0.4" },
+    { name = "structured-data-models", marker = "extra == 'kumo'", specifier = ">=0.4.0,<0.5" },
     { name = "tabfm", extras = ["pytorch"], marker = "extra == 'tabfm'", git = "https://github.com/google-research/tabfm?rev=e546c6c5305ca589091d3836947e2a8508b4b0ee" },
     { name = "tabicl", marker = "extra == 'tabicl'", specifier = ">=2.2.1,<2.3" },
     { name = "tabpfn", specifier = ">=10.5.0,<10.6" },
@@ -4980,19 +4980,20 @@ wheels = [
 
 [[package]]
 name = "structured-data-models"
-version = "0.3.0"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "huggingface-hub" },
+    { name = "jinja2" },
     { name = "numpy" },
     { name = "pyarrow" },
     { name = "safetensors" },
     { name = "torch" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9f/5f/fb9831e5940bc5cc7fbb6cd1516b655567faf6472c84f140d673d716f81c/structured_data_models-0.3.0.tar.gz", hash = "sha256:3f514e760ce55171631e010e83a3c02e3a684d5908f8853fb5057a00a389d3a4", size = 4611081, upload-time = "2026-11-20T16:01:20.518Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3f/08/88b1ef0cb52d557887b3d4c840b6659000d912608f8c11948040d4e32969/structured_data_models-0.4.0.tar.gz", hash = "sha256:a4e3518f7ec3d82af7b7c8e9c0deea95188f4081ede5cdaf9c57f905d90f6c2f", size = 5143537, upload-time = "2026-12-16T17:27:06.167Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/be/d3/3cb8754bae8b7b49a519725eb00a6bad72287f6f38c9a4ac03fc58f55db0/structured_data_models-0.3.0-py3-none-any.whl", hash = "sha256:f7e397fd312be980dfcd4a6c7b30bd99ab588171e1f0b0bd4c7d74b5645e291c", size = 483906, upload-time = "2026-11-20T16:01:18.867Z" },
+    { url = "https://files.pythonhosted.org/packages/b2/f4/f6c2861444752b6cf19fcfd7778b27286331f473455c9bd2bc01f78e7ab5/structured_data_models-0.4.0-py3-none-any.whl", hash = "sha256:97f9422389a6dab2b26835a363d4f9630b05e7f599f07d40a08c0f9db017ef42", size = 552222, upload-time = "2026-12-16T17:27:04.286Z" },
 ]
 
 [[package]]

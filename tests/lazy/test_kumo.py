@@ -34,7 +34,9 @@ _CATEGORICAL = re.compile(r"\n( +)categorical=.*?\n\1\),", flags=re.DOTALL)
 
 def _upstream_recipe():
     sdm = fake_kumo.import_sdm()
-    return sdm.models.KumoTabular.default_recipe()
+    return sdm.models.KumoTabular(
+        task="regression", size="small", pretrained=False, device="meta"
+    ).default_recipe()
 
 
 def _auto_recipe():
@@ -473,19 +475,73 @@ def test_another_package_called_sdm_is_refused(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("release", "refused"), [("0.2.1", True), ("0+unknown", False)]
+    ("release", "refused"), [("0.3.0", True), ("0+unknown", False)]
 )
 def test_an_sdm_older_than_kumos_api_is_refused(monkeypatch, release, refused):
-    """Release 0.2.1's recipe steps differ from those Kumo's recipe uses."""
+    """Release 0.3.0's API differs from structured-data-models 0.4."""
     sdm = types.ModuleType("sdm")
     sdm.models = types.SimpleNamespace(KumoTabular=object)
     sdm.__version__ = release
     monkeypatch.setitem(sys.modules, "sdm", sdm)
     if refused:
-        with pytest.raises(ImportError, match="0.3.0 or later"):
+        with pytest.raises(ImportError, match="0.4.0 or later"):
             kumo.KumoQuantile()._import_backend()
     else:
         assert kumo.KumoQuantile()._import_backend() is sdm
+
+
+def test_load_network_remaps_old_attention_keys_and_pins_backend(
+    monkeypatch, tmp_path
+):
+    torch = pytest.importorskip("torch")
+    ckpt = tmp_path / "regressor.pt"
+    assert kumo._PINNED_RECIPE["attention_backend"] == "torch"
+
+    class _SubModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.loaded = None
+
+        def load_state_dict(self, state, assign=False):
+            assert assign is True
+            self.loaded = state
+
+    class _Network:
+        def __init__(
+            self, *, task, size, pretrained, attention_backend, device
+        ):
+            assert (task, size, pretrained, attention_backend, device) == (
+                "regression",
+                "small",
+                False,
+                "torch",
+                "meta",
+            )
+            self.models = {"regression": _SubModel()}
+            self.evaluated = False
+
+        def eval(self):
+            self.evaluated = True
+            return self
+
+    fake_sdm = types.SimpleNamespace(
+        models=types.SimpleNamespace(KumoTabular=_Network)
+    )
+    saved = {
+        "layer.attn.sdpa.query_scaling.head_scale": torch.full((2,), 3.0),
+        "other.weight": torch.full((2,), 4.0),
+    }
+    monkeypatch.setattr(torch, "load", lambda *a, **kw: saved)
+    net = kumo._load_network(fake_sdm, ckpt, "small", "cpu", task="regression")
+    assert net.evaluated
+    loaded = net.models["regression"].loaded
+    assert set(loaded) == {
+        "layer.attn.query_scaling.head_scale",
+        "other.weight",
+    }
+    assert torch.equal(
+        loaded["layer.attn.query_scaling.head_scale"], torch.full((2,), 3.0)
+    )
 
 
 def test_the_trim_follows_the_versions_recipe(monkeypatch, data):
@@ -559,6 +615,30 @@ def test_each_group_records_its_transforms_and_shuffle(
     assert [group["members"] for group in groups] == [
         handle.n_members for handle in model.handles_
     ]
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("version", lazy.list_versions("kumo"))
+def test_every_pinned_version_loads_and_answers(version):
+    """A wrong revision, or a key remap the loader misreads, fails here."""
+    fake_kumo.import_sdm()
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(40, 2))
+    y = X[:, 0] + 0.1 * rng.normal(size=40)
+    model = lazy.KumoQuantile(
+        version=version, n_estimators=1, device="cpu", progress=False
+    ).fit(X[:30], y[:30])
+    dist = model.predict_distribution(X[30:])
+    locs = dist.locs
+    assert locs.shape == (10, len(dist.quants))
+    assert np.isfinite(locs).all()
+    assert (np.diff(locs, axis=1) >= 0).all()
+    assert model.provenance_["version"] == version
+    # _hub counts every tensor in the checkpoint state_dict, including shared
+    # rotary frequency entries that parameters() deduplicates.
+    assert sum(t.numel() for t in model._network().state_dict().values()) == (
+        _hub.get_checkpoint("kumo", version).parameters
+    )
 
 
 @pytest.mark.checkpoint

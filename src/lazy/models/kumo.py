@@ -91,11 +91,11 @@ __all__ = [
     "KumoQuantile",
 ]
 
-REPOSITORY_COMMIT = "c4e648505c09bbd54768618223b0b8f91b296313"
+REPOSITORY_COMMIT = "cc2af6a7a2e209ed617f80ba6f6b2d59cb26568f"
 """The structured-data-models commit lazy's recipe was read from and tested on.
 """
 
-_VALIDATED_RELEASE = "structured-data-models==0.3.0"
+_VALIDATED_RELEASE = "structured-data-models==0.4.0"
 """The oldest structured-data-models release Kumo Tabular runs on."""
 
 _MPS_MACOS = (26, 6, 2)
@@ -157,6 +157,8 @@ _PINNED_RECIPE: dict[str, Any] = {
     "estimator_batch_size": 1,
     # The precision NVIDIA's benchmarks and model card run on a GPU.
     "autocast_dtype": "float16",
+    # Other attention backends use 8-bit attention and change predictions.
+    "attention_backend": "torch",
 }
 """The rest of the recipe, and how upstream is run, pinned. ``max_columns``,
 ``z_clip``, ``flip_probability`` and the categorical settings act under any
@@ -2125,9 +2127,12 @@ def _load_network(
 ) -> Any:
     """Builds the regression or classification network and loads its weights.
 
-    The network is built without memory (on PyTorch's meta device) and the
+    The network is built without memory (on PyTorch's meta device) with
+    ``attention_backend`` pinned from :data:`_PINNED_RECIPE`, and the
     checkpoint's tensors become its parameters, as upstream loads its own;
-    the checkpoint is the pinned file rather than upstream's download.
+    the checkpoint is the pinned file rather than upstream's download. Legacy
+    ``.sdpa.query_scaling.`` attention keys are renamed to
+    ``.query_scaling.`` before strict ``load_state_dict(..., assign=True)``.
 
     Args:
         sdm: The ``sdm`` package.
@@ -2142,9 +2147,17 @@ def _load_network(
     import torch  # noqa: PLC0415 - torch comes with the extra.
 
     network = sdm.models.KumoTabular(
-        task=task, size=size, pretrained=False, device="meta"
+        task=task,
+        size=size,
+        pretrained=False,
+        attention_backend=_PINNED_RECIPE["attention_backend"],
+        device="meta",
     )
-    state = torch.load(path, map_location=device, weights_only=True)
+    raw_state = torch.load(path, map_location=device, weights_only=True)
+    state = {
+        key.replace(".sdpa.query_scaling.", ".query_scaling."): value
+        for key, value in raw_state.items()
+    }
     network.models[task].load_state_dict(state, assign=True)
     if task == "classification":
         network.ecoc = _kumo_draws.ECOC(max_classes=10)

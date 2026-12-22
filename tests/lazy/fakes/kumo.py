@@ -125,8 +125,7 @@ def _network_class(sdm, torch):
             # network is told are categorical.
             self.categorical = []
 
-        @classmethod
-        def default_recipe(cls):
+        def default_recipe(self):
             raise AssertionError("the backend passes its own recipe")
 
         def fit(self, x, y, **kwargs):
