@@ -3262,6 +3262,17 @@ def _mean_class_score(
     return float(np.mean(terms[name]))
 
 
+def _lookup_class_codes(
+    values: npt.NDArray[Any], labels: npt.NDArray[Any]
+) -> _typing.IntArray:
+    """Maps ``values`` to indices in ``labels``, with ``-1`` for unseen."""
+    return (
+        pd.Index(labels, dtype=object)
+        .get_indexer(pd.Index(values, dtype=object))
+        .astype(np.intp)
+    )
+
+
 def _class_rows(
     y_true: npt.ArrayLike,
     probabilities: npt.ArrayLike,
@@ -3328,9 +3339,7 @@ def _class_rows(
             "y contains missing labels (None or NaN); a label must be one "
             "of the classes"
         )
-    codes = pd.Index(labels, dtype=object).get_indexer(
-        pd.Index(values, dtype=object)
-    )
+    codes = _lookup_class_codes(values, labels)
     outside = codes < 0
     if outside.any():
         found = list(dict.fromkeys(values[outside].tolist()))

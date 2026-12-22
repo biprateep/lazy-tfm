@@ -132,7 +132,17 @@ mean of `|accuracy - confidence|` equals the expected calibration error.
 joined by a thin line with the bin-count range stated once in the axes,
 and {func}`~lazy.plotting.plot_class_probabilities` plots individual objects'
 probabilities in the exact order of `classes` (overlaying the cumulative
-distribution when `ordered=True`).
+distribution when `ordered=True`). {class}`~lazy.plotting.DiagnosticDisplay`
+combines those plots with `ConfusionMatrixDisplay` (and `pit`/`coverage` for
+ordered classes, plus `slices` when `groups` is supplied) from a single
+`predict_distribution` call:
+
+```python
+from lazy.plotting import DiagnosticDisplay
+
+display = DiagnosticDisplay.from_predictions(y_test, dist, groups=grp)
+display.plot()
+```
 
 {func}`~lazy.metrics.evaluate` scores a retained
 {class}`~lazy.distributions.CategoricalDistribution` without refitting and adds

@@ -1010,6 +1010,33 @@ def _root_figure(ax: mpl_axes.Axes) -> mpl_figure.Figure | None:
     return fig if isinstance(fig, mpl_figure.Figure) else None
 
 
+def _validate_exact_axes(
+    axes: mpl_axes.Axes | Sequence[mpl_axes.Axes] | npt.NDArray[np.object_],
+    n_panels: int,
+) -> tuple[mpl_figure.Figure, npt.NDArray[np.object_]]:
+    """Validates ``axes`` holds ``n_panels`` distinct Axes on one Figure."""
+    supplied = np.asarray(axes, dtype=object).ravel()
+    if supplied.size != n_panels:
+        raise ValueError(
+            f"axes must contain {n_panels} matplotlib Axes, got {supplied.size}"
+        )
+    if not all(isinstance(ax, mpl_axes.Axes) for ax in supplied):
+        raise ValueError(
+            f"axes must contain {n_panels} matplotlib Axes, got "
+            f"{supplied.size} with a non-Axes element"
+        )
+    if len({id(ax) for ax in supplied}) != n_panels:
+        raise ValueError(
+            f"axes must contain {n_panels} distinct matplotlib Axes"
+        )
+    figs = {_root_figure(ax) for ax in supplied}
+    if len(figs) != 1 or None in figs:
+        raise ValueError(f"all {n_panels} axes must belong to the same Figure")
+    fig = figs.pop()
+    assert fig is not None
+    return fig, supplied
+
+
 def diagnostic_panel(
     y_true: npt.ArrayLike,
     y_grid: _GridLike,
@@ -1062,23 +1089,7 @@ def diagnostic_panel(
     panel_axes: npt.NDArray[np.object_] | None = None
     fig: mpl_figure.Figure | None = None
     if axes is not None:
-        supplied = np.asarray(axes, dtype=object).ravel()
-        if supplied.size != 4:
-            raise ValueError(
-                f"axes must contain 4 matplotlib Axes, got {supplied.size}"
-            )
-        if not all(isinstance(ax, mpl_axes.Axes) for ax in supplied):
-            raise ValueError(
-                f"axes must contain 4 matplotlib Axes, got {supplied.size} "
-                "with a non-Axes element"
-            )
-        if len({id(ax) for ax in supplied}) != 4:
-            raise ValueError("axes must contain 4 distinct matplotlib Axes")
-        figs = {_root_figure(ax) for ax in supplied}
-        if len(figs) != 1 or None in figs:
-            raise ValueError("all 4 axes must belong to the same Figure")
-        fig = figs.pop()
-        panel_axes = supplied
+        fig, panel_axes = _validate_exact_axes(axes, 4)
 
     y_true = np.asarray(y_true, dtype=float)
     marked = _for_metrics(*_geometry(y_grid, bin_edges))
