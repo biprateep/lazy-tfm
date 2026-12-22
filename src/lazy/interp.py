@@ -63,7 +63,6 @@ import inspect
 import itertools
 import math
 import numbers
-import re
 import typing
 from typing import Any
 import warnings
@@ -542,25 +541,6 @@ def _canonical_lookup(name: Any, available: list[str]) -> Any:
     if parsed is not None and parsed[2] in available:
         return parsed[2]
     return name
-
-
-def _translate_ppf_zero_density_error(
-    exc: ValueError,
-    target: str,
-    row_offset: int,
-    n_batch_rows: int,
-    *,
-    remedy: str,
-) -> ValueError | None:
-    """Translates a batch-local ``ppf`` zero-density error to an ``X`` row."""
-    match = re.match(r"^ppf gradient is undefined at row (\d+),(.*)$", str(exc))
-    if match is None:
-        return None
-    x_row = row_offset + (int(match.group(1)) % n_batch_rows)
-    return ValueError(
-        f"gradient of {target!r} is undefined at row {x_row} of X,"
-        f"{match.group(2)}; {remedy}"
-    )
 
 
 def _warn_empty_entropy(empty_rows: _typing.BoolArray | None) -> None:
@@ -4433,69 +4413,40 @@ def _distribution_metrics(
     out_cont: list[Any] = []
     for metric in attributed:
         name = metric.name
-        if metric.directed:
-            out_cont.append(-terms[name])
-        elif name == "mean":
-            out_cont.append(distribution.mean())
-        elif name == "median":
-            try:
+        try:
+            if metric.directed:
+                out_cont.append(-terms[name])
+            elif name == "mean":
+                out_cont.append(distribution.mean())
+            elif name == "median":
                 out_cont.append(distribution.median())
-            except ValueError as exc:
-                if n_batch_rows is not None:
-                    translated = _translate_ppf_zero_density_error(
-                        exc,
-                        name,
-                        row_offset,
-                        n_batch_rows,
-                        remedy=zero_density_remedy,
-                    )
-                    if translated is not None:
-                        raise translated from exc
-                raise
-        elif name == "std":
-            out_cont.append(distribution.std())
-        elif name == "entropy":
-            assert entropy_values is not None
-            out_cont.append(entropy_values)
-        else:
-            parsed = _parse_target(name)
-            assert parsed is not None
-            prefix, val, _ = parsed
-            if prefix == "quantile":
-                try:
-                    out_cont.append(distribution.ppf([val])[:, 0])
-                except ValueError as exc:
-                    if n_batch_rows is not None:
-                        translated = _translate_ppf_zero_density_error(
-                            exc,
-                            name,
-                            row_offset,
-                            n_batch_rows,
-                            remedy=zero_density_remedy,
-                        )
-                        if translated is not None:
-                            raise translated from exc
-                    raise
-            elif prefix == "width":
-                try:
-                    iv = distribution.interval(val)
-                except ValueError as exc:
-                    if n_batch_rows is not None:
-                        translated = _translate_ppf_zero_density_error(
-                            exc,
-                            name,
-                            row_offset,
-                            n_batch_rows,
-                            remedy=zero_density_remedy,
-                        )
-                        if translated is not None:
-                            raise translated from exc
-                    raise
-                out_cont.append(iv[:, 1] - iv[:, 0])
-            elif prefix == "cdf":
-                out_cont.append(distribution.cdf([val])[:, 0])
+            elif name == "std":
+                out_cont.append(distribution.std())
+            elif name == "entropy":
+                assert entropy_values is not None
+                out_cont.append(entropy_values)
             else:
-                out_cont.append(distribution.sf([val])[:, 0])
+                parsed = _parse_target(name)
+                assert parsed is not None
+                prefix, val, _ = parsed
+                if prefix == "quantile":
+                    out_cont.append(distribution.ppf([val])[:, 0])
+                elif prefix == "width":
+                    iv = distribution.interval(val)
+                    out_cont.append(iv[:, 1] - iv[:, 0])
+                elif prefix == "cdf":
+                    out_cont.append(distribution.cdf([val])[:, 0])
+                else:
+                    out_cont.append(distribution.sf([val])[:, 0])
+        except differentiable._PpfZeroDensityError as exc:  # noqa: SLF001 - same package.
+            if n_batch_rows is None:
+                raise
+            x_row = row_offset + (exc.row % n_batch_rows)
+            raise ValueError(
+                f"gradient of {name!r} is undefined at row {x_row} of X,"
+                f" level {exc.level!r} (value {exc.value!r}): zero density;"
+                f" {zero_density_remedy}"
+            ) from exc
     return out_cont
 
 

@@ -47,6 +47,19 @@ from lazy import metrics
 _T = TypeVar("_T")
 
 
+class _PpfZeroDensityError(ValueError):
+    """Raised when ``ppf`` hits a zero-density region with no point mass."""
+
+    def __init__(self, row: int, level: float, value: float) -> None:
+        self.row = row
+        self.level = level
+        self.value = value
+        super().__init__(
+            f"ppf gradient is undefined at row {row}, level "
+            f"{level!r} (value {value!r}): zero density"
+        )
+
+
 def backend(model: Any, label: str) -> Any:
     """The backend of a fitted lazy model, whose forward pass is differentiable.
 
@@ -1158,10 +1171,8 @@ class _OnGrid:
         bad = (~on_atom) & (density <= 0.0)
         if bad.any():
             row, col = (int(idx[0]) for idx in np.nonzero(bad))
-            raise ValueError(
-                f"ppf gradient is undefined at row {row}, level "
-                f"{float(checked[col])!r} (value {float(q0[row, col])!r}): "
-                "zero density"
+            raise _PpfZeroDensityError(
+                row, float(checked[col]), float(q0[row, col])
             )
         q0_t = torch.as_tensor(q0, dtype=torch.float64)
         safe_mass = torch.as_tensor(
