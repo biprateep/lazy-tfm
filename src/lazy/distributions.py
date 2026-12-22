@@ -79,6 +79,17 @@ __all__ = [
 # distribution's tail must be to be its mode, relatively.
 _MODE_RTOL = 1e-9
 
+# Equal-density tie tolerance for ``MixtureDistribution.mode()``: pick the
+# first eligible interval whose density is within this relative tolerance of
+# the row's peak density.
+_MODE_TIE_RTOL = 1e-12
+
+# Union intervals in ``MixtureDistribution.mode()`` at most this many ULPs
+# wide (relative to the local edge magnitude or half the row's support span)
+# are skipped as rounding slivers unless an active component has its own
+# positive-mass bucket that narrow covering the interval.
+_MODE_SLIVER_ULPS = 16
+
 # A mixture's quantiles, mode and ``to_histogram`` come from its histogram
 # on the union of the components' edges, which holds members x buckets
 # values per row: a bagged model's 40,008 for eight members of 5,000
@@ -854,22 +865,127 @@ def _hist_union_cdf(
     return total
 
 
+def _sliver_threshold(edges: _typing.FloatArray) -> _typing.FloatArray:
+    """Width threshold below which a union interval counts as rounding jitter.
+
+    Works on both 1-D shared edges ``(n_edges,)`` and 2-D per-row edges
+    ``(n_rows, n_edges)``. Using half the support span alongside ``|lo|`` and
+    ``|hi|`` catches rounding jitter near zero without overflowing at extreme
+    scales, and ``np.spacing`` handles subnormals without underflowing to zero.
+    """
+    lo = edges[..., :-1]
+    hi = edges[..., 1:]
+    half_span = 0.5 * edges[..., -1:] - 0.5 * edges[..., :1]
+    scale = np.maximum(np.maximum(np.abs(lo), np.abs(hi)), half_span)
+    return _MODE_SLIVER_ULPS * np.spacing(scale)
+
+
+def _width_scale(half_span: Any) -> Any:
+    """Exact power-of-two factor keeping densities finite at extreme spans."""
+    return np.where(
+        (half_span > 0.0) & (half_span < 1e-200),
+        2.0**512,
+        np.where(half_span > 1e200, 2.0**-512, 1.0),
+    )
+
+
+def _hist_union_density_data(
+    union: _HistUnion,
+    start: int,
+    stop: int,
+    *,
+    width_scale: float | _typing.FloatArray = 1.0,
+    track_min_width: bool = False,
+) -> tuple[_typing.FloatArray, _typing.FloatArray | None]:
+    """Weighted sum of active histogram densities and optional min widths."""
+    n_block = stop - start
+    n_bins = max(union.bins.size - 1, 0)
+    density = np.zeros((n_block, n_bins), dtype=np.float64)
+    min_width = (
+        np.full((n_block, n_bins), np.inf, dtype=np.float64)
+        if track_min_width
+        else None
+    )
+    for spec in union.specs:
+        probs = _probabilities(spec.component.masses[start:stop], spec.widths)
+        safe_w = np.where(spec.pos, spec.widths, 1.0)
+        c_dens = np.where(
+            spec.pos[None, :], probs / (safe_w[None, :] * width_scale), 0.0
+        )
+        valid = spec.density_in[None, :] & union.pos[None, :]
+        density += spec.weight * np.where(
+            valid, c_dens[:, spec.density_idx], 0.0
+        )
+        if min_width is not None:
+            has_own_mass = (
+                valid
+                & spec.pos[spec.density_idx][None, :]
+                & (probs[:, spec.density_idx] > 0.0)
+            )
+            own_w = spec.widths[spec.density_idx][None, :]
+            np.minimum(
+                min_width,
+                np.where(has_own_mass, own_w, np.inf),
+                out=min_width,
+            )
+    return density, min_width
+
+
 def _hist_union_density(
     union: _HistUnion, start: int, stop: int
 ) -> _typing.FloatArray:
     """Weighted sum of active histogram densities on ``union.bins``."""
-    n_block = stop - start
-    density = np.zeros((n_block, max(union.bins.size - 1, 0)), dtype=np.float64)
-    for spec in union.specs:
-        probs = _probabilities(spec.component.masses[start:stop], spec.widths)
-        safe_w = np.where(spec.pos, spec.widths, 1.0)
-        c_dens = np.where(spec.pos[None, :], probs / safe_w[None, :], 0.0)
-        density += spec.weight * np.where(
-            spec.density_in[None, :] & union.pos[None, :],
-            c_dens[:, spec.density_idx],
-            0.0,
-        )
+    density, _ = _hist_union_density_data(union, start, stop)
     return density
+
+
+def _select_mixture_mode(
+    mix: MixtureDistribution,
+    rows: slice,
+    edges: _typing.FloatArray,
+    mix_density: _typing.FloatArray,
+    min_bucket_width: _typing.FloatArray,
+) -> _typing.FloatArray:
+    """Picks each row's mixture mode from union intervals and active densities.
+
+    Skips rounding slivers unless an active component has its own positive-mass
+    bucket at most ``_MODE_SLIVER_ULPS`` ULPs wide covering the interval, and
+    returns the center of the first eligible interval within ``_MODE_TIE_RTOL``
+    of the row's peak density. Rows with no positive eligible density fall back
+    to the first heaviest point mass.
+    """
+    widths = np.diff(edges, axis=-1)
+    tol = _sliver_threshold(edges)
+    eligible = (widths > 0.0) & ((widths > tol) | (min_bucket_width <= tol))
+    eff_density = np.where(eligible, mix_density, -np.inf)
+    peak = np.max(eff_density, axis=1)
+    has_density = peak > 0.0
+    threshold = np.where(has_density, peak * (1.0 - _MODE_TIE_RTOL), np.inf)
+    best = np.argmax(eff_density >= threshold[:, None], axis=1)
+    if edges.ndim == 1:
+        lo = edges[best]
+        hi = edges[best + 1]
+    else:
+        row_idx = np.arange(edges.shape[0])
+        lo = edges[row_idx, best]
+        hi = edges[row_idx, best + 1]
+    summed = lo + hi
+    mid = np.where(np.isfinite(summed), 0.5 * summed, 0.5 * lo + 0.5 * hi)
+    start = rows.start or 0
+    for local_i in np.flatnonzero(~has_density):
+        row_edges = edges if edges.ndim == 1 else edges[local_i]
+        unique_knots = np.unique(row_edges)
+        atom_mass = mix[start + int(local_i) : start + int(local_i) + 1].pmf(
+            unique_knots
+        )[0]
+        if atom_mass.size:
+            max_mass = float(np.max(atom_mass))
+            if max_mass > 0.0:
+                atom_idx = int(
+                    np.argmax(atom_mass >= max_mass * (1.0 - _MODE_TIE_RTOL))
+                )
+                mid[local_i] = unique_knots[atom_idx]
+    return mid
 
 
 def _mixed_block_cdf(
@@ -2232,10 +2348,19 @@ class MixtureDistribution(_Base):
             cdf = _mixed_block_cdf(edges, hist_union, hist_cdf, quant_groups)
             yield slice(start, stop), edges, cdf
 
-    def _mixed_density_blocks(
+    def _mixed_density_blocks_impl(
         self,
-    ) -> Iterator[tuple[slice, _typing.FloatArray, _typing.FloatArray]]:
-        """Union knots and continuous densities in memory-bounded row blocks."""
+        *,
+        track_min_width: bool,
+    ) -> Iterator[
+        tuple[
+            slice,
+            _typing.FloatArray,
+            _typing.FloatArray,
+            _typing.FloatArray | None,
+        ]
+    ]:
+        """Union knots, continuous densities, and optional min bucket widths."""
         if self.npdf == 0:
             return
         hist_active, quant_active = self._active_mixed_components()
@@ -2246,37 +2371,76 @@ class MixtureDistribution(_Base):
             stop = min(start + block_size, self.npdf)
             n_block = stop - start
             rows_idx = np.arange(n_block)[:, None]
-            hist_density = (
-                _hist_union_density(hist_union, start, stop)
-                if hist_union is not None
-                else None
-            )
             knot_blocks: list[_typing.FloatArray] = []
+            row_min: _typing.FloatArray | None = None
+            row_max: _typing.FloatArray | None = None
             if hist_union is not None:
                 knot_blocks.append(
                     np.broadcast_to(hist_union.bins, (n_block, hist_size))
                 )
-            quant_densities: list[
-                tuple[int, int, float, _typing.FloatArray]
+                row_min = np.full(
+                    (n_block, 1), float(hist_union.bins[0]), dtype=np.float64
+                )
+                row_max = np.full(
+                    (n_block, 1), float(hist_union.bins[-1]), dtype=np.float64
+                )
+            quant_knots: list[
+                tuple[float, _typing.FloatArray, _typing.FloatArray]
             ] = []
-            col = hist_size
             for weight, comp in quant_active:
                 levels, q_knots = _knots(comp.quants, comp.locs[start:stop])
+                knot_blocks.append(q_knots)
+                quant_knots.append((weight, levels, q_knots))
+                if track_min_width:
+                    q_lo = q_knots[:, :1]
+                    q_hi = q_knots[:, -1:]
+                    row_min = (
+                        q_lo if row_min is None else np.minimum(row_min, q_lo)
+                    )
+                    row_max = (
+                        q_hi if row_max is None else np.maximum(row_max, q_hi)
+                    )
+            row_scale: float | _typing.FloatArray = 1.0
+            if track_min_width and row_min is not None and row_max is not None:
+                half_span = 0.5 * row_max - 0.5 * row_min
+                row_scale = _width_scale(half_span)
+            hist_density: _typing.FloatArray | None = None
+            hist_min_w: _typing.FloatArray | None = None
+            if hist_union is not None:
+                hist_density, hist_min_w = _hist_union_density_data(
+                    hist_union,
+                    start,
+                    stop,
+                    width_scale=row_scale,
+                    track_min_width=track_min_width,
+                )
+            quant_densities: list[
+                tuple[int, int, float, _typing.FloatArray, _typing.FloatArray]
+            ] = []
+            col = hist_size
+            for weight, levels, q_knots in quant_knots:
                 step = np.diff(levels)
                 q_widths = np.diff(q_knots, axis=1)
                 q_pos = q_widths > 0.0
                 safe_qw = np.where(q_pos, q_widths, 1.0)
-                q_dens = np.where(q_pos, step[None, :] / safe_qw, 0.0)
+                q_dens = np.where(
+                    q_pos, step[None, :] / (safe_qw * row_scale), 0.0
+                )
                 n_q = int(q_knots.shape[1])
-                knot_blocks.append(q_knots)
-                quant_densities.append((col, col + n_q, weight, q_dens))
+                quant_densities.append(
+                    (col, col + n_q, weight, q_dens, q_widths)
+                )
                 col += n_q
             raw_knots = np.concatenate(knot_blocks, axis=1)
             order = np.argsort(raw_knots, axis=1)
             edges = np.take_along_axis(raw_knots, order, axis=1)
             pos = np.diff(edges, axis=1) > 0.0
-            mix_density = np.zeros(
-                (n_block, edges.shape[1] - 1), dtype=np.float64
+            n_bins = edges.shape[1] - 1
+            mix_density = np.zeros((n_block, n_bins), dtype=np.float64)
+            min_width = (
+                np.full((n_block, n_bins), np.inf, dtype=np.float64)
+                if track_min_width
+                else None
             )
             order_head = order[:, :-1]
             if hist_density is not None:
@@ -2285,14 +2449,17 @@ class MixtureDistribution(_Base):
                     - 1
                 )
                 h_valid = pos & (h_idx >= 0) & (h_idx < hist_size - 1)
+                h_clip = np.clip(h_idx, 0, max(hist_size - 2, 0))
                 mix_density += np.where(
-                    h_valid,
-                    hist_density[
-                        rows_idx, np.clip(h_idx, 0, max(hist_size - 2, 0))
-                    ],
-                    0.0,
+                    h_valid, hist_density[rows_idx, h_clip], 0.0
                 )
-            for col_start, col_end, weight, q_dens in quant_densities:
+                if min_width is not None and hist_min_w is not None:
+                    np.minimum(
+                        min_width,
+                        np.where(h_valid, hist_min_w[rows_idx, h_clip], np.inf),
+                        out=min_width,
+                    )
+            for col_start, col_end, weight, q_dens, q_widths in quant_densities:
                 n_q = col_end - col_start
                 q_idx = (
                     np.cumsum(
@@ -2303,73 +2470,47 @@ class MixtureDistribution(_Base):
                     - 1
                 )
                 q_valid = pos & (q_idx >= 0) & (q_idx < n_q - 1)
+                q_clip = np.clip(q_idx, 0, max(n_q - 2, 0))
                 mix_density += np.where(
-                    q_valid,
-                    weight
-                    * q_dens[rows_idx, np.clip(q_idx, 0, max(n_q - 2, 0))],
-                    0.0,
+                    q_valid, weight * q_dens[rows_idx, q_clip], 0.0
                 )
-            yield slice(start, stop), edges, mix_density
+                if min_width is not None:
+                    q_w_at = q_widths[rows_idx, q_clip]
+                    np.minimum(
+                        min_width,
+                        np.where(q_valid & (q_w_at > 0.0), q_w_at, np.inf),
+                        out=min_width,
+                    )
+            yield slice(start, stop), edges, mix_density, min_width
 
-    def _iter_row_histograms(
+    def _mixed_density_blocks(
         self,
-    ) -> Iterator[tuple[int, HistogramDistribution]]:
-        """Each row's exact histogram on the union of its components' knots.
+    ) -> Iterator[tuple[slice, _typing.FloatArray, _typing.FloatArray]]:
+        """Union knots and continuous densities in memory-bounded row blocks."""
+        for rows, edges, mix_density, _ in self._mixed_density_blocks_impl(
+            track_min_width=False
+        ):
+            yield rows, edges, mix_density
 
-        Builds per-row histograms inside memory-bounded blocks; slower than
-        :meth:`_histogram_blocks` when wide histograms are mixed with a
-        :class:`QuantileDistribution`.
-        """
-        if self.npdf == 0:
-            return
-        knots_per_row = 0
-        for comp in self.components:
-            if isinstance(comp, HistogramDistribution):
-                knots_per_row += comp.bins.size
-            elif isinstance(comp, QuantileDistribution):
-                knots_per_row += comp.quants.size + 2
-        block_size = max(1, _MIXTURE_BLOCK_BYTES // (8 * max(knots_per_row, 1)))
-        hist_static: dict[
-            int, tuple[_typing.FloatArray, _typing.FloatArray]
-        ] = {}
-        for k, comp in enumerate(self.components):
-            if isinstance(comp, HistogramDistribution):
-                hist_static[k] = (
-                    comp.bins,
-                    comp.bins[:-1][np.diff(comp.bins) == 0],
-                )
-        for start in range(0, self.npdf, block_size):
-            stop = min(start + block_size, self.npdf)
-            block = self[start:stop]
-            q_knots_by_comp: dict[int, _typing.FloatArray] = {}
-            for k, comp in enumerate(block.components):
-                if isinstance(comp, QuantileDistribution):
-                    _, q_knots_by_comp[k] = _knots(comp.quants, comp.locs)
-            for offset in range(stop - start):
-                row_knots: list[_typing.FloatArray] = []
-                row_atoms: list[_typing.FloatArray] = []
-                for k in range(len(block.components)):
-                    if k in hist_static:
-                        bins, atoms = hist_static[k]
-                        row_knots.append(bins)
-                        if atoms.size:
-                            row_atoms.append(atoms)
-                    else:
-                        knots = q_knots_by_comp[k][offset]
-                        row_knots.append(knots)
-                        atoms = knots[:-1][np.diff(knots) == 0]
-                        if atoms.size:
-                            row_atoms.append(atoms)
-                edges = np.unique(np.concatenate(row_knots))
-                if row_atoms:
-                    unique_atoms = np.unique(np.concatenate(row_atoms))
-                    row_bins = np.sort(np.concatenate([edges, unique_atoms]))
-                else:
-                    row_bins = edges
-                yield (
-                    start + offset,
-                    block[offset : offset + 1].histogramize(row_bins),
-                )
+    def _mixed_mode_blocks(
+        self,
+    ) -> Iterator[
+        tuple[
+            slice,
+            _typing.FloatArray,
+            _typing.FloatArray,
+            _typing.FloatArray,
+        ]
+    ]:
+        """Union knots, scaled densities, and min bucket widths for ``mode``."""
+        for (
+            rows,
+            edges,
+            mix_density,
+            min_width,
+        ) in self._mixed_density_blocks_impl(track_min_width=True):
+            assert min_width is not None
+            yield rows, edges, mix_density, min_width
 
     def on_grid(self, grid: grid_lib.Grid) -> _typing.FloatArray:
         """Densities on ``grid`` as ``predict_proba`` gives them.
@@ -2558,19 +2699,52 @@ class MixtureDistribution(_Base):
     def mode(self) -> _typing.FloatArray:
         """The mode of each row, shape (n_rows,).
 
-        A one-component mixture returns that component's mode directly. With
-        multiple components, returns the center of each row's densest union
-        interval, breaking ties by the first interval.
+        Components of weight zero are ignored so their knots never split an
+        interval on either the histogram-only or the mixed path. A mixture with
+        one active (positive-weight) component returns that component's mode
+        directly. With multiple active components, returns the center of the
+        first union interval whose density lies within relative ``1e-12`` of
+        the row's peak density, skipping union intervals at most 16 ULPs wide
+        unless an active component has its own positive-mass bucket that narrow
+        covering the interval. Rows with no positive eligible density fall back
+        to the first heaviest point mass.
         """
-        if len(self.components) == 1:
-            return self.components[0].mode()
-        if self._all_histograms():
-            return np.concatenate(
-                [block.mode() for _, block in self._histogram_blocks()]
-            )
+        if self.npdf == 0:
+            return np.empty(0, dtype=np.float64)
+        hist_active, quant_active = self._active_mixed_components()
+        if len(hist_active) + len(quant_active) == 1:
+            sole = hist_active[0][1] if hist_active else quant_active[0][1]
+            return sole.mode()
         out = np.empty(self.npdf, dtype=np.float64)
-        for idx, row_hist in self._iter_row_histograms():
-            out[idx] = row_hist.mode()[0]
+        if not quant_active:
+            hist_union = _build_hist_union(hist_active)
+            assert hist_union is not None
+            half_span = 0.5 * float(hist_union.bins[-1]) - 0.5 * float(
+                hist_union.bins[0]
+            )
+            width_scale = float(_width_scale(half_span))
+            block_size = max(
+                1, _MIXTURE_BLOCK_BYTES // (24 * max(hist_union.bins.size, 1))
+            )
+            for start in range(0, self.npdf, block_size):
+                stop = min(start + block_size, self.npdf)
+                rows = slice(start, stop)
+                density, min_width = _hist_union_density_data(
+                    hist_union,
+                    start,
+                    stop,
+                    width_scale=width_scale,
+                    track_min_width=True,
+                )
+                assert min_width is not None
+                out[rows] = _select_mixture_mode(
+                    self, rows, hist_union.bins, density, min_width
+                )
+            return out
+        for rows, edges, mix_density, min_width in self._mixed_mode_blocks():
+            out[rows] = _select_mixture_mode(
+                self, rows, edges, mix_density, min_width
+            )
         return out
 
     def to_qp(self) -> Any:

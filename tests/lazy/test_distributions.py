@@ -642,7 +642,16 @@ def test_mixture_to_histogram_matches_mixture_with_an_interior_atom():
     hist_ppf = hist.ppf(levels)
     np.testing.assert_allclose(hist_ppf, expected_ppf, rtol=0, atol=1e-10)
     np.testing.assert_array_equal(hist_ppf[:, [2, 3, 4]], 0.0)
-    np.testing.assert_allclose(hist.mode(), mixture.mode(), rtol=0, atol=1e-10)
+    # [-1, 0] and [0, 2] share exact density 1/6, so mixture.mode() picks
+    # the first interval (-0.5, matching reference.mode()). to_histogram()'s
+    # CDF subtraction rounds [0, 2] up by 1 ULP (2.78e-17), and
+    # HistogramDistribution.mode() uses raw argmax.
+    np.testing.assert_allclose(
+        mixture.mode(), reference.mode(), rtol=0, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        hist.pdf(hist.mode()), hist.pdf(mixture.mode()), rtol=1e-12, atol=0
+    )
     grid = lazy.Grid.linear(-1.0, 2.0, 6, normalization="histogram")
     np.testing.assert_allclose(
         hist.on_grid(grid), mixture.on_grid(grid), rtol=0, atol=1e-10
@@ -1968,7 +1977,9 @@ def _row_union_oracle(mix, row):
     """Independent single-row histogram oracle via ``histogramize``."""
     row_knots = []
     row_atoms = []
-    for comp in mix.components:
+    for weight, comp in zip(mix.weights, mix.components, strict=True):
+        if weight <= 0.0:
+            continue
         if isinstance(comp, distributions.HistogramDistribution):
             row_knots.append(comp.bins)
             atoms = comp.bins[:-1][np.diff(comp.bins) == 0]
@@ -2215,8 +2226,99 @@ def test_mixture_ppf_lands_left_of_zero_density_gap():
             np.testing.assert_allclose(medians, expected, rtol=0.0, atol=1e-12)
 
 
-def test_mixture_mode_matches_row_union_on_ties_and_zero_weight():
-    equal_density = distributions.MixtureDistribution.equal(
+def test_mixture_mode_skips_rounding_slivers():
+    a = 0.7
+    a_lo = float(np.nextafter(a, 0.0))
+    a_hi = float(np.nextafter(a, 1.0))
+
+    # Histogram + histogram, both edge orderings around 0.7.
+    for edge in (a_lo, a_hi):
+        comp_a = distributions.HistogramDistribution(
+            [0.0, a, 3.0], [[1.0, 0.0]]
+        )
+        comp_b = distributions.HistogramDistribution(
+            [0.0, edge, 2.0], [[0.0, 1.0]]
+        )
+        mix = distributions.MixtureDistribution((comp_a, comp_b), [0.5, 0.5])
+        np.testing.assert_allclose(mix.mode(), [0.35], rtol=1e-12, atol=0.0)
+
+    # Quantile + quantile 1-ULP sliver.
+    q_a = distributions.QuantileDistribution([0.0, 1.0], [[0.0, a]])
+    q_b = distributions.QuantileDistribution([0.0, 1.0], [[a_lo, 2.0]])
+    qq_mix = distributions.MixtureDistribution((q_a, q_b), [0.5, 0.5])
+    np.testing.assert_allclose(qq_mix.mode(), [0.35], rtol=1e-12, atol=0.0)
+
+    # Histogram + quantile 1-ULP sliver.
+    h_a = distributions.HistogramDistribution([0.0, a, 3.0], [[1.0, 0.0]])
+    hq_mix = distributions.MixtureDistribution((h_a, q_b), [0.5, 0.5])
+    np.testing.assert_allclose(hq_mix.mode(), [0.35], rtol=1e-12, atol=0.0)
+
+    # Multi-ULP jitter near zero from permuted-row mean/std borders.
+    rng = np.random.default_rng(88101)
+    y = rng.normal(size=200)
+    for n_bins in (30, 1000):
+        borders = np.linspace(-3.0, 3.0, n_bins + 1)
+        typical_w = 6.0 / n_bins
+        for _ in range(15):
+            members = []
+            for _ in range(4):
+                perm = rng.permutation(y)
+                edges = perm.mean() + perm.std() * borders
+                centres = 0.5 * (edges[:-1] + edges[1:])
+                probs = np.exp(-0.5 * centres**2) * rng.uniform(
+                    0.8, 1.2, size=n_bins
+                )
+                members.append(
+                    distributions.HistogramDistribution(edges, probs[None])
+                )
+            mix = distributions.MixtureDistribution.equal(members)
+            mode_val = float(mix.mode()[0])
+            union = mix.bins
+            idx = int(np.searchsorted(union, mode_val, side="right") - 1)
+            idx = int(np.clip(idx, 0, union.size - 2))
+            assert union[idx + 1] - union[idx] > 1e-6 * typical_w
+
+
+def test_mixture_mode_keeps_narrow_buckets_with_mass():
+    a = 0.7
+    a_hi = float(np.nextafter(a, 1.0))
+    wide_h = distributions.HistogramDistribution([0.0, 3.0], [[1.0]])
+
+    # Genuine 1-ULP histogram bucket with positive mass wins.
+    narrow_ulp = distributions.HistogramDistribution(
+        [0.0, a, a_hi, 3.0], [[0.35, 0.3, 0.35]]
+    )
+    mix_ulp = distributions.MixtureDistribution.equal([narrow_ulp, wide_h])
+    assert mix_ulp.mode()[0] == a
+
+    # Genuine 1e-9 histogram bucket with positive mass wins.
+    narrow_1e9 = distributions.HistogramDistribution(
+        [0.0, a, a + 1e-9, 3.0], [[0.35, 0.3, 0.35]]
+    )
+    mix_1e9 = distributions.MixtureDistribution.equal([narrow_1e9, wide_h])
+    np.testing.assert_allclose(
+        mix_1e9.mode(), [a + 0.5e-9], rtol=0.0, atol=1e-15
+    )
+
+    # Genuine 1-ULP quantile segment wins.
+    narrow_q = distributions.QuantileDistribution(
+        [0.0, 0.35, 0.65, 1.0], [[0.0, a, a_hi, 3.0]]
+    )
+    mix_q = distributions.MixtureDistribution.equal([narrow_q, wide_h])
+    assert mix_q.mode()[0] == a
+
+    # Empty 1-ULP bucket inside one component must not keep a sliver.
+    empty_sliver = distributions.HistogramDistribution(
+        [0.0, a, a_hi, 3.0], [[1.0, 0.0, 0.0]]
+    )
+    shifted = distributions.HistogramDistribution([0.0, a, 2.0], [[0.0, 1.0]])
+    mix_empty = distributions.MixtureDistribution.equal([empty_sliver, shifted])
+    np.testing.assert_allclose(mix_empty.mode(), [0.35], rtol=1e-12, atol=0.0)
+
+
+def test_mixture_mode_breaks_equal_density_ties_with_first_interval():
+    # Mixed path: density is 0.25 on [-0.9, -0.8] (center -0.85) and later.
+    equal_mixed = distributions.MixtureDistribution.equal(
         [
             distributions.HistogramDistribution(
                 np.linspace(-3.0, 3.0, 13), np.ones((1, 12))
@@ -2226,22 +2328,154 @@ def test_mixture_mode_matches_row_union_on_ties_and_zero_weight():
             ),
         ]
     )
-    np.testing.assert_array_equal(
-        equal_density.mode(), _row_union_oracle(equal_density, 0).mode()
+    np.testing.assert_allclose(
+        equal_mixed.mode(), [-0.85], rtol=0.0, atol=1e-15
     )
 
-    zero_weight = distributions.MixtureDistribution(
+    # Histogram-only path with 0.3-step float widths.
+    equal_hist = distributions.MixtureDistribution.equal(
+        [
+            distributions.HistogramDistribution(
+                np.linspace(0.0, 1.0, 11), np.ones((1, 10))
+            ),
+            distributions.HistogramDistribution(
+                np.linspace(0.0, 1.0, 6), np.ones((1, 5))
+            ),
+        ]
+    )
+    np.testing.assert_allclose(equal_hist.mode(), [0.05], rtol=0.0, atol=1e-15)
+
+    # Relative 1e-12 boundary: 1e-13 denser picks first; 1e-10 picks second.
+    for delta, expected in ((1e-13, 0.5), (1e-10, 1.5)):
+        h1 = distributions.HistogramDistribution(
+            [0.0, 1.0, 2.0], [[1.0, 1.0 + delta]]
+        )
+        h2 = distributions.HistogramDistribution(
+            [0.0, 1.0, 2.0], [[1.0, 1.0 + delta]]
+        )
+        q2 = distributions.QuantileDistribution(
+            [0.0, 1.0 / (2.0 + delta), 1.0], [[0.0, 1.0, 2.0]]
+        )
+        mix_h = distributions.MixtureDistribution.equal([h1, h2])
+        mix_m = distributions.MixtureDistribution.equal([h1, q2])
+        np.testing.assert_allclose(mix_h.mode(), [expected], atol=1e-15)
+        np.testing.assert_allclose(mix_m.mode(), [expected], atol=1e-15)
+
+    # Pure-atom tie with 0.3 (first) vs 0.1 + 0.2 = 0.3 + 5.5e-17 (second)
+    # picks the first atom; remaining mass splits across atoms 3.0 and 4.0.
+    atom_mix_h_tie = distributions.MixtureDistribution(
         (
-            distributions.HistogramDistribution([0.0, 4.0, 6.0], [[0.8, 0.2]]),
-            distributions.QuantileDistribution([0.0, 1.0], [[0.0, 4.0]]),
-            distributions.QuantileDistribution(
-                [0.0, 0.5, 1.0], [[0.0, 1.0, 8.0]]
+            distributions.HistogramDistribution(
+                [1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0],
+                [[0.6, 0.0, 0.2, 0.0, 0.2, 0.0, 0.0]],
+            ),
+            distributions.HistogramDistribution(
+                [1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0],
+                [[0.0, 0.0, 0.4, 0.0, 0.3, 0.0, 0.3]],
             ),
         ),
-        [0.5, 0.5, 0.0],
+        [0.5, 0.5],
+    )
+    assert atom_mix_h_tie.mode()[0] == 1.0
+    atom_q = distributions.QuantileDistribution([0.25, 0.75], [[2.0, 2.0]])
+    atom_mix_m_tie = distributions.MixtureDistribution(
+        (
+            distributions.HistogramDistribution(
+                [1.0, 1.0, 2.0, 2.0, 3.0, 3.0],
+                [[0.6, 0.0, 0.2, 0.0, 0.2]],
+            ),
+            distributions.HistogramDistribution(
+                [3.0, 3.0, 4.0, 4.0],
+                [[0.5, 0.0, 0.5]],
+            ),
+            atom_q,
+        ),
+        [0.5, 0.3, 0.2],
+    )
+    assert atom_mix_m_tie.mode()[0] == 1.0
+
+
+def test_mixture_mode_ignores_zero_weight_component_knots():
+    base_h = distributions.HistogramDistribution([0.0, 4.0, 6.0], [[0.8, 0.2]])
+    base_q = distributions.QuantileDistribution([0.0, 1.0], [[0.0, 4.0]])
+    base_h2 = distributions.HistogramDistribution([0.0, 4.0], [[1.0]])
+    zero_q = distributions.QuantileDistribution(
+        [0.0, 0.5, 1.0], [[0.0, 1.0, 8.0]]
+    )
+    zero_h = distributions.HistogramDistribution([0.0, 1.0, 8.0], [[0.5, 0.5]])
+
+    # Mixed active components + weight-0 quantile component.
+    mix_mixed = distributions.MixtureDistribution(
+        (base_h, base_q, zero_q), [0.5, 0.5, 0.0]
+    )
+    assert mix_mixed.mode()[0] == 2.0
+
+    # Histogram-only active components + weight-0 histogram component.
+    mix_hist = distributions.MixtureDistribution(
+        (base_h, base_h2, zero_h), [0.5, 0.5, 0.0]
+    )
+    assert mix_hist.mode()[0] == 2.0
+
+    # Histogram active components + weight-0 quantile component.
+    mix_hist_zero_q = distributions.MixtureDistribution(
+        (base_h, base_h2, zero_q), [0.5, 0.5, 0.0]
+    )
+    assert mix_hist_zero_q.mode()[0] == 2.0
+
+    # Single active component + weight-0 component matches active mode().
+    single_q = distributions.QuantileDistribution(
+        [0.1, 0.5, 0.9], [[0.0, 1.0, 3.0]]
     )
     np.testing.assert_array_equal(
-        zero_weight.mode(), _row_union_oracle(zero_weight, 0).mode()
+        distributions.MixtureDistribution(
+            (single_q, zero_h), [1.0, 0.0]
+        ).mode(),
+        single_q.mode(),
+    )
+    np.testing.assert_array_equal(
+        distributions.MixtureDistribution((base_h, zero_q), [1.0, 0.0]).mode(),
+        base_h.mode(),
+    )
+
+
+def test_mixture_mode_handles_extreme_scale_and_pure_atoms():
+    scale = 1e-310
+    h1 = distributions.HistogramDistribution(
+        [0.0, scale, 2.0 * scale], [[0.2, 0.8]]
+    )
+    h2 = distributions.HistogramDistribution(
+        [0.0, scale, 2.0 * scale], [[0.2, 0.8]]
+    )
+    q2 = distributions.QuantileDistribution(
+        [0.0, 0.2, 1.0], [[0.0, scale, 2.0 * scale]]
+    )
+    np.testing.assert_allclose(
+        distributions.MixtureDistribution.equal([h1, h2]).mode(),
+        [1.5 * scale],
+        rtol=1e-12,
+        atol=0.0,
+    )
+    np.testing.assert_allclose(
+        distributions.MixtureDistribution.equal([h1, q2]).mode(),
+        [1.5 * scale],
+        rtol=1e-12,
+        atol=0.0,
+    )
+
+    # Pure point-mass mixtures pick the heaviest atom.
+    a1 = distributions.HistogramDistribution(
+        [1.0, 1.0, 3.0, 3.0], [[0.7, 0.0, 0.3]]
+    )
+    a2 = distributions.HistogramDistribution(
+        [1.0, 1.0, 3.0, 3.0], [[0.1, 0.0, 0.9]]
+    )
+    aq = distributions.QuantileDistribution([0.25, 0.75], [[3.0, 3.0]])
+    assert (
+        distributions.MixtureDistribution((a1, a2), [0.25, 0.75]).mode()[0]
+        == 3.0
+    )
+    assert (
+        distributions.MixtureDistribution((a1, aq), [0.4, 0.6]).mode()[0] == 3.0
     )
 
 
@@ -2291,8 +2525,15 @@ def test_mixed_blocks_respect_memory_bound(monkeypatch):
 
     monkeypatch.setattr(distributions, "_MIXTURE_BLOCK_BYTES", 10**9)
     single_ppf = mix.ppf(levels)
+    single_mode = mix.mode()
     single_crps = mix.crps(y)
     single_isq = mix._integral_sq()
+
+    h_other = distributions.HistogramDistribution(
+        np.linspace(-1.0, 9.0, 16), rng.gamma(1.0, size=(n_rows, 15))
+    )
+    hist_mix = distributions.MixtureDistribution.equal([h, h_other])
+    single_hist_mode = hist_mix.mode()
 
     monkeypatch.setattr(distributions, "_MIXTURE_BLOCK_BYTES", 512)
     cdf_slices = [rows for rows, _, _ in mix._mixed_cdf_blocks()]
@@ -2306,6 +2547,8 @@ def test_mixed_blocks_respect_memory_bound(monkeypatch):
     for s_prev, s_next in zip(dens_slices, dens_slices[1:], strict=False):
         assert s_prev.stop == s_next.start
     np.testing.assert_array_equal(mix.ppf(levels), single_ppf)
+    np.testing.assert_array_equal(mix.mode(), single_mode)
+    np.testing.assert_array_equal(hist_mix.mode(), single_hist_mode)
     np.testing.assert_array_equal(mix.crps(y), single_crps)
     np.testing.assert_allclose(
         mix._integral_sq(), single_isq, rtol=1e-15, atol=0.0
