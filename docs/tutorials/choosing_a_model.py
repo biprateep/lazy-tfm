@@ -255,10 +255,10 @@ params = MODELS[0].get_params()
 {key: params[key] for key in ["model", "version", "n_estimators", "bag_size"]}
 
 # %% [markdown]
-# `score` returns the negative CDE loss, so that higher is better, as
-# scikit-learn's searches assume. We therefore run a small `GridSearchCV` over
-# the number of ensemble members of TabPFN-3.5, with 3-fold cross-validation
-# on the context rows of `yacht`, our smallest dataset.
+# `score` returns minus the native CRPS, so that higher is better (at most 0),
+# as scikit-learn's searches assume. We therefore run a small `GridSearchCV`
+# over the number of ensemble members of TabPFN-3.5, with 3-fold
+# cross-validation on the context rows of `yacht`, our smallest dataset.
 
 # %%
 X_train, X_test, y_train, y_test = splits["yacht"]
@@ -273,10 +273,10 @@ pd.DataFrame(search.cv_results_)[
 ]
 
 # %% [markdown]
-# The two settings score within each other's spread across the folds (3.564
-# vs. 3.538, with standard deviations of 0.193 and 0.292), so on 277 rows
-# the search cannot tell 4 members from 8. It keeps 4, the better of the two
-# means, and refits that model on all of the context rows.
+# On 277 rows, compare the two settings' mean scores against their spreads
+# across the three folds (negative CRPS, closer to 0 is better). The search
+# keeps the setting with the higher mean score and refits that model on all of
+# the context rows.
 
 # %% [markdown]
 # ## Reproducibility
@@ -296,8 +296,8 @@ keys = ["backend", "version", "revision", "package", "n_estimators"]
 {key: again.provenance_[key] for key in keys + ["random_state"]}
 
 # %% [markdown]
-# The two scores are identical (3.636), since the refit uses the same seed,
-# context and checkpoint. The cell shows only a few of the entries of
+# The two scores are identical, since the refit uses the same seed, context
+# and checkpoint. The cell shows only a few of the entries of
 # `provenance_`, which also holds the full ensemble recipe and the upstream
 # configuration that TabPFN ran with. It is a plain dictionary without local
 # paths, so it can be written out beside the numbers it produced.

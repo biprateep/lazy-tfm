@@ -9,19 +9,25 @@ judged by, and ``lazy.plotting.attribution`` the figures of the attributions
 of :func:`lazy.interp.explain` and the density build-up of
 :func:`lazy.interp.buildup`, and ``lazy.plotting.row`` the card of one
 explained row's attributions, and ``lazy.plotting.rows`` a preview of rows
-of a table and of an explained row's most influential context rows. All are
-re-exported here.
+of a table and of an explained row's most influential context rows, and
+``lazy.plotting.classes`` the reliability and class-probability plots for
+classifiers, and ``lazy.plotting.display`` the multi-panel
+:class:`DiagnosticDisplay` report. All are re-exported here. Requires the
+optional ``plotting`` extra (``pip install 'lazy-tfm[plotting]'``).
 """
 
 # The re-exports below define the package's public API, so they name members.
 # ruff: noqa: GS001
 
+from lazy.plotting import _guard  # noqa: F401 - checks matplotlib on import.
 from lazy.plotting.attribution import BuildupPlot
 from lazy.plotting.attribution import ContextDensityPlot
 from lazy.plotting.attribution import ImportancePlot
 from lazy.plotting.attribution import plot_buildup
 from lazy.plotting.attribution import plot_context_density
 from lazy.plotting.attribution import plot_importance
+from lazy.plotting.classes import plot_class_probabilities
+from lazy.plotting.classes import plot_reliability
 from lazy.plotting.diagnostics import diagnostic_panel
 from lazy.plotting.diagnostics import plot_actual_vs_predicted
 from lazy.plotting.diagnostics import plot_coverage
@@ -29,7 +35,10 @@ from lazy.plotting.diagnostics import plot_pdfs
 from lazy.plotting.diagnostics import plot_pit
 from lazy.plotting.diagnostics import plot_pit_qq
 from lazy.plotting.diagnostics import plot_residuals
+from lazy.plotting.diagnostics import plot_slices
 from lazy.plotting.diagnostics import plot_stacked_pdfs
+from lazy.plotting.diagnostics import plot_width_vs_error
+from lazy.plotting.display import DiagnosticDisplay
 from lazy.plotting.row import plot_row
 from lazy.plotting.row import RowPlot
 from lazy.plotting.rows import plot_neighbors
@@ -58,6 +67,7 @@ __all__ = [
     "TEXT_WIDTH",
     "BuildupPlot",
     "ContextDensityPlot",
+    "DiagnosticDisplay",
     "ImportancePlot",
     "RowPlot",
     "RowsPlot",
@@ -72,11 +82,15 @@ __all__ = [
     "plot_pit",
     "plot_pit_qq",
     "plot_residuals",
+    "plot_slices",
+    "plot_width_vs_error",
     "plot_actual_vs_predicted",
     "plot_buildup",
+    "plot_class_probabilities",
     "plot_context_density",
     "plot_importance",
     "plot_neighbors",
+    "plot_reliability",
     "plot_row",
     "plot_rows",
     "register_journal",

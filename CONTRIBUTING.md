@@ -49,10 +49,30 @@ are skipped by default. To run them:
 LAZY_RUN_CHECKPOINT_TESTS=1 uv run pytest
 ```
 
-The checkpoint-tests workflow runs them on a CPU on request: from the Actions
-tab, optionally with a `pytest -k` expression and a macOS or Windows runner,
-or by adding the label `checkpoints` to a pull request, which runs on Linux;
-removing the label and adding it back runs it again.
+The checkpoint-tests workflow runs them on a CPU on request. Adding the label
+`checkpoints` to a pull request (or running "Checkpoint tests" from the Actions
+tab with the default `part=all`) splits the suite across eight parallel Linux
+CPU jobs (`causilo`, `kumo`, `limix`, `tabfm`, `tabicl`, `tabpfn`, `encoders`,
+and `shared`), each with a 90-minute timeout; removing the label and adding it
+back runs it again. On a single 4-core CPU runner the full suite exceeds 90 minutes
+(`test_conformance_backends.py` alone took about 56 minutes). In the first
+eight-part matrix run (run `50729921956`), every job finished inside the
+90-minute timeout, with `tabfm` slowest at 25 min 17 s (job wall-clock times:
+`tabfm` 25 min 17 s, `shared` 15 min 24 s, `limix` 8 min 32 s, `causilo`
+5 min 34 s, `tabpfn` 4 min 22 s, `encoders` 4 min 15 s, `kumo` 2 min 09 s,
+`tabicl` 1 min 12 s; in that run `limix` skipped `test_limix.py` and `shared`
+skipped one LimiX test because LimiX's source was not yet downloaded, which
+the workflow now orders and prefetches).
+
+To run only a part of the suite in GitHub Actions, choose one value for `part`
+under "Checkpoint tests" -> Run workflow, or pass a `pytest -k` expression in
+`select` to run a single job (overriding `part`, and enforced by the `plan` job
+on macOS or Windows). Locally, pass a test file or `-k` expression:
+
+```bash
+LAZY_RUN_CHECKPOINT_TESTS=1 uv run pytest -m checkpoint tests/lazy/test_tabpfn.py
+LAZY_RUN_CHECKPOINT_TESTS=1 uv run pytest -m checkpoint -k tabpfn
+```
 
 The Apple-GPU workflow runs them on the GPU (MPS) of a maintainer's Apple
 silicon Mac, on request. By default it runs
@@ -89,9 +109,11 @@ with the locked backend packages, and downloads the TabPFN v3.5-fast weights.
 The golden tests compare each backend's densities with files in
 `tests/lazy/golden/`, at four torch threads. TabPFN has two files, one for
 GitHub's AMD runners (`tabpfn.npz`) and one for its Intel runners
-(`tabpfn_intel.npz`), since the two vendors move TabPFN by a few percent of
-the peak; the test picks the file for the processor it runs on, and skips
-TabPFN on any other processor, such as Apple silicon. `encoders.npz` holds
+(`tabpfn_intel.npz`), one per runner vendor; lazy disables TabPFN's row
+fingerprint feature in its pinned recipes, so both files stay within float32
+rounding across vendors. The test picks the file for
+the processor it runs on, and skips TabPFN on any other processor, such as
+Apple silicon. `encoders.npz` holds
 the embeddings of each pinned network of the pretrained encoders. To re-record
 golden files, which needs Biprateep's approval, run the workflow by hand with
 `record` naming the backends, and commit those backends' files from its
@@ -139,7 +161,11 @@ backend's extra; a GPU runs them in reasonable time. `benchmarks/encoders.py`
 compares a model on the tabular columns alone with the same model behind
 `lazy.Tabularizer`, with the classical and the pretrained encoders, on
 MulTaBench and PLAsTiCC. `benchmarks/categorical.py` compares a backend's own
-handling of categorical columns with their codes read as numbers. Each prints
+handling of categorical columns with their codes read as numbers.
+`benchmarks/pyrregular.py` compares `lazy.time.Resample` methods (`bin` vs
+`linear`) and classical irregular encoders across the 34 PYRREGULAR datasets.
+`benchmarks/fev_bench.py` compares classical and pretrained time encoders on
+the 35 multi-target `fev-bench` tasks. Each prints
 the commit, machine, GPU and versions first, and writes a row of scores per
 dataset and setting; its docstring gives the command.
 
@@ -157,6 +183,27 @@ uv run python benchmarks/accuracy.py --models tabpfn:v3.5 tabicl:v2 \
     --against origin/main --out upgrade.csv
 ```
 
+## The changelog
+
+A pull request with a user-visible change adds one file to `changelog.d/`,
+named `<issue>.<type>.md`. `<issue>` is the issue it closes, and `<type>` is
+the section of `CHANGELOG.md` where the entry belongs: `added`, `changed`,
+`deprecated`, `removed`, `fixed` or `security`. The file holds the entry in
+prose, without a link to the issue, which the release step adds. A second
+entry for the same issue and section is `<issue>.<type>.2.md`, and an entry
+with no issue is `+<name>.<type>.md`. Pull requests do not edit
+`CHANGELOG.md`, so two of them never conflict there, and the check below
+fails one that does.
+
+A check on every pull request fails when it adds no fragment. A pull request
+with no user-visible change, such as one that changes only tests or CI, takes
+the label `no-changelog` instead. To preview the section that the next release
+will write:
+
+```bash
+uv run --only-group changelog towncrier build --draft --version 0.9.0
+```
+
 ## How changes are reviewed
 
 Changes reach `main` through pull requests; a fix of a few lines of prose or
@@ -172,7 +219,7 @@ work.
 
 ## Adding a backend
 
-A new foundation model joins LAZY as a backend: a subclass of
+A new foundation model joins lazy as a backend: a subclass of
 `ContextEnsembleEstimator`, registered by name. [Adding a
 backend](docs/adding_a_backend.md) describes the contract it must meet, gives
 a skeleton module, and lists everything else it needs (a pinned checkpoint and
@@ -199,7 +246,7 @@ Edit `pyproject.toml`, then run `uv lock` and commit both files. CI runs
 A package whose code computes a prediction (a backend's package, an
 encoder's network, or LimiX's preprocessing) requires the version in
 `uv.lock` and caps below its next minor release, such as
-`tabpfn>=10.3.0,<10.4`. So moving it in the lockfile means moving its bounds
+`tabpfn>=10.5.0,<10.6`. So moving it in the lockfile means moving its bounds
 too, and `test_packaging.py` fails until they agree. A package of an extra
 that computes no prediction joins `OTHER_PACKAGES` in that test instead.
 
@@ -226,11 +273,11 @@ style (rendered by napoleon).
 
 ### The logo
 
-`docs/logo/make_logo.py` draws the logo, its white version, the square icon
-and the favicons (PNG at 64 and 180 pixels, and an SVG), and writes them
-into `docs/_static/`, where the docs and the README pick them up. The
-[brand page](docs/brand.md) lists the files and the colors. To change the
-logo, edit the script and rerun it:
+`docs/logo/make_logo.py` generates the wordmarks, header lockups, icons and
+favicons (SVG, PNG and multi-size `favicon.ico`) into `docs/_static/`, where
+the docs and the README pick them up. The [brand page](docs/brand.md) lists
+the files, color tokens and self-hosted fonts. To change a mark, edit the
+script and rerun it:
 
 ```bash
 uv run python docs/logo/make_logo.py
@@ -285,16 +332,19 @@ commit, and note a notebook whose script has changed since it ran.
 
 A local docs build uses the notebook and thumbnail in `docs/tutorials/` if
 there are any, and fetches them from the branch otherwise: from `origin`, or,
-in a fork with no such branch, from `biprateep/lazy-tfm`. If neither fetch
-works, a local build writes each missing notebook from its script, without
-outputs, and the next build that can fetch replaces it; on Read the Docs or in
-CI (`READTHEDOCS=True` or `CI=true`), it fails. The
+in a fork with no such branch, from `biprateep/lazy-tfm`. If the fetch
+succeeds but a newly added tutorial's notebook is not yet on the `tutorials`
+branch, the build writes it without outputs (including on Read the Docs and in
+CI) with a visible note on the page until the executed notebook and thumbnail
+are committed to `tutorials`. If neither fetch works, a local build writes each
+missing notebook from its script, without outputs, and the next build that can
+fetch replaces it; on Read the Docs or in CI (`READTHEDOCS=True` or
+`CI=true`), a failed fetch fails the build. The
 docs of a release tag `v<version>` use the tag `tutorials/v<version>`, if it
 exists, in place of the branch. The gallery on the
 tutorials page is generated by `docs/conf.py` from each tutorial's title, its
 optional `gallery: description:` metadata and its thumbnail, in the order of
-`TUTORIAL_ORDER`. Every user-visible change also gets
-a line in `CHANGELOG.md`, under `[Unreleased]`.
+`TUTORIAL_ORDER`.
 
 ## Making a release
 
@@ -311,8 +361,13 @@ Then, in the GitHub repository settings, create the environments `pypi` and
 
 Each release starts by making sure CI is green on `main`. Next, set the
 version, for example with `uv version 0.1.0`, which updates `pyproject.toml`
-and `uv.lock`. In `CHANGELOG.md`, rename `[Unreleased]` to the version and
-date, add a fresh empty `[Unreleased]` section, and commit both changes. As an
+and `uv.lock`. Collate the changelog with
+`uv run --only-group changelog towncrier build --yes --version 0.1.0`,
+which writes the version's section into `CHANGELOG.md`, below
+`[Unreleased]`, and deletes the fragments. At the foot of `CHANGELOG.md`,
+add the version's compare link and point `[Unreleased]`'s at the new tag.
+Commit these changes, on a pull request with the label
+`no-changelog`, since it edits `CHANGELOG.md`. As an
 optional dry run, run the **Publish** workflow by hand from the Actions tab,
 which uploads to TestPyPI, and check that the result installs with
 `pip install -i https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ lazy-tfm`.

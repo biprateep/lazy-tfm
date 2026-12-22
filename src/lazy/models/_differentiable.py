@@ -2,13 +2,19 @@
 # Copyright (c) 2025 Biprateep Dey
 """Predicted densities that keep torch's autograd graph.
 
-Their :meth:`log_prob`, :meth:`on_grid` and :meth:`mean` take gradients, for
-a loss or an attribution, with respect to the features the densities came
-from. ``on_grid`` and ``mean`` run the code of their numpy twins in
-:mod:`lazy.distributions`, which is written for any array, so they give what
-the twins give, to float rounding. As there, every search for an index (a
-bucket, a piece of a quantile function) runs in numpy on detached values and
-carries no gradient; the gradients pass through the masses and the values.
+Their :meth:`log_prob`, :meth:`on_grid`, :meth:`mean`, :meth:`var`,
+:meth:`std`, :meth:`cdf`, :meth:`sf`, :meth:`ppf`, :meth:`median`, and
+:meth:`interval` take gradients, for a loss or an attribution, with respect
+to the features the densities came from. ``on_grid``, ``mean``, ``var``, and
+``cdf`` run the code of their numpy twins in :mod:`lazy.distributions`,
+which is written for any array, so they give what the twins give, to float
+rounding. ``ppf`` matches the numpy twin exactly: ``TorchHistogram`` and
+``TorchMixture`` attach the implicit-function gradient through one Newton
+step, while ``TorchQuantiles`` interpolates directly between its knots. As
+there, every search
+for an index (a bucket, a piece of a quantile function) runs in numpy on
+detached values and carries no gradient; the gradients pass through the
+masses and the values.
 
 Typical usage example:
 
@@ -18,24 +24,40 @@ Typical usage example:
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 import contextlib
 import contextvars
 import dataclasses
 import functools
+import inspect
 import math
 import operator
 from typing import Any, TypeVar
 
 import numpy as np
+import numpy.typing as npt
 
 from lazy import _arrays
+from lazy import _inputs
 from lazy import _typing
 from lazy import distributions
 from lazy import grid as grid_lib
 from lazy import metrics
 
 _T = TypeVar("_T")
+
+
+class _PpfZeroDensityError(ValueError):
+    """Raised when ``ppf`` hits a zero-density region with no point mass."""
+
+    def __init__(self, row: int, level: float, value: float) -> None:
+        self.row = row
+        self.level = level
+        self.value = value
+        super().__init__(
+            f"ppf gradient is undefined at row {row}, level "
+            f"{level!r} (value {value!r}): zero density"
+        )
 
 
 def backend(model: Any, label: str) -> Any:
@@ -62,6 +84,106 @@ def backend(model: Any, label: str) -> Any:
             f" differentiable; {type(model).__name__} has none"
         )
     return model
+
+
+def check_moving_context(model: Any, label: str) -> None:
+    """Refuses a backend whose pass cannot be told that its context moves.
+
+    Each of its hooks of the pass (``_forward_group``, ``_forward_members``
+    and ``_differentiable_density``) must take ``context_moves``, as a
+    backend written before that argument does not. The check reads the
+    signatures only: a hook that takes ``**kwargs`` is accepted whether or
+    not it reads ``context_moves``, and only :mod:`lazy.testing`'s
+    ``the_gradient_pass_follows_a_context_that_moves`` finds one that
+    ignores it; a wrapper that hides the signature without
+    :func:`functools.wraps` is accepted too, and fails at the first step.
+
+    Args:
+        model: A fitted backend.
+        label: What moves the context, for the error.
+
+    Raises:
+        ValueError: If a hook takes no ``context_moves``.
+    """
+    hook = _hook_without(model, "context_moves")
+    if hook is not None:
+        raise ValueError(
+            f"{label} moves the context of the model's differentiable pass,"
+            f" and {type(model).__name__}.{hook} takes no context_moves: give"
+            " it a keyword context_moves=False, and when it is true fit"
+            " again on the context passed every step fitted on the fit's"
+            " context, as a fit on it would"
+        )
+
+
+def check_member_choice(
+    model: Any, label: str, members_per_step: int | None
+) -> None:
+    """Refuses a backend whose pass cannot run some of its members alone.
+
+    A pass of ``members_per_step`` members, fewer than the model's, hands
+    a group of more than one member ``members`` when it runs some of them,
+    so each hook of the pass must then take it, as a backend written before
+    that argument does not. A model whose groups each hold one member, or
+    that runs every member, is never handed it. The check reads the
+    signatures only, as :func:`check_moving_context` does.
+
+    Args:
+        model: A fitted backend.
+        label: What runs some of the members, for the error.
+        members_per_step: The members each pass runs, or None for every
+            member.
+
+    Raises:
+        ValueError: If a hook takes no ``members`` that some pass would
+            hand it.
+    """
+    groups = getattr(model, "member_groups_", None) or ()
+    if (
+        members_per_step is None
+        or members_per_step >= sum(group.n_members for group in groups)
+        or all(group.n_members < 2 for group in groups)
+    ):
+        return
+    hook = _hook_without(model, "members")
+    if hook is not None:
+        raise ValueError(
+            f"{label} runs some of the model's members at each step, and"
+            f" {type(model).__name__}.{hook} takes no members: give it a"
+            " keyword members=None, and when it is given run only those"
+            " members of the group; or set members_per_step=None"
+        )
+
+
+def _hook_without(model: Any, keyword: str) -> str | None:
+    """The first hook of a backend's pass that cannot take a keyword.
+
+    Args:
+        model: A fitted backend.
+        keyword: The keyword's name.
+
+    Returns:
+        The hook's name, of ``_forward_group``, ``_forward_members``,
+        ``_forward_class_group`` and ``_differentiable_density``, or None
+        if each that the backend has takes the keyword or ``**kwargs``.
+    """
+    for hook in (
+        "_forward_group",
+        "_forward_members",
+        "_forward_class_group",
+        "_differentiable_density",
+    ):
+        method = getattr(model, hook, None)
+        if method is None:
+            continue
+        parameters = inspect.signature(method).parameters.values()
+        if not any(
+            parameter.name == keyword
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters
+        ):
+            return hook
+    return None
 
 
 def reads_missing(model: Any) -> bool:
@@ -114,6 +236,7 @@ def density(
     y_context: Any,
     *,
     context_moves: bool = False,
+    members: Sequence[int] | None = None,
 ) -> Any:
     """A backend's differentiable densities, with its refusals labelled.
 
@@ -126,6 +249,8 @@ def density(
         y_context: Their targets, shape (n_context,).
         context_moves: Whether ``context`` holds other values than the
             fit's, as when a network that makes its columns is trained.
+        members: The indices in the ensemble of the members to run, or
+            None for every member.
 
     Returns:
         What the backend's ``_differentiable_density`` returns.
@@ -134,10 +259,38 @@ def density(
         ValueError: If the backend refuses the pass: its fit is not
             differentiable, or it has no differentiable forward pass.
     """
+    from lazy.models import lazy_model  # noqa: PLC0415 - avoids a cycle.
+
+    outer = model if isinstance(model, lazy_model.LazyModel) else None
+    target = outer.estimator_ if outer is not None else model
+    # Each only when set, so that a backend written before the argument
+    # still serves a pass without it.
+    options: dict[str, Any] = {"context_moves": True} if context_moves else {}
+    if members is not None:
+        options["members"] = members
     try:
-        return model._differentiable_density(  # noqa: SLF001 - lazy's own backends.
-            query, context, y_context, context_moves=context_moves
+        if (
+            outer is not None
+            and getattr(outer, "task_", None) == "classification"
+        ):
+            y_context = _inputs.label_codes(
+                y_context, outer.classes_, n_rows=len(context), warn=False
+            )
+        dist = target._differentiable_density(  # noqa: SLF001 - lazy's own backends.
+            query, context, y_context, **options
         )
+        if outer is not None and isinstance(dist, TorchCategorical):
+            if outer.ordered_ != dist.ordered:
+                dist = TorchCategorical(
+                    dist.log_probabilities, ordered=outer.ordered_
+                )
+            prior_weights = getattr(outer, "class_prior_weights_", None)
+            if (
+                prior_weights is not None
+                and getattr(target, "class_prior_weights_", None) is None
+            ):
+                dist = dist.reweighted(prior_weights)
+        return dist
     except (ValueError, NotImplementedError) as error:
         raise ValueError(f"{label}: {error}") from error
 
@@ -522,38 +675,29 @@ def standardized_view(context: Any, query: Any, keep: Any) -> tuple[Any, Any]:
 
 
 def power_standardized(
-    context: Any, query: Any, normalizer: Any, moves: bool
+    context: Any, query: Any, normalizer: Any
 ) -> tuple[Any, Any]:
     """A ``"power"`` member of TabICL's lineage, sklearn's, on the graph.
 
     A Yeo-Johnson power of each column (:func:`yeo_johnson`), then a
     standardization on the context, as sklearn's
-    ``PowerTransformer(standardize=True)`` does. The powers are the fit's;
-    for a context that moves, they are fitted again on it, as a fit on it
-    would fit them, with the gradient of their fit
+    ``PowerTransformer(standardize=True)`` does. The powers are those of
+    ``normalizer``, fitted on the context, with the gradient of their fit
     (:func:`yeo_johnson_lambda`).
 
     Args:
         context: The standardized context, a float64 torch tensor of shape
             (n_rows, n_kept), with no missing value.
         query: The standardized queries, shape (n_queries, n_kept).
-        normalizer: The member's fitted ``PowerTransformer``.
-        moves: Whether the context may differ from the fit's.
+        normalizer: The member's ``PowerTransformer``, fitted on the
+            context.
 
     Returns:
         A tuple (context, query) of the transformed values.
     """
-    from sklearn import preprocessing  # noqa: PLC0415 - only for a refit.
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-    fitted = normalizer.lambdas_
-    if moves:
-        fitted = (
-            preprocessing.PowerTransformer(method="yeo-johnson")
-            .fit(context.detach().numpy())
-            .lambdas_
-        )
-    lmbda = yeo_johnson_lambda(context, fitted)
+    lmbda = yeo_johnson_lambda(context, normalizer.lambdas_)
     context, query = yeo_johnson(context, lmbda), yeo_johnson(query, lmbda)
     # sklearn's StandardScaler: the population variance, and a scale of 1
     # for a constant column.
@@ -597,7 +741,7 @@ def outlier_removed(
 
 
 def ensemble_views(
-    generator: Any, context: Any, query: Any, keep: Any, moves: bool
+    generator: Any, context: Any, query: Any, keep: Any
 ) -> dict[str, Any]:
     """Each norm method's view of the features, as an ``EnsembleGenerator``.
 
@@ -610,15 +754,13 @@ def ensemble_views(
     (:func:`outlier_removed`).
 
     Args:
-        generator: The fitted ``EnsembleGenerator``, whose norm methods are
-            ``"none"`` and ``"power"``.
+        generator: The ``EnsembleGenerator`` fitted on the context, whose
+            norm methods are ``"none"`` and ``"power"``.
         context: Context features, a torch tensor of shape (n_rows,
             n_features).
         query: Query features, a torch tensor of shape (n_queries,
             n_features).
         keep: Which columns the views hold, bool, shape (n_features,).
-        moves: Whether the context may differ from the one ``generator``
-            was fitted on, so that the powers are fitted again.
 
     Returns:
         Each norm method's view, by method in the generator's order: a
@@ -644,7 +786,6 @@ def ensemble_views(
             view = power_standardized(
                 *standardized,
                 generator.preprocessors_[method].normalizer_,
-                moves=moves,
             )
         views[method] = torch.cat(
             outlier_removed(*view, generator.outlier_threshold)
@@ -653,15 +794,17 @@ def ensemble_views(
 
 
 def ensemble_members(
-    views: dict[str, Any], generator: Any, members: slice = slice(None)
+    views: dict[str, Any],
+    generator: Any,
+    members: slice | Sequence[int] = slice(None),
 ) -> Any:
     """The members' features, each its method's view in its column order.
 
     Args:
         views: Each norm method's view (:func:`ensemble_views`).
         generator: The fitted ``EnsembleGenerator``.
-        members: Which members, in upstream's order: each norm method's
-            members in turn.
+        members: Which members, in upstream's order (each norm method's
+            members in turn): a slice, or their positions in that order.
 
     Returns:
         The members' features, float32, of shape (n_members, n_rows +
@@ -672,9 +815,49 @@ def ensemble_members(
     flat = []
     for method, configs in generator.ensemble_configs_.items():
         flat += [(method, config[0]) for config in configs]
+    chosen = (
+        flat[members]
+        if isinstance(members, slice)
+        else [flat[member] for member in members]
+    )
     return torch.stack(
-        [views[method][:, shuffle] for method, shuffle in flat[members]]
+        [views[method][:, shuffle] for method, shuffle in chosen]
     ).float()
+
+
+def member_runs(
+    members: Sequence[int] | None, n_runs: int, n_members: int
+) -> list[int]:
+    """The runs of a model's package that serve some members of a group.
+
+    A package may run fewer members than the group serves, when the
+    members would be alike: each run then stands for ``n_members /
+    n_runs`` members in a row. A member is served by its run, so two
+    members of one run give that run twice, and the group's combination
+    counts each member once, as it does when every member runs.
+
+    Where ``n_runs`` does not divide ``n_members``, some runs serve one
+    member more than others, as Causilo 1.5's 8 runs do 10 members: a
+    member drawn at random then falls on such a run more often than the
+    pass of every member, which weights each run alike, reads it (2/10
+    against 1/8). No weight undoes it, since a pass of one member is that
+    member's run whatever its weight; only a draw of the runs themselves
+    would. The validation that keeps a step reads every member.
+
+    Args:
+        members: The positions in the group of the members to run, in
+            increasing order, as a hook of the pass (``_forward_group``)
+            gets them, or None for every member.
+        n_runs: The runs the package makes for the whole group.
+        n_members: The members of the group.
+
+    Returns:
+        The run of each member, in the members' order; every run, in
+        order, for None.
+    """
+    if members is None:
+        return list(range(n_runs))
+    return [member * n_runs // n_members for member in members]
 
 
 # The n_points of the rank smoothing of the passes run in this context, or
@@ -907,11 +1090,123 @@ def _soft_rank_function() -> Any:
 
 
 class _OnGrid:
-    """Gives a torch density :meth:`on_grid` from its ``_bin_densities``."""
+    """Gives a torch density grid, moment, CDF, and quantile operations."""
 
     def _bin_densities(self, grid: grid_lib.Grid) -> Any:
         """The mass in each bin of ``grid`` over its width, unnormalized."""
         raise NotImplementedError
+
+    def _detached(self) -> distributions._Base:
+        """The detached numpy twin of this distribution."""
+        raise NotImplementedError
+
+    def _cdf_and_density_rows(
+        self, values: _typing.FloatArray, close_right: _typing.BoolArray
+    ) -> tuple[Any, _typing.FloatArray]:
+        """Per-row unclipped CDF on the graph and matching piece density."""
+        raise NotImplementedError
+
+    def _atom_location_and_mass(
+        self, values: _typing.FloatArray
+    ) -> tuple[Any, _typing.FloatArray]:
+        """Weighted location tensor on the graph and detached mass of atoms."""
+        raise NotImplementedError
+
+    def var(self) -> Any:
+        """The variance of each row, a float64 tensor on the CPU, (n_rows,)."""
+        raise NotImplementedError
+
+    def std(self) -> Any:
+        """Each row's standard deviation, float64 on the CPU, (n_rows,)."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        variance = self.var()
+        return torch.where(
+            torch.isnan(variance), variance, _arrays.deviation(variance, 0.0)
+        )
+
+    def cdf(self, values: npt.ArrayLike) -> Any:
+        """The CDF at ``values``, float64 on the CPU, (n_rows, len(values))."""
+        raise NotImplementedError
+
+    def sf(self, values: npt.ArrayLike) -> Any:
+        """The survival function 1 - CDF, shape (n_rows, len(values))."""
+        return 1.0 - self.cdf(values)
+
+    def ppf(self, levels: npt.ArrayLike) -> Any:
+        """Inverse CDF with implicit-function gradients, shape (n_rows, k).
+
+        Computes the forward values from the detached numpy twin so they match
+        bit for bit, then attaches the gradient of one Newton step
+        ``q0 - (F(q0) - level) / f(q0).detach()``. Strictly inside a point
+        mass, histogram gradients are 0 and mixtures use the jump-size-weighted
+        mean of component point-mass location gradients (0 for histogram
+        members, knot location gradient for quantile members).
+
+        Args:
+            levels: Cumulative probabilities within [0, 1], a scalar or 1-D
+                array of shape (k,).
+
+        Returns:
+            Quantile values equal to the numpy twin, a float64 torch tensor on
+            the CPU of shape (n_rows, k), on the autograd graph.
+
+        Raises:
+            ValueError: If ``levels`` is invalid, or if any quantile sits in a
+                region with zero density and no point mass.
+        """
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        checked = _inputs.check_levels(_arrays.detached(levels), name="levels")
+        twin = self._detached()
+        q0 = twin.ppf(checked)
+        if q0.size == 0:
+            return torch.as_tensor(q0, dtype=torch.float64)
+        cdf, density = self._cdf_and_density_rows(q0, checked >= 1.0)
+        weighted_loc, atom_mass = self._atom_location_and_mass(q0)
+        cdf_np = cdf.detach().numpy()
+        on_atom = (atom_mass > 0.0) & (
+            (checked[None, :] < cdf_np) | (checked[None, :] >= 1.0)
+        )
+        bad = (~on_atom) & (density <= 0.0)
+        if bad.any():
+            row, col = (int(idx[0]) for idx in np.nonzero(bad))
+            raise _PpfZeroDensityError(
+                row, float(checked[col]), float(q0[row, col])
+            )
+        q0_t = torch.as_tensor(q0, dtype=torch.float64)
+        safe_mass = torch.as_tensor(
+            np.where(on_atom, atom_mass, 1.0), dtype=torch.float64
+        )
+        atom_q = weighted_loc / safe_mass
+        atom_out = q0_t + (atom_q - atom_q.detach())
+        use_implicit = (~on_atom) & np.isfinite(density) & (density > 0.0)
+        safe_density = torch.as_tensor(
+            np.where(use_implicit, density, 1.0), dtype=torch.float64
+        )
+        level_t = torch.as_tensor(checked, dtype=torch.float64)[None, :]
+        step = (cdf - level_t) / safe_density
+        smooth_out = torch.where(
+            torch.as_tensor(use_implicit), q0_t - (step - step.detach()), q0_t
+        )
+        return torch.where(torch.as_tensor(on_atom), atom_out, smooth_out)
+
+    def median(self) -> Any:
+        """The median of each row, float64 on the CPU, shape (n_rows,)."""
+        return self.ppf([0.5])[:, 0]
+
+    def interval(self, confidence: float) -> Any:
+        """Central interval holding ``confidence`` mass, shape (n_rows, 2).
+
+        Args:
+            confidence: A probability in (0, 1), e.g. 0.68.
+
+        Returns:
+            Lower and upper bounds, float64 on the CPU, shape (n_rows, 2).
+        """
+        _inputs.check_coverage(confidence, name="confidence")
+        tail = 0.5 * (1.0 - confidence)
+        return self.ppf([tail, 1.0 - tail])
 
     def on_grid(self, grid: grid_lib.Grid) -> Any:
         """Densities on ``grid``, as the numpy twin's ``on_grid`` gives them.
@@ -1017,6 +1312,79 @@ class TorchHistogram(_OnGrid):
         """The mean of each row, a float64 tensor on the CPU, (n_rows,)."""
         return distributions._histogram_mean(self.edges, self._probabilities())  # noqa: SLF001 - HistogramDistribution's code.
 
+    def _detached(self) -> distributions.HistogramDistribution:
+        """The detached numpy twin of this histogram."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        masses = torch.exp(self.log_masses.detach().cpu().double()).numpy()
+        return distributions.HistogramDistribution(self.edges, masses)
+
+    def var(self) -> Any:
+        """The variance of each row, a float64 tensor on the CPU, (n_rows,)."""
+        return distributions._histogram_var(self.edges, self._probabilities())  # noqa: SLF001 - HistogramDistribution's code.
+
+    def cdf(self, values: npt.ArrayLike) -> Any:
+        """The CDF at ``values``, float64 on the CPU, (n_rows, len(values))."""
+        y = np.atleast_1d(
+            np.asarray(_arrays.detached(values), dtype=np.float64)
+        )
+        return distributions._histogram_cdf(  # noqa: SLF001 - HistogramDistribution's code.
+            self.edges, self._probabilities(), y
+        )
+
+    def _atom_location_and_mass(
+        self, values: _typing.FloatArray
+    ) -> tuple[Any, _typing.FloatArray]:
+        """Point-mass locations (constant, grad 0) and masses at ``values``."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        widths = np.diff(self.edges)
+        zero_cols = np.flatnonzero(widths == 0)
+        if zero_cols.size == 0:
+            return (
+                torch.zeros(values.shape, dtype=torch.float64),
+                np.zeros(values.shape, dtype=np.float64),
+            )
+        probs_np = self._probabilities().detach().numpy()
+        mass = np.zeros(values.shape, dtype=np.float64)
+        for col in zero_cols:
+            edge = self.edges[col]
+            mass += np.where(values == edge, probs_np[:, col : col + 1], 0.0)
+        return torch.as_tensor(mass * values, dtype=torch.float64), mass
+
+    def _cdf_and_density_rows(
+        self, values: _typing.FloatArray, close_right: _typing.BoolArray
+    ) -> tuple[Any, _typing.FloatArray]:
+        """Unclipped histogram CDF on the graph and matching bucket density."""
+        probs = self._probabilities()
+        bins = self.edges
+        widths = np.diff(bins)
+        cdf = distributions._histogram_cdf(bins, probs, values, clip=False)  # noqa: SLF001 - HistogramDistribution's code.
+        probs_np = probs.detach().numpy()
+        has_pos = probs_np > 0
+        last_pos = np.where(
+            has_pos.any(axis=1),
+            probs_np.shape[1] - 1 - np.argmax(has_pos[:, ::-1], axis=1),
+            probs_np.shape[1] - 1,
+        )
+        row_hi = bins[last_pos + 1][:, None]
+        pdf_index = np.searchsorted(bins, values, side="right") - 1
+        pdf_index = np.where(
+            close_right[None, :] & (values == row_hi),
+            last_pos[:, None],
+            pdf_index,
+        )
+        inside = (pdf_index >= 0) & (pdf_index < widths.size)
+        clipped = np.clip(pdf_index, 0, widths.size - 1)
+        rows = np.arange(probs_np.shape[0])[:, None]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            density = np.where(
+                inside & (widths[clipped] > 0),
+                probs_np[rows, clipped] / widths[clipped],
+                0.0,
+            )
+        return cdf, density
+
 
 @dataclasses.dataclass(frozen=True)
 class TorchMixture(_OnGrid):
@@ -1042,7 +1410,11 @@ class TorchMixture(_OnGrid):
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
         terms = torch.stack([part.log_prob(y) for part in self.parts])
-        log_weights = torch.log(torch.as_tensor(self.weights))
+        log_weights = torch.log(
+            torch.as_tensor(
+                self.weights, dtype=terms.dtype, device=terms.device
+            )
+        )
         return torch.logsumexp(terms + log_weights[:, None], dim=0)
 
     def _bin_densities(self, grid: grid_lib.Grid) -> Any:
@@ -1060,6 +1432,61 @@ class TorchMixture(_OnGrid):
         """The mean of each row, a float64 tensor on the CPU, (n_rows,)."""
         return _arrays.weighted_total(
             self.weights, (part.mean() for part in self.parts)
+        )
+
+    def _detached(self) -> distributions.MixtureDistribution:
+        """The detached numpy twin of this mixture."""
+        return distributions.MixtureDistribution(
+            tuple(part._detached() for part in self.parts),  # noqa: SLF001 - same module.
+            self.weights,
+        )
+
+    def var(self) -> Any:
+        """The variance of each row, a float64 tensor on the CPU, (n_rows,)."""
+        means = [part.mean() for part in self.parts]
+        mean = _arrays.weighted_total(self.weights, means)
+        return _arrays.weighted_total(
+            self.weights,
+            (
+                part.var() + (m - mean) ** 2
+                for part, m in zip(self.parts, means, strict=True)
+            ),
+        )
+
+    def cdf(self, values: npt.ArrayLike) -> Any:
+        """The CDF at ``values``, float64 on the CPU, (n_rows, len(values))."""
+        return distributions._unit(  # noqa: SLF001 - MixtureDistribution's code.
+            _arrays.weighted_total(
+                self.weights, (part.cdf(values) for part in self.parts)
+            )
+        )
+
+    def _atom_location_and_mass(
+        self, values: _typing.FloatArray
+    ) -> tuple[Any, _typing.FloatArray]:
+        """Weighted component atom locations and masses at ``values``."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        total_loc = torch.zeros(values.shape, dtype=torch.float64)
+        total_mass = np.zeros(values.shape, dtype=np.float64)
+        for weight, part in zip(self.weights, self.parts, strict=True):
+            if weight > 0.0:
+                part_loc, part_mass = part._atom_location_and_mass(values)  # noqa: SLF001 - same module.
+                total_loc = total_loc + float(weight) * part_loc
+                total_mass += float(weight) * part_mass
+        return total_loc, total_mass
+
+    def _cdf_and_density_rows(
+        self, values: _typing.FloatArray, close_right: _typing.BoolArray
+    ) -> tuple[Any, _typing.FloatArray]:
+        """Weighted unclipped CDF on the graph and matching piece density."""
+        pairs = [
+            part._cdf_and_density_rows(values, close_right)  # noqa: SLF001 - same module.
+            for part in self.parts
+        ]
+        return (
+            _arrays.weighted_total(self.weights, (c for c, _ in pairs)),
+            _arrays.weighted_total(self.weights, (d for _, d in pairs)),
         )
 
 
@@ -1198,7 +1625,380 @@ class TorchQuantiles(_OnGrid):
             np.asarray(self.levels, dtype=np.float64), self.locs.cpu()
         )
 
+    def _detached(self) -> distributions.QuantileDistribution:
+        """The detached numpy twin of this quantile distribution."""
+        return distributions.QuantileDistribution(
+            self.levels, self.locs.detach().cpu().numpy()
+        )
+
+    def var(self) -> Any:
+        """The variance of each row, a float64 tensor on the CPU, (n_rows,)."""
+        return distributions._quantile_var(  # noqa: SLF001 - QuantileDistribution's code.
+            np.asarray(self.levels, dtype=np.float64), self.locs.cpu()
+        )
+
+    def cdf(self, values: npt.ArrayLike) -> Any:
+        """The CDF at ``values``, float64 on the CPU, (n_rows, len(values))."""
+        y = np.atleast_1d(
+            np.asarray(_arrays.detached(values), dtype=np.float64)
+        )
+        return distributions._quantile_cdf(  # noqa: SLF001 - QuantileDistribution's code.
+            np.asarray(self.levels, dtype=np.float64),
+            self.locs.cpu(),
+            np.broadcast_to(y, (self.locs.shape[0], y.size)),
+        )
+
+    def ppf(self, levels: npt.ArrayLike) -> Any:
+        """Inverse CDF by differentiating linear interpolation of knots.
+
+        Differentiates linear interpolation between the
+        ``torch.cummax``-monotonized knots directly, so gradients exist at
+        every level and point mass. At exact ties in the input ``locs``, the
+        gradient follows PyTorch's ``cummax`` one-sided subgradient.
+
+        Args:
+            levels: Cumulative probabilities within [0, 1], a scalar or 1-D
+                array of shape (k,).
+
+        Returns:
+            Quantile values equal to the numpy twin for finite ``locs`` (and
+            ``NaN`` where ``locs`` contains ``NaN``), a float64 torch tensor
+            on the CPU of shape (n_rows, k), on the autograd graph.
+        """
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        checked = _inputs.check_levels(_arrays.detached(levels), name="levels")
+        locs = self.locs.cpu()
+        if locs.shape[0] == 0 or checked.size == 0:
+            return torch.empty(
+                (locs.shape[0], checked.size), dtype=torch.float64
+            )
+        quants = np.asarray(self.levels, dtype=np.float64)
+        knot_levels, knots = distributions._knots(quants, locs)  # noqa: SLF001 - same package.
+        idx = np.clip(
+            np.searchsorted(knot_levels, checked, side="right") - 1,
+            0,
+            knot_levels.size - 2,
+        )
+        t = (checked - knot_levels[idx]) / (
+            knot_levels[idx + 1] - knot_levels[idx]
+        )
+        t_t = torch.as_tensor(t, dtype=torch.float64)[None, :]
+        interp = knots[:, idx] + t_t * (knots[:, idx + 1] - knots[:, idx])
+        if np.isfinite(_arrays.detached(locs)).all():
+            q0 = torch.as_tensor(
+                self._detached().ppf(checked), dtype=torch.float64
+            )
+            return torch.where(
+                torch.isfinite(interp), q0 + (interp - interp.detach()), interp
+            )
+        return interp
+
+    def _atom_location_and_mass(
+        self, values: _typing.FloatArray
+    ) -> tuple[Any, _typing.FloatArray]:
+        """Weighted tied-knot locations on the graph and detached masses."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        quants = np.asarray(self.levels, dtype=np.float64)
+        levels, knots = distributions._knots(quants, self.locs.cpu())  # noqa: SLF001 - same package.
+        fixed = _arrays.detached(knots)
+        dm = np.diff(levels)
+        tied = (np.diff(fixed, axis=1) == 0) & (dm[None, :] > 0)
+        total_loc = torch.zeros(values.shape, dtype=torch.float64)
+        total_mass = np.zeros(values.shape, dtype=np.float64)
+        if not tied.any():
+            return total_loc, total_mass
+        for col in np.flatnonzero(tied.any(axis=0)):
+            m_col = np.where(
+                tied[:, col : col + 1] & (fixed[:, col : col + 1] == values),
+                dm[col],
+                0.0,
+            )
+            total_mass += m_col
+            total_loc = (
+                total_loc + torch.as_tensor(m_col) * knots[:, col : col + 1]
+            )
+        return total_loc, total_mass
+
+    def _cdf_and_density_rows(
+        self, values: _typing.FloatArray, close_right: _typing.BoolArray
+    ) -> tuple[Any, _typing.FloatArray]:
+        """Unclipped quantile CDF on the graph and matching segment density."""
+        quants = np.asarray(self.levels, dtype=np.float64)
+        locs = self.locs.cpu()
+        cdf = distributions._quantile_cdf(  # noqa: SLF001 - QuantileDistribution's code.
+            quants, locs, values, clip=False, close_right=close_right
+        )
+        levels, knots = distributions._knots(quants, locs)  # noqa: SLF001 - QuantileDistribution's code.
+        fixed = _arrays.detached(knots)
+        last = levels.size - 1
+        row_indices = []
+        for row, row_values in zip(fixed, values, strict=True):
+            row_idx = np.searchsorted(row, row_values, side="right") - 1
+            row_last = np.searchsorted(row, row[-1], side="left") - 1
+            row_idx = np.where(
+                close_right & (row_values == row[-1]), row_last, row_idx
+            )
+            row_indices.append(row_idx)
+        index = np.array(row_indices, dtype=np.intp).reshape(values.shape)
+        inside = (index >= 0) & (index < last)
+        start = np.clip(index, 0, last - 1)
+        rows = np.arange(len(fixed))[:, None]
+        widths_np = fixed[rows, start + 1] - fixed[rows, start]
+        steps_np = np.diff(levels)[start]
+        active = inside & (widths_np > 0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            density = np.where(active, steps_np / widths_np, 0.0)
+        return cdf, density
+
+
+@dataclasses.dataclass(frozen=True)
+class TorchCategorical:
+    """Each row's class probabilities, held as torch log-probabilities.
+
+    The torch twin of :class:`lazy.distributions.CategoricalDistribution`,
+    for a loss or an attribution through a classifier. Labels are codes,
+    the columns of :attr:`log_probabilities`.
+
+    Attributes:
+        log_probabilities: Each row's log-probability of each class, up to
+            a constant per row (logits are accepted), a torch tensor of
+            shape (n_rows, n_classes) that may carry gradients.
+        ordered: Whether the classes carry a natural order, permitting
+            :meth:`rps`.
+    """
+
+    log_probabilities: Any
+    ordered: bool = False
+
+    def _normalized(self) -> Any:
+        """The log-probabilities, each row normalized, float64 on the CPU."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        raw = self.log_probabilities.cpu().double()
+        finite = raw.isfinite()
+        # Keep absent classes (-inf) out of arithmetic so gradients stay finite.
+        safe = torch.where(finite, raw, 0.0)
+        masked = torch.where(finite, safe, -math.inf)
+        peak = masked.max(dim=1, keepdim=True).values
+        peak = torch.where(peak.isfinite(), peak, 0.0)
+        shifted = torch.where(finite, safe - peak, 0.0)
+        summed = torch.where(finite, shifted.exp(), 0.0).sum(
+            dim=1, keepdim=True
+        )
+        log_z = torch.log(
+            torch.where(finite.any(dim=1, keepdim=True), summed, 1.0)
+        )
+        return torch.where(finite, shifted - log_z, -math.inf)
+
+    @classmethod
+    def mixture(
+        cls,
+        parts: Sequence[TorchCategorical],
+        weights: _typing.FloatArray | None = None,
+        *,
+        ordered: bool = False,
+    ) -> TorchCategorical:
+        """Weighted mixture of categorical distributions on the K-simplex.
+
+        Args:
+            parts: Component :class:`TorchCategorical` objects of the same
+                shape.
+            weights: Component weights summing to 1, shape (n_parts,), or
+                None for an equal mixture.
+            ordered: Whether the pooled classes are ordered.
+
+        Returns:
+            The pooled :class:`TorchCategorical` in normalized log-space.
+
+        Raises:
+            ValueError: If ``parts`` is empty or ``weights`` does not match.
+        """
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        if not parts:
+            raise ValueError("parts must contain at least one distribution")
+        if weights is not None:
+            w = np.asarray(weights, dtype=np.float64)
+            if w.shape != (len(parts),):
+                raise ValueError(
+                    f"weights must have shape ({len(parts)},), got {w.shape}"
+                )
+            if not np.isfinite(w).all() or (w < 0.0).any() or w.sum() <= 0.0:
+                raise ValueError(
+                    "weights must be finite, non-negative and sum to > 0"
+                )
+            keep = [
+                (part, float(weight))
+                for part, weight in zip(parts, w, strict=True)
+                if weight > 0.0
+            ]
+        else:
+            keep = [(part, 1.0 / len(parts)) for part in parts]
+        normalized = [part._normalized() for part, _ in keep]  # noqa: SLF001
+        if len(normalized) == 1:
+            return cls(normalized[0], ordered=ordered)
+        log_weights = torch.as_tensor(
+            np.log(np.array([weight for _, weight in keep], dtype=np.float64))
+        )[:, None, None]
+        terms = torch.stack(normalized) + log_weights
+        finite = terms.isfinite()
+        any_finite = finite.any(dim=0)
+        safe = torch.where(finite, terms, 0.0)
+        peak = (
+            torch.where(finite, safe, -math.inf).max(dim=0, keepdim=True).values
+        )
+        peak = torch.where(any_finite.unsqueeze(0), peak, 0.0)
+        summed = torch.where(finite, (safe - peak).exp(), 0.0).sum(dim=0)
+        safe_log = peak.squeeze(0) + torch.log(
+            torch.where(any_finite, summed, 1.0)
+        )
+        return cls(
+            torch.where(any_finite, safe_log, -math.inf), ordered=ordered
+        )
+
+    def _codes(self, codes: Any) -> _typing.IntArray:
+        """``codes`` as a numpy array, checked to be one class per row."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        values = torch.as_tensor(codes).detach().cpu().numpy()
+        n_rows, n_classes = self.log_probabilities.shape
+        if (
+            values.shape != (n_rows,)
+            or not ((values >= 0) & (values < n_classes)).all()
+        ):
+            raise ValueError(
+                f"codes must be one class in [0, {n_classes}) per row, shape "
+                f"({n_rows},); got {values.shape}"
+            )
+        return values.astype(np.intp)
+
+    def probabilities(self) -> Any:
+        """Each row's probabilities, a float64 tensor on the CPU, (n, K)."""
+        return self._normalized().exp()
+
+    def entropy(self) -> Any:
+        """Each row's Shannon entropy in nats, float64 on CPU, shape (n,)."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        log_p = self._normalized()
+        finite = log_p.isfinite()
+        safe_log_p = torch.where(finite, log_p, 0.0)
+        p = torch.where(finite, safe_log_p.exp(), 0.0)
+        return -(p * safe_log_p).sum(dim=1)
+
+    def log_prob(self, codes: Any) -> Any:
+        """Each row's log-probability of its own class: minus the log loss.
+
+        Args:
+            codes: One class per row, in [0, n_classes), shape (n_rows,).
+
+        Returns:
+            The log-probabilities, a float64 torch tensor on the CPU, of
+            shape (n_rows,).
+
+        Raises:
+            ValueError: If ``codes`` is not one class per row.
+        """
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        index = torch.as_tensor(self._codes(codes))
+        rows = self._normalized().gather(1, index[:, None])[:, 0]
+        # Absent class log-probability is -inf; keep its gradient zero.
+        return torch.where(rows.isfinite(), rows, -math.inf)
+
+    def brier(self, codes: Any) -> Any:
+        """Each row's Brier score, as :func:`lazy.metrics.brier_score`'s.
+
+        Args:
+            codes: One class per row, in [0, n_classes), shape (n_rows,).
+
+        Returns:
+            The scores, a float64 torch tensor on the CPU, of shape
+            (n_rows,), on the autograd graph.
+
+        Raises:
+            ValueError: If ``codes`` is not one class per row.
+        """
+        return metrics._class_terms(  # noqa: SLF001 - the class scores, for torch too.
+            self.probabilities(), self._codes(codes), ["brier"]
+        )["brier"]
+
+    def rps(self, codes: Any) -> Any:
+        """Each row's ranked probability score, ordinal classes only.
+
+        Args:
+            codes: One class per row, in [0, n_classes), shape (n_rows,).
+
+        Returns:
+            The RPS values, a float64 torch tensor on the CPU, of shape
+            (n_rows,), on the autograd graph.
+
+        Raises:
+            TypeError: If the classes are nominal rather than ordered.
+            ValueError: If ``codes`` is not one class per row.
+        """
+        if not self.ordered:
+            raise TypeError(
+                "rps needs ordered classes, and these are nominal; "
+                "brier or log_prob works for nominal classes"
+            )
+        return metrics._class_terms(  # noqa: SLF001 - the class scores, for torch too.
+            self.probabilities(), self._codes(codes), ["rps"]
+        )["rps"]
+
+    def reweighted(self, weights: npt.ArrayLike) -> TorchCategorical:
+        """Bayes prior reweighting matching ``_calibration.reweight_prior``.
+
+        Args:
+            weights: Finite non-negative per-class factors summing to > 0,
+                shape (n_classes,).
+
+        Returns:
+            A normalized :class:`TorchCategorical` reweighted by ``weights``.
+
+        Raises:
+            ValueError: If ``weights`` has invalid shape, sign or sum.
+        """
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        normalized = self._normalized()
+        n_classes = normalized.shape[1]
+        w = np.asarray(weights, dtype=np.float64)
+        if w.ndim != 1 or w.size != n_classes:
+            raise ValueError(
+                f"weights must have shape ({n_classes},), got {w.shape}"
+            )
+        if not np.isfinite(w).all() or (w < 0.0).any():
+            raise ValueError("weights must be finite and non-negative")
+        if float(w.sum()) <= 0.0:
+            raise ValueError("weights must have a positive sum")
+        if n_classes <= 1:
+            return TorchCategorical(normalized, ordered=self.ordered)
+        positive = w > 0.0
+        with np.errstate(divide="ignore"):
+            log_w = np.where(positive, np.log(np.where(positive, w, 1.0)), 0.0)
+        log_w_t = torch.as_tensor(log_w)
+        positive_t = torch.as_tensor(positive)
+        valid = positive_t[None, :] & torch.isfinite(normalized)
+        shifted = torch.where(valid, normalized + log_w_t[None, :], -math.inf)
+        has_mass = torch.isfinite(shifted).any(dim=1, keepdim=True)
+        if not bool(has_mass.all()):
+            fallback = torch.log_softmax(
+                torch.where(positive_t, log_w_t, -math.inf), dim=0
+            ).expand_as(shifted)
+            shifted = torch.where(has_mass, shifted, fallback)
+        return TorchCategorical(
+            TorchCategorical(shifted, ordered=self.ordered)._normalized(),  # noqa: SLF001
+            ordered=self.ordered,
+        )
+
 
 TorchDensity = TorchHistogram | TorchMixture | TorchQuantiles
-"""A density on torch's autograd graph, with ``log_prob``, ``on_grid`` and
-``mean``."""
+"""A density on torch's autograd graph, with ``log_prob``, ``on_grid``,
+``mean``, ``var``, ``std``, ``cdf``, ``sf``, ``ppf``, ``median`` and
+``interval``."""
+
+TorchDistribution = TorchDensity | TorchCategorical
+"""Continuous density or categorical distribution on torch's autograd graph."""

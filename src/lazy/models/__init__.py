@@ -21,6 +21,8 @@ the first prediction and cached from then on (:func:`download_checkpoint`).
 # This file's imports re-export the public API by name; that is its purpose.
 # ruff: noqa: GS001
 
+from lazy.models._capabilities import capabilities
+from lazy.models._capabilities import ModelCapabilities
 from lazy.models._ensemble import ContextEnsembleEstimator
 from lazy.models._ensemble import ContextSizeWarning
 from lazy.models._ensemble import PerformanceWarning
@@ -34,6 +36,7 @@ from lazy.models._hub import LicenseWarning
 from lazy.models._hub import list_versions
 from lazy.models._hub import UnknownNameError
 from lazy.models._limix_source import LimiXSourceWarning
+from lazy.models._members import ContextRecord
 from lazy.models._quantile_head import GridCoverageWarning
 from lazy.models._quantile_head import quantile_levels
 from lazy.models._quantile_head import QuantileHead
@@ -45,6 +48,7 @@ from lazy.models.causilo import CausiloQuantile
 from lazy.models.ensemble import EnsembleSizeWarning
 from lazy.models.ensemble import LazyEnsembleModel
 from lazy.models.kumo import KumoQuantile
+from lazy.models.lazy_model import LazyClassifier
 from lazy.models.lazy_model import LazyModel
 from lazy.models.limix import LimiXBarDistribution
 from lazy.models.registry import ESTIMATORS
@@ -61,17 +65,20 @@ __all__ = [
     "CausiloQuantile",
     "Checkpoint",
     "ContextEnsembleEstimator",
+    "ContextRecord",
     "ContextSizeWarning",
     "DEFAULT_VERSIONS",
     "ESTIMATORS",
     "EnsembleSizeWarning",
     "GridCoverageWarning",
     "KumoQuantile",
+    "LazyClassifier",
     "LazyEnsembleModel",
     "LazyModel",
     "LicenseWarning",
     "LimiXBarDistribution",
     "LimiXSourceWarning",
+    "ModelCapabilities",
     "PerformanceWarning",
     "QuantileHead",
     "TabFMHistogram",
@@ -79,6 +86,7 @@ __all__ = [
     "TabICLQuantile",
     "TabPFNBarDistribution",
     "UnknownNameError",
+    "capabilities",
     "clear_model_cache",
     "download_checkpoint",
     "get_checkpoint",

@@ -1,6 +1,6 @@
 # One interface for every model
 
-Every model in LAZY is reached through the same estimator, takes the same
+Every model in lazy is reached through the same estimator, takes the same
 parameters with the same defaults, and accepts the same kinds of input. This
 page describes that shared interface and how each model implements it.
 
@@ -16,28 +16,28 @@ registry: see the "Tables of the models" section there. -->
 {class}`~lazy.models.tabicl.TabICLQuantile`,
 {class}`~lazy.models.tabfm.TabFMHistogram`,
 {class}`~lazy.models.kumo.KumoQuantile`,
-{class}`~lazy.models.causilo.CausiloQuantile`) are the same models. The table
-below gives what each shared parameter means, and each class page gives what
-it does on that model and the model's own parameters. We recommend
-`LazyModel` when the backend is a configuration value, as in a benchmark
-loop. All backends write onto any requested {class}`~lazy.grid.Grid`, and
-each has a native grid on which it answers by default (see
-{doc}`distributions`).
+{class}`~lazy.models.causilo.CausiloQuantile`) are the same models.
+
+The table below gives what each shared parameter means, and each class page
+gives what it does on that model and the model's own parameters. We recommend
+`LazyModel` when the backend is a configuration value, as in a benchmark loop.
+All backends write onto any requested {class}`~lazy.grid.Grid`, and each has
+a native grid on which it answers by default (see {doc}`distributions`).
 
 ## Shared parameters and defaults
 
 Every backend takes the same parameters, with the same defaults and the same
 meaning. Where a model has a setting of its own, the parameter is translated to
-it, and where it does not, LAZY builds the feature around the model. Every
+it, and where it does not, lazy builds the feature around the model. Every
 upstream setting that changes a prediction is either driven by one of these
-parameters or pinned by LAZY, so neither a model's own default nor an upgrade
+parameters or pinned by lazy, so neither a model's own default nor an upgrade
 of its package can change an answer without the user knowing. Only `version`
 differs between backends, because the checkpoints do.
 
 | Parameter             | Meaning                                                                                                                              | Default   |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | --------- |
 | `n_estimators`        | Ensemble members; exactly this many are planned, and the cost scales linearly with them (TabICL runs identical members once).        | `8`       |
-| `transforms`          | Per-member feature transforms: `"auto"`, a recipe name, a transform name or a sequence of them (below). `"auto"` is the model's own recipe, written out by LAZY for each version rather than read from the installed package. An explicit value turns the recipe's extras off, and features are clipped only if `outlier_threshold` is a number; each class page lists what its model still does whatever the recipe. | `"auto"`  |
+| `transforms`          | Per-member feature transforms: `"auto"`, a recipe name, a transform name or a sequence of them (below). `"auto"` is the model's own recipe, written out by lazy for each version rather than read from the installed package. An explicit value turns the recipe's extras off, and features are clipped only if `outlier_threshold` is a number; each class page lists what its model still does whatever the recipe. | `"auto"`  |
 | `feature_shuffle`     | Each member sees the feature columns in a different order.                                                                           | `True`    |
 | `max_features`        | Feature columns per member, each member drawing its own subset: an int is a count, a float a fraction in (0, 1], `None` all columns. | `None`    |
 | `bag_size`            | Context rows per member: an int is a count (`1` is one row), a float a fraction in (0, 1] (`1.0` is all rows), `None` all rows.      | `None`    |
@@ -52,6 +52,10 @@ differs between backends, because the checkpoints do.
 | `device`              | `"auto"` (CUDA, then MPS, if available), `"cuda"`, `"cuda:1"`, `"mps"`, `"cpu"`, or a `torch.device`.                        | `"auto"`  |
 | `progress`            | A progress bar, over the query rows (TabFM: over its in-context stages): `"auto"` shows it on a terminal or in a notebook, `True` always, `False` never. | `"auto"`  |
 | `verbose`             | Print log messages to stdout.                                                                                                        | `False`   |
+| `task`                | `"auto"` reads a target of strings, booleans or a categorical as classes, and numbers, or strings that all parse as numbers, as numbers; `"regression"` or `"classification"` decides (see {doc}`classification`). | `"auto"`  |
+| `class_shuffle`       | Each member sees the classes in a different order, as the model's own classifier permutes them; recorded in `provenance_`.         | `True`    |
+| `class_prior`         | Target class prior for classifiers: `"context"`, `"uniform"`, a mapping `{label: weight}`, or weights matching `classes_`; applied post-fit by Bayes' rule (see {doc}`classification`). | `"context"` |
+| `class_extension`     | How a classifier extends past `max_classes`: `"auto"` uses upstream's extension or refuses, and `"ecoc"` runs lazy's error-correcting output codes (see {doc}`classification`). | `"auto"`  |
 | `version`             | Which pinned checkpoint (see {func}`lazy.list_versions`); `provenance_` records which one answered.                                  | per model |
 
 The `softmax_temperature`, `mixed_precision` and `outlier_threshold` actually
@@ -67,10 +71,10 @@ distinct values is a category.
 {doc}`scaling` describes `kv_cache`, `chunk_size` and `bag_size`, which affect
 the cost of a prediction.
 
-## How LAZY scaffolds what a model lacks
+## How lazy scaffolds what a model lacks
 
 The table below shows how each model provides these parameters;
-"scaffolded" means that LAZY builds the feature itself.
+"scaffolded" means that lazy builds the feature itself.
 
 | Parameter             | TabPFN                                   | LimiX-2                                   | TabICL                                | TabFM                                     | Kumo Tabular                       | Causilo                            |
 | --------------------- | ---------------------------------------- | ----------------------------------------- | ------------------------------------- | ----------------------------------------- | ---------------------------------- | ---------------------------------- |
@@ -102,7 +106,7 @@ own random subset of the context (below, and {doc}`scaling`).
 ## Bagging
 
 With `bag_size` set, each member sees its own random subset of the context
-rows, and LAZY draws these subsets for every model. The rows are drawn without
+rows, and lazy draws these subsets for every model. The rows are drawn without
 replacement within a member and independently across members, from one
 generator seeded with `random_state`. Therefore, member `i` sees the same
 rows whichever model runs it, TabFM included, which would otherwise draw rows
@@ -113,24 +117,26 @@ sees the rows of its bag that fall in that bin.
 Everything a member fits on the context is fitted on its own bag: a scaffolded
 transform, the outlier clip and the standardization of the target, along with
 each model's own preprocessing. TabICL, LimiX-2 and Kumo Tabular run each
-bagged member as a model of its own, and so does TabPFN, because its own row subsampling would
-standardize the target and place the buckets using the whole context. TabFM
-keeps the members of its own transforms (`none` and `power`) in one
-classifier, where they keep their column orders, class shifts and averaged
+bagged member as a model of its own, and so does TabPFN, because its own row
+subsampling would standardize the target and place the buckets using the whole
+context. TabFM keeps the members of its own transforms (`none` and `power`) in
+one classifier, where they keep their column orders, class shifts and averaged
 logits, and refits each member's standardization, norm method and clip on that
 member's rows. A member with a scaffolded transform is a model of its own on
-every backend. Since each member of TabPFN and LimiX-2 places its buckets from
-its own targets, their native grid under bagging is the union of every
-member's buckets, with up to `n_estimators` times as many bins as an unbagged
-one, so we recommend passing `y_grid` for a large query set. Two things are
-taken from the whole context rather than from a bag: TabFM's equal-mass bins
-and their number, so that its members answer over the same classes (a
-constructor grid whose bins TabFM takes gives every member those bins), and
-the range of the native grids of TabICL and Kumo Tabular, which span every
-context target. Kumo Tabular's trimmed mean is also taken over every member of
-the ensemble, so that a bagged ensemble is combined in the same way as one
-whose members share the context. Each
-member is also seeded on its own (see {doc}`reproducibility`).
+every backend.
+
+Since each member of TabPFN and LimiX-2 places its buckets from its own
+targets, their native grid under bagging is the union of every member's
+buckets, with up to `n_estimators` times as many bins as an unbagged one, so
+we recommend passing `y_grid` for a large query set. Two things are taken from
+the whole context rather than from a bag: TabFM's equal-mass bins and their
+number, so that its members answer over the same classes (a constructor grid
+whose bins TabFM takes gives every member those bins), and the range of the
+native grids of TabICL and Kumo Tabular, which span every context target. Kumo
+Tabular's trimmed mean is also taken over every member of the ensemble, so
+that a bagged ensemble is combined in the same way as one whose members share
+the context. Each member is also seeded on its own (see
+{doc}`reproducibility`).
 
 ## Transforms
 
@@ -148,15 +154,16 @@ them, and the members take the names in round-robin order.
 | `…+original`       | the transformed columns *and* the originals                   |
 
 A name means the same transform on every model. A model runs it natively only
-where its own implementation is this one, and otherwise LAZY applies it,
+where its own implementation is this one, and otherwise lazy applies it,
 fitted on the context rows, before the model sees the features.
 
 `"auto"` (the default) is each model's own tuned recipe, which we write out in
-LAZY for every version rather than read from the installed package, so
+lazy for every version rather than read from the installed package, so
 upgrading TabPFN or TabICL cannot change what it runs. It includes each
-model's extras: TabPFN's fingerprint feature, SVD components, target
-transforms, polynomial features (v2.6) and 12-sigma clip (v3.5); TabICL's and
-TabFM's 4-sigma clip; LimiX-2's eight pipelines, half of them
+model's extras: TabPFN's SVD components, target transforms, polynomial
+features (v2.6) and 12-sigma clip (v3.5 and v2, v2.5, v3 classifiers);
+TabICL's and TabFM's 4-sigma clip; LimiX-2's eight
+pipelines, half of them
 quantile-uniform with the originals and SVD components and half power; and
 Kumo Tabular's four transforms in turn (none, a power transform, a robust
 scaling with a soft clip at 3, and a Gaussian rank transform), its 4-sigma clip
@@ -192,10 +199,10 @@ many standard deviations of the context, and then recomputed without the
 values beyond the first bounds. A value past a bound is pulled back to the
 bound plus the logarithm of its magnitude, so extreme values keep their order
 but lose their leverage. Under `transforms="auto"`, `"auto"` is the model's
-own clip (4 on TabICL, TabFM and Kumo Tabular, 12 on TabPFN-3.5, none on the
-others), and
+own clip (4 on TabICL, TabFM and Kumo Tabular, 12 on TabPFN-3.5 and
+the v2, v2.5 and v3 classifiers, none on the others), and
 under an explicit recipe it means no clip. A number clips at that many
-standard deviations on every model (LimiX-2 has no clip of its own, so LAZY
+standard deviations on every model (LimiX-2 has no clip of its own, so lazy
 applies it there), and `None` turns clipping off everywhere.
 
 ## Input data
@@ -220,21 +227,39 @@ A categorical column reaches the model as the codes of its categories, 0 to
 k - 1, where its categories are those the context holds, in the order of its
 pandas type, or sorted for a column marked another way. A missing value, or a
 category that the context did not hold, is missing. A model that encodes
-categories itself (TabPFN, Kumo Tabular, Causilo) is told which columns they are;
-TabICL, TabFM and LimiX-2 read the codes as numbers (see
+categories itself (TabPFN, Kumo Tabular, Causilo, LimiX-2) is told which
+columns they are; TabICL and TabFM read the codes as numbers (see
 [Categorical columns](limits.md#categorical-columns)). A column of pandas'
 ordered `category` type, such as a quality from poor to good, is not
 categorical unless marked: its codes reach every model as numbers, in the
-order of its categories. Infinities, complex
-values, sparse matrices and columns that are neither numeric nor categorical,
-such as text, are rejected; a column of text goes through
-{class}`~lazy.Tabularizer` (see {doc}`encoders`). An array or list of
+order of its categories.
+
+Infinities, complex values, sparse matrices and columns that are neither
+numeric nor categorical, such as text, are rejected; a column of text goes
+through {class}`~lazy.Tabularizer` (see {doc}`encoders`). An array or list of
 strings (`str` or `bytes` dtype) that hold numbers raises `ValueError`, as in
 scikit-learn, which accepts a DataFrame column or an object array of such
-strings. The target is one finite, real value per row, validated as scikit-learn validates a regressor's target: a column
-vector of shape `(n_samples, 1)` is flattened with a
-`sklearn.exceptions.DataConversionWarning`, and a target with more columns
-raises `ValueError`.
+strings. The target is one finite, real value per row, validated as
+scikit-learn validates a regressor's target: a column vector of shape
+`(n_samples, 1)` is flattened with a `sklearn.exceptions.DataConversionWarning`,
+and a target with more columns raises `ValueError`.
+
+## Inspecting model capabilities before loading weights
+
+Call {func}`~lazy.models.capabilities` to inspect what a backend supports for a
+given version without downloading or loading checkpoint weights or importing
+optional upstream libraries:
+
+```python
+caps = lazy.models.capabilities("tabpfn:v3.5-fast")
+caps.tasks                 # ('regression', 'classification')
+caps.max_classes           # 160
+caps.differentiable_tasks  # ('regression', 'classification')
+caps.cpu_friendly          # True
+```
+
+The returned {class}`~lazy.models.ModelCapabilities` record is frozen and
+hashable; see its API reference for all fields.
 
 ## scikit-learn compatibility
 

@@ -3,15 +3,18 @@
 """lazy.interp: the Shapley arithmetic on known games, and explain itself."""
 
 import contextlib
+import copy
 import dataclasses
 import functools
 import itertools
+import pickle
 import warnings
 
 import fakes
 from matplotlib import colors
 from matplotlib import container
 from matplotlib import markers
+from matplotlib import ticker
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -29,8 +32,10 @@ import standins
 
 import lazy
 from lazy import _paths
+from lazy import distributions
 from lazy import interp
 from lazy import plotting
+from lazy.models import _differentiable as differentiable
 from lazy.plotting import _interp_style
 from lazy.plotting import attribution
 
@@ -382,12 +387,12 @@ def test_the_method_interval_is_the_jackknife_over_the_shuffles(
         left_out = [np.abs(one) for one in left_out]
     estimates = np.stack([one.mean(axis=1) for one in left_out])
     error = np.sqrt(3 / 4 * ((estimates - estimates.mean(0)) ** 2).sum(0))
-    centre = importance["cde_loss"].to_numpy()
+    centre = importance["crps"].to_numpy()
     np.testing.assert_allclose(
-        importance["cde_loss_upper"] - centre, special.ndtri(0.84) * error[0]
+        importance["crps_upper"] - centre, special.ndtri(0.84) * error[0]
     )
     np.testing.assert_allclose(
-        centre - importance["cde_loss_lower"], special.ndtri(0.84) * error[0]
+        centre - importance["crps_lower"], special.ndtri(0.84) * error[0]
     )
     assert importance.attrs["n_draws"] == 4
     one = interp.explain(model, X, y, method="permutation", n_repeats=1)
@@ -547,8 +552,19 @@ def test_a_hand_made_explanation_without_sources_opens_no_row():
 
 def test_each_metric_keeps_one_colour_whatever_else_is_drawn():
     colours = _interp_style.METRIC_COLORS
-    assert set(colours) == set(interp.METRICS)
+    assert set(colours) == {"cde_loss", "crps", "nll", "mean"}
+    assert set(colours).issubset(set(interp.METRICS))
     assert len(set(colours.values())) == len(colours)
+    for target in (
+        "median",
+        "std",
+        "entropy",
+        "quantile:0.9",
+        "width:0.68",
+        "cdf:0.0",
+        "sf:0.0",
+    ):
+        assert _interp_style.metric_color(target) == colours["mean"]
     for names in [("nll",), ("crps", "nll", "mean", "cde_loss")]:
         drawn = _explanation(names).plot()
         plt.close(drawn.figure)
@@ -1037,14 +1053,36 @@ def test_a_refused_context_suggests_float32_for_a_mixed_precision_model(
 
 
 @pytest.mark.parametrize(
+    "options",
+    [{"method": "gradient"}, {"method": "integrated_gradients", "n_steps": 2}],
+)
+def test_a_refused_context_suggests_cpu_when_device_refuses_float32(
+    differentiable, monkeypatch, options
+):
+    model, X_context, y_context, X, y = differentiable
+    monkeypatch.setattr(model, "mixed_precision_", True)
+    monkeypatch.setattr(
+        type(model),
+        "_device_problem",
+        lambda self, device: (
+            "float32 unsupported" if not self.mixed_precision else None
+        ),
+    )
+    with pytest.raises(ValueError) as exc:
+        interp.explain(model, X, y, X_context, y_context + 1.0, **options)
+    assert "fit it with device='cpu'" in str(exc.value)
+    assert "mixed_precision=False" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
     ("mixed", "dtype", "rounding"),
     [
         (False, "bfloat16", 1e-3),
-        (True, "float16", 2.0**-8),
-        (True, "bfloat16", 2.0**-5),
+        (True, "float16", 2.0**-6),
+        (True, "bfloat16", 2.0**-3),
     ],
 )
-def test_a_model_in_mixed_precision_is_allowed_8_of_its_roundoffs(
+def test_a_model_in_mixed_precision_is_allowed_32_of_its_roundoffs(
     differentiable, monkeypatch, mixed, dtype, rounding
 ):
     model = differentiable[0]
@@ -1055,15 +1093,46 @@ def test_a_model_in_mixed_precision_is_allowed_8_of_its_roundoffs(
 
 def test_the_context_check_refuses_a_mean_beyond_its_rounding():
     # Targets of scale 1 (standard deviation 1, mean 0): a mean off by
-    # 2e-3 passes under float16's 2**-8 and is refused under 1e-3.
+    # 2e-3 passes under float16's 2**-6 and is refused under 1e-3.
     y_context = np.array([-1.0, 1.0])
     means = np.zeros(3)
     check = functools.partial(
         interp._check_context, "test", y_context, means, means + 2e-3
     )
-    check(rounding=2.0**-8)
+    check(rounding=2.0**-6)
     with pytest.raises(ValueError, match="differ from predict's by up to"):
         check(rounding=1e-3)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "unit_roundoff"),
+    [("float16", 2.0**-11), ("bfloat16", 2.0**-8)],
+)
+def test_mixed_precision_check_accepts_above_8u_and_refuses_wrong_context(
+    differentiable, monkeypatch, dtype, unit_roundoff
+):
+    model, X_context, y_context, X, y = differentiable
+    monkeypatch.setattr(model, "mixed_precision_", True)
+    monkeypatch.setattr(type(model), "mixed_precision_dtype", dtype)
+    scale_one_y = np.array([-1.0, 1.0])
+    means = np.zeros(3)
+    rounding = interp._rounding(model)
+
+    interp._check_context(
+        "test",
+        scale_one_y,
+        means,
+        means + 12.0 * unit_roundoff,
+        rounding=rounding,
+    )
+    with pytest.raises(ValueError, match="differ from predict's by up to"):
+        interp._check_context(
+            "test", scale_one_y, means, means + 0.5, rounding=rounding
+        )
+    with pytest.raises(ValueError, match="differ from predict's by up to"):
+        interp.explain(
+            model, X, y, X_context, y_context + 1.0, method="gradient"
+        )
 
 
 def test_an_ensemble_or_a_pipeline_takes_its_coarsest_members_rounding(
@@ -1087,9 +1156,37 @@ def test_an_ensemble_or_a_pipeline_takes_its_coarsest_members_rounding(
             type(members[0]), "mixed_precision_dtype", "bfloat16"
         )
         members[0].mixed_precision_ = True
-        assert interp._rounding(whole) == 2.0**-5
+        assert interp._rounding(whole) == 2.0**-3
         assert "mixed_precision=False" in interp._precision_remedy(whole)
         members[0].mixed_precision_ = False
+
+
+def test_precision_remedy_for_causilo_and_mixed_ensembles_matches_cuda_limits(
+    differentiable, monkeypatch
+):
+    model = differentiable[0]
+    causilo = lazy.CausiloQuantile()
+    causilo.device_ = "cuda"
+    causilo.mixed_precision_ = True
+    remedy = interp._precision_remedy(causilo)
+    assert "fit it with device='cpu'" in remedy
+    assert "mixed_precision=False" not in remedy
+
+    pair = lazy.LazyEnsembleModel([model, causilo])
+    pair.estimators_ = [model, causilo]
+    for model_mixed, causilo_mixed, expect_fp32, expect_cpu in [
+        (False, False, False, False),
+        (True, False, True, False),
+        (False, True, False, True),
+        (True, True, True, True),
+    ]:
+        monkeypatch.setattr(model, "mixed_precision_", model_mixed)
+        monkeypatch.setattr(causilo, "mixed_precision_", causilo_mixed)
+        text = interp._precision_remedy(pair)
+        assert ("mixed_precision=False" in text) is expect_fp32
+        assert ("device='cpu'" in text) is expect_cpu
+        if not expect_fp32 and not expect_cpu:
+            assert text == ""
 
 
 def test_gradients_are_taken_inside_no_grad(differentiable):
@@ -1409,7 +1506,7 @@ def test_context_gradients_are_the_derivative_along_the_rows_offset(
         baseline=baseline,
         y_grid=grid,
     )
-    assert explanation.values.shape == (4, 20, 40)
+    assert explanation.values.shape == (len(interp.METRICS), 20, 40)
     np.testing.assert_array_equal(explanation.context_rows, np.arange(40))
     np.testing.assert_allclose(
         explanation.full_values,
@@ -1525,7 +1622,7 @@ def test_top_with_a_sign_ranks_only_the_context_rows_of_that_sign(
         ({"method": "loo", "rows": [[1, 2]]}, "a 1-D array of positions"),
         ({"method": "loo", "rows": []}, "a 1-D array of positions"),
         ({"random_state": 5}, "random_state does not apply"),
-        ({"metric": "median"}, "metric must be one of"),
+        ({"metric": "r2"}, "metric must be one of"),
     ],
 )
 def test_a_bad_context_argument_is_refused_by_name(
@@ -1644,20 +1741,18 @@ def _per_row(model, X, y, grid):
     return np.stack([-cde_terms, -crps, -nll, mean])
 
 
-def test_the_cde_loss_is_attributed_by_default(data, model):
+def test_the_crps_is_attributed_by_default(data, model):
     X_context, y_context, X, y = data
-    cde_loss = interp.Metric(
-        "cde_loss", "minus CDE loss", "inverse target units", directed=True
-    )
+    crps = interp.Metric("crps", "minus CRPS", "target units", directed=True)
     explanation = interp.explain(model, X, y, X_context, y_context)
-    assert explanation.metrics == (cde_loss,)
+    assert explanation.metrics == (crps,)
     context = interp.explain_context(
         model, X, y, X_context, y_context, method="loo", rows=1
     )
-    assert context.metrics == (cde_loss,)
+    assert context.metrics == (crps,)
     drawn = explanation.plot()
     plt.close(drawn.figure)
-    assert drawn.axes[0].get_title(loc="left") == "minus CDE loss"
+    assert drawn.axes[0].get_title(loc="left") == "minus CRPS"
 
 
 @pytest.mark.parametrize("method", ["shapley", "loco", "permutation"])
@@ -2495,7 +2590,7 @@ def test_the_buildup_plot_draws_a_ridge_a_step_the_truth_and_each_change(
     assert truth[0].get_xdata()[0] == built.y
     widths = [bar.get_width() for bar in sidebar.patches]
     np.testing.assert_allclose(widths, np.diff(built.scores[0]))
-    np.testing.assert_allclose(drawn.steps["cde_loss_change"][1:], widths)
+    np.testing.assert_allclose(drawn.steps["crps_change"][1:], widths)
     assert [t.get_text() for t in ridges.get_yticklabels()] == list(built.steps)
     ends = {t.get_gid(): t.get_text() for t in sidebar.texts if t.get_gid()}
     assert ends == {
@@ -2519,12 +2614,36 @@ def test_each_buildup_metric_gets_a_sidebar_of_bars_in_its_colour(data, model):
         built.metrics, drawn.axes[1:], built.scores, strict=True
     ):
         assert sidebar.get_title(loc="left") == metric.label
+        assert type(sidebar.xaxis.get_major_locator()) is ticker.MaxNLocator
+        low, high = sidebar.get_xlim()
+        visible = [tick for tick in sidebar.get_xticks() if low <= tick <= high]
+        assert len(visible) <= 3
         np.testing.assert_allclose(
             [bar.get_width() for bar in sidebar.patches], np.diff(scores)
         )
         assert {
             colors.to_hex(bar.get_facecolor()) for bar in sidebar.patches
         } == {_interp_style.METRIC_COLORS[metric.name]}
+
+    # Small 4-decimal changes still render compactly without colliding labels.
+    small = dataclasses.replace(
+        built,
+        scores=np.array([[1.0, 0.99985, 0.99972, 0.99970]] * len(metrics)),
+    )
+    small_plot = small.plot()
+    small_plot.figure.canvas.draw()
+    renderer = small_plot.figure.canvas.get_renderer()
+    for sidebar in small_plot.axes[1:]:
+        low, high = sidebar.get_xlim()
+        boxes = [
+            tick.label1.get_window_extent(renderer)
+            for tick in sidebar.xaxis.get_major_ticks()
+            if low <= tick.get_loc() <= high and tick.label1.get_text()
+        ]
+        assert len(boxes) <= 3
+        for left, right in zip(boxes, boxes[1:], strict=False):
+            assert left.x1 < right.x0
+    plt.close(small_plot.figure)
 
 
 def test_the_buildup_plot_names_the_units_the_stage_and_the_order(data, model):
@@ -2770,7 +2889,7 @@ def test_the_density_plot_puts_a_tick_per_context_row_in_its_lane(data, model):
     assert len(drawn.context) == np.count_nonzero(influence)
     assert drawn.figure.get_suptitle() == (
         "Explained row 2: predicted density and the context rows' targets,"
-        "\nby influence on minus CDE loss"
+        "\nby influence on minus CRPS"
     )
     assert "Not shown: 5 with no influence." in drawn.caption
     two = explanation.plot_density(2, model=model, X=X, max_context=2)
@@ -2900,7 +3019,7 @@ def test_the_draws_of_integrated_gradients_are_its_half_step_sums(
         # Over two draws, the jackknife's error is half their gap.
         error = np.abs((odd - even)[0].mean(axis=0)) / 2
         np.testing.assert_allclose(
-            importance["cde_loss_upper"] - importance["cde_loss"],
+            importance["crps_upper"] - importance["crps"],
             special.ndtri(0.84) * error,
         )
     # A right Riemann sum's error falls as 1 / n_steps: by 8 here.
@@ -2957,3 +3076,1399 @@ def test_a_symlog_caption_of_context_rows_says_influence():
     drawn = explanation.plot(kind="beeswarm", scale="symlog")
     plt.close(drawn.figure)
     assert "median context row's largest absolute influence" in drawn.caption
+
+
+def _forbid_draws(_self):
+    raise AssertionError("Explanation.draws must not be materialized")
+
+
+class _LegacyExplanationPickle:
+    """Pickles a pre-change ``Explanation`` state via ``__setstate__``."""
+
+    def __init__(self, state):
+        self.state = state
+
+    def __reduce__(self):
+        return (interp.Explanation.__new__, (interp.Explanation,), self.state)
+
+
+def _expanded_ig(differentiable, n_steps=8):
+    model, X_context, y_context, X, y = differentiable
+    rng = np.random.default_rng(11)
+    n_ctx, n_q = len(X_context), min(4, len(X))
+    frame_ctx = pd.DataFrame(
+        {
+            "img": [rng.normal(size=(2, 2, 1)) for _ in range(n_ctx)],
+            "x": X_context.iloc[:, 0].to_numpy(),
+        }
+    )
+    frame_q = pd.DataFrame(
+        {
+            "img": [rng.normal(size=(2, 2, 1)) for _ in range(n_q)],
+            "x": X.iloc[:n_q, 0].to_numpy(),
+        }
+    )
+    pipe = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {"img": "image_pixels"},
+            statistics=False,
+            reducer="pca",
+            n_columns=2,
+            remainder="passthrough",
+        ),
+        sklearn_base.clone(model),
+    ).fit(frame_ctx, y_context)
+    args = (pipe, frame_q, y[:n_q], frame_ctx, y_context)
+    kwargs = {"method": "integrated_gradients", "expand": {"img": "elements"}}
+    return (
+        interp.explain(*args, n_steps=n_steps, **kwargs),
+        interp.explain(*args, n_steps=n_steps // 2, **kwargs),
+    )
+
+
+def _compact_image_explanation(half_value=0.5, columns=None):
+    pixels = np.arange(32, dtype=float).reshape(1, 2, 4, 4, 1)
+    return interp.Explanation(
+        "integrated_gradients",
+        interp._check_metric("crps"),
+        ("img",),
+        pixels.sum(axis=(2, 3, 4))[..., None],
+        np.zeros((1, 2)),
+        np.zeros((1, 2)),
+        item_values={"img": pixels},
+        columns=columns,
+        _draws_half=np.full((1, 2, 1), half_value),
+    )
+
+
+def test_compact_ig_stores_half_gap_and_matches_coarse_sum(differentiable):
+    exp, coarse = _expanded_ig(differentiable, n_steps=8)
+    assert exp.columns is not None and coarse.columns is not None
+    for level, coarse_level in (
+        (exp, coarse),
+        (exp.columns, coarse.columns),
+    ):
+        assert level._draws is None and level._draws_half is not None
+        assert level._draws_half.shape == level.values.shape
+        np.testing.assert_allclose(
+            level.draws[..., 1], coarse_level.values, atol=1e-6
+        )
+        for signed in (True, False):
+            imp = level.importance(
+                uncertainty="method", signed=signed, interval=(0.16, 0.84)
+            )
+            explicit = dataclasses.replace(level, draws=level.draws)
+            explicit_imp = explicit.importance(
+                uncertainty="method", signed=signed, interval=(0.16, 0.84)
+            )
+            assert imp.attrs["n_draws"] == 2
+            pd.testing.assert_frame_equal(imp, explicit_imp, check_exact=True)
+        first = level.draws
+        second = level.draws
+        assert first is not None and second is not None
+        assert first is not second
+        sentinel = first[0, 0, 0, 0]
+        first[0, 0, 0, 0] = sentinel + 123.0
+        assert level.draws[0, 0, 0, 0] == sentinel
+
+
+def test_internal_paths_never_materialize_compact_ig_draws(
+    differentiable, monkeypatch
+):
+    monkeypatch.setattr(interp.Explanation, "draws", property(_forbid_draws))
+    exp, _ = _expanded_ig(differentiable, n_steps=8)
+    assert exp._draws_half is not None and exp.columns is not None
+    exp.importance(uncertainty=None)
+    exp.importance(uncertainty="bootstrap", n_resamples=8, seed=0)
+    _ = (exp.table(), exp.sum_error)
+    assert dataclasses.replace(exp, n_members=3)._draws_half is exp._draws_half
+    deepcopied = copy.deepcopy(exp)
+    assert deepcopied._draws is None and deepcopied._draws_half is not None
+    np.testing.assert_array_equal(deepcopied._draws_half, exp._draws_half)
+    one = exp.row(0)
+    assert one._draws is None and one._draws_half is None
+    patched = _compact_image_explanation(0.25).patches((2, 2))
+    assert patched._draws is None and patched._draws_half is None
+    restored = pickle.loads(pickle.dumps(exp))
+    assert restored._draws is None and restored._draws_half is not None
+
+
+def test_row_and_patches_clear_compact_ig_half_gap(differentiable):
+    exp, _ = _expanded_ig(differentiable, n_steps=8)
+    assert exp.columns is not None
+    one = exp.row(0)
+    for level in (one, one.columns):
+        assert level is not None
+        assert level.draws is None
+        assert level._draws is None and level._draws_half is None
+        with pytest.raises(ValueError, match="keeps none"):
+            level.importance(uncertainty="method")
+
+    col_level = dataclasses.replace(
+        _compact_image_explanation(0.25), item_values=None
+    )
+    patched = _compact_image_explanation(0.5, columns=col_level).patches((2, 2))
+    assert patched.draws is None
+    assert patched._draws is None and patched._draws_half is None
+    with pytest.raises(ValueError, match="keeps none"):
+        patched.importance(uncertainty="method")
+    assert patched.columns is col_level
+    assert patched.columns._draws_half is not None
+
+
+def test_explanation_replace_keeps_or_clears_draws_and_half():
+    metrics = interp._check_metric("crps")
+    values = np.ones((1, 2, 3))
+    full = np.zeros((1, 2))
+    half = np.full((1, 2, 3), 0.25)
+    custom = np.stack([values + 1.0, values - 1.0], axis=-1)
+    ig_exp = interp.Explanation(
+        "integrated_gradients",
+        metrics,
+        ("a", "b", "c"),
+        values,
+        full,
+        full,
+        _draws_half=half,
+    )
+    assert dataclasses.replace(ig_exp, n_members=3)._draws_half is half
+    assert dataclasses.replace(ig_exp, _draws=None)._draws_half is half
+    cleared = dataclasses.replace(ig_exp, draws=None)
+    assert cleared._draws is None and cleared._draws_half is None
+    replaced = dataclasses.replace(ig_exp, draws=custom)
+    assert replaced._draws_half is None
+    np.testing.assert_array_equal(replaced.draws, custom)
+    positional = interp.Explanation(
+        "permutation",
+        metrics,
+        ("a", "b", "c"),
+        values,
+        full,
+        None,
+        None,
+        (),
+        None,
+        None,
+        (),
+        None,
+        (),
+        None,
+        custom,
+    )
+    np.testing.assert_array_equal(positional.draws, custom)
+    with pytest.raises((dataclasses.FrozenInstanceError, AttributeError)):
+        ig_exp.draws = None  # type: ignore[misc]
+
+
+def test_compact_ig_pickles_smaller_and_reads_legacy_states():
+    metrics = interp._check_metric(["crps", "nll", "mean"])
+    rng = np.random.default_rng(7)
+    values = rng.normal(size=(3, 20, 30))
+    half = rng.normal(size=(3, 20, 30))
+    full = np.zeros((3, 20))
+    names = tuple(f"f{i}" for i in range(30))
+    compact = interp.Explanation(
+        "integrated_gradients",
+        metrics,
+        names,
+        values,
+        full,
+        full,
+        _draws_half=half,
+    )
+    explicit = interp.Explanation(
+        "integrated_gradients",
+        metrics,
+        names,
+        values,
+        full,
+        full,
+        draws=compact.draws,
+    )
+    compact_bytes = pickle.dumps(compact)
+    explicit_bytes = pickle.dumps(explicit)
+    assert len(compact_bytes) < len(explicit_bytes) - values.nbytes // 2
+    roundtripped = pickle.loads(compact_bytes)
+    assert roundtripped._draws is None
+    np.testing.assert_array_equal(roundtripped._draws_half, half)
+    np.testing.assert_array_equal(roundtripped.draws, explicit.draws)
+
+    base_state = {
+        k: v
+        for k, v in explicit.__dict__.items()
+        if k not in ("_draws", "_draws_half")
+    }
+    legacy = pickle.loads(
+        pickle.dumps(
+            _LegacyExplanationPickle({**base_state, "draws": explicit.draws})
+        )
+    )
+    assert legacy._draws_half is None
+    np.testing.assert_array_equal(legacy.draws, explicit.draws)
+    assert legacy.importance(uncertainty="method").attrs["n_draws"] == 2
+    legacy_none = pickle.loads(
+        pickle.dumps(_LegacyExplanationPickle({**base_state, "draws": None}))
+    )
+    assert legacy_none.draws is None and legacy_none._draws_half is None
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["loco", "shapley", "permutation", "gradient", "integrated_gradients"],
+)
+def test_explain_mean_without_y_matches_with_y(differentiable, method):
+    fitted, X_context, y_context, X, y = differentiable
+    kwargs = {"metric": "mean", "method": method}
+    if method != "permutation":
+        kwargs["X_context"] = X_context
+        kwargs["y_context"] = y_context
+    if method == "integrated_gradients":
+        kwargs["n_steps"] = 4
+    with_y = interp.explain(fitted, X, y, **kwargs)
+    without_y = interp.explain(fitted, X, **kwargs)
+    assert without_y.y is None
+    np.testing.assert_array_equal(without_y.values, with_y.values)
+    np.testing.assert_array_equal(without_y.full_values, with_y.full_values)
+    if with_y.base_values is not None:
+        np.testing.assert_array_equal(without_y.base_values, with_y.base_values)
+
+
+@pytest.mark.parametrize("method", ["gradient", "loo"])
+def test_explain_context_mean_without_y_matches_with_y(differentiable, method):
+    fitted, X_context, y_context, X, y = differentiable
+    X_q, y_q = X[:3], y[:3]
+    kwargs = {"metric": "mean", "method": method}
+    if method == "loo":
+        kwargs["rows"] = [0, 2]
+    with_y = interp.explain_context(
+        fitted, X_q, y_q, X_context, y_context, **kwargs
+    )
+    without_y = interp.explain_context(
+        fitted, X_q, X_context=X_context, y_context=y_context, **kwargs
+    )
+    assert without_y.y is None
+    np.testing.assert_array_equal(without_y.values, with_y.values)
+    np.testing.assert_array_equal(without_y.full_values, with_y.full_values)
+    drawn = without_y.plot_density(0, model=fitted, X=X_q)
+    try:
+        assert "dashed line" not in drawn.caption
+        for ax in drawn.axes:
+            assert "truth" not in [line.get_gid() for line in ax.lines]
+    finally:
+        plt.close(drawn.figure)
+
+
+@pytest.mark.parametrize("order", ["row", "population"])
+def test_buildup_mean_without_y_matches_with_y_and_plots(data, model, order):
+    X_context, y_context, X, y = data
+    X_q, y_q = X[:4], y[:4]
+    with_y = interp.buildup(
+        model, X_q, y_q, X_context, y_context, row=1, order=order, metric="mean"
+    )
+    without_y = interp.buildup(
+        model,
+        X_q,
+        X_context=X_context,
+        y_context=y_context,
+        row=1,
+        order=order,
+        metric="mean",
+    )
+    assert without_y.y is None
+    assert without_y.features_added == with_y.features_added
+    np.testing.assert_array_equal(without_y.densities, with_y.densities)
+    np.testing.assert_array_equal(without_y.scores, with_y.scores)
+    drawn = without_y.plot()
+    try:
+        assert "Dashed line: the true value." not in drawn.caption
+        gids = [line.get_gid() for line in drawn.axes[0].lines]
+        assert "truth" not in gids
+    finally:
+        plt.close(drawn.figure)
+
+
+@pytest.mark.parametrize(
+    ("metric", "expected"),
+    [
+        ("cde_loss", "cde_loss"),
+        ("crps", "crps"),
+        ("nll", "nll"),
+        (["mean", "cde_loss"], "cde_loss"),
+    ],
+)
+def test_omitting_y_raises_for_regression_scores(data, model, metric, expected):
+    X_context, y_context, X, _ = data
+    with pytest.raises(ValueError, match=rf"'{expected}'.*y.*'mean'"):
+        interp.explain(model, X, metric=metric)
+    with pytest.raises(ValueError, match=rf"'{expected}'.*y.*'mean'"):
+        interp.explain_context(
+            model, X, X_context=X_context, y_context=y_context, metric=metric
+        )
+    with pytest.raises(ValueError, match=rf"'{expected}'.*y.*'mean'"):
+        interp.buildup(
+            model,
+            X,
+            X_context=X_context,
+            y_context=y_context,
+            row=0,
+            metric=metric,
+        )
+
+
+def test_explain_without_y_default_raises_before_fit_check_while_mean_proceeds(
+    data, model
+):
+    _, _, X, _ = data
+    with pytest.raises(ValueError, match=r"'crps'.*y.*'mean'"):
+        interp.explain(model, X)
+    with pytest.raises(exceptions.NotFittedError):
+        interp.explain(model, X, metric="mean")
+
+
+def test_explain_context_and_buildup_require_context_arguments(data, model):
+    X_context, y_context, X, y = data
+    for kwargs in (
+        {},
+        {"X_context": X_context},
+        {"y_context": y_context},
+    ):
+        with pytest.raises(ValueError, match=r"X_context.*y_context"):
+            interp.explain_context(model, X, y, **kwargs)
+        with pytest.raises(ValueError, match=r"X_context.*y_context"):
+            interp.buildup(model, X, y, row=0, **kwargs)
+
+
+def test_explain_context_all_nan_column_masks_only_missing_cells(monkeypatch):
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(11)
+    n_ctx, n_q = 24, 4
+    X_ctx = pd.DataFrame(
+        {
+            "a": rng.normal(size=n_ctx),
+            "empty": np.full(n_ctx, np.nan),
+            "b": rng.normal(size=n_ctx),
+        }
+    )
+    y_ctx = X_ctx["a"].to_numpy() - 0.5 * X_ctx["b"].to_numpy()
+    X_q = pd.DataFrame(
+        {
+            "a": rng.normal(size=n_q),
+            "empty": rng.normal(size=n_q),
+            "b": rng.normal(size=n_q),
+        }
+    )
+    y_q = X_q["a"].to_numpy() - 0.5 * X_q["b"].to_numpy()
+    model = fakes.install("tabpfn", monkeypatch)(
+        version="v3.5-fast",
+        n_estimators=1,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    ).fit(X_ctx, y_ctx)
+
+    saw_empty_nan = False
+    real_accumulate = interp._accumulate_tangent_dot
+
+    def check_nan(table_grad, context_tangents, target, table_missing):
+        nonlocal saw_empty_nan
+        for grad_leaf in table_grad:
+            if grad_leaf is not None and bool(
+                torch.isnan(grad_leaf[:, 1]).any()
+            ):
+                saw_empty_nan = True
+        return real_accumulate(
+            table_grad, context_tangents, target, table_missing
+        )
+
+    monkeypatch.setattr(interp, "_accumulate_tangent_dot", check_nan)
+    got = interp.explain_context(
+        model, X_q, y_q, X_ctx, y_ctx, metric="crps", method="gradient"
+    )
+    assert saw_empty_nan
+    assert np.isfinite(got.values).all()
+
+    # Matches zeroing the all-NaN column gradient directly.
+    def zero_empty(table_grad, context_tangents, target, _missing):
+        cleaned = [
+            None
+            if g is None
+            else torch.cat(
+                [g[:, :1], torch.zeros_like(g[:, 1:2]), g[:, 2:]], dim=1
+            )
+            for g in table_grad
+        ]
+        return real_accumulate(
+            cleaned, context_tangents, target, [None] * len(table_grad)
+        )
+
+    monkeypatch.setattr(interp, "_accumulate_tangent_dot", zero_empty)
+    ref = interp.explain_context(
+        model, X_q, y_q, X_ctx, y_ctx, metric="crps", method="gradient"
+    )
+    np.testing.assert_allclose(got.values, ref.values, rtol=1e-12, atol=1e-12)
+
+    # Complete and partly missing contexts stay bit-identical without masking.
+    X_part = X_ctx.copy()
+    X_part["empty"] = rng.normal(size=n_ctx)
+    X_part.iloc[:6, 1] = np.nan
+    model_part = fakes.install("tabpfn", monkeypatch)(
+        version="v3.5-fast",
+        n_estimators=1,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    ).fit(X_part, y_ctx)
+    monkeypatch.setattr(interp, "_accumulate_tangent_dot", real_accumulate)
+    part_masked = interp.explain_context(
+        model_part, X_q, y_q, X_part, y_ctx, metric="crps", method="gradient"
+    )
+    assert np.isfinite(part_masked.values).all()
+
+    def unmasked(table_grad, context_tangents, target, _missing):
+        return real_accumulate(
+            table_grad, context_tangents, target, [None] * len(table_grad)
+        )
+
+    monkeypatch.setattr(interp, "_accumulate_tangent_dot", unmasked)
+    part_unmasked = interp.explain_context(
+        model_part, X_q, y_q, X_part, y_ctx, metric="crps", method="gradient"
+    )
+    np.testing.assert_array_equal(part_masked.values, part_unmasked.values)
+
+
+def test_explain_context_keeps_nan_gradient_on_observed_cell(monkeypatch):
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(13)
+    X_ctx = pd.DataFrame({"a": rng.normal(size=20), "b": rng.normal(size=20)})
+    y_ctx = X_ctx["a"].to_numpy() + X_ctx["b"].to_numpy()
+    X_q = pd.DataFrame({"a": rng.normal(size=3), "b": rng.normal(size=3)})
+    y_q = X_q["a"].to_numpy() + X_q["b"].to_numpy()
+    model = fakes.install("tabpfn", monkeypatch)(
+        version="v3.5-fast",
+        n_estimators=1,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    ).fit(X_ctx, y_ctx)
+
+    real_accumulate = interp._accumulate_tangent_dot
+
+    def poison_observed(table_grad, context_tangents, target, table_missing):
+        poisoned = []
+        for grad_leaf in table_grad:
+            if grad_leaf is None:
+                poisoned.append(None)
+            else:
+                copy_grad = grad_leaf.clone()
+                copy_grad[0, 0] = torch.nan
+                poisoned.append(copy_grad)
+        return real_accumulate(
+            poisoned, context_tangents, target, table_missing
+        )
+
+    monkeypatch.setattr(interp, "_accumulate_tangent_dot", poison_observed)
+    got = interp.explain_context(
+        model, X_q, y_q, X_ctx, y_ctx, metric="crps", method="gradient"
+    )
+    assert np.isnan(got.values[:, :, 0]).all()
+    assert np.isfinite(got.values[:, :, 1:]).all()
+
+
+def test_explain_context_pipeline_with_all_nan_encoder_column(monkeypatch):
+    pytest.importorskip("torch")
+    rng = np.random.default_rng(17)
+    n_ctx, n_q = 16, 3
+    times = np.linspace(0.0, 10.0, 12)
+    lcs = [
+        pd.DataFrame(
+            {
+                "time": np.tile(times, 2),
+                "channel": ["g"] * 12 + ["r"] * 12,
+                "value": np.concatenate(
+                    [rng.normal(size=12), np.full(12, np.nan)]
+                ),
+            }
+        )
+        for _ in range(n_ctx + n_q)
+    ]
+    X_all = pd.DataFrame({"lc": lcs, "x": rng.normal(size=n_ctx + n_q)})
+    y_all = rng.normal(size=n_ctx + n_q)
+    tabpfn_cls = fakes.install("tabpfn", monkeypatch)
+    pipe = lazy.LazyPipeline(
+        [
+            (
+                "tab",
+                lazy.Tabularizer({"lc": lazy.time.PowerSpectrum(n_octaves=3)}),
+            ),
+            (
+                "model",
+                tabpfn_cls(
+                    version="v3.5-fast",
+                    n_estimators=1,
+                    device="cpu",
+                    progress=False,
+                    transforms=("none",),
+                    outlier_threshold=None,
+                ),
+            ),
+        ]
+    ).fit(X_all.iloc[:n_ctx], y_all[:n_ctx])
+    got = interp.explain_context(
+        pipe,
+        X_all.iloc[n_ctx:],
+        y_all[n_ctx:],
+        X_all.iloc[:n_ctx],
+        y_all[:n_ctx],
+        metric="crps",
+        method="gradient",
+        through_encoders=False,
+    )
+    assert got.values.shape == (1, n_q, n_ctx)
+    assert np.isfinite(got.values).all()
+
+
+def test_default_metric_auto_resolves_to_task_score_and_refuses_duplicates(
+    data, model
+):
+    X_context, y_context, X, y = data
+    exp = interp.explain(model, X[:4], y[:4], X_context, y_context)
+    assert [m.name for m in exp.metrics] == ["crps"]
+    ctx = interp.explain_context(
+        model, X[:4], y[:4], X_context, y_context, method="loo", rows=2
+    )
+    assert [m.name for m in ctx.metrics] == ["crps"]
+    built = interp.buildup(model, X[:4], y[:4], X_context, y_context, row=0)
+    assert [m.name for m in built.metrics] == ["crps"]
+
+    with pytest.raises(ValueError, match=r"'crps'.*y.*'mean'"):
+        interp.explain(model, X[:4])
+    with pytest.raises(ValueError, match=r"'crps'.*y.*'mean'"):
+        interp.explain_context(
+            model, X[:4], X_context=X_context, y_context=y_context
+        )
+    with pytest.raises(ValueError, match=r"'crps'.*y.*'mean'"):
+        interp.buildup(
+            model, X[:4], X_context=X_context, y_context=y_context, row=0
+        )
+    with pytest.raises(ValueError, match="metric names a metric twice"):
+        interp._check_metric(["auto", "crps"])
+
+
+class _HeteroscedasticNormalStub(sklearn_base.BaseEstimator):
+    """Differentiable stub with mean driven by x1 and std driven by x2."""
+
+    QUANTS = np.linspace(0.02, 0.98, 25)
+    Z_SCORE = stats.norm.ppf(QUANTS)
+
+    def fit(self, X, y):  # noqa: GS030 - sklearn API.
+        self.columns_ = list(X.columns) if isinstance(X, pd.DataFrame) else None
+        self.X_context_ = np.asarray(X, dtype=np.float64)
+        self.y_context_ = np.asarray(y, dtype=np.float64)
+        self.n_features_in_ = self.X_context_.shape[1]
+        self.c_mean_ = 0.1 * float(np.mean(self.y_context_))
+        self.c_std_ = 1.0 + 0.05 * float(np.std(self.y_context_))
+        self.grid_ = lazy.Grid.linear(-8.0, 8.0, 321, normalization="trapezoid")
+        return self
+
+    def _loc_scale(self, values):
+        x = np.asarray(values, dtype=np.float64)
+        mu = np.full(x.shape[0], self.c_mean_, dtype=np.float64)
+        sigma = np.full(x.shape[0], self.c_std_, dtype=np.float64)
+        if self.columns_ is None:
+            if x.shape[1] >= 1:
+                mu = mu + 1.2 * x[:, 0]
+            if x.shape[1] >= 2:
+                sigma = sigma * np.exp(0.45 * x[:, 1])
+        else:
+            if "x1" in self.columns_:
+                mu = mu + 1.2 * x[:, self.columns_.index("x1")]
+            if "x2" in self.columns_:
+                sigma = sigma * np.exp(0.45 * x[:, self.columns_.index("x2")])
+        return mu, sigma
+
+    def _align_to_fit(self, X, named):
+        return X
+
+    def _ranks_queries(self):
+        return False
+
+    def predict_distribution(self, X):  # noqa: GS030 - lazy API.
+        mu, sigma = self._loc_scale(X)
+        locs = mu[:, None] + sigma[:, None] * self.Z_SCORE[None, :]
+        return distributions.QuantileDistribution(self.QUANTS, locs)
+
+    def _differentiable_density(self, query, context, y_context):
+        import torch  # noqa: PLC0415 - torch is an optional extra.
+
+        q = query.double()
+        yc = torch.as_tensor(y_context, dtype=torch.float64).detach()
+        c_mean = 0.1 * yc.mean()
+        c_std = 1.0 + 0.05 * yc.std(correction=0)
+        mu = torch.full((q.shape[0],), c_mean.item(), dtype=torch.float64)
+        sigma = torch.full((q.shape[0],), c_std.item(), dtype=torch.float64)
+        if self.columns_ is not None:
+            if "x1" in self.columns_:
+                mu = mu + 1.2 * q[:, self.columns_.index("x1")]
+            if "x2" in self.columns_:
+                sigma = sigma * torch.exp(
+                    0.45 * q[:, self.columns_.index("x2")]
+                )
+        z_t = torch.as_tensor(self.Z_SCORE, dtype=torch.float64)[None, :]
+        locs = mu[:, None] + sigma[:, None] * z_t
+        return differentiable.TorchQuantiles(self.QUANTS, locs)
+
+
+def test_new_distribution_targets_axioms_values_and_uniform_entropy():
+    rng = np.random.default_rng(7473)
+    X_ctx = pd.DataFrame(rng.normal(size=(20, 2)), columns=["x1", "x2"])
+    y_ctx = 1.2 * X_ctx["x1"].to_numpy() + rng.normal(scale=0.5, size=20)
+    X = pd.DataFrame(
+        {"x1": [-0.8, 0.3, 1.1, -0.2], "x2": [0.5, -0.6, 0.2, 0.9]}
+    )
+    stub = _HeteroscedasticNormalStub().fit(X_ctx, y_ctx)
+    dist = stub.predict_distribution(X)
+
+    # Dummy axiom and efficiency with y=None across removal methods.
+    shap = interp.explain(
+        stub,
+        X,
+        None,
+        X_ctx,
+        y_ctx,
+        metric=["mean", "std"],
+        method="shapley",
+    )
+    assert shap.y is None
+    # QuantileDistribution stores mu + sigma * z, so changing sigma shifts
+    # the computed float64 mean by <= 1 ULP (~1e-16).
+    np.testing.assert_allclose(shap.values[0, :, 1], 0.0, rtol=0.0, atol=1e-15)
+    np.testing.assert_allclose(shap.values[1, :, 0], 0.0, rtol=0.0, atol=1e-15)
+    np.testing.assert_allclose(
+        shap.values[1].sum(axis=1),
+        shap.full_values[1] - shap.base_values[1],
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    for method in ("loco", "permutation"):
+        exp = interp.explain(
+            stub,
+            X,
+            None,
+            X_ctx if method == "loco" else None,
+            y_ctx if method == "loco" else None,
+            metric=["mean", "std"],
+            method=method,
+            random_state=0,
+        )
+        np.testing.assert_allclose(
+            exp.values[0, :, 1], 0.0, rtol=0.0, atol=1e-15
+        )
+        np.testing.assert_allclose(
+            exp.values[1, :, 0], 0.0, rtol=0.0, atol=1e-15
+        )
+
+    # All 7 continuous targets run with y=None and match direct values.
+    targets = [
+        "median",
+        "std",
+        "quantile:0.9",
+        "width:0.68",
+        "cdf:0.0",
+        "sf:0.0",
+        "entropy",
+    ]
+    all_exp = interp.explain(
+        stub, X, None, X_ctx, y_ctx, metric=targets, method="loco"
+    )
+    iv = dist.interval(0.68)
+    pdf = dist.on_grid(stub.grid_)
+    pos = pdf > 0.0
+    safe_p = np.where(pos, pdf, 1.0)
+    expected_entropy = np.trapezoid(
+        np.where(pos, -safe_p * np.log(safe_p), 0.0), stub.grid_.centers, axis=1
+    )
+    expected_rows = [
+        dist.median(),
+        dist.std(),
+        dist.ppf([0.9])[:, 0],
+        iv[:, 1] - iv[:, 0],
+        dist.cdf([0.0])[:, 0],
+        dist.sf([0.0])[:, 0],
+        expected_entropy,
+    ]
+    for i, exp_vals in enumerate(expected_rows):
+        np.testing.assert_allclose(
+            all_exp.full_values[i], exp_vals, rtol=1e-12, atol=1e-12
+        )
+
+    # Exact U(a, b) entropy on a histogram grid equals log(b - a).
+    u_grid = lazy.Grid.from_edges(np.linspace(2.0, 5.0, 4))
+    u_dist = distributions.HistogramDistribution(
+        u_grid.histogram_edges, np.ones((2, 3))
+    )
+    got_u_ent = interp._distribution_metrics(
+        u_dist, None, u_grid, interp._check_metric("entropy")
+    )[0]
+    np.testing.assert_allclose(
+        got_u_ent, np.full(2, np.log(3.0)), rtol=1e-12, atol=1e-12
+    )
+
+    # explain_context(..., metric="std", method="loo") matches refit delta.
+    ctx_exp = interp.explain_context(
+        stub, X.iloc[:2], None, X_ctx, y_ctx, metric="std", method="loo", rows=3
+    )
+    full_std = stub.predict_distribution(X.iloc[:2]).std()
+    for pos_i, ctx_row in enumerate(ctx_exp.context_rows):
+        keep = np.arange(len(X_ctx)) != ctx_row
+        without = (
+            _HeteroscedasticNormalStub()
+            .fit(X_ctx.iloc[keep], y_ctx[keep])
+            .predict_distribution(X.iloc[:2])
+            .std()
+        )
+        np.testing.assert_allclose(
+            ctx_exp.values[0, :, pos_i],
+            full_std - without,
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+    # buildup runs with y=None and metric="std".
+    built = interp.buildup(stub, X, None, X_ctx, y_ctx, row=0, metric="std")
+    assert built.y is None
+    np.testing.assert_allclose(
+        built.scores[0, -1], dist.std()[0], rtol=1e-12, atol=1e-12
+    )
+
+
+def test_new_distribution_targets_gradients_and_integrated_gradients():
+    pytest.importorskip("torch")
+    rng = np.random.default_rng(74731)
+    X_ctx = pd.DataFrame(rng.normal(size=(20, 2)), columns=["x1", "x2"])
+    y_ctx = 1.2 * X_ctx["x1"].to_numpy() + rng.normal(scale=0.5, size=20)
+    X = pd.DataFrame({"x1": [-0.5, 0.4, 0.9], "x2": [0.3, -0.4, 0.7]})
+    stub = _HeteroscedasticNormalStub().fit(X_ctx, y_ctx)
+    baseline = np.array([0.0, 0.0])
+
+    # gradient on "std" vs central finite differences of numpy std().
+    grad_exp = interp.explain(
+        stub,
+        X,
+        None,
+        X_ctx,
+        y_ctx,
+        metric="std",
+        method="gradient",
+        baseline=baseline,
+    )
+    eps = 1e-6
+    expected = np.empty_like(grad_exp.values[0])
+    for j, col in enumerate(X.columns):
+        X_plus = X.copy()
+        X_minus = X.copy()
+        X_plus[col] += eps
+        X_minus[col] -= eps
+        fd = (
+            stub.predict_distribution(X_plus).std()
+            - stub.predict_distribution(X_minus).std()
+        ) / (2.0 * eps)
+        expected[:, j] = (X[col].to_numpy() - baseline[j]) * fd
+    np.testing.assert_allclose(
+        grad_exp.values[0], expected, rtol=1e-6, atol=1e-10
+    )
+
+    # integrated_gradients sum_error stays small and shrinks with n_steps.
+    ig_targets = [
+        "median",
+        "std",
+        "quantile:0.9",
+        "width:0.68",
+        "cdf:0.0",
+        "sf:0.0",
+        "entropy",
+    ]
+    ig_32 = interp.explain(
+        stub,
+        X,
+        None,
+        X_ctx,
+        y_ctx,
+        metric=ig_targets,
+        method="integrated_gradients",
+        baseline=baseline,
+        n_steps=32,
+    )
+    ig_128 = interp.explain(
+        stub,
+        X,
+        None,
+        X_ctx,
+        y_ctx,
+        metric=ig_targets,
+        method="integrated_gradients",
+        baseline=baseline,
+        n_steps=128,
+    )
+    for idx, name in enumerate(ig_targets):
+        gain = ig_128.full_values[idx] - ig_128.base_values[idx]
+        err_32 = float(np.abs(ig_32.sum_error[idx]).max())
+        err_128 = float(np.abs(ig_128.sum_error[idx]).max())
+        assert err_128 < 0.02 * float(np.abs(gain).max()), name
+        assert err_128 < err_32 or err_128 <= 1e-12, name
+
+
+def test_parametric_target_validation_and_canonicalization():
+    rng = np.random.default_rng(74732)
+    X_ctx = pd.DataFrame(rng.normal(size=(16, 2)), columns=["x1", "x2"])
+    y_ctx = X_ctx["x1"].to_numpy()
+    X = pd.DataFrame({"x1": [0.1, 0.5], "x2": [0.2, -0.3]})
+    stub = _HeteroscedasticNormalStub().fit(X_ctx, y_ctx)
+
+    for bad in (
+        "quantile:0",
+        "quantile:1",
+        "width:1.2",
+        "width:0",
+        "cdf:nan",
+        "cdf:inf",
+        "sf:-inf",
+        "quantile:x",
+        "quantile:",
+        "cdf:",
+    ):
+        with pytest.raises(ValueError, match="metric"):
+            interp.explain(stub, X, None, X_ctx, y_ctx, metric=bad)
+
+    for dup in (
+        ["quantile:.9", "quantile:0.9"],
+        ["width:.5", "width:0.50"],
+        ["cdf:0", "cdf:0.0"],
+        ["sf:-0.0", "sf:0"],
+    ):
+        with pytest.raises(ValueError, match="twice"):
+            interp.explain(stub, X, None, X_ctx, y_ctx, metric=dup)
+
+    exp = interp.explain(stub, X, None, X_ctx, y_ctx, metric="quantile:.9")
+    assert [m.name for m in exp.metrics] == ["quantile:0.9"]
+    pd.testing.assert_frame_equal(
+        exp.table("quantile:0.9"), exp.table("quantile:.9")
+    )
+
+
+class _DisjointPoolStub(sklearn_base.BaseEstimator):
+    """Differentiable pool of two quantile laws with a gap when x1 > 5."""
+
+    def __init__(self, weights=(0.5, 0.5)):
+        self.weights = weights
+
+    def fit(self, X, y):  # noqa: GS030 - sklearn API.
+        self.columns_ = list(X.columns) if isinstance(X, pd.DataFrame) else None
+        self.X_context_ = np.asarray(X, dtype=np.float64)
+        self.y_context_ = np.asarray(y, dtype=np.float64)
+        self.n_features_in_ = self.X_context_.shape[1]
+        self.grid_ = lazy.Grid.linear(-10.0, 20.0, 301)
+        return self
+
+    def _align_to_fit(self, X, named):
+        return X
+
+    def _ranks_queries(self):
+        return False
+
+    def predict_distribution(self, X):  # noqa: GS030 - lazy API.
+        x = np.asarray(X, dtype=np.float64)
+        x1 = x[:, 0] + 0.01 * float(np.mean(self.X_context_))
+        gap = np.where(x1 > 5.0, 0.5, -0.5)
+        q1 = distributions.QuantileDistribution(
+            [0.0, 1.0], np.column_stack([x1 - 1.0, x1 + 1.0])
+        )
+        q2 = distributions.QuantileDistribution(
+            [0.0, 1.0], np.column_stack([x1 + 1.0 + gap, x1 + 3.0 + gap])
+        )
+        return distributions.MixtureDistribution((q1, q2), list(self.weights))
+
+    def _differentiable_density(self, query, context, y_context):
+        import torch  # noqa: PLC0415 - torch is an optional extra.
+
+        q = query.double()
+        x1 = q[:, 0] + 0.01 * context.double().mean()
+        gap = torch.where(x1 > 5.0, 0.5, -0.5)
+        quants = np.array([0.0, 1.0], dtype=np.float64)
+        q1 = differentiable.TorchQuantiles(
+            quants, torch.stack([x1 - 1.0, x1 + 1.0], dim=1)
+        )
+        q2 = differentiable.TorchQuantiles(
+            quants, torch.stack([x1 + 1.0 + gap, x1 + 3.0 + gap], dim=1)
+        )
+        return differentiable.TorchMixture(
+            (q1, q2), np.asarray(self.weights, dtype=np.float64)
+        )
+
+
+def test_zero_density_ppf_gradient_error_names_row_of_x():
+    rng = np.random.default_rng(74733)
+    X_ctx = pd.DataFrame(rng.normal(size=(16, 2)), columns=["x1", "x2"])
+    y_ctx = X_ctx["x1"].to_numpy()
+    X_many = pd.DataFrame({"x1": np.zeros(140), "x2": rng.normal(size=140)})
+    X_many.loc[135, "x1"] = 10.0
+
+    stub = _DisjointPoolStub(weights=(0.5, 0.5)).fit(X_ctx, y_ctx)
+    with pytest.raises(ValueError, match=r"'median'.*row 135 of X.*loco"):
+        interp.explain(
+            stub, X_many, None, X_ctx, y_ctx, metric="median", method="gradient"
+        )
+    # Removal method succeeds on the same input.
+    loco_exp = interp.explain(
+        stub, X_many, None, X_ctx, y_ctx, metric="median", method="loco"
+    )
+    assert np.isfinite(loco_exp.full_values).all()
+
+    X_small = pd.DataFrame({"x1": np.zeros(10), "x2": np.zeros(10)})
+    X_small.loc[5, "x1"] = 10.0
+    with pytest.raises(ValueError, match=r"'median'.*row 5 of X.*loco"):
+        interp.explain(
+            stub,
+            X_small,
+            None,
+            X_ctx,
+            y_ctx,
+            metric="median",
+            method="integrated_gradients",
+            baseline=np.array([0.0, 0.0]),
+            n_steps=8,
+        )
+
+    stub_w = _DisjointPoolStub(weights=(0.25, 0.75)).fit(X_ctx, y_ctx)
+    with pytest.raises(ValueError, match=r"'width:0\.5'.*row 135 of X.*loo"):
+        interp.explain_context(
+            stub_w,
+            X_many,
+            None,
+            X_ctx,
+            y_ctx,
+            metric="width:0.5",
+            method="gradient",
+        )
+
+
+def test_entropy_default_grid_does_not_depend_on_y():
+    rng = np.random.default_rng(74734)
+    X_ctx = pd.DataFrame(rng.normal(size=(20, 2)), columns=["x1", "x2"])
+    y_ctx = np.clip(X_ctx["x1"].to_numpy(), -1.0, 1.0)
+    X = pd.DataFrame(rng.normal(size=(5, 2)), columns=["x1", "x2"])
+    y = np.array([0.0, 0.1, 0.2, 0.3, 4.5])
+    unfitted = _HeteroscedasticNormalStub()
+
+    ctx_without = interp.explain_context(
+        unfitted,
+        X,
+        None,
+        X_ctx,
+        y_ctx,
+        metric=["entropy", "median"],
+        method="loo",
+        rows=2,
+    )
+    ctx_with = interp.explain_context(
+        unfitted,
+        X,
+        y,
+        X_ctx,
+        y_ctx,
+        metric=["entropy", "median"],
+        method="loo",
+        rows=2,
+    )
+    np.testing.assert_array_equal(
+        ctx_with.full_values[0], ctx_without.full_values[0]
+    )
+    np.testing.assert_array_equal(ctx_with.values[0], ctx_without.values[0])
+
+    # Mixed request with a score keeps the (y, y_context) grid for crps while
+    # entropy stays identical to y=None.
+    ctx_mixed = interp.explain_context(
+        unfitted,
+        X,
+        y,
+        X_ctx,
+        y_ctx,
+        metric=["entropy", "crps"],
+        method="loo",
+        rows=2,
+    )
+    assert ctx_mixed.grid.y_max >= 4.5
+    np.testing.assert_array_equal(
+        ctx_mixed.full_values[0], ctx_without.full_values[0]
+    )
+    np.testing.assert_array_equal(ctx_mixed.values[0], ctx_without.values[0])
+
+    loco_without = interp.explain(
+        unfitted, X, None, X_ctx, y_ctx, metric="entropy", method="loco"
+    )
+    loco_with = interp.explain(
+        unfitted, X, y, X_ctx, y_ctx, metric="entropy", method="loco"
+    )
+    np.testing.assert_array_equal(
+        loco_with.full_values[0], loco_without.full_values[0]
+    )
+    np.testing.assert_array_equal(loco_with.values[0], loco_without.values[0])
+
+    built_without = interp.buildup(
+        unfitted, X, None, X_ctx, y_ctx, row=0, metric="entropy"
+    )
+    built_with = interp.buildup(
+        unfitted, X, y, X_ctx, y_ctx, row=0, metric="entropy"
+    )
+    np.testing.assert_array_equal(built_with.scores, built_without.scores)
+
+
+class _ShiftNormalStub(sklearn_base.BaseEstimator):
+    """Normal stub with mean = x1 + 0.05 * mean(y_ctx) and std = 1.0."""
+
+    QUANTS = np.linspace(0.05, 0.95, 19)
+    Z_SCORE = stats.norm.ppf(QUANTS)
+
+    def fit(self, X, y):  # noqa: GS030 - sklearn API.
+        self.columns_ = list(X.columns) if isinstance(X, pd.DataFrame) else None
+        self.X_context_ = np.asarray(X, dtype=np.float64)
+        self.y_context_ = np.asarray(y, dtype=np.float64)
+        self.n_features_in_ = self.X_context_.shape[1]
+        self.shift_ = 0.05 * float(np.mean(self.X_context_[:, 0]))
+        self.grid_ = lazy.Grid.linear(-5.0, 65.0, 141)
+        return self
+
+    def _align_to_fit(self, X, named):
+        return X
+
+    def _ranks_queries(self):
+        return False
+
+    def predict_distribution(self, X):  # noqa: GS030 - lazy API.
+        x = np.asarray(X, dtype=np.float64)
+        mu = np.full(x.shape[0], self.shift_, dtype=np.float64)
+        if self.columns_ is None or "x1" in self.columns_:
+            idx = 0 if self.columns_ is None else self.columns_.index("x1")
+            mu = mu + x[:, idx]
+        locs = mu[:, None] + self.Z_SCORE[None, :]
+        return distributions.QuantileDistribution(self.QUANTS, locs)
+
+    def _differentiable_density(self, query, context, y_context):
+        import torch  # noqa: PLC0415 - torch is an optional extra.
+
+        q = query.double()
+        mu = (0.05 * context.double()[:, 0].mean()).expand(q.shape[0])
+        if self.columns_ is None or "x1" in self.columns_:
+            idx = 0 if self.columns_ is None else self.columns_.index("x1")
+            mu = mu + q[:, idx]
+        z_t = torch.as_tensor(self.Z_SCORE, dtype=torch.float64)[None, :]
+        return differentiable.TorchQuantiles(self.QUANTS, mu[:, None] + z_t)
+
+
+def test_entropy_zero_mass_row_returns_nan_and_warns_once():
+    rng = np.random.default_rng(74735)
+    X_ctx = pd.DataFrame(rng.normal(size=(12, 2)), columns=["x1", "x2"])
+    y_ctx = rng.normal(size=12)
+    stub = _ShiftNormalStub().fit(X_ctx, y_ctx)
+    X = pd.DataFrame({"x1": [0.0, 55.0], "x2": [0.2, -0.3]})
+    narrow_grid = lazy.Grid.linear(50.0, 60.0, 101, normalization="histogram")
+
+    for method in ("loco", "gradient", "integrated_gradients"):
+        kwargs = (
+            {"baseline": np.array([55.0, 0.0]), "n_steps": 16}
+            if method == "integrated_gradients"
+            else {"baseline": np.array([55.0, 0.0])}
+            if method == "gradient"
+            else {}
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            exp = interp.explain(
+                stub,
+                X,
+                None,
+                X_ctx,
+                y_ctx,
+                metric="entropy",
+                method=method,
+                y_grid=narrow_grid,
+                **kwargs,
+            )
+        lazy_warns = [
+            w for w in caught if issubclass(w.category, lazy.LazyWarning)
+        ]
+        assert len(lazy_warns) == 1, method
+        assert "y_grid" in str(lazy_warns[0].message)
+        assert np.isnan(exp.full_values[0, 0])
+        assert np.isnan(exp.values[0, 0]).all()
+        assert np.isfinite(exp.full_values[0, 1])
+        if method == "loco":
+            # Dropping x1 sends row 1 to mu ~ 0, genuinely off [50, 60].
+            assert "2 of 2 rows" in str(lazy_warns[0].message)
+            assert np.isnan(exp.values[0, 1, 0])
+            assert np.isfinite(exp.values[0, 1, 1])
+        else:
+            assert "1 of 2 rows" in str(lazy_warns[0].message)
+            assert np.isfinite(exp.values[0, 1]).all()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            alone = interp.explain(
+                stub,
+                X.iloc[1:2],
+                None,
+                X_ctx,
+                y_ctx,
+                metric="entropy",
+                method=method,
+                y_grid=narrow_grid,
+                **kwargs,
+            )
+        np.testing.assert_allclose(
+            exp.full_values[0, 1],
+            alone.full_values[0, 0],
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        if method != "loco":
+            np.testing.assert_allclose(
+                exp.values[0, 1], alone.values[0, 0], rtol=1e-12, atol=1e-12
+            )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        perm = interp.explain(
+            stub,
+            X,
+            None,
+            None,
+            None,
+            metric="entropy",
+            method="permutation",
+            y_grid=narrow_grid,
+            random_state=0,
+        )
+    lazy_warns = [w for w in caught if issubclass(w.category, lazy.LazyWarning)]
+    assert len(lazy_warns) == 1
+    assert "y_grid" in str(lazy_warns[0].message)
+    assert np.isnan(perm.full_values[0, 0])
+    assert np.isfinite(perm.full_values[0, 1])
+
+    for method in ("loo", "gradient"):
+        kwargs = (
+            {"rows": 2}
+            if method == "loo"
+            else {"baseline": np.array([55.0, 0.0])}
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            ctx = interp.explain_context(
+                stub,
+                X,
+                None,
+                X_ctx,
+                y_ctx,
+                metric="entropy",
+                method=method,
+                y_grid=narrow_grid,
+                **kwargs,
+            )
+        lazy_warns = [
+            w for w in caught if issubclass(w.category, lazy.LazyWarning)
+        ]
+        assert len(lazy_warns) == 1, method
+        assert "1 of 2 rows" in str(lazy_warns[0].message)
+        assert np.isnan(ctx.full_values[0, 0])
+        assert np.isnan(ctx.values[0, 0]).all()
+        assert np.isfinite(ctx.full_values[0, 1])
+        assert np.isfinite(ctx.values[0, 1]).all()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        built = interp.buildup(
+            stub,
+            X,
+            None,
+            X_ctx,
+            y_ctx,
+            row=0,
+            metric="entropy",
+            y_grid=narrow_grid,
+        )
+    lazy_warns = [w for w in caught if issubclass(w.category, lazy.LazyWarning)]
+    assert len(lazy_warns) == 1
+    assert "1 of 1 rows" in str(lazy_warns[0].message)
+    assert np.isnan(built.scores[0, -1])
+
+
+def test_non_string_metric_lookup_raises_value_error():
+    rng = np.random.default_rng(74736)
+    X_ctx = pd.DataFrame(rng.normal(size=(16, 2)), columns=["x1", "x2"])
+    y_ctx = X_ctx["x1"].to_numpy()
+    X = pd.DataFrame({"x1": [0.1, 0.5], "x2": [0.2, -0.3]})
+    stub = _HeteroscedasticNormalStub().fit(X_ctx, y_ctx)
+    exp = interp.explain(stub, X, None, X_ctx, y_ctx, metric=["mean", "std"])
+    ctx = interp.explain_context(
+        stub, X, None, X_ctx, y_ctx, metric="std", method="loo", rows=2
+    )
+    with pytest.raises(ValueError, match="metric"):
+        exp.table(5)
+    with pytest.raises(ValueError, match="metric"):
+        exp.importance(metric=[5])
+    with pytest.raises(ValueError, match="metric"):
+        exp.plot_row(0, metric=5)
+    with pytest.raises(ValueError, match="metric"):
+        ctx.top(2, metric=5)
+
+
+def test_target_metadata_and_gridless_permutation_behaviour():
+    expected_meta = {
+        "cde_loss": ("minus CDE loss", "inverse target units", True),
+        "crps": ("minus CRPS", "target units", True),
+        "nll": ("minus NLL", "nats", True),
+        "mean": ("mean", "target units", False),
+        "median": ("median", "target units", False),
+        "std": ("standard deviation", "target units", False),
+        "entropy": ("entropy", "nats", False),
+        "quantile:0.9": ("quantile (0.9)", "target units", False),
+        "width:0.68": ("width (0.68)", "target units", False),
+        "cdf:0.5": ("CDF (0.5)", "probability", False),
+        "sf:0.5": ("SF (0.5)", "probability", False),
+    }
+    parsed = interp._check_metric(list(expected_meta))
+    assert [(m.name, m.label, m.units, m.directed) for m in parsed] == [
+        (name, *vals) for name, vals in expected_meta.items()
+    ]
+
+    rng = np.random.default_rng(74737)
+    X_ctx = pd.DataFrame(rng.normal(size=(16, 2)), columns=["x1", "x2"])
+    y_ctx = X_ctx["x1"].to_numpy()
+    X = pd.DataFrame({"x1": [0.1, 0.5, -0.2], "x2": [0.2, -0.3, 0.4]})
+    stub = _HeteroscedasticNormalStub().fit(X_ctx, y_ctx)
+    del stub.grid_
+
+    for metric in ("std", "mean"):
+        exp = interp.explain(
+            stub, X, None, None, None, metric=metric, method="permutation"
+        )
+        assert np.isfinite(exp.full_values).all()
+    with pytest.raises(ValueError, match="y_grid"):
+        interp.explain(
+            stub, X, None, None, None, metric="entropy", method="permutation"
+        )
+
+
+def test_plot_importance_seven_panels_do_not_overlap_titles():
+    rng = np.random.default_rng(74738)
+    X_ctx = pd.DataFrame(rng.normal(size=(20, 2)), columns=["x1", "x2"])
+    y_ctx = X_ctx["x1"].to_numpy() + rng.normal(scale=0.3, size=20)
+    X = pd.DataFrame({"x1": [0.1, 0.5, -0.3], "x2": [0.2, -0.4, 0.6]})
+    y = X["x1"].to_numpy()
+    stub = _HeteroscedasticNormalStub().fit(X_ctx, y_ctx)
+
+    exp_7 = interp.explain(stub, X, y, X_ctx, y_ctx, metric=interp.METRICS)
+    drawn_7 = exp_7.plot()
+    drawn_7.figure.canvas.draw()
+    renderer = drawn_7.figure.canvas.get_renderer()
+    bboxes = [ax.title.get_window_extent(renderer) for ax in drawn_7.axes]
+    for left, right in zip(bboxes, bboxes[1:], strict=False):
+        assert left.x1 < right.x0
+    plt.close(drawn_7.figure)
+
+    exp_4 = interp.explain(
+        stub, X, y, X_ctx, y_ctx, metric=["cde_loss", "crps", "nll", "mean"]
+    )
+    drawn_4 = exp_4.plot()
+    assert drawn_4.figure.get_figwidth() == pytest.approx(
+        plotting.style.figsize("text")[0]
+    )
+    plt.close(drawn_4.figure)
+
+
+def test_explain_resolves_y_grid_native_against_fitted_estimator():
+    rng = np.random.default_rng(90903)
+    X_tr = pd.DataFrame(rng.normal(size=(24, 2)), columns=["x1", "x2"])
+    y_tr = X_tr["x1"].to_numpy() + 0.3 * X_tr["x2"].to_numpy()
+    X_te = pd.DataFrame(rng.normal(size=(6, 2)), columns=["x1", "x2"])
+    y_te = X_te["x1"].to_numpy() + 0.2 * rng.normal(size=6)
+    custom_grid = lazy.Grid.linear(-5.0, 5.0, 25)
+
+    model = standins.HistogramStandIn(
+        n_estimators=2, y_grid=custom_grid, progress=False
+    ).fit(X_tr, y_tr)
+    assert model.grid != model.native_grid
+
+    pipe = lazy.make_pipeline(
+        preprocessing.StandardScaler(),
+        standins.HistogramStandIn(
+            n_estimators=2, y_grid=custom_grid, progress=False
+        ),
+    ).fit(X_tr, y_tr)
+    assert pipe[-1].grid != pipe[-1].native_grid
+
+    for est, native in (
+        (model, model.native_grid),
+        (pipe, pipe[-1].native_grid),
+    ):
+        exp_native = interp.explain(
+            est, X_te, y_te, y_grid="native", method="permutation"
+        )
+        exp_explicit = interp.explain(
+            est, X_te, y_te, y_grid=native, method="permutation"
+        )
+        exp_default = interp.explain(est, X_te, y_te, method="permutation")
+        np.testing.assert_allclose(exp_native.values, exp_explicit.values)
+        np.testing.assert_allclose(
+            exp_native.full_values, exp_explicit.full_values
+        )
+        np.testing.assert_allclose(
+            exp_native.full_values.mean(),
+            est.score(X_te, y_te, y_grid="native"),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        assert not np.isclose(
+            exp_native.full_values.mean(), exp_default.full_values.mean()
+        )
+
+    b_native = interp.buildup(
+        model, X_te, y_te, X_tr, y_tr, row=0, y_grid="native"
+    )
+    b_explicit = interp.buildup(
+        model, X_te, y_te, X_tr, y_tr, row=0, y_grid=model.native_grid
+    )
+    assert b_native.grid == model.native_grid
+    np.testing.assert_allclose(b_native.scores, b_explicit.scores)
+    np.testing.assert_allclose(b_native.densities, b_explicit.densities)
+
+    ec_native = interp.explain_context(
+        model, X_te, y_te, X_tr, y_tr, method="loo", y_grid="native"
+    )
+    ec_explicit = interp.explain_context(
+        model, X_te, y_te, X_tr, y_tr, method="loo", y_grid=model.native_grid
+    )
+    assert ec_native.grid == model.native_grid
+    np.testing.assert_allclose(ec_native.values, ec_explicit.values)
+
+    no_native = standins.GaussianDummy().fit(X_tr, y_tr)
+    with pytest.raises(AttributeError, match="no native grid"):
+        interp.explain(
+            no_native, X_te, y_te, y_grid="native", method="permutation"
+        )
+
+    unfitted = standins.HistogramStandIn(n_estimators=2, progress=False)
+    with pytest.raises(exceptions.NotFittedError):
+        interp.explain(
+            unfitted,
+            X_te,
+            y_te,
+            X_tr,
+            y_tr,
+            y_grid="native",
+            method="loco",
+        )
+    with pytest.raises(exceptions.NotFittedError):
+        interp.explain_context(
+            unfitted, X_te, y_te, X_tr, y_tr, method="loo", y_grid="native"
+        )

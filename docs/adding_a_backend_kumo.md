@@ -39,7 +39,7 @@ for bit on some CPUs. A query predicted on its own takes a different
 matrix-multiply path and differs by about $10^{-6}$ of the quantiles' spread,
 and the cached and uncached forward passes differ by up to about
 $2\times 10^{-5}$ of the spread on an Intel CPU for a bagged member with
-missing values whose columns LAZY permutes. The conformance suite checks its
+missing values whose columns lazy permutes. The conformance suite checks its
 chunking to that tolerance on a CPU, as it does every backend's (on a GPU
 under mixed precision, the backends agree only to float16 rounding; see
 {doc}`guide/reproducibility`). The package comes from PyPI with the `kumo`
@@ -47,7 +47,7 @@ extra (see "Installing the package" below).
 
 From this reading we made two decisions. The three sizes become three
 versions (`v1-large`, the default as it is upstream, `v1-medium` and
-`v1-small`), because a version in LAZY is a pinned checkpoint and the sizes
+`v1-small`), because a version in lazy is a pinned checkpoint and the sizes
 share one recipe. The trimmed mean, which is part of NVIDIA's recipe, stays
 under `transforms="auto"`, but we take it over every member of the ensemble
 instead of over each call to the model, so that a bagged ensemble, whose
@@ -84,7 +84,7 @@ A backend states what its model does natively as class attributes, and the
 base class scaffolds the rest. For Kumo, only `none` maps onto one of the
 model's own transforms, since its power, robust and rank transforms are fitted
 on z-scored and clipped columns and differ from the uniform transforms of the
-same names, which LAZY then applies itself. The model has its own outlier clip
+same names, which lazy then applies itself. The model has its own outlier clip
 and context cache but cannot run members on different rows in one call, so
 bagging is scaffolded, one member per call:
 
@@ -94,9 +94,13 @@ class KumoQuantile(
 ):
     backend = "kumo"
     display_name = "Kumo Tabular"
+    method_note = (
+        "Quantiles of Kumo Tabular's regression head, trimmed across members."
+    )
     extra = "kumo"
     upstream_package = "sdm"
     native_output = "quantiles"
+    differentiable_missing = True
     native_transforms = {"none": "identity"}
     auto_tokens = AUTO_TRANSFORMS
     supports_native_bagging = False
@@ -113,6 +117,8 @@ class KumoQuantile(
     kv_cache_rtol = 1e-3
     cpu_friendly_versions = ("v1-small",)
     recipes = _RECIPES
+    max_classes = dict.fromkeys(_RECIPES, 10)
+    many_classes = dict.fromkeys(_RECIPES, "ecoc")
     outlier_threshold_key = "outlier_threshold"
 ```
 
@@ -144,7 +150,7 @@ two-pass clip only when `outlier_threshold` resolves to a number, and
 `_member_trim_fraction` returns the recipe's trim under `transforms="auto"`
 and none under an explicit `transforms`. Its output
 step sorts each member's quantiles and does not average them, since the
-average is LAZY's. A test compares the text of the pinned recipe with
+average is lazy's. A test compares the text of the pinned recipe with
 upstream's features recipe, step by step, so that a copy that drifts from
 upstream fails.
 
@@ -160,26 +166,44 @@ records there is moved into the group's handle, since other fits use the same
 network:
 
 ```python
-offset, scale = _quantile_head.target_scaling(y)
-handle = _KumoGroup(
-    n_members=group.n_members,
-    seed=group.seed,
-    recipe=self._upstream_recipe(group),
-    offset=offset,
-    scale=scale,
-)
-handle.context = (X, ((y - offset) / scale).astype(np.float32))
-if self.kv_cache:
-    handle.cache = self._record(handle)
-return handle
+def _fit_group(self, X, y, group):
+    target, offset, scale = _scaled_target(y)
+    return self._make_group(X, target, group, offset=offset, scale=scale)
+
+def _make_group(self, X, target, group, *, offset=0.0, scale=1.0):
+    tokens = _group_tokens(group)
+    categorical = self._categorical_columns(group)
+    handle = _KumoGroup(
+        n_members=group.n_members,
+        seed=group.seed,
+        recipe=self._upstream_recipe(group),
+        transforms=tuple(
+            tokens[k % len(tokens)] for k in range(group.n_members)
+        ),
+        feat_shuffle_method=(
+            AUTO_FEAT_SHUFFLE_METHOD if group.feature_shuffle else "none"
+        ),
+        offset=offset,
+        scale=scale,
+        cpu_draws=True,
+        categorical=categorical if categorical.any() else None,
+        context=(X, target),
+    )
+    if self.kv_cache:
+        handle.cache = self._record(handle)
+    return handle
 ```
 
-where `_record` runs upstream's `fit`:
+where `_record` lends the shared network and delegates to `_fit_context`:
 
 ```python
-network = self._network()
-x, target = self._tensors(*handle.context)
-with _lending(network), self._autocast():
+def _record(self, handle):
+    network = self._network()
+    with _lending(network), self._autocast():
+        self._fit_context(network, handle, *self._context(handle))
+        return network._cache
+
+def _fit_context(self, network, handle, x, target):
     network.fit(
         x=x,
         y=target,
@@ -188,7 +212,6 @@ with _lending(network), self._autocast():
         estimator_batch_size=_PINNED_RECIPE["estimator_batch_size"],
         generator=self._generator(handle),
     )
-    return network._cache
 ```
 
 The group's seed, which the base class draws for its first member, seeds a
@@ -196,9 +219,11 @@ CPU `torch.Generator`, from which the recipe draws the members' column
 shuffles and sign flips. Upstream's two steps would draw on the device, where
 a CPU and a GPU give different draws for one seed, so the recipe uses
 subclasses of them (`_kumo_draws`) that run upstream's draw on an empty copy
-of the table on the generator's device, and move the draws to the data's. With the cache off, the handle keeps the prepared
-context, and every prediction reruns the whole forward pass with a generator
-seeded the same way, so that the members are the same in every chunk.
+of the table on the generator's device, and move the draws to the data's. The
+handle keeps the prepared context under either cache setting, so that a pickle,
+which leaves the cache out, can record it again. With the cache off, every
+prediction reruns the whole forward pass with a generator seeded the same way,
+so that the members are the same in every chunk.
 
 ### Predicting
 
@@ -209,37 +234,59 @@ the duration of one prediction (`_lending`), and the quantiles are mapped
 back to the units of the target:
 
 ```python
-if self.kv_cache and handle.cache is None:  # switched on since the fit
-    with _locks.network_lock(self):
-        self._record_missing(handle)
-network = self._network()
-(queries,) = self._tensors(X)
-with self._autocast():
-    if handle.cache is None:
-        x, target = self._tensors(*handle.context)
-        out = network(
-            x_context=x,
-            y_context=target,
-            x_query=queries,
-            recipe=handle.recipe,
-            num_estimators=handle.n_members,
-            estimator_batch_size=_PINNED_RECIPE["estimator_batch_size"],
-            generator=self._generator(handle),
-        )
-    else:
+def _raw_output(self, handle, X):
+    if self.kv_cache and handle.cache is None:
+        with _locks.network_lock(self):
+            self._record_missing(handle)
+    network = self._network()
+    queries = self._features(X, handle.categorical)
+    with self._autocast():
+        if handle.cache is None:
+            x, target = self._context(handle)
+            return network(
+                x_context=x,
+                y_context=target,
+                x_query=queries,
+                recipe=handle.recipe,
+                num_estimators=handle.n_members,
+                estimator_batch_size=_PINNED_RECIPE["estimator_batch_size"],
+                generator=self._generator(handle),
+            )
         with _lending(network, handle.cache):
-            out = network.predict(queries)
-quantiles = out.numerical.double().cpu().numpy()
-if quantiles.shape[-1] != self.n_quantiles_:
-    raise RuntimeError(...)
-levels = _quantile_head.quantile_levels(self.n_quantiles_)
-return [
-    distributions.QuantileDistribution(
-        levels, member * handle.scale + handle.offset
-    )
-    for member in quantiles
-]
+            return network.predict(queries)
+
+def _predict_members(self, handle, X):
+    out = self._raw_output(handle, X)
+    quantiles = out.numerical.cpu().double().numpy()
+    if quantiles.shape[-1] != self.n_quantiles_:
+        raise RuntimeError(...)
+    levels = _quantile_head.quantile_levels(self.n_quantiles_)
+    return [
+        distributions.QuantileDistribution(
+            levels, member * handle.scale + handle.offset
+        )
+        for member in quantiles
+    ]
 ```
+
+### Differentiable forward pass
+
+Kumo Tabular implements `_forward_members` (returning one distribution per
+member, as `_predict_members` does, for the base class to trim under
+`member_combination = "quantile_trimmed_average"`) and `_forward_class_group`
+(for classification), with `differentiable_missing = True`.
+`_differentiates_own_recipe` returns `True` whenever the device supports
+float64 (`_device.widest_float(self.device_) == torch.float64`).
+
+Because upstream's recipe mutates tensors in place, the pass fits an
+`sdm.processing.execution.RecipeExecution` without autograd to obtain its
+random draws and fitted statistics, then reconstructs each member's numerical
+features on the graph via `_member_features` (combining upstream's values
+with autograd's derivatives through `_differentiable.pinned`). When
+`_caches_context(X)` is `True`, `_cached_pass` reuses the fitted cache (or
+records one on the moved context) and decodes queries per member via
+`_cached_member_query` under `torch.utils.checkpoint.checkpoint`. See
+{doc}`models/kumo` for platform caveats, memory behaviour, and parity numbers.
 
 The number of quantiles, 999 at the pinned commit, is set as `n_quantiles_`
 at `fit`, since a prediction must not change the estimator, and a network that
@@ -271,13 +318,12 @@ as NVIDIA runs the model.
 
 ### Installing the package
 
-The `kumo` extra in `pyproject.toml` requires `structured-data-models>=0.3.0,<0.4`,
-and joins the `all` extra. The `setup` hook does nothing unless the backend
-is named, which is deprecated; then it installs the package if
-`sdm.models.KumoTabular` does not import. `_import_backend` imports
-`upstream_package`, which tells a user without `sdm` to install the extra, and
+The `kumo` extra in `pyproject.toml` requires
+`structured-data-models>=0.3.0,<0.4`, and joins the `all` extra. The backend
+keeps the default `setup` hook, which does nothing, since the extra installs
+everything it needs. `_import_backend` imports `upstream_package`, which tells a user without `sdm` to install the extra, and
 then refuses a package called `sdm` that has no `KumoTabular`. Since `sdm`
-ships no type information and is absent from CI, it also joins the modules mypy may miss.
+ships no type information, it also joins the modules mypy may miss.
 
 ## Registering and pinning
 
@@ -340,8 +386,8 @@ context and seed. The `lazy setup` tests gained Kumo's install.
 ## Documentation
 
 The model page, {doc}`models/kumo`, follows the others, with the creators'
-defaults next to LAZY's, the standardizations the model applies, and where
-LAZY differs. It joins the toctree of {doc}`models/index`, whose table of the
+defaults next to lazy's, the standardizations the model applies, and where
+lazy differs. It joins the toctree of {doc}`models/index`, whose table of the
 models, like the table of backends in {doc}`guide/interface`, is written by
 `docs/conf.py` from the checkpoints' fields and the class's `method_note`, so
 neither was edited by hand. The install commands on {doc}`installation`, the
@@ -352,10 +398,10 @@ hand.
 
 The default suite passes, as does the suite of checkpoint tests on a CPU
 (`LAZY_RUN_CHECKPOINT_TESTS=1`), and the documentation builds with warnings
-treated as errors. On a CPU, LAZY's answer with the small size matches
+treated as errors. On a CPU, lazy's answer with the small size matches
 upstream's own call to about $3\times 10^{-7}$ in the units of the target on
 our test problem, which we attribute to upstream taking its trimmed mean in
-single precision and LAZY in double precision. On a GPU with mixed precision,
+single precision and lazy in double precision. On a GPU with mixed precision,
 the cached and uncached quantiles of the large size differ by at most
 $5\times 10^{-4}$ in the units of the target (0.7% of a row's quantile spread)
 on the 50 test rows of the golden problem, which we attribute to float16

@@ -2,7 +2,8 @@
 # Copyright (c) 2025 Biprateep Dey
 """The contract every encoder meets.
 
-An *encoder* turns one item -- an image, a text, a time series -- into a
+An *encoder* turns one item -- an image, a text, a time series or a
+spectrum -- into a
 vector of fixed length, its *embedding*, so that a column of items becomes
 numeric columns a tabular foundation model can take as features.
 :class:`BaseEncoder` is a scikit-learn transformer that holds what encoders
@@ -30,9 +31,14 @@ from __future__ import annotations
 
 import abc
 from collections.abc import Callable, Sequence
+import functools
 import json
+import math
+import numbers
 import os
+import sys
 from typing import Any, ClassVar
+import weakref
 
 import numpy as np
 import numpy.typing as npt
@@ -41,13 +47,14 @@ from sklearn import base as sklearn_base
 from sklearn.utils import validation
 
 import lazy
+from lazy import _steps
 from lazy import _typing
 from lazy.encoders import _cache
 from lazy.models import _ensemble
 
 __all__ = ["BASE_DEFAULTS", "BASE_PARAMS", "MODALITIES", "BaseEncoder"]
 
-MODALITIES: tuple[str, ...] = ("image", "text", "time")
+MODALITIES: tuple[str, ...] = ("image", "spectrum", "text", "time")
 """The kinds of item an encoder can declare that it reads."""
 
 BASE_PARAMS: tuple[str, ...] = ("batch_size", "cache")
@@ -57,6 +64,44 @@ BASE_DEFAULTS: dict[str, Any] = {"batch_size": 64}
 """The defaults that are the same on every encoder. ``cache`` is ``False`` on
 an encoder that is cheap to run, and may be ``True`` on one that is not.
 """
+
+_CHECKED_FORWARDS: weakref.WeakSet[Any] = weakref.WeakSet()
+
+
+def _require_connected(encoder: BaseEncoder, items: Any, output: Any) -> None:
+    """Refuses detached ``forward()`` outputs for grad-tracking inputs."""
+    torch = sys.modules.get("torch")
+    if (
+        torch is not None
+        and torch.is_grad_enabled()
+        and isinstance(items, torch.Tensor)
+        and items.requires_grad
+        and items.numel() > 0
+        and isinstance(output, torch.Tensor)
+        and output.numel() > 0
+        and not output.requires_grad
+    ):
+        raise _steps.BarrierError(
+            f"{type(encoder).__name__}.forward returned a detached tensor for"
+            " an input that requires gradients; gradient paths cannot use"
+            " cached or detached embeddings"
+        )
+
+
+def _checked_forward(
+    forward: Callable[..., Any],
+) -> Callable[..., Any]:
+    """Wraps a subclass ``forward`` so detached outputs raise BarrierError."""
+
+    @functools.wraps(forward)
+    def checked(
+        self: BaseEncoder, items: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        output = forward(self, items, *args, **kwargs)
+        _require_connected(self, items, output)
+        return output
+
+    return checked
 
 
 class BaseEncoder(
@@ -74,8 +119,10 @@ class BaseEncoder(
     row. ``transform``
     returns float64 embeddings, shape (n, n_features_out). A missing item
     (a scalar that :func:`pandas.isna` knows, such as ``None``, ``NaN`` or
-    ``pd.NA``) gets a row of ``NaN``, which the models read as missing
-    features, and is never passed to a subclass.
+    ``pd.NA``, or an array, list or tuple of any shape that is empty or
+    has no finite value, such as a time series or an image of ``NaN``)
+    gets a row of ``NaN``, which the models read as missing features, and
+    is never passed to a subclass.
 
     An encoder is frozen: an item's embedding does not depend on the items
     that the encoder was fitted on, and ``fit`` only validates, unless a
@@ -107,8 +154,15 @@ class BaseEncoder(
     torch tensor of shape (n, ...), and gives what :meth:`transform` gives
     for the same items, to float rounding: a tensor of shape (n,
     n_features_out), of the type and on the device of ``items``, that
-    keeps their gradient. An encoder that cannot, such as one of text,
-    may say why in ``barrier_reason``.
+    keeps their gradient. Subclass initialization wraps ``forward`` so
+    that under autograd any non-empty input with ``requires_grad=True``
+    whose output has ``requires_grad=False`` raises
+    :class:`lazy._steps.BarrierError`. That check catches only fully
+    detached outputs; partly detached tensors, graphs connected only
+    through module parameters rather than ``items``, ``@staticmethod``
+    forwards, and forwards assigned after class creation are not caught.
+    An encoder that cannot, such as one of text, may say why in
+    ``barrier_reason``.
 
     An encoder whose items differ in length, or may lack some of their
     elements, sets ``pads_items`` to the side on which its items are
@@ -150,6 +204,15 @@ class BaseEncoder(
         element_ndim: The number of trailing axes of an item's array that
             hold one element, such as the vector of a token's embedding; 0
             when each number is an element.
+        group_member_ndim: Required rank of each member cell when columns are
+            grouped via a :class:`~lazy.Tabularizer` tuple key; ``None`` means
+            the encoder does not accept column groups.
+        group_allows_missing_channel: Whether a partially observed grouped row
+            fills missing member cells with ``NaN`` channels instead of
+            requiring every channel to be present and finite.
+        group_preserves_uint8: Whether a grouped row whose channels are all
+            ``uint8`` keeps dtype ``uint8`` (rejecting mixed ``uint8`` and
+            non-``uint8`` channels).
         precision: The float type that the embeddings are computed in. A
             :class:`~lazy.Tabularizer` reads a variation below its rounding
             as none.
@@ -163,6 +226,9 @@ class BaseEncoder(
     barrier_reason: ClassVar[str] = ""
     pads_items: ClassVar[str] = ""
     element_ndim: ClassVar[int] = 0
+    group_member_ndim: ClassVar[int | None] = None
+    group_allows_missing_channel: ClassVar[bool] = False
+    group_preserves_uint8: ClassVar[bool] = False
     precision: ClassVar[type[np.floating[Any]]] = np.float64
 
     # The parameters that do not change an embedding, left out of the
@@ -225,9 +291,20 @@ class BaseEncoder(
         """The length of what :meth:`_encode` gives and the cache holds.
 
         By default the length of the output, as ``fit`` found it; an
-        encoder with :meth:`_output_columns` may cache more.
+        encoder with :meth:`_output_columns` may cache more, and an
+        encoder with :meth:`_post_cache_width` may cache fewer.
         """
         return self._n_features_out
+
+    def _post_cache_width(self) -> int:
+        """Columns appended by the subclass after :meth:`transform`.
+
+        Zero by default; an encoder that appends uncached columns (such as
+        an irregular ``Pretrained`` fit's ``span`` column) overrides this
+        so :meth:`transform` still catches a mismatched
+        :meth:`_cached_width`.
+        """
+        return 0
 
     def _output_columns(self) -> list[int] | None:
         """The cached columns that the output gives, in its order.
@@ -259,6 +336,57 @@ class BaseEncoder(
                 " which the cache's identity leaves out: implement"
                 " _output_columns, which they set"
             )
+        forward = cls.__dict__.get("forward")
+        if (
+            callable(forward)
+            and not isinstance(forward, (staticmethod, classmethod))
+            and forward not in _CHECKED_FORWARDS
+        ):
+            wrapped = _checked_forward(forward)
+            _CHECKED_FORWARDS.add(wrapped)
+            cls.forward = wrapped
+
+    def _beside_statistics(
+        self, items: Any
+    ) -> tuple[BaseEncoder, tuple[str, ...]]:
+        """The encoder as a Tabularizer runs it beside a block of statistics.
+
+        A :class:`~lazy.Tabularizer` calls it on its own unfitted copy of
+        the encoder of a column that has a block of statistics, so it may
+        change the copy's parameters. An encoder that appends statistics
+        to its embedding by default may leave some of them, its last
+        columns, to the block.
+
+        Args:
+            items: The column's items that the encoder reads, after its
+                augmentations, which may set how many columns move.
+
+        Returns:
+            A tuple (encoder, moved): the encoder to run, itself by default;
+            and the names in the block of its last columns that join it,
+            none by default.
+        """
+        del items  # Unused: by default, no column moves.
+        return self, ()
+
+    def _as_block_beside(self, encoder: BaseEncoder, items: Any) -> BaseEncoder:
+        """The encoder as the default block of statistics of a column.
+
+        A :class:`~lazy.Tabularizer` calls it on its own unfitted copy of
+        the statistics encoder of a column's modality, when the column's
+        block names no encoder, so it may change the copy's parameters to
+        suit the column, such as its number of channels.
+
+        Args:
+            encoder: The column's encoder, unfitted.
+            items: The column's items that both encoders read, after its
+                augmentations.
+
+        Returns:
+            The encoder to run, itself by default.
+        """
+        del encoder, items  # Unused: the defaults suit every column.
+        return self
 
     def _length(self, item: Any) -> int:
         """How long an item is; items of similar length share a batch.
@@ -488,15 +616,10 @@ class BaseEncoder(
         Raises:
             TypeError: If a parameter is not a number, text, ``None``, or a
                 list, tuple or dict of those, or the class is defined in a
-                script (``__main__``) or inside a function.
+                script (``__main__``) or inside a function without
+                overriding :meth:`_identity_head`.
         """
         cls = type(self)
-        if cls.__module__ == "__main__" or "<locals>" in cls.__qualname__:
-            raise TypeError(
-                f"{cls.__name__} is defined in a script or a function, so"
-                " its name does not tell it from another class of that"
-                " name: override _identity_head to use the cache"
-            )
         params = {
             name: value
             for name, value in self.get_params(deep=False).items()
@@ -516,12 +639,25 @@ class BaseEncoder(
         """What sets the output beyond the class and its parameters.
 
         By default the version of lazy, so that a release discards the
-        embeddings of the last one. An encoder whose output depends on
-        more, such as the revision of its weights, overrides it.
+        embeddings of the last one. An encoder defined in a script
+        (``__main__``) or inside a function must override this method to
+        use the cache. An encoder whose output depends on more, such as
+        the revision of its weights, overrides it too.
 
         Returns:
             Text that leads the identity.
+
+        Raises:
+            TypeError: If the class is defined in a script (``__main__``)
+                or inside a function without overriding this method.
         """
+        cls = type(self)
+        if cls.__module__ == "__main__" or "<locals>" in cls.__qualname__:
+            raise TypeError(
+                f"{cls.__name__} is defined in a script or a function, so"
+                " its name does not tell it from another class of that"
+                " name: override _identity_head to use the cache"
+            )
         return [lazy.__version__]
 
     def _unkeyed_parameter(self, value: object) -> Any:
@@ -544,6 +680,12 @@ class BaseEncoder(
         )
 
     # -- scikit-learn's interface --------------------------------------------
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restores pickled instances with defaults from ``_KEYED_UNLESS``."""
+        for key, default in self._KEYED_UNLESS.items():
+            state.setdefault(key, default)
+        super().__setstate__(state)
 
     def fit(self, X: Any, y: Any = None) -> BaseEncoder:  # noqa: GS030 - scikit-learn's X, y.
         """Validates the parameters and the column; learns nothing.
@@ -604,7 +746,16 @@ class BaseEncoder(
         items = _as_items(X)
         width = self._cached_width()
         columns = self._columns()
-        embeddings = np.full((len(items), self._n_features_out), np.nan)
+        n_out = self._n_features_out - self._post_cache_width()
+        if columns is None and width != n_out:
+            raise ValueError(
+                f"{type(self).__name__}._cached_width() gave {width}; "
+                f"expected {n_out}"
+            )
+        embeddings = np.full(
+            (len(items), len(columns) if columns is not None else n_out),
+            np.nan,
+        )
         present = np.array(
             [i for i, item in enumerate(items) if not _is_missing(item)],
             dtype=np.intp,
@@ -772,6 +923,15 @@ def _as_items(X: Any) -> Sequence[Any] | npt.NDArray[Any]:  # noqa: GS030 - scik
     return list(X)
 
 
+def _integer_parameter(
+    name: str, value: object, minimum: int, label: str
+) -> int:
+    """Validates an integer parameter with lower bound ``minimum``."""
+    if not _ensemble.is_integer(value) or int(value) < minimum:
+        raise ValueError(f"{name} must be a {label} integer: {name}={value!r}")
+    return int(value)
+
+
 def positive_integer(name: str, value: object) -> int:
     """A parameter that must be a positive integer, checked.
 
@@ -785,11 +945,114 @@ def positive_integer(name: str, value: object) -> int:
     Raises:
         ValueError: If it is not a positive integer.
     """
-    if not _ensemble.is_integer(value) or value < 1:
-        raise ValueError(f"{name} must be a positive integer: {name}={value!r}")
-    return int(value)
+    return _integer_parameter(name, value, 1, "positive")
+
+
+def non_negative_integer(name: str, value: object) -> int:
+    """A parameter that must be a non-negative integer, checked.
+
+    Args:
+        name: The name of the parameter, for the message.
+        value: Its value.
+
+    Returns:
+        The value as an ``int``.
+
+    Raises:
+        ValueError: If it is not a non-negative integer.
+    """
+    return _integer_parameter(name, value, 0, "non-negative")
+
+
+def one_of(name: str, value: object, choices: Sequence[str]) -> str:
+    """A parameter that must equal one of the named string choices.
+
+    Args:
+        name: The name of the parameter, for the message.
+        value: Its value.
+        choices: Permitted string values, in display order.
+
+    Returns:
+        The validated string value.
+
+    Raises:
+        ValueError: If ``value`` is not a string in ``choices``.
+    """
+    if not isinstance(value, str) or value not in choices:
+        raise ValueError(
+            f"{name} must be one of {', '.join(map(repr, choices))}:"
+            f" {name}={value!r}"
+        )
+    return value
+
+
+_ARRAYS = (np.ndarray, list, tuple, pd.Series, pd.api.extensions.ExtensionArray)
+"""The types of item that hold values, which may all be missing."""
 
 
 def _is_missing(item: Any) -> bool:
-    """Whether an item is a scalar that pandas reads as missing."""
-    return pd.api.types.is_scalar(item) and bool(pd.isna(item))
+    """Whether an item is missing, which the encoders give a row of ``NaN``.
+
+    An item is missing if it is a scalar that pandas reads as missing, such
+    as ``None``, ``NaN`` or ``pd.NA``, or an array, list or tuple of any
+    shape that is empty or has no finite value, such as a series or an
+    image of ``NaN``. A string, even an empty one, is a text.
+
+    Args:
+        item: One item.
+
+    Returns:
+        Whether it is missing.
+    """
+    if pd.api.types.is_scalar(item):
+        return bool(pd.isna(item))
+    return isinstance(item, _ARRAYS) and _has_no_finite_value(item)
+
+
+def _has_no_finite_value(item: Any) -> bool:
+    """Whether an item read as float values has none that is finite.
+
+    It reads what ``np.asarray(item, dtype=float)`` reads, a masked array's
+    values without their mask, as the encoders do.
+
+    Args:
+        item: One item of a type in :data:`_ARRAYS`.
+
+    Returns:
+        Whether it is empty or every value is not finite; ``False`` if it
+        does not read as numbers, so that the encoder's own reading says
+        why.
+    """
+    if isinstance(item, np.ma.MaskedArray):
+        item = item.data
+    # Most items start with a finite value, which settles it before a copy.
+    first = None
+    if isinstance(item, np.ndarray) and item.size:
+        first = item.flat[0]
+    elif isinstance(item, (list, tuple)) and item:
+        first = item[0]
+    if isinstance(first, numbers.Real) and math.isfinite(first):
+        return False
+    try:
+        values = np.asarray(item, dtype=float)
+    except TypeError:
+        # pd.NA, which float() refuses, is a missing value too.
+        return _all_missing(item)
+    except (ValueError, RuntimeError):
+        return False
+    return not np.isfinite(values).any()
+
+
+def _all_missing(item: Any) -> bool:
+    """Whether every value of an item is one that pandas reads as missing.
+
+    Args:
+        item: One item that does not read as float values.
+
+    Returns:
+        Whether it does, element by element; ``False`` if it cannot be read.
+    """
+    try:
+        return bool(pd.isna(np.asarray(item, dtype=object)).all())
+    except (ValueError, TypeError, RuntimeError):
+        return False

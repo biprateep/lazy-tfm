@@ -16,6 +16,7 @@ from fakes import tabpfn as fake_tabpfn
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import optimize
 from scipy import stats
 from sklearn import base as sklearn_base
 from sklearn import exceptions
@@ -24,12 +25,14 @@ from sklearn.utils import estimator_checks
 import standins
 
 import lazy
+from lazy import _calibration
 from lazy import base
 from lazy import distributions
 from lazy import grid as grid_lib
 from lazy.models import _ensemble
 from lazy.models import _members
 from lazy.models import ensemble
+from lazy.models import tabpfn
 
 # Every test but the warning's own fits on fewer rows than the warning's
 # threshold.
@@ -130,13 +133,14 @@ def test_the_linear_pool_of_two_gaussians_is_their_mixture(gaussian_data):
     model = _fit_gaussians("linear", gaussian_data)
     query = gaussian_data[2]
     dist = model.predict_distribution(query)
+    assert isinstance(dist, distributions.MixtureDistribution)
     means = np.stack([query[:, 0], query[:, 0] + 0.4])
     variances = np.array([[0.5**2], [0.8**2]])
     mean = means.mean(axis=0)
     variance = (variances + means**2).mean(axis=0) - mean**2
-    # The mixture is cut at the grid's ends, 4.9 and 6.4 sd from the wider
-    # member's mean, which moves it by about 1e-6.
-    np.testing.assert_allclose(dist.mean(), mean, atol=1e-5)
+    # Each member's histogram covers 8 sd around its mean, far wider than the
+    # pooling grid, so the exact mixture matches the Gaussian moments tightly.
+    np.testing.assert_allclose(dist.mean(), mean, atol=1e-6)
     np.testing.assert_allclose(dist.var(), variance, rtol=1e-5)
 
 
@@ -182,14 +186,13 @@ def test_weights_pool_two_gaussians_as_their_direct_formulas(gaussian_data):
     np.testing.assert_allclose(
         dist.var(), 1 / (precision_a + precision_b), rtol=1e-4
     )
-    # The linear pool: the mixture of weights 1/4 and 3/4.
+    # The linear pool: the exact mixture of weights 1/4 and 3/4.
     dist = fit("linear")
+    assert isinstance(dist, distributions.MixtureDistribution)
     mean = w_a * mean_a + w_b * mean_b
     second = w_a * (0.5**2 + mean_a**2) + w_b * (0.8**2 + mean_b**2)
-    np.testing.assert_allclose(dist.mean(), mean, atol=1e-5)
-    # The grid cuts the wider member 4.9 sd from its mean; at weight 3/4,
-    # that narrows the mixture by up to 1.2e-5 of its variance.
-    np.testing.assert_allclose(dist.var(), second - mean**2, rtol=1e-4)
+    np.testing.assert_allclose(dist.mean(), mean, atol=1e-6)
+    np.testing.assert_allclose(dist.var(), second - mean**2, rtol=1e-5)
     # The quantile pool: a Gaussian of the weighted means and sds.
     levels = np.array([0.01, 0.16, 0.5, 0.84, 0.99])
     expected = stats.norm.ppf(
@@ -213,6 +216,23 @@ def test_a_member_of_weight_zero_leaves_the_pool_unchanged(
     alone = lazy.LazyEnsembleModel([_Coarse(0.0, 0.5)], pooling=pooling)
     alone.fit(X, y)
     assert np.array_equal(pair.predict_proba(query), alone.predict_proba(query))
+    if pooling == "linear":
+        pair_dist = pair.predict_distribution(query)
+        alone_dist = alone.predict_distribution(query)
+        assert np.array_equal(pair_dist.mean(), alone_dist.mean())
+        assert np.array_equal(pair_dist.var(), alone_dist.var())
+        assert np.array_equal(pair_dist.median(), alone_dist.median())
+        assert np.array_equal(
+            pair_dist.cdf([0.0, 1.0]), alone_dist.cdf([0.0, 1.0])
+        )
+        assert np.array_equal(
+            pair.predict_quantiles(query, [0.1, 0.5, 0.9]),
+            alone.predict_quantiles(query, [0.1, 0.5, 0.9]),
+        )
+        assert np.array_equal(
+            pair_dist.crps(np.zeros(len(query))),
+            alone_dist.crps(np.zeros(len(query))),
+        )
 
 
 def test_a_pickle_from_before_weights_loads_with_equal_weights(
@@ -373,15 +393,25 @@ def test_pooling_matches_a_plain_weighted_sum_to_the_bit(pooling):
         return
     edges = grid.edges
     if pooling == "linear":
+        assert isinstance(pooled, distributions.MixtureDistribution)
+        assert len(pooled.components) == 2
+        np.testing.assert_array_equal(pooled.weights, weights)
         expected = sum(w * p.histogramize(edges).masses for w, p in pairs)
-    else:
-        floor = ensemble.LOG_FLOOR / (grid.y_max - grid.y_min)
-        log_pool = sum(
-            w * np.log(p.histogramize(edges).masses / grid.widths + floor)
-            for w, p in pairs
+        expected_pdf = expected / grid.widths
+        expected_pdf /= (expected_pdf * grid.widths).sum(axis=1, keepdims=True)
+        # On native_grid_, MixtureDistribution.on_grid averages the same
+        # component masses before renormalizing (differs only by rounding).
+        np.testing.assert_allclose(
+            pooled.on_grid(grid), expected_pdf, rtol=1e-14, atol=1e-14
         )
-        expected = np.exp(log_pool - log_pool.max(axis=1, keepdims=True))
-        expected = expected * grid.widths
+        return
+    floor = ensemble.LOG_FLOOR / (grid.y_max - grid.y_min)
+    log_pool = sum(
+        w * np.log(p.histogramize(edges).masses / grid.widths + floor)
+        for w, p in pairs
+    )
+    expected = np.exp(log_pool - log_pool.max(axis=1, keepdims=True))
+    expected = expected * grid.widths
     assert pooled.masses.tobytes() == expected.tobytes()
 
 
@@ -823,6 +853,179 @@ def test_a_model_member_is_fitted_on_codes_beside_a_pipeline(
     assert list(model.estimators_[0][-1].categories_[-1]) == ["p", "q", "r"]
 
 
+def _int_label_members(item_col):
+    return [
+        lazy.make_pipeline(
+            lazy.Tabularizer({item_col: "text_hashing"}, n_columns=3),
+            lazy.LazyModel("tabpfn"),
+        ),
+        lazy.make_pipeline(
+            lazy.Tabularizer({item_col: "text_hashing"}, n_columns=4),
+            lazy.LazyModel("tabicl"),
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("cols", "task"),
+    [
+        ([10, 11, 12], "regression"),
+        ([1, 0, 2], "regression"),
+        ([10, 11, 12], "classification"),
+    ],
+)
+def test_ensemble_of_tabularizer_pipelines_matches_string_twin_on_int_labels(
+    standin_backends, cols, task
+):
+    rng = np.random.default_rng(100 + cols[0])
+    n = 24
+    notes = [
+        " ".join(rng.choice(["red", "green", "blue"], 3)) for _ in range(n)
+    ]
+    x1 = rng.normal(size=n)
+    x2 = rng.normal(size=n)
+    y = (
+        np.where(x1 > 0, "pos", "neg")
+        if task == "classification"
+        else 2.0 * x1 + 0.1 * rng.normal(size=n)
+    )
+    int_df = pd.DataFrame({cols[0]: notes, cols[1]: x1, cols[2]: x2})
+    str_df = int_df.rename(columns=str)
+
+    int_ens = lazy.LazyEnsembleModel(
+        _int_label_members(cols[0]), task=task
+    ).fit(int_df[:18], y[:18])
+    str_ens = lazy.LazyEnsembleModel(
+        _int_label_members(str(cols[0])), task=task
+    ).fit(str_df[:18], y[:18])
+    assert not hasattr(int_ens, "feature_names_in_")
+    for member in int_ens.estimators_:
+        assert not hasattr(member[0], "feature_names_in_")
+
+    int_q, str_q = int_df[18:], str_df[18:]
+    np.testing.assert_array_equal(
+        int_ens.predict_proba(int_q), str_ens.predict_proba(str_q)
+    )
+    np.testing.assert_array_equal(
+        int_ens.predict(int_q), str_ens.predict(str_q)
+    )
+    if task == "regression":
+        np.testing.assert_allclose(
+            int_ens.predict_distribution(int_q).mean(),
+            str_ens.predict_distribution(str_q).mean(),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            int_ens.predict_quantiles(int_q, [0.1, 0.5, 0.9]),
+            str_ens.predict_quantiles(str_q, [0.1, 0.5, 0.9]),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+
+def test_ensemble_pipeline_keys_are_labels_and_duplicates_are_refused(
+    standin_backends,
+):
+    rng = np.random.default_rng(109)
+    n = 24
+    arr = rng.normal(size=(n, 3))
+    y = 3.0 * arr[:, 0] + 0.05 * rng.normal(size=n)
+    permuted = pd.DataFrame(arr, columns=[2, 0, 1])
+    str_perm = permuted.rename(columns=str)
+
+    int_ens = lazy.LazyEnsembleModel(
+        [
+            lazy.make_pipeline(
+                lazy.Tabularizer({2: "numeric"}, remainder="drop"),
+                lazy.LazyModel("tabpfn"),
+            ),
+            lazy.make_pipeline(
+                lazy.Tabularizer({2: "numeric"}, remainder="drop"),
+                lazy.LazyModel("tabicl"),
+            ),
+        ]
+    ).fit(permuted[:18], y[:18])
+    str_ens = lazy.LazyEnsembleModel(
+        [
+            lazy.make_pipeline(
+                lazy.Tabularizer({"2": "numeric"}, remainder="drop"),
+                lazy.LazyModel("tabpfn"),
+            ),
+            lazy.make_pipeline(
+                lazy.Tabularizer({"2": "numeric"}, remainder="drop"),
+                lazy.LazyModel("tabicl"),
+            ),
+        ]
+    ).fit(str_perm[:18], y[:18])
+    np.testing.assert_array_equal(
+        int_ens.predict_proba(permuted[18:]),
+        str_ens.predict_proba(str_perm[18:]),
+    )
+
+    labelled = pd.DataFrame(arr, columns=[10, 11, 12])
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"names 0.*not a column of X.*\[10, 11, 12\].*"
+            r"keys are column labels"
+        ),
+    ):
+        lazy.LazyEnsembleModel(_int_label_members(0)).fit(labelled[:18], y[:18])
+
+    duplicated = pd.DataFrame(arr, columns=[0, 0, 1])
+    with pytest.raises(
+        ValueError, match=r"X has duplicate column labels \[0\].*unique label"
+    ):
+        lazy.LazyEnsembleModel(["tabpfn", "tabicl"]).fit(
+            duplicated[:18], y[:18]
+        )
+
+
+def test_mixed_ensemble_on_integer_labels_matches_string_twin_and_warns_once(
+    standin_backends,
+):
+    rng = np.random.default_rng(108)
+    n = 24
+    arr = rng.normal(size=(n, 3))
+    y = 2.0 * arr[:, 1] + 0.1 * rng.normal(size=n)
+    int_df = pd.DataFrame(arr, columns=[10, 11, 12])
+    str_df = int_df.rename(columns=str)
+
+    int_ens = lazy.LazyEnsembleModel(
+        [
+            lazy.make_pipeline(
+                lazy.Tabularizer({10: "numeric"}, n_columns=None),
+                lazy.LazyModel("tabpfn"),
+            ),
+            "tabicl",
+        ]
+    ).fit(int_df[:18], y[:18])
+    str_ens = lazy.LazyEnsembleModel(
+        [
+            lazy.make_pipeline(
+                lazy.Tabularizer({"10": "numeric"}, n_columns=None),
+                lazy.LazyModel("tabpfn"),
+            ),
+            "tabicl",
+        ]
+    ).fit(str_df[:18], y[:18])
+
+    assert not hasattr(int_ens, "feature_names_in_")
+    assert not hasattr(int_ens.estimators_[0][0], "feature_names_in_")
+    assert not hasattr(int_ens.estimators_[1].estimator_, "feature_names_in_")
+    np.testing.assert_array_equal(
+        int_ens.predict_proba(int_df[18:]), str_ens.predict_proba(str_df[18:])
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        int_ens.predict_proba(str_df[18:])
+    name_warnings = [
+        str(w.message) for w in caught if "has feature names" in str(w.message)
+    ]
+    assert len(name_warnings) == 1
+
+
 def test_a_backend_fits_and_predicts_outside_the_callers_autocast(
     monkeypatch,
 ):
@@ -866,3 +1069,1193 @@ def test_own_precision_gives_each_device_torchs_default_type():
         for device in _ensemble._TORCH_AUTOCAST_TYPES
     }
     assert defaults == _ensemble._TORCH_AUTOCAST_TYPES
+
+
+# -- classification pools ----------------------------------------------------
+
+
+@pytest.fixture
+def class_data():
+    rng = np.random.default_rng(14)
+    X = rng.normal(size=(150, 3))
+    y = np.where(
+        X[:, 0] > 0.45, "high", np.where(X[:, 0] < -0.45, "low", "mid")
+    )
+    return X[:120], y[:120], X[120:], y[120:]
+
+
+def test_class_pools_match_closed_form_weights():
+    classes = np.array(["a", "b", "c"], dtype=object)
+    p1 = np.array([[0.2, 0.5, 0.3], [0.7, 0.2, 0.1]])
+    p2 = np.array([[0.6, 0.1, 0.3], [0.2, 0.5, 0.3]])
+    parts = [
+        distributions.CategoricalDistribution(p1, classes),
+        distributions.CategoricalDistribution(p2, classes),
+    ]
+    weights = np.array([0.25, 0.75])
+
+    linear = ensemble._pool_classes(parts, weights, "linear", classes, False)
+    np.testing.assert_allclose(
+        linear, 0.25 * p1 + 0.75 * p2, rtol=0, atol=1e-14
+    )
+
+    geom = ensemble._pool_classes(parts, weights, "geometric", classes, False)
+    expected = (p1**0.25) * (p2**0.75)
+    expected /= expected.sum(axis=1, keepdims=True)
+    np.testing.assert_allclose(geom, expected, rtol=0, atol=1e-14)
+
+    zero_p1 = np.array([[0.0, 0.8, 0.2]])
+    zero_p2 = np.array([[0.5, 0.5, 0.0]])
+    floored = ensemble._pool_classes(
+        [
+            distributions.CategoricalDistribution(zero_p1, classes),
+            distributions.CategoricalDistribution(zero_p2, classes),
+        ],
+        np.array([0.5, 0.5]),
+        "geometric",
+        classes,
+        False,
+    )
+    assert np.isfinite(floored).all()
+    assert floored.shape == (1, 3)
+    np.testing.assert_allclose(floored.sum(axis=1), 1.0, rtol=0, atol=1e-14)
+
+
+@pytest.mark.parametrize("pooling", ["geometric", "linear"])
+def test_ensemble_classifies_and_records_provenance(
+    standin_backends, class_data, pooling
+):
+    X_train, y_train, X_test, y_test = class_data
+    model = lazy.LazyEnsembleModel(
+        ["tabpfn", "tabicl"], pooling=pooling, chunk_size=7
+    ).fit(X_train, y_train)
+    assert model.task_ == "classification"
+    assert model.n_classes_ == 3
+    assert list(model.classes_) == ["high", "low", "mid"]
+    probs = model.predict_proba(X_test)
+    assert probs.shape == (len(X_test), 3)
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0, rtol=0, atol=1e-12)
+    dist = model.predict_distribution(X_test)
+    assert isinstance(dist, distributions.CategoricalDistribution)
+    whole = lazy.LazyEnsembleModel(
+        ["tabpfn", "tabicl"], pooling=pooling, chunk_size=0
+    ).fit(X_train, y_train)
+    np.testing.assert_allclose(
+        probs, whole.predict_proba(X_test), rtol=0, atol=1e-14
+    )
+    assert np.isfinite(model.score(X_test, y_test))
+    table = model.evaluate(X_test, y_test)
+    assert table["model"].iloc[0] == model.name_
+    assert model.provenance_["task"] == "classification"
+    assert model.provenance_["pooling"] == pooling
+    assert "pool_grid" not in model.provenance_
+    if pooling == "geometric":
+        assert model.provenance_["log_floor"] == ensemble.LOG_FLOOR
+    again = pickle.loads(pickle.dumps(model))
+    np.testing.assert_array_equal(again.predict_proba(X_test), probs)
+
+
+def test_ensemble_refuses_quantile_pooling_for_classes(
+    standin_backends, class_data
+):
+    X_train, y_train, _, _ = class_data
+    model = lazy.LazyEnsembleModel(["tabpfn", "tabicl"], pooling="quantile")
+    with pytest.raises(
+        ValueError, match="use pooling='geometric' or pooling='linear'"
+    ):
+        model.fit(X_train, y_train)
+    ordered = pd.Categorical(
+        y_train, categories=["low", "mid", "high"], ordered=True
+    )
+    with pytest.raises(ValueError, match="equals pooling='linear'"):
+        model.fit(X_train, ordered)
+
+    linear_ord = lazy.LazyEnsembleModel(
+        ["tabpfn", "tabicl"], pooling="linear"
+    ).fit(X_train, ordered)
+    assert linear_ord.ordered_ is True
+    assert linear_ord.predict_quantiles(X_train[:5], [0.5]).shape == (5, 1)
+
+
+def test_ensemble_handles_single_class_without_loading(
+    standin_backends, class_data, monkeypatch
+):
+    X_train, _, X_test, _ = class_data
+
+    def fail_load(self):
+        raise AssertionError("checkpoint loaded")
+
+    monkeypatch.setattr(standins._KNNStandIn, "_load_checkpoint", fail_load)
+    model = lazy.LazyEnsembleModel(["tabpfn", "tabicl"]).fit(
+        X_train, ["only"] * len(X_train)
+    )
+    assert model.n_classes_ == 1
+    np.testing.assert_array_equal(
+        model.predict_proba(X_test), np.ones((len(X_test), 1))
+    )
+    assert (model.predict(X_test) == "only").all()
+
+
+def test_ensemble_propagates_and_checks_member_tasks(
+    standin_backends, class_data, data
+):
+    X_train, y_train, _, _ = class_data
+    y_int = np.searchsorted(["high", "low", "mid"], y_train)
+    clf_pool = lazy.LazyEnsembleModel(
+        ["tabpfn", "tabicl"], task="classification"
+    ).fit(X_train, y_int)
+    assert clf_pool.task_ == "classification"
+    assert [m.task_ for m in clf_pool.estimators_] == ["classification"] * 2
+
+    with pytest.raises(ValueError, match="conflicts with classification"):
+        lazy.LazyEnsembleModel(
+            [lazy.LazyModel("tabpfn", task="regression"), "tabicl"]
+        ).fit(X_train, y_train)
+
+    X_reg, y_reg = data
+    with pytest.raises(ValueError, match="conflicts with regression"):
+        lazy.LazyEnsembleModel([lazy.LazyClassifier("tabpfn"), "tabicl"]).fit(
+            X_reg, y_reg
+        )
+
+    assert (
+        lazy.LazyEnsembleModel([standins.HistogramStandIn()])._has_class_head()
+        is True
+    )
+    assert (
+        lazy.LazyEnsembleModel(
+            [standins.GaussianDummy(), standins.HistogramStandIn()]
+        )._has_class_head()
+        is False
+    )
+
+
+def test_real_ensemble_detects_missing_member_class_head(monkeypatch):
+    assert (
+        lazy.LazyEnsembleModel(["tabpfn", "tabicl"])._has_class_head() is True
+    )
+    pool = lazy.LazyEnsembleModel(
+        [lazy.LazyModel("tabpfn", version="v3"), "tabicl"]
+    )
+    assert pool._has_class_head() is True
+    monkeypatch.delitem(tabpfn._CLASS_RECIPES, "v3")
+    assert pool._has_class_head() is False
+
+
+def test_ensemble_pools_classifying_pipelines(standin_backends, items):
+    frame, y_reg = items
+    y_cls = np.where(y_reg > np.median(y_reg), "above", "below")
+    model = lazy.LazyEnsembleModel([_encoded(2), _encoded(4)]).fit(frame, y_cls)
+    assert model.task_ == "classification"
+    probs = model.predict_proba(frame.iloc[:5])
+    assert probs.shape == (5, 2)
+    np.testing.assert_allclose(probs.sum(axis=1), 1.0, rtol=0, atol=1e-12)
+
+
+def test_an_old_ensemble_pickle_loads_with_auto_task(gaussian_data):
+    state = _fit_gaussians("linear", gaussian_data).__getstate__()
+    state.pop("task", None)
+    state.pop("task_", None)
+    old = ensemble.LazyEnsembleModel.__new__(ensemble.LazyEnsembleModel)
+    old.__setstate__(state)
+    assert old.task == "auto"
+    assert old.task_ == "regression"
+
+
+def test_ensemble_rejects_member_limit_and_missing_head_before_fitting(
+    monkeypatch,
+):
+    fit_calls = 0
+    original_fit = Gaussian.fit
+
+    def tracking_fit(self, X, y=None):
+        nonlocal fit_calls
+        fit_calls += 1
+        return original_fit(self, X, y)
+
+    monkeypatch.setattr(Gaussian, "fit", tracking_fit)
+
+    def fail_download(self):
+        raise AssertionError("checkpoint loaded")
+
+    monkeypatch.setattr(
+        _ensemble.ContextEnsembleEstimator, "_load_checkpoint", fail_download
+    )
+    X = np.random.default_rng(17).normal(size=(36, 2))
+    y_12 = np.array([f"c{i}" for i in range(12)] * 3)
+    y_3 = np.array(["a", "b", "c"] * 12)
+
+    class _TrackingStandIn(standins.HistogramStandIn):
+        def fit(self, X, y=None):
+            nonlocal fit_calls
+            fit_calls += 1
+            return super().fit(X, y)
+
+    with pytest.raises(ValueError, match="at most 10 classes"):
+        lazy.LazyEnsembleModel(
+            [_TrackingStandIn(n_estimators=1, progress=False), "tabfm"],
+            pooling="linear",
+        ).fit(X, y_12)
+    assert fit_calls == 0
+
+    with pytest.raises(NotImplementedError, match="does not classify"):
+        lazy.LazyEnsembleModel(
+            [_TrackingStandIn(n_estimators=1, progress=False), Gaussian()],
+            pooling="linear",
+        ).fit(X, y_3)
+    assert fit_calls == 0
+
+
+class _AtomMember(base.BaseDensityRegressor):
+    """Member producing a point mass at 0 plus Uniform(0, 1) on grid None."""
+
+    def __init__(self, mass_at_zero=0.5, y_grid=None):
+        self.mass_at_zero = mass_at_zero
+        self.y_grid = y_grid
+
+    def _fit(self, X, y):
+        self.y_range_ = (0.0, 1.0)
+
+    def _predict_pdf(self, X, grid):
+        return self._predict_distribution(X).on_grid(grid)
+
+    def _predict_distribution(self, X):
+        probs = np.tile(
+            [self.mass_at_zero, 1.0 - self.mass_at_zero], (len(X), 1)
+        )
+        return distributions.HistogramDistribution(
+            np.array([0.0, 0.0, 1.0]), probs
+        )
+
+
+@pytest.mark.parametrize("pooling", ["linear", "quantile", "geometric"])
+def test_pooled_predict_and_evaluate_match_native_distribution(
+    standin_backends, data, pooling, monkeypatch
+):
+    X, y = data
+    unchunked = lazy.LazyEnsembleModel(
+        ["tabpfn", "tabicl"], pooling=pooling, chunk_size=0
+    ).fit(X, y)
+    unchunked_dist = unchunked.predict_distribution(X)
+    np.testing.assert_array_equal(unchunked.predict(X), unchunked_dist.median())
+    np.testing.assert_array_equal(
+        unchunked.predict(X, method="mean"), unchunked_dist.mean()
+    )
+
+    template = lazy.LazyEnsembleModel(
+        ["tabpfn", "tabicl"], pooling=pooling, chunk_size=7
+    )
+    cv = model_selection.KFold(n_splits=2, shuffle=True, random_state=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        cv_pred = model_selection.cross_val_predict(template, X, y, cv=cv)
+    expected_cv = np.empty(len(y), dtype=np.float64)
+    for train_idx, test_idx in cv.split(X, y):
+        fold = sklearn_base.clone(template).fit(X[train_idx], y[train_idx])
+        expected_cv[test_idx] = fold.predict_distribution(X[test_idx]).median()
+    np.testing.assert_allclose(cv_pred, expected_cv, rtol=1e-12)
+
+    model = template.fit(X, y)
+    dist = model.predict_distribution(X)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        omitted = model.predict(X)
+        explicit_med = model.predict(X, method="median")
+        mean_pred = model.predict(X, method="mean")
+        mode_pred = model.predict(X, method="mode")
+        table = model.evaluate(X, y)
+    np.testing.assert_array_equal(omitted, explicit_med)
+    # Chunked BLAS reductions can differ from whole-array sums in the last bit.
+    np.testing.assert_allclose(omitted, dist.median(), rtol=1e-12)
+    np.testing.assert_allclose(mean_pred, dist.mean(), rtol=1e-12)
+    np.testing.assert_array_equal(
+        mode_pred,
+        lazy.metrics.grid_point_estimate(
+            model.grid_, model.predict_proba(X), "mode"
+        ),
+    )
+    assert model.evaluate(X, y, y_grid=model.grid_)["crps"].iloc[
+        0
+    ] == -model.score(X, y, y_grid=model.grid_)
+    assert table["crps"].iloc[0] == -model.score(X, y)
+    assert table["crps"].iloc[0] == pytest.approx(
+        float(np.mean(dist.crps(y))), rel=1e-12
+    )
+    assert table["point_estimate"].iloc[0] == "median"
+    assert table["bias"].iloc[0] == pytest.approx(float(np.median(omitted - y)))
+
+    monkeypatch.setattr(
+        lazy.LazyEnsembleModel,
+        "_predict_distribution",
+        standins.refuse_every_row,
+    )
+    monkeypatch.setattr(
+        lazy.base, "_BLOCK_BYTES", 7 * 8 * model.native_grid_.n_bins
+    )
+    calls = 0
+    yielded = 0
+    original = lazy.LazyEnsembleModel._distribution_chunks
+
+    def counting(self, features):
+        nonlocal calls, yielded
+        calls += 1
+        for chunk in original(self, features):
+            yielded += 1
+            yield chunk
+
+    monkeypatch.setattr(
+        lazy.LazyEnsembleModel, "_distribution_chunks", counting
+    )
+    np.testing.assert_allclose(model.predict(X), dist.median(), rtol=1e-12)
+    chunked_table = model.evaluate(X, y)
+    assert calls == 2
+    assert yielded == 2 * len(range(0, len(X), 7))
+    pd.testing.assert_frame_equal(chunked_table, table)
+
+
+@pytest.mark.parametrize("pooling", ["linear", "quantile"])
+def test_pooled_atom_mixtures_preserve_native_median_and_mean(data, pooling):
+    X, y = data
+    pool = lazy.LazyEnsembleModel(
+        [_AtomMember(0.8), _AtomMember(0.2)], pooling=pooling
+    ).fit(X, y)
+    dist = pool.predict_distribution(X[:4])
+    np.testing.assert_array_equal(pool.predict(X[:4]), dist.median())
+    np.testing.assert_array_equal(
+        pool.predict(X[:4], method="mean"), dist.mean()
+    )
+    np.testing.assert_array_equal(
+        pool.predict(X[:4], method="mode"),
+        lazy.metrics.grid_point_estimate(
+            pool.grid_, pool.predict_proba(X[:4]), "mode"
+        ),
+    )
+
+
+class _MixedMixtureMember(lazy.base.BaseDensityRegressor):
+    """Returns a heterogeneous MixtureDistribution for every row."""
+
+    def __init__(self, y_grid=None):
+        self.y_grid = y_grid
+
+    def _fit(self, X, y):
+        return self
+
+    def _predict_distribution(self, X):
+        n = len(X)
+        hist = distributions.HistogramDistribution(
+            [0.0, 1.0, 2.0], np.tile([0.4, 0.6], (n, 1))
+        )
+        quant = distributions.QuantileDistribution(
+            [0.2, 0.5, 0.8], np.tile([-0.5, 0.8, 1.8], (n, 1))
+        )
+        return distributions.MixtureDistribution((hist, quant), [0.5, 0.5])
+
+    def _predict_pdf(self, X, grid):
+        return self._predict_distribution(X).on_grid(grid)
+
+
+@pytest.mark.parametrize("max_edges", [100_000, 1])
+def test_quantile_pool_handles_mixed_mixture_member(
+    data, monkeypatch, max_edges
+):
+    X, y = data
+    monkeypatch.setattr(ensemble, "_EXACT_PPF_MAX_EDGES", max_edges)
+    pool = lazy.LazyEnsembleModel(
+        [_MixedMixtureMember(), standins.HistogramStandIn(progress=False)],
+        pooling="quantile",
+    ).fit(X, y)
+    dist = pool.predict_distribution(X[:5])
+    assert np.isfinite(dist.ppf([0.1, 0.5, 0.9])).all()
+
+
+def test_bagged_histogram_mixture_rejects_quantile_component():
+    hist = distributions.HistogramDistribution([0.0, 1.0], [[1.0]])
+    quant = distributions.QuantileDistribution([0.25, 0.75], [[0.0, 1.0]])
+    mixed = distributions.MixtureDistribution((hist, quant), [0.5, 0.5])
+    with pytest.raises(
+        TypeError,
+        match="bagged histogram pooling requires HistogramDistribution",
+    ):
+        _ensemble._mixture([mixed], np.array([1.0]))
+    with pytest.raises(
+        TypeError,
+        match="bagged histogram pooling requires HistogramDistribution",
+    ):
+        _ensemble._mixture([quant], np.array([1.0]))
+
+
+# -- predict_members and class alignment -------------------------------------
+
+
+class _FixedOrderClassifier(base.BaseDensityRegressor):
+    """Classifier emitting fixed per-label probabilities in its own order."""
+
+    def __init__(
+        self,
+        class_order,
+        label_probs,
+        *,
+        ordered_override=None,
+        expose_classes=True,
+        fit_counter=None,
+    ):
+        self.class_order = class_order
+        self.label_probs = label_probs
+        self.ordered_override = ordered_override
+        self.expose_classes = expose_classes
+        self.fit_counter = fit_counter
+
+    def _fit(self, X, y):
+        raise AssertionError("expected classification")
+
+    def _predict_pdf(self, X, grid):
+        raise AssertionError("expected classification")
+
+    def _fit_classes(self, X, y):
+        if self.fit_counter is not None:
+            self.fit_counter.append(len(X))
+        self.order_ = np.asarray(self.class_order, dtype=object)
+        if not self.expose_classes:
+            del self.classes_
+            del self.ordered_
+            return
+        self.classes_ = self.order_
+        if self.ordered_override is not None:
+            self.ordered_ = self.ordered_override
+
+    def _probabilities(self, X):
+        frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        x0 = frame.iloc[:, 0].to_numpy(dtype=float)
+        base_probs = np.array(
+            [self.label_probs[label] for label in self.order_], dtype=np.float64
+        )
+        # Scale a fixed label (not column 0) so rows vary identically across
+        # permutations of class_order.
+        anchor = sorted(self.label_probs, key=repr)[0]
+        scale = 1.0 + 0.05 * np.tanh(x0)[:, None]
+        raw = base_probs[None, :] * np.where(
+            self.order_[None, :] == anchor, scale, 1.0
+        )
+        return raw / raw.sum(axis=1, keepdims=True)
+
+    def _predict_class_proba(self, X):
+        return self._probabilities(X)
+
+    def _predict_distribution(self, X):
+        ordered = (
+            self.ordered_override
+            if self.ordered_override is not None
+            else getattr(self, "ordered_", False)
+        )
+        return distributions.CategoricalDistribution(
+            self._probabilities(X), self.order_, ordered
+        )
+
+    def predict_distribution(self, X):
+        if not self.expose_classes:
+            return self._predict_distribution(self._check_features(X))
+        return super().predict_distribution(X)
+
+
+@pytest.mark.parametrize("pooling", ensemble.POOLINGS)
+@pytest.mark.parametrize("chunk_size", [7, 0])
+def test_predict_members_matches_members_and_hand_pooling(
+    standin_backends, data, pooling, chunk_size
+):
+    X, y = data
+    query = X[:15]
+    model = lazy.LazyEnsembleModel(
+        ["tabpfn", "tabicl", "tabpfn", "limix"],
+        pooling=pooling,
+        weights=[2.0, 1.0, 3.0, 0.0],
+        chunk_size=chunk_size,
+    ).fit(X, y)
+    dists = model.predict_members(query)
+    assert list(dists) == ["tabpfn", "tabicl", "tabpfn_2", "limix"]
+
+    member_queries = model._member_features(
+        model._check_features(query), model.estimators_
+    )
+    points = np.linspace(y.min(), y.max(), 25)
+    levels = np.array([0.05, 0.25, 0.5, 0.75, 0.95])
+    for (name, member), member_query in zip(
+        model.named_estimators_.items(), member_queries, strict=True
+    ):
+        alone = member.predict_distribution(member_query)
+        np.testing.assert_array_equal(
+            dists[name].cdf(points), alone.cdf(points)
+        )
+        np.testing.assert_array_equal(
+            dists[name].ppf(levels), alone.ppf(levels)
+        )
+
+    hand = ensemble._pool(
+        dists.values(), model.weights_, model.pooling_, model.native_grid_
+    )
+    pooled = model.predict_distribution(query)
+    if chunk_size == 0:
+        np.testing.assert_array_equal(hand.cdf(points), pooled.cdf(points))
+        np.testing.assert_array_equal(hand.ppf(levels), pooled.ppf(levels))
+    else:
+        np.testing.assert_allclose(
+            hand.cdf(points), pooled.cdf(points), rtol=0, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            hand.ppf(levels), pooled.ppf(levels), rtol=1e-12, atol=1e-12
+        )
+
+
+def test_predict_members_handles_pipelines_and_raw_categorical_strings(
+    standin_backends, items
+):
+    frame, y = items
+    query = frame.iloc[:10]
+    text_pipe = lazy.LazyEnsembleModel(
+        [_encoded(2), _encoded(4)], pooling="linear", weights=[2.0, 0.0]
+    ).fit(frame, y)
+    text_dists = text_pipe.predict_members(query)
+    assert list(text_dists) == ["tabpfn", "tabpfn_2"]
+    points = np.linspace(y.min(), y.max(), 20)
+    levels = np.array([0.1, 0.5, 0.9])
+    for name, member in text_pipe.named_estimators_.items():
+        alone = member.predict_distribution(query)
+        np.testing.assert_array_equal(
+            text_dists[name].cdf(points), alone.cdf(points)
+        )
+        np.testing.assert_array_equal(
+            text_dists[name].ppf(levels), alone.ppf(levels)
+        )
+
+    table = frame.drop(columns="notes")
+    query_table = table.iloc[:10]
+    unencoded = lazy.make_pipeline("passthrough", lazy.LazyModel("tabpfn"))
+    cat_pipe = lazy.make_pipeline(
+        lazy.Tabularizer({"a": "numeric"}, n_columns=None),
+        lazy.LazyModel("tabicl"),
+    )
+    mixed = lazy.LazyEnsembleModel(
+        [cat_pipe, unencoded, "tabpfn"],
+        pooling="linear",
+        weights=[2.0, 1.0, 0.0],
+    ).fit(table, y)
+    dists = mixed.predict_members(query_table)
+    assert list(dists) == ["tabicl", "tabpfn", "tabpfn_2"]
+
+    member_queries = mixed._member_features(
+        mixed._check_features(query_table), mixed.estimators_
+    )
+    for (name, member), member_query in zip(
+        mixed.named_estimators_.items(), member_queries, strict=True
+    ):
+        alone = member.predict_distribution(member_query)
+        np.testing.assert_array_equal(
+            dists[name].cdf(points), alone.cdf(points)
+        )
+        np.testing.assert_array_equal(
+            dists[name].ppf(levels), alone.ppf(levels)
+        )
+    # Pipeline member also matches directly on the raw DataFrame with strings.
+    raw_pipe = mixed.named_estimators_["tabpfn"].predict_distribution(
+        query_table
+    )
+    np.testing.assert_array_equal(
+        dists["tabpfn"].cdf(points), raw_pipe.cdf(points)
+    )
+    np.testing.assert_array_equal(
+        dists["tabpfn"].ppf(levels), raw_pipe.ppf(levels)
+    )
+
+    hand = ensemble._pool(
+        dists.values(), mixed.weights_, mixed.pooling_, mixed.native_grid_
+    )
+    pooled = mixed.predict_distribution(query_table)
+    np.testing.assert_allclose(
+        hand.cdf(points), pooled.cdf(points), rtol=0, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        hand.ppf(levels), pooled.ppf(levels), rtol=1e-12, atol=1e-12
+    )
+
+
+@pytest.mark.parametrize("pooling", ["geometric", "linear"])
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("chunk_size", [7, 0])
+def test_class_predict_members_and_pool_classes_match_ensemble(
+    standin_backends, class_data, pooling, ordered, chunk_size
+):
+    X_train, y_train, X_test, _ = class_data
+    target = (
+        pd.Categorical(y_train, categories=["low", "mid", "high"], ordered=True)
+        if ordered
+        else y_train
+    )
+    model = lazy.LazyEnsembleModel(
+        ["tabpfn", "tabicl", "tabpfn"],
+        pooling=pooling,
+        weights=[2.0, 1.0, 0.0],
+        chunk_size=chunk_size,
+    ).fit(X_train, target)
+    dists = model.predict_members(X_test)
+    assert list(dists) == ["tabpfn", "tabicl", "tabpfn_2"]
+
+    member_queries = model._member_features(
+        model._check_features(X_test), model.estimators_
+    )
+    for (name, member), member_query in zip(
+        model.named_estimators_.items(), member_queries, strict=True
+    ):
+        alone = member.predict_distribution(member_query)
+        np.testing.assert_array_equal(
+            dists[name].probabilities, alone.probabilities
+        )
+        np.testing.assert_array_equal(dists[name].classes, alone.classes)
+        assert dists[name].ordered is ordered
+
+    pooled_probs = ensemble._pool_classes(
+        dists.values(),
+        model.weights_,
+        model.pooling_,
+        model.classes_,
+        model.ordered_,
+    )
+    np.testing.assert_allclose(
+        pooled_probs, model.predict_proba(X_test), rtol=0, atol=1e-14
+    )
+    np.testing.assert_allclose(
+        pooled_probs,
+        model.predict_distribution(X_test).probabilities,
+        rtol=0,
+        atol=1e-14,
+    )
+
+
+def test_predict_members_returns_unreweighted_probs_with_class_prior(
+    standin_backends, class_data
+):
+    X_train, y_train, X_test, _ = class_data
+    model = lazy.LazyEnsembleModel(
+        ["tabpfn", "tabicl"], pooling="linear", class_prior="uniform"
+    ).fit(X_train, y_train)
+    dists = model.predict_members(X_test)
+    for name, member in model.named_estimators_.items():
+        alone = member.predict_distribution(X_test)
+        np.testing.assert_array_equal(
+            dists[name].probabilities, alone.probabilities
+        )
+    pooled = ensemble._pool_classes(
+        dists.values(),
+        model.weights_,
+        model.pooling_,
+        model.classes_,
+        model.ordered_,
+    )
+    expected = _calibration.reweight_prior(pooled, model.class_prior_weights_)
+    np.testing.assert_allclose(
+        model.predict_proba(X_test), expected, rtol=0, atol=1e-14
+    )
+    assert not np.allclose(pooled, expected)
+
+
+def test_predict_members_handles_single_class_without_loading(
+    standin_backends, class_data, monkeypatch
+):
+    X_train, _, X_test, _ = class_data
+
+    def fail_load(self):
+        raise AssertionError("checkpoint loaded")
+
+    monkeypatch.setattr(standins._KNNStandIn, "_load_checkpoint", fail_load)
+    model = lazy.LazyEnsembleModel(["tabpfn", "tabicl"]).fit(
+        X_train, ["only"] * len(X_train)
+    )
+    dists = model.predict_members(X_test)
+    assert list(dists) == ["tabpfn", "tabicl"]
+    for dist in dists.values():
+        np.testing.assert_array_equal(
+            dist.probabilities, np.ones((len(X_test), 1))
+        )
+        np.testing.assert_array_equal(dist.classes, ["only"])
+    pooled = ensemble._pool_classes(
+        dists.values(),
+        model.weights_,
+        model.pooling_,
+        model.classes_,
+        model.ordered_,
+    )
+    np.testing.assert_array_equal(pooled, model.predict_proba(X_test))
+
+
+@pytest.mark.parametrize("pooling", ["geometric", "linear"])
+@pytest.mark.parametrize(
+    "class_prior",
+    [
+        "context",
+        {"alpha": 0.5, "beta": 0.2, "gamma": 0.3},
+        [0.5, 0.2, 0.3],
+    ],
+)
+def test_nominal_permuted_classes_align_to_declared_order(pooling, class_prior):
+    rng = np.random.default_rng(21)
+    X_train = rng.normal(size=(40, 2))
+    X_test = rng.normal(size=(6, 2))
+    y_train = np.array(["alpha"] * 10 + ["beta"] * 22 + ["gamma"] * 8)
+
+    probs_a = {"alpha": 0.2, "beta": 0.5, "gamma": 0.3}
+    probs_b = {"alpha": 0.6, "beta": 0.1, "gamma": 0.3}
+    canonical = ["alpha", "beta", "gamma"]
+    first_order = ["gamma", "alpha", "beta"]
+    second_order = ["beta", "gamma", "alpha"]
+
+    matched = lazy.LazyEnsembleModel(
+        [
+            _FixedOrderClassifier(canonical, probs_a),
+            _FixedOrderClassifier(canonical, probs_b),
+        ],
+        pooling=pooling,
+        weights=[0.3, 0.7],
+        class_prior=class_prior,
+    ).fit(X_train, y_train)
+    permuted = lazy.LazyEnsembleModel(
+        [
+            _FixedOrderClassifier(first_order, probs_a),
+            _FixedOrderClassifier(second_order, probs_b),
+        ],
+        pooling=pooling,
+        weights=[0.3, 0.7],
+        class_prior=class_prior,
+    ).fit(X_train, y_train)
+
+    assert list(matched.classes_) == canonical
+    assert list(permuted.classes_) == canonical
+    np.testing.assert_allclose(
+        permuted.context_prior_,
+        matched.context_prior_,
+        rtol=0,
+        atol=1e-14,
+    )
+    if matched.class_prior_weights_ is not None:
+        np.testing.assert_allclose(
+            permuted.class_prior_weights_,
+            matched.class_prior_weights_,
+            rtol=0,
+            atol=1e-14,
+        )
+
+    matched_probs = matched.predict_proba(X_test)
+    permuted_probs = permuted.predict_proba(X_test)
+    np.testing.assert_allclose(
+        permuted_probs, matched_probs, rtol=0, atol=1e-12
+    )
+
+    member_dists = permuted.predict_members(X_test)
+    matched_dists = matched.predict_members(X_test)
+    for name in permuted.named_estimators_:
+        assert list(member_dists[name].classes) == canonical
+        np.testing.assert_allclose(
+            member_dists[name].probabilities,
+            matched_dists[name].probabilities,
+            rtol=0,
+            atol=1e-12,
+        )
+
+
+@pytest.mark.parametrize("pooling", ["linear", "geometric"])
+def test_nominal_class_prior_sequence_uses_declared_order_when_member0_permuted(
+    pooling,
+):
+    rng = np.random.default_rng(25)
+    X_train = rng.normal(size=(40, 2))
+    X_test = rng.normal(size=(5, 2))
+    declared = ["gamma", "alpha", "beta"]
+    y_train = pd.Categorical(
+        ["gamma"] * 8 + ["alpha"] * 12 + ["beta"] * 20,
+        categories=declared,
+        ordered=False,
+    )
+    probs_a = {"alpha": 0.2, "beta": 0.5, "gamma": 0.3}
+    probs_b = {"alpha": 0.6, "beta": 0.1, "gamma": 0.3}
+    target_prior = [1.0, 2.0, 4.0]  # for declared: gamma=1, alpha=2, beta=4
+
+    model = lazy.LazyEnsembleModel(
+        [
+            _FixedOrderClassifier(["beta", "gamma", "alpha"], probs_a),
+            _FixedOrderClassifier(["alpha", "beta", "gamma"], probs_b),
+        ],
+        pooling=pooling,
+        weights=[0.4, 0.6],
+        class_prior=target_prior,
+    ).fit(X_train, y_train)
+
+    assert list(model.classes_) == declared
+    dict_ref = lazy.LazyEnsembleModel(
+        [
+            _FixedOrderClassifier(["beta", "gamma", "alpha"], probs_a),
+            _FixedOrderClassifier(["alpha", "beta", "gamma"], probs_b),
+        ],
+        pooling=pooling,
+        weights=[0.4, 0.6],
+        class_prior={"gamma": 1.0, "alpha": 2.0, "beta": 4.0},
+    ).fit(X_train, y_train)
+    np.testing.assert_allclose(
+        model.predict_proba(X_test),
+        dict_ref.predict_proba(X_test),
+        rtol=0,
+        atol=1e-14,
+    )
+
+    member_dists = model.predict_members(X_test)
+    m0, m1 = list(model.named_estimators_)
+    pa = member_dists[m0].probabilities
+    pb = member_dists[m1].probabilities
+    if pooling == "linear":
+        raw_pool = 0.4 * pa + 0.6 * pb
+    else:
+        log_p = 0.4 * np.log(pa) + 0.6 * np.log(pb)
+        raw_pool = np.exp(log_p - log_p.max(axis=1, keepdims=True))
+        raw_pool /= raw_pool.sum(axis=1, keepdims=True)
+    ctx_prior = np.array([8.0, 12.0, 20.0]) / 40.0
+    weights = (np.asarray(target_prior) / 7.0) / ctx_prior
+    expected = raw_pool * weights
+    expected /= expected.sum(axis=1, keepdims=True)
+    np.testing.assert_allclose(
+        model.predict_proba(X_test), expected, rtol=0, atol=1e-12
+    )
+
+
+def test_nominal_alignment_handles_mixed_labels_and_unexposed_classes():
+    rng = np.random.default_rng(22)
+    X_train = rng.normal(size=(24, 2))
+    X_test = rng.normal(size=(4, 2))
+    y_train = np.array(["a", "b", "c"] * 8)
+
+    probs_a = {"a": 0.2, "b": 0.5, "c": 0.3}
+    probs_b = {"a": 0.5, "b": 0.2, "c": 0.3}
+    model = lazy.LazyEnsembleModel(
+        [
+            _FixedOrderClassifier(
+                ["a", "b", "c"], probs_a, expose_classes=False
+            ),
+            _FixedOrderClassifier(
+                ["c", "a", "b"], probs_b, expose_classes=False
+            ),
+        ],
+        pooling="linear",
+    ).fit(X_train, y_train)
+    assert list(model.classes_) == ["a", "b", "c"]
+    member_dists = model.predict_members(X_test)
+    for dist in member_dists.values():
+        assert list(dist.classes) == ["a", "b", "c"]
+
+    mixed_src = np.array([10, "a", 2], dtype=object)
+    mixed_tgt = np.array(["a", 2, 10], dtype=object)
+    perm = ensemble._class_permutation(mixed_src, mixed_tgt)
+    np.testing.assert_array_equal(mixed_src[perm], mixed_tgt)
+
+    p1 = np.array([[0.2, 0.5, 0.3]])
+    p2 = np.array([[0.6, 0.1, 0.3]])
+    pooled = ensemble._pool_classes(
+        [
+            distributions.CategoricalDistribution(p1, mixed_src, False),
+            distributions.CategoricalDistribution(
+                p2[:, perm], mixed_tgt, False
+            ),
+        ],
+        np.array([0.4, 0.6]),
+        "linear",
+        mixed_tgt,
+        False,
+    )
+    np.testing.assert_allclose(
+        pooled, 0.4 * p1[:, perm] + 0.6 * p2[:, perm], rtol=0, atol=1e-14
+    )
+
+
+def test_ordered_class_order_mismatch_raises_naming_both_orders():
+    rng = np.random.default_rng(23)
+    X_train = rng.normal(size=(30, 2))
+    X_test = rng.normal(size=(4, 2))
+    declared = ["low", "mid", "high"]
+    swapped = ["low", "high", "mid"]
+    y_train = pd.Categorical(
+        np.resize(declared, len(X_train)), categories=declared, ordered=True
+    )
+    probs = {"low": 0.2, "mid": 0.5, "high": 0.3}
+
+    pool = lazy.LazyEnsembleModel(
+        [
+            _FixedOrderClassifier(declared, probs, ordered_override=True),
+            _FixedOrderClassifier(swapped, probs, ordered_override=True),
+        ],
+        pooling="linear",
+    )
+    with pytest.raises(ValueError) as fit_err:
+        pool.fit(X_train, y_train)
+    assert str(swapped) in str(fit_err.value)
+    assert str(declared) in str(fit_err.value)
+    assert "member '_fixedorderclassifier_2'" in str(fit_err.value)
+    assert not hasattr(pool, "is_fitted_")
+
+    with pytest.raises(ValueError) as pool_err:
+        ensemble._pool_classes(
+            [
+                distributions.CategoricalDistribution(
+                    [[0.2, 0.5, 0.3]],
+                    np.asarray(swapped, dtype=object),
+                    True,
+                )
+            ],
+            np.array([1.0]),
+            "linear",
+            np.asarray(declared, dtype=object),
+            True,
+            names=["m0"],
+        )
+    assert str(swapped) in str(pool_err.value)
+    assert str(declared) in str(pool_err.value)
+    assert "member 'm0'" in str(pool_err.value)
+
+    unexposed = lazy.LazyEnsembleModel(
+        [
+            _FixedOrderClassifier(
+                swapped, probs, ordered_override=True, expose_classes=False
+            )
+        ],
+        pooling="linear",
+    ).fit(X_train, y_train)
+    with pytest.raises(ValueError) as pred_err:
+        unexposed.predict_members(X_test)
+    assert str(swapped) in str(pred_err.value)
+    assert str(list(unexposed.classes_)) in str(pred_err.value)
+    assert "member '_fixedorderclassifier'" in str(pred_err.value)
+
+    with pytest.raises(ValueError) as flag_err:
+        ensemble._pool_classes(
+            [
+                distributions.CategoricalDistribution(
+                    [[0.2, 0.5, 0.3]],
+                    np.asarray(declared, dtype=object),
+                    False,
+                )
+            ],
+            np.array([1.0]),
+            "linear",
+            np.asarray(declared, dtype=object),
+            True,
+            names=["bad_flag"],
+        )
+    assert "ordered_" in str(flag_err.value)
+    assert str(declared) in str(flag_err.value)
+    assert "member 'bad_flag'" in str(flag_err.value)
+
+
+def test_different_or_duplicate_class_sets_raise_naming_both_sets():
+    rng = np.random.default_rng(24)
+    X_train = rng.normal(size=(30, 2))
+    target = ["alpha", "beta", "gamma"]
+    other = ["alpha", "beta", "delta"]
+    superset = ["alpha", "beta", "gamma", "delta"]
+    y_train = np.array(np.resize(target, len(X_train)), dtype=object)
+    probs_ok = {"alpha": 0.2, "beta": 0.5, "gamma": 0.3}
+    probs_bad = {"alpha": 0.2, "beta": 0.5, "delta": 0.3}
+    probs_extra = {"alpha": 0.2, "beta": 0.4, "gamma": 0.3, "delta": 0.1}
+
+    for members, expected_member, bad_labels in (
+        (
+            [_FixedOrderClassifier(other, probs_bad)],
+            "_fixedorderclassifier",
+            other,
+        ),
+        (
+            [
+                _FixedOrderClassifier(target, probs_ok),
+                _FixedOrderClassifier(other, probs_bad),
+            ],
+            "_fixedorderclassifier_2",
+            other,
+        ),
+        (
+            [
+                _FixedOrderClassifier(target, probs_ok),
+                _FixedOrderClassifier(superset, probs_extra),
+            ],
+            "_fixedorderclassifier_2",
+            superset,
+        ),
+    ):
+        with pytest.raises(ValueError) as fit_err:
+            lazy.LazyEnsembleModel(members, pooling="linear").fit(
+                X_train, y_train
+            )
+        assert str(bad_labels) in str(fit_err.value)
+        assert str(target) in str(fit_err.value)
+        assert f"member {expected_member!r}" in str(fit_err.value)
+
+    with pytest.raises(ValueError) as pool_err:
+        ensemble._pool_classes(
+            [
+                distributions.CategoricalDistribution(
+                    [[0.2, 0.4, 0.3, 0.1]],
+                    np.asarray(superset, dtype=object),
+                    False,
+                )
+            ],
+            np.array([1.0]),
+            "linear",
+            np.asarray(target, dtype=object),
+            False,
+            names=["extra_member"],
+        )
+    assert str(superset) in str(pool_err.value)
+    assert str(target) in str(pool_err.value)
+    assert "member 'extra_member'" in str(pool_err.value)
+
+    dups = np.array(["alpha", "alpha", "beta"], dtype=object)
+    with pytest.raises(ValueError) as dup_err:
+        ensemble._class_permutation(dups, np.asarray(target, dtype=object))
+    assert str(list(dups)) in str(dup_err.value)
+    assert str(target) in str(dup_err.value)
+
+
+def test_predict_members_unfitted_and_failed_refit_raise_without_fitting(
+    standin_backends, data
+):
+    X, y = data
+    fit_calls = []
+    probs = {"a": 0.4, "b": 0.6}
+    unfitted = lazy.LazyEnsembleModel(
+        [_FixedOrderClassifier(["a", "b"], probs, fit_counter=fit_calls)]
+    )
+    with pytest.raises(exceptions.NotFittedError):
+        unfitted.predict_members(X[:3])
+    assert fit_calls == []
+
+    model = lazy.LazyEnsembleModel(["tabpfn", "tabicl"]).fit(X, y)
+    model.set_params(tabicl__n_estimators=0)
+    with pytest.raises(ValueError, match="positive int"):
+        model.fit(X, y)
+    with pytest.raises(exceptions.NotFittedError):
+        model.predict_members(X[:3])
+
+
+def test_predict_members_accepts_single_row_and_refuses_empty(
+    standin_backends, data, class_data
+):
+    X_reg, y_reg = data
+    reg = lazy.LazyEnsembleModel(["tabpfn", "tabicl"]).fit(X_reg, y_reg)
+    single_reg = reg.predict_members(X_reg[:1])
+    assert [len(dist) for dist in single_reg.values()] == [1, 1]
+    with pytest.raises(ValueError, match="0 sample"):
+        reg.predict_members(X_reg[:0])
+
+    X_tr, y_tr, X_te, _ = class_data
+    clf = lazy.LazyEnsembleModel(["tabpfn", "tabicl"]).fit(X_tr, y_tr)
+    single_clf = clf.predict_members(X_te[:1])
+    assert [len(dist) for dist in single_clf.values()] == [1, 1]
+    with pytest.raises(ValueError, match="0 sample"):
+        clf.predict_members(X_te[:0])
+
+
+def _normal_histogram(loc, scale, n_bins=4000, n_sigma=8.0):
+    edges = np.linspace(
+        loc - n_sigma * scale, loc + n_sigma * scale, n_bins + 1
+    )
+    masses = np.diff(stats.norm.cdf(edges, loc=loc, scale=scale))[None, :]
+    return distributions.HistogramDistribution(edges, masses)
+
+
+def test_linear_pool_bimodal_normals_moments_cdf_and_ppf_inversion():
+    grid = grid_lib.Grid.linear(-5.0, 5.0, 200, normalization="histogram")
+    left = _normal_histogram(-3.0, 1.0)
+    right = _normal_histogram(3.0, 1.0)
+    pooled = ensemble._pool([left, right], np.array([0.5, 0.5]), "linear", grid)
+    assert isinstance(pooled, distributions.MixtureDistribution)
+
+    np.testing.assert_allclose(pooled.mean(), [0.0], atol=1e-12)
+    expected_var = 0.5 * (left.var() + right.var()) + 9.0
+    np.testing.assert_allclose(
+        pooled.var(), expected_var, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(pooled.var(), [10.0], rtol=1e-4)
+
+    thresholds = np.array([-6.0, -3.0, 0.0, 3.0, 6.0])
+    direct_cdf = 0.5 * left.cdf(thresholds) + 0.5 * right.cdf(thresholds)
+    np.testing.assert_allclose(
+        pooled.cdf(thresholds), direct_cdf, rtol=0.0, atol=1e-15
+    )
+
+    levels = np.array([0.05, 0.25, 0.5, 0.75, 0.95])
+    qs = pooled.ppf(levels)[0]
+    np.testing.assert_allclose(pooled.cdf(qs)[0], levels, rtol=0.0, atol=1e-12)
+
+
+def test_linear_pool_unequal_weights_median_matches_brentq():
+    grid = grid_lib.Grid.linear(-5.0, 5.0, 200, normalization="histogram")
+    left = _normal_histogram(-3.0, 1.0)
+    right = _normal_histogram(3.0, 1.0)
+    weights = np.array([0.7, 0.3])
+    pooled = ensemble._pool([left, right], weights, "linear", grid)
+    assert isinstance(pooled, distributions.MixtureDistribution)
+
+    root = optimize.brentq(
+        lambda x: (
+            float(
+                weights[0] * left.cdf([x])[0, 0]
+                + weights[1] * right.cdf([x])[0, 0]
+            )
+            - 0.5
+        ),
+        -6.0,
+        6.0,
+        xtol=1e-13,
+    )
+    median = float(pooled.ppf([0.5])[0, 0])
+    np.testing.assert_allclose(median, root, rtol=0.0, atol=1e-12)
+    weighted_member_median = float(
+        weights[0] * left.median()[0] + weights[1] * right.median()[0]
+    )
+    assert abs(median - weighted_member_median) > 0.5
+
+
+def test_linear_pool_atom_jump_disjoint_flat_and_nested_flattening():
+    grid = grid_lib.Grid.linear(0.0, 10.0, 100, normalization="histogram")
+    atom = distributions.HistogramDistribution(
+        np.array([2.0, 2.0]), np.array([[1.0]])
+    )
+    uniform = distributions.HistogramDistribution(
+        np.array([0.0, 4.0]), np.array([[1.0]])
+    )
+    pooled_atom = ensemble._pool(
+        [atom, uniform], np.array([0.25, 0.75]), "linear", grid
+    )
+    left_cdf = pooled_atom.cdf([2.0 - 1e-9])[0, 0]
+    right_cdf = pooled_atom.cdf([2.0])[0, 0]
+    assert right_cdf - left_cdf == pytest.approx(0.25, abs=1e-9)
+
+    first = distributions.HistogramDistribution(
+        np.array([0.0, 1.0]), np.array([[1.0]])
+    )
+    second = distributions.HistogramDistribution(
+        np.array([5.0, 6.0]), np.array([[1.0]])
+    )
+    disjoint = ensemble._pool(
+        [first, second], np.array([0.4, 0.6]), "linear", grid
+    )
+    np.testing.assert_allclose(
+        disjoint.cdf([1.0, 2.5, 4.99])[0], [0.4, 0.4, 0.4], atol=1e-15
+    )
+
+    nested = distributions.MixtureDistribution(
+        (first, second), np.array([0.25, 0.75])
+    )
+    quant = distributions.QuantileDistribution(
+        np.array([0.1, 0.5, 0.9]), np.array([[2.0, 3.0, 4.0]])
+    )
+    flat = ensemble._pool([nested, quant], np.array([0.6, 0.4]), "linear", grid)
+    assert isinstance(flat, distributions.MixtureDistribution)
+    assert len(flat.components) == 3
+    assert all(
+        not isinstance(c, distributions.MixtureDistribution)
+        for c in flat.components
+    )
+    np.testing.assert_allclose(flat.weights, [0.15, 0.45, 0.4], atol=1e-15)

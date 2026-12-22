@@ -6,12 +6,17 @@ Each backend's own pass is tested beside it (``test_tabpfn.py``); here are
 the base class's checks and the torch densities.
 """
 
+import functools
+import itertools
+import math
 import types
 
 import fakes
+from fakes import causilo as fake_causilo
 import numpy as np
 import pytest
 from scipy import optimize
+from scipy import special
 from scipy import stats
 import standins
 
@@ -20,6 +25,7 @@ from lazy import grid as grid_lib
 from lazy import metrics
 from lazy.models import _differentiable
 from lazy.models import _transforms
+from lazy.models import registry
 
 torch = pytest.importorskip("torch")
 
@@ -313,7 +319,7 @@ def test_a_transform_of_the_models_own_package_is_refused(monkeypatch, params):
         {"transforms": ("none",), "outlier_threshold": 3.0},
     ],
 )
-def test_tabpfns_fingerprint_and_soft_clip_run_as_predict_runs_them(
+def test_tabpfns_default_recipe_and_soft_clip_run_as_predict_runs_them(
     monkeypatch, params
 ):
     model, X, y, queries = _fake("tabpfn", monkeypatch, **params)
@@ -666,3 +672,1100 @@ def test_a_loaded_network_keeps_no_gradient_on_its_weights():
         assert _differentiable.frozen_on_load(loaded) is loaded
     for module in (network, *members, pipeline.model):
         assert not any(p.requires_grad for p in module.parameters())
+
+
+_BACKENDS = ("tabpfn", "tabicl", "limix", "kumo", "causilo", "tabfm")
+
+_MIXTURE_ATOL = {"tabpfn": 1e-6, "limix": 1e-12, "tabfm": 1e-12}
+"""How closely a mixture of single members' log-densities is the pass of
+them together: TabPFN's members' log-probabilities are float32, upstream's
+and its fake's alike, about 6e-8 of each, and their mean then rounds
+otherwise than each alone's."""
+
+
+def _backend(name, monkeypatch, tmp_path):
+    """A backend's class on its fake, called with its fake's settings.
+
+    Causilo's pass runs upstream's own code, on a small random network of
+    Causilo 1.5.
+    """
+    if name != "causilo":
+        return fakes.Backend(name, monkeypatch)
+    fake_causilo.install_random_network(monkeypatch, tmp_path, "v1.5")
+    return functools.partial(
+        registry.ESTIMATORS["causilo"],
+        version="v1.5",
+        device="cpu",
+        progress=False,
+    )
+
+
+def _two_groups(name, monkeypatch, tmp_path, transforms=("quantile", "none")):
+    """A backend of 4 members in two groups, and a pass's arguments.
+
+    Members 0 and 2 read a quantile transform that lazy applies, and members
+    1 and 3 the backend's "none", so that the groups' members differ.
+
+    Returns:
+        A tuple (model, args, y): the fitted model, the pass's query,
+        context and context targets, and the queries' targets.
+    """
+    rng = np.random.default_rng(1)
+    X = rng.lognormal(size=(60, 3))
+    y = X[:, 0] + 0.1 * rng.normal(size=60)
+    model = _backend(name, monkeypatch, tmp_path)(
+        n_estimators=4, transforms=transforms, outlier_threshold=None
+    ).fit(X[:40], y[:40])
+    args = (torch.tensor(X[40:]), torch.tensor(X[:40]), y[:40])
+    return model, args, torch.tensor(y[40:])
+
+
+def _values(density, y):
+    """What a pass gives: its quantiles, or its log-density at ``y``."""
+    if hasattr(density, "locs"):
+        return density.locs.detach().numpy()
+    return density.log_prob(y).detach().numpy()
+
+
+@pytest.mark.parametrize("name", _BACKENDS)
+def test_a_pass_that_names_every_member_is_the_pass_of_every_member(
+    name, monkeypatch, tmp_path
+):
+    model, args, y = _two_groups(name, monkeypatch, tmp_path)
+    every = model._differentiable_density(*args)
+    named = model._differentiable_density(*args, members=[3, 0, 1, 2])
+    np.testing.assert_array_equal(_values(named, y), _values(every, y))
+
+
+@pytest.mark.parametrize(
+    ("name", "members"),
+    # One member of each group; and two of one group, but for TabFM, which
+    # averages a group's members' logits, not their densities.
+    [(name, [0, 1]) for name in _BACKENDS]
+    + [(name, [0, 1, 3]) for name in _BACKENDS if name != "tabfm"],
+)
+def test_a_pass_of_some_members_is_the_ensemble_of_those_members(
+    name, members, monkeypatch, tmp_path
+):
+    model, args, y = _two_groups(name, monkeypatch, tmp_path)
+    some = _values(model._differentiable_density(*args, members=members), y)
+    singles = np.array(
+        [
+            _values(model._differentiable_density(*args, members=[m]), y)
+            for m in members
+        ]
+    )
+    # The groups' members differ, so the test tells them apart.
+    assert not np.allclose(singles[0], singles[1])
+    if model.member_combination == "mixture":
+        expected = np.logaddexp.reduce(singles, axis=0) - np.log(len(members))
+        np.testing.assert_allclose(
+            some, expected, rtol=0, atol=_MIXTURE_ATOL[name]
+        )
+        return
+    if model.member_combination == "quantile_trimmed_average":
+        cut = int(model._member_trim_fraction() * len(members))
+        singles = np.sort(singles, axis=0)[cut : len(members) - cut]
+    # TabICL averages a group's members in float32, as upstream does.
+    np.testing.assert_allclose(
+        some,
+        singles.mean(axis=0),
+        rtol=0,
+        atol=1e-6 * np.abs(singles).max(),
+    )
+
+
+@pytest.mark.parametrize(
+    "members", [[], [0, 99], [-1], [0, 0], [0.5], [True], [np.int64(4)]]
+)
+def test_a_pass_refuses_members_that_are_not_distinct_indices(
+    members, monkeypatch, tmp_path
+):
+    model, args, _ = _two_groups("limix", monkeypatch, tmp_path)
+    with pytest.raises(ValueError, match="distinct indices"):
+        model._differentiable_density(*args, members=members)
+
+
+def test_a_pass_takes_numpys_integers_as_members(monkeypatch, tmp_path):
+    model, args, y = _two_groups("limix", monkeypatch, tmp_path)
+    np.testing.assert_array_equal(
+        _values(model._differentiable_density(*args, members=[0, 2]), y),
+        _values(
+            model._differentiable_density(*args, members=np.array([0, 2])), y
+        ),
+    )
+
+
+def _one_group(name, monkeypatch, tmp_path):
+    """A backend of 4 members in one group, and a pass's arguments.
+
+    On the backend's own recipe and 4 columns, where every backend runs 4
+    members of its package that differ: on fewer columns, TabICL plans
+    fewer orders of the columns than members, and under "none" Causilo
+    runs one member for all.
+
+    Returns:
+        A tuple (model, args, y), as :func:`_two_groups`.
+    """
+    rng = np.random.default_rng(2)
+    X = rng.normal(size=(60, 4))
+    y = X[:, 0] + np.sin(X[:, 1]) + 0.1 * rng.normal(size=60)
+    model = _backend(name, monkeypatch, tmp_path)(
+        n_estimators=4, transforms="auto", outlier_threshold=None
+    ).fit(X[:40], y[:40])
+    assert [group.n_members for group in model.member_groups_] == [4]
+    args = (torch.tensor(X[40:]), torch.tensor(X[:40]), y[:40])
+    return model, args, torch.tensor(y[40:])
+
+
+def _histogram(density):
+    """The histogram of a pass of one group, which may come as a mixture."""
+    if isinstance(density, _differentiable.TorchMixture):
+        (density,) = density.parts
+    return density
+
+
+@pytest.mark.parametrize("name", _BACKENDS)
+def test_each_member_of_a_group_gives_a_pass_of_its_own(
+    name, monkeypatch, tmp_path
+):
+    # A pass handed some members of a group runs those, and not the
+    # group's first ones nor every one.
+    model, args, y = _one_group(name, monkeypatch, tmp_path)
+    singles = [
+        _values(model._differentiable_density(*args, members=[m]), y)
+        for m in range(4)
+    ]
+    for first, second in itertools.combinations(singles, 2):
+        assert not np.allclose(first, second)
+
+
+def _logit_average(model, singles):
+    """TabFM's pass of members together, from their single passes.
+
+    A member's density is a coarse level's softmax times a fine level's,
+    each of its logits; members together average each level's logits. A
+    member's log-masses give each level's log-softmax, which is its logits
+    less a constant, so each level's mean of them is the mean logits less a
+    constant, which a softmax drops.
+
+    Args:
+        model: The fitted TabFM, of one dither.
+        singles: Each member's pass, a ``TorchHistogram``.
+
+    Returns:
+        The log-masses of the members together, shape (n_queries,
+        n_buckets).
+    """
+    assert model.n_dither == 1
+    _, _, fine = model._edges(model.y_context_, model._shifts()[0])
+    bounds = np.cumsum([0, *(edges.size - 1 for edges in fine)])
+    blocks = list(zip(bounds[:-1], bounds[1:], strict=True))
+    masses = [
+        _histogram(single).log_masses.detach().numpy() for single in singles
+    ]
+    coarse = [
+        np.stack(
+            [special.logsumexp(m[:, a:b], axis=1) for a, b in blocks], axis=1
+        )
+        for m in masses
+    ]
+
+    def log_softmax(logits):
+        return logits - special.logsumexp(logits, axis=1, keepdims=True)
+
+    levels = log_softmax(np.mean(coarse, axis=0))
+    return np.concatenate(
+        [
+            log_softmax(
+                np.mean(
+                    [m[:, a:b] - c[:, [j]] for m, c in zip(masses, coarse)],
+                    axis=0,
+                )
+            )
+            + levels[:, [j]]
+            for j, (a, b) in enumerate(blocks)
+        ],
+        axis=1,
+    )
+
+
+@pytest.mark.parametrize("name", _BACKENDS)
+def test_a_pass_of_two_members_of_a_group_is_their_ensemble(
+    name, monkeypatch, tmp_path
+):
+    model, args, y = _one_group(name, monkeypatch, tmp_path)
+    pair = model._differentiable_density(*args, members=[1, 3])
+    singles = [
+        model._differentiable_density(*args, members=[m]) for m in (1, 3)
+    ]
+    if name == "tabfm":
+        # TabFM's members average their logits, level by level.
+        np.testing.assert_allclose(
+            _histogram(pair).log_masses.detach().numpy(),
+            _logit_average(model, singles),
+            rtol=0,
+            atol=1e-6,
+        )
+    elif model.member_combination == "mixture":
+        expected = np.logaddexp(
+            *(
+                _histogram(single).log_masses.detach().numpy()
+                for single in singles
+            )
+        ) - np.log(2)
+        np.testing.assert_allclose(
+            _histogram(pair).log_masses.detach().numpy(),
+            expected,
+            rtol=0,
+            atol=_MIXTURE_ATOL[name],
+        )
+    else:
+        # Two members trim none (Causilo's k // 4, and Kumo's fraction of
+        # 2); TabICL averages its members in float32, as upstream does.
+        locs = np.array([single.locs.detach().numpy() for single in singles])
+        np.testing.assert_allclose(
+            pair.locs.detach().numpy(),
+            locs.mean(axis=0),
+            rtol=0,
+            atol=1e-6 * np.abs(locs).max(),
+        )
+
+
+@pytest.mark.parametrize("name", ["tabpfn", "limix", "kumo", "tabfm"])
+def test_the_graph_of_a_pass_grows_by_one_members_share_per_member(
+    name, monkeypatch, tmp_path
+):
+    # The bytes that autograd saves for the backward pass, of one group of
+    # 4 members. TabICL's fake network saves too little per member to show
+    # it, and Causilo's pass recomputes each member's activations in the
+    # backward pass.
+    model, (query, *rest), y = _two_groups(
+        name, monkeypatch, tmp_path, transforms=("none",)
+    )
+    saved = []
+
+    def pack(tensor):
+        """Counts a tensor that autograd saves, and saves it."""
+        saved[-1] += tensor.numel() * tensor.element_size()
+        return tensor
+
+    for k in range(1, 5):
+        saved.append(0)
+        query = query.detach().requires_grad_()
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+            model._differentiable_density(
+                query, *rest, members=list(range(k))
+            ).log_prob(y).sum()
+    growth = np.diff(saved)
+    assert growth[0] > 0 and (growth == growth[0]).all()
+
+
+def _central_fd(fn, x, step=1e-6):
+    """Central finite difference of scalar-valued ``fn`` at array ``x``."""
+    x = np.asarray(x, dtype=np.float64)
+    grad = np.empty_like(x)
+    for idx in np.ndindex(x.shape):
+        up, down = x.copy(), x.copy()
+        up[idx] += step
+        down[idx] -= step
+        grad[idx] = (fn(up) - fn(down)) / (2.0 * step)
+    return grad
+
+
+def _distribution_fixtures():
+    """Histogram (with empty row), quantile (with tie), and mixed fixtures."""
+    rng = np.random.default_rng(7)
+    bins = np.concatenate([[0.0], np.cumsum(rng.uniform(0.01, 0.2, 30))])
+    masses = rng.gamma(0.7, size=(6, 30))
+    masses[2, :] = 0.0
+    hist = distributions.HistogramDistribution(bins, masses)
+
+    rng_q = np.random.default_rng(8)
+    quants = np.linspace(0.02, 0.98, 25)
+    locs = np.sort(rng_q.normal(1.0, 0.3, (5, 25)), axis=1)
+    locs[1, 5:9] = locs[1, 5]
+    quant = distributions.QuantileDistribution(quants, locs)
+    return hist, quant
+
+
+def test_var_helpers_are_bit_identical_to_main_formulas():
+    hist, quant = _distribution_fixtures()
+    probs = hist.probabilities
+    centres = 0.5 * (hist.bins[:-1] + hist.bins[1:])
+    offset = centres - hist.mean()[:, None]
+    offset **= 2
+    expected_hist = np.einsum("ij,ij->i", probs, offset) + probs @ (
+        hist.widths**2 / 12.0
+    )
+    np.testing.assert_array_equal(hist.var(), expected_hist)
+
+    levels, knots = distributions._knots(quant.quants, quant.locs)
+    shifted = knots - quant.mean()[:, None]
+    low, high = shifted[:, :-1], shifted[:, 1:]
+    expected_quant = (
+        np.diff(levels) * (low**2 + low * high + high**2) / 3.0
+    ).sum(axis=1)
+    np.testing.assert_array_equal(quant.var(), expected_quant)
+
+    offset_hist = distributions.HistogramDistribution(
+        np.array([1e8, 1e8 + 1.0]), np.array([[1.0]])
+    )
+    np.testing.assert_array_equal(offset_hist.var(), [1.0 / 12.0])
+    zero_bucket = distributions.HistogramDistribution(
+        np.array([0.0, 1.0, 1.0, 3.0]), np.array([[0.25, 0.25, 0.5]])
+    )
+    zb_probs = zero_bucket.probabilities
+    zb_centres = 0.5 * (zero_bucket.bins[:-1] + zero_bucket.bins[1:])
+    zb_off = zb_centres - zero_bucket.mean()[:, None]
+    zb_off **= 2
+    np.testing.assert_array_equal(
+        zero_bucket.var(),
+        np.einsum("ij,ij->i", zb_probs, zb_off)
+        + zb_probs @ (zero_bucket.widths**2 / 12.0),
+    )
+
+
+def test_torch_density_ops_match_closed_form_oracles_and_numpy_twins():
+    # One-bucket histogram U(a, b): var = w^2 / 12, linear CDF.
+    a, b = 1.5, 4.5
+    width = b - a
+    h_edges = np.array([a, b])
+    h_logm = torch.log(torch.tensor([[2.0]], dtype=torch.float64))
+    h_t = _differentiable.TorchHistogram(h_edges, h_logm)
+    h_np = distributions.HistogramDistribution(h_edges, [[2.0]])
+    probe = np.array([1.0, 1.5, 2.25, 3.0, 4.5, 5.0])
+    levels = np.array([0.0, 0.2, 0.5, 0.84, 1.0])
+    np.testing.assert_allclose(h_t.var().numpy(), [width**2 / 12.0], rtol=1e-12)
+    np.testing.assert_allclose(
+        h_t.std().numpy(), [width / np.sqrt(12.0)], rtol=1e-12
+    )
+    expected_cdf = np.clip((probe - a) / width, 0.0, 1.0)[None, :]
+    np.testing.assert_allclose(h_t.cdf(probe).numpy(), expected_cdf, atol=1e-12)
+    np.testing.assert_allclose(
+        h_t.sf(probe).numpy(), 1.0 - expected_cdf, atol=1e-12
+    )
+    np.testing.assert_array_equal(h_t.ppf(levels).numpy(), h_np.ppf(levels))
+    np.testing.assert_allclose(
+        h_t.ppf(levels).numpy(), (a + width * levels)[None, :], atol=1e-12
+    )
+    np.testing.assert_array_equal(h_t.median().numpy(), h_np.median())
+    np.testing.assert_array_equal(
+        h_t.interval(0.68).numpy(), h_np.interval(0.68)
+    )
+
+    # Two-point quantile law with quants=[0.25, 0.75]: var = 7/12 * (b - a)^2.
+    q_levels = np.array([0.25, 0.75])
+    q_locs = np.array([[1.0, 3.0]])
+    q_t = _differentiable.TorchQuantiles(q_levels, torch.tensor(q_locs))
+    q_np = distributions.QuantileDistribution(q_levels, q_locs)
+    dw = 2.0
+    np.testing.assert_allclose(
+        q_t.var().numpy(), [7.0 / 12.0 * dw**2], rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        q_t.std().numpy(), [np.sqrt(7.0 / 12.0) * dw], rtol=1e-12
+    )
+    q_probe = np.array([-2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    np.testing.assert_allclose(
+        q_t.cdf(q_probe).numpy(), q_np.cdf(q_probe), atol=1e-12
+    )
+    np.testing.assert_allclose(
+        q_t.sf(q_probe).numpy(), q_np.sf(q_probe), atol=1e-12
+    )
+    q_eval = np.array([0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0])
+    np.testing.assert_array_equal(q_t.ppf(q_eval).numpy(), q_np.ppf(q_eval))
+    np.testing.assert_array_equal(q_t.median().numpy(), q_np.median())
+    np.testing.assert_array_equal(q_t.interval(0.5).numpy(), q_np.interval(0.5))
+
+    # Two-part mixtures (hist+hist and hist+quantile) and nested mixture.
+    h2_edges = np.array([2.0, 6.0])
+    h2_t = _differentiable.TorchHistogram(
+        h2_edges, torch.log(torch.tensor([[1.0]], dtype=torch.float64))
+    )
+    h2_np = distributions.HistogramDistribution(h2_edges, [[1.0]])
+    weights = np.array([0.3, 0.7])
+    for part2_t, part2_np in ((h2_t, h2_np), (q_t, q_np)):
+        mix_t = _differentiable.TorchMixture((h_t, part2_t), weights)
+        mix_np = distributions.MixtureDistribution((h_np, part2_np), weights)
+        mu1, mu2 = h_np.mean(), part2_np.mean()
+        mu = weights[0] * mu1 + weights[1] * mu2
+        expected_var = weights[0] * (h_np.var() + (mu1 - mu) ** 2) + weights[
+            1
+        ] * (part2_np.var() + (mu2 - mu) ** 2)
+        np.testing.assert_allclose(
+            mix_t.var().numpy(), expected_var, rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            mix_t.std().numpy(), np.sqrt(expected_var), rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            mix_t.cdf(q_probe).numpy(), mix_np.cdf(q_probe), atol=1e-12
+        )
+        np.testing.assert_allclose(
+            mix_t.sf(q_probe).numpy(), mix_np.sf(q_probe), atol=1e-12
+        )
+        np.testing.assert_array_equal(
+            mix_t.ppf(q_eval).numpy(), mix_np.ppf(q_eval)
+        )
+        np.testing.assert_array_equal(mix_t.median().numpy(), mix_np.median())
+        np.testing.assert_array_equal(
+            mix_t.interval(0.5).numpy(), mix_np.interval(0.5)
+        )
+
+    nested_t = _differentiable.TorchMixture(
+        (_differentiable.TorchMixture((h_t, h2_t), np.array([0.4, 0.6])), q_t),
+        np.array([0.5, 0.5]),
+    )
+    nested_np = distributions.MixtureDistribution(
+        (
+            distributions.MixtureDistribution(
+                (h_np, h2_np), np.array([0.4, 0.6])
+            ),
+            q_np,
+        ),
+        np.array([0.5, 0.5]),
+    )
+    np.testing.assert_allclose(
+        nested_t.var().numpy(), nested_np.var(), rtol=1e-12
+    )
+    np.testing.assert_array_equal(
+        nested_t.ppf(q_eval).numpy(), nested_np.ppf(q_eval)
+    )
+
+
+def test_torch_density_ops_match_multirow_fixtures():
+    hist, quant = _distribution_fixtures()
+    with np.errstate(divide="ignore"):
+        log_masses = torch.tensor(np.log(hist.masses), dtype=torch.float64)
+    hist_t = _differentiable.TorchHistogram(hist.bins, log_masses)
+    probe = np.linspace(-0.5, hist.bins[-1] + 0.5, 11)
+    np.testing.assert_allclose(hist_t.var().numpy(), hist.var(), rtol=1e-12)
+    np.testing.assert_allclose(hist_t.std().numpy(), hist.std(), rtol=1e-12)
+    np.testing.assert_allclose(
+        hist_t.cdf(probe).numpy(), hist.cdf(probe), atol=1e-12
+    )
+    np.testing.assert_allclose(
+        hist_t.sf(probe).numpy(), hist.sf(probe), atol=1e-12
+    )
+    levels = np.array([0.05, 0.25, 0.5, 0.75, 0.95])
+    np.testing.assert_array_equal(
+        hist_t.ppf(levels).numpy(), hist_t._detached().ppf(levels)
+    )
+    np.testing.assert_allclose(
+        hist_t.ppf(levels).numpy(), hist.ppf(levels), rtol=1e-12, atol=1e-12
+    )
+
+    quant_t = _differentiable.TorchQuantiles(
+        quant.quants, torch.tensor(quant.locs, dtype=torch.float64)
+    )
+    q_probe = np.linspace(-0.5, 2.5, 11)
+    np.testing.assert_allclose(quant_t.var().numpy(), quant.var(), rtol=1e-12)
+    np.testing.assert_allclose(quant_t.std().numpy(), quant.std(), rtol=1e-12)
+    np.testing.assert_allclose(
+        quant_t.cdf(q_probe).numpy(), quant.cdf(q_probe), atol=1e-12
+    )
+    np.testing.assert_allclose(
+        quant_t.sf(q_probe).numpy(), quant.sf(q_probe), atol=1e-12
+    )
+    # Row 1 of this fixture has tied quantiles at 0.22..0.34; ppf still
+    # matches numpy bit for bit without raising.
+    np.testing.assert_array_equal(
+        quant_t.ppf(levels).numpy(), quant.ppf(levels)
+    )
+
+
+def test_torch_histogram_ppf_and_moment_gradients_match_oracles():
+    edges = np.array([0.0, 1.0, 3.0, 4.0])
+    masses_np = np.array([[0.2, 0.5, 0.3], [0.5, 0.2, 0.3]])
+    log_masses = torch.tensor(
+        np.log(masses_np), dtype=torch.float64, requires_grad=True
+    )
+    hist_t = _differentiable.TorchHistogram(edges, log_masses)
+    hist_np = distributions.HistogramDistribution(edges, masses_np)
+    levels = np.array([0.1, 0.45, 0.85])
+    got = hist_t.ppf(levels)
+    np.testing.assert_array_equal(got.detach().numpy(), hist_np.ppf(levels))
+
+    # Closed form for interior level in bucket b on row r:
+    # q = e_b + w_b * (level - sum_{j<b} p_j) / p_b, and
+    # dp_j/d(log_m_k) = p_j (delta_jk - p_k).
+    widths = np.diff(edges)
+    for row in range(2):
+        p = masses_np[row]
+        for col, q_level in enumerate(levels):
+            (grad_t,) = torch.autograd.grad(
+                got[row, col], log_masses, retain_graph=True
+            )
+            fd = _central_fd(
+                lambda lm, r=row, lv=q_level: (
+                    distributions.HistogramDistribution(edges, np.exp(lm)).ppf(
+                        [lv]
+                    )[r, 0]
+                ),
+                np.log(masses_np),
+            )
+            np.testing.assert_allclose(
+                grad_t.numpy(), fd, rtol=1e-6, atol=1e-12
+            )
+            cum = np.cumsum(p)
+            bucket = int(np.searchsorted(cum, q_level, side="left"))
+            below = float(cum[bucket] - p[bucket])
+            # dF(q0)/dp_k = 1 for k < bucket, fraction for k == bucket, 0 after.
+            fraction = (q_level - below) / p[bucket]
+            df_dp = np.array(
+                [
+                    1.0 if k < bucket else (fraction if k == bucket else 0.0)
+                    for k in range(p.size)
+                ]
+            )
+            df_dlm = p * (df_dp - float(df_dp @ p))
+            closed = -df_dlm / (p[bucket] / widths[bucket])
+            np.testing.assert_allclose(
+                grad_t[row].numpy(), closed, rtol=1e-6, atol=1e-12
+            )
+
+    # Empty bucket (-inf log_mass) keeps finite gradients elsewhere.
+    with np.errstate(divide="ignore"):
+        lm_empty = torch.tensor(
+            np.log([[0.4, 0.0, 0.6]]), dtype=torch.float64, requires_grad=True
+        )
+    h_empty = _differentiable.TorchHistogram(
+        np.array([0.0, 1.0, 2.0, 3.0]), lm_empty
+    )
+    q_empty = h_empty.ppf([0.2, 0.8])
+    q_empty.sum().backward()
+    assert torch.isfinite(lm_empty.grad).all()
+
+    # Moment, CDF, and SF gradients match central finite differences.
+    probe = np.array([0.5, 2.0, 3.5])
+    for name, fn_t, fn_np in (
+        ("var", lambda h: h.var()[0], lambda h: h.var()[0]),
+        ("std", lambda h: h.std()[0], lambda h: h.std()[0]),
+        ("cdf", lambda h: h.cdf(probe)[0, 1], lambda h: h.cdf(probe)[0, 1]),
+        ("sf", lambda h: h.sf(probe)[0, 1], lambda h: h.sf(probe)[0, 1]),
+    ):
+        (grad_t,) = torch.autograd.grad(
+            fn_t(hist_t), log_masses, retain_graph=True
+        )
+        fd = _central_fd(
+            lambda lm, f=fn_np: f(
+                distributions.HistogramDistribution(edges, np.exp(lm))
+            ),
+            np.log(masses_np),
+        )
+        np.testing.assert_allclose(
+            grad_t.numpy(), fd, rtol=1e-6, atol=1e-12, err_msg=name
+        )
+
+
+def test_torch_quantiles_ppf_gradients_include_knots_and_endpoints():
+    quants = np.array([0.25, 0.75])
+    locs_np = np.array([[1.0, 3.0]])
+    locs = torch.tensor(locs_np, dtype=torch.float64, requires_grad=True)
+    q_t = _differentiable.TorchQuantiles(quants, locs)
+    q_np = distributions.QuantileDistribution(quants, locs_np)
+    # Include lower tail, endpoints (0, 1), interior, and knots (0.25, 0.75).
+    levels = np.array([0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0])
+    got = q_t.ppf(levels)
+    np.testing.assert_array_equal(got.detach().numpy(), q_np.ppf(levels))
+    # Closed-form slopes of piecewise-linear inverse of [2a-b, a, b, 2b-a].
+    closed_grads = {
+        0.0: np.array([[2.0, -1.0]]),
+        0.1: np.array([[1.6, -0.6]]),
+        0.25: np.array([[1.0, 0.0]]),
+        0.5: np.array([[0.5, 0.5]]),
+        0.75: np.array([[0.0, 1.0]]),
+        0.9: np.array([[-0.6, 1.6]]),
+        1.0: np.array([[-1.0, 2.0]]),
+    }
+    for col, level in enumerate(levels):
+        (grad_t,) = torch.autograd.grad(got[0, col], locs, retain_graph=True)
+        np.testing.assert_allclose(
+            grad_t.numpy(), closed_grads[float(level)], rtol=1e-6, atol=1e-12
+        )
+        fd = _central_fd(
+            lambda l_arr, lv=level: distributions.QuantileDistribution(
+                quants, l_arr
+            ).ppf([lv])[0, 0],
+            locs_np,
+        )
+        np.testing.assert_allclose(grad_t.numpy(), fd, rtol=1e-6, atol=1e-12)
+
+    # median and interval match ppf.
+    np.testing.assert_array_equal(
+        q_t.median().detach().numpy(), got[:, 3].detach().numpy()
+    )
+    (med_grad,) = torch.autograd.grad(q_t.median()[0], locs, retain_graph=True)
+    np.testing.assert_allclose(med_grad.numpy(), [[0.5, 0.5]], rtol=1e-6)
+    interval = q_t.interval(0.5)
+    np.testing.assert_array_equal(
+        interval.detach().numpy(), got[:, [2, 4]].detach().numpy()
+    )
+
+    # Moment, CDF, and SF gradients match central finite differences.
+    probe = np.array([2.2])
+    for name, fn_t, fn_np in (
+        ("var", lambda d: d.var()[0], lambda d: d.var()[0]),
+        ("std", lambda d: d.std()[0], lambda d: d.std()[0]),
+        ("cdf", lambda d: d.cdf(probe)[0, 0], lambda d: d.cdf(probe)[0, 0]),
+        ("sf", lambda d: d.sf(probe)[0, 0], lambda d: d.sf(probe)[0, 0]),
+    ):
+        (grad_t,) = torch.autograd.grad(fn_t(q_t), locs, retain_graph=True)
+        fd = _central_fd(
+            lambda l_arr, f=fn_np: f(
+                distributions.QuantileDistribution(quants, l_arr)
+            ),
+            locs_np,
+        )
+        np.testing.assert_allclose(
+            grad_t.numpy(), fd, rtol=1e-6, atol=1e-12, err_msg=name
+        )
+
+
+def test_torch_mixture_ppf_gradients_match_finite_differences():
+    edges = np.array([0.0, 1.5, 4.0])
+    log_masses_np = np.log(np.array([[0.4, 0.6]]))
+    quants = np.array([0.25, 0.75])
+    locs_np = np.array([[0.5, 2.5]])
+    weights = np.array([0.35, 0.65])
+    zero_edges = np.array([10.0, 11.0])
+    zero_lm = torch.tensor([[0.0]], dtype=torch.float64, requires_grad=True)
+
+    log_masses = torch.tensor(
+        log_masses_np, dtype=torch.float64, requires_grad=True
+    )
+    locs = torch.tensor(locs_np, dtype=torch.float64, requires_grad=True)
+    mix_t = _differentiable.TorchMixture(
+        (
+            _differentiable.TorchHistogram(edges, log_masses),
+            _differentiable.TorchQuantiles(quants, locs),
+            _differentiable.TorchHistogram(zero_edges, zero_lm),
+        ),
+        np.array([weights[0], weights[1], 0.0]),
+    )
+
+    def make_np(lm_arr, loc_arr):
+        return distributions.MixtureDistribution(
+            (
+                distributions.HistogramDistribution(edges, np.exp(lm_arr)),
+                distributions.QuantileDistribution(quants, loc_arr),
+                distributions.HistogramDistribution(zero_edges, [[1.0]]),
+            ),
+            np.array([weights[0], weights[1], 0.0]),
+        )
+
+    levels = np.array([0.2, 0.5, 0.8])
+    got = mix_t.ppf(levels)
+    np.testing.assert_array_equal(
+        got.detach().numpy(), make_np(log_masses_np, locs_np).ppf(levels)
+    )
+    for col, level in enumerate(levels):
+        g_lm, g_loc, g_zero = torch.autograd.grad(
+            got[0, col], (log_masses, locs, zero_lm), retain_graph=True
+        )
+        fd_lm = _central_fd(
+            lambda a, lv=level: make_np(a, locs_np).ppf([lv])[0, 0],
+            log_masses_np,
+        )
+        fd_loc = _central_fd(
+            lambda a, lv=level: make_np(log_masses_np, a).ppf([lv])[0, 0],
+            locs_np,
+        )
+        np.testing.assert_allclose(g_lm.numpy(), fd_lm, rtol=1e-6, atol=1e-12)
+        np.testing.assert_allclose(g_loc.numpy(), fd_loc, rtol=1e-6, atol=1e-12)
+        np.testing.assert_array_equal(g_zero.numpy(), 0.0)
+
+
+def test_zero_variance_std_has_finite_zero_gradient():
+    lm = torch.tensor([[0.0]], dtype=torch.float64, requires_grad=True)
+    h_point = _differentiable.TorchHistogram(np.array([1.0, 1.0]), lm)
+    h_std = h_point.std()
+    h_std.sum().backward()
+    np.testing.assert_array_equal(h_std.detach().numpy(), [0.0])
+    assert torch.isfinite(lm.grad).all()
+    np.testing.assert_array_equal(lm.grad.numpy(), [[0.0]])
+
+    locs = torch.tensor([[2.0, 2.0]], dtype=torch.float64, requires_grad=True)
+    q_point = _differentiable.TorchQuantiles(np.array([0.25, 0.75]), locs)
+    q_std = q_point.std()
+    q_std.sum().backward()
+    np.testing.assert_array_equal(q_std.detach().numpy(), [0.0])
+    assert torch.isfinite(locs.grad).all()
+    np.testing.assert_array_equal(locs.grad.numpy(), [[0.0, 0.0]])
+
+
+def test_ppf_raises_naming_row_and_level_only_at_zero_density():
+    # Histogram zero-density gap at level 0.5 on row 0.
+    lm_gap = torch.log(
+        torch.tensor([[0.5, 0.0, 0.5]], dtype=torch.float64)
+    ).requires_grad_()
+    h_gap = _differentiable.TorchHistogram(
+        np.array([0.0, 1.0, 2.0, 3.0]), lm_gap
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"row 0, level 0\.5 \(value 1\.0\): zero density",
+    ):
+        h_gap.ppf([0.5])
+
+    # Atom bordering an empty gap: level 0.7 equals the CDF at the atom
+    # (not strictly inside it) and sits at the left edge of the zero-density
+    # gap, so it raises with a plain float (not np.float64(...)).
+    lm_edge = torch.log(
+        torch.tensor([[0.2, 0.5, 0.0, 0.3]], dtype=torch.float64)
+    ).requires_grad_()
+    h_edge = _differentiable.TorchHistogram(
+        np.array([0.0, 1.0, 1.0, 2.0, 3.0]), lm_edge
+    )
+    with pytest.raises(ValueError) as exc_info:
+        h_edge.ppf([0.7])
+    assert "row 0, level 0.7 (value 1.0): zero density" in str(exc_info.value)
+    assert "np.float64" not in str(exc_info.value)
+
+    # Disjoint mixture gap at level 0.5.
+    left = _differentiable.TorchHistogram(
+        np.array([0.0, 1.0]), torch.tensor([[0.0]], dtype=torch.float64)
+    )
+    right = _differentiable.TorchHistogram(
+        np.array([2.0, 3.0]), torch.tensor([[0.0]], dtype=torch.float64)
+    )
+    mix_gap = _differentiable.TorchMixture((left, right), np.array([0.5, 0.5]))
+    with pytest.raises(ValueError, match=r"row 0.*level 0\.5.*zero density"):
+        mix_gap.ppf([0.5])
+
+    # Disjoint quantile mixture gap at level 0.5.
+    q_left = _differentiable.TorchQuantiles(
+        np.array([0.25, 0.75]),
+        torch.tensor([[0.25, 0.75]], dtype=torch.float64),
+    )
+    q_right = _differentiable.TorchQuantiles(
+        np.array([0.25, 0.75]),
+        torch.tensor([[2.25, 2.75]], dtype=torch.float64),
+    )
+    q_mix_gap = _differentiable.TorchMixture(
+        (q_left, q_right), np.array([0.5, 0.5])
+    )
+    with pytest.raises(ValueError, match=r"row 0.*level 0\.5.*zero density"):
+        q_mix_gap.ppf([0.5])
+
+    with pytest.raises(ValueError, match="levels"):
+        left.ppf([-0.1])
+    with pytest.raises(ValueError, match="confidence"):
+        left.interval(1.2)
+
+
+def test_torch_quantile_ppf_handles_crossing_ties_and_single_tied_row():
+    # Crossing quantiles: cummax ties levels 0.3, 0.5, 0.7 at 1.2 (index 1).
+    locs_cross = torch.tensor(
+        [[0.0, 1.2, 1.1, 1.0, 2.0]], dtype=torch.float64, requires_grad=True
+    )
+    q_cross = _differentiable.TorchQuantiles(
+        np.array([0.1, 0.3, 0.5, 0.7, 0.9]), locs_cross
+    )
+    med_cross = q_cross.median()
+    np.testing.assert_array_equal(med_cross.detach().numpy(), [1.2])
+    (g_cross,) = torch.autograd.grad(med_cross[0], locs_cross)
+    np.testing.assert_array_equal(g_cross.numpy(), [[0.0, 1.0, 0.0, 0.0, 0.0]])
+
+    # Several knots tied at zero: matches torch.cummax subgradient.
+    locs_zero = torch.tensor(
+        [[0.0, 0.0, 0.0, 0.0, 2.0]], dtype=torch.float64, requires_grad=True
+    )
+    q_zero = _differentiable.TorchQuantiles(
+        np.array([0.1, 0.3, 0.5, 0.7, 0.9]), locs_zero
+    )
+    med_zero = q_zero.median()
+    np.testing.assert_array_equal(med_zero.detach().numpy(), [0.0])
+    (g_zero,) = torch.autograd.grad(med_zero[0], locs_zero)
+    assert torch.isfinite(g_zero).all()
+    assert g_zero.sum().item() == pytest.approx(1.0)
+    # Matches PyTorch's cummax subgradient at the exact tie.
+    ref = torch.tensor(
+        [[0.0, 0.0, 0.0, 0.0, 2.0]], dtype=torch.float64, requires_grad=True
+    )
+    (g_ref,) = torch.autograd.grad(torch.cummax(ref, dim=1).values[0, 2], ref)
+    np.testing.assert_array_equal(g_zero.numpy(), g_ref.numpy())
+
+    # Batch where only row 1 has a tie: neither row raises.
+    locs_batch = torch.tensor(
+        [[0.0, 1.0, 2.0, 3.0, 4.0], [0.0, 0.0, 0.0, 0.0, 2.0]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    q_batch = _differentiable.TorchQuantiles(
+        np.array([0.1, 0.3, 0.5, 0.7, 0.9]), locs_batch
+    )
+    med_batch = q_batch.median()
+    np.testing.assert_array_equal(med_batch.detach().numpy(), [2.0, 0.0])
+    (g_batch,) = torch.autograd.grad(med_batch.sum(), locs_batch)
+    np.testing.assert_array_equal(g_batch[0].numpy(), [0.0, 0.0, 1.0, 0.0, 0.0])
+    np.testing.assert_array_equal(g_batch[1].numpy(), g_ref.numpy()[0])
+
+
+def test_torch_histogram_atom_median_and_cdf():
+    lm_np = np.log(np.array([[0.2, 0.5, 0.3]]))
+    lm = torch.tensor(lm_np, dtype=torch.float64, requires_grad=True)
+    h = _differentiable.TorchHistogram(np.array([0.0, 1.0, 1.0, 2.0]), lm)
+
+    # Strictly inside the point mass at 1.0: value 1.0, gradient [0, 0, 0].
+    med = h.median()
+    np.testing.assert_array_equal(med.detach().numpy(), [1.0])
+    (g_med,) = torch.autograd.grad(med[0], lm, retain_graph=True)
+    np.testing.assert_array_equal(g_med.numpy(), [[0.0, 0.0, 0.0]])
+
+    # Right-continuous CDF at the atom is 0.2 + 0.5 = 0.7, not left limit 0.2.
+    c = h.cdf([1.0])
+    np.testing.assert_allclose(c.detach().numpy(), [[0.7]], atol=1e-12)
+    (g_cdf,) = torch.autograd.grad(c[0, 0], lm)
+    fd_cdf = _central_fd(
+        lambda a: distributions.HistogramDistribution(
+            np.array([0.0, 1.0, 1.0, 2.0]), np.exp(a)
+        ).cdf([1.0])[0, 0],
+        lm_np,
+    )
+    np.testing.assert_allclose(g_cdf.numpy(), fd_cdf, rtol=1e-6, atol=1e-12)
+
+
+def test_torch_mixture_atom_ppf_gradients():
+    # (a) Histogram atom (weight 0.6, mass 1.0 at 1.0) + smooth quantile (0.4).
+    lm_a = torch.tensor([[0.0]], dtype=torch.float64, requires_grad=True)
+    h_atom = _differentiable.TorchHistogram(np.array([1.0, 1.0]), lm_a)
+    locs_s = torch.tensor([[0.0, 2.0]], dtype=torch.float64, requires_grad=True)
+    q_smooth = _differentiable.TorchQuantiles(np.array([0.25, 0.75]), locs_s)
+    mix_a = _differentiable.TorchMixture(
+        (h_atom, q_smooth), np.array([0.6, 0.4])
+    )
+    med_a = mix_a.median()
+    np.testing.assert_array_equal(med_a.detach().numpy(), [1.0])
+    g_lm, g_locs = torch.autograd.grad(med_a[0], (lm_a, locs_s))
+    np.testing.assert_array_equal(g_lm.numpy(), [[0.0]])
+    np.testing.assert_array_equal(g_locs.numpy(), [[0.0, 0.0]])
+
+    # (b) Quantile tie atom (weight 0.7) + smooth histogram (weight 0.3).
+    locs_b_np = np.array([[0.0, 1.0, 1.0, 2.0]])
+    locs_b = torch.tensor(locs_b_np, dtype=torch.float64, requires_grad=True)
+    q_atom = _differentiable.TorchQuantiles(
+        np.array([0.1, 0.2, 0.8, 0.9]), locs_b
+    )
+    lm_b_np = np.log(np.array([[0.5, 0.5]]))
+    lm_b = torch.tensor(lm_b_np, dtype=torch.float64, requires_grad=True)
+    h_smooth = _differentiable.TorchHistogram(np.array([0.0, 1.0, 2.0]), lm_b)
+    mix_b = _differentiable.TorchMixture(
+        (q_atom, h_smooth), np.array([0.7, 0.3])
+    )
+    med_b = mix_b.median()
+    np.testing.assert_array_equal(med_b.detach().numpy(), [1.0])
+    g_loc_b, g_lm_b = torch.autograd.grad(med_b[0], (locs_b, lm_b))
+    # One-sided finite differences along the tie-preserving direction match
+    # PyTorch's cummax subgradient [0, 1, 0, 0] (perturbing locs[0, 1] by +eps
+    # shifts the tied atom; perturbing locs[0, 2] by -eps leaves it fixed).
+    eps = 1e-6
+
+    def eval_mix_b(a):
+        return distributions.MixtureDistribution(
+            (
+                distributions.QuantileDistribution(
+                    np.array([0.1, 0.2, 0.8, 0.9]), a
+                ),
+                distributions.HistogramDistribution(
+                    np.array([0.0, 1.0, 2.0]), np.exp(lm_b_np)
+                ),
+            ),
+            np.array([0.7, 0.3]),
+        ).median()[0]
+
+    base_b = eval_mix_b(locs_b_np)
+    fd_one_sided = np.array(
+        [
+            [
+                (
+                    eval_mix_b(locs_b_np + np.array([[eps, 0.0, 0.0, 0.0]]))
+                    - base_b
+                )
+                / eps,
+                (
+                    eval_mix_b(locs_b_np + np.array([[0.0, eps, 0.0, 0.0]]))
+                    - base_b
+                )
+                / eps,
+                (
+                    base_b
+                    - eval_mix_b(locs_b_np - np.array([[0.0, 0.0, eps, 0.0]]))
+                )
+                / eps,
+                (
+                    eval_mix_b(locs_b_np + np.array([[0.0, 0.0, 0.0, eps]]))
+                    - base_b
+                )
+                / eps,
+            ]
+        ]
+    )
+    np.testing.assert_allclose(
+        g_loc_b.numpy(), fd_one_sided, rtol=1e-6, atol=1e-12
+    )
+    np.testing.assert_array_equal(g_loc_b.numpy(), [[0.0, 1.0, 0.0, 0.0]])
+    np.testing.assert_array_equal(g_lm_b.numpy(), [[0.0, 0.0]])
+
+    # (c) Histogram atom (weight 0.4, mass 1.0) + quantile tie (weight 0.6,
+    # jump 0.6 at 1.0): jump-weighted mean gradient is (0.6*0.6)/(0.4+0.36).
+    lm_c = torch.tensor([[0.0]], dtype=torch.float64, requires_grad=True)
+    locs_c = torch.tensor(
+        [[0.0, 1.0, 1.0, 2.0]], dtype=torch.float64, requires_grad=True
+    )
+    mix_c = _differentiable.TorchMixture(
+        (
+            _differentiable.TorchHistogram(np.array([1.0, 1.0]), lm_c),
+            _differentiable.TorchQuantiles(
+                np.array([0.1, 0.2, 0.8, 0.9]), locs_c
+            ),
+        ),
+        np.array([0.4, 0.6]),
+    )
+    med_c = mix_c.median()
+    np.testing.assert_array_equal(med_c.detach().numpy(), [1.0])
+    g_lm_c, g_loc_c = torch.autograd.grad(med_c[0], (lm_c, locs_c))
+    np.testing.assert_array_equal(g_lm_c.numpy(), [[0.0]])
+    expected_frac = (0.6 * 0.6) / (0.4 * 1.0 + 0.6 * 0.6)
+    np.testing.assert_allclose(g_loc_c.numpy().sum(), expected_frac, rtol=1e-12)
+
+    # (d) Two quantile ties at the same location (weights 0.3, 0.7; jumps
+    # 0.6 and 0.8): jump-weighted mean gradient weights 0.18 and 0.56.
+    l1 = torch.tensor(
+        [[0.0, 1.0, 1.0, 2.0]], dtype=torch.float64, requires_grad=True
+    )
+    l2 = torch.tensor(
+        [[0.0, 1.0, 1.0, 2.0]], dtype=torch.float64, requires_grad=True
+    )
+    mix_d = _differentiable.TorchMixture(
+        (
+            _differentiable.TorchQuantiles(np.array([0.1, 0.2, 0.8, 0.9]), l1),
+            _differentiable.TorchQuantiles(
+                np.array([0.05, 0.1, 0.9, 0.95]), l2
+            ),
+        ),
+        np.array([0.3, 0.7]),
+    )
+    med_d = mix_d.median()
+    g1, g2 = torch.autograd.grad(med_d[0], (l1, l2))
+    total_jump = 0.3 * 0.6 + 0.7 * 0.8
+    np.testing.assert_allclose(
+        g1.numpy().sum(), (0.3 * 0.6) / total_jump, rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        g2.numpy().sum(), (0.7 * 0.8) / total_jump, rtol=1e-12
+    )
+
+
+def test_torch_ppf_one_with_empty_last_bucket():
+    lm = torch.where(
+        torch.tensor([[True, True, False]]),
+        torch.log(torch.tensor([[0.4, 0.6, 1.0]], dtype=torch.float64)),
+        torch.tensor([[-math.inf, -math.inf, -math.inf]], dtype=torch.float64),
+    ).requires_grad_()
+    h = _differentiable.TorchHistogram(np.array([0.0, 1.0, 2.0, 3.0]), lm)
+    q1 = h.ppf([1.0])
+    np.testing.assert_array_equal(q1.detach().numpy(), [[2.0]])
+    (g1,) = torch.autograd.grad(q1[0, 0], lm)
+    np.testing.assert_array_equal(g1.numpy(), [[0.0, 0.0, 0.0]])
+
+    # Mixture with a shorter quantile ([0.0, 0.5] has tail width 0.5, so its
+    # support ends at 1.0 < 2.0).
+    locs_short = torch.tensor(
+        [[0.0, 0.5]], dtype=torch.float64, requires_grad=True
+    )
+    q_short = _differentiable.TorchQuantiles(np.array([0.25, 0.75]), locs_short)
+    mix_short = _differentiable.TorchMixture((h, q_short), np.array([0.5, 0.5]))
+    q1_short = mix_short.ppf([1.0])
+    np.testing.assert_array_equal(q1_short.detach().numpy(), [[2.0]])
+    g_h, g_q = torch.autograd.grad(q1_short[0, 0], (lm, locs_short))
+    np.testing.assert_array_equal(g_h.numpy(), [[0.0, 0.0, 0.0]])
+    np.testing.assert_array_equal(g_q.numpy(), [[0.0, 0.0]])
+
+    # Mixture with a longer quantile ([0.0, 2.0] has tail width 2.0, so its
+    # support ends at 4.0 > 2.0).
+    locs_long_np = np.array([[0.0, 2.0]])
+    locs_long = torch.tensor(
+        locs_long_np, dtype=torch.float64, requires_grad=True
+    )
+    q_long = _differentiable.TorchQuantiles(np.array([0.25, 0.75]), locs_long)
+    mix_long = _differentiable.TorchMixture((h, q_long), np.array([0.5, 0.5]))
+    q1_long = mix_long.ppf([1.0])
+    np.testing.assert_array_equal(q1_long.detach().numpy(), [[4.0]])
+    (_, g_q_long) = torch.autograd.grad(q1_long[0, 0], (lm, locs_long))
+    assert float(g_q_long.abs().sum()) > 0.0
+    fd_q_long = _central_fd(
+        lambda a: distributions.MixtureDistribution(
+            (
+                distributions.HistogramDistribution(
+                    np.array([0.0, 1.0, 2.0, 3.0]), np.array([[0.4, 0.6, 0.0]])
+                ),
+                distributions.QuantileDistribution(np.array([0.25, 0.75]), a),
+            ),
+            np.array([0.5, 0.5]),
+        ).ppf([1.0])[0, 0],
+        locs_long_np,
+    )
+    np.testing.assert_allclose(g_q_long.numpy(), fd_q_long, rtol=1e-6)
+
+
+def test_torch_nan_preservation_across_ops():
+    q = _differentiable.TorchQuantiles(
+        np.array([0.25, 0.5, 0.75]),
+        torch.tensor([[0.0, 1.0, 2.0]], dtype=torch.float64),
+    )
+    assert torch.isnan(q.cdf([math.nan])).all()
+    assert torch.isnan(q.sf([math.nan])).all()
+
+    q_nan = _differentiable.TorchQuantiles(
+        np.array([0.25, 0.75]),
+        torch.tensor([[math.nan, 1.0]], dtype=torch.float64),
+    )
+    assert torch.isnan(q_nan.var()).all()
+    assert torch.isnan(q_nan.std()).all()
+    assert torch.isnan(q_nan.cdf([0.5])).all()
+    assert torch.isnan(q_nan.sf([0.5])).all()
+    assert torch.isnan(q_nan.ppf([0.5])).all()
+
+    h_atom_last = _differentiable.TorchHistogram(
+        np.array([0.0, 1.0, 1.0]),
+        torch.log(torch.tensor([[0.4, 0.6]], dtype=torch.float64)),
+    )
+    assert torch.isnan(h_atom_last.cdf([math.nan])).all()
+
+
+def test_torch_quantile_ppf_subnormal_spacing():
+    locs = torch.tensor(
+        [[0.0, 1e-310]], dtype=torch.float64, requires_grad=True
+    )
+    q = _differentiable.TorchQuantiles(np.array([0.25, 0.75]), locs)
+    med = q.median()
+    np.testing.assert_allclose(med.detach().numpy(), [5e-311], rtol=1e-12)
+    assert torch.isfinite(med).all()
+    (grad,) = torch.autograd.grad(med[0], locs)
+    np.testing.assert_allclose(grad.numpy(), [[0.5, 0.5]], rtol=1e-12)
+
+
+def test_unclipped_cdf_keeps_ppf_gradient_when_cdf_rounds_above_one():
+    # Find a 10-bucket histogram whose unclipped cumulative sum at 1 - 1e-16
+    # rounds above 1.0; clipping _cdf_and_density_rows to [0, 1] fails the
+    # strict assertion below and zeroes the gradient on the clipped region.
+    rng = np.random.default_rng(0)
+    h_over = None
+    lm_over = None
+    cdf_u = None
+    for _ in range(20):
+        p = rng.uniform(size=(1, 10))
+        lm = torch.tensor(np.log(p), dtype=torch.float64, requires_grad=True)
+        h = _differentiable.TorchHistogram(np.linspace(0.0, 1.0, 11), lm)
+        c, _ = h._cdf_and_density_rows(
+            np.array([[1.0 - 1e-16]]), np.array([False])
+        )
+        if float(c.detach()) > 1.0:
+            h_over, lm_over, cdf_u = h, lm, c
+            break
+    assert h_over is not None and lm_over is not None and cdf_u is not None
+    assert float(cdf_u.detach()) > 1.0
+    (grad,) = torch.autograd.grad(cdf_u[0, 0], lm_over)
+    assert float(grad.abs().sum()) > 0.0

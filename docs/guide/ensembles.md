@@ -51,6 +51,12 @@ model = lazy.LazyEnsembleModel(
 model.fit(X_train, y_train)  # the raw table, items included
 ```
 
+By default each column of images gets a block of statistics beside its
+embedding, so the pretrained member also reads the image's statistics, which
+are the classical member's view of it; the classical member gets no second
+block, as its encoder is already the statistics. For members whose views of
+the image share nothing, give the pretrained Tabularizer `statistics=False`.
+
 A pipeline gets the table as it was given, while every other member gets it
 as numbers, as before, so a pool that mixes them fails on a column of items
 before any member fits. A pipeline is named after the model at its end, and labeled with its
@@ -81,7 +87,24 @@ model = lazy.LazyEnsembleModel(["tabpfn", "limix", "tabfm"], weights=[2, 1, 1])
 ```
 
 A member of weight zero has no influence on the pool or its grid, but is still fitted and
-evaluated.
+evaluated. To inspect each member's prediction before pooling (including
+zero-weight members), call `predict_members`:
+
+```python
+member_dists = model.predict_members(X_test)  # dict in named_estimators_ order
+```
+
+For regression ensembles, {class}`~lazy.plotting.DiagnosticDisplay` also adds
+a `"disagreement"` panel that calls `predict_members` one `chunk_size` chunk at
+a time (pooling and summarizing each chunk before releasing member
+distributions), and plots each member's centered median and central interval
+against the `±std(medians)` envelope across all rows sorted by spread.
+
+For classifiers, `predict_members(X_test)` returns member distributions
+aligned to `classes_`, before the pool's `class_prior`: when the pool's
+`class_prior` is not `"context"`, `predict_proba` and `predict_distribution`
+reweight the pooled result by Bayes' rule (a member with its own `class_prior`
+still applies it).
 
 ```{figure} ../figures/figs/pooling.svg
 :class: lazy-figure
@@ -96,7 +119,16 @@ pool keeps the second mode but moves it toward the second member.
 ```
 
 The members are first evaluated exactly, each on its own native distribution.
-For the geometric and the linear pool, we then compute the probability that
+For the linear pool (`pooling="linear"`), regression returns a native
+{class}`~lazy.distributions.MixtureDistribution` of the positive-weight
+members (nested mixtures are flattened, and zero-weight members are dropped),
+so its CDF, quantiles, mean, variance, PIT, and CRPS are computed exactly on
+the union of the members' knots rather than restricted to `native_grid_`.
+Densities evaluated on `native_grid_` still average the components' bin
+masses before renormalizing. Gradient attributions through a linear pool
+explain the same exact mixture density that `predict_distribution` predicts.
+
+For the geometric pool (`pooling="geometric"`), we compute the probability that
 each member places in every bin of one fine grid of equal bins (the
 `native_grid_` of the pooled model), pool these bin by bin and renormalize, so
 that the pooled model answers with a histogram on that grid. The grid spans the
@@ -114,6 +146,18 @@ clipped to the pooling grid (since the ends of a
 bar distribution reach far into the tails), and answers with a
 {class}`~lazy.distributions.QuantileDistribution` that lies within the grid.
 
+On classes (`task="classification"` or class targets), members must agree on
+the set of class labels and on whether they are ordered (`ordered_`). For
+nominal classes, every member's probability columns are aligned by label to
+match the ensemble's declared `classes_` from `fit` (including in gradient
+attributions). For ordered classes, every member must share the exact declared
+order of `classes_`; a mismatch raises `ValueError` naming the member and both
+orders. No pooling
+grid is used: `"geometric"` pools normalized class probabilities in log space
+(floored at $10^{-10} / K$) and `"linear"` averages them on the simplex, while
+`"quantile"` is refused (for ordered classes, averaging CDFs equals
+`"linear"`). `class_prior` applies post-pooling by Bayes' rule.
+
 ## Results on DC1
 
 Runs on the DC1 photometric redshift benchmark show that pooling different
@@ -130,7 +174,7 @@ single model there. The cheaper pair of TabPFN-3.5 and TabFM lowered it by
 recommend the three models together as the configuration that holds up in both
 regimes. In contrast, pooling the eight members of TabPFN-3.5 geometrically,
 instead of averaging them, lowered the CDE loss on its native grid by only
-0.0075. The models ran the paper's settings, not LAZY's defaults: TabPFN-3.5
+0.0075. The models ran the paper's settings, not lazy's defaults: TabPFN-3.5
 with `kv_cache="int8"`, TabFM with 4 members, 3 dithers and 10 by 10 bins, and
 LimiX-2 with 32 bags of 20,000 rows (one GB10 GPU, lazy-tfm 0.1.0.dev0,
 tabpfn 9.0.0).
@@ -153,9 +197,19 @@ time and memory, and the members run one after another. LimiX-2 (bagged, and
 without its cache, which fell back for lack of memory) and TabFM each took
 about 50 times the wall-clock time of TabPFN-3.5 on the 50,000 test galaxies
 (4,000 s vs. 80 s), so at those settings the pool of the three models
-cost about 50 to 100 times as much as TabPFN-3.5 alone. The pool predicts `chunk_size`
-rows at a time (8,192 by default), calling each member once per chunk, and the
-members' distributions of one chunk set the peak memory.
+cost about 50 to 100 times as much as TabPFN-3.5 alone. The pool predicts `chunk_size` rows at a time (8,192 by default), calling each
+member once per chunk. For geometric and quantile pools, the members'
+distributions of one chunk set the peak memory. For a linear pool, the returned
+{class}`~lazy.distributions.MixtureDistribution` retains every positive-weight
+member's distribution across all rows, as `predict_members(X)` does (which holds
+every member's distribution for every row of `X` in memory at once).
+
+Inverting a linear pool's mixture CDF row by row makes default median
+`predict` and `predict_quantiles` about 4 to 6 times slower when a quantile
+member is present, and slower still with many bagged members (for example,
+about 37 ms per row with one quantile member and one member of 32 bags). Use
+`predict_proba` or `dist.histogramize(model.native_grid_.edges)` when speed
+matters more than exact off-grid quantiles.
 
 The default weights are equal, and lazy does not fit them. In the same runs, fitted exponents lowered the
 CDE loss of the geometric pool by 0.378 ± 0.025 relative to TabPFN-3.5, but

@@ -6,6 +6,7 @@ import itertools
 import pickle
 import warnings
 
+import fakes as backend_fakes
 import numpy as np
 import pandas as pd
 import pytest
@@ -259,14 +260,29 @@ def _predictable(table):
     )
 
 
+def _budgeted(**budgets):
+    """THREE, with each column named a Source of that budget."""
+    return {
+        column: lazy.Source(spec, columns=budgets[column])
+        if column in budgets
+        else spec
+        for column, spec in THREE.items()
+    }
+
+
 @pytest.mark.filterwarnings("ignore:reducer='pls' keeps no:lazy.LazyWarning")
 @pytest.mark.parametrize("reducer", ["pca", "pls", "random"])
-def test_a_named_source_is_reduced_alone_and_the_rest_share_what_is_left(
+def test_a_source_with_a_budget_is_reduced_alone_and_the_rest_share_the_rest(
     table, reducer
 ):
     y = _predictable(table)
-    options = {"reducer": reducer, "random_state": 3}
-    tab = lazy.Tabularizer(THREE, n_columns={"notes": 2, "total": 8}, **options)
+    options = {
+        "reducer": reducer,
+        "random_state": 3,
+        "table": "reduce",
+        "statistics": False,
+    }
+    tab = lazy.Tabularizer(_budgeted(notes=2), n_columns=8, **options)
     out = tab.fit_transform(table, y)
     # The notes, first in columns and so seeded alike, are reduced as if
     # alone with a budget of 2.
@@ -282,18 +298,25 @@ def test_a_named_source_is_reduced_alone_and_the_rest_share_what_is_left(
         rest = lazy.Tabularizer(
             {"curve": "time_statistics", "cutout": "image_statistics"},
             n_columns=6,
+            table="reduce",
+            statistics=False,
         ).fit_transform(table.drop(columns="notes"))
         pd.testing.assert_frame_equal(out.drop(columns=notes), rest)
 
 
-@pytest.mark.parametrize("cap", [None, 13, 20])
-def test_a_source_named_none_or_within_its_cap_passes_after_the_reduced(
-    table, cap
+@pytest.mark.parametrize(("cap", "n_columns"), [(None, 7), (13, 20), (20, 20)])
+def test_a_source_of_no_budget_passes_outside_and_one_within_its_cap_inside(
+    table, cap, n_columns
 ):
-    tab = lazy.Tabularizer(THREE, n_columns={"curve": cap, "total": 20})
+    tab = lazy.Tabularizer(
+        _budgeted(curve=cap),
+        n_columns=n_columns,
+        table="reduce",
+        statistics=False,
+    )
     out = tab.fit_transform(table)
-    # The 13 statistics take 13 of the 20 columns, whatever their cap, and
-    # follow the 7 reduced columns of the other sources.
+    # The 13 statistics take 13 of the 20 columns, or none of 7 with no
+    # budget, and follow the 7 reduced columns of the other sources.
     assert out.shape == (N_ROWS, 20)
     np.testing.assert_array_equal(
         out.iloc[:, 7:], lazy.time.Statistics().fit_transform(table["curve"])
@@ -302,65 +325,78 @@ def test_a_source_named_none_or_within_its_cap_passes_after_the_reduced(
     assert tab.sources_[7:] == [("items", "curve")] * 13
     assert tab.components_.shape[0] == 7
     assert set(tab.blocks_) == {0, 2, 3}
+    assert tab.methods_["items", "curve"] == ("pass", 13)
 
 
 @pytest.mark.filterwarnings("ignore:reducer='pls' keeps no:lazy.LazyWarning")
 @pytest.mark.parametrize("reducer", ["pca", "pls", "random"])
-def test_a_table_named_none_passes_as_a_kept_table_within_the_total(
+def test_a_table_source_of_no_budget_is_a_kept_table(table, reducer):
+    typed = _mixed(table)
+    y = _predictable(table)
+    options = {"n_columns": 4, "reducer": reducer, "random_state": 3}
+    kept = lazy.Tabularizer(THREE, table="keep", **options)
+    passed = lazy.Tabularizer(THREE, table=lazy.Source(columns=None), **options)
+    pd.testing.assert_frame_equal(
+        passed.fit_transform(typed, y), kept.fit_transform(typed, y)
+    )
+    assert passed.sources_ == kept.sources_
+    assert passed.methods_["table", None] == ("pass", 3)
+
+
+@pytest.mark.filterwarnings("ignore:reducer='pls' keeps no:lazy.LazyWarning")
+@pytest.mark.filterwarnings("ignore:the sources reduced to:lazy.LazyWarning")
+@pytest.mark.parametrize("reducer", ["pca", "pls", "random", "mlp"])
+@pytest.mark.parametrize("n_columns", [4, None])
+@pytest.mark.parametrize("weights", ["equal", None, [1.0, 2.0, 0.5, 3.0]])
+def test_a_source_of_every_default_gives_what_its_bare_encoder_gives(
+    table, reducer, n_columns, weights
+):
+    typed = _mixed(table)
+    y = _predictable(table)
+    options = {
+        "n_columns": n_columns,
+        "reducer": reducer,
+        "weights": weights,
+        "random_state": 3,
+    }
+    expected = lazy.Tabularizer(THREE, **options).fit_transform(typed, y)
+    spelled = lazy.Tabularizer(
+        {column: lazy.Source(spec) for column, spec in THREE.items()},
+        table=lazy.Source(method="corr"),  # The default, "corr".
+        **options,
+    )
+    pd.testing.assert_frame_equal(spelled.fit_transform(typed, y), expected)
+
+
+@pytest.mark.filterwarnings("ignore:reducer='pls' keeps no:lazy.LazyWarning")
+@pytest.mark.parametrize("reducer", ["pca", "pls", "random"])
+def test_budgets_that_cover_every_source_pass_them_as_no_budget_does(
     table, reducer
 ):
     typed = _mixed(table)
     y = _predictable(table)
     options = {"reducer": reducer, "random_state": 3}
-    kept = lazy.Tabularizer(THREE, n_columns=4, table="keep", **options)
-    # The table's 3 columns count against the total of 7.
-    within = lazy.Tabularizer(
-        THREE, n_columns={"table": None, "total": 7}, **options
+    expected = lazy.Tabularizer(THREE, n_columns=None, **options)
+    tab = lazy.Tabularizer(
+        _budgeted(notes=None, curve=13, cutout=10**6),
+        n_columns=None,
+        table=lazy.Source(columns=4),
+        **options,
     )
-    pd.testing.assert_frame_equal(
-        within.fit_transform(typed, y), kept.fit_transform(typed, y)
-    )
-    assert within.sources_ == kept.sources_
-
-
-# Each integer or None, and a mapping of the same budget; an adaptive
-# reducer takes no budget per column of items.
-SAME_BUDGETS = [
-    (reducer, n_columns, budget)
-    for reducer, (n_columns, budget) in itertools.product(
-        ["pca", "pls", "random", "mlp"],
-        [
-            (4, {"total": 4}),
-            (None, {"total": None}),
-            (
-                None,
-                {"notes": None, "curve": 13, "cutout": 10**6, "table": None},
-            ),
-        ],
-    )
-    if reducer != "mlp" or "notes" not in budget
-]
-
-
-@pytest.mark.filterwarnings("ignore:reducer='pls' keeps no:lazy.LazyWarning")
-@pytest.mark.filterwarnings("ignore:the sources reduced to:lazy.LazyWarning")
-@pytest.mark.parametrize(("reducer", "n_columns", "budget"), SAME_BUDGETS)
-def test_a_mapping_of_the_same_budget_gives_the_same_output(
-    table, reducer, n_columns, budget
-):
-    typed = _mixed(table)
-    y = _predictable(table)
-    options = {"reducer": reducer, "random_state": 3}
-    expected = lazy.Tabularizer(THREE, n_columns=n_columns, **options)
-    tab = lazy.Tabularizer(THREE, n_columns=budget, **options)
     pd.testing.assert_frame_equal(
         tab.fit_transform(typed, y), expected.fit_transform(typed, y)
     )
 
 
-def test_a_budget_without_a_total_is_the_sum_of_every_sources(table):
-    budget = {"notes": 3, "curve": 2, "cutout": 1, "table": 1}
-    tab = lazy.Tabularizer(THREE, n_columns=budget)
+def test_sources_with_budgets_of_their_own_share_n_columns_with_none_left(
+    table,
+):
+    tab = lazy.Tabularizer(
+        _budgeted(notes=3, curve=2, cutout=1),
+        n_columns=7,
+        table=lazy.Source(columns=1),
+        statistics=False,
+    )
     out = tab.fit_transform(table)
     assert [name.split("__")[0] for name in out.columns] == [
         *["notes"] * 3,
@@ -370,15 +406,17 @@ def test_a_budget_without_a_total_is_the_sum_of_every_sources(table):
     ]
 
 
-def test_a_mapping_survives_clone_set_params_and_pickle(table):
-    budget = {"curve": 2, "total": 6}
-    tab = lazy.Tabularizer(THREE, n_columns=budget)
-    assert sklearn_base.clone(tab).get_params()["n_columns"] == budget
-    out = tab.fit_transform(table)
+def test_a_source_survives_clone_set_params_and_pickle(table):
+    columns = _budgeted(curve=2)
+    tab = lazy.Tabularizer(columns, n_columns=6, table="corr")
+    cloned = sklearn_base.clone(tab).get_params()
+    assert cloned["columns"] == columns and cloned["table"] == "corr"
+    out = tab.fit_transform(table, _predictable(table))
     again = pickle.loads(pickle.dumps(tab))
     pd.testing.assert_frame_equal(again.transform(table), out)
-    assert budget == {"curve": 2, "total": 6}
-    tab.set_params(n_columns={"curve": 1, "total": 6}).fit(table)
+    assert again.methods_ == tab.methods_
+    assert columns["curve"] == lazy.Source("time_statistics", columns=2)
+    tab.set_params(columns=_budgeted(curve=1), table="reduce").fit(table)
     assert list(tab.get_feature_names_out()).count("curve__pc0") == 1
     assert "curve__pc1" not in tab.get_feature_names_out()
 
@@ -389,8 +427,12 @@ def test_an_embedding_beside_reduced_ones_is_differentiated_as_transform(
     torch = pytest.importorskip("torch")
     typed = _mixed(table)[["curve", "notes", "number", "count"]]
     tab = lazy.Tabularizer(
-        {"curve": "time_statistics", "notes": "text_hashing"},
-        n_columns={"curve": None, "notes": 2, "table": 1},
+        {
+            "curve": lazy.Source("time_statistics", columns=None),
+            "notes": lazy.Source("text_hashing", columns=2),
+        },
+        n_columns=3,
+        table=lazy.Source(columns=1),
     ).fit(typed)
     assert tab.sources_[:3] == [("items", "notes")] * 2 + [("table", None)]
     leaves, through, _ = tab._leaves(typed, typed, False, "t")
@@ -405,8 +447,8 @@ def test_an_embedding_beside_reduced_ones_is_differentiated_as_transform(
 
 
 @pytest.mark.filterwarnings("ignore:the sources reduced to:lazy.LazyWarning")
-def test_a_refit_without_some_sources_keeps_each_named_sources_cap(table):
-    tab = lazy.Tabularizer(THREE, n_columns={"curve": 2, "total": 10})
+def test_a_refit_without_some_sources_keeps_each_sources_own_budget(table):
+    tab = lazy.Tabularizer(_budgeted(curve=2), n_columns=10)
     full = tab.fit_transform(table)
     curve = ["curve__pc0", "curve__pc1"]
     # A refit of explain, which reads only the columns it is given.
@@ -430,80 +472,108 @@ def test_a_refit_without_some_sources_keeps_each_named_sources_cap(table):
     ("params", "message"),
     [
         (
-            {"n_columns": {"curve": 2, "pixels": 3, "total": 9}},
-            r"n_columns names \['pixels'\], which are not columns of items",
+            {"n_columns": {"curve": 2, "total": 9}},
+            r"n_columns must be a positive integer or None; give a source a"
+            r" budget of its own with lazy.Source\(columns=...\)",
         ),
         (
-            {"n_columns": {"table": 1, "total": 5}, "table": "keep"},
-            "n_columns names 'table', which table='keep' leaves out",
+            {"columns": {"curve": 20, "notes": 5}, "n_columns": 10},
+            "with a budget of their own take 18 columns of n_columns=10,"
+            " which is more than that",
         ),
         (
-            {"n_columns": {"table": 1, "total": 5}, "remainder": "drop"},
-            "n_columns names 'table', which remainder='drop' leaves out",
-        ),
-        (
-            {"n_columns": {"curve": -1, "total": 5}},
-            r"n_columns\['curve'\] must be a positive integer",
-        ),
-        (
-            {"n_columns": {"curve": 0, "total": 5}},
-            r"n_columns\['curve'\] must be a positive integer",
-        ),
-        (
-            {"n_columns": {"curve": 2.0, "total": 5}},
-            r"n_columns\['curve'\] must be a positive integer",
-        ),
-        (
-            {"n_columns": {"curve": True, "total": 5}},
-            r"n_columns\['curve'\] must be a positive integer",
-        ),
-        (
-            {"n_columns": {"curve": 2, "total": "5"}},
-            r"n_columns\['total'\] must be a positive integer",
-        ),
-        (
-            {"n_columns": {"curve": 2}},
-            r"has no 'total', so it must name every source; it does not"
-            r" name \['notes'\]",
-        ),
-        (
-            {"n_columns": {"curve": 2, "notes": 3}},
-            "has no 'total', so it must name every source; it does not"
-            " name 'table'",
-        ),
-        (
-            {"n_columns": {"curve": 20, "notes": 5, "total": 10}},
-            "take 18 columns of its total, 10, which is more than that",
-        ),
-        (
-            {"n_columns": {"curve": 2, "notes": 3, "total": 5}},
-            r"take 5 columns of its total, 5, which leaves none for"
+            {"columns": {"curve": 2, "notes": 3}, "n_columns": 5},
+            r"take 5 columns of n_columns=5, which leaves none for"
             r" \['table'\]",
         ),
         (
-            {"n_columns": {"curve": 2, "total": 4}, "reducer": "mlp"},
-            "an adaptive reducer's network reads every source",
+            {"columns": {"curve": None}, "n_columns": 4, "reducer": "mlp"},
+            r"reducer='mlp' reads every source of the columns of items, so"
+            r" \[\"columns\['curve'\]\"\] cannot pass unchanged",
         ),
         (
-            {"n_columns": {"table": 2, "total": 4}, "reducer": "mlp"},
-            "an adaptive reducer's network reads every source",
+            {"table": lazy.Source("image")},
+            "the table has no encoder, so its Source takes none",
         ),
         (
-            {"n_columns": {"table": None}, "reducer": "mlp"},
-            "an adaptive reducer takes a mapping n_columns only with its"
-            " 'total'",
+            {"table": "select"},
+            r"table must be a lazy.Source or one of \['reduce', 'keep',",
         ),
     ],
 )
-def test_a_mapping_n_columns_that_conflicts_is_refused_at_fit_by_name(
+def test_budgets_and_methods_that_conflict_are_refused_at_fit_by_name(
     table, params, message
 ):
-    columns = {"curve": "time_statistics", "notes": "text_hashing"}
+    spec = {"curve": "time_statistics", "notes": "text_hashing"}
+    budgets = params.pop("columns", {})
+    columns = {
+        column: lazy.Source(encoder, columns=budgets[column])
+        if column in budgets
+        else encoder
+        for column, encoder in spec.items()
+    }
     tab = lazy.Tabularizer(columns, **params)
     with pytest.raises(ValueError, match=message):
         tab.fit(table[["number", "curve", "notes"]])
     with pytest.raises(exceptions.NotFittedError):
         tab.transform(table)
+
+
+@pytest.mark.filterwarnings("ignore:reducer='pls' keeps no:lazy.LazyWarning")
+@pytest.mark.parametrize(
+    "sources",
+    [
+        {"columns": {"curve": lazy.Source("time_statistics", method="pls")}},
+        {
+            "columns": {"curve": lazy.Source("time_statistics", columns=2)},
+            "table": "corr",
+        },
+        {
+            "columns": {"curve": lazy.Source("time_statistics", weight=2.0)},
+            "table": lazy.Source(columns=1),
+        },
+    ],
+)
+def test_the_mlps_default_cuts_each_source_as_pca_does(table, sources):
+    X = _mixed(table)[["number", "count", "curve"]]
+    y = _predictable(table)
+    options = {"n_columns": 4, "random_state": 3, **sources}
+    adaptive = lazy.Tabularizer(reducer="mlp", **options).fit(X, y)
+    fixed = lazy.Tabularizer(reducer="pca", **options).fit(X, y)
+    # Until a pipeline trains its network, the mlp gives its default.
+    pd.testing.assert_frame_equal(adaptive.transform(X), fixed.transform(X))
+    assert adaptive.methods_ == fixed.methods_
+
+
+def test_a_source_without_an_encoder_is_refused_for_a_column_of_items(table):
+    tab = lazy.Tabularizer({"curve": lazy.Source(method="pca")})
+    with pytest.raises(TypeError, match=r"columns\['curve'\] is a Source"):
+        tab.fit(table[["number", "curve"]])
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ({"method": "select"}, "Source's method must be None or one of"),
+        ({"columns": 0}, "Source's columns must be a positive integer"),
+        ({"columns": 2.0}, "Source's columns must be a positive integer"),
+        ({"columns": True}, "Source's columns must be a positive integer"),
+        ({"columns": "all"}, "Source's columns must be a positive integer"),
+        ({"weight": -1.0}, "Source's weight must be None or a finite"),
+        ({"weight": float("nan")}, "Source's weight must be None or a finite"),
+        ({"weight": True}, "Source's weight must be None or a finite"),
+        ({"weight": "1"}, "Source's weight must be None or a finite"),
+        (
+            {"method": "corr", "columns": None},
+            "a Source with columns=None passes unchanged, so it takes no",
+        ),
+    ],
+)
+def test_a_source_refuses_a_setting_that_is_not_valid_by_name(
+    settings, message
+):
+    with pytest.raises(ValueError, match=message):
+        lazy.Source("image", **settings)
 
 
 def test_an_integer_budget_holds_when_the_table_encodes_narrower():
@@ -524,6 +594,8 @@ def test_an_integer_budget_holds_when_the_table_encodes_narrower():
         categorical_encoder=preprocessing.OneHotEncoder(
             drop="first", sparse_output=False
         ),
+        table="reduce",
+        statistics=False,
     )
     out = tab.fit_transform(typed)
     # The 13 statistics and 2 columns of the table do not fit in 14.
@@ -533,24 +605,12 @@ def test_an_integer_budget_holds_when_the_table_encodes_narrower():
 
 def test_a_budget_that_its_source_cannot_fill_is_named_in_the_warning(table):
     # The notes' five words span fewer than 8 directions.
-    tab = lazy.Tabularizer(THREE, n_columns={"notes": 8, "total": 20})
+    tab = lazy.Tabularizer(_budgeted(notes=8), n_columns=20)
     with pytest.warns(
         lazy.LazyWarning,
-        match=r"reduced to n_columns\['notes'\]=8 span only [1-7] directions",
+        match=r"reduced to the budget of 'notes', 8, span only [1-7]",
     ):
         tab.fit(table)
-
-
-@pytest.mark.parametrize("name", ["table", "total"])
-def test_a_column_of_items_named_as_a_key_is_refused_beside_a_mapping(
-    table, name
-):
-    renamed = table[["curve"]].rename(columns={"curve": name})
-    tab = lazy.Tabularizer({name: "time_statistics"}, n_columns={"total": 2})
-    with pytest.raises(ValueError, match="which a mapping n_columns reads"):
-        tab.fit(renamed)
-    # An integer budget names no source.
-    assert tab.set_params(n_columns=2).fit_transform(renamed).shape[1] == 2
 
 
 def _components(table, column, encoder):
@@ -575,6 +635,8 @@ def test_the_best_weighted_components_of_each_embedding_are_kept(
         n_columns=6,
         weights=weights,
         remainder="drop",
+        table="reduce",
+        statistics=False,
     ).fit(table)
     out = tab.transform(table)
     ranked, scores = [], {}
@@ -663,10 +725,14 @@ def test_the_products_by_source_are_the_dense_projection_and_the_forward(
     gappy.loc[[2, 7], "notes"] = None
     columns = {"notes": "text_hashing", "curve": "time_statistics"}
     # A target that every source predicts, as PLS keeps only such.
-    principal = lazy.Tabularizer(columns, n_columns=6).fit_transform(gappy)
+    principal = lazy.Tabularizer(
+        columns, n_columns=6, table="reduce", statistics=False
+    ).fit_transform(gappy)
     y = principal.fillna(0.0).sum(axis=1).to_numpy()
     y = y + np.random.default_rng(4).normal(size=N_ROWS)
-    tab = lazy.Tabularizer(columns, n_columns=6, reducer=reducer)
+    tab = lazy.Tabularizer(
+        columns, n_columns=6, reducer=reducer, table="reduce", statistics=False
+    )
     tab.fit(gappy, y)
     names = tab.get_feature_names_out()
     prefix = {"pca": "pc", "pls": "pls", "random": "rp"}[reducer]
@@ -703,7 +769,7 @@ def test_the_reduction_is_fitted_on_the_context_only(table):
 
 
 def test_an_encoder_given_is_cloned_and_a_name_builds_one(table):
-    given = lazy.time.Spectrum(n_octaves=3)
+    given = lazy.time.PowerSpectrum(n_octaves=3)
     tab = lazy.Tabularizer(
         {"curve": given, "notes": "text_statistics"},
         n_columns=None,
@@ -757,7 +823,8 @@ def test_fitting_in_a_pipeline_encodes_each_item_once(table):
         (
             {"columns": {"curve": "times"}},
             lazy.UnknownNameError,
-            "unknown encoder 'times'; known: .'image', 'text', 'time'",
+            "unknown encoder 'times';"
+            " known: .'image', 'spectrum', 'text', 'time'",
         ),
         (
             {"columns": {"curve": "time_statistics"}, "n_columns": 0},
@@ -790,7 +857,7 @@ def test_fitting_in_a_pipeline_encodes_each_item_once(table):
         (
             {"columns": {"curve": "time_statistics"}, "table": "drop"},
             ValueError,
-            "table must be 'reduce' or 'keep'",
+            "table must be a lazy.Source or one of",
         ),
     ],
 )
@@ -1069,6 +1136,8 @@ def test_pls_keeps_a_low_variance_direction_that_predicts_and_pca_does_not():
             {"x": lazy.image.Pixels(size=1, n_channels=6)},
             n_columns=2,
             reducer=reducer,
+            table="reduce",
+            statistics=False,
         )
         columns = tab.fit_transform(frame, y).to_numpy()
         fit = linear_model.LinearRegression().fit(columns, truth)
@@ -1138,7 +1207,12 @@ def test_pls_ranks_the_weighted_gains_of_each_source_out_of_fold(
 ):
     frame, y, columns, sources = _two_predictive_sources()
     tab = lazy.Tabularizer(
-        columns, n_columns=4, weights=weights, reducer="pls"
+        columns,
+        n_columns=4,
+        weights=weights,
+        reducer="pls",
+        table="reduce",
+        statistics=False,
     ).fit(frame, y)
     out = tab.transform(frame)
     ranked, scores = [], {}
@@ -1221,7 +1295,9 @@ def test_pls_gives_a_noise_source_no_column_for_fitting_the_context():
     # 300 columns of noise fit 100 targets well in sample, and not at all
     # out of fold.
     frame, y, columns = _signal_and_noise(100, 300)
-    tab = lazy.Tabularizer(columns, n_columns=6, reducer="pls")
+    tab = lazy.Tabularizer(
+        columns, n_columns=6, reducer="pls", table="reduce", statistics=False
+    )
     with pytest.warns(lazy.LazyWarning, match=r"no column of \['noise'\]"):
         tab.fit(frame, y)
     names = [name.split("__")[0] for name in tab.get_feature_names_out()]
@@ -1251,68 +1327,113 @@ def test_pls_keeps_nothing_of_a_source_with_too_few_rows_to_cross_validate():
         lazy.LazyWarning,
         match=r"no column of \['a'\], which have fewer than 20 rows",
     ):
-        tab = lazy.Tabularizer(columns, n_columns=4, reducer="pls")
+        tab = lazy.Tabularizer(
+            columns,
+            n_columns=4,
+            reducer="pls",
+            table="reduce",
+            statistics=False,
+        )
         names = tab.fit(frame, y).get_feature_names_out()
     assert names[0] == "b__pls0"
     assert all(name.startswith("b__") for name in names)
 
 
-def test_pls_with_no_source_that_predicts_gives_a_column_of_zeros_and_says_so():
+def test_pls_with_no_source_that_predicts_falls_back_to_pca_and_says_so():
     frame, _, columns = _signal_and_noise(100, 30)
-    # The fallback column is the first source's, whose item is missing in
-    # these rows: it is 0 there too, a constant and not a sign of the gap.
     frame.loc[[3, 11], "signal"] = None
     y = np.random.default_rng(11).normal(size=100)
-    tab = lazy.Tabularizer(columns, n_columns=4, reducer="pls")
+    tab = lazy.Tabularizer(
+        columns, n_columns=4, reducer="pls", table="reduce", statistics=False
+    )
     with pytest.warns(
         lazy.LazyWarning,
-        match=r"as no source keeps one, the output is a column of zeros,"
-        r" signal__pls0",
+        match=r"reducer='pls' keeps no column of \['signal', 'noise'\].*as it"
+        r" keeps no column of any source it reduces, they are reduced by"
+        r" 'pca'",
     ):
         out = tab.fit_transform(frame, y)
-    assert list(out.columns) == ["signal__pls0"]
-    np.testing.assert_array_equal(out.to_numpy(), 0.0)
-    torch = pytest.importorskip("torch")
-    leaves, through, _ = tab._leaves(frame, frame, False, "t")
-    forward = tab._forward_leaves(
-        [torch.as_tensor(leaf.queries) for leaf in leaves], through
-    )
-    np.testing.assert_array_equal(forward.detach().numpy(), 0.0)
+    # Each source's principal components, as reducer="pca" gives them,
+    # in place of a column of zeros, which a model reads as no feature.
+    expected = lazy.Tabularizer(
+        columns, n_columns=4, table="reduce", statistics=False
+    ).fit_transform(frame)
+    pd.testing.assert_frame_equal(out, expected)
+    assert tab.methods_ == {
+        ("items", "signal"): ("pca", 3),
+        ("items", "noise"): ("pca", 1),
+    }
+    # A missing item is NaN in its own columns, as for PCA.
+    assert out.loc[[3, 11], ["signal__pc0", "signal__pc1"]].isna().all(None)
 
 
-def test_pls_with_no_source_that_predicts_beside_a_passing_one_adds_no_zeros():
+def test_pls_with_no_source_that_predicts_beside_a_passing_one_takes_pca():
     frame, _, columns = _signal_and_noise(100, 30)
     y = np.random.default_rng(11).normal(size=100)
     # The noise passes unchanged; the signal, reduced, predicts nothing.
-    tab = lazy.Tabularizer(
-        columns, n_columns={"signal": 2, "noise": None}, reducer="pls"
-    )
-    with pytest.warns(
-        lazy.LazyWarning, match="the output is the columns that pass unchanged"
-    ):
+    budgets = {"signal": 2, "noise": None}
+
+    def budgeted(reducer):
+        return lazy.Tabularizer(
+            {
+                column: lazy.Source(encoder, columns=budgets[column])
+                for column, encoder in columns.items()
+            },
+            n_columns=2,
+            reducer=reducer,
+            table="reduce",
+            statistics=False,
+        )
+
+    tab = budgeted("pls")
+    with pytest.warns(lazy.LazyWarning, match="reduced by 'pca' instead"):
         out = tab.fit_transform(frame, y)
-    assert out.shape == (100, 30)
-    assert tab.components_.shape == (0, 35)
-    noise = np.stack([item.ravel() for item in frame["noise"]])
-    np.testing.assert_array_equal(out.to_numpy(), noise)
+    # The signal's 2 principal components, then the 30 columns of noise.
+    assert out.shape == (100, 32)
+    assert tab.components_.shape == (2, 35)
+    assert tab.methods_["items", "signal"] == ("pca", 2)
+    pd.testing.assert_frame_equal(out, budgeted("pca").fit_transform(frame))
     torch = pytest.importorskip("torch")
     leaves, through, _ = tab._leaves(frame, frame, False, "t")
     forward = tab._forward_leaves(
         [torch.as_tensor(leaf.queries) for leaf in leaves], through
     )
-    np.testing.assert_array_equal(forward.detach().numpy(), noise)
+    np.testing.assert_allclose(
+        forward.detach().numpy(), out.to_numpy(), rtol=1e-12, atol=1e-12
+    )
 
 
-def test_pls_with_no_source_that_predicts_beside_a_kept_table_adds_no_zeros():
+def test_pls_with_no_source_that_predicts_beside_a_kept_table_takes_pca():
     frame, _, columns = _signal_and_noise(100, 30)
     frame["number"] = np.arange(100.0)
     y = np.random.default_rng(11).normal(size=100)
-    tab = lazy.Tabularizer(columns, n_columns=4, reducer="pls", table="keep")
-    with pytest.warns(
-        lazy.LazyWarning, match="the output is the columns that pass unchanged"
-    ):
+    tab = lazy.Tabularizer(
+        columns, n_columns=4, reducer="pls", table="keep", statistics=False
+    )
+    with pytest.warns(lazy.LazyWarning, match="reduced by 'pca' instead"):
         out = tab.fit_transform(frame, y)
-    assert list(out.columns) == ["remainder__number"]
+    expected = lazy.Tabularizer(
+        columns, n_columns=4, table="keep", statistics=False
+    ).fit_transform(frame)
+    pd.testing.assert_frame_equal(out, expected)
+    assert list(out.columns)[-1] == "remainder__number"
+
+
+@pytest.mark.parametrize("table", ["reduce", "corr", "keep"])
+def test_pls_that_keeps_nothing_takes_pca_whatever_is_beside_it(table):
+    frame, _, columns = _signal_and_noise(100, 30)
+    frame["number"] = np.arange(100.0)
+    y = np.random.default_rng(11).normal(size=100)
+    options = {"n_columns": 6, "table": table, "statistics": False}
+    tab = lazy.Tabularizer(columns, reducer="pls", **options)
+    with pytest.warns(lazy.LazyWarning, match="reduced by 'pca' instead"):
+        out = tab.fit_transform(frame, y)
+    # The embeddings take their principal components, as with "pca", and
+    # never leave the table, selected or kept, the whole output.
+    expected = lazy.Tabularizer(columns, **options).fit_transform(frame, y)
+    pd.testing.assert_frame_equal(out, expected)
+    assert {tab.methods_["items", c][0] for c in columns} == {"pca"}
+    assert sum(tab.methods_["items", c][1] for c in columns) >= 2
 
 
 def test_pls_predicts_as_well_beside_columns_constant_in_each_fold():
@@ -1394,6 +1515,8 @@ def test_random_directions_share_the_columns_in_proportion_to_the_weights(
         weights=weights,
         reducer="random",
         remainder=remainder,
+        table="reduce",
+        statistics=False,
     ).fit(
         table[["curve", "cutout"]].assign(
             a=np.arange(N_ROWS) % 5, b=table["number"]
@@ -1629,6 +1752,8 @@ def _reducing(**reducer):
         ({"random_state": -1}, "random_state == -1, must be >= 0"),
         ({"block_dropout": 1.0}, "block_dropout == 1.0, must be < 1"),
         ({"network": "cnn"}, "network must be 'mlp' or a torch.nn.Module"),
+        ({"architecture": "deep"}, "architecture must be one of"),
+        ({"weight_decay": -1.0}, "weight_decay == -1.0, must be >= 0"),
     ],
 )
 def test_a_bad_setting_of_the_adaptive_reducer_is_refused_by_name(
@@ -1647,20 +1772,6 @@ def test_outside_a_pipeline_the_mlp_is_pca_and_standard_numbers_and_pickles():
     np.testing.assert_allclose(out, pca)
     again = pickle.loads(pickle.dumps(tab))
     pd.testing.assert_frame_equal(again.transform(X), tab.transform(X))
-
-
-def test_the_mlp_reads_the_tabular_columns_into_every_column():
-    X = _curves()
-    tab = _reducing().set_params(reducer="mlp").fit(X)
-    rng = np.random.default_rng(1)
-    tab.network_["output_weight"] = rng.normal(
-        size=tab.network_["output_weight"].shape
-    )
-    moved = X.assign(number=X["number"] + 1.0)
-    # A component of the curve changes with the number alone.
-    assert not np.allclose(
-        tab.transform(X)["curve__z0"], tab.transform(moved)["curve__z0"]
-    )
 
 
 class _LeftPaddedStatistics(lazy.time.Statistics):
@@ -1797,3 +1908,305 @@ def test_a_categorical_encoder_that_is_not_a_transformer_is_refused(table):
     )
     with pytest.raises(ValueError, match="categorical_encoder must be"):
         tab.fit(table[["number", "notes"]])
+
+
+# The noise floor (#696).
+
+
+def _spiked(n_rows, width, rank, seed):
+    """Rows of ``rank`` strong directions plus unit noise.
+
+    Args:
+        n_rows: The rows.
+        width: The columns.
+        rank: The planted directions, each of variance about 4 * width
+            spread over the columns, far above the noise edge; 0 for pure
+            noise.
+        seed: The seed of the draws.
+
+    Returns:
+        The rows, shape (n_rows, width).
+    """
+    rng = np.random.default_rng(seed)
+    signal = rng.normal(size=(n_rows, rank)) @ (
+        2 * rng.normal(size=(rank, width))
+    )
+    return signal + rng.normal(size=(n_rows, width))
+
+
+def _embedded(**sources):
+    """Encoders and a table of vectors that pass as their own embeddings.
+
+    Args:
+        **sources: Each column's rows, shape (n_rows, width).
+
+    Returns:
+        A tuple (columns, X): the Tabularizer's ``columns`` and the table,
+        one vector per row and column.
+    """
+    columns = {
+        name: _reading._Embedding(
+            names=tuple(f"x{j}" for j in range(rows.shape[1]))
+        )
+        for name, rows in sources.items()
+    }
+    return columns, pd.DataFrame({k: list(v) for k, v in sources.items()})
+
+
+@pytest.mark.parametrize(
+    ("n_varying", "n_rows", "edge"),
+    [(199, 200, 4.0), (796, 200, 9.0), (25, 101, 2.25), (1, 2, 4.0)],
+)
+def test_the_noise_edge_is_one_plus_root_columns_over_dof_squared(
+    n_varying, n_rows, edge
+):
+    # (1 + sqrt(m / (n - 1)))**2: r = 1, 4 and 1/4 give 4, 9 and 9/4.
+    assert tabularizer._noise_edge(n_varying, n_rows) == edge
+
+
+def test_the_eigenvalues_are_read_in_units_of_the_mean_column_variance():
+    rows = _spiked(300, 40, 3, seed=0)
+    z = (rows - rows.mean(axis=0)) / rows.std(axis=0)
+    mean, _, variances = tabularizer._principal_components(
+        z, 40, np.finfo(float).eps
+    )
+    total = float(np.square(z - mean).sum()) / 299
+    got = tabularizer._above_noise(variances, total, 40, 300)
+    assert got == (3, tabularizer._noise_edge(40, 300))
+    # Scaling every column by 2 scales the unit too.
+    assert tabularizer._above_noise(4 * variances, 4 * total, 40, 300) == got
+
+
+def test_a_variance_just_above_or_below_the_edge_is_kept_or_cut():
+    # 4 columns, 101 rows: the edge is (1 + sqrt(4 / 100))**2 = 1.44, in
+    # units of the mean variance, 10 / 4 here.
+    unit, edge = 2.5, 1.44
+    assert tabularizer._noise_edge(4, 101) == pytest.approx(edge, abs=1e-15)
+    for second, kept in ((edge * unit * (1 + 1e-9), 2), (edge * unit, 1)):
+        variances = np.array([5.0, second, 0.1])
+        got = tabularizer._above_noise(variances, 10.0, 4, 101)
+        assert got[0] == kept
+
+
+def test_too_few_rows_or_no_varying_column_keeps_every_component():
+    variances = np.array([3.0, 1.0])
+    assert tabularizer._above_noise(variances, 4.0, 3, 1) == (2, None)
+    assert tabularizer._above_noise(variances, 4.0, 0, 50) == (2, None)
+    assert tabularizer._above_noise(variances, 0.0, 3, 50) == (2, None)
+
+
+def test_pure_noise_keeps_only_its_first_component_above_the_floor():
+    # Over 300 seeds each, no second eigenvalue of noise passed the edge
+    # at 400 x 60, 1,000 x 100 or 2,000 x 200 rows by columns.
+    columns, X = _embedded(noise=_spiked(400, 60, 0, seed=1))
+    tab = lazy.Tabularizer(
+        columns, n_columns=10, remainder="drop", noise_floor=True
+    )
+    # The floor alone leaves the budget short: noise_floor_ says so, and
+    # no warning does.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", lazy.LazyWarning)
+        out = tab.fit_transform(X)
+    assert out.shape == (400, 1)
+    assert tab.methods_ == {("items", "noise"): ("pca", 1)}
+    assert tab.noise_floor_ == {
+        ("items", "noise"): (1, (1 + np.sqrt(60 / 399)) ** 2)
+    }
+
+
+def test_a_planted_rank_above_the_floor_keeps_exactly_that_rank():
+    columns, X = _embedded(planted=_spiked(400, 60, 5, seed=2))
+    tab = lazy.Tabularizer(
+        columns, n_columns=20, remainder="drop", noise_floor=True
+    )
+    tab.fit(X)
+    assert tab.methods_ == {("items", "planted"): ("pca", 5)}
+    assert tab.noise_floor_[("items", "planted")][0] == 5
+    # Without the floor, its noise fills the budget.
+    off = lazy.Tabularizer(columns, n_columns=20, remainder="drop").fit(X)
+    assert off.methods_ == {("items", "planted"): ("pca", 20)}
+    assert off.noise_floor_ == {}
+
+
+def test_the_floor_gives_a_tables_columns_back_from_an_embeddings_noise():
+    # A wide embedding of 3 directions beside a narrow table of 2 factors,
+    # as an image's beside photometry: without the floor, the embedding's
+    # noise outranks the table's small components.
+    rng = np.random.default_rng(3)
+    factors = rng.normal(size=(200, 2))
+    columns, X = _embedded(image=_spiked(200, 150, 3, seed=4))
+    table = factors @ rng.normal(size=(2, 13)) + 0.05 * rng.normal(
+        size=(200, 13)
+    )
+    X = X.join(pd.DataFrame(table, columns=[f"m{j}" for j in range(13)]))
+    y = factors[:, 0] + 0.1 * rng.normal(size=200)
+    off = lazy.Tabularizer(columns, n_columns=16).fit(X, y)
+    assert off.methods_["table", None][0] == "corr"
+    assert off.methods_["table", None][1] < 13
+    on = lazy.Tabularizer(columns, n_columns=16, noise_floor=True).fit(X, y)
+    assert on.methods_ == {
+        ("items", "image"): ("pca", 3),
+        ("table", None): ("pass", 13),
+    }
+    # The table, selected, is ranked as without the floor.
+    assert list(on.noise_floor_) == [("items", "image")]
+
+
+@pytest.mark.parametrize("method", ["random", "pls"])
+def test_a_mixed_pool_floors_only_the_pca_embeddings(method):
+    # Embeddings of "pca" beside an embedding of another method, a block
+    # of statistics of images and a table reduced by PCA: every source is
+    # ranked by its principal components' variance, and the embeddings of
+    # "pca" alone are cut at the floor.
+    rng = np.random.default_rng(9)
+    n_rows = 200
+    planted = _spiked(n_rows, 60, 2, seed=10)
+    other = _spiked(n_rows, 40, 2, seed=11)
+    columns, X = _embedded(planted=planted, other=other)
+    columns["other"] = lazy.Source(columns["other"], method=method)
+    columns["cutout"] = "image_pixels"
+    X["cutout"] = [rng.uniform(size=(6, 6, 3)) for _ in range(n_rows)]
+    X = X.join(pd.DataFrame(rng.normal(size=(n_rows, 8))).add_prefix("t"))
+    y = planted[:, 0] + other[:, 0] + rng.normal(size=n_rows)
+    params = {"n_columns": 60, "table": "reduce", "random_state": 0}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        off = lazy.Tabularizer(columns, **params).fit(X, y)
+        on = lazy.Tabularizer(columns, noise_floor=True, **params).fit(X, y)
+    assert {method for method, _ in on.methods_.values()} >= {"pca", method}
+    assert set(on.noise_floor_) == {("items", "planted"), ("items", "cutout")}
+    assert on.methods_["items", "planted"] == ("pca", 2)
+    assert off.methods_["items", "planted"][1] > 2
+    # The sources left whole share the columns freed.
+    for key in (("statistics", "cutout"), ("table", None)):
+        assert on.methods_[key][1] >= off.methods_[key][1]
+
+
+def test_a_source_with_a_budget_of_its_own_is_not_floored():
+    columns, X = _embedded(
+        noise=_spiked(200, 60, 0, seed=12), shared=_spiked(200, 40, 3, 13)
+    )
+    columns["noise"] = lazy.Source(columns["noise"], columns=8)
+    tab = lazy.Tabularizer(
+        columns, n_columns=20, remainder="drop", noise_floor=True
+    ).fit(X)
+    assert tab.methods_["items", "noise"] == ("pca", 8)
+    assert list(tab.noise_floor_) == [("items", "shared")]
+
+
+def test_a_rank_deficient_budget_warns_with_the_floor_on_too(table):
+    tab = lazy.Tabularizer(
+        {"curve": _ThreeDirections()},
+        n_columns=6,
+        remainder="drop",
+        noise_floor=True,
+    )
+    with pytest.warns(lazy.LazyWarning, match="span only 3 directions"):
+        out = tab.fit_transform(table)
+    assert out.shape[1] <= 3
+
+
+def test_without_the_floor_or_with_one_that_cuts_nothing_the_output_is_same(
+    table,
+):
+    # The default is off, and a floor that cuts no component changes no
+    # bit: the planted rank, 5, is above a budget of 3.
+    columns = {"curve": "time_statistics", "notes": "text_hashing"}
+    X = table[["number", "curve", "notes"]]
+    default = lazy.Tabularizer(columns, n_columns=5).fit_transform(X)
+    off = lazy.Tabularizer(columns, n_columns=5, noise_floor=False)
+    pd.testing.assert_frame_equal(
+        off.fit_transform(X), default, check_exact=True
+    )
+    planted, X = _embedded(planted=_spiked(100, 30, 5, seed=7))
+    expected = lazy.Tabularizer(planted, n_columns=3).fit_transform(X)
+    on = lazy.Tabularizer(planted, n_columns=3, noise_floor=True)
+    pd.testing.assert_frame_equal(
+        on.fit_transform(X), expected, check_exact=True
+    )
+    assert on.noise_floor_ == {}
+
+
+def test_a_floor_that_is_not_a_bool_is_refused(table):
+    tab = lazy.Tabularizer({"notes": "text_hashing"}, noise_floor="mp")
+    with pytest.raises(ValueError, match="noise_floor must be True or False"):
+        tab.fit(table[["number", "notes"]])
+
+
+def test_a_pickle_from_before_the_floor_loads_without_it():
+    columns, X = _embedded(planted=_spiked(100, 30, 2, seed=8))
+    fitted = lazy.Tabularizer(columns, n_columns=4).fit(X)
+    state = pickle.loads(pickle.dumps(fitted)).__getstate__()
+    del state["noise_floor"], state["noise_floor_"]
+    old = tabularizer.Tabularizer.__new__(tabularizer.Tabularizer)
+    old.__setstate__(state)
+    assert old.get_params()["noise_floor"] is False
+    assert old.noise_floor_ == {}
+    pd.testing.assert_frame_equal(
+        old.transform(X), fitted.transform(X), check_exact=True
+    )
+
+
+@pytest.mark.parametrize("table_mode", ["corr", "reduce"])
+def test_an_all_missing_categorical_column_warns_and_encodes_safely(
+    table, table_mode
+):
+    typed = _typed(table)
+    empty_cat = typed.assign(
+        all_missing=pd.Series([None] * len(typed), dtype=object)
+    )
+    tab = lazy.Tabularizer(
+        {"notes": "text_hashing"}, n_columns=6, table=table_mode
+    )
+    with pytest.warns(lazy.LazyWarning, match="'all_missing'.*0 encoded"):
+        fit_out = tab.fit_transform(empty_cat, typed["number"])
+    assert not any(
+        pos == empty_cat.drop(columns=["notes"]).columns.get_loc("all_missing")
+        for pos, _, _ in tab.table_encoders_
+    )
+    # Transform succeeds even when held-out rows contain non-null strings.
+    test_df = empty_cat.copy()
+    test_df.loc[test_df.index[0], "all_missing"] = "unseen"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        test_out = tab.transform(test_df)
+    pd.testing.assert_frame_equal(test_out, fit_out, check_exact=True)
+
+
+@pytest.mark.parametrize("architecture", ["separate", "joint"])
+def test_an_all_missing_categorical_column_works_with_adaptive_reducer(
+    monkeypatch, architecture
+):
+    pytest.importorskip("torch")
+    backend_fakes.install("limix", monkeypatch)
+    rng = np.random.default_rng(7)
+    n_rows = 40
+    words = np.array(["alpha beta", "gamma delta", "eps zeta", "eta theta"])
+    frame = pd.DataFrame(
+        {
+            "notes": words[rng.integers(0, len(words), n_rows)],
+            "all_missing": pd.Series([None] * n_rows, dtype=object),
+        }
+    )
+    y = rng.normal(size=n_rows)
+    tab = lazy.Tabularizer(
+        {"notes": "text_hashing"},
+        n_columns=4,
+        table=lazy.Source(columns=1),
+        reducer=encoders.AdaptiveReducer(
+            n_steps=1, architecture=architecture, random_state=0
+        ),
+    )
+    model = lazy.LazyModel(
+        "limix", n_estimators=2, device="cpu", progress=False
+    )
+    pipe = lazy.make_pipeline(tab, model)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        pipe.fit(frame, y)
+        test_df = frame.copy()
+        test_df.loc[test_df.index[0], "all_missing"] = "unseen"
+        fit_out = pipe[0].transform(frame)
+        test_out = pipe[0].transform(test_df)
+    pd.testing.assert_frame_equal(test_out, fit_out, check_exact=True)
+    assert ("table", None) not in pipe[0].methods_

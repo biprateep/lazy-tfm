@@ -7,8 +7,11 @@ import warnings
 
 import numpy as np
 import pytest
+import standins
 
 import lazy
+from lazy import base
+from lazy import metrics
 
 
 def test_dc1_grid_matches_the_challenge_output_format():
@@ -161,17 +164,14 @@ _BUILDERS = {
 
 
 @pytest.mark.parametrize("build", _BUILDERS.values(), ids=_BUILDERS)
-def test_a_grid_built_without_normalization_warns_once_and_stays_trapezoid(
+def test_a_grid_built_without_normalization_defaults_to_histogram(
     build,
 ):
-    with pytest.warns(FutureWarning, match="lazy 0.8.0") as record:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
         grid = build()
-    assert len(record) == 1
-    assert "normalization was not passed" in str(record[0].message)
-    assert "'trapezoid' to 'histogram'" in str(record[0].message)
-    assert "normalization='trapezoid' to keep" in str(record[0].message)
-    assert record[0].filename == __file__
-    assert grid.normalization == "trapezoid"
+    assert grid.normalization == "histogram"
+    np.testing.assert_array_equal(grid.histogram_edges, grid.edges)
 
 
 @pytest.mark.parametrize("normalization", ["trapezoid", "histogram"])
@@ -183,9 +183,116 @@ def test_a_grid_built_with_normalization_does_not_warn(build, normalization):
     assert grid.normalization == normalization
 
 
-def test_the_grids_lazy_builds_for_itself_do_not_warn():
+def test_implicit_histogram_differs_from_trapezoid_on_nonuniform_bins():
+    edges = np.array([0.0, 0.2, 1.0, 4.0])
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        lazy.as_grid(np.linspace(0.05, 0.95, 10))
-        lazy.base.default_grid(0.0, 1.0)
-        copy.deepcopy(lazy.datasets.DC1_GRID)
+        implicit = lazy.Grid.from_edges(edges)
+        explicit = lazy.Grid.from_edges(edges, normalization="trapezoid")
+
+    assert lazy.Grid(edges) == implicit
+    assert lazy.Grid.from_edges(edges, normalization="histogram") == implicit
+    assert lazy.Grid(edges, normalization="trapezoid") == explicit
+    assert implicit.normalization == "histogram"
+    assert explicit.normalization == "trapezoid"
+    assert implicit != explicit
+
+    # Non-uniform density rows: mass and integrated densities differ.
+    raw = np.array([[2.0, 1.0, 0.5], [1.0, 3.0, 2.0]])
+    p_hist = implicit.normalize(raw)
+    p_trap = explicit.normalize(raw)
+    np.testing.assert_allclose(np.sum(p_hist * implicit.widths, axis=1), 1.0)
+    np.testing.assert_allclose(
+        np.trapezoid(p_trap, explicit.centers, axis=1), 1.0
+    )
+    assert not np.allclose(np.trapezoid(p_hist, explicit.centers, axis=1), 1.0)
+    assert not np.allclose(np.sum(p_trap * implicit.widths, axis=1), 1.0)
+    assert not np.allclose(p_hist, p_trap)
+
+    # Endpoints: histogram weights end bins by their full edge widths, whereas
+    # trapezoid weights endpoints by half the adjacent center spacing.
+    assert not np.allclose(p_hist[:, 0], p_trap[:, 0])
+    assert not np.allclose(p_hist[:, -1], p_trap[:, -1])
+    endpoints = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    p_end_hist = implicit.normalize(endpoints)
+    p_end_trap = explicit.normalize(endpoints)
+    np.testing.assert_allclose(
+        [p_end_hist[0, 0], p_end_hist[1, -1]],
+        [1.0 / implicit.widths[0], 1.0 / implicit.widths[-1]],
+    )
+    centers = implicit.centers
+    np.testing.assert_allclose(
+        [p_end_trap[0, 0], p_end_trap[1, -1]],
+        [
+            1.0 / (0.5 * (centers[1] - centers[0])),
+            1.0 / (0.5 * (centers[-1] - centers[-2])),
+        ],
+    )
+
+    # CDF across all bins (including column 0 and last column): histogram adds
+    # prior bin masses plus half the current bin, while trapezoid goes 0 to 1.
+    cdf_hist = implicit.cdf(p_hist)
+    cdf_trap = explicit.cdf(p_trap)
+    masses = p_hist * implicit.widths
+    expected_hist_cdf = np.cumsum(masses, axis=1) - 0.5 * masses
+    np.testing.assert_allclose(cdf_hist, expected_hist_cdf)
+    assert np.all(cdf_hist[:, 0] > 0.0)
+    assert np.all(cdf_hist[:, -1] < 1.0)
+    np.testing.assert_allclose(cdf_trap[:, 0], 0.0)
+    np.testing.assert_allclose(cdf_trap[:, -1], 1.0)
+    assert not np.allclose(cdf_hist, cdf_trap)
+
+    # Metrics on the implicit grid follow histogram normalization too.
+    y_true = np.array([0.15, 2.2])
+    assert metrics.cde_loss(y_true, implicit, p_hist) == pytest.approx(
+        metrics.cde_loss(
+            y_true,
+            lazy.Grid.from_edges(edges, normalization="histogram"),
+            p_hist,
+        )
+    )
+    assert metrics.cde_loss(y_true, implicit, p_hist) != pytest.approx(
+        metrics.cde_loss(y_true, explicit, p_trap)
+    )
+
+
+def test_from_centers_keeps_trapezoid_without_warning():
+    centers = np.linspace(0.05, 0.95, 10)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        grid = lazy.Grid.from_centers(centers)
+    assert grid.normalization == "trapezoid"
+    assert grid.histogram_edges is None
+
+
+def test_array_y_grid_keeps_trapezoid_without_warning():
+    centers = np.linspace(0.05, 1.95, 20)
+    X = np.column_stack([np.linspace(0.0, 2.0, 4), np.zeros(4)])
+    y = np.linspace(0.0, 2.0, 4)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        coerced = lazy.as_grid(centers)
+        fitted_with_array = standins.GaussianDummy(y_grid=centers).fit(X, y)
+        model = standins.GaussianDummy().fit(X, y)
+        pdfs = model.predict_proba(X, y_grid=centers)
+    assert coerced.normalization == "trapezoid"
+    assert coerced.histogram_edges is None
+    assert fitted_with_array.grid_.normalization == "trapezoid"
+    np.testing.assert_allclose(np.trapezoid(pdfs, centers, axis=1), 1.0)
+
+
+def test_default_grid_keeps_trapezoid_without_warning():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        grid = base.default_grid(-1.0, 3.0)
+    assert grid.normalization == "trapezoid"
+    assert grid.histogram_edges is None
+
+
+def test_dc1_grid_keeps_trapezoid_without_warning():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        copied = copy.deepcopy(lazy.datasets.DC1_GRID)
+    assert lazy.datasets.DC1_GRID.normalization == "trapezoid"
+    assert lazy.datasets.DC1_GRID.histogram_edges is None
+    assert copied.normalization == "trapezoid"

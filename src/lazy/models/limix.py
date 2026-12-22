@@ -19,7 +19,8 @@ on the context and the seed, never on the other queries in its chunk:
 
 * each member's feature preprocessing is fitted on the context alone
   (:mod:`lazy.models._limix_preprocess`), with upstream's own classes and
-  seeds, and without categorical detection or encoding;
+  seeds, encoding only the categorical columns marked by
+  ``categorical_features`` (no heuristic detection);
 * the feature positional embedding is drawn from a dedicated CPU generator;
 * the key/value cache (``kv_cache``, default on) is a port: the context goes
   through the network once, at fit, and each chunk of queries attends to it
@@ -44,16 +45,20 @@ see :data:`lazy.CHECKPOINTS`.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import dataclasses
 import functools
 from importlib import util
+import math
 import pathlib
 import types
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
+from scipy import special
+from sklearn import preprocessing
 
 from lazy import _typing
 from lazy import _warnings
@@ -90,23 +95,27 @@ once its recipe is checked against upstream's.
 class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     """Target distributions from LimiX-2's bucket probabilities.
 
-    Every feature is numeric. Upstream would treat a column with fewer than
-    four distinct values as categorical (on contexts of 100 rows or more) and
-    encode it; across the package no model infers categoricals, so LimiX does
-    not either.
+    Only columns marked by ``categorical_features`` are encoded as
+    categorical, using LimiX's own ``CategoricalFeatureEncoder`` fitted on
+    the context alone. Upstream would also infer a column with fewer than four
+    distinct values as categorical (on contexts of 100 rows or more); across
+    the package no model infers categoricals, so LimiX does not either.
 
     Under ``transforms="auto"`` each member runs one of upstream's pipelines,
     pinned in :data:`lazy.models._limix_preprocess.RECIPE`: its constant and
     all-missing context columns dropped, then either a uniform quantile
     transform with the original columns and SVD components appended, or
     upstream's Yeo-Johnson (missing values imputed to the mean,
-    standardized), then the column shuffle. Under an explicit
-    ``transforms`` a member sees that transform and what LimiX cannot do
-    without: the constant and all-missing columns dropped, and inside the
-    network missing values replaced by the context mean (with an indicator),
-    each column standardized on the context and clipped at 100 standard
-    deviations. Either way the context targets are standardized (mean and
-    sample standard deviation), as the buckets are in those units.
+    standardized), any marked categorical columns encoded, then the column
+    shuffle. Under an explicit ``transforms`` a member sees that transform,
+    any marked categorical columns encoded with upstream's
+    ``CategoricalFeatureEncoder`` using ``"onehot"`` (with
+    ``onehot_size_fallback=True``), and what LimiX cannot do without: the
+    constant and all-missing columns dropped, and inside the network missing
+    values replaced by the context mean (with an indicator), each column
+    standardized on the context and clipped at 100 standard deviations. Either
+    way the context targets are standardized (mean and sample standard
+    deviation), as the buckets are in those units.
 
     The parameters every backend shares mean what :doc:`/guide/interface`
     states; each entry below adds only what differs on LimiX-2.
@@ -156,7 +165,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         random_state: The ensemble's seed. A group of members is run with
             the seed of its first member, ``i``, drawn from
             ``SeedSequence([random_state, i])``, which seeds each member's
-            rebalancing and shuffle as upstream's ``seed`` does, and its
+            rebalancing, categorical encoding and shuffle as upstream's
+            ``seed`` does, and its
             feature positional embedding.
         chunk_size: Query rows per forward pass; exact up to float rounding.
         softmax_temperature: Divides the bucket logits before the softmax.
@@ -171,6 +181,13 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             ``"auto"`` is off under any ``transforms``, as None is.
         progress: A progress bar over the query rows.
         verbose: Print log messages to stdout.
+        task: ``"auto"``, ``"regression"`` or ``"classification"``; the
+            classification head takes up to 10 classes.
+        class_shuffle: Whether each member sees a balanced class
+            permutation (``False`` gives identity permutations).
+        class_prior: Target class prior for classifiers: ``"context"`` (the
+            default), ``"uniform"``, a mapping ``{label: weight}``, or a
+            sequence of weights matching ``classes_``.
 
     Attributes:
         grid_: The resolved default output grid.
@@ -211,13 +228,14 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     kv_cache_rtol = 1e-4  # Float rounding: the cached rows batch differently.
     # LimiX-2 clips no outliers; outlier_threshold is scaffolded by SoftClip.
     native_outlier_clipping = False
-    native_categorical = False
+    native_categorical = True
     # LimiX's own shuffler permutes the columns its pipeline outputs, the
     # original columns and the SVD components among the rest, as upstream
     # does, so a member that runs on its own shuffles natively too.
     native_feature_shuffle = True
     recommended_max_context = 20_000
     recipes = _RECIPES
+    max_classes = dict.fromkeys(_RECIPES, 10)
     # LimiXPredictor's default, the value LimiX-2 was released with.
     softmax_temperature_key = "softmax_temperature"
     # No outlier_threshold_key: LimiX-2 clips nothing. LimiXPredictor stores
@@ -247,6 +265,10 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         outlier_threshold: float | str | None = "auto",
         progress: _progress.Progress = "auto",
         verbose: bool = False,
+        task: str = "auto",
+        class_shuffle: bool = True,
+        class_prior: Any = "context",
+        class_extension: str = "auto",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -265,6 +287,10 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         self.outlier_threshold = outlier_threshold
         self.progress = progress
         self.verbose = verbose
+        self.task = task
+        self.class_shuffle = class_shuffle
+        self.class_prior = class_prior
+        self.class_extension = class_extension
 
     # -- the per-backend interface -------------------------------------------
 
@@ -341,21 +367,29 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             "attribution": "Built with StableAI LimiX",
         }
         network = self._network()
-        self.borders_ = np.asarray(
-            network._reg_borders.detach().cpu().numpy(),  # noqa: SLF001 - no public accessor upstream.
-            dtype=np.float64,
-        )
-        self.n_buckets_ = int(self.borders_.size - 1)
+        if not self._classifies():
+            self.borders_ = np.asarray(
+                network._reg_borders.detach().cpu().numpy(),  # noqa: SLF001 - no public accessor upstream.
+                dtype=np.float64,
+            )
+            self.n_buckets_ = int(self.borders_.size - 1)
 
     def _before_fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
         del X, y  # Unused: only the reason for no caches is reset.
         self._uncached_reason = None
 
+    @_ensemble.own_precision()
+    def _fit_classes(self, X: Any, y: _typing.IntArray) -> None:
+        self._uncached_reason = None
+        super()._fit_classes(X, y)
+        if self.n_classes_ > 1:
+            self._after_fit()
+
     def _after_fit(self) -> None:
         tokens: dict[int, str] = {}
-        for group, handle in zip(
-            self.member_groups_, self.handles_, strict=True
-        ):
+        for group, handle in self._iter_group_handles():
+            if not handle["members"]:
+                continue
             for member, entry in zip(
                 group.members, handle["members"], strict=True
             ):
@@ -368,6 +402,75 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             self._cache_members()
         self._warn_if_uncached()
 
+    def _group_member_specs(
+        self, group: _members.MemberGroup
+    ) -> tuple[tuple[str, ...], list[tuple[int, int, int]]]:
+        """The pipeline tokens and seeds for each member in ``group``."""
+        recipe = _limix_preprocess.auto_tokens(self._n_members())
+        tokens = group.native_transforms or tuple(
+            recipe[member.index] for member in group.members
+        )
+        seeds = _limix_preprocess.member_seeds(group.seed, group.n_members)
+        return tokens, list(seeds)
+
+    def _fit_group_members(
+        self,
+        X: _typing.FloatArray,
+        group: _members.MemberGroup,
+        targets: Sequence[Any],
+        *,
+        task: str = "regression",
+        permutations: Sequence[_typing.IntArray] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fits each member's pipeline and builds its stream entry."""
+        categorical = self._categorical_columns(group)
+        tokens, seeds = self._group_member_specs(group)
+        members = []
+        for idx, (token, member_seed, target) in enumerate(
+            zip(tokens, seeds, targets, strict=True)
+        ):
+            pipeline = _limix_preprocess.MemberPipeline(
+                token, member_seed, shuffle=group.feature_shuffle
+            ).fit(X, categorical=categorical)
+            entry: dict[str, Any] = {
+                "pipeline": pipeline,
+                "member": _limix_stream.Member(
+                    pipeline.transform(X), target, seed=group.seed, task=task
+                ),
+                "cache": None,
+                "use_cache": False,
+            }
+            if permutations is not None:
+                entry["permutation"] = permutations[idx]
+            members.append(entry)
+        return members
+
+    def _fit_class_group(
+        self,
+        X: _typing.FloatArray,
+        y: _typing.IntArray,
+        group: _members.MemberGroup,
+    ) -> Any:
+        present = np.unique(y)
+        if present.size == 1:
+            return {"members": [], "constant_class": int(present[0])}
+        _, local_y = np.unique(y, return_inverse=True)
+        scaler, scaled_X = _fit_cls_scaler(X)
+        permutations = _class_permutations(
+            group.n_members,
+            len(present),
+            group.seed,
+            shuffle=self.class_shuffle,
+        )
+        members = self._fit_group_members(
+            scaled_X,
+            group,
+            [p[local_y].astype(np.float32) for p in permutations],
+            task="classification",
+            permutations=permutations,
+        )
+        return {"members": members, "present": present, "scaler": scaler}
+
     def _fit_group(
         self,
         X: _typing.FloatArray,
@@ -376,28 +479,32 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
     ) -> Any:
         mean, std = _standardisation(y)
         _bucket_edges(self.borders_, mean, std)  # Fails early if they merge.
-        recipe = _limix_preprocess.auto_tokens(self._n_members())
-        tokens = group.native_transforms or tuple(
-            recipe[member.index] for member in group.members
+        members = self._fit_group_members(
+            X, group, [(y - mean) / std] * group.n_members
         )
-        seeds = _limix_preprocess.member_seeds(group.seed, group.n_members)
-        members = []
-        for token, member_seed in zip(tokens, seeds, strict=True):
-            pipeline = _limix_preprocess.MemberPipeline(
-                token, member_seed, shuffle=group.feature_shuffle
-            ).fit(X)
-            member = _limix_stream.Member(
-                pipeline.transform(X), (y - mean) / std, seed=group.seed
-            )
-            members.append(
-                {
-                    "pipeline": pipeline,
-                    "member": member,
-                    "cache": None,
-                    "use_cache": False,
-                }
-            )
         return {"members": members, "mean": mean, "std": std}
+
+    def _predict_class_group(
+        self, handle: Any, X: _typing.FloatArray
+    ) -> _typing.FloatArray:
+        full = np.full((len(X), self._group_n_classes()), -np.inf)
+        if "constant_class" in handle:
+            full[:, handle["constant_class"]] = 0.0
+            return full
+        present = handle["present"]
+        scaled_X = _apply_cls_scaler(handle["scaler"], X)
+        temperature = self._temperature()
+        member_log_probs = []
+        for entry in handle["members"]:
+            logits = self._member_logits(entry, scaled_X)[:, : len(present)]
+            scaled = logits.astype(np.float64) / temperature
+            reordered = scaled[..., entry["permutation"]]
+            member_log_probs.append(special.log_softmax(reordered, axis=-1))
+        pooled = special.logsumexp(member_log_probs, axis=0) - np.log(
+            len(member_log_probs)
+        )
+        full[:, present] = pooled
+        return full
 
     def _predict_group(
         self, handle: Any, X: _typing.FloatArray
@@ -409,6 +516,87 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         edges = _bucket_edges(self.borders_, handle["mean"], handle["std"])
         return distributions.HistogramDistribution(edges, masses)
 
+    def _forward_class_group(
+        self,
+        handle: Any,
+        X: Any,
+        y: _typing.IntArray,
+        query: Any,
+        group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
+        members: Sequence[int] | None = None,
+    ) -> _differentiable.TorchCategorical:
+        del context_moves
+        import torch  # noqa: PLC0415 - an optional, heavy extra.
+
+        full = torch.full(
+            (len(query), self._group_n_classes()),
+            -math.inf,
+            dtype=torch.float64,
+        )
+        present, local_y = np.unique(y, return_inverse=True)
+        if present.size < 2:
+            full[:, int(present[0])] = 0.0
+            return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+        temperature = self._temperature()
+        network = self._network()
+        _differentiable.frozen(network)
+        # Scale identically to _fit_class_group (_cls_scaled) in float32,
+        # keeping the computation on the CPU autograd graph.
+        context, scaled_query = _cls_scaled_torch(
+            X.cpu().double(), query.cpu().double()
+        )
+        # Match _fit_class_group's float32 scaled_X so MemberPipeline and
+        # _fitted_cache agree bit-for-bit on classification passes.
+        values = context.detach().numpy().astype(np.float32)
+        cached = self._caches_context(X) and _limix_stream.cache_supported(
+            network
+        )
+        entries = handle["members"]
+        permutations = (
+            [entry["permutation"] for entry in entries]
+            if len(present) == len(handle["present"])
+            else _class_permutations(
+                group.n_members,
+                len(present),
+                group.seed,
+                shuffle=self.class_shuffle,
+            )
+        )
+        log_probabilities = []
+        for run in _differentiable.member_runs(
+            members, len(entries), group.n_members
+        ):
+            entry = entries[run]
+            fitted = entry["pipeline"]
+            pipeline = _limix_preprocess.MemberPipeline(
+                fitted.token, fitted.seeds, shuffle=fitted.shuffle
+            ).fit(values)
+            member_context, member_query = pipeline.forward(
+                context, scaled_query
+            )
+            permutation = permutations[run]
+            target = permutation[local_y].astype(np.float32)
+            forward = self._graph_forward(
+                entry, member_context, target, cached=cached
+            )
+            logits = forward(
+                network,
+                member_context,
+                target,
+                member_query,
+                seed=entry["member"].seed,
+                mixed_precision=self.mixed_precision_,
+                task="classification",
+            )[:, : len(present)]
+            scaled = logits.cpu().double() / temperature
+            log_probabilities.append(
+                scaled[..., permutation].log_softmax(dim=-1)
+            )
+        full[:, present] = _differentiable.mean_of_softmaxes(log_probabilities)
+        return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+
     def _forward_group(
         self,
         handle: Any,
@@ -416,6 +604,9 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         y: _typing.FloatArray,
         query: Any,
         group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
+        members: Sequence[int] | None = None,
     ) -> _differentiable.TorchHistogram:
         """The group's members, on the graph; see the base class.
 
@@ -427,7 +618,9 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         does, and the members' probabilities are averaged, as
         :meth:`_predict_group` averages them.
         """
-        del group  # Unused: each member's pipeline holds its recipe.
+        # Unused: each member's pipeline holds its recipe, and is fitted
+        # again on X, moved or not.
+        del context_moves
         mean, std = _standardisation(y)
         edges = _bucket_edges(self.borders_, mean, std)
         target = (y - mean) / std
@@ -442,8 +635,12 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         cached = self._caches_context(X) and _limix_stream.cache_supported(
             network
         )
+        entries = handle["members"]
         log_probabilities = []
-        for entry in handle["members"]:
+        for run in _differentiable.member_runs(
+            members, len(entries), group.n_members
+        ):
+            entry = entries[run]
             fitted = entry["pipeline"]
             pipeline = _limix_preprocess.MemberPipeline(
                 fitted.token, fitted.seeds, shuffle=fitted.shuffle
@@ -472,11 +669,20 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         self,
         entry: dict[str, Any],
         x: Any,
-        y: _typing.FloatArray,
+        y: npt.NDArray[np.floating[Any]],
         *,
         cached: bool,
     ) -> Callable[..., Any]:
         """The member's network on the graph, with its context's cache or not.
+
+        When ``cached`` is False, returns the whole forward pass
+        (:func:`_limix_stream.forward_graph`). Otherwise reuses fit's cache
+        when fit kept one and context and targets match; if not (including
+        when fit left all members uncached because together they exceeded the
+        budget), builds one temporary cache (``cache=None``) whenever
+        :meth:`_cache_fits` passes, falling back to
+        :func:`_limix_stream.forward_graph` only when one member's cache
+        exceeds the budget.
 
         Args:
             entry: The member, as :meth:`_fit_group` records it.
@@ -487,18 +693,36 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
 
         Returns:
             :func:`_limix_stream.forward_graph_cached`, with the cache that
-            fit keeps when the context is fit's, or
-            :func:`_limix_stream.forward_graph`.
+            fit keeps when the context is fit's or ``None`` when a temporary
+            cache fits, or :func:`_limix_stream.forward_graph`.
         """
         if not cached:
             return _limix_stream.forward_graph
+        fit_cache = self._fitted_cache(entry, x, y)
+        if fit_cache is not None:
+            return functools.partial(
+                _limix_stream.forward_graph_cached,
+                cache=fit_cache,
+            )
+        if not self._cache_fits(x):
+            return _limix_stream.forward_graph
         return functools.partial(
             _limix_stream.forward_graph_cached,
-            cache=self._fitted_cache(entry, x, y),
+            cache=None,
         )
 
+    def _cache_fits(self, x: Any) -> bool:
+        """Whether one member's temporary context cache fits in free memory."""
+        network = self._network()
+        free = _free_device_memory(network)
+        if free is None:
+            return True
+        dtype = _cache_dtype(network, mixed_precision=self.mixed_precision_)
+        needed = _limix_stream.cache_bytes(network, len(x), x.shape[1], dtype)
+        return needed <= _CACHE_MEMORY_FRACTION * free
+
     def _fitted_cache(
-        self, entry: dict[str, Any], x: Any, y: _typing.FloatArray
+        self, entry: dict[str, Any], x: Any, y: npt.NDArray[np.floating[Any]]
     ) -> list[Any] | None:
         """The member's cache from fit, if the pass gives it fit's context.
 
@@ -509,15 +733,19 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             y: The pass's standardized targets, shape (n_rows,).
 
         Returns:
-            The cache, or None if the member has none or its context
-            differs from the pass's in any value.
+            The cache, or None if the member was left uncached at fit or its
+            context differs from the pass's in any value.
         """
         member = entry["member"]
         if not (self.kv_cache_ and entry["use_cache"]):
             return None
         same = (
             x.shape == member.x.shape
-            and np.array_equal(x.detach().numpy(), member.x, equal_nan=True)
+            and np.array_equal(
+                x.detach().numpy().astype(member.x.dtype),
+                member.x,
+                equal_nan=True,
+            )
             and np.array_equal(y, member.y)
         )
         return entry["cache"] if same else None
@@ -585,6 +813,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         entries = []
         for handle in self.handles_:
             entries.extend(handle["members"])
+        if not entries:
+            return
         dtype = _cache_dtype(network, mixed_precision=self.mixed_precision_)
         needed = sum(
             _limix_stream.cache_bytes(
@@ -639,6 +869,8 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
         entries = []
         for handle in self.handles_:
             entries.extend(handle["members"])
+        if not entries:
+            return
         uncached = sum(not entry["use_cache"] for entry in entries)
         if self._uncached_reason is None or not uncached:
             return
@@ -656,25 +888,30 @@ class LimiXBarDistribution(_ensemble.ContextEnsembleEstimator):
             _ensemble.PerformanceWarning,
         )
 
-    def _member_probabilities(
+    def _member_logits(
         self, entry: dict[str, Any], X: _typing.FloatArray
     ) -> _typing.FloatArray:
-        """One member's bucket probabilities for some query rows."""
+        """One member's raw logits for some query rows."""
         network = self._network()
         member = entry["member"]
         queries = entry["pipeline"].transform(X)
         if self.kv_cache_ and entry["use_cache"]:
-            logits = _limix_stream.decode(
+            return _limix_stream.decode(
                 network,
                 member,
                 entry["cache"],
                 queries,
                 mixed_precision=self.mixed_precision_,
             )
-        else:
-            logits = _limix_stream.forward(
-                network, member, queries, mixed_precision=self.mixed_precision_
-            )
+        return _limix_stream.forward(
+            network, member, queries, mixed_precision=self.mixed_precision_
+        )
+
+    def _member_probabilities(
+        self, entry: dict[str, Any], X: _typing.FloatArray
+    ) -> _typing.FloatArray:
+        """One member's bucket probabilities for some query rows."""
+        logits = self._member_logits(entry, X)
         return _bucket_head.softmax(
             logits.astype(np.float64), self._temperature()
         )
@@ -706,6 +943,31 @@ def _unpickle(
     if fitted:
         _limix_source.load()
     return cls.__new__(cls)
+
+
+def _class_permutations(
+    n_members: int, n_classes: int, seed: int, *, shuffle: bool
+) -> list[_typing.IntArray]:
+    """Permutations mapping local class indices to network slots per member.
+
+    Follows upstream ``LimiXPredictor._predict_cls`` balanced sampling when
+    ``shuffle`` is true, and returns the identity order otherwise.
+    """
+    if not shuffle:
+        return [np.arange(n_classes, dtype=np.intp) for _ in range(n_members)]
+    rng = np.random.default_rng(seed)
+    shufflings = np.argsort(rng.random((n_members * 3, n_classes)), axis=1)
+    unique = np.unique(shufflings, axis=0)
+    balance_count = n_members // len(unique)
+    permutations: list[_typing.IntArray] = []
+    for row in unique:
+        permutations.extend([row] * balance_count)
+    remainder = n_members % len(unique)
+    if remainder > 0:
+        permutations.extend(
+            unique[i] for i in rng.choice(len(unique), size=remainder)
+        )
+    return permutations
 
 
 def _standardisation(y: _typing.FloatArray) -> tuple[float, float]:
@@ -764,6 +1026,86 @@ def _cache_dtype(network: Any, *, mixed_precision: bool) -> Any:
 def _release_device_memory(network: Any) -> None:
     """Returns the memory PyTorch holds unused on the network's GPU."""
     _device.release_memory(next(network.parameters()).device)
+
+
+def _fit_cls_scaler(
+    X: _typing.FloatArray,
+) -> tuple[tuple[Any, npt.NDArray[np.bool_]], _typing.FloatArray]:
+    """Fits upstream's classification ``MinMaxScaler`` on non-empty columns."""
+    return _cls_scaled(None, X)
+
+
+def _apply_cls_scaler(
+    state: tuple[Any, npt.NDArray[np.bool_]], X: _typing.FloatArray
+) -> _typing.FloatArray:
+    """Applies the fitted classification ``MinMaxScaler`` and casts float32."""
+    return _cls_scaled(state, X)[1]
+
+
+def _cls_scaled(
+    state: tuple[Any, npt.NDArray[np.bool_]] | None, X: _typing.FloatArray
+) -> tuple[tuple[Any, npt.NDArray[np.bool_]], _typing.FloatArray]:
+    """Fits (``state is None``) or applies classification ``MinMaxScaler``."""
+    values = np.asarray(X, dtype=np.float64)
+    if state is None:
+        finite_col = ~np.isnan(values).all(axis=0)
+        scaler = preprocessing.MinMaxScaler() if finite_col.any() else None
+        transform = scaler.fit_transform if scaler is not None else None
+    else:
+        scaler, finite_col = state
+        transform = scaler.transform if scaler is not None else None
+    if finite_col.all() and transform is not None:
+        scaled = transform(values)
+    else:
+        scaled = np.full(values.shape, np.nan, dtype=np.float64)
+        if transform is not None:
+            scaled[:, finite_col] = transform(values[:, finite_col])
+    return (scaler, finite_col), np.asarray(scaled, dtype=np.float32)
+
+
+def _cls_scaled_torch(context: Any, query: Any) -> tuple[Any, Any]:
+    """Differentiable twin of :func:`_cls_scaled` in float32 via CPU float64.
+
+    Matches :func:`_cls_scaled` on every finite column (skipping all-NaN
+    columns and pinning constant-column divisors to 1.0) while preserving
+    exact gradients through both tables.
+    """
+    import torch  # noqa: PLC0415 - torch comes with the extra.
+
+    present_ctx = ~context.isnan()
+    finite_col = present_ctx.any(dim=0)
+    if not bool(finite_col.any()):
+        return context.float().double(), query.float().double()
+    cols = torch.nonzero(finite_col, as_tuple=True)[0]
+    c_sub = context[:, cols]
+    q_sub = query[:, cols]
+    c_mask = present_ctx[:, cols]
+    q_mask = ~q_sub.isnan()
+    col_min = torch.where(c_mask, c_sub, torch.inf).min(dim=0).values
+    col_max = torch.where(c_mask, c_sub, -torch.inf).max(dim=0).values
+    spread = col_max - col_min
+    scale = torch.where(spread == 0, torch.ones_like(spread), spread)
+    fitted_state, _ = _cls_scaled(None, context.detach().numpy())
+    scaler, _ = fitted_state
+    if scaler is not None:
+        expected_range = np.where(
+            scaler.data_range_ == 0.0, 1.0, scaler.data_range_
+        )
+        col_min = _differentiable.pinned(scaler.data_min_, col_min)
+        scale = _differentiable.pinned(expected_range, scale)
+    scaled_c = torch.where(
+        c_mask, (torch.where(c_mask, c_sub, 0.0) - col_min) / scale, torch.nan
+    )
+    scaled_q = torch.where(
+        q_mask, (torch.where(q_mask, q_sub, 0.0) - col_min) / scale, torch.nan
+    )
+    if bool(finite_col.all()):
+        return scaled_c.float().double(), scaled_q.float().double()
+    out_c = torch.full_like(context, torch.nan)
+    out_q = torch.full_like(query, torch.nan)
+    out_c[:, cols] = scaled_c
+    out_q[:, cols] = scaled_q
+    return out_c.float().double(), out_q.float().double()
 
 
 def _free_device_memory(network: Any) -> int | None:

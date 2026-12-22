@@ -6,8 +6,23 @@ page that explains the term.
 ```{glossary}
 :sorted:
 
+adaptive reducer
+  A small network that takes the place of the Tabularizer's PCA. It trains
+  through the frozen model on the context, and it is opt-in
+  (`reducer="mlp"`). See {doc}`adapter`.
+
+attribution
+  The part of a score of a row's predicted distribution that
+  {func}`lazy.interp.explain` gives to one feature, or that
+  {func}`lazy.interp.explain_context` gives to one context row. See
+  {doc}`interpretability`.
+
+augmentation
+  A step that shows the model another view of the data, such as a rotated
+  image. It trains nothing. See {doc}`augmentation`.
+
 backend
-  One of the six models in LAZY, reached by its registered name
+  One of the six models in lazy, reached by its registered name
   (`"tabpfn"`, `"limix"`, `"tabicl"`, `"tabfm"`, `"kumo"` or `"causilo"`)
   through {class}`~lazy.models.lazy_model.LazyModel`, or by its class. See
   {doc}`interface`.
@@ -15,12 +30,15 @@ backend
 bag
   The random subset of the context rows that one member sees, with
   `bag_size` rows. Bagging draws the rows without replacement within a member
-  and independently across members. See {doc}`scaling`.
+  and independently across members; `model.context_` records each member's rows,
+  `coverage`, and `uncovered_rows`. See {doc}`scaling`.
 
 CDE loss
   The conditional density estimate loss: the mean over rows of the integral
-  of $p^2$ minus twice the density at the true value. Lower is better, and
-  `score` returns its negative. See {doc}`distributions`.
+  of $p^2$ minus twice the density at the true value. Lower is better. It was
+  the negative of `score` before 0.10; use `metrics.density_scorer("cde_loss",
+  "native")` (or `metrics.density_scorer("cde_loss")` for classifiers) to keep
+  that ranking. See {doc}`distributions`.
 
 checkpoint
   The pretrained weights, one file or a directory, at a pinned revision of its repository on
@@ -53,6 +71,19 @@ density
   grid and normalized as the grid states. `predict_proba` returns one per
   row. See {doc}`distributions`.
 
+differentiable pass
+  A backend's forward pass on torch tensors, which carries a gradient from
+  the predicted density back to the features. The gradient methods of
+  {mod}`lazy.interp` and the adaptive reducer need it. See
+  {doc}`interpretability`.
+
+embedding
+  The numeric columns that an encoder gives one item. See {doc}`encoders`.
+
+encoder
+  A transformer that turns a column of items that are not numbers, such as
+  images, texts or time series, into numeric columns. See {doc}`encoders`.
+
 ensemble
   The `n_estimators` members of one model, whose answers are combined into
   one distribution per row. A combination of several models is a pool. See
@@ -75,7 +106,7 @@ member
   seed and, under bagging, bag. See {doc}`interface`.
 
 model cache
-  The networks that LAZY keeps loaded for the rest of the Python process, so
+  The networks that lazy keeps loaded for the rest of the Python process, so
   that a later fit with the same checkpoint, device and precision reuses
   them. {func}`lazy.clear_model_cache <lazy.models.clear_model_cache>`
   releases them. See {doc}`scaling`.
@@ -97,9 +128,11 @@ NLL
   at the true value. See {doc}`distributions`.
 
 normalization
-  How a density on a grid integrates to one: `"trapezoid"`, with unit
-  trapezoid mass over the bin centres, or `"histogram"`, constant across each
-  bin. See {doc}`distributions`.
+  How a density on a grid integrates to one: `"histogram"` (constant across each
+  bin, the default of `Grid`, `Grid.linear` and `Grid.from_edges`), or
+  `"trapezoid"` (unit trapezoid mass over the bin centres, the DC1 rule used by
+  `from_centers`, bin-centre arrays, `default_grid` and `DC1_GRID`, or when
+  passed explicitly). See {doc}`distributions`.
 
 PIT
   The probability integral transform: a row's predicted CDF at its true
@@ -107,9 +140,10 @@ PIT
   See {doc}`distributions`.
 
 point estimate
-  One value per row that `predict` reduces a density to: the `mode`,
-  `peak_mean`, `mean` or `median`. Left out, `method=` is the `mode`, with a
-  `FutureWarning`; from 0.8.0 it is the `median`. See {doc}`distributions`.
+  One value per row that `predict` reduces a forecast to: the `median` (the
+  regression default), `mean`, `mode` or `peak_mean`. Without a `y_grid`, the
+  `median` and `mean` come directly from the native distribution. See
+  {doc}`distributions`.
 
 pool
   A {class}`~lazy.models.ensemble.LazyEnsembleModel`: several models fitted
@@ -125,13 +159,18 @@ query
   A row to predict, given by its features alone. See {doc}`tfm`.
 
 recipe
-  Every setting of a backend that changes a prediction, pinned by LAZY for
+  Every setting of a backend that changes a prediction, pinned by lazy for
   each version rather than read from the installed upstream package.
   `transforms="auto"` selects the model's own recipe. See {doc}`interface`.
 
 scaffolded
-  Built by LAZY around a model that lacks a feature, such as a transform or
+  Built by lazy around a model that lacks a feature, such as a transform or
   bagging. See {doc}`interface`.
+
+Tabularizer
+  The step that names the encoder of each column of items, and reduces the
+  embeddings and the other columns together, by PCA by default. See
+  {doc}`encoders`.
 
 transform
   What a member does to the features before the model sees them, such as

@@ -100,7 +100,7 @@ X_train[categorical[:6]].head()
 # categories that the context holds, and a missing value, or a category that
 # the context does not hold, becomes `NaN`, a missing value. TabPFN, the
 # default model, is told which columns are categorical and encodes them
-# itself, as do Kumo Tabular and Causilo, while TabICL, TabFM and LimiX-2 read
+# itself, as do Kumo Tabular, Causilo and LimiX-2, while TabICL and TabFM read
 # the codes as numbers, in the order of the categories (see
 # [Limits](https://lazy-tfm.readthedocs.io/en/latest/guide/limits.html#categorical-columns)).
 # A column of pandas' ordered `category` type is not marked by default, and
@@ -121,8 +121,8 @@ print(f"{neighborhoods[-1]!r}")
 # %% [markdown]
 # Since the model is a scikit-learn estimator, `cross_val_score` works on it
 # and refits the context on each of three folds of the full dataset. The
-# score of a `lazy` model is the negative CDE loss, so higher is better (the
-# CDE loss can be negative, which makes these scores positive).
+# score of a `lazy` model is minus the native CRPS, so higher is better and
+# every score is non-positive (0 is perfect).
 
 # %%
 cv = model_selection.KFold(3, shuffle=True, random_state=SEED)

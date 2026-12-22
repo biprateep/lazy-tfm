@@ -1,7 +1,8 @@
 # Adding an encoder
 
-An encoder turns one item that is not a table cell (an image, a text, a time
-series) into a vector of fixed length, its embedding. A column of $n$ items
+An encoder turns one item that is not a table cell (an image, a spectrum, a
+text, a time series) into a vector of fixed length, its embedding. A column of
+$n$ items
 becomes $n$ rows of numeric columns, which the models take as features.
 {doc}`guide/encoders` lists the encoders that ship. An
 encoder is a subclass of {class}`~lazy.encoders.BaseEncoder`, which already
@@ -24,15 +25,17 @@ sequence, a pandas Series, a DataFrame, or an array whose first axis indexes
 the items. A DataFrame is one column that is not numeric, or numeric columns
 that hold one item per row, such as time series of equal length.
 
-An encoder is frozen: the same item gives the same embedding whatever the
-encoder was fitted on, so `fit` only validates.
+An encoder is frozen by default: the same item gives the same embedding
+whatever the encoder was fitted on, so `fit` only validates. A parameter may
+ask otherwise, as `stretch="context"` of `lazy.image.Pretrained` and `train`
+of `lazy.encoders.Network` do.
 
 A subclass does the following.
 
 - Its constructor takes `batch_size` (default 64) and `cache` as keywords,
   with its own parameters, stores each one verbatim, gives every parameter
   a default and takes no `**kwargs`, so that `cls()` builds a working encoder.
-- It sets `modality` to `"image"`, `"text"` or `"time"`.
+- It sets `modality` to `"image"`, `"spectrum"`, `"text"` or `"time"`.
 - It implements `_width`, the length of an embedding, and `_encode`, which
   returns the finite embeddings of a batch of at most `batch_size` items,
   shape `(len(items), width)`. No item of a batch is missing. `fit` calls
@@ -47,12 +50,18 @@ A subclass does the following.
 - An encoder that computes in a precision lower than float64 sets
   `precision` to it, such as `np.float32`. A `Tabularizer` then reads a
   variation below that precision's rounding as none.
+- An encoder that overrides `fit` takes `fit(self, X, y=None)`, as
+  scikit-learn asks. A `Tabularizer` fitted with targets passes them to
+  each encoder's `fit`, so `def fit(self, X)` fails there.
+- An encoder that scales an item by the item's own statistics ends its
+  embedding with that scale, as columns. The model then still reads what the
+  scaling removes.
 
 {func}`lazy.encoders.register` refuses a class that falls short of the first
 three points, and `transform` checks the shape and the values of every answer.
 
 An encoder that ships with `lazy` lives in the module of its modality
-(`lazy.image`, `lazy.text` or `lazy.time`), and `lazy/encoders/registry.py`
+(`lazy.image`, `lazy.spectrum`, `lazy.text` or `lazy.time`), and `lazy/encoders/registry.py`
 registers it under `<modality>_<name>`. `import lazy` imports these modules,
 so an encoder imports a heavy package, such as PyTorch, inside its methods.
 
@@ -215,6 +224,15 @@ things.
    the arithmetic on the graph, whose backward pass would then multiply it by
    0 and give `NaN`: select with `torch.where` first.
 
+   `BaseEncoder.__init_subclass__` wraps class-level `forward` methods so that,
+   with autograd enabled, returning a non-empty tensor with
+   `requires_grad=False` from a non-empty `items` tensor with
+   `requires_grad=True` raises `lazy._steps.BarrierError`. This check catches
+   fully detached outputs (such as cached embeddings returned from `forward`),
+   not partly detached tensors, graphs reaching outputs solely through module
+   parameters rather than `items`, `@staticmethod` forwards, or forwards
+   assigned after class creation.
+
 An encoder whose element is a vector, such as `lazy.text.Pretrained`, whose
 forward takes each token's input embedding, sets `element_ndim` to the number
 of trailing axes that hold it, and an element's attribution is the sum over
@@ -233,3 +251,47 @@ An encoder that cannot have a forward, such as one of the characters of a
 text, may say why in `barrier_reason`. A subclass that changes the embedding
 of an encoder with a forward must give its own `forward`, or set
 `gradient_kind = "barrier"`.
+
+To accept grouped tuple column keys in `Tabularizer` (such as
+`columns={("g", "r", "i"): enc}`), set three class attributes (defaulting to
+`None`, `False`, and `False`):
+
+- `group_member_ndim`: required rank of each member cell (`1` for time series,
+  `2` for images); `None` rejects tuple column keys.
+- `group_allows_missing_channel`: `True` if missing member cells in a partially
+  observed row become `NaN` channels instead of raising `ValueError`.
+- `group_preserves_uint8`: `True` if rows whose channels are all `uint8` keep
+  dtype `uint8` (mixed `uint8` and non-`uint8` rows raise `ValueError`).
+
+## Validating an encoder
+
+{func}`lazy.testing.encoder_checks` checks a custom encoder (registered name,
+subclass, or instance) against the contract: registration (including
+unsupported `get_feature_names_out` overrides and `gradient_kind` checks) and
+{func}`lazy.encoders.capabilities` consistency, scikit-learn constructor
+rules, output width/names, `None` handling, non-mutation of inputs and
+parameters, row alignment under permutation and `batch_size=1`, cloning and
+pickling, embedding cache replay, and the gradient path (checking `forward`
+parity and gradients for differentiable encoders, or checking that a barrier
+encoder reports a barrier reason). Classical and
+custom encoders run without downloading weights; pretrained encoders skip when
+their optional package is not installed, and download their pinned checkpoint
+when run. `cache_replays_embeddings` requires an importable class: an encoder
+class defined in `__main__` or a notebook cell raises `TypeError` from the
+embedding cache. Continuing from the `Length` skeleton registered above:
+
+```python
+import pytest
+
+from lazy import encoders
+from lazy import testing
+
+assert encoders.capabilities("length").gradient_kind == "barrier"
+
+CHECKS = testing.encoder_checks("length")
+
+
+@pytest.mark.parametrize("check", CHECKS.values(), ids=CHECKS.keys())
+def test_length_meets_the_contract(check):
+    check()
+```

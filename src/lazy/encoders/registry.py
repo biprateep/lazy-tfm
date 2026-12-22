@@ -12,7 +12,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from lazy import _warnings
 from lazy import image
+from lazy import spectrum
 from lazy import text
 from lazy import time
 from lazy.encoders import _base
@@ -32,6 +34,7 @@ ENCODERS: dict[str, type[_base.BaseEncoder]] = {}
 
 DEFAULT_ENCODERS: dict[str, str] = {
     "image": "image_pretrained",
+    "spectrum": "spectrum_pretrained",
     "text": "text_pretrained",
     "time": "time_pretrained",
 }
@@ -65,12 +68,19 @@ def register(name: str, cls: type[_base.BaseEncoder]) -> None:
 register("image_pixels", image.Pixels)
 register("image_pretrained", image.Pretrained)
 register("image_statistics", image.Statistics)
+register("spectrum_pretrained", spectrum.Pretrained)
+register("spectrum_statistics", spectrum.Statistics)
 register("text_hashing", text.Hashing)
 register("text_pretrained", text.Pretrained)
 register("text_statistics", text.Statistics)
+register("time_cross_channel", time.CrossChannel)
+register("time_power_spectrum", time.PowerSpectrum)
 register("time_pretrained", time.Pretrained)
-register("time_spectrum", time.Spectrum)
 register("time_statistics", time.Statistics)
+
+_DEPRECATED_ENCODERS: dict[str, str] = {
+    "time_spectrum": "time_power_spectrum",
+}
 
 
 def list_encoders(modality: str | None = None) -> list[str]:
@@ -92,6 +102,27 @@ def list_encoders(modality: str | None = None) -> list[str]:
     )
 
 
+def _resolve(name: str) -> tuple[str, type[_base.BaseEncoder]]:
+    """Resolves an encoder name or modality, warning on deprecated aliases."""
+    if not isinstance(name, str):
+        raise TypeError(f"name must be a str; got {type(name).__name__}")
+    if name in _DEPRECATED_ENCODERS:
+        replacement = _DEPRECATED_ENCODERS[name]
+        _warnings.warn(
+            f"encoder name {name!r} was renamed to {replacement!r};"
+            f" {name!r} will be removed in lazy 0.9.0",
+            FutureWarning,
+        )
+        name = replacement
+    canonical = DEFAULT_ENCODERS.get(name, name)
+    try:
+        cls = ENCODERS[canonical]
+    except KeyError:
+        known = [*DEFAULT_ENCODERS, *list_encoders()]
+        raise _hub.unknown_name("encoder", name, known) from None
+    return canonical, cls
+
+
 def get_encoder(name: str, **params: Any) -> _base.BaseEncoder:
     """Constructs the encoder registered under ``name``.
 
@@ -104,12 +135,9 @@ def get_encoder(name: str, **params: Any) -> _base.BaseEncoder:
         The unfitted encoder.
 
     Raises:
+        TypeError: If ``name`` is not a string.
         UnknownNameError: If ``name`` is neither a modality nor the name of
             a registered encoder.
     """
-    try:
-        cls = ENCODERS[DEFAULT_ENCODERS.get(name, name)]
-    except KeyError:
-        known = [*DEFAULT_ENCODERS, *list_encoders()]
-        raise _hub.unknown_name("encoder", name, known) from None
+    _, cls = _resolve(name)
     return cls(**params)

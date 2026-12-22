@@ -1,6 +1,6 @@
 [project]
 name = "lazy-tfm"
-version = "0.8.0.dev0"
+version = "0.10.0.dev0"
 license = "MIT"
 license-files = ["LICENSE"]
 readme = "README.md"
@@ -31,8 +31,8 @@ dependencies = [
     "scipy>=1.13",
     "scikit-learn>=1.6",
     "pandas>=2.2.2",
-    "matplotlib>=3.8.4",
-    "pillow>=10.1", # reads image files; already arrives via matplotlib
+    "pillow>=10.1", # reads image files in lazy.image
+    "tabpfn>=10.5.0,<10.6", # default backend; its checkpoint is fetched from Hugging Face on first use
     "huggingface-hub>=0.24",
     "h5py>=3.11", # reads the HSC selection grid behind `fetch_dc1_biased`
     "tqdm>=4.66", # prediction progress bars; already arrives via huggingface-hub
@@ -49,8 +49,8 @@ dependencies = [
 [project.scripts]
 lazy = "lazy._cli:main"
 
-# Each backend is optional: `pip install lazy-tfm` on its own gives you the
-# grid, metrics, plotting and dataset machinery with no deep-learning stack.
+# ``tabpfn`` comes with `pip install lazy-tfm`; the other backends, encoders,
+# and plotting are optional extras.
 [project.optional-dependencies]
 # Bounds: see "Changing dependencies" in CONTRIBUTING.md.
 # PyPI refuses packages whose metadata holds direct URLs, so the published
@@ -72,8 +72,10 @@ tabfm = [
 tabicl = [
     "tabicl>=2.2.1,<2.3", # TabICLv2; its checkpoint is fetched from Hugging Face on first use
 ]
-tabpfn = [
-    "tabpfn>=10.3.0,<10.4", # TabPFN-3; its checkpoint is fetched from Hugging Face on first use
+# Compatibility alias: tabpfn is installed with lazy-tfm by default.
+tabpfn = []
+plotting = [
+    "matplotlib>=3.8.4", # diagnostic, attribution, and publication figures
 ]
 kumo = [
     "structured-data-models>=0.3.0,<0.4", # NVIDIA's package holding Kumo Tabular
@@ -93,19 +95,28 @@ limix = [
     "nvtx>=0.2",
 ]
 encoders = [
-    # The pretrained encoders of lazy.text, lazy.image and lazy.time; their
-    # weights are fetched from Hugging Face on first use.
+    # The pretrained encoders of lazy.text, lazy.image, lazy.time and
+    # lazy.spectrum; their weights are fetched from Hugging Face on first use.
     "torch>=2.9.1",
-    "transformers>=5.24.0,<5.25",
+    # transformers' image processors import it, CLIP's among them. Each
+    # release is built for one release of torch; 0.24.1 for torch 2.9.1.
+    "torchvision>=0.24.1",
+    "transformers>=5.27.1,<5.28",
     "chronos-forecasting>=2.3.2,<2.4",
     "timm>=1.0.31,<1.1", # Zoobot's network, through transformers' timm wrapper
     "timesfm[torch]>=3.0.2,<3.1", # TimesFM-3.0's network
+    "safetensors>=0.4.3", # MantisV2 and MOMENT weights
 ]
 tirex = [
     # TiRex's network, whose package is itself under the NXAI Community
     # License, not an open-source one, so the encoders extra leaves it out.
     "lazy-tfm[encoders]",
     "tirex-ts>=1.4.2,<1.5",
+]
+tfc-t0 = [
+    # t0-gamma's PyTorch runtime (Apache-2.0).
+    "lazy-tfm[encoders]",
+    "tfc-t0[torch]>=0.6.1,<0.7",
 ]
 multabench = [
     # Reads the parquet tables of MulTaBench's datasets; 16 is the first
@@ -119,7 +130,7 @@ qp = [
 # joins this list too (tests/lazy/test_packaging.py checks it), except tirex,
 # whose package's own licence restricts commercial use.
 all = [
-    "lazy-tfm[causilo,encoders,kumo,limix,multabench,qp,tabfm,tabicl,tabpfn]",
+    "lazy-tfm[causilo,encoders,kumo,limix,multabench,plotting,qp,tabfm,tabicl,tabpfn,tfc-t0]",
 ]
 
 # PEP 735 groups: development tooling, never published in the wheel metadata.
@@ -128,6 +139,7 @@ all = [
 dev = [
     "pytest>=8",
     "pytest-cov>=5",
+    "matplotlib>=3.8.4", # plotting tests and headless Agg setup in tests/lazy/conftest.py
     "ruff>=0.16", # the pre-commit hooks run this one, from uv.lock
     "pre-commit>=3.7",
     "ipykernel>=6",
@@ -137,6 +149,9 @@ dev = [
     "pandas-stubs>=3.0.5.260914",
     "astropy>=6",
     "hypothesis>=6.100",
+]
+changelog = [
+    "towncrier>=25", # collates changelog.d/ into CHANGELOG.md
 ]
 docs = [
     "sphinx>=8",
@@ -155,7 +170,7 @@ docs = [
 tabfm = { git = "https://github.com/google-research/tabfm", rev = "dc64ff2caf6c01685fb94fee0e10175615c74628" }
 
 [build-system]
-requires = ["uv_build>=0.12.9,<0.13.0"]
+requires = ["uv_build>=0.14.0,<0.15.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
@@ -168,6 +183,8 @@ source-include = [
     "CHANGELOG.md",
     "CITATION.cff",
 ]
+# uv.lock is not in the sdist, so the test that reads it stays out too.
+source-exclude = ["tests/lazy/test_lockfile.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "src"]
@@ -298,7 +315,7 @@ disable_error_code = ["import-untyped"]
 # The optional backends and encoders: CI type-checks without the extras installed, so these
 # may be absent. Where they are installed, mypy still reads their types.
 [[tool.mypy.overrides]]
-module = ["causilo", "causilo.*", "chronos", "chronos.*", "pyarrow", "pyarrow.*", "qp", "qp.*", "sdm", "sdm.*", "tabfm", "tabfm.*", "tabicl", "tabicl.*", "tabpfn", "tabpfn.*", "timesfm3", "timesfm3.*", "tirex", "tirex.*", "torch", "torch.*", "transformers", "transformers.*"]
+module = ["causilo", "causilo.*", "chronos", "chronos.*", "matplotlib", "matplotlib.*", "pyarrow", "pyarrow.*", "qp", "qp.*", "safetensors", "safetensors.*", "sdm", "sdm.*", "t0", "t0.*", "tabfm", "tabfm.*", "tabicl", "tabicl.*", "tabpfn", "tabpfn.*", "timesfm3", "timesfm3.*", "tirex", "tirex.*", "torch", "torch.*", "torchvision", "torchvision.*", "transformers", "transformers.*"]
 ignore_missing_imports = true
 
 [tool.coverage.run]
@@ -308,3 +325,36 @@ source = ["src/lazy"]
 # A floor for the run with CPU-only PyTorch and no backend package, as CI's
 # build jobs run; the backends CI job sets its own.
 fail_under = 81
+
+[tool.towncrier]
+# Each pull request adds changelog.d/<issue>.<type>.md; the release step runs
+# `towncrier build`, which writes them into CHANGELOG.md and deletes them.
+directory = "changelog.d"
+filename = "CHANGELOG.md"
+start_string = "<!-- towncrier release notes start -->\n"
+title_format = "## [{version}] - {project_date}"
+issue_format = "[#{issue}](https://github.com/biprateep/lazy-tfm/issues/{issue})"
+
+[[tool.towncrier.type]]
+directory = "added"
+name = "Added"
+
+[[tool.towncrier.type]]
+directory = "changed"
+name = "Changed"
+
+[[tool.towncrier.type]]
+directory = "deprecated"
+name = "Deprecated"
+
+[[tool.towncrier.type]]
+directory = "removed"
+name = "Removed"
+
+[[tool.towncrier.type]]
+directory = "fixed"
+name = "Fixed"
+
+[[tool.towncrier.type]]
+directory = "security"
+name = "Security"

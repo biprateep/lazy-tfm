@@ -105,6 +105,9 @@ def _cases():
     gaps[rng.random(gaps.shape) < 0.1] = np.nan
     gaps[:, 3] = np.nan
     gaps[5, 3] = 1.0
+    extreme = X.copy()
+    extreme[:, 2] = 1e307
+    extreme[3, 2] = np.nan
     return {
         "ties and outliers": X,
         "gaps": gaps,
@@ -117,6 +120,10 @@ def _cases():
         # A standard deviation of about 2e-3, over which a far query's
         # difference from the mean overflows float64.
         "narrow": X * np.array([1.0, 1.0, 1.0, 1e-3, 1.0, 1.0]),
+        # A constant column near float64's largest value, with a gap: its
+        # sum overflows, so Causilo 1.5 takes the scaled moments, of a scale
+        # of 1e-6, and its Gaussian ranks fill the gap with an overflowed mean.
+        "extreme": extreme,
     }
 
 
@@ -174,8 +181,13 @@ def _queries_10(context):
     return query
 
 
+# Upstream's own Causilo 1.0 normalizers overflow on the "extreme" column: they
+# fill it with an infinite mean, and scikit-learn's power fit raises on it.
+_NAMES_10 = [name for name in _cases() if name != "extreme"]
+
+
 @pytest.mark.parametrize("method", _METHODS_10)
-@pytest.mark.parametrize("name", list(_cases()))
+@pytest.mark.parametrize("name", _NAMES_10)
 def test_each_10_view_is_upstreams_to_the_float32_bit(name, method):
     pytest.importorskip("causilo")
     torch = pytest.importorskip("torch")
@@ -529,9 +541,9 @@ def _far_query_table(name):
 # Upstream's identity view of a far query is the bound plus or minus
 # log|x / 2 - c / 2| - log(s) + log(4), of the sign of x - c, so its
 # gradient in x is 1 / 2 / |x / 2 - c / 2|; its robust view is 3 of the
-# sign, before the bounds. The Gaussian ranks of "extreme" are refused
-# (#648).
-@pytest.mark.parametrize("index", [0, 1])
+# sign, before the bounds; and its Gaussian ranks hold the extreme midrank,
+# which has no gradient. The context's gradients are finite, too.
+@pytest.mark.parametrize("index", [0, 1, 2])
 @pytest.mark.parametrize("name", ["narrow", "extreme"])
 def test_15s_views_of_a_far_query_are_upstreams_with_its_tails_gradient(
     name, index
@@ -544,19 +556,23 @@ def test_15s_views_of_a_far_query_are_upstreams_with_its_tails_gradient(
     context, query = _far_query_table(name)
     columns = columns_lib.CanonicalColumns.fit(context, effective_rows=60)
     fitted, views = feature_views.FeatureViews.fit_transform(
-        columns.transform(context), view_count=2
+        columns.transform(context), view_count=3
     )
     expected = (views[index], fitted.transform(columns.transform(query))[index])
+    context_t = torch.tensor(context, requires_grad=True)
     query_t = torch.tensor(query, requires_grad=True)
-    ours = (causilo._identity_view, causilo._robust_view)[index](
-        causilo._canonical(torch.tensor(context), columns),
+    ours = (causilo._identity_view, causilo._robust_view, causilo._rank_view)[
+        index
+    ](
+        causilo._canonical(context_t, columns),
         causilo._canonical(query_t, columns),
     )
     for table, table_expected in zip(ours, expected, strict=True):
         np.testing.assert_array_equal(
             table.detach().float().numpy(), table_expected
         )
-    ours[1].nan_to_num().sum().backward()
+    sum(table.nan_to_num().sum() for table in ours).backward()
+    assert context_t.grad.isfinite().all()
     assert query_t.grad.isfinite().all()
     # Column 2's place among upstream's ordered columns.
     (place,) = np.flatnonzero(columns.transform(np.arange(3.0)[None])[0] == 2)
@@ -564,6 +580,67 @@ def test_15s_views_of_a_far_query_are_upstreams_with_its_tails_gradient(
     half = np.abs(query[:2, 2] * 0.5 - center * 0.5)
     tail = 0.5 / half if index == 0 else 0.0
     np.testing.assert_allclose(query_t.grad[:2, 2], tail, rtol=1e-12)
+
+
+# At 1e307 a column's sum overflows, so its standardization takes the scaled
+# moments, whose gradient must stay in the values' own units: the scale of a
+# constant column is 1e-6, so a value moves a standardized value by
+# (1 / 1e-6) of its deviation from the mean, however large the values are.
+def test_a_constant_column_at_the_float64_limit_has_the_exact_gradient():
+    torch = pytest.importorskip("torch")
+    context, query = _far_query_table("extreme")
+    context_t = torch.tensor(context[:, 2:], requires_grad=True)
+    present, scaled, *_ = causilo._standardized(
+        context_t, torch.tensor(query[:, 2:])
+    )
+    weight = torch.tensor(np.random.default_rng(0).normal(size=(60, 1)))
+    (scaled * weight).sum().backward()
+    kept = present[:, 0]
+    expected = torch.where(
+        kept, (weight[:, 0] - weight[kept, 0].mean()) / 1e-6, 0.0
+    )
+    np.testing.assert_allclose(
+        context_t.grad[:, 0].numpy(), expected.numpy(), rtol=1e-12, atol=0
+    )
+    assert context_t.grad[3, 0] == 0.0
+
+
+# Guards for the custom backward of _scaled_moments (these spread cases also
+# pass on main; #648 is covered by the constant-column exact-gradient test,
+# far_query[extreme-0]/[extreme-2], and each_15_view[extreme]). The finite
+# difference stays relative because unit multiplies inside standardization.
+@pytest.mark.parametrize(
+    "name", ["mixed signs", "one sign", "a spread of 1e-3"]
+)
+def test_the_standardization_near_the_float64_limit_is_its_finite_difference(
+    name,
+):
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(7)
+    table = rng.uniform(0.5, 1.0, size=(30, 2))
+    query = rng.uniform(-1.0, 1.0, size=(6, 2))
+    if name == "mixed signs":
+        table *= rng.choice([-1.0, 1.0], size=table.shape)
+    elif name == "a spread of 1e-3":
+        table = 1.0 + 1e-3 * rng.normal(size=table.shape)
+    table[::7, 0] = np.nan
+    table[3::9, 1] = np.nan
+    unit = 1.7e307
+
+    def standardized(context, query):
+        """Both tables standardized, with a missing value as 0."""
+        _, scaled, _, query_scaled, _ = causilo._standardized(
+            context * unit, query * unit
+        )
+        return scaled, query_scaled
+
+    assert torch.autograd.gradcheck(
+        standardized,
+        (
+            torch.tensor(table, requires_grad=True),
+            torch.tensor(query, requires_grad=True),
+        ),
+    )
 
 
 @pytest.mark.parametrize(
@@ -704,6 +781,7 @@ def test_an_unpickled_model_refits_its_regressor_for_the_pass(random_network):
     [
         "the_gradient_pass_matches_predict",
         "the_gradient_pass_reads_missing_values",
+        "the_gradient_pass_follows_a_context_that_moves",
         "explain_gives_gradients",
     ],
 )
@@ -835,6 +913,35 @@ def test_15s_untrimmed_own_recipe_pass_gives_predicts_every_quantile(
     )
 
 
+@pytest.mark.parametrize("version", ["v1.5"])
+@pytest.mark.parametrize("members", [[0, 2, 5], [1, 2, 4, 6]])
+def test_15s_pass_of_some_members_trims_as_upstream_trims_as_many(
+    random_network, members
+):
+    # Upstream drops one member at each end of each level for every four:
+    # two of 8, none of 3 and one of 4.
+    torch = pytest.importorskip("torch")
+    X, y, X_test, _ = _data()
+    model = lazy.CausiloQuantile(
+        n_estimators=8, version="v1.5", device="cpu", progress=False
+    ).fit(X, y)
+    args = (torch.tensor(X_test), torch.tensor(X), y)
+    singles = np.array(
+        [
+            model._differentiable_density(*args, members=[m]).locs.numpy()
+            for m in members
+        ]
+    )
+    cut = len(members) // 4
+    kept = np.sort(singles, axis=0)[cut : len(members) - cut]
+    np.testing.assert_allclose(
+        model._differentiable_density(*args, members=members).locs.numpy(),
+        kept.mean(axis=0),
+        rtol=0,
+        atol=1e-12 * y.std(),
+    )
+
+
 def test_the_own_recipe_follows_a_context_that_moves(random_network):
     torch = pytest.importorskip("torch")
     X, y, X_test, _ = _gaps()
@@ -843,17 +950,22 @@ def test_the_own_recipe_follows_a_context_that_moves(random_network):
     ).fit(X, y)
     model._check_differentiable(context_moves=True)
     moved = X * 1.5 + 0.2
+    # The constant column varies, and the two equal columns part, so that
+    # upstream retains, orders and signs the columns otherwise.
+    moved[:, 3] = np.random.default_rng(5).normal(size=len(X))
+    moved[:, 4] = np.where(np.isnan(X[:, 4]), np.nan, -(X[:, 2] ** 2))
     context = torch.tensor(moved, requires_grad=True)
-    density = model._differentiable_density(torch.tensor(X_test), context, y)
+    density = model._differentiable_density(
+        torch.tensor(X_test), context, y, context_moves=True
+    )
     density.mean().sum().backward()
     assert context.grad.isfinite().all()
     assert context.grad[~context.isnan()].abs().sum() > 0
-    # Upstream's views and members fitted on the moved context, of the same
-    # plan as the fit's.
+    # Upstream's plan, views and members fitted on the moved context.
     refit = lazy.CausiloQuantile(
         version=random_network.version, device="cpu", progress=False
     ).fit(moved, y)
-    assert _plan(refit) == _plan(model)
+    assert _plan(refit) != _plan(model)
     np.testing.assert_allclose(
         density.mean().detach().numpy(),
         refit.predict_distribution(X_test).mean(),
@@ -1030,6 +1142,7 @@ def test_15s_pass_caches_on_the_device_and_streams_no_layer_outside_predict(
     [
         "the_gradient_pass_matches_predict",
         "the_gradient_pass_reads_missing_values",
+        "the_gradient_pass_follows_a_context_that_moves",
         "explain_gives_gradients",
     ],
 )

@@ -17,7 +17,7 @@ were pretrained on at most 10,000 and 50,000 rows, respectively.
 LimiX-2 performs best when the training set is biased (i.e.,
 unrepresentative of the test set). On the 35,011 rows of the biased DC1 set,
 scored on a hold-out of 19,383, bagged LimiX-2 had a CDE loss of −14.372,
-against −14.19 for TabPFN-3.5 and −14.01 for TabFM (one GB10 GPU, LAZY
+against −14.19 for TabPFN-3.5 and −14.01 for TabFM (one GB10 GPU, lazy
 commit 0774d1d, LimiX-2 weights de07b67). However, LimiX-2
 degrades above about 20,000 context rows, so a larger training set needs
 bagging, with `bag_size=20_000` (so that each member sees at most 20,000 rows)
@@ -51,11 +51,14 @@ in accuracy. For a TabPFN on a CPU, TabPFN-3.5-fast is a separate, faster
 model at under half the size of TabPFN-3.5. It is more than twice as fast
 on a CPU (within the 5,000-row CPU limit of TabPFN), somewhat faster on a GPU,
 and less accurate than TabPFN-3.5 (see the table in {doc}`scaling`), and
-`lazy` does not warn when it runs on a CPU. Kumo Tabular
-Small (`version="v1-small"`, 28 M parameters) is the other model we consider
-usable on a CPU, and its weights allow commercial use. On the 20-core Arm CPU
-of an NVIDIA GB10, eight of its members took 9 s for 1,000 context rows and
-1,000 queries (vs. 28 s and 33 s for the medium and large sizes).
+`lazy` does not warn when it runs on a CPU.
+
+Kumo Tabular Small (`version="v1-small"`, 28 M parameters) is also usable on a
+CPU, and its weights allow commercial use. On the 20-core Arm CPU of an
+NVIDIA GB10, eight of its members took 9 s for 1,000 context rows and 1,000
+queries (vs. 28 s and 33 s for the medium and large sizes). Causilo 1.0
+(`version="v1.0"`, 37 M parameters) also runs on a CPU without a warning; its
+weights allow only research, testing and evaluation.
 
 ## Licenses
 

@@ -21,9 +21,9 @@ accuracy at this context size and not a ranking.
 | ----- | -----------------: | --------------: | -----------------: | -------: |
 | TabPFN-3.5 | 14 s | 3.2 GB | 36 s | −13.47 |
 | TabPFN-3.5-fast | 9 s | 2.3 GB | 11 s\* | −13.00 |
-| TabPFN-3 | 9 s | 2.5 GB | — | −13.00 |
+| TabPFN-3 | 9 s | 2.5 GB | not measured | −13.00 |
 | TabPFN-2.5 | 10 s | 5.0 GB | 18 s | −12.91 |
-| TabPFN-2 | 11 s | 3.5 GB | — | −12.88 |
+| TabPFN-2 | 11 s | 3.5 GB | not measured | −12.88 |
 | TabICLv2 | 6 s | 4.1 GB | 7 s | −12.33 |
 | LimiX-2 | 46 s | 17.5 GB | 102 s | −13.71 |
 | TabFM v1.0 | 132 s | 7.8 GB | 8 min 16 s | −13.30 |
@@ -87,7 +87,7 @@ what was stored, so a large query set costs little more than its own rows. The
 cache keeps the processed context in memory, which for LimiX-2 takes about 3
 GB per member at 20,000 rows of DC1, so its eight members want 24 GB or more
 at that size (cache on minus cache off, after a fit and a prediction; see
-[Measurement setup](#measurement-setup)). LimiX-2 has no cache upstream, so LAZY ports
+[Measurement setup](#measurement-setup)). LimiX-2 has no cache upstream, so lazy ports
 one, which falls back, with a warning, when the device lacks the room.
 
 TabPFN caches at full precision. Its own default is an int8 cache that moves
@@ -121,7 +121,7 @@ regressor of its own, fitted on its bag alone, so only the bag has to lie
 within the context size the checkpoint declares and within the CPU cap, and a
 `bag_size` below them runs a context of any size without
 `ignore_pretraining_limits`. A bag (or an unbagged context) above them raises
-TabPFN's own error, to which LAZY adds the `bag_size` and `n_estimators` that
+TabPFN's own error, to which lazy adds the `bag_size` and `n_estimators` that
 would keep each member within the limit while the members together cover the
 context.
 
@@ -131,13 +131,19 @@ length, so TabFM runs its bagged members one at a time whatever
 `member_batch_size` says, and the native grid of TabPFN and LimiX-2 holds
 every member's buckets (see {doc}`interface`).
 
+After fitting, `model.context_` (a read-only
+{class}`~lazy.models.ContextRecord`) records each member's bag policy, seed,
+indices, `inclusion_counts`, fraction `coverage`, `uncovered_rows`, and nominal
+`member_weights` so you can check whether the bags covered the context. Device
+memory limits and cache placement never alter which context rows a member sees.
+
 ## Reusing loaded weights
 
 Every model reads its checkpoint from disk and builds the network on its
 device when it is first fitted (TabFM when it first predicts), and for a small
 context this load is most of the cost of a fit. The network learns nothing from
 a fit, since the context and its key/value cache belong to the fitted model.
-LAZY therefore keeps every network it loads for the rest of the Python process
+lazy therefore keeps every network it loads for the rest of the Python process
 and reuses it in any later fit with the same version, checkpoint, device and
 precision, so a grid search, a cross-validation or a sweep over `n_estimators`
 loads each network once. With one member and 500 DC1 context rows on the

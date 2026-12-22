@@ -1169,3 +1169,182 @@ def test_kumo_with_a_constant_context_gives_the_quantiles_of_a_whole_pass(
     torch.testing.assert_close(cached[0], whole[0], rtol=0, atol=1e-5 * y.std())
     torch.testing.assert_close(cached[1], whole[1], rtol=1e-4, atol=1e-5)
     fakes.assert_no_gradient_in_gaps(cached[1], X[100:])
+
+
+@pytest.mark.parametrize("transforms", [("none",), "auto"])
+@pytest.mark.parametrize("task", ["regression", "classification"])
+def test_a_constant_context_reuses_fits_cache_and_skips_context_recipe_work(
+    monkeypatch, transforms, task
+):
+    """Fit's cache is reused on fit's context without refitting its recipe."""
+    torch = pytest.importorskip("torch")
+    execution = fake_kumo.import_sdm().processing.execution
+
+    X, y, X_test = _plain_data()
+    if task == "classification":
+        target = np.arange(len(X), dtype=np.int64) % 3
+
+        def loss(density):
+            return density.log_prob(target[: len(X_test)])
+    else:
+        target = y
+
+        def loss(density):
+            return density.locs
+
+    model = fakes.Backend("kumo", monkeypatch)(
+        n_estimators=2,
+        transforms=transforms,
+        outlier_threshold="auto" if transforms == "auto" else None,
+        kv_cache=True,
+        task=task,
+    ).fit(X, target)
+    expected = (
+        model.predict_distribution(X_test)
+        if task == "regression"
+        else model.predict_proba(X_test)
+    )
+
+    counts = {"fit_context": 0, "fit_transform": 0, "member_features": 0}
+    orig_fit_context = model._fit_context
+    orig_fit_transform = execution.RecipeExecution.fit_transform
+    orig_member_features = kumo._member_features
+
+    def spy_fit_context(*args, **kwargs):
+        counts["fit_context"] += 1
+        return orig_fit_context(*args, **kwargs)
+
+    def spy_fit_transform(*args, **kwargs):
+        counts["fit_transform"] += 1
+        return orig_fit_transform(*args, **kwargs)
+
+    def spy_member_features(*args, **kwargs):
+        counts["member_features"] += 1
+        return orig_member_features(*args, **kwargs)
+
+    monkeypatch.setattr(model, "_fit_context", spy_fit_context)
+    monkeypatch.setattr(
+        execution.RecipeExecution, "fit_transform", spy_fit_transform
+    )
+    monkeypatch.setattr(kumo, "_member_features", spy_member_features)
+
+    # 1) Exact fit context and target: zero refits, zero recipe context work.
+    whole = fakes.query_pass(model, X, target, X_test, loss, constant=False)
+    counts_before = {k: 0 for k in counts}
+    counts.update(counts_before)
+    cached = fakes.query_pass(model, X, target, X_test, loss, constant=True)
+    assert counts == {
+        "fit_context": 0,
+        "fit_transform": 0,
+        "member_features": 0,
+    }
+    torch.testing.assert_close(cached, whole, rtol=1e-5, atol=1e-5)
+    assert model._network()._cache is None
+    after = (
+        model.predict_distribution(X_test)
+        if task == "regression"
+        else model.predict_proba(X_test)
+    )
+    if task == "regression":
+        np.testing.assert_array_equal(after.locs, expected.locs)
+    else:
+        np.testing.assert_array_equal(after, expected)
+
+    # 2) Moved context or changed target: fits context cache once, zero
+    #    duplicate RecipeExecution.fit_transform or _member_features.
+    moved = X.copy()
+    moved[0, 0] += 1.0
+    changed_target = target.copy()
+    changed_target[0] = (
+        (changed_target[0] + 1) % 3
+        if task == "classification"
+        else changed_target[0] + 1.0
+    )
+    for ctx, tgt in ((moved, target), (X, changed_target)):
+        whole_m = fakes.query_pass(
+            model, ctx, tgt, X_test, loss, constant=False
+        )
+        counts.update(counts_before)
+        cached_m = fakes.query_pass(
+            model, ctx, tgt, X_test, loss, constant=True
+        )
+        assert counts == {
+            "fit_context": 1,
+            "fit_transform": 1,
+            "member_features": 0,
+        }
+        torch.testing.assert_close(cached_m, whole_m, rtol=1e-5, atol=1e-5)
+
+
+def test_missing_cache_constant_context_records_once_and_reuses(monkeypatch):
+    """A missing fit cache records once on fit's context and is reused."""
+    torch = pytest.importorskip("torch")
+    X, y, X_test = _plain_data()
+    model = fakes.Backend("kumo", monkeypatch)(
+        n_estimators=2,
+        transforms=("none",),
+        outlier_threshold=None,
+        kv_cache=False,
+    ).fit(X, y)
+    assert model.handles_[0].cache is None
+    model.set_params(kv_cache=True)
+
+    fit_calls = 0
+    orig_fit_context = model._fit_context
+
+    def spy_fit_context(*args, **kwargs):
+        nonlocal fit_calls
+        fit_calls += 1
+        return orig_fit_context(*args, **kwargs)
+
+    monkeypatch.setattr(model, "_fit_context", spy_fit_context)
+    moved = X.copy()
+    moved[0, 0] += 1.0
+
+    def loss(density):
+        return density.locs
+
+    fakes.query_pass(model, moved, y, X_test, loss, constant=True)
+    assert fit_calls == 1
+    assert model.handles_[0].cache is None
+
+    whole = fakes.query_pass(model, X, y, X_test, loss, constant=False)
+    first = fakes.query_pass(model, X, y, X_test, loss, constant=True)
+    assert fit_calls == 2
+    assert model.handles_[0].cache is not None
+    torch.testing.assert_close(first, whole, rtol=1e-5, atol=1e-5)
+
+    second = fakes.query_pass(model, X, y, X_test, loss, constant=True)
+    assert fit_calls == 2
+    torch.testing.assert_close(second, first, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("case", list(_edge_tables()))
+def test_member_query_features_match_member_features_across_auto_transforms(
+    case,
+):
+    """Query-only recipe path agrees bit-for-bit with _member_features."""
+    torch = pytest.importorskip("torch")
+    sp = fake_kumo.import_sdm().processing
+    X, Q, members = _edge_tables()[case]
+    recipe = sp.execution.RecipeExecution(_auto_recipe())
+    with torch.no_grad():
+        recipe.fit_transform(
+            x=torch.tensor(X),
+            y=torch.arange(len(X), dtype=torch.float32)[:, None],
+            related_tables=None,
+            num_members=members,
+            generator=torch.Generator().manual_seed(3),
+        )
+    context = torch.tensor(X)
+    for k in range(members):
+        query_ref = torch.tensor(Q, requires_grad=True)
+        _, expected = kumo._member_features(recipe, k, context, query_ref)
+        query_got = torch.tensor(Q, requires_grad=True)
+        got = kumo._member_query_features(recipe, k, query_got)
+        np.testing.assert_array_equal(got.detach(), expected.detach())
+        if expected.requires_grad:
+            expected.nansum().backward()
+            got.nansum().backward()
+            np.testing.assert_array_equal(query_got.grad, query_ref.grad)
+            assert (query_got.grad[np.isnan(Q)] == 0).all()

@@ -17,6 +17,7 @@ import pathlib
 import stat
 import sys
 import time
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -26,6 +27,8 @@ from sklearn import utils as sklearn_utils
 from sklearn.datasets import _openml as sklearn_openml
 
 import lazy
+from lazy import _checksum
+from lazy import _inputs as lazy_inputs
 from lazy import datasets
 
 EXPECTED_COLUMNS = {
@@ -743,7 +746,7 @@ def test_a_copy_another_process_holds_open_is_kept(isolated_home, monkeypatch):
         pathlib.Path(dst).write_bytes(payload)  # The other process's copy.
         raise PermissionError(13, "Access is denied", str(dst))
 
-    monkeypatch.setattr(datasets.os, "replace", replace)
+    monkeypatch.setattr(os, "replace", replace)
     assert _fetch_fake(root).read_bytes() == payload
     assert sorted(p.name for p in root.iterdir()) == ["fake.bin"]
 
@@ -757,7 +760,7 @@ def test_a_refused_move_with_no_finished_copy_raises(
     def replace(src, dst):
         raise PermissionError(13, "Access is denied", str(dst))
 
-    monkeypatch.setattr(datasets.os, "replace", replace)
+    monkeypatch.setattr(os, "replace", replace)
     with pytest.raises(PermissionError):
         _fetch_fake(root)
     assert not list(root.iterdir())
@@ -845,6 +848,7 @@ LIST_COLUMNS = [
     "n_rows",
     "n_features",
     "target",
+    "task",
     "description",
     "source",
     "license",
@@ -953,8 +957,9 @@ def test_list_datasets_has_one_complete_row_per_dataset():
     assert table.index.is_unique
     assert "dc1" in table.index and "yacht" in table.index
     assert (table["n_rows"] > 0).all() and (table["n_features"] > 0).all()
-    for column in ("target", "description", "license", "url"):
+    for column in ("target", "task", "description", "license", "url"):
         assert table[column].str.len().gt(0).all(), column
+    assert set(table["task"]) == {"regression", "classification"}
     assert table.loc["dc1", "source"] == "Zenodo 10975874"
     assert table.loc["chirp", "source"] == "Generated"
     for name in OPENML_NAMES:
@@ -973,6 +978,7 @@ def test_every_openml_dataset_loads_by_its_pinned_id(fake_openml, name):
     assert call["parser"] == datasets._REGISTRY[name].parser
     assert dataset.name == name
     assert dataset.target == row["target"]
+    assert dataset.task == row["task"]
     assert dataset.X.shape[1] == row["n_features"]
     assert (dataset.source, dataset.license, dataset.url) == (
         row["source"],
@@ -981,6 +987,43 @@ def test_every_openml_dataset_loads_by_its_pinned_id(fake_openml, name):
     )
     assert dataset.description == row["description"]
     assert isinstance(dataset.citation, str)
+
+
+@pytest.mark.parametrize(
+    ("raw_target", "expected_categories"),
+    [
+        (pd.Series([0, 1, 2, 0, 1]), [0, 1, 2]),
+        (pd.Series([-1.0, 0.0, 1.0, 0.0]), [-1.0, 0.0, 1.0]),
+        (
+            pd.Series(
+                pd.Categorical(
+                    ["low", "high", "low"],
+                    categories=["unused", "low", "high"],
+                    ordered=True,
+                )
+            ),
+            ["low", "high"],
+        ),
+    ],
+)
+def test_classification_datasets_load_unordered_categorical_without_warnings(
+    monkeypatch, raw_target, expected_categories
+):
+    def fetch_openml(**kwargs):
+        n = len(raw_target)
+        frame = pd.DataFrame(np.zeros((n, 8)))
+        return sklearn_utils.Bunch(data=frame, target=raw_target)
+
+    monkeypatch.setattr(sklearn_datasets, "fetch_openml", fetch_openml)
+    dataset = datasets.load_dataset("tabarena_diabetes")
+    assert dataset.task == "classification"
+    assert isinstance(dataset.y, pd.Categorical)
+    assert not dataset.y.ordered
+    assert list(dataset.y.categories) == expected_categories
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert lazy_inputs.resolve_task("auto", dataset.y) == "classification"
+    assert not caught
 
 
 def test_dataset_fields_and_dtypes(fake_openml):
@@ -1210,7 +1253,7 @@ def catalog_file(tmp_path, monkeypatch):
     path = tmp_path / "trainz_test.npz"
     digest = _write_catalog(path)
     monkeypatch.setattr(datasets, "_cached_path", lambda name, **kw: path)
-    monkeypatch.setattr(datasets, "_CHECKED", set())
+    monkeypatch.setattr(_checksum, "CHECKED", set())
     _UNPICKLED.clear()
     return path, digest
 
@@ -1239,7 +1282,7 @@ def test_a_file_is_remembered_only_once_it_has_settled(
 ):
     path, digest = catalog_file
     monkeypatch.setitem(datasets._SHA256, "trainz_test.npz", digest)
-    monkeypatch.setattr(datasets, "_SETTLED_NS", settled_ns)
+    monkeypatch.setattr(_checksum, "SETTLED_NS", settled_ns)
     hashed = []
     real = hashlib.file_digest
 

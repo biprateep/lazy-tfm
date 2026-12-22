@@ -10,6 +10,7 @@ from sklearn import compose
 
 import lazy
 from lazy import _granularity
+from lazy import _steps
 from lazy import encoders
 from lazy import interp
 from lazy.encoders import _conformance
@@ -116,6 +117,23 @@ def test_a_missing_item_gets_nan_and_never_reaches_the_encoder():
         np.isnan(embeddings[:, 0]), [0, 1, 1, 1, 1, 0]
     )
     assert encoder.batches_ == [["lazy", "context"]]
+
+
+def test_a_string_is_never_missing_but_an_empty_list_is():
+    embeddings, encoder = _encoded(["lazy", "", [], (np.nan,)])
+    np.testing.assert_array_equal(np.isnan(embeddings[:, 0]), [0, 0, 1, 1])
+    assert encoder.batches_ == [["lazy", ""]]
+
+
+def test_a_sequence_with_no_finite_value_is_a_missing_item():
+    rows = np.arange(12.0).reshape(3, 4)
+    rows[1] = np.nan
+    lists = [[np.nan, np.inf], [], (np.nan,), [1.0, 2.0]]
+    for items, missing in ((rows, [0, 1, 0]), (lists, [1, 1, 1, 0])):
+        encoder = _Series().fit(items)
+        embeddings = encoder.transform(items)
+        np.testing.assert_array_equal(np.isnan(embeddings[:, 0]), missing)
+        assert len(encoder.batches_[0]) == len(missing) - sum(missing)
 
 
 def test_a_row_does_not_depend_on_its_batch():
@@ -385,6 +403,25 @@ def test_a_class_of_a_script_or_a_function_must_name_itself(cache, monkeypatch):
         encoder.transform(TEXTS)
 
 
+def test_a_local_subclass_with_custom_identity_head_can_use_the_cache(cache):
+    class _LocalWithoutOverride(_Counts):
+        pass
+
+    class _LocalWithOverride(_Counts):
+        def _identity_head(self):
+            return ["local-v1"]
+
+    with pytest.raises(TypeError, match="override _identity_head"):
+        _LocalWithoutOverride(cache=cache).fit(TEXTS).transform(TEXTS)
+
+    encoder = _LocalWithOverride(cache=cache).fit(TEXTS)
+    first = encoder.transform(TEXTS)
+    second = _LocalWithOverride(cache=cache).fit(TEXTS)
+    again = second.transform(TEXTS)
+    np.testing.assert_array_equal(again, first)
+    assert not hasattr(second, "batches_")
+
+
 def test_a_cache_that_cannot_be_written_warns_and_still_encodes(tmp_path):
     blocked = tmp_path / "file"
     blocked.write_text("not a directory")
@@ -464,3 +501,42 @@ def test_columns_are_named_by_modality_class_and_name_or_number():
     ]
     with pytest.raises(ValueError, match="gave 1 names for 2 columns"):
         _Misnamed().fit(TEXTS).get_feature_names_out()
+
+
+class _DetachedForward(_Series):
+    """Differentiable declaration whose forward returns detached cache rows."""
+
+    gradient_kind = "differentiable"
+
+    def forward(self, items):
+        import torch  # noqa: PLC0415 - optional extra.
+
+        return torch.as_tensor(self.transform(items.detach().cpu().numpy()))
+
+
+class _StaticForward(_Series):
+    """Differentiable subclass using a @staticmethod forward."""
+
+    gradient_kind = "differentiable"
+
+    @staticmethod  # noqa: GS011 - regression check for @staticmethod forward.
+    def forward(items):
+        return items
+
+
+def test_detached_forward_is_refused_under_autograd_while_staticmethod_runs(
+    tmp_path,
+):
+    torch = pytest.importorskip("torch")
+    encoder = _DetachedForward(cache=tmp_path).fit(
+        np.arange(12.0).reshape(3, 4)
+    )
+    grad_tensor = torch.ones((2, 4), dtype=torch.float64, requires_grad=True)
+    with pytest.raises(_steps.BarrierError, match="detached"):
+        encoder.forward(grad_tensor)
+    with torch.no_grad():
+        detached = encoder.forward(grad_tensor)
+    assert not detached.requires_grad
+
+    static_enc = _StaticForward().fit(np.arange(12.0).reshape(3, 4))
+    assert static_enc.forward(grad_tensor).requires_grad

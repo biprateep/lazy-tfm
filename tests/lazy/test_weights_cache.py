@@ -46,6 +46,10 @@ def fresh_cache(monkeypatch):
 class _Network:
     """A stand-in network: weak-referenceable, unlike ``object()``."""
 
+    def modules(self):
+        """No submodule runs through an inference manager."""
+        return [self]
+
 
 class _Loader:
     """A loader that counts its calls and returns a new network each time."""
@@ -103,6 +107,15 @@ def test_anything_that_changes_the_weights_loads_again(change):
 def test_the_key_carries_the_pinned_revision():
     key = _weights.key("tabpfn", "v3.5", "/w.ckpt", "cpu", "autocast")
     assert key[3] == "06bf2ba35c80a92a3b9abb436b99cf49e7a0365e"
+    clf_key = _weights.key(
+        "tabpfn",
+        "v2",
+        "/w.ckpt",
+        "cpu",
+        "torch.float32:classifier",
+        checkpoint_key="tabpfn:v2:classifier",
+    )
+    assert clf_key[3] == _hub.get_checkpoint("tabpfn", "v2:classifier").revision
     assert _weights.key("custom", "v0", "/w", "cpu", "x")[3] is None
 
 
@@ -264,6 +277,16 @@ def test_tabpfn_loads_again_for_other_weights(tabpfn_load, estimator):
     assert len(tabpfn_load) == 2
 
 
+def test_tabpfn_classifier_uses_classifier_revision_and_head(tabpfn_load):
+    est = _tabpfn(version="v2")
+    est.task_ = "classification"
+    est._network()
+    (call,) = tabpfn_load
+    assert call["which"] == "classifier"
+    key, _ = est._network_cache
+    assert key[3] == _hub.get_checkpoint("tabpfn", "v2:classifier").revision
+
+
 class _TabICLRegressor:
     """Upstream's loader contract: it sets these three attributes."""
 
@@ -322,6 +345,9 @@ def test_tabicl_drops_the_cache_a_predict_leaves_on_the_network():
 
         def clear_cache(self):
             self._cache = None
+
+        def modules(self):
+            return [self]
 
     regressor = types.SimpleNamespace(model_=Network())
     tabicl._release_network_cache(regressor)

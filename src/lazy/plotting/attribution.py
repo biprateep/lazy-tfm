@@ -50,6 +50,7 @@ import pandas as pd
 from scipy import stats
 
 from lazy import _inputs
+from lazy import base as lazy_base
 from lazy import interp
 from lazy.plotting import _figures
 from lazy.plotting import _interp_style
@@ -413,7 +414,15 @@ def plot_importance(
             )
             for r, source in enumerate(opening.source for opening in opened)
         }
-        stage = frame.attrs["stage"] or "the input"
+        barriers = frame.attrs.get("barriers") or ()
+        barrier_steps = dict.fromkeys(b.step for b in barriers)
+        stage = frame.attrs["stage"] or (
+            "different steps"
+            if len(barrier_steps) > 1
+            else "a barrier"
+            if barrier_steps
+            else "the input"
+        )
         label = _figures.METHOD_LABELS.get(
             frame.attrs["method"], frame.attrs["method"]
         )
@@ -484,8 +493,18 @@ def plot_importance(
             axis.collections for axis in panels
         )
     )
+    metric_labels = {
+        one.name: one.label.removeprefix("minus ") for one in chosen
+    }
     caption = _caption(
-        frame.attrs, what, hidden, any(logs), kind, coloured, ticked
+        frame.attrs,
+        what,
+        hidden,
+        any(logs),
+        kind,
+        coloured,
+        ticked,
+        metric_labels=metric_labels,
     )
     caption += _rows_caption(
         shapes,
@@ -746,7 +765,7 @@ def _series(
         values,
         width=stops - starts,
         align="edge",
-        color=_interp_style.METRIC_COLORS[metric.name],
+        color=_interp_style.metric_color(metric.name),
         linewidth=0,
     )
     if own is not None:
@@ -805,7 +824,7 @@ def _ranked(
         ax,
         values[top],
         samples[:, top],
-        _interp_style.METRIC_COLORS[metric.name],
+        _interp_style.metric_color(metric.name),
         kind=kind,
         highlight=highlight,
         shades=[None] * len(top) if grey else None,
@@ -948,6 +967,8 @@ def _figure(n_panels: int, n_features: int, kind: str) -> mpl_figure.Figure:
         The figure, with a constrained layout.
     """
     width, _ = style.figsize("column" if n_panels == 1 else "text")
+    if n_panels > 4:
+        width = max(width, 1.75 * n_panels)
     height = max(
         style.GOLDEN * width / max(n_panels, 2),
         0.9 + _FEATURE_HEIGHT[kind] * n_features,
@@ -1050,7 +1071,7 @@ def _bars(
         ax,
         values,
         samples,
-        _interp_style.METRIC_COLORS[metric.name],
+        _interp_style.metric_color(metric.name),
         kind=kind,
         highlight=highlight,
         error=error,
@@ -1478,6 +1499,8 @@ def _caption(
     kind: str,
     coloured: bool | None,
     ticked: bool,
+    *,
+    metric_labels: Mapping[str, str] | None = None,
 ) -> str:
     """What the marks and their error bars are, and what is not drawn.
 
@@ -1493,6 +1516,7 @@ def _caption(
         coloured: Whether the dots are coloured by the rank of a value;
             ``None`` without ``color_by``.
         ticked: Whether a tick at zero counts a swarm's rows of zero.
+        metric_labels: Display label for each metric name, matching the panels.
 
     Returns:
         A caption of a few sentences.
@@ -1556,6 +1580,44 @@ def _caption(
             if exact
             else f" Each {fit} refit the final model alone; the"
             " pipeline's steps, any reducer included, stayed as fitted."
+        )
+    labels = metric_labels or {}
+    mark = (
+        "violins"
+        if kind == "violin"
+        else "dots"
+        if kind == "beeswarm"
+        else "bars"
+    )
+    barriers = attrs.get("barriers") or ()
+    if barriers:
+        steps = list(dict.fromkeys(b.step for b in barriers))
+        if len(steps) > 1:
+            caption += (
+                f" The gradient stops at the steps {', '.join(steps)}, so the"
+                f" {mark} are for the columns that enter the model after each"
+                " barrier."
+            )
+        else:
+            caption += (
+                f" The gradient stops at the step {steps[0]}, so the {mark}"
+                " are for the columns that enter the model after it."
+            )
+    sum_error = attrs.get("sum_error")
+    if sum_error:
+        parts = [f"{v:.2g} ({labels.get(k, k)})" for k, v in sum_error.items()]
+        caption += (
+            " On any row, the attributions miss the change of the metric by"
+            f" at most {', '.join(parts)}."
+        )
+    smoothing_gap = attrs.get("smoothing_gap")
+    if smoothing_gap:
+        parts = [
+            f"{v:.2g} ({labels.get(k, k)})" for k, v in smoothing_gap.items()
+        ]
+        caption += (
+            " Smoothing the model's ranks moves the metric by at most"
+            f" {', '.join(parts)}."
         )
     zero, beyond = hidden
     if zero or beyond:
@@ -1877,6 +1939,12 @@ def plot_buildup(
             is not one of its values, or ``ax`` does not hold one axes
             more than the metrics.
     """
+    if buildup.grid is None:
+        raise TypeError(
+            "plot_buildup draws continuous densities on a grid, which "
+            "classifiers do not have; class probabilities per step are in "
+            "buildup.densities and buildup.classes"
+        )
     # The metrics are chosen as Explanation.importance chooses them.
     positions = interp._metric_positions(  # noqa: SLF001 - see above.
         buildup.metrics, metric
@@ -1965,6 +2033,8 @@ def _ridges(
         labels: The label of each step.
         overlap: ``overlap`` of :func:`plot_buildup`.
     """
+    if buildup.grid is None:
+        raise TypeError("plot_buildup needs a continuous grid")
     x = buildup.grid.centers
     densities = buildup.densities
     peak = float(densities.max()) or 1.0
@@ -1998,39 +2068,45 @@ def _truth_in_view(
     axes: Sequence[mpl_axes.Axes],
     x: npt.NDArray[np.float64],
     densities: npt.NDArray[np.float64],
-    truth: float,
+    truth: float | None,
     *kept: float,
     zorder: float = 2.0,
 ) -> None:
     """Draws the true target as a dashed line, and trims the x axis.
 
-    The x axis keeps where any density exceeds ``_TRIM`` of their
-    peak, the true target and ``kept``, with a margin of 3% of the span;
-    with no density above zero, it is left as matplotlib scales it.
+    The x axis keeps where any density exceeds ``_TRIM`` of their peak,
+    ``truth`` when not ``None``, and ``kept``, with a margin of 3% of the
+    span; with no density above zero, it is left as matplotlib scales it.
 
     Args:
         axes: The axes to draw the line into, which share their x axis.
         x: The grid's centres, shape (n_bins,).
         densities: The densities on them, shape (n_bins,) or
             (n_densities, n_bins).
-        truth: The true target.
+        truth: The true target, or ``None`` to omit the line.
         *kept: Other targets to keep in view.
         zorder: The line's z-order.
     """
-    for ax in axes:
-        ax.axvline(
-            truth,
-            color=_interp_style.INK,
-            ls="--",
-            lw=0.8,
-            zorder=zorder,
-            gid="truth",
-        )
+    if truth is not None:
+        for ax in axes:
+            ax.axvline(
+                truth,
+                color=_interp_style.INK,
+                ls="--",
+                lw=0.8,
+                zorder=zorder,
+                gid="truth",
+            )
     peak = float(densities.max()) or 1.0
     shown = np.flatnonzero(np.atleast_2d(densities).max(axis=0) > _TRIM * peak)
     if not shown.size:
         return
-    ends = [truth, *kept, x[shown[0]], x[shown[-1]]]
+    ends = [
+        *([] if truth is None else [truth]),
+        *kept,
+        x[shown[0]],
+        x[shown[-1]],
+    ]
     low, high = min(ends), max(ends)
     pad = 0.03 * (high - low or 1.0)
     axes[0].set_xlim(low - pad, high + pad)
@@ -2065,7 +2141,7 @@ def _sidebar(
         bases[1:],
         changes,
         height=_STEP_BAR,
-        color=_interp_style.METRIC_COLORS[metric.name],
+        color=_interp_style.metric_color(metric.name),
         zorder=3,
     )
     ax.axvline(0.0, color=_interp_style.BASELINE, lw=0.8, zorder=2.5)
@@ -2105,6 +2181,8 @@ def _sidebar(
     ax.tick_params(axis="y", labelleft=False)
     if log:
         _figures.decade_ticks(ax, linthresh)
+    else:
+        _figures.compact_linear_ticks(ax, nbins=2)
     # The units go on a line of their own, since a sidebar is narrow.
     ax.set_xlabel(
         f"change\n({metric.units})" + ("\n(symlog)" if log else ""),
@@ -2135,7 +2213,7 @@ def _buildup_caption(buildup: interp.Buildup, log: bool) -> str:
         f" adding the features at {stage}{level} in order,"
         " from none at the top (the model's estimate of the target's"
         " marginal distribution) to all at the bottom.",
-        "Dashed line: the true value.",
+        *([] if buildup.y is None else ["Dashed line: the true value."]),
         "Bars: each step's change in the score, the feature's marginal"
         " contribution given the features above it in this order, not its"
         " attribution.",
@@ -2216,8 +2294,9 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
 
     Args:
         explanation: The attributions of
-            :func:`lazy.interp.explain_context`, which keep ``y_context``
-            and ``y``.
+            :func:`lazy.interp.explain_context`, which keeps ``y_context``
+            (and ``y``, omitted when ``None`` to draw without the dashed
+            truth line).
         row: The position of an explained row.
         model: The fitted model that was explained.
         X: The explained rows, as given to :func:`lazy.interp.explain_context`,
@@ -2232,17 +2311,17 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         The figure, its axes, the numbers drawn and a caption.
 
     Raises:
-        ValueError: If the explanation keeps no ``y_context`` or ``y``,
+        ValueError: If the explanation keeps no ``y_context``,
             ``row`` is not an explained row, ``X`` does not hold the
             explained rows, ``metric`` names no metric of the explanation
             or ``max_context`` is not a positive integer or ``None``.
         sklearn.exceptions.NotFittedError: If ``model`` is not fitted.
     """
-    if explanation.y_context is None or explanation.y is None:
+    if explanation.y_context is None:
         raise ValueError(
-            "plot_context_density needs the targets of the context and of"
-            " the explained rows, which explain_context keeps: this"
-            " ContextExplanation was made by hand or pickled before"
+            "plot_context_density needs the targets of the context,"
+            " which explain_context keeps: this ContextExplanation was made"
+            " by hand or pickled before"
         )
     n_rows = explanation.values.shape[1]
     _inputs.check_row("row", row, n_rows)
@@ -2260,11 +2339,35 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         if isinstance(X, pd.DataFrame)
         else np.asarray(X)[row : row + 1]
     )
-    truth = float(explanation.y[row])
+    final = explanation.y is not None and _inputs.are_classes(explanation.y)
+    class_metric = any(
+        one.name in ("brier", "log_loss", "rps", "p_true")
+        or one.name.startswith("p:")
+        for one in explanation.metrics
+    )
+    end = model
+    while hasattr(end, "steps"):
+        end = end.steps[-1][1]
+    requested = (
+        end._requested_task() == "classification"  # noqa: SLF001 - package-internal task check.
+        if isinstance(end, lazy_base.BaseDensityRegressor)
+        else False
+    )
+    if explanation.grid is None and (
+        final
+        or class_metric
+        or requested
+        or getattr(end, "task_", None) == "classification"
+    ):
+        raise TypeError(
+            "plot_context_density draws continuous densities on a grid, which "
+            "classifiers do not have; use explanation.as_explanation().plot()"
+        )
+    truth = None if explanation.y is None else float(explanation.y[row])
     grid = explanation.grid
     if grid is None:
         grid = interp._grid(  # noqa: SLF001 - the model's own grid.
-            None, model, explanation.y_context, explanation.y
+            None, model, explanation.y, explanation.y_context
         )
     density = model.predict_distribution(query).on_grid(grid)[0]
     influence = explanation.values[position, row]
@@ -2350,9 +2453,10 @@ def plot_context_density(  # noqa: GS030 - scikit-learn's X.
         f"predicted density and the context rows' targets,\nby influence"
         f" on {chosen.label}",
     )
+    truth_note = "" if truth is None else "; dashed line: its true target"
     caption = (
-        f"Line: explained row {row}'s predicted density; dashed line: its"
-        f" true target. Ticks: one per context row, at its target; the upper"
+        f"Line: explained row {row}'s predicted density{truth_note}."
+        f" Ticks: one per context row, at its target; the upper"
         f" lane holds the rows that {verbs[0]} the row's {chosen.label}"
         f" (positive influence), the lower those that {verbs[1]} it."
         " Colour: the influence, blue for positive and warm for negative,"

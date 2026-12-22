@@ -3,9 +3,13 @@
 """Which features and context rows a model's predicted distributions rely on.
 
 :func:`explain` attributes metrics of each explained row's predicted
-distribution to the features: by default minus its CDE loss at the true
-target, the model's own score, and on request others of :data:`METRICS`:
-another score, or the distribution's mean. Its removal methods need only
+distribution to the features: by default minus the task's proper score
+(CRPS for regression, full Brier for nominal classes, RPS for ordered
+classes; computed on the model's grid for regression), and on request others
+of :data:`METRICS`:
+another score, or a distribution summary such as ``"mean"``, ``"median"``,
+``"std"``, ``"entropy"``, ``"quantile:<q>"``, ``"width:<c>"``, ``"cdf:<t>"``,
+or ``"sf:<t>"``. Its removal methods need only
 ``fit`` and ``predict_distribution``, so they work on every model::
 
     explanation = interp.explain(
@@ -61,15 +65,19 @@ import math
 import numbers
 import typing
 from typing import Any
+import warnings
 
+import array_api_compat
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
 from scipy import special
 from sklearn import base as sklearn_base
 from sklearn import exceptions
+from sklearn import utils as sklearn_utils
 from sklearn.utils import validation
 
+from lazy import _arrays
 from lazy import _granularity
 from lazy import _inputs
 from lazy import _paths
@@ -78,10 +86,13 @@ from lazy import _steps
 from lazy import _typing
 from lazy import _warnings
 from lazy import base
+from lazy import distributions
 from lazy import grid as grid_lib
 from lazy import metrics
 from lazy import pipeline
+from lazy.encoders import _base
 from lazy.encoders import _reading
+from lazy.encoders import _schema
 from lazy.encoders import tabularizer as tabularizer_lib
 from lazy.models import _differentiable as differentiable
 from lazy.models import _ensemble
@@ -91,6 +102,8 @@ if typing.TYPE_CHECKING:
     from lazy import plotting
 
 __all__ = [
+    "CLASS_METRICS",
+    "CLASS_PREDICTIONS",
     "CONTEXT_METHODS",
     "DEFAULT_PERMUTATIONS",
     "DEFAULT_REPEATS",
@@ -111,14 +124,26 @@ __all__ = [
     "stages",
 ]
 
-PREDICTIONS: tuple[str, ...] = ("mean",)
-"""The quantities of each row's predicted distribution, other than its
-scores, that ``metric`` accepts. They have no direction."""
+PREDICTIONS: tuple[str, ...] = ("mean", "median", "std", "entropy")
+"""The fixed-name quantities of each row's predicted distribution, other than
+its scores, that ``metric`` accepts for regression, alongside the parametric
+targets ``"quantile:<q>"``, ``"width:<c>"``, ``"cdf:<t>"``, and ``"sf:<t>"``.
+They have no direction."""
 
 METRICS: tuple[str, ...] = (*metrics.DENSITY_SCORES, *PREDICTIONS)
-"""The accepted values of ``metric``: the scores of
+"""The accepted fixed values of ``metric``: the scores of
 :data:`lazy.metrics.DENSITY_SCORES`, each attributed as minus the score at
-each row's true target, then :data:`PREDICTIONS`."""
+each row's true target, then :data:`PREDICTIONS` (alongside
+``"quantile:<q>"``, ``"width:<c>"``, ``"cdf:<t>"``, and ``"sf:<t>"``)."""
+
+CLASS_PREDICTIONS: tuple[str, ...] = ("p_true", "entropy")
+"""Named class quantities accepted by ``metric`` for classifiers, alongside
+``"p:<label>"`` for a single class."""
+
+CLASS_METRICS: tuple[str, ...] = (*metrics.CLASS_SCORES, *CLASS_PREDICTIONS)
+"""The accepted named values of ``metric`` for classifiers: the scores of
+:data:`lazy.metrics.CLASS_SCORES`, each attributed as minus the score, then
+:data:`CLASS_PREDICTIONS` (and ``"p:<label>"`` for a single class)."""
 
 METHODS: tuple[str, ...] = (
     "shapley",
@@ -159,6 +184,9 @@ _REMOVES = {"shapley": "columns", "loco": "columns", "loo": "rows"}
 # The accepted values of Explanation.importance's uncertainty, besides None.
 _UNCERTAINTIES = ("bootstrap", "method")
 
+# Sentinel distinguishing omitted arguments from explicit ``None``.
+_UNSET: Any = base._UNSET  # noqa: SLF001 - shared unset sentinel.
+
 # The accepted values of ContextExplanation.top's sign.
 _SIGNS = ("absolute", "positive", "negative")
 
@@ -167,7 +195,10 @@ Barrier = _steps.Barrier
 :attr:`Explanation.barriers`."""
 
 # The query points on one autograd graph at a time, about.
-_QUERY_BUDGET = 64
+_QUERY_BUDGET = 128
+
+# Target raw float64 item tensor bytes per micro-batch in gradient passes.
+_ITEM_LEAF_BYTES_BUDGET = 32 * 1024 * 1024
 
 # The share of a column's context rows on one value above which explain
 # warns that smoothed ranks are least accurate. Measured on TabPFN v3.5 at
@@ -205,13 +236,16 @@ class Metric:
     """A metric that :func:`explain` attributes.
 
     Attributes:
-        name: Its name, one of :data:`METRICS`.
-        label: What the attributions are of, such as ``"minus CRPS"``.
-        units: The units of the attributions, such as ``"target units"``.
+        name: Its name, one of :data:`METRICS` or :data:`CLASS_METRICS`.
+        label: What the attributions are of, such as ``"minus CRPS"`` or
+            ``"minus log loss"``.
+        units: The units of the attributions, such as ``"target units"`` or
+            ``"probability units"``.
         directed: Whether a positive attribution means that the feature
             improved the metric: ``True`` for a score, whose attributions
             are of minus the score, and ``False`` for a prediction of
-            :data:`PREDICTIONS`, which has no direction.
+            :data:`PREDICTIONS` or :data:`CLASS_PREDICTIONS`, which has no
+            direction.
     """
 
     name: str
@@ -220,42 +254,303 @@ class Metric:
     directed: bool
 
 
+_CLASS_METRIC_INFO: dict[str, tuple[str, str]] = {
+    "cde_loss": ("minus class CDE loss", "probability units"),
+    "brier": ("minus Brier score", "probability units"),
+    "log_loss": ("minus log loss", "nats"),
+    "rps": ("minus RPS", "rank units"),
+}
+
+_CONTINUOUS_COUNTERPARTS: dict[str, str] = {
+    "crps": "use 'rps' for ordered classes or 'brier'/'log_loss'",
+    "nll": "use 'log_loss'",
+    "mean": "use 'p_true', 'p:<label>', or 'entropy'",
+    "median": "use 'p_true', 'p:<label>', or 'entropy'",
+    "std": "use 'p_true', 'p:<label>', or 'entropy'",
+    "quantile": "use 'p_true', 'p:<label>', or 'entropy'",
+    "width": "use 'p_true', 'p:<label>', or 'entropy'",
+    "cdf": "use 'p_true', 'p:<label>', or 'entropy'",
+    "sf": "use 'p_true', 'p:<label>', or 'entropy'",
+}
+
+_PARAMETRIC_PREFIXES: tuple[str, ...] = ("quantile", "width", "cdf", "sf")
+
+_FIXED_PREDICTION_META: dict[str, tuple[str, str]] = {
+    "mean": ("mean", "target units"),
+    "median": ("median", "target units"),
+    "std": ("standard deviation", "target units"),
+    "entropy": ("entropy", "nats"),
+}
+
+
+def _parse_target(name: str) -> tuple[str, float, str] | None:
+    """Parses a parametric target ``<prefix>:<number>`` into canonical form.
+
+    Returns ``(prefix, value, canonical_name)`` for prefixes in
+    ``("quantile", "width", "cdf", "sf")``, or ``None`` if ``name`` does not
+    carry one of those prefixes.
+    """
+    if ":" not in name:
+        return None
+    prefix, raw = name.split(":", 1)
+    if prefix not in _PARAMETRIC_PREFIXES:
+        return None
+    if not raw or raw != raw.strip():
+        raise ValueError(
+            f"metric {name!r} needs a finite number after '{prefix}:'"
+        )
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"metric {name!r} needs a finite number after '{prefix}:'"
+        ) from exc
+    if not math.isfinite(value):
+        raise ValueError(
+            f"metric {name!r} needs a finite number after '{prefix}:'"
+        )
+    if prefix in ("quantile", "width") and not 0.0 < value < 1.0:
+        raise ValueError(
+            f"metric {name!r} needs a probability strictly in (0, 1)"
+        )
+    if value == 0.0:
+        value = 0.0
+    tag = repr(float(value))
+    return prefix, value, f"{prefix}:{tag}"
+
+
+def _parametric_metric(prefix: str, tag: str, canonical: str) -> Metric:
+    """Builds :class:`Metric` metadata for a parsed parametric target."""
+    if prefix == "quantile":
+        return Metric(canonical, f"quantile ({tag})", "target units", False)
+    if prefix == "width":
+        return Metric(canonical, f"width ({tag})", "target units", False)
+    if prefix == "cdf":
+        return Metric(canonical, f"CDF ({tag})", "probability", False)
+    return Metric(canonical, f"SF ({tag})", "probability", False)
+
+
 def _check_metric(metric: str | Sequence[str]) -> tuple[Metric, ...]:
-    """The metrics that ``metric`` names, checked.
+    """The regression metrics that ``metric`` names, checked.
 
     Args:
-        metric: A name of :data:`METRICS`, or a sequence of distinct names.
+        metric: A name of :data:`METRICS` or a parametric target
+            (``"quantile:<q>"``, ``"width:<c>"``, ``"cdf:<t>"``,
+            ``"sf:<t>"``), or a sequence of distinct names.
 
     Returns:
-        Each metric, in the order given.
+        Each metric, in the order given, with canonical names.
 
     Raises:
-        ValueError: If a name is not one of :data:`METRICS`, a name
-            repeats, or there is none.
+        ValueError: If a name is invalid, a name repeats (including
+            equivalent numeric spellings such as ``"quantile:.9"`` and
+            ``"quantile:0.9"``), or there is none.
     """
+    hint = (
+        f"metric must be one of {METRICS} or 'quantile:<q>', 'width:<c>', "
+        f"'cdf:<t>', 'sf:<t>', or a list of them: {metric=}"
+    )
+    if not isinstance(metric, (str, Sequence)):
+        raise ValueError(hint)
+    names = (metric,) if isinstance(metric, str) else tuple(metric)
+    if not names:
+        raise ValueError(hint)
+    built: list[Metric] = []
+    canonical_names: list[str] = []
+    for name in names:
+        if not isinstance(name, str):
+            raise ValueError(hint)
+        target = "crps" if name == "auto" else name
+        parsed = _parse_target(target)
+        if parsed is not None:
+            prefix, _, canonical = parsed
+            tag = canonical.split(":", 1)[1]
+            built.append(_parametric_metric(prefix, tag, canonical))
+            canonical_names.append(canonical)
+        elif target in _FIXED_PREDICTION_META:
+            label, units = _FIXED_PREDICTION_META[target]
+            built.append(Metric(target, label, units, directed=False))
+            canonical_names.append(target)
+        elif target in metrics._METRICS:  # noqa: SLF001 - the metric registry.
+            built.append(
+                Metric(
+                    target,
+                    f"minus {metrics._METRICS[target].label}",  # noqa: SLF001 - the metric registry.
+                    metrics._METRICS[target].units,  # noqa: SLF001 - the metric registry.
+                    directed=True,
+                )
+            )
+            canonical_names.append(target)
+        else:
+            raise ValueError(hint)
+    if len(set(canonical_names)) < len(canonical_names):
+        raise ValueError(f"metric names a metric twice: {metric=}")
+    return tuple(built)
+
+
+def _check_class_metric_syntax(
+    metric: str | Sequence[str],
+) -> tuple[str, ...]:
+    """Validates classifier metric names before target classes are known."""
     if not isinstance(metric, (str, Sequence)):
         raise ValueError(
-            f"metric must be one of {METRICS}, or a list of them: {metric=}"
+            f"metric must be one of {CLASS_METRICS} or 'p:<label>', or a "
+            f"list of them: {metric=}"
         )
     names = (metric,) if isinstance(metric, str) else tuple(metric)
-    unknown = [name for name in names if name not in METRICS]
-    if unknown or not names:
+    if not names:
         raise ValueError(
-            f"metric must be one of {METRICS}, or a list of them: {metric=}"
+            f"metric must be one of {CLASS_METRICS} or 'p:<label>', or a "
+            f"list of them: {metric=}"
         )
     if len(set(names)) < len(names):
         raise ValueError(f"metric names a metric twice: {metric=}")
-    return tuple(
-        Metric(name, "mean", "target units", directed=False)
-        if name in PREDICTIONS
-        else Metric(
-            name,
-            f"minus {metrics._METRICS[name].label}",  # noqa: SLF001 - the metric registry.
-            metrics._METRICS[name].units,  # noqa: SLF001 - the metric registry.
-            directed=True,
+    for name in names:
+        if not isinstance(name, str):
+            raise ValueError(
+                f"metric must be one of {CLASS_METRICS} or 'p:<label>', "
+                f"got {name!r}"
+            )
+        if name in _CONTINUOUS_COUNTERPARTS:
+            raise ValueError(
+                f"regression metric {name!r} does not apply to classifiers; "
+                f"{_CONTINUOUS_COUNTERPARTS[name]}"
+            )
+        if ":" in name and name.split(":", 1)[0] in _PARAMETRIC_PREFIXES:
+            prefix = name.split(":", 1)[0]
+            raise ValueError(
+                f"regression metric {name!r} does not apply to classifiers; "
+                f"{_CONTINUOUS_COUNTERPARTS[prefix]}"
+            )
+        if name == "p:":
+            raise ValueError(
+                "class probability metric 'p:<label>' needs a label after 'p:'"
+            )
+        if (
+            name not in CLASS_METRICS
+            and name != "auto"
+            and not name.startswith("p:")
+        ):
+            raise ValueError(
+                f"metric must be one of {CLASS_METRICS} or 'p:<label>', "
+                f"got {name!r}"
+            )
+    return names
+
+
+def _resolve_class_label(label: str, classes: npt.NDArray[Any]) -> int:
+    """Finds the column index of ``<label>`` in ``classes``."""
+    exact = [
+        index
+        for index, value in enumerate(classes)
+        if isinstance(value, str) and value == label
+    ]
+    if len(exact) == 1:
+        return exact[0]
+    matches = [
+        index for index, value in enumerate(classes) if str(value) == label
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ValueError(
+            f"metric 'p:{label}' matches multiple classes in {list(classes)}"
         )
-        for name in names
+    raise ValueError(f"metric 'p:{label}' names no class in {list(classes)}")
+
+
+def _resolve_class_metrics(
+    names: tuple[str, ...],
+    classes: npt.NDArray[Any],
+    ordered: bool,
+) -> tuple[Metric, ...]:
+    """Builds checked :class:`Metric` objects for a classification run."""
+    resolved = []
+    seen: set[str] = set()
+    for name in names:
+        target = ("rps" if ordered else "brier") if name == "auto" else name
+        if target in seen:
+            raise ValueError(f"metric names a metric twice: {list(names)!r}")
+        seen.add(target)
+        if target in _CLASS_METRIC_INFO:
+            if target == "rps" and not ordered:
+                raise ValueError(
+                    "metric 'rps' needs ordered classes; these are nominal"
+                )
+            label, units = _CLASS_METRIC_INFO[target]
+            resolved.append(Metric(target, label, units, directed=True))
+        elif target == "p_true":
+            resolved.append(
+                Metric(
+                    "p_true",
+                    "true-class probability",
+                    "probability",
+                    directed=False,
+                )
+            )
+        elif target == "entropy":
+            resolved.append(Metric("entropy", "entropy", "nats", False))
+        else:
+            suffix = target[2:]
+            _resolve_class_label(suffix, classes)
+            resolved.append(
+                Metric(target, f"P({suffix})", "probability", directed=False)
+            )
+    return tuple(resolved)
+
+
+def _metric_needs_y(metric: Metric | str) -> bool:
+    """Whether attributing ``metric`` requires the true targets ``y``."""
+    if isinstance(metric, Metric):
+        return metric.directed or metric.name == "p_true"
+    return (
+        metric == "auto" or metric in _CLASS_METRIC_INFO or metric == "p_true"
     )
+
+
+def _check_y_for_metrics(
+    y: Any,
+    metric_spec: tuple[str, ...] | tuple[Metric, ...],
+    *,
+    classifies: bool,
+) -> None:
+    """Refuses ``y=None`` when any requested metric needs true targets."""
+    if y is not None:
+        return
+    for item in metric_spec:
+        if _metric_needs_y(item):
+            name = item.name if isinstance(item, Metric) else item
+            hint = "'p:<label>'" if classifies else "'mean'"
+            kind = " is a score and" if name != "p_true" else ""
+            raise ValueError(
+                f"metric {name!r}{kind} needs y, the true targets; "
+                f"pass y or choose a prediction such as {hint}"
+            )
+
+
+def _canonical_lookup(name: Any, available: list[str]) -> Any:
+    """Maps equivalent parametric spellings to the stored metric name."""
+    if not isinstance(name, str):
+        return name
+    if name in available:
+        return name
+    try:
+        parsed = _parse_target(name)
+    except ValueError:
+        return name
+    if parsed is not None and parsed[2] in available:
+        return parsed[2]
+    return name
+
+
+def _warn_empty_entropy(empty_rows: _typing.BoolArray | None) -> None:
+    """Emits one warning when any row has no mass on the entropy grid."""
+    if empty_rows is not None and empty_rows.any():
+        _warnings.warn(
+            f"entropy is NaN on {int(empty_rows.sum())} of {len(empty_rows)}"
+            " rows with no probability mass on y_grid; pass a wider y_grid",
+            _warnings.LazyWarning,
+        )
 
 
 def _metric_index(chosen: tuple[Metric, ...], metric: str | None) -> int:
@@ -274,9 +569,10 @@ def _metric_index(chosen: tuple[Metric, ...], metric: str | None) -> int:
     if metric is None:
         return 0
     names = [one.name for one in chosen]
-    if metric not in names:
+    target = _canonical_lookup(metric, names)
+    if target not in names:
         raise ValueError(f"metric must be one of {names}: {metric=}")
-    return names.index(metric)
+    return names.index(target)
 
 
 def _metric_positions(
@@ -301,11 +597,13 @@ def _metric_positions(
     if not isinstance(metric, (str, Sequence)):
         raise ValueError(f"metric must name metrics: {metric=}")
     names = [metric] if isinstance(metric, str) else list(metric)
-    if not names or len(set(names)) < len(names):
+    available = [one.name for one in chosen]
+    resolved = [_canonical_lookup(name, available) for name in names]
+    if not resolved or len(set(resolved)) < len(resolved):
         raise ValueError(
             f"metric must name distinct metrics, at least one: {metric=}"
         )
-    return [_metric_index(chosen, name) for name in names]
+    return [_metric_index(chosen, name) for name in resolved]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -387,18 +685,6 @@ class Explanation:
             whole is not removing its parts one by one. ``None`` when
             ``expand`` opens nothing, and the features are then the
             column level.
-        draws: For ``"permutation"``, each shuffle's attributions; for
-            sampled ``"shapley"``, each antithetic pair's mean; and for
-            ``"integrated_gradients"`` with an even ``n_steps``, the two
-            interleaved half-step Riemann sums of its path integral, of
-            the odd and of the even steps, at no extra pass. Shape
-            (n_metrics, n_rows, n_features, n_draws), whose mean over the
-            last axis is ``values``, up to float rounding: ``n_repeats``,
-            ``n_permutations / 2`` or 2 times the memory of ``values``.
-            The two half-sums are not independent samples: their spread
-            estimates the Riemann sum's error (Richardson), not a
-            sampling error. ``None`` for exact Shapley values, ``"loco"``,
-            ``"gradient"`` and integrated gradients of an odd ``n_steps``.
         n_members: For a :class:`~lazy.models.ensemble.LazyEnsembleModel`,
             its number of members; ``None`` for any other model.
         modalities: The modality of each column of items that an encoder
@@ -408,8 +694,11 @@ class Explanation:
             it is tabular. ``None`` for an explanation made by hand or
             pickled before it was kept.
         y: The explained rows' true targets, shape (n_rows,), in the
-            target's units; ``None`` for an explanation made by hand or
-            pickled before they were kept.
+            target's units; ``None`` when ``y`` was omitted (for prediction
+            targets such as ``"mean"``, ``"median"``, ``"std"``,
+            ``"quantile:<q>"``, ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``,
+            ``"entropy"``, or ``"p:<label>"``), or for an explanation made by
+            hand or pickled before they were kept.
         element_grids: How each source column that ``expand`` opens into
             elements or patches opens, by the column's name: a tuple
             (shape, patch) of its items' shape and the size of a patch
@@ -438,6 +727,8 @@ class Explanation:
             before it was kept: the rows are then numbered from 0.
     """
 
+    # __init__ repeats every field and default; adding a field requires
+    # updating both.
     method: str
     metrics: tuple[Metric, ...]
     feature_names: tuple[str, ...]
@@ -452,13 +743,120 @@ class Explanation:
     exact: bool | None = None
     sources: tuple[str, ...] = ()
     columns: Explanation | None = None
-    draws: _typing.FloatArray | None = None
+    _draws: _typing.FloatArray | None = dataclasses.field(
+        default=None, repr=False
+    )
     n_members: int | None = None
     modalities: Mapping[str, str] | None = None
-    y: _typing.FloatArray | None = None
+    y: Any = None
     element_grids: Mapping[str, _granularity.ElementGrid] | None = None
     crops: Mapping[str, _typing.Crop] | None = None
     index: pd.Index | None = None
+    _draws_half: _typing.FloatArray | None = dataclasses.field(
+        default=None, repr=False
+    )
+
+    def __init__(  # noqa: D107 - attributes documented on the class.
+        self,
+        method: str,
+        metrics: tuple[Metric, ...],
+        feature_names: tuple[str, ...],
+        values: _typing.FloatArray,
+        full_values: _typing.FloatArray,
+        base_values: _typing.FloatArray | None,
+        stage: str | None = None,
+        barriers: tuple[Barrier, ...] = (),
+        item_values: Mapping[str, _typing.FloatArray] | None = None,
+        smoothing_gap: _typing.FloatArray | None = None,
+        levels: tuple[str, ...] = (),
+        exact: bool | None = None,
+        sources: tuple[str, ...] = (),
+        columns: Explanation | None = None,
+        draws: _typing.FloatArray | None = _UNSET,
+        n_members: int | None = None,
+        modalities: Mapping[str, str] | None = None,
+        y: Any = None,
+        element_grids: Mapping[str, _granularity.ElementGrid] | None = None,
+        crops: Mapping[str, _typing.Crop] | None = None,
+        index: pd.Index | None = None,
+        *,
+        _draws: _typing.FloatArray | None = _UNSET,
+        _draws_half: _typing.FloatArray | None = _UNSET,
+    ) -> None:
+        if draws is not _UNSET:
+            resolved_draws: _typing.FloatArray | None = draws
+            resolved_half: _typing.FloatArray | None = None
+        else:
+            resolved_draws = None if _draws is _UNSET else _draws
+            resolved_half = None if _draws_half is _UNSET else _draws_half
+        object.__setattr__(self, "method", method)
+        object.__setattr__(self, "metrics", metrics)
+        object.__setattr__(self, "feature_names", feature_names)
+        object.__setattr__(self, "values", values)
+        object.__setattr__(self, "full_values", full_values)
+        object.__setattr__(self, "base_values", base_values)
+        object.__setattr__(self, "stage", stage)
+        object.__setattr__(self, "barriers", barriers)
+        object.__setattr__(self, "item_values", item_values)
+        object.__setattr__(self, "smoothing_gap", smoothing_gap)
+        object.__setattr__(self, "levels", levels)
+        object.__setattr__(self, "exact", exact)
+        object.__setattr__(self, "sources", sources)
+        object.__setattr__(self, "columns", columns)
+        object.__setattr__(self, "_draws", resolved_draws)
+        object.__setattr__(self, "n_members", n_members)
+        object.__setattr__(self, "modalities", modalities)
+        object.__setattr__(self, "y", y)
+        object.__setattr__(self, "element_grids", element_grids)
+        object.__setattr__(self, "crops", crops)
+        object.__setattr__(self, "index", index)
+        object.__setattr__(self, "_draws_half", resolved_half)
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restores pickles saved before ``draws`` became a property."""
+        state.setdefault("_draws", state.pop("draws", None))
+        state.setdefault("_draws_half", None)
+        self.__dict__.update(state)
+
+    @property
+    def draws(self) -> _typing.FloatArray | None:
+        """Per-draw attributions, rebuilt on read when stored compactly.
+
+        For ``"permutation"``, each shuffle's attributions; for sampled
+        ``"shapley"``, each antithetic pair's mean; and for
+        ``"integrated_gradients"`` with an even ``n_steps``, the two
+        interleaved half-step Riemann sums of its path integral, of the
+        odd and of the even steps, at no extra pass. Shape
+        (n_metrics, n_rows, n_features, n_draws), whose mean over the
+        last axis is ``values``, up to float rounding: ``n_repeats``,
+        ``n_permutations / 2`` or 2 times the memory of ``values``.
+        For ``"integrated_gradients"`` with an even ``n_steps``, the
+        explanation stores only half the gap between the two sums (the
+        size of ``values`` instead of twice it) and each read allocates
+        a new array of twice the size of ``values`` (``exp.draws is
+        exp.draws`` is ``False``, and writing into the returned array
+        does not change the explanation).
+        The two half-sums are not independent samples: their spread
+        estimates the Riemann sum's error (Richardson), not a sampling
+        error. ``None`` for exact Shapley values, ``"loco"``,
+        ``"gradient"`` and integrated gradients of an odd ``n_steps``.
+
+        Returns:
+            Per-draw attributions of shape
+            (n_metrics, n_rows, n_features, n_draws), or ``None`` if the
+            method kept no draws.
+        """
+        if self._draws is not None:
+            return self._draws
+        if self._draws_half is None:
+            return None
+        out = np.empty(
+            (*self.values.shape, 2),
+            dtype=np.result_type(self.values, self._draws_half),
+        )
+        np.add(self.values, self._draws_half, out=out[..., 0])
+        np.subtract(self.values, self._draws_half, out=out[..., 1])
+        return out
 
     @property
     def sum_error(self) -> _typing.FloatArray | None:
@@ -509,7 +907,8 @@ class Explanation:
             full_values=self.full_values[:, keep],
             base_values=cut(self.base_values),
             smoothing_gap=cut(self.smoothing_gap),
-            draws=None,
+            _draws=None,
+            _draws_half=None,
             item_values=None
             if self.item_values is None
             else {name: one[:, keep] for name, one in self.item_values.items()},
@@ -616,7 +1015,8 @@ class Explanation:
             levels=tuple(kept_levels),
             sources=tuple(kept_sources),
             columns=self if self.columns is None else self.columns,
-            draws=None,
+            _draws=None,
+            _draws_half=None,
             element_grids=grids,
         )
 
@@ -698,8 +1098,11 @@ class Explanation:
             ``"metrics"`` (the :class:`Metric` of each), ``"signed"``,
             ``"uncertainty"``, ``"interval"``, ``"n_resamples"``,
             ``"n_draws"`` (the method's draws, or ``None``), ``"n_rows"``,
-            ``"method"``, ``"stage"``, ``"levels"`` and ``"exact"``, the
-            explanation's own.
+            ``"method"``, ``"stage"``, ``"levels"``, ``"exact"``,
+            ``"barriers"`` (the explanation's :attr:`barriers`),
+            ``"sum_error"`` (largest ``|sum_error|`` per selected metric, or
+            ``None``), and ``"smoothing_gap"`` (largest ``|smoothing_gap|``
+            per selected metric, or ``None``).
 
         Raises:
             ValueError: If ``metric`` names no metric of ``metrics``, or
@@ -707,7 +1110,11 @@ class Explanation:
         """
         chosen = _metric_positions(self.metrics, metric)
         _check_importance(signed, uncertainty, n_resamples, seed, interval)
-        n_draws = None if self.draws is None else self.draws.shape[-1]
+        n_draws = (
+            2
+            if self._draws_half is not None
+            else (None if self._draws is None else int(self._draws.shape[-1]))
+        )
         if uncertainty == "method" and (n_draws or 0) < 2:
             raise ValueError(
                 f"uncertainty='method' needs two draws or more of the "
@@ -752,6 +1159,13 @@ class Explanation:
             "stage": self.stage,
             "levels": self.levels,
             "exact": self.exact,
+            "barriers": self.barriers,
+            "sum_error": _max_abs_by_metric(
+                self.metrics, chosen, self.sum_error
+            ),
+            "smoothing_gap": _max_abs_by_metric(
+                self.metrics, chosen, self.smoothing_gap
+            ),
         }
         return frame
 
@@ -889,6 +1303,24 @@ def _check_importance(
         )
 
 
+def _max_abs_by_metric(
+    metrics: tuple[Metric, ...],
+    chosen: list[int],
+    values: _typing.FloatArray | None,
+) -> dict[str, float] | None:
+    """Largest absolute value per selected metric, or ``None`` if absent."""
+    if values is None:
+        return None
+    out: dict[str, float] = {}
+    for index in chosen:
+        slice_abs = np.abs(values[index])
+        if slice_abs.size == 0 or not np.isfinite(slice_abs).any():
+            out[metrics[index].name] = float("nan")
+        else:
+            out[metrics[index].name] = float(np.nanmax(slice_abs))
+    return out
+
+
 @dataclasses.dataclass(frozen=True)
 class ContextExplanation:
     """The attributions of :func:`explain_context`.
@@ -914,7 +1346,8 @@ class ContextExplanation:
             target's units; ``None`` for an explanation made by hand or
             pickled before they were kept.
         y: The explained rows' true targets, shape (n_rows,), in the
-            target's units; ``None`` as for ``y_context``.
+            target's units; ``None`` when ``y`` was omitted or as for
+            ``y_context``.
         modalities: The modality of each column of items that an encoder
             of the model reads, such as ``"image"``, as
             :attr:`Explanation.modalities` holds it; ``None`` for an
@@ -935,8 +1368,8 @@ class ContextExplanation:
     context_rows: _typing.IntArray
     full_values: _typing.FloatArray
     exact: bool | None = None
-    y_context: _typing.FloatArray | None = None
-    y: _typing.FloatArray | None = None
+    y_context: Any = None
+    y: Any = None
     modalities: Mapping[str, str] | None = None
     n_members: int | None = None
     grid: grid_lib.Grid | None = None
@@ -956,7 +1389,7 @@ class ContextExplanation:
         names = tuple(
             f"context {r}"
             if self.y_context is None
-            else f"context {r} (y={self.y_context[r]:.3g})"
+            else f"context {r} (y={_format_target(self.y_context[r])})"
             for r in self.context_rows
         )
         return Explanation(
@@ -1172,7 +1605,7 @@ class ContextExplanation:
             ValueError: If it has fewer rows than the context rows
                 explained need.
         """
-        context, _ = _frame(X_context)
+        context = _display_frame(X_context)
         if len(context) <= self.context_rows.max():
             raise ValueError(
                 f"X_context has {len(context)} rows, but context row"
@@ -1215,15 +1648,15 @@ def _ranked(
 def explain(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X: Any,
-    y: npt.ArrayLike,
+    y: npt.ArrayLike | None = None,
     X_context: Any = None,
     y_context: npt.ArrayLike | None = None,
     *,
-    metric: str | Sequence[str] = "cde_loss",
+    metric: str | Sequence[str] = "auto",
     method: str = "auto",
     groups: Mapping[str, Sequence[str]] | None = None,
     expand: Mapping[str, Any] | None = None,
-    y_grid: grid_lib.Grid | npt.ArrayLike | None = None,
+    y_grid: grid_lib.GridLike = None,
     n_permutations: int | None = None,
     n_repeats: int | None = None,
     n_steps: int | None = None,
@@ -1257,13 +1690,15 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
       at its output.
     * ``"column"``: the source column as one feature, the default.
 
-    The reduced columns of an adaptive reducer (``reducer="mlp"`` or a
-    module) mix every input column, so at that Tabularizer's output each
-    is a feature of its own by default, and ``"column"`` raises an error.
-    A fixed reduction (``"pca"``, ``"pls"`` or ``"random"``) keeps each
-    reduced column within one column's embedding, or within the table,
-    whose reduced columns each mix every tabular column and are likewise
-    features of their own.
+    The reduced columns of a module, and of a ``reducer="mlp"`` network of
+    the designs ``"shared"``, ``"joint"`` or ``"linear"``, mix every input
+    column, so at that Tabularizer's output each is a feature of its own
+    by default, and ``"column"`` raises an error. A fixed reduction
+    (``"pca"``, ``"pls"`` or ``"random"``) keeps each reduced column within
+    one column's embedding, or within the table, whose reduced columns
+    each mix every tabular column and are likewise features of their own;
+    so do the default design of ``"mlp"``, ``"separate"``, and a
+    Tabularizer that kept its default reduction.
     ``Explanation.levels`` records each feature's granularity, and
     ``Explanation.sources`` its source column. When
     ``expand`` opens a column, ``Explanation.columns`` holds the column
@@ -1277,12 +1712,15 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     model at the end is fitted, on the steps' output: an absent feature's
     columns there are dropped, or, for a column that a reduction which
     mixes columns reads (the table of a Tabularizer, and every column
-    under ``reducer="mlp"`` or a module), it goes in as missing, in the
-    context and the rows: a column of items as missing items, a tabular
-    column as ``NaN``, which the table reads as its mean; a reduced
-    column is dropped only when every source column it reads is absent. No
+    under a module or an ``"mlp"`` network that mixes the sources), it
+    goes in as missing, in the context and the rows: a column of items as
+    missing items, a tabular column as ``NaN``, which the table reads as
+    its mean; a reduced column is dropped only when every source column
+    it reads is absent. No
     reducer trains, and the model is the one the caller fitted, so
-    ``model`` must be fitted on ``X_context``. ``exact=True`` fits a clone
+    ``model`` must be fitted on ``X_context``: behind a ``Tabularizer``
+    that kept a trained network, on the rows of its ``context_rows_``.
+    ``exact=True`` fits a clone
     of the whole pipeline on the columns present, so a step that selects
     columns by name or position cannot refit, and an error says so. With no
     feature present, the model fits on a column of standard normal noise,
@@ -1371,19 +1809,38 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             (``"from_dtype"``).
         X: The rows to explain, shape (n_rows, n_columns), in any form the
             models take. They should not be rows of the context.
-        y: Their finite true targets, shape (n_rows,).
+        y: Their true targets (finite numbers for regression; class labels
+            for classification), shape (n_rows,). May be ``None`` when
+            every requested metric is a prediction that does not use true
+            targets (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification);
+            scores and ``"p_true"`` require ``y``.
         X_context: The context, shape (n_context, n_columns), with the
             columns of ``X``: the one to refit on for ``"shapley"`` and
-            ``"loco"``, and the one ``model`` was fitted on for the
-            gradient methods and for ``exact=False`` on a pipeline.
-        y_context: Its finite targets, shape (n_context,).
-        metric: What to attribute, one name of :data:`METRICS` or a list
-            of them: a score of :data:`lazy.metrics.DENSITY_SCORES`, as
-            minus the score at each row's true target, so that a positive
-            attribution means that the feature improves the prediction, or
-            a prediction of :data:`PREDICTIONS`, which has no direction.
-            ``"cde_loss"``, the default, is the score that ``score``
-            reports.
+            ``"loco"``, and the one ``model``'s last step was fitted on for
+            the gradient methods and for ``exact=False`` on a pipeline.
+            Behind a ``Tabularizer`` that kept a trained network, that is
+            the rows of its ``context_rows_``; a refit takes the whole
+            context, and fits the rest on the rows that its own training
+            leaves.
+        y_context: Its true targets, shape (n_context,).
+        metric: What to attribute, one name of :data:`METRICS`, a parametric
+            target (``"quantile:<q>"``, ``"width:<c>"``, ``"cdf:<t>"``, or
+            ``"sf:<t>"``), or for classifiers :data:`CLASS_METRICS` /
+            ``"p:<label>"``, or a list of them. Scores of
+            :data:`lazy.metrics.DENSITY_SCORES` /
+            :data:`lazy.metrics.CLASS_SCORES` are attributed as minus the
+            score at each row's true target; predictions (``"mean"``,
+            ``"median"``, ``"std"``, ``"entropy"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, ``"p_true"``,
+            ``"p:<label>"``) have no direction. Continuous ``"entropy"`` is
+            evaluated on ``y_grid``; classifier ``"entropy"`` is exact.
+            ``"auto"``, the default, picks the task's proper score matching
+            ``score``'s metric: ``"crps"`` for regression (evaluated on the
+            model's grid here, whereas ``score`` uses the native distribution
+            unless ``y_grid`` is passed), ``"brier"`` for nominal classes, and
+            ``"rps"`` for ordered classes.
         method: One of :data:`METHODS`, or ``"auto"``: ``"loco"`` when a
             context is given, the fastest that refits, with ``p + 1``
             fits; and ``"permutation"`` otherwise. Unlike Shapley values, LOCO's
@@ -1407,12 +1864,17 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             ``{source column: how}``, with ``how`` ``"elements"``,
             ``("elements", patch)``, ``"embedding"``, ``"components"`` or
             ``"column"``, as described above.
-        y_grid: The grid on which the scores are computed, the same for
-            every coalition. ``None`` means the fitted model's grid,
-            ``grid_`` of the model or of a pipeline's last step, and,
-            for a model that is not fitted,
+        y_grid: The grid on which continuous density scores and continuous
+            ``"entropy"`` are computed, the same for every coalition. ``None``
+            means the fitted model's grid, ``grid_`` of the model or of a
+            pipeline's last step, and, for a model that is not fitted,
             :func:`lazy.base.default_grid` over the targets of the rows and
-            of the context.
+            of the context for scores, or over the context targets alone for
+            ``"entropy"`` (so ``"entropy"`` does not depend on ``y``).
+            ``"native"`` resolves to the fitted estimator's ``native_grid``,
+            as in ``score``, ``evaluate``, and ``density_scorer``.
+            Refused on classifiers, which answer on their classes instead
+            of a grid.
         n_permutations: For ``method="shapley"``, which ``"auto"`` never
             is, the even number of permutations
             to sample, in antithetic pairs; ``None`` for exact values up to
@@ -1442,9 +1904,12 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             runs the model to the stage, removes or permutes the stage's
             columns, then runs the rest, which ``"shapley"`` and
             ``"loco"`` refit; a gradient method takes the gradient in
-            them, and every later step needs a forward. ``None`` or
-            ``"input"`` for the raw input, or, for a gradient method, as
-            far back as the gradient reaches.
+            them, and every later step needs a forward. ``None`` goes as
+            far back as the gradient reaches (stopping at the last barrier
+            with a warning); ``"input"`` requires a barrier-free path to
+            the raw input for a gradient method, and raises ``ValueError``
+            otherwise. Removal methods treat ``None`` and ``"input"``
+            alike, on the raw input.
         exact: For ``"shapley"`` and ``"loco"``: ``True`` to refit the
             whole model per coalition, ``False`` to refit only the model at
             the end of a pipeline behind its fitted steps, as described
@@ -1471,15 +1936,36 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             method's model has no differentiable forward pass, ``at`` is
             not one of the model's stages, the members of an ensemble
             differ up to it, ``at`` leaves a barrier between the stage
-            and a gradient method's model, or ``expand`` asks for what the
-            stage does not hold, such as the elements of texts.
+            (including explicit ``"input"``) and a gradient method's model,
+            ``y`` is ``None`` for a score or ``"p_true"``, a quantile-based
+            target (``"median"``, ``"quantile:<q>"``, ``"width:<c>"``) hits
+            zero density under a gradient method (the error names the row of
+            ``X``, the target, and a removal method), or ``expand``
+            asks for what the stage does not hold, such as the elements of
+            texts.
         TypeError: If ``n_permutations``, ``n_repeats`` or ``n_steps`` is
             not an integer.
         sklearn.exceptions.NotFittedError: If ``method`` is
             ``"permutation"`` or a gradient method, or ``exact`` is
             ``False`` on a pipeline, and ``model`` is not fitted.
     """
-    attributed = _check_metric(metric)
+    resolved_method = (
+        ("permutation" if X_context is None and y_context is None else "loco")
+        if method == "auto"
+        else method
+    )
+    classifies = _is_classification_run(
+        model,
+        y,
+        y_context,
+        uses_fitted=resolved_method in ("permutation", *_GRADIENT_METHODS),
+    )
+    metric_spec: tuple[str, ...] | tuple[Metric, ...] = (
+        _check_class_metric_syntax(metric)
+        if classifies
+        else _check_metric(metric)
+    )
+    _check_y_for_metrics(y, metric_spec, classifies=classifies)
     method = _check_method(method, X_context, y_context)
     _check_options(
         method,
@@ -1489,30 +1975,40 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         baseline=baseline,
         exact=exact,
     )
+    if classifies:
+        if y_grid is not None:
+            raise ValueError(
+                f"a classifier answers on its classes, not on a grid: {y_grid=}"
+            )
+        y_context = _class_categorical_if_numeric(y_context)
     prepared = _prepare(
         model, X, X_context, y_context, method, expand, at, exact
     )
     if prepared.X.empty:
         raise ValueError("X has no rows to explain")
-    y = _inputs.check_target(y, len(prepared.X))
-    rng = np.random.default_rng(random_state)
     run = _checked_run(
         prepared,
         model,
         method,
-        attributed,
+        metric_spec,
         y,
-        y_context,
+        prepared.y_context,
         y_grid,
+        classifies=classifies,
         n_permutations=n_permutations,
         n_repeats=n_repeats,
         n_steps=n_steps,
         baseline=baseline,
     )
-    explanation = _explain(run, groups, rng, random_state)
+    explanation = _explain(
+        run,
+        groups,
+        rng=np.random.default_rng(random_state),
+        random_state=random_state,
+    )
     recorded: dict[str, Any] = {
         "modalities": _modalities_of(model),
-        "y": y,
+        "y": run.y,
         "index": prepared.labels.rows,
         "crops": _crops_of(model, explanation),
     }
@@ -1559,6 +2055,8 @@ class _Prepared:
         named: Whether the caller named the columns; see :func:`_table`.
         X_context: The context at the stage, as the cut gives it, or as
             given for a gradient method; :func:`_context` checks it.
+        y_context: Its targets, those of the rows that the cut keeps, or
+            as given.
         described: The stage's columns, described; empty for a gradient
             method.
         expansions: The checked ``expand``.
@@ -1566,17 +2064,22 @@ class _Prepared:
         exact: ``exact`` as :func:`_check_exact` resolves it: ``False``
             when a pipeline's fitted steps stay as they are.
         labels: The caller's row labels of the context and of ``X``.
+        explicit_input: Whether the caller passed ``at="input"``
+            explicitly, kept separate from normalized ``at=None`` so
+            gradient methods refuse barriers instead of stopping at them.
     """
 
     model: Any
     X: pd.DataFrame
     named: bool
     X_context: Any
+    y_context: npt.ArrayLike | None
     described: list[_granularity.Described]
     expansions: Mapping[str, Any]
     at: str | None
     exact: bool | None
     labels: _Labels
+    explicit_input: bool = False
 
 
 def _prepare(
@@ -1609,12 +2112,22 @@ def _prepare(
     """
     labels = _Labels(_index(X_context), _index(X))
     expansions = _granularity.check_expand(expand)
+    explicit_input = at == _paths.INPUT
     at = _paths.check_stage(model, at)
     _check_kept(model, at, expansions)
     exact = _check_exact(exact, method, model, at)
     described: list[_granularity.Described] = []
+    if (
+        method not in _GRADIENT_METHODS
+        and method != "permutation"
+        and at is not None
+        and X_context is not None
+        and isinstance(X, pd.DataFrame)
+        and isinstance(X_context, pd.DataFrame)
+    ):
+        _check_context_columns(X_context, X, ctx_is_df=True, x_is_df=True)
     if method not in _GRADIENT_METHODS:
-        model, X, X_context, described = _stages.cut(
+        model, X, X_context, described, rows = _stages.cut(
             model,
             at,
             X,
@@ -1622,9 +2135,25 @@ def _prepare(
             y_context,
             refit=method != "permutation" and exact is not False,
         )
+        if rows is not None:
+            # The rest is fitted on the rows that a trained reducer leaves
+            # the model, as the pipeline's fit fits it.
+            y_context = sklearn_utils._safe_indexing(y_context, rows)  # noqa: SLF001 - preserves Categorical order/dtype.
+            if labels.context is not None:
+                labels = labels._replace(context=labels.context.take(rows))
     X, named = _frame(X)
     return _Prepared(
-        model, X, named, X_context, described, expansions, at, exact, labels
+        model,
+        X,
+        named,
+        X_context,
+        y_context,
+        described,
+        expansions,
+        at,
+        exact,
+        labels,
+        explicit_input=explicit_input,
     )
 
 
@@ -1646,9 +2175,10 @@ def _check_kept(
     """
     if at is None or not expansions:
         return
-    if not isinstance(model, pipeline.LazyPipeline):
+    pipe = _paths.pipeline_of(model)
+    if pipe is None:
         return
-    steps, _ = _paths._flattened(model)  # noqa: SLF001 - one reading of a pipeline's steps.
+    steps, _ = _paths._flattened(pipe)  # noqa: SLF001 - one reading of a pipeline's steps.
     index, inside = _paths.locate(steps, at)
     for name, step in steps[: index + (inside is None)]:
         if (
@@ -1657,12 +2187,16 @@ def _check_kept(
             or step.mixes_columns
         ):
             continue
-        kept = {str(column) for of, column in step.sources_ if of == "items"}
-        empty = [
-            str(column)
-            for column in step.encoders_
-            if str(column) in expansions and str(column) not in kept
-        ]
+        kept = {
+            step._source_label(column)  # noqa: SLF001 - shared label helper.
+            for of, column in step.sources_
+            if of == "items"
+        }
+        empty = []
+        for column in step.encoders_:
+            label = step._source_label(column)  # noqa: SLF001 - shared label helper.
+            if label in expansions and label not in kept:
+                empty.append(label)
         if empty:
             raise ValueError(
                 f"expand names {empty}, of which the step {name!r}, with"
@@ -1693,39 +2227,44 @@ class _Run:
     prepared: _Prepared
     method: str
     attributed: tuple[Metric, ...]
-    y: _typing.FloatArray
-    context: tuple[pd.DataFrame, _typing.FloatArray] | None
-    grid: grid_lib.Grid
+    y: Any
+    context: tuple[pd.DataFrame, Any] | None
+    grid: grid_lib.Grid | None
     n_permutations: int | None
     n_repeats: int | None
     n_steps: int | None
     baseline: _typing.FloatArray | None
+    classes: npt.NDArray[Any] | None = None
+    entropy_grid: grid_lib.Grid | None = None
 
 
 def _checked_run(
     prepared: _Prepared,
     model: Any,
     method: str,
-    attributed: tuple[Metric, ...],
-    y: _typing.FloatArray,
-    y_context: npt.ArrayLike | None,
-    y_grid: grid_lib.Grid | npt.ArrayLike | None,
+    metric_spec: tuple[str, ...] | tuple[Metric, ...],
+    y: Any,
+    y_context: Any,
+    y_grid: grid_lib.GridLike,
     *,
+    classifies: bool = False,
     n_permutations: int | None = None,
     n_repeats: int | None = None,
     n_steps: int | None = None,
     baseline: npt.ArrayLike | None = None,
 ) -> _Run:
-    """Checks the baseline and the context, and resolves the grid.
+    """Checks the baseline, targets and context, and resolves metrics and grid.
 
     Args:
         prepared: The checked arguments, at the stage.
         model: The model as given, whose fitted grid is the default.
         method: The checked method.
-        attributed: The metrics.
-        y: The rows' checked targets, shape (n,).
+        metric_spec: Checked metric names (classification) or
+            :class:`Metric` objects (regression).
+        y: The rows' targets as given.
         y_context: The context's targets as given.
         y_grid: ``y_grid`` as given.
+        classifies: Whether this run explains a classifier.
         n_permutations: ``n_permutations`` as given.
         n_repeats: ``n_repeats`` as given.
         n_steps: ``n_steps`` as given.
@@ -1741,24 +2280,80 @@ def _checked_run(
             ``"permutation"`` and the model is not fitted.
     """
     checked = _check_baseline(baseline)
-    if method == "permutation":
-        validation.check_is_fitted(prepared.model)
-        context = None
-        grid = _grid(y_grid, model)
+    classes: npt.NDArray[Any] | None = None
+    if classifies:
+        names = typing.cast(tuple[str, ...], metric_spec)
+        if method == "permutation":
+            validation.check_is_fitted(prepared.model)
+            context = None
+            classes, ordered = _fitted_class_info(model)
+        else:
+            context = _context(
+                prepared.X_context,
+                y_context,
+                prepared.X,
+                classifies=True,
+                x_is_df=prepared.named,
+            )
+            cat = context[1]
+            classes = np.asarray(cat.categories)
+            ordered = bool(cat.ordered)
+        checked_y = (
+            None
+            if y is None
+            else _check_class_targets(y, len(prepared.X), classes)
+        )
+        attributed = _resolve_class_metrics(names, classes, ordered)
+        grid = None
+        entropy_grid = None
     else:
-        context = _context(prepared.X_context, y_context, prepared.X)
-        grid = _grid(y_grid, model, y, context[1])
+        attributed = typing.cast(tuple[Metric, ...], metric_spec)
+        checked_y = (
+            None if y is None else _inputs.check_target(y, len(prepared.X))
+        )
+        needs_grid = any(m.directed or m.name == "entropy" for m in attributed)
+        if method == "permutation":
+            validation.check_is_fitted(prepared.model)
+            context = None
+            grid = (
+                _grid(y_grid, model)
+                if (needs_grid or y_grid is not None)
+                else None
+            )
+            entropy_grid = grid
+        else:
+            context = _context(
+                prepared.X_context,
+                y_context,
+                prepared.X,
+                x_is_df=prepared.named,
+            )
+            grid = _grid(y_grid, model, checked_y, context[1])
+            entropy_grid = (
+                grid
+                if (
+                    y_grid is not None
+                    or checked_y is None
+                    or isinstance(
+                        getattr(_final_model(model), "grid_", None),
+                        grid_lib.Grid,
+                    )
+                )
+                else _grid(None, None, context[1])
+            )
     return _Run(
         prepared,
         method,
         attributed,
-        y,
+        checked_y,
         context,
         grid,
         n_permutations,
         n_repeats,
         n_steps,
         checked,
+        classes,
+        entropy_grid,
     )
 
 
@@ -1794,14 +2389,21 @@ def _explain(
         sklearn.exceptions.NotFittedError: As :func:`explain` raises.
     """
     prepared, method, y, grid = run.prepared, run.method, run.y, run.grid
+    entropy_grid = run.entropy_grid
     at, expansions = prepared.at, prepared.expansions
+    empty_entropy_rows = np.zeros(len(prepared.X), dtype=bool) if top else None
     if run.context is None:
         n_repeats = _count(run.n_repeats, "n_repeats", DEFAULT_REPEATS)
         model, X, _, described = _open_elements(
             prepared.model, prepared.X, None, prepared.described, expansions, at
         )
+        effective_groups = (
+            _grouped_input_features(model, described, groups)
+            if at is None
+            else groups
+        )
         names, levels, feature_of, origins = _granularity.features(
-            described, expansions, groups, at
+            described, expansions, effective_groups, at
         )
 
         def attributions() -> _Attributions:
@@ -1817,6 +2419,9 @@ def _explain(
                 run.attributed,
                 n_repeats,
                 rng,
+                classes=run.classes,
+                entropy_grid=entropy_grid,
+                empty_entropy_rows=empty_entropy_rows,
             )
             return values, full, None, draws
 
@@ -1841,9 +2446,19 @@ def _explain(
             groups,
             expansions,
             run.attributed,
+            classes=run.classes,
+            explicit_input=prepared.explicit_input,
+            entropy_grid=entropy_grid,
         )
     else:
-        described, names, levels, origins, distribution_of = _removal(
+        (
+            described,
+            names,
+            levels,
+            origins,
+            distribution_of,
+            effective_groups,
+        ) = _removal(
             prepared,
             *run.context,
             groups,
@@ -1856,7 +2471,13 @@ def _explain(
             n_features = len(names)
             _warn_of_fits(method, n_features, run.n_permutations)
             value_function = _value_function(
-                distribution_of, y, grid, run.attributed
+                distribution_of,
+                y,
+                grid,
+                run.attributed,
+                classes=run.classes,
+                entropy_grid=entropy_grid,
+                empty_entropy_rows=empty_entropy_rows,
             )
             if method == "loco":
                 return *_loco(value_function, n_features), None, None
@@ -1872,8 +2493,10 @@ def _explain(
                 value_function, n_features, n_permutations, rng
             )
 
-    rerun, column_groups = _column_run(described, groups, names, at)
+    rerun, column_groups = _column_run(described, effective_groups, names, at)
     values, full, empty, draws = attributions()
+    if top:
+        _warn_empty_entropy(empty_entropy_rows)
     explanation = Explanation(
         method,
         run.attributed,
@@ -1948,13 +2571,13 @@ def _column_run(
 def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X: Any,
-    y: npt.ArrayLike,
-    X_context: Any,
-    y_context: npt.ArrayLike,
+    y: npt.ArrayLike | None = None,
+    X_context: Any = None,
+    y_context: npt.ArrayLike | None = None,
     *,
-    metric: str | Sequence[str] = "cde_loss",
+    metric: str | Sequence[str] = "auto",
     method: str = "gradient",
-    y_grid: grid_lib.Grid | npt.ArrayLike | None = None,
+    y_grid: grid_lib.GridLike = None,
     baseline: npt.ArrayLike | None = None,
     rows: int | npt.ArrayLike | None = None,
     random_state: int | None = None,
@@ -1986,7 +2609,8 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     context and the rows go through them once, and each fit is a clone of
     the model at the end alone, on the steps' output without ``r``, which
     for an in-context model only stores the context. ``model`` must then
-    be fitted on ``X_context``, and the values leave out how the steps
+    be fitted on ``X_context``, the rows of ``context_rows_`` behind a
+    kept trained network, and the values leave out how the steps
     depend on ``r``. ``exact=True`` fits a clone of the whole pipeline,
     its steps included, each time.
     A model that bags its context rows (``bag_size``) draws other bags
@@ -2003,15 +2627,23 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             clones of it and leaves it as it is.
         X: The rows to explain, shape (n_rows, n_columns), in any form the
             models take. They should not be rows of the context.
-        y: Their finite true targets, shape (n_rows,).
+        y: Their true targets (finite numbers for regression; class labels
+            for classifiers), shape (n_rows,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets
+            (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification).
         X_context: The context, shape (n_context, n_columns), with the
             columns of ``X``.
-        y_context: Its finite targets, shape (n_context,).
+        y_context: Its true targets, shape (n_context,).
         metric: What to attribute, as :func:`explain` takes it.
         method: One of :data:`CONTEXT_METHODS`.
-        y_grid: The grid on which the scores are computed; ``None`` for
-            :func:`lazy.base.default_grid` over the targets of the rows and
-            of the context.
+        y_grid: The grid on which continuous density scores and continuous
+            ``"entropy"`` are computed; ``None`` for
+            :func:`lazy.base.default_grid` over the targets of the rows and of
+            the context for scores, or over the context targets alone for
+            ``"entropy"`` (so ``"entropy"`` does not depend on ``y``).
+            Must be ``None`` for classifiers.
         baseline: For ``"gradient"``, the finite row from which each context
             row's offset is measured, shape (n_columns,); ``None`` for the
             mean of ``X_context``, or the item of no content that an
@@ -2025,12 +2657,15 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         at: For ``"gradient"``, the stage (:func:`stages`) in whose
             columns each context row's gradient is taken, as
             :func:`explain` takes it; ``None`` for as far back as the
-            gradient reaches.
+            gradient reaches, or ``"input"`` to require a barrier-free path
+            to the raw input.
         through_encoders: For ``"gradient"``, whether the gradient goes
             through the encoders of a ``Tabularizer`` to the context's
             items, which encodes the whole context on the autograd graph
-            once per batch; ``None`` or ``False`` stops at the encoders'
-            outputs.
+            once per batch; ``None`` stops at the encoders' outputs when
+            ``at=None``, and goes through the encoders (raising at the
+            first barrier) when ``at="input"``. Passing ``False`` with
+            ``at="input"`` raises ``ValueError``.
         exact: For ``"loo"``: ``True`` to refit the whole model without
             each row, ``False`` to refit only the model at the end of a
             fitted pipeline behind its steps, as described above. ``None``
@@ -2043,18 +2678,35 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         The attributions.
 
     Raises:
-        ValueError: If an argument is not as described above, an option is
-            given to the method that does not use it, ``at`` is not one of
-            the model's stages, the model of ``"gradient"`` has no
-            differentiable forward pass, ``exact=False`` is given where
-            only the whole model refits, or the fitted pipeline of
+        ValueError: If an argument is not as described above, ``X_context``
+            or ``y_context`` is omitted, ``y`` is ``None`` for a score or
+            ``"p_true"``, an option is given to the method that does not
+            use it, a quantile-based target (``"median"``, ``"quantile:<q>"``,
+            ``"width:<c>"``) hits zero density under ``method="gradient"``
+            (the error names the row of ``X``, the target, and ``"loo"``),
+            ``at`` is not one of the model's stages or leaves a
+            barrier for explicit ``"input"``, the model of ``"gradient"``
+            has no differentiable forward pass, ``exact=False`` is given
+            where only the whole model refits, or the fitted pipeline of
             ``exact=False`` was not fitted on ``X_context``.
         sklearn.exceptions.NotFittedError: If ``method`` is ``"gradient"``
             and ``model`` is not fitted.
     """
-    attributed = _check_metric(metric)
+    classifies = _is_classification_run(
+        model, y, y_context, uses_fitted=method == "gradient"
+    )
+    metric_names = _check_class_metric_syntax(metric) if classifies else None
+    attributed = () if classifies else _check_metric(metric)
+    _check_y_for_metrics(
+        y,
+        typing.cast(tuple[str, ...], metric_names)
+        if classifies
+        else attributed,
+        classifies=classifies,
+    )
     if method not in CONTEXT_METHODS:
         raise ValueError(f"method must be one of {CONTEXT_METHODS}: {method=}")
+    _check_required_context(X_context, y_context, "explain_context")
     _check_options(
         method,
         baseline=baseline,
@@ -2064,6 +2716,18 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         through_encoders=through_encoders,
         exact=exact,
     )
+    if at == _paths.INPUT and through_encoders is False:
+        raise ValueError(
+            "at='input' cannot be combined with through_encoders=False: "
+            "at='input' requires differentiating through encoders to the raw "
+            "input; pass through_encoders=None or True, or use at=None to "
+            "stop at encoder outputs"
+        )
+    if classifies:
+        if y_grid is not None:
+            raise ValueError(
+                f"a classifier answers on its classes, not on a grid: {y_grid=}"
+            )
     exact = _check_exact(exact, method, model, None)
     frozen = exact is False
     baseline = _check_baseline(baseline)
@@ -2071,27 +2735,68 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     X, named = _frame(X)
     if X.empty:
         raise ValueError("X has no rows to explain")
-    y = _inputs.check_target(y, len(X))
-    context, context_targets = _context(X_context, y_context, X)
-    grid = _grid(y_grid, None, y, context_targets)
+    context, context_targets = _context(
+        X_context,
+        y_context,
+        X,
+        classifies=classifies,
+        x_is_df=named,
+    )
+    classes: npt.NDArray[Any] | None = None
+    checked_y: Any
+    if classifies:
+        classes = np.asarray(context_targets.categories)
+        checked_y = (
+            None if y is None else _check_class_targets(y, len(X), classes)
+        )
+        attributed = _resolve_class_metrics(
+            typing.cast(tuple[str, ...], metric_names),
+            classes,
+            bool(context_targets.ordered),
+        )
+        grid: grid_lib.Grid | None = None
+        entropy_grid: grid_lib.Grid | None = None
+    else:
+        y_numeric = None if y is None else _inputs.check_target(y, len(X))
+        checked_y = y_numeric
+        grid = _grid(
+            y_grid,
+            model
+            if (isinstance(y_grid, str) and y_grid == grid_lib.NATIVE)
+            else None,
+            y_numeric,
+            context_targets,
+        )
+        entropy_grid = (
+            grid
+            if (y_grid is not None or y_numeric is None)
+            else _grid(None, None, context_targets)
+        )
     # Read before the frozen path replaces the model by its last step.
     modalities = _modalities_of(model)
     n_members = _n_members(model)
     if method == "gradient":
         chosen = np.arange(len(context))
+        go_through = (
+            True
+            if (at == _paths.INPUT and through_encoders is None)
+            else bool(through_encoders)
+        )
         values, full = _context_gradients(
             model,
             context,
             context_targets,
             X,
-            y,
+            checked_y,
             named,
             labels,
             grid,
             attributed,
             baseline,
             at,
-            bool(through_encoders),
+            go_through,
+            classes=classes,
+            entropy_grid=entropy_grid,
         )
     else:
         chosen = _context_rows(
@@ -2108,13 +2813,15 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             context,
             context_targets,
             queries,
-            y,
+            checked_y,
             named,
             labels,
             grid,
             attributed,
             chosen,
             check=frozen,
+            classes=classes,
+            entropy_grid=entropy_grid,
         )
     return ContextExplanation(
         method,
@@ -2124,7 +2831,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         full,
         exact=exact,
         y_context=context_targets,
-        y=y,
+        y=checked_y,
         modalities=modalities,
         n_members=n_members,
         grid=grid,
@@ -2138,16 +2845,19 @@ class Buildup:
     Attributes:
         features_added: The features each step adds, first to last; empty
             for the first step.
-        grid: The grid of the densities and the scores.
-        densities: The row's predicted density after each step, at the
-            grid's centres, normalized as the grid states, shape
-            (n_steps, n_bins), in inverse target units.
+        grid: The grid of continuous densities and scores, or ``None`` for a
+            classifier.
+        densities: For regression, the row's predicted density after each
+            step on ``grid`` (shape ``(n_steps, n_bins)``); for a
+            classifier, the class probabilities in the order of ``classes``
+            (shape ``(n_steps, n_classes)``).
         metrics: The metrics of ``scores``, as :func:`explain` takes them.
         scores: Each metric of the row's predicted distribution after each
             step, shape (n_metrics, n_steps), in each metric's units: minus
             a score, so that higher is better, as :class:`Explanation`
             gives them.
-        y: The row's true target, in target units.
+        y: The row's true target (float or class label), or ``None`` when
+            ``y`` was omitted.
         row: The row's position in the ``X`` given.
         exact: Whether each step refitted the whole model (``True``) or
             only the model at the end of a pipeline, behind its fitted
@@ -2164,14 +2874,16 @@ class Buildup:
         order_by: How the features were ordered: ``"population"`` or
             ``"row"``, as :func:`buildup`'s ``order`` names the rankings;
             ``None`` for an order given as a list.
+        classes: Class labels in probability column order, shape
+            ``(n_classes,)``, or ``None`` for regression.
     """
 
     features_added: tuple[tuple[str, ...], ...]
-    grid: grid_lib.Grid
+    grid: grid_lib.Grid | None
     densities: _typing.FloatArray
     metrics: tuple[Metric, ...]
     scores: _typing.FloatArray
-    y: float
+    y: Any
     row: int
     exact: bool
     stage: str | None
@@ -2180,6 +2892,7 @@ class Buildup:
     sources: tuple[str, ...]
     n_members: int | None
     order_by: str | None
+    classes: npt.NDArray[Any] | None = None
 
     @property
     def steps(self) -> tuple[str, ...]:
@@ -2221,9 +2934,9 @@ class Buildup:
 def buildup(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X: Any,
-    y: npt.ArrayLike,
-    X_context: Any,
-    y_context: npt.ArrayLike,
+    y: npt.ArrayLike | None = None,
+    X_context: Any = None,
+    y_context: npt.ArrayLike | None = None,
     *,
     row: int,
     order: Sequence[str] | str = "population",
@@ -2233,8 +2946,8 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     expand: Mapping[str, Any] | None = None,
     at: str | None = None,
     exact: bool | None = None,
-    y_grid: grid_lib.Grid | npt.ArrayLike | None = None,
-    metric: str | Sequence[str] = "cde_loss",
+    y_grid: grid_lib.GridLike = None,
+    metric: str | Sequence[str] = "auto",
     random_state: int = 0,
 ) -> Buildup:
     """How one row's predicted distribution changes as features are added.
@@ -2270,7 +2983,11 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         model: A model; fitted on ``X_context`` and ``y_context`` when
             ``exact=False`` on a pipeline.
         X: Rows, shape (n, n_columns), as the model takes them.
-        y: Their true targets, shape (n,).
+        y: Their true targets, shape (n,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets
+            (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification).
         X_context: The context, shape (n_context, n_columns).
         y_context: Its targets, shape (n_context,).
         row: The position of the row to build up, in ``X``.
@@ -2296,45 +3013,80 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         expand: As :func:`explain` takes it.
         at: As :func:`explain` takes it.
         exact: As :func:`explain` takes it for ``"shapley"``.
-        y_grid: The grid of the densities and the scores; ``None`` for the
-            fitted model's grid.
-        metric: A name of :data:`METRICS`, or a list of distinct names.
+        y_grid: The grid of the densities, continuous scores, and continuous
+            ``"entropy"``; ``None`` for the fitted model's grid, or on an
+            unfitted model :func:`lazy.base.default_grid` over the targets of
+            the rows and of the context for scores, or over the context targets
+            alone for ``"entropy"`` (so ``"entropy"`` does not depend on
+            ``y``). Must be ``None`` for classifiers.
+        metric: ``"auto"`` (the task's proper score, matching ``score``'s
+            metric; evaluated on the model's grid for regression), a name of
+            :data:`METRICS` or parametric target (``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``), or for classifiers
+            :data:`CLASS_METRICS` / ``"p:<label>"``, or a list of distinct
+            names.
         random_state: The seed of the column of noise of the first step.
 
     Returns:
         The steps' labels, densities and scores.
 
     Raises:
-        ValueError: If ``row`` is not a position in ``X``, ``order`` names
-            an unknown feature or one twice, ``explanation`` has other
-            features, stage or rows, ``max_features`` is not positive, or
-            as :func:`explain` raises for its other arguments.
+        ValueError: If ``X_context`` or ``y_context`` is omitted, ``y`` is
+            ``None`` for a score or ``"p_true"``, ``row`` is not a position
+            in ``X``, ``order`` names an unknown feature or one twice,
+            ``explanation`` has other features, stage or rows,
+            ``max_features`` is not positive, or as :func:`explain` raises
+            for its other arguments.
         TypeError: If ``row`` or ``max_features`` is not an integer.
         sklearn.exceptions.NotFittedError: If ``exact=False`` on a pipeline
             that is not fitted.
     """
-    attributed = _check_metric(metric)
-    _check_method("shapley", X_context, y_context)
+    classifies = _is_classification_run(model, y, y_context)
+    metric_spec: tuple[str, ...] | tuple[Metric, ...] = (
+        _check_class_metric_syntax(metric)
+        if classifies
+        else _check_metric(metric)
+    )
+    _check_y_for_metrics(y, metric_spec, classifies=classifies)
+    _check_required_context(X_context, y_context, "buildup")
     if max_features is not None:
         validation.check_scalar(
             max_features, "max_features", numbers.Integral, min_val=1
         )
+    if classifies:
+        if y_grid is not None:
+            raise ValueError(
+                f"a classifier answers on its classes, not on a grid: {y_grid=}"
+            )
+        y_context = _class_categorical_if_numeric(y_context)
     prepared = _prepare(
         model, X, X_context, y_context, "shapley", expand, at, exact
     )
-    y = _inputs.check_target(y, len(prepared.X))
+    if prepared.X.empty:
+        raise ValueError("X has no rows to explain")
+    run = _checked_run(
+        prepared,
+        model,
+        "shapley",
+        metric_spec,
+        y,
+        prepared.y_context,
+        y_grid,
+        classifies=classifies,
+    )
+    targets: Any = run.y
+    attributed = run.attributed
+    grid = run.grid
+    entropy_grid = run.entropy_grid
+    classes = run.classes
+    empty_entropy_rows = np.zeros(1, dtype=bool)
     validation.check_scalar(
         row, "row", numbers.Integral, min_val=0, max_val=len(prepared.X) - 1
     )
-    run = _checked_run(
-        prepared, model, "shapley", attributed, y, y_context, y_grid
-    )
-    grid = run.grid
-    # A run of "shapley" always has a context; the cast narrows its type.
-    context = typing.cast(tuple[pd.DataFrame, _typing.FloatArray], run.context)
+    context = typing.cast(tuple[pd.DataFrame, Any], run.context)
     rows = np.array([int(row)])
     # The row alone, at its own index, which seeds its noise as explain's.
-    _, names, levels, origins, distribution_of = _removal(
+    _, names, levels, origins, distribution_of, _ = _removal(
         dataclasses.replace(prepared, X=prepared.X.iloc[rows]),
         *context,
         groups,
@@ -2361,12 +3113,19 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         _warn_of_fits("loco", len(names), None)
         ranked_of: _DistributionFunction = of_row
         if not one_row:
-            *_, ranked_of = _removal(
+            *_, ranked_of, _ = _removal(
                 prepared, *context, groups, random_state, "buildup"
             )
         values, full = _loco(
             _value_function(
-                ranked_of, y[rows] if one_row else y, grid, attributed
+                ranked_of,
+                None
+                if targets is None
+                else (targets[rows] if one_row else targets),
+                grid,
+                attributed,
+                classes=classes,
+                entropy_grid=entropy_grid,
             ),
             len(names),
         )
@@ -2380,7 +3139,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         names,
         prepared.at,
         0 if one_row else int(row),
-        1 if one_row else len(y),
+        1 if one_row else len(prepared.X),
     )
     alone = order if max_features is None else order[:max_features]
     rest = tuple(name for name in names if name not in alone)
@@ -2390,19 +3149,48 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     for features in added:
         present[[names.index(name) for name in features]] = True
         distribution = of_row(present)
-        densities.append(distribution.on_grid(grid)[0])
+        if isinstance(distribution, distributions.CategoricalDistribution):
+            target_classes = typing.cast(npt.NDArray[Any], classes)
+            densities.append(
+                _align_class_probabilities(distribution, target_classes)[0]
+            )
+        else:
+            densities.append(
+                distribution.on_grid(typing.cast(grid_lib.Grid, grid))[0]
+            )
+        empty_batch: list[_typing.BoolArray] = []
         scores.append(
             np.stack(
-                _distribution_metrics(distribution, y[rows], grid, attributed)
+                _distribution_metrics(
+                    distribution,
+                    None if targets is None else targets[rows],
+                    grid,
+                    attributed,
+                    classes=classes,
+                    entropy_grid=entropy_grid,
+                    entropy_empty_out=empty_batch,
+                )
             )[:, 0]
         )
+        if empty_batch:
+            np.logical_or(
+                empty_entropy_rows, empty_batch[-1], out=empty_entropy_rows
+            )
+    _warn_empty_entropy(empty_entropy_rows)
+    row_target: Any = (
+        None
+        if targets is None
+        else np.asarray(targets)[int(row)]
+        if classifies
+        else float(targets[int(row)])
+    )
     return Buildup(
         tuple(added),
         grid,
         np.stack(densities),
         attributed,
         np.stack(scores, axis=1),
-        float(y[row]),
+        row_target,
         int(row),
         bool(prepared.exact),
         prepared.at,
@@ -2411,6 +3199,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         origins,
         _n_members(model),
         order_by,
+        classes,
     )
 
 
@@ -2563,12 +3352,13 @@ def groups_by(  # noqa: GS030 - scikit-learn's X.
             ``"encoder"``, or, with ``by="encoder"``, if two members of an
             ensemble read a column with different encoders.
     """
+    raw_frame = _schema.as_frame(X)
     if by == "modality":
-        return _grouped(X, _modalities_of(model))
+        return _grouped(X, _modalities_of(model, raw_frame))
     if by != "encoder":
         raise ValueError(f"by must be 'modality' or 'encoder': {by=}")
     members = [
-        (name, _new_encoders(tabs))
+        (name, _new_encoders(tabs, raw_frame))
         for name, tabs in _member_tabularizers(model)
     ]
     (first, encoder_of), *others = members
@@ -2621,12 +3411,31 @@ def _members(model: Any, name: str = "") -> list[tuple[str, Any]]:
     return found
 
 
-def _new_encoders(tabs: list[tabularizer_lib.Tabularizer]) -> dict[str, Any]:
+def _member_columns(
+    tab: tabularizer_lib.Tabularizer,
+    column: Any,
+    raw_frame: pd.DataFrame | None = None,
+) -> tuple[Any, ...]:
+    """Expands a grouped tuple key into member columns unless literal."""
+    if not isinstance(column, tuple):
+        return (column,)
+    if hasattr(tab, "_groups"):
+        return tab._groups.get(column, (column,))  # noqa: SLF001 - fitted group record.
+    if raw_frame is not None and _schema.is_column_group(raw_frame, column):
+        return column
+    return (column,)
+
+
+def _new_encoders(
+    tabs: list[tabularizer_lib.Tabularizer],
+    raw_frame: pd.DataFrame | None = None,
+) -> dict[str, Any]:
     """``{column: encoder}``, unfitted, of each column of items of some."""
     encoder_of = {}
     for tab in tabs:
         for column, encoder in _reading.new_encoders(tab).items():
-            encoder_of[str(column)] = encoder
+            for member in _member_columns(tab, column, raw_frame):
+                encoder_of[str(member)] = encoder
     return encoder_of
 
 
@@ -2637,14 +3446,15 @@ def _tabularizers(model: Any) -> list[tabularizer_lib.Tabularizer]:
         model: A backend, ``LazyModel`` or ``LazyPipeline``.
 
     Returns:
-        The Tabularizers among the steps of a pipeline; none for any other
-        model.
+        The Tabularizers among the steps of a pipeline (explicit or
+        auto-built); none for any other model.
     """
-    if not isinstance(model, pipeline.LazyPipeline):
+    pipe = _paths.pipeline_of(model)
+    if pipe is None:
         return []
     return [
         step
-        for _, step in _paths._flattened(model)[0]  # noqa: SLF001 - one reading of a pipeline's steps.
+        for _, step in _paths._flattened(pipe)[0]  # noqa: SLF001 - one reading of a pipeline's steps.
         if isinstance(step, tabularizer_lib.Tabularizer)
     ]
 
@@ -2663,12 +3473,16 @@ def _member_tabularizers(
         ensemble and in it, in order; for a model with no ensemble, one
         entry for the model itself.
     """
-    end = (
-        _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
-        if isinstance(model, pipeline.LazyPipeline)
-        else model
-    )
-    before = _tabularizers(model)
+    pipe = _paths.pipeline_of(model)
+    if pipe is not None:
+        flat_steps, end = _paths._flattened(pipe)  # noqa: SLF001 - one reading of a pipeline's steps.
+        before = [
+            step
+            for _, step in flat_steps
+            if isinstance(step, tabularizer_lib.Tabularizer)
+        ]
+    else:
+        end, before = model, []
     return [
         (name, before + _tabularizers(member)) for name, member in _members(end)
     ]
@@ -2702,11 +3516,15 @@ def _item_encoders(model: Any) -> dict[str, Any]:
     return _new_encoders(_item_tabularizers(model))
 
 
-def _modalities_of(model: Any) -> dict[str, str]:
+def _modalities_of(
+    model: Any, raw_frame: pd.DataFrame | None = None
+) -> dict[str, str]:
     """The modality of each column of items of a model.
 
     Args:
         model: A model, as :func:`_item_encoders` takes it.
+        raw_frame: Optional raw input frame to distinguish literal tuple
+            columns from grouped tuple keys on unfitted models.
 
     Returns:
         ``{column: modality}``, such as ``"image"``, for each column of
@@ -2721,7 +3539,9 @@ def _modalities_of(model: Any) -> dict[str, str]:
                 column: encoder.modality
                 for column, encoder in _reading.new_encoders(tab).items()
             }
-        found |= {str(column): one for column, one in modalities.items()}
+        for column, one in modalities.items():
+            for member in _member_columns(tab, column, raw_frame):
+                found[str(member)] = one
     return found
 
 
@@ -2756,22 +3576,37 @@ def _crops_of(
             if id(tab) in seen:
                 continue
             seen.add(id(tab))
-            named = [name for name in tab.columns if str(name) in shapes]
+            named = [
+                name
+                for name in tab._item_columns()  # noqa: SLF001 - resolved item columns.
+                if any(
+                    str(member) in shapes
+                    for member in _member_columns(tab, name)
+                )
+            ]
             for name, (augmentations, encoder) in _reading.new_steps(
                 tab, named
             ).items():
                 # The fitted encoder, if any, knows the kind of its items.
                 encoder = getattr(tab, "encoders_", {}).get(name, encoder)
                 # An augmentation that moves the elements, or that does not
-                # say how a gradient passes it, moves the window.
+                # say how a gradient passes it, moves the window; a block of
+                # statistics reads every element.
                 moved = any(
                     getattr(step, "gradient_kind", None)
                     not in ("differentiable", "mask")
                     for step in augmentations
+                ) or (
+                    name in tab.statistics_
+                    if hasattr(tab, "statistics_")
+                    else tab._statistics_of(name, encoder) is not None  # noqa: SLF001 - the Tabularizer's reading of its columns.
                 )
-                crops.setdefault(str(name), []).append(
-                    None if moved else encoder._crop(shapes[str(name)])  # noqa: SLF001 - the encoders' contract.
-                )
+                for member in _member_columns(tab, name):
+                    key = str(member)
+                    if key in shapes:
+                        crops.setdefault(key, []).append(
+                            None if moved else encoder._crop(shapes[key])  # noqa: SLF001 - the encoders' contract.
+                        )
     found = {}
     for column, each in crops.items():
         windows = [crop for crop in each if crop is not None]
@@ -2841,7 +3676,7 @@ def _grouped(  # noqa: GS030 - scikit-learn's X.
     """
     groups: dict[str, list[str]] = {}
     raw, _ = _inputs.to_frame(X)
-    for column, name in zip(raw.columns, _frame(X)[0].columns, strict=True):
+    for column, name in zip(raw.columns, _paths._columns(X), strict=True):  # noqa: SLF001 - shared column naming.
         group = group_of.get(str(column), "tabular")
         groups.setdefault(group, []).append(name)
     return groups
@@ -2967,48 +3802,92 @@ def _warn_of_fits(
         )
 
 
+def _check_context_columns(
+    context: pd.DataFrame,
+    X: pd.DataFrame,  # noqa: GS030 - scikit-learn's X.
+    *,
+    ctx_is_df: bool,
+    x_is_df: bool,
+) -> pd.DataFrame:
+    """Checks ``X_context`` columns against ``X``, aligning unnamed pairs."""
+    if not (ctx_is_df and x_is_df) and not (
+        all(isinstance(col, str) for col in X.columns)
+        and all(isinstance(col, str) for col in context.columns)
+    ):
+        if context.shape[1] == X.shape[1]:
+            return context.set_axis(X.columns, axis=1)
+    elif context.columns.equals(X.columns):
+        return context
+    raise ValueError(
+        "X_context must have the columns of X:"
+        f" {list(context.columns)} != {list(X.columns)}"
+    )
+
+
 def _context(  # noqa: GS030 - scikit-learn's X, y.
-    X_context: Any, y_context: Any, X: pd.DataFrame
-) -> tuple[pd.DataFrame, _typing.FloatArray]:
+    X_context: Any,
+    y_context: Any,
+    X: pd.DataFrame,
+    *,
+    classifies: bool = False,
+    x_is_df: bool = False,
+) -> tuple[pd.DataFrame, Any]:
     """The context, checked against the rows.
 
     Args:
         X_context: The context features, as given.
         y_context: Their targets, as given.
         X: The rows to explain, shape (n, n_columns).
+        classifies: Whether to encode ``y_context`` as classes.
+        x_is_df: Whether ``X`` originated from a pandas DataFrame.
 
     Returns:
         A tuple (X_context, y_context): the context as a frame, shape
         (n_context, n_columns), and its targets, shape (n_context,).
 
     Raises:
-        ValueError: If the targets are not finite, their number is not the
+        ValueError: If the targets are invalid, their number is not the
             context's, or the context has other columns than ``X``.
     """
+    ctx_is_df = isinstance(X_context, pd.DataFrame)
     context, _ = _frame(X_context)
-    targets = _inputs.check_target(
-        y_context, len(context), names=("X_context", "y_context")
-    )
-    if not context.columns.equals(X.columns):
-        raise ValueError(
-            "X_context must have the columns of X:"
-            f" {list(context.columns)} != {list(X.columns)}"
+    targets: Any
+    if classifies:
+        if y_context is None:
+            raise ValueError(
+                "This estimator requires y_context to be passed, but "
+                "y_context is None"
+            )
+        encoded = _inputs.encode_classes(y_context, len(context))
+        targets = pd.Categorical.from_codes(
+            encoded.codes,
+            categories=pd.Index(encoded.classes),
+            ordered=encoded.ordered,
         )
+    else:
+        targets = _inputs.check_target(
+            y_context, len(context), names=("X_context", "y_context")
+        )
+    context = _check_context_columns(
+        context, X, ctx_is_df=ctx_is_df, x_is_df=x_is_df
+    )
     return context, targets
 
 
 def _grid(
-    y_grid: grid_lib.Grid | npt.ArrayLike | None,
+    y_grid: grid_lib.GridLike,
     model: Any,
-    *targets: _typing.FloatArray,
+    *targets: _typing.FloatArray | None,
 ) -> grid_lib.Grid:
     """The grid on which the scores are computed.
 
     Args:
-        y_grid: The grid as given, which wins if not ``None``.
+        y_grid: The grid as given, which wins if not ``None``; ``"native"``
+            resolves to the fitted estimator's ``native_grid``.
         model: The model as given; its fitted grid, ``grid_`` of the model
-            or of a pipeline's last step, is the default.
-        *targets: Targets, each of shape (n,), whose range
+            or of an explicit or auto-built pipeline's last step, is the
+            default.
+        *targets: Targets, each of shape (n,) or ``None``, whose range
             :func:`lazy.base.default_grid` covers when the model has no
             fitted grid.
 
@@ -3018,18 +3897,23 @@ def _grid(
     Raises:
         ValueError: If there is neither a grid nor a target to cover.
     """
+    if isinstance(y_grid, str) and y_grid == grid_lib.NATIVE:
+        final = _final_model(model)
+        if final is not None and hasattr(final, "_resolve_grid"):
+            return final._resolve_grid(y_grid)  # noqa: SLF001 - same package.
+        return grid_lib.as_grid(y_grid)
     if y_grid is not None:
         return grid_lib.as_grid(y_grid)
-    if isinstance(model, pipeline.LazyPipeline):
-        model = _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
+    model = _final_model(model)
     fitted = getattr(model, "grid_", None)
     if isinstance(fitted, grid_lib.Grid):
         return fitted
-    if not targets:
+    present = [target for target in targets if target is not None]
+    if not present:
         raise ValueError(
             "y_grid is needed: the model has no fitted grid (grid_)"
         )
-    both = np.concatenate(targets)
+    both = np.concatenate(present)
     return base.default_grid(float(both.min()), float(both.max()))
 
 
@@ -3066,6 +3950,16 @@ def _context_rows(
             f" X_context, of at least one: got shape {shape}"
         )
     return _inputs.check_rows(rows, n_context, name="rows")
+
+
+def _check_required_context(
+    X_context: Any,
+    y_context: Any,
+    label: str,  # noqa: GS030 - scikit-learn's X, y.
+) -> None:
+    """Requires both ``X_context`` and ``y_context`` for ``label``."""
+    if X_context is None or y_context is None:
+        raise ValueError(f"{label} needs X_context and y_context")
 
 
 def _check_method(method: str, X_context: Any, y_context: Any) -> str:  # noqa: GS030 - scikit-learn's X, y.
@@ -3130,11 +4024,7 @@ def _n_members(model: Any) -> int | None:
         Their number; ``None`` if the model does not end in a
         :class:`~lazy.models.ensemble.LazyEnsembleModel`.
     """
-    end = (
-        _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
-        if isinstance(model, pipeline.LazyPipeline)
-        else model
-    )
+    end = _final_model(model)
     if not isinstance(end, ensemble.LazyEnsembleModel):
         return None
     return len(_paths._members(end))  # noqa: SLF001 - the members as fit makes them.
@@ -3197,12 +4087,12 @@ def _whole_only(model: Any, at: str | None, removes: str) -> str | None:
     """
     if at is not None:
         return f"at={at!r}, after which the rest of the model refits"
-    steps = _steps_of(model)
-    end = (
-        _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
-        if isinstance(model, pipeline.LazyPipeline)
-        else model
-    )
+    pipe = _paths.pipeline_of(model)
+    if pipe is not None:
+        flat_steps, end = _paths._flattened(pipe)  # noqa: SLF001 - one reading of a pipeline's steps.
+        steps: list[Any] | None = [step for _, step in flat_steps] or None
+    else:
+        steps, end = None, model
     if isinstance(end, ensemble.LazyEnsembleModel) and any(
         _steps_of(member) is not None
         for _, member in _paths._members(end)  # noqa: SLF001 - the members as fit makes them.
@@ -3225,10 +4115,11 @@ def _whole_only(model: Any, at: str | None, removes: str) -> str | None:
 
 
 def _steps_of(model: Any) -> list[Any] | None:
-    """The steps of a pipeline before its model; ``None`` if it has none."""
-    if not isinstance(model, pipeline.LazyPipeline):
+    """The steps of an explicit or auto-built pipeline before its model."""
+    pipe = _paths.pipeline_of(model)
+    if pipe is None:
         return None
-    steps = [step for _, step in _paths._flattened(model)[0]]  # noqa: SLF001 - one reading of a pipeline's steps.
+    steps = [step for _, step in _paths._flattened(pipe)[0]]  # noqa: SLF001 - one reading of a pipeline's steps.
     return steps or None
 
 
@@ -3262,19 +4153,26 @@ def _count(
 
 
 def _frame(features: Any) -> tuple[pd.DataFrame, bool]:
-    """Features as a DataFrame of their own types, named ``x0, ...`` if not.
+    """Features as a DataFrame; arrays get placeholder names ``x0, ...``.
 
     Args:
         features: Features, shape (n, p), in any form a model accepts.
 
     Returns:
-        A tuple (frame, named), as :func:`lazy._inputs.to_frame` returns it,
-        with placeholder names for a table without names.
+        A tuple (frame, named): DataFrames keep their own labels with
+        ``named=True``; unnamed arrays get ``x0, ...`` with ``named=False``.
     """
+    as_frame = isinstance(features, pd.DataFrame)
     frame, named = _inputs.to_frame(features)
-    if not named:
+    if not named and not as_frame:
         frame.columns = _inputs._default_names(frame.shape[1])  # noqa: SLF001 - the shared placeholder names.
-    return frame, named
+    return frame, named or as_frame
+
+
+def _display_frame(features: Any) -> pd.DataFrame:
+    """Features as a DataFrame whose columns match ``explain`` names."""
+    frame, _ = _frame(features)
+    return frame.set_axis(_paths._columns(features), axis=1)  # noqa: SLF001 - shared column naming.
 
 
 def _index(features: Any) -> pd.Index | None:
@@ -3325,63 +4223,324 @@ def _table(
 def _metric_values(
     model: Any,
     X: pd.DataFrame,  # noqa: GS030 - scikit-learn's X, y.
-    y: _typing.FloatArray,
+    y: Any,
     named: bool,
-    grid: grid_lib.Grid,
+    grid: grid_lib.Grid | None,
     attributed: tuple[Metric, ...],
     labels: pd.Index | None,
+    *,
+    classes: npt.NDArray[Any] | None = None,
+    entropy_grid: grid_lib.Grid | None = None,
+    entropy_empty_out: list[_typing.BoolArray] | None = None,
 ) -> _typing.FloatArray:
     """Every attributed metric of each row's predicted distribution.
 
     Args:
         model: A fitted model.
         X: Query rows, shape (n, p).
-        y: Their true targets, shape (n,).
+        y: Their true targets, shape (n,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets
+            (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification).
         named: Whether the caller named the columns; see :func:`_table`.
-        grid: The grid on which the scores are computed.
+        grid: The grid on which continuous scores are computed, or ``None``.
         attributed: The metrics.
         labels: The caller's labels of the rows; see :func:`_labelled`.
+        classes: Full class order for aligned classifier metrics, or ``None``.
+        entropy_grid: Optional separate grid for continuous ``"entropy"``.
+        entropy_empty_out: Optional list receiving boolean zero-mass row masks
+            from continuous ``"entropy"``.
 
     Returns:
         The metrics, in the order of ``attributed``, shape (n_metrics, n).
     """
     distribution = model.predict_distribution(_table(X, named, labels))
-    return np.stack(_distribution_metrics(distribution, y, grid, attributed))
+    return np.stack(
+        _distribution_metrics(
+            distribution,
+            y,
+            grid,
+            attributed,
+            classes=classes,
+            entropy_grid=entropy_grid,
+            entropy_empty_out=entropy_empty_out,
+        )
+    )
+
+
+def _grid_entropy(grid: grid_lib.Grid, density: Any) -> Any:
+    """Differential entropy ``-integral p(y) log p(y) dy`` on ``grid``."""
+    xp = array_api_compat.array_namespace(density)
+    positive = density > 0.0
+    safe_p = xp.where(positive, density, 1.0)
+    integrand = xp.where(positive, -safe_p * xp.log(safe_p), 0.0)
+    if grid.histogram_edges is None:
+        return metrics._trapezoid(integrand, grid.centers)  # noqa: SLF001 - shared grid convention.
+    widths = metrics._bin_widths(  # noqa: SLF001 - shared grid convention.
+        grid.histogram_edges, grid.centers.size
+    )
+    return integrand @ xp.asarray(widths)
+
+
+def _grid_entropy_checked(
+    grid: grid_lib.Grid, distribution: Any
+) -> tuple[Any, _typing.BoolArray]:
+    """Differential entropy on ``grid``, marking rows with zero grid mass."""
+    if hasattr(distribution, "_bin_densities"):
+        raw = distribution._bin_densities(grid)  # noqa: SLF001 - same package.
+        xp = array_api_compat.array_namespace(raw)
+        finite_raw = xp.where(xp.isfinite(raw), raw, 0.0)
+        clipped_raw = _arrays.clip(finite_raw, 0.0)
+        mass = metrics._mass(grid.centers, grid.histogram_edges, clipped_raw)  # noqa: SLF001 - shared grid convention.
+        empty = ~(mass > 0.0)
+        empty_np = np.asarray(_arrays.detached(empty), dtype=bool)
+        norm = metrics._normalized(grid.centers, grid.histogram_edges, raw)  # noqa: SLF001 - shared grid convention.
+        ent = _grid_entropy(grid, norm)
+        if empty_np.any():
+            ent = xp.where(xp.asarray(empty_np), float("nan"), ent)
+        return ent, empty_np
+    dens = distribution.on_grid(grid)
+    return _grid_entropy(grid, dens), np.zeros(len(dens), dtype=bool)
 
 
 def _distribution_metrics(
     distribution: Any,
-    y: _typing.FloatArray,
-    grid: grid_lib.Grid,
+    y: Any,
+    grid: grid_lib.Grid | None,
     attributed: tuple[Metric, ...],
+    *,
+    classes: npt.NDArray[Any] | None = None,
+    entropy_grid: grid_lib.Grid | None = None,
+    entropy_empty_out: list[_typing.BoolArray] | None = None,
+    row_offset: int = 0,
+    n_batch_rows: int | None = None,
+    zero_density_remedy: str = (
+        "use a removal method such as 'loco' or 'shapley'"
+    ),
 ) -> list[Any]:
     """The attributed metrics of numpy's or torch's distributions, in order.
 
-    A score is minus its terms in :data:`lazy.metrics._METRICS`, each of
-    which is lower-is-better; the mean is the distribution's own.
+    A score is minus its terms in :data:`lazy.metrics._METRICS` or
+    :data:`lazy.metrics.CLASS_SCORES`, each lower-is-better; continuous
+    predictions return distribution summaries (``"mean"``, ``"median"``,
+    ``"std"``, ``"quantile:<q>"``, ``"width:<c>"``, ``"cdf:<t>"``,
+    ``"sf:<t>"``, and ``"entropy"`` on ``entropy_grid`` or ``grid``), and
+    classifier predictions return ``p_true``, ``p:<label>``, or exact
+    ``entropy``.
 
     Args:
         distribution: One distribution per row, with ``on_grid`` and
-            ``mean``: a :mod:`lazy.distributions` one, or a torch density,
-            whose metrics keep its autograd graph.
-        y: Their true targets, shape (n,).
-        grid: The grid on which the scores are computed.
+            distribution summaries (continuous) or
+            ``CategoricalDistribution`` (classes).
+        y: Their true targets, shape (n,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets.
+        grid: The grid on which continuous scores (and continuous entropy when
+            ``entropy_grid`` is ``None``) are computed, or ``None``.
         attributed: The metrics.
+        classes: Canonical ``classes_`` order when attributing a classifier,
+            so refits missing a singleton class align cleanly.
+        entropy_grid: Optional separate grid for continuous ``"entropy"``
+            (used so ``"entropy"`` stays independent of ``y`` when no fitted
+            ``grid_`` or explicit ``y_grid`` is supplied).
+        entropy_empty_out: Optional list receiving boolean masks of rows with
+            zero probability mass on the entropy grid.
+        row_offset: Starting row index of the current batch in ``X``, used to
+            translate zero-density ``ppf`` gradient errors.
+        n_batch_rows: Number of unique rows of ``X`` represented in the batch
+            (``count`` when repeated across integrated-gradient steps), or
+            ``None`` outside gradient passes.
+        zero_density_remedy: Suggestion appended to translated zero-density
+            ``ppf`` gradient errors.
 
     Returns:
         The metrics, in the order of ``attributed``, each of the
         distribution's array kind and shape (n,).
     """
+    if isinstance(
+        distribution,
+        (
+            distributions.CategoricalDistribution,
+            differentiable.TorchCategorical,
+        ),
+    ):
+        if isinstance(distribution, differentiable.TorchCategorical):
+            if classes is None:
+                raise ValueError(
+                    "classes is required to score TorchCategorical"
+                )
+            target_classes = classes
+            probabilities: Any = distribution.probabilities()
+            n_rows = probabilities.shape[0]
+        else:
+            target_classes = (
+                distribution.classes if classes is None else classes
+            )
+            probabilities = _align_class_probabilities(
+                distribution, target_classes
+            )
+            n_rows = len(distribution)
+        score_names = [metric.name for metric in attributed if metric.directed]
+        codes = (
+            _class_codes(y, target_classes)
+            if score_names
+            or any(metric.name == "p_true" for metric in attributed)
+            else None
+        )
+        terms = (
+            metrics._class_terms(probabilities, codes, score_names)  # noqa: SLF001 - shared class terms.
+            if score_names and codes is not None
+            else {}
+        )
+        out = []
+        rows = np.arange(n_rows)
+        for metric in attributed:
+            if metric.directed:
+                out.append(-terms[metric.name])
+            elif metric.name == "p_true":
+                assert codes is not None
+                out.append(probabilities[rows, codes])
+            elif metric.name == "entropy":
+                out.append(distribution.entropy())
+            else:
+                column = _resolve_class_label(metric.name[2:], target_classes)
+                out.append(probabilities[:, column])
+        return out
     scores = [metric.name for metric in attributed if metric.directed]
-    terms = (
-        metrics._row_terms(y, grid, distribution.on_grid(grid), scores)[1]  # noqa: SLF001 - the metric registry, for torch too.
-        if scores
+    needs_entropy = any(metric.name == "entropy" for metric in attributed)
+    terms = {}
+    if scores:
+        checked_grid = typing.cast(grid_lib.Grid, grid)
+        grid_density = distribution.on_grid(checked_grid)
+        terms = metrics._row_terms(  # noqa: SLF001 - the metric registry, for torch too.
+            y, checked_grid, grid_density, scores
+        )[1]
+    entropy_values: Any = None
+    if needs_entropy:
+        ent_grid = typing.cast(
+            grid_lib.Grid, grid if entropy_grid is None else entropy_grid
+        )
+        entropy_values, empty_mask = _grid_entropy_checked(
+            ent_grid, distribution
+        )
+        if entropy_empty_out is not None and empty_mask.any():
+            entropy_empty_out.append(empty_mask)
+    out_cont: list[Any] = []
+    for metric in attributed:
+        name = metric.name
+        try:
+            if metric.directed:
+                out_cont.append(-terms[name])
+            elif name == "mean":
+                out_cont.append(distribution.mean())
+            elif name == "median":
+                out_cont.append(distribution.median())
+            elif name == "std":
+                out_cont.append(distribution.std())
+            elif name == "entropy":
+                assert entropy_values is not None
+                out_cont.append(entropy_values)
+            else:
+                parsed = _parse_target(name)
+                assert parsed is not None
+                prefix, val, _ = parsed
+                if prefix == "quantile":
+                    out_cont.append(distribution.ppf([val])[:, 0])
+                elif prefix == "width":
+                    iv = distribution.interval(val)
+                    out_cont.append(iv[:, 1] - iv[:, 0])
+                elif prefix == "cdf":
+                    out_cont.append(distribution.cdf([val])[:, 0])
+                else:
+                    out_cont.append(distribution.sf([val])[:, 0])
+        except differentiable._PpfZeroDensityError as exc:  # noqa: SLF001 - same package.
+            if n_batch_rows is None:
+                raise
+            x_row = row_offset + (exc.row % n_batch_rows)
+            raise ValueError(
+                f"gradient of {name!r} is undefined at row {x_row} of X,"
+                f" level {exc.level!r} (value {exc.value!r}): zero density;"
+                f" {zero_density_remedy}"
+            ) from exc
+    return out_cont
+
+
+def _input_group_members(
+    tab: tabularizer_lib.Tabularizer,
+    pos: tuple[int | None, ...],
+    described: Sequence[_granularity.Described],
+) -> list[str]:
+    """Input-stage member names for a grouped column, immune to query order."""
+    if hasattr(tab, "feature_names_in_"):
+        fit_names = [str(name) for name in tab.feature_names_in_]
+        return [
+            fit_names[p] for p in pos if p is not None and p < len(fit_names)
+        ]
+    return [
+        described[p].source for p in pos if p is not None and p < len(described)
+    ]
+
+
+def _grouped_input_features(
+    model: Any,
+    described: Sequence[_granularity.Described],
+    groups: Mapping[str, Sequence[str]] | None,
+) -> Mapping[str, Sequence[str]] | None:
+    """Merges ungrouped multi-channel columns into ``<c0>+<c1>+...`` features.
+
+    Used at the input stage for both ``exact=False`` removal and
+    ``method='permutation'`` so grouped columns are removed or shuffled
+    together (matching ``at='tabularizer'``). User-supplied groups that already
+    keep all members together are preserved, and explicit splits are left
+    untouched (so :func:`_frozen_distributions` raises a clear error under
+    ``exact=False``).
+    """
+    pipe = _paths.pipeline_of(model)
+    if pipe is None:
+        return groups
+    steps, _ = _paths._flattened(pipe)  # noqa: SLF001 - one reading of a pipeline's steps.
+    fitted = [
+        step
+        for _, step in steps
+        if not isinstance(step, _granularity.Assembled)
+    ]
+    if not fitted or not isinstance(fitted[0], tabularizer_lib.Tabularizer):
+        return groups
+    tab = fitted[0]
+    tab_groups = getattr(tab, "_groups", {})
+    if (
+        not tab_groups
+        or not hasattr(tab, "_positions")
+        or len(described) != tab.n_features_in_
+    ):
+        return groups
+    owner: dict[str, str] = {}
+    for name, members in (groups or {}).items():
+        for member in members:
+            owner[member] = name
+    effective: dict[str, Sequence[str]] = (
+        {name: list(members) for name, members in groups.items()}
+        if groups is not None
         else {}
     )
-    return [
-        -terms[metric.name] if metric.directed else distribution.mean()
-        for metric in attributed
-    ]
+    changed = False
+    for column, pos in zip(tab.encoders_, tab._positions, strict=True):  # noqa: SLF001 - fitted positions.
+        if column not in tab_groups or not isinstance(pos, tuple):
+            continue
+        members = _input_group_members(tab, pos, described)
+        if len(members) <= 1:
+            continue
+        if any(member in owner for member in members):
+            continue
+        label = tab._source_label(column)  # noqa: SLF001 - shared label helper.
+        if label in effective:
+            raise ValueError(
+                f"groups[{label!r}] collides with grouped column {column!r};"
+                f" rename the group or include {members} in it"
+            )
+        effective[label] = members
+        changed = True
+    return effective if changed else groups
 
 
 def _removal(
@@ -3397,6 +4556,7 @@ def _removal(
     tuple[str, ...],
     tuple[str, ...],
     _DistributionFunction,
+    Mapping[str, Sequence[str]] | None,
 ]:
     """The features of a removal method, and their distribution function.
 
@@ -3410,17 +4570,25 @@ def _removal(
         label: What the errors name, as ``"method='shapley'"``.
 
     Returns:
-        A tuple (described, names, levels, sources, distribution_of): the
-        columns with any elements opened, described; each feature's name,
-        level and source, as :func:`lazy._granularity.features` gives them;
-        and the distribution function of a coalition of the features.
+        A tuple (described, names, levels, sources, distribution_of,
+        effective_groups): the columns with any elements opened, described;
+        each feature's name, level and source, as
+        :func:`lazy._granularity.features` gives them; the distribution
+        function of a coalition of the features; and the effective groups
+        after merging ungrouped input-stage channel groups under
+        ``exact=False``.
     """
     at, expansions = prepared.at, prepared.expansions
     model, X, context, described = _open_elements(
         prepared.model, prepared.X, context, prepared.described, expansions, at
     )
+    effective_groups = (
+        _grouped_input_features(model, described, groups)
+        if prepared.exact is False and at is None
+        else groups
+    )
     names, levels, feature_of, origins = _granularity.features(
-        described, expansions, groups, at
+        described, expansions, effective_groups, at
     )
     shared = (
         context,
@@ -3438,23 +4606,35 @@ def _removal(
         )
     else:
         distribution_of = _refit_distributions(model, *shared)
-    return described, names, levels, origins, distribution_of
+    return described, names, levels, origins, distribution_of, effective_groups
 
 
 def _value_function(
     distribution_of: _DistributionFunction,
-    y: _typing.FloatArray,
-    grid: grid_lib.Grid,
+    y: Any,
+    grid: grid_lib.Grid | None,
     attributed: tuple[Metric, ...],
+    *,
+    classes: npt.NDArray[Any] | None = None,
+    entropy_grid: grid_lib.Grid | None = None,
+    empty_entropy_rows: _typing.BoolArray | None = None,
 ) -> _ValueFunction:
     """The value function that scores each coalition's distributions.
 
     Args:
         distribution_of: The distributions of the explained rows for a
             coalition.
-        y: Their true targets, shape (n,).
-        grid: The grid on which the scores are computed.
+        y: Their true targets, shape (n,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets
+            (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification).
+        grid: The grid on which continuous scores are computed, or ``None``.
         attributed: The metrics.
+        classes: Canonical ``classes_`` order when attributing a classifier.
+        entropy_grid: Optional separate grid for continuous ``"entropy"``.
+        empty_entropy_rows: Optional boolean array updated when any row has no
+            probability mass on the entropy grid.
 
     Returns:
         The value function.
@@ -3462,16 +4642,27 @@ def _value_function(
 
     def values(coalitions: npt.NDArray[np.bool_]) -> _typing.FloatArray:
         """Every metric of every row, for each coalition."""
-        return np.stack(
-            [
+        rows_out = []
+        for coalition in coalitions:
+            empty_batch: list[_typing.BoolArray] = []
+            rows_out.append(
                 np.stack(
                     _distribution_metrics(
-                        distribution_of(coalition), y, grid, attributed
+                        distribution_of(coalition),
+                        y,
+                        grid,
+                        attributed,
+                        classes=classes,
+                        entropy_grid=entropy_grid,
+                        entropy_empty_out=empty_batch,
                     )
                 )
-                for coalition in coalitions
-            ]
-        )
+            )
+            if empty_entropy_rows is not None and empty_batch:
+                np.logical_or(
+                    empty_entropy_rows, empty_batch[-1], out=empty_entropy_rows
+                )
+        return np.stack(rows_out)
 
     return values
 
@@ -3597,7 +4788,9 @@ def _categorical_mask(
     if "categorical_features" not in params:
         return None
     return _inputs.categorical_mask(
-        params["categorical_features"], table, named
+        params["categorical_features"],
+        table,
+        named and all(isinstance(col, str) for col in table.columns),
     )
 
 
@@ -3692,6 +4885,41 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
     tables_of = _tables_after_steps(model, X_context, X, named, labels)
     (context_full, queries_full), named_out = tables_of((), frozenset())
     reads, mixed = _output_sources(fitted, sources, context_full.shape[1])
+    for step in fitted:
+        if not isinstance(step, tabularizer_lib.Tabularizer) or not hasattr(
+            step, "_positions"
+        ):
+            continue
+        tab_groups = getattr(step, "_groups", {})
+        if not tab_groups:
+            continue
+        at_input = step is fitted[0] and len(described) == step.n_features_in_
+        for column, pos in zip(step.encoders_, step._positions, strict=True):  # noqa: SLF001 - fitted positions.
+            if column not in tab_groups or not isinstance(pos, tuple):
+                continue
+            if at_input:
+                members = set(_input_group_members(step, pos, described))
+            else:
+                members = {str(member) for member in column}
+            group_features = {
+                int(feature_of[i])
+                for i, one in enumerate(described)
+                if one.source in members
+            }
+            if len(group_features) <= 1:
+                continue
+            encoder = step.encoders_[column]
+            reason = (
+                f"{type(encoder).__name__} requires all channels of an"
+                " observed row"
+                if not encoder.group_allows_missing_channel
+                else "its columns are encoded together"
+            )
+            raise ValueError(
+                f"exact=False cannot split grouped column {column!r} "
+                f"across separate features because {reason}; keep its "
+                "members in one group or pass exact=True"
+            )
     is_categorical = _categorical_mask(end, context_full, named_out)
     elements = np.array([one.kind == "elements" for one in described])
     stage_sources = np.array([one.source for one in described], dtype=object)
@@ -3736,16 +4964,29 @@ def _frozen_distributions(  # noqa: GS030 - scikit-learn's X, y.
     # The whole coalition first, so that a context the pipeline was not
     # fitted on fails before any other fit.
     full = play(np.ones(int(feature_of.max()) + 1, dtype=bool))
-    _check_context(
-        label,
-        y_context,
-        full.mean(),
-        end.predict_distribution(
-            _table(queries_full, named_out, labels.rows)
-        ).mean(),
-        "; pass exact=True to refit the whole pipeline",
-        _rounding(end),
+    reference = end.predict_distribution(
+        _table(queries_full, named_out, labels.rows)
     )
+    remedy = "; pass exact=True to refit the whole pipeline" + _rows_remedy(
+        model
+    )
+    if isinstance(full, distributions.CategoricalDistribution):
+        _check_class_context(
+            label,
+            full,
+            reference,
+            remedy,
+            _rounding(end),
+        )
+    else:
+        _check_context(
+            label,
+            y_context,
+            full.mean(),
+            reference.mean(),
+            remedy,
+            _rounding(end),
+        )
 
     def distribution_of(coalition: npt.NDArray[np.bool_]) -> Any:
         """The rows' distributions, for one coalition."""
@@ -3908,15 +5149,18 @@ def _through_steps(
 def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X_context: pd.DataFrame,
-    y_context: _typing.FloatArray,
+    y_context: Any,
     X: pd.DataFrame,
-    y: _typing.FloatArray,
+    y: Any,
     named: bool,
     labels: _Labels,
-    grid: grid_lib.Grid,
+    grid: grid_lib.Grid | None,
     attributed: tuple[Metric, ...],
     chosen: _typing.IntArray,
     check: bool,
+    *,
+    classes: npt.NDArray[Any] | None = None,
+    entropy_grid: grid_lib.Grid | None = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
     """What each metric loses when a clone is fitted without a row.
 
@@ -3925,16 +5169,22 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
         X_context: The context, shape (n_context, n_columns).
         y_context: Its targets, shape (n_context,).
         X: The rows to explain, shape (n, n_columns).
-        y: Their true targets, shape (n,).
+        y: Their true targets, shape (n,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets
+            (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification).
         named: Whether the caller named the columns; see :func:`_table`.
         labels: The caller's labels of the context's and the rows' rows; a
             clone's context keeps the labels of its rows.
-        grid: The grid on which the scores are computed.
+        grid: The grid on which continuous scores are computed, or ``None``.
         attributed: The metrics.
         chosen: The positions of the context rows to leave out, shape (m,).
         check: Whether ``model`` is fitted on ``X_context``, and the clone
             fitted on it must predict its means, on the first
             ``_QUERY_BUDGET`` rows.
+        classes: Canonical ``classes_`` order when attributing a classifier.
+        entropy_grid: Optional separate grid for continuous ``"entropy"``.
 
     Returns:
         A tuple (values, full): each metric with the whole context minus
@@ -3943,7 +5193,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
 
     Raises:
         ValueError: If ``check`` and the clone fitted on the whole context
-            predicts other means than ``model``: ``X_context`` is not its
+            predicts other outputs than ``model``: ``X_context`` is not its
             context.
     """
     context = _table(X_context, named, labels.context)
@@ -3952,6 +5202,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
     # that the whole context's predicts as it does and a row's difference
     # holds no other seed's noise.
     seed = getattr(model, "random_state_", None) if check else None
+    empty_entropy_rows = np.zeros(len(X), dtype=bool)
 
     def metric_values(keep: Any) -> tuple[_typing.FloatArray, Any]:
         """Fits a clone on some context rows, and scores every row.
@@ -3972,23 +5223,50 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             y_context[keep],
             queries,
         )
-        scores = _distribution_metrics(distribution, y, grid, attributed)
+        empty_batch: list[_typing.BoolArray] = []
+        scores = _distribution_metrics(
+            distribution,
+            y,
+            grid,
+            attributed,
+            classes=classes,
+            entropy_grid=entropy_grid,
+            entropy_empty_out=empty_batch,
+        )
+        if empty_batch:
+            np.logical_or(
+                empty_entropy_rows, empty_batch[-1], out=empty_entropy_rows
+            )
         return np.stack(scores), distribution
 
     full, distribution = metric_values(slice(None))
     if check:
-        _check_context(
-            "method='loo'",
-            y_context,
-            distribution.mean()[:_QUERY_BUDGET],
-            model.predict_distribution(queries[:_QUERY_BUDGET]).mean(),
-            "; pass exact=True to refit the whole pipeline",
-            _rounding(model),
+        reference = model.predict_distribution(queries[:_QUERY_BUDGET])
+        remedy = "; pass exact=True to refit the whole pipeline" + _rows_remedy(
+            model
         )
+        if isinstance(distribution, distributions.CategoricalDistribution):
+            _check_class_context(
+                "method='loo'",
+                distribution[:_QUERY_BUDGET],
+                reference,
+                remedy,
+                _rounding(model),
+            )
+        else:
+            _check_context(
+                "method='loo'",
+                y_context,
+                distribution.mean()[:_QUERY_BUDGET],
+                reference.mean(),
+                remedy,
+                _rounding(model),
+            )
     values = np.empty((*full.shape, len(chosen)))
     for index, row in enumerate(chosen):
         keep = np.delete(np.arange(len(X_context)), row)
         values[..., index] = full - metric_values(keep)[0]
+    _warn_empty_entropy(empty_entropy_rows)
     return values, full
 
 
@@ -4103,30 +5381,42 @@ def _sampled_shapley(
 def _permutation(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X: pd.DataFrame,
-    y: _typing.FloatArray,
+    y: Any,
     named: bool,
     labels: pd.Index | None,
     feature_of: _typing.IntArray,
-    grid: grid_lib.Grid,
+    grid: grid_lib.Grid | None,
     attributed: tuple[Metric, ...],
     n_repeats: int,
     rng: np.random.Generator,
+    *,
+    classes: npt.NDArray[Any] | None = None,
+    entropy_grid: grid_lib.Grid | None = None,
+    empty_entropy_rows: _typing.BoolArray | None = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
     """What each metric loses when one feature is shuffled among rows.
 
     Args:
         model: A fitted model.
         X: The rows to explain, shape (n, n_columns).
-        y: Their true targets, shape (n,).
+        y: Their true targets, shape (n,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets
+            (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification).
         named: Whether the caller named the columns; see :func:`_table`.
         labels: The caller's labels of the rows; a shuffled row keeps its
             row's label.
         feature_of: The index of each column's feature, shape (n_columns,);
             a feature's columns are shuffled together.
-        grid: The grid on which the scores are computed.
+        grid: The grid on which continuous scores are computed, or ``None``.
         attributed: The metrics.
         n_repeats: The shuffles of each feature, which are averaged.
         rng: The source of the shuffles.
+        classes: Canonical ``classes_`` order when attributing a classifier.
+        entropy_grid: Optional separate grid for continuous ``"entropy"``.
+        empty_entropy_rows: Optional boolean array updated when any row has no
+            probability mass on the entropy grid.
 
     Returns:
         A tuple (values, full, draws): the mean loss of each metric, shape
@@ -4134,7 +5424,21 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
         shape (n_metrics, n); and the loss of each shuffle, shape
         (n_metrics, n, n_features, n_repeats).
     """
-    full = _metric_values(model, X, y, named, grid, attributed, labels)
+    empty_batch: list[_typing.BoolArray] = []
+    full = _metric_values(
+        model,
+        X,
+        y,
+        named,
+        grid,
+        attributed,
+        labels,
+        classes=classes,
+        entropy_grid=entropy_grid,
+        entropy_empty_out=empty_batch,
+    )
+    if empty_entropy_rows is not None and empty_batch:
+        empty_entropy_rows |= empty_batch[-1]
     n_features = feature_of.max() + 1
     values = np.zeros((*full.shape, n_features))
     draws = np.empty((*values.shape, n_repeats))
@@ -4145,9 +5449,23 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
             moved = X.loc[:, columns].iloc[rng.permutation(len(X))]
             # A frame keeps each column's type, a category's included.
             shuffled.loc[:, columns] = moved.set_axis(X.index)
+            empty_batch = []
             draws[..., j, r] = full - _metric_values(
-                model, shuffled, y, named, grid, attributed, labels
+                model,
+                shuffled,
+                y,
+                named,
+                grid,
+                attributed,
+                labels,
+                classes=classes,
+                entropy_grid=entropy_grid,
+                entropy_empty_out=empty_batch,
             )
+            if empty_entropy_rows is not None and empty_batch:
+                np.logical_or(
+                    empty_entropy_rows, empty_batch[-1], out=empty_entropy_rows
+                )
             values[..., j] += draws[..., j, r]
     return values / n_repeats, full, draws
 
@@ -4156,18 +5474,22 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     method: str,
     X_context: pd.DataFrame,
-    y_context: _typing.FloatArray,
+    y_context: Any,
     X: pd.DataFrame,
-    y: _typing.FloatArray,
+    y: Any,
     named: bool,
     labels: _Labels,
-    grid: grid_lib.Grid,
+    grid: grid_lib.Grid | None,
     baseline: _typing.FloatArray | None,
     n_steps: int,
     at: str | None,
     groups: Mapping[str, Sequence[str]] | None,
     expansions: Mapping[str, Any],
     attributed: tuple[Metric, ...],
+    *,
+    classes: npt.NDArray[Any] | None = None,
+    explicit_input: bool = False,
+    entropy_grid: grid_lib.Grid | None = None,
 ) -> Explanation:
     """Gradient times input, or integrated gradients, of every metric.
 
@@ -4190,7 +5512,11 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         X_context: Its context, shape (n_context, n_columns).
         y_context: Its targets, shape (n_context,).
         X: The rows to explain, shape (n, n_columns).
-        y: Their true targets, shape (n,).
+        y: Their true targets, shape (n,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets
+            (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification).
         named: Whether the caller named the columns; see :func:`_table`.
         labels: The caller's labels of the context's and the rows' rows.
         grid: The grid on which the scores are computed.
@@ -4201,6 +5527,11 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         groups: Features to treat as one each, or ``None``.
         expansions: The checked ``expand``.
         attributed: The metrics.
+        classes: Canonical ``classes_`` order when explaining a classifier,
+            or ``None``.
+        explicit_input: Whether the caller passed ``at="input"``
+            explicitly, forwarded to :func:`lazy._paths.build`.
+        entropy_grid: Optional separate grid for continuous ``"entropy"``.
 
     Returns:
         The explanation. Its ``base_values`` are the metrics at the
@@ -4224,7 +5555,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         _table(X_context, named, labels.context),
         y_context,
         label=label,
-        at=at,
+        at=_paths.INPUT if explicit_input else at,
         context_rows=False,
     )
     _warn_of_barriers(path, label)
@@ -4278,33 +5609,82 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         for delta, axes in zip(deltas, element_axes, strict=True)
     ]
     keys = list(described)
+    n_rows = len(X)
     # Half the gap, summed into the columns batch by batch, so that no
     # second gradient of every element is kept.
-    gap = np.zeros((n_metrics, len(y), len(keys)) if halved else 0)
-    full = np.empty((n_metrics, len(y)))
+    gap = np.zeros((n_metrics, n_rows, len(keys)) if halved else 0)
+    full = np.empty((n_metrics, n_rows))
     base = np.empty_like(full)
     distribution = model.predict_distribution(queries)
-    predicted = distribution.mean()
-    remedy, rounding = _precision_remedy(model), _rounding(model)
+    remedy = _precision_remedy(model) + _rows_remedy(model)
+    rounding = _rounding(model)
+    classifies = isinstance(distribution, distributions.CategoricalDistribution)
+    if (
+        classifies
+        and classes is not None
+        and not np.array_equal(classes, distribution.classes)
+    ):
+        raise ValueError(
+            f"{label} needs X_context and y_context to be the context the "
+            f"model was fitted on: classes {list(classes)} != "
+            f"{list(distribution.classes)}{remedy}"
+        )
+    predicted = None if classifies else distribution.mean()
     exact = None
+    sub_batch = _item_sub_batch(path.leaves, model=model)
+    empty_entropy_rows = np.zeros(n_rows, dtype=bool)
     if ranked:
         # The model's own metrics, which the smoothed ones depart from;
         # its first batch, unsmoothed, checks the pass against predict.
+        empty_exact: list[_typing.BoolArray] = []
         exact = np.stack(
-            _distribution_metrics(distribution, y, grid, attributed)
+            _distribution_metrics(
+                distribution,
+                y,
+                grid,
+                attributed,
+                classes=classes,
+                entropy_grid=entropy_grid,
+                entropy_empty_out=empty_exact,
+            )
         )
+        if empty_exact:
+            empty_entropy_rows |= empty_exact[-1]
         rows = slice(0, _QUERY_BUDGET)
-        first = _pass_means(
-            path, context, [leaf.queries[rows] for leaf in path.leaves]
-        )
-        _check_context(
-            label,
-            y_context,
-            first,
-            predicted[rows],
-            remedy,
-            rounding,
-        )
+        if classifies:
+            first_probs = _pass_probabilities(
+                path,
+                context,
+                [leaf.queries[rows] for leaf in path.leaves],
+                sub_batch=sub_batch,
+            )
+            _check_class_context(
+                label,
+                distributions.CategoricalDistribution(
+                    probabilities=first_probs,
+                    classes=distribution.classes,
+                    ordered=distribution.ordered,
+                ),
+                distribution[rows],
+                remedy,
+                rounding,
+            )
+        else:
+            first = _pass_means(
+                path,
+                context,
+                [leaf.queries[rows] for leaf in path.leaves],
+                sub_batch=sub_batch,
+            )
+            assert predicted is not None
+            _check_context(
+                label,
+                y_context,
+                first,
+                predicted[rows],
+                remedy,
+                rounding,
+            )
     # Inside torch.no_grad() too, which would build no graph. The context
     # takes no gradient, so a backend may encode it once, without autograd.
     with (
@@ -4312,10 +5692,10 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         differentiable.smoothed_ranks(n_points),
         differentiable.constant_context(),
     ):
-        for start in range(0, len(y), chunk):
+        for start in range(0, n_rows, chunk):
             rows = slice(start, start + chunk)
             # Counted, not inferred: an empty leaf has no -1 to infer.
-            count = len(y[rows])
+            count = min(chunk, n_rows - start)
             points = []
             for origin, delta in zip(origins, deltas, strict=True):
                 steps = fractions.reshape(-1, *[1] * delta.ndim) * delta[rows]
@@ -4334,35 +5714,139 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
             gap_parts = (
                 [np.zeros_like(h[:, rows]) for h in gradients] if halved else []
             )
-            density = path.density(path.table(points), context)
-            values = _distribution_metrics(
-                density, np.tile(y[rows], n_points), grid, attributed
+            density_input: Any
+            total_points = n_points * count
+            chunked = sub_batch is not None and total_points > sub_batch
+            if chunked:
+                assert sub_batch is not None
+                # Encode item leaves in micro-batches so integrated_gradients
+                # bounds peak VRAM while keeping exact soft_rank_offsets.
+                with torch.no_grad():
+                    joined = _join_tables(
+                        [
+                            path.table([p[s : s + sub_batch] for p in points])
+                            for s in range(0, total_points, sub_batch)
+                        ]
+                    )
+                density_input = _table_leaves(joined)
+            else:
+                density_input = path.table(points)
+            density = path.density(density_input, context)
+            targets = (
+                None
+                if y is None
+                else np.tile(np.asarray(y[rows], dtype=object), n_points)
+                if classifies
+                else np.tile(y[rows], n_points)
             )
+            empty_batch: list[_typing.BoolArray] = []
+            values = _distribution_metrics(
+                density,
+                targets,
+                grid,
+                attributed,
+                classes=classes,
+                entropy_grid=entropy_grid,
+                entropy_empty_out=empty_batch,
+                row_offset=start,
+                n_batch_rows=count,
+            )
+            if empty_batch:
+                empty_entropy_rows[rows] |= (
+                    empty_batch[-1].reshape(n_points, count).any(axis=0)
+                )
             # The last point, k = m, is the row itself.
             at_points = torch.stack(values).detach().numpy()
             at_points = at_points.reshape(n_metrics, n_points, -1)
             full[:, rows] = at_points[:, -1]
             base[:, rows] = at_points[:, 0]
             if exact is None:
-                means = density.mean().detach().numpy()
-                _check_context(
-                    label,
-                    y_context,
-                    means.reshape(n_points, -1)[-1],
-                    predicted[rows],
-                    remedy,
-                    rounding,
-                )
-            # The backward passes, one per metric, share one forward pass's
-            # graph, which the last of them frees.
-            for index, value in enumerate(values):
-                found = torch.autograd.grad(
-                    value.sum(),
+                if isinstance(density, differentiable.TorchCategorical):
+                    assert isinstance(
+                        distribution, distributions.CategoricalDistribution
+                    )
+                    n_classes = distribution.probabilities.shape[1]
+                    last_probs = (
+                        density.probabilities()
+                        .detach()
+                        .numpy()
+                        .reshape(n_points, -1, n_classes)[-1]
+                    )
+                    _check_class_context(
+                        label,
+                        distributions.CategoricalDistribution(
+                            probabilities=last_probs,
+                            classes=distribution.classes,
+                            ordered=distribution.ordered,
+                        ),
+                        distribution[rows],
+                        remedy,
+                        rounding,
+                    )
+                else:
+                    assert predicted is not None
+                    means = density.mean().detach().numpy()
+                    _check_context(
+                        label,
+                        y_context,
+                        means.reshape(n_points, -1)[-1],
+                        predicted[rows],
+                        remedy,
+                        rounding,
+                    )
+            if chunked:
+                assert sub_batch is not None
+                table_leaves = _flatten_tables(density_input)
+                table_grads = [
+                    torch.autograd.grad(
+                        torch.where(torch.isnan(value), 0.0, value).sum(),
+                        table_leaves,
+                        retain_graph=index < n_metrics - 1,
+                        allow_unused=True,
+                    )
+                    for index, value in enumerate(values)
+                ]
+                metric_summed = _chunk_table_gradients(
+                    path,
                     points,
-                    retain_graph=index < n_metrics - 1,
-                    allow_unused=True,
+                    table_grads,
+                    weights,
+                    n_baseline,
+                    count,
+                    sub_batch,
                 )
-                for position, (gradient, offset, gone, held, axes) in enumerate(
+            else:
+                metric_summed = []
+                for index, value in enumerate(values):
+                    grad_tuple = torch.autograd.grad(
+                        torch.where(torch.isnan(value), 0.0, value).sum(),
+                        points,
+                        retain_graph=index < n_metrics - 1,
+                        allow_unused=True,
+                    )
+                    row_summed: list[npt.NDArray[np.float64] | None] = []
+                    for gradient, offset in zip(
+                        grad_tuple, filled, strict=True
+                    ):
+                        if gradient is None:
+                            row_summed.append(None)
+                        else:
+                            grad_np = gradient.detach().cpu().numpy()
+                            along = grad_np.reshape(n_points, *offset.shape)[
+                                n_baseline:
+                            ]
+                            row_summed.append(
+                                np.tensordot(weights, along, axes=1)
+                            )
+                    metric_summed.append(row_summed)
+            for index, found in enumerate(metric_summed):
+                for position, (
+                    summed,
+                    offset,
+                    gone,
+                    held,
+                    axes,
+                ) in enumerate(
                     zip(
                         found,
                         filled,
@@ -4372,20 +5856,18 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                         strict=True,
                     )
                 ):
-                    if gradient is not None:
-                        along = gradient.numpy().reshape(
-                            n_points, *offset.shape
-                        )[n_baseline:]
-                        summed = np.where(
-                            gone,
-                            0.0,
-                            np.tensordot(weights, along, axes=1) * offset,
-                        )
+                    if summed is not None:
+                        scaled = np.where(gone, 0.0, summed * offset)
                         if axes:
-                            summed = summed.sum(axis=tuple(a + 1 for a in axes))
-                        held[index, rows] = summed[0]
+                            scaled = scaled.sum(axis=tuple(a + 1 for a in axes))
+                        nan_rows = np.isnan(at_points[index, n_baseline:]).any(
+                            axis=0
+                        )
+                        if nan_rows.any():
+                            scaled[:, nan_rows] = np.nan
+                        held[index, rows] = scaled[0]
                         if halved:
-                            gap_parts[position][index] = summed[1]
+                            gap_parts[position][index] = scaled[1]
             if halved:
                 gap[:, rows] = _by_column(
                     path.leaves,
@@ -4393,36 +5875,40 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                     keys,
                     [part / n_steps for part in gap_parts],
                 )
+    _warn_empty_entropy(empty_entropy_rows)
     for held in gradients:
         held /= n_steps
     by_column = _by_column(path.leaves, layouts, keys, gradients)
     item_values: dict[str, _typing.FloatArray] = {}
     for leaf, held in zip(path.leaves, gradients, strict=True):
         if not leaf.per_column:
-            name = leaf.names[0]
-            item_values[name] = (
-                item_values[name] + held if name in item_values else held
-            )
+            if leaf.grouped:
+                for ch, name in enumerate(leaf.names):
+                    part = held[..., ch]
+                    item_values[name] = (
+                        item_values[name] + part
+                        if name in item_values
+                        else part
+                    )
+            else:
+                name = leaf.names[0]
+                item_values[name] = (
+                    item_values[name] + held if name in item_values else held
+                )
 
-    def halves(
-        values: _typing.FloatArray, index: _typing.IntArray, n: int
-    ) -> _typing.FloatArray | None:
-        """The two half-step sums of some features, as draws.
+    def half_gap(index: _typing.IntArray, n: int) -> _typing.FloatArray | None:
+        """Half the gap between the two half-step sums of some features.
 
         Args:
-            values: The features' attributions, shape
-                (n_metrics, n_rows, n).
             index: The feature of each column, shape (n_columns,).
             n: The number of features.
 
         Returns:
-            The sums of the odd and of the even steps, shape
-            (n_metrics, n_rows, n, 2); ``None`` for no gap.
+            Half-gap array, shape (n_metrics, n_rows, n); ``None`` if no gap.
         """
         if not halved:
             return None
-        half = _granularity.summed(gap, index, n)
-        return np.stack([values + half, values - half], axis=-1)
+        return _granularity.summed(gap, index, n)
 
     # A feature's attribution is the sum of its columns', by completeness;
     # so is a source column's, at the column level.
@@ -4440,8 +5926,8 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         None if exact is None else full - exact,
         levels,
         sources=sources,
-        draws=halves(by_feature, feature_of, len(names)),
         element_grids=_grids(described.values()),
+        _draws_half=half_gap(feature_of, len(names)),
     )
     if column_features is None or column_features[0] == names:
         return explanation
@@ -4453,16 +5939,563 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         values=column_values,
         levels=column_levels,
         sources=column_sources,
-        draws=halves(column_values, column_of, len(column_names)),
         element_grids=None,
+        _draws_half=half_gap(column_of, len(column_names)),
     )
     return dataclasses.replace(explanation, columns=column_level)
+
+
+def _iter_item_encoders(model: Any) -> Iterable[Any]:
+    """Yields fitted item encoders reachable inside ``model``."""
+    if model is None:
+        return
+    if isinstance(model, ensemble.LazyEnsembleModel):
+        for member in getattr(model, "estimators_", ()):
+            yield from _iter_item_encoders(member)
+        return
+    pipe = _paths.pipeline_of(model)
+    if pipe is None:
+        return
+    for _, step in _paths._flattened(pipe)[0]:  # noqa: SLF001 - shared step reader.
+        encoders = getattr(step, "encoders_", None)
+        if isinstance(encoders, Mapping):
+            yield from encoders.values()
+        elif isinstance(step, _base.BaseEncoder):
+            yield step
+
+
+def _item_sub_batch(
+    leaves: Sequence[_steps.Leaf], *, model: Any = None
+) -> int | None:
+    """Micro-batch size for item leaves in a gradient pass, or ``None``.
+
+    Caps micro-batches by the rank default (``4`` for rank >= 3 items such
+    as images or token embeddings, ``8`` for 1D sequences), the smallest
+    fitted encoder ``batch_size``, and :data:`_ITEM_LEAF_BYTES_BUDGET`
+    against per-item raw tensor bytes.
+
+    Args:
+        leaves: The path's input leaves.
+        model: Optional fitted model whose item encoders bound batch size.
+
+    Returns:
+        Positive micro-batch size, or ``None`` when every leaf is
+        per-column tabular data.
+    """
+    item_leaves = [leaf for leaf in leaves if not leaf.per_column]
+    if not item_leaves:
+        return None
+    default_cap = (
+        4 if any(leaf.queries.ndim >= 3 for leaf in item_leaves) else 8
+    )
+    encoder_cap = default_cap
+    for enc in _iter_item_encoders(model):
+        bs = getattr(enc, "batch_size", None)
+        if (
+            isinstance(bs, numbers.Integral)
+            and not isinstance(bs, bool)
+            and int(bs) > 0
+        ):
+            encoder_cap = min(encoder_cap, int(bs))
+    bytes_per_item = sum(
+        int(leaf.queries[0].nbytes) for leaf in item_leaves if len(leaf.queries)
+    )
+    byte_cap = (
+        max(1, _ITEM_LEAF_BYTES_BUDGET // bytes_per_item)
+        if bytes_per_item > 0
+        else default_cap
+    )
+    return max(1, min(default_cap, encoder_cap, byte_cap))
+
+
+def _table_leaves(tables: Any) -> Any:
+    """Copies nested tensor leaves as detached tensors requiring gradients."""
+    if isinstance(tables, (list, tuple)):
+        return type(tables)(_table_leaves(item) for item in tables)
+    return tables.detach().requires_grad_()
+
+
+def _encode_table_chunked(
+    path: _paths.Path,
+    tensors: Sequence[Any],
+    sub_batch: int | None,
+) -> Any:
+    """Evaluates ``path.table`` in micro-batches along row axis 0."""
+    total = len(tensors[0])
+    if sub_batch is None or total <= sub_batch:
+        return path.table(tensors)
+    return _join_tables(
+        [
+            path.table([t[s : s + sub_batch] for t in tensors])
+            for s in range(0, total, sub_batch)
+        ]
+    )
+
+
+def _detach_tables(tables: Any) -> Any:
+    """Detaches nested tensor structures without gradient tracking."""
+    if isinstance(tables, (list, tuple)):
+        return type(tables)(_detach_tables(item) for item in tables)
+    return tables.detach()
+
+
+_SDPA_BACKWARD_OPS: tuple[str, ...] = (
+    "_scaled_dot_product_flash_attention_backward",
+    "_scaled_dot_product_flash_attention_for_cpu_backward",
+    "_scaled_dot_product_efficient_attention_backward",
+    "_scaled_dot_product_cudnn_attention_backward",
+    "_scaled_dot_product_fused_attention_overrideable_backward",
+)
+
+
+def _missing_derivative_op(exc: RuntimeError) -> str | None:
+    """Returns the op name from a missing-derivative error, or ``None``."""
+    msg = str(exc)
+    prefix = "derivative for "
+    suffix = " is not implemented"
+    start = msg.find(prefix)
+    if start == -1:
+        return None
+    end = msg.find(suffix, start + len(prefix))
+    if end == -1:
+        return None
+    return msg[start + len(prefix) : end].strip() or None
+
+
+def _is_sdpa_double_backward_op(op_name: str) -> bool:
+    """Whether ``op_name`` is a fused SDPA backward op."""
+    bare = op_name.removeprefix("aten::").split(".", 1)[0]
+    return bare in _SDPA_BACKWARD_OPS
+
+
+def _has_autograd_error(grad_fn: Any) -> bool:
+    """Whether an autograd graph contains a non-differentiable Error node."""
+    if grad_fn is None:
+        return False
+    seen: set[Any] = set()
+    stack = [grad_fn]
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if (
+            node.name().removeprefix("struct ").removeprefix("class ")
+            == "torch::autograd::Error"
+        ):
+            return True
+        for nxt, _ in node.next_functions:
+            if nxt is not None:
+                stack.append(nxt)
+    return False
+
+
+def _step_label(
+    leaf: _steps.Leaf | None,
+    leaves: Sequence[_steps.Leaf],
+    model: Any,
+) -> str:
+    """Names the encoder or preprocessing step for a leaf or path."""
+    if leaf is not None:
+        source = leaf.source
+        if isinstance(source, tuple) and source and isinstance(source[0], type):
+            return source[0].__name__
+    names: list[str] = []
+    for item in leaves:
+        source = item.source
+        if isinstance(source, tuple) and source and isinstance(source[0], type):
+            name = source[0].__name__
+            if name not in names:
+                names.append(name)
+    for enc in _iter_item_encoders(model):
+        name = type(enc).__name__
+        if name not in names:
+            names.append(name)
+    if not names and model is not None:
+        members = (
+            getattr(model, "estimators_", ())
+            if isinstance(model, ensemble.LazyEnsembleModel)
+            else (model,)
+        )
+        for member in members:
+            pipe = _paths.pipeline_of(member)
+            if pipe is not None:
+                for _, step in _paths._flattened(pipe)[0]:  # noqa: SLF001 - shared step reader.
+                    name = type(step).__name__
+                    if name not in names:
+                        names.append(name)
+    if names:
+        return ", ".join(names)
+    if leaf is not None and leaf.names:
+        return ", ".join(leaf.names)
+    return "context encoder"
+
+
+def _twice_differentiable_error(
+    step_name: str, op_name: str | None = None
+) -> _steps.BarrierError:
+    """Builds a BarrierError when a step lacks a second derivative."""
+    detail = (
+        f" (derivative for {op_name} is not implemented)"
+        if op_name is not None
+        else ""
+    )
+    return _steps.BarrierError(
+        f"{step_name} backward must be twice differentiable for"
+        f" method='gradient' context attributions{detail}"
+    )
+
+
+def _chunk_jvp_tangents(
+    flat_out: Sequence[Any],
+    c_sub: Sequence[Any],
+    o_sub: Sequence[Any],
+    m_sub: Sequence[Any],
+    leaves: Sequence[_steps.Leaf],
+    model: Any,
+    *,
+    allow_sdpa_retry: bool = False,
+) -> list[Any]:
+    """Computes ``J @ offset`` tangents for one chunk via double backward."""
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    active_idx = [
+        i for i, leaf_out in enumerate(flat_out) if leaf_out.requires_grad
+    ]
+    t_flat: list[Any] = [None] * len(flat_out)
+    if not active_idx:
+        return t_flat
+    active_outs = [flat_out[i] for i in active_idx]
+    cotangents = [torch.zeros_like(t, requires_grad=True) for t in active_outs]
+    try:
+        vjps = torch.autograd.grad(
+            active_outs,
+            c_sub,
+            grad_outputs=cotangents,
+            create_graph=True,
+            allow_unused=True,
+        )
+    except RuntimeError as exc:
+        op_name = _missing_derivative_op(exc)
+        if op_name is not None and not (
+            allow_sdpa_retry and _is_sdpa_double_backward_op(op_name)
+        ):
+            raise _twice_differentiable_error(
+                _step_label(None, leaves, model), op_name
+            ) from exc
+        raise
+
+    used = [
+        (leaf, grad, off, gone)
+        for leaf, grad, off, gone in zip(
+            leaves, vjps, o_sub, m_sub, strict=True
+        )
+        if grad is not None
+    ]
+    if not used:
+        raise _twice_differentiable_error(_step_label(None, leaves, model))
+
+    for pos, (leaf, grad, off, gone) in enumerate(used):
+        if not grad.requires_grad:
+            raise _twice_differentiable_error(_step_label(leaf, leaves, model))
+        try:
+            leaf_tans = torch.autograd.grad(
+                [grad.masked_fill(gone, 0.0)],
+                cotangents,
+                grad_outputs=[off.to(grad.dtype)],
+                retain_graph=pos < len(used) - 1,
+                allow_unused=True,
+            )
+        except RuntimeError as exc:
+            op_name = _missing_derivative_op(exc)
+            if op_name is not None and not (
+                allow_sdpa_retry and _is_sdpa_double_backward_op(op_name)
+            ):
+                raise _twice_differentiable_error(
+                    _step_label(leaf, leaves, model), op_name
+                ) from exc
+            raise
+        if all(tan is None for tan in leaf_tans) or _has_autograd_error(
+            grad.grad_fn
+        ):
+            raise _twice_differentiable_error(_step_label(leaf, leaves, model))
+        for i, tan in zip(active_idx, leaf_tans, strict=True):
+            if tan is not None:
+                detached = tan.detach()
+                t_flat[i] = (
+                    detached if t_flat[i] is None else t_flat[i] + detached
+                )
+
+    for i in active_idx:
+        if t_flat[i] is None:
+            raise _twice_differentiable_error(_step_label(None, leaves, model))
+    return t_flat
+
+
+def _encode_context_with_tangents(
+    path: _paths.Path,
+    leaves: Sequence[Any],
+    origins: Sequence[Any],
+    step: int,
+    *,
+    model: Any = None,
+) -> tuple[Any, list[Any]]:
+    """Encodes context primals and JVP tangents once per context micro-batch.
+
+    Uses double backward under ``torch.enable_grad()`` so detached encoders
+    still raise :class:`~lazy._steps.BarrierError` and sparse or flash-attention
+    encoders avoid per-value re-encoding. Retries tangents under math SDPA
+    only when a fused SDPA backward op lacks a second derivative, keeping
+    exact default-SDPA primals for context parity checks. Any other step
+    whose backward is not twice differentiable raises
+    :class:`~lazy._steps.BarrierError`.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+    from torch.nn import attention  # noqa: PLC0415
+
+    n_context = len(leaves[0].context)
+    primal_parts: list[Any] = []
+    tangent_parts: list[list[Any]] = []
+    chunk_lens: list[int] = []
+    use_math_sdpa = False
+    with torch.enable_grad():
+        for s in range(0, n_context, step):
+            stop = min(s + step, n_context)
+            c_sub = [
+                _paths.tensor(leaf.context[s:stop]).requires_grad_()
+                for leaf in leaves
+            ]
+            o_sub = [
+                torch.from_numpy(
+                    np.nan_to_num(leaf.context[s:stop] - origin[s:stop])
+                ).to(c.dtype)
+                for leaf, origin, c in zip(leaves, origins, c_sub, strict=True)
+            ]
+            m_sub = [
+                torch.from_numpy(np.isnan(leaf.context[s:stop]))
+                for leaf in leaves
+            ]
+            if not use_math_sdpa:
+                out = path.table(c_sub)
+                primal_part = _detach_tables(out)
+                try:
+                    t_flat = _chunk_jvp_tangents(
+                        _flatten_tables(out),
+                        c_sub,
+                        o_sub,
+                        m_sub,
+                        leaves,
+                        model,
+                        allow_sdpa_retry=True,
+                    )
+                except RuntimeError as exc:
+                    op_name = _missing_derivative_op(exc)
+                    if op_name is None or not _is_sdpa_double_backward_op(
+                        op_name
+                    ):
+                        raise
+                    use_math_sdpa = True
+                    del out
+                    c_sub = [
+                        _paths.tensor(leaf.context[s:stop]).requires_grad_()
+                        for leaf in leaves
+                    ]
+                    with attention.sdpa_kernel(attention.SDPBackend.MATH):
+                        t_flat = _chunk_jvp_tangents(
+                            _flatten_tables(path.table(c_sub)),
+                            c_sub,
+                            o_sub,
+                            m_sub,
+                            leaves,
+                            model,
+                            allow_sdpa_retry=False,
+                        )
+            else:
+                with torch.no_grad():
+                    primal_part = path.table(
+                        [_paths.tensor(leaf.context[s:stop]) for leaf in leaves]
+                    )
+                with attention.sdpa_kernel(attention.SDPBackend.MATH):
+                    t_flat = _chunk_jvp_tangents(
+                        _flatten_tables(path.table(c_sub)),
+                        c_sub,
+                        o_sub,
+                        m_sub,
+                        leaves,
+                        model,
+                        allow_sdpa_retry=False,
+                    )
+            primal_parts.append(primal_part)
+            tangent_parts.append(t_flat)
+            chunk_lens.append(stop - s)
+
+    context_init = _join_tables(primal_parts)
+    primal_parts.clear()
+    n_leaves = len(tangent_parts[0])
+    tangents: list[Any] = []
+    for leaf_idx in range(n_leaves):
+        sample = next(
+            (
+                part[leaf_idx]
+                for part in tangent_parts
+                if part[leaf_idx] is not None
+            ),
+            None,
+        )
+        if sample is None:
+            tangents.append(None)
+            continue
+        chunks = [
+            part[leaf_idx]
+            if part[leaf_idx] is not None
+            else torch.zeros(
+                (clen, *sample.shape[1:]),
+                dtype=sample.dtype,
+                device=sample.device,
+            )
+            for part, clen in zip(tangent_parts, chunk_lens, strict=True)
+        ]
+        tangents.append(chunks[0] if len(chunks) == 1 else torch.cat(chunks, 0))
+    tangent_parts.clear()
+    return context_init, tangents
+
+
+def _accumulate_tangent_dot(
+    table_grad: Sequence[Any],
+    context_tangents: Sequence[Any],
+    target: _typing.FloatArray,
+    table_missing: Sequence[Any],
+) -> None:
+    """Adds ``sum(table_grad * context_tangents)`` per context row to target."""
+    n_context = len(target)
+    for grad_leaf, tangent, missing in zip(
+        table_grad, context_tangents, table_missing, strict=True
+    ):
+        if grad_leaf is not None and tangent is not None:
+            product = grad_leaf.detach() * tangent
+            if missing is not None:
+                product = product.masked_fill(missing, 0.0)
+            target += product.reshape(n_context, -1).sum(dim=1).cpu().numpy()
+
+
+def _flatten_tables(tables: Any) -> list[Any]:
+    """Extracts tensor leaves from a nested table structure in order."""
+    if isinstance(tables, (list, tuple)):
+        found: list[Any] = []
+        for item in tables:
+            found.extend(_flatten_tables(item))
+        return found
+    return [tables]
+
+
+def _join_tables(parts: Sequence[Any]) -> Any:
+    """Concatenates nested table structures along dim 0 without grad."""
+    first = parts[0]
+    if isinstance(first, (list, tuple)):
+        return type(first)(
+            _join_tables([part[i] for part in parts]) for i in range(len(first))
+        )
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    return first if len(parts) == 1 else torch.cat(list(parts), dim=0)
+
+
+def _chunk_table_gradients(
+    path: _paths.Path,
+    points: Sequence[Any],
+    table_grads: Sequence[Sequence[Any]],
+    weights: npt.NDArray[np.float64],
+    n_baseline: int,
+    count: int,
+    sub_batch: int,
+) -> list[list[npt.NDArray[np.float64] | None]]:
+    """Backpropagates and contracts table gradients in micro-batches.
+
+    Skips baseline path points (``[0 : n_baseline * count]``) and reduces
+    each micro-batch directly across steps via ``weights`` into arrays of
+    shape ``(len(weights), count, ...)`` so peak host memory does not grow
+    with ``n_steps``.
+
+    Args:
+        path: The differentiable path from raw inputs to density inputs.
+        points: Input leaf tensors of shape ``(total, ...)``.
+        table_grads: Gradients with respect to flattened table leaves, one
+            sequence per metric.
+        weights: Step contraction weights, shape ``(n_weights, n_steps)``.
+        n_baseline: Number of leading baseline path steps to skip.
+        count: Number of rows in the current batch chunk.
+        sub_batch: Maximum number of path points per encoder micro-batch.
+
+    Returns:
+        Step-contracted gradients as NumPy arrays of shape ``(len(weights),
+        count, ...)`` (or ``None`` when unused), indexed
+        ``[metric_index][leaf_index]``.
+    """
+    n_metrics = len(table_grads)
+    n_points_total = len(points[0])
+    accum: list[list[npt.NDArray[np.float64] | None]] = [
+        [None] * len(points) for _ in range(n_metrics)
+    ]
+    halved = len(weights) > 1
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    for start in range(n_baseline * count, n_points_total, sub_batch):
+        stop = min(start + sub_batch, n_points_total)
+        sub_points = [p[start:stop].detach().requires_grad_() for p in points]
+        sub_leaves = _flatten_tables(path.table(sub_points))
+        active: list[tuple[int, list[Any], list[Any]]] = []
+        for index, grads in enumerate(table_grads):
+            pairs = [
+                (leaf_out, grad_leaf[start:stop])
+                for leaf_out, grad_leaf in zip(sub_leaves, grads, strict=True)
+                if grad_leaf is not None and leaf_out.requires_grad
+            ]
+            if pairs:
+                outputs = [pair[0] for pair in pairs]
+                grad_outputs = [pair[1] for pair in pairs]
+                active.append((index, outputs, grad_outputs))
+        if not active:
+            continue
+        p_idx = np.arange(start, stop)
+        step_idx = (p_idx // count) - n_baseline
+        row_idx = p_idx % count
+        for pos, (index, outputs, grad_outputs) in enumerate(active):
+            found = torch.autograd.grad(
+                outputs,
+                sub_points,
+                grad_outputs=grad_outputs,
+                retain_graph=pos < len(active) - 1,
+                allow_unused=True,
+            )
+            for leaf_idx, grad_leaf in enumerate(found):
+                if grad_leaf is None:
+                    continue
+                grad_np = grad_leaf.detach().cpu().numpy()
+                target = accum[index][leaf_idx]
+                if target is None:
+                    target = np.zeros(
+                        (len(weights), count, *points[leaf_idx].shape[1:]),
+                        dtype=grad_np.dtype,
+                    )
+                    accum[index][leaf_idx] = target
+                w_all = weights[0, step_idx].reshape(
+                    -1, *[1] * (grad_np.ndim - 1)
+                )
+                np.add.at(target[0], row_idx, grad_np * w_all)
+                if halved:
+                    w_half = weights[1, step_idx].reshape(
+                        -1, *[1] * (grad_np.ndim - 1)
+                    )
+                    np.add.at(target[1], row_idx, grad_np * w_half)
+    return accum
 
 
 def _pass_means(
     path: _paths.Path,
     context: Any,
     leaves: Sequence[npt.NDArray[np.float64]],
+    *,
+    sub_batch: int | None = None,
 ) -> _typing.FloatArray:
     """The predicted means of some points, through a path's pass.
 
@@ -4470,6 +6503,7 @@ def _pass_means(
         path: The path.
         context: The context's table, as ``path.table`` gives it.
         leaves: Each leaf's points, with one row per point.
+        sub_batch: Optional micro-batch size for item leaves.
 
     Returns:
         The means, shape (n,), computed without a graph.
@@ -4477,8 +6511,51 @@ def _pass_means(
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
     with torch.no_grad():
-        query = path.table([_paths.tensor(points) for points in leaves])
-        return path.density(query, context).mean().numpy()
+        query = _encode_table_chunked(
+            path,
+            [_paths.tensor(points) for points in leaves],
+            sub_batch,
+        )
+        dist = path.density(query, context)
+        if isinstance(dist, differentiable.TorchCategorical):
+            raise RuntimeError(
+                "expected continuous TorchDensity from regression path pass"
+            )
+        return dist.mean().numpy()
+
+
+def _pass_probabilities(
+    path: _paths.Path,
+    context: Any,
+    leaves: Sequence[npt.NDArray[np.float64]],
+    *,
+    sub_batch: int | None = None,
+) -> _typing.FloatArray:
+    """The predicted class probabilities of some points, through a path's pass.
+
+    Args:
+        path: The path.
+        context: The context's table, as ``path.table`` gives it.
+        leaves: Each leaf's points, with one row per point.
+        sub_batch: Optional micro-batch size for item leaves.
+
+    Returns:
+        The probabilities, shape (n, n_classes), computed without a graph.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    with torch.no_grad():
+        query = _encode_table_chunked(
+            path,
+            [_paths.tensor(points) for points in leaves],
+            sub_batch,
+        )
+        dist = path.density(query, context)
+        if not isinstance(dist, differentiable.TorchCategorical):
+            raise RuntimeError(
+                "expected TorchCategorical from classifying path pass"
+            )
+        return dist.probabilities().numpy()
 
 
 def _warn_of_ties(tables: list[Any], label: str) -> None:
@@ -4668,6 +6745,25 @@ def _layout(
             )
         ]
         return list(leaf.names), described, None
+    if leaf.grouped:
+        for source in sources:
+            expansion = expansions.get(source)
+            if expansion is not None and expansion.how == "elements":
+                where = "at the input" if stage is None else f"at={stage!r}"
+                raise ValueError(
+                    f"expand[{source!r}]='elements' is not supported {where} "
+                    "for grouped tuple-key columns; inspect per-channel "
+                    "attributions via item_values or pass a single "
+                    "multi-channel column"
+                )
+        return (
+            list(leaf.names),
+            [
+                _granularity.Described(name, source, "items")
+                for name, source in zip(leaf.names, sources, strict=True)
+            ],
+            None,
+        )
     (source,) = sources
     expansion = expansions.get(source)
     if expansion is None or expansion.how != "elements":
@@ -4727,6 +6823,8 @@ def _by_column(
     ):
         if leaf.per_column:
             parts = held
+        elif leaf.grouped:
+            parts = held.reshape(*held.shape[:2], -1, len(names)).sum(axis=2)
         else:
             flat = held.reshape(*held.shape[:2], -1)
             parts = (
@@ -4744,16 +6842,19 @@ def _by_column(
 def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X_context: pd.DataFrame,
-    y_context: _typing.FloatArray,
+    y_context: Any,
     X: pd.DataFrame,
-    y: _typing.FloatArray,
+    y: Any,
     named: bool,
     labels: _Labels,
-    grid: grid_lib.Grid,
+    grid: grid_lib.Grid | None,
     attributed: tuple[Metric, ...],
     baseline: _typing.FloatArray | None,
     at: str | None,
     through_encoders: bool,
+    *,
+    classes: npt.NDArray[Any] | None = None,
+    entropy_grid: grid_lib.Grid | None = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
     """Gradient times input of every metric in the context's leaves.
 
@@ -4768,7 +6869,11 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
         X_context: Its context, shape (n_context, n_columns).
         y_context: Its targets, shape (n_context,).
         X: The rows to explain, shape (n, n_columns).
-        y: Their true targets, shape (n,).
+        y: Their true targets, shape (n,). May be ``None`` when every
+            requested metric is a prediction that does not use true targets
+            (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification).
         named: Whether the caller named the columns; see :func:`_table`.
         labels: The caller's labels of the context's and the rows' rows.
         grid: The grid on which the scores are computed.
@@ -4779,6 +6884,9 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
             :func:`explain_context`.
         through_encoders: Whether the gradient goes through the encoders
             of a ``Tabularizer`` to the context's items.
+        classes: Canonical ``classes_`` order when explaining a classifier,
+            or ``None``.
+        entropy_grid: Optional separate grid for continuous ``"entropy"``.
 
     Returns:
         A tuple (values, full): each context row's attribution, shape
@@ -4806,10 +6914,21 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
     differentiable.refuse_inference_mode(label)
-    with torch.no_grad():
-        ranked = path.ranked(
-            path.table([_paths.tensor(leaf.context) for leaf in path.leaves])
+    sub_batch = _item_sub_batch(path.leaves, model=model)
+    n_context = len(y_context)
+    step = max(1, n_context) if sub_batch is None else sub_batch
+    origins = _origins(path.leaves, baseline, context=True)
+    context_init, context_tangents = _encode_context_with_tangents(
+        path, path.leaves, origins, step, model=model
+    )
+    table_missing = [
+        mask if bool(mask.any()) else None
+        for mask in (
+            torch.isnan(leaf.detach()) for leaf in _flatten_tables(context_init)
         )
+    ]
+    with torch.no_grad():
+        ranked = path.ranked(context_init)
     if ranked:
         _warnings.warn(
             f"{label} takes the gradient in the context rows through the"
@@ -4819,66 +6938,130 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
             " predictions too much",
             _warnings.LazyWarning,
         )
-    origins = _origins(path.leaves, baseline, context=True)
-    offsets = [
-        # A missing element of a context row gets 0.
-        torch.from_numpy(np.nan_to_num(leaf.context - origin))
-        for leaf, origin in zip(path.leaves, origins, strict=True)
-    ]
-    # A missing element gets 0, whatever gradient a step leaves in it.
-    missing = [torch.from_numpy(np.isnan(leaf.context)) for leaf in path.leaves]
-    contexts = [
-        _paths.tensor(leaf.context).requires_grad_() for leaf in path.leaves
-    ]
-    n_context = len(y_context)
-    values = np.zeros((len(attributed), len(y), n_context))
-    full = np.empty((len(attributed), len(y)))
-    predicted = model.predict_distribution(queries).mean()
-    remedy, rounding = _precision_remedy(model), _rounding(model)
+    n_rows = len(X)
+    values = np.zeros((len(attributed), n_rows, n_context))
+    full = np.empty((len(attributed), n_rows))
+    distribution = model.predict_distribution(queries)
+    remedy = _precision_remedy(model) + _rows_remedy(model)
+    rounding = _rounding(model)
+    classifies = isinstance(distribution, distributions.CategoricalDistribution)
+    if (
+        classifies
+        and classes is not None
+        and not np.array_equal(classes, distribution.classes)
+    ):
+        raise ValueError(
+            f"{label} needs X_context and y_context to be the context the "
+            f"model was fitted on: classes {list(classes)} != "
+            f"{list(distribution.classes)}{remedy}"
+        )
+    predicted = None if classifies else distribution.mean()
+    empty_entropy_rows = np.zeros(n_rows, dtype=bool)
     # Inside torch.no_grad() too, which would build no graph.
     with torch.enable_grad():
-        for start in range(0, len(y), _QUERY_BUDGET):
+        for start in range(0, n_rows, _QUERY_BUDGET):
             rows = slice(start, start + _QUERY_BUDGET)
             with torch.no_grad():
-                query = path.table(
-                    [_paths.tensor(leaf.queries[rows]) for leaf in path.leaves]
+                query = _encode_table_chunked(
+                    path,
+                    [_paths.tensor(leaf.queries[rows]) for leaf in path.leaves],
+                    sub_batch,
                 )
-            density = path.density(query, path.table(contexts))
-            _check_context(
-                "method='gradient'",
-                y_context,
-                density.mean().detach().numpy(),
-                predicted[rows],
-                remedy,
-                rounding,
-            )
+            context_table = _table_leaves(context_init)
+            density = path.density(query, context_table)
+            if isinstance(density, differentiable.TorchCategorical):
+                assert isinstance(
+                    distribution, distributions.CategoricalDistribution
+                )
+                got = distributions.CategoricalDistribution(
+                    probabilities=density.probabilities().detach().numpy(),
+                    classes=distribution.classes,
+                    ordered=distribution.ordered,
+                )
+                _check_class_context(
+                    label, got, distribution[rows], remedy, rounding
+                )
+            else:
+                assert predicted is not None
+                _check_context(
+                    label,
+                    y_context,
+                    density.mean().detach().numpy(),
+                    predicted[rows],
+                    remedy,
+                    rounding,
+                )
+            empty_batch: list[_typing.BoolArray] = []
             at_rows = torch.stack(
-                _distribution_metrics(density, y[rows], grid, attributed)
+                _distribution_metrics(
+                    density,
+                    None if y is None else y[rows],
+                    grid,
+                    attributed,
+                    classes=classes,
+                    entropy_grid=entropy_grid,
+                    entropy_empty_out=empty_batch,
+                    row_offset=start,
+                    n_batch_rows=min(rows.stop, n_rows) - rows.start,
+                    zero_density_remedy="use 'loo'",
+                )
             )
+            if empty_batch:
+                empty_entropy_rows[rows] |= empty_batch[-1]
             full[:, rows] = at_rows.detach().numpy()
-            # One backward pass per metric of a row; the last frees the
-            # graph.
+            # One backward pass per metric of a row; dot-product against the
+            # precomputed chunked JVP tangents and free each table gradient
+            # immediately so peak memory does not grow with queries * metrics.
             flat = at_rows.reshape(-1)
             n_queries = at_rows.shape[1]
+            table_leaves = _flatten_tables(context_table)
+            finite_indices: list[int] = []
             for index, value in enumerate(flat):
-                found = torch.autograd.grad(
+                if bool(torch.isnan(value).item()):
+                    which, row = divmod(index, n_queries)
+                    values[which, start + row] = np.nan
+                else:
+                    finite_indices.append(index)
+            for pos, index in enumerate(finite_indices):
+                value = flat[index]
+                table_grad = torch.autograd.grad(
                     value,
-                    contexts,
-                    retain_graph=index < len(flat) - 1,
+                    table_leaves,
+                    retain_graph=pos < len(finite_indices) - 1,
                     allow_unused=True,
                 )
                 which, row = divmod(index, n_queries)
-                for gradient, offset, gone in zip(
-                    found, offsets, missing, strict=True
-                ):
-                    if gradient is not None:
-                        values[which, start + row] += (
-                            (gradient.masked_fill_(gone, 0.0) * offset)
-                            .reshape(n_context, -1)
-                            .sum(dim=1)
-                            .numpy()
-                        )
+                _accumulate_tangent_dot(
+                    table_grad,
+                    context_tangents,
+                    values[which, start + row],
+                    table_missing,
+                )
+                del table_grad
+    _warn_empty_entropy(empty_entropy_rows)
     return values, full
+
+
+def _refuses_full_precision(backend: Any) -> bool:
+    """Whether ``backend`` rejects ``mixed_precision=False`` on its device."""
+    device = getattr(backend, "device_", None)
+    if (
+        device is None
+        or not hasattr(backend, "_device_problem")
+        or not hasattr(backend, "get_params")
+        or "mixed_precision" not in backend.get_params(deep=False)
+    ):
+        return False
+    if (
+        backend._device_problem(device)  # noqa: SLF001 - lazy's own backends.
+        is not None
+    ):
+        return False
+    without = sklearn_base.clone(backend).set_params(mixed_precision=False)
+    return (
+        without._device_problem(device)  # noqa: SLF001 - lazy's own backends.
+        is not None
+    )
 
 
 def _precision_remedy(model: Any) -> str:
@@ -4887,6 +7070,9 @@ def _precision_remedy(model: Any) -> str:
     Under ``mixed_precision`` on a GPU, a model's forward pass and its
     ``predict`` both compute in float16 or bfloat16, along different paths,
     so their means can differ by more than the context check's tolerance.
+    Backends whose ``_device_problem`` refuses ``mixed_precision=False`` on
+    ``device_`` get ``device='cpu'`` instead of ``mixed_precision=False``;
+    an ensemble mixing both kinds names both options.
 
     Args:
         model: The fitted model, a pipeline that ends with one, or an
@@ -4896,20 +7082,103 @@ def _precision_remedy(model: Any) -> str:
         The suggestion, from ``"; "``, or ``""`` if no backend of the model
         runs in mixed precision.
     """
-    if not any(getattr(b, "mixed_precision_", False) for b in _backends(model)):
+    mixed = [
+        b for b in _backends(model) if getattr(b, "mixed_precision_", False)
+    ]
+    if not mixed:
         return ""
+    must_use_cpu = [b for b in mixed if _refuses_full_precision(b)]
+    if len(must_use_cpu) == len(mixed):
+        action = "fit it with device='cpu'"
+    elif must_use_cpu:
+        action = (
+            "fit it with mixed_precision=False, or device='cpu' for"
+            " models that require mixed precision on CUDA"
+        )
+    else:
+        action = "fit it with mixed_precision=False"
     return (
         "; the model predicts in mixed precision, whose rounding can exceed"
-        " this check: fit it with mixed_precision=False"
+        f" this check: {action}"
     )
+
+
+def _rows_remedy(model: Any) -> str:
+    """What a context error suggests for a model behind a trained network.
+
+    A pipeline whose adaptive reducer kept a network after a step of
+    training fits its model on the rows of the context that the
+    ``Tabularizer``'s ``context_rows_`` lists, not on every row. The
+    members of an ensemble whose reducers split the rows differently fit
+    their models on different rows, which no one context can be.
+
+    Args:
+        model: The fitted model, a pipeline, or an ensemble of them.
+
+    Returns:
+        The suggestion, from ``"; "``, or ``""`` if no ``Tabularizer`` of
+        the model left its model fewer rows.
+    """
+    members = (
+        model.estimators_
+        if isinstance(model, ensemble.LazyEnsembleModel)
+        else [model]
+    )
+    held = [_rows_left(member) for member in members]
+    left = [rows for rows in held if rows is not None]
+    if not left:
+        return ""
+    if len(left) < len(held) or any(
+        not np.array_equal(rows, left[0]) for rows in left
+    ):
+        return (
+            "; the members' trained reducers fitted their models on"
+            " different rows of the context (their context_rows_), so no"
+            " one X_context is every member's: give every member's reducer"
+            " the same random_state, as the default does"
+        )
+    return (
+        "; a Tabularizer that kept its trained network fitted the model on"
+        " the rows of its context_rows_ alone, so give X_context and"
+        " y_context of those rows"
+    )
+
+
+def _rows_left(member: Any) -> _typing.IntArray | None:
+    """The rows of the context that a fitted member's model was fitted on.
+
+    Args:
+        member: A fitted member of a model.
+
+    Returns:
+        The rows that its trained reducers left it, sorted; ``None`` for
+        every row, as for a member without an explicit or auto-built
+        pipeline, a kept default
+        or a network kept at step 0, which read no target, and a reducer
+        pickled before ``context_rows_``.
+    """
+    pipe = _paths.pipeline_of(member)
+    if pipe is None:
+        return None
+    rows = None
+    for _, step in _paths._flattened(pipe)[0]:  # noqa: SLF001 - one reading of a pipeline's steps.
+        if (
+            isinstance(step, tabularizer_lib.Tabularizer)
+            and getattr(step, "kept_", None) == "network"
+            and getattr(step, "best_step_", 0) > 0
+            and hasattr(step, "context_rows_")
+        ):
+            own = step.context_rows_
+            rows = own if rows is None else np.intersect1d(rows, own)
+    return rows
 
 
 def _rounding(model: Any) -> float:
     """The context check's tolerance, as a fraction of the targets' scale.
 
     The largest any backend of the model allows
-    (``_context_rounding``): under ``mixed_precision``, 2**-8 for float16
-    and 2**-5 for bfloat16; else 1e-3.
+    (``_context_rounding``): under ``mixed_precision``, 2**-6 for float16
+    and 2**-3 for bfloat16; else 1e-3.
 
     Args:
         model: The fitted model, a pipeline that ends with one, or an
@@ -4929,11 +7198,11 @@ def _rounding(model: Any) -> float:
 def _backends(model: Any) -> list[Any]:
     """The backend models that a fitted model predicts with.
 
-    A pipeline's last step, an ensemble's fitted members (``estimators_``,
+    An explicit or auto-built pipeline's last step, an ensemble's fitted
+    members (``estimators_``,
     not the unfitted ``models``), each unwrapped from a ``LazyModel``.
     """
-    if isinstance(model, pipeline.LazyPipeline):
-        model = _paths._flattened(model)[1]  # noqa: SLF001 - one reading of a pipeline's steps.
+    model = _final_model(model)
     if isinstance(model, ensemble.LazyEnsembleModel):
         backends = []
         for member in model.estimators_:
@@ -4981,3 +7250,164 @@ def _check_context(
             " predicts means that differ from predict's by up to"
             f" {np.abs(means - predicted).max():.3g}{remedy}"
         )
+
+
+def _check_class_context(
+    label: str,
+    got: distributions.CategoricalDistribution,
+    expected: distributions.CategoricalDistribution,
+    remedy: str = "",
+    rounding: float = _ensemble.CONTEXT_ROUNDING,
+) -> None:
+    """Refuses a classifier check that disagrees with the fitted model."""
+    if not np.array_equal(got.classes, expected.classes):
+        raise ValueError(
+            f"{label} needs X_context and y_context to be the context the "
+            f"model was fitted on: classes {list(got.classes)} != "
+            f"{list(expected.classes)}{remedy}"
+        )
+    if not np.allclose(
+        got.probabilities, expected.probabilities, rtol=0.0, atol=rounding
+    ):
+        diff = float(np.abs(got.probabilities - expected.probabilities).max())
+        raise ValueError(
+            f"{label} needs X_context and y_context to be the context the "
+            "model was fitted on: predicted probabilities differ by up to "
+            f"{diff:.3g}{remedy}"
+        )
+
+
+def _format_target(value: Any) -> str:
+    """Short text label for a context row's target value or class label."""
+    if isinstance(value, (bool, np.bool_)):
+        return str(bool(value))
+    if isinstance(value, (float, np.floating)):
+        return f"{value:.3g}"
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    return str(value)
+
+
+def _final_model(model: Any) -> Any:
+    """Unwraps any outer explicit or auto-built ``LazyPipeline``."""
+    while (pipe := _paths.pipeline_of(model)) is not None:
+        model = pipe.steps[-1][1]
+    return model
+
+
+def _is_classification_run(
+    model: Any, y: Any, y_context: Any, *, uses_fitted: bool = False
+) -> bool:
+    """Whether an interp call explains a classifier."""
+    end = _final_model(model)
+    if uses_fitted:
+        fitted_task = getattr(end, "task_", None)
+        if fitted_task in ("regression", "classification"):
+            return bool(fitted_task == "classification")
+    probe = y if y_context is None else y_context
+    if probe is None:
+        return bool(
+            (
+                isinstance(end, base.BaseDensityRegressor)
+                and end._requested_task() == "classification"  # noqa: SLF001 - package-internal contract.
+            )
+            or sklearn_base.is_classifier(end)
+        )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", (_warnings.LazyWarning, FutureWarning))
+        if isinstance(end, base.BaseDensityRegressor):
+            requested = end._requested_task()  # noqa: SLF001 - package-internal contract.
+            task = _inputs.resolve_task(
+                requested,
+                probe,
+                takes_task=end._takes_task(),  # noqa: SLF001 - package-internal contract.
+            )
+            if requested == "auto" and _inputs.is_boolean(probe):
+                return bool(end._has_class_head())  # noqa: SLF001 - package-internal contract.
+            return task == "classification"
+        if sklearn_base.is_classifier(end):
+            return True
+        return _inputs.resolve_task("auto", probe) == "classification"
+
+
+def _class_categorical_if_numeric(y: Any) -> Any:  # noqa: GS030 - y matches scikit-learn naming.
+    """Wraps valid integer/float targets as categorical for classifier cuts."""
+    if y is None or _inputs.are_classes(y):
+        return y
+    try:
+        values = _inputs.class_values(y, warn=False)
+        encoded = _inputs.encode_classes(values, len(values), warn=False)
+    except (ValueError, TypeError):
+        return y
+    return pd.Categorical.from_codes(
+        encoded.codes,
+        categories=pd.Index(encoded.classes),
+        ordered=encoded.ordered,
+    )
+
+
+def _fitted_class_info(model: Any) -> tuple[npt.NDArray[Any], bool]:
+    """Reads ``classes_`` and ``ordered_`` from a fitted classifier."""
+    end = _final_model(model)
+    classes = getattr(end, "classes_", None)
+    if classes is None:
+        classes = getattr(model, "classes_", None)
+    if classes is None:
+        raise exceptions.NotFittedError(
+            f"This {type(model).__name__} instance has no classes_; "
+            "call 'fit' first"
+        )
+    ordered = bool(getattr(end, "ordered_", getattr(model, "ordered_", False)))
+    return np.asarray(classes), ordered
+
+
+def _class_codes(y: Any, classes: npt.NDArray[Any]) -> _typing.IntArray:  # noqa: GS030 - y matches scikit-learn naming.
+    """Maps validated labels in ``y`` to column indices in ``classes``."""
+    values = _inputs.class_values(y, warn=False)
+    codes = pd.Index(classes, dtype=object).get_indexer(
+        pd.Index(np.asarray(values), dtype=object)
+    )
+    if (codes < 0).any():
+        unknown = list(dict.fromkeys(np.asarray(values)[codes < 0]))
+        raise ValueError(
+            f"y holds labels {unknown} not among classes {list(classes)}"
+        )
+    return codes.astype(np.intp)
+
+
+def _check_class_targets(
+    y: Any,
+    n_rows: int,
+    classes: npt.NDArray[Any],  # noqa: GS030 - y matches scikit-learn naming.
+) -> Any:
+    """Checks classifier targets against ``n_rows`` and ``classes``."""
+    values = _inputs.class_values(y, n_rows)
+    if pd.isna(np.asarray(values, dtype=object)).any():
+        raise ValueError(
+            "y contains missing classes (None or NaN); every row needs a label"
+        )
+    _class_codes(values, classes)
+    return values
+
+
+def _align_class_probabilities(
+    distribution: distributions.CategoricalDistribution,
+    classes: npt.NDArray[Any],
+) -> _typing.FloatArray:
+    """Aligns ``distribution.probabilities`` to ``classes``.
+
+    Zero-fills any class missing from ``distribution.classes``.
+    """
+    if np.array_equal(distribution.classes, classes):
+        return distribution.probabilities
+    aligned = np.zeros((distribution.npdf, classes.size), dtype=np.float64)
+    index = pd.Index(classes, dtype=object).get_indexer(
+        pd.Index(distribution.classes, dtype=object)
+    )
+    if (index < 0).any():
+        extra = list(dict.fromkeys(distribution.classes[index < 0]))
+        raise ValueError(
+            f"predicted classes {extra} are not among {list(classes)}"
+        )
+    aligned[:, index] = distribution.probabilities
+    return aligned

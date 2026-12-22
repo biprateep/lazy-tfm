@@ -13,10 +13,10 @@ build:
   jobs:
     install:
       - pip install uv
-      - uv sync --locked --group docs
+      - .github/scripts/install-locked-cpu.sh --python 3.12 --group docs
     build:
       html:
-        - uv run --no-sync sphinx-build -T -W --keep-going -b html docs $READTHEDOCS_OUTPUT/html
+        - .venv/bin/sphinx-build -T -W --keep-going -b html docs $READTHEDOCS_OUTPUT/html
 
 sphinx:
   configuration: docs/conf.py

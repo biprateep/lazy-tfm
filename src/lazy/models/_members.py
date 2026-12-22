@@ -58,14 +58,18 @@ from lazy import _typing
 from lazy.models import _transforms
 
 __all__ = [
+    "ContextRecord",
     "MemberGroup",
     "MemberSpec",
     "cycle_tokens",
     "draw_bags",
     "feature_permutations",
+    "full_record",
     "member_seed",
     "plan",
     "resolve_count",
+    "stratum_counts",
+    "summarize",
 ]
 
 MIN_BAG_ROWS = 10
@@ -124,6 +128,199 @@ class MemberGroup:
     def n_members(self) -> int:
         """How many ensemble members the group serves."""
         return len(self.members)
+
+
+def _readonly_ints(
+    values: Sequence[int] | _typing.IntArray,
+) -> _typing.IntArray:
+    """Returns a read-only ``intp`` copy of ``values``."""
+    array = np.array(values, dtype=np.intp, copy=True)
+    array.flags.writeable = False
+    return array
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class ContextRecord:
+    """Read-only summary of which context rows each ensemble member saw.
+
+    Distinguishes sampling counts (``indices`` and ``inclusion_counts``) from
+    each member's nominal combination weight (``member_weights``). Exposed
+    arrays are read-only copies; flipping ``flags.writeable`` mutates only that
+    copy and does not affect fitted model state.
+
+    Attributes:
+        policy: Context selection policy, ``"full"`` or
+            ``"independent_bags"``.
+        seed: Resolved ensemble random seed used for context sampling.
+        n_context: Number of context rows passed to ``fit``.
+        bag_rows: Rows given to each member (``n_context`` under ``"full"``).
+        stratified: Whether bags were stratified across classes.
+        indices: One sorted, read-only ``intp`` index array per member, in
+            ensemble order ``0 .. n_estimators - 1``.
+        inclusion_counts: Read-only ``intp`` array of shape ``(n_context,)``
+            giving how many members saw each context row.
+        coverage: Fraction of context rows included in at least one member
+            (``1.0`` when ``n_context == 0``).
+        uncovered_rows: Read-only sorted ``intp`` array of context indices not
+            seen by any member.
+        member_weights: Read-only ``float64`` array of shape
+            ``(n_estimators,)`` giving each member's nominal uniform
+            combination weight ``1.0 / n_estimators`` (ignored under
+            ``member_combination="quantile_trimmed_average"``, and further
+            reweighted by ``class_prior_weights_`` in classification).
+    """
+
+    policy: str
+    seed: int
+    n_context: int
+    bag_rows: int
+    stratified: bool
+    indices: tuple[_typing.IntArray, ...]
+    inclusion_counts: _typing.IntArray
+    coverage: float
+    uncovered_rows: _typing.IntArray
+    member_weights: _typing.FloatArray
+
+    def _freeze_arrays(self) -> None:
+        """Marks every array attribute read-only."""
+        for rows in self.indices:
+            rows.flags.writeable = False
+        self.inclusion_counts.flags.writeable = False
+        self.uncovered_rows.flags.writeable = False
+        self.member_weights.flags.writeable = False
+
+    def __post_init__(self) -> None:
+        """Freezes arrays on construction."""
+        self._freeze_arrays()
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restores pickled/deepcopied state with read-only array flags."""
+        for name, value in state.items():
+            object.__setattr__(self, name, value)
+        self._freeze_arrays()
+
+    def __eq__(self, other: object) -> bool:
+        """Compares records elementwise across index and weight arrays."""
+        if not isinstance(other, ContextRecord):
+            return NotImplemented
+        scalars_match = (
+            self.policy,
+            self.seed,
+            self.n_context,
+            self.bag_rows,
+            self.stratified,
+            self.coverage,
+            len(self.indices),
+        ) == (
+            other.policy,
+            other.seed,
+            other.n_context,
+            other.bag_rows,
+            other.stratified,
+            other.coverage,
+            len(other.indices),
+        )
+        if not scalars_match:
+            return False
+        indices_match = all(
+            np.array_equal(left, right)
+            for left, right in zip(self.indices, other.indices, strict=True)
+        )
+        return (
+            indices_match
+            and np.array_equal(self.inclusion_counts, other.inclusion_counts)
+            and np.array_equal(self.uncovered_rows, other.uncovered_rows)
+            and np.array_equal(self.member_weights, other.member_weights)
+        )
+
+
+def _build_record(
+    member_indices: tuple[_typing.IntArray, ...],
+    *,
+    n_rows: int,
+    bag_rows: int,
+    seed: int,
+    stratified: bool,
+) -> ContextRecord:
+    """Constructs a read-only :class:`ContextRecord` from member indices."""
+    n_estimators = len(member_indices)
+    policy = "independent_bags" if bag_rows < n_rows else "full"
+    counts = np.zeros(n_rows, dtype=np.intp)
+    for rows in member_indices:
+        counts[rows] += 1
+    counts.flags.writeable = False
+    uncovered = _readonly_ints(np.flatnonzero(counts == 0))
+    coverage = (
+        1.0 if n_rows == 0 else float(np.count_nonzero(counts > 0) / n_rows)
+    )
+    weights = np.full(
+        n_estimators, 1.0 / n_estimators if n_estimators else 0.0, float
+    )
+    weights.flags.writeable = False
+    return ContextRecord(
+        policy=policy,
+        seed=int(seed),
+        n_context=int(n_rows),
+        bag_rows=int(bag_rows),
+        stratified=bool(stratified),
+        indices=member_indices,
+        inclusion_counts=counts,
+        coverage=coverage,
+        uncovered_rows=uncovered,
+        member_weights=weights,
+    )
+
+
+def full_record(*, n_rows: int, n_members: int, seed: int) -> ContextRecord:
+    """Builds a full-context :class:`ContextRecord` for constant targets."""
+    all_rows = _readonly_ints(np.arange(n_rows, dtype=np.intp))
+    return _build_record(
+        tuple(all_rows for _ in range(n_members)),
+        n_rows=n_rows,
+        bag_rows=n_rows,
+        seed=seed,
+        stratified=False,
+    )
+
+
+def summarize(
+    groups: Sequence[MemberGroup],
+    *,
+    n_rows: int,
+    bag_rows: int,
+    seed: int,
+    stratified: bool,
+) -> ContextRecord:
+    """Summarizes planned :class:`MemberGroup` objects into a read-only record.
+
+    Args:
+        groups: Planned member groups covering ensemble indices
+            ``0 .. n_estimators - 1``.
+        n_rows: Number of context rows passed to ``fit``.
+        bag_rows: Resolved rows per member.
+        seed: Resolved random seed.
+        stratified: Whether bagging was stratified across classes.
+
+    Returns:
+        A frozen :class:`ContextRecord` with read-only index and coverage
+        arrays.
+    """
+    members: list[MemberSpec] = []
+    for group in groups:
+        members.extend(group.members)
+    ordered = sorted(members, key=lambda member: member.index)
+    all_rows = _readonly_ints(np.arange(n_rows, dtype=np.intp))
+    member_indices = tuple(
+        all_rows if member.rows is None else _readonly_ints(member.rows)
+        for member in ordered
+    )
+    return _build_record(
+        member_indices,
+        n_rows=n_rows,
+        bag_rows=bag_rows,
+        seed=seed,
+        stratified=stratified,
+    )
 
 
 def resolve_count(value: float | None, total: int, name: str) -> int:
@@ -229,6 +426,7 @@ def draw_bags(
     bag_rows: int,
     n_rows: int,
     seed: int | np.random.SeedSequence,
+    strata: _typing.IntArray | None = None,
 ) -> list[_typing.IntArray]:
     """Each member's sorted context rows, drawn as the paper's LimiX did.
 
@@ -236,23 +434,84 @@ def draw_bags(
     bags, from one generator seeded ``seed``. Each member's columns under
     ``max_features`` are drawn the same way, from a seed of their own.
 
+    With ``strata``, each bag is stratified (:func:`stratum_counts`): it
+    draws its share of rows from each stratum, the rows within a stratum
+    without replacement.
+
     Args:
         n_members: How many bags.
         bag_rows: Rows per bag.
         n_rows: The context size.
         seed: The generator's seed, non-negative.
+        strata: Each row's stratum, a class code in [0, n_strata), shape
+            (n_rows,), every stratum present; or None.
 
     Returns:
         One sorted index array per member.
     """
     rng = np.random.default_rng(seed)
+    if strata is not None and bag_rows < n_rows:
+        rows = [np.flatnonzero(strata == k) for k in range(strata.max() + 1)]
+        sizes = np.array([r.size for r in rows])
     bags = []
     for _ in range(n_members):
         if bag_rows >= n_rows:
             bags.append(np.arange(n_rows))
-        else:
+        elif strata is None:
             bags.append(np.sort(rng.choice(n_rows, bag_rows, replace=False)))
+        else:
+            bags.append(
+                np.sort(
+                    np.concatenate(
+                        [
+                            rng.choice(stratum, count, replace=False)
+                            for stratum, count in zip(
+                                rows,
+                                stratum_counts(sizes, bag_rows, rng),
+                                strict=True,
+                            )
+                        ]
+                    )
+                )
+            )
     return bags
+
+
+def stratum_counts(
+    sizes: _typing.IntArray, bag_rows: int, rng: np.random.Generator
+) -> _typing.IntArray:
+    """How many rows a stratified bag draws from each stratum.
+
+    First, ``min(bag_rows, n_strata)`` strata get one row each: the
+    largest, ties broken at random. The rest of the bag goes where those
+    rows leave each stratum short of its share of the context,
+    ``bag_rows * sizes / sizes.sum()``, by largest remainder (Hamilton's
+    method; ties to the first stratum). So a bag holds as many classes as
+    it has room for, and the classes' shares otherwise follow the
+    context's.
+
+    Args:
+        sizes: Each stratum's rows, positive, shape (n_strata,).
+        bag_rows: Rows per bag, at most ``sizes.sum()``.
+        rng: Breaks ties between strata of one size.
+
+    Returns:
+        The rows drawn from each stratum, at most its size, summing to
+        ``bag_rows``, shape (n_strata,).
+    """
+    first = np.lexsort((rng.permutation(sizes.size), -sizes))
+    counts = np.zeros_like(sizes)
+    counts[first[: min(bag_rows, sizes.size)]] = 1
+    # Short of the share; it sums to at least the rows left to give.
+    need = np.maximum(bag_rows * sizes / sizes.sum() - counts, 0.0)
+    rest = bag_rows - counts.sum()
+    if rest:
+        share = rest * need / need.sum()
+        extra = np.floor(share).astype(sizes.dtype)
+        short = rest - extra.sum()
+        extra[np.argsort(extra - share, kind="stable")[:short]] += 1
+        counts += extra
+    return counts
 
 
 def feature_permutations(
@@ -295,6 +554,7 @@ def plan(
     auto_tokens: Sequence[Any] | None = None,
     n_kept: int | None = None,
     native_feature_shuffle: bool = False,
+    strata: _typing.IntArray | None = None,
 ) -> tuple[MemberGroup, ...]:
     """Splits an ensemble into the groups the model is called with.
 
@@ -320,6 +580,8 @@ def plan(
         native_feature_shuffle: Whether, under ``feature_shuffle``, the
             model itself shuffles the columns of a member that gets a call
             of its own; if not, the plan gives that member a permutation.
+        strata: Each context row's class, under which bags are stratified
+            (:func:`draw_bags`), shape (n_rows,); or None.
 
     Returns:
         The groups, in order.
@@ -333,7 +595,9 @@ def plan(
     entropy = random_state % 2**64
     bagging = bag_rows < n_rows
     bags = (
-        draw_bags(n_estimators, bag_rows, n_rows, entropy) if bagging else None
+        draw_bags(n_estimators, bag_rows, n_rows, entropy, strata)
+        if bagging
+        else None
     )
     members = [
         MemberSpec(i, spec, None if bags is None else bags[i])

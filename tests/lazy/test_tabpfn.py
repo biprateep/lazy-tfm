@@ -24,6 +24,7 @@ import pytest
 import threads
 
 import lazy
+from lazy import interp
 from lazy.models import _device
 from lazy.models import _differentiable
 from lazy.models import _hub
@@ -67,6 +68,7 @@ def _without_softmax(recipe):
 
 def test_every_version_has_a_pinned_recipe():
     assert set(tabpfn._RECIPES) == set(VERSIONS)
+    assert set(tabpfn._CLASS_RECIPES) == set(VERSIONS)
 
 
 @pytest.mark.parametrize("version", VERSIONS)
@@ -103,6 +105,74 @@ def test_auto_temperature_and_clip_are_each_versions_own(
     est = tabpfn.TabPFNBarDistribution(version=version)
     assert est._auto_softmax_temperature() == temperature
     assert est._auto_outlier_threshold() == threshold
+
+
+@pytest.mark.parametrize(
+    ("version", "temperature", "threshold"),
+    [
+        ("v2", 0.9, 12.0),
+        ("v2.5", 0.9, 12.0),
+        ("v2.6", 0.9, None),
+        ("v3", 0.9, 12.0),
+        ("v3.5", 1.0, 12.0),
+        ("v3.5-fast", 1.0, 12.0),
+    ],
+)
+def test_classifier_auto_temperature_and_clip_are_each_versions_own(
+    version, temperature, threshold
+):
+    est = tabpfn.TabPFNBarDistribution(version=version)
+    est.task_ = "classification"
+    assert est._auto_softmax_temperature() == temperature
+    assert est._auto_outlier_threshold() == threshold
+
+
+@pytest.mark.parametrize(
+    ("version", "separate", "expected_which"),
+    [
+        ("v2", True, "classifier"),
+        ("v2.5", True, "classifier"),
+        ("v2.6", True, "classifier"),
+        ("v3", True, "classifier"),
+        ("v3.5", False, "regressor"),
+        ("v3.5-fast", False, "regressor"),
+    ],
+)
+def test_classifier_routing_separates_pre_v35_checkpoints_and_cache_keys(
+    version, separate, expected_which, tmp_path
+):
+    torch = pytest.importorskip("torch")
+    reg = tabpfn.TabPFNBarDistribution(version=version, device="cpu")
+    reg.device_ = "cpu"
+    reg.mixed_precision_ = False
+    reg.task_ = "regression"
+    clf = tabpfn.TabPFNBarDistribution(version=version, device="cpu")
+    clf.device_ = "cpu"
+    clf.mixed_precision_ = False
+    clf.task_ = "classification"
+
+    reg_spec = reg._checkpoint_spec()
+    clf_spec = clf._checkpoint_spec()
+    if separate:
+        assert clf_spec is _hub.get_checkpoint(
+            "tabpfn", f"{version}:classifier"
+        )
+        assert clf_spec != reg_spec
+        assert clf._network_loader()[0] == f"{torch.float32}:classifier"
+    else:
+        assert clf_spec is reg_spec
+        assert clf._network_loader()[0] == torch.float32
+
+    seen = []
+
+    def fake_load(**kwargs):
+        seen.append(kwargs["which"])
+        return [torch.nn.Module()], [{}], None, None
+
+    ckpt = tmp_path / "weights.ckpt"
+    ckpt.write_bytes(b"")
+    clf._read_network(fake_load, ckpt)
+    assert seen == [expected_which]
 
 
 @pytest.mark.parametrize("threshold", [None, 3.0])
@@ -203,15 +273,17 @@ def test_the_oldest_recipes_are_what_upstream_ships_for_them(version):
         )
     )
     recipe = tabpfn._RECIPES[version]
-    assert {k: shipped[k] for k in recipe} == recipe
+    # lazy intentionally disables FINGERPRINT_FEATURE in its pinned recipes.
+    assert recipe["FINGERPRINT_FEATURE"] is False
+    assert {k: shipped[k] for k in recipe if k != "FINGERPRINT_FEATURE"} == {
+        k: v for k, v in recipe.items() if k != "FINGERPRINT_FEATURE"
+    }
 
 
 _NOT_PINNED = {
     "APPEND_GROUP_AGGREGATES": "acts only with group_col, which lazy sets None",
     "AVERAGE_BEFORE_SOFTMAX": "lazy passes average_before_softmax=False",
-    "CLASS_SHIFT_METHOD": "acts on classification only",
     "MAX_CPU_SAMPLES": "a size limit that raises; changes no prediction",
-    "MAX_NUMBER_OF_CLASSES": "acts on classification only",
     "MAX_NUMBER_OF_FEATURES": "a size limit that warns; changes no prediction",
     "MAX_NUMBER_OF_SAMPLES": "a size limit that warns; changes no prediction",
     "MIN_CARDINALITY_FOR_TEXT": "lazy gives numeric columns, no text",
@@ -224,8 +296,9 @@ _NOT_PINNED = {
     "TEXT_N_COMPONENTS": "acts only with TRANSFORM_TEXT",
     "TRANSFORM_DATES": "lazy gives numeric columns, no dates",
     "TRANSFORM_TEXT": "lazy gives numeric columns, no text",
-    "USE_SKLEARN_16_DECIMAL_PRECISION": "classification output only",
-    "_CLASSIFICATION_DEFAULT_OUTLIER_REMOVAL_STD": "acts on classification",
+    "_CLASSIFICATION_DEFAULT_OUTLIER_REMOVAL_STD": (
+        "OUTLIER_REMOVAL_STD is resolved and pinned in _CLASS_RECIPES"
+    ),
     "_REGRESSION_DEFAULT_OUTLIER_REMOVAL_STD": (
         "OUTLIER_REMOVAL_STD is pinned, so no default resolves"
     ),
@@ -233,14 +306,17 @@ _NOT_PINNED = {
 """``InferenceConfig`` fields lazy leaves to upstream, each with its reason.
 
 A field of the installed tabpfn that is neither pinned nor here fails the
-test below: decide whether it changes a regression prediction, then pin it
-in ``_RECIPES`` or add it here with the reason.
+test below: decide whether it changes a prediction, then pin it in
+``_RECIPES`` (or a classifier's in ``_CLASS_RECIPES``) or add it here with
+the reason.
 """
 
 
 def test_every_upstream_setting_is_pinned_or_named_as_left_to_upstream():
     inference_config = pytest.importorskip("tabpfn.inference_config")
-    handed = set().union(*tabpfn._RECIPES.values())
+    handed = set().union(
+        *tabpfn._RECIPES.values(), *tabpfn._CLASS_RECIPES.values()
+    )
     for version in VERSIONS:
         for group in (_group(), _group("none")):
             handed |= set(_settings(version, group, None))
@@ -267,7 +343,11 @@ def test_the_pinned_recipes_are_what_the_checkpoints_store(version):
     regressor = upstream.TabPFNRegressor(model_path=path, device="cpu")
     stored = _upstream_fields(regressor.get_inference_config())
     recipe = tabpfn._RECIPES[version]
-    assert {k: stored[k] for k in recipe} == recipe
+    # lazy disables FINGERPRINT_FEATURE in its pinned recipes.
+    assert recipe["FINGERPRINT_FEATURE"] is False
+    assert {k: stored[k] for k in recipe if k != "FINGERPRINT_FEATURE"} == {
+        k: v for k, v in recipe.items() if k != "FINGERPRINT_FEATURE"
+    }
 
 
 def test_concurrent_fits_share_one_network(monkeypatch):
@@ -739,6 +819,122 @@ def test_an_explicit_recipe_reaches_upstream_bare(small, outlier_threshold):
         assert member.outlier_removal_std == expected
 
 
+@pytest.mark.parametrize(
+    ("version", "limit", "encoding"),
+    [
+        ("v2", 1_000_000, "ordinal_very_common_categories_shuffled"),
+        ("v2.5", 500, "ordinal_very_common_categories_shuffled"),
+        ("v2.6", 680, "ordinal_very_common_categories_shuffled"),
+        ("v3", 200, "ordinal_very_common_categories_shuffled"),
+        ("v3.5", 768, "ordinal_shuffled"),
+        ("v3.5-fast", 768, "ordinal_shuffled"),
+    ],
+)
+def test_an_explicit_classifier_recipe_uses_classifier_limits_and_encoding(
+    version, limit, encoding
+):
+    """_CLASS_RECIPES merges before explicit transforms override the list."""
+    settings = tabpfn._upstream_settings(version, _group("none"), None, 4, True)
+    (config,) = settings["PREPROCESS_TRANSFORMS"]
+    assert config["name"] == "none"
+    assert config["categorical_name"] == encoding
+    assert config["global_transformer_name"] is None
+    assert config["append_original"] is False
+    assert config["max_features_per_estimator"] == limit
+    assert settings["FINGERPRINT_FEATURE"] is False
+    assert settings["POLYNOMIAL_FEATURES"] == "no"
+    assert settings["CLASS_SHIFT_METHOD"] == "shuffle"
+    assert settings["MAX_NUMBER_OF_CLASSES"] == (
+        160 if version in ("v3", "v3.5", "v3.5-fast") else 10
+    )
+
+
+def test_every_tabpfn_version_confirms_its_native_class_limit():
+    assert tabpfn.TabPFNBarDistribution.max_classes == {
+        "v2": 10,
+        "v2.5": 10,
+        "v2.6": 10,
+        "v3": 160,
+        "v3.5": 160,
+        "v3.5-fast": 160,
+    }
+    assert tabpfn.TabPFNBarDistribution.unconfirmed_classes == frozenset()
+
+
+def _fake_classifier(version, transforms, subsample_feature_indices=None):
+    settings = tabpfn._upstream_settings(
+        version, _group(transforms), None, 4, True
+    )
+    poly = settings.get("POLYNOMIAL_FEATURES", "no")
+    configs = [
+        types.SimpleNamespace(
+            preprocess_config=types.SimpleNamespace(
+                name=pre["name"],
+                append_original=pre["append_original"],
+                global_transformer_name=pre["global_transformer_name"],
+            ),
+            polynomial_features=poly,
+        )
+        for pre in settings["PREPROCESS_TRANSFORMS"]
+    ]
+    handle = types.SimpleNamespace(
+        ensemble_configs_=configs,
+        ensemble_preprocessor_=types.SimpleNamespace(
+            subsample_feature_indices=subsample_feature_indices
+        ),
+    )
+    model = tabpfn.TabPFNBarDistribution(version=version)
+    model.task_ = "classification"
+    model.handles_ = [handle]
+    return model
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_classifier_differentiates_own_recipe_when_unsubsampled_none(version):
+    """Differentiable shortcut accepts unsubsampled ``none``."""
+    if version in ("v3.5", "v3.5-fast"):
+        assert (
+            _fake_classifier(version, None)._differentiates_own_recipe() is True
+        )
+    else:
+        assert (
+            _fake_classifier(version, None)._differentiates_own_recipe()
+            is False
+        )
+    assert (
+        _fake_classifier(version, "none")._differentiates_own_recipe() is True
+    )
+    assert (
+        _fake_classifier(
+            version, "none", subsample_feature_indices=[[0, 1]]
+        )._differentiates_own_recipe()
+        is False
+    )
+
+
+def test_constant_class_group_predicts_pickles_and_allows_diff():
+    """A one-class bag bypasses upstream fit/network and round-trips."""
+    pytest.importorskip("torch")
+    est = tabpfn.TabPFNBarDistribution(version="v2", device="cpu")
+    est.task_ = "classification"
+    est.n_classes_ = 2
+    est.device_ = "cpu"
+    est.mixed_precision_ = False
+    handle = est._fit_class_group(np.zeros((1, 2)), np.array([1]), None)
+    assert handle == tabpfn._ConstantClassGroup(1)
+    est.handles_ = [handle]
+    logits = est._predict_class_group(handle, np.zeros((3, 2)))
+    np.testing.assert_array_equal(
+        logits, np.tile(np.array([[-np.inf, 0.0]]), (3, 1))
+    )
+    assert est._differentiates_own_recipe() is True
+    restored = pickle.loads(pickle.dumps(est))
+    np.testing.assert_array_equal(
+        restored._predict_class_group(restored.handles_[0], np.zeros((3, 2))),
+        logits,
+    )
+
+
 def test_only_the_identity_is_left_to_tabpfn():
     """Its other transforms differ from lazy's, so lazy applies its own."""
     assert tabpfn.TabPFNBarDistribution.native_transforms == {
@@ -812,6 +1008,44 @@ def _density_and_reference(model, X, y, X_test, y_test):
     )
     reference = np.diag(model.predict_distribution(X_test).pdf(y_test))
     return log_density, reference, query, context
+
+
+@pytest.mark.checkpoint
+def test_a_pass_of_one_member_is_that_member_of_the_whole_on_the_checkpoint():
+    # Upstream seeds each member's preprocessing by its place among the
+    # members, so a pass that handed upstream one member would run the
+    # first member's preprocessing whichever member it named.
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(150, 4))
+    y = X[:, 0] + np.sin(X[:, 1]) + 0.1 * rng.normal(size=150)
+    model = lazy.TabPFNBarDistribution(
+        n_estimators=4,
+        device="cpu",
+        progress=False,
+        transforms=("none",),
+        outlier_threshold=None,
+    ).fit(X[:120], y[:120])
+    args = (torch.tensor(X[120:]), torch.tensor(X[:120]), y[:120])
+    singles = np.array(
+        [
+            model._differentiable_density(*args, members=[m])
+            .log_prob(y[120:])
+            .detach()
+            .numpy()
+            for m in range(4)
+        ]
+    )
+    whole = model._differentiable_density(*args).log_prob(y[120:])
+    assert not np.allclose(singles[0], singles[1])
+    # Upstream runs the members of a pass together, so the network rounds
+    # them in float32 otherwise than one at a time.
+    np.testing.assert_allclose(
+        np.logaddexp.reduce(singles, axis=0) - np.log(4),
+        whole.detach().numpy(),
+        rtol=0,
+        atol=1e-4,
+    )
 
 
 @pytest.mark.parametrize(
@@ -1001,7 +1235,7 @@ def test_the_differentiable_pass_matches_predict_on_the_checkpoint(
 def test_the_default_recipe_runs_on_the_graph_as_predict_runs_it(
     small, version, params
 ):
-    """Its fingerprint, its soft clip and its members' target transforms."""
+    """Its soft clip and its members' target transforms."""
     X, y, X_test = small
     rng = np.random.default_rng(8)
     X, X_test = fakes.with_gaps(rng, X), fakes.with_gaps(rng, X_test)
@@ -1254,3 +1488,84 @@ def test_tabpfn_with_a_constant_context_gives_the_densities_of_a_whole_pass(
     # Float32 attention in another order: about 1e-5 apart.
     torch.testing.assert_close(*(r[0] for r in results), rtol=0, atol=1e-4)
     torch.testing.assert_close(*(r[1] for r in results), rtol=1e-3, atol=1e-4)
+
+
+def test_default_recipe_stays_smooth_under_one_float32_ulp(monkeypatch):
+    cls = fakes.install("tabpfn", monkeypatch)
+    rng = np.random.default_rng(834)
+    X = rng.normal(size=(25, 4))
+    y = X[:, 0] - 0.5 * X[:, 1]
+    model = cls(
+        version="v3.5-fast", n_estimators=1, device="cpu", progress=False
+    ).fit(X[:24], y[:24])
+    q0 = X[24:25].copy()
+    q1 = q0.copy()
+    q1[0, 0] = float(np.nextafter(np.float32(q0[0, 0]), np.float32(np.inf)))
+    m0 = float(model.predict_distribution(q0).mean()[0])
+    m1 = float(model.predict_distribution(q1).mean()[0])
+    assert abs(m1 - m0) < 1e-4
+
+
+def test_differentiable_pass_rejects_model_fitted_with_fingerprint(
+    monkeypatch,
+):
+    torch = pytest.importorskip("torch")
+    cls = fakes.install("tabpfn", monkeypatch)
+    rng = np.random.default_rng(835)
+    X = rng.normal(size=(25, 4))
+    y = X[:, 0] - 0.5 * X[:, 1]
+    model = cls(
+        version="v3.5-fast", n_estimators=1, device="cpu", progress=False
+    ).fit(X[:24], y[:24])
+    handle = model.handles_[0]
+    handle.ensemble_configs_ = [
+        dataclasses.replace(config, add_fingerprint_feature=True)
+        for config in handle.ensemble_configs_
+    ]
+    with pytest.raises(ValueError, match="refit"):
+        model._differentiable_density(
+            torch.tensor(X[24:25]), torch.tensor(X[:24]), y[:24]
+        )
+
+
+@pytest.mark.checkpoint
+def test_default_tabpfn_with_pretrained_encoder_is_independent_of_query_batch(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("torch")
+
+    monkeypatch.setenv("LAZY_DATA_HOME", str(tmp_path / "lazy_home"))
+    rng = np.random.default_rng(7415)
+    seqs = [rng.normal(size=48).astype(np.float64) for _ in range(26)]
+    y = np.array([s.mean() for s in seqs], dtype=np.float64)
+    df = pd.DataFrame({"seq": seqs})
+    x_ctx, y_ctx, x_q, y_q = df[:24], y[:24], df[24:], y[24:]
+    model = lazy.make_pipeline(
+        lazy.Tabularizer(
+            {
+                "seq": lazy.time.Pretrained(
+                    model="chronos-bolt-small",
+                    device="auto",
+                    batch_size=4,
+                    cache=False,
+                )
+            },
+            n_columns=4,
+            statistics=False,
+        ),
+        tabpfn.TabPFNBarDistribution(
+            version="v3.5-fast",
+            mixed_precision=False,
+            n_estimators=1,
+            device="auto",
+            progress=False,
+        ),
+    ).fit(x_ctx, y_ctx)
+    m_single = float(model.predict_distribution(x_q[:1]).mean()[0])
+    m_pair = float(model.predict_distribution(x_q[:2]).mean()[0])
+    # On CPU, gap is 8.2e-3 with fingerprint vs 2.6e-8 without (spread 0.11).
+    np.testing.assert_allclose(m_single, m_pair, rtol=1e-4, atol=1e-5)
+    explanation = interp.explain(
+        model, x_q[:1], y_q[:1], x_ctx, y_ctx, method="gradient", metric="mean"
+    )
+    assert np.isfinite(explanation.values).all()

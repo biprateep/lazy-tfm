@@ -3,6 +3,7 @@
 """LimiXBarDistribution: what the uniform conformance suite does not cover."""
 
 import builtins
+import functools
 import os
 import pathlib
 import pickle
@@ -19,6 +20,8 @@ import threads
 
 import lazy
 from lazy.models import _device
+from lazy.models import _differentiable
+from lazy.models import _limix_preprocess
 from lazy.models import _limix_source
 from lazy.models import _limix_stream
 from lazy.models import _members
@@ -886,3 +889,598 @@ def _whole_and_cached(X, z, X_test):
         fakes.query_pass(*args, constant=False),
         fakes.query_pass(*args, constant=True),
     )
+
+
+def _classification_data(X):
+    """A three-class target aligned with the rows of ``X``."""
+    return (np.arange(len(X)) % 3).astype(np.int64)
+
+
+@pytest.mark.parametrize("task", ["regression", "classification"])
+def test_uncached_fit_uses_temporary_cache_when_one_member_fits(
+    monkeypatch, data, task
+):
+    """Uncached fits still build one temporary cache when one fits."""
+    torch = pytest.importorskip("torch")
+    X, z, X_test = data
+    fakes.install("limix", monkeypatch)
+    # 0.6 * 13 = 7.8: < 8 caches (fit leaves kv_cache_ = False), >= 1 cache.
+    _simulated_gpu(monkeypatch, 13, 1)
+    target = z if task == "regression" else _classification_data(X)
+    with pytest.warns(lazy.PerformanceWarning):
+        model = _fit_plain(
+            limix.LimiXBarDistribution, X, target, n_estimators=8, task=task
+        )
+    assert model.kv_cache_ is False
+    caches = []
+    cached_pass = limix._limix_stream.forward_graph_cached
+
+    def recording(*args, cache, **kwargs):
+        caches.append(cache)
+        return cached_pass(*args, cache=cache, **kwargs)
+
+    monkeypatch.setattr(limix._limix_stream, "forward_graph_cached", recording)
+    loss_target = target[: len(X_test)]
+    args = (
+        model,
+        X,
+        target,
+        X_test,
+        lambda density: density.log_prob(loss_target),
+    )
+    whole = fakes.query_pass(*args, constant=False)
+    cached = fakes.query_pass(*args, constant=True)
+    assert caches == [None] * 8
+    torch.testing.assert_close(cached, whole)
+    assert cached[1].abs().sum() > 0
+
+
+@pytest.mark.parametrize("task", ["regression", "classification"])
+def test_uncached_fit_falls_back_to_whole_pass_when_one_cache_exceeds_budget(
+    monkeypatch, data, task
+):
+    """Constant passes stay uncached if even one cache exceeds budget."""
+    torch = pytest.importorskip("torch")
+    X, z, X_test = data
+    fakes.install("limix", monkeypatch)
+    # 0.6 * 1 = 0.6 < 1.0, so even a single temporary member cache refuses.
+    _simulated_gpu(monkeypatch, 1, 1)
+    target = z if task == "regression" else _classification_data(X)
+    with pytest.warns(lazy.PerformanceWarning):
+        model = _fit_plain(
+            limix.LimiXBarDistribution, X, target, n_estimators=2, task=task
+        )
+    assert model.kv_cache_ is False
+    monkeypatch.setattr(limix._limix_stream, "forward_graph_cached", _refuse)
+    loss_target = target[: len(X_test)]
+    args = (
+        model,
+        X,
+        target,
+        X_test,
+        lambda density: density.log_prob(loss_target),
+    )
+    whole = fakes.query_pass(*args, constant=False)
+    cached = fakes.query_pass(*args, constant=True)
+    torch.testing.assert_close(cached, whole)
+    assert cached[1].abs().sum() > 0
+
+
+def test_a_moved_constant_context_respects_the_memory_budget(monkeypatch, data):
+    """Fit's cache still replays on fit's context; moved contexts check room."""
+    torch = pytest.importorskip("torch")
+    X, z, X_test = data
+    fakes.install("limix", monkeypatch)
+    _simulated_gpu(monkeypatch, 20, 1)
+    model = _fit_plain(limix.LimiXBarDistribution, X, z)
+    assert model.kv_cache_ is True
+    # Leave room for 0.6 * 1 = 0.6 < 1.0 cache on a moved context.
+    monkeypatch.setattr(limix, "_free_device_memory", lambda network: 1)
+    caches = []
+    cached_pass = limix._limix_stream.forward_graph_cached
+
+    def recording(*args, cache, **kwargs):
+        caches.append(cache)
+        return cached_pass(*args, cache=cache, **kwargs)
+
+    monkeypatch.setattr(limix._limix_stream, "forward_graph_cached", recording)
+    moved = X.copy()
+    row, column = np.argwhere(np.isfinite(X))[0]
+    moved[row, column] += 1.0
+    fit_out = fakes.query_pass(
+        model,
+        X,
+        z,
+        X_test,
+        lambda d: d.log_prob(z[: len(X_test)]),
+        constant=True,
+    )
+    moved_args = (
+        model,
+        moved,
+        z,
+        X_test,
+        lambda d: d.log_prob(z[: len(X_test)]),
+    )
+    moved_whole = fakes.query_pass(*moved_args, constant=False)
+    moved_const = fakes.query_pass(*moved_args, constant=True)
+    assert caches == ["cache", "cache"]
+    assert fit_out[1].abs().sum() > 0
+    torch.testing.assert_close(moved_const, moved_whole)
+
+
+def test_classification_constant_context_uses_fits_caches_only_on_fits_context(
+    monkeypatch, data
+):
+    pytest.importorskip("torch")
+    X, _, X_test = data
+    y = _classification_data(X)
+    pipeline_cls = fakes.install("limix", monkeypatch)
+    del pipeline_cls
+    model = _fit_plain(limix.LimiXBarDistribution, X, y, task="classification")
+    fit_dtypes = []
+    orig_fit = limix._limix_preprocess.MemberPipeline.fit
+
+    def spy_fit(self, values):
+        fit_dtypes.append(values.dtype)
+        return orig_fit(self, values)
+
+    monkeypatch.setattr(limix._limix_preprocess.MemberPipeline, "fit", spy_fit)
+    caches = []
+    cached_pass = limix._limix_stream.forward_graph_cached
+
+    def recording(*args, cache, **kwargs):
+        caches.append(cache)
+        return cached_pass(*args, cache=cache, **kwargs)
+
+    monkeypatch.setattr(limix._limix_stream, "forward_graph_cached", recording)
+    moved = X.copy()
+    row, column = np.argwhere(np.isfinite(X))[0]
+    moved[row, column] += 1.0
+    relabeled = y.copy()
+    relabeled[0], relabeled[1] = relabeled[1], relabeled[0]
+    assert not np.array_equal(relabeled, y)
+    for context, target in ((X, y), (moved, y), (X, relabeled)):
+        fakes.query_pass(
+            model,
+            context,
+            target,
+            X_test,
+            lambda density: density.log_prob(y[: len(X_test)]),
+            constant=True,
+        )
+    assert caches == ["cache", "cache", None, None, None, None]
+    assert fit_dtypes and all(dt == np.float32 for dt in fit_dtypes)
+
+
+@pytest.mark.parametrize("fit_dtype", [np.float32, np.float64])
+def test_member_pipeline_forward_preserves_fit_input_dtype(
+    monkeypatch, fit_dtype
+):
+    """MemberPipeline.forward transforms numpy copies in fit's input dtype."""
+    torch = pytest.importorskip("torch")
+    seen_dtypes = []
+
+    class _Worker:
+        def __init__(self, n_cols):
+            self.transformers_ = [("original", None, list(range(n_cols)))]
+
+    class _Rebalance:
+        svd_n_comp = 0
+
+        def __init__(self, **_kwargs):
+            self.worker = None
+
+        def fit(self, X, _y, _seed):
+            seen_dtypes.append(("fit", X.dtype))
+            self.worker = _Worker(X.shape[1])
+
+        def transform(self, X):
+            seen_dtypes.append(("transform", X.dtype))
+            return X, None
+
+    class _Shuffler:
+        def __init__(self, **_kwargs):
+            self.feature_indices = None
+
+        def fit(self, X, _y, _seed):
+            self.feature_indices = list(range(X.shape[1]))
+
+        def transform(self, X):
+            return X, None
+
+    class _Preprocess:
+        RebalanceFeatureDistribution = _Rebalance
+        FeatureShuffler = _Shuffler
+
+    class _Loaded:
+        preprocess = _Preprocess()
+
+    monkeypatch.setattr(_limix_source, "load", _Loaded)
+    pipe = _limix_preprocess.MemberPipeline(
+        "auto_quantile", (1, 2, 3), shuffle=False
+    )
+    rng = np.random.default_rng(3)
+    X_fit = rng.normal(size=(12, 3)).astype(fit_dtype)
+    pipe.fit(X_fit)
+    ctx_t = torch.tensor(X_fit, dtype=torch.float64)
+    q_t = torch.tensor(X_fit[:2], dtype=torch.float64, requires_grad=True)
+    seen_dtypes.clear()
+    out_c, out_q = pipe.forward(ctx_t, q_t)
+    assert seen_dtypes == [("transform", fit_dtype), ("transform", fit_dtype)]
+    assert out_c.dtype == torch.float64 and out_q.dtype == torch.float64
+
+
+@pytest.mark.checkpoint
+def test_classification_auto_constant_context_reuses_fits_caches_on_checkpoint(
+    monkeypatch, data
+):
+    """Default auto classification reuses fit's caches only on fit's context."""
+    pytest.importorskip("torch")
+    X, _, X_test = data
+    y = _classification_data(X)
+    model = limix.LimiXBarDistribution(
+        n_estimators=2, device="cpu", progress=False, task="classification"
+    ).fit(X, y)
+    caches = []
+    cached_pass = _limix_stream.forward_graph_cached
+
+    def recording(*args, cache, **kwargs):
+        caches.append(cache is not None)
+        return cached_pass(*args, cache=cache, **kwargs)
+
+    monkeypatch.setattr(_limix_stream, "forward_graph_cached", recording)
+    moved = X.copy()
+    row, column = np.argwhere(np.isfinite(X))[0]
+    moved[row, column] += 1.0
+    relabeled = y.copy()
+    relabeled[0], relabeled[1] = relabeled[1], relabeled[0]
+    for context, target in ((X, y), (moved, y), (X, relabeled)):
+        val, grad = fakes.query_pass(
+            model,
+            context,
+            target,
+            X_test,
+            lambda density: density.log_prob(y[: len(X_test)]),
+            constant=True,
+        )
+        assert np.isfinite(val.detach().numpy()).all()
+        assert grad.abs().sum() > 0
+    assert caches == [True, True, False, False, False, False]
+
+
+@pytest.mark.checkpoint
+def test_classification_constant_pass_log_prob_matches_predict_proba(
+    data,
+):
+    """Classification constant pass matches log(predict_proba) in float32."""
+    torch = pytest.importorskip("torch")
+    X, _, X_test = data
+    y = _classification_data(X)
+    model = limix.LimiXBarDistribution(
+        n_estimators=2, device="cpu", progress=False, task="classification"
+    ).fit(X, y)
+    expected = np.log(model.predict_proba(X_test))
+    query = torch.tensor(X_test, dtype=torch.float64, requires_grad=True)
+    context = torch.tensor(X, dtype=torch.float64)
+    with _differentiable.constant_context():
+        density = model._differentiable_density(query, context, y)
+        log_probs = torch.stack(
+            [
+                density.log_prob(np.full(len(X_test), cls))
+                for cls in range(expected.shape[1])
+            ],
+            dim=-1,
+        )
+    # Main's float64 path differed by ~1.5e-4 here; float32 parity is tight.
+    np.testing.assert_allclose(
+        log_probs.detach().numpy(), expected, rtol=0, atol=5e-5
+    )
+    log_probs[:, 0].sum().backward()
+    assert query.grad.isfinite().all() and query.grad.abs().sum() > 0
+
+
+def test_forward_graph_cached_avoids_redundant_context_encodings(monkeypatch):
+    """Single-level checkpoints avoid duplicate encoder and layer passes."""
+    torch = pytest.importorskip("torch")
+
+    class _SeqAttn(torch.nn.Module):
+        def __init__(self, width, on_call):
+            super().__init__()
+            self.proj = torch.nn.Linear(width, width)
+            self._on_call = on_call
+
+        def forward(self, *, x, x_kv, y_type):
+            del y_type
+            self._on_call()
+            # Shape after transpose(1, 2): (B, n_tok, n_rows, D).
+            kv = x_kv.mean(dim=-2, keepdim=True)
+            return (self.proj(x + kv),)
+
+    def call_sequence_attention():
+        return None
+
+    class _Layer(torch.nn.Module):
+        def __init__(self, width, on_call):
+            super().__init__()
+            self.pre_norm = True
+            self.all_norm = True
+            self.seq_attn_isolated = False
+            self.layer_steps = [
+                functools.partial(call_sequence_attention, index=0)
+            ]
+            self.layer_norms = torch.nn.ModuleList([torch.nn.Identity()])
+            self.output_layer_norms = torch.nn.ModuleList([torch.nn.Identity()])
+            self.sequence_attentions = torch.nn.ModuleList(
+                [_SeqAttn(width, on_call)]
+            )
+
+        def forward(self, *args, **kwargs):
+            del args, kwargs
+
+    class _Network(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_proj = torch.nn.Linear(3, 8)
+            self.features_per_group = 1
+            self.y_token_k = 1
+            self.encoder_calls = 0
+            self.layer_calls = 0
+            layers = [_Layer(8, self._count_layer) for _ in range(2)]
+            self.transformer_encoder = torch.nn.Module()
+            self.transformer_encoder.layers = torch.nn.ModuleList(layers)
+            self.transformer_encoder.reg_y_emb_layer = 1
+            self.transformer_encoder.cls_only_start_layer = -1
+            self.reg_y_encoder_out_norm = torch.nn.Identity()
+            self.out_proj = torch.nn.Linear(8, 10)
+
+        def _count_layer(self):
+            self.layer_calls += 1
+
+        def _encoder(
+            self,
+            features,
+            targets,
+            eval_pos,
+            *unused,
+        ):
+            del targets, unused
+            self.encoder_calls += 1
+            x = features["data"]  # (1, n_rows, 3)
+            emb = self.embed_proj(x)  # (1, n_rows, 8)
+            # Produce 4 tokens: 3 feature + 1 target token.
+            tokens = emb.unsqueeze(2).repeat(1, 1, 4, 1)
+            # Slight context/query interaction in encoder using eval_pos only.
+            ctx_bias = tokens[:, :eval_pos].mean(dim=1, keepdim=True)
+            tokens = tokens + 0.1 * ctx_bias
+            y_type = torch.ones((1, x.shape[1]), device=x.device)
+            return tokens, None, y_type
+
+        def flatten_y_tokens(self, target_tokens):
+            return target_tokens.squeeze(2)
+
+        def decoder_for_regression_task(self, target_tokens, *_unused):
+            return {"reg_output": self.out_proj(target_tokens)[None]}
+
+        def forward(
+            self,
+            *,
+            x,
+            y,
+            eval_pos,
+            task_type,
+            feature_positional_embedding_generator,
+        ):
+            del task_type, feature_positional_embedding_generator
+            tokens, feature_mask, y_type = self._encoder(
+                {"data": x}, {"data": y}, eval_pos
+            )
+            ctx_cache = _limix_stream._context_cache(
+                self,
+                tokens[:, :eval_pos],
+                None,
+                y_type[:, :eval_pos],
+            )
+            hidden = _limix_stream._decoded(
+                self,
+                *_limix_stream._query_rows(
+                    eval_pos, tokens, feature_mask, y_type
+                ),
+                cache=ctx_cache,
+                checkpointed=False,
+                task="regression",
+            )
+            return {"reg_output": hidden[None]}
+
+    net = _Network().eval()
+    for param in net.parameters():
+        param.requires_grad_(False)
+    rng = np.random.default_rng(1)
+    x_ctx = torch.tensor(rng.normal(size=(8, 3)), dtype=torch.float32)
+    y = rng.normal(size=8).astype(np.float32)
+    x_q_np = rng.normal(size=(4, 3)).astype(np.float32)
+
+    # Fit cache built once beforehand.
+    member = _limix_stream.Member(x_ctx.numpy(), y, seed=0)
+    fit_cache = _limix_stream.prefill(net, member, mixed_precision=False)
+
+    # Whole pass reference.
+    q_ref = torch.tensor(x_q_np, requires_grad=True)
+    ref_out = _limix_stream.forward_graph(
+        net, x_ctx, y, q_ref, seed=0, mixed_precision=False
+    )
+    ref_out.sum().backward()
+
+    # 1) Provided fit cache: 2 encoder calls (1 fwd, 1 bwd) & 4 layer calls.
+    net.encoder_calls = 0
+    net.layer_calls = 0
+    q_fit = torch.tensor(x_q_np, requires_grad=True)
+    out_fit = _limix_stream.forward_graph_cached(
+        net, x_ctx, y, q_fit, seed=0, mixed_precision=False, cache=fit_cache
+    )
+    assert net.encoder_calls == 1
+    assert net.layer_calls == 2
+    out_fit.sum().backward()
+    assert net.encoder_calls == 2
+    assert net.layer_calls == 4
+    torch.testing.assert_close(out_fit, ref_out)
+    torch.testing.assert_close(q_fit.grad, q_ref.grad)
+
+    # 2) Temporary cache (cache=None): 1 encoder call in forward (reused for
+    #    cache), 3 total after backward; supports retain_graph=True.
+    drops = []
+    real_drop = _limix_stream._LazyCache.drop
+
+    def spy_drop(self):
+        drops.append(self._layers is not None)
+        return real_drop(self)
+
+    monkeypatch.setattr(_limix_stream._LazyCache, "drop", spy_drop)
+    net.encoder_calls = 0
+    net.layer_calls = 0
+    q_tmp = torch.tensor(x_q_np, requires_grad=True)
+    out_tmp = _limix_stream.forward_graph_cached(
+        net, x_ctx, y, q_tmp, seed=0, mixed_precision=False, cache=None
+    )
+    assert net.encoder_calls == 1
+    assert net.layer_calls == 4  # 2 layers x (1 context cache + 1 decode)
+    assert drops == [True]  # dropped at end of forward
+    (out_tmp[0].sum()).backward(retain_graph=True)
+    assert net.encoder_calls == 3  # +1 cache rebuild +1 query grad recompute
+    assert True in drops[1:]  # dropped during backward after layer 0
+    grad_first = q_tmp.grad.clone()
+    q_tmp.grad.zero_()
+    (out_tmp[1:].sum()).backward()
+    torch.testing.assert_close(grad_first + q_tmp.grad, q_ref.grad)
+
+
+def _mixed_table(n_rows=120, *, task="regression", seed=0):
+    """Mixed numeric + unordered categorical DataFrame with missing values."""
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(seed)
+    color = rng.choice(["red", "green", "blue"], size=n_rows)
+    flag = rng.choice(["yes", "no"], size=n_rows)
+    x1 = rng.normal(size=n_rows)
+    x2 = rng.normal(size=n_rows)
+    frame = pd.DataFrame(
+        {
+            "x1": x1,
+            "color": pd.Categorical(color, categories=["red", "green", "blue"]),
+            "flag": pd.Categorical(flag, categories=["yes", "no"]),
+            "x2": x2,
+        }
+    )
+    frame.loc[0, "x1"] = np.nan
+    frame.loc[5, "color"] = np.nan
+    if task == "classification":
+        scores = x1 + 2.0 * (color == "red") - 1.5 * (color == "blue")
+        y = (scores > 0.0).astype(int)
+    else:
+        y = (
+            x1
+            + 3.0 * (color == "green")
+            - 2.0 * (color == "blue")
+            + 1.0 * (flag == "yes")
+            + rng.normal(0, 0.1, size=n_rows)
+        )
+    return frame, y
+
+
+def test_limix_declares_native_categorical():
+    assert limix.LimiXBarDistribution.native_categorical is True
+    assert lazy.models.capabilities("limix").native_categorical is True
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_len"),
+    [
+        ({"transforms": "auto"}, 4),
+        ({"transforms": "none"}, 4),
+        ({"transforms": "quantile+original"}, 8),
+        ({"transforms": "auto", "max_features": 2}, 2),
+        ({"transforms": "auto", "bag_size": 80}, 4),
+        ({"transforms": "auto", "categorical_features": [1, 2]}, 4),
+    ],
+)
+def test_categorical_mask_reaches_limix_pipeline_in_its_own_order(
+    monkeypatch, params, expected_len
+):
+    frame, y = _mixed_table(n_rows=100, task="regression", seed=1)
+    if "categorical_features" in params:
+        X = frame.assign(
+            color=frame["color"].cat.codes.astype(float),
+            flag=frame["flag"].cat.codes.astype(float),
+        ).to_numpy()
+    else:
+        X = frame
+    fakes.install("limix", monkeypatch)
+    model = _model(**params).fit(X, y)
+    for group, handle in zip(model.member_groups_, model.handles_, strict=True):
+        assert group.permutation is None
+        expected = model._categorical_columns(group)
+        assert expected.size == expected_len
+        for entry in handle["members"]:
+            np.testing.assert_array_equal(
+                entry["pipeline"].categorical_, expected
+            )
+
+
+def test_categorical_mask_reaches_limix_classifier_pipeline(monkeypatch):
+    frame, y = _mixed_table(n_rows=100, task="classification", seed=2)
+    fakes.install("limix", monkeypatch)
+    model = _model(task="classification").fit(frame, y)
+    for group, handle in zip(model.member_groups_, model.handles_, strict=True):
+        expected = model._categorical_columns(group)
+        for entry in handle["members"]:
+            np.testing.assert_array_equal(
+                entry["pipeline"].categorical_, expected
+            )
+
+
+def test_limix_forward_refuses_categorical_columns(monkeypatch):
+    pytest.importorskip("torch")
+    frame, y = _mixed_table(n_rows=60, task="regression", seed=3)
+    fakes.install("limix", monkeypatch)
+    model = _model().fit(frame, y)
+    with pytest.raises(ValueError, match="no categorical column"):
+        model._check_differentiable(context_moves=False)
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize("task", ["regression", "classification"])
+def test_real_limix_encodes_categorical_columns_differently_from_codes(task):
+    frame, y = _mixed_table(n_rows=120, task=task, seed=4)
+    train_X, query_X = frame.iloc[:100], frame.iloc[100:]
+    # Add an unseen category in the query frame to check handling.
+    query_X = query_X.assign(
+        color=query_X["color"].cat.add_categories(["purple"])
+    )
+    query_X.iloc[0, query_X.columns.get_loc("color")] = "purple"
+
+    def _as_codes(df):
+        return df.assign(
+            **{
+                col: df[col].cat.codes.astype(float).where(df[col].notna())
+                for col in ("color", "flag")
+            }
+        )
+
+    codes_train, codes_query = _as_codes(train_X), _as_codes(query_X)
+    native = _model(task=task).fit(train_X, y[:100])
+    codes = _model(task=task, categorical_features=None).fit(
+        codes_train, y[:100]
+    )
+    p_native = native.predict_proba(query_X)
+    p_codes = codes.predict_proba(codes_query)
+    assert np.isfinite(p_native).all()
+    assert (p_native >= 0.0).all()
+    if task == "classification":
+        masses = p_native.sum(axis=1)
+        np.testing.assert_allclose(masses, 1.0, atol=1e-5)
+    elif native.grid_.normalization == "histogram":
+        masses = np.sum(p_native * native.grid_.widths, axis=1)
+        np.testing.assert_allclose(masses, 1.0, atol=1e-4)
+    else:
+        masses = np.trapezoid(p_native, native.grid_.centers, axis=1)
+        np.testing.assert_allclose(masses, 1.0, atol=1e-4)
+    assert not np.array_equal(p_native, p_codes)

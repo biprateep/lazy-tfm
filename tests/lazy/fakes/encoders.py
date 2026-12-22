@@ -13,8 +13,10 @@ state of 1e6, so that pooling that reads padding shows. They need torch
 and the packages of the ``encoders`` extra.
 """
 
+import functools
 import importlib
 import importlib.util
+import json
 import pathlib
 import re
 import types
@@ -170,19 +172,96 @@ class ImageModel(Network):
     It reads the pixels that lazy prepares, shape (n, 3, height, width),
     and weighs each by a ramp down the rows and across the columns, so
     that a turned image gives another embedding. It records the shape and
-    the settings of each pass in ``calls``.
+    the settings of each pass in ``calls`` and whether hidden states were
+    requested in ``hidden_states_requested``.
     """
 
-    def __init__(self, width):
+    def __init__(
+        self,
+        width,
+        mid_width=None,
+        *,
+        network_kind="AutoModel",
+        patch=None,
+    ):
         super().__init__(width)
+        self.mid_width = mid_width
+        self.network_kind = network_kind
+        self.patch = patch
         self.calls = []
+        self.hidden_states_requested = []
+        if network_kind == "CLIPVisionModelWithProjection":
+            self.hidden_width = width + 256
+            self.vision_model = types.SimpleNamespace(
+                post_layernorm=lambda state: state * 0.9 - 0.1
+            )
+            self.visual_projection = lambda state: state[:, :width] * 1.1
+        elif network_kind == "SiglipVisionModel":
+            self.post_layernorm = lambda state: state * 1.2 + 0.05
+            self.head = lambda state: state.mean(dim=1)
+        elif mid_width is None:
+            self.layernorm = lambda state: state * 1.3 + 0.2
+
+    def _hidden_states(self, token, height, width):
+        """Returns architecture-matching hidden states for ``token``."""
+        import torch  # noqa: PLC0415
+
+        step = self.patch or 16
+        grid_h, grid_w = max(1, height // step), max(1, width // step)
+        if self.mid_width is not None:
+            ramp = torch.linspace(0.7, 1.8, grid_w, dtype=torch.float32)
+            ramp = ramp.reshape(1, 1, 1, grid_w)
+            mid_map = (
+                token[:, : self.mid_width, None, None].float() * ramp
+            ).expand(-1, -1, grid_h, grid_w)
+            last_w = max(1, grid_w // 2)
+            last_ramp = torch.linspace(0.7, 1.8, last_w, dtype=torch.float32)
+            last_ramp = last_ramp.reshape(1, 1, 1, last_w)
+            last_map = (token[:, :, None, None].float() * last_ramp).expand(
+                -1, -1, max(1, grid_h // 2), last_w
+            )
+            return (
+                mid_map[:, : self.mid_width // 4],
+                mid_map[:, : self.mid_width // 2],
+                mid_map,
+                last_map,
+            )
+        token_f = token.float()
+        if self.network_kind == "SiglipVisionModel":
+            patches = (
+                token_f[:, None, :].expand(-1, grid_h * grid_w, -1).clone()
+            )
+            if grid_h * grid_w > 1:
+                patches[:, 0] = 0.0
+            base = patches
+        else:
+            state_width = getattr(self, "hidden_width", self.width)
+            seq = torch.zeros(
+                (len(token), 1 + grid_h * grid_w, state_width),
+                dtype=torch.float32,
+                device=token.device,
+            )
+            seq[:, 0, : self.width] = token_f
+            base = seq
+        return tuple(base * (0.6 + 0.1 * idx) for idx in range(5))
 
     def __call__(self, pixel_values, **settings):
         import torch  # noqa: PLC0415
 
         assert pixel_values.dtype == torch.float32
-        assert settings in ({}, {"interpolate_pos_encoding": True})
-        self.calls.append((tuple(pixel_values.shape), settings))
+        assert set(settings) <= {
+            "interpolate_pos_encoding",
+            "output_hidden_states",
+        }
+        recorded = {
+            key: value
+            for key, value in settings.items()
+            if key != "output_hidden_states"
+        }
+        self.calls.append((tuple(pixel_values.shape), recorded))
+        self.hidden_states_requested.append(
+            bool(settings.get("output_hidden_states"))
+        )
         height, width = pixel_values.shape[2:]
         ramp = (
             torch.linspace(1, 2, height)[:, None]
@@ -192,7 +271,10 @@ class ImageModel(Network):
         waves = torch.arange(1, self.width // 3 + 2, dtype=torch.float64)
         token = torch.sin(means[:, :, None] * waves)
         token = token.reshape(len(means), -1)[:, : self.width]
-        return types.SimpleNamespace(pooler_output=token, image_embeds=token)
+        result = types.SimpleNamespace(pooler_output=token, image_embeds=token)
+        if settings.get("output_hidden_states"):
+            result.hidden_states = self._hidden_states(token, height, width)
+        return result
 
 
 class Chronos:
@@ -231,6 +313,10 @@ class Chronos2(Chronos):
     tensor of one variate.
     """
 
+    def __init__(self, width, patch):
+        super().__init__(width, patch)
+        self.model = Chronos2Model(self)
+
     def embed(self, inputs):
         import torch  # noqa: PLC0415
 
@@ -240,11 +326,10 @@ class Chronos2(Chronos):
 
 
 class ChronosModel:
-    """The ``encode`` of a Chronos-Bolt or Chronos-2 pipeline's model.
+    """The ``encode`` of a Chronos-Bolt pipeline's model.
 
     It reads float32 series padded on the left with ``NaN``, and gives
-    the states of its pipeline's ``embed``: as a tensor for Chronos-Bolt,
-    and in an output of the encoder for Chronos-2.
+    the states of its pipeline's ``embed`` as a tensor.
     """
 
     def __init__(self, pipeline):
@@ -260,9 +345,71 @@ class ChronosModel:
         # A series starts at its first finite value; the rest is padding.
         series = [row[int(row.isfinite().int().argmax()) :] for row in context]
         states, _ = Chronos.embed(self.pipeline, series)
-        if not isinstance(self.pipeline, Chronos2):
-            return states, None
-        output = torch.full((len(series), 1, self.pipeline.width), PAD)
+        return states, None
+
+
+class Chronos2Model(ChronosModel):
+    """Chronos-2 ``encode``, mixing grouped rows by ``0.25`` of their mean."""
+
+    def encode(self, context, group_ids=None):
+        import torch  # noqa: PLC0415
+
+        assert context.dtype == torch.float32
+        patch = self.pipeline.patch
+        finite_rows = context.isfinite()
+        row_has_obs = finite_rows.any(dim=1)
+        series = [
+            row[int(obs.int().argmax()) :] if has else row.new_zeros(1)
+            for row, obs, has in zip(
+                context, finite_rows, row_has_obs, strict=True
+            )
+        ]
+        # Match Chronos.embed's left-padded grid so PAD never leaks to peers.
+        tokens = [-(-len(values) // patch) for values in series]
+        max_tokens = max(tokens)
+        valid_mask = torch.zeros(
+            (len(context), max_tokens + 1),
+            dtype=torch.bool,
+            device=context.device,
+        )
+        for idx, (values, has, n_tok) in enumerate(
+            zip(series, row_has_obs, tokens, strict=True)
+        ):
+            if not has:
+                continue
+            pad = values.new_full((n_tok * patch - len(values),), float("nan"))
+            grid = torch.cat([pad, values]).reshape(-1, patch)
+            obs_tok = grid.isfinite().any(dim=1)
+            valid_mask[idx, max_tokens - n_tok : max_tokens] = obs_tok
+            valid_mask[idx, max_tokens] = True
+        states, _ = Chronos.embed(self.pipeline, series)
+        states = torch.where(
+            valid_mask[..., None], states, states.new_full((), PAD)
+        )
+        if group_ids is not None:
+            assert group_ids.shape == (len(context),)
+            assert group_ids.dtype == torch.long
+            mixed = []
+            for idx, gid in enumerate(group_ids):
+                members = group_ids == gid
+                if int(members.sum()) > 1:
+                    peer_valid = valid_mask[members]
+                    peer_states = torch.where(
+                        peer_valid[..., None], states[members], 0.0
+                    )
+                    counts = peer_valid.sum(dim=0).clamp(min=1)[..., None]
+                    group_mean = peer_states.sum(dim=0) / counts
+                    mixed.append(
+                        torch.where(
+                            valid_mask[idx, :, None],
+                            states[idx] + 0.25 * group_mean,
+                            states[idx],
+                        )
+                    )
+                else:
+                    mixed.append(states[idx])
+            states = torch.stack(mixed)
+        output = torch.full((len(context), 1, self.pipeline.width), PAD)
         states = torch.cat([states, output], dim=1)
         return types.SimpleNamespace(last_hidden_state=states), None
 
@@ -300,12 +447,28 @@ class TimesFM(Network):
         return types.SimpleNamespace(last_hidden_state=states)
 
 
+def _no_grad(fn):
+    """Mirrors upstream ``@torch.no_grad()`` without importing torch early."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        import torch  # noqa: PLC0415
+
+        with torch.no_grad():
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
 class TimesFM3(Network):
     """TimesFM 3's ``decode``: patches of ``patch`` values from the first.
 
     A patch's state is the mean of its values that are not masked times a
-    ramp to 1, and a masked patch's is 1e6. TimesFM 3's states depend on
-    the patch a series starts at, so a series must start at the first.
+    ramp to 1 (plus ``0.25`` of the observed variate mean when
+    ``variates > 1``), and a masked patch's is 1e6. ``last_target_mask``
+    records the last ``target_mask`` passed, and ``decode`` runs under
+    ``torch.no_grad()`` like upstream. TimesFM 3's states depend on the
+    patch a series starts at, so a series must start at the first.
     """
 
     def __init__(self, width, patch):
@@ -325,23 +488,51 @@ class TimesFM3(Network):
 
         return iter([torch.zeros(1)])
 
-    def decode(self, target, horizon, mask, return_aux_outputs):
+    @_no_grad
+    def decode(
+        self,
+        target,
+        horizon,
+        mask=None,
+        target_mask=None,
+        return_aux_outputs=False,
+    ):
         import torch  # noqa: PLC0415
 
         assert (horizon, return_aux_outputs) == (1, True)
-        assert target.shape[1] == 1
-        assert mask.dtype == torch.bool
-        tokens = (len(target), -1, self.patch)
-        values = target[:, 0].double().reshape(tokens)
-        real = (~mask).reshape(tokens)
-        assert real[:, 0].any(), "a series does not start at the first patch"
-        means = (values * real).sum(dim=2) / real.sum(dim=2).clamp(min=1)
+        batch, variates, length = target.shape
+        if target_mask is not None:
+            assert target_mask.shape == target.shape
+            assert target_mask.dtype == torch.bool
+            full_mask = target_mask
+            self.last_target_mask = target_mask.detach().cpu().numpy().copy()
+        else:
+            assert variates == 1
+            assert mask is not None and mask.dtype == torch.bool
+            full_mask = mask[:, None, :]
+            self.last_target_mask = None
+        tokens = (batch, variates, -1, self.patch)
+        values = target.double().reshape(tokens)
+        real = (~full_mask).reshape(tokens)
+        has_obs = real.any(dim=3)
+        assert has_obs[:, :, 0].any(dim=1).all(), (
+            "a series does not start at the first patch"
+        )
+        means = (values * real).sum(dim=3) / real.sum(dim=3).clamp(min=1)
         ramp = torch.linspace(0, 1, self.width, dtype=torch.float64)
         states = means[..., None] * ramp
-        states[~real.any(dim=2)] = PAD
+        if variates > 1:
+            finite_states = torch.where(has_obs[..., None], states, 0.0)
+            counts = has_obs.sum(dim=1, keepdim=True).clamp(min=1)[..., None]
+            group_mean = finite_states.sum(dim=1, keepdim=True) / counts
+            states = torch.where(
+                has_obs[..., None], states + 0.25 * group_mean, PAD
+            )
+        else:
+            states = torch.where(has_obs[..., None], states, PAD)
         # The horizon's two patches, after the context's.
-        future = torch.full((len(target), 2, self.width), PAD)
-        states = torch.cat([states, future], dim=1)[:, None]
+        future = torch.full((batch, variates, 2, self.width), PAD)
+        states = torch.cat([states, future], dim=2)
         return None, {"__call__:transformer_output": states}
 
 
@@ -394,6 +585,60 @@ class TiRex(Network):
         return None, states
 
 
+class T0(Network):
+    """``T0Forecaster`` stand-in reusing upstream scaler, patcher, and masks."""
+
+    def __init__(self, width, patch):
+        import t0.mask  # noqa: PLC0415
+        import t0.patcher  # noqa: PLC0415
+        import t0.scaler  # noqa: PLC0415
+        import t0.types  # noqa: PLC0415
+        import torch  # noqa: PLC0415
+
+        super().__init__(width)
+        self.patch = patch
+        self._anchor = torch.zeros(1, dtype=torch.float32)
+        self.scaler = t0.scaler.CausalScaler(
+            use_arcsinh=True,
+            eps=0.01,
+            eps_mode="std_clamp",
+            zero_no_value=False,
+        )
+        self.patcher = t0.patcher.Patcher(patch)
+
+        def patch_encoder(values, mask, variate_type):
+            del variate_type
+            valid = (mask == t0.types.MaskType.VALID).to(values.dtype)
+            count = valid.sum(dim=-1, keepdim=True).clamp(min=1.0)
+            mean = (values * valid).sum(dim=-1, keepdim=True) / count
+            ramp = torch.linspace(
+                0.0, 1.0, self.width, device=values.device, dtype=values.dtype
+            )
+            return ramp + mean
+
+        def transformer(embedded, group_ids, variate_type, mask):
+            _, group_mask = t0.mask.build_attention_masks(
+                group_ids, variate_type, mask
+            )
+            weights = group_mask[:, 0].to(embedded.dtype)
+            denom = weights.sum(dim=-1, keepdim=True).clamp(min=1.0)
+            mixed = torch.einsum("pvu,upe->vpe", weights / denom, embedded)
+            return 0.5 * (embedded + mixed)
+
+        self.patch_encoder = patch_encoder
+        self.transformer = transformer
+
+    def to(self, device):
+        self._anchor = self._anchor.to(device)
+        return self
+
+    def _device(self):
+        return self._anchor.device
+
+    def parameters(self):
+        return iter([self._anchor])
+
+
 def install(monkeypatch, tmp_path):
     """Installs the fakes; returns how often each model's network loads.
 
@@ -409,7 +654,10 @@ def install(monkeypatch, tmp_path):
     loads = {}
 
     def download(checkpoint, local_files_only=False):
-        return tmp_path / checkpoint.backend / checkpoint.version
+        path = tmp_path / checkpoint.backend / checkpoint.version
+        if checkpoint.backend == "spectrum":
+            _write_spectrum_config(path, checkpoint.version)
+        return path
 
     def recipe(path):
         """The recipe of the network whose weights are at ``path``."""
@@ -426,8 +674,14 @@ def install(monkeypatch, tmp_path):
         modality = pathlib.Path(path).parent.name
         if modality == "time":
             return TimesFM(found.states, found.patch, found.freq)
-        cls = {"text": TextModel, "image": ImageModel}
-        return cls[modality](found.width)
+        if modality == "image":
+            return ImageModel(
+                found.width,
+                mid_width=found.mid_width,
+                network_kind=found.network,
+                patch=found.patch,
+            )
+        return TextModel(found.width)
 
     def pipeline(path, device_map, **settings):
         import torch  # noqa: PLC0415
@@ -449,6 +703,31 @@ def install(monkeypatch, tmp_path):
         assert path.name == "model.ckpt"
         found = recipe(path.parent)
         return TiRex(found.states, found.patch, layers=12)
+
+    def t0_network(path, *, strict=False):
+        assert strict is True
+        found = recipe(path)
+        return T0(found.states, found.patch)
+
+    def safetensors_state(file_path, device="cpu"):
+        import torch  # noqa: PLC0415
+
+        path = pathlib.Path(file_path).parent
+        recipe(path)
+        config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+        if path.name == "moment-1-small":
+            from lazy import _spectrum_moment  # noqa: PLC0415
+
+            net = _spectrum_moment.moment_from_config(config)
+            state = _seeded_state(torch, net, 0)
+            state.pop("encoder.embed_tokens.weight", None)
+            state["head.linear.weight"] = torch.zeros(1)
+            state["head.linear.bias"] = torch.zeros(1)
+            return state
+        from lazy import _spectrum_mantis  # noqa: PLC0415
+
+        net = _spectrum_mantis.mantis_backbone_cls()(config)
+        return _seeded_state(torch, net, 1)
 
     fakes.patch(
         monkeypatch,
@@ -474,6 +753,9 @@ def install(monkeypatch, tmp_path):
     monkeypatch.setattr(
         chronos.BaseChronosPipeline, "from_pretrained", pipeline
     )
+    if installed("safetensors"):
+        safetensors_torch = importlib.import_module("safetensors.torch")
+        monkeypatch.setattr(safetensors_torch, "load_file", safetensors_state)
     # The packages of TimesFM 3 and TiRex come only with their own extras
     # or installs, so their fakes stand in only where they are installed.
     if installed("timesfm3"):
@@ -484,9 +766,76 @@ def install(monkeypatch, tmp_path):
     if installed("tirex"):
         tirex = importlib.import_module("tirex")
         monkeypatch.setattr(tirex.TiRexZero, "from_pretrained", tirex_network)
+    if installed("t0"):
+        t0 = importlib.import_module("t0")
+        monkeypatch.setattr(t0.T0Forecaster, "from_pretrained", t0_network)
     return loads
 
 
 def installed(module):
     """Whether ``module`` can be imported, without importing it."""
     return importlib.util.find_spec(module) is not None
+
+
+def _write_spectrum_config(path, model):
+    """Writes a minimal fast backbone config for ``model`` in ``path``."""
+    path.mkdir(parents=True, exist_ok=True)
+    if model == "moment-1-small":
+        config = {
+            "seq_len": 512,
+            "patch_len": 8,
+            "patch_stride_len": 8,
+            "t5_config": {
+                "architectures": ["T5Model"],
+                "d_model": 512,
+                "d_ff": 32,
+                "d_kv": 64,
+                "num_heads": 4,
+                "num_layers": 1,
+                "num_decoder_layers": 0,
+                "vocab_size": 1,
+                "is_encoder_decoder": False,
+                "feed_forward_proj": "gated-gelu",
+            },
+        }
+    else:
+        config = {
+            "hidden_dim": 256,
+            "num_patches": 32,
+            "seq_len": 512,
+            "scalar_scales": [1e-2, 1.0, 1e2],
+            "hidden_dim_scalar_enc": 8,
+            "epsilon_scalar_enc": 1.1,
+            "kernel_size": 5,
+            "transf_depth": 1,
+            "transf_num_heads": 4,
+            "transf_mlp_dim": 32,
+            "transf_dim_head": 64,
+            "transf_dropout": 0.0,
+        }
+    (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (path / "model.safetensors").write_bytes(b"")
+
+
+def _seeded_state(torch, network, seed):
+    """Builds a deterministic small state dict matching ``network``."""
+    generator = torch.Generator().manual_seed(seed)
+    param_names = set(dict(network.named_parameters()))
+    state = {}
+    for name, tensor in network.state_dict().items():
+        if name not in param_names:
+            state[name] = tensor.clone()
+        elif "norm" in name and tensor.ndim == 1 and name.endswith("weight"):
+            state[name] = torch.ones_like(tensor)
+        elif name.endswith(".scale") and tensor.ndim == 1:
+            state[name] = torch.ones_like(tensor)
+        elif tensor.ndim == 1 and name.endswith("bias"):
+            state[name] = torch.zeros_like(tensor)
+        else:
+            state[name] = (
+                torch.randn(
+                    tensor.shape, generator=generator, dtype=tensor.dtype
+                )
+                * 0.02
+            )
+    return state

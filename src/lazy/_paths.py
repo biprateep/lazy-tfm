@@ -50,7 +50,15 @@ from lazy.encoders import _reading
 from lazy.models import _differentiable as differentiable
 from lazy.models import ensemble
 
-__all__ = ["INPUT", "Path", "build", "check_stage", "stages", "tensor"]
+__all__ = [
+    "INPUT",
+    "Path",
+    "build",
+    "check_stage",
+    "pipeline_of",
+    "stages",
+    "tensor",
+]
 
 INPUT = "input"
 """The name of the stage that is the raw input of every model."""
@@ -95,16 +103,53 @@ class Path:
     stage: str | None
     barriers: tuple[_steps.Barrier, ...]
     table: _Table
-    density: Callable[[Any, Any], differentiable.TorchDensity]
+    density: Callable[[Any, Any], differentiable.TorchDistribution]
     ranked: Callable[[Any], list[Any]]
     context: Any = None
+
+
+def pipeline_of(model: Any) -> pipeline.LazyPipeline | None:
+    """Returns ``model`` if a pipeline, or a ``LazyModel``'s auto-built one."""
+    if isinstance(model, pipeline.LazyPipeline):
+        return model
+    inner = getattr(model, "__dict__", {}).get("pipeline_")
+    if isinstance(inner, pipeline.LazyPipeline):
+        return inner
+    return None
+
+
+class _InputBarrierError(ValueError):
+    """Explicit ``at='input'`` encountered one or more gradient barriers."""
+
+    def __init__(
+        self, message: str, barriers: tuple[_steps.Barrier, ...]
+    ) -> None:
+        super().__init__(message)
+        self.barriers = barriers
+
+
+def _input_barrier_error(
+    label: str,
+    barriers: Sequence[_steps.Barrier],
+) -> _InputBarrierError:
+    """Builds a barrier error for explicit ``at='input'``."""
+    found = tuple(barriers)
+    details = "; ".join(
+        f"{barrier.step!r} ({barrier.reason})" for barrier in found
+    )
+    return _InputBarrierError(
+        f"{label} cannot start at at='input': the gradient does not cross"
+        f" {details}. Pass at=None to stop where the gradient ends, or use a"
+        " removal method ('permutation', 'loco', or 'shapley')",
+        found,
+    )
 
 
 def build(  # noqa: GS030 - scikit-learn's X, y.
     model: Any,
     X: Any,
     X_context: Any,
-    y_context: _typing.FloatArray,
+    y_context: Any,
     *,
     label: str,
     at: str | None = None,
@@ -121,8 +166,10 @@ def build(  # noqa: GS030 - scikit-learn's X, y.
         y_context: Its targets, shape (n_context,).
         label: What takes the gradient, for the errors, such as
             ``"method='gradient'"``.
-        at: The stage (:func:`stages`) to differentiate in; ``None`` or
-            :data:`INPUT` for as far back as a gradient reaches.
+        at: The stage (:func:`stages`) to differentiate in; ``None`` for as
+            far back as a gradient reaches, stopping at the last barrier,
+            or :data:`INPUT` to require a barrier-free path to the raw
+            input.
         items: Whether a path that reaches a ``Tabularizer`` goes through
             its encoders to the items; if not, it starts at the embeddings.
         context_rows: Whether the context rows are differentiated too. If
@@ -137,17 +184,35 @@ def build(  # noqa: GS030 - scikit-learn's X, y.
         sklearn.exceptions.NotFittedError: If the model is not fitted.
         ValueError: If the model has no differentiable forward pass, ``at``
             is not one of its stages, a barrier stands between the stage
-            and the model, or a leaf is not numeric and finite.
+            (including explicit :data:`INPUT`) and the model, or a leaf is
+            not numeric and finite.
     """
     validation.check_is_fitted(model)
+    explicit_input = at == INPUT
     at = check_stage(model, at)
     if isinstance(model, ensemble.LazyEnsembleModel):
         return _pooled(
-            model, X, X_context, y_context, label, at, items, context_rows
+            model,
+            X,
+            X_context,
+            y_context,
+            label,
+            at,
+            items,
+            context_rows,
+            explicit_input=explicit_input,
         )
-    if isinstance(model, pipeline.LazyPipeline):
+    if (pipe := pipeline_of(model)) is not None:
         return _piped(
-            model, X, X_context, y_context, label, at, items, context_rows
+            pipe,
+            X,
+            X_context,
+            y_context,
+            label,
+            at,
+            items,
+            context_rows,
+            explicit_input=explicit_input,
         )
     backend = differentiable.backend(model, label)
     (queries, named), (context, _) = (
@@ -159,13 +224,19 @@ def build(  # noqa: GS030 - scikit-learn's X, y.
     )
     aligned = backend._align_to_fit(positions, named)  # noqa: SLF001 - predict's rule.
     order = aligned.to_numpy()[0].copy()
-    leaf = _leaf(queries, context, named, label)
+    leaf = _leaf(
+        queries,
+        context,
+        named,
+        label,
+        keep_names=_inputs._has_explicit_labels(X),  # noqa: SLF001 - shared label check.
+    )
     return Path(
         (leaf,),
         None,
         (),
         lambda tensors: tensors[0][:, order],
-        _pass(backend, label, y_context),
+        _pass(model, label, y_context),
         _ranked(backend),
         None if context_rows else tensor(leaf.context)[:, order],
     )
@@ -194,8 +265,8 @@ def stages(model: Any) -> tuple[str, ...]:
             if stage == INPUT or _unlike(model, stage) is None
         )
     named = [INPUT]
-    if isinstance(model, pipeline.LazyPipeline):
-        for name, step in _flattened(model)[0]:
+    if (pipe := pipeline_of(model)) is not None:
+        for name, step in _flattened(pipe)[0]:
             named.extend(_embeddings(name, step))
             named.append(name)
     return tuple(named)
@@ -319,7 +390,9 @@ def _upto(member: Any, at: str) -> dict[str, Any]:
         _granularity.structure(step)
         if columns is None
         else {
-            str(column): _granularity.structure(step.columns[column])
+            str(column): _granularity.structure(
+                _step_item_columns(step)[column]
+            )
             for column in columns
         }
     )
@@ -349,6 +422,13 @@ def locate(
     raise AssertionError(f"check_stage lets no such stage through: {at=}")
 
 
+def _step_item_columns(step: Any) -> Any:
+    """Returns a step's resolved item-column mapping."""
+    if hasattr(step, "_item_columns"):
+        return step._item_columns()  # noqa: SLF001 - resolved item columns.
+    return step.columns
+
+
 def _embeddings(name: str, step: Any) -> dict[str, tuple[Hashable, ...]]:
     """The stages inside a step, by name: a ``Tabularizer``'s embeddings.
 
@@ -364,19 +444,22 @@ def _embeddings(name: str, step: Any) -> dict[str, tuple[Hashable, ...]]:
     """
     if not _opens(step):
         return {}
+    item_cols = _step_item_columns(step)
+    if not item_cols:
+        return {}
     found: dict[str, tuple[Hashable, ...]] = {
-        f"{name}[{column!r}]": (column,) for column in step.columns
+        f"{name}[{column!r}]": (column,) for column in item_cols
     }
-    found[f"{name}[{EVERY}]"] = tuple(step.columns)
+    found[f"{name}[{EVERY}]"] = tuple(item_cols)
     return found
 
 
 def _pass(
-    backend: Any, label: str, y_context: _typing.FloatArray
-) -> Callable[[Any, Any], differentiable.TorchDensity]:
-    """A backend's differentiable pass, as a function of two tables."""
+    model: Any, label: str, y_context: Any
+) -> Callable[[Any, Any], differentiable.TorchDistribution]:
+    """A model's differentiable pass, as a function of two tables."""
     return functools.partial(
-        differentiable.density, backend, label, y_context=y_context
+        differentiable.density, model, label, y_context=y_context
     )
 
 
@@ -391,15 +474,19 @@ def _leaf(
     context: pd.DataFrame,
     named: bool,
     label: str,
+    *,
+    keep_names: bool = False,
 ) -> _steps.Leaf:
     """A table of numbers as one leaf, each column a feature.
 
     Args:
         queries: The rows to explain, shape (n_rows, n_columns).
         context: The context rows, shape (n_context, n_columns).
-        named: Whether the table names its columns; if not, they are named
-            ``x0`` onwards.
+        named: Whether the table names its columns; if not and
+            ``keep_names`` is ``False``, they are named ``x0`` onwards.
         label: What takes the gradient, for the errors.
+        keep_names: Whether to stringify ``queries.columns`` even when
+            ``named`` is ``False`` (for non-string DataFrame labels).
 
     Returns:
         The leaf, ``NaN`` where a value is missing.
@@ -409,7 +496,7 @@ def _leaf(
     """
     names = (
         tuple(str(column) for column in queries.columns)
-        if named
+        if named or keep_names
         else tuple(f"x{i}" for i in range(queries.shape[1]))
     )
     return _steps.Leaf(
@@ -479,7 +566,7 @@ def _without_inf(
 
 
 def _flattened(
-    pipe: pipeline.LazyPipeline,
+    pipe: Any,
 ) -> tuple[list[tuple[str, Any]], Any]:
     """A pipeline's steps before its model, and the model.
 
@@ -487,19 +574,23 @@ def _flattened(
     ``<pipeline>__<step>``, and a step that a pipeline skips is left out.
 
     Args:
-        pipe: The fitted pipeline.
+        pipe: The fitted pipeline, or a ``LazyModel`` holding an auto-built
+            ``pipeline_``.
 
     Returns:
         A tuple (steps, model): the named steps in order, and the last
         estimator.
     """
+    if (resolved := pipeline_of(pipe)) is not None:
+        pipe = resolved
     steps = list(pipe.steps[:-1])
     name, model = pipe.steps[-1]
-    while isinstance(model, pipeline.LazyPipeline):
+    while (inner_pipe := pipeline_of(model)) is not None:
         steps.extend(
-            (f"{name}__{inner}", step) for inner, step in model.steps[:-1]
+            (f"{name}__{inner}", step) for inner, step in inner_pipe.steps[:-1]
         )
-        name, model = f"{name}__{model.steps[-1][0]}", model.steps[-1][1]
+        last_name, model = inner_pipe.steps[-1]
+        name = f"{name}__{last_name}"
     kept = [
         (name, step)
         for name, step in steps
@@ -509,7 +600,11 @@ def _flattened(
 
 
 def _start(
-    steps: list[tuple[str, Any]], at: str | None, label: str
+    steps: list[tuple[str, Any]],
+    at: str | None,
+    label: str,
+    *,
+    explicit_input: bool = False,
 ) -> tuple[int, tuple[Hashable, ...] | None]:
     """The number of steps that run before the leaves, and the columns.
 
@@ -517,6 +612,8 @@ def _start(
         steps: A pipeline's named steps before its model.
         at: The stage, or ``None``.
         label: What takes the gradient, for the errors.
+        explicit_input: Whether the caller passed :data:`INPUT` explicitly,
+            so any barrier between the raw input and the model raises.
 
     Returns:
         A tuple (start, columns): the position of the first step that the
@@ -524,9 +621,20 @@ def _start(
         columns of items whose embeddings it holds, else ``None``.
 
     Raises:
-        ValueError: If a later step is a barrier.
+        ValueError: If a later step is a barrier, or ``explicit_input`` is
+            ``True`` and any step (other than an opened step 0) is one.
     """
     if at is None:
+        if explicit_input:
+            barriers = [
+                barrier
+                for offset, (name, step) in enumerate(steps)
+                if not (offset == 0 and _opens(step))
+                and (barrier := _steps.barrier(name, step)) is not None
+            ]
+            if barriers:
+                raise _input_barrier_error(label, barriers)
+            return 0, None
         for index in reversed(range(len(steps))):
             step = steps[index][1]
             # Such a step is entered leaf by leaf, from its table.
@@ -552,6 +660,8 @@ def _columns(table: Any) -> list[str]:
     """A table's column names as the leaves name them, ``x0`` onwards."""
     frame, named = _inputs.to_frame(table)
     if not named:
+        if _inputs._has_explicit_labels(table):  # noqa: SLF001 - shared label check.
+            return [str(column) for column in table.columns]
         return _inputs._default_names(frame.shape[1])  # noqa: SLF001 - the shared placeholder names.
     return [str(column) for column in frame.columns]
 
@@ -602,15 +712,17 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
     pipe: pipeline.LazyPipeline,
     X: Any,
     X_context: Any,
-    y_context: _typing.FloatArray,
+    y_context: Any,
     label: str,
     at: str | None,
     items: bool,
     context_rows: bool,
+    *,
+    explicit_input: bool = False,
 ) -> Path:
     """The path through a fitted pipeline; see :func:`build`."""
     steps, model = _flattened(pipe)
-    start, embedded = _start(steps, at, label)
+    start, embedded = _start(steps, at, label, explicit_input=explicit_input)
     barriers = []
     if at is None and start:
         # Where attribution ends; an earlier barrier is never reached.
@@ -634,16 +746,22 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
         leaves, through, closed = first._leaves(  # noqa: SLF001 - the step's hook, as _fit_through is.
             queries, context, items, steps[start][0], context_rows
         )
+        if explicit_input and closed:
+            raise _input_barrier_error(label, closed)
         described = _granularity.describe(head, _columns(X))
-        leaves = [
-            _described(
-                leaf,
-                *_granularity.inside_tabularizer(
-                    first, described, leaf.names, not leaf.per_column
-                ),
+        new_leaves = []
+        for leaf in leaves:
+            leaf_sources, leaf_kinds = _granularity.inside_tabularizer(
+                first, described, leaf.names, not leaf.per_column
             )
-            for leaf in leaves
-        ]
+            if (
+                not _inputs._has_explicit_labels(X)  # noqa: SLF001 - shared label check.
+                and not leaf.grouped
+                and all(kind != "embedding" for kind in leaf_kinds)
+            ):
+                leaf = dataclasses.replace(leaf, names=leaf_sources)
+            new_leaves.append(_described(leaf, leaf_sources, leaf_kinds))
+        leaves = new_leaves
         barriers.extend(closed)
         for leaf in leaves:
             if not leaf.padded:
@@ -658,10 +776,11 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
             """The Tabularizer's columns, from its leaves."""
             return first._forward_leaves(tensors, through)  # noqa: SLF001 - as above.
     else:
+        keep_names = _inputs._has_explicit_labels(queries)  # noqa: SLF001 - shared label check.
         (queries, named), (context, _) = (
             _inputs.to_frame(part) for part in (queries, context)
         )
-        leaves = [_leaf(queries, context, named, label)]
+        leaves = [_leaf(queries, context, named, label, keep_names=keep_names)]
         described = _granularity.described_as(
             _granularity.describe(head, _columns(X)), leaves[0].names
         )
@@ -698,7 +817,7 @@ def _piped(  # noqa: GS030 - scikit-learn's X, y.
         at,
         tuple(barriers),
         table,
-        _pass(backend, label, y_context),
+        _pass(model, label, y_context),
         _ranked(backend),
         None if context_rows else _without_gradient(after, entered),
     )
@@ -708,11 +827,13 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
     model: ensemble.LazyEnsembleModel,
     X: Any,
     X_context: Any,
-    y_context: _typing.FloatArray,
+    y_context: Any,
     label: str,
     at: str | None,
     items: bool,
     context_rows: bool,
+    *,
+    explicit_input: bool = False,
 ) -> Path:
     """The path through a fitted ensemble; see :func:`build`.
 
@@ -734,19 +855,32 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
         model._member_features(model._check_features(part), members)  # noqa: SLF001 - predict's own reading.
         for part in (X, X_context)
     ]
-    paths = [
-        build(
-            member,
-            queries,
-            context,
-            y_context,
-            label=label,
-            at=at,
-            items=items,
-            context_rows=context_rows,
-        )
-        for member, queries, context in zip(members, *tables, strict=True)
-    ]
+    member_at = INPUT if explicit_input else at
+    paths: list[Path] = []
+    blocked: list[_steps.Barrier] = []
+    for name, member, queries, context in zip(
+        model.named_estimators_, members, *tables, strict=True
+    ):
+        try:
+            paths.append(
+                build(
+                    member,
+                    queries,
+                    context,
+                    y_context,
+                    label=label,
+                    at=member_at,
+                    items=items,
+                    context_rows=context_rows,
+                )
+            )
+        except _InputBarrierError as exc:
+            blocked.extend(
+                dataclasses.replace(barrier, step=f"{name}__{barrier.step}")
+                for barrier in exc.barriers
+            )
+    if blocked:
+        raise _input_barrier_error(label, blocked)
     # A member that stops at a barrier of its own has features of its
     # own, which share only their placeholder names with another member's.
     # At a stage named, the members are alike up to it, and a column of
@@ -780,13 +914,51 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
             for i, path in enumerate(paths)
         ]
 
+    classifies = getattr(model, "task_", None) == "classification"
+    grid = None if classifies else model.native_grid_
+    ordered = bool(getattr(model, "ordered_", False))
+    prior_weights = (
+        getattr(model, "class_prior_weights_", None) if classifies else None
+    )
+    member_perms: list[npt.NDArray[np.intp] | None] = []
+    if classifies:
+        classes = np.asarray(model.classes_)
+        for name, member in zip(model.named_estimators_, members, strict=True):
+            spec = ensemble._member_class_spec(member, ordered)  # noqa: SLF001 - shared alignment check.
+            if spec is None:
+                member_perms.append(None)
+                continue
+            member_classes, member_ordered = spec
+            if ensemble._check_class_order(  # noqa: SLF001 - shared alignment check.
+                member_classes, member_ordered, classes, ordered, member=name
+            ):
+                member_perms.append(None)
+            else:
+                member_perms.append(
+                    ensemble._class_permutation(  # noqa: SLF001 - shared alignment check.
+                        member_classes, classes, member=name
+                    )
+                )
+
     def density(query: list[Any], context: list[Any]) -> Any:
         """The members' densities, pooled as the ensemble pools them."""
         parts = [
             path.density(q, c)
             for path, q, c in zip(paths, query, context, strict=True)
         ]
-        return _pool(parts, model.weights_, model.pooling_, model.native_grid_)
+        if classifies:
+            pooled = _pool_classes(
+                parts,
+                model.weights_,
+                model.pooling_,
+                ordered=ordered,
+                permutations=member_perms,
+            )
+            if prior_weights is not None:
+                return pooled.reweighted(prior_weights)
+            return pooled
+        assert grid is not None
+        return _pool(parts, model.weights_, model.pooling_, grid)
 
     def ranked(tables: list[Any]) -> list[Any]:
         """The members' tables that a ranking backend reads."""
@@ -796,12 +968,19 @@ def _pooled(  # noqa: GS030 - scikit-learn's X, y.
         return found
 
     stages = {path.stage for path in paths}
+    if len(stages) == 1:
+        stage = stages.pop()
+    else:
+        stage = ", ".join(
+            f"{name}__{path.stage or INPUT}"
+            for name, path in zip(model.named_estimators_, paths, strict=True)
+        )
     leaves: list[_steps.Leaf] = []
     for path in paths:
         leaves.extend(path.leaves)
     return Path(
         tuple(leaves),
-        stages.pop() if len(stages) == 1 else None,
+        stage,
         tuple(_named_barriers(model, paths)),
         table,
         density,
@@ -830,22 +1009,33 @@ def _apart(names: list[str], paths: list[Path]) -> list[Path]:
         The paths.
     """
     seen: dict[str, Any] = {}
-    apart = set()
+    apart: set[str] = set()
     for path in paths:
         for leaf in path.leaves:
             if not leaf.per_column:
+                per_item_shape = (
+                    leaf.queries.shape[1:-1]
+                    if leaf.grouped
+                    else leaf.queries.shape[1:]
+                )
                 key = (
-                    leaf.queries.shape[1:],
+                    per_item_shape,
                     "item" if _on_the_item(leaf) else leaf.source,
                 )
-                if seen.setdefault(leaf.names[0], key) != key:
-                    apart.add(leaf.names[0])
+                for leaf_name in leaf.names:
+                    if seen.setdefault(leaf_name, key) != key:
+                        apart.add(leaf_name)
     return [
         dataclasses.replace(
             path,
             leaves=tuple(
-                dataclasses.replace(leaf, names=(f"{name}__{leaf.names[0]}",))
-                if not leaf.per_column and leaf.names[0] in apart
+                dataclasses.replace(
+                    leaf,
+                    names=tuple(
+                        f"{name}__{n}" if n in apart else n for n in leaf.names
+                    ),
+                )
+                if not leaf.per_column and any(n in apart for n in leaf.names)
                 else leaf
                 for leaf in path.leaves
             ),
@@ -880,50 +1070,112 @@ def _named_barriers(
     return found
 
 
+def _pool_classes(
+    parts: Sequence[Any],
+    weights: npt.NDArray[np.float64],
+    pooling: str,
+    *,
+    ordered: bool = False,
+    permutations: Sequence[npt.NDArray[np.intp] | None] | None = None,
+) -> differentiable.TorchCategorical:
+    """The members' categorical distributions, pooled on the graph."""
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    perms = [None] * len(parts) if permutations is None else permutations
+    categoricals: list[differentiable.TorchCategorical] = []
+    for part, perm in zip(parts, perms, strict=True):
+        if not isinstance(part, differentiable.TorchCategorical):
+            raise RuntimeError(
+                "a classifying pool expected TorchCategorical from every member"
+            )
+        if perm is not None:
+            idx = torch.as_tensor(
+                perm, dtype=torch.long, device=part.log_probabilities.device
+            )
+            part = differentiable.TorchCategorical(
+                part.log_probabilities.index_select(1, idx), ordered=ordered
+            )
+        categoricals.append(part)
+    if pooling == "linear":
+        return differentiable.TorchCategorical.mixture(
+            categoricals, weights, ordered=ordered
+        )
+    n_classes = categoricals[0].log_probabilities.shape[1]
+    floor = ensemble.LOG_FLOOR / n_classes
+    log_terms = [
+        torch.log(torch.clamp(part.probabilities(), min=floor))
+        for part in categoricals
+    ]
+    log_pool = _arrays.weighted_total(weights, log_terms)
+    return differentiable.TorchCategorical(log_pool, ordered=ordered)
+
+
+def _flatten_linear_parts(
+    parts: Sequence[differentiable.TorchDensity],
+    weights: npt.NDArray[np.float64],
+) -> tuple[tuple[differentiable.TorchDensity, ...], npt.NDArray[np.float64]]:
+    """Drops zero-weight members and flattens nested ``TorchMixture`` parts."""
+    kept_parts: list[differentiable.TorchDensity] = []
+    kept_weights: list[float] = []
+    for part, weight in zip(parts, weights, strict=True):
+        w = float(weight)
+        if w <= 0.0:
+            continue
+        if isinstance(part, differentiable.TorchMixture):
+            sub_parts, sub_weights = _flatten_linear_parts(
+                part.parts, part.weights
+            )
+            kept_parts.extend(sub_parts)
+            kept_weights.extend(float(w * sw) for sw in sub_weights)
+        else:
+            kept_parts.append(part)
+            kept_weights.append(w)
+    arr = np.asarray(kept_weights, dtype=np.float64)
+    return tuple(kept_parts), arr / arr.sum()
+
+
 def _pool(
-    parts: list[differentiable.TorchDensity],
+    parts: Sequence[differentiable.TorchDistribution],
     weights: npt.NDArray[np.float64],
     pooling: str,
     grid: grid_lib.Grid,
-) -> differentiable.TorchHistogram:
-    """The members' densities pooled on the pooling grid, on the graph.
+) -> differentiable.TorchDensity:
+    """Pools continuous member densities on the autograd graph.
 
-    As :func:`lazy.models.ensemble._pool` pools their numpy twins: each
-    member's masses in the grid's bins, not renormalized, then their
-    weighted mean (``"linear"``) or the weighted mean of the logarithms of
-    their floored densities (``"geometric"``); the histogram renormalizes
-    the pooled row.
+    For ``"linear"``, returns a
+    :class:`~lazy.models._differentiable.TorchMixture` of the positive-weight
+    members' own densities (flattening nested mixtures), matching
+    :func:`lazy.models.ensemble._pool`. For ``"geometric"``, pools
+    floored log-densities on ``grid`` and returns a ``TorchHistogram``.
 
     Args:
         parts: One density per member, all with the same rows.
         weights: The members' weights, shape (n_members,), summing to one.
         pooling: ``"geometric"`` or ``"linear"``.
-        grid: The pooling grid.
+        grid: The pooling grid (used by ``"geometric"``).
 
     Returns:
-        The pooled histogram on the grid's bins.
+        The pooled ``TorchMixture`` (``"linear"``) or ``TorchHistogram``
+        (``"geometric"``).
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
+    density_parts: list[differentiable.TorchDensity] = []
+    for part in parts:
+        if isinstance(part, differentiable.TorchCategorical):
+            raise RuntimeError(
+                "a continuous pool expected TorchDensity from every member"
+            )
+        density_parts.append(part)
+    if pooling == "linear":
+        kept_parts, kept_weights = _flatten_linear_parts(density_parts, weights)
+        return differentiable.TorchMixture(kept_parts, kept_weights)
     widths = torch.as_tensor(grid.widths)
     floor = ensemble.LOG_FLOOR / (grid.y_max - grid.y_min)
     densities = [
         part._bin_densities(grid)  # noqa: SLF001 - one implementation.
-        for part in parts
+        for part in density_parts
     ]
-    if pooling == "linear":
-        total = _arrays.weighted_total(
-            weights, [density * widths for density in densities]
-        )
-        # A bin that no member fills: log(0) there would make the
-        # gradient of the whole row NaN.
-        filled = total > 0
-        log_total = torch.where(
-            filled,
-            torch.log(torch.where(filled, total, torch.ones_like(total))),
-            torch.full_like(total, -torch.inf),
-        )
-        return differentiable.TorchHistogram(grid.edges, log_total)
     total = _arrays.weighted_total(
         weights, [torch.log(density + floor) for density in densities]
     )

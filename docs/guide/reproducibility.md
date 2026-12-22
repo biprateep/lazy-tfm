@@ -1,6 +1,6 @@
 # Reproducibility and provenance
 
-A prediction from LAZY is fixed by the checkpoint, the context, the seed and
+A prediction from lazy is fixed by the checkpoint, the context, the seed and
 the shared parameters, up to the rounding of the machine it runs on, and for
 LimiX-2 by the kind of device (see [Across devices](#across-devices)).
 This page describes how each is pinned and recorded, and which settings change a
@@ -100,7 +100,7 @@ single bins by up to 15%. The CRPS moved by 0.0002 on `yacht` and 0.00003 on
 DC1, and the NLL by 0.0018 and 0.0016 (see [Measurement
 setup](scaling.md#measurement-setup)), about as much as with a change of
 seed. TabPFN's own int8 cache, which
-LAZY uses only when asked with `kv_cache="int8"`, moves densities by about
+lazy uses only when asked with `kv_cache="int8"`, moves densities by about
 half a percent of the peak for a typical row, and up to 3% (see
 {doc}`scaling`). Precision changes a prediction by the same kind of
 rounding: `mixed_precision=True` uses each model's reduced-precision path on a
@@ -109,10 +109,12 @@ GPU, and every model computes in float32 on a CPU.
 ## Across machines
 
 On one machine, the same inputs, settings and seed give the same densities to
-the bit, run after run. On another machine they can differ, because the
+the bit, run after run. On a GPU, TabICL's answer does not depend on what
+other processes hold, as long as the memory its plan counts on is actually
+free at each stage (see {doc}`../models/tabicl`). On another machine they can differ, because the
 processor and the libraries' code paths round differently. For most backends
-this is float rounding; for TabPFN on a CPU, and for any backend in bfloat16,
-it is a few percent of a density's peak:
+this is float rounding; for any backend in bfloat16, it is a few percent of a
+density's peak:
 
 | Backend | Another thread count, kernel set or BLAS path, on a CPU | Cause |
 |---|---:|---|
@@ -121,28 +123,29 @@ it is a few percent of a density's peak:
 | LimiX-2 | within $10^{-4}$ relatively | float32 rounding |
 | TabFM, float32 (the CPU default) | up to $6 \times 10^{-6}$ of the peak | float32 rounding |
 | TabFM, bfloat16 | 2% to 4% of the peak | bfloat16 keeps 8 bits of mantissa |
-| TabPFN | 4% to 8% of the peak | its fingerprint feature (below) |
+| TabPFN | up to $5 \times 10^{-6}$ of the peak | float32 rounding (fingerprint disabled below) |
 
 The figures are the largest difference, over 50 rows and 200 bins of
 `DC1_GRID`, between two runs on one 4-core x86 CPU that differed in one thing:
 the torch thread count (one or four), torch's vector kernels
 (`ATEN_CPU_CAPABILITY`), or MKL's code path (`MKL_CBWR`). Two processors
 differ in the same ways: that CPU differed by the same amounts from a GitHub
-runner (TabPFN, TabFM) and from a maintainer's machine (Kumo, TabICL). For
-LimiX-2, the figure is not a measured difference but the tolerance that
-densities recorded on a maintainer's machine meet on GitHub's runners.
+runner (TabFM) and from a maintainer's machine (Kumo, TabICL). For TabPFN, the
+row above was measured the same way on one 16-core AMD CPU after disabling the
+fingerprint feature (4.6e-6 across threads, 4.4e-6 for AVX2 vs AVX-512, and
+4.6e-6 for `MKL_CBWR=COMPATIBLE`). For LimiX-2, the figure is not a measured
+difference but the tolerance that densities recorded on a maintainer's machine
+meet on GitHub's runners.
 
-TabPFN adds a *fingerprint* feature: a hash of each row of its preprocessed
-data, which helps the model tell identical rows apart. The data it hashes is
-float32, so a difference in its last bit, which another processor's
-arithmetic produces, gives that row a different hash. The model then sees a
-different value of that feature, and its density moves by several percent of
-the peak. Without the fingerprint, TabPFN differs across machines by about
-$10^{-5}$ of the peak. This is upstream TabPFN's behavior, which LAZY's pinned
-recipe keeps. On GitHub's runners, the split follows the CPU vendor: AMD's
-EPYC 7763, 9V74 and 9V45 agree to $5 \times 10^{-6}$ of the peak, Intel's
-Xeon 6975P-C and Platinum 8573C agree bit for bit, and the two vendors differ
-by about 4%, whether or not the processor has AVX-512.
+Upstream TabPFN adds a *fingerprint* feature: a hash of each row of its
+preprocessed data, which helps the model tell identical rows apart. Because the
+hashed data is float32, a difference in its last bit gives that row a different
+hash. Without disabling it, that moves TabPFN's density by 4% to 8% of the peak
+on one CPU when a setting differs, and by about 4% between AMD and Intel GitHub
+runners (AMD EPYC 7763, 9V74 and 9V45 vs Intel Xeon 6975P-C and Platinum
+8573C). A pretrained encoder running at another batch size triggers the same
+flip. lazy disables the fingerprint feature in its pinned TabPFN recipes, so
+predictions do not flip with last-bit rounding.
 
 So compare results from different machines with scores over many rows (the
 CDE loss, CRPS or NLL), not density by density.
@@ -150,8 +153,11 @@ CDE loss, CRPS or NLL), not density by density.
 Three things make LimiX-2's answer for a row independent of which other
 rows share its chunk. The first is that each member's preprocessing is
 fitted on the context alone (upstream's column filter, categorical detection
-and category encoding also see the queries, and LAZY gives LimiX-2 every
-column as numbers). The second is that the feature positional embedding has its own
+and category fitting also use the training rows only, though its
+``onehot_size_fallback`` size guard inspects the combined context and query
+matrix; lazy runs that guard on the context too, and encodes only the columns
+`categorical_features` marks, with no heuristic detection). The second is that
+the feature positional embedding has its own
 random generator (upstream draws it from the global one after advancing it by
 an amount that depends on the chunk's size). The third is the ported cache.
 The answers are statistically, not bitwise, those of upstream's
@@ -162,10 +168,10 @@ The answers are statistically, not bitwise, those of upstream's
 Kumo Tabular draws each member's sign flips and column shuffles with a torch
 random generator. A CPU generator and a CUDA generator give different streams
 for the same seed, and NVIDIA's package draws on the device that runs the
-model (NVIDIA/structured-data-models#1339). So LAZY draws them on a CPU
+model (NVIDIA/structured-data-models#1339). So lazy draws them on a CPU
 generator on every device and moves them to the device, and the same
 `random_state` gives the same ensemble on a CPU and on a GPU. On a CPU these
-are NVIDIA's own draws. A Kumo model saved by LAZY before 0.6 still draws on
+are NVIDIA's own draws. A Kumo model saved by lazy before 0.6 still draws on
 the device it runs on, so it repeats its answers on the same kind of device.
 
 Each backend was fitted afresh on each device, in float32 with
@@ -187,8 +193,8 @@ GPU of an Apple silicon Mac they agree with the CPU to the same rounding (see
 {doc}`hardware`).
 
 LimiX-2 adds a random feature positional embedding to its feature tokens.
-LAZY draws it with a generator seeded per member. A CPU generator and a CUDA
-generator give different streams for the same seed, so LAZY draws it on a CPU
+lazy draws it with a generator seeded per member. A CPU generator and a CUDA
+generator give different streams for the same seed, so lazy draws it on a CPU
 generator, in float32, on every device, and moves it to the device that runs
 the model. So a CPU and a GPU start from the same draw for the same
 `random_state`; with `mixed_precision=True` on a GPU it is then rounded to

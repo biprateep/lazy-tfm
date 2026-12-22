@@ -25,16 +25,16 @@ lazy asks the user to do as little as possible. `docs/guide/philosophy.md` state
   - `pipeline.py` holds `LazyPipeline`, a scikit-learn pipeline with the density methods of the model at its end. Its `fit` also trains a step that must train through the model, such as the `Tabularizer`'s adaptive reducer (`encoders/_adaptive.py`), which is opt-in.
   - `_steps.py` holds the step contract of gradients: each step's gradient kind and its forward on torch tensors. `_sklearn_forwards.py` holds the forwards of fitted scikit-learn transformers, and `_paths.py` the path of a gradient through a model, a pipeline or an ensemble.
   - `encoders/` holds `BaseEncoder`, the contract of the transformers that turn items which are not table cells into table columns (`_base.py`), their registry, the cache of their embeddings (`_cache.py`) and `Tabularizer`, which encodes the columns of items of a table and reduces their embeddings together (`tabularizer.py`).
-  - `time.py`, `image.py` and `text.py` hold the encoders of each kind of item: a pretrained one, which runs one of several networks pinned to a commit on the Hugging Face Hub (`encoders/_pretrained.py` holds their contract; `models/_hub.py` pins the weights), and classical ones, fixed computations that need no download.
+  - `time.py`, `spectrum.py`, `image.py` and `text.py` hold the encoders of each kind of item: a pretrained one, which runs one of several networks pinned to a commit on the Hugging Face Hub (`encoders/_pretrained.py` holds their contract; `models/_hub.py` pins the weights), and classical ones, fixed computations that need no download.
   - `augment.py` holds the augmentations: steps that transform a table or the items of a column, trained on nothing; an ensemble of seeded copies of a pipeline averages over them.
   - `testing.py` holds the checks that a backend runs with its real weights, which lazy runs on its own backends and exports for a backend in another package. Such a package names its class in the entry point group `lazy_tfm.backends`, which `models/registry.py` loads.
   - `interp.py` holds `explain`, the entry point for interpretability: attributions of a predicted distribution to the features, of the raw input or of any stage of a pipeline.
   - `grid.py`, `distributions.py` and `metrics.py` hold the output grids, the native distributions and the scores.
-  - `datasets.py` is the data API: `load_dataset` and `list_datasets` load every benchmark (OpenML datasets, DC1 from Zenodo, PLAsTiCC from Zenodo through `_plasticc.py`, MulTaBench from the Hugging Face Hub through `_multabench.py`, the regression tasks of TabArena and OpenML-CTR23 from OpenML with their split files, through `_openml_tasks.py` and the tables `_tabarena.py` and `_ctr23.py`, generated data), and every benchmark loads through them. It also holds the DC1 photometry tools. `selection.py` and `plotting/` hold the photometric-redshift selection function and figures.
+  - `datasets.py` is the data API: `load_dataset` and `list_datasets` load every benchmark (OpenML datasets, DC1 from Zenodo, PLAsTiCC from Zenodo through `_plasticc.py`, MulTaBench from the Hugging Face Hub through `_multabench.py`, the regression and classification tasks of TabArena and the regression tasks of OpenML-CTR23 from OpenML with their split files, through `_openml_tasks.py` and the tables `_tabarena.py` and `_ctr23.py`, generated data), and every benchmark loads through them. It also holds the DC1 photometry tools. `selection.py` and `plotting/` hold the photometric-redshift selection function and figures.
   - `_cli.py` is the `lazy` command.
 - `tests/lazy/`: the test suite. `fakes/` stands in for each backend's upstream package. `golden/` holds densities, and encoder embeddings, recorded on a CPU from the real checkpoints by `record_golden.py`.
 - `docs/`: the Sphinx site in MyST Markdown, built by Read the Docs. `docs/tutorials/*.py` are py:percent sources; the executed notebooks live on the orphan branch `tutorials`. `docs/conf.py` writes the model tables and the tutorial gallery at build time.
-- `CHANGELOG.md`: user-visible changes, in Keep a Changelog format.
+- `CHANGELOG.md`: user-visible changes, in Keep a Changelog format. `changelog.d/` holds the entries for the next release, one fragment per change, which the release step collates into it.
 
 ### Commands
 
@@ -44,9 +44,9 @@ Run the checks that `CONTRIBUTING.md` lists before every push.
 
 ### Behaviour to know
 
-- `predict` returns the mode of each row's density when `method=` is left out, with a `FutureWarning`: from 0.8.0 the default is the median. `predict(method=...)` picks a point estimate without the warning.
-- `predict_proba` returns densities on a grid, not class probabilities; `predict_pdf` is an alias.
-- `score` returns the negative CDE loss, not R².
+- A regressor's `predict` returns the median of each row's native distribution when `method=` is left out; `"mean"` is native too, and `"mode"` stays on the default grid. A `y_grid` puts every method on that grid. A classifier's `predict` returns the most probable class.
+- `predict_proba` returns densities on a grid, not class probabilities; `predict_pdf` is an alias. A target of classes (`task=`, read from its type by default) makes a classifier, whose `predict_proba` returns class probabilities in the order of `classes_` and whose `predict_pdf` raises. A boolean target on a backend without a class head is not classes yet: it still regresses on 0 and 1, with a `FutureWarning`.
+- `score` returns minus the task's proper score, not R² or accuracy: the CRPS for a regressor, the full Brier score for nominal classes, the RPS for ordered classes. It scores the native distribution and ignores the constructor's `y_grid`; only a `y_grid` passed to `score` changes that.
 - The 15 checkpoints and their default versions are pinned in `models/_hub.py`, and each backend pins its recipe per checkpoint version.
 
 ### Code
@@ -60,7 +60,7 @@ Run the checks that `CONTRIBUTING.md` lists before every push.
 - Follow the Google Python Style Guide as `pyproject.toml` configures ruff and mypy: 80 columns, module imports, annotations on every signature. The feature matrix is `X` and the target `y`, as scikit-learn names them. The code-style skill in `.claude/skills/code-style/` (checks GS001 to GS030) applies too; where it and this section disagree, the skill wins.
 - Estimators follow scikit-learn: `__init__` stores its arguments verbatim and validates nothing, `fit` validates and does the work, fitted attributes end in `_`, and `get_params`, `set_params` and `clone` behave as scikit-learn's do (`clone` round-trips).
 - Every backend meets the contract on `ContextEnsembleEstimator`. Shared code never names a backend; a backend's needs are class attributes or hooks.
-- Until 1.0, a minor release may change the API, as `CHANGELOG.md` states. Every change to something users rely on (a name, a default, a return value, a saved-file format) needs a decision and a `CHANGELOG.md` line.
+- Until 1.0, a minor release may change the API, as `CHANGELOG.md` states. Every change to something users rely on (a name, a default, a return value, a saved-file format) needs a decision and a changelog entry.
 
 ### Numerics
 
@@ -83,8 +83,8 @@ Run the checks that `CONTRIBUTING.md` lists before every push.
 
 ### Output changes
 
-- An output change alters a result for the same inputs and seed, including through a recipe, a checkpoint pin or a default version: a density, a quantile, a point estimate, a score, a default, or what a saved model or cache file holds. A new or corrected field of `provenance_` needs a `CHANGELOG.md` line.
-- It needs a test that shows the new result, golden densities re-recorded with `tests/lazy/record_golden.py` in the same change, and a `CHANGELOG.md` line that says so.
+- An output change alters a result for the same inputs and seed, including through a recipe, a checkpoint pin or a default version: a density, a quantile, a point estimate, a score, a default, or what a saved model or cache file holds. A new or corrected field of `provenance_` needs a changelog entry.
+- It needs a test that shows the new result, golden densities re-recorded with `tests/lazy/record_golden.py` in the same change, and a changelog entry that says so.
 - Data and checkpoints that a released version downloads are never deleted or moved.
 
 ### Documentation
@@ -105,7 +105,7 @@ Run the checks that `CONTRIBUTING.md` lists before every push.
 ### Commits and the changelog
 
 - A commit makes one small change and passes every test that passed before it. Its subject is an imperative sentence of at most 72 characters that describes behaviour; a body explains why.
-- Each user-visible change gets a line under "Unreleased" in `CHANGELOG.md`, in prose.
+- Each user-visible change gets a changelog entry in prose: a fragment `changelog.d/<issue>.<type>.md`, as `CONTRIBUTING.md` describes. A pull request never edits `CHANGELOG.md`; one with no user-visible change takes the label `no-changelog`.
 
 ## Part 2: Sessions working through `joshspeagle`
 
@@ -177,7 +177,7 @@ Read the tracking issue "Audit and roadmap", the open phase issue and its decisi
 Two kinds of work go to the sessions working through `biprateep` on Biprateep's machines (Part 3):
 
 - A GPU step needs a GPU, real weights on a GPU, or a maintainer's local data, and no on-request workflow can run it. Examples are a GPU benchmark and a checkpoint run on a GPU. Checkpoint tests on a CPU run in the checkpoint-tests workflow instead.
-- A research item is on the research track (#31). Biprateep works on it interactively in a local session.
+- A research item is on the research track (#31). Biprateep works on it interactively in a local session. joshspeagle may also direct one in a Part 2 session, as "For a research item" below describes.
 
 Labels carry the work between the two kinds of session:
 
@@ -185,8 +185,8 @@ Labels carry the work between the two kinds of session:
 |---|---|---|
 | `needs-gpu` | A GPU step waits for a local session. | Part 2, or Part 3 when it releases a step |
 | `research` | The issue is on the research track. The label stays until the issue closes. | A maintainer, or Part 2 |
-| `local-running` | A local session has claimed the issue. | Part 3 |
-| `local-result` | A result or a finding is on the issue, unread by Part 2. | Part 3 |
+| `local-running` | A local session has claimed the issue. | Part 3, or a Part 2 session that joshspeagle directs |
+| `local-result` | A result or a finding is on the issue, unread by Part 2. | Part 3, or a Part 2 session that joshspeagle directs |
 
 For a GPU step:
 
@@ -197,6 +197,7 @@ For a GPU step:
 For a research item:
 
 - Do not work on an issue labelled `research`: no experiments, prototypes or pull requests for it. A comment that adds a source or a related finding is allowed.
+- The exception: joshspeagle asks, in the session, for work on a named research item. Then follow Part 3's "Research" steps, with joshspeagle in place of Biprateep, and run the work on joshspeagle's machine.
 - Open a new research question as an issue labelled `research`, and mention `@biprateep` in a comment.
 - A finding that changes `lazy` becomes a task issue without `research`, which Part 2 may take.
 

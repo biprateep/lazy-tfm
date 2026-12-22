@@ -24,6 +24,7 @@ import lazy
 
 STAND_INS = {
     "causilo.CausiloRegressor": fake_causilo.Regressor,
+    "causilo.CausiloClassifier": fake_causilo.Classifier,
     "tabpfn.TabPFNRegressor": fake_tabpfn.Regressor,
     "tabpfn.inference.InferenceEngine": fake_tabpfn.Executor,
     "tabicl.TabICLRegressor": fake_tabicl.Regressor,
@@ -34,7 +35,7 @@ STAND_INS = {
     "chronos.chronos_bolt.ChronosBoltModelForForecasting": (
         fake_encoders.ChronosModel
     ),
-    "chronos.chronos2.model.Chronos2Model": fake_encoders.ChronosModel,
+    "chronos.chronos2.model.Chronos2Model": fake_encoders.Chronos2Model,
     "transformers.BertModel": fake_encoders.TextModel,
     "transformers.Qwen3Model": fake_encoders.TextModel,
     "transformers.PreTrainedTokenizerFast": fake_encoders.Tokenizer,
@@ -42,6 +43,7 @@ STAND_INS = {
     "transformers.TimesFm2_5Model": fake_encoders.TimesFM,
     "timesfm3.torch.TimesFM3Torch": fake_encoders.TimesFM3,
     "tirex.TiRexZero": fake_encoders.TiRex,
+    "t0.T0Forecaster": fake_encoders.T0,
 }
 """Each fake class, by the dotted name of the upstream class it replaces."""
 

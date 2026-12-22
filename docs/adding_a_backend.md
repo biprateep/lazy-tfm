@@ -1,6 +1,6 @@
 # Adding a backend
 
-A backend is one pretrained in-context model behind LAZY's shared interface.
+A backend is one pretrained in-context model behind lazy's shared interface.
 It lives in its own module in `src/lazy/models/` as a subclass of
 {class}`~lazy.models.ContextEnsembleEstimator`, which already does everything
 the models have in common: it validates the parameters, fetches the pinned
@@ -21,12 +21,16 @@ describes.
 A backend declares its model's capabilities as class attributes
 (`native_output`, `native_transforms`, `auto_tokens`,
 `supports_native_bagging`, `member_combination`, `kv_cache_modes`,
-`has_softmax`, `native_outlier_clipping` and the rest, documented on
-{class}`~lazy.models.ContextEnsembleEstimator`) and implements `_fit_group`,
-`_predict_group` and `_native_grid`. Its constructor takes every uniform
-parameter as a keyword with the shared default, stores each one verbatim, and
-takes nothing else positionally and gives every parameter a default, so that `cls()` builds a working estimator; `register` refuses a class that falls
-short of this.
+`kv_cache_rtol`, `has_softmax`, `native_outlier_clipping` and the rest,
+documented on {class}`~lazy.models.ContextEnsembleEstimator`) and implements
+`_fit_group`, `_predict_group` and `_native_grid`. Its constructor takes every
+uniform parameter as a keyword with the shared default, stores each one
+verbatim, and takes nothing else positionally and gives every parameter a
+default, so that `cls()` builds a working estimator; `register` refuses a class
+that falls short of this. `kv_cache_rtol` (default `1e-5`) sets how closely
+cached and uncached outputs agree on a CPU in conformance checks (`1e-4` for
+TabPFN, TabICL, TabFM, LimiX-2 and Causilo; `1e-3` for Kumo Tabular); under
+mixed precision on a GPU they agree to that precision's rounding instead.
 
 The backend also names its upstream package and pins its recipe as class
 attributes. `upstream_package` is the package that `_import_backend` imports,
@@ -72,7 +76,11 @@ What a backend must do around the whole fit goes in
 parameter is validated (TabFM clips the context targets to its bins' support
 there), and `_after_fit`, which runs once the fit has succeeded and
 `provenance_` is checked (LimiX records each member's pipeline there), rather
-than in an override of `_fit`.
+than in an override of `_fit`. Backend-specific parameter validation goes in
+`_check_backend_params`, which runs after uniform parameter validation and
+before the checkpoint loads for either task (and may record resolved parameters
+as fitted attributes); regression-only resolution runs right after it in
+`_check_regression_params`.
 
 `_predict_group` receives a chunk of prepared queries and must return a
 {mod}`lazy.distributions` object of the kind `native_output` declares (a
@@ -94,9 +102,33 @@ in a single call.
 
 A backend may also implement `_forward_group`, its prediction on torch's
 autograd graph, for gradient attributions and adapters; its docstring states
-the contract. TabPFN's builds on upstream's `differentiable_input`; TabICL's
-writes upstream's preprocessing in torch and runs its network's training
-forward, which gives the inference forward's quantiles; LimiX-2's refits
+the contract. It takes a keyword `context_moves`, true when the context may
+hold other values than the fit's, as while an adaptive reducer trains, and
+passed only then, so a pass written before it still serves the gradient
+methods; an adaptive reducer refuses a backend whose hook does not take it.
+When it is true, every step that the backend's package fitted on the fit's
+context is fitted again on the context passed, as a fit on it would fit it:
+`lazy.testing`'s `the_gradient_pass_follows_a_context_that_moves` checks that
+the pass on a context moved nonlinearly gives the means of `predict` of the
+model fitted on it. It also takes a keyword `members`, the positions in the
+group of the members to run, passed only when some but not all of the
+group's members run, as at an adaptive reducer's training step
+(`members_per_step`); the pass then runs those members alone and combines
+them as it combines the group's, each member counted once. An adaptive
+reducer refuses, before it fits anything, a backend whose hook does not take
+it, if some group holds more than one member, unless
+`members_per_step=None`. A member keeps its own randomness, such as its
+column order or its seed: `lazy.models._differentiable.member_runs` maps
+members to the runs of a package that runs fewer members than the group
+serves. `lazy.testing`'s `the_gradient_pass_runs_the_members_it_is_given`
+checks that two single members of a group give different passes, and,
+unless the backend sets `members_pool_as_groups = False` (TabFM, whose
+members average their logits), that the pass of both is the two combined as
+`member_combination` combines groups. TabPFN's builds on upstream's
+`differentiable_input`;
+TabICL's writes upstream's preprocessing in torch, fitting upstream's encoder
+and ensemble generator again on a context that moves, and runs its network's
+training forward, which gives the inference forward's quantiles; LimiX-2's refits
 each member's pipeline on the context passed and runs its network outside
 inference mode;
 TabFM's fits each level's classifier on the detached context, for its
@@ -110,7 +142,7 @@ A pass that runs the transforms and the clip of its own package returns
 True from `_differentiates_own_recipe` for the fits it covers, and
 `_check_differentiable` then accepts them; without it, a fit with a transform
 or a clip of the package is refused. TabPFN's covers v3.5's recipe and its
-soft clip: it adds the fingerprint and softly clips the raw columns as
+soft clip: it softly clips the raw columns as
 upstream's `predict` does, before upstream's differentiable input. TabICL's
 covers its `"none"` and `"power"` members and its clip: it writes them in
 torch, and fits a `"power"` member's Yeo-Johnson powers again for a context
@@ -122,7 +154,9 @@ context at hand, and takes the views' values from upstream's fit, with the
 gradient of the torch steps (`_differentiable.pinned`), so that the network
 reads what `predict` hands it, to the bit. Causilo's covers the recipes of
 both versions: it writes their views in torch and runs every member of
-upstream's plan. The Gaussian ranks of the context are steps, so it takes
+upstream's plan, which, on a context that moves, upstream's own preparation
+of a fit's context makes again on it (the columns retained, their order and
+ties, and each member's signs). The Gaussian ranks of the context are steps, so it takes
 them, and the constants fitted from them, from upstream's own fit on the
 context at hand. Its other statistics take their values from upstream's fit
 too, with the gradient of the same arithmetic in torch, so each view is
@@ -152,16 +186,29 @@ interpretability guide gives the smoothed rank and its bandwidth.
 
 A backend whose pass reads a missing value, `NaN`, as its `predict` reads
 it, with a gradient of 0 in that value, sets `differentiable_missing = True`.
-TabPFN's, TabICL's and TabFM's do: TabICL's and TabFM's fill it with its
-context column's mean (`_differentiable.mean_filled`), as upstream's imputer
-does. Without the flag, `_differentiable_density` refuses a `NaN`.
+TabPFN's, TabICL's, TabFM's, LimiX-2's, Causilo's and Kumo Tabular's do.
+TabICL's and TabFM's fill it with its context column's mean
+(`_differentiable.mean_filled`), as upstream's imputer does, and Causilo's
+fills it with the mean of the column's observed values. The networks of
+LimiX-2 and Kumo Tabular read a `NaN` themselves. Without the flag,
+`_differentiable_density` refuses a `NaN`.
+
+Inside `_differentiable.constant_context()`, a differentiable pass whose
+context needs no gradient may encode the context once without autograd and
+decode queries against it, keeping only the queries on the autograd graph.
+`ContextEnsembleEstimator._caches_context(X)` holds the shared condition: it
+returns `True` when `_differentiable.caches_constant_context()` is active,
+`self.kv_cache is not False`, and `not (torch.is_grad_enabled() and
+X.requires_grad)`. A backend combines `_caches_context(X)` with any checks
+specific to its own cache (LimiX-2 pairs it with
+`_limix_stream.cache_supported`).
 
 A backend that computes in bfloat16 under `mixed_precision` sets
 `mixed_precision_dtype = "bfloat16"`, as TabFM does; the default is
 `"float16"`. Under `mixed_precision`, a forward pass and `predict` round
 along different paths, and `_context_rounding` allows the context check of
-`lazy.interp` 8 unit roundoffs of that type (2^-8 of the targets' scale for
-float16, 2^-5 for bfloat16) in place of 1e-3.
+`lazy.interp` 32 unit roundoffs of that type (2^-6 of the targets' scale for
+float16, 2^-3 for bfloat16) in place of 1e-3.
 
 Every prediction reaches the model through those two methods. The base class
 cuts the queries into chunks, under one progress bar per call, and works
@@ -220,7 +267,7 @@ def _rebuild_caches(self):
         self._record_missing(handle)
 ```
 
-TabICL, Kumo Tabular and LimiX-2 implement both hooks. A backend whose
+TabICL, Kumo Tabular, LimiX-2 and Causilo implement both hooks. A backend whose
 handles hold no cache keeps the defaults, which pickle a handle whole and
 rebuild nothing. TabPFN's regressors still pickle their caches.
 `copy.deepcopy` goes through the same hooks, so a deep copy also rebuilds
@@ -285,10 +332,14 @@ TabPFN's inference precision).
 Code shared by every backend never names one. Where a backend needs more than
 the contract above from the rest of the package, it overrides a hook that the
 package calls on every registered class, and each hook does nothing by
-default. The class attribute `cpu_note` is a clause that the warning about
-running on a CPU appends after "runs slowly on CPU" (TabPFN's says how many
-context rows it accepts there), and `context_limit_note` says what is known
-of the model's context limit, `recommended_max_context`, in the warning about
+default. The class attribute `cpu_friendly` (default `False`) marks a backend
+usable on a CPU for every version, and `cpu_friendly_versions` (default `()`)
+lists specific versions that run at a usable speed on a CPU (e.g.,
+`("v3.5-fast",)` for TabPFN, `("v1-small",)` for Kumo Tabular, `("v1.0",)` for
+Causilo); `_is_cpu_friendly(version)` drives the CPU slowness warnings.
+`cpu_note` is a clause that the warning about running on a CPU appends after
+"runs slowly on CPU" (TabPFN's says how many context rows it accepts there), and
+`context_limit_note` says what is known of the model's context limit, `recommended_max_context`, in the warning about
 a larger context (LimiX-2 degrades beyond it, while Kumo Tabular was only
 pretrained up to it); without one, the warning says the model degrades. The
 classmethod `prefetch` fetches what the
@@ -302,6 +353,34 @@ cannot, and `lazy setup` runs it for every backend, or for those named on its
 command line: it prints a line saying what it did, skips a backend whose extra
 is not installed, and returns whether the backend is complete (TabFM installs
 its repository build, and LimiX downloads its source).
+
+## Classes
+
+A backend classifies once it implements `_fit_class_group` and
+`_predict_class_group`, the class counterparts of `_fit_group` and
+`_predict_group` (see {doc}`guide/classification`). Let
+`width = self._group_n_classes()` (equal to `self.n_classes_` outside
+opt-in ECOC). `_fit_class_group` gets the group's prepared context and its
+classes as codes in `[0, width)`, and returns a handle; `_predict_class_group`
+returns each query's log-probability of each class, shape `(n_queries, width)`,
+`-inf` for a class its context lacked. The shared layer reads the labels,
+stratifies the bags by class, and averages the groups' probabilities by their
+members' weights. `class_shuffle` asks the model to present the classes in its
+own order to each member, as its classifier does.
+
+Every version the backend classifies with is listed in the class attribute
+`max_classes`, mapped to the number of classes its model takes; a version
+whose package goes further lists in `many_classes` how, `"hierarchical"` or
+`"ecoc"`. A target with more classes than a version takes refuses before any
+weights load unless `many_classes` covers it or the caller passes
+`class_extension="ecoc"` to run lazy's shared base-`M` ECOC reduction.
+A backend without the two class hooks refuses classes with
+`NotImplementedError`, also before loading. Implementing `_forward_class_group`
+to return a {class}`~lazy.models._differentiable.TorchCategorical` enables
+gradient attributions and adaptive reducer training for classifiers;
+{mod}`lazy.testing` checks class predictions and gradients via
+`the_class_gradient_pass_matches_predict`, and verifies that a single-class
+context loads no weights.
 
 ## A skeleton
 
@@ -372,6 +451,9 @@ class MyModelHistogram(_ensemble.ContextEnsembleEstimator):
         outlier_threshold: float | str | None = "auto",
         progress: _progress.Progress = "auto",
         verbose: bool = False,
+        task: str = "auto",
+        class_shuffle: bool = True,
+        class_prior: Any = "context",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -390,6 +472,9 @@ class MyModelHistogram(_ensemble.ContextEnsembleEstimator):
         self.outlier_threshold = outlier_threshold
         self.progress = progress
         self.verbose = verbose
+        self.task = task
+        self.class_shuffle = class_shuffle
+        self.class_prior = class_prior
 
     def _fit_group(
         self,
@@ -446,7 +531,7 @@ start.
 | ---- | ----- | ---------- |
 | A pinned checkpoint, with a full commit hash, for every version | `CHECKPOINTS` and `DEFAULT_VERSIONS` in `src/lazy/models/_hub.py` | `register`, `test_registry.py` |
 | A pinned recipe for every version | the backend's `recipes` | `register` |
-| A pip extra, also named in the `all` extra, that requires the locked release of the upstream package and caps below its next minor release | `[project.optional-dependencies]` in `pyproject.toml` | `test_backend_completeness.py`, `test_packaging.py` |
+| A pip extra, also named in the `all` extra, that requires the locked release of the upstream package and caps below its next minor release | `[project.optional-dependencies]` in `pyproject.toml` | `test_backend_completeness.py`, `test_lockfile.py` |
 | The upstream package among the optional modules mypy may miss | `[[tool.mypy.overrides]]` in `pyproject.toml` | mypy, without the extras installed |
 | A description of every checkpoint for the docs' tables | the fields above, in `CHECKPOINTS` in `src/lazy/models/_hub.py` | `test_backend_completeness.py` |
 | A one-sentence account of the method for the docs' tables | the backend's `method_note` | `test_backend_completeness.py` |
@@ -458,7 +543,7 @@ start.
 | A checkpoint run on an Apple silicon Mac, where MPS agrees with the CPU, and a row in its table | `docs/guide/hardware.md` | `test_golden.py` on a Mac or in the Apple-GPU workflow, review |
 | A row in the hand-written model list | `docs/installation.md` | review |
 | The quantile method the model expects, if not numpy's `"linear"` | the backend's `quantile_method`, and its `_import_backend` for upstream's quantile steps | review, `test_compat.py` |
-| A line in the changelog | `CHANGELOG.md`, under `[Unreleased]` | review |
+| A line in the changelog | `changelog.d/<issue>.added.md` | review |
 
 The fake replaces what the backend needs from outside the package (the
 upstream model, its network, the checkpoint download) with stand-ins whose
@@ -499,10 +584,10 @@ only imports: scikit-learn 1.10 computes quantiles by numpy's
 backend sets `quantile_method` to the method its model was trained with;
 every model so far expects `"linear"`. lazy's own quantile transforms take
 it. Where the model's own steps fit a subclass of scikit-learn's
-`QuantileTransformer`, the backend's `_import_backend` passes the class to
-`lazy._compat.use_quantile_method`, as TabPFN's does for its
-`AdaptiveQuantileTransformer`. A subclass that computes its own quantiles,
-as LimiX's does, needs nothing.
+`QuantileTransformer` that inherits scikit-learn's fit, the backend's
+`_import_backend` passes the class to `lazy._compat.use_quantile_method`. A
+subclass that computes its own quantiles, as LimiX's and TabPFN 10.5's do, needs
+nothing.
 
 ## A backend in its own package
 
@@ -573,12 +658,16 @@ package and its version, such as `"lazy-mymodel 1.0"`, or the module of a
 class passed to `register`. It is `None` for lazy's own backends.
 
 {mod}`lazy.testing` holds the checks that lazy runs on its own backends with
-their real weights: the registration and scikit-learn's rules for a
-constructor, the common API, the uniform features (the cache, chunking,
+their real weights: the registration (including disallowed overrides of `fit`,
+`_fit`, `_distribution_chunks`, or a derived prediction method: `predict`,
+`predict_proba`, `predict_quantiles`, `predict_interval`, `predict_cdf`,
+`predict_pit`, `predict_distribution`, or `_predict_distribution`), scikit-learn's
+rules for a constructor, the common API, row alignment under query permutation
+and named-column reordering, the uniform features (the cache, chunking,
 bagging, the transforms, missing values) and, for a backend with a
-differentiable forward pass, gradients through {func}`lazy.interp.explain`
-and its reading of a missing value. A backend without that pass skips the
-last three. In the package's tests:
+differentiable forward pass, gradients through {func}`lazy.interp.explain` and
+its reading of a missing value. A backend without that pass skips the last
+three. In the package's tests:
 
 ```python
 import pytest

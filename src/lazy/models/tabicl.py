@@ -34,27 +34,40 @@ Compared with :class:`lazy.models.tabfm.TabFMHistogram`, this backbone is far
 smaller (a ~100 MB checkpoint rather than ~6.6 GB) and much faster, at the cost
 of a density whose resolution is set by the spacing of the quantiles rather
 than by the data.
+
+A target of classes runs TabICL's own classifier (``TabICLClassifier``), from
+a checkpoint of its own beside the regressor's, on the same members: each
+member also shifts the classes (``class_shuffle``), its logits are averaged
+over the members and the softmax is taken at a temperature of 0.9, as
+upstream's ``predict_proba`` does. The network takes ten classes; beyond
+them it runs upstream's hierarchy of classifiers, which has no key/value
+cache, so ``kv_cache`` is then off.
 """
 
 from __future__ import annotations
 
 import collections
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 import contextlib
+import contextvars
 import dataclasses
+import functools
 import itertools
 import math
 from typing import Any
 
 import numpy as np
+from sklearn import base as sklearn_base
 from sklearn import preprocessing
 
 from lazy import _typing
+from lazy import _warnings
 from lazy import distributions
 from lazy import grid as grid_lib
 from lazy.models import _device
 from lazy.models import _differentiable
 from lazy.models import _ensemble
+from lazy.models import _hub
 from lazy.models import _locks
 from lazy.models import _members
 from lazy.models import _progress
@@ -62,9 +75,11 @@ from lazy.models import _quantile_head
 from lazy.models import _weights
 
 __all__ = [
+    "AUTO_CLASS_SHUFFLE_METHOD",
     "AUTO_FEAT_SHUFFLE_METHOD",
     "AUTO_NORM_METHODS",
     "AUTO_OUTLIER_THRESHOLD",
+    "AUTO_SOFTMAX_TEMPERATURE",
     "NATIVE_PAD",
     "NATIVE_QUANTILE_BINS",
     "TabICLQuantile",
@@ -101,13 +116,16 @@ it then returns every value unchanged.
 """
 
 _PINNED_REGRESSOR_ARGS: dict[str, Any] = {
-    # Members per forward pass.
+    # The most members per forward pass; on a GPU, fewer when one pass's
+    # column embeddings would not fit (see _memory_plan).
     "batch_size": 8,
     # FlashAttention-3 needs its own package on a Hopper GPU, and swaps the
     # attention kernel where it runs; off, so that the kernel never depends
     # on what happens to be installed.
     "use_fa3": False,
-    # Where the column embeddings are kept between layers: memory only.
+    # Where the column embeddings wait for the row-wise stage. On a CPU
+    # upstream keeps them where they are computed; on a GPU, _memory_plan
+    # replaces these with an explicit place and an inference config.
     "offload_mode": "auto",
     "disk_offload_dir": None,
     # The checkpoint is handed over by path; a missing file is an error,
@@ -121,6 +139,83 @@ _PINNED_REGRESSOR_ARGS: dict[str, Any] = {
 }
 """Every other TabICLRegressor argument, pinned. None of them changes an answer
 beyond float rounding, but none is left to upstream either.
+"""
+
+_MEMORY_SHARE = 0.6
+"""The largest share of the GPU memory the process may still allocate
+(:func:`lazy.models._device.dedicated_memory_left`) that a pass's column
+embeddings, beside the key/value caches already recorded, may take."""
+
+_CHUNK_MEMORY_SHARE = 0.25
+"""The largest share of the GPU memory the process may hold in all
+(:func:`lazy.models._device.memory_allowance`) that upstream sizes a planned
+pass's chunks for, in place of the memory free at the time, so that how the
+rows and columns are chunked does not depend on other processes."""
+
+_CHUNK_MEMORY_FLOOR = 2 * 2**30
+"""The bytes a planned pass's chunks are sized for where a quarter of the
+allowance is less, as long as the plan leaves that much: the floor raises the
+quarter, never beyond the room."""
+
+_CONTEXT_HEADROOM = 512 * 2**20
+"""Bytes of the allowance left to the CUDA context and other device memory
+that PyTorch's allocator does not count. Fixed, so that the chunks never
+depend on a measurement; the context took 329 MiB on an RTX 5080 with torch
+2.14 and CUDA 13 after a fit and a prediction."""
+
+
+@dataclasses.dataclass
+class _Chunking:
+    """What a planned pass's chunks are sized beside, and what befell them.
+
+    Attributes:
+        residents: :attr:`_MemoryPlan.residents`.
+        short: The allowance and the weights' bytes, when the plan left less
+            room than upstream's smallest chunk needs; None otherwise.
+        out_of_memory: The stages a chunk of which ran out of memory, which
+            upstream then ran again in smaller chunks.
+    """
+
+    residents: int
+    short: tuple[int, int] | None = None
+    out_of_memory: set[str] = dataclasses.field(default_factory=set)
+
+
+_CHUNKING: contextvars.ContextVar[_Chunking | None] = contextvars.ContextVar(
+    "_CHUNKING", default=None
+)
+"""The running pass's :class:`_Chunking`; None outside a plan, where upstream
+sizes the chunks for the memory free."""
+
+_HOST_COLUMN_CONFIG: dict[str, Any] = {
+    # Upstream's offload would otherwise use page-locked memory, which
+    # PyTorch rounds up to a power of two and caches after use, and staging
+    # buffers that the shared network's managers keep; ordinary memory of
+    # the exact size goes back to the system when freed.
+    "max_pinned_memory_mb": 0,
+    "use_async": False,
+}
+"""Upstream's column-stage settings on a GPU: embeddings that leave it go to
+ordinary host memory."""
+
+AUTO_CLASS_SHUFFLE_METHOD = "shift"
+"""How members permute the classes when ``class_shuffle=True``."""
+
+AUTO_SOFTMAX_TEMPERATURE = 0.9
+"""The classifier's softmax temperature under ``softmax_temperature="auto"``."""
+
+_CLASS_RECIPES: dict[str, dict[str, Any]] = {
+    "v2": {
+        "class_shuffle_method": AUTO_CLASS_SHUFFLE_METHOD,
+        "softmax_temperature": AUTO_SOFTMAX_TEMPERATURE,
+        # The members' logits are averaged, then the softmax taken.
+        "average_logits": True,
+        # Above the network's ten classes, upstream's hierarchy.
+        "support_many_classes": True,
+    },
+}
+"""The classifier's own settings beyond the regressor's recipe, by version:
+the values TabICLClassifier 2.2.1 defaults to, each passed explicitly.
 """
 
 _RECIPES: dict[str, dict[str, Any]] = {
@@ -193,9 +288,11 @@ class TabICLQuantile(
             rows alone, but the batch shape can change the kernels: on a
             CPU, a one-row chunk differs by a few parts in a million of the
             quantiles' spread.
-        softmax_temperature: Only ``"auto"``: TabICL's quantile head has no
-            softmax for a temperature to divide, so any other value raises
-            ValueError. Recorded in ``provenance_`` as None.
+        softmax_temperature: Only ``"auto"`` for a regression: TabICL's
+            quantile head has no softmax for a temperature to divide, so any
+            other value raises ValueError, and ``provenance_`` records None.
+            A classifier divides its averaged logits by it; ``"auto"`` is
+            upstream's 0.9.
         mixed_precision: On CUDA, TabICL's float16 autocast for every
             context size (``use_amp=True``; upstream's own ``"auto"`` would
             turn it on only from 1,024 context rows or 60 features).
@@ -208,6 +305,12 @@ class TabICLQuantile(
             unchanged.
         progress: A progress bar over the query rows.
         verbose: Print log messages to stdout.
+        task: ``"auto"``, ``"regression"`` or ``"classification"``.
+        class_shuffle: TabICL's shifts of the classes per member
+            (``class_shuffle_method="shift"``; ``"none"`` when False).
+        class_prior: Target class prior for classifiers: ``"context"`` (the
+            default), ``"uniform"``, a mapping ``{label: weight}``, or a
+            sequence of weights matching ``classes_``.
 
     Attributes:
         grid_: The resolved default output grid.
@@ -217,8 +320,8 @@ class TabICLQuantile(
             three bins that ``ContextEnsembleEstimator`` gives it.
         checkpoint_: The pinned checkpoint file, a :class:`pathlib.Path`.
         provenance_: Which weights, code and ensemble answered, as a dict.
-        regressor_: The fitted ``tabicl.TabICLRegressor``, when one serves
-            the whole ensemble.
+        regressor_: The fitted ``tabicl.TabICLRegressor``, or for classes the
+            ``tabicl.TabICLClassifier``, when one serves the whole ensemble.
         handles_: Per member group, the fitted regressors that run it, with
             the members each stands for (also in ``provenance_``).
         n_quantiles_: How many quantiles the backbone returns per row.
@@ -261,6 +364,9 @@ class TabICLQuantile(
     kv_cache_rtol = 1e-4
     cpu_friendly = True
     recipes = _RECIPES
+    # Beyond 10 classes, TabICL's classifier runs a hierarchy of them.
+    max_classes = dict.fromkeys(_RECIPES, 10)
+    many_classes = dict.fromkeys(_RECIPES, "hierarchical")
     outlier_threshold_key = "outlier_threshold"
 
     def __init__(  # noqa: D107 - arguments documented on the class.
@@ -283,6 +389,10 @@ class TabICLQuantile(
         outlier_threshold: float | str | None = "auto",
         progress: _progress.Progress = "auto",
         verbose: bool = False,
+        task: str = "auto",
+        class_shuffle: bool = True,
+        class_prior: Any = "context",
+        class_extension: str = "auto",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -301,17 +411,87 @@ class TabICLQuantile(
         self.outlier_threshold = outlier_threshold
         self.progress = progress
         self.verbose = verbose
+        self.task = task
+        self.class_shuffle = class_shuffle
+        self.class_prior = class_prior
+        self.class_extension = class_extension
 
     def _after_fit(self) -> None:
-        # The base class keeps the one group's handle; regressor_ is the
-        # TabICLRegressor itself, when one serves the whole ensemble.
-        handle = self.__dict__.pop("regressor_", None)
-        if handle is not None and len(handle.regressors) == 1:
-            self.regressor_ = handle.regressors[0]
+        self._expose_regressor()
         # Every regressor runs on the one shared network, whose head fixes
         # how many quantiles a row gets.
         network = self.handles_[0].regressors[0].model_
         self.n_quantiles_ = int(network.num_quantiles)
+
+    def _expose_regressor(self) -> None:
+        """Sets ``regressor_`` to upstream's estimator, when one serves all.
+
+        The base class keeps the one group's handle there.
+        """
+        handle = self.__dict__.pop("regressor_", None)
+        if handle is not None and len(handle.regressors) == 1:
+            self.regressor_ = handle.regressors[0]
+
+    def _fit_classes(self, X: Any, y: _typing.IntArray) -> None:
+        super()._fit_classes(X, y)
+        self._expose_regressor()
+
+    def _checkpoint_spec(self) -> _hub.Checkpoint:
+        # The classifier's weights are a file of their own.
+        if self._classifies():
+            return _hub.get_checkpoint(
+                self.backend or "", f"{self.version}:classifier"
+            )
+        return super()._checkpoint_spec()
+
+    def _has_softmax(self) -> bool:
+        return self._classifies()
+
+    def _auto_softmax_temperature(self) -> float | None:
+        if self._classifies():
+            return float(_CLASS_RECIPES[self.version]["softmax_temperature"])
+        return super()._auto_softmax_temperature()
+
+    def _class_shuffle_method(self) -> str:
+        """Upstream's ``class_shuffle_method``; ``"none"`` for a regression."""
+        if not (self._classifies() and self.class_shuffle):
+            return "none"
+        return str(_CLASS_RECIPES[self.version]["class_shuffle_method"])
+
+    def _fit_class_group(
+        self,
+        X: _typing.FloatArray,
+        y: _typing.IntArray,
+        group: _members.MemberGroup,
+    ) -> _RegressorGroup:
+        if np.unique(y).size > self.max_classes[self.version]:
+            # Upstream's hierarchy of classifiers refuses a key/value cache.
+            self.kv_cache_ = False
+        return self._fit_members(X, y, group)
+
+    def _predict_class_group(
+        self, handle: _RegressorGroup, X: _typing.FloatArray
+    ) -> _typing.FloatArray:
+        # Each classifier's logits are its members' average; the group's,
+        # the average of those by the members each stands for, as upstream
+        # averages all its members' before the softmax.
+        total = sum(handle.weights)
+        pooled: Any = 0.0
+        for classifier, weight in zip(
+            handle.regressors, handle.weights, strict=True
+        ):
+            self._attach_network(classifier)
+            with (
+                _lending(classifier),
+                self._planned_prediction(classifier, len(X)),
+            ):
+                logits = _averaged_logits(classifier, X)
+            pooled = pooled + (weight / total) * logits
+        logits = np.full((len(X), self._group_n_classes()), -np.inf)
+        # A bag that lacks a class has no column for it.
+        present = np.asarray(handle.regressors[0].classes_, dtype=np.intp)
+        logits[:, present] = pooled / self._temperature()
+        return logits
 
     def _fit_group(
         self,
@@ -330,7 +510,7 @@ class TabICLQuantile(
     def _fit_members(
         self,
         X: _typing.FloatArray,
-        y: _typing.FloatArray,
+        y: _typing.FloatArray | _typing.IntArray,
         group: _members.MemberGroup,
     ) -> _RegressorGroup:
         """Regressors that together run exactly the group's members.
@@ -345,10 +525,14 @@ class TabICLQuantile(
         same member, so each norm method runs once and is weighted by the
         members it stands for.
 
+        A classifier's members also differ by their shift of the classes,
+        so with class shuffles on they are all distinct members.
+
         Args:
             X: The group's prepared context features, float64, shape
                 ``(n_rows, n_features)``.
-            y: Their standardized targets, float32, shape ``(n_rows,)``.
+            y: Their standardized targets, float32, or their classes' codes,
+                shape ``(n_rows,)``.
             group: The members to run.
 
         Returns:
@@ -371,29 +555,39 @@ class TabICLQuantile(
             )
         )
         shuffle = AUTO_FEAT_SHUFFLE_METHOD if group.feature_shuffle else "none"
+        varied = shuffle != "none" or self._class_shuffle_method() != "none"
         n_members = group.n_members
         planned = collections.Counter(
             methods[i % len(methods)] for i in range(n_members)
         )
 
-        def fit(n: int, norm_methods: list[str], seed: int) -> Any:
-            regressor = self._regressor(n, norm_methods, shuffle, seed)
-            with self._shared_network(regressor):
-                regressor.fit(X, y)
-            return _order_members(regressor, norm_methods)
-
         # Each regressor, with the members it stands for by norm method.
         fitted: list[tuple[Any, collections.Counter[str]]] = []
-        if shuffle != "none" or n_members <= len(methods):
+
+        def fit(n: int, norm_methods: list[str], seed: int) -> Any:
+            # The caches of the group's regressors before it are resident.
+            return self._fit_regressor(
+                X,
+                y,
+                (n, norm_methods, shuffle, seed),
+                earlier=[regressor for regressor, _ in fitted],
+            )
+
+        if varied or n_members <= len(methods):
             first = fit(n_members, methods, group.seed)
             fitted.append((first, _members_run(first)))
             if fitted[0][1].total() < n_members and _n_shuffles(first) == 1:
+                # Dropped, and its cache with it, before the others fit.
                 fitted = []
+                del first
         if not fitted:
-            fitted = [
-                (fit(1, [m], group.seed), collections.Counter({m: planned[m]}))
-                for m in methods
-            ]
+            for m in methods:
+                fitted.append(
+                    (
+                        fit(1, [m], group.seed),
+                        collections.Counter({m: planned[m]}),
+                    )
+                )
         while (remaining := n_members - sum(c.total() for _, c in fitted)) > 0:
             seed = _extra_seed(group.seed, len(fitted))
             regressor = fit(remaining, methods, seed)
@@ -417,21 +611,34 @@ class TabICLQuantile(
         shuffle: str,
         seed: int,
     ) -> Any:
-        """A ``TabICLRegressor`` with every argument set here.
+        """A ``TabICLRegressor``, or ``TabICLClassifier``, set here in full.
 
         Nothing is left to upstream's defaults: the uniform parameters drive
         what they mean, and the rest of the recipe is pinned
         (:data:`AUTO_NORM_METHODS`, :data:`AUTO_FEAT_SHUFFLE_METHOD`,
-        :data:`AUTO_OUTLIER_THRESHOLD`, :data:`_PINNED_REGRESSOR_ARGS`).
+        :data:`AUTO_OUTLIER_THRESHOLD`, :data:`_PINNED_REGRESSOR_ARGS`, and
+        for classes :data:`_CLASS_RECIPES`).
         """
         tabicl = self._import_backend()
         threshold = self.outlier_threshold_
-        return tabicl.TabICLRegressor(
+        estimator = tabicl.TabICLRegressor
+        cache = self.kv_cache
+        task: dict[str, Any] = {}
+        if self._classifies():
+            estimator = tabicl.TabICLClassifier
+            # Off above ten classes (_fit_class_group).
+            cache = self.kv_cache_
+            task = {
+                **_CLASS_RECIPES[self.version],
+                "class_shuffle_method": self._class_shuffle_method(),
+                "softmax_temperature": self._temperature(),
+            }
+        return estimator(
             n_estimators=n_estimators,
             norm_methods=norm_methods,
             feat_shuffle_method=shuffle,
             outlier_threshold=_CLIP_OFF if threshold is None else threshold,
-            kv_cache=self.kv_cache,
+            kv_cache=cache,
             # The pinned checkpoint is handed over by path, never left to
             # TabICL's own default, which upstream is free to bump: this way
             # `CHECKPOINTS` is the authority on which weights answer.
@@ -443,10 +650,232 @@ class TabICLQuantile(
             use_amp=self.mixed_precision_,
             random_state=seed,
             **_PINNED_REGRESSOR_ARGS,
+            **task,
         )
 
+    def _fit_regressor(
+        self,
+        X: _typing.FloatArray,
+        y: _typing.FloatArray | _typing.IntArray,
+        members: tuple[int, list[str], str, int],
+        *,
+        earlier: list[Any],
+    ) -> Any:
+        """One regressor, fitted on the shared network under a memory plan.
+
+        Args:
+            X: The group's prepared context features.
+            y: Their standardized targets, or class codes.
+            members: Upstream's ``n_estimators``, norm methods, feature
+                shuffle method and seed, as a tuple.
+            earlier: The group's regressors fitted before it, whose caches,
+                with those of the model's groups before, are resident.
+
+        Returns:
+            The fitted ``TabICLRegressor``, its members in a fixed order.
+        """
+        n, norm_methods, shuffle, seed = members
+        regressor = self._regressor(n, norm_methods, shuffle, seed)
+        with self._shared_network(regressor) as config:
+            plan = _UNPLANNED
+            if config is not None and regressor.kv_cache:
+                plan = self._memory_plan(
+                    config,
+                    _cycled(norm_methods, n),
+                    X.shape,
+                    resident=self._recorded_caches(config, earlier),
+                )
+                regressor.set_params(**plan.regressor_args())
+            try:
+                with _chunks_beside(plan):
+                    regressor.fit(X, y)
+            finally:
+                _release_network_cache(regressor)
+        return _order_members(regressor, norm_methods)
+
+    def _memory_plan(
+        self,
+        config: dict[str, Any],
+        counts: collections.Counter[str],
+        shape: tuple[int, ...],
+        *,
+        caches: bool = True,
+        resident: int = 0,
+    ) -> _MemoryPlan:
+        """Members per pass, and where a GPU keeps their column embeddings.
+
+        Upstream embeds every column of a pass's members over every row it
+        is given, and holds the embeddings until the row-wise stage has
+        read them, beside the key/value caches of the members before. The
+        pass takes the most members, of the pinned ``batch_size`` halved
+        until they fit, whose embeddings take at most
+        :data:`_MEMORY_SHARE` of the memory the process may still allocate
+        (:func:`lazy.models._device.dedicated_memory_left`) beside the
+        caches the pass records after the members before it. When the
+        caches alone exceed that share, the model warns, and the
+        embeddings are planned against it alone. Where not even one
+        member's embeddings fit, they wait in host memory, one member at a
+        time, and the model warns. The plan also counts what the pass holds
+        on the GPU at most, for the size of upstream's chunks
+        (:attr:`_MemoryPlan.residents`).
+
+        Args:
+            config: The network's configuration.
+            counts: Members by norm method, as upstream runs them, each
+                norm method in passes of its own.
+            shape: The rows each member embeds and the context's columns,
+                (n_rows, n_columns).
+            caches: Whether the pass records the members' key/value caches,
+                as a fit does; a prediction records none.
+            resident: Bytes of the model's key/value caches already
+                recorded, which the pass holds beside its own.
+
+        Returns:
+            The plan; :data:`_UNPLANNED` on a device without memory of its
+            own.
+        """
+        left = _device.dedicated_memory_left(self.device_)
+        if left is None:
+            return _UNPLANNED
+        n_rows, n_columns = shape
+        embeddings, cache = _member_bytes(
+            config,
+            n_rows,
+            n_columns,
+            mixed_precision=self.mixed_precision_,
+            cache_mode=self.kv_cache,
+        )
+        if not caches:
+            cache = 0
+        n_members = counts.total()
+        budget = _MEMORY_SHARE * left
+        crowded = n_members * cache > budget
+        if crowded:
+            _warnings.warn(
+                f"{self.display_name}'s key/value caches need "
+                f"{n_members * cache / 1e9:.1f} GB, more than "
+                f"{_MEMORY_SHARE:.0%} of the {left / 1e9:.1f} GB the process "
+                f"may still allocate on the GPU ({n_rows:,} context rows). "
+                'kv_cache="repr" or kv_cache=False, or fewer context rows, '
+                "need less.",
+                _ensemble.PerformanceWarning,
+            )
+        batch = _planned_batch(
+            counts, embeddings, cache, budget, crowded=crowded
+        )
+        if batch is not None:
+            held = _pass_residents(counts, embeddings, cache, batch)
+            return _MemoryPlan(batch, "gpu", "device", resident + held)
+        _warnings.warn(
+            f"{self.display_name}'s column embeddings of one member need "
+            f"{embeddings / 1e9:.1f} GB ({n_rows:,} rows by {n_columns:,} "
+            f"columns), more than {_MEMORY_SHARE:.0%} of the "
+            f"{left / 1e9:.1f} GB the process may still allocate on the "
+            "GPU leaves beside the key/value caches, so they wait in host "
+            "memory, which is slower. Fewer columns keep them on the GPU: "
+            "max_features, or a reducer before the model.",
+            _ensemble.PerformanceWarning,
+        )
+        held = _pass_residents(counts, 0, cache, 1)
+        return _MemoryPlan(1, "cpu", "host", resident + held)
+
+    def _plans_memory(self) -> bool:
+        """Whether the model plans its passes for a GPU's own memory."""
+        return _device.has_dedicated_memory(self.device_)
+
     @contextlib.contextmanager
-    def _shared_network(self, regressor: Any) -> Iterator[None]:
+    def _planned_prediction(
+        self, regressor: Any, n_queries: int
+    ) -> Iterator[None]:
+        """Runs a prediction under a plan for its own rows.
+
+        A cached regressor embeds the queries only, one without a cache the
+        context and the queries together; the caches of every member of
+        the model are resident by then, counted as allocated for the
+        members per pass and as resident for the chunks. The regressor's
+        plan for its context is back on exit, so that its provenance and
+        pickle keep it.
+
+        Args:
+            regressor: A fitted ``TabICLRegressor`` with its network.
+            n_queries: The rows of the prediction.
+
+        Yields:
+            Nothing.
+        """
+        config = getattr(regressor, "model_config_", None)
+        if config is None or not self._plans_memory():
+            yield
+            return
+        cached = getattr(regressor, "model_kv_cache_", None) is not None
+        n_rows = n_queries + (0 if cached else int(regressor.n_samples_in_))
+        plan = self._memory_plan(
+            config,
+            _members_run(regressor),
+            (n_rows, int(regressor.n_features_in_)),
+            caches=False,
+            resident=self._recorded_caches(config),
+        )
+        before = {
+            name: getattr(regressor, name)
+            for name in ("batch_size", "offload_mode", "inference_config")
+        }
+        _set_plan(regressor, plan.regressor_args())
+        try:
+            with _chunks_beside(plan):
+                yield
+        finally:
+            _set_plan(regressor, before)
+
+    def _recorded_caches(
+        self, config: dict[str, Any], also: list[Any] | None = None
+    ) -> int:
+        """The bytes of the key/value caches the model has recorded so far.
+
+        Counted from their shapes, never measured.
+
+        Args:
+            config: The network's configuration.
+            also: Regressors not yet in ``handles_`` whose caches count
+                too, as a group's earlier regressors during its fit.
+
+        Returns:
+            The bytes of every cache of the model's regressors.
+        """
+        regressors = itertools.chain(
+            itertools.chain.from_iterable(
+                handle.regressors for handle in getattr(self, "handles_", [])
+            ),
+            also or [],
+        )
+        return sum(self._cache_bytes(config, fitted) for fitted in regressors)
+
+    def _cache_bytes(self, config: dict[str, Any], regressor: Any) -> int:
+        """The bytes of a fitted regressor's key/value caches, if it has any.
+
+        Args:
+            config: The network's configuration.
+            regressor: A fitted ``TabICLRegressor``.
+
+        Returns:
+            The bytes its members' caches take, by :func:`_member_bytes`;
+            0 for a regressor without a cache.
+        """
+        if getattr(regressor, "model_kv_cache_", None) is None:
+            return 0
+        _, cache = _member_bytes(
+            config,
+            int(regressor.n_samples_in_),
+            int(regressor.n_features_in_),
+            mixed_precision=self.mixed_precision_,
+            cache_mode=regressor.kv_cache,
+        )
+        return _members_run(regressor).total() * cache
+
+    @contextlib.contextmanager
+    def _shared_network(
+        self, regressor: Any
+    ) -> Iterator[dict[str, Any] | None]:
         """Has a regressor's fit load its network through the shared cache.
 
         Upstream's ``fit`` builds a fresh ``TabICL`` from the checkpoint
@@ -466,11 +895,13 @@ class TabICLQuantile(
             regressor: An unfitted ``TabICLRegressor``.
 
         Yields:
-            Nothing; the regressor's own loader is back on exit.
+            The network's configuration, as upstream's checkpoint records it,
+            or None for a regressor that is not upstream's; the regressor's
+            own loader is back on exit.
         """
         load = getattr(type(regressor), "_load_model", None)
         if load is None:  # Not upstream's regressor: nothing to share.
-            yield
+            yield None
             return
         cache_key = _weights.key(
             self.backend,
@@ -479,11 +910,12 @@ class TabICLQuantile(
             self.device_,
             "float32",
             load,
+            checkpoint_key=getattr(self._checkpoint_spec(), "key", None),
         )
         network, config, path = _weights.network(
             cache_key,
-            lambda: _differentiable.frozen_on_load(
-                _load_network(regressor, load)
+            lambda: _chunked_for_allowance(
+                _differentiable.frozen_on_load(_load_network(regressor, load))
             ),
         )
 
@@ -495,7 +927,7 @@ class TabICLQuantile(
         regressor._load_model = shared  # noqa: SLF001 - upstream's loader.
         try:
             with _locks.network_lock(network):
-                yield
+                yield config
         finally:
             del regressor._load_model  # noqa: SLF001 - upstream's loader.
 
@@ -534,7 +966,10 @@ class TabICLQuantile(
         answers = []
         for regressor in handle.regressors:
             self._attach_network(regressor)
-            with _lending(regressor):
+            with (
+                _lending(regressor),
+                self._planned_prediction(regressor, len(X)),
+            ):
                 answers.append(
                     np.asarray(
                         regressor.predict(X, output_type="raw_quantiles"),
@@ -551,6 +986,121 @@ class TabICLQuantile(
             quantile_levels(self.n_quantiles_), quantiles
         )
 
+    def _check_differentiable(self, context_moves: bool = False) -> None:
+        if (
+            self._classifies()
+            and self.n_classes_ > self.max_classes[self.version]
+            and not self._uses_lazy_ecoc()
+        ):
+            raise NotImplementedError(
+                "TabICL hierarchical classification (more than "
+                f"{self.max_classes[self.version]} classes) has no "
+                "differentiable forward pass (#788); refit with "
+                "class_extension='ecoc' for a differentiable multi-class pass, "
+                "or use a non-gradient attribution method ('permutation', "
+                "'loco', 'shapley')"
+            )
+        super()._check_differentiable(context_moves)
+
+    def _forward_class_group(
+        self,
+        handle: _RegressorGroup,
+        X: Any,
+        y: _typing.IntArray,
+        query: Any,
+        group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
+        members: Sequence[int] | None = None,
+    ) -> _differentiable.TorchCategorical:
+        del group  # Unused: the handle holds the group's classifiers.
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        full = torch.full(
+            (len(query), self._group_n_classes()),
+            -math.inf,
+            dtype=torch.float64,
+        )
+        present, local_y = np.unique(y, return_inverse=True)
+        if present.size < 2:
+            full[:, int(present[0])] = 0.0
+            return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+        cached = self._caches_context(X)
+        n_present = int(present.size)
+        run_weights = _runs(handle, members)
+        total_weight = sum(weight for _, weight in run_weights if weight)
+        pooled: Any = 0.0
+        for classifier, (runs, weight) in zip(
+            handle.regressors, run_weights, strict=True
+        ):
+            if not weight:
+                continue
+            self._attach_network(classifier)
+            generator = (
+                _refitted(classifier, X)
+                if context_moves
+                else classifier.ensemble_generator_
+            )
+            views = _differentiable.ensemble_views(
+                generator, X, query, generator.unique_filter_.features_to_keep_
+            )
+            features = _differentiable.ensemble_members(views, generator)
+            patterns: list[Any] = []
+            for configs in generator.ensemble_configs_.values():
+                patterns.extend(pattern for _, pattern in configs)
+            y_members = torch.as_tensor(
+                np.stack([np.asarray(p)[local_y] for p in patterns]),
+                dtype=torch.float32,
+                device=self.device_,
+            )
+            chosen_patterns = patterns
+            inverse: Any = None
+            if runs is not None:
+                ran, inverse = np.unique(runs, return_inverse=True)
+                features = features[ran]
+                y_members = y_members[ran]
+                chosen_patterns = [patterns[r] for r in runs]
+            features = features.to(self.device_)
+            cache_mode = (
+                "kv"
+                if classifier.kv_cache is True
+                else str(classifier.kv_cache)
+            )
+            with _lending(classifier):
+                model = classifier.model_
+                _differentiable.frozen(model)
+                with torch.autocast(
+                    torch.device(self.device_).type,
+                    dtype=torch.float16,
+                    enabled=self.mixed_precision_,
+                ):
+                    if cached:
+                        out = _cached_forward(
+                            model,
+                            features,
+                            y_members,
+                            cache_mode=cache_mode,
+                            return_logits=True,
+                            inference_config=classifier.inference_config_,
+                        )
+                    else:
+                        out = _training_forward(model, features, y_members)[
+                            ..., :n_present
+                        ]
+            if inverse is not None:
+                out = out[torch.as_tensor(inverse, device=out.device)]
+            avg: Any = 0.0
+            for member_out, pattern in zip(
+                out.float(), chosen_patterns, strict=True
+            ):
+                avg = avg + member_out[..., pattern]
+            avg = avg / len(chosen_patterns)
+            pooled = pooled + (weight / total_weight) * avg.cpu().double()
+        full[:, np.asarray(present, dtype=np.intp)] = (
+            pooled / self._temperature()
+        )
+        return _differentiable.TorchCategorical(full, ordered=self.ordered_)
+
     def _forward_group(
         self,
         handle: _RegressorGroup,
@@ -558,6 +1108,9 @@ class TabICLQuantile(
         y: _typing.FloatArray,
         query: Any,
         group: _members.MemberGroup,
+        *,
+        context_moves: bool = False,
+        members: Sequence[int] | None = None,
     ) -> _differentiable.TorchQuantiles:
         del group  # Unused: the handle holds the group's regressors.
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
@@ -575,10 +1128,21 @@ class TabICLQuantile(
         scale32 = np.float32(y_scaler.scale_[0])
         mean32 = np.float32(y_scaler.mean_[0])
         cached = self._caches_context(X)
-        answers = []
-        for regressor in handle.regressors:
+        answers, weights = [], []
+        for regressor, (runs, weight) in zip(
+            handle.regressors, _runs(handle, members), strict=True
+        ):
+            if not weight:
+                continue
             self._attach_network(regressor)
-            members = _members_features(regressor, X, query).to(self.device_)
+            features = _members_features(
+                regressor, X, query, moves=context_moves
+            )
+            if runs is not None:
+                # A run that serves several of the members runs once.
+                ran, inverse = np.unique(runs, return_inverse=True)
+                features = features[ran]
+            features = features.to(self.device_)
             with _lending(regressor):
                 # Both forwards keep the queries' graph. Mixed precision
                 # autocasts as upstream's predict does.
@@ -590,18 +1154,23 @@ class TabICLQuantile(
                     enabled=self.mixed_precision_,
                 ):
                     out = model.quantile_dist(
-                        _cached_forward(model, members, y_train)
+                        _cached_forward(model, features, y_train)
                         if cached
-                        else _training_forward(model, members, y_train)
+                        else _training_forward(model, features, y_train)
                     ).quantiles
+            if runs is not None:
+                out = out[torch.as_tensor(inverse, device=out.device)]
             # On the CPU for float64, which an Apple GPU lacks.
             answers.append(
                 (out.float() * scale32 + mean32).mean(0).cpu().double()
             )
+            weights.append(weight)
         return _differentiable.TorchQuantiles(
             quantile_levels(self.n_quantiles_),
             _pooled(
-                answers, dataclasses.replace(handle, offset=offset, scale=scale)
+                answers,
+                dataclasses.replace(handle, offset=offset, scale=scale),
+                weights,
             ),
         )
 
@@ -612,13 +1181,26 @@ class TabICLQuantile(
             handle.regressors for handle in self.handles_
         )
         return all(
-            set(regressor.ensemble_generator_.ensemble_configs_)
+            not hasattr(regressor, "root_")
+            and hasattr(regressor, "ensemble_generator_")
+            and set(regressor.ensemble_generator_.ensemble_configs_)
             <= {"none", "power"}
             for regressor in regressors
         )
 
     def _recipe(self) -> dict[str, Any]:
         threshold = self.outlier_threshold_
+        classes = {}
+        if self._classifies():
+            classes = {
+                **_CLASS_RECIPES[self.version],
+                "class_shuffle_method": self._class_shuffle_method(),
+                "softmax_temperature": self._temperature(),
+                "hierarchical": (
+                    self.n_classes_ > self.max_classes[self.version]
+                    and not self._uses_lazy_ecoc()
+                ),
+            }
         return {
             **super()._recipe(),
             # What upstream was asked for, and the members each regressor of
@@ -626,10 +1208,8 @@ class TabICLQuantile(
             "tabicl": {
                 "outlier_threshold": threshold,
                 "use_amp": self.mixed_precision_,
-                **{
-                    name: _PINNED_REGRESSOR_ARGS[name]
-                    for name in ("batch_size", "use_fa3")
-                },
+                "use_fa3": _PINNED_REGRESSOR_ARGS["use_fa3"],
+                **classes,
                 "groups": [handle.provenance() for handle in self.handles_],
             },
         }
@@ -658,7 +1238,11 @@ class TabICLQuantile(
 
         On the shared network, as a fit records it, from the context the
         regressor keeps. A regressor that has its cache, as one from an
-        older pickle does, or one a failed rebuild recorded, keeps it.
+        older pickle does, or one a failed rebuild recorded, keeps it. A
+        regressor without a plan for this device's memory, as one fitted
+        on a CPU or before plans existed has on a GPU, plans its context
+        pass first (:meth:`_memory_plan`); ``provenance_`` then records
+        each regressor's plan.
         """
         for handle in self.handles_:
             for regressor in handle.regressors:
@@ -669,7 +1253,59 @@ class TabICLQuantile(
                     continue
                 self._attach_network(regressor)
                 with _lending(regressor):
-                    regressor._build_kv_cache()  # noqa: SLF001 - upstream's.
+                    plan = self._context_plan(regressor)
+                    if plan is not _UNPLANNED:
+                        _set_plan(regressor, plan.regressor_args())
+                    with _chunks_beside(plan):
+                        regressor._build_kv_cache()  # noqa: SLF001
+        self._refresh_plan_provenance()
+
+    def _context_plan(self, regressor: Any) -> _MemoryPlan:
+        """The plan of a fitted regressor's context pass on this device.
+
+        Its own, with what the pass holds counted as a fit counts it, or,
+        for a regressor without a plan for this device's memory, a new one.
+
+        Args:
+            regressor: A fitted ``TabICLRegressor`` with its network.
+
+        Returns:
+            The plan; :data:`_UNPLANNED` on a device without memory of its
+            own.
+        """
+        if not self._plans_memory():
+            return _UNPLANNED
+        config = regressor.model_config_
+        counts = _members_run(regressor)
+        shape = (int(regressor.n_samples_in_), int(regressor.n_features_in_))
+        # Every cache rebuilt or kept before this one is resident.
+        resident = self._recorded_caches(config)
+        placement = _PLACEMENTS.get(regressor.offload_mode)
+        if placement is None:
+            return self._memory_plan(config, counts, shape, resident=resident)
+        embeddings, cache = _member_bytes(
+            config,
+            *shape,
+            mixed_precision=self.mixed_precision_,
+            cache_mode=regressor.kv_cache,
+        )
+        if placement == "host":
+            embeddings = 0
+        return _MemoryPlan(
+            regressor.batch_size,
+            regressor.offload_mode,
+            placement,
+            resident
+            + _pass_residents(counts, embeddings, cache, regressor.batch_size),
+        )
+
+    def _refresh_plan_provenance(self) -> None:
+        """Records the regressors' plans as they hold them now."""
+        if "tabicl" in getattr(self, "provenance_", {}):
+            self.provenance_["tabicl"] = {
+                **self.provenance_["tabicl"],
+                "groups": [handle.provenance() for handle in self.handles_],
+            }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         """Restores a pickle, its regressors on this model's device.
@@ -689,6 +1325,7 @@ class TabICLQuantile(
                 )
                 for handle in self.handles_
             ]
+            self._refresh_plan_provenance()
             # As _after_fit: the TabICLRegressor itself, not the base's handle.
             self.__dict__.pop("regressor_", None)
             if (
@@ -730,6 +1367,10 @@ class TabICLQuantile(
         regressor.use_amp = self.mixed_precision_
         # Upstream's own steps of unpickling, in its order.
         regressor._resolve_device()  # noqa: SLF001 - upstream's.
+        if regressor.offload_mode in _PLACEMENTS and not self._plans_memory():
+            # Fitted on a GPU's own memory and restored where there is none:
+            # the pinned arguments, as a fit here would leave them.
+            regressor.__dict__.update(_UNPLANNED.regressor_args())
         regressor._build_inference_config()  # noqa: SLF001 - upstream's.
         regressor._move_cache_to_device()  # noqa: SLF001 - upstream's.
         return regressor
@@ -796,12 +1437,451 @@ class _RegressorGroup:
         return {
             "feat_shuffle_method": self.feat_shuffle_method,
             "regressors": [
-                {"random_state": int(regressor.random_state), "members": counts}
+                {
+                    "random_state": int(regressor.random_state),
+                    "members": counts,
+                    # The plan of the context pass; a regressor without a
+                    # cache has none, and each prediction plans its own.
+                    "batch_size": (
+                        int(regressor.batch_size)
+                        if regressor.kv_cache
+                        else None
+                    ),
+                    "planned_offload": (
+                        _PLACEMENTS.get(regressor.offload_mode)
+                        if regressor.kv_cache
+                        else None
+                    ),
+                }
                 for regressor, counts in zip(
                     self.regressors, self.members, strict=True
                 )
             ],
         }
+
+
+_PLACEMENTS = {"gpu": "device", "cpu": "host"}
+"""Where a plan keeps the column embeddings, by upstream's ``offload_mode``."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _MemoryPlan:
+    """Members per pass, and where a GPU keeps their column embeddings.
+
+    Attributes:
+        batch_size: Members per forward pass (upstream's ``batch_size``).
+        offload_mode: Upstream's ``offload_mode``: ``"gpu"`` or ``"cpu"``
+            under a plan, ``"auto"`` without one.
+        placement: ``"device"`` or ``"host"`` under a plan; None without
+            one, where upstream decides.
+        residents: The most bytes the pass holds on the GPU beside the
+            network's weights, counted from shapes: the column embeddings
+            of the most members it runs at once, where they stay on the
+            GPU, every cache of its regressor, which upstream allocates in
+            full, and the caches the model recorded before it. Upstream's
+            chunks are sized for what is left of the allowance
+            (:func:`_capped_batch_size`). None without a plan.
+    """
+
+    batch_size: int
+    offload_mode: str
+    placement: str | None
+    residents: int | None = None
+
+    def regressor_args(self) -> dict[str, Any]:
+        """The ``TabICLRegressor`` arguments that carry out the plan."""
+        return {
+            "batch_size": self.batch_size,
+            "offload_mode": self.offload_mode,
+            "inference_config": (
+                None
+                if self.placement is None
+                else {"COL_CONFIG": dict(_HOST_COLUMN_CONFIG)}
+            ),
+        }
+
+
+_UNPLANNED = _MemoryPlan(
+    int(_PINNED_REGRESSOR_ARGS["batch_size"]),
+    str(_PINNED_REGRESSOR_ARGS["offload_mode"]),
+    None,
+)
+"""The pinned arguments: on a CPU, and on a GPU that shares the system's
+memory, where upstream's own choice stands."""
+
+
+def _set_plan(regressor: Any, args: dict[str, Any]) -> None:
+    """Gives a fitted regressor a plan's arguments, and the config they make.
+
+    Args:
+        regressor: A fitted ``TabICLRegressor``.
+        args: Its ``batch_size``, ``offload_mode`` and ``inference_config``.
+    """
+    regressor.set_params(**args)
+    regressor._build_inference_config()  # noqa: SLF001 - upstream's.
+
+
+def _cycled(norm_methods: list[str], n: int) -> collections.Counter[str]:
+    """Members by norm method when ``n`` members cycle through them."""
+    return collections.Counter(
+        norm_methods[i % len(norm_methods)] for i in range(n)
+    )
+
+
+def _planned_batch(
+    counts: collections.Counter[str],
+    embeddings: int,
+    cache: int,
+    budget: float,
+    *,
+    crowded: bool,
+) -> int | None:
+    """The most members per pass, halved from the pinned, that fit.
+
+    A pass fits when its members' embeddings, beside the caches of the
+    model's other members, take at most ``budget``; when the caches alone
+    exceed it (``crowded``), when the embeddings alone do.
+
+    Args:
+        counts: Members by norm method.
+        embeddings: One member's column embeddings, in bytes.
+        cache: One member's key/value cache, in bytes; 0 for none.
+        budget: Bytes the pass may take.
+        crowded: Whether every member's cache together exceeds ``budget``.
+
+    Returns:
+        The members per pass, or None when not even one member fits.
+    """
+    batches = [
+        b
+        for b in (8, 4, 2, 1)
+        if b <= int(_PINNED_REGRESSOR_ARGS["batch_size"])
+    ]
+    for batch in batches:
+        if _pass_peak(counts, embeddings, cache, batch) <= budget:
+            return batch
+    for batch in batches if crowded else []:
+        if max(_pass_sizes(counts, batch)) * embeddings <= budget:
+            return batch
+    return None
+
+
+def _pass_peak(
+    counts: collections.Counter[str], embeddings: int, cache: int, batch: int
+) -> int:
+    """The most bytes a pass holds: its embeddings and the other caches.
+
+    Args:
+        counts: Members by norm method.
+        embeddings: One member's column embeddings, in bytes; 0 where they
+            wait in host memory.
+        cache: One member's key/value cache, in bytes; 0 for none.
+        batch: The most members per pass.
+
+    Returns:
+        The most, over the passes, of the pass's members' embeddings and
+        the caches of the model's other members.
+    """
+    n_members = counts.total()
+    return max(
+        (
+            size * embeddings + (n_members - size) * cache
+            for size in _pass_sizes(counts, batch)
+        ),
+        default=0,
+    )
+
+
+def _pass_residents(
+    counts: collections.Counter[str], embeddings: int, cache: int, batch: int
+) -> int:
+    """The most bytes a pass holds for the chunks' sake.
+
+    The largest pass's embeddings beside every member's cache: upstream
+    allocates a pass's caches in full when it starts recording them. This
+    counts more than :func:`_pass_peak`, which sizes the passes, because the
+    embeddings are freed before the in-context stage records the bulk of
+    the caches; the chunks of every stage are sized for the larger.
+
+    Args:
+        counts: Members by norm method.
+        embeddings: One member's column embeddings, in bytes; 0 where they
+            wait in host memory.
+        cache: One member's key/value cache, in bytes; 0 for none.
+        batch: The most members per pass.
+
+    Returns:
+        The bytes.
+    """
+    return (
+        max(_pass_sizes(counts, batch), default=0) * embeddings
+        + counts.total() * cache
+    )
+
+
+def _pass_sizes(counts: collections.Counter[str], batch: int) -> set[int]:
+    """The members of each pass upstream runs, ``batch`` at most.
+
+    Upstream splits each norm method's members as evenly as it can
+    (``numpy.array_split``) into the fewest passes of ``batch`` at most.
+
+    Args:
+        counts: Members by norm method.
+        batch: The most members per pass.
+
+    Returns:
+        The distinct sizes of the passes.
+    """
+    sizes = set()
+    for count in counts.values():
+        if count < 1:
+            continue
+        passes = math.ceil(count / batch)
+        sizes.update({count // passes, math.ceil(count / passes)})
+    return sizes
+
+
+def _member_bytes(
+    config: dict[str, Any],
+    n_rows: int,
+    n_columns: int,
+    *,
+    mixed_precision: bool,
+    cache_mode: object = True,
+) -> tuple[int, int]:
+    """One member's column embeddings and key/value cache, in bytes.
+
+    Upstream embeds each column, and each class token of the row-wise
+    stage, of every row in float32. Its cache holds, per column, the keys
+    and values of each column block's inducing points, in float16 under
+    mixed precision. Per context row, ``kv_cache=True`` adds those of each
+    in-context layer, in the same precision, and ``kv_cache="repr"`` the
+    row's representation, counted here in float32.
+
+    Args:
+        config: The network's configuration.
+        n_rows: Rows embedded: the context's for a cache.
+        n_columns: Context columns, before upstream drops constant ones.
+        mixed_precision: Whether upstream autocasts to float16.
+        cache_mode: The regressor's ``kv_cache``: True (or ``"kv"``),
+            ``"repr"``, or False for no cache.
+
+    Returns:
+        The embeddings' bytes and the cache's, as a tuple.
+    """
+    embed_dim = int(config["embed_dim"])
+    row_width = int(config["row_num_cls"]) * embed_dim
+    columns = n_columns + int(config["row_num_cls"])
+    embeddings = columns * n_rows * embed_dim * 4
+    if cache_mode is False:
+        return embeddings, 0
+    itemsize = 2 if mixed_precision else 4
+    keys_and_values = 2 * itemsize * embed_dim
+    cache = keys_and_values * (
+        columns * int(config["col_num_blocks"]) * int(config["col_num_inds"])
+    )
+    if cache_mode == "repr":
+        cache += n_rows * row_width * 4
+    else:
+        cache += (
+            2 * itemsize * n_rows * int(config["icl_num_blocks"]) * row_width
+        )
+    return embeddings, cache
+
+
+def _chunked_for_allowance(
+    loaded: tuple[Any, dict[str, Any], Any],
+) -> tuple[Any, dict[str, Any], Any]:
+    """A loaded network whose managers size a planned pass's chunks.
+
+    Upstream sizes each stage's chunks of rows or columns for the memory
+    free on the device when the stage starts, so the chunks, and with them
+    the kernels' rounding, change with what other processes hold. Under a
+    plan, the network's managers size them instead from the allowance, the
+    network's weights and what the plan counts (:func:`_capped_batch_size`),
+    and note a chunk that runs out of memory all the same
+    (:func:`_noted_forward`), which upstream then retries in smaller ones.
+
+    Args:
+        loaded: What :func:`_load_network` returned: the network, its
+            configuration and its checkpoint's path.
+
+    Returns:
+        ``loaded`` itself.
+    """
+    network = loaded[0]
+    managers = [
+        manager
+        for module in network.modules()
+        if (manager := getattr(module, "inference_mgr", None)) is not None
+    ]
+    if not managers:
+        return loaded
+    weights = sum(
+        tensor.numel() * tensor.element_size()
+        for tensor in itertools.chain(network.parameters(), network.buffers())
+    )
+    for manager in managers:
+        manager.estimate_safe_batch_size = functools.partial(
+            _capped_batch_size, manager, weights
+        )
+        if hasattr(manager, "_run_forward"):
+            manager._run_forward = functools.partial(  # noqa: SLF001
+                _noted_forward, manager
+            )
+    return loaded
+
+
+def _capped_batch_size(
+    manager: Any,
+    weights: int,
+    seq_len: int,
+    include_inputs: bool = True,
+    in_dim: int | None = None,
+    max_bs: int = 50_000,
+) -> tuple[float, int]:
+    """Upstream's ``estimate_safe_batch_size``, from the plan alone.
+
+    Under a plan (:data:`_CHUNKING`), the chunks are sized for a quarter of
+    the allowance (:func:`lazy.models._device.memory_allowance`), raised to
+    :data:`_CHUNK_MEMORY_FLOOR`, but for no more than the room the plan
+    leaves: the allowance less :data:`_CONTEXT_HEADROOM`, the network's
+    weights and what the plan counts. Where the room is less than upstream's
+    smallest chunk needs, they are sized for that chunk, and the pass warns
+    on exit. Never for the memory free. Without a plan, as upstream's. The
+    free memory it returns, which upstream's choice of where to keep a
+    stage's output reads, is the device's own either way.
+
+    Args:
+        manager: Upstream's ``InferenceManager``, configured.
+        weights: The bytes of the network's weights.
+        seq_len: As upstream's.
+        include_inputs: As upstream's.
+        in_dim: As upstream's.
+        max_bs: As upstream's.
+
+    Returns:
+        The free memory in MB and the chunk size, as a tuple.
+    """
+    from tabicl._model import inference  # noqa: PLC0415 - optional backend.
+
+    estimator = inference.MemoryEstimator
+    include_inputs = include_inputs and in_dim is not None
+    available = manager.get_available_gpu_memory()
+    chunking = _CHUNKING.get()
+    allowance = _device.memory_allowance(manager.exe_device)
+    budget = available
+    if chunking is not None and allowance is not None:
+        room = allowance - _CONTEXT_HEADROOM - weights - chunking.residents
+        quarter = max(_CHUNK_MEMORY_SHARE * allowance, _CHUNK_MEMORY_FLOOR)
+        smallest = estimator.estimate_peak_mem(
+            manager.min_batch_size,
+            seq_len,
+            manager.enc_name,
+            include_inputs,
+            in_dim,
+        )
+        budget = min(quarter, room) / 2**20
+        if budget * manager.safety_factor < smallest:
+            chunking.short = (allowance, weights)
+            budget = smallest / manager.safety_factor
+    size = estimator.estimate_batch_size(
+        seq_len,
+        budget * manager.safety_factor,
+        manager.enc_name,
+        include_inputs,
+        in_dim,
+    )
+    return available, min(max(manager.min_batch_size, size), max_bs)
+
+
+def _noted_forward(manager: Any, forward_fn: Any, inputs: Any) -> Any:
+    """Upstream's ``_run_forward``, noting when it runs out of memory.
+
+    Upstream catches the error and runs the stage again in chunks of half
+    the size, down to its smallest, which changes the answer by rounding.
+    The stage is noted for :func:`_chunks_beside` to warn of once upstream
+    is done; a warning here, under a filter that makes it an error, would
+    take the place of the error upstream recovers from.
+
+    Args:
+        manager: Upstream's ``InferenceManager``.
+        forward_fn: As upstream's.
+        inputs: As upstream's.
+
+    Returns:
+        What upstream's returns.
+
+    Raises:
+        torch.OutOfMemoryError: When the chunk does not fit.
+    """
+    import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+    try:
+        return type(manager)._run_forward(  # noqa: SLF001 - upstream's.
+            manager, forward_fn, inputs
+        )
+    except torch.OutOfMemoryError:
+        chunking = _CHUNKING.get()
+        if chunking is not None:
+            chunking.out_of_memory.add(str(manager.enc_name))
+        raise
+
+
+@contextlib.contextmanager
+def _chunks_beside(plan: _MemoryPlan) -> Iterator[None]:
+    """Sizes the chunks of upstream's passes for a plan, while it runs.
+
+    On a normal exit, after upstream has recovered from any chunk that ran
+    out of memory, warns of it, and of a plan that left less room than the
+    smallest chunk needs, once each.
+
+    Args:
+        plan: The plan; :data:`_UNPLANNED` leaves the chunks to upstream.
+
+    Yields:
+        Nothing.
+    """
+    chunking = None if plan.residents is None else _Chunking(plan.residents)
+    token = _CHUNKING.set(chunking)
+    try:
+        yield
+    finally:
+        _CHUNKING.reset(token)
+    if chunking is not None:
+        _warn_of(chunking)
+
+
+def _warn_of(chunking: _Chunking) -> None:
+    """Warns of what befell a planned pass's chunks, if anything did.
+
+    Args:
+        chunking: The pass's record.
+    """
+    if chunking.short is not None:
+        allowance, weights = chunking.short
+        _warnings.warn(
+            f"TabICL's plan leaves its chunks less room than the smallest "
+            f"needs: of the {allowance / 1e9:.2f} GB the process may hold on "
+            f"the GPU, the network's weights take {weights / 1e9:.2f} GB, "
+            f"its embeddings and key/value caches "
+            f"{chunking.residents / 1e9:.2f} GB, and "
+            f"{_CONTEXT_HEADROOM / 1e9:.2f} GB is kept for the CUDA "
+            "context, so a chunk may run out of memory. "
+            'kv_cache="repr" or kv_cache=False, fewer context rows, or a '
+            "larger allowance need less.",
+            _ensemble.PerformanceWarning,
+        )
+    if chunking.out_of_memory:
+        stages = ", ".join(sorted(chunking.out_of_memory))
+        _warnings.warn(
+            f"TabICL ran out of GPU memory in a chunk sized for its plan "
+            f"({stages}), and upstream ran the stage again in smaller "
+            "chunks, which changes the answer by rounding: another process "
+            "held memory the plan counts on, or this process held more than "
+            "it counts.",
+            _ensemble.PerformanceWarning,
+        )
 
 
 def _load_network(
@@ -842,7 +1922,11 @@ def _standardized(
     return ((y - offset) / scale).astype(np.float32), offset, scale
 
 
-def _pooled(answers: list[Any], handle: _RegressorGroup) -> Any:
+def _pooled(
+    answers: list[Any],
+    handle: _RegressorGroup,
+    weights: Sequence[int] | None = None,
+) -> Any:
     """The group's regressors' quantiles, averaged, in the target's units.
 
     Upstream averages its members' quantiles; across regressors, each
@@ -853,14 +1937,17 @@ def _pooled(answers: list[Any], handle: _RegressorGroup) -> Any:
             numpy arrays or torch tensors, shape (n_queries, n_quantiles).
         handle: The group, with each regressor's member count and the
             target's offset and scale.
+        weights: The members each answer stands for, or None for each
+            regressor's (``handle.weights``).
 
     Returns:
         The pooled quantiles, of the type of ``answers``.
     """
-    total = sum(handle.weights)
+    weights = handle.weights if weights is None else weights
+    total = sum(weights)
     pooled = sum(
         (weight / total) * answer
-        for answer, weight in zip(answers, handle.weights, strict=True)
+        for answer, weight in zip(answers, weights, strict=True)
     )
     return pooled * handle.scale + handle.offset
 
@@ -876,17 +1963,16 @@ def _training_forward(model: Any, members: Any, y_train: Any) -> Any:
         model: Upstream's network, frozen.
         members: The members' context rows then query rows, shape
             (n_members, n_rows + n_queries, n_kept).
-        y_train: The context's standardized targets, shape (n_rows,).
+        y_train: The context's standardized targets or class codes, shape
+            (n_rows,) or (n_members, n_rows).
 
     Returns:
-        The queries' raw outputs, shape (n_members, n_queries,
-        n_quantiles).
+        The queries' raw outputs, shape (n_members, n_queries, width).
     """
+    y_batch = y_train.expand(len(members), -1) if y_train.ndim == 1 else y_train
     model.train()
     try:
-        return model._train_forward(  # noqa: SLF001 - upstream's.
-            members, y_train.expand(len(members), -1)
-        )
+        return model._train_forward(members, y_batch)  # noqa: SLF001 - upstream's.
     finally:
         model.eval()
 
@@ -910,7 +1996,15 @@ class _DirectInference:
         return forward_fn(**inputs)
 
 
-def _cached_forward(model: Any, members: Any, y_train: Any) -> Any:
+def _cached_forward(
+    model: Any,
+    members: Any,
+    y_train: Any,
+    *,
+    cache_mode: str = "kv",
+    return_logits: bool = False,
+    inference_config: Any = None,
+) -> Any:
     """The queries' outputs against a cache of the context, on the graph.
 
     :class:`_DirectInference` takes the place of every module's manager for
@@ -926,49 +2020,108 @@ def _cached_forward(model: Any, members: Any, y_train: Any) -> Any:
         model: Upstream's network, frozen, in evaluation mode.
         members: The members' context rows then query rows, shape
             (n_members, n_rows + n_queries, n_kept).
-        y_train: The context's standardized targets, shape (n_rows,).
+        y_train: The context's standardized targets or class codes, shape
+            (n_rows,) or (n_members, n_rows).
+        cache_mode: ``"kv"`` or ``"repr"``.
+        return_logits: Forwarded to ``forward_with_cache`` when classifying.
+        inference_config: Optional upstream ``InferenceConfig``.
 
     Returns:
-        The queries' raw outputs, shape (n_members, n_queries,
-        n_quantiles).
+        The queries' raw outputs, shape (n_members, n_queries, width).
     """
     import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
-    n_context = len(y_train)
+    n_context = y_train.shape[-1]
+    y_batch = y_train.expand(len(members), -1) if y_train.ndim == 1 else y_train
     parts = [part for part in model.modules() if hasattr(part, "inference_mgr")]
     managers = [part.inference_mgr for part in parts]
     for part in parts:
         part.inference_mgr = _DirectInference()
+    kwargs: dict[str, Any] = (
+        {}
+        if inference_config is None
+        else {"inference_config": inference_config}
+    )
+    if return_logits:
+        kwargs["return_logits"] = True
     try:
         with torch.no_grad():
             model.forward_with_cache(
                 X_train=members[:, :n_context],
-                y_train=y_train.expand(len(members), -1),
+                y_train=y_batch,
                 store_cache=True,
-                cache_mode="kv",
+                cache_mode=cache_mode,
+                **kwargs,
             )
         return model.forward_with_cache(
-            X_test=members[:, n_context:], use_cache=True, store_cache=False
+            X_test=members[:, n_context:],
+            use_cache=True,
+            store_cache=False,
+            **kwargs,
         )
     finally:
         for part, manager in zip(parts, managers, strict=True):
             part.inference_mgr = manager
 
 
-def _members_features(regressor: Any, X: Any, query: Any) -> Any:
+def _runs(
+    handle: _RegressorGroup, members: Sequence[int] | None
+) -> list[tuple[list[int] | None, int]]:
+    """Each regressor's runs that serve some of the group's members.
+
+    The regressors stand for the group's members in turn, each for as many
+    as its weight; a regressor may run fewer members than it stands for
+    (:func:`lazy.models._differentiable.member_runs`).
+
+    Args:
+        handle: The group.
+        members: The positions in the group of the members to run, in
+            increasing order, or None for every member.
+
+    Returns:
+        For each regressor, a tuple (runs, count): the positions of its
+        runs in upstream's order (:func:`_members_features`), one per member
+        it serves, or None for every run; and the members it serves.
+    """
+    if members is None:
+        return [(None, weight) for weight in handle.weights]
+    runs: list[tuple[list[int] | None, int]] = []
+    start = 0
+    for regressor, weight in zip(
+        handle.regressors, handle.weights, strict=True
+    ):
+        own = [m - start for m in members if start <= m < start + weight]
+        runs.append(
+            (
+                _differentiable.member_runs(
+                    own, _members_run(regressor).total(), weight
+                ),
+                len(own),
+            )
+        )
+        start += weight
+    return runs
+
+
+def _members_features(regressor: Any, X: Any, query: Any, moves: bool) -> Any:
     """Upstream's ensemble view of the context and the queries, in torch.
 
     What ``EnsembleGenerator.transform(query, mode="both")`` gives, on the
-    graph: each norm method's view of the columns kept at fit
+    graph: each norm method's view of the columns kept
     (:func:`lazy.models._differentiable.ensemble_views`), then each
     member's column order, the context rows before the queries.
 
     Args:
-        regressor: A ``TabICLRegressor`` fitted on ``X``, whose norm methods
-            are ``"none"`` and ``"power"``.
+        regressor: A fitted ``TabICLRegressor``, whose norm methods are
+            ``"none"`` and ``"power"``.
         X: Context features, a torch tensor of shape (n_rows, n_features).
         query: Query features, a torch tensor of shape (n_queries,
             n_features).
+        moves: Whether ``X`` may hold other values than the context of the
+            fit. Upstream's encoder and ensemble generator are then fitted
+            again on ``X``, as a fit on ``X`` fits them (:func:`_refitted`):
+            the columns kept, the members' column orders and the powers of
+            the ``"power"`` members are theirs.
 
     Returns:
         The members' features, float32 on the CPU, shape (n_members, n_rows
@@ -976,14 +2129,38 @@ def _members_features(regressor: Any, X: Any, query: Any) -> Any:
         orders them.
     """
     generator = regressor.ensemble_generator_
+    if moves:
+        generator = _refitted(regressor, X)
     views = _differentiable.ensemble_views(
-        generator,
-        X,
-        query,
-        generator.unique_filter_.features_to_keep_,
-        moves=X.requires_grad,
+        generator, X, query, generator.unique_filter_.features_to_keep_
     )
     return _differentiable.ensemble_members(views, generator)
+
+
+def _refitted(regressor: Any, X: Any) -> Any:
+    """A regressor's ensemble generator, fitted again on another context.
+
+    As upstream's ``fit`` makes it: its encoder of the columns, then the
+    generator, each a clone of the regressor's, fitted on ``X`` without a
+    gradient and on the fit's targets, which the generator of a regressor
+    only holds. Its members are put in the fit's order of the norm methods
+    (:func:`_order_members`), as lazy's fit puts them: upstream's own order
+    changes with the interpreter's string hashing, and the members' features
+    are laid out in it. The regressor is left as it is.
+
+    Args:
+        regressor: A fitted ``TabICLRegressor``.
+        X: Context features, a torch tensor of shape (n_rows, n_features).
+
+    Returns:
+        The fitted ``EnsembleGenerator``.
+    """
+    generator = regressor.ensemble_generator_
+    encoded = sklearn_base.clone(regressor.X_encoder_).fit_transform(
+        X.detach().cpu().double().numpy()
+    )
+    refitted = sklearn_base.clone(generator).fit(encoded, generator.y_)
+    return _order_generator(refitted, list(generator.ensemble_configs_))
 
 
 @contextlib.contextmanager
@@ -1013,15 +2190,30 @@ def _lending(regressor: Any) -> Iterator[None]:
 
 
 def _release_network_cache(regressor: Any) -> None:
-    """Drops the key/value cache upstream leaves on a shared network.
+    """Drops what upstream leaves on a shared network, and pinned memory.
 
     A cached predict hands the network the regressor's cache and leaves it
     there; on a network other models share, it would keep a cache alive
-    after its model is gone.
+    after its model is gone. Upstream's managers keep the page-locked
+    staging buffers of their last offload to host memory on the network
+    too, and PyTorch keeps freed page-locked memory cached
+    (:func:`lazy.models._device.release_host_memory`). Past ten classes,
+    upstream's hierarchy leaves its tree of classifiers, which holds the
+    context's row representations, on the ICL module as ``root``.
     """
-    clear = getattr(getattr(regressor, "model_", None), "clear_cache", None)
+    network = getattr(regressor, "model_", None)
+    if network is None:
+        return
+    clear = getattr(network, "clear_cache", None)
     if clear is not None:
         clear()
+    for module in network.modules():
+        module.__dict__.pop("root", None)
+        manager = getattr(module, "inference_mgr", None)
+        pool = getattr(manager, "_buffer_pool", None)
+        if pool is not None:
+            pool.clear()
+    _device.release_host_memory(getattr(regressor, "device_", "cpu"))
 
 
 def _members_run(regressor: Any) -> collections.Counter[str]:
@@ -1033,11 +2225,21 @@ def _members_run(regressor: Any) -> collections.Counter[str]:
 
 
 def _n_shuffles(regressor: Any) -> int:
-    """How many distinct column orders a fitted regressor's members see."""
+    """How many distinct column orders a fitted regressor's members see.
+
+    A classifier's members count as distinct by their order of the classes
+    too.
+    """
     configs = regressor.ensemble_generator_.ensemble_configs_
-    orders: set[tuple[int, ...]] = set()
+    orders: set[tuple[tuple[int, ...], tuple[int, ...] | None]] = set()
     for members in configs.values():
-        orders.update(tuple(int(i) for i in shuffle) for shuffle, _ in members)
+        orders.update(
+            (
+                tuple(int(i) for i in shuffle),
+                None if classes is None else tuple(int(c) for c in classes),
+            )
+            for shuffle, classes in members
+        )
     return len(orders)
 
 
@@ -1058,19 +2260,86 @@ def _order_members(regressor: Any, norm_methods: list[str]) -> Any:
     Returns:
         The regressor, modified in place.
     """
-    generator = regressor.ensemble_generator_
+    _order_generator(regressor.ensemble_generator_, norm_methods)
+    return regressor
+
+
+def _order_generator(generator: Any, norm_methods: list[str]) -> Any:
+    """Puts a fitted ``EnsembleGenerator``'s members in ``norm_methods`` order.
+
+    :func:`_order_members`, on the generator alone.
+
+    Args:
+        generator: A fitted ``EnsembleGenerator``.
+        norm_methods: The norm methods, in the order to keep.
+
+    Returns:
+        The generator, modified in place.
+
+    Raises:
+        RuntimeError: If it ran a norm method not in ``norm_methods``.
+    """
     configs = generator.ensemble_configs_
     generator.ensemble_configs_ = collections.OrderedDict(
         (method, configs[method])
         for method in norm_methods
         if method in configs
     )
+    # A classifier undoes its members' class shifts in the order of these,
+    # which must stay that of the members.
+    shifts = getattr(generator, "class_shuffles_", None)
+    if shifts is not None:
+        generator.class_shuffles_ = collections.OrderedDict(
+            (method, shifts[method]) for method in generator.ensemble_configs_
+        )
     if set(generator.ensemble_configs_) != set(configs):
         raise RuntimeError(
             f"TabICL ran norm methods {sorted(configs)} it was not given: "
             f"{norm_methods}"
         )
-    return regressor
+    return generator
+
+
+def _averaged_logits(
+    classifier: Any, X: _typing.FloatArray
+) -> _typing.FloatArray:
+    """A fitted classifier's members' averaged logits, before the softmax.
+
+    Upstream's ``predict_proba`` runs its members, undoes their class
+    shifts and averages their logits, then takes the softmax through its
+    ``softmax``; this runs it with that one step replaced, on this
+    classifier alone, to keep the logits.
+
+    Args:
+        classifier: A fitted ``TabICLClassifier`` with ``average_logits``,
+            holding its network.
+        X: Prepared query features, shape (n_queries, n_features).
+
+    Returns:
+        The logits, float64, shape (n_queries, n_classes), a column per
+        class of the classifier's context, in the order of its
+        ``classes_``.
+
+    Raises:
+        RuntimeError: If upstream took no softmax of averaged logits.
+    """
+    found: list[Any] = []
+
+    def keep(logits: Any, axis: int = -1, temperature: float = 1.0) -> Any:
+        del axis, temperature  # Unused: lazy takes the softmax.
+        found.append(logits)
+        return np.ones_like(logits)
+
+    classifier.softmax = keep
+    try:
+        classifier.predict_proba(X)
+    finally:
+        del classifier.softmax
+    if len(found) != 1:
+        raise RuntimeError(
+            "TabICL's predict_proba took no softmax of averaged logits"
+        )
+    return np.asarray(found[0], dtype=np.float64)
 
 
 def _extra_seed(seed: int, index: int) -> int:

@@ -1,22 +1,36 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""Checks that a registered backend meets lazy's contract.
+"""Checks that registered backends and encoders meet lazy's contract.
 
-A package that adds a backend (:func:`lazy.models.register`) runs these
-checks in its own test suite, as lazy runs them on its own backends. They
-check the registration, scikit-learn's constructor rules, the common API,
-the uniform features (the cache, chunking, bagging, the transforms) and,
-for a backend with a differentiable forward pass, gradients through
-:func:`lazy.interp.explain`. All but the first two fit the model, so they
+A package that adds a backend (:func:`lazy.models.register`) runs
+:func:`backend_checks` in its own test suite, as lazy runs them on its own
+backends. They check the registration (including unsupported overrides),
+scikit-learn's constructor rules, the common API, row and column alignment,
+the uniform features (the cache, chunking, bagging, the transforms),
+classification (the class API on a backend with a class head, and on every
+backend the class limit and a context of one class, which load no weights)
+and, for a backend with a differentiable forward pass, gradients through
+:func:`lazy.interp.explain`. All but the first three fit the model, so they
 load its real weights; each check fits on 200 rows and 2 features, on a CPU
 unless the parameters set a ``device``.
 
-A check raises :class:`AssertionError` when the backend falls short, and
-:class:`unittest.SkipTest`, which pytest reports as a skip, when the
-backend's package is not installed or the backend has no differentiable
-forward pass.
+:func:`encoder_checks` validates a custom or registered encoder (barrier or
+differentiable), checking registration and :func:`lazy.encoders.capabilities`,
+constructor rules, output shape/names, non-mutation of inputs and parameters,
+row alignment, cloning/pickling, embedding cache replay, and the gradient path
+(``forward`` parity and gradients for differentiable encoders, or a non-empty
+barrier reason via :func:`lazy._steps.barrier` for barrier encoders).
+Classical and custom encoders run without downloads; pretrained encoders skip
+when their optional package is not installed, and download their pinned
+checkpoint when run. ``cache_replays_embeddings`` requires an importable class:
+classes defined in ``__main__`` or a notebook cell raise ``TypeError`` from the
+embedding cache.
 
-Typical usage example, in the plugin's tests::
+A check raises :class:`AssertionError` when the component falls short, and
+:class:`unittest.SkipTest`, which pytest reports as a skip, when an optional
+package is not installed or a backend has no differentiable forward pass.
+
+Typical usage example, in a plugin's tests::
 
   import pytest
   from lazy import testing
@@ -30,30 +44,44 @@ Typical usage example, in the plugin's tests::
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+import copy
 import functools
 import pickle
+import tempfile
+import typing
 from typing import Any
 import unittest
 import warnings
 
 import numpy as np
 import numpy.typing as npt
+import pandas as pd
 from sklearn import base as sklearn_base
 from sklearn import exceptions
 from sklearn.utils import estimator_checks
 
+from lazy import _steps
 from lazy import base
 from lazy import datasets
+from lazy import distributions
 from lazy import interp
+from lazy import metrics
+from lazy.encoders import _base as encoder_base
+from lazy.encoders import _capabilities as encoder_capabilities
+from lazy.encoders import _conformance as encoder_conformance
+from lazy.encoders import _pretrained as encoder_pretrained
+from lazy.encoders import registry as encoder_registry
+from lazy.models import _capabilities
 from lazy.models import _conformance
+from lazy.models import _differentiable
 from lazy.models import _ensemble
 from lazy.models import _hub
 from lazy.models import _transforms
 from lazy.models import lazy_model
 from lazy.models import registry
 
-__all__ = ["backend_checks"]
+__all__ = ["backend_checks", "encoder_checks"]
 
 _Check = Callable[[str, Mapping[str, Any]], None]
 
@@ -119,7 +147,7 @@ def _fit(
     params: Mapping[str, Any],
     *,
     by_name: bool = False,
-    X: npt.NDArray[np.float64] | None = None,
+    X: npt.NDArray[np.float64] | pd.DataFrame | None = None,
     **overrides: Any,
 ) -> base.BaseDensityRegressor:
     """The backend fitted on the checks' context; skips if not installed.
@@ -138,11 +166,7 @@ def _fit(
     Raises:
         unittest.SkipTest: If the backend's package is not installed.
     """
-    cls = registry.ESTIMATORS[name]
-    try:
-        cls()._import_backend()  # noqa: SLF001 - what fit imports first.
-    except ImportError as error:
-        raise unittest.SkipTest(f"{name} is not installed: {error}") from None
+    cls = _installed(name)
     settings = _settings(params, **overrides)
     model = (
         lazy_model.LazyModel(name, **settings) if by_name else cls(**settings)
@@ -151,6 +175,85 @@ def _fit(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", _ensemble.PerformanceWarning)
         return model.fit(context if X is None else X, y)
+
+
+def _installed(name: str) -> type[_ensemble.ContextEnsembleEstimator]:
+    """The backend's class, once its package imports; skips if it does not.
+
+    Raises:
+        unittest.SkipTest: If the backend's package is not installed.
+    """
+    cls = registry.ESTIMATORS[name]
+    try:
+        cls()._import_backend()  # noqa: SLF001 - what fit imports first.
+    except ImportError as error:
+        raise unittest.SkipTest(f"{name} is not installed: {error}") from None
+    return cls
+
+
+def _labels(n_classes: int = 3) -> npt.NDArray[np.str_]:
+    """Labels of the checks' context rows: ``n_classes`` strings.
+
+    Three classes follow the target, in thirds of its range; more cycle
+    through the rows, so that each has at least one.
+    """
+    _, y, _, _ = _data()
+    if n_classes == 3:
+        codes = np.digitize(y, [0.65, 1.15])
+    else:
+        codes = np.arange(y.size) % n_classes
+    return np.array([f"c{code:03d}" for code in codes])
+
+
+def _refuse_to_load() -> None:
+    """Stands for ``_load_checkpoint`` in a fit that must load nothing.
+
+    Raises:
+        AssertionError: Always.
+    """
+    raise AssertionError("the fit loaded weights")
+
+
+def _class_fit(
+    name: str,
+    params: Mapping[str, Any],
+    labels: npt.ArrayLike,
+    *,
+    load: bool = True,
+    **overrides: Any,
+) -> _ensemble.ContextEnsembleEstimator:
+    """The backend fitted on the checks' context with class labels.
+
+    Args:
+        name: The backend name.
+        params: The caller's parameters.
+        labels: One label per context row.
+        load: Whether the fit may load the checkpoint; if not, loading it
+            fails the check.
+        **overrides: Parameters over ``params``.
+
+    Returns:
+        The fitted model.
+
+    Raises:
+        unittest.SkipTest: If the backend's package is not installed.
+    """
+    model = _installed(name)(**_settings(params, **overrides))
+    if not load:
+        model._load_checkpoint = _refuse_to_load  # type: ignore[method-assign]  # noqa: SLF001 - the hook a fit loads by.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", _ensemble.PerformanceWarning)
+        return model.fit(_data()[0], labels)
+
+
+def _means(
+    model: base.BaseDensityRegressor, X: npt.NDArray[np.float64]
+) -> npt.NDArray[np.float64]:
+    """The means of a regressor's predicted distributions, shape (n_rows,)."""
+    dist = model.predict_distribution(X)
+    if isinstance(dist, distributions.CategoricalDistribution):
+        raise AssertionError("a regressor predicted classes")
+    return dist.mean()
 
 
 def _densities(model: base.BaseDensityRegressor) -> npt.NDArray[np.float64]:
@@ -205,6 +308,11 @@ def _check_registration(name: str, params: Mapping[str, Any]) -> None:
     _require(
         set(_hub.list_versions(name)) == set(pinned),
         f"list_versions({name!r}) is not the pinned {sorted(pinned)}",
+    )
+    found = _conformance.discouraged_overrides(cls)
+    _require(
+        not found,
+        f"{name!r} has unsupported overrides: {'; '.join(found)}",
     )
 
 
@@ -383,6 +491,166 @@ def _check_missing_values_run(name: str, params: Mapping[str, Any]) -> None:
     )
 
 
+def _check_class_api(name: str, params: Mapping[str, Any]) -> None:
+    """The backend classifies with the class API, or refuses before loading.
+
+    A backend with a class head reads labels as ``classes_``, answers with
+    probabilities in their order, chunks, pickles and bags (stratified)
+    them as it does densities, and agrees with ``LazyClassifier``. One
+    without refuses a fit on classes with ``NotImplementedError`` before
+    any weights load.
+    """
+    labels = _labels()
+    cls = _installed(name)
+    # By version: a backend may classify at some of its versions alone.
+    if not cls(**_settings(params))._has_class_head():  # noqa: SLF001 - the hook the base asks.
+        try:
+            _class_fit(name, params, labels, load=False)
+        except NotImplementedError:
+            return
+        raise AssertionError("a backend without classes fitted classes")
+    model = _class_fit(name, params, labels)
+    X_test = _data()[2]
+    _require(
+        list(model.classes_) == sorted(set(labels)),
+        "classes_ is not the sorted labels",
+    )
+    probabilities = model.predict_proba(X_test)
+    _require(
+        probabilities.shape == (len(X_test), 3)
+        and bool((probabilities >= 0).all()),
+        "predict_proba is negative or not of shape (n, n_classes)",
+    )
+    np.testing.assert_allclose(probabilities.sum(axis=1), 1.0, rtol=1e-12)
+    predicted = model.predict(X_test)
+    _require(
+        predicted.dtype == model.classes_.dtype
+        and bool(np.isin(predicted, model.classes_).all()),
+        "predict does not give labels of classes_",
+    )
+    dist = model.predict_distribution(X_test)
+    if not isinstance(dist, distributions.CategoricalDistribution):
+        raise AssertionError(
+            "predict_distribution is not a CategoricalDistribution"
+        )
+    np.testing.assert_array_equal(dist.probabilities, probabilities)
+    sets = model.predict_set(X_test, 0.9)
+    _require(
+        bool(sets[np.arange(len(sets)), dist.codes(predicted)].all()),
+        "a credible set lacks the most probable class",
+    )
+    _assert_close(
+        model.score(X_test, labels[: len(X_test)]),
+        -metrics.brier_score(
+            labels[: len(X_test)], probabilities, model.classes_
+        ),
+        1e-12,
+    )
+    _require(
+        len(model.evaluate(X_test, labels[: len(X_test)])) == 1,
+        "evaluate does not give one row",
+    )
+    _require(
+        model.provenance_.get("class_shuffle") is model.class_shuffle,
+        "provenance_ does not record class_shuffle",
+    )
+    _require(
+        model.provenance_.get("class_extension") == model.class_extension,
+        "provenance_ does not record class_extension",
+    )
+    recorded_prior = model.provenance_.get("class_prior")
+    expected_prior = model.class_prior
+    if isinstance(recorded_prior, str | Mapping) or isinstance(
+        expected_prior, str | Mapping
+    ):
+        same_prior = recorded_prior == expected_prior
+    else:
+        same_prior = bool(
+            np.array_equal(
+                np.asarray(recorded_prior), np.asarray(expected_prior)
+            )
+        )
+    _require(same_prior, "provenance_ does not record class_prior")
+    again = pickle.loads(pickle.dumps(model))
+    np.testing.assert_array_equal(again.predict_proba(X_test), probabilities)
+    np.testing.assert_array_equal(again.predict(X_test), predicted)
+    _require_class_ensemble(name, params, labels, probabilities)
+
+
+def _require_class_ensemble(
+    name: str,
+    params: Mapping[str, Any],
+    labels: npt.NDArray[np.str_],
+    probabilities: npt.NDArray[np.float64],
+) -> None:
+    """A classifier chunks, is reached by name, and stratifies its bags.
+
+    Args:
+        name: The backend name.
+        params: The caller's parameters.
+        labels: The context's labels, shape (n_rows,).
+        probabilities: The model's probabilities of the checks' queries,
+            shape (n_queries, 3).
+    """
+    X_test = _data()[2]
+    chunked = _class_fit(name, params, labels, chunk_size=7, kv_cache=False)
+    whole = _class_fit(name, params, labels, chunk_size=0, kv_cache=False)
+    _assert_close(
+        chunked.predict_proba(X_test), whole.predict_proba(X_test), 1e-4
+    )
+    by_name = lazy_model.LazyClassifier(name, **_settings(params))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", _ensemble.PerformanceWarning)
+        by_name.fit(_data()[0], labels)
+    np.testing.assert_array_equal(by_name.predict_proba(X_test), probabilities)
+    bagged = _class_fit(name, params, labels, bag_size=0.1)
+    codes = np.searchsorted(np.unique(labels), labels)
+    for group in bagged.member_groups_:
+        for rows in group.member_rows or (group.rows,):
+            _require(
+                rows is None or np.unique(codes[rows]).size == 3,
+                "a bag lacks a class",
+            )
+
+
+def _check_the_class_limit_is_checked_before_loading(
+    name: str, params: Mapping[str, Any]
+) -> None:
+    """A target with more classes than the model takes fails before loading.
+
+    The error names the limit. Skips a version that declares no limit, or
+    whose package goes past it.
+    """
+    cls = _installed(name)
+    version = cls(**_settings(params)).version
+    limit = cls.max_classes.get(version)
+    if limit is None or version in cls.many_classes:
+        raise unittest.SkipTest(
+            f"{name} {version} refuses no number of classes"
+        )
+    try:
+        _class_fit(name, params, _labels(limit + 1), load=False)
+    except ValueError as error:
+        _require(str(limit) in str(error), "the error does not name the limit")
+    else:
+        raise AssertionError(f"{limit + 1} classes fitted")
+
+
+def _check_a_single_class_loads_no_weights(
+    name: str, params: Mapping[str, Any]
+) -> None:
+    """A context of one class answers it with probability 1, loading nothing."""
+    model = _class_fit(name, params, ["only"] * len(_data()[0]), load=False)
+    X_test = _data()[2]
+    np.testing.assert_array_equal(
+        model.predict_proba(X_test), np.ones((len(X_test), 1))
+    )
+    _require(
+        bool((model.predict(X_test) == "only").all()),
+        "a single class is not predicted",
+    )
+
+
 def _differentiable_fit(
     name: str,
     params: Mapping[str, Any],
@@ -439,8 +707,10 @@ def _check_the_gradient_pass_matches_predict(
     query = torch.tensor(X_test, requires_grad=True)
     context = torch.tensor(X, requires_grad=True)
     # The pass that lazy.interp's gradient methods run.
-    before = model.predict_distribution(X_test).mean()
+    before = _means(model, X_test)
     density = model._differentiable_density(query, context, y)  # noqa: SLF001
+    if isinstance(density, _differentiable.TorchCategorical):
+        raise AssertionError("a regressor predicted classes")
     np.testing.assert_allclose(
         density.mean().detach().numpy(), before, rtol=0, atol=1e-4 * y.std()
     )
@@ -458,7 +728,7 @@ def _check_the_gradient_pass_matches_predict(
             f"the {label} gradients are missing, not finite, or all zero",
         )
     np.testing.assert_array_equal(
-        model.predict_distribution(X_test).mean(),
+        _means(model, X_test),
         before,
         err_msg="a prediction changed after the differentiable pass",
     )
@@ -493,9 +763,11 @@ def _check_the_gradient_pass_reads_missing_values(
             " differentiable_missing"
         )
     density = model._differentiable_density(query, context, y)  # noqa: SLF001
+    if isinstance(density, _differentiable.TorchCategorical):
+        raise AssertionError("a regressor predicted classes")
     np.testing.assert_allclose(
         density.mean().detach().numpy(),
-        model.predict_distribution(X_test).mean(),
+        _means(model, X_test),
         rtol=0,
         atol=1e-4 * y.std(),
     )
@@ -508,6 +780,276 @@ def _check_the_gradient_pass_reads_missing_values(
         "a missing query value's gradient is not 0, or a gradient is not"
         " finite",
     )
+
+
+def _check_the_gradient_pass_follows_a_context_that_moves(
+    name: str, params: Mapping[str, Any]
+) -> None:
+    """The pass on another context predicts as a fit on that context.
+
+    Given a context of other values than the fit's, with
+    ``context_moves=True``, as an adaptive reducer gives it, the pass's
+    means are those of :meth:`predict_distribution` of the same model
+    fitted on that context, to 1e-5 of the targets' standard deviation:
+    every step that the backend fitted on the fit's context is fitted again
+    on the one passed.
+    The context moves nonlinearly, so that a step fitted on it, such as a
+    power or a rank, changes.
+    """
+    X, y, X_test, _ = _data()
+    model = _differentiable_fit(name, params)
+    import torch  # noqa: PLC0415 - optional; the fit checked it is installed.
+
+    moved = np.column_stack([np.exp(2.0 * X[:, 0]), X[:, 1] ** 3 + X[:, 0]])
+    refitted = _differentiable_fit(name, params, X=moved)
+    density = model._differentiable_density(  # noqa: SLF001
+        torch.tensor(X_test), torch.tensor(moved), y, context_moves=True
+    )
+    if isinstance(density, _differentiable.TorchCategorical):
+        raise AssertionError("a regressor predicted classes")
+    # The pass's float32 arithmetic in torch against predict's: on lazy's
+    # checkpoints on a CPU, at most 2.6e-6 of std(y) here (LimiX), and 1.4e-6
+    # on the fit's own context (TabPFN, the_gradient_pass_matches_predict).
+    # A pass that keeps Causilo 1.5's plan of the fit's columns is 3.9e-4
+    # off, on its own recipe and a random network of 8 members.
+    np.testing.assert_allclose(
+        density.mean().detach().numpy(),
+        _means(refitted, X_test),
+        rtol=0,
+        atol=1e-5 * y.std(),
+        err_msg="the pass on a moved context is not the prediction of a fit"
+        " on it",
+    )
+
+
+def _check_the_gradient_pass_runs_the_members_it_is_given(
+    name: str, params: Mapping[str, Any]
+) -> None:
+    """A pass of some of the members runs those members alone.
+
+    An adaptive reducer's step names the members to run (``members``), and
+    a group of two or more members whose hook ignores them would run them
+    all. Of a group of at least two members (``n_estimators`` at least 2),
+    the passes of its first and its last member differ; where the group's
+    members combine as the groups do (``members_pool_as_groups``), the pass
+    of the two is the two single passes combined as ``member_combination``
+    says: the mixture of their densities, to 1e-4 in log-density, or the
+    average of their quantiles, to 1e-5 of the targets' standard
+    deviation, the float32 rounding of members run together and one at a
+    time on lazy's checkpoints. The model runs its own recipe
+    (``transforms="auto"``) where its pass covers it, as a package may run
+    one member for a group under ``"none"``, as Causilo does, and its
+    members are then alike. A model whose groups each hold one member at
+    these settings is skipped.
+    """
+    n_estimators = max(2, int(params.get("n_estimators", 2)))
+    own = {"transforms": "auto", "outlier_threshold": "auto"}
+    model = _differentiable_fit(
+        name, {**own, **params, "n_estimators": n_estimators}
+    )
+    import torch  # noqa: PLC0415 - optional; the fit checked it is installed.
+
+    group = next(
+        (group for group in model.member_groups_ if group.n_members >= 2),
+        None,
+    )
+    if group is None:
+        raise unittest.SkipTest(f"{name} has no group of two members here")
+    X, y, X_test, y_test = _data()
+    pair = [group.members[0].index, group.members[-1].index]
+
+    def values(members: list[int]) -> npt.NDArray[np.float64]:
+        density = model._differentiable_density(  # noqa: SLF001
+            torch.tensor(X_test), torch.tensor(X), y, members=members
+        )
+        if isinstance(density, _differentiable.TorchQuantiles):
+            return density.locs.detach().cpu().numpy()
+        return density.log_prob(torch.tensor(y_test)).detach().cpu().numpy()
+
+    singles = np.array([values([member]) for member in pair])
+    quantiles = singles.ndim == 3
+    _require(
+        not np.allclose(singles[0], singles[1], rtol=0, atol=1e-6),
+        "two members of a group give the same pass: does the pass run the"
+        " members it is given (members)?",
+    )
+    if not model.members_pool_as_groups:
+        return
+    if not quantiles:
+        expected = np.logaddexp.reduce(singles, axis=0) - np.log(2)
+        tolerance = 1e-4
+    else:
+        if model.member_combination == "quantile_trimmed_average":
+            cut = int(model._member_trim_fraction() * 2)  # noqa: SLF001
+            singles = np.sort(singles, axis=0)[cut : 2 - cut]
+        expected = singles.mean(axis=0)
+        tolerance = 1e-5 * float(y.std())
+    np.testing.assert_allclose(
+        values(pair),
+        expected,
+        rtol=0,
+        atol=tolerance,
+        err_msg="the pass of two members is not their single passes combined",
+    )
+
+
+def _class_differentiable_fit(
+    name: str,
+    params: Mapping[str, Any],
+    X: npt.NDArray[np.float64] | None = None,
+    labels: npt.ArrayLike | None = None,
+) -> _ensemble.ContextEnsembleEstimator:
+    """Classifier fit whose forward pass is differentiable; skips otherwise."""
+    cls = registry.ESTIMATORS[name]
+    if not _conformance.overrides(cls, "_forward_class_group"):
+        raise unittest.SkipTest(
+            f"{name} has no differentiable classification pass"
+        )
+    instance = cls(**_settings(params))
+    if not instance._has_class_head():
+        raise unittest.SkipTest(f"{name} {instance.version} has no class head")
+    try:
+        import torch  # noqa: F401, PLC0415 - only to skip without it.
+    except ImportError:
+        raise unittest.SkipTest("torch is not installed") from None
+    plain: dict[str, Any] = {"transforms": ("none",), "outlier_threshold": None}
+    y_fit = _labels() if labels is None else labels
+    overrides = {**plain, **params, "kv_cache": False}
+    model = _installed(name)(**_settings(overrides))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", _ensemble.PerformanceWarning)
+        model.fit(_data()[0] if X is None else X, y_fit)
+    if not isinstance(model, _ensemble.ContextEnsembleEstimator):
+        raise AssertionError(f"{name} is not a ContextEnsembleEstimator")
+    if plain.keys() & params.keys() and not model._differentiates_own_recipe():  # noqa: SLF001
+        model = _class_fit(name, params, y_fit, kv_cache=False, **plain)
+    versions = model.differentiable_versions
+    if versions is not None and model.version not in versions:
+        raise unittest.SkipTest(
+            f"{name} {model.version} has no differentiable forward pass"
+        )
+    return model
+
+
+def _check_the_class_gradient_pass_matches_predict(
+    name: str, params: Mapping[str, Any]
+) -> None:
+    """Differentiable class pass agrees with ``predict_proba`` with grads."""
+    model = _class_differentiable_fit(name, params)
+    import torch  # noqa: PLC0415 - optional; the fit checked it is installed.
+
+    X, _, X_test, _ = _data()
+    labels = _labels()
+    query = torch.tensor(X_test, requires_grad=True)
+    context = torch.tensor(X, requires_grad=True)
+    before = model.predict_proba(X_test)
+    dist = model._differentiable_density(query, context, labels)  # noqa: SLF001
+    if not isinstance(dist, _differentiable.TorchCategorical):
+        raise AssertionError(
+            f"expected TorchCategorical, got {type(dist).__name__}"
+        )
+    np.testing.assert_allclose(
+        dist.probabilities().detach().numpy(), before, rtol=0, atol=1e-4
+    )
+    codes = np.arange(len(X_test)) % len(model.classes_)
+    log_likelihood = dist.log_prob(codes)
+    _require(
+        bool(log_likelihood.isfinite().all()),
+        "the log-likelihood of the class pass is not finite",
+    )
+    log_likelihood.sum().backward()
+    _require_finite_non_zero_grads(
+        ("query", query.grad), ("context", context.grad)
+    )
+    n_members = sum(group.n_members for group in model.member_groups_)
+    if n_members >= 2:
+        pair_probs: list[npt.NDArray[np.float64]] = []
+        for member in (0, n_members - 1):
+            q_m = torch.tensor(X_test, requires_grad=True)
+            c_m = torch.tensor(X, requires_grad=True)
+            dist_m = _require_categorical(
+                model._differentiable_density(  # noqa: SLF001
+                    q_m, c_m, labels, members=[member]
+                )
+            )
+            dist_m.log_prob(codes).sum().backward()
+            _require_finite_non_zero_grads(
+                (f"member {member} query", q_m.grad),
+                (f"member {member} context", c_m.grad),
+            )
+            pair_probs.append(
+                np.asarray(
+                    dist_m.probabilities().detach().cpu().numpy(),
+                    dtype=np.float64,
+                )
+            )
+        dist_all = _require_categorical(
+            model._differentiable_density(  # noqa: SLF001
+                torch.tensor(X_test),
+                torch.tensor(X),
+                labels,
+                members=list(range(n_members)),
+            )
+        )
+        np.testing.assert_allclose(
+            np.asarray(
+                dist_all.probabilities().detach().cpu().numpy(),
+                dtype=np.float64,
+            ),
+            before,
+            rtol=0,
+            atol=1e-4,
+            err_msg="the class pass of all members is not predict_proba",
+        )
+        if len(model.member_groups_) >= 2:
+            dist_pair = _require_categorical(
+                model._differentiable_density(  # noqa: SLF001
+                    torch.tensor(X_test),
+                    torch.tensor(X),
+                    labels,
+                    members=[0, n_members - 1],
+                )
+            )
+            expected: npt.NDArray[np.float64] = (
+                pair_probs[0] + pair_probs[1]
+            ) * 0.5
+            np.testing.assert_allclose(
+                np.asarray(
+                    dist_pair.probabilities().detach().cpu().numpy(),
+                    dtype=np.float64,
+                ),
+                expected,
+                rtol=0,
+                atol=1e-4,
+                err_msg="the class pass of two groups is not their mixture",
+            )
+    np.testing.assert_array_equal(
+        model.predict_proba(X_test),
+        before,
+        err_msg="predict_proba changed after the differentiable class pass",
+    )
+
+
+def _require_categorical(dist: Any) -> _differentiable.TorchCategorical:
+    """Narrows a differentiable pass output to ``TorchCategorical``."""
+    if not isinstance(dist, _differentiable.TorchCategorical):
+        raise AssertionError(
+            f"expected TorchCategorical, got {type(dist).__name__}"
+        )
+    return dist
+
+
+def _require_finite_non_zero_grads(
+    *grads: tuple[str, Any],
+) -> None:
+    """Checks that each gradient tensor is present, finite and non-zero."""
+    for label, grad in grads:
+        _require(
+            grad is not None
+            and bool(grad.isfinite().all())
+            and bool(grad.abs().sum() > 0),
+            f"the {label} gradients are missing, not finite, or all zero",
+        )
 
 
 def _check_explain_gives_gradients(
@@ -528,10 +1070,77 @@ def _check_explain_gives_gradients(
     )
 
 
+def _check_capabilities(name: str, params: Mapping[str, Any]) -> None:
+    """Capability records match each version's hooks without loading weights."""
+    del params  # Unused: checks metadata only, never fits or loads weights.
+    cls = registry.ESTIMATORS[name]
+    versions = _hub.list_versions(name)
+    default_cap = _capabilities.capabilities(name)
+    _require(
+        default_cap.name == name and default_cap.version in versions,
+        f"capabilities({name!r}) did not resolve to a registered version",
+    )
+    for version in versions:
+        cap = _capabilities.capabilities(name, version)
+        has_classify = bool(cls._supports_classification(version))
+        expected_tasks = (
+            ("regression", "classification")
+            if has_classify
+            else ("regression",)
+        )
+        _require(
+            cap.tasks == expected_tasks,
+            f"capabilities({name!r}, {version!r}).tasks={cap.tasks!r};"
+            f" expected {expected_tasks!r}",
+        )
+        expected_diff = tuple(
+            cls._differentiable_tasks(version, classifies=has_classify)
+        )
+        _require(
+            cap.differentiable_tasks == expected_diff,
+            f"capabilities({name!r}, {version!r}).differentiable_tasks="
+            f"{cap.differentiable_tasks!r}; expected {expected_diff!r}",
+        )
+        _require(
+            cap.cpu_friendly == bool(cls._is_cpu_friendly(version)),
+            f"capabilities({name!r}, {version!r}).cpu_friendly disagrees with"
+            " _is_cpu_friendly",
+        )
+        expected_limit = cls.max_classes.get(version) if has_classify else None
+        _require(
+            cap.max_classes == expected_limit,
+            f"capabilities({name!r}, {version!r}).max_classes="
+            f"{cap.max_classes!r}; expected {expected_limit!r}",
+        )
+        _require(
+            cap.checkpoint.key == _hub.get_checkpoint(name, version).key,
+            f"capabilities({name!r}, {version!r}).checkpoint mismatch",
+        )
+
+
+def _check_row_alignment(name: str, params: Mapping[str, Any]) -> None:
+    """Predictions permute with query rows and align named columns."""
+    X, _, X_test, _ = _data()
+    frame_train = pd.DataFrame(X, columns=["f0", "f1"])
+    frame_test = pd.DataFrame(X_test, columns=["f0", "f1"])
+    frame_rev = pd.DataFrame(X_test[:, ::-1], columns=["f1", "f0"])
+    model = _fit(name, params, X=frame_train, kv_cache=False)
+    perm = np.random.default_rng(7).permutation(len(frame_test))
+    base_probs = model.predict_proba(frame_test, _GRID)
+    _assert_close(
+        model.predict_proba(frame_test.iloc[perm], _GRID),
+        base_probs[perm],
+        1e-4,
+    )
+    _assert_close(model.predict_proba(frame_rev, _GRID), base_probs, 1e-4)
+
+
 _CHECKS: tuple[_Check, ...] = (
     _check_registration,
+    _check_capabilities,
     _check_scikit_learn_constructor,
     _check_common_api,
+    _check_row_alignment,
     _check_lazy_model_agrees,
     _check_clone_and_pickle,
     _check_cache_changes_nothing,
@@ -541,8 +1150,391 @@ _CHECKS: tuple[_Check, ...] = (
     _check_every_transform_runs,
     _check_the_auto_recipe_is_the_default,
     _check_missing_values_run,
+    _check_class_api,
+    _check_the_class_limit_is_checked_before_loading,
+    _check_a_single_class_loads_no_weights,
     _check_the_gradient_pass_matches_predict,
     _check_the_gradient_pass_reads_missing_values,
+    _check_the_gradient_pass_follows_a_context_that_moves,
+    _check_the_gradient_pass_runs_the_members_it_is_given,
+    _check_the_class_gradient_pass_matches_predict,
     _check_explain_gives_gradients,
 )
 """Every check, in the order :func:`backend_checks` lists them."""
+
+
+def _values_equal(left: Any, right: Any) -> bool:
+    """Recursively compares caller inputs or params without mutating them."""
+    if isinstance(left, np.ndarray) and isinstance(right, np.ndarray):
+        return bool(np.array_equal(left, right, equal_nan=True))
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        if left.keys() != right.keys():
+            return False
+        return all(_values_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _values_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, tuple) and isinstance(right, tuple):
+        return len(left) == len(right) and all(
+            _values_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, (float, np.floating)) and isinstance(
+        right, (float, np.floating)
+    ):
+        if np.isnan(left) and np.isnan(right):
+            return True
+    try:
+        return bool(left == right)
+    except (TypeError, ValueError):
+        return False
+
+
+def _sample_items(modality: str) -> list[Any]:
+    """Six deterministic, same-shape items for an encoder modality."""
+    rng = np.random.default_rng(19)
+    if modality == "time":
+        return [rng.normal(size=16) for _ in range(6)]
+    if modality == "spectrum":
+        grid = np.linspace(0.0, 6.0, 16)
+        return [
+            1.0 + 0.3 * np.sin(grid + 0.4 * idx) + 0.05 * rng.normal(size=16)
+            for idx in range(6)
+        ]
+    if modality == "image":
+        return [rng.uniform(size=(8, 8, 3)) for _ in range(6)]
+    if modality == "text":
+        return [
+            "alpha beta gamma",
+            "delta epsilon zeta",
+            "eta theta iota",
+            "kappa lambda mu",
+            "nu xi omicron",
+            "pi rho sigma tau",
+        ]
+    raise ValueError(f"unknown encoder modality {modality!r}")
+
+
+def _resolve_encoder_target(
+    encoder: str | type[encoder_base.BaseEncoder] | encoder_base.BaseEncoder,
+    params: Mapping[str, Any],
+) -> tuple[
+    str | None,
+    type[encoder_base.BaseEncoder],
+    Callable[..., encoder_base.BaseEncoder],
+    bool,
+]:
+    """Returns ``(registered_name, cls, builder, is_instance)``."""
+    if isinstance(encoder, str):
+        if encoder not in encoder_registry.ENCODERS:
+            raise _hub.unknown_name(
+                "encoder", encoder, encoder_registry.list_encoders()
+            )
+        cls = encoder_registry.ENCODERS[encoder]
+        return (
+            encoder,
+            cls,
+            lambda **kw: encoder_registry.get_encoder(
+                encoder, **{**params, **kw}
+            ),
+            False,
+        )
+    if isinstance(encoder, type):
+        if issubclass(encoder, encoder_base.BaseEncoder):
+            return (
+                None,
+                encoder,
+                lambda **kw: encoder(**{**params, **kw}),
+                False,
+            )
+        raise TypeError(
+            "encoder must be a registered name, BaseEncoder subclass, or"
+            f" instance; got {encoder.__name__}"
+        )
+    if isinstance(encoder, encoder_base.BaseEncoder):
+        if params:
+            raise TypeError(
+                "pass params= only when encoder is a registered name or class"
+            )
+        return (
+            None,
+            typing.cast(type[encoder_base.BaseEncoder], type(encoder)),
+            lambda **kw: sklearn_base.clone(encoder).set_params(**kw),
+            True,
+        )
+    raise TypeError(
+        "encoder must be a registered name, BaseEncoder subclass, or instance;"
+        f" got {type(encoder).__name__}"
+    )
+
+
+def encoder_checks(
+    encoder: str | type[encoder_base.BaseEncoder] | encoder_base.BaseEncoder,
+    *,
+    items: Sequence[Any] | None = None,
+    **params: Any,
+) -> dict[str, Callable[[], None]]:
+    """Returns every contract check for an encoder, by name.
+
+    Classical and custom encoders run without downloads. Pretrained encoders
+    skip when their optional package is not installed, and download their
+    pinned checkpoint when run. ``cache_replays_embeddings`` requires an
+    importable class: classes defined in ``__main__`` or a notebook cell raise
+    ``TypeError`` from the embedding cache.
+
+    Args:
+        encoder: Registered encoder name, :class:`~lazy.encoders.BaseEncoder`
+            subclass, or instance.
+        items: Optional sample items (at least two) replacing the deterministic
+            per-modality defaults.
+        **params: Constructor keywords used when ``encoder`` is a name or class.
+
+    Returns:
+        Mapping from check name to a zero-argument callable that raises
+        :class:`AssertionError` on contract failure.
+
+    Raises:
+        TypeError: If ``encoder`` is invalid or ``params`` are passed with an
+            instance.
+        UnknownNameError: If a string name is not registered.
+        ValueError: If fewer than two ``items`` are supplied.
+    """
+    registered_name, cls, build, is_instance = _resolve_encoder_target(
+        encoder, params
+    )
+    if items is not None:
+        sample = list(items)
+        if len(sample) < 2:
+            raise ValueError("items must contain at least two items")
+    else:
+        sample = _sample_items(cls.modality)
+
+    def _fresh_sample() -> list[Any]:
+        return copy.deepcopy(sample)
+
+    def _fit_encoder(
+        enc: encoder_base.BaseEncoder,
+        X: Sequence[Any],
+        y: Any = None,
+    ) -> encoder_base.BaseEncoder:
+        if isinstance(enc, encoder_pretrained.PretrainedEncoder):
+            try:
+                enc._import()  # noqa: SLF001 - skip cleanly if optional extra is missing.
+            except ImportError as error:
+                raise unittest.SkipTest(
+                    f"{cls.__name__} is not installed: {error}"
+                ) from None
+        return enc.fit(X, y)
+
+    def _registration() -> None:
+        found = encoder_conformance.problems(cls)
+        _require(not found, f"static contract problems: {'; '.join(found)}")
+        warned = encoder_conformance.discouraged_overrides(cls)
+        _require(
+            not warned, f"unsupported encoder overrides: {'; '.join(warned)}"
+        )
+        enc = build()
+        kind = getattr(enc, "gradient_kind", None)
+        if isinstance(kind, str):
+            _require(
+                kind in _steps.GRADIENT_KINDS,
+                f"gradient_kind = {kind!r}, not one of {_steps.GRADIENT_KINDS}",
+            )
+        if registered_name is not None:
+            _require(
+                registered_name in encoder_registry.list_encoders(),
+                f"{registered_name!r} is not in list_encoders()",
+            )
+            built = encoder_registry.get_encoder(registered_name, **params)
+            _require(
+                isinstance(built, cls),
+                f"get_encoder({registered_name!r}) did not build "
+                f"{cls.__name__}",
+            )
+            cap = encoder_capabilities.capabilities(registered_name)
+            _require(
+                cap.modality == cls.modality,
+                f"capabilities({registered_name!r}).modality mismatch",
+            )
+            _require(
+                cap.gradient_kind == getattr(built, "gradient_kind", "barrier"),
+                f"capabilities({registered_name!r}).gradient_kind mismatch",
+            )
+            _require(
+                cap.pretrained
+                == issubclass(cls, encoder_pretrained.PretrainedEncoder),
+                f"capabilities({registered_name!r}).pretrained mismatch",
+            )
+
+    def _scikit_learn_constructor() -> None:
+        items_copy = _fresh_sample()
+        enc = build()
+        default_ok = True
+        try:
+            cls()
+        except TypeError:
+            default_ok = False
+        for check in _CONSTRUCTOR_CHECKS:
+            if (
+                is_instance
+                and not default_ok
+                and check
+                is estimator_checks.check_parameters_default_constructible
+            ):
+                continue
+            check(cls.__name__, enc)
+        try:
+            enc.transform(items_copy)
+        except exceptions.NotFittedError:
+            pass
+        else:
+            raise AssertionError(
+                "transform before fit did not raise NotFittedError"
+            )
+        y = np.arange(len(items_copy), dtype=float)
+        fitted = _fit_encoder(build(), items_copy, y)
+        _require(fitted is not None, "fit(X, y) returned None")
+
+    def _common_api() -> None:
+        items_copy = _fresh_sample()
+        snapshot = copy.deepcopy(items_copy)
+        fitted = _fit_encoder(build(), items_copy)
+        params_before = copy.deepcopy(fitted.get_params(deep=False))
+        names = list(fitted.get_feature_names_out())
+        out = fitted.transform([*items_copy, None])
+        _require(
+            _values_equal(items_copy, snapshot),
+            "fit or transform modified caller input items in place",
+        )
+        _require(
+            _values_equal(fitted.get_params(deep=False), params_before),
+            "transform modified the encoder's parameters",
+        )
+        _require(out.ndim == 2, f"transform returned {out.ndim}-D array")
+        _require(
+            out.shape == (len(items_copy) + 1, len(names)),
+            f"expected shape {(len(items_copy) + 1, len(names))},"
+            f" got {out.shape}",
+        )
+        _require(
+            len(set(names)) == len(names),
+            "get_feature_names_out returned duplicate names",
+        )
+        _require(
+            all(isinstance(name, str) for name in names),
+            "get_feature_names_out returned a non-string name",
+        )
+        _require(
+            out.dtype.kind == "f",
+            f"transform returned non-float dtype {out.dtype}",
+        )
+        _require(
+            bool(np.isfinite(out[: len(items_copy)]).all()),
+            "transform returned non-finite values on valid items",
+        )
+        _require(
+            bool(np.isnan(out[-1]).all()),
+            "transform did not return all NaN for a missing item",
+        )
+
+    def _row_alignment() -> None:
+        items_copy = _fresh_sample()
+        fitted = _fit_encoder(build(), items_copy)
+        base_out = fitted.transform(items_copy)
+        perm = np.random.default_rng(11).permutation(len(items_copy))
+        perm_out = fitted.transform([items_copy[i] for i in perm])
+        np.testing.assert_allclose(
+            perm_out, base_out[perm], rtol=1e-5, atol=1e-5
+        )
+        solo_row = fitted.transform(items_copy[:1])
+        np.testing.assert_allclose(solo_row, base_out[:1], rtol=1e-5, atol=1e-5)
+        solo = _fit_encoder(build(batch_size=1), items_copy)
+        np.testing.assert_allclose(
+            solo.transform(items_copy), base_out, rtol=1e-5, atol=1e-5
+        )
+
+    def _clone_and_pickle() -> None:
+        items_copy = _fresh_sample()
+        enc = build()
+        _require(
+            sklearn_base.clone(enc).get_params() == enc.get_params(),
+            "a clone changes the encoder parameters",
+        )
+        fitted = _fit_encoder(enc, items_copy)
+        again = pickle.loads(pickle.dumps(fitted))
+        np.testing.assert_array_equal(
+            again.transform(items_copy), fitted.transform(items_copy)
+        )
+
+    def _cache_replays_embeddings() -> None:
+        items_copy = _fresh_sample()
+        uncached = _fit_encoder(build(cache=False), items_copy).transform(
+            items_copy
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cached = _fit_encoder(build(cache=tmpdir), items_copy)
+            cold = cached.transform(items_copy)
+            warm = cached.transform(items_copy)
+        np.testing.assert_array_equal(cold, uncached)
+        np.testing.assert_array_equal(warm, uncached)
+
+    def _gradient_path() -> None:
+        items_copy = _fresh_sample()
+        fitted = _fit_encoder(build(), items_copy)
+        kind = _steps.gradient_kind(fitted)
+        if kind != "barrier":
+            try:
+                import torch  # noqa: PLC0415 - torch is an optional extra.
+            except ImportError:
+                raise unittest.SkipTest("torch is not installed") from None
+            arrays = [fitted._array(item) for item in items_copy]  # noqa: SLF001
+            if any(arr is None for arr in arrays):
+                raise unittest.SkipTest(
+                    f"{cls.__name__}._array returned None on sample items"
+                )
+            shapes = {np.asarray(arr).shape for arr in arrays}
+            if len(shapes) != 1:
+                raise unittest.SkipTest(
+                    f"{cls.__name__} sample items do not share one shape"
+                )
+            stacked = np.stack(
+                [np.asarray(arr, dtype=np.float64) for arr in arrays]
+            )
+            expected = fitted.transform(items_copy)
+            tensor = torch.tensor(
+                stacked, dtype=torch.float64, requires_grad=True
+            )
+            got = fitted.forward(tensor)
+            np.testing.assert_allclose(
+                got.detach().cpu().numpy(), expected, rtol=1e-4, atol=1e-4
+            )
+            _require(
+                bool(got.requires_grad),
+                f"{cls.__name__}.forward detached from autograd graph",
+            )
+            got.sum().backward()
+            grad = tensor.grad
+            _require(
+                grad is not None
+                and bool(grad.isfinite().all())
+                and bool(grad.abs().sum() > 0),
+                f"{cls.__name__}.forward gradients missing, non-finite,"
+                " or zero",
+            )
+            return
+
+        found = _steps.barrier("encoder", fitted)
+        _require(
+            found is not None and bool(found.reason),
+            f"barrier encoder {cls.__name__} lacks a barrier reason",
+        )
+
+    return {
+        "registration": _registration,
+        "scikit_learn_constructor": _scikit_learn_constructor,
+        "common_api": _common_api,
+        "row_alignment": _row_alignment,
+        "clone_and_pickle": _clone_and_pickle,
+        "cache_replays_embeddings": _cache_replays_embeddings,
+        "gradient_path": _gradient_path,
+    }

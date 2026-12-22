@@ -20,3 +20,8 @@ BACKEND_SETTINGS = {
     },
 }
 """Per backend: parameters small enough for CPU, as its own tests use."""
+
+EXTRA_VERSIONS = {
+    "causilo": [{"version": "v1.5", "n_estimators": 2, "chunk_size": 7}],
+}
+"""Per backend: additional version settings covered by the conformance suite."""

@@ -102,7 +102,8 @@ class _Panel:
 
     Attributes:
         key: The panel's name in :attr:`RowPlot.panels`.
-        kind: ``"image"``, ``"time"``, ``"text"`` or ``"bars"``.
+        kind: ``"image"``, ``"spectrum"``, ``"time"``, ``"text"`` or
+            ``"bars"``.
         title: The first line of its title.
         index: The positions of its features in the column level.
         source: The column of items it draws; ``None`` for bars.
@@ -252,9 +253,7 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
     modalities = dict(explanation.modalities or {})
     members = _groups(groups, top.feature_names, sources, modalities)
     summary = _summary(members, values)
-    colour = _interp_style.METRIC_COLORS.get(
-        chosen.name, _interp_style.CATEGORICAL[0]
-    )
+    colour = _interp_style.metric_color(chosen.name)
     words = _figures.MOVES[chosen.directed]
     labels = {
         str(group): f"{group} ({count} column{'s' if count > 1 else ''})"
@@ -263,7 +262,15 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
     panels: dict[str, mpl_axes.Axes] = {}
     if ax is not None:
         log = _summary_bars(ax, summary, labels, chosen, colour, signed, words)
-        caption = _caption(chosen, signed, log, words, [], X is not None)
+        caption = _caption(
+            chosen,
+            signed,
+            log,
+            words,
+            [],
+            X is not None,
+            explanation.method,
+        )
         return RowPlot(ax.figure, ax, panels, summary, caption)
     encoder_of: dict[str, typing.Any] = {}
     if model is not None:
@@ -308,7 +315,7 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
     for k, one in enumerate(planned):
         panel = figure.add_subplot(cells[k // 2][0, k % 2])
         panels[one.key] = panel
-        _draw(panel, one, chosen, colour, signed, patch)
+        _draw(panel, one, chosen, colour, signed, patch, explanation.method)
     # The panels that _draw draws as heat maps.
     images = [
         str(one.source)
@@ -319,7 +326,7 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
     truth = (
         ""
         if explanation.y is None
-        else f" (true value {explanation.y[row]:.3g})"
+        else f" (true value {interp._format_target(explanation.y[row])})"  # noqa: SLF001 - package-internal formatter.
     )
     _figures.suptitle(
         figure,
@@ -327,7 +334,15 @@ def plot_row(  # noqa: GS030 - scikit-learn's X.
         explanation.n_members,
         f"{chosen.label}, explained row {row}{truth}",
     )
-    caption = _caption(chosen, signed, log, words, planned, X is not None)
+    caption = _caption(
+        chosen,
+        signed,
+        log,
+        words,
+        planned,
+        X is not None,
+        explanation.method,
+    )
     caption += _groups_caption(groups)
     caption += _figures.crop_caption(explanation.crops, images)
     return RowPlot(figure, axes, panels, summary, caption)
@@ -767,14 +782,15 @@ def _height(panel: _Panel, width: float) -> float:
     """
     if panel.kind == "bars":
         return _TITLE_HEIGHT + 0.5 + 0.22 * len(panel.labels)
+    extra = 0.2 if panel.values is None else 0.0
     if panel.kind == "image":
         rows, columns = _image_shape(panel)
-        drawn = float(np.clip(0.85 * width * rows / columns, 1.2, 3.2))
-        return _TITLE_HEIGHT + drawn + _BAR_ROOM
-    if panel.kind == "text" and panel.lines:
-        lines = len(panel.lines) * _LINE_HEIGHT / 72.0
-        return _TITLE_HEIGHT + lines + 0.2 + _BAR_ROOM
-    return _TITLE_HEIGHT + 1.4 + _BAR_ROOM
+        body = float(np.clip(0.85 * width * rows / columns, 1.2, 3.2))
+    elif panel.kind == "text" and panel.lines:
+        body = len(panel.lines) * _LINE_HEIGHT / 72.0 + 0.2
+    else:
+        body = 1.4
+    return _TITLE_HEIGHT + extra + body + _BAR_ROOM
 
 
 def _image_shape(panel: _Panel) -> tuple[int, int]:
@@ -826,6 +842,7 @@ def _draw(
     colour: str,
     signed: bool,
     patch: int | None,
+    method: str,
 ) -> None:
     """Draws one panel, with its title.
 
@@ -836,20 +853,25 @@ def _draw(
         colour: Its colour.
         signed: ``signed`` of :func:`plot_row`.
         patch: ``patch`` of :func:`plot_row`.
+        method: ``explanation.method``, to explain missing item values.
     """
     second = ""
     if panel.kind == "bars":
         second = _bars(ax, panel, metric, colour, signed)
     elif panel.values is None:
-        second = "no values below the column for this method; " + (
-            "use a gradient method"
-            if panel.kind == "text"
-            else "expand it or use a gradient method"
-        )
+        if method in interp._GRADIENT_METHODS:  # noqa: SLF001 - gradient methods.
+            second = "no values below the column\n(gradient barrier)"
+        elif panel.kind == "text":
+            second = "no values below the column;\nuse a gradient method"
+        else:
+            second = (
+                "no values below the column;\n"
+                "expand it or use a gradient method"
+            )
         _plain(ax, panel)
     elif panel.kind == "image":
         second = _image(ax, panel, signed, patch)
-    elif panel.kind == "time":
+    elif panel.kind in _figures.SERIES:
         second = _series(ax, panel, signed)
     else:
         second = _text(ax, panel, signed)
@@ -871,9 +893,9 @@ def _plain(ax: mpl_axes.Axes, panel: _Panel) -> None:
     item = panel.item
     if panel.kind == "image" and np.ndim(item) >= 2:
         _figures.show_image(ax, item, grey=True)
-    elif panel.kind == "time" and item is not None:
+    elif panel.kind in _figures.SERIES and item is not None:
         ax.plot(np.asarray(item, dtype=float), color=_interp_style.NEUTRAL)
-        _figures.quiet_columns(ax, "position in the series")
+        _figures.quiet_columns(ax, _figures.series_label(panel.kind))
     else:
         ax.set_axis_off()
         if isinstance(item, str):
@@ -995,7 +1017,7 @@ def _series(ax: mpl_axes.Axes, panel: _Panel, signed: bool) -> str:
         ax.scatter(x, series, c=own, cmap=cmap, norm=norm, zorder=3)
     ax.autoscale_view()
     # Not _figures.quiet_columns: its zero line would stretch the axis to zero.
-    _figures.quiet_frame(ax, "position in the series")
+    _figures.quiet_frame(ax, _figures.series_label(panel.kind))
     _bar_under(ax, lines, signed)
     return ""
 
@@ -1089,7 +1111,7 @@ def _bars(
         group's, when not all.
     """
     shown = typing.cast(npt.NDArray[np.float64], panel.values)
-    _bar_rows(
+    log = _bar_rows(
         ax,
         np.maximum(shown, 0.0) if signed else shown,
         np.minimum(shown, 0.0) if signed else None,
@@ -1097,6 +1119,8 @@ def _bars(
         colour,
         metric.units,
     )
+    if not log:
+        _figures.compact_linear_ticks(ax, nbins=2)
     ax.tick_params(axis="y", labelsize="small")
     n_columns = len(panel.index)
     return "" if len(shown) == n_columns else f"top {len(shown)} of {n_columns}"
@@ -1127,6 +1151,7 @@ def _caption(
     words: tuple[str, str],
     planned: Sequence[_Panel],
     given: bool,
+    method: str,
 ) -> str:
     """What the summary and the panels draw.
 
@@ -1138,6 +1163,7 @@ def _caption(
             ``("helps", "hurts")``.
         planned: The panels drawn.
         given: Whether ``X`` was given.
+        method: ``explanation.method``.
 
     Returns:
         A caption of a few sentences.
@@ -1192,9 +1218,14 @@ def _caption(
             " or expand opened."
         )
     if whole:
+        reason = (
+            "which stop at a gradient barrier."
+            if method in interp._GRADIENT_METHODS  # noqa: SLF001 - gradient methods.
+            else "which the method removes whole."
+        )
         caption += (
             f" No values below the column: {', '.join(map(str, whole))},"
-            " which the method removes whole."
+            f" {reason}"
         )
     if not given:
         caption += " The inputs (X) were not given: the panels draw values."

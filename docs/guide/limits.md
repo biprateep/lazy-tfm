@@ -2,7 +2,7 @@
 
 A tabular foundation model answers from its context and from the prior it was
 pretrained on, and nothing else (see {doc}`tfm`). This page collects the cases
-in which that answer, or the way LAZY scores it, should not be taken at face
+in which that answer, or the way lazy scores it, should not be taken at face
 value.
 
 ## Extrapolation
@@ -30,7 +30,7 @@ bagging is its bag (see {doc}`scaling`).
 
 LimiX-2 states no maximum context size, but on DC1 photometry its accuracy
 degrades above about 20,000 context rows (see {doc}`../models/limix`). On any
-data, LAZY warns when a member's context is larger, and bagging with a smaller
+data, lazy warns when a member's context is larger, and bagging with a smaller
 `bag_size` keeps every member within it (see {doc}`scaling`).
 
 Under `transforms="auto"`, TabFM gives each member a random subset of 500
@@ -85,7 +85,8 @@ network. Its quantiles, intervals and point estimates are the value, and
 {meth}`~lazy.base.BaseDensityRegressor.predict_proba` puts all of the
 probability in the grid bin that holds it. The native grid then has three
 bins, the middle one centred on the value, spanning 1% of the value on each
-side and at least 0.01. The PIT of a target equal to the value is 1. In
+side and at least 0.01. The PIT of a target equal to the value is drawn uniformly on [0, 1] using
+`random_state`. In
 `provenance_`, `constant_target` records the value. A context of one row is
 a constant target. A {class}`~lazy.models.ensemble.LazyEnsembleModel` gives
 the same point mass, under every pooling, and its pooling grid is that grid.
@@ -117,11 +118,13 @@ A column is categorical only when `categorical_features` marks it: by default, a
 column of pandas' `category` type that is not ordered (see {doc}`interface`). An
 ordered one is read as the codes of its categories, as numbers in their order.
 None of the models guesses that a numeric column with few distinct values is a
-category, as some of them do upstream. TabPFN, Kumo Tabular and Causilo encode a
-categorical column as they were trained to. TabICL, TabFM and LimiX-2 read its
-codes, 0 to k - 1 in the order of its categories, as an ordered quantity. TabPFN
-up to v3 reads a categorical column of more than 30 categories as numbers, as
-its checkpoints are configured to.
+category, as some of them do upstream. TabPFN, Kumo Tabular, Causilo and LimiX-2 encode a categorical column as they
+were trained to. On LimiX-2, one-hot encoding can widen the table considerably
+for a marked column with many categories (up to the 10^6-cell fallback guard),
+which increases fit and prediction time and memory. TabICL and TabFM
+read its codes, 0 to k - 1 in the order of its categories, as an ordered
+quantity. TabPFN up to v3 reads a categorical column of more than 30 categories
+as numbers, as its checkpoints are configured to.
 
 ## Biased training sets
 
@@ -134,4 +137,6 @@ LimiX-2 performs best in this regime (see {doc}`choosing`).
 {func}`~lazy.datasets.fetch_dc1_biased` provides such a training set, with a
 representative calibration sample and a representative test set, and
 {func}`~lazy.selection.grid_selection` applies the same selection to any
-photometry (see {doc}`datasets`).
+photometry (see {doc}`datasets`). For predicting missing entries in one
+partially observed column under the same selection caveat, see
+{doc}`missing_values`.

@@ -25,13 +25,21 @@ every image as ``--image-framing`` says (``image.Pretrained``'s
 
 Each arm but ``tabular`` runs once for each reducer of ``--reducers``
 (``"mlp"`` trains through the model, in ``LazyPipeline.fit``, seeded with
-``--seed``), each column budget of ``--n-columns`` (``none`` keeps every
-column, which passes the sources unchanged with ``"pca"``, and
-``key=value`` pairs, as ``table=none,total=120``, set a budget per
-source), each weighting of ``--weights`` and each ``table`` of
-``--table`` (``reduce``
-makes the tabular columns a source of the reduction, ``keep`` passes them
-unchanged beside the reduced columns of items). Every model of
+``--seed``, with its default design; ``"mlp:<architecture>"``, such as
+``"mlp:joint"``, with another), each column budget of ``--n-columns``
+(``none`` keeps every column, which passes the sources unchanged with
+``"pca"``), each weighting
+of ``--weights`` and each ``table`` of ``--table``, a shortcut for the
+table's ``lazy.Source`` (``corr``, the default, as the Tabularizer's,
+``qr`` and ``leverage`` select some of the tabular columns, raw, in its share
+of the budget; ``reduce`` makes them a source of the reduction, cut by the
+reducer; ``pca``, ``pls`` and ``random`` project them; ``keep`` passes them
+unchanged beside the reduced columns of items; the names of an earlier
+prototype, ``select``, ``select_leverage`` and ``select_target``, are
+``qr``, ``leverage`` and ``corr``) and each setting of ``--statistics``
+(``on`` gives each image column a block of its statistics beside its
+embedding, the Tabularizer's ``statistics=True``, the default; ``off``
+gives none). Every model of
 ``--models``, ``backend`` or ``backend:version``, runs at its defaults but
 for ``random_state``, set to ``--seed``, and the parameters of ``--param``:
 ``backend.name=value``, the value read as JSON where it parses (``5000``,
@@ -42,12 +50,18 @@ product of every option's values; a subset names fewer values, and several
 runs can append to one ``--out``, which must then hold this benchmark's
 columns.
 
-The datasets are MulTaBench's 40 regression tables and PLAsTiCC's Deep
-Drilling Field objects (``"plasticc_ddf"``), each split by MulTaBench's
-split (``size="10k"``: three folds repeated twice with seed 42, at most
-10,000 training and 5,000 test rows). Columns of other types are dropped,
-and dates become days since 1970. ``--n-train`` and ``--n-test`` cut the
-rows further, for a quick run, drawn with ``--seed`` and ``--seed + 1``.
+The datasets are MulTaBench's 80 tables and PLAsTiCC's Deep Drilling Field
+objects (``"plasticc_ddf"`` and ``"plasticc_ddf_classes"``). Each regression
+table is split by MulTaBench's split (``size="10k"``: three folds repeated
+twice with seed 42, at most 10,000 training and 5,000 test rows). Columns of
+other types are dropped, and dates become days since 1970. ``--n-train`` and
+``--n-test`` cut the rows further, for a quick run, drawn with ``--seed`` and
+``--seed + 1``. ``--datasets`` may name a dataset of classes too, such as
+PLAsTiCC's objects by class (``"plasticc_ddf_classes"``) or MulTaBench's
+classification tables, whose targets are labels: their folds are stratified
+(``RepeatedStratifiedKFold``, the same three folds repeated twice with seed
+42), and every cut keeps a row of each class it has room for, then each class's
+share of the rows (``_common.draw_classes``).
 
 Run it from the repository root on a GPU, with the extras of the models
 and encoders::
@@ -63,9 +77,13 @@ and encoders::
 It prints the setup, then appends one row per dataset, model, fold, arm and
 setting to ``--out``: the encoder of each kind of item, the reducer, the
 column budget, the weights (empty for ``none``) and the table, the step of
-training that an adaptive reducer kept (``best_step_``), the CRPS, the CDE
-loss, the NLL and the RMSE of the mean on the test rows, all from one
-prediction, the seconds to fit (the first fit of a model loads its network)
+training that an adaptive reducer's network found best (``best_step_``)
+and whether it kept that network or the default (``kept_``), the CRPS, the
+CDE loss, the NLL and the RMSE of the mean on the test rows, all from one
+prediction (for classes, the ``task`` column says ``classification``, and
+the log loss, the Brier score, the accuracy, the balanced accuracy, the ECE,
+the RPS of ordered classes and the number of classes replace those four),
+the seconds to fit (the first fit of a model loads its network)
 and to score, the number of columns the model saw, and the peak memory of
 the row: the process's resident memory, and the GPU memory torch allocated
 and reserved. A dataset or a row that fails, out of memory too, records its
@@ -85,25 +103,22 @@ or model encodes no item twice.
 
 import argparse
 from collections.abc import Sequence
-import datetime
-import hashlib
 import itertools
 import json
-import os
 import pathlib
 import sys
 import time
 import traceback
 from typing import Any
 import uuid
-import warnings
 
 import _common
 import numpy as np
 import pandas as pd
-import torch
+from sklearn import model_selection
 
 import lazy
+from lazy import _inputs
 from lazy import _multabench
 from lazy import datasets
 from lazy import encoders
@@ -115,6 +130,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATASETS = (
     *(f"multabench_{name}" for name in sorted(_multabench.DATASETS)),
     "plasticc_ddf",
+    "plasticc_ddf_classes",
 )
 """Every dataset of the benchmark."""
 
@@ -137,6 +153,17 @@ SPLIT = (
 )
 """How the rows of each fold are chosen, for the manifest."""
 
+CLASS_SPLIT = (
+    "For a dataset of classes: fold f is fold f % 3 of repeat f // 3 of"
+    " sklearn's RepeatedStratifiedKFold, 3 folds repeated twice with seed"
+    " 42, its training and test rows cut to 10,000 and 5,000 with seed"
+    " 42 + f; then at most --n-train of the training rows with --seed, and"
+    " at most --n-test of the test rows with --seed + 1; every cut is"
+    " _common.draw_classes, which keeps a row of every class it has room"
+    " for, then each class's share."
+)
+"""How the rows of each fold of classes are chosen, for the manifest."""
+
 COLUMNS = (
     "dataset",
     "fold",
@@ -153,7 +180,9 @@ COLUMNS = (
     "n_columns",
     "weights",
     "table",
+    "statistics",
     "best_step",
+    "kept",
     "seed",
     "n_train",
     "n_test",
@@ -169,13 +198,22 @@ COLUMNS = (
     "peak_gpu_reserved_mib",
     "run",
     "error",
+    # Added for classes, after the columns of the first runs.
+    "task",
+    "log_loss",
+    "brier",
+    "accuracy",
+    "balanced_accuracy",
+    "ece",
+    "rps",
+    "n_classes",
 )
 """The columns of the results, in order."""
 
 
 def _load(
     name: str, data_home: str | None, images: bool
-) -> tuple[pd.DataFrame, np.ndarray, dict[str, str]]:
+) -> tuple[pd.DataFrame, np.ndarray | pd.Categorical, dict[str, str]]:
     """A whole dataset: the columns a model can read, its target, modalities.
 
     Args:
@@ -308,76 +346,36 @@ def _describe(columns: dict[str, encoders.BaseEncoder]) -> dict[str, Any]:
 
 def _model(spec: str, args: argparse.Namespace) -> lazy.LazyModel:
     """The unfitted model of ``backend`` or ``backend:version``."""
-    backend, _, version = spec.partition(":")
-    params = {"random_state": args.seed, **args.params.get(backend, {})}
-    if version:
-        params["version"] = version
-    return lazy.LazyModel(backend, **params)
+    return _common.make_model(spec, args.params, args.seed, task="regression")
 
 
-def _param(text: str) -> tuple[str, str, Any]:
-    """A ``--param``, ``backend.name=value``, for the parser.
-
-    The value is read as JSON where it parses, and is text otherwise.
-
-    Raises:
-        argparse.ArgumentTypeError: If ``text`` is not of that form, or
-            sets ``random_state``, which ``--seed`` sets.
-    """
-    key, equals, value = text.partition("=")
-    backend, dot, name = key.partition(".")
-    if not (equals and dot and backend and name):
-        raise argparse.ArgumentTypeError(f"{text!r} is not backend.name=value")
-    if name == "random_state":
-        raise argparse.ArgumentTypeError("--seed sets random_state")
-    try:
-        return backend, name, json.loads(value)
-    except json.JSONDecodeError:
-        return backend, name, value
+# The values of ``--table`` that an earlier prototype named otherwise.
+_PROTOTYPE_TABLES = {
+    "select": "qr",
+    "select_leverage": "leverage",
+    "select_target": "corr",
+}
 
 
-def _budget(text: str) -> int | dict[str, int | None] | None:
-    """A value of ``--n-columns``, for the parser.
-
-    ``none`` is ``None``; ``key=value`` pairs joined by commas are a
-    mapping, each value an integer or ``none``; any other text an integer.
-
-    Raises:
-        argparse.ArgumentTypeError: If a pair or a value is not of that
-            form.
-    """
-
-    def count(value: str) -> int | None:
-        """An integer, or ``None`` for ``none``."""
-        try:
-            return None if value == "none" else int(value)
-        except ValueError:
-            raise argparse.ArgumentTypeError(
-                f"{value!r} is neither an integer nor none"
-            ) from None
-
-    if "=" not in text:
-        return count(text)
-    budget = {}
-    for pair in text.split(","):
-        key, equals, value = pair.partition("=")
-        if not (equals and key):
-            raise argparse.ArgumentTypeError(f"{pair!r} is not key=value")
-        budget[key] = count(value)
-    return budget
+def _task(y: Any) -> str:
+    """``"classification"`` if lazy resolves ``y`` to classes."""
+    return "classification" if _inputs.are_classes(y) else "regression"
 
 
 def _run(
     model: Any,
-    train: tuple[pd.DataFrame, np.ndarray],
-    test: tuple[pd.DataFrame, np.ndarray],
+    train: tuple[pd.DataFrame, np.ndarray | pd.Categorical],
+    test: tuple[pd.DataFrame, np.ndarray | pd.Categorical],
 ) -> dict[str, Any]:
     """Fits a model on a fold's training rows and scores its test rows."""
     (X_train, y_train), (X_test, y_test) = train, test
     start = time.perf_counter()
     model.fit(X_train, y_train)
     fitted = time.perf_counter()
-    scores = _common.score(model, X_test, y_test)
+    if _task(y_train) == "classification":
+        scores = _common.score_classes(model, X_test, y_test)
+    else:
+        scores = _common.score(model, X_test, y_test)
     estimator = getattr(model, "_final_estimator", model)
     return {
         **scores,
@@ -388,7 +386,7 @@ def _run(
 
 
 def _settings(arm: str, args: argparse.Namespace) -> list[dict[str, Any]]:
-    """The reducer, budget, weights and table of each setting of an arm."""
+    """The reducer, budget, weights, table and statistics of each setting."""
     if arm == "tabular":
         return [{}]
     return [
@@ -397,9 +395,16 @@ def _settings(arm: str, args: argparse.Namespace) -> list[dict[str, Any]]:
             "n_columns": n_columns,
             "weights": None if weights == "none" else weights,
             "table": table,
+            "statistics": statistics,
         }
-        for reducer, n_columns, weights, table in itertools.product(
-            args.reducers, args.n_columns, args.weights, args.table
+        for reducer, n_columns, weights, table, statistics in (
+            itertools.product(
+                args.reducers,
+                args.n_columns,
+                args.weights,
+                args.table,
+                args.statistics,
+            )
         )
     ]
 
@@ -409,7 +414,7 @@ def _row(
     arm: str,
     spec: dict[str, str],
     setting: dict[str, Any],
-    parts: tuple[tuple[pd.DataFrame, np.ndarray], ...],
+    parts: tuple[tuple[pd.DataFrame, np.ndarray | pd.Categorical], ...],
     modalities: dict[str, str],
     args: argparse.Namespace,
 ) -> dict[str, Any]:
@@ -434,13 +439,18 @@ def _row(
         found["version"] = model.get_params().get("version")
         if arm != "tabular":
             reducer = setting["reducer"]
-            if reducer == "mlp":
-                reducer = encoders.AdaptiveReducer(random_state=args.seed)
+            if reducer == "mlp" or reducer.startswith("mlp:"):
+                design = reducer.partition(":")[2]
+                reducer = encoders.AdaptiveReducer(
+                    **({"architecture": design} if design else {}),
+                    random_state=args.seed,
+                )
             tabularizer = lazy.Tabularizer(
                 columns,
                 n_columns=setting["n_columns"],
                 weights=setting["weights"],
                 table=setting["table"],
+                statistics=setting["statistics"] == "on",
                 reducer=reducer,
                 random_state=args.seed,
             )
@@ -448,16 +458,17 @@ def _row(
         found |= _run(model, *parts)
         if arm != "tabular":
             found["best_step"] = getattr(model[0], "best_step_", None)
+            found["kept"] = getattr(model[0], "kept_", None)
     except Exception as error:  # noqa: BLE001 - a benchmark records a failure and goes on.
         traceback.print_exc()
-        found["error"] = _message(error)
+        found["error"] = _common.message(error)
     return found
 
 
 def _fold(
     model_spec: str,
     fold: int,
-    data: tuple[pd.DataFrame, np.ndarray, dict[str, str]],
+    data: tuple[pd.DataFrame, np.ndarray | pd.Categorical, dict[str, str]],
     rows: tuple[np.ndarray, np.ndarray],
     base: dict[str, Any],
     args: argparse.Namespace,
@@ -489,37 +500,6 @@ def _write(row: dict[str, Any], out: pathlib.Path) -> None:
     _common.append({column: row.get(column) for column in COLUMNS}, out)
 
 
-def _digest(rows: np.ndarray) -> str:
-    """The SHA-256 of row positions, as int64."""
-    return hashlib.sha256(
-        np.asarray(rows, dtype=np.int64).tobytes()
-    ).hexdigest()
-
-
-def _save(manifest: dict[str, Any], path: pathlib.Path) -> None:
-    """Writes this run's entry of the manifest at ``path``, keeping others.
-
-    The file is replaced whole, so that it is never left half written.
-
-    Raises:
-        ValueError: If ``path`` holds no manifest of this benchmark.
-    """
-    runs = []
-    if path.exists():
-        try:
-            runs = json.loads(path.read_text())["runs"]
-        except (json.JSONDecodeError, KeyError, TypeError) as error:
-            raise ValueError(
-                f"{path} is not a manifest of this benchmark ({error!r}):"
-                " move it away, or write the results to another --out"
-            ) from error
-    runs = [run for run in runs if run["run"] != manifest["run"]]
-    text = json.dumps({"runs": [*runs, manifest]}, indent=1, default=str)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(text + "\n")
-    os.replace(temporary, path)
-
-
 def _parser() -> argparse.ArgumentParser:
     """The options of :func:`main`."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -534,7 +514,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--param",
         action="append",
-        type=_param,
+        type=_common.parse_param,
         default=[],
         help="backend.name=value, a model's parameter, the value read as"
         " JSON where it parses and as text otherwise; may repeat",
@@ -556,15 +536,15 @@ def _parser() -> argparse.ArgumentParser:
         "--reducers",
         nargs="+",
         default=["pca"],
-        help="the Tabularizer's reducer, such as pca or mlp",
+        help="the Tabularizer's reducer, such as pca, mlp or mlp:joint (an"
+        " AdaptiveReducer's architecture)",
     )
     parser.add_argument(
         "--n-columns",
         nargs="+",
-        type=_budget,
+        type=_common.parse_budget,
         default=[120],
-        help="the Tabularizer's n_columns; none keeps every column, and"
-        " key=value pairs, such as table=none,total=120, are a mapping",
+        help="the Tabularizer's n_columns; none keeps every column",
     )
     parser.add_argument(
         "--weights",
@@ -576,10 +556,31 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--table",
         nargs="+",
-        choices=("reduce", "keep"),
-        default=["reduce"],
-        help="the Tabularizer's table: reduce makes the tabular columns a"
-        " source of the reduction; keep passes them unchanged",
+        type=lambda text: _PROTOTYPE_TABLES.get(text, text),
+        choices=(
+            "reduce",
+            "keep",
+            "pca",
+            "pls",
+            "random",
+            "corr",
+            "qr",
+            "leverage",
+        ),
+        default=["corr"],
+        help="the Tabularizer's table, a shortcut for its lazy.Source:"
+        " reduce makes the tabular columns a source of the reduction; pca,"
+        " pls and random project them; corr, qr and leverage select some;"
+        " keep passes them unchanged (select, select_leverage and"
+        " select_target are qr, leverage and corr)",
+    )
+    parser.add_argument(
+        "--statistics",
+        nargs="+",
+        choices=("off", "on"),
+        default=["on"],
+        help="the Tabularizer's statistics: on gives each image column a"
+        " block of its statistics beside its embedding",
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--n-train", type=int, default=None)
@@ -608,14 +609,43 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _folds(
-    n_rows: int, args: argparse.Namespace
+    y: np.ndarray | pd.Categorical, args: argparse.Namespace
 ) -> dict[int, tuple[np.ndarray, np.ndarray]]:
-    """The positions of each fold's training and test rows, by fold."""
+    """The positions of each fold's training and test rows, by fold.
+
+    Args:
+        y: The dataset's targets, shape (n_rows,): float64, or labels,
+            whose folds and cuts are stratified.
+        args: The options, with ``folds``, ``n_train``, ``n_test`` and
+            ``seed``.
+
+    Returns:
+        The sorted positions of the training and test rows of each fold.
+    """
+    if _task(y) == "regression":
+        folds = {}
+        for fold in args.folds:
+            train, test = _multabench.split(len(y), fold, "10k")
+            train = train[_common.draw(len(train), args.n_train, args.seed)]
+            test = test[_common.draw(len(test), args.n_test, args.seed + 1)]
+            folds[fold] = (train, test)
+        return folds
+    # MulTaBench's scheme (_multabench.split), stratified.
+    scheme = _multabench._FOLDS, _multabench._REPEATS, _multabench._SEED  # noqa: SLF001 - lazy's own split.
+    cap = _multabench._MAX_TRAIN, _multabench._MAX_TEST  # noqa: SLF001 - as above.
+    n_splits, n_repeats, seed = scheme
+    splits = list(
+        model_selection.RepeatedStratifiedKFold(
+            n_splits=n_splits, n_repeats=n_repeats, random_state=seed
+        ).split(np.zeros(len(y)), y)
+    )
     folds = {}
     for fold in args.folds:
-        train, test = _multabench.split(n_rows, fold, "10k")
-        train = train[_common.draw(len(train), args.n_train, args.seed)]
-        test = test[_common.draw(len(test), args.n_test, args.seed + 1)]
+        train, test = splits[fold]
+        train = _common.draw_classes(train, y[train], cap[0], seed + fold)
+        test = _common.draw_classes(test, y[test], cap[1], seed + fold)
+        train = _common.draw_classes(train, y[train], args.n_train, args.seed)
+        test = _common.draw_classes(test, y[test], args.n_test, args.seed + 1)
         folds[fold] = (train, test)
     return folds
 
@@ -634,11 +664,6 @@ def _model_base(
     }
 
 
-def _now() -> str:
-    """The time in UTC, in ISO 8601 to the second."""
-    return datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
-
-
 def main(argv: Sequence[str] | None = None) -> None:
     """Runs every dataset, model, fold, arm and setting asked for.
 
@@ -648,27 +673,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     """
     args = _parser().parse_args(argv)
     backends = [spec.partition(":")[0] for spec in args.models]
-    args.params = {}
-    for backend, name, value in args.param:
-        if backend not in backends:
-            warnings.warn(
-                f"--param {backend}.{name} is ignored: --models does not run"
-                f" {backend}",
-                stacklevel=1,
-            )
-        args.params.setdefault(backend, {})[name] = value
+    args.params = _common.collect_params(args.param, backends)
     args.encoders = {
         kind: _unique(getattr(args, f"{kind}_encoders"), kind, args)
         for kind in CLASSICAL
     }
     _common.check_header(args.out, COLUMNS)
-    if torch.cuda.is_available():
-        total = torch.cuda.get_device_properties(0).total_memory
-        fraction = min(1.0, args.gpu_memory_gb * 1e9 / total)
-        torch.cuda.set_per_process_memory_fraction(fraction)
+    _common.set_gpu_memory_limit(args.gpu_memory_gb)
     setup = _common.setup(*backends, root=ROOT)
     print(setup, flush=True)
-    start = _now()
+    start = _common.now()
     run = f"{start}-{uuid.uuid4().hex[:8]}"
     manifest: dict[str, Any] = {
         "run": run,
@@ -678,12 +692,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         "command": [sys.argv[0], *(sys.argv[1:] if argv is None else argv)],
         "settings": vars(args),
         "split": SPLIT,
+        "class_split": CLASS_SPLIT,
         "datasets": {},
         "started": start,
         "ended": None,
     }
-    path = args.out.with_name(args.out.name + ".manifest.json")
-    _save(manifest, path)
+    path = _common.manifest_path(args.out)
+    _common.save_manifest(manifest, path)
     for name in args.datasets:
         base = {"dataset": name, "run": run, "seed": args.seed}
         try:
@@ -692,23 +707,26 @@ def main(argv: Sequence[str] | None = None) -> None:
             traceback.print_exc()
             for model_spec in args.models:
                 row = _model_base(model_spec, base, args)
-                _write({**row, "error": _message(error)}, args.out)
+                _write({**row, "error": _common.message(error)}, args.out)
             continue
-        folds = _folds(len(data[1]), args)
+        folds = _folds(data[1], args)
+        task = _task(data[1])
+        base["task"] = task
         manifest["datasets"][name] = {
+            "task": task,
             "n_rows": len(data[1]),
             "modalities": data[2],
             "folds": {
                 fold: {
                     "n_train": len(train),
                     "n_test": len(test),
-                    "train_sha256": _digest(train),
-                    "test_sha256": _digest(test),
+                    "train_sha256": _common.digest(train),
+                    "test_sha256": _common.digest(test),
                 }
                 for fold, (train, test) in folds.items()
             },
         }
-        _save(manifest, path)
+        _common.save_manifest(manifest, path)
         for model_spec in args.models:
             # Every model starts from no loaded network, so that the GPU
             # holds one model's at a time.
@@ -716,13 +734,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             model_base = _model_base(model_spec, base, args)
             for fold, rows in folds.items():
                 _fold(model_spec, fold, data, rows, model_base, args)
-    manifest["ended"] = _now()
-    _save(manifest, path)
-
-
-def _message(error: Exception) -> str:
-    """An error as one short line for the results."""
-    return f"{type(error).__name__}: {error}"[:300]
+    manifest["ended"] = _common.now()
+    _common.save_manifest(manifest, path)
 
 
 if __name__ == "__main__":

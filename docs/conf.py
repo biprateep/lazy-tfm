@@ -138,12 +138,20 @@ def _on_ci() -> bool:
     )
 
 
-def _write_unexecuted(path: pathlib.Path) -> None:
+def _write_unexecuted(
+    path: pathlib.Path, *, reason: str = "fetch_failed"
+) -> None:
     """Writes a tutorial's notebook from its script, without outputs."""
     notebook = jupytext.read(path.with_suffix(".py"))
-    notebook.metadata["lazy"] = {"unexecuted": True}
+    notebook.metadata.setdefault(
+        "language_info", {"name": "python", "pygments_lexer": "ipython3"}
+    )
+    notebook.metadata["lazy"] = {"unexecuted": True, "reason": reason}
     jupytext.write(notebook, path)
-    print(f"cannot fetch the tutorials: wrote {path.name} unexecuted")
+    if reason == "missing_from_branch":
+        print(f"not yet on the tutorials branch: wrote {path.name} unexecuted")
+    else:
+        print(f"cannot fetch the tutorials: wrote {path.name} unexecuted")
 
 
 def _fetch_tutorials() -> None:
@@ -153,12 +161,14 @@ def _fetch_tutorials() -> None:
     written by ``execute.sh``. A file already in the working tree (a fresh
     ``execute.sh`` run) is kept, so a local build shows the local outputs.
     A thumbnail missing from the branch is not an error: its gallery card
-    shows a placeholder. If no fetch succeeds, a local build writes each
-    missing notebook from its script, without outputs and marked
+    shows a placeholder. If the fetch succeeds but a newly added notebook is
+    not yet on the branch, it is written unexecuted (including on CI and Read
+    the Docs) with a note on the page. If no fetch succeeds, a local build
+    writes each missing notebook from its script, without outputs and marked
     ``unexecuted``; the next build that can fetch replaces it.
 
     Raises:
-        RuntimeError: If a notebook is neither present nor fetched, on Read
+        RuntimeError: If the ``tutorials`` branch cannot be fetched on Read
             the Docs or in CI.
     """
     missing = []
@@ -186,13 +196,13 @@ def _fetch_tutorials() -> None:
         show = subprocess.run(
             [*git, "show", f"FETCH_HEAD:{path.relative_to(TUTORIALS)}"],
             capture_output=True,
-            check=path.suffix == ".ipynb" and _on_ci(),
+            check=False,
         )
         if not show.returncode:
             path.parent.mkdir(exist_ok=True)
             path.write_bytes(show.stdout)
         elif path.suffix == ".ipynb":  # A tutorial not yet on the branch.
-            _write_unexecuted(path)
+            _write_unexecuted(path, reason="missing_from_branch")
 
 
 _fetch_tutorials()
@@ -217,6 +227,7 @@ TUTORIAL_ORDER = [
     "ensembles",
     "tuning",
     "feature_importance",
+    "gradient_attributions",
     "large_data",
     "distribution_shift",
     "photo_z",
@@ -612,17 +623,34 @@ copybutton_prompt_is_regexp = True
 
 # -- HTML ---------------------------------------------------------------------
 html_theme = "pydata_sphinx_theme"
-html_title = "LAZY"
+html_title = "lazy"
 # The logo and favicons are drawn by docs/logo/make_logo.py (docs/brand.md
 # lists them).
 html_static_path = ["_static"]
+# brand.css loads the self-hosted OFL fonts and sets the light/dark tokens;
 # gallery.css styles the tutorial cards (tutorials/index.md). The favicon is
-# the SVG; the PNG sizes are extra link tags, which Sphinx writes from
+# the SVG; the ICO and PNG sizes are extra link tags, which Sphinx writes from
 # html_css_files, since the theme has no documented favicons option.
-html_favicon = "_static/favicon.svg"
+html_favicon = "_static/lazy-favicon.svg"
 html_css_files = [
+    "brand.css",
     "gallery.css",
-    ("favicon.png", {"rel": "icon", "sizes": "64x64", "type": "image/png"}),
+    (
+        "favicon.ico",
+        {"rel": "icon", "sizes": "16x16 32x32 48x48", "type": "image/x-icon"},
+    ),
+    (
+        "lazy-favicon-16.png",
+        {"rel": "icon", "sizes": "16x16", "type": "image/png"},
+    ),
+    (
+        "lazy-favicon-32.png",
+        {"rel": "icon", "sizes": "32x32", "type": "image/png"},
+    ),
+    (
+        "lazy-favicon-48.png",
+        {"rel": "icon", "sizes": "48x48", "type": "image/png"},
+    ),
     (
         "apple-touch-icon.png",
         {
@@ -642,9 +670,9 @@ html_theme_options = {
         "_templates/announcement.html"
     ),
     "logo": {
-        "image_light": "_static/lazy-logo.svg",
-        "image_dark": "_static/lazy-logo-white.svg",
-        "alt_text": "LAZY",
+        "image_light": "_static/lazy-header.svg",
+        "image_dark": "_static/lazy-header-dark.svg",
+        "alt_text": "lazy",
     },
     "icon_links": [
         {
@@ -739,6 +767,34 @@ def _resolve_alias(
     )
 
 
+def _hide_private_constructor_args(obj: Any) -> None:
+    """Omits private constructor args and displays ``_UNSET`` as ``None``.
+
+    ``lazy.interp.Explanation`` is currently its only user (hiding
+    ``_draws`` and ``_draws_half`` and rendering ``draws=_UNSET`` as
+    ``None``).
+    """
+    constructor = getattr(obj, "constructor", None)
+    if constructor is None:
+        return
+    args = constructor.obj.get("args")
+    if not args:
+        return
+    cleaned = [
+        (
+            prefix,
+            name,
+            annotation,
+            "None" if default == "_UNSET" else default,
+        )
+        for prefix, name, annotation, default in args
+        if not (name and name.startswith("_"))
+    ]
+    if cleaned and cleaned[-1][0] == "*" and cleaned[-1][1] is None:
+        cleaned.pop()
+    constructor.obj["args"] = cleaned
+
+
 def _skip_public_reexports(  # Sphinx's event signature.
     app: application.Sphinx,  # noqa: ARG001
     what: str,
@@ -759,6 +815,8 @@ def _skip_public_reexports(  # Sphinx's event signature.
     ``Attributes:`` section already documents it, and autoapi would add an
     empty entry for it.
     """
+    if what == "class":
+        _hide_private_constructor_args(obj)
     if what == "attribute" and not getattr(obj, "docstring", ""):
         return True
     original = getattr(obj, "obj", {}).get("original_path") or ""
@@ -796,8 +854,9 @@ def _note_tutorial_source(  # Sphinx's event signature.
     The ``lazy`` metadata that ``execute.sh`` stamps holds the lazy version,
     the commit and the script's SHA-256. A notebook whose stamp is missing,
     or whose script has changed since, gets a note that its outputs may not
-    match the code; one that an offline build wrote gets a note that it has
-    no outputs. Only the text Sphinx parses changes, never the file.
+    match the code; one written without outputs gets a note stating whether
+    it is not yet on the ``tutorials`` branch or the fetch failed. Only the
+    text Sphinx parses changes, never the file.
     """
     script = TUTORIALS.parent / f"{docname}.py"
     if not script.exists():
@@ -807,10 +866,16 @@ def _note_tutorial_source(  # Sphinx's event signature.
     stamp = notebook.metadata.get("lazy", {})
     lines = []
     if stamp.get("unexecuted"):
-        lines.append(
-            "This build could not fetch the executed notebook, so this page"
-            " has no outputs."
-        )
+        if stamp.get("reason") == "missing_from_branch":
+            lines.append(
+                "This tutorial has not been executed on the tutorials branch"
+                " yet, so this page shows the source without outputs."
+            )
+        else:
+            lines.append(
+                "This build could not fetch the executed notebook, so this page"
+                " has no outputs."
+            )
     elif stamp.get("source_sha256") != _sha256(script):
         lines.append(
             "This notebook was not executed from the source shown, so its"

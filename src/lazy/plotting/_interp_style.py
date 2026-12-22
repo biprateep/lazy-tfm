@@ -9,8 +9,8 @@ colours from here rather than from the property cycle, so a colour names
 the same thing in every figure.
 Each colour does one job:
 
-- Categorical: eight hues in a fixed order, anchored on the University of
-  Toronto blue of the logo. Slots 1 to 4 are the metrics, slots 5 to 8 the
+- Categorical: nine hues in a fixed order, anchored on the University of
+  Toronto blue of the logo. Slots 1 to 4 are the metrics, slots 5 to 9 the
   modalities, so a metric and a modality never share a colour. On white,
   every slot clears 3:1 contrast, adjacent slots stay apart under
   protanopia and deuteranopia (OKLab ΔE ≥ 13), and so does every pair
@@ -54,6 +54,7 @@ __all__ = [
     "RANK",
     "RC_PARAMS",
     "SEQUENTIAL",
+    "metric_color",
 ]
 
 RC_PARAMS: dict[mpl_typing.RcKeyType, Any] = {
@@ -94,16 +95,51 @@ CATEGORICAL = (
     "#5f439c",  # Violet.
     "#259cde",  # Sky.
     "#336627",  # Green.
+    "#bf5887",  # Rose.
 )
 """The categorical hues, in their fixed order, for a white surface."""
 
 METRIC_COLORS = dict(
     zip(("cde_loss", "crps", "nll", "mean"), CATEGORICAL[:4], strict=True)
 )
-"""The colour of each metric of :data:`lazy.interp.METRICS`."""
+"""The four base metric colours (one per directed score plus predictions).
+:func:`metric_color` maps all other prediction targets to the fourth slot."""
+
+_CLASS_METRIC_COLORS = {
+    "brier": CATEGORICAL[0],
+    "rps": CATEGORICAL[1],
+    "log_loss": CATEGORICAL[2],
+    "p_true": CATEGORICAL[3],
+}
+
+
+def metric_color(name: str) -> str:
+    """The colour assigned to a regression or classification metric.
+
+    Args:
+        name: Metric name (a regression metric, class metric, or
+            ``"p:<label>"``).
+
+    Returns:
+        Hex colour string from :data:`CATEGORICAL`.
+    """
+    if name in METRIC_COLORS:
+        return METRIC_COLORS[name]
+    if name in _CLASS_METRIC_COLORS:
+        return _CLASS_METRIC_COLORS[name]
+    if name in ("median", "std", "entropy") or name.startswith(
+        ("p:", "quantile:", "width:", "cdf:", "sf:")
+    ):
+        return CATEGORICAL[3]
+    return CATEGORICAL[0]
+
 
 MODALITY_COLORS = dict(
-    zip(("tabular", "image", "text", "time"), CATEGORICAL[4:], strict=True)
+    zip(
+        ("tabular", "image", "text", "time", "spectrum"),
+        CATEGORICAL[4:],
+        strict=True,
+    )
 )
 """The colour of each modality an encoder reads, and of table columns."""
 
