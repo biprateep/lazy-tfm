@@ -63,6 +63,7 @@ import inspect
 import itertools
 import math
 import numbers
+import re
 import typing
 from typing import Any
 import warnings
@@ -77,6 +78,7 @@ from sklearn import exceptions
 from sklearn import utils as sklearn_utils
 from sklearn.utils import validation
 
+from lazy import _arrays
 from lazy import _granularity
 from lazy import _inputs
 from lazy import _paths
@@ -527,8 +529,10 @@ def _check_y_for_metrics(
             )
 
 
-def _canonical_lookup(name: str, available: list[str]) -> str:
+def _canonical_lookup(name: Any, available: list[str]) -> Any:
     """Maps equivalent parametric spellings to the stored metric name."""
+    if not isinstance(name, str):
+        return name
     if name in available:
         return name
     try:
@@ -538,6 +542,35 @@ def _canonical_lookup(name: str, available: list[str]) -> str:
     if parsed is not None and parsed[2] in available:
         return parsed[2]
     return name
+
+
+def _translate_ppf_zero_density_error(
+    exc: ValueError,
+    target: str,
+    row_offset: int,
+    n_batch_rows: int,
+    *,
+    remedy: str,
+) -> ValueError | None:
+    """Translates a batch-local ``ppf`` zero-density error to an ``X`` row."""
+    match = re.match(r"^ppf gradient is undefined at row (\d+),(.*)$", str(exc))
+    if match is None:
+        return None
+    x_row = row_offset + (int(match.group(1)) % n_batch_rows)
+    return ValueError(
+        f"gradient of {target!r} is undefined at row {x_row} of X,"
+        f"{match.group(2)}; {remedy}"
+    )
+
+
+def _warn_empty_entropy(empty_rows: _typing.BoolArray | None) -> None:
+    """Emits one warning when any row has no mass on the entropy grid."""
+    if empty_rows is not None and empty_rows.any():
+        _warnings.warn(
+            f"entropy is NaN on {int(empty_rows.sum())} of {len(empty_rows)}"
+            " rows with no probability mass on y_grid; pass a wider y_grid",
+            _warnings.LazyWarning,
+        )
 
 
 def _metric_index(chosen: tuple[Metric, ...], metric: str | None) -> int:
@@ -682,8 +715,10 @@ class Explanation:
             pickled before it was kept.
         y: The explained rows' true targets, shape (n_rows,), in the
             target's units; ``None`` when ``y`` was omitted (for prediction
-            metrics such as ``"mean"`` or ``"p:<label>"``), or for an
-            explanation made by hand or pickled before they were kept.
+            targets such as ``"mean"``, ``"median"``, ``"std"``,
+            ``"quantile:<q>"``, ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``,
+            ``"entropy"``, or ``"p:<label>"``), or for an explanation made by
+            hand or pickled before they were kept.
         element_grids: How each source column that ``expand`` opens into
             elements or patches opens, by the column's name: a tuple
             (shape, patch) of its items' shape and the size of a patch
@@ -1797,8 +1832,10 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         y: Their true targets (finite numbers for regression; class labels
             for classification), shape (n_rows,). May be ``None`` when
             every requested metric is a prediction that does not use true
-            targets (``"mean"`` for regression, ``"p:<label>"`` for
-            classification); scores and ``"p_true"`` require ``y``.
+            targets (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification);
+            scores and ``"p_true"`` require ``y``.
         X_context: The context, shape (n_context, n_columns), with the
             columns of ``X``: the one to refit on for ``"shapley"`` and
             ``"loco"``, and the one ``model``'s last step was fitted on for
@@ -1847,12 +1884,13 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             ``{source column: how}``, with ``how`` ``"elements"``,
             ``("elements", patch)``, ``"embedding"``, ``"components"`` or
             ``"column"``, as described above.
-        y_grid: The grid on which continuous density scores are computed, the
-            same for every coalition. ``None`` means the fitted model's grid,
-            ``grid_`` of the model or of a pipeline's last step, and,
-            for a model that is not fitted,
+        y_grid: The grid on which continuous density scores and continuous
+            ``"entropy"`` are computed, the same for every coalition. ``None``
+            means the fitted model's grid, ``grid_`` of the model or of a
+            pipeline's last step, and, for a model that is not fitted,
             :func:`lazy.base.default_grid` over the targets of the rows and
-            of the context (or the context alone when ``y`` is ``None``).
+            of the context for scores, or over the context targets alone for
+            ``"entropy"`` (so ``"entropy"`` does not depend on ``y``).
             Refused on classifiers, which answer on their classes instead
             of a grid.
         n_permutations: For ``method="shapley"``, which ``"auto"`` never
@@ -1917,7 +1955,10 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             not one of the model's stages, the members of an ensemble
             differ up to it, ``at`` leaves a barrier between the stage
             (including explicit ``"input"``) and a gradient method's model,
-            ``y`` is ``None`` for a score or ``"p_true"``, or ``expand``
+            ``y`` is ``None`` for a score or ``"p_true"``, a quantile-based
+            target (``"median"``, ``"quantile:<q>"``, ``"width:<c>"``) hits
+            zero density under a gradient method (the error names the row of
+            ``X``, the target, and a removal method), or ``expand``
             asks for what the stage does not hold, such as the elements of
             texts.
         TypeError: If ``n_permutations``, ``n_repeats`` or ``n_steps`` is
@@ -2212,6 +2253,7 @@ class _Run:
     n_steps: int | None
     baseline: _typing.FloatArray | None
     classes: npt.NDArray[Any] | None = None
+    entropy_grid: grid_lib.Grid | None = None
 
 
 def _checked_run(
@@ -2281,6 +2323,7 @@ def _checked_run(
         )
         attributed = _resolve_class_metrics(names, classes, ordered)
         grid = None
+        entropy_grid = None
     else:
         attributed = typing.cast(tuple[Metric, ...], metric_spec)
         checked_y = (
@@ -2290,16 +2333,12 @@ def _checked_run(
         if method == "permutation":
             validation.check_is_fitted(prepared.model)
             context = None
-            if (
-                needs_grid
-                or y_grid is not None
-                or isinstance(
-                    getattr(_final_model(model), "grid_", None), grid_lib.Grid
-                )
-            ):
-                grid = _grid(y_grid, model)
-            else:
-                grid = None
+            grid = (
+                _grid(y_grid, model)
+                if (needs_grid or y_grid is not None)
+                else None
+            )
+            entropy_grid = grid
         else:
             context = _context(
                 prepared.X_context,
@@ -2308,6 +2347,18 @@ def _checked_run(
                 x_is_df=prepared.named,
             )
             grid = _grid(y_grid, model, checked_y, context[1])
+            entropy_grid = (
+                grid
+                if (
+                    y_grid is not None
+                    or checked_y is None
+                    or isinstance(
+                        getattr(_final_model(model), "grid_", None),
+                        grid_lib.Grid,
+                    )
+                )
+                else _grid(None, None, context[1])
+            )
     return _Run(
         prepared,
         method,
@@ -2320,6 +2371,7 @@ def _checked_run(
         n_steps,
         checked,
         classes,
+        entropy_grid,
     )
 
 
@@ -2355,7 +2407,9 @@ def _explain(
         sklearn.exceptions.NotFittedError: As :func:`explain` raises.
     """
     prepared, method, y, grid = run.prepared, run.method, run.y, run.grid
+    entropy_grid = run.entropy_grid
     at, expansions = prepared.at, prepared.expansions
+    empty_entropy_rows = np.zeros(len(prepared.X), dtype=bool) if top else None
     if run.context is None:
         n_repeats = _count(run.n_repeats, "n_repeats", DEFAULT_REPEATS)
         model, X, _, described = _open_elements(
@@ -2384,6 +2438,8 @@ def _explain(
                 n_repeats,
                 rng,
                 classes=run.classes,
+                entropy_grid=entropy_grid,
+                empty_entropy_rows=empty_entropy_rows,
             )
             return values, full, None, draws
 
@@ -2410,6 +2466,7 @@ def _explain(
             run.attributed,
             classes=run.classes,
             explicit_input=prepared.explicit_input,
+            entropy_grid=entropy_grid,
         )
     else:
         (
@@ -2432,7 +2489,13 @@ def _explain(
             n_features = len(names)
             _warn_of_fits(method, n_features, run.n_permutations)
             value_function = _value_function(
-                distribution_of, y, grid, run.attributed, classes=run.classes
+                distribution_of,
+                y,
+                grid,
+                run.attributed,
+                classes=run.classes,
+                entropy_grid=entropy_grid,
+                empty_entropy_rows=empty_entropy_rows,
             )
             if method == "loco":
                 return *_loco(value_function, n_features), None, None
@@ -2450,6 +2513,8 @@ def _explain(
 
     rerun, column_groups = _column_run(described, effective_groups, names, at)
     values, full, empty, draws = attributions()
+    if top:
+        _warn_empty_entropy(empty_entropy_rows)
     explanation = Explanation(
         method,
         run.attributed,
@@ -2583,16 +2648,20 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         y: Their true targets (finite numbers for regression; class labels
             for classifiers), shape (n_rows,). May be ``None`` when every
             requested metric is a prediction that does not use true targets
-            (``"mean"`` or ``"p:<label>"``).
+            (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification).
         X_context: The context, shape (n_context, n_columns), with the
             columns of ``X``.
         y_context: Its true targets, shape (n_context,).
         metric: What to attribute, as :func:`explain` takes it.
         method: One of :data:`CONTEXT_METHODS`.
-        y_grid: The grid on which continuous density scores are computed;
-            ``None`` for :func:`lazy.base.default_grid` over the targets of
-            the rows and of the context (or the context alone when ``y`` is
-            ``None``). Must be ``None`` for classifiers.
+        y_grid: The grid on which continuous density scores and continuous
+            ``"entropy"`` are computed; ``None`` for
+            :func:`lazy.base.default_grid` over the targets of the rows and of
+            the context for scores, or over the context targets alone for
+            ``"entropy"`` (so ``"entropy"`` does not depend on ``y``).
+            Must be ``None`` for classifiers.
         baseline: For ``"gradient"``, the finite row from which each context
             row's offset is measured, shape (n_columns,); ``None`` for the
             mean of ``X_context``, or the item of no content that an
@@ -2630,7 +2699,10 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         ValueError: If an argument is not as described above, ``X_context``
             or ``y_context`` is omitted, ``y`` is ``None`` for a score or
             ``"p_true"``, an option is given to the method that does not
-            use it, ``at`` is not one of the model's stages or leaves a
+            use it, a quantile-based target (``"median"``, ``"quantile:<q>"``,
+            ``"width:<c>"``) hits zero density under ``method="gradient"``
+            (the error names the row of ``X``, the target, and ``"loo"``),
+            ``at`` is not one of the model's stages or leaves a
             barrier for explicit ``"input"``, the model of ``"gradient"``
             has no differentiable forward pass, ``exact=False`` is given
             where only the whole model refits, or the fitted pipeline of
@@ -2701,10 +2773,16 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             bool(context_targets.ordered),
         )
         grid: grid_lib.Grid | None = None
+        entropy_grid: grid_lib.Grid | None = None
     else:
         y_numeric = None if y is None else _inputs.check_target(y, len(X))
         checked_y = y_numeric
         grid = _grid(y_grid, None, y_numeric, context_targets)
+        entropy_grid = (
+            grid
+            if (y_grid is not None or y_numeric is None)
+            else _grid(None, None, context_targets)
+        )
     # Read before the frozen path replaces the model by its last step.
     modalities = _modalities_of(model)
     n_members = _n_members(model)
@@ -2729,6 +2807,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             at,
             go_through,
             classes=classes,
+            entropy_grid=entropy_grid,
         )
     else:
         chosen = _context_rows(
@@ -2753,6 +2832,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             chosen,
             check=frozen,
             classes=classes,
+            entropy_grid=entropy_grid,
         )
     return ContextExplanation(
         method,
@@ -2916,7 +2996,9 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         X: Rows, shape (n, n_columns), as the model takes them.
         y: Their true targets, shape (n,). May be ``None`` when every
             requested metric is a prediction that does not use true targets
-            (``"mean"`` or ``"p:<label>"``).
+            (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification).
         X_context: The context, shape (n_context, n_columns).
         y_context: Its targets, shape (n_context,).
         row: The position of the row to build up, in ``X``.
@@ -2942,11 +3024,12 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         expand: As :func:`explain` takes it.
         at: As :func:`explain` takes it.
         exact: As :func:`explain` takes it for ``"shapley"``.
-        y_grid: The grid of the densities and the scores; ``None`` for the
-            fitted model's grid, or on an unfitted model
-            :func:`lazy.base.default_grid` over the targets of the rows and
-            of the context (or the context alone when ``y`` is ``None``).
-            Must be ``None`` for classifiers.
+        y_grid: The grid of the densities, continuous scores, and continuous
+            ``"entropy"``; ``None`` for the fitted model's grid, or on an
+            unfitted model :func:`lazy.base.default_grid` over the targets of
+            the rows and of the context for scores, or over the context targets
+            alone for ``"entropy"`` (so ``"entropy"`` does not depend on
+            ``y``). Must be ``None`` for classifiers.
         metric: ``"auto"`` (the task's proper score, matching ``score``'s
             metric; evaluated on the model's grid for regression), a name of
             :data:`METRICS` or parametric target (``"quantile:<q>"``,
@@ -3005,7 +3088,9 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     targets: Any = run.y
     attributed = run.attributed
     grid = run.grid
+    entropy_grid = run.entropy_grid
     classes = run.classes
+    empty_entropy_rows = np.zeros(1, dtype=bool)
     validation.check_scalar(
         row, "row", numbers.Integral, min_val=0, max_val=len(prepared.X) - 1
     )
@@ -3051,6 +3136,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
                 grid,
                 attributed,
                 classes=classes,
+                entropy_grid=entropy_grid,
             ),
             len(names),
         )
@@ -3083,6 +3169,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
             densities.append(
                 distribution.on_grid(typing.cast(grid_lib.Grid, grid))[0]
             )
+        empty_batch: list[_typing.BoolArray] = []
         scores.append(
             np.stack(
                 _distribution_metrics(
@@ -3091,9 +3178,16 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
                     grid,
                     attributed,
                     classes=classes,
+                    entropy_grid=entropy_grid,
+                    entropy_empty_out=empty_batch,
                 )
             )[:, 0]
         )
+        if empty_batch:
+            np.logical_or(
+                empty_entropy_rows, empty_batch[-1], out=empty_entropy_rows
+            )
+    _warn_empty_entropy(empty_entropy_rows)
     row_target: Any = (
         None
         if targets is None
@@ -4141,6 +4235,8 @@ def _metric_values(
     labels: pd.Index | None,
     *,
     classes: npt.NDArray[Any] | None = None,
+    entropy_grid: grid_lib.Grid | None = None,
+    entropy_empty_out: list[_typing.BoolArray] | None = None,
 ) -> _typing.FloatArray:
     """Every attributed metric of each row's predicted distribution.
 
@@ -4149,12 +4245,17 @@ def _metric_values(
         X: Query rows, shape (n, p).
         y: Their true targets, shape (n,). May be ``None`` when every
             requested metric is a prediction that does not use true targets
-            (``"mean"`` or ``"p:<label>"``).
+            (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification).
         named: Whether the caller named the columns; see :func:`_table`.
         grid: The grid on which continuous scores are computed, or ``None``.
         attributed: The metrics.
         labels: The caller's labels of the rows; see :func:`_labelled`.
         classes: Full class order for aligned classifier metrics, or ``None``.
+        entropy_grid: Optional separate grid for continuous ``"entropy"``.
+        entropy_empty_out: Optional list receiving boolean zero-mass row masks
+            from continuous ``"entropy"``.
 
     Returns:
         The metrics, in the order of ``attributed``, shape (n_metrics, n).
@@ -4162,7 +4263,13 @@ def _metric_values(
     distribution = model.predict_distribution(_table(X, named, labels))
     return np.stack(
         _distribution_metrics(
-            distribution, y, grid, attributed, classes=classes
+            distribution,
+            y,
+            grid,
+            attributed,
+            classes=classes,
+            entropy_grid=entropy_grid,
+            entropy_empty_out=entropy_empty_out,
         )
     )
 
@@ -4181,6 +4288,27 @@ def _grid_entropy(grid: grid_lib.Grid, density: Any) -> Any:
     return integrand @ xp.asarray(widths)
 
 
+def _grid_entropy_checked(
+    grid: grid_lib.Grid, distribution: Any
+) -> tuple[Any, _typing.BoolArray]:
+    """Differential entropy on ``grid``, marking rows with zero grid mass."""
+    if hasattr(distribution, "_bin_densities"):
+        raw = distribution._bin_densities(grid)  # noqa: SLF001 - same package.
+        xp = array_api_compat.array_namespace(raw)
+        finite_raw = xp.where(xp.isfinite(raw), raw, 0.0)
+        clipped_raw = _arrays.clip(finite_raw, 0.0)
+        mass = metrics._mass(grid.centers, grid.histogram_edges, clipped_raw)  # noqa: SLF001 - shared grid convention.
+        empty = ~(mass > 0.0)
+        empty_np = np.asarray(_arrays.detached(empty), dtype=bool)
+        norm = metrics._normalized(grid.centers, grid.histogram_edges, raw)  # noqa: SLF001 - shared grid convention.
+        ent = _grid_entropy(grid, norm)
+        if empty_np.any():
+            ent = xp.where(xp.asarray(empty_np), float("nan"), ent)
+        return ent, empty_np
+    dens = distribution.on_grid(grid)
+    return _grid_entropy(grid, dens), np.zeros(len(dens), dtype=bool)
+
+
 def _distribution_metrics(
     distribution: Any,
     y: Any,
@@ -4188,6 +4316,13 @@ def _distribution_metrics(
     attributed: tuple[Metric, ...],
     *,
     classes: npt.NDArray[Any] | None = None,
+    entropy_grid: grid_lib.Grid | None = None,
+    entropy_empty_out: list[_typing.BoolArray] | None = None,
+    row_offset: int = 0,
+    n_batch_rows: int | None = None,
+    zero_density_remedy: str = (
+        "use a removal method such as 'loco' or 'shapley'"
+    ),
 ) -> list[Any]:
     """The attributed metrics of numpy's or torch's distributions, in order.
 
@@ -4195,8 +4330,9 @@ def _distribution_metrics(
     :data:`lazy.metrics.CLASS_SCORES`, each lower-is-better; continuous
     predictions return distribution summaries (``"mean"``, ``"median"``,
     ``"std"``, ``"quantile:<q>"``, ``"width:<c>"``, ``"cdf:<t>"``,
-    ``"sf:<t>"``, and ``"entropy"`` on ``grid``), and classifier predictions
-    return ``p_true``, ``p:<label>``, or exact ``entropy``.
+    ``"sf:<t>"``, and ``"entropy"`` on ``entropy_grid`` or ``grid``), and
+    classifier predictions return ``p_true``, ``p:<label>``, or exact
+    ``entropy``.
 
     Args:
         distribution: One distribution per row, with ``on_grid`` and
@@ -4204,11 +4340,23 @@ def _distribution_metrics(
             ``CategoricalDistribution`` (classes).
         y: Their true targets, shape (n,). May be ``None`` when every
             requested metric is a prediction that does not use true targets.
-        grid: The grid on which continuous scores and continuous entropy are
-            computed, or ``None``.
+        grid: The grid on which continuous scores (and continuous entropy when
+            ``entropy_grid`` is ``None``) are computed, or ``None``.
         attributed: The metrics.
         classes: Canonical ``classes_`` order when attributing a classifier,
             so refits missing a singleton class align cleanly.
+        entropy_grid: Optional separate grid for continuous ``"entropy"``
+            (used so ``"entropy"`` stays independent of ``y`` when no fitted
+            ``grid_`` or explicit ``y_grid`` is supplied).
+        entropy_empty_out: Optional list receiving boolean masks of rows with
+            zero probability mass on the entropy grid.
+        row_offset: Starting row index of the current batch in ``X``, used to
+            translate zero-density ``ppf`` gradient errors.
+        n_batch_rows: Number of unique rows of ``X`` represented in the batch
+            (``count`` when repeated across integrated-gradient steps), or
+            ``None`` outside gradient passes.
+        zero_density_remedy: Suggestion appended to translated zero-density
+            ``ppf`` gradient errors.
 
     Returns:
         The metrics, in the order of ``attributed``, each of the
@@ -4265,15 +4413,23 @@ def _distribution_metrics(
         return out
     scores = [metric.name for metric in attributed if metric.directed]
     needs_entropy = any(metric.name == "entropy" for metric in attributed)
-    grid_density: Any = None
     terms = {}
-    if scores or needs_entropy:
+    if scores:
         checked_grid = typing.cast(grid_lib.Grid, grid)
         grid_density = distribution.on_grid(checked_grid)
-        if scores:
-            terms = metrics._row_terms(  # noqa: SLF001 - the metric registry, for torch too.
-                y, checked_grid, grid_density, scores
-            )[1]
+        terms = metrics._row_terms(  # noqa: SLF001 - the metric registry, for torch too.
+            y, checked_grid, grid_density, scores
+        )[1]
+    entropy_values: Any = None
+    if needs_entropy:
+        ent_grid = typing.cast(
+            grid_lib.Grid, grid if entropy_grid is None else entropy_grid
+        )
+        entropy_values, empty_mask = _grid_entropy_checked(
+            ent_grid, distribution
+        )
+        if entropy_empty_out is not None and empty_mask.any():
+            entropy_empty_out.append(empty_mask)
     out_cont: list[Any] = []
     for metric in attributed:
         name = metric.name
@@ -4282,22 +4438,59 @@ def _distribution_metrics(
         elif name == "mean":
             out_cont.append(distribution.mean())
         elif name == "median":
-            out_cont.append(distribution.median())
+            try:
+                out_cont.append(distribution.median())
+            except ValueError as exc:
+                if n_batch_rows is not None:
+                    translated = _translate_ppf_zero_density_error(
+                        exc,
+                        name,
+                        row_offset,
+                        n_batch_rows,
+                        remedy=zero_density_remedy,
+                    )
+                    if translated is not None:
+                        raise translated from exc
+                raise
         elif name == "std":
             out_cont.append(distribution.std())
         elif name == "entropy":
-            assert grid_density is not None
-            out_cont.append(
-                _grid_entropy(typing.cast(grid_lib.Grid, grid), grid_density)
-            )
+            assert entropy_values is not None
+            out_cont.append(entropy_values)
         else:
             parsed = _parse_target(name)
             assert parsed is not None
             prefix, val, _ = parsed
             if prefix == "quantile":
-                out_cont.append(distribution.ppf([val])[:, 0])
+                try:
+                    out_cont.append(distribution.ppf([val])[:, 0])
+                except ValueError as exc:
+                    if n_batch_rows is not None:
+                        translated = _translate_ppf_zero_density_error(
+                            exc,
+                            name,
+                            row_offset,
+                            n_batch_rows,
+                            remedy=zero_density_remedy,
+                        )
+                        if translated is not None:
+                            raise translated from exc
+                    raise
             elif prefix == "width":
-                iv = distribution.interval(val)
+                try:
+                    iv = distribution.interval(val)
+                except ValueError as exc:
+                    if n_batch_rows is not None:
+                        translated = _translate_ppf_zero_density_error(
+                            exc,
+                            name,
+                            row_offset,
+                            n_batch_rows,
+                            remedy=zero_density_remedy,
+                        )
+                        if translated is not None:
+                            raise translated from exc
+                    raise
                 out_cont.append(iv[:, 1] - iv[:, 0])
             elif prefix == "cdf":
                 out_cont.append(distribution.cdf([val])[:, 0])
@@ -4457,6 +4650,8 @@ def _value_function(
     attributed: tuple[Metric, ...],
     *,
     classes: npt.NDArray[Any] | None = None,
+    entropy_grid: grid_lib.Grid | None = None,
+    empty_entropy_rows: _typing.BoolArray | None = None,
 ) -> _ValueFunction:
     """The value function that scores each coalition's distributions.
 
@@ -4465,10 +4660,15 @@ def _value_function(
             coalition.
         y: Their true targets, shape (n,). May be ``None`` when every
             requested metric is a prediction that does not use true targets
-            (``"mean"`` or ``"p:<label>"``).
+            (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification).
         grid: The grid on which continuous scores are computed, or ``None``.
         attributed: The metrics.
         classes: Canonical ``classes_`` order when attributing a classifier.
+        entropy_grid: Optional separate grid for continuous ``"entropy"``.
+        empty_entropy_rows: Optional boolean array updated when any row has no
+            probability mass on the entropy grid.
 
     Returns:
         The value function.
@@ -4476,8 +4676,10 @@ def _value_function(
 
     def values(coalitions: npt.NDArray[np.bool_]) -> _typing.FloatArray:
         """Every metric of every row, for each coalition."""
-        return np.stack(
-            [
+        rows_out = []
+        for coalition in coalitions:
+            empty_batch: list[_typing.BoolArray] = []
+            rows_out.append(
                 np.stack(
                     _distribution_metrics(
                         distribution_of(coalition),
@@ -4485,11 +4687,16 @@ def _value_function(
                         grid,
                         attributed,
                         classes=classes,
+                        entropy_grid=entropy_grid,
+                        entropy_empty_out=empty_batch,
                     )
                 )
-                for coalition in coalitions
-            ]
-        )
+            )
+            if empty_entropy_rows is not None and empty_batch:
+                np.logical_or(
+                    empty_entropy_rows, empty_batch[-1], out=empty_entropy_rows
+                )
+        return np.stack(rows_out)
 
     return values
 
@@ -4987,6 +5194,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
     check: bool,
     *,
     classes: npt.NDArray[Any] | None = None,
+    entropy_grid: grid_lib.Grid | None = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
     """What each metric loses when a clone is fitted without a row.
 
@@ -4997,7 +5205,9 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n, n_columns).
         y: Their true targets, shape (n,). May be ``None`` when every
             requested metric is a prediction that does not use true targets
-            (``"mean"`` or ``"p:<label>"``).
+            (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification).
         named: Whether the caller named the columns; see :func:`_table`.
         labels: The caller's labels of the context's and the rows' rows; a
             clone's context keeps the labels of its rows.
@@ -5008,6 +5218,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             fitted on it must predict its means, on the first
             ``_QUERY_BUDGET`` rows.
         classes: Canonical ``classes_`` order when attributing a classifier.
+        entropy_grid: Optional separate grid for continuous ``"entropy"``.
 
     Returns:
         A tuple (values, full): each metric with the whole context minus
@@ -5025,6 +5236,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
     # that the whole context's predicts as it does and a row's difference
     # holds no other seed's noise.
     seed = getattr(model, "random_state_", None) if check else None
+    empty_entropy_rows = np.zeros(len(X), dtype=bool)
 
     def metric_values(keep: Any) -> tuple[_typing.FloatArray, Any]:
         """Fits a clone on some context rows, and scores every row.
@@ -5045,9 +5257,20 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             y_context[keep],
             queries,
         )
+        empty_batch: list[_typing.BoolArray] = []
         scores = _distribution_metrics(
-            distribution, y, grid, attributed, classes=classes
+            distribution,
+            y,
+            grid,
+            attributed,
+            classes=classes,
+            entropy_grid=entropy_grid,
+            entropy_empty_out=empty_batch,
         )
+        if empty_batch:
+            np.logical_or(
+                empty_entropy_rows, empty_batch[-1], out=empty_entropy_rows
+            )
         return np.stack(scores), distribution
 
     full, distribution = metric_values(slice(None))
@@ -5077,6 +5300,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
     for index, row in enumerate(chosen):
         keep = np.delete(np.arange(len(X_context)), row)
         values[..., index] = full - metric_values(keep)[0]
+    _warn_empty_entropy(empty_entropy_rows)
     return values, full
 
 
@@ -5201,6 +5425,8 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
     rng: np.random.Generator,
     *,
     classes: npt.NDArray[Any] | None = None,
+    entropy_grid: grid_lib.Grid | None = None,
+    empty_entropy_rows: _typing.BoolArray | None = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
     """What each metric loses when one feature is shuffled among rows.
 
@@ -5209,7 +5435,9 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n, n_columns).
         y: Their true targets, shape (n,). May be ``None`` when every
             requested metric is a prediction that does not use true targets
-            (``"mean"`` or ``"p:<label>"``).
+            (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification).
         named: Whether the caller named the columns; see :func:`_table`.
         labels: The caller's labels of the rows; a shuffled row keeps its
             row's label.
@@ -5220,6 +5448,9 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
         n_repeats: The shuffles of each feature, which are averaged.
         rng: The source of the shuffles.
         classes: Canonical ``classes_`` order when attributing a classifier.
+        entropy_grid: Optional separate grid for continuous ``"entropy"``.
+        empty_entropy_rows: Optional boolean array updated when any row has no
+            probability mass on the entropy grid.
 
     Returns:
         A tuple (values, full, draws): the mean loss of each metric, shape
@@ -5227,9 +5458,21 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
         shape (n_metrics, n); and the loss of each shuffle, shape
         (n_metrics, n, n_features, n_repeats).
     """
+    empty_batch: list[_typing.BoolArray] = []
     full = _metric_values(
-        model, X, y, named, grid, attributed, labels, classes=classes
+        model,
+        X,
+        y,
+        named,
+        grid,
+        attributed,
+        labels,
+        classes=classes,
+        entropy_grid=entropy_grid,
+        entropy_empty_out=empty_batch,
     )
+    if empty_entropy_rows is not None and empty_batch:
+        empty_entropy_rows |= empty_batch[-1]
     n_features = feature_of.max() + 1
     values = np.zeros((*full.shape, n_features))
     draws = np.empty((*values.shape, n_repeats))
@@ -5240,6 +5483,7 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
             moved = X.loc[:, columns].iloc[rng.permutation(len(X))]
             # A frame keeps each column's type, a category's included.
             shuffled.loc[:, columns] = moved.set_axis(X.index)
+            empty_batch = []
             draws[..., j, r] = full - _metric_values(
                 model,
                 shuffled,
@@ -5249,7 +5493,13 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
                 attributed,
                 labels,
                 classes=classes,
+                entropy_grid=entropy_grid,
+                entropy_empty_out=empty_batch,
             )
+            if empty_entropy_rows is not None and empty_batch:
+                np.logical_or(
+                    empty_entropy_rows, empty_batch[-1], out=empty_entropy_rows
+                )
             values[..., j] += draws[..., j, r]
     return values / n_repeats, full, draws
 
@@ -5273,6 +5523,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     *,
     classes: npt.NDArray[Any] | None = None,
     explicit_input: bool = False,
+    entropy_grid: grid_lib.Grid | None = None,
 ) -> Explanation:
     """Gradient times input, or integrated gradients, of every metric.
 
@@ -5297,7 +5548,9 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n, n_columns).
         y: Their true targets, shape (n,). May be ``None`` when every
             requested metric is a prediction that does not use true targets
-            (``"mean"`` or ``"p:<label>"``).
+            (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification).
         named: Whether the caller named the columns; see :func:`_table`.
         labels: The caller's labels of the context's and the rows' rows.
         grid: The grid on which the scores are computed.
@@ -5312,6 +5565,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
             or ``None``.
         explicit_input: Whether the caller passed ``at="input"``
             explicitly, forwarded to :func:`lazy._paths.build`.
+        entropy_grid: Optional separate grid for continuous ``"entropy"``.
 
     Returns:
         The explanation. Its ``base_values`` are the metrics at the
@@ -5412,14 +5666,24 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
     predicted = None if classifies else distribution.mean()
     exact = None
     sub_batch = _item_sub_batch(path.leaves, model=model)
+    empty_entropy_rows = np.zeros(n_rows, dtype=bool)
     if ranked:
         # The model's own metrics, which the smoothed ones depart from;
         # its first batch, unsmoothed, checks the pass against predict.
+        empty_exact: list[_typing.BoolArray] = []
         exact = np.stack(
             _distribution_metrics(
-                distribution, y, grid, attributed, classes=classes
+                distribution,
+                y,
+                grid,
+                attributed,
+                classes=classes,
+                entropy_grid=entropy_grid,
+                entropy_empty_out=empty_exact,
             )
         )
+        if empty_exact:
+            empty_entropy_rows |= empty_exact[-1]
         rows = slice(0, _QUERY_BUDGET)
         if classifies:
             first_probs = _pass_probabilities(
@@ -5509,9 +5773,22 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                 if classifies
                 else np.tile(y[rows], n_points)
             )
+            empty_batch: list[_typing.BoolArray] = []
             values = _distribution_metrics(
-                density, targets, grid, attributed, classes=classes
+                density,
+                targets,
+                grid,
+                attributed,
+                classes=classes,
+                entropy_grid=entropy_grid,
+                entropy_empty_out=empty_batch,
+                row_offset=start,
+                n_batch_rows=count,
             )
+            if empty_batch:
+                empty_entropy_rows[rows] |= (
+                    empty_batch[-1].reshape(n_points, count).any(axis=0)
+                )
             # The last point, k = m, is the row itself.
             at_points = torch.stack(values).detach().numpy()
             at_points = at_points.reshape(n_metrics, n_points, -1)
@@ -5556,7 +5833,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                 table_leaves = _flatten_tables(density_input)
                 table_grads = [
                     torch.autograd.grad(
-                        value.sum(),
+                        torch.where(torch.isnan(value), 0.0, value).sum(),
                         table_leaves,
                         retain_graph=index < n_metrics - 1,
                         allow_unused=True,
@@ -5576,7 +5853,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                 metric_summed = []
                 for index, value in enumerate(values):
                     grad_tuple = torch.autograd.grad(
-                        value.sum(),
+                        torch.where(torch.isnan(value), 0.0, value).sum(),
                         points,
                         retain_graph=index < n_metrics - 1,
                         allow_unused=True,
@@ -5617,6 +5894,11 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                         scaled = np.where(gone, 0.0, summed * offset)
                         if axes:
                             scaled = scaled.sum(axis=tuple(a + 1 for a in axes))
+                        nan_rows = np.isnan(at_points[index, n_baseline:]).any(
+                            axis=0
+                        )
+                        if nan_rows.any():
+                            scaled[:, nan_rows] = np.nan
                         held[index, rows] = scaled[0]
                         if halved:
                             gap_parts[position][index] = scaled[1]
@@ -5627,6 +5909,7 @@ def _gradient_explanation(  # noqa: GS030 - scikit-learn's X, y.
                     keys,
                     [part / n_steps for part in gap_parts],
                 )
+    _warn_empty_entropy(empty_entropy_rows)
     for held in gradients:
         held /= n_steps
     by_column = _by_column(path.leaves, layouts, keys, gradients)
@@ -6605,6 +6888,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
     through_encoders: bool,
     *,
     classes: npt.NDArray[Any] | None = None,
+    entropy_grid: grid_lib.Grid | None = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
     """Gradient times input of every metric in the context's leaves.
 
@@ -6621,7 +6905,9 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
         X: The rows to explain, shape (n, n_columns).
         y: Their true targets, shape (n,). May be ``None`` when every
             requested metric is a prediction that does not use true targets
-            (``"mean"`` or ``"p:<label>"``).
+            (``"mean"``, ``"median"``, ``"std"``, ``"quantile:<q>"``,
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, or ``"entropy"`` for
+            regression; ``"p:<label>"`` or ``"entropy"`` for classification).
         named: Whether the caller named the columns; see :func:`_table`.
         labels: The caller's labels of the context's and the rows' rows.
         grid: The grid on which the scores are computed.
@@ -6634,6 +6920,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
             of a ``Tabularizer`` to the context's items.
         classes: Canonical ``classes_`` order when explaining a classifier,
             or ``None``.
+        entropy_grid: Optional separate grid for continuous ``"entropy"``.
 
     Returns:
         A tuple (values, full): each context row's attribution, shape
@@ -6703,6 +6990,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
             f"{list(distribution.classes)}{remedy}"
         )
     predicted = None if classifies else distribution.mean()
+    empty_entropy_rows = np.zeros(n_rows, dtype=bool)
     # Inside torch.no_grad() too, which would build no graph.
     with torch.enable_grad():
         for start in range(0, n_rows, _QUERY_BUDGET):
@@ -6737,6 +7025,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
                     remedy,
                     rounding,
                 )
+            empty_batch: list[_typing.BoolArray] = []
             at_rows = torch.stack(
                 _distribution_metrics(
                     density,
@@ -6744,8 +7033,15 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
                     grid,
                     attributed,
                     classes=classes,
+                    entropy_grid=entropy_grid,
+                    entropy_empty_out=empty_batch,
+                    row_offset=start,
+                    n_batch_rows=min(rows.stop, n_rows) - rows.start,
+                    zero_density_remedy="use 'loo'",
                 )
             )
+            if empty_batch:
+                empty_entropy_rows[rows] |= empty_batch[-1]
             full[:, rows] = at_rows.detach().numpy()
             # One backward pass per metric of a row; dot-product against the
             # precomputed chunked JVP tangents and free each table gradient
@@ -6753,11 +7049,19 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
             flat = at_rows.reshape(-1)
             n_queries = at_rows.shape[1]
             table_leaves = _flatten_tables(context_table)
+            finite_indices: list[int] = []
             for index, value in enumerate(flat):
+                if bool(torch.isnan(value).item()):
+                    which, row = divmod(index, n_queries)
+                    values[which, start + row] = np.nan
+                else:
+                    finite_indices.append(index)
+            for pos, index in enumerate(finite_indices):
+                value = flat[index]
                 table_grad = torch.autograd.grad(
                     value,
                     table_leaves,
-                    retain_graph=index < len(flat) - 1,
+                    retain_graph=pos < len(finite_indices) - 1,
                     allow_unused=True,
                 )
                 which, row = divmod(index, n_queries)
@@ -6768,6 +7072,7 @@ def _context_gradients(  # noqa: GS030 - scikit-learn's X, y.
                     table_missing,
                 )
                 del table_grad
+    _warn_empty_entropy(empty_entropy_rows)
     return values, full
 
 

@@ -114,9 +114,21 @@ the dashed truth line when `buildup.y` is `None`.
 The scores come from the registry of {mod}`lazy.metrics`, which `score` and
 `evaluate` use too, and are negated, so that a positive attribution means that
 the feature improves the prediction. Scores and continuous `"entropy"` are
-computed on one grid for every feature set: the fitted model's grid by default,
-or `y_grid` ({doc}`distributions` defines the scores). Prediction targets have
-no direction: a positive attribution raises that summary of the prediction.
+computed on one grid for every feature set ({doc}`distributions` defines the
+scores). Pass `y_grid` to choose that grid explicitly. Otherwise, `explain` and
+`buildup` use the fitted model's `grid_` when fitted; on an unfitted model,
+scores use `default_grid` over `y` and `y_context`, whereas `"entropy"` uses
+`default_grid` over `y_context` alone so it does not depend on `y`.
+`explain_context` always builds `default_grid` over `y` and `y_context` for
+scores and over `y_context` alone for `"entropy"`.
+
+Continuous `"entropy"` is the differential entropy of the predicted density
+truncated to `y_grid` and renormalized. A row with no probability mass on
+`y_grid` returns `NaN` (with one `LazyWarning` naming the count of affected
+rows), and a row with a point mass (whose true differential entropy is
+$-\infty$) yields a finite grid approximation near $\log(\Delta y)$ that
+depends on the bin width. Prediction targets have no direction: a positive
+attribution raises that summary of the prediction.
 `explanation.metrics` records each metric's name, units and whether it has a
 direction.
 

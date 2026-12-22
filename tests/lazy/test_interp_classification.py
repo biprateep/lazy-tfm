@@ -1129,3 +1129,13 @@ def test_classifier_entropy_target_and_absent_class_gradient():
     ):
         with pytest.raises(ValueError, match="does not apply to classifiers"):
             interp.explain(stub, X, None, X_ctx, y_ctx, metric=cont_target)
+
+    # Class target metadata matches expected label, units, and direction.
+    class_meta = interp._resolve_class_metrics(
+        ("entropy", "p_true", "p:pos"), stub.classes_, ordered=False
+    )
+    assert [(m.name, m.label, m.units, m.directed) for m in class_meta] == [
+        ("entropy", "entropy", "nats", False),
+        ("p_true", "true-class probability", "probability", False),
+        ("p:pos", "P(pos)", "probability", False),
+    ]

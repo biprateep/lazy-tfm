@@ -967,6 +967,8 @@ def _figure(n_panels: int, n_features: int, kind: str) -> mpl_figure.Figure:
         The figure, with a constrained layout.
     """
     width, _ = style.figsize("column" if n_panels == 1 else "text")
+    if n_panels > 4:
+        width = max(width, 1.75 * n_panels)
     height = max(
         style.GOLDEN * width / max(n_panels, 2),
         0.9 + _FEATURE_HEIGHT[kind] * n_features,
