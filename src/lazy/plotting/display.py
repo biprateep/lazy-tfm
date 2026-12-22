@@ -153,6 +153,80 @@ def _transform_for_final(estimator: Any, X: Any) -> Any:  # noqa: GS030 - scikit
     return Xt
 
 
+def _shorten_member_labels(
+    names: Sequence[str], max_len: int = 16
+) -> list[str]:
+    """Shorten long member names from the middle while keeping them distinct."""
+    ellipsis = "..."
+    avail = max_len - len(ellipsis)
+    head = avail // 2
+    tail = avail - head
+    labels = [
+        name
+        if len(name) <= max_len
+        else f"{name[:head]}{ellipsis}{name[-tail:]}"
+        for name in names
+    ]
+    for _ in range(len(names) + 4):
+        by_label: dict[str, list[int]] = {}
+        for idx, lbl in enumerate(labels):
+            by_label.setdefault(lbl, []).append(idx)
+        collisions = [idxs for idxs in by_label.values() if len(idxs) > 1]
+        if not collisions:
+            break
+        for idxs in collisions:
+            group = [names[i] for i in idxs]
+            min_len = min(len(g) for g in group)
+            p = 0
+            while p < min_len and len({g[p] for g in group}) == 1:
+                p += 1
+            s = 0
+            while (
+                s < min_len - p and len({g[len(g) - 1 - s] for g in group}) == 1
+            ):
+                s += 1
+            for i in idxs:
+                name = names[i]
+                if len(name) <= max_len:
+                    continue
+                mid_end = len(name) - s
+                mid_len = mid_end - p
+                left_ell = ellipsis if p > 0 else ""
+                right_ell = ellipsis if s > 0 else ""
+                rem = max_len - len(left_ell) - len(right_ell) - mid_len
+                if rem >= 0:
+                    h = min(p, rem // 2)
+                    t = min(s, rem - h)
+                    h = min(p, rem - t)
+                    left = name[:h] + (ellipsis if p > h else "")
+                    right = (ellipsis if s > t else "") + (
+                        name[-t:] if t > 0 else ""
+                    )
+                    labels[i] = f"{left}{name[p:mid_end]}{right}"
+                else:
+                    lead = ellipsis if p > 0 else ""
+                    budget = max_len - len(lead)
+                    if p + budget < len(name):
+                        budget -= len(ellipsis)
+                        trail = ellipsis
+                    else:
+                        trail = ""
+                    labels[i] = f"{lead}{name[p : p + budget]}{trail}"
+    seen: set[str] = set()
+    guarded: list[str] = []
+    for lbl in labels:
+        # Prefix leading underscores so Matplotlib does not hide the entry.
+        item = f" {lbl}" if lbl.startswith("_") else lbl
+        if item in seen:
+            k = 2
+            while f"{item}~{k}" in seen:
+                k += 1
+            item = f"{item}~{k}"
+        seen.add(item)
+        guarded.append(item)
+    return guarded
+
+
 def _slice_rows(X: Any, start: int, stop: int) -> Any:  # noqa: GS030 - scikit-learn's X.
     """Slices rows ``[start:stop]`` from a DataFrame, Series, or array."""
     if isinstance(X, (pd.DataFrame, pd.Series)):
@@ -1318,18 +1392,21 @@ class DiagnosticDisplay:
                 if n_members == 1
                 else np.linspace(-0.28, 0.28, n_members, dtype=np.float64)
             )
-            for m_idx, m_name in enumerate(self._member_names):
+            shown_names = (
+                self._member_names[:5] if n_members > 6 else self._member_names
+            )
+            shown_labels = _shorten_member_labels(shown_names)
+            for m_idx in range(n_members):
                 med = medians[m_idx, picks] - mean_median
                 lo = lows[m_idx, picks] - mean_median
                 hi = highs[m_idx, picks] - mean_median
                 yerr_lo = np.maximum(0.0, med - lo)
                 yerr_hi = np.maximum(0.0, hi - med)
-                if n_members > 6 and m_idx >= 5:
-                    lbl = "_nolegend_"
-                else:
-                    lbl = m_name if len(m_name) <= 16 else f"{m_name[:13]}..."
-                    if lbl.startswith("_"):
-                        lbl = f" {lbl}"
+                lbl = (
+                    "_nolegend_"
+                    if n_members > 6 and m_idx >= 5
+                    else shown_labels[m_idx]
+                )
                 ax.errorbar(
                     x_picks + offsets[m_idx],
                     med,

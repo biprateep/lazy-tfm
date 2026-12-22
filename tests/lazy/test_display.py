@@ -1824,3 +1824,75 @@ def test_disagreement_reports_have_no_clipped_or_overlapping_text():
                     )
                 finally:
                     plt.close(d8.figure_)
+
+
+def test_disagreement_legend_labels_stay_distinct_and_keep_ends():
+    rng = np.random.default_rng(74644)
+    y = rng.normal(size=10)
+
+    def _member_labels(names):
+        dists = {
+            name: _normal_quantile_dist(
+                rng.normal(0.0, 1.0, size=10) + 0.2 * idx, np.full(10, 0.4)
+            )
+            for idx, name in enumerate(names)
+        }
+        pool = distributions.MixtureDistribution(
+            tuple(dists.values()), np.full(len(names), 1.0 / len(names))
+        )
+        disp = plotting.DiagnosticDisplay.from_predictions(
+            y, pool, members=dists
+        ).plot("disagreement")
+        try:
+            _assert_no_text_clipping_or_overlap(disp.figure_)
+            _assert_legend_disjoint_from_intervals(
+                disp.figure_, disp.axes_["disagreement"]
+            )
+            texts = [
+                t.get_text()
+                for t in disp.axes_["disagreement"].get_legend().get_texts()
+            ]
+            # Drop the envelope entry so only member labels remain.
+            return [t for t in texts if t != "±std(medians)"]
+        finally:
+            plt.close(disp.figure_)
+
+    # Differ only at the end: keeps suffixes and leaves <=16 chars intact.
+    end_names = ["histogramstandin", "histogramstandin_2", "histogramstandin_3"]
+    end_labels = _member_labels(end_names)
+    assert len(end_labels) == 3
+    assert len(set(end_labels)) == 3
+    assert end_labels[0] == "histogramstandin"
+    assert end_labels[1].endswith("_2")
+    assert end_labels[2].endswith("_3")
+    assert all(len(lbl) <= 16 for lbl in end_labels)
+
+    # Differ only in the middle (short span).
+    mid_names = [
+        "same_prefix_alpha_same_suffix",
+        "same_prefix_bravo_same_suffix",
+    ]
+    mid_labels = _member_labels(mid_names)
+    assert len(mid_labels) == 2
+    assert len(set(mid_labels)) == 2
+    assert "alpha" in mid_labels[0]
+    assert "bravo" in mid_labels[1]
+    assert all(len(lbl) <= 16 for lbl in mid_labels)
+
+    # Differ only in the middle (long span + 3-way partial overlap).
+    long_mid_names = [
+        "prefix_" + "x" * 15 + "_alpha_1111111111_" + "z" * 15,
+        "prefix_" + "x" * 15 + "_alpha_2222222222_" + "z" * 15,
+        "prefix_" + "x" * 15 + "_bravo_1111111111_" + "z" * 15,
+    ]
+    long_mid_labels = _member_labels(long_mid_names)
+    assert len(long_mid_labels) == 3
+    assert len(set(long_mid_labels)) == 3
+    assert all(len(lbl) <= 16 for lbl in long_mid_labels)
+
+    # Leading underscore and leading space on a long name stay distinct/visible.
+    guard_names = ["_very_long_member_1", " _very_long_member_1"]
+    guard_labels = _member_labels(guard_names)
+    assert len(guard_labels) == 2
+    assert len(set(guard_labels)) == 2
+    assert not any(lbl.startswith("_") for lbl in guard_labels)
