@@ -36,7 +36,7 @@ step.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 import inspect
 from typing import Any, Literal, overload
 import warnings
@@ -623,17 +623,17 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 :func:`lazy.metrics.point_metrics`.
             unseen: What a classifier does with a label outside its
                 classes, one of :data:`lazy.metrics.UNSEEN`.
-            metrics: Optional metric name or sequence of names for a
-                classifier (see :func:`lazy.metrics.evaluate`).
-            levels: Credible-set coverage levels in ``(0, 1)`` for a
-                classifier.
-            random_state: Seed or NumPy Generator for the randomized PIT of
-                ordered classes when ``rows=True``.
+            metrics: Optional metric name or sequence of names (see
+                :func:`lazy.metrics.evaluate`).
+            levels: Coverage levels in ``(0, 1)`` for central intervals
+                (regression) or credible sets (classification).
+            random_state: Seed or NumPy Generator for the randomized PIT at
+                continuous atoms and on ordered classes.
             rows: If ``True``, return :class:`lazy.metrics.Evaluation` with
                 per-object rows (preserving ``X.index`` when ``X`` is a
-                pandas object). When both ``X`` and ``y`` carry a pandas
-                index, rows are matched by position and ``rows`` takes the
-                index of ``X``.
+                pandas object, else ``y.index`` when ``y`` is a pandas
+                object). When both ``X`` and ``y`` carry a pandas index, rows
+                are matched by position and ``rows`` takes the index of ``X``.
 
         Returns:
             The result of
@@ -644,9 +644,20 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
         """
-        x_index = (
-            X.index.copy() if isinstance(X, (pd.DataFrame, pd.Series)) else None
-        )
+        if isinstance(X, (pd.DataFrame, pd.Series)):
+            row_index: pd.Index | None = X.index.copy()
+        elif isinstance(y, (pd.Series, pd.DataFrame)):
+            row_index = y.index.copy()
+        elif isinstance(y, pd.Index):
+            row_index = y.copy()
+        else:
+            row_index = None
+        if (
+            levels is not metrics_lib.DEFAULT_LEVELS
+            and not isinstance(levels, (str, bytes, Sequence))
+            and isinstance(levels, Iterable)
+        ):
+            levels = tuple(levels)
         extra: dict[str, Any] = {}
         if metrics is not None:
             extra["metrics"] = metrics
@@ -665,8 +676,12 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             unseen=unseen,
             **extra,
         )
-        if rows and x_index is not None:
-            result.rows.index = x_index
+        if rows:
+            result.rows.index = (
+                row_index
+                if row_index is not None
+                else pd.RangeIndex(len(result.rows))
+            )
         return result
 
     @metaestimators.available_if(_last_step_has("score"))

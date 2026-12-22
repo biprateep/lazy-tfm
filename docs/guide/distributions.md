@@ -401,23 +401,46 @@ better for all three.
 The point metrics measure plain residuals, `y_pred - y_true`, in the units of
 the target: the bias (their median), $\sigma_{\rm IQR}$ (the interquartile
 range divided by 1.349), $\sigma_{\rm MAD}$, the outlier rate beyond
-`max(0.06, 3 * sigma_IQR)`, the rate beyond a fixed 0.15 and the median
-absolute error. The outlier thresholds are therefore in the units of the
-target too. For photometric redshifts, whose errors grow with `1 + z`, passing
-`scale="1+y"` to `summarize` or `evaluate` divides each residual by `1 +
-y_true`, as the Data Challenge did, which is needed to reproduce its published
-numbers.
+`max(0.06, 3 * sigma_IQR)`, the rate beyond a fixed 0.15, the median absolute
+error, the mean absolute error (`mae`), and the root mean squared error
+(`rmse`). The outlier thresholds are therefore in the units of the target too.
+For photometric redshifts, whose errors grow with `1 + z`, passing `scale="1+y"`
+to `summarize` or `evaluate` divides each residual by `1 + y_true`, as the Data
+Challenge did, which is needed to reproduce its published numbers.
+
+{func}`~lazy.metrics.evaluate` scores a retained continuous or class
+distribution without another model pass, and returns a one-row summary table
+with `mae`, `rmse`, `coverage_<level>`, and `width_<level>` (default levels
+`(0.68, 0.95)`) alongside the point, density, and PIT metrics. Pass `rows=True`
+to receive `Evaluation(summary, rows)`, where `rows` aligns per-object values
+(`y_true`, `y_pred`, `residual`, `abs_error`, `pit`, per-row scores,
+`coverage_<level>`, and `width_<level>`) to the pandas index of `y_true` (or
+`X` on `model.evaluate`, falling back to `y.index` when `X` has no pandas
+index). `metrics.metric_info()` lists every summary and per-row column with its
+label, units, task, and direction (`"nominal"` for continuous
+`coverage_<level>`). `random_state` seeds the randomized PIT at atoms using one draw vector for
+all rows so randomized PIT draws are identical across chunk sizes while other
+metrics agree to floating-point rounding.
 
 {func}`~lazy.metrics.summarize` scores densities that the user already has,
-from any method, and returns every metric as a one-row table, with `crps` and
-`nll` columns beside the CDE loss and the PIT statistics. For one fitted model,
-`model.evaluate(X, y)` computes the density metrics natively alongside the
-native `median` point summary (pass `y_grid=model.grid_` to match `summarize`
-on tabulated densities, which differs for quantile models):
+from any method, and returns the legacy one-row table, with `crps` and `nll`
+columns beside the CDE loss and the PIT statistics. For one fitted model,
+`model.evaluate(X, y)` streams native distribution chunks through the same row
+builder as `metrics.evaluate` alongside the native `median` point summary
+(pass `y_grid=model.grid_` to evaluate tabulated densities on a grid, which
+differs for quantile models). When `y_grid=None`, `model.evaluate(X, y,
+method="mode")` computes the mode on the model's default grid (matching
+`predict(..., method="mode")`), whereas `metrics.evaluate(y, dist,
+point="mode")` computes `dist.mode()` natively:
 
 ```python
 import pandas as pd
+from lazy import metrics
 from lazy.metrics import summarize
+
+dist = model.predict_distribution(X_test)
+ev = metrics.evaluate(y_true, dist, rows=True, label="TabPFN")
+info = metrics.metric_info()
 
 table = pd.concat([
     summarize(y_true, grid, pdfs_a, label="TabPFN"),

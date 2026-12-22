@@ -72,7 +72,7 @@ Typical usage example::
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 import dataclasses
 import functools
 import operator
@@ -1094,6 +1094,96 @@ lower-is-better score that :func:`density_scorer` negates so higher is better.
 """
 
 
+def _pit_from_draws(
+    dist: distributions.Distribution,
+    truth: _typing.FloatArray,
+    draws: _typing.FloatArray,
+) -> _typing.FloatArray:
+    """Computes each row's PIT using pre-drawn uniform variates at atoms."""
+    right = dist._cdf_rows(truth)  # noqa: SLF001 - same package.
+    mass = dist._pmf_rows(truth)  # noqa: SLF001 - same package.
+    if mass is None:
+        return right
+    has_atom = mass > 0.0
+    if not has_atom.any():
+        return right
+    left = dist._cdf_left_rows(truth)  # noqa: SLF001 - same package.
+    step = np.maximum(right - left, 0.0)
+    randomized = np.clip(left + draws * step, 0.0, 1.0)
+    return np.where(has_atom, randomized, right)
+
+
+def _trapezoid_ppf(
+    grid: _typing.FloatArray,
+    density: _typing.FloatArray,
+    levels: _typing.FloatArray,
+) -> _typing.FloatArray:
+    """Inverse of a trapezoid-normalized CDF, linearly interpolated."""
+    n_rows = len(density)
+    rows = np.arange(n_rows)[:, None]
+    cdf = grid_cdf(grid, density)
+    q = levels[None, :]
+    reached = cdf[:, None, :] >= q[:, :, None]
+    # np.argmax returns 0 when rounding leaves cdf[:, -1] just below q.
+    hit = np.any(reached, axis=2)
+    right = np.where(
+        hit,
+        np.clip(np.argmax(reached, axis=2), 1, grid.size - 1),
+        grid.size - 1,
+    )
+    left = right - 1
+    span = cdf[rows, right] - cdf[rows, left]
+    frac = np.divide(
+        q - cdf[rows, left],
+        span,
+        out=np.zeros((n_rows, levels.size), dtype=np.float64),
+        where=span > 0,
+    )
+    out = grid[left] + np.clip(frac, 0.0, 1.0) * (grid[right] - grid[left])
+    return np.where(hit, out, grid[-1])
+
+
+def _grid_intervals(
+    grid: grid_lib.Grid,
+    density: _typing.FloatArray,
+    levels: Sequence[float],
+) -> _typing.FloatArray:
+    """Central credible intervals of normalized densities on ``grid``.
+
+    Returns shape ``(n_rows, len(levels), 2)``.
+    """
+    q_list: list[float] = []
+    for confidence in levels:
+        tail = 0.5 * (1.0 - confidence)
+        q_list.extend((tail, 1.0 - tail))
+    q = np.asarray(q_list, dtype=np.float64)
+    if grid.histogram_edges is not None:
+        bounds = distributions.HistogramDistribution(
+            grid.edges, density * grid.widths
+        ).ppf(q)
+    else:
+        bounds = _trapezoid_ppf(grid.centers, density, q)
+    return bounds.reshape(len(density), len(levels), 2)
+
+
+def _warn_atom_scores(atom_totals: dict[str, int], n: int) -> None:
+    """Emits one warning summarizing undefined native atom scores."""
+    details = []
+    if "nll" in atom_totals:
+        details.append(f"nll at an atom on {atom_totals['nll']} of {n} rows")
+    if "cde_loss" in atom_totals:
+        details.append(
+            f"cde_loss on distributions with an atom on"
+            f" {atom_totals['cde_loss']} of {n} rows"
+        )
+    _warnings.warn(
+        "undefined scores were set to NaN ("
+        + "; ".join(details)
+        + "); pass an explicit y_grid to score on a grid or use crps",
+        _warnings.LazyWarning,
+    )
+
+
 def _native_row_terms(
     truth: _typing.FloatArray,
     dist: distributions.Distribution,
@@ -1101,6 +1191,8 @@ def _native_row_terms(
     *,
     allow_atom_nan: bool = False,
     random_state: int | np.random.Generator | None = 0,
+    pit_draws: _typing.FloatArray | None = None,
+    compute_pit: bool = True,
 ) -> tuple[_typing.FloatArray, dict[str, _typing.FloatArray], dict[str, int]]:
     """Native PIT values and per-row score terms for one distribution chunk.
 
@@ -1112,7 +1204,11 @@ def _native_row_terms(
             atom at ``truth[i]`` and ``cde_loss`` to ``NaN`` on rows with an
             atom anywhere, instead of raising.
         random_state: Seed or NumPy Generator for randomized PIT draws at
-            atoms.
+            atoms when ``pit_draws`` is ``None``.
+        pit_draws: Optional pre-drawn uniform variates, shape ``(n,)``, for
+            chunk-invariant randomized PIT draws at atoms.
+        compute_pit: If ``False``, skip PIT evaluation and return an empty
+            array.
 
     Returns:
         Tuple ``(pit, terms, atom_counts)`` where ``atom_counts`` maps each
@@ -1124,7 +1220,12 @@ def _native_row_terms(
             ``"nll"`` encounters an atom at truth or ``"cde_loss"``
             encounters an atom anywhere.
     """
-    pit = dist.pit(truth, random_state=random_state)
+    if not compute_pit:
+        pit = np.empty(0, dtype=np.float64)
+    elif pit_draws is not None:
+        pit = _pit_from_draws(dist, truth, pit_draws)
+    else:
+        pit = dist.pit(truth, random_state=random_state)
     need_nll = "nll" in names
     need_cde = "cde_loss" in names
     nll_mask = np.zeros(dist.npdf, dtype=bool)
@@ -1148,13 +1249,13 @@ def _native_row_terms(
                 parts.append(
                     f"nll is undefined on a distribution with a point mass"
                     f" (atom) at the true value ({atom_counts['nll']} of"
-                    f" {dist.npdf} rows)"
+                    f" {dist.npdf} rows in this chunk)"
                 )
             if "cde_loss" in atom_counts:
                 parts.append(
                     f"cde_loss is undefined on a distribution with a point"
                     f" mass (atom) anywhere ({atom_counts['cde_loss']} of"
-                    f" {dist.npdf} rows)"
+                    f" {dist.npdf} rows in this chunk)"
                 )
             raise ValueError(
                 "; ".join(parts)
@@ -1366,6 +1467,60 @@ _BASE_CLASS_METRICS: tuple[str, ...] = (
     "entropy",
 )
 
+_CONTINUOUS_POINT_METRICS: tuple[str, ...] = (
+    "bias",
+    "sigma_mad",
+    "sigma_iqr",
+    "outlier_rate",
+    "outlier_threshold",
+    "outlier_rate_015",
+    "median_abs_error",
+    "mae",
+    "rmse",
+)
+
+_PIT_METRICS: tuple[str, ...] = (
+    "pit_ks",
+    "pit_ks_pvalue",
+    "pit_cvm",
+    "pit_ad1",
+    "pit_ad2",
+    "pit_rmse",
+    "pit_kl",
+    "pit_outlier_rate",
+)
+
+# Keeps legacy summarize_scores column order first, then appends mae and rmse.
+_BASE_CONTINUOUS_METRICS: tuple[str, ...] = (
+    "bias",
+    "sigma_mad",
+    "sigma_iqr",
+    "outlier_rate",
+    "outlier_threshold",
+    "outlier_rate_015",
+    "median_abs_error",
+    "cde_loss",
+    *_PIT_METRICS,
+    "crps",
+    "nll",
+    "mae",
+    "rmse",
+)
+
+_CLASS_ONLY_METRICS: frozenset[str] = frozenset(
+    {
+        "brier",
+        "log_loss",
+        "rps",
+        "accuracy",
+        "balanced_accuracy",
+        "ece",
+        "entropy",
+        "set_size",
+        "set_coverage",
+    }
+)
+
 _REGRESSION_ONLY_METRICS: frozenset[str] = frozenset(
     {
         "crps",
@@ -1381,6 +1536,8 @@ _REGRESSION_ONLY_METRICS: frozenset[str] = frozenset(
         "outlier_rate_015",
         "residual",
         "abs_error",
+        "coverage",
+        "width",
     }
 )
 
@@ -1470,15 +1627,146 @@ def _check_levels(levels: Sequence[float]) -> tuple[tuple[float, str], ...]:
     return tuple(out)
 
 
-def metric_info(levels: Sequence[float] = DEFAULT_LEVELS) -> pd.DataFrame:
-    """Metadata table describing columns currently returned by :func:`evaluate`.
+def _validate_continuous_evaluate_args(
+    point: str | None,
+    y_grid: grid_lib.GridLike,
+    scale: str,
+    metrics: str | Sequence[str] | None,
+    levels: Sequence[float],
+    unseen: str,
+    random_state: Any,
+    rows: Any,
+    *,
+    has_default_grid: bool = False,
+    point_arg_name: str = "point",
+    allow_unseen: bool = False,
+) -> tuple[
+    str,
+    grid_lib.Grid | None,
+    tuple[tuple[float, str], ...],
+    list[str],
+    np.random.Generator,
+]:
+    """Validates continuous ``evaluate`` arguments before inference."""
+    if not isinstance(rows, bool):
+        raise TypeError(f"rows must be a bool: {rows=}")
+    resolved_point = "median" if point is None else point
+    if not (
+        isinstance(resolved_point, str) and resolved_point in POINT_ESTIMATORS
+    ):
+        raise ValueError(
+            f"{point_arg_name} must be one of {POINT_ESTIMATORS}, got {point!r}"
+        )
+    if scale not in SCALES:
+        raise ValueError(f"scale must be one of {SCALES}: {scale=}")
+    if unseen not in UNSEEN:
+        raise ValueError(f"unseen must be one of {UNSEEN}: {unseen=}")
+    if not allow_unseen and unseen != "raise":
+        raise ValueError(
+            "unseen applies to classification, not continuous distributions:"
+            f" {unseen=}"
+        )
+    rng = np.random.default_rng(random_state)
+    checked_grid: grid_lib.Grid | None
+    if y_grid is None or (
+        has_default_grid
+        and isinstance(y_grid, str)
+        and y_grid == grid_lib.NATIVE
+    ):
+        checked_grid = None
+    else:
+        checked_grid = grid_lib.as_grid(y_grid)
+    if (
+        resolved_point == "peak_mean"
+        and y_grid is None
+        and not has_default_grid
+    ):
+        raise ValueError(
+            f"{point_arg_name}='peak_mean' requires an explicit y_grid on a"
+            " retained distribution"
+        )
+    checked_levels = _check_levels(levels)
+    selected = _resolve_continuous_metrics(metrics, checked_levels)
+    return resolved_point, checked_grid, checked_levels, selected, rng
 
-    Covers classification summary and per-row columns and regression summary
-    columns currently produced by :func:`summarize_scores`. For point-error
-    metrics (``bias``, ``sigma_mad``, ``sigma_iqr``, ``outlier_threshold``,
-    and ``median_abs_error``), ``"target units"`` means the units of the
-    residual under the chosen ``scale`` (the target's units for
-    ``scale="none"``, dimensionless for ``scale="1+y"``).
+
+def _resolve_continuous_metrics(
+    requested: str | Sequence[str] | None,
+    checked_levels: tuple[tuple[float, str], ...],
+) -> list[str]:
+    """Resolves and validates requested metric names for continuous laws."""
+    cov_cols = [f"coverage_{tag}" for _, tag in checked_levels]
+    width_cols = [f"width_{tag}" for _, tag in checked_levels]
+    if requested is None:
+        defaults = list(_BASE_CONTINUOUS_METRICS)
+        for _, tag in checked_levels:
+            defaults.append(f"coverage_{tag}")
+            defaults.append(f"width_{tag}")
+        return defaults
+    names: list[str]
+    if isinstance(requested, str):
+        names = [requested]
+    else:
+        try:
+            raw = list(requested)
+        except TypeError as exc:
+            raise ValueError(
+                f"metrics must be a string or sequence of strings: {requested=}"
+            ) from exc
+        if not raw:
+            raise ValueError("metrics must be non-empty when supplied")
+        if any(not isinstance(item, str) for item in raw):
+            raise ValueError(f"metrics entries must be strings: {requested=}")
+        names = raw
+    valid = {*_BASE_CONTINUOUS_METRICS, *cov_cols, *width_cols}
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        if name == "coverage":
+            if not cov_cols:
+                raise ValueError(
+                    "metrics includes 'coverage', which needs non-empty levels"
+                )
+            expanded = cov_cols
+        elif name == "width":
+            if not width_cols:
+                raise ValueError(
+                    "metrics includes 'width', which needs non-empty levels"
+                )
+            expanded = width_cols
+        elif name in _CLASS_ONLY_METRICS or name.startswith(
+            ("set_size_", "set_coverage_")
+        ):
+            raise ValueError(
+                f"metrics includes {name!r}, which applies to classification,"
+                " not continuous distributions"
+            )
+        elif name not in valid:
+            raise ValueError(
+                f"unknown metric {name!r} in metrics; valid continuous metrics"
+                f" are {sorted(valid | {'coverage', 'width'})}"
+            )
+        else:
+            expanded = [name]
+        for col in expanded:
+            if col in seen:
+                raise ValueError(f"metrics contains duplicate entry {col!r}")
+            seen.add(col)
+            resolved.append(col)
+    return resolved
+
+
+def metric_info(levels: Sequence[float] = DEFAULT_LEVELS) -> pd.DataFrame:
+    """Metadata table describing columns returned by :func:`evaluate`.
+
+    Covers regression and classification summary and per-row columns. For
+    residual-based regression metrics (``bias``, ``mae``, ``rmse``,
+    ``sigma_mad``, ``sigma_iqr``, ``outlier_threshold``,
+    ``median_abs_error``, ``residual``, and ``abs_error``), ``"target units"``
+    means the units of the residual under the chosen ``scale`` (the target's
+    units for ``scale="none"``, dimensionless for ``scale="1+y"``). For
+    ``width_<level>``, ``y_true``, and ``y_pred`` on regression tasks,
+    ``"target units"`` always denotes the unscaled target's units.
 
     Direction values:
         * ``"lower"``: smaller values are better.
@@ -1487,18 +1775,22 @@ def metric_info(levels: Sequence[float] = DEFAULT_LEVELS) -> pd.DataFrame:
         * ``"at_least"``: a calibrated forecast achieves at least the nominal
           coverage level (discrete credible sets include whole classes, so
           exact calibration typically exceeds the level).
+        * ``"nominal"``: a calibrated forecast matches the nominal central
+          interval coverage level.
         * ``"none"``: descriptive or identifier column with no optimization
           direction.
 
     Args:
         levels: Coverage levels in ``(0, 1)`` whose per-level column names
-            (``set_size_<level>``, ``set_coverage_<level>``) are included.
+            (``set_size_<level>``, ``set_coverage_<level>``,
+            ``coverage_<level>``, ``width_<level>``) are included.
 
     Returns:
         A DataFrame indexed by ``"name"`` with columns ``label``, ``units``,
         ``task`` (``"both"``, ``"regression"``, ``"classification"``, or
         ``"ordered_classification"``), and ``direction`` (``"lower"``,
-        ``"higher"``, ``"zero"``, ``"at_least"``, or ``"none"``).
+        ``"higher"``, ``"zero"``, ``"at_least"``, ``"nominal"``, or
+        ``"none"``).
     """
     checked = _check_levels(levels)
     entries: list[tuple[str, str, str, str, str]] = [
@@ -1573,6 +1865,24 @@ def metric_info(levels: Sequence[float] = DEFAULT_LEVELS) -> pd.DataFrame:
                 "at_least",
             )
         )
+        entries.append(
+            (
+                f"coverage_{tag}",
+                f"Central interval coverage ({tag})",
+                "probability",
+                "regression",
+                "nominal",
+            )
+        )
+        entries.append(
+            (
+                f"width_{tag}",
+                f"Central interval width ({tag})",
+                "target units",
+                "regression",
+                "none",
+            )
+        )
     entries.extend(
         [
             ("bias", "Median residual", "target units", "regression", "zero"),
@@ -1602,6 +1912,20 @@ def metric_info(levels: Sequence[float] = DEFAULT_LEVELS) -> pd.DataFrame:
             (
                 "median_abs_error",
                 "Median absolute error",
+                "target units",
+                "regression",
+                "lower",
+            ),
+            (
+                "mae",
+                "Mean absolute error",
+                "target units",
+                "regression",
+                "lower",
+            ),
+            (
+                "rmse",
+                "Root mean squared error",
                 "target units",
                 "regression",
                 "lower",
@@ -1664,8 +1988,28 @@ def metric_info(levels: Sequence[float] = DEFAULT_LEVELS) -> pd.DataFrame:
                 "regression",
                 "lower",
             ),
-            ("y_true", "True label", "none", "classification", "none"),
-            ("y_pred", "Predicted label", "none", "classification", "none"),
+            (
+                "y_true",
+                "True value or label",
+                "target units (regression) / none (classification)",
+                "both",
+                "none",
+            ),
+            (
+                "y_pred",
+                "Predicted value or label",
+                "target units (regression) / none (classification)",
+                "both",
+                "none",
+            ),
+            ("residual", "Residual", "target units", "regression", "zero"),
+            (
+                "abs_error",
+                "Absolute error",
+                "target units",
+                "regression",
+                "lower",
+            ),
             (
                 "confidence",
                 "Top-class probability",
@@ -1684,7 +2028,7 @@ def metric_info(levels: Sequence[float] = DEFAULT_LEVELS) -> pd.DataFrame:
                 "pit",
                 "Probability integral transform",
                 "probability",
-                "ordered_classification",
+                "both",
                 "none",
             ),
         ]
@@ -1768,11 +2112,325 @@ def _resolve_class_metrics(
     return resolved
 
 
+def _summarize_continuous_evaluation(
+    truth: _typing.FloatArray,
+    y_pred_point: _typing.FloatArray | None,
+    pit: _typing.FloatArray | None,
+    score_terms: dict[str, _typing.FloatArray],
+    cov_arrays: dict[str, npt.NDArray[np.bool_]],
+    width_arrays: dict[str, _typing.FloatArray],
+    *,
+    point: str,
+    scale: Scale,
+    selected: list[str],
+    rows: bool,
+    label: str | None,
+    row_index: pd.Index | None,
+) -> pd.DataFrame | Evaluation:
+    """Builds the one-row summary and optional aligned per-row DataFrame."""
+    n = truth.size
+    selected_set = set(selected)
+    need_point_metrics = any(
+        col in _CONTINUOUS_POINT_METRICS for col in selected_set
+    )
+    need_pit_stats = any(col in _PIT_METRICS for col in selected_set)
+    point_values: dict[str, float] = {}
+    residuals: _typing.FloatArray | None = None
+    abs_errors: _typing.FloatArray | None = None
+    if need_point_metrics:
+        assert y_pred_point is not None
+        residuals = (
+            scaled_residual(truth, y_pred_point)
+            if scale == "1+y"
+            else y_pred_point - truth
+        )
+        abs_errors = np.abs(residuals)
+        pm = point_metrics(truth, y_pred_point, scale=scale)
+        pm_dict = pm.as_dict()
+        for key in (
+            "bias",
+            "sigma_mad",
+            "sigma_iqr",
+            "outlier_rate",
+            "outlier_threshold",
+            "outlier_rate_015",
+            "median_abs_error",
+        ):
+            point_values[key] = float(pm_dict[key])
+        point_values["mae"] = float(np.mean(abs_errors))
+        point_values["rmse"] = float(np.sqrt(np.mean(residuals**2)))
+    pit_stats: dict[str, float] = {}
+    if need_pit_stats:
+        assert pit is not None
+        pit_stats = pit_statistics(pit)
+    summary_row: dict[str, object] = {}
+    if label is not None:
+        summary_row["model"] = label
+    summary_row["point_estimate"] = point
+    summary_row["scale"] = scale
+    summary_row["n"] = n
+    for col in selected:
+        if col in point_values:
+            summary_row[col] = point_values[col]
+        elif col in score_terms:
+            summary_row[col] = float(np.mean(score_terms[col]))
+        elif col in pit_stats:
+            summary_row[col] = pit_stats[col]
+        elif col in cov_arrays:
+            summary_row[col] = float(np.mean(cov_arrays[col]))
+        elif col in width_arrays:
+            summary_row[col] = float(np.mean(width_arrays[col]))
+    summary = pd.DataFrame([summary_row])
+    if not rows:
+        return summary
+    assert y_pred_point is not None
+    assert pit is not None
+    row_data: dict[str, object] = {
+        "y_true": truth,
+        "y_pred": y_pred_point,
+    }
+    if need_point_metrics:
+        assert residuals is not None
+        assert abs_errors is not None
+        row_data["residual"] = residuals
+        row_data["abs_error"] = abs_errors
+    row_data["pit"] = pit
+    for name in ("cde_loss", "crps", "nll"):
+        if name in score_terms:
+            row_data[name] = score_terms[name]
+    for col in selected:
+        if col in cov_arrays:
+            row_data[col] = cov_arrays[col]
+        elif col in width_arrays:
+            row_data[col] = width_arrays[col]
+    return Evaluation(
+        summary=summary, rows=pd.DataFrame(row_data, index=row_index)
+    )
+
+
+def _evaluate_continuous_chunks(
+    truth: _typing.FloatArray,
+    chunks: Iterable[distributions.Distribution],
+    *,
+    point: str,
+    scale: Scale,
+    checked_levels: tuple[tuple[float, str], ...],
+    selected: list[str],
+    metrics_requested: str | Sequence[str] | None,
+    rng: np.random.Generator,
+    rows: bool,
+    label: str | None,
+    row_index: pd.Index | None,
+    point_grid: grid_lib.Grid | None = None,
+) -> pd.DataFrame | Evaluation:
+    """Streams native distribution chunks through the shared row builder."""
+    n = truth.size
+    selected_set = set(selected)
+    need_scores = [name for name in DENSITY_SCORES if name in selected_set]
+    need_pit = rows or any(col in _PIT_METRICS for col in selected_set)
+    need_point = rows or any(
+        col in _CONTINUOUS_POINT_METRICS for col in selected_set
+    )
+    need_levels = [
+        (lv, tag)
+        for lv, tag in checked_levels
+        if f"coverage_{tag}" in selected_set or f"width_{tag}" in selected_set
+    ]
+    allow_atom_nan = metrics_requested is None
+    # Draw all n PIT uniforms once so chunk boundaries never change draws.
+    pit_draws = rng.uniform(size=n) if need_pit else None
+    has_median_ppf = need_point and point == "median"
+    ppf_levels: list[float] = [0.5] if has_median_ppf else []
+    for lv, _ in need_levels:
+        tail = 0.5 * (1.0 - lv)
+        ppf_levels.extend((tail, 1.0 - tail))
+    ppf_arr = np.asarray(ppf_levels, dtype=np.float64) if ppf_levels else None
+    pit_parts: list[_typing.FloatArray] = []
+    point_parts: list[_typing.FloatArray] = []
+    score_parts: dict[str, list[_typing.FloatArray]] = {
+        name: [] for name in need_scores
+    }
+    cov_parts: dict[str, list[npt.NDArray[np.bool_]]] = {
+        f"coverage_{tag}": []
+        for _, tag in need_levels
+        if f"coverage_{tag}" in selected_set
+    }
+    width_parts: dict[str, list[_typing.FloatArray]] = {
+        f"width_{tag}": []
+        for _, tag in need_levels
+        if f"width_{tag}" in selected_set
+    }
+    atom_totals: dict[str, int] = {}
+    start = 0
+    for dist in chunks:
+        stop = start + dist.npdf
+        y_part = truth[start:stop]
+        draws_part = None if pit_draws is None else pit_draws[start:stop]
+        if need_scores:
+            pit_chunk, terms_chunk, counts = _native_row_terms(
+                y_part,
+                dist,
+                need_scores,
+                allow_atom_nan=allow_atom_nan,
+                pit_draws=draws_part,
+                compute_pit=need_pit,
+            )
+            for key, value in counts.items():
+                atom_totals[key] = atom_totals.get(key, 0) + value
+            if need_pit:
+                pit_parts.append(pit_chunk)
+            for name in need_scores:
+                score_parts[name].append(terms_chunk[name])
+        elif need_pit:
+            assert draws_part is not None
+            pit_parts.append(_pit_from_draws(dist, y_part, draws_part))
+        q_vals = dist.ppf(ppf_arr) if ppf_arr is not None else None
+        if need_point:
+            if has_median_ppf:
+                assert q_vals is not None
+                point_parts.append(q_vals[:, 0])
+            elif point == "mean":
+                point_parts.append(dist.mean())
+            elif point == "mode" and point_grid is None:
+                point_parts.append(dist.mode())
+            else:
+                assert point_grid is not None
+                point_parts.append(
+                    grid_point_estimate(
+                        point_grid, dist.on_grid(point_grid), point
+                    )
+                )
+        offset = 1 if has_median_ppf else 0
+        for idx, (_, tag) in enumerate(need_levels):
+            assert q_vals is not None
+            low = q_vals[:, offset + 2 * idx]
+            high = q_vals[:, offset + 2 * idx + 1]
+            cov_col = f"coverage_{tag}"
+            width_col = f"width_{tag}"
+            if cov_col in cov_parts:
+                cov_parts[cov_col].append((y_part >= low) & (y_part <= high))
+            if width_col in width_parts:
+                width_parts[width_col].append(high - low)
+        start = stop
+    if start != n:
+        raise ValueError(
+            f"distribution chunks yielded {start} rows but y_true has {n}"
+        )
+    if allow_atom_nan and atom_totals:
+        _warn_atom_scores(atom_totals, n)
+    return _summarize_continuous_evaluation(
+        truth,
+        np.concatenate(point_parts) if point_parts else None,
+        np.concatenate(pit_parts) if pit_parts else None,
+        {name: np.concatenate(parts) for name, parts in score_parts.items()},
+        {name: np.concatenate(parts) for name, parts in cov_parts.items()},
+        {name: np.concatenate(parts) for name, parts in width_parts.items()},
+        point=point,
+        scale=scale,
+        selected=selected,
+        rows=rows,
+        label=label,
+        row_index=row_index,
+    )
+
+
+def _evaluate_grid_blocks(
+    truth: _typing.FloatArray,
+    grid: grid_lib.Grid,
+    blocks: Iterable[tuple[slice, _typing.FloatArray]],
+    *,
+    point: str,
+    scale: Scale,
+    checked_levels: tuple[tuple[float, str], ...],
+    selected: list[str],
+    rows: bool,
+    label: str | None,
+    row_index: pd.Index | None,
+) -> pd.DataFrame | Evaluation:
+    """Streams normalized grid density blocks through the shared row builder."""
+    n = truth.size
+    selected_set = set(selected)
+    need_scores = [name for name in DENSITY_SCORES if name in selected_set]
+    need_pit = rows or any(col in _PIT_METRICS for col in selected_set)
+    need_point = rows or any(
+        col in _CONTINUOUS_POINT_METRICS for col in selected_set
+    )
+    need_levels = [
+        (lv, tag)
+        for lv, tag in checked_levels
+        if f"coverage_{tag}" in selected_set or f"width_{tag}" in selected_set
+    ]
+    levels = [lv for lv, _ in need_levels]
+    pit_parts: list[_typing.FloatArray] = []
+    point_parts: list[_typing.FloatArray] = []
+    score_parts: dict[str, list[_typing.FloatArray]] = {
+        name: [] for name in need_scores
+    }
+    cov_parts: dict[str, list[npt.NDArray[np.bool_]]] = {
+        f"coverage_{tag}": []
+        for _, tag in need_levels
+        if f"coverage_{tag}" in selected_set
+    }
+    width_parts: dict[str, list[_typing.FloatArray]] = {
+        f"width_{tag}": []
+        for _, tag in need_levels
+        if f"width_{tag}" in selected_set
+    }
+    seen = 0
+    for row_slice, density in blocks:
+        y_part = truth[row_slice]
+        seen += y_part.size
+        if need_scores or need_pit:
+            pit_chunk, terms_chunk = _row_terms(
+                y_part, grid, density, need_scores
+            )
+            if need_pit:
+                pit_parts.append(pit_chunk)
+            for name in need_scores:
+                score_parts[name].append(terms_chunk[name])
+        if need_point:
+            point_parts.append(grid_point_estimate(grid, density, point))
+        if levels:
+            bounds = _grid_intervals(grid, density, levels)
+            for idx, (_, tag) in enumerate(need_levels):
+                low = bounds[:, idx, 0]
+                high = bounds[:, idx, 1]
+                cov_col = f"coverage_{tag}"
+                width_col = f"width_{tag}"
+                if cov_col in cov_parts:
+                    cov_parts[cov_col].append(
+                        (y_part >= low) & (y_part <= high)
+                    )
+                if width_col in width_parts:
+                    width_parts[width_col].append(high - low)
+    if seen != n:
+        raise ValueError(
+            f"density blocks yielded {seen} rows but y_true has {n}"
+        )
+    return _summarize_continuous_evaluation(
+        truth,
+        np.concatenate(point_parts) if point_parts else None,
+        np.concatenate(pit_parts) if pit_parts else None,
+        {name: np.concatenate(parts) for name, parts in score_parts.items()},
+        {name: np.concatenate(parts) for name, parts in cov_parts.items()},
+        {name: np.concatenate(parts) for name, parts in width_parts.items()},
+        point=point,
+        scale=scale,
+        selected=selected,
+        rows=rows,
+        label=label,
+        row_index=row_index,
+    )
+
+
 @overload
 def evaluate(
     y_true: npt.ArrayLike,
-    y_pred: distributions.CategoricalDistribution,
+    y_pred: distributions.Distribution | distributions.CategoricalDistribution,
     *,
+    point: str | None = None,
+    y_grid: grid_lib.GridLike = None,
+    scale: Scale = "none",
     metrics: str | Sequence[str] | None = None,
     levels: Sequence[float] = DEFAULT_LEVELS,
     unseen: Unseen = "raise",
@@ -1785,8 +2443,11 @@ def evaluate(
 @overload
 def evaluate(
     y_true: npt.ArrayLike,
-    y_pred: distributions.CategoricalDistribution,
+    y_pred: distributions.Distribution | distributions.CategoricalDistribution,
     *,
+    point: str | None = None,
+    y_grid: grid_lib.GridLike = None,
+    scale: Scale = "none",
     metrics: str | Sequence[str] | None = None,
     levels: Sequence[float] = DEFAULT_LEVELS,
     unseen: Unseen = "raise",
@@ -1799,8 +2460,11 @@ def evaluate(
 @overload
 def evaluate(
     y_true: npt.ArrayLike,
-    y_pred: distributions.CategoricalDistribution,
+    y_pred: distributions.Distribution | distributions.CategoricalDistribution,
     *,
+    point: str | None = None,
+    y_grid: grid_lib.GridLike = None,
+    scale: Scale = "none",
     metrics: str | Sequence[str] | None = None,
     levels: Sequence[float] = DEFAULT_LEVELS,
     unseen: Unseen = "raise",
@@ -1812,8 +2476,11 @@ def evaluate(
 
 def evaluate(
     y_true: npt.ArrayLike,
-    y_pred: distributions.CategoricalDistribution,
+    y_pred: distributions.Distribution | distributions.CategoricalDistribution,
     *,
+    point: str | None = None,
+    y_grid: grid_lib.GridLike = None,
+    scale: Scale = "none",
     metrics: str | Sequence[str] | None = None,
     levels: Sequence[float] = DEFAULT_LEVELS,
     unseen: Unseen = "raise",
@@ -1823,31 +2490,52 @@ def evaluate(
 ) -> pd.DataFrame | Evaluation:
     """Evaluates a retained forecast distribution without refitting.
 
-    Supports :class:`~lazy.distributions.CategoricalDistribution` (continuous
-    distributions are added in a follow-up change). Never mutates ``y_pred``.
+    Supports both continuous distributions
+    (:class:`~lazy.distributions.HistogramDistribution`,
+    :class:`~lazy.distributions.QuantileDistribution`,
+    :class:`~lazy.distributions.MixtureDistribution`) and
+    :class:`~lazy.distributions.CategoricalDistribution`. Never mutates
+    ``y_pred``.
 
     Args:
-        y_true: True labels, shape ``(n,)``. If a pandas ``Series``,
+        y_true: True values or labels, shape ``(n,)``. If a pandas ``Series``,
             ``DataFrame``, or ``Index``, its index is preserved on ``rows``.
-        y_pred: Predicted class distribution with ``n`` rows.
+        y_pred: Predicted distribution with ``n`` rows.
+        point: Point-estimate reduction for continuous distributions (one of
+            :data:`POINT_ESTIMATORS`; defaults to ``"median"``). On a retained
+            distribution with ``y_grid=None``, ``"mode"`` uses ``y_pred.mode()``
+            and ``"peak_mean"`` requires an explicit ``y_grid``. Classifiers
+            accept only ``None`` or ``"mode"``.
+        y_grid: Optional grid for continuous distributions; ``None`` scores
+            natively on ``y_pred`` (setting ``nll`` at an atom and ``cde_loss``
+            with an atom anywhere to ``NaN`` with one ``LazyWarning`` when
+            ``metrics=None``, or raising ``ValueError`` when requested
+            explicitly). Classifiers refuse a grid.
+        scale: Residual scaling for continuous point metrics (``"none"`` or
+            ``"1+y"``). Classifiers accept only ``"none"``.
         metrics: Optional metric name or sequence of metric names to return
-            (including ``"set_size"`` and ``"set_coverage"`` shorthands).
-            ``None`` returns all class metrics and per-level credible-set
-            summaries.
-        levels: Distinct credible-set coverage levels in ``(0, 1)``.
-        unseen: How to handle labels outside ``y_pred.classes``; see
-            :data:`UNSEEN`. Under ``"floor"``, the summary appends
-            ``n_unseen`` as its last column.
-        random_state: Seed or NumPy Generator for the randomized PIT of
-            ordered classes when ``rows=True``.
+            (including ``"coverage"`` and ``"width"`` shorthands for continuous
+            laws, or ``"set_size"`` and ``"set_coverage"`` for classes).
+            ``None`` returns all task metrics and per-level summaries.
+        levels: Distinct coverage levels in ``(0, 1)``.
+        unseen: How to handle labels outside ``y_pred.classes`` for
+            classification; see :data:`UNSEEN`. Under ``"floor"``, the
+            summary appends ``n_unseen`` as its last column. Continuous
+            distributions accept only ``"raise"``.
+        random_state: Seed or NumPy Generator for the randomized PIT at
+            continuous atoms and on ordered classes. All ``n`` uniforms are
+            drawn once so randomized PIT draws are identical across chunk sizes
+            while other metrics agree to floating-point rounding.
         rows: If ``True``, return ``Evaluation(summary, rows)`` with one row
             per forecast row; if ``False``, return the one-row ``summary``.
-            In ``rows``, ``"accuracy"`` and ``"balanced_accuracy"`` include
-            ``"correct"``, ``"ece"`` includes ``"confidence"``, score names
-            include their per-row loss, and ``"entropy"``,
-            ``"set_size_<level>"``, and ``"set_coverage_<level>"`` include
-            their per-row values. For ordered classes, ``rows`` always
-            includes ``"pit"`` alongside any requested metrics.
+            For continuous distributions, ``rows`` always includes ``y_true``,
+            ``y_pred``, and ``pit``, adds ``residual`` and ``abs_error`` when
+            point metrics are selected (or ``metrics=None``), and adds each
+            requested score, ``coverage_<level>``, and ``width_<level>``.
+            For classification, ``rows`` includes ``y_true``, ``y_pred``,
+            ``correct`` (for accuracy), ``confidence`` (for ``ece``), per-row
+            scores, ``entropy``, set columns, and always ``pit`` for ordered
+            classes.
         label: Optional model name for a leading ``model`` column.
 
     Returns:
@@ -1856,23 +2544,101 @@ def evaluate(
 
     Raises:
         TypeError: If ``rows`` is not a bool or ``y_pred`` is not a
-            :class:`~lazy.distributions.CategoricalDistribution`.
-        NotImplementedError: If ``y_pred`` is a continuous distribution.
+            :mod:`lazy.distributions` object.
         ValueError: If ``y_pred`` is empty, ``y_true`` length disagrees with
-            ``y_pred``, ``levels`` or ``metrics`` is invalid, or an unseen
-            label appears under ``unseen="raise"``.
+            ``y_pred`` or contains non-finite values, any option is invalid
+            for the distribution task, an explicit native score hits an atom,
+            or an unseen label appears under ``unseen="raise"``.
     """
     if not isinstance(rows, bool):
         raise TypeError(f"rows must be a bool: {rows=}")
-    if not isinstance(y_pred, distributions.CategoricalDistribution):
-        if isinstance(y_pred, distributions._Base):  # noqa: SLF001 - same package.
-            raise NotImplementedError(
-                "evaluate for continuous distributions is not implemented yet;"
-                " pass a CategoricalDistribution"
+    if isinstance(
+        y_pred,
+        (
+            distributions.HistogramDistribution,
+            distributions.QuantileDistribution,
+            distributions.MixtureDistribution,
+        ),
+    ):
+        n = y_pred.npdf
+        if n == 0:
+            raise ValueError("y_pred must be non-empty: got 0 rows")
+        row_index: pd.Index | None
+        if isinstance(y_true, (pd.Series, pd.DataFrame)):
+            row_index = y_true.index.copy()
+        elif isinstance(y_true, pd.Index):
+            row_index = y_true.copy()
+        else:
+            row_index = None
+        resolved_point, checked_grid, checked_levels, selected, rng = (
+            _validate_continuous_evaluate_args(
+                point,
+                y_grid,
+                scale,
+                metrics,
+                levels,
+                unseen,
+                random_state,
+                rows,
+                has_default_grid=False,
+                point_arg_name="point",
             )
+        )
+        truth = _inputs.check_target(y_true, n, names=("y_pred", "y_true"))
+        if checked_grid is None:
+            return _evaluate_continuous_chunks(
+                truth,
+                (y_pred,),
+                point=resolved_point,
+                scale=scale,
+                checked_levels=checked_levels,
+                selected=selected,
+                metrics_requested=metrics,
+                rng=rng,
+                rows=rows,
+                label=label,
+                row_index=row_index,
+            )
+        block_size = max(1, (256 * 2**20) // (8 * checked_grid.n_bins))
+        blocks = (
+            (
+                slice(start, min(start + block_size, n)),
+                y_pred[start : min(start + block_size, n)].on_grid(
+                    checked_grid
+                ),
+            )
+            for start in range(0, n, block_size)
+        )
+        return _evaluate_grid_blocks(
+            truth,
+            checked_grid,
+            blocks,
+            point=resolved_point,
+            scale=scale,
+            checked_levels=checked_levels,
+            selected=selected,
+            rows=rows,
+            label=label,
+            row_index=row_index,
+        )
+    if not isinstance(y_pred, distributions.CategoricalDistribution):
         raise TypeError(
-            f"y_pred must be a CategoricalDistribution, got"
+            f"y_pred must be a Distribution or CategoricalDistribution, got"
             f" {type(y_pred).__name__}"
+        )
+    if point not in (None, "mode"):
+        raise ValueError(
+            f"point must be None or 'mode' for classification, got {point!r}"
+        )
+    if y_grid is not None:
+        raise ValueError(
+            "y_grid applies to continuous distributions, not classification:"
+            f" {y_grid=}"
+        )
+    if scale != "none":
+        raise ValueError(
+            "scale applies to continuous distributions, not classification:"
+            f" {scale=}"
         )
     n = y_pred.npdf
     if n == 0:
@@ -1880,7 +2646,6 @@ def evaluate(
     checked_levels, selected = _validate_class_evaluate_args(
         metrics, levels, unseen, rows, ordered=y_pred.ordered
     )
-    row_index: pd.Index | None
     if isinstance(y_true, (pd.Series, pd.DataFrame)):
         row_index = y_true.index.copy()
     elif isinstance(y_true, pd.Index):
