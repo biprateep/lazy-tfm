@@ -219,7 +219,9 @@ A density on a grid can be normalized in two ways, and a
 the density is constant across each bin, `(pdf * grid.widths).sum() == 1`. Native
 grids and non-uniform binnings require this normalization, because the trapezoid
 rule misplaces mass when bin widths vary and gives end bins only half the weight
-of adjacent interior spacings. Under **`"trapezoid"`**, unit mass is integrated
+of adjacent interior spacings.
+
+Under **`"trapezoid"`**, unit mass is integrated
 over the bin centers by the trapezoid rule, `np.trapezoid(pdf, grid.centers) == 1`.
 This is the DC1 and `qp` convention: `Grid.from_centers`, bare bin-center
 arrays passed via `y_grid`, {func}`~lazy.base.default_grid`, and
@@ -254,7 +256,9 @@ and the most probable class (`mode`) for classification, with no
 (`predict_distribution`) rather than discretized onto a grid first, matching
 `dist.median()` and `dist.mean()` verbatim. Explicit `method="mode"`,
 `method="peak_mean"`, or any explicit `y_grid` (including `y_grid=model.grid_`)
-evaluates and reduces tabulated densities on that grid instead. Note that
+evaluates and reduces tabulated densities on that grid instead.
+
+Note that
 `"median"` and `"mean"` are native in `predict` and `evaluate` (when
 `y_grid=None`), whereas {func}`~lazy.metrics.summarize`,
 {func}`~lazy.metrics.evaluate_grid_pdfs` and {func}`~lazy.plotting.diagnostic_panel`
@@ -263,7 +267,9 @@ disagree when a distribution is skewed or multimodal: `mode` is the highest
 peak (DC1's `z_PEAK`), `peak_mean` is the probability-weighted mean over the
 contiguous main peak within 5% of that peak (DC1's `z_WEIGHT`), `mean` lands
 between separated peaks where probability may be low, and `median` splits
-probability mass in half. To obtain several grid-based definitions at once,
+probability mass in half.
+
+To obtain several grid-based definitions at once,
 call `predict_proba` once and pass the result to
 {meth}`~lazy.base.BaseDensityRegressor.point_estimates` or
 {func}`lazy.metrics.grid_point_estimates` rather than rerunning the model.
@@ -335,7 +341,9 @@ probability score (RPS, dimensionless) for ordered classes. All three share
 the energy-score form
 $\mathbb{E}\,d(U, y) - \tfrac{1}{2}\mathbb{E}\,d(U, V)$ for independent draws
 $U, V$ from the forecast, with $d(u, v) = |u - v|$ for CRPS, rank distance
-for RPS, and $d(u, v) = 0$ if $u = v$ else $2$ for the full Brier score. To
+for RPS, and $d(u, v) = 0$ if $u = v$ else $2$ for the full Brier score.
+
+To
 keep the pre-0.10 CDE loss ranking in scikit-learn tools, pass
 `scoring=metrics.density_scorer("cde_loss", "native")` for regression (or a
 fixed `grid` in place of `"native"`) and
@@ -350,7 +358,9 @@ between the estimated and true conditional densities up to a constant that
 does not depend on the estimator, so it ranks methods without knowing the true
 density (lower is better; it needs a grid or an atom-free native density).
 Similarly, negative log likelihood (log loss) needs a probability floor and
-shared support. The probability
+shared support.
+
+The probability
 integral transform (PIT) of an object is its predicted CDF at the true value,
 and the PIT values of a well-calibrated set of densities are uniform on [0,
 1]. The metrics compute it from the densities on a grid, while
@@ -358,7 +368,9 @@ and the PIT values of a well-calibrated set of densities are uniform on [0,
 the native distribution (randomized uniformly within `[F(y-), F(y)]` at any
 point mass/atom, and equal to `F(y)` everywhere else; `dist.pmf(values)`
 returns the atom masses while `dist.pdf(values)` leaves point masses out and
-returns the continuous density at or immediately to the right of `values`). With
+returns the continuous density at or immediately to the right of `values`).
+
+With
 `y_grid=None`, `evaluate` and {func}`~lazy.metrics.density_scorer` also score
 regression models (`crps`, `nll`, `cde_loss`, and PIT values) directly on the
 native distribution rather than on the default grid; pass an explicit `y_grid`
@@ -366,7 +378,9 @@ native distribution rather than on the default grid; pass an explicit `y_grid`
 buckets change only by rounding, while quantile models can shift slightly in
 `crps`, `nll`, and PIT and can change magnitude and sign in `cde_loss` when
 adjacent quantiles sit close together (close non-tied quantiles stay valid with
-large positive `cde_loss`). On rows with a point mass (atom), `nll` is
+large positive `cde_loss`).
+
+On rows with a point mass (atom), `nll` is
 undefined only when the atom lies at the true value, while `cde_loss` is
 undefined whenever the distribution has an atom anywhere (its squared-density
 integral diverges): requesting an undefined score by name raises `ValueError`,
@@ -374,6 +388,7 @@ and `evaluate` sets it to `NaN` with one `LazyWarning`. On zero-heavy or
 point-mass targets (where quantile models can tie at zero and native
 `cde_loss` becomes `NaN`), use `crps` or pass an explicit `y_grid` (such as
 `model.grid_`).
+
 {func}`~lazy.metrics.pit_statistics` measures their departure from
 uniformity in the ways DC1 quotes, each sensitive to a different departure:
 the Kolmogorov-Smirnov statistic (and its p-value), the Cramér-von Mises
@@ -381,6 +396,7 @@ statistic, DC1's Anderson-Darling statistic on two cuts, (0.05, 0.95) and
 (0.01, 0.99), the RMS difference from the uniform quantiles, the KL divergence
 of the binned PIT histogram from uniform, and the fraction of PIT values
 within 1e-4 of 0 or 1, which marks catastrophic failures.
+
 {func}`~lazy.metrics.pit_coverage` computes the empirical coverage of central
 credible intervals at requested nominal levels `q` in `[0, 1]` as the fraction
 of finite PIT values with `|pit - 0.5| <= 0.5 * q`, and
@@ -411,7 +427,9 @@ Challenge did, which is needed to reproduce its published numbers.
 {func}`~lazy.metrics.evaluate` scores a retained continuous or class
 distribution without another model pass, and returns a one-row summary table
 with `mae`, `rmse`, `coverage_<level>`, and `width_<level>` (default levels
-`(0.68, 0.95)`) alongside the point, density, and PIT metrics. Pass `rows=True`
+`(0.68, 0.95)`) alongside the point, density, and PIT metrics.
+
+Pass `rows=True`
 to receive `Evaluation(summary, rows)`, where `rows` aligns per-object values
 (`y_true`, `y_pred`, `residual`, `abs_error`, `pit`, per-row scores,
 `coverage_<level>`, and `width_<level>`) to the pandas index of `y_true` (or
@@ -462,7 +480,9 @@ fig = diagnostic_panel(y_true, grid, pdfs, point="mode", scale="1+y")
 Pass four distinct axes from one figure via `axes=` to place those four panels
 in row-major order inside an existing layout; `diagnostic_panel` then skips
 `fig.tight_layout()` and leaves any caller figure title untouched, returning
-that root figure. Two additional helpers inspect uncertainty sharpness and
+that root figure.
+
+Two additional helpers inspect uncertainty sharpness and
 subgroup behavior:
 {func}`~lazy.plotting.plot_width_vs_error` bins finite, non-negative interval
 widths by equal-count quantiles (keeping tied values in the same bin, so a tie

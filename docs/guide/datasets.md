@@ -4,13 +4,17 @@ To try a model on something other than photometry,
 {func}`~lazy.datasets.load_dataset` loads a regression or classification
 benchmark by name. The
 data are downloaded on first use and cached under
-{func}`~lazy.datasets.data_home`, so later calls need no network. It returns a
+{func}`~lazy.datasets.data_home`, so later calls need no network.
+
+It returns a
 {class}`~lazy.datasets.Dataset` holding the features as a
 {class}`pandas.DataFrame` (as the source gives them, with categorical columns
 keeping the `category` dtype), the target as a float64 array for regression or
 an unordered {class}`pandas.Categorical` of labels for classification, and the
 source, license and citation of the data. With `return_X_y=True` it returns
-only the features and the target. The one change to the features is that
+only the features and the target.
+
+The one change to the features is that
 categorical columns with a natural order are ordered from worst to best, so
 that `.cat.codes` gives integers that keep their order. For `diamonds` these
 are the cut (Fair to Ideal), the color (J to D) and the clarity (I1 to IF).

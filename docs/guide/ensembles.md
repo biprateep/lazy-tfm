@@ -136,11 +136,15 @@ range of the training targets padded by 25% on each side (cut to the union of
 the members' own grids where that is narrower), so the pool does not cut off
 the mass that the members place beyond the targets. Its bins are as narrow as
 the median bin of the finest member within that range, with between 200 and
-10,000 bins, and `pool_bins` sets their number by hand. Before taking
+10,000 bins, and `pool_bins` sets their number by hand.
+
+Before taking
 logarithms, the geometric pool adds a floor of $10^{-10}$ times the uniform
 density over the grid to every member's density, so that a bin which one member
 $k$ rules out completely is suppressed by a factor of about $10^{-10 w_k}$
-($10^{-10/K}$ for equal weights) rather than excluded. The quantile pool
+($10^{-10/K}$ for equal weights) rather than excluded.
+
+The quantile pool
 averages the members' quantiles at the 1,001 levels 0, 0.001, ..., 1, each
 clipped to the pooling grid (since the ends of a
 bar distribution reach far into the tails), and answers with a
@@ -167,14 +171,20 @@ on a grid of 0.001 in redshift, the equal geometric pool of TabPFN-3.5, bagged
 LimiX-2 (32 members on random bags of 20,000 rows) and TabFM lowered the CDE
 loss by 0.277 ± 0.024 relative to TabPFN-3.5, and it was the best calibrated of
 the estimators compared (a Kolmogorov-Smirnov distance of its PIT values from
-uniform of 0.0092 vs. 0.0100 for TabPFN-3.5). On the biased training set, the
+uniform of 0.0092 vs. 0.0100 for TabPFN-3.5).
+
+On the biased training set, the
 same pool lowered the CDE loss by 0.301 ± 0.033 relative to LimiX-2, the best
 single model there. The cheaper pair of TabPFN-3.5 and TabFM lowered it by
 0.308 ± 0.022 on DC1, but only by 0.214 on the biased training set, so we
 recommend the three models together as the configuration that holds up in both
-regimes. In contrast, pooling the eight members of TabPFN-3.5 geometrically,
+regimes.
+
+In contrast, pooling the eight members of TabPFN-3.5 geometrically,
 instead of averaging them, lowered the CDE loss on its native grid by only
-0.0075. The models ran the paper's settings, not lazy's defaults: TabPFN-3.5
+0.0075.
+
+The models ran the paper's settings, not lazy's defaults: TabPFN-3.5
 with `kv_cache="int8"`, TabFM with 4 members, 3 dithers and 10 by 10 bins, and
 LimiX-2 with 32 bags of 20,000 rows (one GB10 GPU, lazy-tfm 0.1.0.dev0,
 tabpfn 9.0.0).

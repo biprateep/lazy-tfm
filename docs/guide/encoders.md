@@ -1690,7 +1690,9 @@ Mixing regular arrays with irregular DataFrames, or numeric times with
 datetime/timedelta times, is rejected in `fit`. Once fitted on regular or
 irregular items, `transform` and `forward` reject the opposite layout (missing
 items are skipped in `transform`; an all-missing context fitted with an
-explicit `step` accepts either layout). For irregular long DataFrames passed
+explicit `step` accepts either layout).
+
+For irregular long DataFrames passed
 to `transform` (in `Resample`, `Pretrained`, `Statistics`, `PowerSpectrum`, or
 `CrossChannel`), unknown channels appearing alongside at least one known
 channel with a finite observation are dropped before computing $t_0$ and `span`,

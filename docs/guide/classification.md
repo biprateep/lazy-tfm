@@ -128,6 +128,7 @@ being better except the accuracies:
 tie-preserving equal-count bin of the top class, with columns `n`,
 `confidence`, and `accuracy` (`n_bins` defaults to 15). Its count-weighted
 mean of `|accuracy - confidence|` equals the expected calibration error.
+
 {func}`~lazy.plotting.plot_reliability` plots that table as count-sized points
 joined by a thin line with the bin-count range stated once in the axes,
 and {func}`~lazy.plotting.plot_class_probabilities` plots individual objects'
@@ -151,6 +152,7 @@ mean Shannon `entropy` plus per-level credible-set columns
 Because discrete credible sets include whole classes, `set_coverage_<level>` is
 a lower bound for a calibrated forecast (direction `"at_least"` in
 {func}`~lazy.metrics.metric_info`).
+
 Pass `rows=True` to receive an {class}`~lazy.metrics.Evaluation` named tuple
 `(summary, rows)` containing one row per object (including the randomized `pit`
 for ordered classes, seeded by `random_state`).
@@ -158,6 +160,7 @@ for ordered classes, seeded by `random_state`).
 column's label, units, task, and direction. A classifier's `evaluate` method
 delegates to {func}`~lazy.metrics.evaluate` in a single forward pass, and
 appends `n_unseen` as the last summary column under `unseen="floor"`.
+
 {func}`~lazy.metrics.summarize_classes` remains available for raw probability
 arrays, and {func}`~lazy.metrics.density_scorer` scores a classifier with any
 name in {data}`~lazy.metrics.SCORER_NAMES`: `"auto"` (the default: the full
@@ -198,7 +201,9 @@ category order, including ordinal targets such as `["c", "b", "a"]` or
 {func}`sklearn.metrics.log_loss` assume columns follow sorted label order
 (even passing `labels=model.classes_` warns in scikit-learn and still
 scores columns in sorted order), so they score non-sorted categories against
-the wrong columns. Use `metrics.density_scorer()` (or `"brier"`,
+the wrong columns.
+
+Use `metrics.density_scorer()` (or `"brier"`,
 `"log_loss"`, `"nll"`, `"cde_loss"`, and `"rps"` or `"crps"` for ordered
 classes) in cross-validation and grid search, call
 `metrics.log_loss(y, proba, classes=model.classes_)`, or reorder columns with
@@ -221,7 +226,9 @@ classifies (`task="auto"`, `"classification"`, or wrapping class-capable
 members). `"geometric"` (the default) pools member probabilities directly in
 log space and `"linear"` averages them on the class simplex without any
 grid; `"quantile"` is refused (for ordered classes, averaging class CDFs
-equals `"linear"`). `LazyPipeline` preserves classification end-to-end,
+equals `"linear"`).
+
+`LazyPipeline` preserves classification end-to-end,
 forwarding `random_state` in `predict_pit`, resolving the final model's task
 before {class}`~lazy.Tabularizer` feature selection (preserving class labels,
 ordered categories, and integer targets under `task="classification"`, while
@@ -282,11 +289,15 @@ permutation, and gradient methods (`"shapley"`, `"loco"`, `"permutation"`,
 `"gradient"`, `"integrated_gradients"`, and context `"loo"` and `"gradient"`),
 using {data}`~lazy.interp.CLASS_METRICS` (`"cde_loss"`, `"brier"`,
 `"log_loss"`, `"rps"`) or {data}`~lazy.interp.CLASS_PREDICTIONS`
-(`"p_true"`, `"p:<label>"`, `"entropy"`). Gradient attributions work across all six
+(`"p_true"`, `"p:<label>"`, `"entropy"`).
+
+Gradient attributions work across all six
 classifying backends, Kumo upstream ECOC, lazy's opt-in
 `class_extension="ecoc"` past `max_classes`, `LazyClassifier` (including
 `class_prior`), `LazyEnsembleModel` (`"linear"` and `"geometric"` pooling), and
-`LazyPipeline`. Two upstream multi-class extensions raise `NotImplementedError`
+`LazyPipeline`.
+
+Two upstream multi-class extensions raise `NotImplementedError`
 (tracked in [#788](https://github.com/biprateep/lazy-tfm/issues/788)): TabICL
 hierarchical classification (past 10 classes) and Causilo upstream ECOC (past
 10 classes); their errors suggest refitting with `class_extension="ecoc"`

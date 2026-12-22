@@ -29,13 +29,17 @@ runs through a *recipe* of preprocessing steps
 (`sdm.models.kumo.tabular.recipe.default_recipe`), which cycles the members
 through four feature transforms, shuffles and sign-flips their columns and
 soft-clips outliers, and the members' quantiles are combined by a mean that
-drops the highest and lowest fifth of the members at every level. The weights
+drops the highest and lowest fifth of the members at every level.
+
+The weights
 are three files in one Hugging Face repository,
 `{small,medium,large}/regressor.pt`, at a tagged commit, which upstream
 downloads itself. Since the column-wise attention lets each query see only the
 context rows, we expected a query's answer not to depend on the other queries.
 Chunks of several queries give the same answers to float rounding, and bit
-for bit on some CPUs. A query predicted on its own takes a different
+for bit on some CPUs.
+
+A query predicted on its own takes a different
 matrix-multiply path and differs by about $10^{-6}$ of the quantiles' spread,
 and the cached and uncached forward passes differ by up to about
 $2\times 10^{-5}$ of the spread on an Intel CPU for a bagged member with
@@ -65,7 +69,9 @@ double-precision target scaling became the `QuantileHead` mixin in
 `lazy.models._quantile_head`, which TabICL and Kumo both inherit. TabFM's
 install of a repository build became `lazy.models._install.install`, which
 installs with pip or uv, or prints the `uv add` to run in a uv project's
-environment. The
+environment.
+
+The
 trimmed mean is new to the package, so it went into the base class as a third
 `member_combination`, `"quantile_trimmed_average"`, with a hook,
 `_predict_members`, that returns each member's quantiles separately so that
@@ -140,10 +146,14 @@ upgrade of `sdm` cannot change what `transforms="auto"` runs. It includes
 upstream's categorical branch, which a group whose view has categorical
 columns (`_categorical_columns`) runs: those columns reach upstream as an
 `sdm.TableTensor` whose categorical block holds their codes, and a numeric
-group gets a plain tensor. `_RECIPES`, the
+group gets a plain tensor.
+
+`_RECIPES`, the
 class's `recipes`, holds these settings for every version, and
 `outlier_threshold_key` names the one that `outlier_threshold="auto"` resolves
-to. The recipe maps
+to.
+
+The recipe maps
 onto the uniform parameters: the members' transforms follow `transforms`, the
 Latin-square shuffle is present only when `feature_shuffle=True`, and the
 two-pass clip only when `outlier_threshold` resolves to a number, and
@@ -304,13 +314,17 @@ the version's size on PyTorch's meta device, which allocates no memory,
 with `attention_backend="torch"` pinned from `_PINNED_RECIPE`, renames old
 `.sdpa.query_scaling.` attention keys to `.query_scaling.`, and assigns the
 tensors of the pinned checkpoint file to it with strict
-`load_state_dict(..., assign=True)`, as upstream does for its own download. The base class's `_network` holds the network in
+`load_state_dict(..., assign=True)`, as upstream does for its own download.
+
+The base class's `_network` holds the network in
 `lazy.models._weights` under a key of the backend, version, file, revision,
 device, precision and loader, so every fit with the same weights runs on one
 network, and the estimator keeps its own reference, which pickling drops.
 Since upstream keeps the context of its last fit on the network, every fit on
 the shared network and every prediction from a group's cache holds a lock on
-that network, so that two threads never see each other's context. A pickle also leaves out each group's
+that network, so that two threads never see each other's context.
+
+A pickle also leaves out each group's
 cache, which can run to gigabytes and lives on the device it was fitted on
 (`_pickled_handle`), and keeps the group's context instead, from which
 `_rebuild_caches` records the same cache again before the first prediction
@@ -341,6 +355,7 @@ Checkpoint(
     version="v1-large",
     repo_id="nvidia/Kumo-Tabular",
     package="structured-data-models",
+    commercial_use=True,
     filename="large/regressor.pt",
     revision="3c3e10bbdb590ace29e7026847f92db3c603096d",
     license_note=_KUMO_LICENSE,
@@ -373,12 +388,16 @@ as they do on the real model, on a CPU and in seconds. It records each group's
 rows and standardized targets for the bagging tests, and the behavioral
 conformance suite (seeds, chunking, the cache, transforms, bagging, pickling)
 then runs on Kumo with no checkpoint. The fake needs `sdm` and skips without
-it. The golden file, `tests/lazy/golden/kumo.npz`, was recorded once on a CPU
+it.
+
+The golden file, `tests/lazy/golden/kumo.npz`, was recorded once on a CPU
 with `tests/lazy/record_golden.py kumo`, at the small size with five members,
 the fewest from which the trimmed mean drops one at each end. It was
 recorded again, once, when the tails of every quantile distribution were spread
 over one quantile spacing, which moved its densities only beyond the outermost
-quantiles. The CPU
+quantiles.
+
+The CPU
 settings, the golden tolerance and the real-weights entry of the
 shared-network test are one line each. `tests/lazy/test_kumo.py` holds what is
 particular to Kumo: the pinned recipe against upstream's, and, with the

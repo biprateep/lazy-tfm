@@ -96,7 +96,9 @@ budget are reduced even when their columns fit in `n_columns`, which
 columns within `n_columns`, and $k_s$ those of source $s$; the network gives
 $k$ columns in their place. A {class}`~lazy.Source` with a method or a budget
 of its own sets the default's cut of its source, and so the $k_s$ of the
-`"separate"` design below. A column of items cannot pass unchanged beside the
+`"separate"` design below.
+
+A column of items cannot pass unchanged beside the
 network (`columns=None`). The table can, with `table="keep"` or
 `table=lazy.Source(columns=None)`: it passes whole beside the network, and the
 network reads the embeddings alone, in every design. A table that the default
@@ -113,7 +115,9 @@ out of sample for both. The later steps of the pipeline are fitted again on
 its columns of those rows, and the model on its columns of the support rows and
 a draw of the training queries (see "Training" below); the model then predicts the validation queries that decide whether the network
 is kept as `predict` would, so a column
-that the default selects raw reaches it as it is, a category too. This refit
+that the default selects raw reaches it as it is, a category too.
+
+This refit
 costs one fit of the reduction, on fewer rows than the first, and one fit and
 prediction of the model. If the default cannot be fitted again on those
 rows, as when they hold a single item of a column that the context has two
@@ -218,6 +222,7 @@ density.
 That is the loss under `objective="nll"`. Under `objective="crps"`, $L_Q$ is
 the mean continuous ranked probability score of the same densities on the
 model's grid, as {func}`lazy.metrics.crps` gives it, in the target's units.
+
 The default, `"auto"`, takes the CRPS for a model that predicts quantiles, such
 as TabICL, and the NLL otherwise. A quantile model's density is 0 beyond one
 quantile spacing past its outermost quantiles, so a query there has an infinite
@@ -248,7 +253,9 @@ encodes the support rows into a cache, with the exceptions that "Cost and
 limits" gives (upstream's cache of attention keys and
 values for TabPFN, TabICL, Kumo and Causilo, upstream's prefill for TabFM,
 and lazy's own for LimiX), then reads the queries against it, to float
-rounding. The graph
+rounding.
+
+The graph
 of a step then holds its $|Q|$ queries, and the cache costs about what a
 prediction on the same context does. With TabICL on 3,000 support rows of the
 Letterboxd table, a reducer's training through every member peaks at 2.0 GiB
@@ -306,13 +313,17 @@ queries, so the default's context is $n / (n - m)$ times the network's, 1.25 wit
 defaults; the draw keeps that ratio when `support_size` caps $S$ far below the
 other rows, where every training query would give the default several times
 the network's context. The draw has a generator of its own, spawned from
-`random_state`, so it leaves the training's draws as they are. It is the loss of the model's predicted
+`random_state`, so it leaves the training's draws as they are.
+
+It is the loss of the model's predicted
 distributions, the NLL or the CRPS on the model's grid, as for the network;
 the model's differentiable pass gives the network's densities, and `predict`
 the default's. The pass is told that its context moves, and fits again on
 the network's columns of the context the steps of the model's package that a
 fit fits on its context, such as the powers of TabICL's `"power"` members or
-Causilo's order of the columns. What is checked is that, for each of lazy's
+Causilo's order of the columns.
+
+What is checked is that, for each of lazy's
 backends, the pass on a context moved nonlinearly gives the means of
 `predict` of the model fitted on that context, to 1e-5 of the targets'
 standard deviation (`lazy.testing`'s
@@ -323,7 +334,9 @@ checkpoint. For Causilo 1.5 that is on the columns that the pass read, which
 `transform` gives to 1e-12: Causilo 1.5 orders the columns by the bytes of
 their first values, so a change in the last bit of one can reorder them and
 move the prediction by far more. A backend whose pass cannot be told that its context moves is
-refused. Let $d_v$ be the network's loss of validation query $v \in V_2$, at
+refused.
+
+Let $d_v$ be the network's loss of validation query $v \in V_2$, at
 its best step, less the default's. The Tabularizer keeps the network if
 
 $$
@@ -334,7 +347,9 @@ where $\bar d$ is the mean of the $d_v$ and $s_d$ their standard deviation:
 the network must be better by more than one standard error of the difference.
 If a loss is infinite, the network is kept if its mean loss is lower.
 Otherwise the default is kept, so with `reducer="mlp"` the reducer is
-never worse than the default on $V_2$, up to that margin. `history_` holds
+never worse than the default on $V_2$, up to that margin.
+
+`history_` holds
 $L_Q$ at each step run and $L_V$ on $V_1$ where it ran (`NaN` elsewhere), in
 the columns `train_nll` and `validation_nll`, or `train_crps` and
 `validation_crps`; `best_step_` the network's best step; `kept_` whether the
@@ -363,6 +378,7 @@ none, and its model read every row.
   only for a checkpoint whose layers have LimiX-2's layout. Otherwise the
   graph holds the support rows too, which grows with them, the columns and
   the step's members; lower `support_size` then, as one lowers a batch size.
+
   A validated step runs every member, without a graph. `fit` also fits the
   model twice: on
   the support rows, for the forward pass, mapped by the network at step 0
@@ -381,7 +397,9 @@ none, and its model read every row.
   `outlier_threshold=None` qualify, and so do every built-in backend's
   default recipe on CPU (TabPFN v3.5, TabICL, TabFM, LimiX-2, Causilo 1.0,
   Causilo 1.5, and Kumo Tabular; Kumo's MPS path does not qualify because
-  upstream runs it in float32). Their passes recompute each backend's
+  upstream runs it in float32).
+
+  Their passes recompute each backend's
   context-dependent steps (such as TabPFN's soft clip,
   TabICL's and TabFM's Yeo-Johnson powers and clips, LimiX-2's pipelines,
   Causilo's version-specific recipes, and Kumo's member features) from the
