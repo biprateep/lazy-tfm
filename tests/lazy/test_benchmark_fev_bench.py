@@ -284,7 +284,7 @@ def test_load_fev_task_parquet_edge_cases_and_entity_skip(
         dataset_config="edge_task",
         parquet_path="edge.parquet",
         download_bytes=0,
-        n_series=4,
+        n_series=5,
         targets=("y_ok", "y_const", "y_empty"),
         known_dynamic_columns=("k0",),
         past_dynamic_columns=(),
@@ -302,9 +302,16 @@ def test_load_fev_task_parquet_edge_cases_and_entity_skip(
         pd.Timestamp("2024-01-01 15:00:00+00:00") + pd.Timedelta(hours=i)
         for i in range(6)
     ]
+    # Length 3 satisfies horizon + 1 <= length < 2 * horizon (kept, no train),
+    # ending with ts_long so it does not pull the global cutoff to t=0.
+    ts_one_win = [
+        pd.Timestamp("2024-01-01 17:00:00+00:00") + pd.Timedelta(hours=i)
+        for i in range(3)
+    ]
+    # Length 2 == horizon must be skipped (min_len = horizon + 1 = 3).
     ts_short = [
         pd.Timestamp("2024-01-01 00:00:00+00:00") + pd.Timedelta(hours=i)
-        for i in range(4)
+        for i in range(2)
     ]
     y_gap = [float(i) for i in range(20)]
     y_gap[3] = None
@@ -313,18 +320,31 @@ def test_load_fev_task_parquet_edge_cases_and_entity_skip(
         pa.table(
             {
                 # Duplicate entity ID "dup" must not crash pd.Categorical.
-                "id": ["dup", "dup", "late", "short"],
-                "timestamp": [ts_long, ts_long, ts_late, ts_short],
+                "id": ["dup", "dup", "late", "one_win", "short"],
+                "timestamp": [ts_long, ts_long, ts_late, ts_one_win, ts_short],
                 "y_ok": [
                     y_gap,
                     [float(i * 2) for i in range(20)],
                     [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
-                    [1.0, 2.0, 3.0, 4.0],
+                    [10.0, 20.0, 30.0],
+                    [1.0, 2.0],
                 ],
-                "y_const": [[5.0] * 20, [5.0] * 20, [5.0] * 6, [5.0] * 4],
-                "y_empty": [[None] * 20, [None] * 20, [None] * 6, [None] * 4],
-                "k0": [[0.5] * 20, [1.5] * 20, [0.5] * 6, [0.5] * 4],
-                "site": [0.0, 1.0, 2.0, 3.0],
+                "y_const": [
+                    [5.0] * 20,
+                    [5.0] * 20,
+                    [5.0] * 6,
+                    [5.0] * 3,
+                    [5.0] * 2,
+                ],
+                "y_empty": [
+                    [None] * 20,
+                    [None] * 20,
+                    [None] * 6,
+                    [None] * 3,
+                    [None] * 2,
+                ],
+                "k0": [[0.5] * 20, [1.5] * 20, [0.5] * 6, [0.5] * 3, [0.5] * 2],
+                "site": [0.0, 1.0, 2.0, 3.0, 4.0],
             }
         ),
         pfile,
@@ -337,12 +357,111 @@ def test_load_fev_task_parquet_edge_cases_and_entity_skip(
     tbl = bench.build_task_table(task, ents, context_length=12, n_train=10)
     assert "short" in tbl.skipped_entities
     assert "late" in tbl.no_train_entities
+    assert "one_win" in tbl.no_train_entities
+    assert "one_win" not in tbl.skipped_entities
+    one_mask = tbl.X_test["entity_id"] == "one_win"
+    assert int(one_mask.sum()) == 1
+    assert int(tbl.test_origins[one_mask][0]) == 0
+    assert int(tbl.test_target_idx[one_mask][0]) == 2
     assert "y_const" in tbl.excluded_targets
     assert "y_empty" in tbl.excluded_targets
     assert "y_ok" not in tbl.excluded_targets
     X_tr_t, _ = bench._target_features(tbl, "y_ok")
     assert "target_last_value" in X_tr_t.columns
     assert "target_seasonal_lag" in X_tr_t.columns
+
+
+def test_entity_test_origins_matches_upstream_fev_slicing_and_short_series(
+    bench,
+):
+    # Direct copy of autogluon/fev's slicing rule (y[:cutoff] past,
+    # y[cutoff : cutoff + horizon] future, last target at cutoff + horizon - 1).
+    cases = [
+        (100, 10, 2),
+        (100, 10, 20),
+        (36, 2, 2),
+        (104, 13, 5),
+        (15, 7, 1),
+        (11, 10, 2),
+        (15, 10, 3),
+        (19, 10, 5),
+    ]
+    for length, horizon, num_windows in cases:
+        y = np.arange(length, dtype=np.float64)
+        max_w = (length - 1) // horizon
+        n_w = min(num_windows, max_w)
+        initial_cutoff = -n_w * horizon
+        expected_origins = []
+        expected_targets = []
+        for w in range(n_w):
+            cutoff = initial_cutoff + w * horizon
+            past = y[:cutoff]
+            future = (
+                y[cutoff : cutoff + horizon]
+                if cutoff + horizon != 0
+                else y[cutoff:]
+            )
+            expected_origins.append(len(past) - 1)
+            expected_targets.append(float(future[-1]))
+        got = bench._entity_test_origins(length, horizon, num_windows)
+        np.testing.assert_array_equal(got, expected_origins)
+        np.testing.assert_array_equal(y[got + horizon], expected_targets)
+        assert int(got[-1] + horizon) == length - 1
+
+    # Short series with horizon + 1 <= length < 2 * horizon yields 1 window.
+    short_task = bench.TaskSpec(
+        task_id="short_test",
+        source="synth",
+        dataset_config="short_test",
+        parquet_path="short.parquet",
+        download_bytes=0,
+        n_series=3,
+        targets=("y0",),
+        known_dynamic_columns=(),
+        past_dynamic_columns=(),
+        static_columns=(),
+        horizon=10,
+        num_windows=3,
+        seasonality=1,
+        source_url="synthetic://local",
+    )
+    ents = [
+        bench.EntitySeries(
+            "long",
+            pd.date_range("2024-01-01", periods=50, freq="D"),
+            {"y0": np.arange(50, dtype=np.float64)},
+            {},
+        ),
+        bench.EntitySeries(
+            "short_ok",
+            pd.date_range("2024-02-05", periods=15, freq="D"),
+            {"y0": np.arange(15, dtype=np.float64)},
+            {},
+        ),
+        bench.EntitySeries(
+            "too_short",
+            pd.date_range("2024-01-01", periods=10, freq="D"),
+            {"y0": np.arange(10, dtype=np.float64)},
+            {},
+        ),
+    ]
+    tbl = bench.build_task_table(
+        short_task, ents, context_length=32, n_train=10
+    )
+    assert tbl.skipped_entities == ("too_short",)
+    assert tbl.no_train_entities == ("short_ok",)
+    short_mask = tbl.X_test["entity_id"] == "short_ok"
+    assert int(short_mask.sum()) == 1
+    assert int(tbl.test_origins[short_mask][0]) == 4
+    assert int(tbl.test_target_idx[short_mask][0]) == 14
+    assert float(tbl.y_test["y0"][short_mask][0]) == 14.0
+
+    with pytest.raises(ValueError, match="horizon \\+ 1"):
+        bench._entity_test_origins(10, 10, 1)
+    with pytest.raises(ValueError, match="horizon"):
+        bench._entity_test_origins(10, 0, 1)
+    with pytest.raises(ValueError, match="num_windows"):
+        bench._entity_test_origins(10, 2, 0)
 
 
 def test_single_encode_cache_off_clear_cache_and_synthetic_run(

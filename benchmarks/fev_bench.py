@@ -476,10 +476,24 @@ def _training_scale(
 def _entity_test_origins(
     length: int, horizon: int, num_windows: int
 ) -> np.ndarray:
-    """Computes non-overlapping test origin indices ending at ``length - 1``."""
-    max_w = max(1, (length - horizon - 1) // horizon)
+    """Computes non-overlapping test origin indices ending at ``length - 1``.
+
+    Matches ``autogluon/fev``'s default cutoff formula:
+    ``initial_cutoff = -n_w * horizon``, so the past ends at
+    ``first = length - 1 - n_w * horizon`` and the final horizon-end target
+    lands at ``length - 1``.
+    """
+    if horizon < 1:
+        raise ValueError(f"horizon must be >= 1, got {horizon}")
+    if num_windows < 1:
+        raise ValueError(f"num_windows must be >= 1, got {num_windows}")
+    if length < horizon + 1:
+        raise ValueError(
+            f"series length {length} must be >= horizon + 1 ({horizon + 1})"
+        )
+    max_w = (length - 1) // horizon
     n_w = min(num_windows, max_w)
-    first = length - (n_w + 1) * horizon
+    first = length - 1 - n_w * horizon
     return np.array([first + w * horizon for w in range(n_w)], dtype=np.int64)
 
 
@@ -541,7 +555,7 @@ def build_task_table(
         raise ValueError("mixes entities with and without timestamps")
     kept: list[EntitySeries] = []
     skipped: list[str] = []
-    min_len = 2 * task.horizon + 1
+    min_len = task.horizon + 1
     for e in entities:
         if len(e.values[task.targets[0]]) < min_len:
             skipped.append(e.entity_id)
