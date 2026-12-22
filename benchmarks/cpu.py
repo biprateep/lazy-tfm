@@ -134,6 +134,7 @@ first and third pooled geometrically, and all three pooled linearly."""
 METHODS = (
     "predict_proba",
     "predict",
+    "predict_median",
     "predict_quantiles",
     "score",
     "evaluate",
@@ -186,6 +187,8 @@ def _call(case: str) -> Callable[[], object]:
         return lambda: model.predict_quantiles(X, QUANTILES)
     if method == "predict":
         return lambda: model.predict(X, method="mode")
+    if method == "predict_median":
+        return lambda: model.predict(X)
     return lambda: getattr(model, method)(X)
 
 
