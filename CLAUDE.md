@@ -46,7 +46,7 @@ Run the checks that `CONTRIBUTING.md` lists before every push.
 
 - A regressor's `predict` returns the median of each row's native distribution when `method=` is left out; `"mean"` is native too, and `"mode"` stays on the default grid. A `y_grid` puts every method on that grid. A classifier's `predict` returns the most probable class.
 - `predict_proba` returns densities on a grid, not class probabilities; `predict_pdf` is an alias. A target of classes (`task=`, read from its type by default) makes a classifier, whose `predict_proba` returns class probabilities in the order of `classes_` and whose `predict_pdf` raises. A boolean target on a backend without a class head is not classes yet: it still regresses on 0 and 1, with a `FutureWarning`.
-- `score` returns the negative CDE loss, not R²; a classifier's is the negative class CDE loss, the Brier score less 1.
+- `score` returns minus the task's proper score, not R² or accuracy: the CRPS for a regressor, the full Brier score for nominal classes, the RPS for ordered classes. It scores the native distribution and ignores the constructor's `y_grid`; only a `y_grid` passed to `score` changes that.
 - The 15 checkpoints and their default versions are pinned in `models/_hub.py`, and each backend pins its recipe per checkpoint version.
 
 ### Code
