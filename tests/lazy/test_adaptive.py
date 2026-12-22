@@ -27,6 +27,7 @@ from lazy import encoders
 from lazy import interp
 from lazy.encoders import _adaptive
 from lazy.encoders import tabularizer
+from lazy.models import causilo as causilo_mod
 from lazy.models import registry
 
 torch = pytest.importorskip("torch")
@@ -2167,6 +2168,27 @@ def test_a_trained_networks_best_loss_is_what_predict_scores_on_its_columns(
     else:
         version = backend.removeprefix("causilo-")
         fake_causilo.install_random_network(monkeypatch, tmp_path, version)
+        # 999 independent random output rows cancel location shifts by
+        # 1/sqrt(999), keeping pred_mean_std far below q90-q10. Add a seeded
+        # coherent rank-1 shift for both versions, and narrow the bias spread
+        # on v1.5, so validation CRPS moves well above rounding noise.
+        orig_load = causilo_mod._load_network
+
+        def _shifted_load(*args, **kwargs):
+            net = orig_load(*args, **kwargs)
+            head = net.head if version == "v1.0" else net.prediction.head
+            gen = torch.Generator().manual_seed(1)
+            with torch.no_grad():
+                in_f = head.output.weight.shape[1]
+                shift = torch.randn((1, in_f), generator=gen) * (
+                    10.0 / in_f**0.5
+                )
+                head.output.weight.add_(shift)
+                if version == "v1.5":
+                    head.output.bias.mul_(1.0 / 3.0)
+            return net
+
+        monkeypatch.setattr(causilo_mod, "_load_network", _shifted_load)
         model = lazy.LazyModel(
             "causilo", version=version, device="cpu", progress=False
         )
