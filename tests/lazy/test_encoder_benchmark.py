@@ -7,6 +7,7 @@ a table of 30 rows with a text, an image and a series column stands in for
 a dataset, so that each kind of arm and reducer runs on a CPU.
 """
 
+import argparse
 import hashlib
 import importlib.util
 import json
@@ -399,6 +400,111 @@ def test_float_labeled_categorical_target_resolves_to_classification(
 ):
     assert benchmark._task(pd.Categorical([-1.0, 0.0, 1.0])) == "classification"
     assert "plasticc_ddf_classes" in benchmark.DATASETS
+
+
+def test_common_helpers_parse_manifest_bootstrap_and_preflight(
+    monkeypatch, tmp_path
+):
+    common = _load_common()
+    assert common.parse_param("tabpfn.n_estimators=4") == (
+        "tabpfn",
+        "n_estimators",
+        4,
+    )
+    assert common.parse_param("tabpfn.device=cpu") == (
+        "tabpfn",
+        "device",
+        "cpu",
+    )
+    with pytest.raises(argparse.ArgumentTypeError):
+        common.parse_param("tabpfn.random_state=1")
+    with pytest.raises(argparse.ArgumentTypeError):
+        common.parse_param("bad_param")
+
+    assert common.parse_budget("none") is None
+    assert common.parse_budget("12") == 12
+    for bad in ("0", "-3", "abc"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            common.parse_budget(bad)
+
+    assert common.format_bytes(1_599_599_511) == (
+        "1,599,599,511 bytes / 1.600 GB / 1.490 GiB"
+    )
+    assert common.format_bytes(50_267_995) == (
+        "50,267,995 bytes / 50.27 MB / 47.94 MiB"
+    )
+
+    out = tmp_path / "res.csv"
+    out.write_text("a\n1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="without manifest"):
+        common.check_manifest_compatible(
+            out, commit="abc", dirty=False, settings={"n_train": 10}
+        )
+    mpath = common.manifest_path(out)
+    common.save_manifest(
+        {
+            "run": "r1",
+            "commit": "abc",
+            "dirty": False,
+            "comparison_settings": {"n_train": 10, "n_columns": 120},
+        },
+        mpath,
+    )
+    common.check_manifest_compatible(
+        out,
+        commit="abc",
+        dirty=False,
+        settings={"n_train": 10, "n_columns": 120},
+    )
+    with pytest.raises(ValueError, match="n_train"):
+        common.check_manifest_compatible(
+            out,
+            commit="abc",
+            dirty=False,
+            settings={"n_train": 20, "n_columns": 120},
+        )
+    with pytest.raises(ValueError, match="commit"):
+        common.check_manifest_compatible(
+            out,
+            commit="def",
+            dirty=False,
+            settings={"n_train": 10, "n_columns": 120},
+        )
+    common.save_manifest(
+        {
+            "run": "r2",
+            "commit": "def",
+            "dirty": False,
+            "comparison_settings": {"n_train": 10, "n_columns": 120},
+        },
+        mpath,
+    )
+    with pytest.raises(ValueError, match="commit"):
+        common.check_manifest_consistent(out)
+
+    lo, hi = common.paired_bootstrap_ci(
+        np.array([1.0, 2.0, 3.0, 4.0]), n_boot=500, seed=0
+    )
+    assert 1.0 <= lo <= hi <= 4.0
+    empty_lo, empty_hi = common.paired_bootstrap_ci(np.array([np.nan]))
+    assert np.isnan(empty_lo) and np.isnan(empty_hi)
+
+    def _missing_fit(self, X, y=None):
+        del X, y
+        raise ImportError(f"missing {self.model}")
+
+    monkeypatch.setattr(lazy.time.Pretrained, "fit", _missing_fit)
+    with pytest.raises(RuntimeError, match="uv sync --extra tirex"):
+        common.check_time_networks(["tirex"], check_weights=False)
+
+    monkeypatch.setattr(
+        lazy.time.Pretrained, "fit", lambda self, X, y=None: self
+    )
+    monkeypatch.setattr(lazy, "is_cached", lambda *a, **kw: False)
+    with pytest.raises(RuntimeError, match="lazy.download_checkpoint"):
+        common.check_time_networks(
+            ["chronos-t5-tiny"], check_weights=True, download_weights=False
+        )
 
 
 def _load_common():
