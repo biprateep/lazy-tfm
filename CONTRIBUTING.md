@@ -161,7 +161,10 @@ backend's extra; a GPU runs them in reasonable time. `benchmarks/encoders.py`
 compares a model on the tabular columns alone with the same model behind
 `lazy.Tabularizer`, with the classical and the pretrained encoders, on
 MulTaBench and PLAsTiCC. `benchmarks/categorical.py` compares a backend's own
-handling of categorical columns with their codes read as numbers. Each prints
+handling of categorical columns with their codes read as numbers.
+`benchmarks/pyrregular.py` compares `lazy.time.Resample` methods (`bin` vs
+`linear`) and classical irregular encoders across the 34 PYRREGULAR datasets.
+Each prints
 the commit, machine, GPU and versions first, and writes a row of scores per
 dataset and setting; its docstring gives the command.
 
