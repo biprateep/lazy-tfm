@@ -5,13 +5,321 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import dataclasses
 import math
 import pathlib
-from typing import Any
+from typing import Any, Literal
 
 import _common
 import numpy as np
 import pandas as pd
+
+TaskKind = Literal["regression", "classification"]
+PositionKind = Literal["end", "interior"]
+
+
+@dataclasses.dataclass(frozen=True)
+class OrdinalSpec:
+    """Specification of one ordered column and its held-out levels."""
+
+    dataset: str
+    group: str
+    task: TaskKind
+    column: str
+    levels: tuple[Any, ...]
+    end_levels: tuple[Any, ...]
+    interior_levels: tuple[Any, ...]
+    missing_tokens: tuple[Any, ...] = ()
+
+
+SPECS: tuple[OrdinalSpec, ...] = (
+    # Real regression datasets (primary R2 adoption rule).
+    OrdinalSpec(
+        dataset="diamonds",
+        group="regression",
+        task="regression",
+        column="cut",
+        levels=("Fair", "Good", "Very Good", "Premium", "Ideal"),
+        end_levels=("Fair", "Ideal"),
+        interior_levels=("Very Good",),
+    ),
+    OrdinalSpec(
+        dataset="diamonds",
+        group="regression",
+        task="regression",
+        column="color",
+        levels=("J", "I", "H", "G", "F", "E", "D"),
+        end_levels=("J", "D"),
+        interior_levels=("G",),
+    ),
+    OrdinalSpec(
+        dataset="diamonds",
+        group="regression",
+        task="regression",
+        column="clarity",
+        levels=("I1", "SI2", "SI1", "VS2", "VS1", "VVS2", "VVS1", "IF"),
+        end_levels=("I1", "IF"),
+        interior_levels=("VS2",),
+    ),
+    OrdinalSpec(
+        dataset="ames_housing",
+        group="regression",
+        task="regression",
+        column="Exter_Qual",
+        levels=("Fair", "Typical", "Good", "Excellent"),
+        end_levels=("Fair", "Excellent"),
+        interior_levels=("Typical", "Good"),
+    ),
+    OrdinalSpec(
+        dataset="ames_housing",
+        group="regression",
+        task="regression",
+        column="Overall_Qual",
+        levels=(
+            "Very_Poor",
+            "Poor",
+            "Fair",
+            "Below_Average",
+            "Average",
+            "Above_Average",
+            "Good",
+            "Very_Good",
+            "Excellent",
+            "Very_Excellent",
+        ),
+        end_levels=("Very_Excellent",),
+        interior_levels=("Average", "Good"),
+    ),
+    OrdinalSpec(
+        dataset="ames_housing",
+        group="regression",
+        task="regression",
+        column="Heating_QC",
+        levels=("Poor", "Fair", "Typical", "Good", "Excellent"),
+        end_levels=("Excellent",),
+        interior_levels=("Typical", "Good"),
+    ),
+    OrdinalSpec(
+        dataset="ctr23_health_insurance",
+        group="regression",
+        task="regression",
+        column="education",
+        levels=(
+            "<9years",
+            "9-11years",
+            "12years",
+            "13-15years",
+            "16years",
+            ">16years",
+        ),
+        end_levels=("<9years", ">16years"),
+        interior_levels=("12years", "13-15years"),
+    ),
+    OrdinalSpec(
+        dataset="kings_county",
+        group="regression",
+        task="regression",
+        column="condition",
+        levels=(1.0, 2.0, 3.0, 4.0, 5.0),
+        end_levels=(1.0, 5.0),
+        interior_levels=(3.0,),
+    ),
+    OrdinalSpec(
+        dataset="kings_county",
+        group="regression",
+        task="regression",
+        column="view",
+        levels=(0.0, 1.0, 2.0, 3.0, 4.0),
+        end_levels=(0.0, 4.0),
+        interior_levels=(2.0,),
+    ),
+    OrdinalSpec(
+        dataset="ctr23_miami_housing",
+        group="regression",
+        task="regression",
+        column="structure_quality",
+        levels=(1, 2, 3, 4, 5),
+        end_levels=(1, 5),
+        interior_levels=(2, 3, 4),
+    ),
+    OrdinalSpec(
+        dataset="ctr23_student_performance_por",
+        group="regression",
+        task="regression",
+        column="studytime",
+        levels=(1, 2, 3, 4),
+        end_levels=(1, 4),
+        interior_levels=(2, 3),
+    ),
+    OrdinalSpec(
+        dataset="ctr23_student_performance_por",
+        group="regression",
+        task="regression",
+        column="Walc",
+        levels=(1, 2, 3, 4, 5),
+        end_levels=(1, 5),
+        interior_levels=(3,),
+    ),
+    OrdinalSpec(
+        dataset="ctr23_solar_flare",
+        group="regression",
+        task="regression",
+        column="evolution",
+        levels=(1.0, 2.0, 3.0),
+        end_levels=(1.0, 3.0),
+        interior_levels=(2.0,),
+    ),
+    OrdinalSpec(
+        dataset="bike_sharing",
+        group="regression",
+        task="regression",
+        column="weather",
+        levels=("0", "2", "3", "1"),
+        end_levels=("0",),
+        interior_levels=("2", "3"),
+    ),
+    # Cyclic regression controls (reported separately).
+    OrdinalSpec(
+        dataset="ctr23_forest_fires",
+        group="cyclic",
+        task="regression",
+        column="day",
+        levels=("mon", "tue", "wed", "thu", "fri", "sat", "sun"),
+        end_levels=("mon", "sun"),
+        interior_levels=("thu",),
+    ),
+    OrdinalSpec(
+        dataset="kings_county",
+        group="cyclic",
+        task="regression",
+        column="date_month",
+        levels=tuple(str(m) for m in range(1, 13)),
+        end_levels=("1", "12"),
+        interior_levels=("6",),
+    ),
+    OrdinalSpec(
+        dataset="bike_sharing",
+        group="cyclic",
+        task="regression",
+        column="month",
+        levels=tuple(range(1, 13)),
+        end_levels=(1, 12),
+        interior_levels=(6,),
+    ),
+    # Synthetic controls (reported separately).
+    OrdinalSpec(
+        dataset="synthetic_monotonic",
+        group="synthetic_monotonic",
+        task="regression",
+        column="grade",
+        levels=("L0", "L1", "L2", "L3", "L4"),
+        end_levels=("L0", "L4"),
+        interior_levels=("L2",),
+    ),
+    OrdinalSpec(
+        dataset="synthetic_ushaped",
+        group="synthetic_ushaped",
+        task="regression",
+        column="grade",
+        levels=("L0", "L1", "L2", "L3", "L4"),
+        end_levels=("L0", "L4"),
+        interior_levels=("L2",),
+    ),
+    # Real classification datasets (reported separately).
+    OrdinalSpec(
+        dataset="tabarena_customer_satisfaction_in_airline",
+        group="classification",
+        task="classification",
+        column="Class",
+        levels=("Eco", "Eco Plus", "Business"),
+        end_levels=("Eco", "Business"),
+        interior_levels=("Eco Plus",),
+    ),
+    OrdinalSpec(
+        dataset="tabarena_customer_satisfaction_in_airline",
+        group="classification",
+        task="classification",
+        column="Seatcomfort",
+        levels=("0", "1", "2", "3", "4", "5"),
+        end_levels=("0", "5"),
+        interior_levels=("3",),
+    ),
+    OrdinalSpec(
+        dataset="tabarena_hr_analytics_job_change_of_data_scientists",
+        group="classification",
+        task="classification",
+        column="education_level",
+        levels=(
+            "Primary School",
+            "High School",
+            "Graduate",
+            "Masters",
+            "Phd",
+        ),
+        end_levels=("Primary School", "Phd"),
+        interior_levels=("Graduate",),
+        missing_tokens=("nan",),
+    ),
+    OrdinalSpec(
+        dataset="tabarena_in_vehicle_coupon_recommendation",
+        group="classification",
+        task="classification",
+        column="education",
+        levels=(
+            "Some High School",
+            "High School Graduate",
+            "Some college - no degree",
+            "Associates degree",
+            "Bachelors degree",
+            "Graduate degree (Masters or Doctorate)",
+        ),
+        end_levels=(
+            "Some High School",
+            "Graduate degree (Masters or Doctorate)",
+        ),
+        interior_levels=("Associates degree",),
+    ),
+    OrdinalSpec(
+        dataset="tabarena_credit_g",
+        group="classification",
+        task="classification",
+        column="employment_since",
+        levels=(
+            "unemployed",
+            "< 1 year",
+            "1 <= ... < 4 years",
+            "4 <= ... < 7 years",
+            ">= 7 years",
+        ),
+        end_levels=("unemployed", ">= 7 years"),
+        interior_levels=("1 <= ... < 4 years",),
+    ),
+    OrdinalSpec(
+        dataset="tabarena_ecommerce_shipping_data",
+        group="classification",
+        task="classification",
+        column="Product_importance",
+        levels=("low", "medium", "high"),
+        end_levels=("low", "high"),
+        interior_levels=("medium",),
+    ),
+)
+
+_STRING_COLUMNS: tuple[str, ...] = (
+    "dataset",
+    "group",
+    "column",
+    "held_out_level",
+    "position_kind",
+    "treatment",
+    "backend",
+    "version",
+    "params",
+    "seed",
+    "status",
+    "error",
+)
+_STRING_DTYPE: dict[str, type[str]] = {col: str for col in _STRING_COLUMNS}
 
 TREATMENTS: tuple[str, ...] = ("missing", "rank", "insert")
 POSITION_KINDS: tuple[str, ...] = ("end", "interior")
@@ -78,8 +386,17 @@ def _as_float(value: Any) -> float:
         return float("nan")
 
 
+def read_results_csv(path: pathlib.Path) -> pd.DataFrame:
+    """Reads a study CSV preserving key/status columns as exact strings."""
+    df = pd.read_csv(path, dtype=_STRING_DTYPE)
+    for col in _STRING_COLUMNS:
+        if col in df.columns:
+            df[col] = df[col].fillna("")
+    return df
+
+
 def _check_csv_consistency(df: pd.DataFrame, path: pathlib.Path) -> None:
-    """Rejects duplicate keys and mixed train/test sizes inside one CSV."""
+    """Rejects duplicate keys and mixed counts within one held-out level."""
     missing = [col for col in KEY_COLUMNS if col not in df.columns]
     if missing:
         raise ValueError(f"{path} is missing key columns: {missing}")
@@ -90,7 +407,16 @@ def _check_csv_consistency(df: pd.DataFrame, path: pathlib.Path) -> None:
     ok_rows = df.loc[df["status"] == "ok"]
     if ok_rows.empty:
         return
-    group_cols = ["dataset", "group", "backend", "version", "params"]
+    group_cols = [
+        "dataset",
+        "group",
+        "column",
+        "held_out_level",
+        "position_kind",
+        "backend",
+        "version",
+        "params",
+    ]
     for key, grp in ok_rows.groupby(group_cols, dropna=False):
         if (
             grp["n_train"].nunique(dropna=False) > 1
@@ -252,10 +578,70 @@ def _aggregate_hierarchy(
     return by_backend, by_dataset, overall
 
 
+def _slot_key(rec: Mapping[str, Any]) -> tuple[str, ...]:
+    """Returns the canonical 9-tuple slot key for a parsed record."""
+    return tuple(str(rec[col]) for col in SLOT_COLUMNS)
+
+
+def _expected_primary_slots(
+    runs: Sequence[Mapping[str, Any]],
+    specs: Sequence[OrdinalSpec],
+) -> tuple[set[str], dict[str, set[tuple[str, ...]]]]:
+    """Computes expected primary regression slots from manifest and specs."""
+    first = runs[0]
+    settings = first.get("comparison_settings", first.get("settings", {}))
+    groups_cfg = set(settings.get("groups", GROUPS))
+    datasets_cfg = set(settings.get("datasets", []))
+    models_cfg = list(settings.get("models", []))
+    seeds_cfg = [int(seed) for seed in settings.get("seeds", [])]
+    params_cfg = settings.get("params", {})
+
+    expected: dict[str, set[tuple[str, ...]]] = {
+        pos: set() for pos in POSITION_KINDS
+    }
+    if "regression" not in groups_cfg:
+        return groups_cfg, expected
+
+    identities = [
+        _common.model_identity(mspec, params_cfg) for mspec in models_cfg
+    ]
+    for spec in specs:
+        if spec.group != "regression":
+            continue
+        if datasets_cfg and spec.dataset not in datasets_cfg:
+            continue
+        for pos in POSITION_KINDS:
+            levels = spec.end_levels if pos == "end" else spec.interior_levels
+            for lvl in levels:
+                for bk, ver, par_json in identities:
+                    for seed in seeds_cfg:
+                        expected[pos].add(
+                            (
+                                spec.dataset,
+                                spec.group,
+                                spec.column,
+                                str(lvl),
+                                pos,
+                                bk,
+                                ver,
+                                par_json,
+                                str(seed),
+                            )
+                        )
+    return groups_cfg, expected
+
+
 def _summarize_regression_slice(
     triples: Sequence[dict[str, Any]],
     unpaired_count: int,
     *,
+    all_failed_count: int = 0,
+    excluded_count: int = 0,
+    expected_count: int = 0,
+    missing_count: int = 0,
+    missing_slots: Sequence[tuple[str, ...]] = (),
+    has_manifest: bool = False,
+    regression_in_run: bool = True,
     is_primary: bool,
     min_datasets: int,
 ) -> dict[str, Any]:
@@ -378,6 +764,8 @@ def _summarize_regression_slice(
         "n_datasets": len(datasets_seen),
         "datasets": datasets_seen,
         "unpaired_count": unpaired_count,
+        "all_failed_count": all_failed_count,
+        "excluded_count": excluded_count,
         "missing_cov90": cov90_by_tr["missing"],
         "missing_cov95": cov95_by_tr["missing"],
         "candidates": candidates,
@@ -386,8 +774,14 @@ def _summarize_regression_slice(
         return result
 
     insufficient = len(datasets_seen) < min_datasets
+    result["has_manifest"] = has_manifest
+    result["expected_count"] = expected_count
+    result["missing_count"] = missing_count
+    result["missing_slots"] = list(missing_slots)
     result["insufficient_datasets"] = insufficient
-    if unpaired_count > 0:
+    if not has_manifest or not regression_in_run:
+        result["decision"] = None
+    elif unpaired_count > 0 or all_failed_count > 0 or missing_count > 0:
         result["decision"] = "no_conclusion"
     elif insufficient:
         result["decision"] = "keep_missing"
@@ -413,6 +807,9 @@ def _summarize_regression_slice(
 def _summarize_classification_slice(
     triples: Sequence[dict[str, Any]],
     unpaired_count: int,
+    *,
+    all_failed_count: int = 0,
+    excluded_count: int = 0,
 ) -> dict[str, Any]:
     """Summarizes one classification ``position_kind`` slice."""
     datasets_seen = sorted({rec["dataset"] for rec in triples})
@@ -477,8 +874,21 @@ def _summarize_classification_slice(
         "n_datasets": len(datasets_seen),
         "datasets": datasets_seen,
         "unpaired_count": unpaired_count,
+        "all_failed_count": all_failed_count,
+        "excluded_count": excluded_count,
         "candidates": candidates,
     }
+
+
+def _count_slice(
+    items: Sequence[Mapping[str, Any]], group: str, position_kind: str
+) -> int:
+    """Counts records matching ``(group, position_kind)``."""
+    return sum(
+        1
+        for rec in items
+        if rec["group"] == group and rec["position_kind"] == position_kind
+    )
 
 
 def summarize(
@@ -486,6 +896,7 @@ def summarize(
     *,
     min_datasets: int = MIN_REGRESSION_DATASETS,
     require_manifest: bool = False,
+    specs: Sequence[OrdinalSpec] | None = None,
 ) -> dict[str, Any]:
     """Summarizes an ordinal unseen-level study CSV under the R2 rules.
 
@@ -495,6 +906,7 @@ def summarize(
             required before adopting a treatment.
         require_manifest: If ``True``, raises when the paired manifest file
             does not exist.
+        specs: Optional override for the expected ``OrdinalSpec`` catalog.
 
     Returns:
         Structured summary with separate ``primary`` decisions (for ``end``
@@ -503,14 +915,25 @@ def summarize(
 
     Raises:
         ValueError: If manifest checks fail, keys are duplicated, or
-            train/test counts conflict within a group.
+            train/test counts conflict within a single held-out level.
     """
     mpath = _common.manifest_path(csv_path)
     if require_manifest and not mpath.exists():
         raise ValueError(f"{csv_path} is missing required manifest {mpath}")
+    runs: list[dict[str, Any]] = []
     if mpath.exists():
         _common.check_manifest_consistent(csv_path)
-    df = pd.read_csv(csv_path)
+        runs = _common.load_manifest(mpath)
+    has_manifest = bool(runs)
+    active_specs = SPECS if specs is None else specs
+    groups_cfg, expected_by_pos = (
+        _expected_primary_slots(runs, active_specs)
+        if has_manifest
+        else (set(GROUPS), {pos: set() for pos in POSITION_KINDS})
+    )
+    regression_in_run = "regression" in groups_cfg
+
+    df = read_results_csv(csv_path)
     _check_csv_consistency(df, csv_path)
     ok_triples, unpaired, excluded, all_failed = _collect_triples(df)
 
@@ -522,14 +945,30 @@ def summarize(
             for rec in ok_triples
             if rec["group"] == "regression" and rec["position_kind"] == pos
         ]
-        reg_unpaired = sum(
-            1
-            for rec in unpaired
-            if rec["group"] == "regression" and rec["position_kind"] == pos
-        )
+        reg_unpaired = _count_slice(unpaired, "regression", pos)
+        reg_failed = _count_slice(all_failed, "regression", pos)
+        reg_excluded = _count_slice(excluded, "regression", pos)
+        missing_slots: list[tuple[str, ...]] = []
+        if has_manifest:
+            observed: set[tuple[str, ...]] = set()
+            for bucket in (ok_triples, unpaired, excluded, all_failed):
+                for rec in bucket:
+                    if (
+                        rec["group"] == "regression"
+                        and rec["position_kind"] == pos
+                    ):
+                        observed.add(_slot_key(rec))
+            missing_slots = sorted(expected_by_pos[pos] - observed)
         primary[pos] = _summarize_regression_slice(
             reg_triples,
             reg_unpaired,
+            all_failed_count=reg_failed,
+            excluded_count=reg_excluded,
+            expected_count=len(expected_by_pos[pos]) if has_manifest else 0,
+            missing_count=len(missing_slots),
+            missing_slots=missing_slots,
+            has_manifest=has_manifest,
+            regression_in_run=regression_in_run,
             is_primary=True,
             min_datasets=min_datasets,
         )
@@ -544,25 +983,29 @@ def summarize(
                 for rec in ok_triples
                 if rec["group"] == grp and rec["position_kind"] == pos
             ]
-            grp_unpaired = sum(
-                1
-                for rec in unpaired
-                if rec["group"] == grp and rec["position_kind"] == pos
-            )
+            grp_unpaired = _count_slice(unpaired, grp, pos)
+            grp_failed = _count_slice(all_failed, grp, pos)
+            grp_excluded = _count_slice(excluded, grp, pos)
             if grp == "classification":
                 diagnostics[grp][pos] = _summarize_classification_slice(
-                    grp_triples, grp_unpaired
+                    grp_triples,
+                    grp_unpaired,
+                    all_failed_count=grp_failed,
+                    excluded_count=grp_excluded,
                 )
             else:
                 diagnostics[grp][pos] = _summarize_regression_slice(
                     grp_triples,
                     grp_unpaired,
+                    all_failed_count=grp_failed,
+                    excluded_count=grp_excluded,
                     is_primary=False,
                     min_datasets=min_datasets,
                 )
 
     return {
         "csv": str(csv_path),
+        "has_manifest": has_manifest,
         "primary": primary,
         "diagnostics": diagnostics,
         "n_ok_triples": len(ok_triples),
@@ -595,15 +1038,25 @@ def format_summary(summary: Mapping[str, Any]) -> str:
     ]
     for pos in POSITION_KINDS:
         sec = summary["primary"][pos]
+        decision_val = sec["decision"]
+        if not sec.get("has_manifest", False):
+            decision_text = "none (no manifest)"
+        elif decision_val is None:
+            decision_text = "none (not run)"
+        else:
+            decision_text = str(decision_val)
         suffix = (
             " (insufficient datasets)"
-            if sec.get("insufficient_datasets")
+            if sec.get("insufficient_datasets") and decision_val is not None
             else ""
         )
         lines.append(
-            f"\n[PRIMARY regression / {pos}] decision={sec['decision']}"
+            f"\n[PRIMARY regression / {pos}] decision={decision_text}"
             f"{suffix} (n_datasets={sec['n_datasets']}, "
             f"n_triples={sec['n_triples']}, unpaired={sec['unpaired_count']}, "
+            f"all_failed={sec['all_failed_count']}, "
+            f"missing={sec['missing_count']}, "
+            f"excluded={sec['excluded_count']}, "
             f"missing_cov90={sec['missing_cov90']:.3f})"
         )
         for tr in ("insert", "rank"):
@@ -625,13 +1078,19 @@ def format_summary(summary: Mapping[str, Any]) -> str:
             continue
         for pos in POSITION_KINDS:
             sec = summary["diagnostics"][grp][pos]
-            if sec["n_triples"] == 0 and sec["unpaired_count"] == 0:
+            if (
+                sec["n_triples"] == 0
+                and sec["unpaired_count"] == 0
+                and sec["excluded_count"] == 0
+                and sec["all_failed_count"] == 0
+            ):
                 continue
             lines.append(
                 f"\n[DIAGNOSTIC {grp} / {pos}] "
                 f"(n_datasets={sec['n_datasets']}, "
                 f"n_triples={sec['n_triples']}, "
-                f"unpaired={sec['unpaired_count']})"
+                f"unpaired={sec['unpaired_count']}, "
+                f"excluded={sec['excluded_count']})"
             )
             for tr in ("insert", "rank"):
                 cand = sec["candidates"][tr]

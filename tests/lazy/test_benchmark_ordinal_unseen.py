@@ -111,6 +111,64 @@ def _write_csv(path: pathlib.Path, rows: list[dict[str, object]]) -> None:
     pd.DataFrame(rows).to_csv(path, index=False)
 
 
+def _toy_specs(
+    summary_mod,
+    datasets: list[str],
+    *,
+    end_by_ds: dict[str, tuple[str, ...]] | None = None,
+    interior_by_ds: dict[str, tuple[str, ...]] | None = None,
+):
+    """Builds minimal regression ``OrdinalSpec`` entries for tests."""
+    specs = []
+    for ds in datasets:
+        ends = ("L0",) if end_by_ds is None else end_by_ds.get(ds, ())
+        ints = () if interior_by_ds is None else interior_by_ds.get(ds, ())
+        specs.append(
+            summary_mod.OrdinalSpec(
+                dataset=ds,
+                group="regression",
+                task="regression",
+                column="grade",
+                levels=tuple(dict.fromkeys([*ends, *ints, "L_extra"])),
+                end_levels=ends,
+                interior_levels=ints,
+            )
+        )
+    return specs
+
+
+def _write_study(
+    summary_mod,
+    path: pathlib.Path,
+    rows: list[dict[str, object]],
+    *,
+    models: list[str] | None = None,
+    seeds: list[int] | None = None,
+    datasets: list[str],
+    groups: list[str] | None = None,
+    write_manifest: bool = True,
+) -> None:
+    """Writes study CSV and an optional matching ``.manifest.json``."""
+    _write_csv(path, rows)
+    if not write_manifest:
+        return
+    mpath = summary_mod._common.manifest_path(path)
+    manifest = {
+        "run": "test",
+        "timestamp": "2026-12-22T00:00:00+00:00",
+        "commit": "abc1234",
+        "dirty": False,
+        "comparison_settings": {
+            "models": ["tabpfn:v3.5"] if models is None else models,
+            "groups": ["regression"] if groups is None else groups,
+            "datasets": datasets,
+            "seeds": [0] if seeds is None else seeds,
+            "params": {},
+        },
+    }
+    summary_mod._common.save_manifest(manifest, mpath)
+
+
 def _triple_rows(
     summary_mod,
     *,
@@ -482,8 +540,27 @@ def test_r2_summary_hierarchy_and_all_criteria(study, tmp_path):
         )
     )
     csv = tmp_path / "hier.csv"
-    _write_csv(csv, rows)
-    res = summary_mod.summarize(csv)
+    all_ds = ["d0", "d1", "d2", "d3", "d4"]
+    hier_specs = _toy_specs(
+        summary_mod,
+        all_ds,
+        end_by_ds={
+            "d0": tuple(f"L{i}" for i in range(10)),
+            "d1": ("L0",),
+            "d2": ("L0",),
+            "d3": ("L0",),
+            "d4": ("L0",),
+        },
+        interior_by_ds={ds: ("L0",) for ds in all_ds},
+    )
+    _write_study(
+        summary_mod,
+        csv,
+        rows,
+        datasets=all_ds,
+        groups=["regression", "cyclic", "classification"],
+    )
+    res = summary_mod.summarize(csv, specs=hier_specs)
     expected_log = (math.log(0.80) + 4.0 * math.log(0.90)) / 5.0
     assert res["primary"]["end"]["candidates"]["insert"]["mean_log_ratio"] == (
         pytest.approx(expected_log, rel=1e-10)
@@ -495,6 +572,8 @@ def test_r2_summary_hierarchy_and_all_criteria(study, tmp_path):
     text = summary_mod.format_summary(res)
     assert "[DIAGNOSTIC cyclic / end]" in text
     assert "[DIAGNOSTIC classification / end]" in text
+
+    base_specs = _toy_specs(summary_mod, all_ds)
 
     # 2. < 5% improvement fails.
     rows_small: list[dict[str, object]] = []
@@ -508,11 +587,13 @@ def test_r2_summary_hierarchy_and_all_criteria(study, tmp_path):
                 rank_crps=0.97,
             )
         )
-    _write_csv(tmp_path / "small.csv", rows_small)
+    _write_study(
+        summary_mod, tmp_path / "small.csv", rows_small, datasets=all_ds
+    )
     assert (
-        summary_mod.summarize(tmp_path / "small.csv")["primary"]["end"][
-            "decision"
-        ]
+        summary_mod.summarize(tmp_path / "small.csv", specs=base_specs)[
+            "primary"
+        ]["end"]["decision"]
         == "keep_missing"
     )
 
@@ -531,8 +612,8 @@ def test_r2_summary_hierarchy_and_all_criteria(study, tmp_path):
                 rank_crps=ratio,
             )
         )
-    _write_csv(tmp_path / "ci.csv", rows_ci)
-    res_ci = summary_mod.summarize(tmp_path / "ci.csv")
+    _write_study(summary_mod, tmp_path / "ci.csv", rows_ci, datasets=all_ds)
+    res_ci = summary_mod.summarize(tmp_path / "ci.csv", specs=base_specs)
     assert (
         res_ci["primary"]["end"]["candidates"]["insert"]["ci_wholly_improves"]
         is False
@@ -557,13 +638,20 @@ def test_r2_summary_hierarchy_and_all_criteria(study, tmp_path):
                 summary_mod,
                 dataset=ds,
                 backend="tabicl",
+                version="v2",
                 missing_crps=1.0,
                 insert_crps=1.05,
                 rank_crps=1.05,
             )
         )
-    _write_csv(tmp_path / "bk.csv", rows_bk)
-    res_bk = summary_mod.summarize(tmp_path / "bk.csv")
+    _write_study(
+        summary_mod,
+        tmp_path / "bk.csv",
+        rows_bk,
+        models=["tabpfn:v3.5", "tabicl:v2"],
+        datasets=all_ds,
+    )
+    res_bk = summary_mod.summarize(tmp_path / "bk.csv", specs=base_specs)
     assert (
         res_bk["primary"]["end"]["candidates"]["insert"]["no_backend_worse"]
         is False
@@ -585,8 +673,8 @@ def test_r2_summary_hierarchy_and_all_criteria(study, tmp_path):
                 rank_cov90=0.88,
             )
         )
-    _write_csv(tmp_path / "cov.csv", rows_cov)
-    res_cov = summary_mod.summarize(tmp_path / "cov.csv")
+    _write_study(summary_mod, tmp_path / "cov.csv", rows_cov, datasets=all_ds)
+    res_cov = summary_mod.summarize(tmp_path / "cov.csv", specs=base_specs)
     assert (
         res_cov["primary"]["end"]["candidates"]["insert"]["cov90_ok"] is False
     )
@@ -605,11 +693,11 @@ def test_r2_summary_hierarchy_and_all_criteria(study, tmp_path):
                 rank_crps=0.835,
             )
         )
-    _write_csv(tmp_path / "tie.csv", rows_tie)
+    _write_study(summary_mod, tmp_path / "tie.csv", rows_tie, datasets=all_ds)
     assert (
-        summary_mod.summarize(tmp_path / "tie.csv")["primary"]["end"][
-            "decision"
-        ]
+        summary_mod.summarize(tmp_path / "tie.csv", specs=base_specs)[
+            "primary"
+        ]["end"]["decision"]
         == "adopt_insert"
     )
     rows_rnk: list[dict[str, object]] = []
@@ -623,17 +711,18 @@ def test_r2_summary_hierarchy_and_all_criteria(study, tmp_path):
                 rank_crps=0.82,
             )
         )
-    _write_csv(tmp_path / "rnk.csv", rows_rnk)
+    _write_study(summary_mod, tmp_path / "rnk.csv", rows_rnk, datasets=all_ds)
     assert (
-        summary_mod.summarize(tmp_path / "rnk.csv")["primary"]["end"][
-            "decision"
-        ]
+        summary_mod.summarize(tmp_path / "rnk.csv", specs=base_specs)[
+            "primary"
+        ]["end"]["decision"]
         == "adopt_rank"
     )
 
     # 7. < 5 regression datasets -> keep_missing + insufficient_datasets.
+    few_ds = ["d0", "d1", "d2", "d3"]
     rows_few: list[dict[str, object]] = []
-    for ds in ("d0", "d1", "d2", "d3"):
+    for ds in few_ds:
         rows_few.extend(
             _triple_rows(
                 summary_mod,
@@ -643,15 +732,268 @@ def test_r2_summary_hierarchy_and_all_criteria(study, tmp_path):
                 rank_crps=0.70,
             )
         )
-    _write_csv(tmp_path / "few.csv", rows_few)
-    res_few = summary_mod.summarize(tmp_path / "few.csv")
+    _write_study(summary_mod, tmp_path / "few.csv", rows_few, datasets=few_ds)
+    res_few = summary_mod.summarize(
+        tmp_path / "few.csv", specs=_toy_specs(summary_mod, few_ds)
+    )
     assert res_few["primary"]["end"]["decision"] == "keep_missing"
     assert res_few["primary"]["end"]["insufficient_datasets"] is True
 
     # 8. Unpaired / one-sided error -> no_conclusion.
     rows_unp = list(rows_tie)
     rows_unp[-1] = {**rows_unp[-1], "status": "error", "error": "boom"}
-    _write_csv(tmp_path / "unp.csv", rows_unp)
-    res_unp = summary_mod.summarize(tmp_path / "unp.csv")
+    _write_study(summary_mod, tmp_path / "unp.csv", rows_unp, datasets=all_ds)
+    res_unp = summary_mod.summarize(tmp_path / "unp.csv", specs=base_specs)
     assert res_unp["primary"]["end"]["decision"] == "no_conclusion"
     assert len(res_unp["unpaired"]) == 1
+
+
+def test_summary_allows_per_level_counts_and_rejects_within_level_mismatch(
+    study, tmp_path
+):
+    _, summary_mod = study
+    all_ds = ["d0", "d1", "d2", "d3", "d4"]
+    specs = _toy_specs(
+        summary_mod,
+        all_ds,
+        end_by_ds={
+            "d0": ("Fair", "Excellent"),
+            "d1": ("L0", "L4"),
+            "d2": ("L0",),
+            "d3": ("L0",),
+            "d4": ("L0",),
+        },
+    )
+    rows: list[dict[str, object]] = []
+    # Distinct levels of one dataset have different n_train/n_test counts.
+    rows.extend(
+        _triple_rows(
+            summary_mod,
+            dataset="d0",
+            held_out_level="Fair",
+            n_train=512,
+            n_test=35,
+            missing_crps=1.0,
+            insert_crps=0.80,
+            rank_crps=0.80,
+        )
+    )
+    rows.extend(
+        _triple_rows(
+            summary_mod,
+            dataset="d0",
+            held_out_level="Excellent",
+            n_train=512,
+            n_test=107,
+            missing_crps=1.0,
+            insert_crps=0.80,
+            rank_crps=0.80,
+        )
+    )
+    rows.extend(
+        _triple_rows(
+            summary_mod,
+            dataset="d1",
+            held_out_level="L0",
+            n_train=437,
+            n_test=212,
+            missing_crps=1.0,
+            insert_crps=0.80,
+            rank_crps=0.80,
+        )
+    )
+    rows.extend(
+        _triple_rows(
+            summary_mod,
+            dataset="d1",
+            held_out_level="L4",
+            n_train=512,
+            n_test=35,
+            missing_crps=1.0,
+            insert_crps=0.80,
+            rank_crps=0.80,
+        )
+    )
+    for ds in ("d2", "d3", "d4"):
+        rows.extend(
+            _triple_rows(
+                summary_mod,
+                dataset=ds,
+                missing_crps=1.0,
+                insert_crps=0.80,
+                rank_crps=0.80,
+            )
+        )
+    ok_csv = tmp_path / "varying_levels.csv"
+    _write_study(summary_mod, ok_csv, rows, datasets=all_ds)
+    res = summary_mod.summarize(ok_csv, specs=specs)
+    assert res["primary"]["end"]["decision"] == "adopt_insert"
+
+    # Differing counts between treatments of the same level still raise.
+    bad_rows = [dict(r) for r in rows]
+    bad_rows[1]["n_test"] = 36
+    bad_csv = tmp_path / "bad_within_level.csv"
+    _write_study(summary_mod, bad_csv, bad_rows, datasets=all_ds)
+    with pytest.raises(ValueError, match="mixes n_train/n_test"):
+        summary_mod.summarize(bad_csv, specs=specs)
+
+
+def test_summary_blocks_on_all_failed_absent_backends_and_absent_seeds(
+    study, tmp_path
+):
+    _, summary_mod = study
+    all_ds = ["d0", "d1", "d2", "d3", "d4"]
+    models = [
+        "tabpfn:v3.5",
+        "tabicl:v2",
+        "tabfm:v1.0",
+        "limix:v2",
+        "kumo:v1-large",
+        "causilo:v1.5",
+    ]
+    seeds = [0, 1, 2]
+    specs = _toy_specs(summary_mod, all_ds)
+
+    full_rows: list[dict[str, object]] = []
+    for ds in all_ds:
+        for mspec in models:
+            bk, ver = mspec.split(":")
+            for seed in seeds:
+                full_rows.extend(
+                    _triple_rows(
+                        summary_mod,
+                        dataset=ds,
+                        backend=bk,
+                        version=ver,
+                        seed=seed,
+                        missing_crps=1.0,
+                        insert_crps=0.80,
+                        rank_crps=0.80,
+                    )
+                )
+
+    full_csv = tmp_path / "full.csv"
+    _write_study(
+        summary_mod,
+        full_csv,
+        full_rows,
+        models=models,
+        seeds=seeds,
+        datasets=all_ds,
+    )
+    res_full = summary_mod.summarize(full_csv, specs=specs)
+    assert res_full["primary"]["end"]["decision"] == "adopt_insert"
+    assert res_full["primary"]["end"]["all_failed_count"] == 0
+    assert res_full["primary"]["end"]["missing_count"] == 0
+
+    # 1. LimiX and TabFM fail in all three treatments -> no_conclusion.
+    failed_rows = [
+        {**r, "status": "error", "error": "oom"}
+        if r["backend"] in ("limix", "tabfm")
+        else r
+        for r in full_rows
+    ]
+    failed_csv = tmp_path / "all_failed.csv"
+    _write_study(
+        summary_mod,
+        failed_csv,
+        failed_rows,
+        models=models,
+        seeds=seeds,
+        datasets=all_ds,
+    )
+    res_failed = summary_mod.summarize(failed_csv, specs=specs)
+    assert res_failed["primary"]["end"]["decision"] == "no_conclusion"
+    assert res_failed["primary"]["end"]["all_failed_count"] == 30
+
+    # 2. Four of the six backends absent -> no_conclusion.
+    two_bk_rows = [r for r in full_rows if r["backend"] in ("tabpfn", "tabicl")]
+    two_bk_csv = tmp_path / "missing_backends.csv"
+    _write_study(
+        summary_mod,
+        two_bk_csv,
+        two_bk_rows,
+        models=models,
+        seeds=seeds,
+        datasets=all_ds,
+    )
+    res_bk = summary_mod.summarize(two_bk_csv, specs=specs)
+    assert res_bk["primary"]["end"]["decision"] == "no_conclusion"
+    assert res_bk["primary"]["end"]["missing_count"] == 60
+
+    # 3. Only seed 0 present -> no_conclusion.
+    seed0_rows = [r for r in full_rows if r["seed"] == 0]
+    seed0_csv = tmp_path / "missing_seeds.csv"
+    _write_study(
+        summary_mod,
+        seed0_csv,
+        seed0_rows,
+        models=models,
+        seeds=seeds,
+        datasets=all_ds,
+    )
+    res_seed = summary_mod.summarize(seed0_csv, specs=specs)
+    assert res_seed["primary"]["end"]["decision"] == "no_conclusion"
+    assert res_seed["primary"]["end"]["missing_count"] == 60
+
+
+def test_summary_allows_excluded_slots_and_withholds_decision_without_manifest(
+    study, tmp_path
+):
+    _, summary_mod = study
+    all_ds = ["d0", "d1", "d2", "d3", "d4"]
+    specs = _toy_specs(
+        summary_mod,
+        all_ds,
+        end_by_ds={
+            "d0": ("L0", "L_excl"),
+            "d1": ("L0",),
+            "d2": ("L0",),
+            "d3": ("L0",),
+            "d4": ("L0",),
+        },
+    )
+    rows: list[dict[str, object]] = []
+    for ds in all_ds:
+        rows.extend(
+            _triple_rows(
+                summary_mod,
+                dataset=ds,
+                missing_crps=1.0,
+                insert_crps=0.80,
+                rank_crps=0.80,
+            )
+        )
+    rows.extend(
+        _triple_rows(
+            summary_mod,
+            dataset="d0",
+            held_out_level="L_excl",
+            status="excluded",
+            error="too few rows",
+            missing_crps=math.nan,
+            insert_crps=math.nan,
+            rank_crps=math.nan,
+        )
+    )
+
+    with_manifest = tmp_path / "with_manifest.csv"
+    _write_study(summary_mod, with_manifest, rows, datasets=all_ds)
+    res_ok = summary_mod.summarize(with_manifest, specs=specs)
+    assert res_ok["primary"]["end"]["decision"] == "adopt_insert"
+    assert res_ok["primary"]["end"]["excluded_count"] == 1
+    assert "excluded=1" in summary_mod.format_summary(res_ok)
+
+    no_manifest = tmp_path / "no_manifest.csv"
+    _write_study(
+        summary_mod, no_manifest, rows, datasets=all_ds, write_manifest=False
+    )
+    res_no = summary_mod.summarize(no_manifest, specs=specs)
+    assert res_no["has_manifest"] is False
+    assert res_no["primary"]["end"]["decision"] is None
+    assert res_no["primary"]["end"]["candidates"]["insert"][
+        "mean_log_ratio"
+    ] == pytest.approx(math.log(0.80), rel=1e-10)
+    text_no = summary_mod.format_summary(res_no)
+    assert "decision=none (no manifest)" in text_no
+    assert "excluded=1" in text_no
