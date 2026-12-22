@@ -1366,7 +1366,7 @@ def test_classifier_evaluate_matches_metrics_evaluate_and_single_pass(
     spy_target._fit_classes = count_fit
     spy_target._predict_class_proba = count_pred
 
-    expected_label = model[-1].name_ if kind == "pipeline" else model.name_
+    expected_label = model.name_
     got_default = model.evaluate(X_te, y_te)
     assert fit_calls == 0
     assert pred_calls == 1
@@ -1977,9 +1977,7 @@ def test_model_evaluate_matches_retained_and_single_pass(
         est.fit(X_tr, y_tr)
         dist = est.predict_distribution(X_te)
         dist_copy = copy.deepcopy(dist)
-        label = (
-            est[-1].name_ if isinstance(est, lazy.LazyPipeline) else est.name_
-        )
+        label = est.name_
         point = "mode" if y_grid_mode != "native" else "median"
         kw = {} if y_grid_mode == "native" else {"method": point}
         ev_model = est.evaluate(
@@ -2378,3 +2376,59 @@ def test_evaluate_one_pass_matches_retained_on_cpu_checkpoint(backend, kwargs):
         rtol=1e-12,
         atol=1e-12,
     )
+
+
+def test_histogram_atom_detection_uses_normalized_probabilities():
+    # Standalone pure zero-width bin with zero stored mass normalizes to mass 1.
+    pure = distributions.HistogramDistribution(
+        np.array([3.0, 3.0]), np.array([[0.0]])
+    )
+    assert pure._has_atom().tolist() == [True]
+    assert pure._atom_at_truth(np.array([3.0])).tolist() == [True]
+    assert pure._atom_at_truth(np.array([5.0])).tolist() == [False]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ev_pure = metrics.evaluate(np.array([3.0]), pure)
+    assert any(issubclass(w.category, lazy.LazyWarning) for w in caught)
+    assert np.isnan(ev_pure["cde_loss"].iloc[0])
+    assert np.isnan(ev_pure["nll"].iloc[0])
+    with pytest.raises(ValueError, match="cde_loss"):
+        metrics.evaluate(np.array([3.0]), pure, metrics=["cde_loss"])
+    with pytest.raises(ValueError, match="cde_loss"):
+        metrics.evaluate(np.array([5.0]), pure, metrics=["cde_loss"])
+    with pytest.raises(ValueError, match="nll"):
+        metrics.evaluate(np.array([3.0]), pure, metrics=["nll"])
+
+    # Mixture containing that empty pure zero-width component inherits the atom.
+    cont = distributions.HistogramDistribution(
+        np.array([0.0, 4.0]), np.array([[1.0]])
+    )
+    mix = distributions.MixtureDistribution((cont, pure), [0.6, 0.4])
+    assert mix._has_atom().tolist() == [True]
+    assert mix._atom_at_truth(np.array([3.0])).tolist() == [True]
+    with warnings.catch_warnings(record=True) as mix_caught:
+        warnings.simplefilter("always")
+        ev_mix = metrics.evaluate(np.array([3.0]), mix)
+    assert any(issubclass(w.category, lazy.LazyWarning) for w in mix_caught)
+    assert np.isnan(ev_mix["cde_loss"].iloc[0])
+    assert np.isnan(ev_mix["nll"].iloc[0])
+    with pytest.raises(ValueError, match="cde_loss"):
+        metrics.evaluate(np.array([3.0]), mix, metrics=["cde_loss"])
+
+    # Extreme mass ratio where normalized atom probability underflows to 0.0.
+    underflow = distributions.HistogramDistribution(
+        np.array([0.0, 1.0, 1.0]), np.array([[1e308, 1e-308]])
+    )
+    np.testing.assert_array_equal(underflow.probabilities, [[1.0, 0.0]])
+    assert underflow._has_atom().tolist() == [False]
+    assert underflow._atom_at_truth(np.array([1.0])).tolist() == [False]
+    with warnings.catch_warnings(record=True) as clean_caught:
+        warnings.simplefilter("always")
+        ev_clean = metrics.evaluate(
+            np.array([1.0]), underflow, metrics=["cde_loss", "nll"]
+        )
+    assert (
+        sum(issubclass(w.category, lazy.LazyWarning) for w in clean_caught) == 0
+    )
+    assert np.isfinite(ev_clean["cde_loss"].iloc[0])
+    assert np.isfinite(ev_clean["nll"].iloc[0])

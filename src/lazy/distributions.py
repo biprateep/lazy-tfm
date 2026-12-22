@@ -1546,34 +1546,35 @@ class HistogramDistribution(_Base):
             out[start:stop] = np.where(inside[start:stop], density, 0.0)
         return out
 
-    def _atom_at_truth(self, values: _typing.FloatArray) -> _typing.BoolArray:
+    def _atom_flags(
+        self, values: _typing.FloatArray | None = None
+    ) -> _typing.BoolArray:
         if self.npdf == 0:
             return np.zeros(0, dtype=bool)
-        zero = np.diff(self.bins) == 0
+        widths = self.widths
+        zero = widths == 0
         if not zero.any():
             return np.zeros(self.npdf, dtype=bool)
-        atom_locs = self.bins[:-1][zero]
-        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * max(int(zero.sum()), 1)))
+        atom_locs = self.bins[:-1][zero] if values is not None else None
+        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * self.bins.size))
         out = np.zeros(self.npdf, dtype=bool)
         for start in range(0, self.npdf, size):
             stop = min(start + size, self.npdf)
-            positive = self.masses[start:stop][:, zero] > 0
-            match = values[start:stop, None] == atom_locs[None, :]
-            out[start:stop] = (match & positive).any(axis=1)
+            positive = (
+                _probabilities(self.masses[start:stop], widths)[:, zero] > 0
+            )
+            if values is None or atom_locs is None:
+                out[start:stop] = positive.any(axis=1)
+            else:
+                match = values[start:stop, None] == atom_locs[None, :]
+                out[start:stop] = (match & positive).any(axis=1)
         return out
 
+    def _atom_at_truth(self, values: _typing.FloatArray) -> _typing.BoolArray:
+        return self._atom_flags(values)
+
     def _has_atom(self) -> _typing.BoolArray:
-        if self.npdf == 0:
-            return np.zeros(0, dtype=bool)
-        zero = np.diff(self.bins) == 0
-        if not zero.any():
-            return np.zeros(self.npdf, dtype=bool)
-        size = max(1, _MIXTURE_BLOCK_BYTES // (8 * max(int(zero.sum()), 1)))
-        out = np.zeros(self.npdf, dtype=bool)
-        for start in range(0, self.npdf, size):
-            stop = min(start + size, self.npdf)
-            out[start:stop] = (self.masses[start:stop][:, zero] > 0).any(axis=1)
-        return out
+        return self._atom_flags()
 
     def _integral_sq(self) -> _typing.FloatArray:
         if self.npdf == 0:

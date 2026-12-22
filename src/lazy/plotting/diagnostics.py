@@ -329,6 +329,45 @@ def plot_actual_vs_predicted(
     return ax
 
 
+# interval(level) subtracts high - low, so mathematically equal widths carry
+# O(1) ULPs of float64 rounding from location/quantile interpolation. A pure
+# relative tolerance of 64 * eps (~1.42e-14) merges rounding jitter up to
+# ~32x location/width scale without collapsing distinct small widths.
+_ROUNDING_TIE_RTOL = 64.0 * float(np.finfo(np.float64).eps)
+
+
+def _snap_rounding_ties(
+    x: npt.NDArray[np.float64],
+) -> npt.NDArray[np.float64]:
+    """Merges sorted clusters whose span fits float64 rounding jitter."""
+    if x.size <= 1:
+        return x
+    order = np.argsort(x, kind="mergesort")
+    xs = x[order]
+    span_scale = max(abs(float(xs[0])), abs(float(xs[-1])))
+    if xs[-1] - xs[0] <= _ROUNDING_TIE_RTOL * span_scale:
+        return np.full_like(x, float(np.median(xs)))
+    close = np.diff(xs) <= _ROUNDING_TIE_RTOL * np.maximum(
+        np.abs(xs[:-1]), np.abs(xs[1:])
+    )
+    if not close.any():
+        return x
+    snapped = x.copy()
+    start = 0
+    while start < xs.size:
+        stop = start + 1
+        while stop < xs.size:
+            scale = max(abs(float(xs[start])), abs(float(xs[stop])))
+            if xs[stop] - xs[start] <= _ROUNDING_TIE_RTOL * scale:
+                stop += 1
+            else:
+                break
+        if stop - start > 1:
+            snapped[order[start:stop]] = float(np.median(xs[start:stop]))
+        start = stop
+    return snapped
+
+
 def _equal_count_bin_percentiles(
     x: npt.NDArray[np.float64],
     y: npt.NDArray[np.float64],
@@ -359,6 +398,7 @@ def _equal_count_bin_percentiles(
         of shape ``(n_out, len(quantiles))``.
     """
     n_bins = _validate_positive_int(n_bins, "n_bins")
+    x = _snap_rounding_ties(x)
     raw_edges = np.quantile(x, np.linspace(0.0, 1.0, n_bins + 1))
     unique_edges, counts = np.unique(raw_edges, return_counts=True)
     if len(unique_edges) == 1:
