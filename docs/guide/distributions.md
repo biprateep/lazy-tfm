@@ -75,7 +75,7 @@ quantile ensemble back (both need the `qp` extra, see {doc}`../installation`).
 
 ### Operations by distribution kind
 
-The table below lists every public attribute and method on the five
+The table below lists the operations on the five
 distribution kinds: {class}`~lazy.distributions.HistogramDistribution` (Hist),
 {class}`~lazy.distributions.QuantileDistribution` (Quant),
 {class}`~lazy.distributions.MixtureDistribution` (Mix), nominal
