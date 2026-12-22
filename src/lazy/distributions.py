@@ -298,7 +298,12 @@ def _knots(quants: _typing.FloatArray, locs: Any) -> tuple[Any, Any]:
 
 
 def _quantile_cdf(
-    quants: _typing.FloatArray, locs: Any, values: _typing.FloatArray
+    quants: _typing.FloatArray,
+    locs: Any,
+    values: _typing.FloatArray,
+    *,
+    clip: bool = True,
+    close_right: _typing.BoolArray | None = None,
 ) -> Any:
     """Each quantile row's CDF at its own values; exact.
 
@@ -310,10 +315,13 @@ def _quantile_cdf(
         locs: Each row's values, non-decreasing, shape (n_rows, n_levels), a
             numpy array or a torch tensor.
         values: Where to evaluate each row, shape (n_rows, n_values).
+        clip: Whether to clip the result into [0, 1].
+        close_right: Optional boolean mask over columns (shape (n_values,))
+            that keeps the upper segment's gradient at ``row[-1]``.
 
     Returns:
-        The cumulative probabilities, within [0, 1], of ``locs``'s kind and
-        shape (n_rows, n_values).
+        The cumulative probabilities, within [0, 1] when ``clip`` is True,
+        of ``locs``'s kind and shape (n_rows, n_values).
     """
     xp = array_api_compat.array_namespace(locs)
     levels, knots = _knots(quants, locs)
@@ -325,18 +333,18 @@ def _quantile_cdf(
             out[row] = np.interp(
                 row_values, knots[row], levels, left=0.0, right=1.0
             )
-        return _unit(out)
+        return _unit(out) if clip else out
     fixed = _arrays.detached(knots)
-    index = (
-        np.array(
-            [
-                np.searchsorted(row, row_values, side="right")
-                for row, row_values in zip(fixed, values, strict=True)
-            ],
-            dtype=np.intp,
-        ).reshape(values.shape)
-        - 1
-    )
+    row_indices = []
+    for row, row_values in zip(fixed, values, strict=True):
+        row_idx = np.searchsorted(row, row_values, side="right") - 1
+        if close_right is not None:
+            row_last = np.searchsorted(row, row[-1], side="left") - 1
+            row_idx = np.where(
+                close_right & (row_values == row[-1]), row_last, row_idx
+            )
+        row_indices.append(row_idx)
+    index = np.array(row_indices, dtype=np.intp).reshape(values.shape)
     last = levels.size - 1
     start = np.clip(index, 0, last - 1)
     rows = np.arange(len(fixed))[:, None]
@@ -352,14 +360,18 @@ def _quantile_cdf(
         index < 0, 0.0, np.where(index >= last, 1.0, levels[start])
     )
     low, high = knots[rows, start], knots[rows, start + 1]
-    slope = xp.asarray(np.diff(levels)[start]) / xp.where(
-        xp.asarray(exact), 1.0, high - low
-    )
+    safe_width = xp.where(xp.asarray(exact), 1.0, high - low)
     # A copy: torch cannot wrap a read-only (broadcast) numpy array.
-    value = slope * (xp.asarray(values.copy()) - low) + xp.asarray(
-        levels[start]
+    frac = (xp.asarray(values.copy()) - low) / safe_width
+    value = (
+        xp.asarray(levels[start]) + xp.asarray(np.diff(levels)[start]) * frac
     )
-    return _unit(xp.where(xp.asarray(exact), xp.asarray(level), value))
+    res = xp.where(xp.asarray(exact), xp.asarray(level), value)
+    if clip:
+        res = _unit(res)
+    val_nan = np.isnan(values)
+    row_nan = xp.any(xp.isnan(knots), axis=1, keepdims=True)
+    return xp.where(xp.asarray(val_nan) | row_nan, float("nan"), res)
 
 
 def _quantile_atoms(
@@ -505,6 +517,7 @@ def _histogram_cdf(
     values: _typing.FloatArray,
     *,
     left: bool = False,
+    clip: bool = True,
 ) -> Any:
     """Histogram rows' CDF at ``values``; exact.
 
@@ -512,8 +525,9 @@ def _histogram_cdf(
         bins: The bucket edges, non-decreasing, shape (n_buckets + 1,).
         probabilities: Each row's renormalized masses, shape (n_rows,
             n_buckets), a numpy array or a torch tensor.
-        values: Where to evaluate, shape (n_values,).
+        values: Where to evaluate, shape (n_values,) or (n_rows, n_values).
         left: When True, evaluate the left limit ``F(y-)`` instead of ``F(y)``.
+        clip: Whether to clip the result into [0, 1].
 
     Returns:
         The cumulative probabilities, of ``probabilities``'s kind and shape
@@ -521,16 +535,24 @@ def _histogram_cdf(
     """
     xp = array_api_compat.array_namespace(probabilities)
     index, fraction = _locate(bins, values, side="left" if left else "right")
-    below = _mass_below(probabilities, slice(None), index)
+    rows: Any = (
+        np.arange(probabilities.shape[0])[:, None]
+        if values.ndim == 2
+        else slice(None)
+    )
+    below = _mass_below(probabilities, rows, index)
     value = _arrays.update(
-        probabilities[:, index], operator.mul, xp.asarray(fraction)
+        probabilities[rows, index], operator.mul, xp.asarray(fraction)
     )
     value = _arrays.update(value, operator.add, below)
     if left:
         value = _arrays.put(value, values <= bins[0], 0.0)
-        return _unit(_arrays.put(value, values > bins[-1], 1.0))
-    value = _arrays.put(value, values < bins[0], 0.0)
-    return _unit(_arrays.put(value, values >= bins[-1], 1.0))
+        value = _arrays.put(value, values > bins[-1], 1.0)
+    else:
+        value = _arrays.put(value, values < bins[0], 0.0)
+        value = _arrays.put(value, values >= bins[-1], 1.0)
+    value = _arrays.put(value, np.isnan(values), float("nan"))
+    return _unit(value) if clip else value
 
 
 def _mass_below(probabilities: Any, rows: Any, index: Any) -> Any:
