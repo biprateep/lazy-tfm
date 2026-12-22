@@ -549,10 +549,20 @@ def test_blocked_scoring_matches_the_whole_array_on_a_trapezoid_grid(
     )
     assert est.score(X, y, y_grid=grid) == -lazy.metrics.crps(y, grid, pdfs)
     assert est.score(X, y) == lazy.metrics.density_scorer("auto")(est, X, y)
-    pd.testing.assert_frame_equal(
-        est.evaluate(X, y, method="mode", y_grid=grid),
-        lazy.metrics.summarize(y, grid, pdfs, label=est.name_, point="mode"),
+    got_eval = est.evaluate(X, y, method="mode", y_grid=grid)
+    legacy = lazy.metrics.summarize(
+        y, grid, pdfs, label=est.name_, point="mode"
     )
+    assert list(got_eval.columns[: len(legacy.columns)]) == list(legacy.columns)
+    pd.testing.assert_frame_equal(got_eval[legacy.columns], legacy)
+    assert list(got_eval.columns[len(legacy.columns) :]) == [
+        "mae",
+        "rmse",
+        "coverage_0.68",
+        "width_0.68",
+        "coverage_0.95",
+        "width_0.95",
+    ]
 
 
 def test_evaluate_scores_plain_residuals_by_default(data):

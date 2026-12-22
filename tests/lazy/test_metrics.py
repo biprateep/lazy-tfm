@@ -18,6 +18,7 @@ import lazy
 from lazy import distributions
 from lazy import grid as grid_lib
 from lazy import metrics
+from lazy.models import registry
 
 GRID = np.linspace(0.0, 2.0, 401)
 
@@ -953,14 +954,29 @@ def test_native_scores_match_closed_form_uniform():
         -expected_crps, rel=1e-12, abs=1e-12
     )
 
-    # Explicit y_grid stays bit-identical to metrics.summarize.
+    # Explicit y_grid stays bit-identical to metrics.summarize on legacy cols.
     grid = lazy.Grid.linear(0.5, 3.5, 20, normalization="histogram")
     pdfs = model.predict_proba(X, grid)
+    got_grid = model.evaluate(X, y, y_grid=grid)
+    legacy_grid = metrics.summarize(
+        y, grid, pdfs, point="median", label=model.name_
+    )
+    assert list(got_grid.columns[: len(legacy_grid.columns)]) == list(
+        legacy_grid.columns
+    )
     pd.testing.assert_frame_equal(
-        model.evaluate(X, y, y_grid=grid),
-        metrics.summarize(y, grid, pdfs, point="median", label=model.name_),
+        got_grid[legacy_grid.columns],
+        legacy_grid,
         check_exact=True,
     )
+    assert list(got_grid.columns[len(legacy_grid.columns) :]) == [
+        "mae",
+        "rmse",
+        "coverage_0.68",
+        "width_0.68",
+        "coverage_0.95",
+        "width_0.95",
+    ]
 
 
 def test_native_scores_for_quantile_and_mixture_distributions():
@@ -1674,27 +1690,47 @@ def test_metrics_evaluate_validation_errors():
     with pytest.raises(TypeError, match="y_pred"):
         metrics.evaluate(y, probs)  # type: ignore[arg-type]
 
+    for bad_cls_kwargs, match in (
+        ({"point": "median"}, "point"),
+        ({"point": "mean"}, "point"),
+        ({"y_grid": grid_lib.Grid.linear(0.0, 1.0, 5)}, "y_grid"),
+        ({"scale": "1+y"}, "scale"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            metrics.evaluate(y, dist, **bad_cls_kwargs)
+
     hist = distributions.HistogramDistribution(
         np.array([0.0, 1.0, 2.0]), np.array([[0.4, 0.6], [0.5, 0.5]])
     )
-    with pytest.raises(NotImplementedError, match="continuous"):
-        metrics.evaluate([0.5, 1.5], hist)  # type: ignore[arg-type]
-
-    rng = np.random.default_rng(74505)
-    X_reg = pd.DataFrame(rng.normal(size=(20, 2)), columns=["a", "b"])
-    y_reg = rng.normal(size=20)
-    reg = standins.HistogramStandIn(n_estimators=2, progress=False).fit(
-        X_reg, y_reg
-    )
-    for bad_kwargs in (
-        {"random_state": 1},
-        {"levels": 0.5},
-        {"random_state": np.array([1, 2])},
+    for bad_cont_kwargs, err_type, match in (
+        ({"metrics": "brier"}, ValueError, "classification"),
+        ({"metrics": ["log_loss"]}, ValueError, "classification"),
+        ({"metrics": ["set_size_0.68"]}, ValueError, "classification"),
+        ({"metrics": ["coverage"], "levels": ()}, ValueError, "levels"),
+        ({"metrics": ["width"], "levels": ()}, ValueError, "levels"),
+        ({"metrics": ["coverage", "coverage_0.68"]}, ValueError, "duplicate"),
+        ({"metrics": ["nonexistent"]}, ValueError, "unknown metric"),
+        ({"metrics": []}, ValueError, "non-empty"),
+        ({"point": "peak_mean"}, ValueError, "peak_mean"),
+        ({"point": "bad"}, ValueError, "point must be one of"),
+        ({"unseen": "floor"}, ValueError, "classification"),
+        ({"scale": "log"}, ValueError, "scale must be one of"),
+        ({"rows": "yes"}, TypeError, "rows"),
+        ({"levels": (0.0,)}, ValueError, "levels"),
+        ({"levels": (0.5, 0.5)}, ValueError, "levels"),
+        ({"random_state": -1}, ValueError, "seed|non-negative|negative"),
     ):
-        with pytest.raises(NotImplementedError, match="regression"):
-            reg.evaluate(X_reg, y_reg, **bad_kwargs)
-    with pytest.raises(TypeError, match="rows"):
-        reg.evaluate(X_reg, y_reg, rows="yes")
+        with pytest.raises(err_type, match=match):
+            metrics.evaluate([0.5, 1.5], hist, **bad_cont_kwargs)
+
+    with pytest.raises(ValueError, match=r"y_pred.*y_true"):
+        metrics.evaluate([0.5], hist)
+    with pytest.raises(ValueError, match="non-finite"):
+        metrics.evaluate([0.5, float("nan")], hist)
+    with pytest.raises(ValueError, match="non-empty"):
+        metrics.evaluate([], hist[:0])
+    with pytest.raises(ValueError, match="y_grid|Grid"):
+        metrics.evaluate([0.5, 1.5], hist, y_grid="native")
 
 
 def test_metric_info_covers_every_evaluate_column():
@@ -1718,16 +1754,15 @@ def test_metric_info_covers_every_evaluate_column():
         seen_cols.update(ev.summary.columns)
         seen_cols.update(ev.rows.columns)
 
-    reg_summary = metrics.summarize_scores(
-        np.array([0.0, 1.0, 2.0]),
-        np.array([0.1, 0.9, 2.2]),
-        np.array([-0.5, -0.4, -0.3]),
-        np.array([0.2, 0.5, 0.8]),
-        label="m",
-        crps_terms=np.array([0.1, 0.2, 0.3]),
-        nll_terms=np.array([0.5, 0.6, 0.7]),
+    hist = distributions.HistogramDistribution(
+        np.array([0.0, 1.0, 2.0, 3.0]),
+        np.array([[0.5, 0.3, 0.2], [0.2, 0.5, 0.3], [0.1, 0.4, 0.5]]),
     )
-    seen_cols.update(reg_summary.columns)
+    ev_reg = metrics.evaluate(
+        np.array([0.4, 1.5, 2.2]), hist, rows=True, label="m"
+    )
+    seen_cols.update(ev_reg.summary.columns)
+    seen_cols.update(ev_reg.rows.columns)
 
     info = metrics.metric_info()
     assert info.index.name == "name"
@@ -1739,38 +1774,404 @@ def test_metric_info_covers_every_evaluate_column():
         {"both", "regression", "classification", "ordered_classification"}
     )
     assert set(info["direction"]).issubset(
-        {"lower", "higher", "zero", "at_least", "none"}
+        {"lower", "higher", "zero", "at_least", "nominal", "none"}
     )
     assert info.loc["accuracy", "direction"] == "higher"
     assert info.loc["balanced_accuracy", "direction"] == "higher"
     assert info.loc["correct", "direction"] == "higher"
-    for low_col in ("brier", "log_loss", "cde_loss", "crps", "nll"):
+    for low_col in (
+        "brier",
+        "log_loss",
+        "cde_loss",
+        "crps",
+        "nll",
+        "mae",
+        "rmse",
+        "abs_error",
+    ):
         assert info.loc[low_col, "direction"] == "lower"
+    assert info.loc["residual", "direction"] == "zero"
     assert info.loc["set_coverage_0.68", "direction"] == "at_least"
     assert info.loc["set_coverage_0.95", "direction"] == "at_least"
+    assert info.loc["coverage_0.68", "direction"] == "nominal"
+    assert info.loc["coverage_0.95", "direction"] == "nominal"
+    assert info.loc["width_0.68", "direction"] == "none"
+    assert info.loc["width_0.95", "direction"] == "none"
     assert info.loc["log_loss", "units"] == "nats"
     assert info.loc["entropy", "units"] == "nats"
     assert info.loc["nll", "units"] == "nats"
     assert info.loc["nll", "label"] == "NLL"
     assert info.loc["crps", "label"] == "CRPS"
-    assert info.loc["pit", "task"] == "ordered_classification"
-    for future_col in (
-        "mae",
-        "rmse",
-        "coverage_0.5",
-        "width_0.9",
-        "residual",
-        "abs_error",
-    ):
-        assert future_col not in info.index
+    for both_col in ("pit", "y_true", "y_pred"):
+        assert info.loc[both_col, "task"] == "both"
 
     custom_levels = (0.5, 0.9)
     dist = distributions.CategoricalDistribution(probs, classes, ordered=True)
-    ev_custom = metrics.evaluate(
+    ev_custom_cls = metrics.evaluate(
         ["a", "b"], dist, levels=custom_levels, rows=True
     )
+    ev_custom_reg = metrics.evaluate(
+        np.array([0.4, 1.5, 2.2]), hist, levels=custom_levels, rows=True
+    )
     info_custom = metrics.metric_info(levels=custom_levels)
-    custom_cols = set(ev_custom.summary.columns) | set(ev_custom.rows.columns)
+    custom_cols = (
+        set(ev_custom_cls.summary.columns)
+        | set(ev_custom_cls.rows.columns)
+        | set(ev_custom_reg.summary.columns)
+        | set(ev_custom_reg.rows.columns)
+    )
     assert custom_cols.issubset(set(info_custom.index))
     assert info_custom.loc["set_coverage_0.5", "direction"] == "at_least"
     assert info_custom.loc["set_coverage_0.9", "direction"] == "at_least"
+    assert info_custom.loc["coverage_0.5", "direction"] == "nominal"
+    assert info_custom.loc["width_0.9", "direction"] == "none"
+
+
+# --------------------------------------------------------------------------
+# Continuous distribution evaluation and streaming parity
+# --------------------------------------------------------------------------
+
+
+def test_continuous_evaluate_matches_closed_form_uniform_and_quantile():
+    low, high = 2.0, 7.0
+    span = high - low
+    y = np.array([2.1, 3.0, 4.5, 6.2, 8.0])
+    uniform = distributions.HistogramDistribution(
+        np.array([low, high]), np.ones((len(y), 1))
+    )
+    before = copy.deepcopy(uniform)
+    ev = metrics.evaluate(y, uniform, rows=True, label="u")
+    np.testing.assert_array_equal(uniform.bins, before.bins)
+    np.testing.assert_array_equal(uniform.masses, before.masses)
+
+    u = (y - low) / span
+    expected_crps = np.where(
+        u < 0.0,
+        low - y + span / 3.0,
+        np.where(
+            u > 1.0,
+            y - high + span / 3.0,
+            span * (u**2 - u + 1.0 / 3.0),
+        ),
+    )
+    np.testing.assert_allclose(
+        ev.rows["crps"].to_numpy(), expected_crps, rtol=1e-12, atol=1e-12
+    )
+    assert ev.summary["crps"].iloc[0] == pytest.approx(
+        float(np.mean(expected_crps)), rel=1e-12, abs=1e-12
+    )
+    # Interior rows match the exact (b - a)(u^2 - u + 1/3) formula directly.
+    interior = slice(0, 4)
+    np.testing.assert_allclose(
+        ev.rows["crps"].to_numpy()[interior],
+        span * (u[interior] ** 2 - u[interior] + 1.0 / 3.0),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        ev.rows["width_0.68"].to_numpy(), 0.68 * span, rtol=1e-12, atol=1e-12
+    )
+    assert ev.summary["width_0.68"].iloc[0] == pytest.approx(
+        0.68 * span, rel=1e-12, abs=1e-12
+    )
+    expected_cov68 = (y >= low + 0.16 * span) & (y <= high - 0.16 * span)
+    np.testing.assert_array_equal(
+        ev.rows["coverage_0.68"].to_numpy(), expected_cov68
+    )
+    assert ev.summary["coverage_0.68"].iloc[0] == pytest.approx(
+        float(np.mean(expected_cov68)), rel=1e-12, abs=1e-15
+    )
+
+    # Known medians on QuantileDistribution with skewed residuals.
+    medians = np.array([1.0, 2.0, 3.0, 4.0, 10.0])
+    locs = np.column_stack([medians - 1.0, medians, medians + 1.5])
+    q_dist = distributions.QuantileDistribution([0.2, 0.5, 0.8], locs)
+    q_y = np.array([0.5, 2.0, 3.5, 4.2, 2.0])
+    for scale in ("none", "1+y"):
+        ev_q = metrics.evaluate(q_y, q_dist, scale=scale, rows=True)
+        err = (medians - q_y) / (1.0 + q_y) if scale == "1+y" else medians - q_y
+        abs_err = np.abs(err)
+        assert ev_q.summary["bias"].iloc[0] == pytest.approx(
+            float(np.median(err)), rel=1e-12, abs=1e-12
+        )
+        assert ev_q.summary["mae"].iloc[0] == pytest.approx(
+            float(np.mean(abs_err)), rel=1e-12, abs=1e-12
+        )
+        assert ev_q.summary["rmse"].iloc[0] == pytest.approx(
+            float(np.sqrt(np.mean(err**2))), rel=1e-12, abs=1e-12
+        )
+        assert ev_q.summary["median_abs_error"].iloc[0] == pytest.approx(
+            float(np.median(abs_err)), rel=1e-12, abs=1e-12
+        )
+        assert ev_q.summary["mae"].iloc[0] != pytest.approx(
+            ev_q.summary["rmse"].iloc[0], abs=1e-3
+        )
+        assert ev_q.summary["mae"].iloc[0] != pytest.approx(
+            ev_q.summary["median_abs_error"].iloc[0], abs=1e-3
+        )
+        np.testing.assert_allclose(
+            ev_q.rows["residual"].to_numpy(), err, rtol=1e-12, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            ev_q.rows["abs_error"].to_numpy(), abs_err, rtol=1e-12, atol=1e-12
+        )
+
+
+@pytest.mark.parametrize("y_grid_mode", ["native", "histogram", "trapezoid"])
+def test_model_evaluate_matches_retained_and_single_pass(
+    monkeypatch, y_grid_mode
+):
+    rng = np.random.default_rng(74510)
+    X_tr = pd.DataFrame(rng.normal(size=(40, 3)), columns=["a", "b", "c"])
+    y_tr = X_tr["a"].to_numpy() * 0.7 + rng.normal(size=40) * 0.3
+    X_te = pd.DataFrame(
+        rng.normal(size=(15, 3)),
+        columns=["a", "b", "c"],
+        index=[f"obj_{i}" for i in range(15)],
+    )
+    y_te = pd.Series(
+        X_te["a"].to_numpy() * 0.7 + rng.normal(size=15) * 0.3,
+        index=[f"y_{i}" for i in range(15)],
+    )
+    grid = (
+        None
+        if y_grid_mode == "native"
+        else grid_lib.Grid.linear(-3.0, 3.0, 40, normalization=y_grid_mode)
+    )
+
+    monkeypatch.setitem(registry.ESTIMATORS, "tabicl", standins.QuantileStandIn)
+    estimators = [
+        standins.HistogramStandIn(n_estimators=2, chunk_size=4, progress=False),
+        standins.QuantileStandIn(n_estimators=2, chunk_size=4, progress=False),
+        lazy.LazyModel("tabicl", n_estimators=2, chunk_size=4, progress=False),
+        lazy.make_pipeline(
+            preprocessing.StandardScaler(),
+            standins.HistogramStandIn(
+                n_estimators=2, chunk_size=4, progress=False
+            ),
+        ),
+        lazy.LazyEnsembleModel(
+            [
+                standins.HistogramStandIn(
+                    n_estimators=2, chunk_size=4, progress=False
+                ),
+                standins.QuantileStandIn(
+                    n_estimators=2, chunk_size=4, progress=False
+                ),
+            ],
+            pooling="linear",
+        ),
+        lazy.LazyEnsembleModel(
+            [
+                standins.HistogramStandIn(
+                    n_estimators=2, chunk_size=4, progress=False
+                ),
+                standins.QuantileStandIn(
+                    n_estimators=2, chunk_size=4, progress=False
+                ),
+            ],
+            pooling="quantile",
+        ),
+    ]
+    for est in estimators:
+        est.fit(X_tr, y_tr)
+        dist = est.predict_distribution(X_te)
+        dist_copy = copy.deepcopy(dist)
+        label = (
+            est[-1].name_ if isinstance(est, lazy.LazyPipeline) else est.name_
+        )
+        point = "mode" if y_grid_mode != "native" else "median"
+        kw = {} if y_grid_mode == "native" else {"method": point}
+        ev_model = est.evaluate(
+            X_te,
+            y_te,
+            y_grid=grid,
+            scale="1+y",
+            random_state=7,
+            rows=True,
+            **kw,
+        )
+        ev_retained = metrics.evaluate(
+            y_te,
+            dist,
+            point=point,
+            y_grid=grid,
+            scale="1+y",
+            random_state=7,
+            rows=True,
+            label=label,
+        )
+        pd.testing.assert_frame_equal(
+            ev_model.summary,
+            ev_retained.summary,
+            check_exact=False,
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        assert list(ev_model.rows.index) == list(X_te.index)
+        assert list(ev_retained.rows.index) == list(y_te.index)
+        pd.testing.assert_frame_equal(
+            ev_model.rows.reset_index(drop=True),
+            ev_retained.rows.reset_index(drop=True),
+            check_exact=False,
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        # Verify retained distribution was never mutated.
+        np.testing.assert_array_equal(dist.cdf(y_te), dist_copy.cdf(y_te))
+
+    # Single forward pass and zero fits on fake backend; zero passes on errors.
+    model = standins.HistogramStandIn(
+        n_estimators=2, chunk_size=5, progress=False
+    ).fit(X_tr, y_tr)
+    fit_calls = 0
+    chunk_calls = 0
+    orig_fit = model._fit
+    orig_chunks = model._distribution_chunks
+
+    def count_fit(*args, **kwargs):
+        nonlocal fit_calls
+        fit_calls += 1
+        return orig_fit(*args, **kwargs)
+
+    def count_chunks(*args, **kwargs):
+        nonlocal chunk_calls
+        chunk_calls += 1
+        yield from orig_chunks(*args, **kwargs)
+
+    model._fit = count_fit
+    model._distribution_chunks = count_chunks
+    for bad_kwargs, err_type, match in (
+        ({"metrics": "brier"}, ValueError, "classification"),
+        ({"levels": (1.5,)}, ValueError, "levels"),
+        ({"scale": "log"}, ValueError, "scale"),
+        ({"method": "z_mode"}, ValueError, "method"),
+        ({"unseen": "floor"}, ValueError, "classification"),
+        ({"rows": "yes"}, TypeError, "rows"),
+        ({"random_state": -1}, ValueError, "seed|non-negative|negative"),
+    ):
+        with pytest.raises(err_type, match=match):
+            model.evaluate(X_te, y_te, **bad_kwargs)
+        assert chunk_calls == 0
+    with pytest.raises(ValueError, match=r"X has 15 rows but y has 5 values"):
+        model.evaluate(X_te, y_te[:5])
+    assert chunk_calls == 0
+
+    df_out = model.evaluate(X_te, y_te, rows=False)
+    ev_out = model.evaluate(X_te, y_te, rows=True)
+    assert isinstance(df_out, pd.DataFrame)
+    assert isinstance(ev_out, metrics.Evaluation)
+    assert fit_calls == 0
+    assert chunk_calls == 2
+
+    # When X is numpy and y is a pandas Series, rows keeps y.index.
+    ev_y_idx = model.evaluate(X_te.to_numpy(), y_te, rows=True)
+    assert list(ev_y_idx.rows.index) == list(y_te.index)
+
+
+def test_continuous_evaluate_chunk_invariance_with_atoms_exact():
+    rng = np.random.default_rng(74511)
+    n = 17
+    X = pd.DataFrame({"x": rng.normal(size=n)})
+    y = np.zeros(n)
+
+    def make_atom(m):
+        locs = np.tile(np.array([0.0, 0.0, 0.0, 1.0, 2.0]), (m, 1))
+        return distributions.QuantileDistribution(
+            np.array([0.0, 0.25, 0.5, 0.75, 1.0]), locs
+        )
+
+    ref_model = _FixedDistributionDummy(make_atom, chunk_size=0).fit(X, y)
+    with warnings.catch_warnings(record=True) as ref_warns:
+        warnings.simplefilter("always")
+        ev_one = ref_model.evaluate(X, y, random_state=13, rows=True)
+    assert sum(issubclass(w.category, lazy.LazyWarning) for w in ref_warns) == 1
+
+    for chunk_size in (1, 3, 7):
+        chunked = _FixedDistributionDummy(make_atom, chunk_size=chunk_size).fit(
+            X, y
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            ev_chunk = chunked.evaluate(X, y, random_state=13, rows=True)
+        assert (
+            sum(issubclass(w.category, lazy.LazyWarning) for w in caught) == 1
+        )
+        pd.testing.assert_frame_equal(
+            ev_chunk.summary, ev_one.summary, check_exact=True
+        )
+        pd.testing.assert_frame_equal(
+            ev_chunk.rows, ev_one.rows, check_exact=True
+        )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        ev_other_seed = ref_model.evaluate(X, y, random_state=99, rows=True)
+    assert not np.array_equal(
+        ev_one.rows["pit"].to_numpy(), ev_other_seed.rows["pit"].to_numpy()
+    )
+
+    # Explicit nll at atom and cde_loss with atom anywhere raise by name.
+    with pytest.raises(ValueError, match="nll"):
+        metrics.evaluate(y, make_atom(n), metrics="nll")
+    with pytest.raises(ValueError, match="nll"):
+        metrics.evaluate(y, make_atom(n), metrics=["crps", "nll"])
+    with pytest.raises(ValueError, match="cde_loss"):
+        metrics.evaluate(np.full(n, 1.5), make_atom(n), metrics="cde_loss")
+
+    # Explicit nll (atom away from truth) and explicit crps at atom succeed.
+    with warnings.catch_warnings(record=True) as clean_warns:
+        warnings.simplefilter("always")
+        nll_away = metrics.evaluate(
+            np.full(n, 1.5), make_atom(n), metrics="nll", rows=True
+        )
+        crps_atom = metrics.evaluate(y, make_atom(n), metrics="crps", rows=True)
+    assert (
+        sum(issubclass(w.category, lazy.LazyWarning) for w in clean_warns) == 0
+    )
+    assert np.isfinite(nll_away.summary["nll"].iloc[0])
+    assert np.isfinite(crps_atom.summary["crps"].iloc[0])
+    assert "residual" not in crps_atom.rows.columns
+    assert "abs_error" not in crps_atom.rows.columns
+    assert "pit" in crps_atom.rows.columns
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize(
+    ("backend", "kwargs"),
+    [
+        ("tabpfn", {"version": "v3.5-fast"}),
+        ("tabicl", {}),
+    ],
+)
+def test_evaluate_one_pass_matches_retained_on_cpu_checkpoint(backend, kwargs):
+    pytest.importorskip(backend)
+    rng = np.random.default_rng(74512)
+    X = pd.DataFrame(rng.normal(size=(80, 4)), columns=list("abcd"))
+    y = X["a"].to_numpy() + 0.5 * X["b"].to_numpy() + rng.normal(0.0, 0.2, 80)
+    X_tr, y_tr = X.iloc[:60], y[:60]
+    X_te, y_te = X.iloc[60:], y[60:]
+    model = lazy.LazyModel(
+        backend, device="cpu", chunk_size=5, progress=False, **kwargs
+    ).fit(X_tr, y_tr)
+    ev_one_pass = model.evaluate(X_te, y_te, random_state=7, rows=True)
+    dist = model.predict_distribution(X_te)
+    ev_retained = metrics.evaluate(
+        y_te, dist, random_state=7, rows=True, label=model.name_
+    )
+    pd.testing.assert_frame_equal(
+        ev_one_pass.summary,
+        ev_retained.summary,
+        check_exact=False,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    assert list(ev_one_pass.rows.index) == list(X_te.index)
+    assert list(ev_retained.rows.index) == list(range(len(y_te)))
+    pd.testing.assert_frame_equal(
+        ev_one_pass.rows.reset_index(drop=True),
+        ev_retained.rows.reset_index(drop=True),
+        check_exact=False,
+        rtol=1e-12,
+        atol=1e-12,
+    )

@@ -1649,12 +1649,23 @@ def test_blocked_scoring_matches_the_whole_array(
     assert model.score(X_test, z_test) == pytest.approx(
         lazy.metrics.density_scorer("auto")(model, X_test, z_test), rel=1e-12
     )
+    got_eval = model.evaluate(X_test, z_test, method="peak_mean", y_grid=grid)
+    legacy = whole["evaluate"]
+    assert list(got_eval.columns[: len(legacy.columns)]) == list(legacy.columns)
     pd.testing.assert_frame_equal(
-        model.evaluate(X_test, z_test, method="peak_mean", y_grid=grid),
-        whole["evaluate"],
+        got_eval[legacy.columns],
+        legacy,
         check_exact=False,
         rtol=1e-12,
     )
+    assert list(got_eval.columns[len(legacy.columns) :]) == [
+        "mae",
+        "rmse",
+        "coverage_0.68",
+        "width_0.68",
+        "coverage_0.95",
+        "width_0.95",
+    ]
 
 
 # A NumPy integer, as a parameter grid supplies, must align blocks as an int.

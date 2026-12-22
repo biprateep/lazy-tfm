@@ -623,17 +623,17 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 :func:`lazy.metrics.point_metrics`.
             unseen: What a classifier does with a label outside its
                 classes, one of :data:`lazy.metrics.UNSEEN`.
-            metrics: Optional metric name or sequence of names for a
-                classifier (see :func:`lazy.metrics.evaluate`).
-            levels: Credible-set coverage levels in ``(0, 1)`` for a
-                classifier.
-            random_state: Seed or NumPy Generator for the randomized PIT of
-                ordered classes when ``rows=True``.
+            metrics: Optional metric name or sequence of names (see
+                :func:`lazy.metrics.evaluate`).
+            levels: Coverage levels in ``(0, 1)`` for central intervals
+                (regression) or credible sets (classification).
+            random_state: Seed or NumPy Generator for the randomized PIT at
+                continuous atoms and on ordered classes.
             rows: If ``True``, return :class:`lazy.metrics.Evaluation` with
                 per-object rows (preserving ``X.index`` when ``X`` is a
-                pandas object). When both ``X`` and ``y`` carry a pandas
-                index, rows are matched by position and ``rows`` takes the
-                index of ``X``.
+                pandas object, else ``y.index`` when ``y`` is a pandas
+                object). When both ``X`` and ``y`` carry a pandas index, rows
+                are matched by position and ``rows`` takes the index of ``X``.
 
         Returns:
             The result of

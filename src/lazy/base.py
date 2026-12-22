@@ -998,13 +998,14 @@ class BaseDensityRegressor(
     ) -> pd.DataFrame | metrics_lib.Evaluation:
         """Scores predictions for ``X`` in blocks using :mod:`lazy.metrics`.
 
-        Rows are predicted and scored a block at a time, as in
-        :meth:`predict`. When ``y_grid`` is ``None`` for a regression model,
-        ``crps``, ``nll``, ``cde_loss``, and PIT values are computed directly
-        on the native distribution (rows with a point mass at the true value
-        report ``NaN`` for ``nll`` and ``cde_loss`` with one ``LazyWarning``).
-        Pass an explicit ``y_grid`` (such as ``model.grid_``) to score on a
-        grid as :func:`lazy.metrics.summarize` does. When ``y_grid`` is
+        Rows are predicted and scored a block at a time through the same row
+        builder as :func:`lazy.metrics.evaluate`. When ``y_grid`` is ``None``
+        for a regression model, ``crps``, ``nll``, ``cde_loss``, central
+        intervals (``coverage_<level>``, ``width_<level>``), and PIT values
+        are computed directly on the native distribution (with ``metrics=None``,
+        rows with a point mass at the true value report ``NaN`` for ``nll``
+        and ``cde_loss`` with one ``LazyWarning``). Pass an explicit ``y_grid``
+        (such as ``model.grid_``) to score on a grid. When ``y_grid`` is
         ``None`` and ``method`` is ``"median"`` (the regression default) or
         ``"mean"``, point estimates come from the same native forecasts.
         Classifiers delegate to :func:`lazy.metrics.evaluate` in one forward
@@ -1022,38 +1023,42 @@ class BaseDensityRegressor(
                 for ``"median"`` and ``"mean"``). Pass an explicit grid (such
                 as ``model.grid_``) for grid scoring. Classifiers refuse a
                 grid.
-            scale: How the point metrics (bias, scatter, outlier rates)
-                scale residuals. ``"none"``, the default, scores the plain
-                ``prediction - y``, in the target's units, outlier
+            scale: How the point metrics (bias, scatter, MAE, RMSE, outlier
+                rates) scale residuals. ``"none"``, the default, scores the
+                plain ``prediction - y``, in the target's units, outlier
                 thresholds included; ``"1+y"`` divides it by ``1 + y``, the
                 photometric-redshift convention, which DC1's numbers need.
                 See :func:`lazy.metrics.point_metrics`.
             unseen: What a classifier does with a label outside
-                ``classes_``, as in :meth:`score`.
-            metrics: Optional metric name or sequence of names for a
-                classifier (see :func:`lazy.metrics.evaluate`).
-            levels: Credible-set coverage levels in ``(0, 1)`` for a
-                classifier.
-            random_state: Seed or NumPy Generator for the randomized PIT of
-                ordered classes when ``rows=True``.
+                ``classes_``, as in :meth:`score`. Regressors accept only
+                ``"raise"``.
+            metrics: Optional metric name or sequence of names (see
+                :func:`lazy.metrics.evaluate`).
+            levels: Coverage levels in ``(0, 1)`` for central intervals
+                (regression) or credible sets (classification).
+            random_state: Seed or NumPy Generator for the randomized PIT at
+                continuous atoms and on ordered classes.
             rows: If ``True``, return :class:`lazy.metrics.Evaluation` with
                 per-object rows (preserving ``X.index`` when ``X`` is a
-                pandas object). When both ``X`` and ``y`` carry a pandas
-                index, rows are matched by position and ``rows`` takes the
-                index of ``X``.
+                pandas object, else ``y.index`` when ``y`` is a pandas
+                object). When both ``X`` and ``y`` carry a pandas index, rows
+                are matched by position and ``rows`` takes the index of ``X``.
 
         Returns:
             A one-row table labeled with :attr:`name_`; its ``scale``
-            column records the choice. A classifier gives the result of
-            :func:`lazy.metrics.evaluate` (with ``rows=True`` returning
-            ``Evaluation(summary, rows)``); it takes only ``method=None`` or
-            ``"mode"``, ``scale="none"`` and no ``y_grid``.
+            column records the choice, and regression summaries include
+            ``mae``, ``rmse``, ``coverage_<level>``, and ``width_<level>``
+            alongside the point, density, and PIT metrics. A classifier gives
+            the result of :func:`lazy.metrics.evaluate` (with ``rows=True``
+            returning ``Evaluation(summary, rows)``); it takes only
+            ``method=None`` or ``"mode"``, ``scale="none"`` and no ``y_grid``.
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
-            ValueError: If ``X`` has no rows.
-            NotImplementedError: If ``metrics``, ``levels``, ``random_state``,
-                or ``rows=True`` are customized on a regressor.
+            TypeError: If ``rows`` is not a bool.
+            ValueError: If ``X`` has no rows, ``y`` disagrees with ``X`` or
+                contains non-finite values, or any option is invalid for the
+                fitted task.
         """
         validation.check_is_fitted(self)
         if self._classifies():
@@ -1089,42 +1094,68 @@ class BaseDensityRegressor(
                 assert isinstance(result, metrics_lib.Evaluation)
                 result.rows.index = x_index
             return result
-        if not isinstance(rows, bool):
-            raise TypeError(f"rows must be a bool: {rows=}")
-        if (
-            metrics is not None
-            or rows
-            or not metrics_lib._is_default_levels(levels)  # noqa: SLF001 - same package.
-            or not metrics_lib._is_default_random_state(random_state)  # noqa: SLF001 - same package.
-        ):
-            raise NotImplementedError(
-                "metrics, levels, random_state, and rows on regression"
-                " evaluate are not implemented yet"
+        resolved, _, checked_levels, selected, rng = (
+            metrics_lib._validate_continuous_evaluate_args(  # noqa: SLF001 - same package.
+                method,
+                y_grid,
+                scale,
+                metrics,
+                levels,
+                unseen,
+                random_state,
+                rows,
+                has_default_grid=True,
+                point_arg_name="method",
             )
-        resolved = _check_method("median" if method is None else method)
-        if scale not in metrics_lib.SCALES:
-            raise ValueError(
-                f"scale must be one of {metrics_lib.SCALES}: {scale=}"
-            )
-        scores = self._row_scores(
-            X,
-            y,
-            y_grid,
-            metrics_lib.DENSITY_SCORES,
-            resolved,
-            allow_atom_nan=True,
         )
-        assert scores.point is not None
-        return metrics_lib.summarize_scores(
-            scores.y,
-            scores.point,
-            scores.terms["cde_loss"],
-            scores.pit,
+        x_index = (
+            X.index.copy() if isinstance(X, (pd.DataFrame, pd.Series)) else None
+        )
+        if isinstance(y, (pd.Series, pd.DataFrame)):
+            y_index: pd.Index | None = y.index.copy()
+        elif isinstance(y, pd.Index):
+            y_index = y.copy()
+        else:
+            y_index = None
+        row_index = x_index if x_index is not None else y_index
+        X_checked = self._check_features(X)
+        y_checked = _inputs.check_target(y, len(X_checked))
+        if y_grid is None:
+            point_grid = (
+                self._resolve_grid(None)
+                if resolved not in _NATIVE_POINT_ESTIMATORS
+                else None
+            )
+            with _closing_chunks(
+                self._distribution_chunks(X_checked)
+            ) as chunks:
+                return metrics_lib._evaluate_continuous_chunks(  # noqa: SLF001 - same package.
+                    y_checked,
+                    chunks,
+                    point=resolved,
+                    scale=scale,
+                    checked_levels=checked_levels,
+                    selected=selected,
+                    metrics_requested=metrics,
+                    rng=rng,
+                    rows=rows,
+                    label=self.name_,
+                    row_index=row_index,
+                    point_grid=point_grid,
+                )
+        grid = self._resolve_grid(y_grid)
+        return metrics_lib._evaluate_grid_blocks(  # noqa: SLF001 - same package.
+            y_checked,
+            grid,
+            self._density_blocks(X_checked, grid),
             point=resolved,
-            label=self.name_,
             scale=scale,
-            crps_terms=scores.terms["crps"],
-            nll_terms=scores.terms["nll"],
+            checked_levels=checked_levels,
+            selected=selected,
+            metrics_requested=metrics,
+            rows=rows,
+            label=self.name_,
+            row_index=row_index,
         )
 
     # -- helpers -----------------------------------------------------------
