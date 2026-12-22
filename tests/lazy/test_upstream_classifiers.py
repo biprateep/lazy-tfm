@@ -611,7 +611,11 @@ def test_the_class_recipes_are_what_the_checkpoints_store(version):
     )
     expected_temp = recipe.pop("SOFTMAX_TEMPERATURE")
     recipe.pop("REGRESSION_Y_PREPROCESS_TRANSFORMS", None)
-    assert {k: fields[k] for k in recipe} == recipe
+    # lazy disables FINGERPRINT_FEATURE in its pinned recipes.
+    assert recipe["FINGERPRINT_FEATURE"] is False
+    assert {k: fields[k] for k in recipe if k != "FINGERPRINT_FEATURE"} == {
+        k: v for k, v in recipe.items() if k != "FINGERPRINT_FEATURE"
+    }
     assert stored.SOFTMAX_TEMPERATURE == expected_temp
     assert stored.AVERAGE_BEFORE_SOFTMAX is False
     assert (
