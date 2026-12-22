@@ -103,24 +103,19 @@ or model encodes no item twice.
 
 import argparse
 from collections.abc import Sequence
-import datetime
-import hashlib
 import itertools
 import json
-import os
 import pathlib
 import sys
 import time
 import traceback
 from typing import Any
 import uuid
-import warnings
 
 import _common
 import numpy as np
 import pandas as pd
 from sklearn import model_selection
-import torch
 
 import lazy
 from lazy import _inputs
@@ -351,46 +346,7 @@ def _describe(columns: dict[str, encoders.BaseEncoder]) -> dict[str, Any]:
 
 def _model(spec: str, args: argparse.Namespace) -> lazy.LazyModel:
     """The unfitted model of ``backend`` or ``backend:version``."""
-    backend, _, version = spec.partition(":")
-    params = {"random_state": args.seed, **args.params.get(backend, {})}
-    if version:
-        params["version"] = version
-    return lazy.LazyModel(backend, **params)
-
-
-def _param(text: str) -> tuple[str, str, Any]:
-    """A ``--param``, ``backend.name=value``, for the parser.
-
-    The value is read as JSON where it parses, and is text otherwise.
-
-    Raises:
-        argparse.ArgumentTypeError: If ``text`` is not of that form, or
-            sets ``random_state``, which ``--seed`` sets.
-    """
-    key, equals, value = text.partition("=")
-    backend, dot, name = key.partition(".")
-    if not (equals and dot and backend and name):
-        raise argparse.ArgumentTypeError(f"{text!r} is not backend.name=value")
-    if name == "random_state":
-        raise argparse.ArgumentTypeError("--seed sets random_state")
-    try:
-        return backend, name, json.loads(value)
-    except json.JSONDecodeError:
-        return backend, name, value
-
-
-def _budget(text: str) -> int | None:
-    """A value of ``--n-columns``, for the parser: ``none`` or an integer.
-
-    Raises:
-        argparse.ArgumentTypeError: If it is neither.
-    """
-    try:
-        return None if text == "none" else int(text)
-    except ValueError:
-        raise argparse.ArgumentTypeError(
-            f"{text!r} is neither an integer nor none"
-        ) from None
+    return _common.make_model(spec, args.params, args.seed, task="regression")
 
 
 # The values of ``--table`` that an earlier prototype named otherwise.
@@ -505,7 +461,7 @@ def _row(
             found["kept"] = getattr(model[0], "kept_", None)
     except Exception as error:  # noqa: BLE001 - a benchmark records a failure and goes on.
         traceback.print_exc()
-        found["error"] = _message(error)
+        found["error"] = _common.message(error)
     return found
 
 
@@ -544,37 +500,6 @@ def _write(row: dict[str, Any], out: pathlib.Path) -> None:
     _common.append({column: row.get(column) for column in COLUMNS}, out)
 
 
-def _digest(rows: np.ndarray) -> str:
-    """The SHA-256 of row positions, as int64."""
-    return hashlib.sha256(
-        np.asarray(rows, dtype=np.int64).tobytes()
-    ).hexdigest()
-
-
-def _save(manifest: dict[str, Any], path: pathlib.Path) -> None:
-    """Writes this run's entry of the manifest at ``path``, keeping others.
-
-    The file is replaced whole, so that it is never left half written.
-
-    Raises:
-        ValueError: If ``path`` holds no manifest of this benchmark.
-    """
-    runs = []
-    if path.exists():
-        try:
-            runs = json.loads(path.read_text())["runs"]
-        except (json.JSONDecodeError, KeyError, TypeError) as error:
-            raise ValueError(
-                f"{path} is not a manifest of this benchmark ({error!r}):"
-                " move it away, or write the results to another --out"
-            ) from error
-    runs = [run for run in runs if run["run"] != manifest["run"]]
-    text = json.dumps({"runs": [*runs, manifest]}, indent=1, default=str)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(text + "\n")
-    os.replace(temporary, path)
-
-
 def _parser() -> argparse.ArgumentParser:
     """The options of :func:`main`."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -589,7 +514,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--param",
         action="append",
-        type=_param,
+        type=_common.parse_param,
         default=[],
         help="backend.name=value, a model's parameter, the value read as"
         " JSON where it parses and as text otherwise; may repeat",
@@ -617,7 +542,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--n-columns",
         nargs="+",
-        type=_budget,
+        type=_common.parse_budget,
         default=[120],
         help="the Tabularizer's n_columns; none keeps every column",
     )
@@ -739,11 +664,6 @@ def _model_base(
     }
 
 
-def _now() -> str:
-    """The time in UTC, in ISO 8601 to the second."""
-    return datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
-
-
 def main(argv: Sequence[str] | None = None) -> None:
     """Runs every dataset, model, fold, arm and setting asked for.
 
@@ -753,27 +673,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     """
     args = _parser().parse_args(argv)
     backends = [spec.partition(":")[0] for spec in args.models]
-    args.params = {}
-    for backend, name, value in args.param:
-        if backend not in backends:
-            warnings.warn(
-                f"--param {backend}.{name} is ignored: --models does not run"
-                f" {backend}",
-                stacklevel=1,
-            )
-        args.params.setdefault(backend, {})[name] = value
+    args.params = _common.collect_params(args.param, backends)
     args.encoders = {
         kind: _unique(getattr(args, f"{kind}_encoders"), kind, args)
         for kind in CLASSICAL
     }
     _common.check_header(args.out, COLUMNS)
-    if torch.cuda.is_available():
-        total = torch.cuda.get_device_properties(0).total_memory
-        fraction = min(1.0, args.gpu_memory_gb * 1e9 / total)
-        torch.cuda.set_per_process_memory_fraction(fraction)
+    _common.set_gpu_memory_limit(args.gpu_memory_gb)
     setup = _common.setup(*backends, root=ROOT)
     print(setup, flush=True)
-    start = _now()
+    start = _common.now()
     run = f"{start}-{uuid.uuid4().hex[:8]}"
     manifest: dict[str, Any] = {
         "run": run,
@@ -788,8 +697,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         "started": start,
         "ended": None,
     }
-    path = args.out.with_name(args.out.name + ".manifest.json")
-    _save(manifest, path)
+    path = _common.manifest_path(args.out)
+    _common.save_manifest(manifest, path)
     for name in args.datasets:
         base = {"dataset": name, "run": run, "seed": args.seed}
         try:
@@ -798,7 +707,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             traceback.print_exc()
             for model_spec in args.models:
                 row = _model_base(model_spec, base, args)
-                _write({**row, "error": _message(error)}, args.out)
+                _write({**row, "error": _common.message(error)}, args.out)
             continue
         folds = _folds(data[1], args)
         task = _task(data[1])
@@ -811,13 +720,13 @@ def main(argv: Sequence[str] | None = None) -> None:
                 fold: {
                     "n_train": len(train),
                     "n_test": len(test),
-                    "train_sha256": _digest(train),
-                    "test_sha256": _digest(test),
+                    "train_sha256": _common.digest(train),
+                    "test_sha256": _common.digest(test),
                 }
                 for fold, (train, test) in folds.items()
             },
         }
-        _save(manifest, path)
+        _common.save_manifest(manifest, path)
         for model_spec in args.models:
             # Every model starts from no loaded network, so that the GPU
             # holds one model's at a time.
@@ -825,13 +734,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             model_base = _model_base(model_spec, base, args)
             for fold, rows in folds.items():
                 _fold(model_spec, fold, data, rows, model_base, args)
-    manifest["ended"] = _now()
-    _save(manifest, path)
-
-
-def _message(error: Exception) -> str:
-    """An error as one short line for the results."""
-    return f"{type(error).__name__}: {error}"[:300]
+    manifest["ended"] = _common.now()
+    _common.save_manifest(manifest, path)
 
 
 if __name__ == "__main__":

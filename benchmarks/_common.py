@@ -15,16 +15,21 @@ columns. The benchmarks import this module from their own folder::
     print(_common.setup("tabpfn"))
 """
 
-from collections.abc import Iterator, Sequence
+import argparse
+from collections.abc import Iterator, Mapping, Sequence
 import contextlib
 import csv
+import datetime
 import gc
+import hashlib
 from importlib import metadata
+import json
 import os
 import pathlib
 import platform
 import subprocess
-from typing import Any
+from typing import Any, Literal
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -89,9 +94,9 @@ def setup(*backends: str, root: pathlib.Path | None = None) -> dict[str, str]:
         module = lazy.ESTIMATORS[backend].upstream_package
         upstream += distributions.get(module, [])
     try:
-        ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        ram = float(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
     except (AttributeError, ValueError, OSError):  # Not on Windows.
-        ram = np.nan
+        ram = float("nan")
     return {
         "commit": commit,
         "machine": _cpu(),
@@ -371,6 +376,468 @@ def append(row: dict[str, Any], out: pathlib.Path) -> None:
     check_header(out, list(row))
     pd.DataFrame([row]).to_csv(
         out, mode="a", header=not out.exists(), index=False
+    )
+
+
+def now() -> str:
+    """The current UTC time in ISO 8601 to the second."""
+    return datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
+
+
+def message(error: Exception) -> str:
+    """An error formatted as one short line for benchmark result rows."""
+    return f"{type(error).__name__}: {error}"[:300]
+
+
+def digest(rows: np.ndarray[Any, Any]) -> str:
+    """The SHA-256 hex digest of integer row positions (as int64 bytes)."""
+    return hashlib.sha256(
+        np.asarray(rows, dtype=np.int64).tobytes()
+    ).hexdigest()
+
+
+def format_bytes(size_bytes: int) -> str:
+    """Formats a byte count with decimal and binary units."""
+    if size_bytes >= 1_000_000_000:
+        return (
+            f"{size_bytes:,} bytes / {size_bytes / 1e9:.3f} GB"
+            f" / {size_bytes / 2**30:.3f} GiB"
+        )
+    return (
+        f"{size_bytes:,} bytes / {size_bytes / 1e6:.2f} MB"
+        f" / {size_bytes / 2**20:.2f} MiB"
+    )
+
+
+def parse_param(text: str) -> tuple[str, str, Any]:
+    """Parses a ``--param`` flag of the form ``backend.name=value``.
+
+    The value is parsed as JSON when valid and kept as text otherwise.
+
+    Raises:
+        argparse.ArgumentTypeError: If ``text`` is malformed or sets
+            ``random_state``, which ``--seed`` / ``--seeds`` controls.
+    """
+    key, equals, value = text.partition("=")
+    backend, dot, name = key.partition(".")
+    if not (equals and dot and backend and name):
+        raise argparse.ArgumentTypeError(f"{text!r} is not backend.name=value")
+    if name == "random_state":
+        raise argparse.ArgumentTypeError("--seed sets random_state")
+    try:
+        return backend, name, json.loads(value)
+    except json.JSONDecodeError:
+        return backend, name, value
+
+
+def collect_params(
+    param_items: Sequence[tuple[str, str, Any]],
+    backends: Sequence[str],
+) -> dict[str, dict[str, Any]]:
+    """Groups parsed ``--param`` triples by backend, warning on unused ones."""
+    collected: dict[str, dict[str, Any]] = {}
+    for backend, name, value in param_items:
+        if backend not in backends:
+            warnings.warn(
+                f"--param {backend}.{name} is ignored: --models does not run"
+                f" {backend}",
+                stacklevel=2,
+            )
+        collected.setdefault(backend, {})[name] = value
+    return collected
+
+
+def parse_budget(text: str) -> int | None:
+    """Parses a positive integer budget flag, or ``none`` for uncapped.
+
+    Raises:
+        argparse.ArgumentTypeError: If ``text`` is neither ``none`` nor a
+            positive integer.
+    """
+    if text == "none":
+        return None
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is neither a positive integer nor none"
+        ) from None
+    if value <= 0:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} must be a positive integer or none"
+        )
+    return value
+
+
+def set_gpu_memory_limit(gpu_memory_gb: float) -> None:
+    """Caps PyTorch's per-process CUDA memory allocation when CUDA exists."""
+    import torch  # noqa: PLC0415 - every backend's extra installs it.
+
+    if torch.cuda.is_available():
+        total = torch.cuda.get_device_properties(0).total_memory
+        fraction = min(1.0, gpu_memory_gb * 1e9 / total)
+        torch.cuda.set_per_process_memory_fraction(fraction)
+
+
+def make_model(
+    spec: str,
+    params_by_backend: Mapping[str, Mapping[str, Any]],
+    seed: int,
+    *,
+    task: Literal["regression", "classification"] = "regression",
+) -> Any:
+    """Builds an unfitted ``LazyModel`` or ``LazyClassifier`` from ``spec``.
+
+    Args:
+        spec: ``"backend"`` or ``"backend:version"``.
+        params_by_backend: Per-backend estimator keyword arguments.
+        seed: Random seed passed as ``random_state``.
+        task: ``"regression"`` or ``"classification"``.
+
+    Returns:
+        The unfitted lazy estimator.
+    """
+    backend, _, version = spec.partition(":")
+    params: dict[str, Any] = {
+        "random_state": seed,
+        **params_by_backend.get(backend, {}),
+    }
+    if version:
+        params["version"] = version
+    if task == "classification":
+        return lazy.LazyClassifier(backend, **params)
+    return lazy.LazyModel(backend, **params)
+
+
+def model_identity(
+    spec: str,
+    params_by_backend: Mapping[str, Mapping[str, Any]],
+) -> tuple[str, str, str]:
+    """Returns ``(backend, version, canonical_params_json)`` for ``spec``."""
+    backend, _, version = spec.partition(":")
+    if not version:
+        try:
+            version = lazy.get_checkpoint(backend).version
+        except (KeyError, ValueError):
+            version = ""
+    params_json = json.dumps(
+        dict(params_by_backend.get(backend, {})), sort_keys=True
+    )
+    return backend, version, params_json
+
+
+def manifest_path(out: pathlib.Path) -> pathlib.Path:
+    """Returns the manifest file path paired with results CSV ``out``."""
+    return out.with_name(out.name + ".manifest.json")
+
+
+def load_manifest(path: pathlib.Path) -> list[dict[str, Any]]:
+    """Reads the ``runs`` list from a benchmark manifest (``[]`` if absent).
+
+    Raises:
+        ValueError: If ``path`` exists but is not a valid benchmark manifest.
+    """
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        runs = data["runs"]
+        if not isinstance(runs, list):
+            raise TypeError("'runs' must be a list")
+        return runs
+    except (json.JSONDecodeError, KeyError, TypeError) as error:
+        raise ValueError(
+            f"{path} is not a manifest of this benchmark ({error!r}):"
+            " move it away, or write the results to another --out"
+        ) from error
+
+
+def save_manifest(manifest: dict[str, Any], path: pathlib.Path) -> None:
+    """Atomically inserts or updates ``manifest`` in ``path``.
+
+    Raises:
+        ValueError: If ``path`` exists but is not a valid benchmark manifest.
+    """
+    runs = load_manifest(path)
+    runs = [run for run in runs if run["run"] != manifest["run"]]
+    text = json.dumps({"runs": [*runs, manifest]}, indent=1, default=str)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(text + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _canonical_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
+    """Round-trips settings through JSON so tuples and lists match."""
+    return dict(
+        json.loads(json.dumps(dict(settings), sort_keys=True, default=str))
+    )
+
+
+def _diff_run_keys(
+    ref_commit: str,
+    ref_dirty: bool,
+    ref_settings: Mapping[str, Any],
+    cur_commit: str,
+    cur_dirty: bool,
+    cur_settings: Mapping[str, Any],
+) -> list[str]:
+    """Returns names of commit, dirty flag, or setting keys that differ."""
+    diffs: list[str] = []
+    if ref_commit != cur_commit:
+        diffs.append(f"commit ({ref_commit!r} vs {cur_commit!r})")
+    if ref_dirty != cur_dirty:
+        diffs.append(f"dirty ({ref_dirty!r} vs {cur_dirty!r})")
+    all_keys = sorted(set(ref_settings) | set(cur_settings))
+    for key in all_keys:
+        if ref_settings.get(key) != cur_settings.get(key):
+            diffs.append(
+                f"{key} ({ref_settings.get(key)!r} vs"
+                f" {cur_settings.get(key)!r})"
+            )
+    return diffs
+
+
+def check_manifest_compatible(
+    out: pathlib.Path,
+    *,
+    commit: str,
+    dirty: bool,
+    settings: Mapping[str, Any],
+) -> None:
+    """Refuses to append to ``out`` if prior runs used different settings.
+
+    Raises:
+        ValueError: If ``out`` exists without a manifest, or any prior run
+            differs in ``commit``, ``dirty``, or ``settings``.
+    """
+    mpath = manifest_path(out)
+    if out.exists() and not mpath.exists():
+        raise ValueError(
+            f"{out} exists without manifest {mpath}: write to a new --out"
+        )
+    runs = load_manifest(mpath)
+    cur = _canonical_settings(settings)
+    for run in runs:
+        raw = run.get("comparison_settings", run.get("settings", {}))
+        diffs = _diff_run_keys(
+            str(run.get("commit", "")),
+            bool(run.get("dirty", False)),
+            _canonical_settings(raw),
+            commit,
+            dirty,
+            cur,
+        )
+        if diffs:
+            joined = ", ".join(diffs)
+            raise ValueError(
+                f"{out} manifest run {run.get('run')!r} differs in {joined}:"
+                " refusing to append mixed settings; write to a new --out"
+            )
+
+
+def check_manifest_consistent(out: pathlib.Path) -> None:
+    """Refuses to summarize ``out`` if manifest runs mix commits or settings.
+
+    Raises:
+        ValueError: If ``out`` has two or more manifest runs that differ in
+            ``commit``, ``dirty``, or comparison settings.
+    """
+    runs = load_manifest(manifest_path(out))
+    if len(runs) < 2:
+        return
+    ref = runs[0]
+    ref_commit = str(ref.get("commit", ""))
+    ref_dirty = bool(ref.get("dirty", False))
+    ref_settings = _canonical_settings(
+        ref.get("comparison_settings", ref.get("settings", {}))
+    )
+    for run in runs[1:]:
+        cur_settings = _canonical_settings(
+            run.get("comparison_settings", run.get("settings", {}))
+        )
+        diffs = _diff_run_keys(
+            ref_commit,
+            ref_dirty,
+            ref_settings,
+            str(run.get("commit", "")),
+            bool(run.get("dirty", False)),
+            cur_settings,
+        )
+        if diffs:
+            joined = ", ".join(diffs)
+            raise ValueError(
+                f"{out} manifest mixes runs with different {joined}:"
+                " refusing to summarize mixed settings"
+            )
+
+
+def paired_bootstrap_ci(
+    values: np.ndarray[Any, Any],
+    *,
+    n_boot: int = 10_000,
+    seed: int = 0,
+) -> tuple[float, float]:
+    """Computes a 95% percentile bootstrap CI for the mean of 1-D values.
+
+    Args:
+        values: 1-D array of finite paired differences or log ratios.
+        n_boot: Number of bootstrap resamples.
+        seed: Explicit NumPy RNG seed.
+
+    Returns:
+        ``(low, high)`` 2.5th and 97.5th percentiles, or ``(nan, nan)`` if
+        no finite values are given.
+    """
+    arr = np.asarray(values, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return float("nan"), float("nan")
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, arr.size, size=(n_boot, arr.size))
+    means = arr[idx].mean(axis=1)
+    low, high = np.quantile(means, [0.025, 0.975])
+    return float(low), float(high)
+
+
+def is_backend_cached(
+    backend: str,
+    version: str | None,
+    *,
+    task: Literal["regression", "classification"] = "regression",
+) -> bool:
+    """Checks whether ``backend``'s checkpoint is cached without downloading."""
+    if task == "classification":
+        resolved = version
+        if not resolved:
+            try:
+                resolved = lazy.get_checkpoint(backend).version
+            except (KeyError, ValueError):
+                return False
+        try:
+            return bool(lazy.is_cached(f"{backend}:{resolved}:classifier"))
+        except (KeyError, ValueError):
+            pass
+    try:
+        return bool(lazy.is_cached(backend, version or None))
+    except (KeyError, ValueError):
+        return False
+
+
+def check_time_networks(
+    networks: Sequence[str],
+    *,
+    check_weights: bool = True,
+    download_weights: bool = False,
+) -> None:
+    """Verifies packages and cached weights for pretrained time encoders.
+
+    Raises:
+        RuntimeError: If any network's extra is missing or weights are not
+            cached (when ``check_weights`` is True and ``download_weights``
+            is False), with exact install or prefetch commands.
+    """
+    missing_pkgs: list[tuple[str, str]] = []
+    probe = [np.zeros((2, 1), dtype=np.float64)]
+    for net in networks:
+        try:
+            lazy.time.Pretrained(model=net, cache=False).fit(probe)
+        except ImportError:
+            extra = lazy.get_checkpoint("time", net).extra or "encoders"
+            missing_pkgs.append((net, extra))
+    if missing_pkgs:
+        extras = sorted({extra for _, extra in missing_pkgs})
+        flags = " ".join(f"--extra {extra}" for extra in extras)
+        names = ", ".join(net for net, _ in missing_pkgs)
+        raise RuntimeError(
+            f"Missing packages for time encoder(s): {names}. "
+            f"Install with: uv sync {flags} "
+            "(or omit optional networks via --networks / --arms)."
+        )
+    if not check_weights:
+        return
+    uncached = [net for net in networks if not lazy.is_cached("time", net)]
+    if not uncached:
+        return
+    if download_weights:
+        for net in uncached:
+            lazy.download_checkpoint("time", net)
+        return
+    cmds = "; ".join(
+        f'lazy.download_checkpoint("time", {net!r})' for net in uncached
+    )
+    raise RuntimeError(
+        f"Uncached time encoder weights: {', '.join(uncached)}. "
+        f"Prefetch with python -c 'import lazy; {cmds}' "
+        "or pass --download-weights."
+    )
+
+
+def check_backends(
+    model_specs: Sequence[str],
+    params: Mapping[str, Mapping[str, Any]],
+    *,
+    task: Literal["regression", "classification"] = "regression",
+    check_weights: bool = True,
+    download_weights: bool = False,
+) -> None:
+    """Verifies packages and cached weights for tabular backend specs.
+
+    Raises:
+        RuntimeError: If any backend's extra is missing or weights are not
+            cached (when ``check_weights`` is True and ``download_weights``
+            is False), with exact install or prefetch commands.
+    """
+    missing_pkgs: list[tuple[str, str]] = []
+    for spec in model_specs:
+        backend, _, _ = spec.partition(":")
+        if backend not in lazy.ESTIMATORS:
+            continue
+        est = lazy.ESTIMATORS[backend]()
+        try:
+            est._import_backend()  # noqa: SLF001 - matches lazy's check.
+        except ImportError:
+            extra = getattr(est, "extra", "") or backend
+            missing_pkgs.append((spec, extra))
+    if missing_pkgs:
+        extras = sorted({extra for _, extra in missing_pkgs})
+        flags = " ".join(f"--extra {extra}" for extra in extras)
+        names = ", ".join(spec for spec, _ in missing_pkgs)
+        raise RuntimeError(
+            f"Missing packages for backend(s): {names}. "
+            f"Install with: uv sync {flags}."
+        )
+    if not check_weights:
+        return
+    uncached: list[tuple[str, str | None]] = []
+    for spec in model_specs:
+        backend, version, _ = model_identity(spec, params)
+        if backend not in lazy.ESTIMATORS:
+            continue
+        if not is_backend_cached(backend, version or None, task=task):
+            uncached.append((backend, version or None))
+    if not uncached:
+        return
+    if download_weights:
+        for backend, opt_version in uncached:
+            if task == "classification" and opt_version:
+                try:
+                    lazy.download_checkpoint(
+                        f"{backend}:{opt_version}:classifier"
+                    )
+                    continue
+                except (KeyError, ValueError):
+                    pass
+            lazy.download_checkpoint(backend, opt_version)
+        return
+    cmds = "; ".join(
+        f"lazy.download_checkpoint({backend!r}, {opt_version!r})"
+        for backend, opt_version in uncached
+    )
+    names = ", ".join(f"{b}:{v}" if v else b for b, v in uncached)
+    raise RuntimeError(
+        f"Uncached backend weights: {names}. "
+        f"Prefetch with python -c 'import lazy; {cmds}' "
+        "or pass --download-weights."
     )
 
 
