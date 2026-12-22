@@ -272,7 +272,7 @@ permutation, and gradient methods (`"shapley"`, `"loco"`, `"permutation"`,
 `"gradient"`, `"integrated_gradients"`, and context `"loo"` and `"gradient"`),
 using {data}`~lazy.interp.CLASS_METRICS` (`"cde_loss"`, `"brier"`,
 `"log_loss"`, `"rps"`) or {data}`~lazy.interp.CLASS_PREDICTIONS`
-(`"p_true"`, `"p:<label>"`). Gradient attributions work across all six
+(`"p_true"`, `"p:<label>"`, `"entropy"`). Gradient attributions work across all six
 classifying backends, Kumo upstream ECOC, lazy's opt-in
 `class_extension="ecoc"` past `max_classes`, `LazyClassifier` (including
 `class_prior`), `LazyEnsembleModel` (`"linear"` and `"geometric"` pooling), and

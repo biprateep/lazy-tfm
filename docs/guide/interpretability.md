@@ -68,6 +68,13 @@ list of them:
 | `"crps"` | $-\mathrm{CRPS}(\hat p_i, y_i)$ | the target's |
 | `"nll"` | $\log \hat p_i(y_i)$ | nats |
 | `"mean"` | $\mathrm{E}_{\hat p_i}[y]$ | the target's |
+| `"median"` | $\hat F_i^{-1}(0.5)$ | the target's |
+| `"std"` | $\sqrt{\mathrm{Var}_{\hat p_i}[y]}$ | the target's |
+| `"quantile:<q>"` | $\hat F_i^{-1}(q)$, $0 < q < 1$ | the target's |
+| `"width:<c>"` | $\hat F_i^{-1}((1 + c)/2) - \hat F_i^{-1}((1 - c)/2)$, $0 < c < 1$ | the target's |
+| `"cdf:<t>"` | $\hat P_i(Y \le t)$ | probability |
+| `"sf:<t>"` | $\hat P_i(Y > t)$ | probability |
+| `"entropy"` | $-\int \hat p_i(y)\log \hat p_i(y)\,dy$ on `y_grid`; $-\sum_k p_k\log p_k$ for classes | nats |
 
 ```python
 explanation = interp.explain(
@@ -75,26 +82,64 @@ explanation = interp.explain(
 )
 ```
 
+For a local explanation of spread and tail position on one row (no `y`
+needed):
+
+```python
+spread_local = interp.explain(
+    model, X_test.iloc[:1], None, X_train, y_train,
+    metric=["std", "quantile:0.9"],
+)
+spread_local.table("std")
+spread_local.table("quantile:0.9")
+```
+
+For a global ranking of which features move predicted uncertainty most:
+
+```python
+spread_global = interp.explain(
+    model, X_test, None, X_train, y_train, metric="std"
+)
+spread_global.importance(signed=False)
+```
+
 `y` defaults to `None` in `explain`, `explain_context`, and `buildup`. Omit `y`
 when every requested metric is a prediction that does not read the true target:
-`"mean"` for regression, or `"p:<label>"` for classification. Scores and
-`"p_true"` require `y`, and omitting `y` with any of them raises `ValueError`
-naming the metric and `y`. `plot_buildup` omits the dashed truth line when
-`buildup.y` is `None`.
+`"mean"`, `"median"`, `"std"`, `"quantile:<q>"`, `"width:<c>"`, `"cdf:<t>"`,
+`"sf:<t>"`, or `"entropy"` for regression, and `"p:<label>"` or `"entropy"`
+for classification. Scores and `"p_true"` require `y`, and omitting `y` with
+any of them raises `ValueError` naming the metric and `y`. `plot_buildup` omits
+the dashed truth line when `buildup.y` is `None`.
 
 The scores come from the registry of {mod}`lazy.metrics`, which `score` and
 `evaluate` use too, and are negated, so that a positive attribution means that
-the feature improves the prediction. Each score is computed on one grid for
-every feature set: the fitted model's grid by default, or `y_grid`
-({doc}`distributions` defines the scores). The mean has no direction: a positive attribution raises the
-prediction. `explanation.metrics` records each metric's name, units and whether
-it has a direction.
+the feature improves the prediction. Scores and continuous `"entropy"` are
+computed on one grid for every feature set ({doc}`distributions` defines the
+scores). Pass `y_grid` to choose that grid explicitly. Otherwise, `explain` and
+`buildup` use the fitted model's `grid_` when fitted; on an unfitted model,
+scores use `default_grid` over `y` and `y_context`, whereas `"entropy"` uses
+`default_grid` over `y_context` alone so it does not depend on `y`.
+`explain_context` always builds `default_grid` over `y` and `y_context` for
+scores and over `y_context` alone for `"entropy"`.
+
+Continuous `"entropy"` is the differential entropy of the predicted density
+truncated to `y_grid` and renormalized. A row with no probability mass on
+`y_grid` returns `NaN` (with one `LazyWarning` naming the count of affected
+rows), and a row with a point mass (whose true differential entropy is
+$-\infty$) yields a finite grid approximation near $\log(\Delta y)$ that
+depends on the bin width. Prediction targets have no direction: a positive
+attribution raises that summary of the prediction.
+`explanation.metrics` records each metric's name, units and whether it has a
+direction.
+
+Parametric targets normalize their numeric suffixes with `repr(float(...))`, so
+`"quantile:.9"` and `"quantile:0.9"` refer to the same target.
 
 For classifiers, `metric` takes `"auto"` (matching `model.score`), names from
 {data}`lazy.interp.CLASS_METRICS` (`"cde_loss"`, `"brier"`, `"log_loss"`, and
-`"rps"` for ordered classes) or predicted probabilities from
-{data}`lazy.interp.CLASS_PREDICTIONS` (`"p_true"`, or `"p:<label>"` for a single
-class).
+`"rps"` for ordered classes) or predictions from
+{data}`lazy.interp.CLASS_PREDICTIONS` (`"p_true"`, `"entropy"`, or
+`"p:<label>"` for a single class).
 
 Removal methods (`"shapley"`, `"loco"`, `"permutation"`),
 {func}`~lazy.interp.buildup`, {func}`~lazy.interp.explain_context` (`"loo"` and

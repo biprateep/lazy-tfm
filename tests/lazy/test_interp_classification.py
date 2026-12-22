@@ -12,9 +12,11 @@ import standins
 import tiny_classifiers
 
 import lazy
+from lazy import distributions
 from lazy import interp
 from lazy import metrics
 from lazy import plotting
+from lazy.models import _differentiable as differentiable
 from lazy.models import registry
 
 
@@ -955,3 +957,185 @@ def test_class_default_metric_auto_resolves_nominal_and_ordered(class_data):
         interp._resolve_class_metrics(("auto", "brier"), classes, ordered=False)
     with pytest.raises(ValueError, match="metric names a metric twice"):
         interp._resolve_class_metrics(("auto", "rps"), classes, ordered=True)
+
+
+class _BinarySigmoidStub(
+    sklearn_base.ClassifierMixin, sklearn_base.BaseEstimator
+):
+    """Differentiable binary classifier stub returning (1 - p, p)."""
+
+    task_ = "classification"
+    ordered_ = False
+    _WEIGHTS = np.array([0.8, -0.5], dtype=np.float64)
+
+    def fit(self, X, y):  # noqa: GS030 - sklearn API.
+        self.columns_ = list(X.columns) if isinstance(X, pd.DataFrame) else None
+        self.X_context_ = np.asarray(X, dtype=np.float64)
+        self.y_context_ = np.asarray(y, dtype=object)
+        self.classes_ = np.array(["neg", "pos"], dtype=object)
+        self.n_features_in_ = self.X_context_.shape[1]
+        self.bias_ = 0.1 * float(np.mean(self.y_context_ == "pos"))
+        return self
+
+    def _logit(self, X):
+        x = np.asarray(X, dtype=np.float64)
+        z = np.full(x.shape[0], self.bias_, dtype=np.float64)
+        if self.columns_ is None:
+            for j in range(min(x.shape[1], 2)):
+                z = z + self._WEIGHTS[j] * x[:, j]
+        else:
+            for j, name in enumerate(("x1", "x2")):
+                if name in self.columns_:
+                    z = z + self._WEIGHTS[j] * x[:, self.columns_.index(name)]
+        return z
+
+    def _align_to_fit(self, X, named):
+        return X
+
+    def _ranks_queries(self):
+        return False
+
+    def predict_distribution(self, X):  # noqa: GS030 - lazy API.
+        p = 1.0 / (1.0 + np.exp(-self._logit(X)))
+        probs = np.column_stack([1.0 - p, p])
+        return distributions.CategoricalDistribution(
+            probs, self.classes_, ordered=False
+        )
+
+    def _differentiable_density(self, query, context, y_context):
+        import torch  # noqa: PLC0415 - torch is an optional extra.
+
+        yc = np.asarray(y_context, dtype=object)
+        pos_frac = float(np.mean((yc == "pos") | (yc == 1)))
+        bias = 0.1 * pos_frac
+        q = query.double()
+        z = torch.full((q.shape[0],), bias, dtype=torch.float64)
+        if self.columns_ is not None:
+            for j, name in enumerate(("x1", "x2")):
+                if name in self.columns_:
+                    z = z + self._WEIGHTS[j] * q[:, self.columns_.index(name)]
+        logits = torch.stack([torch.zeros_like(z), z], dim=1)
+        return differentiable.TorchCategorical(logits, ordered=False)
+
+
+def test_classifier_entropy_target_and_absent_class_gradient():
+    pytest.importorskip("torch")
+    import torch  # noqa: PLC0415 - torch is an optional extra.
+
+    rng = np.random.default_rng(74733)
+    X_ctx = pd.DataFrame(rng.normal(size=(20, 2)), columns=["x1", "x2"])
+    y_ctx = np.array(["neg" if i % 2 == 0 else "pos" for i in range(20)])
+    X = pd.DataFrame({"x1": [-0.9, 0.2, 1.3], "x2": [0.7, -0.4, 0.5]})
+    stub = _BinarySigmoidStub().fit(X_ctx, y_ctx)
+    baseline = np.array([0.0, 0.0])
+
+    # Closed-form entropy and exact analytic gradient with y=None.
+    grad_exp = interp.explain(
+        stub,
+        X,
+        None,
+        X_ctx,
+        y_ctx,
+        metric="entropy",
+        method="gradient",
+        baseline=baseline,
+    )
+    assert grad_exp.y is None
+    z = stub._logit(X)
+    p = 1.0 / (1.0 + np.exp(-z))
+    expected_h = -(p * np.log(p) + (1.0 - p) * np.log(1.0 - p))
+    np.testing.assert_allclose(
+        grad_exp.full_values[0], expected_h, rtol=1e-12, atol=1e-12
+    )
+    dh_dp = np.log((1.0 - p) / p)
+    dp_dz = p * (1.0 - p)
+    expected_grad = (
+        (X.to_numpy() - baseline[None, :])
+        * (dh_dp * dp_dz)[:, None]
+        * stub._WEIGHTS[None, :]
+    )
+    np.testing.assert_allclose(
+        grad_exp.values[0], expected_grad, rtol=1e-6, atol=1e-12
+    )
+
+    # Integrated gradients sum_error stays small.
+    ig_exp = interp.explain(
+        stub,
+        X,
+        None,
+        X_ctx,
+        y_ctx,
+        metric="entropy",
+        method="integrated_gradients",
+        baseline=baseline,
+        n_steps=64,
+    )
+    gain = ig_exp.full_values[0] - ig_exp.base_values[0]
+    assert float(np.abs(ig_exp.sum_error[0]).max()) < 0.02 * float(
+        np.abs(gain).max()
+    )
+
+    # Removal methods, explain_context(loo), and buildup work with y=None.
+    for method in ("shapley", "loco", "permutation"):
+        exp = interp.explain(
+            stub,
+            X,
+            None,
+            X_ctx if method != "permutation" else None,
+            y_ctx if method != "permutation" else None,
+            metric="entropy",
+            method=method,
+            random_state=0,
+        )
+        np.testing.assert_allclose(
+            exp.full_values[0], expected_h, rtol=1e-12, atol=1e-12
+        )
+    ctx_exp = interp.explain_context(
+        stub,
+        X.iloc[:2],
+        None,
+        X_ctx,
+        y_ctx,
+        metric="entropy",
+        method="loo",
+        rows=2,
+    )
+    assert np.isfinite(ctx_exp.values).all()
+    built = interp.buildup(stub, X, None, X_ctx, y_ctx, row=0, metric="entropy")
+    assert built.y is None
+    np.testing.assert_allclose(
+        built.scores[0, -1], expected_h[0], rtol=1e-12, atol=1e-12
+    )
+
+    # Absent class (-inf logit) yields finite entropy and zero gradient.
+    logits = torch.tensor(
+        [[0.0, 0.7, -np.inf]], dtype=torch.float64, requires_grad=True
+    )
+    ent = differentiable.TorchCategorical(logits, ordered=False).entropy()
+    ent.backward()
+    assert logits.grad is not None
+    assert torch.isfinite(ent).all()
+    assert torch.isfinite(logits.grad).all()
+    assert float(logits.grad[0, 2]) == 0.0
+
+    # Continuous-only targets raise ValueError on classifiers.
+    for cont_target in (
+        "median",
+        "std",
+        "quantile:0.9",
+        "width:0.68",
+        "cdf:0",
+        "sf:0",
+    ):
+        with pytest.raises(ValueError, match="does not apply to classifiers"):
+            interp.explain(stub, X, None, X_ctx, y_ctx, metric=cont_target)
+
+    # Class target metadata matches expected label, units, and direction.
+    class_meta = interp._resolve_class_metrics(
+        ("entropy", "p_true", "p:pos"), stub.classes_, ordered=False
+    )
+    assert [(m.name, m.label, m.units, m.directed) for m in class_meta] == [
+        ("entropy", "entropy", "nats", False),
+        ("p_true", "true-class probability", "probability", False),
+        ("p:pos", "P(pos)", "probability", False),
+    ]

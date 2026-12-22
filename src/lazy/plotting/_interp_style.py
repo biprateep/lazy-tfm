@@ -102,7 +102,8 @@ CATEGORICAL = (
 METRIC_COLORS = dict(
     zip(("cde_loss", "crps", "nll", "mean"), CATEGORICAL[:4], strict=True)
 )
-"""The colour of each metric of :data:`lazy.interp.METRICS`."""
+"""The four base metric colours (one per directed score plus predictions).
+:func:`metric_color` maps all other prediction targets to the fourth slot."""
 
 _CLASS_METRIC_COLORS = {
     "brier": CATEGORICAL[0],
@@ -126,7 +127,9 @@ def metric_color(name: str) -> str:
         return METRIC_COLORS[name]
     if name in _CLASS_METRIC_COLORS:
         return _CLASS_METRIC_COLORS[name]
-    if name.startswith("p:"):
+    if name in ("median", "std", "entropy") or name.startswith(
+        ("p:", "quantile:", "width:", "cdf:", "sf:")
+    ):
         return CATEGORICAL[3]
     return CATEGORICAL[0]
 
