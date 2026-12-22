@@ -1634,7 +1634,7 @@ def test_blocked_scoring_matches_the_whole_array(
         whole["score"], rel=1e-12
     )
     pd.testing.assert_frame_equal(
-        model.evaluate(X_test, z_test, method="peak_mean"),
+        model.evaluate(X_test, z_test, method="peak_mean", y_grid=grid),
         whole["evaluate"],
         check_exact=False,
         rtol=1e-12,

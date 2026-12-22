@@ -250,7 +250,22 @@ density (lower is better, and `score` returns its negative). The probability
 integral transform (PIT) of an object is its predicted CDF at the true value,
 and the PIT values of a well-calibrated set of densities are uniform on [0,
 1]. The metrics compute it from the densities on a grid, while
-`predict_pit` computes it exactly from the native distribution.
+`predict_pit` computes it exactly from the native distribution. With
+`y_grid=None`, `evaluate` and {func}`~lazy.metrics.density_scorer` also score
+regression models (`crps`, `nll`, `cde_loss`, and PIT values) directly on the
+native distribution rather than on the default grid; pass an explicit `y_grid`
+(such as `model.grid_`) to keep grid scoring. Histograms on their native
+buckets change only by rounding, while quantile models can shift slightly in
+`crps`, `nll`, and PIT and can change magnitude and sign in `cde_loss` when
+adjacent quantiles sit close together (close non-tied quantiles stay valid with
+large positive `cde_loss`). On rows with a point mass (atom), `nll` is
+undefined only when the atom lies at the true value, while `cde_loss` is
+undefined whenever the distribution has an atom anywhere (its squared-density
+integral diverges): requesting an undefined score by name raises `ValueError`,
+and `evaluate` sets it to `NaN` with one `LazyWarning`. On zero-heavy or
+point-mass targets (where quantile models can tie at zero and native
+`cde_loss` becomes `NaN`), use `crps` or pass an explicit `y_grid` (such as
+`model.grid_`).
 {func}`~lazy.metrics.pit_statistics` measures their departure from
 uniformity in the ways DC1 quotes, each sensitive to a different departure:
 the Kolmogorov-Smirnov statistic (and its p-value), the Cramér-von Mises
@@ -288,8 +303,9 @@ numbers.
 {func}`~lazy.metrics.summarize` scores densities that the user already has,
 from any method, and returns every metric as a one-row table, with `crps` and
 `nll` columns beside the CDE loss and the PIT statistics. For one fitted model,
-`model.evaluate(X, y)` returns the same native-density metrics alongside the
-native `median` point summary:
+`model.evaluate(X, y)` computes the density metrics natively alongside the
+native `median` point summary (pass `y_grid=model.grid_` to match `summarize`
+on tabulated densities, which differs for quantile models):
 
 ```python
 import pandas as pd

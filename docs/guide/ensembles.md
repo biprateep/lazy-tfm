@@ -201,7 +201,7 @@ every member's distribution for every row of `X` in memory at once).
 Inverting a linear pool's mixture CDF row by row makes default median
 `predict` and `predict_quantiles` about 4 to 6 times slower when a quantile
 member is present, and slower still with many bagged members (for example,
-about 37 ms per row with one quantile member and one member of 32 bags). Pass
+about 37 ms per row with one quantile member and one member of 32 bags). Use
 `predict_proba` or `dist.histogramize(model.native_grid_.edges)` when speed
 matters more than exact off-grid quantiles.
 

@@ -9,7 +9,10 @@ image and series columns are dropped, and dates become days since 1970. Each
 case reports what :meth:`lazy.base.BaseDensityRegressor.evaluate` reports
 (the CDE loss, CRPS, NLL and PIT statistics, with the median as the point
 estimate), the seconds to fit and to score, and the peak memory: the GPU's
-for the case, or the worker process's so far on a CPU.
+for the case, or the worker process's so far on a CPU. Because
+``evaluate`` is called without ``y_grid``, comparing with ``--against``
+against a commit before native scoring (package 744-2) compares native
+scoring against grid scoring.
 
 ``--against`` judges a change of a pin. It runs that commit too, each side in
 its own environment from its own ``uv.lock`` (``uv run --project

@@ -8,10 +8,12 @@ import numpy as np
 import pandas as pd
 import pytest
 from scipy import stats
+from sklearn import impute
 from sklearn import preprocessing
 import standins
 
 import lazy
+from lazy import distributions
 from lazy import grid as grid_lib
 from lazy import metrics
 
@@ -715,13 +717,13 @@ def test_a_density_scorer_computes_only_its_own_score(monkeypatch):
     ).fit(X, y)
     expected = -pipe.evaluate(X, y, method="mode")["nll"].iloc[0]
     asked = []
-    row_terms = metrics._row_terms
+    row_terms = metrics._native_row_terms
 
-    def recorded(truth, grid, density, names):
+    def recorded(truth, dist, names, **kwargs):
         asked.append(tuple(names))
-        return row_terms(truth, grid, density, names)
+        return row_terms(truth, dist, names, **kwargs)
 
-    monkeypatch.setattr(metrics, "_row_terms", recorded)
+    monkeypatch.setattr(metrics, "_native_row_terms", recorded)
     monkeypatch.setattr(metrics, "summarize_scores", None)
     assert metrics.density_scorer("nll")(pipe, X, y) == expected
     assert set(asked) == {("nll",)}
@@ -753,13 +755,13 @@ def test_the_default_density_scorer_matches_crps_on_regression(monkeypatch):
     y = X[:, 0] + rng.normal(0.0, 0.1, 30)
     model = standins.HistogramStandIn(n_estimators=1, progress=False).fit(X, y)
     asked = []
-    row_terms = metrics._row_terms
+    row_terms = metrics._native_row_terms
 
-    def recorded(truth, grid, density, names):
+    def recorded(truth, dist, names, **kwargs):
         asked.append(tuple(names))
-        return row_terms(truth, grid, density, names)
+        return row_terms(truth, dist, names, **kwargs)
 
-    monkeypatch.setattr(metrics, "_row_terms", recorded)
+    monkeypatch.setattr(metrics, "_native_row_terms", recorded)
     default_scorer = pickle.loads(pickle.dumps(metrics.density_scorer()))
     crps_scorer = metrics.density_scorer("crps")
     expected = crps_scorer(model, X, y)
@@ -786,13 +788,13 @@ def test_row_scores_deduplicates_alias_names_and_keeps_requested_keys(
     y = X[:, 0] + rng.normal(0.0, 0.1, 20)
     model = standins.HistogramStandIn(n_estimators=1, progress=False).fit(X, y)
     asked = []
-    row_terms = metrics._row_terms
+    row_terms = metrics._native_row_terms
 
-    def recorded(truth, grid, density, names):
+    def recorded(truth, dist, names, **kwargs):
         asked.append(tuple(names))
-        return row_terms(truth, grid, density, names)
+        return row_terms(truth, dist, names, **kwargs)
 
-    monkeypatch.setattr(metrics, "_row_terms", recorded)
+    monkeypatch.setattr(metrics, "_native_row_terms", recorded)
     rows = model._row_scores(X, y, None, ("auto", "crps"))
     assert set(asked) == {("crps",)}
     assert set(rows.terms) == {"auto", "crps"}
@@ -876,3 +878,347 @@ def test_pit_coverage_is_bit_identical_to_the_direct_definition():
 def test_pit_coverage_refuses_invalid_inputs(pit, levels, pattern):
     with pytest.raises(ValueError, match=pattern):
         metrics.pit_coverage(pit, levels)
+
+
+# -- native scores without y_grid (744-2) ------------------------------------
+
+
+class _FixedDistributionDummy(lazy.base.BaseDensityRegressor):
+    """Returns a fixed continuous distribution in optional row chunks."""
+
+    def __init__(self, dist_factory, chunk_size=0, y_grid=None):
+        self.dist_factory = dist_factory
+        self.chunk_size = chunk_size
+        self.y_grid = y_grid
+
+    def _fit(self, X, y):
+        return self
+
+    def _predict_distribution(self, X):
+        return self.dist_factory(len(X))
+
+    def _distribution_chunks(self, X):
+        full = self.dist_factory(len(X))
+        step = self.chunk_size if self.chunk_size > 0 else len(X)
+        for start in range(0, len(X), step):
+            yield full[start : start + step]
+
+    def _predict_pdf(self, X, grid):
+        return self._predict_distribution(X).on_grid(grid)
+
+
+def _uniform_model(low, high, chunk_size=0):
+    return _FixedDistributionDummy(
+        lambda n: distributions.HistogramDistribution(
+            [low, high], np.ones((n, 1))
+        ),
+        chunk_size=chunk_size,
+    )
+
+
+def test_native_scores_match_closed_form_uniform():
+    low, high = 1.0, 3.0
+    width = high - low
+    X = pd.DataFrame({"x": np.linspace(0.0, 1.0, 5)})
+    y = np.array([1.2, 1.8, 2.0, 2.5, 2.9])
+    model = _uniform_model(low, high).fit(X, y)
+
+    expected_cde = 1.0 / width - 2.0 / width
+    expected_nll = float(np.log(width))
+    u = (y - low) / width
+    expected_crps = float(np.mean(width * (u**3 + (1.0 - u) ** 3) / 3.0))
+
+    table = model.evaluate(X, y)
+    assert table["cde_loss"].iloc[0] == pytest.approx(
+        expected_cde, rel=1e-12, abs=1e-12
+    )
+    assert table["nll"].iloc[0] == pytest.approx(
+        expected_nll, rel=1e-12, abs=1e-12
+    )
+    assert table["crps"].iloc[0] == pytest.approx(
+        expected_crps, rel=1e-12, abs=1e-12
+    )
+    assert metrics.density_scorer("cde_loss")(model, X, y) == pytest.approx(
+        -expected_cde, rel=1e-12, abs=1e-12
+    )
+    assert metrics.density_scorer("nll")(model, X, y) == pytest.approx(
+        -expected_nll, rel=1e-12, abs=1e-12
+    )
+    assert metrics.density_scorer("crps")(model, X, y) == pytest.approx(
+        -expected_crps, rel=1e-12, abs=1e-12
+    )
+    assert metrics.density_scorer("auto")(model, X, y) == pytest.approx(
+        -expected_crps, rel=1e-12, abs=1e-12
+    )
+
+    # Explicit y_grid stays bit-identical to metrics.summarize.
+    grid = lazy.Grid.linear(0.5, 3.5, 20, normalization="histogram")
+    pdfs = model.predict_proba(X, grid)
+    pd.testing.assert_frame_equal(
+        model.evaluate(X, y, y_grid=grid),
+        metrics.summarize(y, grid, pdfs, point="median", label=model.name_),
+        check_exact=True,
+    )
+
+
+def test_native_scores_for_quantile_and_mixture_distributions():
+    X = pd.DataFrame({"x": np.arange(4.0)})
+    y = np.array([0.2, 1.0, 2.2, 3.5])
+
+    def make_quant(n):
+        return distributions.QuantileDistribution(
+            [0.2, 0.5, 0.8], np.tile([0.0, 1.0, 3.0], (n, 1))
+        )
+
+    q_model = _FixedDistributionDummy(make_quant).fit(X, y)
+    q_dist = make_quant(len(X))
+    # Knots: [-1, 0, 1, 3, 5]; levels: [0, 0.2, 0.5, 0.8, 1.0].
+    # Segment densities: 0.2, 0.3, 0.15, 0.1; widths: 1, 1, 2, 2.
+    expected_int_sq = 0.2**2 * 1.0 + 0.3**2 * 1.0 + 0.15**2 * 2.0 + 0.1**2 * 2.0
+    expected_p = np.array([0.3, 0.15, 0.15, 0.1])
+    q_table = q_model.evaluate(X, y)
+    assert q_table["cde_loss"].iloc[0] == pytest.approx(
+        float(np.mean(expected_int_sq - 2.0 * expected_p)),
+        rel=1e-12,
+        abs=1e-12,
+    )
+    assert q_table["nll"].iloc[0] == pytest.approx(
+        float(np.mean(-np.log(expected_p))), rel=1e-12, abs=1e-12
+    )
+    assert q_table["crps"].iloc[0] == pytest.approx(
+        float(np.mean(q_dist.crps(y))), rel=1e-12, abs=1e-12
+    )
+
+    def make_mix(n):
+        h1 = distributions.HistogramDistribution([0.0, 2.0], np.ones((n, 1)))
+        h2 = distributions.HistogramDistribution([1.0, 4.0], np.ones((n, 1)))
+        return distributions.MixtureDistribution((h1, h2), [0.4, 0.6])
+
+    m_model = _FixedDistributionDummy(make_mix).fit(X, y)
+    flat = make_mix(len(X)).to_histogram()
+    flat_model = _FixedDistributionDummy(lambda n: flat[:n]).fit(X, y)
+    pd.testing.assert_frame_equal(
+        m_model.evaluate(X, y),
+        flat_model.evaluate(X, y),
+        check_exact=False,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+
+def test_native_scores_atom_at_truth_raises_by_name_and_warns_once_in_eval():
+    X = pd.DataFrame({"x": np.arange(6.0)})
+    c = 2.0
+    y = np.array([2.0, 2.0, 1.0, 2.0, 3.0, 2.0])
+    pt_model = _FixedDistributionDummy(
+        lambda n: distributions.HistogramDistribution([c, c], np.ones((n, 1))),
+        chunk_size=2,
+    ).fit(X, y)
+    expected_crps = float(np.mean(np.abs(y - c)))
+    assert metrics.density_scorer("crps")(pt_model, X, y) == pytest.approx(
+        -expected_crps, rel=1e-12, abs=1e-12
+    )
+    assert metrics.density_scorer("auto")(pt_model, X, y) == pytest.approx(
+        -expected_crps, rel=1e-12, abs=1e-12
+    )
+    with pytest.raises(ValueError, match="nll"):
+        metrics.density_scorer("nll")(pt_model, X, y)
+    with pytest.raises(ValueError, match="cde_loss"):
+        metrics.density_scorer("cde_loss")(pt_model, X, y)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        table = pt_model.evaluate(X, y)
+    lazy_warnings = [
+        w for w in caught if issubclass(w.category, lazy.LazyWarning)
+    ]
+    assert len(lazy_warnings) == 1
+    msg = str(lazy_warnings[0].message)
+    assert "nll at an atom on 4 of 6" in msg
+    assert "cde_loss on distributions with an atom on 6 of 6" in msg
+    assert np.isnan(table["nll"].iloc[0])
+    assert np.isnan(table["cde_loss"].iloc[0])
+    assert table["crps"].iloc[0] == pytest.approx(
+        expected_crps, rel=1e-12, abs=1e-12
+    )
+
+
+def test_native_scores_atom_away_from_truth_and_quantile_mixture_atoms():
+    X = pd.DataFrame({"x": np.arange(3.0)})
+    y = np.array([1.5, 2.5, 3.5])
+    # Zero-width bucket at 0.0, away from every true value.
+    bins = np.array([0.0, 0.0, 4.0])
+    masses = np.tile([[0.2, 0.8]], (len(X), 1))
+    away_model = _FixedDistributionDummy(
+        lambda n: distributions.HistogramDistribution(bins, masses[:n])
+    ).fit(X, y)
+    # nll is finite because no atom lies at truth.
+    expected_nll = float(-np.log(0.8 / 4.0))
+    assert metrics.density_scorer("nll")(away_model, X, y) == pytest.approx(
+        -expected_nll, rel=1e-12, abs=1e-12
+    )
+    # cde_loss is undefined because the distribution has an atom anywhere.
+    with pytest.raises(ValueError, match="cde_loss.*anywhere"):
+        metrics.density_scorer("cde_loss")(away_model, X, y)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        table = away_model.evaluate(X, y)
+    lazy_warnings = [
+        w for w in caught if issubclass(w.category, lazy.LazyWarning)
+    ]
+    assert len(lazy_warnings) == 1
+    assert "cde_loss" in str(lazy_warnings[0].message)
+    assert "nll" not in str(lazy_warnings[0].message)
+    assert np.isnan(table["cde_loss"].iloc[0])
+    assert table["nll"].iloc[0] == pytest.approx(
+        expected_nll, rel=1e-12, abs=1e-12
+    )
+
+    # Tied quantile atom at truth (1.0) and away from truth (1.0 vs y=2.5).
+    q_tied = distributions.QuantileDistribution(
+        [0.2, 0.5, 0.8], np.array([[0.0, 1.0, 1.0], [0.0, 1.0, 1.0]])
+    )
+    q_at_model = _FixedDistributionDummy(lambda n: q_tied[:n]).fit(
+        X[:2], np.array([1.0, 2.0])
+    )
+    with pytest.raises(ValueError, match="nll"):
+        metrics.density_scorer("nll")(q_at_model, X[:2], np.array([1.0, 2.0]))
+    with pytest.raises(ValueError, match="cde_loss"):
+        metrics.density_scorer("cde_loss")(
+            q_at_model, X[:2], np.array([1.0, 2.0])
+        )
+    q_away_model = _FixedDistributionDummy(lambda n: q_tied[:n]).fit(
+        X[:2], np.array([0.5, 0.5])
+    )
+    assert np.isfinite(
+        metrics.density_scorer("nll")(q_away_model, X[:2], np.array([0.5, 0.5]))
+    )
+    with pytest.raises(ValueError, match="cde_loss"):
+        metrics.density_scorer("cde_loss")(
+            q_away_model, X[:2], np.array([0.5, 0.5])
+        )
+
+    # Mixture of histogram and quantile with atom at truth.
+    h_cont = distributions.HistogramDistribution([0.0, 2.0], np.ones((2, 1)))
+    mix_atom = distributions.MixtureDistribution(
+        (h_cont, q_tied), np.array([0.5, 0.5])
+    )
+    m_model = _FixedDistributionDummy(lambda n: mix_atom[:n]).fit(
+        X[:2], np.array([1.0, 1.5])
+    )
+    with pytest.raises(ValueError, match="nll"):
+        metrics.density_scorer("nll")(m_model, X[:2], np.array([1.0, 1.5]))
+    with pytest.raises(ValueError, match="cde_loss"):
+        metrics.density_scorer("cde_loss")(m_model, X[:2], np.array([1.0, 1.5]))
+
+
+def test_native_scores_mixed_quantile_mixture_unnorm_edges_floor_and_pit():
+    X = pd.DataFrame({"x": np.arange(4.0)})
+    y = np.array([0.0, 1.0, 2.0, 5.0])  # edges, boundary, outside support
+
+    # Unnormalized histogram masses: 5x scale must not affect density/integral.
+    edges = np.array([0.0, 1.0, 2.0])
+    masses = np.tile([[1.0, 3.0]], (len(X), 1))
+    h_norm = distributions.HistogramDistribution(edges, masses)
+    h_scaled = distributions.HistogramDistribution(edges, 5.0 * masses)
+    np.testing.assert_allclose(
+        h_scaled._pdf_rows(y), np.diag(h_scaled.pdf(y)), rtol=0.0, atol=1e-15
+    )
+    np.testing.assert_allclose(
+        h_scaled._integral_sq(), h_norm._integral_sq(), rtol=0.0, atol=1e-15
+    )
+    # Row 3 (y=5.0) sits outside support -> NLL hits NLL_DENSITY_FLOOR.
+    m_scaled = _FixedDistributionDummy(lambda n: h_scaled[:n]).fit(X, y)
+    expected_nlls = -np.log(
+        np.maximum(np.diag(h_norm.pdf(y)), metrics.NLL_DENSITY_FLOOR)
+    )
+    assert m_scaled.evaluate(X, y)["nll"].iloc[0] == pytest.approx(
+        float(expected_nlls.mean()), rel=1e-12, abs=1e-12
+    )
+
+    # Mixture containing a quantile component works across crps, nll, cde_loss.
+    h_part = distributions.HistogramDistribution(
+        [0.0, 2.0], np.ones((len(X), 1))
+    )
+    q_part = distributions.QuantileDistribution(
+        [0.2, 0.5, 0.8], np.tile([0.5, 1.5, 3.0], (len(X), 1))
+    )
+    mix = distributions.MixtureDistribution((h_part, q_part), [0.3, 0.7])
+    mix_model = _FixedDistributionDummy(lambda n: mix[:n]).fit(X, y)
+    mix_table = mix_model.evaluate(X, y)
+    assert np.isfinite(mix_table["crps"].iloc[0])
+    assert np.isfinite(mix_table["nll"].iloc[0])
+    assert np.isfinite(mix_table["cde_loss"].iloc[0])
+    np.testing.assert_allclose(
+        mix._pdf_rows(y), np.diag(mix.pdf(y)), rtol=0.0, atol=1e-14
+    )
+    assert metrics.density_scorer("cde_loss")(mix_model, X, y) == pytest.approx(
+        -mix_table["cde_loss"].iloc[0], rel=1e-12, abs=1e-12
+    )
+    # Check PIT values and stats against predict_pit (not 1 - PIT).
+    direct_pit = mix_model.predict_pit(X, y)
+    native_pit, _, _ = metrics._native_row_terms(y, mix, ("crps",))
+    np.testing.assert_allclose(native_pit, direct_pit, rtol=0.0, atol=1e-15)
+    expected_pit = metrics.pit_statistics(direct_pit)
+    for col in (
+        "pit_ks",
+        "pit_cvm",
+        "pit_ad1",
+        "pit_ad2",
+        "pit_rmse",
+        "pit_kl",
+        "pit_outlier_rate",
+    ):
+        assert mix_table[col].iloc[0] == pytest.approx(
+            expected_pit[col], rel=1e-12, abs=1e-12
+        )
+    asym = distributions.HistogramDistribution(
+        np.array([0.0, 1.0, 2.0, 3.0]), np.tile([[0.55, 0.40, 0.05]], (4, 1))
+    )
+    asym_model = _FixedDistributionDummy(lambda n: asym[:n]).fit(X, y)
+    assert (
+        asym_model.evaluate(X, y, method="peak_mean")["bias"].iloc[0]
+        != asym_model.evaluate(X, y, method="mode")["bias"].iloc[0]
+    )
+
+
+@pytest.mark.parametrize("ordered", [False, True], ids=["nominal", "ordered"])
+def test_classifier_score_refuses_y_grid(standin_backends, ordered):
+    rng = np.random.default_rng(42)
+    X = rng.normal(size=(30, 3))
+    labels = np.array(["low", "mid", "high"])
+    raw_y = labels[rng.integers(0, 3, size=len(X))]
+    y = (
+        pd.Categorical(raw_y, categories=labels, ordered=True)
+        if ordered
+        else raw_y
+    )
+    grid = lazy.Grid.linear(0.0, 1.0, 10)
+    estimators = [
+        lazy.LazyModel("tabpfn"),
+        lazy.make_pipeline(impute.SimpleImputer(), lazy.LazyModel("tabpfn")),
+        lazy.LazyEnsembleModel(["tabpfn", "tabicl"], pooling="linear"),
+        lazy.CalibratedClassifier(lazy.LazyModel("tabpfn")),
+    ]
+    for est in estimators:
+        est.fit(X, y)
+        with pytest.raises(ValueError, match="grid"):
+            est.score(X[:5], y[:5], y_grid=grid)
+
+
+@pytest.mark.parametrize("chunk_size", [0, 2, 3, 7])
+def test_native_evaluate_and_auto_scorer_agree_across_chunks(chunk_size):
+    X = pd.DataFrame({"x": np.linspace(0.0, 1.0, 10)})
+    y = np.linspace(1.1, 2.9, 10)
+    ref = _uniform_model(1.0, 3.0, chunk_size=0).fit(X, y)
+    chunked = _uniform_model(1.0, 3.0, chunk_size=chunk_size).fit(X, y)
+    pd.testing.assert_frame_equal(
+        chunked.evaluate(X, y),
+        ref.evaluate(X, y),
+        check_exact=False,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    assert metrics.density_scorer("auto")(chunked, X, y) == pytest.approx(
+        metrics.density_scorer("auto")(ref, X, y), rel=1e-12, abs=1e-12
+    )

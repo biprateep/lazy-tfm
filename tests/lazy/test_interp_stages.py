@@ -3813,6 +3813,9 @@ def test_ensemble_mixed_stages_reports_all_barriers_and_title(backend, numbers):
     mixed_plot = mixed_stopped.plot()
     try:
         assert "at the input" not in mixed_plot.figure._suptitle.get_text()
+        mixed_attrs = mixed_stopped.importance().attrs
+        assert [b.step for b in mixed_attrs["barriers"]] == [f"{mn1}__b1"]
+        assert f"{mn1}__b1" in mixed_plot.caption
     finally:
         plt.close(mixed_plot.figure)
 
@@ -4034,3 +4037,98 @@ def test_explain_gradient_linear_pool_with_zero_weight_member(backend, numbers):
     ).fit(*numbers[:2])
     grad = _explain(ens, numbers, method="gradient")
     assert np.isfinite(grad.values).all()
+
+
+def test_importance_attrs_and_caption_record_barriers_sum_error_and_gap(
+    backend, numbers
+):
+    X_context, y_context, X, y = numbers
+    model = lazy.LazyPipeline(
+        [("barrier", _BarrierStep()), ("model", backend())]
+    ).fit(X_context, y_context)
+    with pytest.warns(lazy.LazyWarning, match="barrier to gradients"):
+        ig = interp.explain(
+            model,
+            X,
+            y,
+            X_context,
+            y_context,
+            metric=["cde_loss", "nll"],
+            method="integrated_gradients",
+            n_steps=4,
+            at=None,
+        )
+    imp = ig.importance(metric="nll")
+    assert [b.step for b in imp.attrs["barriers"]] == ["barrier"]
+    expected_se = float(np.nanmax(np.abs(ig.sum_error[1])))
+    assert imp.attrs["sum_error"] == {"nll": expected_se}
+    drawn = ig.plot(metric="nll")
+    try:
+        assert (
+            "The gradient stops at the step barrier, so the bars are for the"
+            " columns that enter the model after it." in drawn.caption
+        )
+        assert (
+            "On any row, the attributions miss the change of the metric by at"
+            f" most {expected_se:.2g} (NLL)." in drawn.caption
+        )
+        assert "sum_error" not in drawn.caption
+        assert "smoothing_gap" not in drawn.caption
+    finally:
+        plt.close(drawn.figure)
+
+    removal = interp.explain(
+        model, X, y, X_context, y_context, metric="nll", method="permutation"
+    )
+    rem_imp = removal.importance()
+    assert rem_imp.attrs["barriers"] == ()
+    assert rem_imp.attrs["sum_error"] is None
+    assert rem_imp.attrs["smoothing_gap"] is None
+    rem_plot = removal.plot()
+    try:
+        assert "barrier" not in rem_plot.caption
+        assert "sum_error" not in rem_plot.caption
+        assert "smoothing_gap" not in rem_plot.caption
+    finally:
+        plt.close(rem_plot.figure)
+
+    synthetic = interp.Explanation(
+        "gradient",
+        ig.metrics,
+        ig.feature_names,
+        ig.values,
+        ig.full_values,
+        None,
+        None,
+        levels=ig.levels,
+        barriers=(
+            interp.Barrier("b_step", "no gradient"),
+            interp.Barrier("c_step", "no gradient"),
+        ),
+        smoothing_gap=np.array([[0.1, -0.25], [0.05, 0.0]]),
+    )
+    syn_imp = synthetic.importance(metric="cde_loss")
+    assert syn_imp.attrs["smoothing_gap"] == {"cde_loss": 0.25}
+    syn_plot = synthetic.plot(metric="cde_loss", kind="violin")
+    try:
+        title = syn_plot.figure._suptitle.get_text()
+        assert "at different steps" in title
+        assert (
+            "The gradient stops at the steps b_step, c_step, so the violins"
+            " are for the columns that enter the model after each barrier."
+            in syn_plot.caption
+        )
+        assert (
+            "Smoothing the model's ranks moves the metric by at most 0.25"
+            " (CDE loss)." in syn_plot.caption
+        )
+        assert "smoothing_gap" not in syn_plot.caption
+        assert "cde_loss" not in syn_plot.caption
+    finally:
+        plt.close(syn_plot.figure)
+
+    bee_plot = synthetic.plot(metric="cde_loss", kind="beeswarm")
+    try:
+        assert "so the dots are for the columns" in bee_plot.caption
+    finally:
+        plt.close(bee_plot.figure)

@@ -1374,7 +1374,12 @@ def test_pooled_predict_and_evaluate_match_native_distribution(
             model.grid_, model.predict_proba(X), "mode"
         ),
     )
-    assert table["cde_loss"].iloc[0] == -model.score(X, y)
+    assert model.evaluate(X, y, y_grid=model.grid_)["cde_loss"].iloc[
+        0
+    ] == -model.score(X, y)
+    assert table["crps"].iloc[0] == pytest.approx(
+        float(np.mean(dist.crps(y))), rel=1e-12
+    )
     assert table["point_estimate"].iloc[0] == "median"
     assert table["bias"].iloc[0] == pytest.approx(float(np.median(omitted - y)))
 
@@ -1387,19 +1392,23 @@ def test_pooled_predict_and_evaluate_match_native_distribution(
         lazy.base, "_BLOCK_BYTES", 7 * 8 * model.native_grid_.n_bins
     )
     calls = 0
+    yielded = 0
     original = lazy.LazyEnsembleModel._distribution_chunks
 
     def counting(self, features):
-        nonlocal calls
+        nonlocal calls, yielded
         calls += 1
-        yield from original(self, features)
+        for chunk in original(self, features):
+            yielded += 1
+            yield chunk
 
     monkeypatch.setattr(
         lazy.LazyEnsembleModel, "_distribution_chunks", counting
     )
     np.testing.assert_allclose(model.predict(X), dist.median(), rtol=1e-12)
     chunked_table = model.evaluate(X, y)
-    assert calls == 1 + len(range(0, len(X), 7))
+    assert calls == 2
+    assert yielded == 2 * len(range(0, len(X), 7))
     pd.testing.assert_frame_equal(chunked_table, table)
 
 
