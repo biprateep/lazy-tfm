@@ -541,7 +541,7 @@ def _check_class_api(name: str, params: Mapping[str, Any]) -> None:
     )
     _assert_close(
         model.score(X_test, labels[: len(X_test)]),
-        -metrics.class_cde_loss(
+        -metrics.brier_score(
             labels[: len(X_test)], probabilities, model.classes_
         ),
         1e-12,

@@ -1346,9 +1346,10 @@ def test_pooled_predict_and_evaluate_match_native_distribution(
             model.grid_, model.predict_proba(X), "mode"
         ),
     )
-    assert model.evaluate(X, y, y_grid=model.grid_)["cde_loss"].iloc[
+    assert model.evaluate(X, y, y_grid=model.grid_)["crps"].iloc[
         0
-    ] == -model.score(X, y)
+    ] == -model.score(X, y, y_grid=model.grid_)
+    assert table["crps"].iloc[0] == -model.score(X, y)
     assert table["crps"].iloc[0] == pytest.approx(
         float(np.mean(dist.crps(y))), rel=1e-12
     )

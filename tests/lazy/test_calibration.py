@@ -349,7 +349,7 @@ def test_calibrated_classifier_workflow_chunk_invariance_and_ordinal():
     ).fit(X_tr, y_tr)
     assert sklearn_base.is_classifier(cal)
     assert cal.score(X_cal, y_cal) == pytest.approx(
-        -metrics.class_cde_loss(y_cal, cal.predict_proba(X_cal), cal.classes_),
+        -metrics.brier_score(y_cal, cal.predict_proba(X_cal), cal.classes_),
         abs=1e-12,
     )
 

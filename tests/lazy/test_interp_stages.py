@@ -124,7 +124,7 @@ def test_integrated_gradients_pass_a_pipelines_steps_to_the_raw_columns(
     explanation = _integrated(model, numbers)
     assert explanation.feature_names == ("a", "b", "c")
     assert explanation.stage is None and explanation.barriers == ()
-    assert explanation.importance()["cde_loss"].idxmax() == "a"
+    assert explanation.importance()["crps"].idxmax() == "a"
 
 
 def test_a_linear_steps_gradient_is_the_stages_gradient(backend, numbers):

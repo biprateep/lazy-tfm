@@ -78,7 +78,7 @@ probabilities, and `task_` the task that was read.
 | `predict_log_proba` | Their logarithms. |
 | `predict_distribution` | A {class}`~lazy.distributions.CategoricalDistribution`: the probabilities with their labels, the mode, the entropy, sampling and credible sets; an ordinal one adds the CDF, quantiles and the PIT. |
 | `predict_set` | Each row's credible set, the most probable classes until their probability reaches `coverage`, as a boolean mask of shape `(n_samples, n_classes)`. |
-| `score` | Minus the class CDE loss, {func}`~lazy.metrics.class_cde_loss`, so higher is better. |
+| `score` | Minus the task's proper score (higher is better): full Brier score ({func}`~lazy.metrics.brier_score`) for nominal classes, RPS ({func}`~lazy.metrics.ranked_probability_score`) for ordered classes. |
 | `evaluate` | The class scores below, as one row of a table. |
 
 The methods that need numbers (`predict_pdf`, `predict_cdf`,
@@ -106,8 +106,8 @@ running preprocessing steps or loading checkpoints.
 
 The class CDE loss is the CDE loss (see {doc}`distributions`) under the
 counting measure: $\sum_k p_k^2 - 2 p_y$, which is the Brier score less 1. It
-is the score that ranks models in the same way the density CDE loss does,
-and is minus `score`. {mod}`lazy.metrics` has its companions, each lower
+is the score that ranks models in the same way the density CDE loss does.
+{mod}`lazy.metrics` has its companions, each lower
 being better except the accuracies:
 
 | Score | Function | Notes |
@@ -149,8 +149,9 @@ always raises on unseen test labels.
 tagged as a classifier before it is fitted. scikit-learn's tools then treat
 it as one: {func}`~sklearn.model_selection.cross_val_score` splits it in
 stratified folds, and the meta-estimators that need a classifier take it.
-Its `score` is minus the class CDE loss, not the accuracy of scikit-learn's
-classifiers; pass `scoring="accuracy"` for that.
+Its `score` is minus the full Brier score for nominal classes or minus the RPS
+for ordered classes, not the accuracy of scikit-learn's classifiers; pass
+`scoring="accuracy"` for that.
 
 ```python
 from sklearn import model_selection

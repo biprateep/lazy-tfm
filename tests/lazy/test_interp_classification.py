@@ -352,7 +352,7 @@ def test_explain_method_auto_and_context_density_integer_targets(class_data):
     )
     auto_exp = interp.explain(fitted, X.iloc[:6], y_int[:6])
     assert auto_exp.method == "permutation"
-    assert [m.name for m in auto_exp.metrics] == ["cde_loss"]
+    assert [m.name for m in auto_exp.metrics] == ["brier"]
 
     ctx_int = interp.explain_context(
         standins.HistogramStandIn(
@@ -769,7 +769,7 @@ def test_sklearn_classifier_without_task_attr_supports_p_label_without_y(
     )
     assert without_y.y is None
     np.testing.assert_array_equal(without_y.values, with_y.values)
-    with pytest.raises(ValueError, match=r"'cde_loss'.*y.*'p:<label>'"):
+    with pytest.raises(ValueError, match=r"'auto'.*y.*'p:<label>'"):
         interp.explain(clf, X.iloc[:5])
 
 
@@ -906,3 +906,52 @@ def test_explain_gradient_ensemble_with_permuted_nominal_member(
     )
     assert ctx.values.shape == (1, len(X_q), len(X_ctx))
     assert np.isfinite(ctx.values).all()
+
+
+def test_class_default_metric_auto_resolves_nominal_and_ordered(class_data):
+    X_context, y_context, X, y = class_data
+    nom_exp = interp.explain(
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+        X.iloc[:4],
+        y[:4],
+        X_context.iloc[:20],
+        y_context[:20],
+    )
+    assert [m.name for m in nom_exp.metrics] == ["brier"]
+    nom_built = interp.buildup(
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+        X.iloc[:4],
+        y[:4],
+        X_context.iloc[:20],
+        y_context[:20],
+        row=0,
+    )
+    assert [m.name for m in nom_built.metrics] == ["brier"]
+
+    order = ["lo", "mid", "hi"]
+    y_ctx_ord = pd.Categorical(y_context[:20], categories=order, ordered=True)
+    y_ord = pd.Categorical(y[:4], categories=order, ordered=True)
+    ord_exp = interp.explain(
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+        X.iloc[:4],
+        y_ord,
+        X_context.iloc[:20],
+        y_ctx_ord,
+    )
+    assert [m.name for m in ord_exp.metrics] == ["rps"]
+    ord_ctx = interp.explain_context(
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+        X.iloc[:4],
+        y_ord,
+        X_context.iloc[:20],
+        y_ctx_ord,
+        method="loo",
+        rows=2,
+    )
+    assert [m.name for m in ord_ctx.metrics] == ["rps"]
+
+    classes = np.array(order)
+    with pytest.raises(ValueError, match="metric names a metric twice"):
+        interp._resolve_class_metrics(("auto", "brier"), classes, ordered=False)
+    with pytest.raises(ValueError, match="metric names a metric twice"):
+        interp._resolve_class_metrics(("auto", "rps"), classes, ordered=True)

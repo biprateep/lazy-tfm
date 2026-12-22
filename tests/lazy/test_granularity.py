@@ -214,7 +214,7 @@ def test_a_column_whose_patches_are_partly_grouped_plots_the_rest(films):
     plt.close(drawn.figure)
     # The bottom patches, the top ones being a group of their own.
     (image,) = drawn.rows["poster"][0].images
-    expected = explanation.importance().loc[list(PATCHES[2:]), "cde_loss"]
+    expected = explanation.importance().loc[list(PATCHES[2:]), "crps"]
     np.testing.assert_allclose(image.get_array(), [expected.to_numpy()])
 
 

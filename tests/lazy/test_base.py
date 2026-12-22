@@ -100,7 +100,7 @@ def test_unknown_method_names_the_alternatives(data):
         est.predict(X, method="peak")
 
 
-def test_score_is_negated_cde_loss_so_higher_is_better(data):
+def test_score_is_negated_crps_so_higher_is_better(data):
     X, y = data
     sharp = GaussianDummy(sigma=0.05).fit(X, y).score(X, y)
     blunt = GaussianDummy(sigma=0.5).fit(X, y).score(X, y)
@@ -547,7 +547,8 @@ def test_blocked_scoring_matches_the_whole_array_on_a_trapezoid_grid(
         est.predict(X, method="median", y_grid=grid),
         lazy.metrics.grid_point_estimates(grid, pdfs)["median"],
     )
-    assert est.score(X, y) == -lazy.metrics.cde_loss(y, grid, pdfs)
+    assert est.score(X, y, y_grid=grid) == -lazy.metrics.crps(y, grid, pdfs)
+    assert est.score(X, y) == lazy.metrics.density_scorer("auto")(est, X, y)
     pd.testing.assert_frame_equal(
         est.evaluate(X, y, method="mode", y_grid=grid),
         lazy.metrics.summarize(y, grid, pdfs, label=est.name_, point="mode"),
@@ -777,8 +778,11 @@ def test_scalar_table_and_chunked_predict_without_hidden_cache(
         kwargs = {} if method is None else {"method": method}
         table = wrapped.evaluate(X, y, **kwargs)
         assert wrapped.evaluate(X, y, y_grid=wrapped.grid_, **kwargs)[
-            "cde_loss"
-        ].iloc[0] == -wrapped.score(X, y)
+            "crps"
+        ].iloc[0] == -wrapped.score(X, y, y_grid=wrapped.grid_)
+        assert wrapped.evaluate(X, y, **kwargs)["crps"].iloc[
+            0
+        ] == -wrapped.score(X, y)
         pd.testing.assert_frame_equal(
             table.drop(columns=["model"]),
             wrapped.estimator_.evaluate(X, y, **kwargs).drop(columns=["model"]),
@@ -794,8 +798,11 @@ def test_scalar_table_and_chunked_predict_without_hidden_cache(
     for method in (None, *lazy.POINT_ESTIMATORS):
         kwargs = {} if method is None else {"method": method}
         assert hist_chunked.evaluate(X, y, y_grid=hist_chunked.grid_, **kwargs)[
-            "cde_loss"
-        ].iloc[0] == -hist_chunked.score(X, y)
+            "crps"
+        ].iloc[0] == -hist_chunked.score(X, y, y_grid=hist_chunked.grid_)
+        assert hist_chunked.evaluate(X, y, **kwargs)["crps"].iloc[
+            0
+        ] == -hist_chunked.score(X, y)
 
     default_table = wrapped.evaluate(X, y)
     assert default_table["model"].iloc[0] == wrapped.name_
@@ -856,3 +863,126 @@ def test_scalar_table_and_chunked_predict_without_hidden_cache(
     # Repeated call on the same X re-runs chunked inference (no hidden cache).
     np.testing.assert_array_equal(wrapped.predict(X), dist.median())
     assert calls == 5
+
+
+class _UniformEstimator(lazy.base.BaseDensityRegressor):
+    """Minimal regression estimator predicting Uniform(low, high)."""
+
+    def __init__(self, low: float = 0.0, high: float = 1.0) -> None:
+        self.low = low
+        self.high = high
+
+    def _fit(self, X: pd.DataFrame, y: np.ndarray) -> None:
+        self._n_features = X.shape[1]
+
+    def _default_grid(self) -> lazy.Grid:
+        return lazy.Grid.linear(min(self.low, -5.0), max(self.high, 5.0), 2001)
+
+    def _predict_distribution(self, X: pd.DataFrame):
+        from lazy import distributions  # noqa: PLC0415
+
+        edges = np.array([self.low, self.high], dtype=float)
+        probs = np.ones((len(X), 1), dtype=float)
+        return distributions.HistogramDistribution(edges, probs)
+
+    def _predict_pdf(self, X: pd.DataFrame, grid: lazy.Grid) -> np.ndarray:
+        return self._predict_distribution(X).on_grid(grid)
+
+
+class _FixedOrderedEstimator(lazy.base.BaseDensityRegressor):
+    """Minimal ordered classifier predicting fixed probabilities."""
+
+    def __init__(
+        self, probs: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    ) -> None:
+        self.probs = probs
+
+    def _classifies(self) -> bool:
+        return True
+
+    def _fit(self, X: pd.DataFrame, y: np.ndarray) -> None:
+        raise TypeError("classifier")
+
+    def _fit_classes(self, X: pd.DataFrame, y: np.ndarray) -> None:
+        self._n_features = X.shape[1]
+
+    def _predict_class_proba(self, X: pd.DataFrame) -> np.ndarray:
+        return np.broadcast_to(
+            np.asarray(self.probs, dtype=float), (len(X), 3)
+        ).copy()
+
+    def _predict_pdf(self, X: pd.DataFrame, grid: lazy.Grid) -> np.ndarray:
+        raise TypeError("classifier")
+
+
+def test_score_matches_density_scorer_auto_and_flips_rankings():
+    from sklearn import model_selection  # noqa: PLC0415
+
+    rng = np.random.default_rng(744)
+    X = pd.DataFrame({"x": rng.normal(size=12)})
+    y_zero = np.zeros(12)
+    grid = lazy.Grid.linear(-5.0, 5.0, 2001)
+
+    est_a = _UniformEstimator(0.5, 0.6).fit(X, y_zero)
+    est_b = _UniformEstimator(-5.0, 5.0).fit(X, y_zero)
+
+    assert est_a.score(X, y_zero) == pytest.approx(
+        lazy.metrics.density_scorer("auto")(est_a, X, y_zero), abs=1e-12
+    )
+    assert est_b.score(X, y_zero) == pytest.approx(
+        lazy.metrics.density_scorer("auto")(est_b, X, y_zero), abs=1e-12
+    )
+    # Closed form at y=0: U(0.5, 0.6) has CDE 10, CRPS 8/15; U(-5, 5) has
+    # CDE -0.1, CRPS 5/6. Legacy CDE prefers B; new score prefers A.
+    assert est_a.score(X, y_zero) == pytest.approx(-8.0 / 15.0, abs=1e-12)
+    assert est_b.score(X, y_zero) == pytest.approx(-5.0 / 6.0, abs=1e-12)
+    assert est_a.score(X, y_zero) > est_b.score(X, y_zero)
+    cde_scorer = lazy.metrics.density_scorer("cde_loss", grid)
+    assert cde_scorer(est_b, X, y_zero) > cde_scorer(est_a, X, y_zero)
+
+    cv = model_selection.KFold(n_splits=3)
+    cv_a = model_selection.cross_val_score(est_a, X, y_zero, cv=cv).mean()
+    cv_b = model_selection.cross_val_score(est_b, X, y_zero, cv=cv).mean()
+    assert cv_a > cv_b
+    cv_cde_a = model_selection.cross_val_score(
+        est_a, X, y_zero, cv=cv, scoring=cde_scorer
+    ).mean()
+    cv_cde_b = model_selection.cross_val_score(
+        est_b, X, y_zero, cv=cv, scoring=cde_scorer
+    ).mean()
+    assert cv_cde_b > cv_cde_a
+
+    # Ordered classification ranking flip at class 0:
+    # A=(0, 0.9, 0.1) has Brier 1.82, RPS 1.01;
+    # B=(0.2, 0, 0.8) has Brier 1.28, RPS 1.28.
+    y_fit_ord = pd.Categorical(
+        [0, 1, 2] * 4, categories=[0, 1, 2], ordered=True
+    )
+    y_ord = pd.Categorical(
+        np.zeros(12, dtype=int), categories=[0, 1, 2], ordered=True
+    )
+    ord_a = _FixedOrderedEstimator((0.0, 0.9, 0.1)).fit(X, y_fit_ord)
+    ord_b = _FixedOrderedEstimator((0.2, 0.0, 0.8)).fit(X, y_fit_ord)
+    assert ord_a.score(X, y_ord) == pytest.approx(-1.01, abs=1e-12)
+    assert ord_b.score(X, y_ord) == pytest.approx(-1.28, abs=1e-12)
+    assert ord_a.score(X, y_ord) == pytest.approx(
+        lazy.metrics.density_scorer("auto")(ord_a, X, y_ord), abs=1e-12
+    )
+    assert ord_a.score(X, y_ord) > ord_b.score(X, y_ord)
+    brier_scorer = lazy.metrics.density_scorer("brier")
+    assert brier_scorer(ord_b, X, y_ord) > brier_scorer(ord_a, X, y_ord)
+    assert ord_b.score(X, y_ord) == pytest.approx(-1.28, abs=1e-12)
+    # Train folds see all three classes; test rows are all class 0.
+    y_cv_ord = pd.Categorical(
+        [0, 1, 2] + [0] * 9, categories=[0, 1, 2], ordered=True
+    )
+    ord_cv = [(np.arange(3), np.arange(3, 12))]
+    cv_ord_a = model_selection.cross_val_score(
+        ord_a, X, y_cv_ord, cv=ord_cv
+    ).mean()
+    cv_ord_b = model_selection.cross_val_score(
+        ord_b, X, y_cv_ord, cv=ord_cv
+    ).mean()
+    assert cv_ord_a == pytest.approx(-1.01, abs=1e-12)
+    assert cv_ord_b == pytest.approx(-1.28, abs=1e-12)
+    assert cv_ord_a > cv_ord_b

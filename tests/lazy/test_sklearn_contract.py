@@ -92,13 +92,7 @@ _DELIBERATE = {
 
 def _expected_failures(estimator):
     """What scikit-learn's suite is expected to fail, and why."""
-    if isinstance(estimator, standins.GaussianDummy):
-        return {
-            **_DELIBERATE,
-            "check_regressors_train": (
-                "the dummy echoes the first feature, so it cannot fit"
-            ),
-        }
+    del estimator
     return _DELIBERATE
 
 
@@ -115,6 +109,38 @@ def _expected_failures(estimator):
 )
 def test_scikit_learns_whole_suite(estimator, check):
     check(estimator)
+
+
+def test_regressors_keep_r2_above_half_on_check_regressors_train_data():
+    """Quality check replacing check_regressors_train's score > 0.5 assert."""
+    from sklearn import datasets as sk_datasets  # noqa: PLC0415
+    from sklearn import metrics as sk_metrics  # noqa: PLC0415
+    from sklearn.utils import _testing as sk_testing  # noqa: PLC0415
+
+    X, y = sk_datasets.make_regression(
+        n_samples=200,
+        n_features=10,
+        n_informative=1,
+        bias=5.0,
+        noise=20,
+        random_state=42,
+    )
+    X = preprocessing.StandardScaler().fit_transform(X)
+    y = preprocessing.scale(y)
+    # Marginal empirical CRPS of y on y: 0.5 * E|Y - Y'|.
+    marginal_score = -0.5 * float(np.mean(np.abs(y[:, None] - y[None, :])))
+    for estimator in (
+        standins.HistogramStandIn(),
+        standins.QuantileStandIn(),
+        lazy.LazyEnsembleModel(
+            [standins.HistogramStandIn(), standins.QuantileStandIn()]
+        ),
+    ):
+        fitted = sklearn_base.clone(estimator)
+        sk_testing.set_random_state(fitted)
+        fitted.fit(X, y)
+        assert sk_metrics.r2_score(y, fitted.predict(X, method="mean")) > 0.5
+        assert fitted.score(X, y) > marginal_score
 
 
 # -- meta-estimators -----------------------------------------------------------

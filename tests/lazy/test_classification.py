@@ -903,10 +903,10 @@ def test_predict_set_matches_the_distributions_credible_set(labelled):
     )
 
 
-def test_score_is_minus_the_class_cde_loss(labelled):
+def test_score_is_minus_the_task_proper_score(labelled):
     X, y, X_test, y_test = labelled
     model = _model().fit(X, y)
-    expected = -metrics.class_cde_loss(
+    expected = -metrics.brier_score(
         y_test, model.predict_proba(X_test), model.classes_
     )
     assert abs(model.score(X_test, y_test) - expected) <= 1e-12

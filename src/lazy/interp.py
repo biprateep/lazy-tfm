@@ -277,12 +277,23 @@ def _check_metric(metric: str | Sequence[str]) -> tuple[Metric, ...]:
             f"metric must be one of {METRICS}, or a list of them: {metric=}"
         )
     names = (metric,) if isinstance(metric, str) else tuple(metric)
-    unknown = [name for name in names if name not in METRICS]
-    if unknown or not names:
+    if not names:
         raise ValueError(
             f"metric must be one of {METRICS}, or a list of them: {metric=}"
         )
-    if len(set(names)) < len(names):
+    resolved = []
+    for name in names:
+        if not isinstance(name, str):
+            raise ValueError(
+                f"metric must be one of {METRICS}, or a list of them: {metric=}"
+            )
+        target = "crps" if name == "auto" else name
+        if target not in METRICS:
+            raise ValueError(
+                f"metric must be one of {METRICS}, or a list of them: {metric=}"
+            )
+        resolved.append(target)
+    if len(set(resolved)) < len(resolved):
         raise ValueError(f"metric names a metric twice: {metric=}")
     return tuple(
         Metric(name, "mean", "target units", directed=False)
@@ -293,7 +304,7 @@ def _check_metric(metric: str | Sequence[str]) -> tuple[Metric, ...]:
             metrics._METRICS[name].units,  # noqa: SLF001 - the metric registry.
             directed=True,
         )
-        for name in names
+        for name in resolved
     )
 
 
@@ -329,7 +340,11 @@ def _check_class_metric_syntax(
             raise ValueError(
                 "class probability metric 'p:<label>' needs a label after 'p:'"
             )
-        if name not in CLASS_METRICS and not name.startswith("p:"):
+        if (
+            name not in CLASS_METRICS
+            and name != "auto"
+            and not name.startswith("p:")
+        ):
             raise ValueError(
                 f"metric must be one of {CLASS_METRICS} or 'p:<label>', "
                 f"got {name!r}"
@@ -365,15 +380,20 @@ def _resolve_class_metrics(
 ) -> tuple[Metric, ...]:
     """Builds checked :class:`Metric` objects for a classification run."""
     resolved = []
+    seen: set[str] = set()
     for name in names:
-        if name in _CLASS_METRIC_INFO:
-            if name == "rps" and not ordered:
+        target = ("rps" if ordered else "brier") if name == "auto" else name
+        if target in seen:
+            raise ValueError(f"metric names a metric twice: {list(names)!r}")
+        seen.add(target)
+        if target in _CLASS_METRIC_INFO:
+            if target == "rps" and not ordered:
                 raise ValueError(
                     "metric 'rps' needs ordered classes; these are nominal"
                 )
-            label, units = _CLASS_METRIC_INFO[name]
-            resolved.append(Metric(name, label, units, directed=True))
-        elif name == "p_true":
+            label, units = _CLASS_METRIC_INFO[target]
+            resolved.append(Metric(target, label, units, directed=True))
+        elif target == "p_true":
             resolved.append(
                 Metric(
                     "p_true",
@@ -383,10 +403,10 @@ def _resolve_class_metrics(
                 )
             )
         else:
-            suffix = name[2:]
+            suffix = target[2:]
             _resolve_class_label(suffix, classes)
             resolved.append(
-                Metric(name, f"P({suffix})", "probability", directed=False)
+                Metric(target, f"P({suffix})", "probability", directed=False)
             )
     return tuple(resolved)
 
@@ -395,7 +415,9 @@ def _metric_needs_y(metric: Metric | str) -> bool:
     """Whether attributing ``metric`` requires the true targets ``y``."""
     if isinstance(metric, Metric):
         return metric.directed or metric.name == "p_true"
-    return metric in _CLASS_METRIC_INFO or metric == "p_true"
+    return (
+        metric == "auto" or metric in _CLASS_METRIC_INFO or metric == "p_true"
+    )
 
 
 def _check_y_for_metrics(
@@ -1484,7 +1506,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     X_context: Any = None,
     y_context: npt.ArrayLike | None = None,
     *,
-    metric: str | Sequence[str] = "cde_loss",
+    metric: str | Sequence[str] = "auto",
     method: str = "auto",
     groups: Mapping[str, Sequence[str]] | None = None,
     expand: Mapping[str, Any] | None = None,
@@ -1662,8 +1684,9 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             :data:`lazy.metrics.CLASS_SCORES`, as minus the score at each
             row's true target, or a prediction of :data:`PREDICTIONS` /
             ``"p_true"`` / ``"p:<label>"``, which has no direction.
-            ``"cde_loss"``, the default, is the score that ``score``
-            reports.
+            ``"auto"``, the default, picks the task's proper score matching
+            ``score``: ``"crps"`` for regression, ``"brier"`` for nominal
+            classes, and ``"rps"`` for ordered classes.
         method: One of :data:`METHODS`, or ``"auto"``: ``"loco"`` when a
             context is given, the fastest that refits, with ``p + 1``
             fits; and ``"permutation"`` otherwise. Unlike Shapley values, LOCO's
@@ -2358,7 +2381,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     X_context: Any = None,
     y_context: npt.ArrayLike | None = None,
     *,
-    metric: str | Sequence[str] = "cde_loss",
+    metric: str | Sequence[str] = "auto",
     method: str = "gradient",
     y_grid: grid_lib.Grid | npt.ArrayLike | None = None,
     baseline: npt.ArrayLike | None = None,
@@ -2708,7 +2731,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     at: str | None = None,
     exact: bool | None = None,
     y_grid: grid_lib.Grid | npt.ArrayLike | None = None,
-    metric: str | Sequence[str] = "cde_loss",
+    metric: str | Sequence[str] = "auto",
     random_state: int = 0,
 ) -> Buildup:
     """How one row's predicted distribution changes as features are added.
@@ -2777,7 +2800,8 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
             :func:`lazy.base.default_grid` over the targets of the rows and
             of the context (or the context alone when ``y`` is ``None``).
             Must be ``None`` for classifiers.
-        metric: A name of :data:`METRICS` (or :data:`CLASS_METRICS` and
+        metric: ``"auto"`` (the task's proper score, matching ``score``), a
+            name of :data:`METRICS` (or :data:`CLASS_METRICS` and
             :data:`CLASS_PREDICTIONS` for classifiers), or a list of
             distinct names.
         random_state: The seed of the column of noise of the first step.

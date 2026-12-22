@@ -385,12 +385,12 @@ def test_the_method_interval_is_the_jackknife_over_the_shuffles(
         left_out = [np.abs(one) for one in left_out]
     estimates = np.stack([one.mean(axis=1) for one in left_out])
     error = np.sqrt(3 / 4 * ((estimates - estimates.mean(0)) ** 2).sum(0))
-    centre = importance["cde_loss"].to_numpy()
+    centre = importance["crps"].to_numpy()
     np.testing.assert_allclose(
-        importance["cde_loss_upper"] - centre, special.ndtri(0.84) * error[0]
+        importance["crps_upper"] - centre, special.ndtri(0.84) * error[0]
     )
     np.testing.assert_allclose(
-        centre - importance["cde_loss_lower"], special.ndtri(0.84) * error[0]
+        centre - importance["crps_lower"], special.ndtri(0.84) * error[0]
     )
     assert importance.attrs["n_draws"] == 4
     one = interp.explain(model, X, y, method="permutation", n_repeats=1)
@@ -1728,20 +1728,18 @@ def _per_row(model, X, y, grid):
     return np.stack([-cde_terms, -crps, -nll, mean])
 
 
-def test_the_cde_loss_is_attributed_by_default(data, model):
+def test_the_crps_is_attributed_by_default(data, model):
     X_context, y_context, X, y = data
-    cde_loss = interp.Metric(
-        "cde_loss", "minus CDE loss", "inverse target units", directed=True
-    )
+    crps = interp.Metric("crps", "minus CRPS", "target units", directed=True)
     explanation = interp.explain(model, X, y, X_context, y_context)
-    assert explanation.metrics == (cde_loss,)
+    assert explanation.metrics == (crps,)
     context = interp.explain_context(
         model, X, y, X_context, y_context, method="loo", rows=1
     )
-    assert context.metrics == (cde_loss,)
+    assert context.metrics == (crps,)
     drawn = explanation.plot()
     plt.close(drawn.figure)
-    assert drawn.axes[0].get_title(loc="left") == "minus CDE loss"
+    assert drawn.axes[0].get_title(loc="left") == "minus CRPS"
 
 
 @pytest.mark.parametrize("method", ["shapley", "loco", "permutation"])
@@ -2579,7 +2577,7 @@ def test_the_buildup_plot_draws_a_ridge_a_step_the_truth_and_each_change(
     assert truth[0].get_xdata()[0] == built.y
     widths = [bar.get_width() for bar in sidebar.patches]
     np.testing.assert_allclose(widths, np.diff(built.scores[0]))
-    np.testing.assert_allclose(drawn.steps["cde_loss_change"][1:], widths)
+    np.testing.assert_allclose(drawn.steps["crps_change"][1:], widths)
     assert [t.get_text() for t in ridges.get_yticklabels()] == list(built.steps)
     ends = {t.get_gid(): t.get_text() for t in sidebar.texts if t.get_gid()}
     assert ends == {
@@ -2878,7 +2876,7 @@ def test_the_density_plot_puts_a_tick_per_context_row_in_its_lane(data, model):
     assert len(drawn.context) == np.count_nonzero(influence)
     assert drawn.figure.get_suptitle() == (
         "Explained row 2: predicted density and the context rows' targets,"
-        "\nby influence on minus CDE loss"
+        "\nby influence on minus CRPS"
     )
     assert "Not shown: 5 with no influence." in drawn.caption
     two = explanation.plot_density(2, model=model, X=X, max_context=2)
@@ -3008,7 +3006,7 @@ def test_the_draws_of_integrated_gradients_are_its_half_step_sums(
         # Over two draws, the jackknife's error is half their gap.
         error = np.abs((odd - even)[0].mean(axis=0)) / 2
         np.testing.assert_allclose(
-            importance["cde_loss_upper"] - importance["cde_loss"],
+            importance["crps_upper"] - importance["crps"],
             special.ndtri(0.84) * error,
         )
     # A right Riemann sum's error falls as 1 / n_steps: by 8 here.
@@ -3408,7 +3406,7 @@ def test_explain_without_y_default_raises_before_fit_check_while_mean_proceeds(
     data, model
 ):
     _, _, X, _ = data
-    with pytest.raises(ValueError, match=r"'cde_loss'.*y.*'mean'"):
+    with pytest.raises(ValueError, match=r"'crps'.*y.*'mean'"):
         interp.explain(model, X)
     with pytest.raises(exceptions.NotFittedError):
         interp.explain(model, X, metric="mean")
@@ -3617,3 +3615,30 @@ def test_explain_context_pipeline_with_all_nan_encoder_column(monkeypatch):
     )
     assert got.values.shape == (1, n_q, n_ctx)
     assert np.isfinite(got.values).all()
+
+
+def test_default_metric_auto_resolves_to_task_score_and_refuses_duplicates(
+    data, model
+):
+    X_context, y_context, X, y = data
+    exp = interp.explain(model, X[:4], y[:4], X_context, y_context)
+    assert [m.name for m in exp.metrics] == ["crps"]
+    ctx = interp.explain_context(
+        model, X[:4], y[:4], X_context, y_context, method="loo", rows=2
+    )
+    assert [m.name for m in ctx.metrics] == ["crps"]
+    built = interp.buildup(model, X[:4], y[:4], X_context, y_context, row=0)
+    assert [m.name for m in built.metrics] == ["crps"]
+
+    with pytest.raises(ValueError, match=r"'crps'.*y.*'mean'"):
+        interp.explain(model, X[:4])
+    with pytest.raises(ValueError, match=r"'crps'.*y.*'mean'"):
+        interp.explain_context(
+            model, X[:4], X_context=X_context, y_context=y_context
+        )
+    with pytest.raises(ValueError, match=r"'crps'.*y.*'mean'"):
+        interp.buildup(
+            model, X[:4], X_context=X_context, y_context=y_context, row=0
+        )
+    with pytest.raises(ValueError, match="metric names a metric twice"):
+        interp._check_metric(["auto", "crps"])

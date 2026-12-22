@@ -1603,7 +1603,7 @@ def test_blocked_scoring_matches_the_whole_array(
     pdfs = model.predict_proba(X_test)
     whole = {
         "predict": lazy.metrics.grid_point_estimates(grid, pdfs)["peak_mean"],
-        "score": -lazy.metrics.cde_loss(z_test, grid, pdfs),
+        "score": -lazy.metrics.crps(z_test, grid, pdfs),
         "evaluate": lazy.metrics.summarize(
             z_test,
             grid,
@@ -1630,8 +1630,11 @@ def test_blocked_scoring_matches_the_whole_array(
         model.predict(X_test, method="peak_mean"), whole["predict"], rtol=1e-12
     )
     assert max(calls) == (4 if chunk_size else 7) and len(calls) > 1
-    assert model.score(X_test, z_test) == pytest.approx(
+    assert model.score(X_test, z_test, y_grid=grid) == pytest.approx(
         whole["score"], rel=1e-12
+    )
+    assert model.score(X_test, z_test) == pytest.approx(
+        lazy.metrics.density_scorer("auto")(model, X_test, z_test), rel=1e-12
     )
     pd.testing.assert_frame_equal(
         model.evaluate(X_test, z_test, method="peak_mean", y_grid=grid),

@@ -985,7 +985,7 @@ class CalibratedClassifier(
         *,
         unseen: metrics.Unseen = "raise",
     ) -> float:
-        """Minus the class CDE loss, matching :class:`~lazy.LazyClassifier`.
+        """Minus the task's proper score, matching ``LazyClassifier``.
 
         Args:
             X: Features, shape ``(n_samples, n_features)``.
@@ -995,7 +995,9 @@ class CalibratedClassifier(
                 :data:`lazy.metrics.UNSEEN`.
 
         Returns:
-            Minus :func:`lazy.metrics.class_cde_loss`; higher is better.
+            Minus the full :func:`lazy.metrics.brier_score` for nominal
+            classes, or minus :func:`lazy.metrics.ranked_probability_score`
+            for ordered classes; higher is better.
         """
         return base.BaseDensityRegressor.score(
             self, X, y, y_grid, unseen=unseen

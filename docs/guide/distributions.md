@@ -241,12 +241,26 @@ centers alone also work, and are read as a trapezoid grid. To score
 densities that are constant across each bin on edges `e`, pass
 `lazy.Grid.from_edges(e)` (histogram-normalized by default).
 
-The PDF metrics apply to any target. The conditional density estimate (CDE)
+The PDF metrics apply to any target. `score` returns minus the task's proper
+score (higher is better): minus the CRPS (in target units) for regression,
+minus the full (unhalved) Brier score (twice scikit-learn's binary
+`brier_score_loss`, dimensionless) for nominal classes, and minus the ranked
+probability score (RPS, dimensionless) for ordered classes. All three share
+the energy-score form
+$\mathbb{E}\,d(U, y) - \tfrac{1}{2}\mathbb{E}\,d(U, V)$ for independent draws
+$U, V$ from the forecast, with $d(u, v) = |u - v|$ for CRPS, rank distance
+for RPS, and $d(u, v) = 0$ if $u = v$ else $2$ for the full Brier score. To
+keep the pre-0.10 CDE loss ranking in scikit-learn tools, pass
+`scoring=metrics.density_scorer("cde_loss", grid)`.
+
+The conditional density estimate (CDE)
 loss, {func}`~lazy.metrics.cde_loss`, is the mean over objects of the integral
 of $p^2$ minus twice the density at the true value, which is the L2 distance
 between the estimated and true conditional densities up to a constant that
 does not depend on the estimator, so it ranks methods without knowing the true
-density (lower is better, and `score` returns its negative). The probability
+density (lower is better; it needs a grid or an atom-free native density).
+Similarly, negative log likelihood (log loss) needs a probability floor and
+shared support. The probability
 integral transform (PIT) of an object is its predicted CDF at the true value,
 and the PIT values of a well-calibrated set of densities are uniform on [0,
 1]. The metrics compute it from the densities on a grid, while

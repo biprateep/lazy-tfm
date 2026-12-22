@@ -230,10 +230,16 @@ class BaseDensityRegressor(
         """scikit-learn's tags: a regressor that accepts NaN features.
 
         Returns:
-            A regressor's tags (which require a target), with ``allow_nan``.
+            A regressor's tags (which require a target), with ``allow_nan``
+            and ``poor_score`` set because ``score`` returns minus CRPS
+            (<= 0) rather than R^2.
         """
         tags = super().__sklearn_tags__()
         tags.input_tags.allow_nan = True
+        if tags.regressor_tags is not None:
+            # score is -CRPS <= 0, not R^2, so check_regressors_train skips
+            # its score > 0.5 assertion while keeping all other checks active.
+            tags.regressor_tags.poor_score = True
         return tags
 
     # -- to be provided by subclasses --------------------------------------
@@ -884,32 +890,32 @@ class BaseDensityRegressor(
         *,
         unseen: metrics.Unseen = "raise",
     ) -> float:
-        """Negative conditional-density-estimate loss -- higher is better.
+        """Minus the task's proper score -- higher is better.
 
         Negated so the scikit-learn convention (greater ``score`` is a better
         model) holds, which is what ``GridSearchCV`` and friends assume.
         Rows are predicted and scored a block at a time, as in
-        :meth:`predict`. A classifier is scored by the CDE loss of its
-        class probabilities, :func:`lazy.metrics.class_cde_loss` (the
-        Brier score minus 1), so that it scores on the basis a regressor
-        does.
+        :meth:`predict`. Regression uses the continuous ranked probability
+        score (CRPS), nominal classification uses the full (unhalved) Brier
+        score, and ordered classification uses the ranked probability score
+        (RPS).
 
         Args:
             X: Features, shape (n_samples, n_features).
             y: Finite true target values, or a classifier's labels, shape
                 (n_samples,).
             y_grid: The grid to evaluate on; ``None`` scores regression models
-                on the native distribution (and uses native point estimates
-                for ``"median"`` and ``"mean"``). Pass an explicit grid (such
-                as ``model.grid_``) for grid scoring. Classifiers refuse a
-                grid. A classifier takes none.
+                on the native distribution. Pass an explicit grid (such as
+                ``model.grid_``) for grid scoring. Classifiers refuse a grid.
             unseen: What a classifier does with a label outside
                 ``classes_``: ``"raise"``, or ``"floor"`` to score it as a
                 class of probability 0, with a warning.
 
         Returns:
-            Minus :func:`lazy.metrics.cde_loss`, or for a classifier minus
-            :func:`lazy.metrics.class_cde_loss`.
+            Minus :func:`lazy.metrics.crps` for regression, minus the full
+            :func:`lazy.metrics.brier_score` for nominal classification, or
+            minus :func:`lazy.metrics.ranked_probability_score` for ordered
+            classification.
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
@@ -918,13 +924,8 @@ class BaseDensityRegressor(
                 ``classes_``.
         """
         validation.check_is_fitted(self)
-        resolved_grid = (
-            y_grid if self._classifies() else self._resolve_grid(y_grid)
-        )
-        rows = self._row_scores(
-            X, y, resolved_grid, ("cde_loss",), unseen=unseen
-        )
-        return metrics._negated_mean(rows.terms["cde_loss"])  # noqa: SLF001 - the metric registry.
+        rows = self._row_scores(X, y, y_grid, ("auto",), unseen=unseen)
+        return metrics._negated_mean(rows.terms["auto"])  # noqa: SLF001 - the metric registry.
 
     def evaluate(  # noqa: GS030 - scikit-learn's X, y.
         self,

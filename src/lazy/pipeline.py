@@ -590,19 +590,21 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         *,
         unseen: metrics.Unseen = "raise",
     ) -> float:
-        """Negative conditional-density-estimate loss; higher is better.
+        """Minus the task's proper score; higher is better.
 
         Args:
             X: Features as the first step takes them, n_samples rows.
             y: Finite true target values, shape (n_samples,); a
                 classifier's true labels.
-            y_grid: The grid to score on; ``None`` for the model's default.
+            y_grid: The grid to score on; ``None`` scores regression models
+                natively. Classifiers refuse a grid.
             unseen: What a classifier does with a label outside its
                 classes, one of :data:`lazy.metrics.UNSEEN`.
 
         Returns:
-            Minus :func:`lazy.metrics.cde_loss`; a classifier's minus
-            :func:`lazy.metrics.class_cde_loss`.
+            Minus :func:`lazy.metrics.crps` for regression, minus the full
+            :func:`lazy.metrics.brier_score` for nominal classes, or minus
+            :func:`lazy.metrics.ranked_probability_score` for ordered classes.
 
         Raises:
             ValueError: If ``X`` has no rows; no step has run.
