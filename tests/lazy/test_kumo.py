@@ -618,6 +618,30 @@ def test_each_group_records_its_transforms_and_shuffle(
 
 
 @pytest.mark.checkpoint
+@pytest.mark.parametrize("version", lazy.list_versions("kumo"))
+def test_every_pinned_version_loads_and_answers(version):
+    """A wrong revision, or a key remap the loader misreads, fails here."""
+    fake_kumo.import_sdm()
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(40, 2))
+    y = X[:, 0] + 0.1 * rng.normal(size=40)
+    model = lazy.KumoQuantile(
+        version=version, n_estimators=1, device="cpu", progress=False
+    ).fit(X[:30], y[:30])
+    dist = model.predict_distribution(X[30:])
+    locs = dist.locs
+    assert locs.shape == (10, len(dist.quants))
+    assert np.isfinite(locs).all()
+    assert (np.diff(locs, axis=1) >= 0).all()
+    assert model.provenance_["version"] == version
+    # _hub counts every tensor in the checkpoint state_dict, including shared
+    # rotary frequency entries that parameters() deduplicates.
+    assert sum(t.numel() for t in model._network().state_dict().values()) == (
+        _hub.get_checkpoint("kumo", version).parameters
+    )
+
+
+@pytest.mark.checkpoint
 def test_the_default_path_is_upstreams_on_a_cpu():
     """The trim is lazy's, in float64; upstream's runs in float32."""
     sdm = fake_kumo.import_sdm()
