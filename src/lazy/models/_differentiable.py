@@ -2,13 +2,17 @@
 # Copyright (c) 2025 Biprateep Dey
 """Predicted densities that keep torch's autograd graph.
 
-Their :meth:`log_prob`, :meth:`on_grid` and :meth:`mean` take gradients, for
-a loss or an attribution, with respect to the features the densities came
-from. ``on_grid`` and ``mean`` run the code of their numpy twins in
-:mod:`lazy.distributions`, which is written for any array, so they give what
-the twins give, to float rounding. As there, every search for an index (a
-bucket, a piece of a quantile function) runs in numpy on detached values and
-carries no gradient; the gradients pass through the masses and the values.
+Their :meth:`log_prob`, :meth:`on_grid`, :meth:`mean`, :meth:`var`,
+:meth:`std`, :meth:`cdf`, :meth:`sf`, :meth:`ppf`, :meth:`median`, and
+:meth:`interval` take gradients, for a loss or an attribution, with respect
+to the features the densities came from. ``on_grid``, ``mean``, ``var``, and
+``cdf`` run the code of their numpy twins in :mod:`lazy.distributions`,
+which is written for any array, so they give what the twins give, to float
+rounding. ``ppf`` matches the numpy twin exactly and attaches the
+implicit-function gradient through one Newton step. As there, every search
+for an index (a bucket, a piece of a quantile function) runs in numpy on
+detached values and carries no gradient; the gradients pass through the
+masses and the values.
 
 Typical usage example:
 
@@ -1071,11 +1075,125 @@ def _soft_rank_function() -> Any:
 
 
 class _OnGrid:
-    """Gives a torch density :meth:`on_grid` from its ``_bin_densities``."""
+    """Gives a torch density grid, moment, CDF, and quantile operations."""
 
     def _bin_densities(self, grid: grid_lib.Grid) -> Any:
         """The mass in each bin of ``grid`` over its width, unnormalized."""
         raise NotImplementedError
+
+    def _detached(self) -> distributions._Base:
+        """The detached numpy twin of this distribution."""
+        raise NotImplementedError
+
+    def _cdf_and_density_rows(
+        self, values: _typing.FloatArray, close_right: _typing.BoolArray
+    ) -> tuple[Any, _typing.FloatArray]:
+        """Per-row unclipped CDF on the graph and matching piece density."""
+        raise NotImplementedError
+
+    def _atom_location_and_mass(
+        self, values: _typing.FloatArray
+    ) -> tuple[Any, _typing.FloatArray]:
+        """Weighted location tensor on the graph and detached mass of atoms."""
+        raise NotImplementedError
+
+    def var(self) -> Any:
+        """The variance of each row, a float64 tensor on the CPU, (n_rows,)."""
+        raise NotImplementedError
+
+    def std(self) -> Any:
+        """Each row's standard deviation, float64 on the CPU, (n_rows,)."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        variance = self.var()
+        return torch.where(
+            torch.isnan(variance), variance, _arrays.deviation(variance, 0.0)
+        )
+
+    def cdf(self, values: npt.ArrayLike) -> Any:
+        """The CDF at ``values``, float64 on the CPU, (n_rows, len(values))."""
+        raise NotImplementedError
+
+    def sf(self, values: npt.ArrayLike) -> Any:
+        """The survival function 1 - CDF, shape (n_rows, len(values))."""
+        return 1.0 - self.cdf(values)
+
+    def ppf(self, levels: npt.ArrayLike) -> Any:
+        """Inverse CDF with implicit-function gradients, shape (n_rows, k).
+
+        Computes the forward values from the detached numpy twin so they match
+        bit for bit, then attaches the gradient of one Newton step
+        ``q0 - (F(q0) - level) / f(q0).detach()``. Strictly inside a point
+        mass, histogram gradients are 0 and mixtures use the jump-size-weighted
+        mean of component point-mass location gradients (0 for histogram
+        members, knot location gradient for quantile members).
+
+        Args:
+            levels: Cumulative probabilities within [0, 1], a scalar or 1-D
+                array of shape (k,).
+
+        Returns:
+            Quantile values equal to the numpy twin, a float64 torch tensor on
+            the CPU of shape (n_rows, k), on the autograd graph.
+
+        Raises:
+            ValueError: If ``levels`` is invalid, or if any quantile sits in a
+                region with zero density and no point mass.
+        """
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        checked = _inputs.check_levels(_arrays.detached(levels), name="levels")
+        twin = self._detached()
+        q0 = twin.ppf(checked)
+        if q0.size == 0:
+            return torch.as_tensor(q0, dtype=torch.float64)
+        cdf, density = self._cdf_and_density_rows(q0, checked >= 1.0)
+        weighted_loc, atom_mass = self._atom_location_and_mass(q0)
+        cdf_np = cdf.detach().numpy()
+        on_atom = (atom_mass > 0.0) & (
+            (checked[None, :] < cdf_np) | (checked[None, :] >= 1.0)
+        )
+        bad = (~on_atom) & (density <= 0.0)
+        if bad.any():
+            row, col = (int(idx[0]) for idx in np.nonzero(bad))
+            raise ValueError(
+                f"ppf gradient is undefined at row {row}, level "
+                f"{float(checked[col])!r} (value {float(q0[row, col])!r}): "
+                "zero density"
+            )
+        q0_t = torch.as_tensor(q0, dtype=torch.float64)
+        safe_mass = torch.as_tensor(
+            np.where(on_atom, atom_mass, 1.0), dtype=torch.float64
+        )
+        atom_q = weighted_loc / safe_mass
+        atom_out = q0_t + (atom_q - atom_q.detach())
+        use_implicit = (~on_atom) & np.isfinite(density) & (density > 0.0)
+        safe_density = torch.as_tensor(
+            np.where(use_implicit, density, 1.0), dtype=torch.float64
+        )
+        level_t = torch.as_tensor(checked, dtype=torch.float64)[None, :]
+        step = (cdf - level_t) / safe_density
+        smooth_out = torch.where(
+            torch.as_tensor(use_implicit), q0_t - (step - step.detach()), q0_t
+        )
+        return torch.where(torch.as_tensor(on_atom), atom_out, smooth_out)
+
+    def median(self) -> Any:
+        """The median of each row, float64 on the CPU, shape (n_rows,)."""
+        return self.ppf([0.5])[:, 0]
+
+    def interval(self, confidence: float) -> Any:
+        """Central interval holding ``confidence`` mass, shape (n_rows, 2).
+
+        Args:
+            confidence: A probability in (0, 1), e.g. 0.68.
+
+        Returns:
+            Lower and upper bounds, float64 on the CPU, shape (n_rows, 2).
+        """
+        _inputs.check_coverage(confidence, name="confidence")
+        tail = 0.5 * (1.0 - confidence)
+        return self.ppf([tail, 1.0 - tail])
 
     def on_grid(self, grid: grid_lib.Grid) -> Any:
         """Densities on ``grid``, as the numpy twin's ``on_grid`` gives them.
@@ -1181,6 +1299,79 @@ class TorchHistogram(_OnGrid):
         """The mean of each row, a float64 tensor on the CPU, (n_rows,)."""
         return distributions._histogram_mean(self.edges, self._probabilities())  # noqa: SLF001 - HistogramDistribution's code.
 
+    def _detached(self) -> distributions.HistogramDistribution:
+        """The detached numpy twin of this histogram."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        masses = torch.exp(self.log_masses.detach().cpu().double()).numpy()
+        return distributions.HistogramDistribution(self.edges, masses)
+
+    def var(self) -> Any:
+        """The variance of each row, a float64 tensor on the CPU, (n_rows,)."""
+        return distributions._histogram_var(self.edges, self._probabilities())  # noqa: SLF001 - HistogramDistribution's code.
+
+    def cdf(self, values: npt.ArrayLike) -> Any:
+        """The CDF at ``values``, float64 on the CPU, (n_rows, len(values))."""
+        y = np.atleast_1d(
+            np.asarray(_arrays.detached(values), dtype=np.float64)
+        )
+        return distributions._histogram_cdf(  # noqa: SLF001 - HistogramDistribution's code.
+            self.edges, self._probabilities(), y
+        )
+
+    def _atom_location_and_mass(
+        self, values: _typing.FloatArray
+    ) -> tuple[Any, _typing.FloatArray]:
+        """Point-mass locations (constant, grad 0) and masses at ``values``."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        widths = np.diff(self.edges)
+        zero_cols = np.flatnonzero(widths == 0)
+        if zero_cols.size == 0:
+            return (
+                torch.zeros(values.shape, dtype=torch.float64),
+                np.zeros(values.shape, dtype=np.float64),
+            )
+        probs_np = self._probabilities().detach().numpy()
+        mass = np.zeros(values.shape, dtype=np.float64)
+        for col in zero_cols:
+            edge = self.edges[col]
+            mass += np.where(values == edge, probs_np[:, col : col + 1], 0.0)
+        return torch.as_tensor(mass * values, dtype=torch.float64), mass
+
+    def _cdf_and_density_rows(
+        self, values: _typing.FloatArray, close_right: _typing.BoolArray
+    ) -> tuple[Any, _typing.FloatArray]:
+        """Unclipped histogram CDF on the graph and matching bucket density."""
+        probs = self._probabilities()
+        bins = self.edges
+        widths = np.diff(bins)
+        cdf = distributions._histogram_cdf(bins, probs, values, clip=False)  # noqa: SLF001 - HistogramDistribution's code.
+        probs_np = probs.detach().numpy()
+        has_pos = probs_np > 0
+        last_pos = np.where(
+            has_pos.any(axis=1),
+            probs_np.shape[1] - 1 - np.argmax(has_pos[:, ::-1], axis=1),
+            probs_np.shape[1] - 1,
+        )
+        row_hi = bins[last_pos + 1][:, None]
+        pdf_index = np.searchsorted(bins, values, side="right") - 1
+        pdf_index = np.where(
+            close_right[None, :] & (values == row_hi),
+            last_pos[:, None],
+            pdf_index,
+        )
+        inside = (pdf_index >= 0) & (pdf_index < widths.size)
+        clipped = np.clip(pdf_index, 0, widths.size - 1)
+        rows = np.arange(probs_np.shape[0])[:, None]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            density = np.where(
+                inside & (widths[clipped] > 0),
+                probs_np[rows, clipped] / widths[clipped],
+                0.0,
+            )
+        return cdf, density
+
 
 @dataclasses.dataclass(frozen=True)
 class TorchMixture(_OnGrid):
@@ -1228,6 +1419,61 @@ class TorchMixture(_OnGrid):
         """The mean of each row, a float64 tensor on the CPU, (n_rows,)."""
         return _arrays.weighted_total(
             self.weights, (part.mean() for part in self.parts)
+        )
+
+    def _detached(self) -> distributions.MixtureDistribution:
+        """The detached numpy twin of this mixture."""
+        return distributions.MixtureDistribution(
+            tuple(part._detached() for part in self.parts),  # noqa: SLF001 - same module.
+            self.weights,
+        )
+
+    def var(self) -> Any:
+        """The variance of each row, a float64 tensor on the CPU, (n_rows,)."""
+        means = [part.mean() for part in self.parts]
+        mean = _arrays.weighted_total(self.weights, means)
+        return _arrays.weighted_total(
+            self.weights,
+            (
+                part.var() + (m - mean) ** 2
+                for part, m in zip(self.parts, means, strict=True)
+            ),
+        )
+
+    def cdf(self, values: npt.ArrayLike) -> Any:
+        """The CDF at ``values``, float64 on the CPU, (n_rows, len(values))."""
+        return distributions._unit(  # noqa: SLF001 - MixtureDistribution's code.
+            _arrays.weighted_total(
+                self.weights, (part.cdf(values) for part in self.parts)
+            )
+        )
+
+    def _atom_location_and_mass(
+        self, values: _typing.FloatArray
+    ) -> tuple[Any, _typing.FloatArray]:
+        """Weighted component atom locations and masses at ``values``."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        total_loc = torch.zeros(values.shape, dtype=torch.float64)
+        total_mass = np.zeros(values.shape, dtype=np.float64)
+        for weight, part in zip(self.weights, self.parts, strict=True):
+            if weight > 0.0:
+                part_loc, part_mass = part._atom_location_and_mass(values)  # noqa: SLF001 - same module.
+                total_loc = total_loc + float(weight) * part_loc
+                total_mass += float(weight) * part_mass
+        return total_loc, total_mass
+
+    def _cdf_and_density_rows(
+        self, values: _typing.FloatArray, close_right: _typing.BoolArray
+    ) -> tuple[Any, _typing.FloatArray]:
+        """Weighted unclipped CDF on the graph and matching piece density."""
+        pairs = [
+            part._cdf_and_density_rows(values, close_right)  # noqa: SLF001 - same module.
+            for part in self.parts
+        ]
+        return (
+            _arrays.weighted_total(self.weights, (c for c, _ in pairs)),
+            _arrays.weighted_total(self.weights, (d for _, d in pairs)),
         )
 
 
@@ -1365,6 +1611,133 @@ class TorchQuantiles(_OnGrid):
         return distributions._quantile_mean(  # noqa: SLF001 - QuantileDistribution's code.
             np.asarray(self.levels, dtype=np.float64), self.locs.cpu()
         )
+
+    def _detached(self) -> distributions.QuantileDistribution:
+        """The detached numpy twin of this quantile distribution."""
+        return distributions.QuantileDistribution(
+            self.levels, self.locs.detach().cpu().numpy()
+        )
+
+    def var(self) -> Any:
+        """The variance of each row, a float64 tensor on the CPU, (n_rows,)."""
+        return distributions._quantile_var(  # noqa: SLF001 - QuantileDistribution's code.
+            np.asarray(self.levels, dtype=np.float64), self.locs.cpu()
+        )
+
+    def cdf(self, values: npt.ArrayLike) -> Any:
+        """The CDF at ``values``, float64 on the CPU, (n_rows, len(values))."""
+        y = np.atleast_1d(
+            np.asarray(_arrays.detached(values), dtype=np.float64)
+        )
+        return distributions._quantile_cdf(  # noqa: SLF001 - QuantileDistribution's code.
+            np.asarray(self.levels, dtype=np.float64),
+            self.locs.cpu(),
+            np.broadcast_to(y, (self.locs.shape[0], y.size)),
+        )
+
+    def ppf(self, levels: npt.ArrayLike) -> Any:
+        """Inverse CDF by differentiating linear interpolation of knots.
+
+        Differentiates linear interpolation between the
+        ``torch.cummax``-monotonized knots directly, so gradients exist at
+        every level and point mass. At exact ties in the input ``locs``, the
+        gradient follows PyTorch's ``cummax`` one-sided subgradient.
+
+        Args:
+            levels: Cumulative probabilities within [0, 1], a scalar or 1-D
+                array of shape (k,).
+
+        Returns:
+            Quantile values equal to the numpy twin for finite ``locs`` (and
+            ``NaN`` where ``locs`` contains ``NaN``), a float64 torch tensor
+            on the CPU of shape (n_rows, k), on the autograd graph.
+        """
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        checked = _inputs.check_levels(_arrays.detached(levels), name="levels")
+        locs = self.locs.cpu()
+        if locs.shape[0] == 0 or checked.size == 0:
+            return torch.empty(
+                (locs.shape[0], checked.size), dtype=torch.float64
+            )
+        quants = np.asarray(self.levels, dtype=np.float64)
+        knot_levels, knots = distributions._knots(quants, locs)  # noqa: SLF001 - same package.
+        idx = np.clip(
+            np.searchsorted(knot_levels, checked, side="right") - 1,
+            0,
+            knot_levels.size - 2,
+        )
+        t = (checked - knot_levels[idx]) / (
+            knot_levels[idx + 1] - knot_levels[idx]
+        )
+        t_t = torch.as_tensor(t, dtype=torch.float64)[None, :]
+        interp = knots[:, idx] + t_t * (knots[:, idx + 1] - knots[:, idx])
+        if np.isfinite(_arrays.detached(locs)).all():
+            q0 = torch.as_tensor(
+                self._detached().ppf(checked), dtype=torch.float64
+            )
+            return torch.where(
+                torch.isfinite(interp), q0 + (interp - interp.detach()), interp
+            )
+        return interp
+
+    def _atom_location_and_mass(
+        self, values: _typing.FloatArray
+    ) -> tuple[Any, _typing.FloatArray]:
+        """Weighted tied-knot locations on the graph and detached masses."""
+        import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
+
+        quants = np.asarray(self.levels, dtype=np.float64)
+        levels, knots = distributions._knots(quants, self.locs.cpu())  # noqa: SLF001 - same package.
+        fixed = _arrays.detached(knots)
+        dm = np.diff(levels)
+        tied = (np.diff(fixed, axis=1) == 0) & (dm[None, :] > 0)
+        total_loc = torch.zeros(values.shape, dtype=torch.float64)
+        total_mass = np.zeros(values.shape, dtype=np.float64)
+        if not tied.any():
+            return total_loc, total_mass
+        for col in np.flatnonzero(tied.any(axis=0)):
+            m_col = np.where(
+                tied[:, col : col + 1] & (fixed[:, col : col + 1] == values),
+                dm[col],
+                0.0,
+            )
+            total_mass += m_col
+            total_loc = (
+                total_loc + torch.as_tensor(m_col) * knots[:, col : col + 1]
+            )
+        return total_loc, total_mass
+
+    def _cdf_and_density_rows(
+        self, values: _typing.FloatArray, close_right: _typing.BoolArray
+    ) -> tuple[Any, _typing.FloatArray]:
+        """Unclipped quantile CDF on the graph and matching segment density."""
+        quants = np.asarray(self.levels, dtype=np.float64)
+        locs = self.locs.cpu()
+        cdf = distributions._quantile_cdf(  # noqa: SLF001 - QuantileDistribution's code.
+            quants, locs, values, clip=False, close_right=close_right
+        )
+        levels, knots = distributions._knots(quants, locs)  # noqa: SLF001 - QuantileDistribution's code.
+        fixed = _arrays.detached(knots)
+        last = levels.size - 1
+        row_indices = []
+        for row, row_values in zip(fixed, values, strict=True):
+            row_idx = np.searchsorted(row, row_values, side="right") - 1
+            row_last = np.searchsorted(row, row[-1], side="left") - 1
+            row_idx = np.where(
+                close_right & (row_values == row[-1]), row_last, row_idx
+            )
+            row_indices.append(row_idx)
+        index = np.array(row_indices, dtype=np.intp).reshape(values.shape)
+        inside = (index >= 0) & (index < last)
+        start = np.clip(index, 0, last - 1)
+        rows = np.arange(len(fixed))[:, None]
+        widths_np = fixed[rows, start + 1] - fixed[rows, start]
+        steps_np = np.diff(levels)[start]
+        active = inside & (widths_np > 0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            density = np.where(active, steps_np / widths_np, 0.0)
+        return cdf, density
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1600,8 +1973,9 @@ class TorchCategorical:
 
 
 TorchDensity = TorchHistogram | TorchMixture | TorchQuantiles
-"""A density on torch's autograd graph, with ``log_prob``, ``on_grid`` and
-``mean``."""
+"""A density on torch's autograd graph, with ``log_prob``, ``on_grid``,
+``mean``, ``var``, ``std``, ``cdf``, ``sf``, ``ppf``, ``median`` and
+``interval``."""
 
 TorchDistribution = TorchDensity | TorchCategorical
 """Continuous density or categorical distribution on torch's autograd graph."""
