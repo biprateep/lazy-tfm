@@ -1143,20 +1143,27 @@ def _trapezoid_ppf(
     return np.where(hit, out, grid[-1])
 
 
-def _grid_interval(
-    grid: grid_lib.Grid, density: _typing.FloatArray, confidence: float
+def _grid_intervals(
+    grid: grid_lib.Grid,
+    density: _typing.FloatArray,
+    levels: Sequence[float],
 ) -> _typing.FloatArray:
-    """Central credible interval of normalized densities on ``grid``."""
+    """Central credible intervals of normalized densities on ``grid``.
+
+    Returns shape ``(n_rows, len(levels), 2)``.
+    """
+    q_list: list[float] = []
+    for confidence in levels:
+        tail = 0.5 * (1.0 - confidence)
+        q_list.extend((tail, 1.0 - tail))
+    q = np.asarray(q_list, dtype=np.float64)
     if grid.histogram_edges is not None:
-        return distributions.HistogramDistribution(
+        bounds = distributions.HistogramDistribution(
             grid.edges, density * grid.widths
-        ).interval(confidence)
-    tail = 0.5 * (1.0 - confidence)
-    return _trapezoid_ppf(
-        grid.centers,
-        density,
-        np.array([tail, 1.0 - tail], dtype=np.float64),
-    )
+        ).ppf(q)
+    else:
+        bounds = _trapezoid_ppf(grid.centers, density, q)
+    return bounds.reshape(len(density), len(levels), 2)
 
 
 def _warn_atom_scores(atom_totals: dict[str, int], n: int) -> None:
@@ -1242,13 +1249,13 @@ def _native_row_terms(
                 parts.append(
                     f"nll is undefined on a distribution with a point mass"
                     f" (atom) at the true value ({atom_counts['nll']} of"
-                    f" {dist.npdf} rows)"
+                    f" {dist.npdf} rows in this chunk)"
                 )
             if "cde_loss" in atom_counts:
                 parts.append(
                     f"cde_loss is undefined on a distribution with a point"
                     f" mass (atom) anywhere ({atom_counts['cde_loss']} of"
-                    f" {dist.npdf} rows)"
+                    f" {dist.npdf} rows in this chunk)"
                 )
             raise ValueError(
                 "; ".join(parts)
@@ -1632,6 +1639,7 @@ def _validate_continuous_evaluate_args(
     *,
     has_default_grid: bool = False,
     point_arg_name: str = "point",
+    allow_unseen: bool = False,
 ) -> tuple[
     str,
     grid_lib.Grid | None,
@@ -1653,7 +1661,7 @@ def _validate_continuous_evaluate_args(
         raise ValueError(f"scale must be one of {SCALES}: {scale=}")
     if unseen not in UNSEEN:
         raise ValueError(f"unseen must be one of {UNSEEN}: {unseen=}")
-    if unseen != "raise":
+    if not allow_unseen and unseen != "raise":
         raise ValueError(
             "unseen applies to classification, not continuous distributions:"
             f" {unseen=}"
@@ -2115,7 +2123,6 @@ def _summarize_continuous_evaluation(
     point: str,
     scale: Scale,
     selected: list[str],
-    metrics_requested: str | Sequence[str] | None,
     rows: bool,
     label: str | None,
     row_index: pd.Index | None,
@@ -2123,14 +2130,14 @@ def _summarize_continuous_evaluation(
     """Builds the one-row summary and optional aligned per-row DataFrame."""
     n = truth.size
     selected_set = set(selected)
-    need_point = rows or any(
+    need_point_metrics = any(
         col in _CONTINUOUS_POINT_METRICS for col in selected_set
     )
     need_pit_stats = any(col in _PIT_METRICS for col in selected_set)
     point_values: dict[str, float] = {}
     residuals: _typing.FloatArray | None = None
     abs_errors: _typing.FloatArray | None = None
-    if need_point:
+    if need_point_metrics:
         assert y_pred_point is not None
         residuals = (
             scaled_residual(truth, y_pred_point)
@@ -2182,9 +2189,7 @@ def _summarize_continuous_evaluation(
         "y_true": truth,
         "y_pred": y_pred_point,
     }
-    if metrics_requested is None or any(
-        col in _CONTINUOUS_POINT_METRICS for col in selected_set
-    ):
+    if need_point_metrics:
         assert residuals is not None
         assert abs_errors is not None
         row_data["residual"] = residuals
@@ -2234,6 +2239,12 @@ def _evaluate_continuous_chunks(
     allow_atom_nan = metrics_requested is None
     # Draw all n PIT uniforms once so chunk boundaries never change draws.
     pit_draws = rng.uniform(size=n) if need_pit else None
+    has_median_ppf = need_point and point == "median"
+    ppf_levels: list[float] = [0.5] if has_median_ppf else []
+    for lv, _ in need_levels:
+        tail = 0.5 * (1.0 - lv)
+        ppf_levels.extend((tail, 1.0 - tail))
+    ppf_arr = np.asarray(ppf_levels, dtype=np.float64) if ppf_levels else None
     pit_parts: list[_typing.FloatArray] = []
     point_parts: list[_typing.FloatArray] = []
     score_parts: dict[str, list[_typing.FloatArray]] = {
@@ -2273,9 +2284,11 @@ def _evaluate_continuous_chunks(
         elif need_pit:
             assert draws_part is not None
             pit_parts.append(_pit_from_draws(dist, y_part, draws_part))
+        q_vals = dist.ppf(ppf_arr) if ppf_arr is not None else None
         if need_point:
-            if point == "median":
-                point_parts.append(dist.median())
+            if has_median_ppf:
+                assert q_vals is not None
+                point_parts.append(q_vals[:, 0])
             elif point == "mean":
                 point_parts.append(dist.mean())
             elif point == "mode" and point_grid is None:
@@ -2287,16 +2300,17 @@ def _evaluate_continuous_chunks(
                         point_grid, dist.on_grid(point_grid), point
                     )
                 )
-        for lv, tag in need_levels:
-            bounds = dist.interval(lv)
+        offset = 1 if has_median_ppf else 0
+        for idx, (_, tag) in enumerate(need_levels):
+            assert q_vals is not None
+            low = q_vals[:, offset + 2 * idx]
+            high = q_vals[:, offset + 2 * idx + 1]
             cov_col = f"coverage_{tag}"
             width_col = f"width_{tag}"
             if cov_col in cov_parts:
-                cov_parts[cov_col].append(
-                    (y_part >= bounds[:, 0]) & (y_part <= bounds[:, 1])
-                )
+                cov_parts[cov_col].append((y_part >= low) & (y_part <= high))
             if width_col in width_parts:
-                width_parts[width_col].append(bounds[:, 1] - bounds[:, 0])
+                width_parts[width_col].append(high - low)
         start = stop
     if start != n:
         raise ValueError(
@@ -2314,7 +2328,6 @@ def _evaluate_continuous_chunks(
         point=point,
         scale=scale,
         selected=selected,
-        metrics_requested=metrics_requested,
         rows=rows,
         label=label,
         row_index=row_index,
@@ -2330,7 +2343,6 @@ def _evaluate_grid_blocks(
     scale: Scale,
     checked_levels: tuple[tuple[float, str], ...],
     selected: list[str],
-    metrics_requested: str | Sequence[str] | None,
     rows: bool,
     label: str | None,
     row_index: pd.Index | None,
@@ -2348,6 +2360,7 @@ def _evaluate_grid_blocks(
         for lv, tag in checked_levels
         if f"coverage_{tag}" in selected_set or f"width_{tag}" in selected_set
     ]
+    levels = [lv for lv, _ in need_levels]
     pit_parts: list[_typing.FloatArray] = []
     point_parts: list[_typing.FloatArray] = []
     score_parts: dict[str, list[_typing.FloatArray]] = {
@@ -2377,16 +2390,19 @@ def _evaluate_grid_blocks(
                 score_parts[name].append(terms_chunk[name])
         if need_point:
             point_parts.append(grid_point_estimate(grid, density, point))
-        for lv, tag in need_levels:
-            bounds = _grid_interval(grid, density, lv)
-            cov_col = f"coverage_{tag}"
-            width_col = f"width_{tag}"
-            if cov_col in cov_parts:
-                cov_parts[cov_col].append(
-                    (y_part >= bounds[:, 0]) & (y_part <= bounds[:, 1])
-                )
-            if width_col in width_parts:
-                width_parts[width_col].append(bounds[:, 1] - bounds[:, 0])
+        if levels:
+            bounds = _grid_intervals(grid, density, levels)
+            for idx, (_, tag) in enumerate(need_levels):
+                low = bounds[:, idx, 0]
+                high = bounds[:, idx, 1]
+                cov_col = f"coverage_{tag}"
+                width_col = f"width_{tag}"
+                if cov_col in cov_parts:
+                    cov_parts[cov_col].append(
+                        (y_part >= low) & (y_part <= high)
+                    )
+                if width_col in width_parts:
+                    width_parts[width_col].append(high - low)
     if seen != n:
         raise ValueError(
             f"density blocks yielded {seen} rows but y_true has {n}"
@@ -2401,7 +2417,6 @@ def _evaluate_grid_blocks(
         point=point,
         scale=scale,
         selected=selected,
-        metrics_requested=metrics_requested,
         rows=rows,
         label=label,
         row_index=row_index,
@@ -2509,7 +2524,8 @@ def evaluate(
             distributions accept only ``"raise"``.
         random_state: Seed or NumPy Generator for the randomized PIT at
             continuous atoms and on ordered classes. All ``n`` uniforms are
-            drawn once so chunked callers match single-block calls exactly.
+            drawn once so randomized PIT draws are identical across chunk sizes
+            while other metrics agree to floating-point rounding.
         rows: If ``True``, return ``Evaluation(summary, rows)`` with one row
             per forecast row; if ``False``, return the one-row ``summary``.
             For continuous distributions, ``rows`` always includes ``y_true``,
@@ -2601,7 +2617,6 @@ def evaluate(
             scale=scale,
             checked_levels=checked_levels,
             selected=selected,
-            metrics_requested=metrics,
             rows=rows,
             label=label,
             row_index=row_index,

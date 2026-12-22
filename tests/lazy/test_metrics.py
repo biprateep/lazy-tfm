@@ -1713,7 +1713,7 @@ def test_metrics_evaluate_validation_errors():
         ({"metrics": []}, ValueError, "non-empty"),
         ({"point": "peak_mean"}, ValueError, "peak_mean"),
         ({"point": "bad"}, ValueError, "point must be one of"),
-        ({"unseen": "floor"}, ValueError, "classification"),
+        ({"unseen": "bad"}, ValueError, "unseen"),
         ({"scale": "log"}, ValueError, "scale must be one of"),
         ({"rows": "yes"}, TypeError, "rows"),
         ({"levels": (0.0,)}, ValueError, "levels"),
@@ -2046,7 +2046,7 @@ def test_model_evaluate_matches_retained_and_single_pass(
         ({"levels": (1.5,)}, ValueError, "levels"),
         ({"scale": "log"}, ValueError, "scale"),
         ({"method": "z_mode"}, ValueError, "method"),
-        ({"unseen": "floor"}, ValueError, "classification"),
+        ({"unseen": "bad"}, ValueError, "unseen"),
         ({"rows": "yes"}, TypeError, "rows"),
         ({"random_state": -1}, ValueError, "seed|non-negative|negative"),
     ):
@@ -2067,6 +2067,171 @@ def test_model_evaluate_matches_retained_and_single_pass(
     # When X is numpy and y is a pandas Series, rows keeps y.index.
     ev_y_idx = model.evaluate(X_te.to_numpy(), y_te, rows=True)
     assert list(ev_y_idx.rows.index) == list(y_te.index)
+
+    # Regressors accept unseen="floor" like main and score.
+    ev_raise = model.evaluate(X_te, y_te, unseen="raise")
+    ev_floor = model.evaluate(X_te, y_te, unseen="floor")
+    pd.testing.assert_frame_equal(ev_floor, ev_raise, check_exact=True)
+    with pytest.raises(ValueError, match="classification"):
+        metrics.evaluate(y_te, model.predict_distribution(X_te), unseen="floor")
+
+
+def test_pipeline_evaluate_preserves_index_and_generator_levels():
+    rng = np.random.default_rng(74513)
+
+    def to_df_with_custom_index(arr):
+        return pd.DataFrame(arr, index=np.arange(100, 100 + len(arr)))
+
+    # Regression pipeline with a DataFrame-returning step.
+    X_tr = rng.normal(size=(30, 2))
+    y_tr = X_tr[:, 0] + 0.2 * rng.normal(size=30)
+    X_te_np = rng.normal(size=(4, 2))
+    y_te_np = np.array([0.1, 0.2, 0.3, 0.4])
+    y_te_idx = pd.Series(y_te_np, index=[22, 20, 25, 4])
+    X_te_df = pd.DataFrame(X_te_np, index=["a", "b", "c", "d"])
+    reg_pipe = lazy.make_pipeline(
+        preprocessing.FunctionTransformer(to_df_with_custom_index),
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+    ).fit(X_tr, y_tr)
+
+    ev_y = reg_pipe.evaluate(X_te_np, y_te_idx, rows=True)
+    assert list(ev_y.rows.index) == [22, 20, 25, 4]
+    ev_np = reg_pipe.evaluate(X_te_np, y_te_np, rows=True)
+    assert isinstance(ev_np.rows.index, pd.RangeIndex)
+    assert list(ev_np.rows.index) == [0, 1, 2, 3]
+    ev_x = reg_pipe.evaluate(X_te_df, y_te_idx, rows=True)
+    assert list(ev_x.rows.index) == ["a", "b", "c", "d"]
+
+    # Regressor pipeline also accepts unseen="floor" without error.
+    pd.testing.assert_frame_equal(
+        reg_pipe.evaluate(X_te_np, y_te_np, unseen="floor"),
+        reg_pipe.evaluate(X_te_np, y_te_np, unseen="raise"),
+        check_exact=True,
+    )
+
+    # Generator levels are not exhausted by the default check.
+    ev_gen = reg_pipe.evaluate(
+        X_te_np, y_te_np, levels=(lv for lv in (0.5, 0.8))
+    )
+    for col in ("coverage_0.5", "width_0.5", "coverage_0.8", "width_0.8"):
+        assert col in ev_gen.columns
+
+    # Classification pipeline with a DataFrame-returning step.
+    y_cls_tr = np.array(["c0", "c1"] * 15, dtype=object)
+    y_cls_te_np = np.array(["c0", "c1", "c0", "c1"], dtype=object)
+    y_cls_te_idx = pd.Series(y_cls_te_np, index=[22, 20, 25, 4], dtype=object)
+    cls_pipe = lazy.make_pipeline(
+        preprocessing.FunctionTransformer(to_df_with_custom_index),
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+    ).fit(X_tr, y_cls_tr)
+    cls_ev_y = cls_pipe.evaluate(X_te_np, y_cls_te_idx, rows=True)
+    assert list(cls_ev_y.rows.index) == [22, 20, 25, 4]
+    cls_ev_np = cls_pipe.evaluate(X_te_np, y_cls_te_np, rows=True)
+    assert isinstance(cls_ev_np.rows.index, pd.RangeIndex)
+    assert list(cls_ev_np.rows.index) == [0, 1, 2, 3]
+    cls_ev_x = cls_pipe.evaluate(X_te_df, y_cls_te_idx, rows=True)
+    assert list(cls_ev_x.rows.index) == ["a", "b", "c", "d"]
+
+
+def test_continuous_evaluate_grid_intervals_and_native_points_analytical():
+    # 1. Coarse trapezoid grid where 0.15 and 0.85 lie strictly inside cells.
+    # Centers [0..5], density [0.0, 0.2, 0.3, 0.3, 0.2, 0.0] integrates to 1.0
+    # with CDF [0.0, 0.1, 0.35, 0.65, 0.9, 1.0], giving [1.2, 3.8] for 0.70.
+    trap_grid = grid_lib.Grid.from_centers([0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
+    trap_masses = np.tile(np.array([0.0, 0.2, 0.3, 0.3, 0.2, 0.0]), (4, 1))
+    trap_dist = distributions.HistogramDistribution(
+        trap_grid.edges, trap_masses
+    )
+    trap_y = np.array([1.15, 1.25, 3.75, 3.85])
+    trap_ev = metrics.evaluate(
+        trap_y, trap_dist, y_grid=trap_grid, levels=(0.7,), rows=True
+    )
+    np.testing.assert_allclose(
+        trap_ev.rows["width_0.7"].to_numpy(), 2.6, rtol=0.0, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        trap_ev.summary["width_0.7"].iloc[0], 2.6, rtol=0.0, atol=1e-12
+    )
+    np.testing.assert_array_equal(
+        trap_ev.rows["coverage_0.7"].to_numpy(),
+        np.array([False, True, True, False]),
+    )
+    assert trap_ev.summary["coverage_0.7"].iloc[0] == 0.5
+    trap_model = _FixedDistributionDummy(
+        lambda m: distributions.HistogramDistribution(
+            trap_grid.edges, trap_masses[:m]
+        ),
+        chunk_size=2,
+    ).fit(np.zeros((4, 1)), trap_y)
+    trap_model_ev = trap_model.evaluate(
+        np.zeros((4, 1)), trap_y, y_grid=trap_grid, levels=(0.7,), rows=True
+    )
+    np.testing.assert_allclose(
+        trap_model_ev.rows["width_0.7"].to_numpy(), 2.6, rtol=0.0, atol=1e-12
+    )
+    np.testing.assert_array_equal(
+        trap_model_ev.rows["coverage_0.7"].to_numpy(),
+        np.array([False, True, True, False]),
+    )
+
+    # 2. Uneven histogram grid with edges [0.0, 0.5, 2.5, 3.0, 6.0] and masses
+    # [0.2, 0.3, 0.1, 0.4]; 0.70 interval is [0.375, 4.875] (width 4.5).
+    hist_grid = grid_lib.Grid.from_edges(
+        [0.0, 0.5, 2.5, 3.0, 6.0], normalization="histogram"
+    )
+    hist_masses = np.tile(np.array([0.2, 0.3, 0.1, 0.4]), (4, 1))
+    hist_dist = distributions.HistogramDistribution(
+        hist_grid.edges, hist_masses
+    )
+    hist_y = np.array([0.325, 0.425, 4.825, 4.925])
+    hist_ev = metrics.evaluate(
+        hist_y, hist_dist, y_grid=hist_grid, levels=(0.7,), rows=True
+    )
+    np.testing.assert_allclose(
+        hist_ev.rows["width_0.7"].to_numpy(), 4.5, rtol=0.0, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        hist_ev.summary["width_0.7"].iloc[0], 4.5, rtol=0.0, atol=1e-12
+    )
+    np.testing.assert_array_equal(
+        hist_ev.rows["coverage_0.7"].to_numpy(),
+        np.array([False, True, True, False]),
+    )
+    assert hist_ev.summary["coverage_0.7"].iloc[0] == 0.5
+
+    # 3. Skewed retained distribution: mode=0.5, median=5/7, mean=1.25.
+    skew = distributions.HistogramDistribution(
+        np.array([0.0, 1.0, 5.0]), np.tile(np.array([0.7, 0.3]), (3, 1))
+    )
+    skew_y = np.array([0.0, 1.0, 2.0])
+    mean_ev = metrics.evaluate(skew_y, skew, point="mean", rows=True)
+    mode_ev = metrics.evaluate(skew_y, skew, point="mode", rows=True)
+    np.testing.assert_allclose(
+        mean_ev.rows["y_pred"].to_numpy(), 1.25, rtol=0.0, atol=1e-12
+    )
+    assert mean_ev.summary["bias"].iloc[0] == pytest.approx(0.25, abs=1e-12)
+    assert mean_ev.summary["mae"].iloc[0] == pytest.approx(0.75, abs=1e-12)
+    assert mean_ev.summary["rmse"].iloc[0] == pytest.approx(
+        np.sqrt(2.1875 / 3.0), abs=1e-12
+    )
+    np.testing.assert_allclose(
+        mode_ev.rows["y_pred"].to_numpy(), 0.5, rtol=0.0, atol=1e-12
+    )
+
+    # 4. scale="1+y" with y=-1 and metrics="crps" emits no residual warning.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        scaled_ev = metrics.evaluate(
+            np.array([-1.0, 0.5, 1.0]),
+            skew,
+            metrics="crps",
+            scale="1+y",
+            rows=True,
+        )
+    assert caught == []
+    assert "y_pred" in scaled_ev.rows.columns
+    assert "residual" not in scaled_ev.rows.columns
+    assert "abs_error" not in scaled_ev.rows.columns
 
 
 def test_continuous_evaluate_chunk_invariance_with_atoms_exact():
@@ -2118,6 +2283,13 @@ def test_continuous_evaluate_chunk_invariance_with_atoms_exact():
         metrics.evaluate(y, make_atom(n), metrics=["crps", "nll"])
     with pytest.raises(ValueError, match="cde_loss"):
         metrics.evaluate(np.full(n, 1.5), make_atom(n), metrics="cde_loss")
+
+    # Chunked explicit atom errors note the count is for the failing chunk.
+    chunked_atom = _FixedDistributionDummy(make_atom, chunk_size=7).fit(X, y)
+    with pytest.raises(ValueError, match="in this chunk"):
+        chunked_atom.evaluate(X, y, metrics="nll")
+    with pytest.raises(ValueError, match="in this chunk"):
+        chunked_atom.evaluate(X, np.full(n, 1.5), metrics="cde_loss")
 
     # Explicit nll (atom away from truth) and explicit crps at atom succeed.
     with warnings.catch_warnings(record=True) as clean_warns:

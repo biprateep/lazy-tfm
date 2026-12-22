@@ -1007,7 +1007,11 @@ class BaseDensityRegressor(
         and ``cde_loss`` with one ``LazyWarning``). Pass an explicit ``y_grid``
         (such as ``model.grid_``) to score on a grid. When ``y_grid`` is
         ``None`` and ``method`` is ``"median"`` (the regression default) or
-        ``"mean"``, point estimates come from the same native forecasts.
+        ``"mean"``, point estimates come from the same native forecasts;
+        ``method="mode"`` uses the model's default grid (matching
+        ``predict(..., method="mode")``), whereas
+        :func:`lazy.metrics.evaluate` with ``point="mode"`` and
+        ``y_grid=None`` uses ``dist.mode()`` natively.
         Classifiers delegate to :func:`lazy.metrics.evaluate` in one forward
         pass.
 
@@ -1030,8 +1034,7 @@ class BaseDensityRegressor(
                 photometric-redshift convention, which DC1's numbers need.
                 See :func:`lazy.metrics.point_metrics`.
             unseen: What a classifier does with a label outside
-                ``classes_``, as in :meth:`score`. Regressors accept only
-                ``"raise"``.
+                ``classes_``, as in :meth:`score`; ignored for regressors.
             metrics: Optional metric name or sequence of names (see
                 :func:`lazy.metrics.evaluate`).
             levels: Coverage levels in ``(0, 1)`` for central intervals
@@ -1106,6 +1109,7 @@ class BaseDensityRegressor(
                 rows,
                 has_default_grid=True,
                 point_arg_name="method",
+                allow_unseen=True,
             )
         )
         x_index = (
@@ -1152,7 +1156,6 @@ class BaseDensityRegressor(
             scale=scale,
             checked_levels=checked_levels,
             selected=selected,
-            metrics_requested=metrics,
             rows=rows,
             label=self.name_,
             row_index=row_index,
@@ -1166,22 +1169,19 @@ class BaseDensityRegressor(
         y: npt.ArrayLike,
         y_grid: grid_lib.GridLike,
         names: Sequence[str],
-        method: str | None = None,
         *,
         unseen: metrics_lib.Unseen = "raise",
-        allow_atom_nan: bool = False,
     ) -> RowScores:
         """Each row's terms of the named scores, a block of rows at a time.
 
-        :meth:`score`, :meth:`evaluate` and
-        :func:`lazy.metrics.density_scorer` all score through this. When
-        ``y_grid`` is ``None`` for a regression model, scores and PIT values
-        are computed directly on the native distribution chunks; an explicit
-        ``y_grid`` keeps grid scoring. ``"auto"`` resolves to ``"crps"`` for
-        regression, ``"rps"`` for ordered classification, and ``"brier"`` for
-        nominal classification. A classifier gives the codes of the labels as
-        ``y`` and NaN as ``pit``, and ``terms`` stays keyed by the requested
-        names.
+        :meth:`score` and :func:`lazy.metrics.density_scorer` score through
+        this. When ``y_grid`` is ``None`` for a regression model, scores and
+        PIT values are computed directly on the native distribution chunks; an
+        explicit ``y_grid`` keeps grid scoring. ``"auto"`` resolves to
+        ``"crps"`` for regression, ``"rps"`` for ordered classification, and
+        ``"brier"`` for nominal classification. A classifier gives the codes
+        of the labels as ``y`` and NaN as ``pit``, and ``terms`` stays keyed
+        by the requested names.
 
         Args:
             X: Features, shape (n_samples, n_features).
@@ -1189,21 +1189,17 @@ class BaseDensityRegressor(
             y_grid: The grid to score on; ``None`` for native regression
                 scoring.
             names: Names of scores from :data:`lazy.metrics.SCORER_NAMES`.
-            method: A checked point estimate to add, or ``None``.
             unseen: What a classifier does with a label outside
                 ``classes_``, as in :meth:`score`.
-            allow_atom_nan: If ``True``, emit one ``LazyWarning`` and set
-                ``nll`` and ``cde_loss`` to ``NaN`` on rows with a point mass
-                at the true value instead of raising.
 
         Returns:
-            The rows' scores; ``point`` is ``None`` without ``method``.
+            The rows' scores with ``point=None``.
 
         Raises:
             sklearn.exceptions.NotFittedError: If the model is not fitted.
             ValueError: If ``X`` has no rows, a requested score does not
-                apply to the fitted task, or ``allow_atom_nan`` is ``False``
-                and native ``nll`` or ``cde_loss`` meets an atom at truth.
+                apply to the fitted task, or native ``nll`` or ``cde_loss``
+                meets an atom.
         """
         validation.check_is_fitted(self)
         if self._classifies():
@@ -1213,64 +1209,29 @@ class BaseDensityRegressor(
         X = self._check_features(X)
         y = _inputs.check_target(y, len(X))
         if y_grid is None:
-            need_grid_point = (
-                method is not None and method not in _NATIVE_POINT_ESTIMATORS
-            )
-            point_grid = self._resolve_grid(None) if need_grid_point else None
-            pits, terms, points = [], [], []
+            pits, terms = [], []
             start = 0
-            atom_totals: dict[str, int] = {}
             pit_rng = np.random.default_rng(0)
             with _closing_chunks(self._distribution_chunks(X)) as chunks:
                 for dist in chunks:
                     stop = start + len(dist)
-                    pit, block, counts = metrics_lib._native_row_terms(  # noqa: SLF001 - the metric registry.
+                    pit, block, _ = metrics_lib._native_row_terms(  # noqa: SLF001 - the metric registry.
                         y[start:stop],
                         dist,
                         unique,
-                        allow_atom_nan=allow_atom_nan,
+                        allow_atom_nan=False,
                         random_state=pit_rng,
                     )
-                    for key, value in counts.items():
-                        atom_totals[key] = atom_totals.get(key, 0) + value
                     pits.append(pit)
                     terms.append(block)
-                    if method is not None:
-                        if method in _NATIVE_POINT_ESTIMATORS:
-                            point = _native_point_estimate(dist, method)
-                        else:
-                            assert point_grid is not None
-                            point = metrics_lib.grid_point_estimate(
-                                point_grid, dist.on_grid(point_grid), method
-                            )
-                        points.append(point)
                     start = stop
-            if allow_atom_nan and atom_totals:
-                details = []
-                if "nll" in atom_totals:
-                    details.append(
-                        f"nll at an atom on {atom_totals['nll']} of {len(y)}"
-                        " rows"
-                    )
-                if "cde_loss" in atom_totals:
-                    details.append(
-                        f"cde_loss on distributions with an atom on"
-                        f" {atom_totals['cde_loss']} of {len(y)} rows"
-                    )
-                _warnings.warn(
-                    "undefined scores were set to NaN ("
-                    + "; ".join(details)
-                    + "); pass an explicit y_grid to score on a grid or use"
-                    " crps",
-                    _warnings.LazyWarning,
-                )
             joined = {
                 target: np.concatenate([block[target] for block in terms])
                 for target in unique
             }
             return RowScores(
                 y=y,
-                point=np.concatenate(points) if points else None,
+                point=None,
                 pit=np.concatenate(pits),
                 terms={
                     name: joined[target]
@@ -1278,7 +1239,7 @@ class BaseDensityRegressor(
                 },
             )
         grid = self._resolve_grid(y_grid)
-        pits, terms, points = [], [], []
+        pits, terms = [], []
         for rows, raw_pdfs in self._pdf_blocks(X, grid, self._block_size(grid)):
             density = self._checked_densities(
                 raw_pdfs, rows.stop - rows.start, grid
@@ -1286,17 +1247,13 @@ class BaseDensityRegressor(
             pit, block = metrics_lib._row_terms(y[rows], grid, density, unique)  # noqa: SLF001 - the metric registry.
             pits.append(pit)
             terms.append(block)
-            if method is not None:
-                points.append(
-                    metrics_lib.grid_point_estimate(grid, density, method)
-                )
         joined = {
             target: np.concatenate([block[target] for block in terms])
             for target in unique
         }
         return RowScores(
             y=y,
-            point=np.concatenate(points) if points else None,
+            point=None,
             pit=np.concatenate(pits),
             terms={
                 name: joined[target]

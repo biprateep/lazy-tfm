@@ -336,9 +336,9 @@ to receive `Evaluation(summary, rows)`, where `rows` aligns per-object values
 `X` on `model.evaluate`, falling back to `y.index` when `X` has no pandas
 index). `metrics.metric_info()` lists every summary and per-row column with its
 label, units, task, and direction (`"nominal"` for continuous
-`coverage_<level>`). `random_state` seeds the randomized PIT at atoms using one
-draw vector for all rows so chunked evaluation matches single-block evaluation
-exactly.
+`coverage_<level>`). `random_state` seeds the randomized PIT at atoms using one draw vector for
+all rows so randomized PIT draws are identical across chunk sizes while other
+metrics agree to floating-point rounding.
 
 {func}`~lazy.metrics.summarize` scores densities that the user already has,
 from any method, and returns the legacy one-row table, with `crps` and `nll`
@@ -346,7 +346,10 @@ columns beside the CDE loss and the PIT statistics. For one fitted model,
 `model.evaluate(X, y)` streams native distribution chunks through the same row
 builder as `metrics.evaluate` alongside the native `median` point summary
 (pass `y_grid=model.grid_` to evaluate tabulated densities on a grid, which
-differs for quantile models):
+differs for quantile models). When `y_grid=None`, `model.evaluate(X, y,
+method="mode")` computes the mode on the model's default grid (matching
+`predict(..., method="mode")`), whereas `metrics.evaluate(y, dist,
+point="mode")` computes `dist.mode()` natively:
 
 ```python
 import pandas as pd
