@@ -55,10 +55,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
-import dataclasses
-import json
-import math
-import os
+import hashlib
 import pathlib
 import sys
 import tempfile
@@ -74,16 +71,18 @@ import numpy as np
 import pandas as pd
 
 import lazy
+from lazy import _fev_bench
+from lazy import _forecasting
+from lazy import datasets
 from lazy import encoders
 from lazy import time as lazy_time
 from lazy.encoders import _base
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-TASKS_JSON = pathlib.Path(__file__).resolve().with_name("fev_bench_tasks.json")
-FEV_REPO = "autogluon/fev"
-FEV_COMMIT = "fd7e21d"
-FEV_DATASETS_REPO = "autogluon/fev_datasets"
-FEV_DATASETS_REVISION = "d3e7e720f4158eab03ebcb021f1cce779cd92acc"
+FEV_REPO = _fev_bench.FEV_REPO
+FEV_COMMIT = _fev_bench.FEV_COMMIT
+FEV_DATASETS_REPO = _fev_bench.REPO_ID
+FEV_DATASETS_REVISION = _fev_bench.REVISION
 CLASSICAL_ARMS = {
     "classical_statistics": "time_statistics",
     "classical_power_spectrum": "time_power_spectrum",
@@ -103,16 +102,7 @@ DEFAULT_ARMS: tuple[str, ...] = (
 REFERENCE_ARM = _fev_bench_summary.REFERENCE_ARM
 BASELINE_ARM = _fev_bench_summary.BASELINE_ARM
 KEY_COLUMNS = _fev_bench_summary.KEY_COLUMNS
-MIN_SCALE_REL_STD = 1e-6
-_CALENDAR_SUFFIXES = (
-    "hour_sin",
-    "hour_cos",
-    "dow_sin",
-    "dow_cos",
-    "doy_sin",
-    "doy_cos",
-    "elapsed_days",
-)
+MIN_SCALE_REL_STD = _forecasting._MIN_SCALE_REL_STD  # noqa: SLF001
 COLUMNS = (
     "dataset",
     "source",
@@ -148,101 +138,13 @@ COLUMNS = (
 )
 
 
-@dataclasses.dataclass(frozen=True)
-class TaskSpec:
-    """Metadata for one multi-target ``fev-bench`` task."""
+TaskSpec = _forecasting.ForecastTask
+EntitySeries = _forecasting.EntitySeries
+TaskTable = _forecasting.ForecastSplit
 
-    task_id: str
-    source: str
-    dataset_config: str
-    parquet_path: str
-    download_bytes: int
-    n_series: int
-    targets: tuple[str, ...]
-    known_dynamic_columns: tuple[str, ...]
-    past_dynamic_columns: tuple[str, ...]
-    static_columns: tuple[str, ...]
-    horizon: int
-    num_windows: int
-    seasonality: int
-    source_url: str
-
-    @property
-    def series_columns(self) -> tuple[str, ...]:
-        """Ordered past-observed channels placed in ``"series"``."""
-        return (
-            *self.targets,
-            *self.past_dynamic_columns,
-            *self.known_dynamic_columns,
-        )
-
-    @property
-    def n_channels(self) -> int:
-        """Total channel count inside ``"series"``."""
-        return len(self.series_columns)
-
-
-@dataclasses.dataclass(frozen=True)
-class EntitySeries:
-    """One entity's aligned series arrays, optional timestamps, and statics."""
-
-    entity_id: str
-    timestamps: pd.DatetimeIndex | None
-    values: dict[str, np.ndarray]
-    static: dict[str, Any]
-
-
-@dataclasses.dataclass(frozen=True)
-class TaskTable:
-    """Strictly causal train/test split plus per-target lag features."""
-
-    X_train: pd.DataFrame
-    X_test: pd.DataFrame
-    y_train: dict[str, np.ndarray]
-    y_test: dict[str, np.ndarray]
-    target_last_train: dict[str, np.ndarray]
-    target_last_test: dict[str, np.ndarray]
-    target_lag_train: dict[str, np.ndarray]
-    target_lag_test: dict[str, np.ndarray]
-    train_entity_idx: np.ndarray
-    train_origins: np.ndarray
-    train_target_idx: np.ndarray
-    test_entity_idx: np.ndarray
-    test_origins: np.ndarray
-    test_target_idx: np.ndarray
-    scales: dict[str, tuple[float, str]]
-    excluded_targets: dict[str, str]
-    skipped_entities: tuple[str, ...]
-    no_train_entities: tuple[str, ...]
-
-
-def _load_tasks(path: pathlib.Path = TASKS_JSON) -> tuple[TaskSpec, ...]:
-    """Loads the pinned 35-task metadata table from JSON."""
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    return tuple(
-        TaskSpec(
-            task_id=str(item["task_id"]),
-            source=str(item["source"]),
-            dataset_config=str(item["dataset_config"]),
-            parquet_path=str(item["parquet_path"]),
-            download_bytes=int(item["download_bytes"]),
-            n_series=int(item["n_series"]),
-            targets=tuple(item["targets"]),
-            known_dynamic_columns=tuple(item["known_dynamic_columns"]),
-            past_dynamic_columns=tuple(item["past_dynamic_columns"]),
-            static_columns=tuple(item["static_columns"]),
-            horizon=int(item["horizon"]),
-            num_windows=int(item["num_windows"]),
-            seasonality=int(item["seasonality"]),
-            source_url=str(item["source_url"]),
-        )
-        for item in raw
-    )
-
-
-TASKS: tuple[TaskSpec, ...] = _load_tasks()
-TASKS_BY_ID: dict[str, TaskSpec] = {t.task_id: t for t in TASKS}
-SOURCE_MAP: dict[str, str] = {t.task_id: t.source for t in TASKS}
+TASKS: tuple[TaskSpec, ...] = _fev_bench.TASKS
+TASKS_BY_ID: dict[str, TaskSpec] = _fev_bench.TASKS_BY_ID
+SOURCE_MAP: dict[str, str] = _fev_bench.SOURCE_MAP
 
 
 def summarize_results(
@@ -267,13 +169,13 @@ def select_targets(task: TaskSpec, max_targets: int | None) -> tuple[str, ...]:
 
 
 def unique_download_bytes(tasks: Sequence[TaskSpec]) -> tuple[int, int]:
-    """Returns ``(n_unique_configs, deduplicated_bytes)``."""
+    """Returns ``(n_unique_files, deduplicated_bytes)``."""
     seen: dict[str, tuple[str, int]] = {}
     for t in tasks:
-        entry = (t.parquet_path, t.download_bytes)
-        if t.dataset_config in seen and seen[t.dataset_config] != entry:
-            raise ValueError(f"conflicting metadata for {t.dataset_config!r}")
-        seen[t.dataset_config] = entry
+        entry = (t.sha256, t.size_bytes)
+        if t.parquet_path in seen and seen[t.parquet_path] != entry:
+            raise ValueError(f"conflicting metadata for {t.parquet_path!r}")
+        seen[t.parquet_path] = entry
     return len(seen), sum(size for _, size in seen.values())
 
 
@@ -315,7 +217,7 @@ def format_dry_run(
         lines.append(
             f"{t.task_id:36s} {t.source:16s} {t.n_series:3d} "
             f"{sel:3d}/{len(t.targets):<3d} {t.horizon:4d} "
-            f"{t.num_windows:2d} {t.seasonality:4d} {t.download_bytes:10,}"
+            f"{t.num_windows:2d} {t.seasonality:4d} {t.size_bytes:10,}"
         )
     lines.append(
         f"Unique dataset configs: {n_cfg} | Total: "
@@ -328,7 +230,7 @@ def format_dry_run(
     lines.append(
         f"Sources ({len(sources)}): {', '.join(sources)}. "
         "Licence note: other (research only; refer to each upstream source "
-        "URL in benchmarks/fev_bench_tasks.json)."
+        "URL in lazy._fev_bench / list_datasets())."
     )
     lines.append(
         "Suggested first GPU run: python benchmarks/fev_bench.py "
@@ -337,391 +239,33 @@ def format_dry_run(
     return "\n".join(lines)
 
 
-def _offline() -> bool:
-    """True when Hugging Face offline mode is requested via env vars."""
-    return os.environ.get("HF_HUB_OFFLINE", "").lower() in ("1", "true", "yes")
-
-
-def _to_float64(values: Any) -> np.ndarray:
-    """Converts a sequence column entry to 1-D ``float64`` with NaNs."""
-    return np.fromiter(
-        (np.nan if v is None else float(v) for v in values),
-        dtype=np.float64,
-        count=len(values),
-    )
+_entity_test_origins = _forecasting._entity_test_origins  # noqa: SLF001
+_check_split_causality = _forecasting._check_split_causality  # noqa: SLF001
 
 
 def load_fev_task(
     task: TaskSpec, data_home: str | None = None
 ) -> list[EntitySeries]:
-    """Loads one ``fev-bench`` task parquet from Hub or local cache."""
-    import huggingface_hub  # noqa: PLC0415 - keeps dry-run lightweight.
-    import pyarrow.parquet as pq  # noqa: PLC0415
-
-    path = huggingface_hub.hf_hub_download(
-        repo_id=FEV_DATASETS_REPO,
-        filename=task.parquet_path,
-        repo_type="dataset",
-        revision=FEV_DATASETS_REVISION,
-        cache_dir=data_home,
-        local_files_only=_offline(),
-    )
-    table = pq.read_table(path)
-    missing = sorted(
-        (set(task.series_columns) | set(task.static_columns))
-        - set(table.column_names)
-    )
-    if missing:
-        raise ValueError(f"task {task.task_id!r} missing columns: {missing}")
-    has_id = "id" in table.column_names
-    has_item = "item_id" in table.column_names
-    has_ts = "timestamp" in table.column_names
-    entities: list[EntitySeries] = []
-    for idx, row in enumerate(table.to_pylist()):
-        eid = (
-            str(row["id"])
-            if has_id
-            else (str(row["item_id"]) if has_item else f"series_{idx}")
-        )
-        vals = {c: _to_float64(row[c]) for c in task.series_columns}
-        lens = {len(a) for a in vals.values()}
-        if len(lens) != 1:
-            raise ValueError(f"entity {eid!r} has mismatched lengths: {lens}")
-        length = next(iter(lens))
-        ts: pd.DatetimeIndex | None = None
-        if has_ts and row["timestamp"] is not None:
-            parsed = pd.DatetimeIndex(pd.to_datetime(row["timestamp"]))
-            if parsed.tz is not None:
-                parsed = parsed.tz_convert("UTC").tz_localize(None)
-            if len(parsed) != length:
-                raise ValueError(f"entity {eid!r} timestamp length mismatch")
-            ts = parsed
-        static = {c: row[c] for c in task.static_columns}
-        entities.append(EntitySeries(eid, ts, vals, static))
-    if not entities:
-        raise ValueError(f"task {task.task_id!r} contains no series rows")
-    return entities
-
-
-def _calendar_features(ts: pd.Timestamp, prefix: str) -> dict[str, float]:
-    """Deterministic sin/cos calendar features and elapsed days."""
-    hour = float(ts.hour) + float(ts.minute) / 60 + float(ts.second) / 3600
-    dow, doy = float(ts.day_of_week), float(ts.day_of_year) - 1.0
-    days = (ts - pd.Timestamp(0)) / pd.Timedelta(days=1)
-    return {
-        f"{prefix}_hour_sin": math.sin(2.0 * math.pi * hour / 24.0),
-        f"{prefix}_hour_cos": math.cos(2.0 * math.pi * hour / 24.0),
-        f"{prefix}_dow_sin": math.sin(2.0 * math.pi * dow / 7.0),
-        f"{prefix}_dow_cos": math.cos(2.0 * math.pi * dow / 7.0),
-        f"{prefix}_doy_sin": math.sin(2.0 * math.pi * doy / 365.25),
-        f"{prefix}_doy_cos": math.cos(2.0 * math.pi * doy / 365.25),
-        f"{prefix}_elapsed_days": float(days),
-    }
-
-
-def _last_observed(arr: np.ndarray, t0: int) -> float:
-    """Last finite value of ``arr`` at index ``<= t0``, or NaN."""
-    seg = arr[: t0 + 1]
-    fin = np.flatnonzero(np.isfinite(seg))
-    return float(seg[int(fin[-1])]) if fin.size else float("nan")
-
-
-def _seasonal_lag_value(
-    arr: np.ndarray, t0: int, horizon: int, seasonality: int
-) -> float:
-    """Value one or more full seasons before ``t0 + H`` (strictly <= ``t0``)."""
-    s = max(1, int(seasonality))
-    k = max(1, math.ceil(horizon / s))
-    idx = t0 + horizon - k * s
-    if 0 <= idx <= t0 and math.isfinite(arr[idx]):
-        return float(arr[idx])
-    return float("nan")
-
-
-def _training_scale(
-    histories: Sequence[np.ndarray], seasonality: int
-) -> tuple[float, str, float]:
-    """Computes training-only ``(scale, method, std_train)``."""
-    lag = max(1, int(seasonality))
-    pooled_parts = [h[np.isfinite(h)] for h in histories]
-    pooled = (
-        np.concatenate(pooled_parts)
-        if pooled_parts
-        else np.empty(0, dtype=np.float64)
-    )
-    std_tr = float(np.std(pooled)) if pooled.size else float("nan")
-    diffs: list[np.ndarray] = []
-    for h in histories:
-        if len(h) > lag:
-            d = np.abs(h[lag:] - h[:-lag])
-            f = d[np.isfinite(d)]
-            if f.size:
-                diffs.append(f)
-    if diffs:
-        mae = float(np.mean(np.concatenate(diffs)))
-        if math.isfinite(mae) and mae > 0.0:
-            return mae, "seasonal_naive", std_tr
-    if pooled.size:
-        med = float(np.median(pooled))
-        mad = float(1.4826 * np.median(np.abs(pooled - med)))
-        if math.isfinite(mad) and mad > 0.0:
-            return mad, "mad", std_tr
-        q25, q75 = np.quantile(pooled, [0.25, 0.75])
-        iqr = float(q75 - q25)
-        if math.isfinite(iqr) and iqr > 0.0:
-            return iqr, "iqr", std_tr
-    return float("nan"), "unavailable", std_tr
-
-
-def _entity_test_origins(
-    length: int, horizon: int, num_windows: int
-) -> np.ndarray:
-    """Computes non-overlapping test origin indices ending at ``length - 1``.
-
-    Matches ``autogluon/fev``'s default cutoff formula:
-    ``initial_cutoff = -n_w * horizon``, so the past ends at
-    ``first = length - 1 - n_w * horizon`` and the final horizon-end target
-    lands at ``length - 1``.
-    """
-    if horizon < 1:
-        raise ValueError(f"horizon must be >= 1, got {horizon}")
-    if num_windows < 1:
-        raise ValueError(f"num_windows must be >= 1, got {num_windows}")
-    if length < horizon + 1:
-        raise ValueError(
-            f"series length {length} must be >= horizon + 1 ({horizon + 1})"
-        )
-    max_w = (length - 1) // horizon
-    n_w = min(num_windows, max_w)
-    first = length - 1 - n_w * horizon
-    return np.array([first + w * horizon for w in range(n_w)], dtype=np.int64)
-
-
-def _subsample_pairs(
-    pairs: list[tuple[Any, int, int]], cap: int | None
-) -> list[tuple[Any, int, int]]:
-    """Deterministically keeps at most ``cap`` evenly spaced pairs."""
-    if cap is None or len(pairs) <= cap:
-        return pairs
-    pos = np.linspace(0, len(pairs) - 1, cap, dtype=np.int64)
-    return [pairs[int(i)] for i in pos]
-
-
-def _check_split_causality(
-    table: TaskTable, entities: Sequence[EntitySeries] | None = None
-) -> None:
-    """Verifies every training target precedes test origins in time/index."""
-    if not (table.train_target_idx.size and table.test_origins.size):
-        return
-    if entities is not None and all(e.timestamps is not None for e in entities):
-        max_tr_ts = max(
-            entities[int(ei)].timestamps[int(ti)]  # type: ignore[index]
-            for ei, ti in zip(
-                table.train_entity_idx, table.train_target_idx, strict=True
-            )
-        )
-        min_te_ts = min(
-            entities[int(ei)].timestamps[int(oi)]  # type: ignore[index]
-            for ei, oi in zip(
-                table.test_entity_idx, table.test_origins, strict=True
-            )
-        )
-        if max_tr_ts > min_te_ts:
-            raise RuntimeError(
-                f"chronological split leakage: max train target {max_tr_ts} "
-                f"> min test origin {min_te_ts}"
-            )
-        return
-    max_tr = int(np.max(table.train_target_idx))
-    min_te = int(np.min(table.test_origins))
-    if max_tr > min_te:
-        raise RuntimeError(
-            f"chronological split leakage: max train target {max_tr} "
-            f"> min test origin {min_te}"
-        )
+    """Loads one ``fev-bench`` task parquet via :mod:`lazy._forecasting`."""
+    return _forecasting.load_entities(task, datasets.data_home(data_home))
 
 
 def build_task_table(
     task: TaskSpec,
     entities: Sequence[EntitySeries],
     *,
-    context_length: int = 512,
+    context_length: int | None = 512,
     n_train: int | None = None,
     n_test: int | None = None,
 ) -> TaskTable:
-    """Builds a strictly causal split with per-target lag features."""
-    has_ts = all(e.timestamps is not None for e in entities)
-    if any(e.timestamps is not None for e in entities) and not has_ts:
-        raise ValueError("mixes entities with and without timestamps")
-    kept: list[EntitySeries] = []
-    skipped: list[str] = []
-    min_len = task.horizon + 1
-    for e in entities:
-        if len(e.values[task.targets[0]]) < min_len:
-            skipped.append(e.entity_id)
-        else:
-            kept.append(e)
-    if not kept:
-        raise ValueError(f"task {task.task_id!r} has no entities >= {min_len}")
-    test_by_ent = [
-        _entity_test_origins(
-            len(e.values[task.targets[0]]), task.horizon, task.num_windows
-        )
-        for e in kept
-    ]
-    cutoff = (
-        min(
-            e.timestamps[int(orig[0])]  # type: ignore[index]
-            for e, orig in zip(kept, test_by_ent, strict=True)
-        )
-        if has_ts
-        else None
+    """Builds a strictly causal split via :mod:`lazy._forecasting`."""
+    return _forecasting.build_split(
+        task,
+        entities,
+        context_length=context_length,
+        n_train=n_train,
+        n_test=n_test,
     )
-    tr_cand: list[tuple[Any, int, int]] = []
-    te_cand: list[tuple[Any, int, int]] = []
-    hist_limits: list[int] = []
-    no_train: list[str] = []
-    for ei, (e, origs) in enumerate(zip(kept, test_by_ent, strict=True)):
-        earliest = int(origs[0])
-        max_tr = earliest - task.horizon
-        if has_ts and cutoff is not None:
-            assert e.timestamps is not None
-            ts_lim = int(e.timestamps.searchsorted(cutoff, side="right") - 1)
-            h_lim = min(earliest, ts_lim)
-            max_tr = min(max_tr, ts_lim - task.horizon)
-        else:
-            h_lim = earliest
-        hist_limits.append(h_lim)
-        min_orig = (
-            min(task.n_channels, max_tr // 2)
-            if max_tr >= 2 * task.n_channels
-            else 0
-        )
-        if max_tr < min_orig:
-            no_train.append(e.entity_id)
-        else:
-            for t0 in range(min_orig, max_tr + 1):
-                sk: Any = (
-                    e.timestamps[t0 + task.horizon]
-                    if has_ts and e.timestamps is not None
-                    else t0 + task.horizon
-                )
-                tr_cand.append((sk, ei, t0))
-        for t0 in origs:
-            ti = int(t0)
-            sk = e.timestamps[ti] if has_ts and e.timestamps is not None else ti
-            te_cand.append((sk, ei, ti))
-    if not tr_cand:
-        raise ValueError(f"task {task.task_id!r} has no training origins")
-    tr_cand.sort(key=lambda x: (x[0], x[1], x[2]))
-    te_cand.sort(key=lambda x: (x[0], x[1], x[2]))
-    tr_pairs = _subsample_pairs(tr_cand, n_train)
-    te_pairs = _subsample_pairs(te_cand, n_test)
-    inc_id = len(kept) > 1
-    ent_cats = list(dict.fromkeys(e.entity_id for e in kept))
-
-    def _split(
-        pairs: list[tuple[Any, int, int]],
-    ) -> tuple[
-        pd.DataFrame,
-        dict[str, np.ndarray],
-        dict[str, np.ndarray],
-        dict[str, np.ndarray],
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
-    ]:
-        s_list: list[np.ndarray] = []
-        rows: list[dict[str, Any]] = []
-        e_arr = np.empty(len(pairs), dtype=np.int64)
-        o_arr = np.empty(len(pairs), dtype=np.int64)
-        t_arr = np.empty(len(pairs), dtype=np.int64)
-        ys = {c: np.empty(len(pairs), dtype=np.float64) for c in task.targets}
-        lasts = {
-            c: np.empty(len(pairs), dtype=np.float64) for c in task.targets
-        }
-        lags = {c: np.empty(len(pairs), dtype=np.float64) for c in task.targets}
-        for ri, (_, ei, t0) in enumerate(pairs):
-            e = kept[ei]
-            st = max(0, t0 - context_length + 1)
-            s_list.append(
-                np.column_stack(
-                    [e.values[c][st : t0 + 1] for c in task.series_columns]
-                ).astype(np.float64, copy=True)
-            )
-            tt = t0 + task.horizon
-            row = {c: e.static[c] for c in task.static_columns}
-            if inc_id:
-                row["entity_id"] = e.entity_id
-            if e.timestamps is not None:
-                row |= _calendar_features(e.timestamps[t0], "origin")
-                row |= _calendar_features(e.timestamps[tt], "target")
-            else:
-                row["origin_index"], row["target_index"] = float(t0), float(tt)
-            for c in task.known_dynamic_columns:
-                row[f"known_target__{c}"] = float(e.values[c][tt])
-            rows.append(row)
-            e_arr[ri], o_arr[ri], t_arr[ri] = ei, t0, tt
-            for c in task.targets:
-                arr = e.values[c]
-                ys[c][ri] = arr[tt]
-                lasts[c][ri] = _last_observed(arr, t0)
-                lags[c][ri] = _seasonal_lag_value(
-                    arr, t0, task.horizon, task.seasonality
-                )
-        cols = {
-            k: (
-                pd.Categorical([r[k] for r in rows], categories=ent_cats)
-                if inc_id and k == "entity_id"
-                else [r[k] for r in rows]
-            )
-            for k in rows[0]
-        }
-        frame = pd.DataFrame(cols)
-        frame["series"] = pd.Series(s_list, index=frame.index, dtype=object)
-        return frame, ys, lasts, lags, e_arr, o_arr, t_arr
-
-    X_tr, y_tr, last_tr, lag_tr, tr_e, tr_o, tr_t = _split(tr_pairs)
-    X_te, y_te, last_te, lag_te, te_e, te_o, te_t = _split(te_pairs)
-    scales: dict[str, tuple[float, str]] = {}
-    excluded: dict[str, str] = {}
-    for c in task.targets:
-        hists = [
-            e.values[c][: lim + 1]
-            for e, lim in zip(kept, hist_limits, strict=True)
-            if lim >= 0
-        ]
-        sc, meth, std_tr = _training_scale(hists, task.seasonality)
-        scales[c] = (sc, meth)
-        if not math.isfinite(sc) or sc <= 0.0:
-            excluded[c] = f"non-positive scale ({meth})"
-        elif math.isfinite(std_tr) and sc < MIN_SCALE_REL_STD * std_tr:
-            excluded[c] = (
-                f"near-constant scale={sc:.3g} < "
-                f"{MIN_SCALE_REL_STD:.0e}*std={std_tr:.3g}"
-            )
-    tbl = TaskTable(
-        X_train=X_tr,
-        X_test=X_te,
-        y_train=y_tr,
-        y_test=y_te,
-        target_last_train=last_tr,
-        target_last_test=last_te,
-        target_lag_train=lag_tr,
-        target_lag_test=lag_te,
-        train_entity_idx=tr_e,
-        train_origins=tr_o,
-        train_target_idx=tr_t,
-        test_entity_idx=te_e,
-        test_origins=te_o,
-        test_target_idx=te_t,
-        scales=scales,
-        excluded_targets=excluded,
-        skipped_entities=tuple(skipped),
-        no_train_entities=tuple(no_train),
-    )
-    _check_split_causality(tbl, kept)
-    return tbl
 
 
 class _MatrixEncoder(_base.BaseEncoder):
@@ -909,12 +453,18 @@ def _synthetic_tasks() -> list[
         ),
         pfile,
     )
+    with pfile.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     spec = TaskSpec(
+        name="synth_parquet",
         task_id="synth_parquet",
+        suite="fev_bench",
         source="synth",
-        dataset_config="synth_parquet",
+        repo_id=FEV_DATASETS_REPO,
+        revision=FEV_DATASETS_REVISION,
         parquet_path="synth.parquet",
-        download_bytes=pfile.stat().st_size,
+        sha256=digest,
+        size_bytes=pfile.stat().st_size,
         n_series=2,
         targets=("y_sig", "y_const", "y_empty"),
         known_dynamic_columns=("k0",),
@@ -1212,20 +762,26 @@ def _run_benchmark(
         for task in tasks:
             try:
                 if args.synthetic:
+                    syn_home = pfiles[task.task_id].parent / "cache"
                     with mock.patch(
                         "huggingface_hub.hf_hub_download",
                         return_value=str(pfiles[task.task_id]),
                     ):
-                        ents = load_fev_task(task)
+                        table = _forecasting.load_split(
+                            task,
+                            syn_home,
+                            context_length=ctx,
+                            n_train=n_train,
+                            n_test=args.n_test,
+                        )
                 else:
-                    ents = load_fev_task(task, args.data_home)
-                table = build_task_table(
-                    task,
-                    ents,
-                    context_length=ctx,
-                    n_train=n_train,
-                    n_test=args.n_test,
-                )
+                    table = _forecasting.load_split(
+                        task,
+                        datasets.data_home(args.data_home),
+                        context_length=ctx,
+                        n_train=n_train,
+                        n_test=args.n_test,
+                    )
             except Exception as err:  # noqa: BLE001 - record load error.
                 traceback.print_exc()
                 msg = _common.message(err)

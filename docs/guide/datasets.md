@@ -44,7 +44,7 @@ datasets.list_datasets()
 | `plasticc_ddf_classes` | 32,926 | 11 | `true_target` | `classification` | PLAsTiCC simulated LSST light curves in the Deep Drilling Fields, with their classes | [Zenodo 2539456](https://zenodo.org/records/2539456) | CC BY 4.0 |
 | `chirp` | 1,000 | 1 | `y` | `regression` | A noisy chirp with chunks cut out, generated on the spot | Generated | MIT |
 
-Every dataset except DC1, MulTaBench, PYRREGULAR, PLAsTiCC and the chirp comes from
+Every dataset except DC1, MulTaBench, PYRREGULAR, fev-bench, PLAsTiCC and the chirp comes from
 [OpenML](https://www.openml.org) and is pinned to its OpenML id, so a later
 upload under the same name never changes what is loaded. DC1 is
 {func}`~lazy.datasets.fetch_dc1` with both of its files concatenated and the
@@ -355,6 +355,103 @@ or redistribute data. `pyrregular/geolife_supervised` is under the Microsoft
 Research License Agreement for non-commercial research only, and its raw traces
 must be obtained from Microsoft. `unknown` entries come mainly from the UEA &
 UCR archives and Vehicles.
+
+## fev-bench
+
+[fev-bench](https://arxiv.org/abs/2509.26468) is a time-series forecasting
+benchmark. Its 35 multi-target tasks load by name as `"fev_bench/<name>"` from
+the [Hugging Face Hub](https://huggingface.co/datasets/autogluon/fev_datasets),
+pinned to commit `d3e7e720f415`, verified against pinned SHA-256 checksums, and
+cached under {func}`~lazy.datasets.data_home`. They need the `multabench`
+extra, which reads their parquet files:
+
+```console
+pip install 'lazy-tfm[multabench]'
+```
+
+Each task returns a causal split of origin/target calendar features (or
+`origin_index`/`target_index` when no timestamps are present), static columns,
+`entity_id` (when multiple series exist), `known_target__*` covariates at
+`t0 + H`, the target's last finite observed value `target_last_value` at
+`<= t0`, `target_seasonal_lag` strictly `<= t0` (omitted if all-NaN in
+training), and a `"series"` column of trailing float64 context windows
+(`modalities={"series": "time"}`).
+
+```python
+train, test = datasets.load_dataset("fev_bench/ett_1w", split=True, target="OT")
+model = lazy.make_pipeline(
+    lazy.Tabularizer(train.modalities), lazy.LazyModel()
+)
+model.fit(train.X, train.y)
+```
+
+```{warning}
+Always use `split=True` when evaluating on `fev_bench/<name>`. With
+`split=False`, the training and test windows are concatenated in order;
+later rows' `"series"` windows contain earlier rows' target values, so
+randomly splitting the concatenated table leaks future information.
+```
+
+Only the horizon-end step `t0 + H` is predicted (not steps `1..H`), and rows
+whose target is missing or non-finite are dropped so estimators receive clean
+targets. As a result, row counts can differ from official `fev-bench` windows
+(for example, `fev_bench/uci_air_quality_1h` and
+`fev_bench/uci_air_quality_1d`), and scores are not directly comparable with
+published `fev-bench` tables.
+
+| Option | Default | What it sets |
+|---|---|---|
+| `target` | first target | Target column name to predict |
+| `context_length` | `512` | Trailing context window length (`None` for full history) |
+| `n_train` | `512` | Maximum training rows kept (`None` for all causal origins) |
+| `n_test` | `None` | Maximum test rows kept (`None` for all test origins) |
+
+The table below lists default row and feature counts for each task's first
+target (`context_length=512`, `n_train=512`, `n_test=None`).
+
+| Name | Rows | Features | Targets | Series | H | W | S | Source | License |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| `fev_bench/uci_air_quality_1h` | 403 | 20 | 4 | 1 | 168 | 20 | 24 | `uci_air_quality` | other (research only; source: https://archive.ics.uci.edu/dataset/360/air+quality) |
+| `fev_bench/uci_air_quality_1d` | 48 | 20 | 4 | 1 | 28 | 11 | 7 | `uci_air_quality` | other (research only; source: https://archive.ics.uci.edu/dataset/360/air+quality) |
+| `fev_bench/ett_1w` | 46 | 18 | 7 | 2 | 13 | 5 | 1 | `ett` | other (research only; source: https://github.com/zhouhaoyi/ETDataset) |
+| `fev_bench/ett_1d` | 298 | 18 | 7 | 2 | 28 | 20 | 7 | `ett` | other (research only; source: https://github.com/zhouhaoyi/ETDataset) |
+| `fev_bench/ett_1h` | 552 | 18 | 7 | 2 | 168 | 20 | 24 | `ett` | other (research only; source: https://github.com/zhouhaoyi/ETDataset) |
+| `fev_bench/ett_15t` | 552 | 18 | 7 | 2 | 96 | 20 | 96 | `ett` | other (research only; source: https://github.com/zhouhaoyi/ETDataset) |
+| `fev_bench/jena_weather_10t` | 532 | 17 | 21 | 1 | 144 | 20 | 144 | `jena_weather` | other (research only; source: https://huggingface.co/datasets/Salesforce/GiftEval) |
+| `fev_bench/jena_weather_1d` | 41 | 17 | 21 | 1 | 28 | 11 | 1 | `jena_weather` | other (research only; source: https://huggingface.co/datasets/Salesforce/GiftEval) |
+| `fev_bench/jena_weather_1h` | 532 | 17 | 21 | 1 | 24 | 20 | 24 | `jena_weather` | other (research only; source: https://huggingface.co/datasets/Salesforce/GiftEval) |
+| `fev_bench/bizitobs_l2c_1h` | 532 | 17 | 7 | 1 | 24 | 20 | 24 | `bizitobs_l2c` | other (research only; source: https://huggingface.co/datasets/Salesforce/GiftEval) |
+| `fev_bench/bizitobs_l2c_5t` | 532 | 17 | 7 | 1 | 288 | 20 | 288 | `bizitobs_l2c` | other (research only; source: https://huggingface.co/datasets/Salesforce/GiftEval) |
+| `fev_bench/uk_covid_nation_1d__new` | 592 | 18 | 3 | 4 | 28 | 20 | 7 | `uk_covid` | other (research only; source: https://www.kaggle.com/datasets/happyadam73/uk-covid19-dashboard-data-sqlite-compressed) |
+| `fev_bench/uk_covid_nation_1d__cumulative` | 592 | 18 | 3 | 4 | 28 | 20 | 1 | `uk_covid` | other (research only; source: https://www.kaggle.com/datasets/happyadam73/uk-covid19-dashboard-data-sqlite-compressed) |
+| `fev_bench/uk_covid_nation_1w__new` | 248 | 18 | 3 | 4 | 8 | 4 | 1 | `uk_covid` | other (research only; source: https://www.kaggle.com/datasets/happyadam73/uk-covid19-dashboard-data-sqlite-compressed) |
+| `fev_bench/uk_covid_nation_1w__cumulative` | 248 | 18 | 3 | 4 | 8 | 4 | 1 | `uk_covid` | other (research only; source: https://www.kaggle.com/datasets/happyadam73/uk-covid19-dashboard-data-sqlite-compressed) |
+| `fev_bench/boomlet_1062` | 532 | 17 | 21 | 1 | 288 | 20 | 288 | `boom` | other (research only; source: https://huggingface.co/datasets/Datadog/BOOM) |
+| `fev_bench/boomlet_1209` | 532 | 17 | 53 | 1 | 288 | 20 | 288 | `boom` | other (research only; source: https://huggingface.co/datasets/Datadog/BOOM) |
+| `fev_bench/boomlet_1225` | 532 | 17 | 49 | 1 | 60 | 20 | 1440 | `boom` | other (research only; source: https://huggingface.co/datasets/Datadog/BOOM) |
+| `fev_bench/boomlet_1230` | 532 | 17 | 23 | 1 | 288 | 20 | 288 | `boom` | other (research only; source: https://huggingface.co/datasets/Datadog/BOOM) |
+| `fev_bench/boomlet_1282` | 532 | 17 | 35 | 1 | 60 | 20 | 1440 | `boom` | other (research only; source: https://huggingface.co/datasets/Datadog/BOOM) |
+| `fev_bench/boomlet_1487` | 532 | 17 | 54 | 1 | 288 | 20 | 288 | `boom` | other (research only; source: https://huggingface.co/datasets/Datadog/BOOM) |
+| `fev_bench/boomlet_1631` | 532 | 17 | 40 | 1 | 96 | 20 | 48 | `boom` | other (research only; source: https://huggingface.co/datasets/Datadog/BOOM) |
+| `fev_bench/boomlet_1676` | 532 | 17 | 100 | 1 | 96 | 20 | 48 | `boom` | other (research only; source: https://huggingface.co/datasets/Datadog/BOOM) |
+| `fev_bench/boomlet_1855` | 532 | 17 | 52 | 1 | 24 | 20 | 24 | `boom` | other (research only; source: https://huggingface.co/datasets/Datadog/BOOM) |
+| `fev_bench/boomlet_1975` | 532 | 17 | 75 | 1 | 24 | 20 | 24 | `boom` | other (research only; source: https://huggingface.co/datasets/Datadog/BOOM) |
+| `fev_bench/boomlet_2187` | 532 | 17 | 100 | 1 | 24 | 20 | 24 | `boom` | other (research only; source: https://huggingface.co/datasets/Datadog/BOOM) |
+| `fev_bench/boomlet_285` | 532 | 17 | 75 | 1 | 60 | 20 | 1440 | `boom` | other (research only; source: https://huggingface.co/datasets/Datadog/BOOM) |
+| `fev_bench/boomlet_619` | 532 | 17 | 52 | 1 | 60 | 20 | 1440 | `boom` | other (research only; source: https://huggingface.co/datasets/Datadog/BOOM) |
+| `fev_bench/boomlet_772` | 532 | 17 | 67 | 1 | 60 | 20 | 1440 | `boom` | other (research only; source: https://huggingface.co/datasets/Datadog/BOOM) |
+| `fev_bench/boomlet_963` | 532 | 17 | 28 | 1 | 60 | 20 | 1440 | `boom` | other (research only; source: https://huggingface.co/datasets/Datadog/BOOM) |
+| `fev_bench/fred_md_2025__t3` | 532 | 17 | 3 | 1 | 12 | 20 | 1 | `fred` | other (research only; source: https://www.stlouisfed.org/research/economists/mccracken/fred-databases) |
+| `fev_bench/fred_qd_2025__t3` | 111 | 17 | 3 | 1 | 8 | 20 | 1 | `fred` | other (research only; source: https://www.stlouisfed.org/research/economists/mccracken/fred-databases) |
+| `fev_bench/fred_md_2025__t51` | 515 | 17 | 51 | 1 | 12 | 20 | 1 | `fred` | other (research only; source: https://www.stlouisfed.org/research/economists/mccracken/fred-databases) |
+| `fev_bench/fred_qd_2025__t51` | 118 | 17 | 51 | 1 | 8 | 20 | 1 | `fred` | other (research only; source: https://www.stlouisfed.org/research/economists/mccracken/fred-databases) |
+| `fev_bench/gvar` | 842 | 18 | 6 | 33 | 8 | 10 | 4 | `gvar` | other (research only; source: https://data.mendeley.com/datasets/kfp5fhgkvf/1) |
+
+The 35 tasks share 31 unique parquet files totaling 50.27 MB (47.94 MiB).
+Each dataset is for research use only and remains subject to its upstream
+source's license and terms; `lazy` grants no rights to any dataset. If you use
+them, cite Shchur et al. 2025, *fev-bench: A Realistic Benchmark for Time Series
+Forecasting*, arXiv:2509.26468.
 
 ## PLAsTiCC
 
