@@ -227,6 +227,7 @@ TUTORIAL_ORDER = [
     "ensembles",
     "tuning",
     "feature_importance",
+    "gradient_attributions",
     "large_data",
     "distribution_shift",
     "photo_z",
