@@ -2481,3 +2481,42 @@ def test_pipeline_evaluate_uses_pipeline_name_():
         assert ev.summary["model"].iloc[0] == pipe.name_
         disp = plotting.DiagnosticDisplay.from_estimator(pipe, X_te, y_te)
         assert disp.evaluation_.summary["model"].iloc[0] == pipe.name_
+
+
+def test_pipeline_row_scores_forwards_unseen():
+    base_param = inspect.signature(
+        lazy.base.BaseDensityRegressor._row_scores
+    ).parameters["unseen"]
+    pipe_param = inspect.signature(lazy.LazyPipeline._row_scores).parameters[
+        "unseen"
+    ]
+    assert pipe_param.kind is inspect.Parameter.KEYWORD_ONLY
+    assert pipe_param.default == base_param.default == "raise"
+
+    rng = np.random.default_rng(90905)
+    X = pd.DataFrame(rng.normal(size=(36, 2)), columns=["a", "b"])
+    y_tr = np.where(X["a"].to_numpy()[:30] > 0.0, "pos", "neg")
+    X_tr, X_te = X.iloc[:30], X.iloc[30:]
+    y_unseen = np.array(["pos", "neg", "unknown", "pos", "neg", "pos"])
+
+    pipe = lazy.make_pipeline(
+        preprocessing.StandardScaler(),
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+    ).fit(X_tr, y_tr)
+
+    with pytest.raises(ValueError, match="unknown"):
+        pipe._row_scores(X_te, y_unseen, None, ("brier",))
+    with pytest.warns(lazy.LazyWarning, match="unknown"):
+        rows = pipe._row_scores(
+            X_te, y_unseen, None, ("brier",), unseen="floor"
+        )
+    with pytest.warns(lazy.LazyWarning, match="unknown"):
+        ev = lazy.metrics.evaluate(
+            y_unseen,
+            pipe.predict_distribution(X_te),
+            unseen="floor",
+            rows=True,
+        )
+    np.testing.assert_allclose(
+        rows.terms["brier"], ev.rows["brier"].to_numpy(), rtol=1e-12, atol=1e-12
+    )

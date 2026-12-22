@@ -733,10 +733,12 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         y: npt.ArrayLike,
         y_grid: grid_lib.GridLike,
         names: Sequence[str],
+        *,
+        unseen: metrics_lib.Unseen = "raise",
     ) -> base.RowScores:
         """The model's per-row scores of ``X``, for ``density_scorer``."""
         return self.steps[-1][1]._row_scores(  # noqa: SLF001 - delegate.
-            self._features(X), y, y_grid, names
+            self._features(X), y, y_grid, names, unseen=unseen
         )
 
 
