@@ -9,8 +9,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import stats
 
 import lazy
+from lazy import distributions
 from lazy import grid as grid_lib
 from lazy import metrics
 from lazy import plotting
@@ -887,3 +889,49 @@ def test_diagnostic_panel_refuses_non_axes_and_mixed_figures(predictions):
             pdfs,
             axes=[axes_a[0, 0], axes_a[0, 1], axes_a[1, 0], ax_b],
         )
+
+
+def test_plot_width_vs_error_collapses_rounding_ties_only():
+    rng = np.random.default_rng(90904)
+    # Homoscedastic quantile forecasts whose widths differ only by ULPs.
+    q = np.linspace(0.0, 1.0, 201)
+    z = stats.norm.ppf(np.clip(q, 1e-4, 1.0 - 1e-4))
+    mu = rng.normal(0.0, 5.0, size=300)
+    dist = distributions.QuantileDistribution(q, mu[:, None] + 0.9 * z[None, :])
+    bounds = dist.interval(0.68)
+    widths = bounds[:, 1] - bounds[:, 0]
+    assert np.unique(widths).size > 1
+    assert np.ptp(widths) > 0.0
+    errors = rng.normal(0.0, 0.5, size=300)
+
+    ax_const = plotting.plot_width_vs_error(widths, errors, n_bins=8)
+    assert len(ax_const.lines[0].get_xdata()) == 1
+    assert len(ax_const.collections) == 0
+    np.testing.assert_allclose(
+        ax_const.lines[0].get_ydata(), [np.median(np.abs(errors))]
+    )
+
+    # Bimodal rounding-jittered ties stay 2 bins (no leaked third bin).
+    w_bimod = np.concatenate(
+        [
+            1.0 + rng.uniform(-2e-16, 2e-16, size=150),
+            2.0 + rng.uniform(-2e-16, 2e-16, size=150),
+        ]
+    )
+    e_bimod = np.concatenate([np.full(150, 0.2), np.full(150, 0.8)])
+    ax_bimod = plotting.plot_width_vs_error(w_bimod, e_bimod, n_bins=10)
+    assert len(ax_bimod.lines[0].get_xdata()) == 2
+    np.testing.assert_allclose(ax_bimod.lines[0].get_ydata(), [0.2, 0.8])
+
+    # Distinct small widths stay 4 bins (pure relative tolerance).
+    w_small = np.repeat([1e-8, 2e-8, 3e-8, 4e-8], 20)
+    e_small = np.repeat([0.1, 0.2, 0.3, 0.4], 20)
+    ax_small = plotting.plot_width_vs_error(w_small, e_small, n_bins=4)
+    assert len(ax_small.lines[0].get_xdata()) == 4
+
+    # Distinct close widths separated by 1e-9 around 1.0 stay 2 bins.
+    w_close = np.repeat([1.0, 1.0 + 1e-9], 40)
+    e_close = np.repeat([0.3, 0.7], 40)
+    ax_close = plotting.plot_width_vs_error(w_close, e_close, n_bins=4)
+    assert len(ax_close.lines[0].get_xdata()) == 2
+    np.testing.assert_allclose(ax_close.lines[0].get_ydata(), [0.3, 0.7])

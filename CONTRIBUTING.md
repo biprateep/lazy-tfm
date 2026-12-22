@@ -162,6 +162,8 @@ compares a model on the tabular columns alone with the same model behind
 `lazy.Tabularizer`, with the classical and the pretrained encoders, on
 MulTaBench and PLAsTiCC. `benchmarks/categorical.py` compares a backend's own
 handling of categorical columns with their codes read as numbers.
+`benchmarks/pyrregular.py` compares `lazy.time.Resample` methods (`bin` vs
+`linear`) and classical irregular encoders across the 34 PYRREGULAR datasets.
 `benchmarks/fev_bench.py` compares classical and pretrained time encoders on
 the 35 multi-target `fev-bench` tasks. Each prints
 the commit, machine, GPU and versions first, and writes a row of scores per

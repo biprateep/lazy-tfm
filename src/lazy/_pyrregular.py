@@ -58,6 +58,7 @@ class Table:
         split: ``ts_id`` coordinate holding ``"train"`` / ``"test"`` labels.
         title: Human-readable dataset title (defaults to filename stem).
         task: Always ``"classification"`` for the default benchmark task.
+        size_bytes: Exact ``.h5`` file size in bytes at :data:`REVISION`.
     """
 
     name: str
@@ -71,6 +72,7 @@ class Table:
     split: str = "split_default"
     title: str = ""
     task: Literal["classification"] = "classification"
+    size_bytes: int = 0
 
     def __post_init__(self) -> None:
         if not self.title:
@@ -109,6 +111,7 @@ _TABLES: tuple[Table, ...] = (
         3,
         "CC-BY-4.0",
         title="Alembics Bowls Flasks",
+        size_bytes=2266597,
     ),
     Table(
         "all_gesture_wiimote_x",
@@ -118,6 +121,7 @@ _TABLES: tuple[Table, ...] = (
         1,
         10,
         _UNKNOWN_TSC,
+        size_bytes=308562,
     ),
     Table(
         "all_gesture_wiimote_y",
@@ -127,6 +131,7 @@ _TABLES: tuple[Table, ...] = (
         1,
         10,
         _UNKNOWN_TSC,
+        size_bytes=297980,
     ),
     Table(
         "all_gesture_wiimote_z",
@@ -136,6 +141,7 @@ _TABLES: tuple[Table, ...] = (
         1,
         10,
         _UNKNOWN_TSC,
+        size_bytes=306946,
     ),
     Table(
         "animals",
@@ -145,6 +151,7 @@ _TABLES: tuple[Table, ...] = (
         2,
         3,
         "other (https://research.fs.usda.gov/pnw/projects/starkeyproject)",
+        size_bytes=144073,
     ),
     Table(
         "asphalt_obstacles_coordinates",
@@ -154,6 +161,7 @@ _TABLES: tuple[Table, ...] = (
         3,
         4,
         _UNKNOWN_TSC,
+        size_bytes=5989421,
     ),
     Table(
         "asphalt_pavement_type_coordinates",
@@ -163,6 +171,7 @@ _TABLES: tuple[Table, ...] = (
         3,
         3,
         _UNKNOWN_TSC,
+        size_bytes=21066710,
     ),
     Table(
         "asphalt_regularity_coordinates",
@@ -172,6 +181,7 @@ _TABLES: tuple[Table, ...] = (
         3,
         2,
         _UNKNOWN_TSC,
+        size_bytes=14783827,
     ),
     Table(
         "character_trajectories",
@@ -181,6 +191,7 @@ _TABLES: tuple[Table, ...] = (
         3,
         20,
         "CC-BY-4.0",
+        size_bytes=8267325,
     ),
     Table(
         "dodger_loop_day",
@@ -190,6 +201,7 @@ _TABLES: tuple[Table, ...] = (
         1,
         7,
         "CC-BY-4.0",
+        size_bytes=157780,
     ),
     Table(
         "dodger_loop_game",
@@ -199,6 +211,7 @@ _TABLES: tuple[Table, ...] = (
         1,
         2,
         "CC-BY-4.0",
+        size_bytes=157719,
     ),
     Table(
         "dodger_loop_weekend",
@@ -208,6 +221,7 @@ _TABLES: tuple[Table, ...] = (
         1,
         2,
         "CC-BY-4.0",
+        size_bytes=157670,
     ),
     Table(
         "garment",
@@ -220,6 +234,7 @@ _TABLES: tuple[Table, ...] = (
         target="productivity_binary",
         split="split",
         title="Productivity Prediction of Garment Employees",
+        size_bytes=40618,
     ),
     Table(
         "geolife_supervised",
@@ -230,6 +245,7 @@ _TABLES: tuple[Table, ...] = (
         11,
         _MSRLA_GEOLIFE,
         title="Geolife Supervised",
+        size_bytes=92618387,
     ),
     Table(
         "gesture_mid_air_d1",
@@ -239,6 +255,7 @@ _TABLES: tuple[Table, ...] = (
         1,
         26,
         _UNKNOWN_TSC,
+        size_bytes=395084,
     ),
     Table(
         "gesture_mid_air_d2",
@@ -248,6 +265,7 @@ _TABLES: tuple[Table, ...] = (
         1,
         26,
         _UNKNOWN_TSC,
+        size_bytes=316486,
     ),
     Table(
         "gesture_mid_air_d3",
@@ -257,6 +275,7 @@ _TABLES: tuple[Table, ...] = (
         1,
         26,
         _UNKNOWN_TSC,
+        size_bytes=404902,
     ),
     Table(
         "gesture_pebble_z1",
@@ -266,6 +285,7 @@ _TABLES: tuple[Table, ...] = (
         1,
         6,
         _UNKNOWN_TSC,
+        size_bytes=305273,
     ),
     Table(
         "gesture_pebble_z2",
@@ -275,6 +295,7 @@ _TABLES: tuple[Table, ...] = (
         1,
         6,
         _UNKNOWN_TSC,
+        size_bytes=307375,
     ),
     Table(
         "insect_wingbeat",
@@ -284,6 +305,7 @@ _TABLES: tuple[Table, ...] = (
         200,
         10,
         _UNKNOWN_TSC,
+        size_bytes=387017571,
     ),
     Table(
         "japanese_vowels",
@@ -293,6 +315,7 @@ _TABLES: tuple[Table, ...] = (
         12,
         9,
         "CC-BY-4.0",
+        size_bytes=959462,
     ),
     Table(
         "ldfpa",
@@ -304,6 +327,7 @@ _TABLES: tuple[Table, ...] = (
         "CC-BY-4.0",
         target="Activity",
         title="Localization Data for Person Activity",
+        size_bytes=4277366,
     ),
     Table(
         "melbourne_pedestrian",
@@ -313,6 +337,7 @@ _TABLES: tuple[Table, ...] = (
         1,
         10,
         "CC-BY-4.0",
+        size_bytes=352308,
     ),
     Table(
         "mimic3",
@@ -325,6 +350,7 @@ _TABLES: tuple[Table, ...] = (
         target="y_true",
         split="split",
         title="MIMIC-III Clinical Database Demo",
+        size_bytes=264871,
     ),
     Table(
         "plaid",
@@ -334,6 +360,7 @@ _TABLES: tuple[Table, ...] = (
         1,
         11,
         _PLAID_LIC,
+        size_bytes=2748297,
     ),
     Table(
         "pamap2",
@@ -344,6 +371,7 @@ _TABLES: tuple[Table, ...] = (
         16,
         "CC-BY-4.0",
         title="PAMAP2 Physical Activity Monitoring",
+        size_bytes=889201664,
     ),
     Table(
         "physionet2012",
@@ -355,6 +383,7 @@ _TABLES: tuple[Table, ...] = (
         "ODC-By-1.0",
         target="In-hospital_death",
         title="PhysioNet 2012",
+        size_bytes=10894302,
     ),
     Table(
         "physionet2019",
@@ -365,6 +394,7 @@ _TABLES: tuple[Table, ...] = (
         2,
         "CC-BY-4.0",
         title="PhysioNet 2019",
+        size_bytes=31620387,
     ),
     Table(
         "pickup_gesture_wiimote_z",
@@ -374,6 +404,7 @@ _TABLES: tuple[Table, ...] = (
         1,
         10,
         _UNKNOWN_TSC,
+        size_bytes=57980,
     ),
     Table(
         "seabirds",
@@ -385,6 +416,7 @@ _TABLES: tuple[Table, ...] = (
         "CC0-1.0",
         target="species",
         title="GPS Data of Seabirds",
+        size_bytes=8542499,
     ),
     Table(
         "shake_gesture_wiimote_z",
@@ -394,6 +426,7 @@ _TABLES: tuple[Table, ...] = (
         1,
         10,
         _UNKNOWN_TSC,
+        size_bytes=71971,
     ),
     Table(
         "spoken_arabic_digits",
@@ -403,6 +436,7 @@ _TABLES: tuple[Table, ...] = (
         13,
         10,
         "CC-BY-4.0",
+        size_bytes=24812033,
     ),
     Table(
         "taxi",
@@ -412,6 +446,7 @@ _TABLES: tuple[Table, ...] = (
         2,
         3,
         "CC-BY-4.0",
+        size_bytes=87734232,
     ),
     Table(
         "vehicles",
@@ -421,6 +456,7 @@ _TABLES: tuple[Table, ...] = (
         2,
         2,
         "unknown (https://dl.acm.org/doi/pdf/10.1145/3167132.3167225)",
+        size_bytes=2751833,
     ),
 )
 
