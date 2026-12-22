@@ -1346,3 +1346,359 @@ def test_forecast_is_unchanged_after_from_predictions_and_plot():
                 dist.probabilities, before.probabilities
             )
             np.testing.assert_array_equal(dist.classes, before.classes)
+
+
+def _regression_ensemble(pooling="geometric", chunk_size=0, weights=None):
+    X_tr, y_tr, X_te, y_te, groups = _regression_fixture(seed=74641)
+    members = [
+        standins.HistogramStandIn(n_estimators=2, progress=False),
+        standins.HistogramStandIn(n_estimators=3, progress=False),
+        standins.HistogramStandIn(n_estimators=4, progress=False),
+    ]
+    ens = lazy.LazyEnsembleModel(
+        members,
+        pooling=pooling,
+        weights=weights,
+        chunk_size=chunk_size,
+    ).fit(X_tr, y_tr)
+    return ens, X_tr, y_tr, X_te, y_te, groups
+
+
+def _extract_errorbar_summary(ax, n_members):
+    """Extracts plotted member medians and CI segment bounds from ax."""
+    medians = []
+    lows = []
+    highs = []
+    for cont in ax.containers[:n_members]:
+        data_line, _caplines, barlinecols = cont
+        medians.append(np.asarray(data_line.get_ydata(), dtype=np.float64))
+        segs = barlinecols[0].get_segments()
+        lows.append(np.array([seg[:, 1].min() for seg in segs]))
+        highs.append(np.array([seg[:, 1].max() for seg in segs]))
+    return np.stack(medians), np.stack(lows), np.stack(highs)
+
+
+@pytest.mark.parametrize("pooling", ["geometric", "linear", "quantile"])
+@pytest.mark.parametrize("chunk_size", [0, 7])
+def test_disagreement_matches_predict_members_across_poolings(
+    pooling, chunk_size
+):
+    ens, _X_tr, _y_tr, X_te, y_te, _groups = _regression_ensemble(
+        pooling=pooling, chunk_size=chunk_size
+    )
+    member_dists = ens.predict_members(X_te)
+    pooled_ref = ens.predict_distribution(X_te)
+    disp = plotting.DiagnosticDisplay.from_estimator(
+        ens, X_te, y_te, levels=(0.68, 0.95)
+    )
+    assert not hasattr(disp, "_unseen")
+    disp_pred = plotting.DiagnosticDisplay.from_predictions(
+        y_te,
+        pooled_ref,
+        members=member_dists,
+        levels=(0.68, 0.95),
+        label=ens.name_,
+    )
+    disp.plot()
+    disp_pred.plot()
+    try:
+        assert "disagreement" in disp.axes_
+        _assert_same_artists(
+            disp.axes_["disagreement"], disp_pred.axes_["disagreement"]
+        )
+        # Single-panel parity vs full report.
+        fig_s, ax_s = plt.subplots()
+        try:
+            disp.plot("disagreement", axes=ax_s)
+            _assert_same_artists(ax_s, disp_pred.axes_["disagreement"])
+        finally:
+            plt.close(fig_s)
+
+        # Direct computation parity for spread envelope and member CIs.
+        qs_list = [d.ppf([0.16, 0.5, 0.84]) for d in member_dists.values()]
+        all_lo = np.stack([q[:, 0] for q in qs_list], axis=0)
+        all_med = np.stack([q[:, 1] for q in qs_list], axis=0)
+        all_hi = np.stack([q[:, 2] for q in qs_list], axis=0)
+        expected_spread = np.std(all_med, axis=0, ddof=0)
+        order = np.argsort(expected_spread, kind="mergesort")
+        pos = np.round(np.linspace(0, len(y_te) - 1, 10)).astype(int)
+        picks = order[pos]
+        mean_med = np.mean(all_med[:, picks], axis=0)
+
+        ax = disp_pred.axes_["disagreement"]
+        # lines: 0 = zero ref, 1 = +std, 2 = -std
+        np.testing.assert_array_equal(
+            ax.lines[1].get_ydata(), expected_spread[order]
+        )
+        np.testing.assert_array_equal(
+            ax.lines[2].get_ydata(), -expected_spread[order]
+        )
+        plotted_med, plotted_lo, plotted_hi = _extract_errorbar_summary(
+            ax, len(member_dists)
+        )
+        np.testing.assert_allclose(
+            plotted_med, all_med[:, picks] - mean_med, atol=1e-14
+        )
+        np.testing.assert_allclose(
+            plotted_lo, all_lo[:, picks] - mean_med, atol=1e-14
+        )
+        np.testing.assert_allclose(
+            plotted_hi, all_hi[:, picks] - mean_med, atol=1e-14
+        )
+    finally:
+        plt.close(disp.figure_)
+        plt.close(disp_pred.figure_)
+
+
+def test_disagreement_single_pass_pipeline_and_pre_prediction_checks():
+    ens, X_tr, y_tr, X_te, y_te, groups = _regression_ensemble(
+        pooling="geometric", chunk_size=0
+    )
+    pipe = lazy.make_pipeline(preprocessing.StandardScaler(), ens).fit(
+        X_tr, y_tr
+    )
+    pm_calls = 0
+    orig_pm = ens.predict_members
+    member_calls = [0] * len(ens.estimators_)
+    fit_calls = [0] * len(ens.estimators_)
+    for i, m in enumerate(ens.estimators_):
+        orig_m_pred = m.predict_distribution
+        orig_m_fit = m._fit
+
+        def _make_pred(idx, fn):
+            def _wrapped(*args, **kwargs):
+                member_calls[idx] += 1
+                return fn(*args, **kwargs)
+
+            return _wrapped
+
+        def _make_fit(idx, fn):
+            def _wrapped(*args, **kwargs):
+                fit_calls[idx] += 1
+                return fn(*args, **kwargs)
+
+            return _wrapped
+
+        m.predict_distribution = _make_pred(i, orig_m_pred)
+        m._fit = _make_fit(i, orig_m_fit)
+
+    def _count_pm(*args, **kwargs):
+        nonlocal pm_calls
+        pm_calls += 1
+        return orig_pm(*args, **kwargs)
+
+    ens.predict_members = _count_pm
+    for kwargs, bad_y in (
+        ({"levels": (2.0,)}, y_te),
+        ({"scale": "zz"}, y_te),
+        ({"groups": groups[:3]}, y_te),
+        ({}, y_te[:3]),
+    ):
+        with pytest.raises(ValueError):
+            plotting.DiagnosticDisplay.from_estimator(
+                pipe, X_te, bad_y, **kwargs
+            )
+    assert pm_calls == 0
+    assert member_calls == [0, 0, 0]
+
+    disp = plotting.DiagnosticDisplay.from_estimator(
+        pipe, X_te, y_te, groups=groups
+    )
+    assert pm_calls == 1
+    assert member_calls == [1, 1, 1]
+    assert fit_calls == [0, 0, 0]
+    assert disp.evaluation_.summary["model"].iloc[0] == pipe.name_
+
+    Xt = pipe._features(X_te)
+    ref_members = orig_pm(Xt)
+    ref_pooled = ens.predict_distribution(Xt)
+    disp_ref = plotting.DiagnosticDisplay.from_predictions(
+        y_te, ref_pooled, members=ref_members, groups=groups, label=pipe.name_
+    )
+    disp.plot("disagreement")
+    disp_ref.plot("disagreement")
+    try:
+        _assert_same_artists(
+            disp.axes_["disagreement"], disp_ref.axes_["disagreement"]
+        )
+    finally:
+        plt.close(disp.figure_)
+        plt.close(disp_ref.figure_)
+
+
+def test_disagreement_refused_for_non_ensembles_and_classifiers():
+    before = set(plt.get_fignums())
+    X_tr, y_tr, X_te, y_te, _ = _regression_fixture()
+    reg = standins.HistogramStandIn(n_estimators=2, progress=False).fit(
+        X_tr, y_tr
+    )
+    pipe = lazy.make_pipeline(preprocessing.StandardScaler(), reg).fit(
+        X_tr, y_tr
+    )
+    for est in (reg, pipe):
+        disp = plotting.DiagnosticDisplay.from_estimator(est, X_te, y_te).plot()
+        assert "disagreement" not in disp.axes_
+        plt.close(disp.figure_)
+        with pytest.raises(ValueError, match="LazyEnsembleModel"):
+            disp.plot("disagreement")
+        assert set(plt.get_fignums()) == before
+
+    dist = reg.predict_distribution(X_te)
+    disp_plain = plotting.DiagnosticDisplay.from_predictions(y_te, dist).plot()
+    assert "disagreement" not in disp_plain.axes_
+    plt.close(disp_plain.figure_)
+    with pytest.raises(ValueError, match="LazyEnsembleModel"):
+        disp_plain.plot("disagreement")
+
+    for ordered in (False, True):
+        X_ct, y_ct, X_ce, y_ce, _, _ = _classification_fixture(ordered=ordered)
+        ens_clf = lazy.LazyEnsembleModel(
+            [
+                standins.HistogramStandIn(n_estimators=2, progress=False),
+                standins.HistogramStandIn(n_estimators=3, progress=False),
+            ]
+        ).fit(X_ct, y_ct)
+        c_disp = plotting.DiagnosticDisplay.from_estimator(
+            ens_clf, X_ce, y_ce
+        ).plot()
+        assert "disagreement" not in c_disp.axes_
+        plt.close(c_disp.figure_)
+        with pytest.raises(ValueError, match="regression"):
+            c_disp.plot("disagreement")
+        cat_dist = ens_clf.predict_distribution(X_ce)
+        with pytest.raises(ValueError, match="regression"):
+            plotting.DiagnosticDisplay.from_predictions(
+                y_ce, cat_dist, members={"m": dist}
+            )
+    assert set(plt.get_fignums()) == before
+
+
+def test_disagreement_edge_cases_and_validation():
+    # Zero-weight member included, custom level, and empty-levels 68% fallback.
+    ens, X_tr, _y_tr, X_te, y_te, _ = _regression_ensemble(
+        pooling="linear", weights=[2.0, 1.0, 0.0]
+    )
+    d50 = plotting.DiagnosticDisplay.from_estimator(
+        ens, X_te, y_te, levels=(0.5, 0.9)
+    ).plot("disagreement")
+    try:
+        assert len(d50.axes_["disagreement"].containers) == 3
+        assert "50%" in d50.axes_["disagreement"].get_ylabel()
+    finally:
+        plt.close(d50.figure_)
+
+    d_empty = plotting.DiagnosticDisplay.from_estimator(
+        ens, X_te, y_te, levels=()
+    ).plot("disagreement")
+    try:
+        assert "68%" in d_empty.axes_["disagreement"].get_ylabel()
+    finally:
+        plt.close(d_empty.figure_)
+
+    # Constant target yields zero spread.
+    y_const = np.full(len(X_tr), 3.0)
+    ens_c = lazy.LazyEnsembleModel(
+        [
+            standins.HistogramStandIn(n_estimators=2, progress=False),
+            standins.HistogramStandIn(n_estimators=3, progress=False),
+        ]
+    ).fit(X_tr, y_const)
+    d_const = plotting.DiagnosticDisplay.from_estimator(
+        ens_c, X_te[:5], np.full(5, 3.0)
+    ).plot("disagreement")
+    try:
+        np.testing.assert_array_equal(
+            d_const.axes_["disagreement"].lines[1].get_ydata(), np.zeros(5)
+        )
+    finally:
+        plt.close(d_const.figure_)
+
+    # Single row, math-text member name, deep-copy immutability, caller lines.
+    m_a = _normal_quantile_dist(np.array([1.0]), np.array([0.5]))
+    m_b = _normal_quantile_dist(np.array([2.5]), np.array([0.4]))
+    m_a_before = copy.deepcopy(m_a)
+    m_b_before = copy.deepcopy(m_b)
+    pooled_1 = distributions.MixtureDistribution((m_a, m_b), [0.5, 0.5])
+    d_one = plotting.DiagnosticDisplay.from_predictions(
+        np.array([1.5]),
+        pooled_1,
+        members={r"$\q$": m_a, "second_member": m_b},
+    )
+    fig, ax = plt.subplots()
+    try:
+        ax.plot([0, 1], [0, 1], label="my line")
+        d_one.plot("disagreement", axes=ax)
+        assert ax.lines[0].get_label() == "my line"
+        fig.canvas.draw()
+    finally:
+        plt.close(fig)
+    np.testing.assert_array_equal(m_a.locs, m_a_before.locs)
+    np.testing.assert_array_equal(m_b.locs, m_b_before.locs)
+
+    # Invalid members inputs.
+    m_ok = _normal_quantile_dist(np.zeros(4), np.ones(4))
+    y_4 = np.zeros(4)
+    with pytest.raises(ValueError, match="non-empty"):
+        plotting.DiagnosticDisplay.from_predictions(y_4, m_ok, members={})
+    with pytest.raises(ValueError, match="non-empty strings"):
+        plotting.DiagnosticDisplay.from_predictions(
+            y_4, m_ok, members={"": m_ok}
+        )
+    with pytest.raises(TypeError, match="continuous distribution"):
+        plotting.DiagnosticDisplay.from_predictions(
+            y_4, m_ok, members={"m": np.zeros(4)}
+        )
+    with pytest.raises(ValueError, match="rows"):
+        plotting.DiagnosticDisplay.from_predictions(
+            y_4,
+            m_ok,
+            members={"m": _normal_quantile_dist(np.zeros(2), np.ones(2))},
+        )
+
+
+def test_disagreement_reports_have_no_clipped_or_overlapping_text():
+    ens, _X_tr, _y_tr, X_te, y_te, groups = _regression_ensemble(
+        pooling="geometric", chunk_size=0
+    )
+    # 9-panel default style (no groups) and 10-panel house style (with groups).
+    disp9 = plotting.DiagnosticDisplay.from_estimator(ens, X_te, y_te).plot()
+    try:
+        assert len(disp9.axes_) == 9
+        assert "disagreement" in disp9.axes_
+        _assert_no_text_clipping_or_overlap(disp9.figure_)
+    finally:
+        plt.close(disp9.figure_)
+
+    with plt.rc_context():
+        plotting.use_style()
+        disp10 = plotting.DiagnosticDisplay.from_estimator(
+            ens, X_te, y_te, groups=groups
+        ).plot()
+        try:
+            assert len(disp10.axes_) == 10
+            assert "disagreement" in disp10.axes_
+            _assert_no_text_clipping_or_overlap(disp10.figure_)
+        finally:
+            plt.close(disp10.figure_)
+
+    # 6-member ensemble with long ensemble label.
+    rng = np.random.default_rng(74642)
+    members6 = {
+        f"model_{i}": _normal_quantile_dist(
+            rng.normal(0.0, 1.2, size=15) + 0.2 * i, np.full(15, 0.6)
+        )
+        for i in range(6)
+    }
+    pool6 = distributions.MixtureDistribution(
+        tuple(members6.values()), np.full(6, 1.0 / 6.0)
+    )
+    disp6 = plotting.DiagnosticDisplay.from_predictions(
+        rng.normal(size=15),
+        pool6,
+        members=members6,
+        label="linear(model_0, model_1, model_2, model_3, model_4, model_5)",
+    ).plot()
+    try:
+        _assert_no_text_clipping_or_overlap(disp6.figure_)
+    finally:
+        plt.close(disp6.figure_)

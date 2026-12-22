@@ -94,6 +94,11 @@ zero-weight members), call `predict_members`:
 member_dists = model.predict_members(X_test)  # dict in named_estimators_ order
 ```
 
+For regression ensembles, {class}`~lazy.plotting.DiagnosticDisplay` also adds
+a `"disagreement"` panel that calls `predict_members` once, pools those
+forecasts locally, and plots each member's centered median and central interval
+against the `±std(medians)` envelope across all rows sorted by spread.
+
 For classifiers, `predict_members(X_test)` returns member distributions
 aligned to `classes_`, before the pool's `class_prior`: when the pool's
 `class_prior` is not `"context"`, `predict_proba` and `predict_distribution`
