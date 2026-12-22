@@ -97,7 +97,7 @@ lazy setup
   as `lazy-tfm`; `lazy setup` is then not needed for TabFM:
 
   ```console
-  uv add 'lazy-tfm[tabfm]' 'tabfm[pytorch] @ git+https://github.com/google-research/tabfm@dc64ff2caf6c01685fb94fee0e10175615c74628'
+  uv add 'lazy-tfm[tabfm]' 'tabfm[pytorch] @ git+https://github.com/google-research/tabfm@e546c6c5305ca589091d3836947e2a8508b4b0ee'
   ```
 
   In the environment of a uv project that already has `lazy-tfm`,

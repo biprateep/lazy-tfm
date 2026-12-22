@@ -190,7 +190,7 @@ _RECIPES["v1.1"] = _RECIPES["v1.0"]
 
 REPOSITORY_BUILD = (
     "tabfm[pytorch] @ git+https://github.com/google-research/tabfm"
-    "@dc64ff2caf6c01685fb94fee0e10175615c74628"
+    "@e546c6c5305ca589091d3836947e2a8508b4b0ee"
 )
 """The repository build of TabFM, with the KV-cache API, at the commit lazy was
 validated on. PyPI refuses direct URLs in an extra, so ``lazy setup`` installs
