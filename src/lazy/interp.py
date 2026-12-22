@@ -1656,7 +1656,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     method: str = "auto",
     groups: Mapping[str, Sequence[str]] | None = None,
     expand: Mapping[str, Any] | None = None,
-    y_grid: grid_lib.Grid | npt.ArrayLike | None = None,
+    y_grid: grid_lib.GridLike = None,
     n_permutations: int | None = None,
     n_repeats: int | None = None,
     n_steps: int | None = None,
@@ -1871,6 +1871,8 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             :func:`lazy.base.default_grid` over the targets of the rows and
             of the context for scores, or over the context targets alone for
             ``"entropy"`` (so ``"entropy"`` does not depend on ``y``).
+            ``"native"`` resolves to the fitted estimator's ``native_grid``,
+            as in ``score``, ``evaluate``, and ``density_scorer``.
             Refused on classifiers, which answer on their classes instead
             of a grid.
         n_permutations: For ``method="shapley"``, which ``"auto"`` never
@@ -2243,7 +2245,7 @@ def _checked_run(
     metric_spec: tuple[str, ...] | tuple[Metric, ...],
     y: Any,
     y_context: Any,
-    y_grid: grid_lib.Grid | npt.ArrayLike | None,
+    y_grid: grid_lib.GridLike,
     *,
     classifies: bool = False,
     n_permutations: int | None = None,
@@ -2575,7 +2577,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     *,
     metric: str | Sequence[str] = "auto",
     method: str = "gradient",
-    y_grid: grid_lib.Grid | npt.ArrayLike | None = None,
+    y_grid: grid_lib.GridLike = None,
     baseline: npt.ArrayLike | None = None,
     rows: int | npt.ArrayLike | None = None,
     random_state: int | None = None,
@@ -2757,7 +2759,14 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     else:
         y_numeric = None if y is None else _inputs.check_target(y, len(X))
         checked_y = y_numeric
-        grid = _grid(y_grid, None, y_numeric, context_targets)
+        grid = _grid(
+            y_grid,
+            model
+            if (isinstance(y_grid, str) and y_grid == grid_lib.NATIVE)
+            else None,
+            y_numeric,
+            context_targets,
+        )
         entropy_grid = (
             grid
             if (y_grid is not None or y_numeric is None)
@@ -2937,7 +2946,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     expand: Mapping[str, Any] | None = None,
     at: str | None = None,
     exact: bool | None = None,
-    y_grid: grid_lib.Grid | npt.ArrayLike | None = None,
+    y_grid: grid_lib.GridLike = None,
     metric: str | Sequence[str] = "auto",
     random_state: int = 0,
 ) -> Buildup:
@@ -3866,14 +3875,15 @@ def _context(  # noqa: GS030 - scikit-learn's X, y.
 
 
 def _grid(
-    y_grid: grid_lib.Grid | npt.ArrayLike | None,
+    y_grid: grid_lib.GridLike,
     model: Any,
     *targets: _typing.FloatArray | None,
 ) -> grid_lib.Grid:
     """The grid on which the scores are computed.
 
     Args:
-        y_grid: The grid as given, which wins if not ``None``.
+        y_grid: The grid as given, which wins if not ``None``; ``"native"``
+            resolves to the fitted estimator's ``native_grid``.
         model: The model as given; its fitted grid, ``grid_`` of the model
             or of an explicit or auto-built pipeline's last step, is the
             default.
@@ -3887,6 +3897,11 @@ def _grid(
     Raises:
         ValueError: If there is neither a grid nor a target to cover.
     """
+    if isinstance(y_grid, str) and y_grid == grid_lib.NATIVE:
+        final = _final_model(model)
+        if final is not None and hasattr(final, "_resolve_grid"):
+            return final._resolve_grid(y_grid)  # noqa: SLF001 - same package.
+        return grid_lib.as_grid(y_grid)
     if y_grid is not None:
         return grid_lib.as_grid(y_grid)
     model = _final_model(model)

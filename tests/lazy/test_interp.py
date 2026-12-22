@@ -4384,3 +4384,91 @@ def test_plot_importance_seven_panels_do_not_overlap_titles():
         plotting.style.figsize("text")[0]
     )
     plt.close(drawn_4.figure)
+
+
+def test_explain_resolves_y_grid_native_against_fitted_estimator():
+    rng = np.random.default_rng(90903)
+    X_tr = pd.DataFrame(rng.normal(size=(24, 2)), columns=["x1", "x2"])
+    y_tr = X_tr["x1"].to_numpy() + 0.3 * X_tr["x2"].to_numpy()
+    X_te = pd.DataFrame(rng.normal(size=(6, 2)), columns=["x1", "x2"])
+    y_te = X_te["x1"].to_numpy() + 0.2 * rng.normal(size=6)
+    custom_grid = lazy.Grid.linear(-5.0, 5.0, 25)
+
+    model = standins.HistogramStandIn(
+        n_estimators=2, y_grid=custom_grid, progress=False
+    ).fit(X_tr, y_tr)
+    assert model.grid != model.native_grid
+
+    pipe = lazy.make_pipeline(
+        preprocessing.StandardScaler(),
+        standins.HistogramStandIn(
+            n_estimators=2, y_grid=custom_grid, progress=False
+        ),
+    ).fit(X_tr, y_tr)
+    assert pipe[-1].grid != pipe[-1].native_grid
+
+    for est, native in (
+        (model, model.native_grid),
+        (pipe, pipe[-1].native_grid),
+    ):
+        exp_native = interp.explain(
+            est, X_te, y_te, y_grid="native", method="permutation"
+        )
+        exp_explicit = interp.explain(
+            est, X_te, y_te, y_grid=native, method="permutation"
+        )
+        exp_default = interp.explain(est, X_te, y_te, method="permutation")
+        np.testing.assert_allclose(exp_native.values, exp_explicit.values)
+        np.testing.assert_allclose(
+            exp_native.full_values, exp_explicit.full_values
+        )
+        np.testing.assert_allclose(
+            exp_native.full_values.mean(),
+            est.score(X_te, y_te, y_grid="native"),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        assert not np.isclose(
+            exp_native.full_values.mean(), exp_default.full_values.mean()
+        )
+
+    b_native = interp.buildup(
+        model, X_te, y_te, X_tr, y_tr, row=0, y_grid="native"
+    )
+    b_explicit = interp.buildup(
+        model, X_te, y_te, X_tr, y_tr, row=0, y_grid=model.native_grid
+    )
+    assert b_native.grid == model.native_grid
+    np.testing.assert_allclose(b_native.scores, b_explicit.scores)
+    np.testing.assert_allclose(b_native.densities, b_explicit.densities)
+
+    ec_native = interp.explain_context(
+        model, X_te, y_te, X_tr, y_tr, method="loo", y_grid="native"
+    )
+    ec_explicit = interp.explain_context(
+        model, X_te, y_te, X_tr, y_tr, method="loo", y_grid=model.native_grid
+    )
+    assert ec_native.grid == model.native_grid
+    np.testing.assert_allclose(ec_native.values, ec_explicit.values)
+
+    no_native = standins.GaussianDummy().fit(X_tr, y_tr)
+    with pytest.raises(AttributeError, match="no native grid"):
+        interp.explain(
+            no_native, X_te, y_te, y_grid="native", method="permutation"
+        )
+
+    unfitted = standins.HistogramStandIn(n_estimators=2, progress=False)
+    with pytest.raises(exceptions.NotFittedError):
+        interp.explain(
+            unfitted,
+            X_te,
+            y_te,
+            X_tr,
+            y_tr,
+            y_grid="native",
+            method="loco",
+        )
+    with pytest.raises(exceptions.NotFittedError):
+        interp.explain_context(
+            unfitted, X_te, y_te, X_tr, y_tr, method="loo", y_grid="native"
+        )
