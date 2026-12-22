@@ -2620,3 +2620,449 @@ def test_mixed_blocks_extreme_scales():
         m_tiny_interior.median(), [5e-311], rtol=1e-12, atol=0.0
     )
     assert np.isfinite(m_tiny_interior.crps([5e-311])).all()
+
+
+# --------------------------------------------------------------------------
+# Slice, chunk-concatenation, and undefined-operation matrix
+# --------------------------------------------------------------------------
+
+_INVARIANCE_KINDS = (
+    "histogram",
+    "quantile",
+    "mixture_hist",
+    "mixture_mixed",
+    "categorical_nominal",
+    "categorical_ordered",
+)
+
+_CONT_KINDS = ("histogram", "quantile", "mixture_hist", "mixture_mixed")
+_CAT_KINDS = ("categorical_nominal", "categorical_ordered")
+_CONT_EVAL_POINTS = np.array([-1.5, -0.5, 0.0, 0.75, 1.5, 2.5, 4.5])
+_CONT_LEVELS = np.array([0.0, 0.15, 0.5, 0.85, 1.0])
+_CONT_Y_NO_ATOM = np.array([-0.8, 0.3, 0.9, 1.2, 1.8, 2.2, 0.6, 1.4, 3.1])
+_CONT_Y_ATOM = np.array([0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 2.0])
+_HIST_TARGET_BINS = np.array([-0.5, 0.0, 0.0, 1.0, 3.0])
+_NOM_CLASSES = np.array(["c", "a", "d", "b"], dtype=object)
+_ORD_CLASSES = np.array(["low", "mid", "high", "top"], dtype=object)
+
+
+def _invariance_distribution(kind):
+    n = 9
+    ancil = {"row_id": np.arange(n)}
+    if kind == "histogram":
+        bins = np.array([-1.0, 0.0, 0.0, 1.5, 4.0])
+        masses = np.array(
+            [
+                [0.2, 0.1, 0.5, 0.2],
+                [0.1, 0.6, 0.2, 0.1],
+                [0.4, 0.0, 0.4, 0.2],
+                [0.0, 0.8, 0.1, 0.1],
+                [0.25, 0.25, 0.25, 0.25],
+                [0.3, 0.1, 0.3, 0.3],
+                [0.15, 0.35, 0.2, 0.3],
+                [0.5, 0.2, 0.1, 0.2],
+                [0.05, 0.15, 0.5, 0.3],
+            ],
+            dtype=np.float64,
+        )
+        return distributions.HistogramDistribution(bins, masses, ancil)
+    if kind == "quantile":
+        quants = np.array([0.1, 0.3, 0.5, 0.7, 0.9])
+        locs = np.array(
+            [
+                [-0.5, 0.0, 0.5, 1.2, 2.0],
+                [-0.2, 0.0, 0.0, 1.0, 2.5],  # tied atom at 0.0
+                [0.0, 0.4, 1.0, 1.7, 2.6],
+                [-1.0, -0.2, 0.6, 1.5, 3.0],
+                [0.2, 1.0, 1.0, 1.0, 2.2],  # tied atom at 1.0
+                [-0.4, 0.1, 0.8, 1.6, 2.8],
+                [0.1, 0.5, 0.9, 1.4, 2.1],
+                [-0.8, 0.2, 0.7, 1.3, 2.4],
+                [-0.3, 0.3, 1.1, 1.9, 3.2],
+            ],
+            dtype=np.float64,
+        )
+        return distributions.QuantileDistribution(quants, locs, ancil)
+    if kind == "mixture_hist":
+        h1 = _invariance_distribution("histogram")
+        h2_bins = np.array([-0.5, 0.5, 2.0, 3.5])
+        rng = np.random.default_rng(74241)
+        h2_masses = rng.uniform(0.1, 1.0, size=(n, 3))
+        h2 = distributions.HistogramDistribution(h2_bins, h2_masses)
+        h_zero = distributions.HistogramDistribution(
+            np.array([-2.0, 5.0]), np.ones((n, 1))
+        )
+        return distributions.MixtureDistribution(
+            (h1, h2, h_zero), [0.35, 0.65, 0.0], ancil
+        )
+    if kind == "mixture_mixed":
+        h = distributions.HistogramDistribution(
+            np.array([-1.0, 0.5, 2.5]),
+            np.array(
+                [
+                    [0.3, 0.7],
+                    [0.6, 0.4],
+                    [0.2, 0.8],
+                    [0.5, 0.5],
+                    [0.7, 0.3],
+                    [0.4, 0.6],
+                    [0.25, 0.75],
+                    [0.8, 0.2],
+                    [0.35, 0.65],
+                ]
+            ),
+        )
+        q = _invariance_distribution("quantile")
+        h_zero = distributions.HistogramDistribution(
+            np.array([-3.0, 6.0]), np.ones((n, 1))
+        )
+        return distributions.MixtureDistribution(
+            (h, q, h_zero), [0.4, 0.6, 0.0], ancil
+        )
+    probs = np.array(
+        [
+            [0.5, 0.2, 0.2, 0.1],
+            [0.1, 0.6, 0.2, 0.1],
+            [0.2, 0.1, 0.5, 0.2],
+            [0.1, 0.2, 0.1, 0.6],
+            [0.4, 0.3, 0.2, 0.1],
+            [0.25, 0.25, 0.25, 0.25],
+            [0.05, 0.15, 0.6, 0.2],
+            [0.3, 0.4, 0.1, 0.2],
+            [0.15, 0.15, 0.2, 0.5],
+        ],
+        dtype=np.float64,
+    )
+    if kind == "categorical_nominal":
+        return distributions.CategoricalDistribution(
+            probs, _NOM_CLASSES, ordered=False, ancil=ancil
+        )
+    return distributions.CategoricalDistribution(
+        probs, _ORD_CLASSES, ordered=True, ancil=ancil
+    )
+
+
+def _continuous_method_outputs(kind, dist, y_pit, y_crps):
+    hist_grid = lazy.Grid.linear(-1.0, 3.0, 12, normalization="histogram")
+    trap_grid = lazy.Grid.linear(-1.0, 3.0, 12, normalization="trapezoid")
+    out = {
+        "pdf": dist.pdf(_CONT_EVAL_POINTS),
+        "pmf": dist.pmf(_CONT_EVAL_POINTS),
+        "cdf": dist.cdf(_CONT_EVAL_POINTS),
+        "sf": dist.sf(_CONT_EVAL_POINTS),
+        "ppf": dist.ppf(_CONT_LEVELS),
+        "quantiles": dist.quantiles(_CONT_LEVELS),
+        "median": dist.median(),
+        "interval": dist.interval(0.68),
+        "mean": dist.mean(),
+        "var": dist.var(),
+        "std": dist.std(),
+        "mode": dist.mode(),
+        "pit": dist.pit(y_pit, random_state=17),
+        "crps": dist.crps(y_crps),
+        "histogramize": dist.histogramize(_HIST_TARGET_BINS).masses,
+        "on_grid_hist": dist.on_grid(hist_grid),
+        "on_grid_trap": dist.on_grid(trap_grid),
+    }
+    if kind == "mixture_hist":
+        out["to_histogram"] = dist.to_histogram().masses
+    return out
+
+
+def _categorical_method_outputs(dist, y_labels):
+    classes = dist.classes
+    out = {
+        "pmf": dist.pmf(classes),
+        "log_prob": dist.log_prob(y_labels),
+        "mode": dist.mode(),
+        "entropy": dist.entropy(),
+        "credible_set": dist.credible_set(0.68),
+    }
+    if dist.ordered:
+        out["cdf"] = dist.cdf(classes)
+        out["ppf"] = dist.ppf(_CONT_LEVELS)
+        out["median"] = dist.median()
+        out["interval"] = dist.interval(0.68)
+    return out
+
+
+# Only these traced 1-2 ULP sources use rtol=1e-15, atol=1e-15:
+# - continuous "mean": BLAS DGEMV rounding in _histogram_mean (<= 1.11e-16)
+#   differs between n_rows == 1 and n_rows > 1.
+# - continuous "on_grid_hist": _histogram_cdf produces a Fortran-contiguous
+#   array via probabilities[:, index] (non-unit inner stride for n_rows > 1 vs
+#   unit stride for n_rows == 1); metrics.normalize_grid_pdfs preserves memory
+#   order, so metrics._mass's (density[:, None, :] @ widths[:, None])[:, 0, 0]
+#   calls BLAS ddot with incx == 1 vs incx > 1, differing by up to 1.11e-16 on
+#   OpenBLAS kernels such as Haswell, Zen, and Prescott (observed on both
+#   NumPy 2.0.0 and 2.5.3).
+# - continuous "on_grid_trap": SIMD reduction order in metrics._trapezoid
+#   (<= 4.44e-16) differs between n_rows == 1 and n_rows > 1.
+# - categorical float outputs ("pmf", "log_prob", "entropy", "cdf", "pit"):
+#   CategoricalDistribution.__getitem__ and concatenate re-run
+#   normalize_probability_rows on rows already normalized to 1 +/- 1 ULP
+#   (<= 1.11e-16).
+_CONT_APPROX_METHODS = frozenset({"mean", "on_grid_hist", "on_grid_trap"})
+_CAT_APPROX_METHODS = frozenset({"pmf", "log_prob", "entropy", "cdf", "pit"})
+
+
+def _assert_invariance(name, got, expected, *, approx_names):
+    if name in approx_names:
+        np.testing.assert_allclose(got, expected, rtol=1e-15, atol=1e-15)
+    else:
+        np.testing.assert_array_equal(got, expected)
+
+
+@pytest.mark.parametrize("kind", _INVARIANCE_KINDS)
+@pytest.mark.parametrize(
+    "selector",
+    [slice(2, 7), slice(1, 8, 2), np.array([6, 0, 4]), slice(3, 4)],
+    ids=["contiguous", "strided", "fancy", "single"],
+)
+def test_distribution_methods_are_slice_invariant(kind, selector):
+    dist = _invariance_distribution(kind)
+    sliced = dist[selector]
+    assert len(sliced) == len(dist.ancil["row_id"][selector])
+    np.testing.assert_array_equal(
+        sliced.ancil["row_id"], dist.ancil["row_id"][selector]
+    )
+    if kind in _CONT_KINDS:
+        full = _continuous_method_outputs(
+            kind, dist, _CONT_Y_NO_ATOM, _CONT_Y_ATOM
+        )
+        part = _continuous_method_outputs(
+            kind,
+            sliced,
+            _CONT_Y_NO_ATOM[selector],
+            _CONT_Y_ATOM[selector],
+        )
+        for name in full:
+            _assert_invariance(
+                name,
+                part[name],
+                full[name][selector],
+                approx_names=_CONT_APPROX_METHODS,
+            )
+        # Single integer indexing matches the corresponding 1-row slice.
+        one = dist[3]
+        ref = dist[3:4]
+        np.testing.assert_array_equal(one.ancil["row_id"], ref.ancil["row_id"])
+        np.testing.assert_array_equal(
+            one.cdf(_CONT_EVAL_POINTS), ref.cdf(_CONT_EVAL_POINTS)
+        )
+        np.testing.assert_array_equal(
+            one.pmf(_CONT_EVAL_POINTS), ref.pmf(_CONT_EVAL_POINTS)
+        )
+        np.testing.assert_array_equal(one.mode(), ref.mode())
+    else:
+        classes = dist.classes
+        y_labels = classes[np.arange(len(dist)) % len(classes)]
+        np.testing.assert_array_equal(
+            sliced.codes(classes), dist.codes(classes)
+        )
+        full = _categorical_method_outputs(dist, y_labels)
+        part = _categorical_method_outputs(sliced, y_labels[selector])
+        for name in full:
+            _assert_invariance(
+                name,
+                part[name],
+                full[name][selector],
+                approx_names=_CAT_APPROX_METHODS,
+            )
+        one = dist[3]
+        ref = dist[3:4]
+        np.testing.assert_array_equal(one.ancil["row_id"], ref.ancil["row_id"])
+        _assert_invariance(
+            "pmf",
+            one.pmf(classes),
+            ref.pmf(classes),
+            approx_names=_CAT_APPROX_METHODS,
+        )
+        np.testing.assert_array_equal(one.mode(), ref.mode())
+        if dist.ordered:
+            _assert_invariance(
+                "cdf",
+                one.cdf(classes),
+                ref.cdf(classes),
+                approx_names=_CAT_APPROX_METHODS,
+            )
+
+
+@pytest.mark.parametrize("kind", _INVARIANCE_KINDS)
+@pytest.mark.parametrize("stop", [1, 4, 7])
+def test_distribution_rvs_and_pit_prefix_slice_invariant(kind, stop):
+    dist = _invariance_distribution(kind)
+    sliced = dist[:stop]
+    np.testing.assert_array_equal(
+        sliced.rvs(3, random_state=17), dist.rvs(3, random_state=17)[:stop]
+    )
+    if kind in _CONT_KINDS:
+        np.testing.assert_array_equal(
+            sliced.pit(_CONT_Y_ATOM[:stop], random_state=17),
+            dist.pit(_CONT_Y_ATOM, random_state=17)[:stop],
+        )
+    elif dist.ordered:
+        y_labels = dist.classes[np.arange(len(dist)) % len(dist.classes)]
+        _assert_invariance(
+            "pit",
+            sliced.pit(y_labels[:stop], random_state=17),
+            dist.pit(y_labels, random_state=17)[:stop],
+            approx_names=_CAT_APPROX_METHODS,
+        )
+
+
+@pytest.mark.parametrize("kind", _INVARIANCE_KINDS)
+def test_distribution_methods_are_chunk_concatenation_invariant(kind):
+    dist = _invariance_distribution(kind)
+    bounds = [slice(0, 1), slice(1, 4), slice(4, 5), slice(5, 9)]
+    chunks = [dist[s] for s in bounds]
+    rebuilt = distributions.concatenate(chunks)
+    np.testing.assert_array_equal(rebuilt.ancil["row_id"], dist.ancil["row_id"])
+
+    if kind in _CONT_KINDS:
+        full = _continuous_method_outputs(
+            kind, dist, _CONT_Y_ATOM, _CONT_Y_ATOM
+        )
+        got = _continuous_method_outputs(
+            kind, rebuilt, _CONT_Y_ATOM, _CONT_Y_ATOM
+        )
+        for name in full:
+            _assert_invariance(
+                name, got[name], full[name], approx_names=_CONT_APPROX_METHODS
+            )
+        rng_full = np.random.default_rng(19)
+        rng_chunks = np.random.default_rng(19)
+        np.testing.assert_array_equal(
+            rebuilt.rvs(3, random_state=19), dist.rvs(3, random_state=19)
+        )
+        np.testing.assert_array_equal(
+            np.concatenate(
+                [c.rvs(3, random_state=rng_chunks) for c in chunks], axis=0
+            ),
+            dist.rvs(3, random_state=rng_full),
+        )
+        rng_pit_full = np.random.default_rng(19)
+        rng_pit_chunks = np.random.default_rng(19)
+        np.testing.assert_array_equal(
+            np.concatenate(
+                [
+                    c.pit(_CONT_Y_ATOM[s], random_state=rng_pit_chunks)
+                    for c, s in zip(chunks, bounds, strict=True)
+                ],
+                axis=0,
+            ),
+            dist.pit(_CONT_Y_ATOM, random_state=rng_pit_full),
+        )
+        chunk_out = [
+            _continuous_method_outputs(
+                kind, c, _CONT_Y_ATOM[s], _CONT_Y_ATOM[s]
+            )
+            for c, s in zip(chunks, bounds, strict=True)
+        ]
+        for name in full:
+            if name == "pit":
+                continue
+            _assert_invariance(
+                name,
+                np.concatenate([co[name] for co in chunk_out], axis=0),
+                full[name],
+                approx_names=_CONT_APPROX_METHODS,
+            )
+    else:
+        classes = dist.classes
+        y_labels = classes[np.arange(len(dist)) % len(classes)]
+        full = _categorical_method_outputs(dist, y_labels)
+        got = _categorical_method_outputs(rebuilt, y_labels)
+        for name in full:
+            _assert_invariance(
+                name, got[name], full[name], approx_names=_CAT_APPROX_METHODS
+            )
+        chunk_out = [
+            _categorical_method_outputs(c, y_labels[s])
+            for c, s in zip(chunks, bounds, strict=True)
+        ]
+        for name in full:
+            _assert_invariance(
+                name,
+                np.concatenate([co[name] for co in chunk_out], axis=0),
+                full[name],
+                approx_names=_CAT_APPROX_METHODS,
+            )
+        rng_full = np.random.default_rng(19)
+        rng_chunks = np.random.default_rng(19)
+        np.testing.assert_array_equal(
+            rebuilt.rvs(3, random_state=19), dist.rvs(3, random_state=19)
+        )
+        np.testing.assert_array_equal(
+            np.concatenate(
+                [c.rvs(3, random_state=rng_chunks) for c in chunks], axis=0
+            ),
+            dist.rvs(3, random_state=rng_full),
+        )
+        if dist.ordered:
+            rng_pit_full = np.random.default_rng(19)
+            rng_pit_chunks = np.random.default_rng(19)
+            _assert_invariance(
+                "pit",
+                rebuilt.pit(y_labels, random_state=19),
+                dist.pit(y_labels, random_state=19),
+                approx_names=_CAT_APPROX_METHODS,
+            )
+            _assert_invariance(
+                "pit",
+                np.concatenate(
+                    [
+                        c.pit(y_labels[s], random_state=rng_pit_chunks)
+                        for c, s in zip(chunks, bounds, strict=True)
+                    ],
+                    axis=0,
+                ),
+                dist.pit(y_labels, random_state=rng_pit_full),
+                approx_names=_CAT_APPROX_METHODS,
+            )
+
+
+def test_undefined_distribution_operations_matrix():
+    nominal = _invariance_distribution("categorical_nominal")
+    y_nom = nominal.classes[np.arange(len(nominal)) % len(nominal.classes)]
+    for call in (
+        lambda d: d.cdf(d.classes),
+        lambda d: d.ppf([0.5]),
+        lambda d: d.median(),
+        lambda d: d.interval(0.68),
+        lambda d: d.pit(y_nom),
+    ):
+        with pytest.raises(TypeError, match="ordered"):
+            call(nominal)
+
+    cont_only = (
+        "pdf",
+        "sf",
+        "quantiles",
+        "mean",
+        "var",
+        "std",
+        "crps",
+        "histogramize",
+        "on_grid",
+        "to_histogram",
+        "to_qp",
+    )
+    for cat_kind in _CAT_KINDS:
+        cat = _invariance_distribution(cat_kind)
+        for name in cont_only:
+            assert not hasattr(cat, name)
+
+    cat_only = ("credible_set", "entropy", "log_prob", "codes", "n_classes")
+    for cont_kind in _CONT_KINDS:
+        cont = _invariance_distribution(cont_kind)
+        for name in cat_only:
+            assert not hasattr(cont, name)
+
+    mixed = _invariance_distribution("mixture_mixed")
+    with pytest.raises(TypeError, match="histogramize"):
+        _ = mixed.bins
+    with pytest.raises(TypeError, match="histogramize"):
+        mixed.to_histogram()
+    with pytest.raises(TypeError, match="histogramize"):
+        mixed.to_qp()
