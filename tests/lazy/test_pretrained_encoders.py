@@ -4743,8 +4743,10 @@ def test_checkpoint_constant_series_share_one_embedding(model):
                 if with_nan:
                     arr[10:15] = np.nan
                 series.append(torch.from_numpy(arr))
+            # One series per call: in a batch, even equal series can round
+            # differently, as the threads split a matrix product by rows.
             with torch.no_grad():
-                pooled = recipe.pooled(net, series)
+                pooled = [recipe.pooled(net, [item])[0] for item in series]
             ref = pooled[values.index(7.0)]
             for row in pooled:
                 torch.testing.assert_close(row, ref, rtol=0.0, atol=0.0)
