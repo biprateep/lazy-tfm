@@ -138,12 +138,20 @@ def _on_ci() -> bool:
     )
 
 
-def _write_unexecuted(path: pathlib.Path) -> None:
+def _write_unexecuted(
+    path: pathlib.Path, *, reason: str = "fetch_failed"
+) -> None:
     """Writes a tutorial's notebook from its script, without outputs."""
     notebook = jupytext.read(path.with_suffix(".py"))
-    notebook.metadata["lazy"] = {"unexecuted": True}
+    notebook.metadata.setdefault(
+        "language_info", {"name": "python", "pygments_lexer": "ipython3"}
+    )
+    notebook.metadata["lazy"] = {"unexecuted": True, "reason": reason}
     jupytext.write(notebook, path)
-    print(f"cannot fetch the tutorials: wrote {path.name} unexecuted")
+    if reason == "missing_from_branch":
+        print(f"not yet on the tutorials branch: wrote {path.name} unexecuted")
+    else:
+        print(f"cannot fetch the tutorials: wrote {path.name} unexecuted")
 
 
 def _fetch_tutorials() -> None:
@@ -153,12 +161,14 @@ def _fetch_tutorials() -> None:
     written by ``execute.sh``. A file already in the working tree (a fresh
     ``execute.sh`` run) is kept, so a local build shows the local outputs.
     A thumbnail missing from the branch is not an error: its gallery card
-    shows a placeholder. If no fetch succeeds, a local build writes each
-    missing notebook from its script, without outputs and marked
+    shows a placeholder. If the fetch succeeds but a newly added notebook is
+    not yet on the branch, it is written unexecuted (including on CI and Read
+    the Docs) with a note on the page. If no fetch succeeds, a local build
+    writes each missing notebook from its script, without outputs and marked
     ``unexecuted``; the next build that can fetch replaces it.
 
     Raises:
-        RuntimeError: If a notebook is neither present nor fetched, on Read
+        RuntimeError: If the ``tutorials`` branch cannot be fetched on Read
             the Docs or in CI.
     """
     missing = []
@@ -186,13 +196,13 @@ def _fetch_tutorials() -> None:
         show = subprocess.run(
             [*git, "show", f"FETCH_HEAD:{path.relative_to(TUTORIALS)}"],
             capture_output=True,
-            check=path.suffix == ".ipynb" and _on_ci(),
+            check=False,
         )
         if not show.returncode:
             path.parent.mkdir(exist_ok=True)
             path.write_bytes(show.stdout)
         elif path.suffix == ".ipynb":  # A tutorial not yet on the branch.
-            _write_unexecuted(path)
+            _write_unexecuted(path, reason="missing_from_branch")
 
 
 _fetch_tutorials()
@@ -843,8 +853,9 @@ def _note_tutorial_source(  # Sphinx's event signature.
     The ``lazy`` metadata that ``execute.sh`` stamps holds the lazy version,
     the commit and the script's SHA-256. A notebook whose stamp is missing,
     or whose script has changed since, gets a note that its outputs may not
-    match the code; one that an offline build wrote gets a note that it has
-    no outputs. Only the text Sphinx parses changes, never the file.
+    match the code; one written without outputs gets a note stating whether
+    it is not yet on the ``tutorials`` branch or the fetch failed. Only the
+    text Sphinx parses changes, never the file.
     """
     script = TUTORIALS.parent / f"{docname}.py"
     if not script.exists():
@@ -854,10 +865,16 @@ def _note_tutorial_source(  # Sphinx's event signature.
     stamp = notebook.metadata.get("lazy", {})
     lines = []
     if stamp.get("unexecuted"):
-        lines.append(
-            "This build could not fetch the executed notebook, so this page"
-            " has no outputs."
-        )
+        if stamp.get("reason") == "missing_from_branch":
+            lines.append(
+                "This tutorial has not been executed on the tutorials branch"
+                " yet, so this page shows the source without outputs."
+            )
+        else:
+            lines.append(
+                "This build could not fetch the executed notebook, so this page"
+                " has no outputs."
+            )
     elif stamp.get("source_sha256") != _sha256(script):
         lines.append(
             "This notebook was not executed from the source shown, so its"
