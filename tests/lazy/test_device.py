@@ -538,8 +538,15 @@ def test_tirex_load_uses_widest_float_on_faked_mps(monkeypatch, tmp_path):
     from lazy import time as lazy_time  # noqa: PLC0415
 
     seen = []
+    cell = types.SimpleNamespace(_impl_forward_torch=None)
 
     class _FakeNetwork:
+        blocks = (
+            types.SimpleNamespace(
+                slstm_layer=types.SimpleNamespace(slstm_cell=cell)
+            ),
+        )
+
         def to(self, dtype):
             seen.append(dtype)
             return self
@@ -557,8 +564,12 @@ def test_tirex_load_uses_widest_float_on_faked_mps(monkeypatch, tmp_path):
     monkeypatch.setattr(_device, "widest_float", lambda _dev: torch.float32)
     recipe.load(tmp_path, "cpu")
     assert seen == [torch.float32]
+    # The recurrence sums its products in the same type.
+    assert cell._impl_forward_torch.args == (torch.float32,)
 
     seen.clear()
     monkeypatch.setattr(_device, "widest_float", lambda _dev: torch.float64)
     recipe.load(tmp_path, "cpu")
     assert seen == [torch.float64]
+    # The recurrence sums its products in the same type.
+    assert cell._impl_forward_torch.args == (torch.float64,)
