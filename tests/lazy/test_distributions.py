@@ -2789,13 +2789,20 @@ def _categorical_method_outputs(dist, y_labels):
 # Only these traced 1-2 ULP sources use rtol=1e-15, atol=1e-15:
 # - continuous "mean": BLAS DGEMV rounding in _histogram_mean (<= 1.11e-16)
 #   differs between n_rows == 1 and n_rows > 1.
+# - continuous "on_grid_hist": _histogram_cdf produces a Fortran-contiguous
+#   array via probabilities[:, index] (non-unit inner stride for n_rows > 1 vs
+#   unit stride for n_rows == 1); metrics.normalize_grid_pdfs preserves memory
+#   order, so metrics._mass's (density[:, None, :] @ widths[:, None])[:, 0, 0]
+#   calls BLAS ddot with incx == 1 vs incx > 1, differing by up to 1.11e-16 on
+#   OpenBLAS kernels such as Haswell, Zen, and Prescott (observed on both
+#   NumPy 2.0.0 and 2.5.3).
 # - continuous "on_grid_trap": SIMD reduction order in metrics._trapezoid
 #   (<= 4.44e-16) differs between n_rows == 1 and n_rows > 1.
 # - categorical float outputs ("pmf", "log_prob", "entropy", "cdf", "pit"):
 #   CategoricalDistribution.__getitem__ and concatenate re-run
 #   normalize_probability_rows on rows already normalized to 1 +/- 1 ULP
 #   (<= 1.11e-16).
-_CONT_APPROX_METHODS = frozenset({"mean", "on_grid_trap"})
+_CONT_APPROX_METHODS = frozenset({"mean", "on_grid_hist", "on_grid_trap"})
 _CAT_APPROX_METHODS = frozenset({"pmf", "log_prob", "entropy", "cdf", "pit"})
 
 
