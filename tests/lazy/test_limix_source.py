@@ -83,7 +83,11 @@ def clean_env(monkeypatch, tmp_path):
         "LIMIX_MANIFEST",
         _limix_source._manifest(_limix_source._files(reference)),
     )
-    return monkeypatch
+    try:
+        yield monkeypatch
+    finally:
+        for name in [m for m in sys.modules if m.startswith(_ALIAS)]:
+            sys.modules.pop(name, None)
 
 
 def test_an_environment_variable_names_the_source(clean_env, tmp_path):
