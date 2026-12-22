@@ -20,7 +20,7 @@ returns:
 | `predict_interval(X, coverage)`     | `(n_samples, 2)` bounds of the central interval, exact.     |
 | `predict_pit(X, y)`                 | `(n_samples,)` PIT values (randomized at atoms), exact.     |
 | `predict(X, method="median")`       | One value per row: `median`, `mean`, `mode` or `peak_mean`. |
-| `score(X, y)`                       | Negative CDE loss, so higher is better.                     |
+| `score(X, y)`                       | Minus the task's proper score (native CRPS for regression). |
 | `evaluate(X, y)`                    | A one-row table of every diagnostic metric.                 |
 
 ## Each model's native output
@@ -96,8 +96,10 @@ model.predict_proba(X_test, np.linspace(0.005, 2.995, 300))   # bin centers
 ```
 
 A grid given at call time takes precedence, and the constructor's `y_grid`
-is the default for when every call would pass the same grid. When both
-are `None`, a foundation model answers on its **native grid**,
+is the default for prediction and `evaluate` calls that accept a grid; `score`
+ignores the constructor's `y_grid` and scores the native distribution unless
+`y_grid` is passed directly (use `density_scorer("crps", grid)` in a search).
+When both are `None`, a foundation model answers on its **native grid**,
 `model.native_grid_`, which loses no information. The table lists the native
 grid of each backend:
 
@@ -243,12 +245,30 @@ centers alone also work, and are read as a trapezoid grid. To score
 densities that are constant across each bin on edges `e`, pass
 `lazy.Grid.from_edges(e)` (histogram-normalized by default).
 
-The PDF metrics apply to any target. The conditional density estimate (CDE)
+The PDF metrics apply to any target. `score` returns minus the task's proper
+score (higher is better): minus the CRPS (in target units) for regression,
+minus the full (unhalved) Brier score (twice scikit-learn's binary
+`brier_score_loss`, dimensionless) for nominal classes, and minus the ranked
+probability score (RPS, dimensionless) for ordered classes. All three share
+the energy-score form
+$\mathbb{E}\,d(U, y) - \tfrac{1}{2}\mathbb{E}\,d(U, V)$ for independent draws
+$U, V$ from the forecast, with $d(u, v) = |u - v|$ for CRPS, rank distance
+for RPS, and $d(u, v) = 0$ if $u = v$ else $2$ for the full Brier score. To
+keep the pre-0.10 CDE loss ranking in scikit-learn tools, pass
+`scoring=metrics.density_scorer("cde_loss", "native")` for regression (or a
+fixed `grid` in place of `"native"`) and
+`scoring=metrics.density_scorer("cde_loss")` for classification. For a direct
+call, use `metrics.density_scorer("cde_loss", "native")(model, X, y)` or
+`metrics.density_scorer("cde_loss")(clf, X, y)`.
+
+The conditional density estimate (CDE)
 loss, {func}`~lazy.metrics.cde_loss`, is the mean over objects of the integral
 of $p^2$ minus twice the density at the true value, which is the L2 distance
 between the estimated and true conditional densities up to a constant that
 does not depend on the estimator, so it ranks methods without knowing the true
-density (lower is better, and `score` returns its negative). The probability
+density (lower is better; it needs a grid or an atom-free native density).
+Similarly, negative log likelihood (log loss) needs a probability floor and
+shared support. The probability
 integral transform (PIT) of an object is its predicted CDF at the true value,
 and the PIT values of a well-calibrated set of densities are uniform on [0,
 1]. The metrics compute it from the densities on a grid, while

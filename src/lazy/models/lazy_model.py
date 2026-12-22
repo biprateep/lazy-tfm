@@ -914,9 +914,9 @@ class LazyClassifier(sklearn_base.ClassifierMixin, LazyModel):
     categorical. :meth:`~lazy.base.BaseDensityRegressor.predict` returns
     labels of ``classes_``,
     :meth:`~lazy.base.BaseDensityRegressor.predict_proba` each class's
-    probability in that order, and :meth:`score` minus the class CDE loss
-    (:func:`lazy.metrics.class_cde_loss`), as a regressor's is minus its
-    CDE loss; not the accuracy of scikit-learn's classifiers. For
+    probability in that order, and :meth:`score` minus the full Brier score
+    (nominal classes) or minus the RPS (ordered classes), not the accuracy of
+    scikit-learn's classifiers. For
     non-sorted or ordinal categoricals, see :doc:`/guide/classification`.
 
     Args:
@@ -991,16 +991,19 @@ class LazyClassifier(sklearn_base.ClassifierMixin, LazyModel):
         *,
         unseen: metrics.Unseen = "raise",
     ) -> float:
-        """Minus the class CDE loss, in place of scikit-learn's accuracy.
+        """Minus the task's proper score, in place of scikit-learn's accuracy.
 
         Args:
             X: Features, shape (n_samples, n_features).
             y: The true labels, shape (n_samples,).
             y_grid: Must be None: a classifier answers on its classes.
             unseen: What to do with a label outside ``classes_``, one of
-                :data:`lazy.metrics.UNSEEN`.
+                :data:`lazy.metrics.UNSEEN`. Under ``"floor"``, ordered
+                classes return ``NaN`` because the RPS needs the label's rank.
 
         Returns:
-            Minus :func:`lazy.metrics.class_cde_loss`; higher is better.
+            Minus the full :func:`lazy.metrics.brier_score` for nominal
+            classes, or minus :func:`lazy.metrics.ranked_probability_score`
+            for ordered classes; higher is better.
         """
         return LazyModel.score(self, X, y, y_grid, unseen=unseen)

@@ -18,7 +18,7 @@ hence lazy::
     pdfs = model.predict_proba(X_test)                 # densities, native grid
     lo, med, hi = model.predict_quantiles(X_test, [0.16, 0.5, 0.84]).T
     y_pred = model.predict(X_test, method="mode")      # point estimates
-    model.score(X_test, y_test)                        # negative CDE loss
+    model.score(X_test, y_test)                        # minus the native CRPS
 
 The API is scikit-learn's, with ``predict_proba`` returning a density on a
 grid of the target rather than class probabilities. Six backends ship --
