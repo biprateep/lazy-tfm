@@ -1690,7 +1690,15 @@ Mixing regular arrays with irregular DataFrames, or numeric times with
 datetime/timedelta times, is rejected in `fit`. Once fitted on regular or
 irregular items, `transform` and `forward` reject the opposite layout (missing
 items are skipped in `transform`; an all-missing context fitted with an
-explicit `step` accepts either layout).
+explicit `step` accepts either layout). For irregular long DataFrames passed
+to `transform` (in `Resample`, `Pretrained`, `Statistics`, `PowerSpectrum`, or
+`CrossChannel`), unknown channels appearing alongside at least one known
+channel with a finite observation are dropped before computing $t_0$ and `span`,
+with one {class}`~lazy.LazyWarning` per call naming the dropped channels and
+affected row count; an item whose finite observations lie only in unknown
+channels raises `ValueError`. Missing, empty, and all-`NaN` items stay missing
+without warning or error, and regular array or wide DataFrame channel-count
+mismatches still raise `ValueError`.
 
 With `method="bin"` (the default), each grid point averages the observed values
 in its nearest bin,

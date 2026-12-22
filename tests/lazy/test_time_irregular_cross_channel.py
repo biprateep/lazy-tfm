@@ -634,3 +634,76 @@ def test_forward_matches_transform_jacobians_and_zero_nan_gradients():
     assert torch.isfinite(grad_c).all()
     assert (grad_c[1, :, 4:] == 0.0).all()
     assert (grad_c[1, 1, :4] == 0.25).all()
+
+
+def test_cross_channel_drops_unknown_channels_once_with_invariant_outputs():
+    clean_a = _make_frame(
+        [10.0, 11.0, 12.0, 13.0, 10.2, 11.2, 12.2, 13.2],
+        ["a"] * 4 + ["b"] * 4,
+        [1.0, 3.0, 2.0, 5.0, 2.0, 4.0, 1.0, 6.0],
+    )
+    mixed_a = _make_frame(
+        [0.0, 10.0, 11.0, 12.0, 13.0, 10.2, 11.2, 12.2, 13.2, 50.0],
+        ["Capillary refill rate"]
+        + ["a"] * 4
+        + ["b"] * 4
+        + ["Capillary refill rate"],
+        [99.0, 1.0, 3.0, 2.0, 5.0, 2.0, 4.0, 1.0, 6.0, 100.0],
+    )
+    clean_b = _make_frame(
+        [5.0, 6.0, 7.0, 8.0, 5.5, 6.5, 7.5, 8.5],
+        ["a"] * 4 + ["b"] * 4,
+        [2.0, 1.0, 4.0, 3.0, 1.0, 5.0, 2.0, 4.0],
+    )
+    mixed_b = _make_frame(
+        [-3.0, 5.0, 6.0, 7.0, 8.0, 5.5, 6.5, 7.5, 8.5, 30.0],
+        ["extra"] + ["a"] * 4 + ["b"] * 4 + ["extra"],
+        [7.0, 2.0, 1.0, 4.0, 3.0, 1.0, 5.0, 2.0, 4.0, -7.0],
+    )
+    all_nan_unknown = _make_frame(
+        [0.0, 1.0], ["Capillary refill rate", "a"], [np.nan, np.nan]
+    )
+    empty = _make_frame([], [], [])
+
+    enc = lazy_time.CrossChannel().fit([clean_a, clean_b])
+    expected = enc.transform([clean_a, clean_b, None, empty, all_nan_unknown])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        got = enc.transform([mixed_a, mixed_b, None, empty, all_nan_unknown])
+
+    assert len(caught) == 1
+    assert caught[0].category is lazy.LazyWarning
+    assert caught[0].filename == __file__
+    msg = str(caught[0].message)
+    assert "Capillary refill rate" in msg
+    assert "extra" in msg
+    assert "2 of 5" in msg
+    np.testing.assert_array_equal(got, expected)
+    assert np.isnan(got[2:]).all()
+
+    only_unknown = _make_frame(
+        [0.0, 1.0], ["a", "Capillary refill rate"], [np.nan, 2.0]
+    )
+    with warnings.catch_warnings(record=True) as caught_err:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="unknown channel"):
+            enc.transform([mixed_a, only_unknown])
+    assert not caught_err
+
+    # Regular wide DataFrame channel-count mismatch still raises ValueError.
+    wide_two = pd.DataFrame(
+        {"a": [1.0, 2.0, 3.0, 4.0], "b": [4.0, 3.0, 2.0, 1.0]}
+    )
+    wide_three = pd.DataFrame(
+        {
+            "a": [1.0, 2.0, 3.0, 4.0],
+            "b": [4.0, 3.0, 2.0, 1.0],
+            "c": [1.0, 1.0, 2.0, 2.0],
+        }
+    )
+    reg_enc = lazy_time.CrossChannel().fit([wide_two])
+    with warnings.catch_warnings(record=True) as caught_reg:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="n_channels=2"):
+            reg_enc.transform([wide_three])
+    assert not caught_reg
