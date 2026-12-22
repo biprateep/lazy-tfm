@@ -797,9 +797,13 @@ def test_scalar_table_and_chunked_predict_without_hidden_cache(
             table.drop(columns=["model"]),
             wrapped.estimator_.evaluate(X, y, **kwargs).drop(columns=["model"]),
         )
+        pipe_table = piped.evaluate(X, y, **kwargs)
+        step_table = piped[-1].evaluate(scaled, y, **kwargs)
+        assert pipe_table["model"].iloc[0] == piped.name_
+        assert step_table["model"].iloc[0] == piped[-1].name_
         pd.testing.assert_frame_equal(
-            piped.evaluate(X, y, **kwargs),
-            piped[-1].evaluate(scaled, y, **kwargs),
+            pipe_table.drop(columns=["model"]),
+            step_table.drop(columns=["model"]),
         )
 
     hist_chunked = standins.HistogramStandIn(chunk_size=7, progress=False).fit(
