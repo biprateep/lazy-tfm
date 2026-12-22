@@ -736,6 +736,7 @@ def test_real_checkpoint_continuous_paths_match_finite_differences(
                 {
                     "img": lazy.image.Pretrained(
                         model="dinov2-with-registers-small",
+                        stretch="context",
                         device="auto",
                         batch_size=4,
                         cache=img_cache,
@@ -769,8 +770,8 @@ def test_real_checkpoint_continuous_paths_match_finite_differences(
     assert np.abs(cold_img_exp.item_values["img"]).sum() > 0.0
 
     # One float32 unit roundoff (2^-24 ~= 6.0e-8) in the predicted mean divided
-    # by 2h (2e-3 at h=1e-3) adds ~3.0e-5 noise per ULP; measured diff with 5x
-    # target scale is 2.9e-5 (2.8%) on CPU.
+    # by 2h (2e-3 at h=1e-3) adds ~3.0e-5 noise per ULP; measured diff with
+    # stretch="context" and 5x target scale is 1.0e-6 (0.34%) on CPU.
     h_img = 1e-3
     offset_img = imgs_q[0] - np.mean(np.stack(imgs_ctx), axis=0)
     fi_plus = float(
