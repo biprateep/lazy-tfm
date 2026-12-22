@@ -1187,6 +1187,8 @@ class DiagnosticDisplay:
                     lbl = "_nolegend_"
                 else:
                     lbl = m_name if len(m_name) <= 18 else f"{m_name[:15]}..."
+                    if lbl.startswith("_"):
+                        lbl = f" {lbl}"
                     n_legend += 1
                 ax.errorbar(
                     x_picks + offsets[m_idx],
@@ -1198,6 +1200,9 @@ class DiagnosticDisplay:
                     capsize=1.8,
                     label=lbl,
                 )
+            if n_members > 6:
+                ax.plot([], [], ls="none", label=f"+{n_members - 5} more")
+                n_legend += 1
 
             tick_labels = [str(int(idx)) for idx in picks]
             rotate = k >= 6 or max(len(t) for t in tick_labels) > 4

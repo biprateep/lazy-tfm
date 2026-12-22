@@ -1613,7 +1613,7 @@ def test_disagreement_edge_cases_and_validation():
     finally:
         plt.close(d_const.figure_)
 
-    # Single row, math-text member name, deep-copy immutability, caller lines.
+    # Single row, math-text & underscore member names, immutability, caller.
     m_a = _normal_quantile_dist(np.array([1.0]), np.array([0.5]))
     m_b = _normal_quantile_dist(np.array([2.5]), np.array([0.4]))
     m_a_before = copy.deepcopy(m_a)
@@ -1622,18 +1622,44 @@ def test_disagreement_edge_cases_and_validation():
     d_one = plotting.DiagnosticDisplay.from_predictions(
         np.array([1.5]),
         pooled_1,
-        members={r"$\q$": m_a, "second_member": m_b},
+        members={r"$\q$": m_a, "_baseline": m_b},
     )
     fig, ax = plt.subplots()
     try:
         ax.plot([0, 1], [0, 1], label="my line")
         d_one.plot("disagreement", axes=ax)
         assert ax.lines[0].get_label() == "my line"
+        leg_texts = [t.get_text().strip() for t in ax.get_legend().get_texts()]
+        assert "_baseline" in leg_texts
         fig.canvas.draw()
     finally:
         plt.close(fig)
     np.testing.assert_array_equal(m_a.locs, m_a_before.locs)
     np.testing.assert_array_equal(m_b.locs, m_b_before.locs)
+
+    # 8-member ensemble renders cleanly and notes "+3 more" in the legend.
+    rng_8 = np.random.default_rng(74643)
+    members8 = {
+        f"m{i}": _normal_quantile_dist(
+            rng_8.normal(0.0, 1.0, size=12) + 0.1 * i, np.full(12, 0.5)
+        )
+        for i in range(8)
+    }
+    pool8 = distributions.MixtureDistribution(
+        tuple(members8.values()), np.full(8, 1.0 / 8.0)
+    )
+    d8 = plotting.DiagnosticDisplay.from_predictions(
+        rng_8.normal(size=12), pool8, members=members8
+    ).plot("disagreement")
+    try:
+        leg8 = [
+            t.get_text().strip()
+            for t in d8.axes_["disagreement"].get_legend().get_texts()
+        ]
+        assert "+3 more" in leg8
+        _assert_no_text_clipping_or_overlap(d8.figure_)
+    finally:
+        plt.close(d8.figure_)
 
     # Invalid members inputs.
     m_ok = _normal_quantile_dist(np.zeros(4), np.ones(4))
