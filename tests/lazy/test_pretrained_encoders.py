@@ -1426,10 +1426,6 @@ def test_the_real_weights_give_the_golden_embeddings(key):
         golden_data.pinned_threads(),
     ):
         name = key.replace(":", "__")
-        if key == "time:t0-gamma" and name not in golden:
-            pytest.xfail(
-                "time:t0-gamma golden embeddings are not yet recorded (#515)"
-            )
         np.testing.assert_allclose(
             golden_data.embed(key),
             golden[name],
@@ -4747,8 +4743,10 @@ def test_checkpoint_constant_series_share_one_embedding(model):
                 if with_nan:
                     arr[10:15] = np.nan
                 series.append(torch.from_numpy(arr))
+            # One series per call: in a batch, even equal series can round
+            # differently, as the threads split a matrix product by rows.
             with torch.no_grad():
-                pooled = recipe.pooled(net, series)
+                pooled = [recipe.pooled(net, [item])[0] for item in series]
             ref = pooled[values.index(7.0)]
             for row in pooled:
                 torch.testing.assert_close(row, ref, rtol=0.0, atol=0.0)
