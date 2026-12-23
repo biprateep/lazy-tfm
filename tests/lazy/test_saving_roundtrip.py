@@ -10,6 +10,7 @@ import pathlib
 import subprocess
 import sys
 
+import fakes
 import joblib
 import numpy as np
 import pandas as pd
@@ -23,6 +24,7 @@ from lazy import encoders
 from lazy import grid as grid_lib
 from lazy import text as text_mod
 from lazy import time as time_mod
+from lazy.encoders import _adaptive
 from lazy.models import _hub
 from lazy.models import _limix_source
 from lazy.models import _members
@@ -135,7 +137,9 @@ def _run_subprocess(code: str, env_overrides: dict[str, str] | None = None):
     env["HF_HUB_OFFLINE"] = "1"
     env["CUDA_VISIBLE_DEVICES"] = ""
     prev_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{_TESTS_DIR}:{prev_pp}" if prev_pp else _TESTS_DIR
+    env["PYTHONPATH"] = (
+        os.pathsep.join([_TESTS_DIR, prev_pp]) if prev_pp else _TESTS_DIR
+    )
     if env_overrides:
         env.update(env_overrides)
     return subprocess.run(
@@ -349,8 +353,157 @@ joblib.dump({{
     _assert_eval_close(got["eval"], eval_ref)
 
 
+def test_fresh_process_adaptive_reducer_reload(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    fakes.install("tabpfn", monkeypatch)
+    monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: True)
+    rng = np.random.default_rng(756)
+    n_tr, n_te = 90, 20
+    curves = rng.normal(size=(n_tr + n_te, 6))
+    X = pd.DataFrame(
+        {
+            "curve": [c.reshape(1, 1, 6) for c in curves],
+            "number": rng.normal(size=n_tr + n_te),
+        }
+    )
+    y = (
+        np.sin(2.0 * curves[:, 0])
+        + curves[:, 1] ** 2
+        + 0.05 * rng.normal(size=n_tr + n_te)
+    )
+    X_tr, y_tr = X.iloc[:n_tr].reset_index(drop=True), y[:n_tr]
+    X_te, y_te = X.iloc[n_tr:].reset_index(drop=True), y[n_tr:]
+
+    tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=3,
+        reducer=encoders.AdaptiveReducer(
+            n_steps=3, learning_rate=1e-2, random_state=0
+        ),
+        table="reduce",
+        statistics=False,
+    )
+    model = lazy.LazyModel(
+        "tabpfn",
+        n_estimators=2,
+        device="cpu",
+        progress=False,
+        kv_cache=False,
+        transforms=("none",),
+        feature_shuffle=False,
+        outlier_threshold=None,
+    )
+    pipe = lazy.make_pipeline(tab, model).fit(X_tr, y_tr)
+    assert pipe[0].kept_ == "network"
+    assert pipe[0].network_ is not None
+
+    grid = grid_lib.Grid.linear(-3.0, 5.0, 64, normalization="histogram")
+    trans_ref = pipe[0].transform(X_te)
+    pdf_ref = pipe.predict_pdf(X_te, y_grid=grid)
+    q_ref = pipe.predict_quantiles(X_te, [0.1, 0.5, 0.9])
+    eval_ref = pipe.evaluate(X_te, y_te)
+
+    model_path = tmp_path / "adaptive.joblib"
+    data_path = tmp_path / "adaptive_data.joblib"
+    out_path = tmp_path / "adaptive_out.joblib"
+    joblib.dump(pipe, model_path)
+    joblib.dump((X_te, y_te, grid), data_path)
+
+    _run_subprocess(
+        f"""
+import fakes, joblib, pytest
+mp = pytest.MonkeyPatch()
+try:
+    fakes.install("tabpfn", mp)
+    pipe = joblib.load({str(model_path)!r})
+    X_te, y_te, grid = joblib.load({str(data_path)!r})
+    joblib.dump({{
+        "kept": pipe[0].kept_,
+        "trans": pipe[0].transform(X_te),
+        "pdf": pipe.predict_pdf(X_te, y_grid=grid),
+        "q": pipe.predict_quantiles(X_te, [0.1, 0.5, 0.9]),
+        "eval": pipe.evaluate(X_te, y_te),
+    }}, {str(out_path)!r})
+finally:
+    mp.undo()
+"""
+    )
+    got = joblib.load(out_path)
+    assert got["kept"] == "network"
+    pd.testing.assert_frame_equal(
+        got["trans"], trans_ref, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(got["pdf"], pdf_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(got["q"], q_ref, rtol=1e-12, atol=1e-12)
+    _assert_eval_close(got["eval"], eval_ref)
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+def test_fresh_process_calibrated_classifier_reload(tmp_path, ordered):
+    rng = np.random.default_rng(757 + int(ordered))
+    n = 90
+    X = pd.DataFrame({"x0": rng.normal(size=n), "x1": rng.normal(size=n)})
+    cats = ["low", "mid", "high"]
+    y = pd.Categorical(
+        rng.choice(cats, size=n), categories=cats, ordered=ordered
+    )
+    X_tr, y_tr = X.iloc[:45].reset_index(drop=True), y[:45]
+    X_cal, y_cal = X.iloc[45:60].reset_index(drop=True), y[45:60]
+    X_conf, y_conf = X.iloc[60:75].reset_index(drop=True), y[60:75]
+    X_te, y_te = X.iloc[75:].reset_index(drop=True), y[75:]
+
+    inner = ensemble.LazyEnsembleModel(
+        [
+            _RoundtripClassifier(bias=0.0, temperature=0.8),
+            _RoundtripClassifier(bias=0.6, temperature=1.5),
+        ],
+        pooling="linear",
+        weights="auto",
+        validation=3,
+        random_state=11,
+    )
+    cal = lazy.CalibratedClassifier(
+        inner, method="temperature", conformal="lac"
+    )
+    cal.fit(X_tr, y_tr).calibrate(
+        X_cal, y_cal, X_conformal=X_conf, y_conformal=y_conf
+    )
+    w_ref = np.asarray(cal.estimator_.weights_, dtype=np.float64)
+    proba_ref = cal.predict_proba(X_te)
+    set_ref = cal.predict_set(X_te, coverage=0.8)
+    eval_ref = cal.evaluate(X_te, y_te)
+
+    model_path = tmp_path / f"cal_clf_{int(ordered)}.joblib"
+    data_path = tmp_path / f"cal_clf_data_{int(ordered)}.joblib"
+    out_path = tmp_path / f"cal_clf_out_{int(ordered)}.joblib"
+    joblib.dump(cal, model_path)
+    joblib.dump((X_te, y_te), data_path)
+
+    _run_subprocess(
+        f"""
+import joblib
+cal = joblib.load({str(model_path)!r})
+X_te, y_te = joblib.load({str(data_path)!r})
+joblib.dump({{
+    "classes": list(cal.classes_),
+    "ordered": bool(cal.ordered_),
+    "weights": cal.estimator_.weights_,
+    "proba": cal.predict_proba(X_te),
+    "sets": cal.predict_set(X_te, coverage=0.8),
+    "eval": cal.evaluate(X_te, y_te),
+}}, {str(out_path)!r})
+"""
+    )
+    got = joblib.load(out_path)
+    assert got["classes"] == list(cal.classes_) == cats
+    assert got["ordered"] is bool(cal.ordered_) is ordered
+    np.testing.assert_allclose(got["weights"], w_ref, rtol=0.0, atol=1e-15)
+    np.testing.assert_allclose(got["proba"], proba_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(got["sets"], set_ref)
+    _assert_eval_close(got["eval"], eval_ref)
+
+
 def test_fresh_process_config_roundtrip_excludes_context_and_weights(tmp_path):
-    X_tr, y_tr, X_te, _ = _mixed_regression_data()
     est = lazy.make_pipeline(
         lazy.Tabularizer(
             {
@@ -390,10 +543,60 @@ with open({str(out_path)!r}, "w", encoding="utf-8") as f:
 """
     )
     assert json.loads(out_path.read_text(encoding="utf-8")) == {"ok": True}
-    assert isinstance(encoders.AdaptiveReducer, type)
-    assert len(X_tr) == 45 and len(y_tr) == 45 and len(X_te) == 15
 
 
+def test_fresh_process_reloaded_model_predict_missing_checkpoint_error(
+    tmp_path, monkeypatch
+):
+    fakes.install("causilo", monkeypatch)
+    rng = np.random.default_rng(758)
+    X_tr = pd.DataFrame(rng.normal(size=(25, 3)), columns=["a", "b", "c"])
+    y_tr = (
+        1.5 * X_tr["a"].to_numpy()
+        - 0.5 * X_tr["b"].to_numpy()
+        + rng.normal(0, 0.2, 25)
+    )
+    X_te = pd.DataFrame(rng.normal(size=(5, 3)), columns=["a", "b", "c"])
+    model = lazy.LazyModel(
+        "causilo",
+        version="v1.0",
+        n_estimators=1,
+        device="cpu",
+        random_state=0,
+        progress=False,
+    ).fit(X_tr, y_tr)
+    model_path = tmp_path / "causilo_unpatched.joblib"
+    data_path = tmp_path / "causilo_unpatched_X.joblib"
+    joblib.dump(model, model_path)
+    joblib.dump(X_te, data_path)
+
+    empty_hf = tmp_path / "empty_hf"
+    empty_hf.mkdir()
+    spec = _hub.get_checkpoint("causilo", "v1.0")
+    proc = _run_subprocess(
+        f"""
+import joblib, sys
+model = joblib.load({str(model_path)!r})
+X_te = joblib.load({str(data_path)!r})
+try:
+    model.predict(X_te)
+except FileNotFoundError as exc:
+    msg = str(exc)
+    assert {spec.repo_id!r} in msg, msg
+    assert {spec.revision!r} in msg, msg
+    assert {f"lazy download {spec.key}"!r} in msg, msg
+    sys.exit(0)
+raise SystemExit("expected FileNotFoundError")
+""",
+        env_overrides={
+            "HF_HOME": str(empty_hf),
+            "HUGGINGFACE_HUB_CACHE": str(empty_hf / "hub"),
+        },
+    )
+    assert proc.returncode == 0
+
+
+@pytest.mark.checkpoint
 @pytest.mark.skipif(
     not lazy.is_cached("causilo", "v1.0"),
     reason="causilo:v1.0 checkpoint not cached locally",
