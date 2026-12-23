@@ -145,6 +145,7 @@ from lazy.models import LimiXSourceWarning
 from lazy.models import list_estimators
 from lazy.models import list_versions
 from lazy.models import model_cache_enabled
+from lazy.models import optimize_weights
 from lazy.models import PerformanceWarning
 from lazy.models import set_model_cache
 from lazy.models import TabFMHistogram
@@ -152,6 +153,7 @@ from lazy.models import TabFMPerformanceWarning
 from lazy.models import TabICLQuantile
 from lazy.models import TabPFNBarDistribution
 from lazy.models import UnknownNameError
+from lazy.models import WeightOptimizationResult
 from lazy.pipeline import LazyPipeline
 from lazy.pipeline import make_pipeline
 
@@ -197,6 +199,7 @@ __all__ = [
     "TabPFNBarDistribution",
     "Tabularizer",
     "UnknownNameError",
+    "WeightOptimizationResult",
     "__version__",
     "as_grid",
     "augment",
@@ -214,6 +217,7 @@ __all__ = [
     "list_versions",
     "make_pipeline",
     "model_cache_enabled",
+    "optimize_weights",
     "set_model_cache",
     "spectrum",
     "text",
