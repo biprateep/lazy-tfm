@@ -153,6 +153,14 @@ interp.explain(
 )
 ```
 
+The callable receives the model's native distribution object: a
+{class}`~lazy.distributions.HistogramDistribution`, a
+{class}`~lazy.distributions.QuantileDistribution`, or a
+{class}`~lazy.distributions.MixtureDistribution` for regression, or a
+{class}`~lazy.distributions.CategoricalDistribution` for a classifier. A
+function that uses only `mean`, `std`, `ppf`, `cdf`, and `sf` works with each
+continuous distribution.
+
 Callable and mapping targets work with `y=None` and need no `y_grid`, including
 in `explain(..., method="permutation")` when the fitted model has no `grid_`.
 A bare callable takes its `__name__` when non-empty and not `"<lambda>"`, and
