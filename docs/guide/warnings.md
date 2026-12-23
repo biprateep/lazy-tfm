@@ -101,9 +101,9 @@ The warnings below are issued directly as {class}`~lazy.LazyWarning`.
 - A `transform` of {class}`lazy.encoders.Network` at `missing="interpolate"`
   gives a row of `NaN` to series with a channel of no finite value, as missing
   items (see [Your own network](encoders.md#your-own-network)).
-- A time-series encoder fitted on a 2-D regular series reads more channels than
-  time steps (`n_channels > length`), suggesting the series may be transposed
-  (see [Time series](encoders.md#time-series)).
+- A time-series encoder fitted on 2-D regular series where every non-missing
+  item has more channels than time steps (`n_channels > length`), suggesting
+  the series may be transposed (see [Time series](encoders.md#time-series)).
 - An irregular long time-series DataFrame passed to `transform` has unknown
   channels alongside at least one known channel with a finite observation, so
   those unknown channels are dropped before computing `t0` and `span` (see

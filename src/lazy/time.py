@@ -167,17 +167,17 @@ class _SeriesEncoder(_base.BaseEncoder):
             self.__dict__.pop("n_channels_", None)
             self.__dict__.pop("_n_features_out", None)
             raise
-        if first is not None:
-            raw = _raw_series(first)
-            if raw is not None and raw.ndim == 2 and channels > raw.shape[0]:
-                _warnings.warn(
-                    f"{type(self).__name__} reads time series with shape"
-                    f" (length, n_channels) and read {channels} channels of"
-                    f" length {raw.shape[0]}; transpose each item to"
-                    f" ({channels}, {raw.shape[0]}) if it has"
-                    f" {raw.shape[0]} channels of length {channels}.",
-                    _warnings.LazyWarning,
-                )
+        transposed = _transposed_shape(items)
+        if transposed is not None:
+            length, width = transposed
+            _warnings.warn(
+                f"{type(self).__name__} reads time series with shape"
+                f" (length, n_channels) and read {width} channels of"
+                f" length {length}; transpose each item to"
+                f" ({width}, {length}) if it has"
+                f" {length} channels of length {width}.",
+                _warnings.LazyWarning,
+            )
         return self
 
     def _count(self) -> int | None:
@@ -6685,6 +6685,37 @@ def _raw_series(item: Any) -> _typing.FloatArray | None:
     except (TypeError, ValueError):
         return None
     return np.asarray(raw, dtype=float)
+
+
+def _transposed_shape(items: Any) -> tuple[int, int] | None:
+    """Largest ``(length, n_channels)`` if every non-missing item is wider.
+
+    Args:
+        items: Extracted sequence or numeric array of regular series items.
+
+    Returns:
+        ``(length, n_channels)`` of the longest non-missing item when at
+        least one non-missing item is present and every non-missing item is
+        a 2-D numeric array with ``n_channels > length``; otherwise
+        ``None``.
+    """
+    if isinstance(items, np.ndarray) and items.dtype != object:
+        if items.ndim != 3 or items.shape[2] <= items.shape[1]:
+            return None
+        if any(not _time_irregular.is_missing_series(item) for item in items):
+            return int(items.shape[1]), int(items.shape[2])
+        return None
+    longest: tuple[int, int] | None = None
+    for item in items:
+        if _time_irregular.is_missing_series(item):
+            continue
+        raw = _raw_series(item)
+        if raw is None or raw.ndim != 2 or raw.shape[1] <= raw.shape[0]:
+            return None
+        shape = (int(raw.shape[0]), int(raw.shape[1]))
+        if longest is None or shape > longest:
+            longest = shape
+    return longest
 
 
 def _series_length(item: Any) -> int:
