@@ -1206,29 +1206,9 @@ def _solve_slsqp(
     return best_w, total_iter + polish_iter
 
 
-def _project_simplex_euclidean(v: _typing.FloatArray) -> _typing.FloatArray:
-    """Exact Euclidean projection onto the simplex (Duchi et al. 2008)."""
-    arr = np.asarray(v, dtype=np.float64)
-    if arr.size == 0 or not np.isfinite(arr).all():
-        return np.full(
-            arr.size, 1.0 / float(max(arr.size, 1)), dtype=np.float64
-        )
-    u = np.sort(arr)[::-1]
-    cssv = np.cumsum(u) - 1.0
-    ind = np.arange(1, arr.size + 1, dtype=np.float64)
-    pos = np.flatnonzero(u - cssv / ind > 0.0)
-    if pos.size == 0:
-        return _project_simplex(arr)
-    rho = int(pos[-1])
-    theta = float(cssv[rho]) / float(rho + 1)
-    return np.maximum(arr - theta, 0.0)
-
-
 def _polish_slsqp(
     eval_fn: _EvalFn,
     w: _typing.FloatArray,
-    *,
-    max_pg: int = 40,
 ) -> tuple[_typing.FloatArray, int]:
     """Polishes an SLSQP solution when its scaled KKT gap exceeds tolerance."""
     f_best, g_best, _ = eval_fn(w, False)
@@ -1264,43 +1244,9 @@ def _polish_slsqp(
         fc, gc = obj_grad(wc)
         gapc = _kkt_gap(wc, gc)
         if math.isfinite(fc) and gapc < gap_best and fc <= f_best + 1e-12:
-            w, f_best, g_best, gap_best = wc, fc, gc, gapc
+            w, f_best, gap_best = wc, fc, gapc
         if gap_best <= _KKT_ACCEPT_TOL:
             return w, total_iter
-
-    step = 1.0
-    prev_w: _typing.FloatArray | None = None
-    prev_g: _typing.FloatArray | None = None
-    for _ in range(max_pg):
-        if gap_best <= _KKT_ACCEPT_TOL:
-            break
-        if prev_w is not None and prev_g is not None:
-            dw, dg = w - prev_w, g_best - prev_g
-            denom = float(dw @ dg)
-            if denom > 1e-30:
-                step = min(max(float(dw @ dw) / denom, 1e-8), 1e6)
-        direction = _project_simplex_euclidean(w - step * g_best) - w
-        slope = float(g_best @ direction)
-        if slope >= 0.0:
-            break
-        alpha = 1.0
-        accepted = False
-        while alpha >= 1e-12:
-            wt = _project_simplex(w + alpha * direction)
-            ft, gt = obj_grad(wt)
-            gapt = _kkt_gap(wt, gt)
-            if math.isfinite(ft) and (
-                ft <= f_best + 1e-4 * alpha * slope
-                or (gapt < 0.9 * gap_best and ft <= f_best + 1e-12)
-            ):
-                prev_w, prev_g = w, g_best
-                w, f_best, g_best, gap_best = wt, ft, gt, gapt
-                total_iter += 1
-                accepted = True
-                break
-            alpha *= 0.5
-        if not accepted:
-            break
     return w, total_iter
 
 
