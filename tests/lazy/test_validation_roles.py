@@ -14,7 +14,9 @@ import pandas as pd
 import pytest
 import sklearn
 from sklearn import base as sklearn_base
+from sklearn import linear_model
 from sklearn import model_selection
+from sklearn import pipeline as sklearn_pipeline
 from sklearn import preprocessing
 
 import lazy
@@ -160,7 +162,7 @@ def _install_role_tracer(
         *,
         groups=None,
         stratify=None,
-        validation_spec=None,
+        validation=None,
     ):
         state["in_resolve_split"] = True
         try:
@@ -171,7 +173,7 @@ def _install_role_tracer(
                 rng,
                 groups=groups,
                 stratify=stratify,
-                validation_spec=validation_spec,
+                validation=validation,
             )
         finally:
             state["in_resolve_split"] = False
@@ -304,8 +306,7 @@ def _make_pipeline(
     with_scaler: bool = True,
     columns: Any = None,
     reducer: Any = None,
-    reducer_validation: Any = None,
-    tab_validation: Any = None,
+    validation: Any = None,
 ) -> lazy.LazyPipeline:
     """Creates a CPU-only fake-TabPFN pipeline starting with Tabularizer."""
     if columns is None:
@@ -319,7 +320,6 @@ def _make_pipeline(
             validate_first=validate_first,
             validate_every=1,
             patience=None,
-            validation=reducer_validation,
             random_state=random_state,
         )
     tab = lazy.Tabularizer(
@@ -328,7 +328,7 @@ def _make_pipeline(
         table=table,
         statistics=False,
         reducer=reducer,
-        validation=tab_validation,
+        validation=validation,
     )
     model = lazy.LazyModel(
         "tabpfn", n_estimators=2, device="cpu", progress=False, **DIFFERENTIABLE
@@ -818,11 +818,10 @@ def test_grouped_nested_cv_adaptive_reducer_has_zero_group_overlap(
         trace.split_parts.clear()
         outer_test_set = frozenset(int(i) for i in outer_test)
         pipe = _make_pipeline(
-            n_steps=1, validate_first=1, hidden=8, reducer_validation=internal
+            n_steps=1, validate_first=1, hidden=8, validation=internal
         )
         if route_mode == "metadata_routing":
             with sklearn.config_context(enable_metadata_routing=True):
-                pipe[0].set_fit_request(groups=True)
                 search = model_selection.GridSearchCV(
                     pipe,
                     param_grid={"tabularizer__reducer__hidden": [6, 8]},
@@ -865,9 +864,8 @@ def test_grouped_nested_cv_adaptive_reducer_has_zero_group_overlap(
         assert prov.splitter_name == "GroupKFold"
 
 
-@pytest.mark.parametrize("spec_owner", ["reducer", "tabularizer"])
 def test_temporal_nested_cv_adaptive_reducer_is_strictly_chronological(
-    monkeypatch: pytest.MonkeyPatch, spec_owner: str
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fakes.install("tabpfn", monkeypatch)
     X, y, _ = _make_dataset(n_rows=240, seed=13)
@@ -883,12 +881,9 @@ def test_temporal_nested_cv_adaptive_reducer_is_strictly_chronological(
         trace.scaling_rows.clear()
         trace.later_fit_rows.clear()
         outer_test_set = frozenset(int(i) for i in outer_test)
-        kw = (
-            {"reducer_validation": internal}
-            if spec_owner == "reducer"
-            else {"tab_validation": internal}
+        pipe = _make_pipeline(
+            n_steps=1, validate_first=1, hidden=8, validation=internal
         )
-        pipe = _make_pipeline(n_steps=1, validate_first=1, hidden=8, **kw)
         search = model_selection.GridSearchCV(
             pipe,
             param_grid={"tabularizer__reducer__hidden": [6, 8]},
@@ -1025,10 +1020,10 @@ def test_validation_backward_compat_errors_clone_and_pickle(
     )
     assert prov.grouped is False and prov.kind == "holdout"
 
-    # Separate (X_val, y_val) is refused by AdaptiveReducer and pls.
+    # Separate (X_val, y_val) is refused by adaptive reducers and pls.
     sep = (X.iloc[:5], y[:5])
     with pytest.raises(ValueError, match="does not support separate"):
-        _make_pipeline(reducer_validation=sep, n_steps=1).fit(X, y)
+        _make_pipeline(validation=sep, n_steps=1).fit(X, y)
     tab_sep = lazy.Tabularizer(
         {"curve": lazy.image.Pixels(size=1, n_channels=4)},
         n_columns=2,
@@ -1053,18 +1048,8 @@ def test_validation_backward_compat_errors_clone_and_pickle(
     with pytest.raises(ValueError, match="at least 2 internal folds"):
         tab_one.fit(X, y)
 
-    # Setting validation on both Tabularizer and AdaptiveReducer raises.
-    with pytest.raises(ValueError, match="not both"):
-        _make_pipeline(reducer_validation=3, tab_validation=3, n_steps=1).fit(
-            X, y
-        )
-
-    # clone / get_params / set_params preserve validation.
-    red_v = encoders.AdaptiveReducer(validation=3)
-    assert red_v.get_params()["validation"] == 3
-    assert sklearn_base.clone(red_v).get_params()["validation"] == 3
-    red_v.set_params(validation=4)
-    assert red_v.validation == 4
+    # validation lives on Tabularizer alone.
+    assert "validation" not in encoders.AdaptiveReducer().get_params()
 
     tab_v = lazy.Tabularizer(
         {"curve": lazy.image.Pixels(size=1, n_channels=4)},
@@ -1105,14 +1090,122 @@ def test_validation_backward_compat_errors_clone_and_pickle(
     np.testing.assert_array_equal(rp.uncovered_rows, tp.uncovered_rows)
 
     # Legacy __setstate__ lacking validation restores validation=None.
-    red_state = dict(red_v.__getstate__())
-    red_state.pop("validation", None)
-    old_red = encoders.AdaptiveReducer.__new__(encoders.AdaptiveReducer)
-    old_red.__setstate__(red_state)
-    assert old_red.validation is None
-
     tab_state = dict(tab_v.__getstate__())
     tab_state.pop("validation", None)
     old_tab = tabularizer.Tabularizer.__new__(tabularizer.Tabularizer)
     old_tab.__setstate__(tab_state)
     assert old_tab.validation is None
+
+
+def test_default_groups_metadata_routing_and_pls_full_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    X, y, groups = _make_dataset(n_rows=60, seed=17)
+    # Plain sklearn grouped and ungrouped searches work with no set_fit_request.
+    with sklearn.config_context(enable_metadata_routing=True):
+        plain = sklearn_pipeline.make_pipeline(
+            lazy.Tabularizer(
+                {"curve": lazy.image.Pixels(size=1, n_channels=4)},
+                n_columns=2,
+                statistics=False,
+            ),
+            linear_model.Ridge(),
+        )
+        model_selection.GridSearchCV(
+            plain,
+            {"ridge__alpha": [1.0]},
+            cv=model_selection.GroupKFold(n_splits=3),
+        ).fit(X, y, groups=groups)
+        model_selection.GridSearchCV(plain, {"ridge__alpha": [1.0]}, cv=3).fit(
+            X, y
+        )
+
+        # Grouped PLS search propagates groups automatically with zero overlap.
+        seen_pls: list[tuple[np.ndarray, np.ndarray]] = []
+        orig_of = tabularizer._Fold.of
+
+        def spy_of(centred, target, train, held, eps, *, observed=None):
+            seen_pls.append((np.asarray(train).copy(), np.asarray(held).copy()))
+            return orig_of(centred, target, train, held, eps, observed=observed)
+
+        monkeypatch.setattr(tabularizer._Fold, "of", spy_of)
+        pls_pipe = sklearn_pipeline.make_pipeline(
+            lazy.Tabularizer(
+                {"curve": lazy.image.Pixels(size=1, n_channels=4)},
+                n_columns=2,
+                table="reduce",
+                reducer="pls",
+                statistics=False,
+            ),
+            linear_model.Ridge(),
+        )
+        search = model_selection.GridSearchCV(
+            pls_pipe,
+            {"ridge__alpha": [1.0]},
+            cv=model_selection.GroupKFold(n_splits=3),
+            refit=True,
+        )
+        search.fit(X, y, groups=groups)
+        assert seen_pls
+        assert search.best_estimator_[0].split_provenance_.grouped is True
+
+    # Missing-row source resolves pls folds once on the full table.
+    X_miss = X.copy()
+    X_miss.iloc[[0, 1], X_miss.columns.get_loc("curve")] = None
+    calls = 0
+    orig_resolve = tabularizer._validation.resolve_splits
+
+    def spy_resolve(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_resolve(*args, **kwargs)
+
+    seen_pls.clear()
+    monkeypatch.setattr(tabularizer._validation, "resolve_splits", spy_resolve)
+    tab_miss = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=4)},
+        n_columns=2,
+        table="reduce",
+        reducer="pls",
+        statistics=False,
+        validation=model_selection.GroupKFold(n_splits=3),
+    ).fit(X_miss, y, groups=groups)
+    assert calls == 1
+    assert tab_miss.split_provenance_ is not None
+    assert tab_miss.split_provenance_.grouped is True
+    present = np.flatnonzero(X_miss["curve"].notna().to_numpy())
+    assert len(present) == 58
+    seen_miss = seen_full = 0
+    for train, held in seen_pls:
+        total = len(train) + len(held)
+        if total == len(present):
+            seen_miss += 1
+            row_map = present
+        else:
+            assert total == len(X_miss)
+            seen_full += 1
+            row_map = np.arange(len(X_miss))
+        assert not (set(groups[row_map[train]]) & set(groups[row_map[held]]))
+    assert seen_miss == 3 and seen_full == 3
+
+
+def test_skewed_group_stays_in_support_not_deciding() -> None:
+    X, y, _ = _make_dataset(n_rows=60, seed=18)
+    groups = np.array([0] * 45 + list(range(1, 16)))
+    reducer = encoders.AdaptiveReducer(random_state=0)
+    for seed in range(5):
+        (support, queries, choosing, deciding), _, prov = reducer.resolve_split(
+            X, y, np.random.default_rng(seed), groups=groups
+        )
+        assert prov.grouped is True
+        assert 0 in set(groups[support].tolist())
+        assert 0 not in set(groups[choosing].tolist())
+        assert 0 not in set(groups[deciding].tolist())
+        assert len(deciding) >= 2
+        part_groups = [
+            set(groups[p].tolist())
+            for p in (support, queries, choosing, deciding)
+        ]
+        for i in range(4):
+            for j in range(i + 1, 4):
+                assert not (part_groups[i] & part_groups[j])

@@ -343,6 +343,7 @@ _FITTED = (
     "_map",
     "_context",
     "_fit_groups",
+    "_fit_validation",
     "split_provenance_",
     "n_features_in_",
     "feature_names_in_",
@@ -630,14 +631,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             ``None`` as 0; and so are the folds of ``reducer="pls"``.
         validation: Optional validation split specification resolved by
             :func:`lazy._validation.resolve_splits` for ``reducer="pls"``
-            (or ``table="pls"``) and adaptive reducers (when
-            ``AdaptiveReducer.validation`` is ``None``): an integer fold
+            (or ``table="pls"``) and adaptive reducers: an integer fold
             count of at least 2, a scikit-learn CV splitter, an iterable of
             ``(train, val)`` index pairs, or 1-D holdout indices or boolean
             mask (adaptive reducers only; ``pls`` requires at least 2 folds).
-            Separate ``(X_val, y_val)`` pairs are refused. Passing
-            ``validation`` on both ``Tabularizer`` and ``AdaptiveReducer``
-            raises ``ValueError``.
+            Separate ``(X_val, y_val)`` pairs are refused. An adaptive
+            reducer uses only the last resolved fold and trains once.
         split_provenance_: Set by ``fit``: the immutable
             :class:`~lazy._validation.SplitProvenance` describing the
             resolved internal split used by an adaptive reducer or ``"pls"``
@@ -726,6 +725,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     :attr:`selected_`, the columns that each selection kept, and
     :attr:`schema_`, the resolved input columns and traced outputs.
     """
+
+    # Request groups by default so grouped searches with metadata routing
+    # enabled succeed without calling set_fit_request(groups=True).
+    __metadata_request__fit = {"groups": True}
 
     # Set by fit, declared for the type checker: the reduction, a
     # _Components, a _Module or a _Passthrough.
@@ -1105,6 +1108,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         # Only a pipeline's training uses it.
         self.__dict__.pop("_context", None)
         self.__dict__.pop("_fit_groups", None)
+        self.__dict__.pop("_fit_validation", None)
         return self
 
     def fit_transform(  # noqa: GS030 - scikit-learn's X, y.
@@ -1292,6 +1296,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     )
                 seen_labels[label] = col
             self._rest_names = self._names_of(rest)
+            val_spec = (
+                tuple(self.validation)
+                if isinstance(self.validation, Iterator)
+                else self.validation
+            )
             self.__dict__.update(
                 self._fit_reduction(
                     blocks,
@@ -1301,6 +1310,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     plan,
                     X=frame,
                     groups=groups,
+                    validation=val_spec,
                 )
             )
             names = pd.Index(self.get_feature_names_out())
@@ -1318,6 +1328,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             # For _fit_through, which then encodes no item of X again.
             self._context = (X, blocks, rest)
             self._fit_groups = groups
+            self._fit_validation = val_spec
         return table
 
     def _check_parameters(self) -> None:
@@ -1924,6 +1935,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         state = dict(super().__getstate__())
         state.pop("_context", None)
         state.pop("_fit_groups", None)
+        state.pop("_fit_validation", None)
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -2125,6 +2137,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         *,
         X: Any = None,
         groups: Any = None,
+        validation: Any = None,
     ) -> dict[str, Any]:
         """The fitted standardization, and the components kept or the module.
 
@@ -2152,6 +2165,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 ``"pls"``.
             groups: Optional 1-D group labels of length ``n_rows`` for
                 ``"pls"`` cross-validation.
+            validation: Optional pre-materialized validation specification
+                for ``"pls"`` cross-validation.
 
         Returns:
             The fitted attributes ``mean_``, ``scale_``,
@@ -2224,22 +2239,21 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         methods = list(plan.methods)
         targets = self._targets(methods, y, len(others))
         seed = 0 if self.random_state is None else self.random_state
+        val_spec = self.validation if validation is None else validation
         has_pls = any(m == "pls" for m in methods)
-        val_spec = (
-            _adaptive_pls_validation(self.validation)
-            if adaptive is not None
-            else self.validation
-        )
-        if has_pls and isinstance(val_spec, Iterator):
-            val_spec = list(val_spec)
-        grp_all = (
-            _adaptive.validate_groups(groups, len(others))
-            if has_pls and groups is not None
-            else None
-        )
-        pls_resolved: dict[int, _validation.ResolvedSplits] = {}
-        full_resolved: list[_validation.ResolvedSplits] = []
-        prov_is_full = False
+        full_pls: _validation.ResolvedSplits | None = None
+        if has_pls and (val_spec is not None or groups is not None):
+            assert targets is not None
+            full_pls = _resolve_pls_full(
+                val_spec,
+                X,
+                targets,
+                groups,
+                len(others),
+                seed,
+            )
+            fitted["split_provenance_"] = full_pls.provenance
+        prov_is_full = full_pls is not None
         for rows, unchanged in zip(present, passing, strict=False):
             if rows.sum() < 2 and not unchanged:
                 raise ValueError(
@@ -2320,7 +2334,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     Sequence[tuple[_typing.IntArray, _typing.IntArray]] | None
                 ) = None
                 if kind == "pls":
-                    if val_spec is None and grp_all is None:
+                    if full_pls is not None:
+                        pls_folds = _project_folds(
+                            full_pls.folds, rows, len(others)
+                        )
+                    else:
                         n_sub = int(rows.sum())
                         is_full = bool(rows.all())
                         if n_sub >= _PLS_MIN_ROWS and (
@@ -2342,27 +2360,6 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                                     random_state=seed,
                                 )
                             )
-                            prov_is_full = is_full
-                    else:
-                        if index not in pls_resolved:
-                            assert targets is not None
-                            pls_resolved[index] = _resolve_pls_folds(
-                                val_spec,
-                                X,
-                                targets,
-                                grp_all,
-                                rows,
-                                len(others),
-                                seed,
-                                full_resolved,
-                            )
-                        res = pls_resolved[index]
-                        pls_folds = res.folds
-                        is_full = bool(rows.all())
-                        if fitted["split_provenance_"] is None or (
-                            is_full and not prov_is_full
-                        ):
-                            fitted["split_provenance_"] = res.provenance
                             prov_is_full = is_full
                 # Classes reach "corr" alone; "pls" reads numbers.
                 center, components, scores, floor = self._directions(
@@ -3333,26 +3330,19 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             y = np.asarray(y, dtype=np.float64)
         context = self.__dict__.pop("_context", None)
         fit_groups = self.__dict__.pop("_fit_groups", None)
+        fit_validation = self.__dict__.pop("_fit_validation", None)
         if isinstance(self._map, _Passthrough):
             # Every source passes, so there is nothing to train.
             return self.transform(X)
         if context is not None and context[0] is X:
             blocks, rest = context[1:]
             groups = fit_groups
+            effective_val = fit_validation
         else:
             blocks, rest = self._encoded(self._packed(X))
             groups = None
-        del context, fit_groups
-        if reducer.validation is not None and self.validation is not None:
-            raise ValueError(
-                "pass validation on either Tabularizer or AdaptiveReducer,"
-                " not both"
-            )
-        effective_val = (
-            self.validation
-            if reducer.validation is None
-            else reducer.validation
-        )
+            effective_val = self.validation
+        del context, fit_groups, fit_validation
         # The fitted reduction: the module, or the default that an "mlp"
         # network must beat.
         default = None if _adaptive.is_module(reducer.network) else self._map
@@ -3398,7 +3388,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             rng,
             groups=groups,
             stratify=stratify,
-            validation_spec=effective_val,
+            validation=effective_val,
         )
         # Exclude validation queries (choosing | deciding), matching _floor.
         fitting = np.union1d(support_pool, parts[1])
@@ -4590,106 +4580,32 @@ _PLS_FOLDS = 5
 _PLS_MIN_ROWS = 4 * _PLS_FOLDS
 
 
-def _adaptive_pls_validation(spec: Any) -> Any:
-    """Returns reusable split specs safe to share with default PLS fits."""
-    if spec is None:
-        return None
-    if not isinstance(spec, bool | np.bool_) and isinstance(
-        spec, numbers.Integral
-    ):
-        return spec
-    if not isinstance(spec, str | bytes) and callable(
-        getattr(spec, "split", None)
-    ):
-        return spec
-    return None
-
-
-def _resolve_pls_folds(
+def _resolve_pls_full(
     val_spec: Any,
     X: Any,  # noqa: GS030 - scikit-learn's X.
     targets: _typing.FloatArray | _typing.IntArray,
-    grp_all: np.ndarray[Any, Any] | None,
-    rows: npt.NDArray[np.bool_],
+    groups: Any,
     n_total: int,
     seed: int,
-    full_cache: list[_validation.ResolvedSplits],
 ) -> _validation.ResolvedSplits:
-    """Resolves internal CV folds for one ``"pls"`` source."""
-    pos = np.flatnonzero(rows)
-    n_sub = int(pos.size)
-    X_sub = _rows_of(X, pos) if X is not None else np.zeros((n_sub, 1))
-    y_sub = np.asarray(targets[rows], dtype=np.float64)
-    grp_sub = None if grp_all is None else grp_all[rows]
+    """Resolves internal CV folds once on the full table for ``"pls"``."""
+    X_full = X if X is not None else np.zeros((n_total, 1))
+    y_full = np.asarray(targets, dtype=np.float64)
+    grp = None if groups is None else _adaptive.validate_groups(groups, n_total)
     if val_spec is None:
-        assert grp_sub is not None
-        n_groups = len(set(grp_sub.tolist()))
+        assert grp is not None
+        n_groups = len(set(grp.tolist()))
         if n_groups < 2:
             raise ValueError(
                 "pls cross-validation with groups requires at least 2 distinct"
                 " groups"
             )
-        resolved = _validation.resolve_splits(
-            min(_PLS_FOLDS, n_groups),
-            X_sub,
-            y=y_sub,
-            groups=grp_sub,
-            random_state=seed,
-        )
+        spec: Any = min(_PLS_FOLDS, n_groups)
     else:
-        reusable = _adaptive_pls_validation(val_spec) is not None
-        if reusable:
-            resolved = _validation.resolve_splits(
-                val_spec,
-                X_sub,
-                y=y_sub,
-                groups=grp_sub,
-                random_state=seed,
-            )
-        else:
-            if not full_cache:
-                X_full = X if X is not None else np.zeros((n_total, 1))
-                y_full = np.asarray(targets, dtype=np.float64)
-                full_cache.append(
-                    _validation.resolve_splits(
-                        val_spec,
-                        X_full,
-                        y=y_full,
-                        groups=grp_all,
-                        random_state=seed,
-                    )
-                )
-            full_res = full_cache[0]
-            if full_res.provenance.kind == "separate":
-                raise ValueError(
-                    "pls does not support separate (X_val, y_val) validation;"
-                    " pass an internal splitter, fold count, fold pairs, or"
-                    " holdout indices/mask"
-                )
-            if n_sub == n_total:
-                resolved = full_res
-            else:
-                local = np.full(n_total, -1, dtype=np.intp)
-                local[pos] = np.arange(n_sub, dtype=np.intp)
-                translated: list[tuple[_typing.IntArray, _typing.IntArray]] = []
-                for tr, va in full_res.folds:
-                    tr_loc = local[tr]
-                    va_loc = local[va]
-                    tr_loc = tr_loc[tr_loc >= 0]
-                    va_loc = va_loc[va_loc >= 0]
-                    if tr_loc.size == 0 or va_loc.size == 0:
-                        raise ValueError(
-                            "pls validation fold becomes empty after dropping"
-                            " rows where the source is missing"
-                        )
-                    translated.append((tr_loc, va_loc))
-                resolved = _validation.resolve_splits(
-                    translated,
-                    X_sub,
-                    y=y_sub,
-                    groups=grp_sub,
-                    random_state=seed,
-                )
+        spec = val_spec
+    resolved = _validation.resolve_splits(
+        spec, X_full, y=y_full, groups=grp, random_state=seed
+    )
     if resolved.provenance.kind == "separate":
         raise ValueError(
             "pls does not support separate (X_val, y_val) validation; pass an"
@@ -4701,6 +4617,32 @@ def _resolve_pls_folds(
             "pls cross-validation requires at least 2 internal folds"
         )
     return resolved
+
+
+def _project_folds(
+    folds: Sequence[tuple[_typing.IntArray, _typing.IntArray]],
+    rows: npt.NDArray[np.bool_],
+    n_total: int,
+) -> tuple[tuple[_typing.IntArray, _typing.IntArray], ...]:
+    """Maps full-table ``(train, val)`` folds to a source's observed rows."""
+    if bool(rows.all()):
+        return tuple(folds)
+    pos = np.flatnonzero(rows)
+    local = np.full(n_total, -1, dtype=np.intp)
+    local[pos] = np.arange(len(pos), dtype=np.intp)
+    out: list[tuple[_typing.IntArray, _typing.IntArray]] = []
+    for tr, va in folds:
+        tr_loc = local[tr]
+        va_loc = local[va]
+        tr_loc = tr_loc[tr_loc >= 0]
+        va_loc = va_loc[va_loc >= 0]
+        if tr_loc.size == 0 or va_loc.size == 0:
+            raise ValueError(
+                "pls validation fold becomes empty after dropping rows where"
+                " the source is missing"
+            )
+        out.append((tr_loc, va_loc))
+    return tuple(out)
 
 
 def _partial_least_squares(

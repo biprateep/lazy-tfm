@@ -31,11 +31,13 @@ from collections.abc import Callable, Mapping, Sequence
 import math
 import numbers
 from typing import Any
+import warnings
 
 import array_api_compat
 import numpy as np
 import pandas as pd
 from sklearn import base as sklearn_base
+from sklearn import model_selection
 from sklearn.utils import validation
 
 from lazy import _inputs
@@ -104,9 +106,6 @@ LATER_SETTINGS: dict[str, Any] = {
 MEMBER_SETTINGS: dict[str, Any] = {"members_per_step": None}
 """The setting added with steps through some members, at the value of the
 training before it, which ran every member."""
-
-VALIDATION_SETTINGS: dict[str, Any] = {"validation": None}
-"""The setting added with pluggable validation splits, at its default."""
 
 
 class AdaptiveReducer(sklearn_base.BaseEstimator):
@@ -263,13 +262,6 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             it has loses none, so a table with one column of items drops
             none. The
             network reads a mask of the items a row has.
-        validation: Optional validation split specification resolved by
-            :func:`lazy._validation.resolve_splits`: an integer fold count
-            of at least 2, a scikit-learn CV splitter, an iterable of
-            ``(train, val)`` index pairs, or 1-D holdout indices or
-            boolean mask. Separate ``(X_val, y_val)`` pairs are refused.
-            ``None`` (the default) keeps the random split governed by
-            ``validation_fraction`` and ``query_fraction``.
         random_state: The seed of the split, of the dropout and of the
             ``"mlp"`` network's initial weights, a non-negative integer, or
             ``None`` for fresh entropy.
@@ -294,7 +286,6 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         query_size: int | None = 256,
         members_per_step: int | None = 1,
         block_dropout: float = 0.1,
-        validation: Any = None,
         random_state: int | None = 0,
     ) -> None:
         self.network = network
@@ -313,7 +304,6 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         self.query_size = query_size
         self.members_per_step = members_per_step
         self.block_dropout = block_dropout
-        self.validation = validation
         self.random_state = random_state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -339,7 +329,6 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             **FORMER_SETTINGS,
             **LATER_SETTINGS,
             **MEMBER_SETTINGS,
-            **VALIDATION_SETTINGS,
         }.items():
             state.setdefault(name, value)
         super().__setstate__(state)
@@ -584,7 +573,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         *,
         groups: Any = None,
         stratify: _typing.IntArray | None = None,
-        validation_spec: Any = None,
+        validation: Any = None,
     ) -> tuple[
         tuple[
             _typing.IntArray,
@@ -597,34 +586,29 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
     ]:
         """Resolves ``(support, queries, choosing, deciding)`` and provenance.
 
-        When ``validation_spec`` and ``self.validation`` are both ``None`` and
-        ``groups`` is ``None``, delegates directly to :meth:`split` so outputs
-        remain bit-identical to earlier releases. When ``groups`` is provided,
-        no group appears in more than one of ``support_pool``, ``queries``,
-        ``choosing``, and ``deciding``. When the resolved split is
-        chronological, rows are partitioned in increasing order while honoring
-        group boundaries.
+        When ``validation`` and ``groups`` are both ``None``, delegates
+        directly to :meth:`split` so outputs remain bit-identical. When
+        ``validation`` is given, uses only its last resolved fold.
 
         Args:
             X: Training features passed verbatim to CV splitters.
             y: Training targets, length ``n_rows``.
-            rng: Generator used for unseeded shuffling and caps.
+            rng: Generator used for unseeded splits and support caps.
             groups: Optional 1-D group labels of length ``n_rows`` with no
                 missing values.
             stratify: Optional integer class codes of length ``n_rows``.
-            validation_spec: Optional override for ``self.validation``.
+            validation: Optional validation specification resolved by
+                :func:`lazy._validation.resolve_splits`.
 
         Returns:
             ``((support, queries, choosing, deciding), support_pool,
-            provenance)``. ``support_pool`` holds all uncapped support rows
-            disjoint from ``queries``, ``choosing``, and ``deciding``.
+            provenance)``.
 
         Raises:
-            ValueError: If ``validation`` uses separate ``(X_val, y_val)``
-                data, ``groups`` is invalid, or available rows, groups, or
-                classes cannot satisfy the required part sizes.
+            ValueError: If ``validation`` is a separate ``(X_val, y_val)``
+                pair, ``groups`` is invalid, or any required split part is
+                too small or fails class coverage in ``support``.
         """
-        val = self.validation if validation_spec is None else validation_spec
         n_rows = len(y)
         module = is_module(self.network)
         codes: _typing.IntArray | None = None
@@ -634,7 +618,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
                 raise ValueError(
                     f"stratify must have shape ({n_rows},), got {codes.shape}"
                 )
-        if val is None and groups is None:
+        if validation is None and groups is None:
             parts = self.split(n_rows, rng, stratify=codes)
             support_pool = np.setdiff1d(
                 np.arange(n_rows), np.concatenate(parts[1:])
@@ -658,32 +642,21 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
                 random_state=self.random_state,
             )
             return parts, support_pool, prov
-        if val is None:
-            grp = validate_groups(groups, n_rows)
-            buckets = _group_buckets(
-                grp, np.arange(n_rows), chronological=False, rng=rng
-            )
-            support_pool, queries, choosing, deciding = _split_four_grouped(
-                buckets,
-                n_rows,
+        grp = None if groups is None else validate_groups(groups, n_rows)
+        if validation is None:
+            train_pool, held_pool = _split_two(
+                np.arange(n_rows, dtype=np.intp),
                 self.validation_fraction,
-                self.query_fraction,
-                module=module,
-                stratify=codes,
-            )
-            support = _cap_support(
-                support_pool,
-                self.support_size,
-                codes,
                 rng,
-                chronological=False,
+                groups=grp,
+                stratify=codes,
+                min_second=(1 if module else 3),
+                min_second_groups=(1 if module else 2),
             )
-            fitting = np.union1d(support_pool, queries)
-            held = np.sort(np.concatenate([choosing, deciding]))
-            chrono = bool(
-                fitting.size
-                and held.size
-                and int(fitting.max()) < int(held.min())
+            is_chrono = bool(
+                train_pool.size
+                and held_pool.size
+                and int(train_pool.max()) < int(held_pool.min())
             )
             prov = _validation.SplitProvenance(
                 kind="holdout",
@@ -691,47 +664,52 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
                 n_splits=1,
                 splitter_name=None,
                 grouped=True,
-                chronological=chrono,
-                covered_rows=held,
-                uncovered_rows=fitting,
+                chronological=is_chrono,
+                covered_rows=held_pool,
+                uncovered_rows=train_pool,
                 random_state=self.random_state,
             )
-            return (support, queries, choosing, deciding), support_pool, prov
-        resolved = _validation.resolve_splits(
-            val,
-            X,
-            y=y,
-            groups=groups,
-            classifier=(codes is not None),
-            random_state=self.random_state,
-        )
-        if resolved.provenance.kind == "separate":
-            raise ValueError(
-                "AdaptiveReducer does not support separate (X_val, y_val)"
-                " validation; pass an internal splitter, fold count, fold"
-                " pairs, or holdout indices/mask"
+        else:
+            resolved = _validation.resolve_splits(
+                validation,
+                X,
+                y=y,
+                groups=grp,
+                classifier=(codes is not None),
+                random_state=self.random_state,
             )
-        train_pool, held_pool = resolved.folds[-1]
-        is_chrono = resolved.provenance.chronological
-        fold_grp: np.ndarray[Any, Any] | None = (
-            None if groups is None else np.asarray(groups)
-        )
-        choosing, deciding = _split_held_pool(
-            held_pool,
-            fold_grp,
-            codes,
-            rng,
-            module=module,
-            chronological=is_chrono,
-        )
-        support_pool, queries = _split_train_pool(
+            if resolved.provenance.kind == "separate":
+                raise ValueError(
+                    "AdaptiveReducer does not support separate (X_val, y_val)"
+                    " validation; pass an internal splitter, fold count, fold"
+                    " pairs, or holdout indices/mask"
+                )
+            train_pool, held_pool = resolved.folds[-1]
+            is_chrono = resolved.provenance.chronological
+            prov = resolved.provenance
+        if module:
+            choosing = np.sort(held_pool)
+            deciding = np.empty(0, dtype=np.intp)
+        else:
+            held_frac = max(2, len(held_pool) // 2) / max(1, len(held_pool))
+            choosing, deciding = _split_two(
+                held_pool,
+                held_frac,
+                rng,
+                groups=grp,
+                stratify=codes,
+                chronological=is_chrono,
+                min_second=2,
+            )
+        q_frac = self.query_fraction / (1.0 - self.validation_fraction)
+        support_pool, queries = _split_two(
             train_pool,
-            fold_grp,
-            codes,
+            q_frac,
             rng,
-            query_fraction=self.query_fraction,
-            validation_fraction=self.validation_fraction,
+            groups=grp,
+            stratify=codes,
             chronological=is_chrono,
+            min_second=1,
         )
         support = _cap_support(
             support_pool,
@@ -740,11 +718,28 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             rng,
             chronological=is_chrono,
         )
-        return (
-            (support, queries, choosing, deciding),
-            support_pool,
-            resolved.provenance,
-        )
+        needed = [
+            ("support", len(support), 1),
+            ("queries", len(queries), 1),
+            ("choosing", len(choosing), 1),
+        ]
+        if not module:
+            needed.append(("deciding", len(deciding), 2))
+        bad = [
+            f"{name} ({got} < {req})" for name, got, req in needed if got < req
+        ]
+        if bad:
+            raise ValueError(
+                "cannot partition rows into valid adaptive reducer parts: "
+                + ", ".join(bad)
+            )
+        if codes is not None and not (
+            set(np.unique(codes).tolist()) <= set(codes[support].tolist())
+        ):
+            raise ValueError(
+                "support part does not cover every class in stratify"
+            )
+        return (support, queries, choosing, deciding), support_pool, prov
 
 
 def validate_groups(groups: Any, n_rows: int) -> np.ndarray[Any, Any]:
@@ -769,60 +764,116 @@ def validate_groups(groups: Any, n_rows: int) -> np.ndarray[Any, Any]:
     return grp
 
 
-def _group_buckets(
-    grp: np.ndarray[Any, Any],
-    indices: _typing.IntArray,
-    *,
-    chronological: bool,
+def _split_two(
+    pool: _typing.IntArray,
+    second_fraction: float,
     rng: np.random.Generator,
-) -> list[_typing.IntArray]:
-    """Groups ``indices`` into ordered or shuffled row-index arrays."""
-    buckets: dict[Any, list[int]] = {}
-    for pos in np.sort(indices).tolist():
-        buckets.setdefault(grp[pos], []).append(pos)
-    grouped = [np.asarray(rows, dtype=np.intp) for rows in buckets.values()]
-    if not chronological:
-        grouped = [grouped[int(i)] for i in rng.permutation(len(grouped))]
-    return grouped
-
-
-def _cover_groups(
-    buckets: list[_typing.IntArray],
-    stratify: _typing.IntArray,
-    required_classes: set[int],
     *,
-    max_groups: int,
-    prefer_small: bool,
-) -> list[int]:
-    """Greedy set cover choosing bucket indices spanning required classes."""
-    group_classes = [{int(c) for c in stratify[b]} for b in buckets]
-    uncovered = set(required_classes)
-    chosen: list[int] = []
-    used: set[int] = set()
-    while uncovered and len(chosen) < max_groups:
-        best: int | None = None
-        best_key: tuple[int, int] | None = None
-        for idx, cls_set in enumerate(group_classes):
-            if idx in used:
-                continue
-            gain = len(uncovered & cls_set)
-            if gain == 0:
-                continue
-            key = (gain, -len(buckets[idx]) if prefer_small else 0)
-            if best_key is None or key > best_key:
-                best_key = key
-                best = idx
-        if best is None:
-            break
-        used.add(best)
-        chosen.append(best)
-        uncovered -= group_classes[best]
-    if uncovered:
-        raise ValueError(
-            "cannot allocate groups so support covers every class while"
-            " keeping all remaining split parts non-empty"
+    groups: np.ndarray[Any, Any] | None = None,
+    stratify: _typing.IntArray | None = None,
+    chronological: bool = False,
+    min_second: int = 1,
+    min_second_groups: int = 1,
+) -> tuple[_typing.IntArray, _typing.IntArray]:
+    """Splits ``pool`` into two disjoint sorted arrays using sklearn."""
+    ordered = np.sort(pool)
+    n = len(ordered)
+    if n < 2:
+        return ordered, np.empty(0, dtype=np.intp)
+    target_second = max(min_second, min(n - 1, round(second_fraction * n)))
+    all_classes = (
+        None if stratify is None else set(np.unique(stratify[ordered]).tolist())
+    )
+
+    def score(
+        first: _typing.IntArray, second: _typing.IntArray
+    ) -> tuple[int, int, int, int]:
+        missing = (
+            0
+            if (all_classes is None or stratify is None)
+            else len(all_classes - set(stratify[first].tolist()))
         )
-    return chosen
+        return (
+            missing,
+            int(len(second) < min_second),
+            abs(len(second) - target_second),
+            len(second),
+        )
+
+    if chronological:
+        if groups is None:
+            cut = max(1, n - target_second)
+            return ordered[:cut], ordered[cut:]
+        buckets: dict[Any, list[int]] = {}
+        for pos in ordered.tolist():
+            buckets.setdefault(groups[pos], []).append(pos)
+        parts = [np.asarray(rows, dtype=np.intp) for rows in buckets.values()]
+        if len(parts) < 2:
+            return ordered, np.empty(0, dtype=np.intp)
+        cands = [
+            (
+                np.sort(np.concatenate(parts[:cut])),
+                np.sort(np.concatenate(parts[cut:])),
+            )
+            for cut in range(1, len(parts))
+        ]
+        return min(cands, key=lambda pair: score(*pair))
+    seed = int(rng.integers(2**31 - 1))
+    if groups is not None:
+        g = groups[ordered]
+        n_groups = len(set(g.tolist()))
+        if n_groups < 2:
+            return ordered, np.empty(0, dtype=np.intp)
+        frac = min(second_fraction, 1.0 - second_fraction)
+        k = max(2, round(1.0 / frac)) if frac > 0 else n_groups
+        cap = (
+            n_groups // min_second_groups
+            if n_groups >= 2 * min_second_groups
+            else n_groups
+        )
+        k = max(2, min(n_groups, cap, k))
+        y_strat = (
+            np.zeros(n, dtype=np.intp)
+            if stratify is None
+            else stratify[ordered]
+        )
+        splitter = model_selection.StratifiedGroupKFold(
+            n_splits=k, shuffle=True, random_state=seed
+        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message="The least populated class in y has only",
+                category=UserWarning,
+            )
+            folds = list(splitter.split(ordered, y_strat, g))
+        cands = [
+            (
+                np.sort(ordered[va if second_fraction > 0.5 else tr]),
+                np.sort(ordered[tr if second_fraction > 0.5 else va]),
+            )
+            for tr, va in folds
+        ]
+        return min(cands, key=lambda pair: score(*pair))
+    strat_y: _typing.IntArray | None = None
+    if stratify is not None and all_classes is not None:
+        labels = stratify[ordered]
+        _, counts = np.unique(labels, return_counts=True)
+        n_cls = len(all_classes)
+        if (
+            n_cls >= 2
+            and int(counts.min()) >= 2
+            and target_second >= n_cls
+            and n - target_second >= n_cls
+        ):
+            strat_y = labels
+    first, second = model_selection.train_test_split(
+        ordered,
+        test_size=target_second,
+        random_state=seed,
+        stratify=strat_y,
+    )
+    return np.sort(first), np.sort(second)
 
 
 def _cap_support(
@@ -855,15 +906,11 @@ def _cap_support(
             if cls not in seen:
                 picked.append(pos)
                 seen.add(cls)
-        left = support_size - len(picked)
-        if left > 0:
-            picked_set = set(picked)
-            for pos in support_pool[::-1].tolist():
-                if pos not in picked_set:
-                    picked.append(pos)
-                    left -= 1
-                    if left == 0:
-                        break
+        for pos in support_pool[::-1].tolist():
+            if len(picked) >= support_size:
+                break
+            if pos not in picked:
+                picked.append(pos)
         return np.sort(np.asarray(picked, dtype=np.intp))
     cb = [
         support_pool[rng.permutation(np.flatnonzero(codes == code))].tolist()
@@ -874,327 +921,6 @@ def _cap_support(
     return np.sort(
         np.concatenate([np.asarray(guaranteed, dtype=np.intp), extra])
     )
-
-
-def _split_four_grouped(
-    buckets: list[_typing.IntArray],
-    n_rows: int,
-    vf: float,
-    qf: float,
-    *,
-    module: bool,
-    stratify: _typing.IntArray | None,
-) -> tuple[
-    _typing.IntArray, _typing.IntArray, _typing.IntArray, _typing.IntArray
-]:
-    """Partitions shuffled groups into support, queries, choosing, deciding."""
-    n_parts = 3 if module else 4
-    if len(buckets) < n_parts:
-        kind = "a module" if module else "network='mlp'"
-        raise ValueError(
-            f"grouped split for {kind} requires at least {n_parts} distinct"
-            f" groups, got {len(buckets)}"
-        )
-    fracs = (
-        (1.0 - vf - qf, qf, vf)
-        if module
-        else (
-            1.0 - vf - qf,
-            qf,
-            vf / 2.0,
-            vf / 2.0,
-        )
-    )
-    targets = [frac * n_rows for frac in fracs]
-    parts: list[list[_typing.IntArray]] = [[] for _ in range(n_parts)]
-    counts = [0] * n_parts
-    rem = list(buckets)
-
-    def add(part: int, bucket: _typing.IntArray) -> None:
-        parts[part].append(bucket)
-        counts[part] += len(bucket)
-
-    if stratify is not None:
-        required = {int(c) for c in np.unique(stratify)}
-        chosen = _cover_groups(
-            rem,
-            stratify,
-            required,
-            max_groups=len(rem) - (n_parts - 1),
-            prefer_small=not module,
-        )
-        chosen_set = set(chosen)
-        for idx in chosen:
-            add(0, rem[idx])
-        rem = [b for idx, b in enumerate(rem) if idx not in chosen_set]
-    if not module:
-        big = next((i for i, b in enumerate(rem) if len(b) >= 2), None)
-        if big is not None:
-            add(3, rem.pop(big))
-    for part in (0, 1, 2):
-        if not parts[part]:
-            add(part, rem.pop(0))
-    if not module:
-        while counts[3] < 2 and rem:
-            add(3, rem.pop(0))
-        if counts[3] < 2:
-            raise ValueError(
-                "grouped split for network='mlp' needs at least 2 deciding"
-                " rows across available groups"
-            )
-    for bucket in rem:
-        dest = max(range(n_parts), key=lambda p: targets[p] - counts[p])
-        add(dest, bucket)
-    merged = [np.sort(np.concatenate(group)) for group in parts]
-    deciding = np.empty(0, dtype=np.intp) if module else merged[3]
-    return merged[0], merged[1], merged[2], deciding
-
-
-def _split_two_grouped(
-    buckets: list[_typing.IntArray],
-    target_second: int,
-    *,
-    min_first: int = 1,
-    min_second: int = 1,
-    chronological: bool,
-    stratify: _typing.IntArray | None = None,
-    required_classes: set[int] | None = None,
-    label: str,
-) -> tuple[_typing.IntArray, _typing.IntArray]:
-    """Partitions group buckets into two disjoint sorted index arrays."""
-    if len(buckets) < 2:
-        raise ValueError(
-            f"grouped split requires at least 2 distinct groups in {label},"
-            f" got {len(buckets)}"
-        )
-    sizes = [len(b) for b in buckets]
-    total = sum(sizes)
-    if chronological:
-        best_cut: int | None = None
-        best_gap = total + 1
-        first_n = 0
-        seen: set[int] = set()
-        for cut in range(1, len(buckets)):
-            first_n += sizes[cut - 1]
-            if stratify is not None:
-                seen.update(int(c) for c in stratify[buckets[cut - 1]])
-            second_n = total - first_n
-            if first_n < min_first or second_n < min_second:
-                continue
-            if required_classes is not None and not required_classes <= seen:
-                continue
-            gap = abs(second_n - target_second)
-            if gap < best_gap:
-                best_gap = gap
-                best_cut = cut
-        if best_cut is None:
-            extra = (
-                " while covering every class in support"
-                if required_classes is not None
-                else ""
-            )
-            raise ValueError(
-                f"cannot chronologically partition groups in {label} with at"
-                f" least {min_first} and {min_second} rows{extra}"
-            )
-        return (
-            np.sort(np.concatenate(buckets[:best_cut])),
-            np.sort(np.concatenate(buckets[best_cut:])),
-        )
-    rem = list(buckets)
-    first_g: list[_typing.IntArray] = []
-    first_n = 0
-    if required_classes is not None and stratify is not None:
-        chosen = _cover_groups(
-            rem,
-            stratify,
-            required_classes,
-            max_groups=len(rem) - 1,
-            prefer_small=min_second >= 2,
-        )
-        chosen_set = set(chosen)
-        for idx in chosen:
-            first_g.append(rem[idx])
-            first_n += len(rem[idx])
-        rem = [b for idx, b in enumerate(rem) if idx not in chosen_set]
-    second_g: list[_typing.IntArray] = []
-    second_n = 0
-    if min_second >= 2:
-        big = next((i for i, b in enumerate(rem) if len(b) >= 2), None)
-        if big is not None:
-            b = rem.pop(big)
-            second_g.append(b)
-            second_n += len(b)
-    if not first_g and rem:
-        b = rem.pop(0)
-        first_g.append(b)
-        first_n += len(b)
-    while second_n < min_second and rem:
-        b = rem.pop(0)
-        second_g.append(b)
-        second_n += len(b)
-    if first_n < min_first or second_n < min_second:
-        extra = (
-            " while covering every class in support"
-            if required_classes is not None
-            else ""
-        )
-        raise ValueError(
-            f"cannot partition groups in {label} with at least {min_first}"
-            f" and {min_second} rows{extra}"
-        )
-    target_first = total - target_second
-    for b in rem:
-        if (target_first - first_n) >= (target_second - second_n):
-            first_g.append(b)
-            first_n += len(b)
-        else:
-            second_g.append(b)
-            second_n += len(b)
-    return (
-        np.sort(np.concatenate(first_g)),
-        np.sort(np.concatenate(second_g)),
-    )
-
-
-def _split_held_pool(
-    held_pool: _typing.IntArray,
-    grp: np.ndarray[Any, Any] | None,
-    stratify: _typing.IntArray | None,
-    rng: np.random.Generator,
-    *,
-    module: bool,
-    chronological: bool,
-) -> tuple[_typing.IntArray, _typing.IntArray]:
-    """Splits ``held_pool`` into ``(choosing, deciding)``."""
-    if module:
-        return np.sort(held_pool), np.empty(0, dtype=np.intp)
-    if len(held_pool) < 3:
-        raise ValueError(
-            f"held-out validation fold has {len(held_pool)} rows;"
-            " network='mlp' needs at least 3 (1 choosing, 2 deciding)"
-        )
-    n_dec = max(2, len(held_pool) // 2)
-    if grp is not None:
-        buckets = _group_buckets(
-            grp, held_pool, chronological=chronological, rng=rng
-        )
-        return _split_two_grouped(
-            buckets,
-            n_dec,
-            min_first=1,
-            min_second=2,
-            chronological=chronological,
-            label="held-out validation fold",
-        )
-    if chronological:
-        ordered = np.sort(held_pool)
-        mid = len(ordered) - n_dec
-        return ordered[:mid], ordered[mid:]
-    if stratify is not None:
-        codes = stratify[held_pool]
-        cb = [
-            held_pool[rng.permutation(np.flatnonzero(codes == code))].tolist()
-            for code in np.unique(codes)
-        ]
-        deciding = _stratified_take(cb, n_dec, rng)
-        choosing = _stratified_take(cb, len(held_pool) - n_dec, rng)
-        return choosing, deciding
-    order = rng.permutation(held_pool)
-    return np.sort(order[n_dec:]), np.sort(order[:n_dec])
-
-
-def _split_train_pool(
-    train_pool: _typing.IntArray,
-    grp: np.ndarray[Any, Any] | None,
-    stratify: _typing.IntArray | None,
-    rng: np.random.Generator,
-    *,
-    query_fraction: float,
-    validation_fraction: float,
-    chronological: bool,
-) -> tuple[_typing.IntArray, _typing.IntArray]:
-    """Splits ``train_pool`` into ``(support_pool, queries)``."""
-    if len(train_pool) < 2:
-        raise ValueError(
-            f"training fold has {len(train_pool)} rows; needs at least 2"
-            " (1 support, 1 query)"
-        )
-    n_queries = max(
-        1,
-        min(
-            len(train_pool) - 1,
-            round(
-                len(train_pool) * query_fraction / (1.0 - validation_fraction)
-            ),
-        ),
-    )
-    required = (
-        None
-        if stratify is None
-        else {int(c) for c in np.unique(stratify[train_pool])}
-    )
-    if grp is not None:
-        buckets = _group_buckets(
-            grp, train_pool, chronological=chronological, rng=rng
-        )
-        return _split_two_grouped(
-            buckets,
-            n_queries,
-            min_first=1,
-            min_second=1,
-            chronological=chronological,
-            stratify=stratify,
-            required_classes=required,
-            label="train fold",
-        )
-    if chronological:
-        ordered = np.sort(train_pool)
-        n_sup = len(ordered) - n_queries
-        if required is not None and stratify is not None:
-            best_cut: int | None = None
-            best_gap = len(ordered) + 1
-            seen: set[int] = set()
-            for cut in range(1, len(ordered)):
-                seen.add(int(stratify[ordered[cut - 1]]))
-                if required <= seen:
-                    gap = abs(cut - n_sup)
-                    if gap < best_gap:
-                        best_gap = gap
-                        best_cut = cut
-            if best_cut is None:
-                raise ValueError(
-                    "cannot chronologically split train fold so support covers"
-                    " every class while leaving at least 1 query row"
-                )
-            n_sup = best_cut
-        return ordered[:n_sup], ordered[n_sup:]
-    if stratify is not None:
-        codes = stratify[train_pool]
-        classes = np.unique(codes)
-        n_classes = int(classes.size)
-        n_sup = len(train_pool) - n_queries
-        if n_sup < n_classes:
-            if len(train_pool) - 1 < n_classes:
-                raise ValueError(
-                    "classification training needs at least one support row per"
-                    f" class ({n_classes}), leaving at least 1 query row"
-                )
-            n_sup = n_classes
-            n_queries = len(train_pool) - n_sup
-        cb = [
-            train_pool[rng.permutation(np.flatnonzero(codes == code))].tolist()
-            for code in classes
-        ]
-        guaranteed = [bucket.pop() for bucket in cb]
-        queries = _stratified_take(cb, n_queries, rng)
-        extra = _stratified_take(cb, n_sup - n_classes, rng)
-        support_pool = np.sort(
-            np.concatenate([np.asarray(guaranteed, dtype=np.intp), extra])
-        )
-        return support_pool, queries
-    order = rng.permutation(train_pool)
-    return np.sort(order[n_queries:]), np.sort(order[:n_queries])
 
 
 def _stratified_take(
