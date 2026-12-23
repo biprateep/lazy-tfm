@@ -3468,13 +3468,30 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 base_default=base_default,
                 moments=fit_moments,
             ).trainable()
+        raw_missing = (
+            training.cell_missing(
+                [torch.as_tensor(block) for block in blocks],
+                torch.as_tensor(others),
+            )
+            if isinstance(training, _Network)
+            else None
+        )
         train_later: list[Any] = []
         if later:
             # Fit temporary clones on fitting rows only so validation queries
             # cannot leak through downstream preprocessing during training.
             training.train(False)
             with torch.no_grad():
-                fit_reduced = training(joined[fitting], native[fitting], fill)
+                fit_reduced = (
+                    training(
+                        joined[fitting],
+                        native[fitting],
+                        fill,
+                        cell_missing=raw_missing[fitting],
+                    )
+                    if raw_missing is not None
+                    else training(joined[fitting], native[fitting], fill)
+                )
             fit_table = self._table(
                 fit_reduced.numpy(), _rows_of(rest, fitting), training
             )
@@ -3512,7 +3529,16 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 never = torch.zeros((len(mapped), 1), dtype=torch.bool)
                 gone = torch.cat([dropped, never], dim=1)[:, owner]
                 inputs = torch.where(gone, 0.0, inputs)
-            columns = training(inputs, absent, fill)
+            columns = (
+                training(
+                    inputs,
+                    absent,
+                    fill,
+                    cell_missing=raw_missing[mapped],
+                )
+                if raw_missing is not None
+                else training(inputs, absent, fill)
+            )
             if passed is not None:
                 columns = torch.cat(
                     [columns, passed[mapped].to(columns.dtype)], dim=1
@@ -3650,7 +3676,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             # The default, as transform gives it.
             return self._table(self._reduced(blocks, others), rest)
         with torch.no_grad():
-            reduced = self._map(joined, native)
+            reduced = (
+                self._map(joined, native, cell_missing=raw_missing)
+                if raw_missing is not None
+                else self._map(joined, native)
+            )
         return self._table(reduced.numpy(), rest)
 
     def _refit_default(  # noqa: GS030 - scikit-learn's X, y.
@@ -3859,13 +3889,19 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         width: int,
         outside: bool,
         moments: _FittedMoments,
-    ) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.IntArray]:
+    ) -> tuple[
+        _typing.FloatArray,
+        _typing.FloatArray,
+        _typing.IntArray,
+        _typing.IntArray | None,
+    ]:
         """Builds exact float64 linear map reproducing ``base_default``."""
         full_width = int(base_default.starts[-1])
         n_items = len(self._item_keys())
         base_weight = np.zeros((width, full_width), dtype=np.float64)
         base_bias = np.zeros(width, dtype=np.float64)
         base_blocks = np.empty(width, dtype=np.intp)
+        base_raw_cols = np.full(width, -1, dtype=np.intp)
         r = len(base_default.blocks)
         if r:
             base_weight[:r, :full_width] = base_default.components
@@ -3885,6 +3921,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 base_weight[r, col_idx] = item_scale[col_idx]
                 base_bias[r] = item_mean[col_idx]
                 base_blocks[r] = k
+                base_raw_cols[r] = col_idx
                 r += 1
         if not outside and base_default.table_passes:
             t_cols = (
@@ -3908,9 +3945,15 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 base_weight[r, col_idx] = moments.table_scale[pos]
                 base_bias[r] = moments.table_mean[pos]
                 base_blocks[r] = n_items
+                base_raw_cols[r] = col_idx
                 r += 1
         assert r == width
-        return base_weight, base_bias, base_blocks
+        return (
+            base_weight,
+            base_bias,
+            base_blocks,
+            base_raw_cols if bool((base_raw_cols >= 0).any()) else None,
+        )
 
     def _network(
         self,
@@ -4036,10 +4079,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         base_weight: _typing.FloatArray | None = None
         base_bias: _typing.FloatArray | None = None
         base_blocks: _typing.IntArray | None = None
+        base_raw_cols: _typing.IntArray | None = None
         if base_default is not None:
             assert moments is not None
-            base_weight, base_bias, base_blocks = self._base_linear_map(
-                base_default, width, outside, moments
+            base_weight, base_bias, base_blocks, base_raw_cols = (
+                self._base_linear_map(base_default, width, outside, moments)
             )
         return _Network(
             network,
@@ -4055,6 +4099,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             base_weight=base_weight,
             base_bias=base_bias,
             base_blocks=base_blocks,
+            base_raw_cols=base_raw_cols,
         )
 
     def _leaves(  # noqa: GS030 - scikit-learn's X.
@@ -7087,6 +7132,7 @@ class _Network(_Standardizing):
     base_weight: _typing.FloatArray | None = None
     base_bias: _typing.FloatArray | None = None
     base_blocks: _typing.IntArray | None = None
+    base_raw_cols: _typing.IntArray | None = None
     components: ClassVar[None] = None
     offset: ClassVar[None] = None
     blocks: ClassVar[None] = None
@@ -7101,9 +7147,30 @@ class _Network(_Standardizing):
             ("base_weight", None),
             ("base_bias", None),
             ("base_blocks", None),
+            ("base_raw_cols", None),
         ):
             state.setdefault(name, value)
         self.__dict__.update(state)
+
+    def cell_missing(self, blocks: Sequence[Any], others: Any) -> Any:
+        """Per-cell missing mask for raw or selected base columns, or None."""
+        if self.base_raw_cols is None:
+            return None
+        raw = _side_by_side([*blocks, others], others)
+        xp = array_api_compat.array_namespace(raw)
+        valid = self.base_raw_cols >= 0
+        safe_cols = np.where(valid, self.base_raw_cols, 0)
+        picked = xp.isnan(raw)[:, safe_cols]
+        return picked & _constant(valid, picked)
+
+    def reduce(
+        self, blocks: Sequence[Any], others: Any, moments: Moments
+    ) -> Any:
+        """Some rows' output columns, preserving missing raw base cells."""
+        joined, absent = _standardized(blocks, others, *moments)
+        return self(
+            joined, absent, cell_missing=self.cell_missing(blocks, others)
+        )
 
     @property
     def mixes(self) -> bool:
@@ -7138,11 +7205,19 @@ class _Network(_Standardizing):
                 parts.append(xp.where(absent[:, k : k + 1], zero, part))
         return xp.concat(parts, axis=1) if parts else joined[:, :0]
 
-    def __call__(self, joined: Any, absent: Any, fill: float = np.nan) -> Any:
+    def __call__(
+        self,
+        joined: Any,
+        absent: Any,
+        fill: float = np.nan,
+        *,
+        cell_missing: Any = None,
+    ) -> Any:
         """The reduced columns of some rows, as the base class says.
 
         ``fill`` is the value of the columns of a missing item, which
-        ``"separate"`` and residual reductions carry.
+        ``"separate"`` and residual reductions carry, and of missing cells
+        in raw or selected base columns.
         """
         xp = array_api_compat.array_namespace(joined)
         weights = {
@@ -7175,6 +7250,8 @@ class _Network(_Standardizing):
                 self.base_weight, joined
             ).T + _constant(self.base_bias, joined)
             gone = xp.concat([absent, never], axis=1)[:, self.base_blocks]
+            if cell_missing is not None:
+                gone = gone | cell_missing
             zero = _constant(np.zeros(()), joined)
             reduced = xp.where(gone, zero, base) + delta
             return xp.where(gone, _constant(np.full((), fill), joined), reduced)

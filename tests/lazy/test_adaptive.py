@@ -3120,7 +3120,16 @@ def test_residual_step_zero_matches_default_in_float64(
     )
     X.iloc[3, X.columns.get_loc("curve")] = None
     X_test.iloc[1, X_test.columns.get_loc("curve")] = None
-    fitting = _fitting_rows(len(y), random_state=0)
+    _, _, choosing, deciding = encoders.AdaptiveReducer(random_state=0).split(
+        len(y), np.random.default_rng(0)
+    )
+    fitting = np.setdiff1d(
+        np.arange(len(y)), np.concatenate([choosing, deciding])
+    )
+    num_col = X.columns.get_loc("number")
+    X.iloc[fitting[2], num_col] = np.nan
+    X.iloc[choosing[0], num_col] = np.nan
+    X_test.iloc[2, X_test.columns.get_loc("number")] = np.nan
     tab_def = _pipeline_with_table(model, table)[0].fit(
         X.iloc[fitting], y[fitting]
     )
@@ -3136,13 +3145,92 @@ def test_residual_step_zero_matches_default_in_float64(
     ).fit(X, y)
     tab_res = pipe_res[0]
     assert tab_res.kept_ == "network" and tab_res.best_step_ == 0
-    for frame in (X, X_test):
-        got = tab_res.transform(frame).to_numpy(dtype=np.float64)
-        exp = tab_def.transform(frame).to_numpy(dtype=np.float64)
+    for frame, miss_row in ((X, fitting[2]), (X_test, 2)):
+        got_df = tab_res.transform(frame)
+        exp_df = tab_def.transform(frame)
+        if table == "corr":
+            assert "remainder__number" in exp_df.columns
+            assert np.isnan(exp_df["remainder__number"].iloc[miss_row])
+            assert np.isnan(got_df.iloc[miss_row, -1])
+        got = got_df.to_numpy(dtype=np.float64)
+        exp = exp_df.to_numpy(dtype=np.float64)
         assert got.shape == exp.shape
         np.testing.assert_array_equal(np.isnan(got), np.isnan(exp))
         ok = ~np.isnan(exp)
         np.testing.assert_allclose(got[ok], exp[ok], rtol=0.0, atol=1e-10)
+
+
+def test_residual_corr_missing_table_cells_fill_and_pickle(
+    model, data, monkeypatch
+):
+    X, y, X_test = (
+        _as_images(data[0]).copy(),
+        data[1],
+        _as_images(data[2]).copy(),
+    )
+    fitting = _fitting_rows(len(y), random_state=0)
+    _, _, choosing, _ = encoders.AdaptiveReducer(random_state=0).split(
+        len(y), np.random.default_rng(0)
+    )
+    miss_fit = int(fitting[2])
+    miss_val = int(choosing[0])
+    num_col = X.columns.get_loc("number")
+    X.iloc[miss_fit, num_col] = np.nan
+    X.iloc[miss_val, num_col] = np.nan
+    X_test.iloc[2, X_test.columns.get_loc("number")] = np.nan
+    monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: True)
+    diff_mod = encoders._adaptive.differentiable
+
+    # reads_missing=False (fill=0.0): training sees finite 0.0, transform NaN.
+    seen_zero = []
+    orig_density = diff_mod.density
+
+    def record_zero(backend, label, query, context, y_context, **kwargs):
+        seen_zero.append((query.detach().numpy(), context.detach().numpy()))
+        return orig_density(backend, label, query, context, y_context, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(diff_mod, "reads_missing", lambda est: False)
+        mp.setattr(diff_mod, "density", record_zero)
+        pipe_zero = _pipeline_with_table(
+            model,
+            "corr",
+            residual=True,
+            n_steps=2,
+            learning_rate=1e-2,
+            random_state=0,
+        ).fit(X, y)
+    assert pipe_zero[0].kept_ == "network"
+    assert seen_zero and all(
+        np.isfinite(q).all() and np.isfinite(c).all() for q, c in seen_zero
+    )
+    out_zero = pipe_zero[0].transform(X_test)
+    assert np.isnan(out_zero.iloc[2, -1])
+
+    # reads_missing=True (fill=NaN): training carries NaN and pickle matches.
+    seen_nan = []
+
+    def record_nan(backend, label, query, context, y_context, **kwargs):
+        seen_nan.append((query.detach().numpy(), context.detach().numpy()))
+        return orig_density(backend, label, query, context, y_context, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(diff_mod, "reads_missing", lambda est: True)
+        mp.setattr(diff_mod, "density", record_nan)
+        pipe_nan = _pipeline_with_table(
+            model,
+            "corr",
+            residual=True,
+            n_steps=2,
+            learning_rate=1e-2,
+            random_state=0,
+        ).fit(X, y)
+    assert pipe_nan[0].kept_ == "network"
+    assert any(np.isnan(q[:, -1]).any() for q, _ in seen_nan)
+    expected = pipe_nan[0].transform(X_test)
+    assert np.isnan(expected.iloc[2, -1])
+    restored = pickle.loads(pickle.dumps(pipe_nan[0]))
+    pd.testing.assert_frame_equal(restored.transform(X_test), expected)
 
 
 def test_residual_trains_handles_categorical_corr_and_failed_refit(
@@ -3397,6 +3485,7 @@ def test_network_and_reducer_pickle_backward_compat(model, data, beaten):
         "base_weight",
         "base_bias",
         "base_blocks",
+        "base_raw_cols",
     ):
         net_state.pop(key, None)
     old_net = tabularizer._Network.__new__(tabularizer._Network)
