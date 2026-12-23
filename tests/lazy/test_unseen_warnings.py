@@ -15,7 +15,6 @@ import pytest
 from sklearn import decomposition
 
 import lazy
-from lazy import _inputs
 from lazy import _unseen
 from lazy import base
 from lazy import calibration
@@ -190,7 +189,7 @@ def test_unseen_values_truncated_at_five_and_sorted_deterministically():
     assert "(8/8 rows; read as missing)" in msg
 
 
-def test_ordered_items_two_and_three_combined_without_code_change():
+def test_ordered_items_two_and_three_combined_end_and_undeclared():
     ord_dtype = pd.CategoricalDtype(["lo", "mid", "high", "top"], ordered=True)
     X_tr = pd.DataFrame(
         {
@@ -202,7 +201,7 @@ def test_ordered_items_two_and_three_combined_without_code_change():
     y_tr = np.array([0.0, 1.0, 2.0, 0.1, 1.9])
     m = _FakeEstimator().fit(X_tr, y_tr)
 
-    # Confirm PR 1 keeps remove_unused_categories() codes untouched.
+    # Known categories keep remove_unused_categories() codes untouched.
     assert list(m.categories_[0]) == ["lo", "mid", "high"]
 
     q = pd.DataFrame(
@@ -214,17 +213,20 @@ def test_ordered_items_two_and_three_combined_without_code_change():
             )
         }
     )
-    expected_codes = _inputs.numeric_frame(q, True, m.categories_)
     _, warns = _capture_lazy_warnings(lambda: m.predict(q))
     assert len(warns) == 1
     msg = str(warns[0].message)
     assert (
         "ordered categories absent from context ['top']"
-        " (1/5 rows; read as missing)" in msg
+        " (1/5 rows; read as one step past the end)" in msg
     )
     assert "outside declared order ['ultra'] (1/5 rows; read as missing)" in msg
     assert "far outside" not in msg
-    pd.testing.assert_frame_equal(m.last_predict_, expected_codes)
+    np.testing.assert_allclose(
+        m.last_predict_["ord"].to_numpy(),
+        [0.0, 3.0, np.nan, np.nan, 2.0],
+        equal_nan=True,
+    )
 
 
 def test_far_numeric_boundaries_nan_quiet_and_inf_raises():
@@ -631,3 +633,493 @@ def test_ensemble_distribution_chunks_does_not_leak_suppress_across_yield():
     assert "outside the fitted context" in str(warns[0].message)
     # Closing the paused generator in a copied context must not raise.
     contextvars.copy_context().run(gen.close)
+
+
+class _FeatureSensitiveFake(_FakeEstimator):
+    """Fake whose regression and class outputs vary with coded features."""
+
+    def _fit(self, X: pd.DataFrame, y: np.ndarray) -> None:
+        super()._fit(X, y)
+        self.predict_chunks_: list[pd.DataFrame] = []
+        lo = float(np.min(y)) - 10.0
+        hi = float(np.max(y)) + 10.0
+        self.native_grid_ = grid_lib.Grid(np.linspace(lo, hi, 65))
+
+    def _fit_classes(self, X: pd.DataFrame, y: np.ndarray) -> None:
+        super()._fit_classes(X, y)
+        self.predict_chunks_ = []
+        self.log_prior_ = np.log(self.probs_)
+
+    def _row_signal(self, X: pd.DataFrame) -> np.ndarray:
+        arr = np.nan_to_num(X.to_numpy(dtype=np.float64), nan=10.0)
+        return arr.sum(axis=1)
+
+    def _predict_distribution(
+        self, X: pd.DataFrame
+    ) -> distributions.HistogramDistribution:
+        self.last_predict_ = X.copy()
+        self.predict_chunks_.append(X.copy())
+        edges = self.native_grid_.edges
+        centers = self.native_grid_.centers
+        shift = self.mean_ + 0.5 * self._row_signal(X)
+        log_p = -0.5 * ((centers[None, :] - shift[:, None]) / self.std_) ** 2
+        log_p -= log_p.max(axis=1, keepdims=True)
+        probs = np.exp(log_p)
+        probs /= probs.sum(axis=1, keepdims=True)
+        return distributions.HistogramDistribution(edges, probs)
+
+    def _predict_class_proba(self, X: pd.DataFrame) -> np.ndarray:
+        self.last_predict_ = X.copy()
+        self.predict_chunks_.append(X.copy())
+        signal = self._row_signal(X)[:, None]
+        weights = np.arange(1.0, self.n_classes_ + 1.0)[None, :]
+        logits = self.log_prior_[None, :] + 0.25 * weights * signal
+        logits -= logits.max(axis=1, keepdims=True)
+        probs = np.exp(logits)
+        return probs / probs.sum(axis=1, keepdims=True)
+
+
+def _ordered_end_fixture(
+    task: str = "regression",
+) -> tuple[pd.DataFrame, np.ndarray | pd.Categorical, pd.DataFrame, list[str]]:
+    declared = ["z0", "z1", "lo", "mid", "high", "top", "ultra"]
+    ord_dtype = pd.CategoricalDtype(declared, ordered=True)
+    X_tr = pd.DataFrame(
+        {"ord": pd.Categorical(["lo", "high", "lo", "high"], dtype=ord_dtype)}
+    )
+    if task == "classification":
+        y_tr: np.ndarray | pd.Categorical = pd.Categorical(["a", "b", "a", "b"])
+    else:
+        y_tr = np.array([0.0, 2.0, 0.2, 1.8])
+    q_levels = ["z0", "z1", "lo", "mid", "high", "top", "ultra", "alien"]
+    q_cats = [*declared, "alien"]
+    q = pd.DataFrame(
+        {
+            "ord": pd.Categorical(
+                [*q_levels, np.nan], categories=q_cats, ordered=True
+            )
+        }
+    )
+    return X_tr, y_tr, q, declared
+
+
+def test_ordered_end_both_ends_multiple_interior_undeclared_and_single_known():
+    X_tr, y_tr, q, _ = _ordered_end_fixture("regression")
+    m = _FeatureSensitiveFake().fit(X_tr, y_tr)
+    _, warns = _capture_lazy_warnings(lambda: m.predict(q))
+    assert len(warns) == 1
+    msg = str(warns[0].message)
+    assert (
+        "'ord': ordered categories absent from context"
+        " ['top', 'ultra', 'z0', 'z1'] (4/9 rows; read as one step past the"
+        " end), interior categories ['mid'] (1/9 rows; read as missing) and"
+        " outside declared order ['alien'] (1/9 rows; read as missing)" in msg
+    )
+    assert "far outside" not in msg
+    np.testing.assert_allclose(
+        m.last_predict_["ord"].to_numpy(),
+        [-1.0, -1.0, 0.0, np.nan, 1.0, 2.0, 2.0, np.nan, np.nan],
+        equal_nan=True,
+    )
+
+    q_nan = pd.DataFrame(
+        {
+            "ord": pd.Categorical(
+                [np.nan], categories=q["ord"].cat.categories, ordered=True
+            )
+        }
+    )
+    _, nan_warns = _capture_lazy_warnings(lambda: m.predict(q_nan))
+    assert nan_warns == []
+    assert np.isnan(m.last_predict_["ord"].iloc[0])
+
+    # Single known level (k=1): below -> -1.0, known -> 0.0, above -> 1.0.
+    one_dtype = pd.CategoricalDtype(["a", "b", "c"], ordered=True)
+    X_one = pd.DataFrame({"ord": pd.Categorical(["b", "b"], dtype=one_dtype)})
+    m_one = _FeatureSensitiveFake().fit(X_one, np.array([1.0, 1.0]))
+    q_one = pd.DataFrame(
+        {"ord": pd.Categorical(["a", "b", "c"], dtype=one_dtype)}
+    )
+    _, one_warns = _capture_lazy_warnings(lambda: m_one.predict(q_one))
+    assert len(one_warns) == 1
+    assert "['a', 'c'] (2/3 rows; read as one step past the end)" in str(
+        one_warns[0].message
+    )
+    np.testing.assert_array_equal(
+        m_one.last_predict_["ord"].to_numpy(), [-1.0, 0.0, 1.0]
+    )
+
+
+@pytest.mark.parametrize("task", ["regression", "classification"])
+def test_ordered_end_known_rows_unchanged_and_distinct_from_missing(task):
+    X_tr, y_tr, q, _ = _ordered_end_fixture(task)
+    X_base = pd.DataFrame(
+        {
+            "ord": pd.Categorical(
+                ["lo", "high", "lo", "high"],
+                categories=["lo", "high"],
+                ordered=True,
+            )
+        }
+    )
+    m_extra = _FeatureSensitiveFake(task=task).fit(X_tr, y_tr)
+    m_base = _FeatureSensitiveFake(task=task).fit(X_base, y_tr)
+
+    q_known = q.iloc[[2, 4]].copy()
+    fn = (
+        (lambda m, frame: m.predict_proba(frame))
+        if task == "classification"
+        else (lambda m, frame: m.predict(frame))
+    )
+    pred_mixed, warns = _capture_lazy_warnings(lambda: fn(m_extra, q))
+    assert len(warns) == 1
+    pred_known_extra, kw_warns = _capture_lazy_warnings(
+        lambda: fn(m_extra, q_known)
+    )
+    assert kw_warns == []
+    pred_known_base, bw_warns = _capture_lazy_warnings(
+        lambda: fn(m_base, q_known)
+    )
+    assert bw_warns == []
+
+    np.testing.assert_array_equal(pred_mixed[[2, 4]], pred_known_extra)
+    np.testing.assert_array_equal(pred_known_extra, pred_known_base)
+    # Two levels past the same end match each other.
+    np.testing.assert_array_equal(pred_mixed[0], pred_mixed[1])
+    np.testing.assert_array_equal(pred_mixed[5], pred_mixed[6])
+    # Interior and undeclared match missing (NaN).
+    np.testing.assert_array_equal(pred_mixed[3], pred_mixed[8])
+    np.testing.assert_array_equal(pred_mixed[7], pred_mixed[8])
+    # End levels differ from missing (NaN) and from each other.
+    assert not np.array_equal(pred_mixed[0], pred_mixed[8])
+    assert not np.array_equal(pred_mixed[5], pred_mixed[8])
+    assert not np.array_equal(pred_mixed[0], pred_mixed[5])
+
+
+def test_ordered_end_calibrated_classifier_keeps_codes_under_suppression():
+    X_tr, y_tr, q, _ = _ordered_end_fixture("classification")
+    cal = calibration.CalibratedClassifier(
+        _FeatureSensitiveFake(task="classification"),
+        method=None,
+        conformal=None,
+    ).fit(X_tr, y_tr)
+    _, warns = _capture_lazy_warnings(lambda: cal.predict_proba(q))
+    assert len(warns) == 1
+    msg = str(warns[0].message)
+    assert "read as one step past the end" in msg
+    assert "read as missing" in msg
+    np.testing.assert_allclose(
+        cal.estimator_.last_predict_["ord"].to_numpy(),
+        [-1.0, -1.0, 0.0, np.nan, 1.0, 2.0, 2.0, np.nan, np.nan],
+        equal_nan=True,
+    )
+
+    inner = _FeatureSensitiveFake(task="classification").fit(X_tr, y_tr)
+    wrapped = calibration.CalibratedClassifier.from_fitted(
+        inner, method=None, conformal=None
+    )
+    _, warns_w = _capture_lazy_warnings(lambda: wrapped.predict_proba(q))
+    assert len(warns_w) == 1
+    np.testing.assert_allclose(
+        inner.last_predict_["ord"].to_numpy(),
+        [-1.0, -1.0, 0.0, np.nan, 1.0, 2.0, 2.0, np.nan, np.nan],
+        equal_nan=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "name", ["tabpfn", "tabicl", "limix", "tabfm", "kumo", "causilo"]
+)
+@pytest.mark.parametrize("task", ["regression", "classification"])
+def test_all_six_registered_backends_ordered_end_codes_via_fakes(
+    monkeypatch, name, task
+):
+    monkeypatch.setitem(registry.ESTIMATORS, name, _FeatureSensitiveFake)
+    X_tr, y_tr, q, _ = _ordered_end_fixture(task)
+    model = lazy.LazyModel(name, task=task).fit(X_tr, y_tr)
+    call = (
+        (lambda: model.predict_proba(q))
+        if task == "classification"
+        else (lambda: model.predict(q))
+    )
+    _, warns = _capture_lazy_warnings(call)
+    assert len(warns) == 1, f"{name}/{task} emitted {len(warns)} warnings"
+    msg = str(warns[0].message)
+    assert "read as one step past the end" in msg
+    assert "read as missing" in msg
+    np.testing.assert_allclose(
+        model.estimator_.last_predict_["ord"].to_numpy(),
+        [-1.0, -1.0, 0.0, np.nan, 1.0, 2.0, 2.0, np.nan, np.nan],
+        equal_nan=True,
+    )
+
+
+@pytest.mark.parametrize("task", ["regression", "classification"])
+def test_tabularizer_pipeline_ordered_end_codes(task):
+    X_tr_ord, y_tr, q_ord, declared = _ordered_end_fixture(task)
+    X_tr = pd.DataFrame(
+        {
+            "c": pd.Categorical(["a", "b", "a", "b"]),
+            "ord": X_tr_ord["ord"],
+        }
+    )
+    q = pd.DataFrame(
+        {
+            "c": pd.Categorical(["a"] * len(q_ord), categories=["a", "b"]),
+            "ord": q_ord["ord"],
+        }
+    )
+    assert "z0" in declared
+    tab = tabularizer.Tabularizer(
+        columns={"c": "categorical", "ord": "ordered_categorical"}
+    )
+    est = _FeatureSensitiveFake(task=task)
+    pipe = pipeline.make_pipeline(tab, est).fit(X_tr, y_tr)
+    call = (
+        (lambda: pipe.predict_proba(q))
+        if task == "classification"
+        else (lambda: pipe.predict(q))
+    )
+    _, warns = _capture_lazy_warnings(call)
+    assert len(warns) == 1
+    msg = str(warns[0].message)
+    assert "'remainder__ord':" in msg
+    assert "read as one step past the end" in msg
+    assert "read as missing" in msg
+    np.testing.assert_allclose(
+        est.last_predict_["remainder__ord"].to_numpy(),
+        [-1.0, -1.0, 0.0, np.nan, 1.0, 2.0, 2.0, np.nan, np.nan],
+        equal_nan=True,
+    )
+
+
+def test_lazy_model_auto_pipeline_ordered_end_codes(monkeypatch):
+    monkeypatch.setitem(registry.ESTIMATORS, "tabpfn", _FeatureSensitiveFake)
+    declared = ["z0", "lo", "mid", "high", "top"]
+    ord_dtype = pd.CategoricalDtype(declared, ordered=True)
+    n = 20
+    rng = np.random.default_rng(4)
+    X_tr = pd.DataFrame(
+        {
+            "ord": pd.Categorical(["lo", "high"] * (n // 2), dtype=ord_dtype),
+            "note": [
+                f"document number {i} with several words" for i in range(n)
+            ],
+        }
+    )
+    y_tr = rng.normal(size=n)
+
+    class _ConstantTextEncoder(_base.BaseEncoder):
+        modality = "text"
+
+        def __init__(self, *, batch_size=64, cache=False):
+            self.batch_size = batch_size
+            self.cache = cache
+
+        def _width(self):
+            return 2
+
+        def _encode(self, items):
+            return np.zeros((len(items), 2), dtype=np.float64)
+
+    monkeypatch.setattr(
+        "lazy.models.lazy_model._check_encoder_available",
+        lambda name: (True, None, "fake-net", False),
+    )
+    monkeypatch.setattr(
+        "lazy.encoders.registry.get_encoder",
+        lambda name: _ConstantTextEncoder(),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        model = lazy.LazyModel("tabpfn").fit(X_tr, y_tr)
+    assert "pipeline_" in vars(model)
+
+    q = pd.DataFrame(
+        {
+            "ord": pd.Categorical(
+                ["z0", "lo", "mid", "high", "top", "alien"],
+                categories=[*declared, "alien"],
+                ordered=True,
+            ),
+            "note": [f"query note {i} with several words" for i in range(6)],
+        }
+    )
+    _, warns = _capture_lazy_warnings(lambda: model.predict(q))
+    assert len(warns) == 1
+    msg = str(warns[0].message)
+    assert "'ord':" in msg and "remainder__" not in msg
+    assert "read as one step past the end" in msg
+    assert "read as missing" in msg
+    inner_est = model.pipeline_[-1].estimator_
+    np.testing.assert_allclose(
+        inner_est.last_predict_["remainder__ord"].to_numpy(),
+        [-1.0, 0.0, np.nan, 1.0, 2.0, np.nan],
+        equal_nan=True,
+    )
+
+
+@pytest.mark.parametrize("task", ["regression", "classification"])
+def test_lazy_ensemble_ordered_end_codes_direct_and_pipeline(task):
+    X_tr, y_tr, q, _ = _ordered_end_fixture(task)
+    ens = lazy.LazyEnsembleModel(
+        [_FeatureSensitiveFake(task=task), _FeatureSensitiveFake(task=task)],
+        chunk_size=2,
+        task=task,
+    ).fit(X_tr, y_tr)
+    call = (
+        (lambda e, frame: e.predict_proba(frame))
+        if task == "classification"
+        else (lambda e, frame: e.predict(frame))
+    )
+    preds, warns = _capture_lazy_warnings(lambda: call(ens, q))
+    assert len(warns) == 1
+    msg = str(warns[0].message)
+    assert "read as one step past the end" in msg
+    assert "read as missing" in msg
+    expected_codes = np.array(
+        [-1.0, -1.0, 0.0, np.nan, 1.0, 2.0, 2.0, np.nan, np.nan]
+    )
+    for member in ens.estimators_:
+        seen = pd.concat(member.predict_chunks_, ignore_index=True)
+        np.testing.assert_allclose(
+            seen["ord"].to_numpy(), expected_codes, equal_nan=True
+        )
+    preds_known, kw_warns = _capture_lazy_warnings(
+        lambda: call(ens, q.iloc[[2, 4]].copy())
+    )
+    assert kw_warns == []
+    np.testing.assert_array_equal(preds[[2, 4]], preds_known)
+
+    # Pipeline members still code -1/k under ensemble warning suppression.
+    X_tr_p = pd.DataFrame(
+        {"c": pd.Categorical(["a", "b", "a", "b"]), "ord": X_tr["ord"]}
+    )
+    q_p = pd.DataFrame(
+        {
+            "c": pd.Categorical(["a"] * len(q), categories=["a", "b"]),
+            "ord": q["ord"],
+        }
+    )
+    pipe_ens = lazy.LazyEnsembleModel(
+        [
+            pipeline.make_pipeline(
+                tabularizer.Tabularizer(
+                    columns={"c": "categorical", "ord": "ordered_categorical"}
+                ),
+                _FeatureSensitiveFake(task=task),
+            ),
+            pipeline.make_pipeline(
+                tabularizer.Tabularizer(
+                    columns={"c": "categorical", "ord": "ordered_categorical"}
+                ),
+                _FeatureSensitiveFake(task=task),
+            ),
+        ],
+        chunk_size=3,
+        task=task,
+    ).fit(X_tr_p, y_tr)
+    _, p_warns = _capture_lazy_warnings(lambda: call(pipe_ens, q_p))
+    assert len(p_warns) == 1
+    p_msg = str(p_warns[0].message)
+    assert "read as one step past the end" in p_msg
+    assert "read as missing" in p_msg
+    for member in pipe_ens.estimators_:
+        seen = pd.concat(member[-1].predict_chunks_, ignore_index=True)
+        np.testing.assert_allclose(
+            seen["remainder__ord"].to_numpy(), expected_codes, equal_nan=True
+        )
+
+
+def test_ordered_category_marked_nominal_stays_missing():
+    declared = ["z0", "lo", "high", "top"]
+    ord_dtype = pd.CategoricalDtype(declared, ordered=True)
+    X_tr = pd.DataFrame(
+        {"ord": pd.Categorical(["lo", "high", "lo", "high"], dtype=ord_dtype)}
+    )
+    m = _FeatureSensitiveFake(categorical_features=["ord"]).fit(
+        X_tr, np.array([0.0, 1.0, 0.2, 0.8])
+    )
+    q = pd.DataFrame(
+        {"ord": pd.Categorical(["z0", "lo", "high", "top"], dtype=ord_dtype)}
+    )
+    _, warns = _capture_lazy_warnings(lambda: m.predict(q))
+    assert len(warns) == 1
+    assert (
+        "'ord': unseen categories ['top', 'z0'] (2/4 rows; read as missing)"
+        in str(warns[0].message)
+    )
+    np.testing.assert_allclose(
+        m.last_predict_["ord"].to_numpy(),
+        [np.nan, 0.0, 1.0, np.nan],
+        equal_nan=True,
+    )
+
+
+def test_old_pickles_with_ordered_categoricals_load_and_predict():
+    declared = ["z0", "lo", "mid", "high", "top"]
+    ord_dtype = pd.CategoricalDtype(declared, ordered=True)
+    X_tr = pd.DataFrame(
+        {"ord": pd.Categorical(["lo", "high", "lo", "high"], dtype=ord_dtype)}
+    )
+    y_tr = np.array([0.0, 1.0, 0.1, 0.9])
+    q = pd.DataFrame(
+        {
+            "ord": pd.Categorical(
+                ["z0", "lo", "mid", "high", "top"], dtype=ord_dtype
+            )
+        }
+    )
+
+    # 0.9-style pickle without _unseen_summary_.
+    m_old = _FeatureSensitiveFake().fit(X_tr, y_tr)
+    state_09 = dict(vars(m_old))
+    state_09.pop("_unseen_summary_", None)
+    restored_09 = object.__new__(_FeatureSensitiveFake)
+    restored_09.__setstate__(state_09)
+    round_09 = pickle.loads(pickle.dumps(restored_09))
+    _, warns_09 = _capture_lazy_warnings(lambda: round_09.predict(q))
+    assert warns_09 == []
+    np.testing.assert_allclose(
+        round_09.last_predict_["ord"].to_numpy(),
+        [np.nan, 0.0, np.nan, 1.0, np.nan],
+        equal_nan=True,
+    )
+
+    # PR 1-style pickle with _unseen_summary_.ordered_categories set.
+    m_pr1 = _FeatureSensitiveFake().fit(X_tr, y_tr)
+    round_pr1 = pickle.loads(pickle.dumps(m_pr1))
+    _, warns_pr1 = _capture_lazy_warnings(lambda: round_pr1.predict(q))
+    assert len(warns_pr1) == 1
+    assert "read as one step past the end" in str(warns_pr1[0].message)
+    np.testing.assert_allclose(
+        round_pr1.last_predict_["ord"].to_numpy(),
+        [-1.0, 0.0, np.nan, 1.0, 2.0],
+        equal_nan=True,
+    )
+
+    # PR 1-style pickle where an ordered column was marked nominal and still
+    # recorded inside summary.ordered_categories must stay nominal (NaN).
+    m_nom = _FeatureSensitiveFake(categorical_features=["ord"]).fit(X_tr, y_tr)
+    old_summary = m_nom._unseen_summary_
+    m_nom._unseen_summary_ = _unseen.ContextSummary(
+        columns=old_summary.columns,
+        lower=old_summary.lower,
+        upper=old_summary.upper,
+        ctx_low=old_summary.ctx_low,
+        ctx_high=old_summary.ctx_high,
+        active_indices=old_summary.active_indices,
+        ordered_categories={0: pd.Index(declared)},
+    )
+    round_nom = pickle.loads(pickle.dumps(m_nom))
+    _, warns_nom = _capture_lazy_warnings(lambda: round_nom.predict(q))
+    assert len(warns_nom) == 1
+    assert (
+        "'ord': unseen categories ['mid', 'top', 'z0']"
+        " (3/5 rows; read as missing)" in str(warns_nom[0].message)
+    )
+    np.testing.assert_allclose(
+        round_nom.last_predict_["ord"].to_numpy(),
+        [np.nan, 0.0, np.nan, 1.0, np.nan],
+        equal_nan=True,
+    )

@@ -225,8 +225,12 @@ which embed them themselves.
 
 A categorical column reaches the model as the codes of its categories, 0 to
 k - 1, where its categories are those the context holds, in the order of its
-pandas type, or sorted for a column marked another way. A missing value, or a
-category that the context did not hold, is read as missing; unseen nominal
+pandas type, or sorted for a column marked another way. For a nominal
+categorical column, a missing value or a category that the context did not hold
+is read as missing. For an ordered pandas `category` column (not marked
+nominal), declared levels beyond the known ends are coded `-1` (below the
+lowest known level) or `k` (above the highest of `k` known levels), while
+interior declared levels and undeclared values stay missing. Unseen nominal
 categories, absent or undeclared ordered categories, and numeric values far
 outside the fitted context emit one combined {class}`~lazy.LazyWarning` per
 public call (see [Values outside the fitted

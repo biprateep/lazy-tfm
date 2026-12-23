@@ -5,8 +5,9 @@
 At ``fit`` time, :func:`fit_summary` stores compact 1-D float64 bounds for
 numeric columns (``[min - k * span, max + k * span]`` with ``k = 5.0``,
 calibrated offline on CTR23 and TabArena) and fit-time declared categories of
-ordered ``pd.Categorical`` columns (without altering :mod:`lazy._inputs`
-codes). No raw training data is retained.
+ordered ``pd.Categorical`` columns (allowing :func:`lazy._inputs.numeric_frame`
+to code absent end levels as ``-1`` or ``k`` while interior and undeclared
+levels remain ``NaN``). No raw training data is retained.
 
 At predict time, one combined :class:`~lazy.LazyWarning` is emitted per public
 call via a single ``contextvars`` state that handles both :func:`suppress`
@@ -16,7 +17,7 @@ call via a single ``contextvars`` state that handles both :func:`suppress`
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 import contextlib
 import contextvars
 import dataclasses
@@ -26,6 +27,7 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
+from lazy import _inputs
 from lazy import _warnings
 
 # Calibrated on the 81 cached CTR23 and TabArena fold-0 splits with varying
@@ -35,7 +37,13 @@ from lazy import _warnings
 FAR_RANGE_FACTOR: float = 5.0
 MAX_LISTED_VALUES: int = 5
 
-_FindingKind = Literal["nominal", "ordered_absent", "ordered_undeclared", "far"]
+_FindingKind = Literal[
+    "nominal",
+    "ordered_end",
+    "ordered_interior",
+    "ordered_undeclared",
+    "far",
+]
 
 # None = emit immediately, False = suppressed, list = collect into one warning.
 _STATE: contextvars.ContextVar[list[_Finding] | Literal[False] | None] = (
@@ -186,12 +194,14 @@ def fit_summary(
     ordered_categories: dict[int, pd.Index] = {}
 
     for pos in range(n_cols):
+        if bool(is_categorical[pos]):
+            continue
         series = frame.iloc[:, pos]
         dtype = series.dtype
         if isinstance(dtype, pd.CategoricalDtype) and dtype.ordered:
             ordered_categories[pos] = dtype.categories.copy()
             continue
-        if bool(is_categorical[pos]) or categories[pos] is not None:
+        if categories[pos] is not None:
             continue
         if numeric_values is not None:
             col = numeric_values[:, pos]
@@ -224,6 +234,9 @@ def check_numeric_result(
     summary: ContextSummary,
     unseen_cats: Sequence[tuple[int, npt.NDArray[np.bool_]]],
     minmax: Sequence[npt.NDArray[np.float64]],
+    *,
+    categories: Sequence[pd.Index | None] | None = None,
+    ordered_categories: Mapping[int, pd.Index] | None = None,
 ) -> None:
     """Checks unseen categories and far-outside numerics using cached minmax.
 
@@ -233,6 +246,11 @@ def check_numeric_result(
         summary: Fit-time :class:`ContextSummary`.
         unseen_cats: ``(position, neg_mask)`` pairs where ``codes < 0``.
         minmax: ``[col_min, col_max]`` from :func:`lazy._inputs.numeric_frame`.
+        categories: Optional fit-time present categories per column, used to
+            distinguish absent end levels from interior levels.
+        ordered_categories: Optional override for
+            ``summary.ordered_categories`` (for example, omitting ordered
+            columns explicitly marked nominal).
     """
     state = _STATE.get()
     if state is False or frame.shape[0] == 0:
@@ -248,16 +266,23 @@ def check_numeric_result(
     if not unseen_cats and bad.size == 0:
         return
 
+    ord_map = (
+        summary.ordered_categories
+        if ordered_categories is None
+        else ordered_categories
+    )
     n_rows = frame.shape[0]
     findings: list[_Finding] = []
     for pos, neg in unseen_cats:
+        found = None if categories is None else categories[pos]
         findings.extend(
             _category_findings(
                 frame.iloc[:, pos],
                 neg,
                 summary.columns[pos],
                 n_rows,
-                summary.ordered_categories.get(pos),
+                ord_map.get(pos),
+                found,
                 position=pos,
             )
         )
@@ -286,6 +311,8 @@ def check_raw_frame(
     frame: pd.DataFrame,
     categories: Sequence[pd.Index | None],
     summary: ContextSummary,
+    *,
+    ordered_categories: Mapping[int, pd.Index] | None = None,
 ) -> None:
     """Checks raw input columns without converting non-numeric item columns.
 
@@ -293,10 +320,18 @@ def check_raw_frame(
         frame: Aligned raw predict-time DataFrame, shape (n_rows, n_features).
         categories: Fit-time present categories per column.
         summary: Fit-time :class:`ContextSummary`.
+        ordered_categories: Optional override for
+            ``summary.ordered_categories`` (for example, omitting ordered
+            columns explicitly marked nominal).
     """
     state = _STATE.get()
     if state is False or frame.shape[0] == 0:
         return
+    ord_map = (
+        summary.ordered_categories
+        if ordered_categories is None
+        else ordered_categories
+    )
     n_rows = frame.shape[0]
     findings: list[_Finding] = []
     for pos, found in enumerate(categories):
@@ -311,7 +346,8 @@ def check_raw_frame(
                     neg,
                     summary.columns[pos],
                     n_rows,
-                    summary.ordered_categories.get(pos),
+                    ord_map.get(pos),
+                    found,
                     position=pos,
                 )
             )
@@ -373,6 +409,7 @@ def _category_findings(
     col_name: str,
     total_rows: int,
     declared_order: pd.Index | None,
+    found: pd.Index | None,
     *,
     position: int,
 ) -> list[_Finding]:
@@ -393,11 +430,25 @@ def _category_findings(
                 position=position,
             )
         ]
-    is_absent = declared_order.get_indexer(pd.Index(unseen)) >= 0
+    decl_codes = declared_order.get_indexer(pd.Index(unseen))
+    is_declared = decl_codes >= 0
+    bounds = (
+        None
+        if found is None
+        else _inputs.ordered_end_bounds(found, declared_order)
+    )
+    if bounds is not None:
+        lo_pos, hi_pos = bounds
+        is_end = is_declared & ((decl_codes < lo_pos) | (decl_codes > hi_pos))
+        is_interior = is_declared & ~is_end
+    else:
+        is_end = np.zeros(len(unseen), dtype=bool)
+        is_interior = is_declared
     out: list[_Finding] = []
     pairs: tuple[tuple[npt.NDArray[np.bool_], _FindingKind], ...] = (
-        (is_absent, "ordered_absent"),
-        (~is_absent, "ordered_undeclared"),
+        (is_end, "ordered_end"),
+        (is_interior, "ordered_interior"),
+        (~is_declared, "ordered_undeclared"),
     )
     for mask, kind in pairs:
         if mask.any():
@@ -498,11 +549,23 @@ def _emit(findings: Sequence[_Finding]) -> None:
                 f" ({f.n_rows}/{f.total_rows} rows; read as missing)"
             )
         ord_parts: list[str] = []
-        if "ordered_absent" in by_kind:
-            f = by_kind["ordered_absent"]
+        if "ordered_end" in by_kind:
+            f = by_kind["ordered_end"]
             ord_parts.append(
                 f"ordered categories absent from context"
                 f" {_format_values(f.values)}"
+                f" ({f.n_rows}/{f.total_rows} rows;"
+                " read as one step past the end)"
+            )
+        if "ordered_interior" in by_kind:
+            f = by_kind["ordered_interior"]
+            lead = (
+                "interior categories"
+                if ord_parts
+                else "ordered categories absent from context"
+            )
+            ord_parts.append(
+                f"{lead} {_format_values(f.values)}"
                 f" ({f.n_rows}/{f.total_rows} rows; read as missing)"
             )
         if "ordered_undeclared" in by_kind:
@@ -516,8 +579,12 @@ def _emit(findings: Sequence[_Finding]) -> None:
                 f"{lead} {_format_values(f.values)}"
                 f" ({f.n_rows}/{f.total_rows} rows; read as missing)"
             )
-        if ord_parts:
-            parts.append(" and ".join(ord_parts))
+        if len(ord_parts) == 1:
+            parts.append(ord_parts[0])
+        elif len(ord_parts) == 2:
+            parts.append(f"{ord_parts[0]} and {ord_parts[1]}")
+        elif len(ord_parts) > 2:
+            parts.append(f"{', '.join(ord_parts[:-1])} and {ord_parts[-1]}")
         if "far" in by_kind:
             f = by_kind["far"]
             parts.append(
