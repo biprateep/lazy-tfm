@@ -115,6 +115,8 @@ from lazy._warnings import LazyWarning
 from lazy.base import BaseDensityRegressor
 from lazy.base import POINT_ESTIMATORS
 from lazy.calibration import CalibratedClassifier
+from lazy.config import from_config
+from lazy.config import to_config
 from lazy.encoders import ColumnSchema
 from lazy.encoders import infer_schema
 from lazy.encoders import Schema
@@ -204,6 +206,7 @@ __all__ = [
     "clear_model_cache",
     "download_checkpoint",
     "encoders",
+    "from_config",
     "get_checkpoint",
     "get_estimator",
     "image",
@@ -218,6 +221,7 @@ __all__ = [
     "spectrum",
     "text",
     "time",
+    "to_config",
 ]
 
 if typing.TYPE_CHECKING:

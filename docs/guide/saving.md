@@ -48,6 +48,32 @@ check (see {doc}`hardware`). A CPU and a GPU can
 give different answers for the same inputs and seed (see
 [Across devices](reproducibility.md#across-devices)).
 
+## Sharing unfitted settings as JSON
+
+To share an estimator's configuration without training data, fitted state, or
+pickle's arbitrary-code risk, export its constructor parameters with
+{func}`lazy.to_config` and rebuild an unfitted estimator with
+{func}`lazy.from_config`:
+
+```python
+import json
+import lazy
+
+with open("config.json", "w", encoding="utf-8") as handle:
+    json.dump(lazy.to_config(model), handle, allow_nan=False)
+with open("config.json", encoding="utf-8") as handle:
+    restored = lazy.from_config(json.load(handle))
+```
+
+The document is strict RFC 8259 JSON carrying `schema_version: 1`,
+`lazy_version`, and `sklearn_version`, and {func}`~lazy.from_config` resolves
+classes exclusively from a static allowlist of public `lazy` and `scikit-learn`
+estimators. Constructor settings such as `y_grid` and `class_prior` are
+exported verbatim, while fitted attributes, context rows, weights, callables,
+RNG objects, and `joblib.Memory` instances are never written. Local `cache`
+and `memory` paths are refused unless you pass `include_paths=True`. Fitted
+state and training context stay in trusted `pickle` or `joblib` files.
+
 ## Across versions
 
 Loading does not check which versions of lazy and of the backend's package
