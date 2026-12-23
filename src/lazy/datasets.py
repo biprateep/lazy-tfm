@@ -95,6 +95,7 @@ import pandas as pd
 from sklearn import datasets as sklearn_datasets
 
 from lazy import _checksum
+from lazy import _chronos_bench
 from lazy import _ctr23
 from lazy import _fev_bench
 from lazy import _forecasting
@@ -1898,6 +1899,31 @@ _REGISTRY.update(
             task="regression",
         )
         for name, task in _gift_eval.DATASETS.items()
+    }
+)
+
+# Chronos Benchmark II's 27 zero-shot univariate forecasting tasks.
+_REGISTRY.update(
+    {
+        f"{_chronos_bench.PREFIX}{name}": _Entry(
+            data_id=None,
+            target=task.targets[0],
+            n_rows=task.default_n_rows,
+            n_features=task.default_n_features,
+            description=(
+                f"Chronos Benchmark II ({task.source}): {task.n_series} series,"
+                f" horizon {task.horizon}, 1 window, season {task.seasonality}"
+            ),
+            license=task.license,
+            citation=_chronos_bench.CITATION,
+            forecast=task,
+            options=frozenset(
+                {"target", "context_length", "n_train", "n_test"}
+            ),
+            has_split=True,
+            task="regression",
+        )
+        for name, task in _chronos_bench.DATASETS.items()
     }
 )
 

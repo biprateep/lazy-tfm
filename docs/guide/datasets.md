@@ -48,7 +48,7 @@ datasets.list_datasets()
 | `plasticc_ddf_classes` | 32,926 | 11 | `true_target` | `classification` | PLAsTiCC simulated LSST light curves in the Deep Drilling Fields, with their classes | [Zenodo 2539456](https://zenodo.org/records/2539456) | CC BY 4.0 |
 | `chirp` | 1,000 | 1 | `y` | `regression` | A noisy chirp with chunks cut out, generated on the spot | Generated | MIT |
 
-Every dataset except DC1, MulTaBench, PYRREGULAR, fev-bench, PLAsTiCC and the chirp comes from
+Every dataset except DC1, MulTaBench, PYRREGULAR, fev-bench, GIFT-Eval, Chronos Benchmark II, PLAsTiCC and the chirp comes from
 [OpenML](https://www.openml.org) and is pinned to its OpenML id, so a later
 upload under the same name never changes what is loaded. DC1 is
 {func}`~lazy.datasets.fetch_dc1` with both of its files concatenated and the
@@ -635,6 +635,97 @@ The table below lists default counts for each task's first target
 
 If you use these tasks, cite Aksu et al. 2024, *GIFT-Eval: A Benchmark For
 General Time Series Forecasting Model Evaluation*, arXiv:2410.10393.
+
+## Chronos Benchmark II
+
+Chronos Benchmark II is the 27-task zero-shot univariate forecasting benchmark
+defined in `zero-shot.yaml` of `amazon-science/chronos-forecasting` (pinned to
+commit `21338bbc48a9`). Tasks load by name as `"chronos/<name>"` from
+[Hugging Face Hub](https://huggingface.co/datasets/autogluon/chronos_datasets)
+(25 Parquet files pinned to commit `eeecad0b82a8`, totaling 359.6 MB /
+342.9 MiB) plus `chronos/etth` and `chronos/ettm`, which reuse the pinned ETT
+Parquet files from `autogluon/fev_datasets` (`fev_bench/ett_1h` and
+`fev_bench/ett_15t`, 2.5 MB total) and unroll the 7 ETT channels into 14
+univariate series each. Across all 27 tasks there are 190,674 univariate
+series. All files are verified against pinned SHA-256 checksums and read via
+`pyarrow` (the `multabench` extra; no `datasets` dependency):
+
+```console
+pip install 'lazy-tfm[multabench]'
+```
+
+Loads reuse existing files from the Hugging Face Hub cache when present (for
+example with `HF_HUB_OFFLINE=1`) and otherwise download into
+{func}`~lazy.datasets.data_home`.
+
+```{warning}
+Always use `split=True` when evaluating on `chronos/<name>`. With
+`split=False`, training and test windows are concatenated in order, so random
+splitting leaks future values. Random cross-validation inside `train` leaks
+too; validate by time.
+```
+
+Each task uses a single evaluation window (`W = 1`) and predicts only the
+horizon-end step `t0 + H`. Twenty-six tasks split at `offset = -H`;
+`chronos/ettm` splits at `offset = -96` with `H = 24`, matching upstream
+`zero-shot.yaml`. Default options match `fev-bench` and `gift-eval`
+(`target`, `context_length=512`, `n_train=512`, `n_test=None`), and rows with
+non-finite targets are dropped after subsampling.
+
+**Licences.** Each task carries its upstream source's own licence in
+`list_datasets()` and in the table below, checked directly at source:
+`CC BY 4.0` for the 18 Monash Zenodo archives; `CC BY-ND 4.0` for `etth` and
+`ettm`; `not stated` (with the upstream link in `list_datasets()`) for `ercot`,
+`nn5`, `m4_quarterly`, `m4_yearly`, `dominick`, and `exchange_rate` (although
+the Hugging Face dataset card lists MIT for `exchange_rate`, the upstream
+repository `laiguokun/multivariate-time-series-data` has no `LICENSE` file or
+licence text); and `not verified` for `m5` (its Kaggle competition rules page
+requires interactive access). `lazy` grants no rights to any dataset.
+
+**Overlaps.** Three tasks overlap `fev_bench/*` (`etth`, `ettm`,
+`monash_fred_md`), and seven tasks (`etth`, `ettm`, `monash_covid_deaths`,
+`m4_quarterly`, `m4_yearly`, `monash_car_parts`, `monash_hospital`) overlap 21
+`gift_eval/*` tasks. All 27 tasks are held-out zero-shot benchmarks for
+Chronos-T5 and Chronos-Bolt (arXiv:2403.07815) and Chronos-2
+(arXiv:2510.15821); overlaps for TimesFM, TiRex, and `t0-gamma` are marked
+`"not verified"` in task metadata where no primary source exists.
+
+The table below lists default counts for each task (`context_length=512`,
+`n_train=512`, `n_test=None`).
+
+| Name | Rows | Features | Series | H | Offset | S | Source | License |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| `chronos/monash_traffic` | 1374 | 18 | 862 | 24 | -24 | 24 | `monash_traffic` | CC BY 4.0 |
+| `chronos/monash_australian_electricity` | 517 | 18 | 5 | 48 | -48 | 48 | `monash_australian_electricity` | CC BY 4.0 |
+| `chronos/ercot` | 520 | 18 | 8 | 24 | -24 | 24 | `ercot` | not stated |
+| `chronos/ettm` | 526 | 18 | 14 | 24 | -96 | 96 | `ett` | CC BY-ND 4.0 |
+| `chronos/etth` | 526 | 18 | 14 | 24 | -24 | 24 | `ett` | CC BY-ND 4.0 |
+| `chronos/exchange_rate` | 520 | 18 | 8 | 30 | -30 | 5 | `exchange_rate` | not stated |
+| `chronos/nn5` | 610 | 18 | 111 | 56 | -56 | 1 | `nn5` | not stated |
+| `chronos/monash_nn5_weekly` | 623 | 18 | 111 | 8 | -8 | 1 | `nn5` | CC BY 4.0 |
+| `chronos/monash_weather` | 3522 | 18 | 3010 | 30 | -30 | 1 | `monash_weather` | CC BY 4.0 |
+| `chronos/monash_covid_deaths` | 778 | 18 | 266 | 30 | -30 | 1 | `monash_covid_deaths` | CC BY 4.0 |
+| `chronos/monash_fred_md` | 619 | 18 | 107 | 12 | -12 | 12 | `monash_fred_md` | CC BY 4.0 |
+| `chronos/m4_quarterly` | 24230 | 18 | 24000 | 8 | -8 | 4 | `m4` | not stated |
+| `chronos/m4_yearly` | 23512 | 18 | 23000 | 6 | -6 | 1 | `m4` | not stated |
+| `chronos/dominick` | 100526 | 18 | 100014 | 8 | -8 | 1 | `dominick` | not stated |
+| `chronos/m5` | 31002 | 18 | 30490 | 28 | -28 | 1 | `m5` | not verified |
+| `chronos/monash_tourism_monthly` | 878 | 18 | 366 | 24 | -24 | 12 | `monash_tourism` | CC BY 4.0 |
+| `chronos/monash_tourism_quarterly` | 939 | 18 | 427 | 8 | -8 | 4 | `monash_tourism` | CC BY 4.0 |
+| `chronos/monash_tourism_yearly` | 1030 | 18 | 518 | 4 | -4 | 1 | `monash_tourism` | CC BY 4.0 |
+| `chronos/monash_car_parts` | 2995 | 18 | 2674 | 12 | -12 | 12 | `monash_car_parts` | CC BY 4.0 |
+| `chronos/monash_hospital` | 1279 | 18 | 767 | 12 | -12 | 12 | `monash_hospital` | CC BY 4.0 |
+| `chronos/monash_cif_2016` | 288 | 18 | 72 | 12 | -12 | 12 | `monash_cif_2016` | CC BY 4.0 |
+| `chronos/monash_m1_yearly` | 437 | 18 | 181 | 6 | -6 | 1 | `monash_m1` | CC BY 4.0 |
+| `chronos/monash_m1_quarterly` | 332 | 18 | 203 | 8 | -8 | 4 | `monash_m1` | CC BY 4.0 |
+| `chronos/monash_m1_monthly` | 782 | 18 | 617 | 18 | -18 | 12 | `monash_m1` | CC BY 4.0 |
+| `chronos/monash_m3_monthly` | 1487 | 18 | 1428 | 18 | -18 | 12 | `monash_m3` | CC BY 4.0 |
+| `chronos/monash_m3_yearly` | 668 | 18 | 645 | 6 | -6 | 1 | `monash_m3` | CC BY 4.0 |
+| `chronos/monash_m3_quarterly` | 843 | 18 | 756 | 8 | -8 | 4 | `monash_m3` | CC BY 4.0 |
+
+If you use these tasks, cite Ansari et al. 2024, *Chronos: Learning the
+Language of Time Series*, Transactions on Machine Learning Research
+(arXiv:2403.07815).
 
 ## PLAsTiCC
 
