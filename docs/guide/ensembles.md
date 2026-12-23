@@ -169,7 +169,7 @@ strictly opt-in, either inside {class}`~lazy.models.ensemble.LazyEnsembleModel`
 or standalone via {func}`~lazy.optimize_weights`:
 
 ```python
-# Out-of-fold learned weights (default 5-fold validation when validation=None)
+# Out-of-fold learned weights (default validation=5 runs 5-fold validation)
 model = lazy.LazyEnsembleModel(
     ["tabpfn", "tabfm"],
     pooling="linear",
