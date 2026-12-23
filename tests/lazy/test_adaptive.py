@@ -16,6 +16,7 @@ import sklearn
 from sklearn import base as sklearn_base
 from sklearn import compose
 from sklearn import exceptions
+from sklearn import model_selection
 from sklearn import preprocessing
 import standins
 import tiny_classifiers
@@ -2749,3 +2750,198 @@ def test_classifier_adaptive_reducer_smoke_on_tiny_tabicl(
         "validation_log_loss",
     ]
     assert np.isfinite(piped[0].history_["validation_log_loss"]).all()
+
+
+def test_resample_queries_trace_oracle(model, data, monkeypatch):
+    X, y = _as_images(data[0].iloc[:60]), data[1][:60]
+    passes = _recorded_passes(monkeypatch)
+    drawn = []
+    orig_episode = encoders._adaptive._episode
+
+    def recorded(*args, **kwargs):
+        pair = orig_episode(*args, **kwargs)
+        drawn.append(pair)
+        return pair
+
+    monkeypatch.setattr(encoders._adaptive, "_episode", recorded)
+    reducer = encoders.AdaptiveReducer(
+        n_steps=20,
+        patience=None,
+        support_size=24,
+        query_size=8,
+        resample_queries=True,
+        random_state=2,
+    )
+    _pipeline(model, **reducer.get_params()).fit(X, y)
+    parts = reducer.split(len(y), np.random.default_rng(2))
+    support_pool = np.setdiff1d(np.arange(len(y)), np.concatenate(parts[1:]))
+    fixed_queries = parts[1]
+    held_out = np.concatenate(parts[2:])
+    held_set = set(held_out.tolist())
+    assert len(drawn) == 21
+    all_sup: set[int] = set()
+    all_q: set[int] = set()
+    for sup_t, q_t in drawn:
+        s_set, q_set = set(sup_t.tolist()), set(q_t.tolist())
+        assert not (s_set & q_set)
+        assert not ((s_set | q_set) & held_set)
+        all_sup.update(s_set)
+        all_q.update(q_set)
+    assert all_q & set(support_pool.tolist())
+    assert all_q & set(fixed_queries.tolist())
+    assert len(all_sup & all_q) >= 10
+    checking = [p for p in passes if not p[0]]
+    assert len({c for _, c, _ in checking}) == 1
+    assert all(
+        tuple(np.round(y[parts[0]], 12)) == c and n == len(held_out)
+        for _, c, n in checking
+    )
+    drawn.clear()
+    _pipeline(
+        model,
+        n_steps=8,
+        patience=None,
+        support_size=24,
+        query_size=8,
+        resample_queries=False,
+        random_state=2,
+    ).fit(X, y)
+    sup_fixed = set().union(*(set(s.tolist()) for s, _ in drawn))
+    q_fixed = set().union(*(set(q.tolist()) for _, q in drawn))
+    assert not (sup_fixed & q_fixed)
+
+
+def test_resample_queries_respects_groups_and_chronology(
+    model, data, monkeypatch
+):
+    X, y = _as_images(data[0].iloc[:60]), data[1][:60]
+    groups = np.repeat(np.arange(12), 5)
+    drawn = []
+    orig_episode = encoders._adaptive._episode
+
+    def recorded(*args, **kwargs):
+        pair = orig_episode(*args, **kwargs)
+        drawn.append(pair)
+        return pair
+
+    monkeypatch.setattr(encoders._adaptive, "_episode", recorded)
+    red_g = encoders.AdaptiveReducer(
+        n_steps=12,
+        patience=None,
+        support_size=20,
+        query_size=10,
+        resample_queries=True,
+        random_state=4,
+    )
+    _pipeline(model, **red_g.get_params()).fit(X, y, tabularizer__groups=groups)
+    parts_g, _, _ = red_g.resolve_split(
+        X, y, np.random.default_rng(4), groups=groups
+    )
+    held_g = set(groups[np.concatenate(parts_g[2:])].tolist())
+    sup_groups: set[int] = set()
+    q_groups: set[int] = set()
+    for sup_t, q_t in drawn:
+        sg = set(groups[sup_t].tolist())
+        qg = set(groups[q_t].tolist())
+        assert not (sg & qg)
+        assert not ((sg | qg) & held_g)
+        sup_groups.update(sg)
+        q_groups.update(qg)
+    assert sup_groups & q_groups
+
+    drawn.clear()
+    tscv = model_selection.TimeSeriesSplit(n_splits=3)
+    red_c = encoders.AdaptiveReducer(
+        n_steps=12,
+        patience=None,
+        support_size=20,
+        query_size=8,
+        resample_queries=True,
+        random_state=5,
+    )
+    pipe_c = _pipeline(model, **red_c.get_params())
+    pipe_c[0].set_params(validation=tscv)
+    pipe_c.fit(X, y)
+    parts_c, _, _ = red_c.resolve_split(
+        X, y, np.random.default_rng(5), validation=tscv
+    )
+    held_min = int(np.concatenate(parts_c[2:]).min())
+    sup_rows: set[int] = set()
+    q_rows: set[int] = set()
+    for sup_t, q_t in drawn:
+        assert int(sup_t.max()) < int(q_t.min()) < held_min
+        sup_rows.update(sup_t.tolist())
+        q_rows.update(q_t.tolist())
+    assert sup_rows & q_rows
+
+
+def test_resample_queries_classification_context_compat_and_pickle(
+    model, data, monkeypatch
+):
+    X, y = _as_images(data[0].iloc[:60]), data[1][:60]
+    y_cls = (y > np.median(y)).astype(int)
+    drawn = []
+    orig_episode = encoders._adaptive._episode
+
+    def recorded(*args, **kwargs):
+        pair = orig_episode(*args, **kwargs)
+        drawn.append(pair)
+        return pair
+
+    monkeypatch.setattr(encoders._adaptive, "_episode", recorded)
+    clf_pipe = _pipeline(
+        standins.SoftKNNStandIn(
+            n_estimators=2, task="classification", progress=False
+        ),
+        n_steps=6,
+        patience=None,
+        support_size=20,
+        query_size=8,
+        resample_queries=True,
+        random_state=3,
+    ).fit(X, y_cls)
+    assert len(drawn) == 7
+    for sup_t, q_t in drawn:
+        assert not (set(sup_t.tolist()) & set(q_t.tolist()))
+        assert set(y_cls[sup_t].tolist()) == {0, 1}
+    assert clf_pipe[0].get_params()["reducer"].resample_queries is True
+
+    p_def = _pipeline(model, n_steps=2, random_state=7).fit(X, y)
+    p_off = _pipeline(
+        model, n_steps=2, resample_queries=False, random_state=7
+    ).fit(X, y)
+    pd.testing.assert_frame_equal(p_def[0].transform(X), p_off[0].transform(X))
+
+    seen_reads = []
+    orig_fit = type(model).fit
+
+    def spy_fit(self, X_fit, y_fit, *args, **kwargs):
+        seen_reads.append(np.asarray(y_fit))
+        return orig_fit(self, X_fit, y_fit, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_adaptive, "improves", lambda losses, floor: True)
+        mp.setattr(type(model), "fit", spy_fit)
+        red = encoders.AdaptiveReducer(
+            n_steps=2,
+            learning_rate=1e-2,
+            resample_queries=True,
+            random_state=5,
+        )
+        fitted = _pipeline(model, **red.get_params()).fit(X, y)
+    assert fitted[0].kept_ == "network"
+    np.testing.assert_array_equal(fitted[0].context_rows_, np.arange(len(y)))
+    support = red.split(len(y), np.random.default_rng(5))[0]
+    np.testing.assert_array_equal(seen_reads[1], y[support])
+    np.testing.assert_array_equal(seen_reads[2], y)
+
+    with pytest.raises(TypeError, match="resample_queries must be a bool"):
+        encoders.AdaptiveReducer(resample_queries="yes").check()  # type: ignore[arg-type]
+    assert sklearn_base.clone(red).get_params()["resample_queries"] is True
+    red.set_params(resample_queries=False)
+    assert red.resample_queries is False
+    state = dict(red.__getstate__())
+    state.pop("resample_queries", None)
+    old = encoders.AdaptiveReducer.__new__(encoders.AdaptiveReducer)
+    old.__setstate__(state)
+    assert old.resample_queries is False

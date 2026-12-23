@@ -107,6 +107,9 @@ MEMBER_SETTINGS: dict[str, Any] = {"members_per_step": None}
 """The setting added with steps through some members, at the value of the
 training before it, which ran every member."""
 
+EPISODE_SETTINGS: dict[str, Any] = {"resample_queries": False}
+"""The setting added with fresh per-step episode draws, at its default."""
+
 
 class AdaptiveReducer(sklearn_base.BaseEstimator):
     """The settings of a reducer that trains through the model.
@@ -248,6 +251,10 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             from the ``query_fraction`` of the rows, a positive integer, or
             ``None`` for every one of them. The autograd graph of a step
             grows with it.
+        resample_queries: Whether each step draws disjoint support and query
+            rows afresh from all training rows (excluding validation rows
+            and any purged gaps), while respecting grouping and chronology.
+            Defaults to ``False`` to preserve the fixed support/query split.
         members_per_step: The members of the model's ensemble that each
             training step runs, a positive integer, or ``None`` for every
             member. They are drawn anew at each step, without replacement,
@@ -284,6 +291,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         query_fraction: float = 0.2,
         support_size: int | None = None,
         query_size: int | None = 256,
+        resample_queries: bool = False,
         members_per_step: int | None = 1,
         block_dropout: float = 0.1,
         random_state: int | None = 0,
@@ -302,6 +310,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         self.query_fraction = query_fraction
         self.support_size = support_size
         self.query_size = query_size
+        self.resample_queries = resample_queries
         self.members_per_step = members_per_step
         self.block_dropout = block_dropout
         self.random_state = random_state
@@ -329,6 +338,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             **FORMER_SETTINGS,
             **LATER_SETTINGS,
             **MEMBER_SETTINGS,
+            **EPISODE_SETTINGS,
         }.items():
             state.setdefault(name, value)
         super().__setstate__(state)
@@ -410,6 +420,8 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             validation.check_scalar(
                 self.random_state, "random_state", numbers.Integral, min_val=0
             )
+        if not isinstance(self.resample_queries, bool):
+            raise TypeError("resample_queries must be a bool")
         if self.validation_fraction + self.query_fraction >= 1:
             raise ValueError(
                 "validation_fraction + query_fraction must be below 1, to"
@@ -1341,6 +1353,95 @@ def scored(
         return -np.log(density)
 
 
+def _draw_queries(
+    pool: _typing.IntArray,
+    n_queries: int,
+    rng: np.random.Generator,
+    askable: _typing.BoolArray | None,
+    stratify: _typing.IntArray | None,
+) -> _typing.IntArray:
+    """Draws up to ``n_queries`` sorted rows from ``pool``."""
+    eligible = (
+        pool[askable[pool]]
+        if askable is not None and askable[pool].any()
+        else pool
+    )
+    if n_queries >= len(eligible):
+        return np.sort(eligible)
+    if stratify is None:
+        return np.sort(rng.permutation(eligible)[:n_queries])
+    codes = stratify[eligible]
+    buckets = [
+        eligible[rng.permutation(np.flatnonzero(codes == code))].tolist()
+        for code in np.unique(codes)
+    ]
+    return _stratified_take(buckets, n_queries, rng)
+
+
+def _episode_fresh(
+    train_pool: _typing.IntArray,
+    n_support: int,
+    n_queries: int,
+    rng: np.random.Generator,
+    askable: _typing.BoolArray | None,
+    *,
+    stratify: _typing.IntArray | None = None,
+    groups: np.ndarray[Any, Any] | None = None,
+    chronological: bool = False,
+) -> tuple[_typing.IntArray, _typing.IntArray]:
+    """Draws disjoint ``(support, queries)`` afresh from ``train_pool``."""
+    n_sup = min(n_support, len(train_pool) - 1)
+    n_q = max(1, min(n_queries, len(train_pool) - n_sup))
+    if groups is not None:
+        sup_pool, q_pool = _split_two(
+            train_pool,
+            n_q / len(train_pool),
+            rng,
+            groups=groups,
+            stratify=stratify,
+            chronological=chronological,
+            min_first=n_sup,
+            min_first_groups=1,
+            min_second=1,
+            min_second_groups=1,
+        )
+        step_sup = _cap_support(
+            sup_pool, n_sup, stratify, rng, chronological=chronological
+        )
+        step_q = _draw_queries(q_pool, n_q, rng, askable, stratify)
+        return step_sup, step_q
+    if chronological:
+        ordered = np.sort(train_pool)
+        if stratify is None:
+            min_cut = n_sup
+        else:
+            required = {int(c) for c in np.unique(stratify[ordered])}
+            seen: set[int] = set()
+            min_cut = len(ordered)
+            for cut_i in range(1, len(ordered)):
+                seen.add(int(stratify[ordered[cut_i - 1]]))
+                if required <= seen:
+                    min_cut = max(cut_i, n_sup)
+                    break
+            if min_cut >= len(ordered):
+                raise ValueError(
+                    "cannot chronologically draw support covering every class"
+                    " while leaving at least 1 query row"
+                )
+        cut = int(rng.integers(min_cut, len(ordered)))
+        step_sup = _cap_support(
+            ordered[:cut], n_sup, stratify, rng, chronological=False
+        )
+        step_q = _draw_queries(ordered[cut:], n_q, rng, askable, stratify)
+        return step_sup, step_q
+    step_sup = _cap_support(
+        train_pool, n_sup, stratify, rng, chronological=False
+    )
+    rem = np.setdiff1d(train_pool, step_sup)
+    step_q = _draw_queries(rem, n_q, rng, askable, stratify)
+    return step_sup, step_q
+
+
 def _episode(
     supports: _typing.IntArray,
     queries: _typing.IntArray,
@@ -1350,6 +1451,9 @@ def _episode(
     askable: _typing.BoolArray | None = None,
     *,
     stratify: _typing.IntArray | None = None,
+    resample: bool = False,
+    groups: np.ndarray[Any, Any] | None = None,
+    chronological: bool = False,
 ) -> tuple[_typing.IntArray, _typing.IntArray]:
     """Draws a step's support rows and training queries, each from its own.
 
@@ -1365,11 +1469,26 @@ def _episode(
             most as many as there are; else ``n_queries`` of the others.
             ``None`` prefers every row.
         stratify: Optional integer class codes over all context rows.
+        resample: If ``True``, pool ``supports`` and ``queries`` and draw
+            disjoint roles afresh each step.
+        groups: Optional 1-D group labels over all context rows.
+        chronological: If ``True``, keep support rows earlier than queries.
 
     Returns:
         A tuple (support, queries) of sorted row positions, of
         ``supports`` and ``queries``.
     """
+    if resample:
+        return _episode_fresh(
+            np.union1d(supports, queries),
+            n_support,
+            n_queries,
+            rng,
+            askable,
+            stratify=stratify,
+            groups=groups,
+            chronological=chronological,
+        )
     if stratify is None:
         support = rng.permutation(supports)[:n_support]
         order = rng.permutation(queries)
@@ -1434,6 +1553,9 @@ def train(  # noqa: GS030 - scikit-learn's y.
     takes_nan: bool,
     floor: _typing.FloatArray | None = None,
     support_pool: _typing.IntArray | None = None,
+    *,
+    groups: np.ndarray[Any, Any] | None = None,
+    chronological: bool = False,
 ) -> tuple[Any, list[tuple[float, float]], int]:
     """Trains a network's weights by Adam, through a frozen backend.
 
@@ -1489,6 +1611,8 @@ def train(  # noqa: GS030 - scikit-learn's y.
             :func:`improves` on them. ``None`` keeps the best step.
         support_pool: Optional uncapped support row positions to draw episode
             support rows from; defaults to every row not in ``parts[1:]``.
+        groups: Optional 1-D group labels used when ``resample_queries=True``.
+        chronological: If ``True``, keep fresh episodes chronological.
 
     Returns:
         A tuple (kept, history, step): the snapshot of the step with the
@@ -1516,12 +1640,22 @@ def train(  # noqa: GS030 - scikit-learn's y.
         if support_pool is None
         else support_pool
     )
-    sizes = (len(support), min(len(queries), reducer.query_size or len(y)))
+    if reducer.resample_queries:
+        train_pool = np.union1d(supports, queries)
+        q_cap = (
+            len(queries) if reducer.query_size is None else reducer.query_size
+        )
+        sizes = (
+            len(support),
+            max(1, min(len(train_pool) - len(support), q_cap)),
+        )
+    else:
+        sizes = (len(support), min(len(queries), reducer.query_size or len(y)))
     # A backend fitted on a constant target has no members, and refuses the
     # pass with its own error.
     inner = getattr(backend, "estimator_", backend)
-    groups = getattr(inner, "member_groups_", None) or ()
-    n_members = sum(group.n_members for group in groups)
+    member_groups = getattr(inner, "member_groups_", None) or ()
+    n_members = sum(group.n_members for group in member_groups)
     per_step = reducer.members_per_step
     if per_step is not None and per_step >= n_members:
         per_step = None
@@ -1590,7 +1724,15 @@ def train(  # noqa: GS030 - scikit-learn's y.
     with torch.enable_grad(), differentiable.constant_context():
         for step in range(reducer.n_steps + 1):
             episode = _episode(
-                supports, queries, *sizes, rng, askable, stratify=codes
+                supports,
+                queries,
+                *sizes,
+                rng,
+                askable,
+                stratify=codes,
+                resample=reducer.resample_queries,
+                groups=groups,
+                chronological=chronological,
             )
             members = (
                 None
