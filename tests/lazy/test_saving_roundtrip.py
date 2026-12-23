@@ -548,6 +548,8 @@ with open({str(out_path)!r}, "w", encoding="utf-8") as f:
 def test_fresh_process_reloaded_model_predict_missing_checkpoint_error(
     tmp_path, monkeypatch
 ):
+    pytest.importorskip("causilo")
+    pytest.importorskip("torch")
     fakes.install("causilo", monkeypatch)
     rng = np.random.default_rng(758)
     X_tr = pd.DataFrame(rng.normal(size=(25, 3)), columns=["a", "b", "c"])
