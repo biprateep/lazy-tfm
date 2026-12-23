@@ -169,7 +169,8 @@ def test_envelope_metadata_and_strict_json():
         == "lazy.LazyModel"
     )
     _assert_estimator_equal(restored, est)
-    assert isinstance(restored.transform_input, tuple)
+    assert restored.transform_input == est.transform_input
+    assert type(restored.transform_input) is type(est.transform_input)
 
 
 @pytest.mark.parametrize(
@@ -782,6 +783,41 @@ def test_forged_class_refused_without_import(monkeypatch, forged_class):
 def test_malformed_envelope_and_unknown_tag_refused(bad_cfg):
     with pytest.raises(ValueError):
         lazy.from_config(bad_cfg)
+
+
+def test_unknown_param_with_version_mismatch_names_both_versions():
+    # Matching versions omit the version-mismatch suffix.
+    same_cfg = lazy.to_config(preprocessing.StandardScaler())
+    same_cfg["estimator"]["params"]["future_param"] = 1
+    with pytest.raises(TypeError, match="future_param") as same_exc:
+        lazy.from_config(same_cfg)
+    assert "config recorded" not in str(same_exc.value)
+
+    # Top-level and nested scikit-learn version mismatch.
+    sk_cfg = lazy.to_config(
+        lazy.LazyPipeline([("scale", preprocessing.StandardScaler())])
+    )
+    sk_cfg["sklearn_version"] = "9.9.0"
+    sk_cfg["estimator"]["params"]["steps"][0]["items"][1]["params"][
+        "future_param"
+    ] = 1
+    with pytest.raises(TypeError) as sk_exc:
+        lazy.from_config(sk_cfg)
+    msg = str(sk_exc.value)
+    assert "future_param" in msg
+    assert "sklearn_version='9.9.0'" in msg
+    assert f"installed {sklearn.__version__!r}" in msg
+
+    # lazy version mismatch (use Tabularizer, which has no **kwargs).
+    lazy_cfg = lazy.to_config(lazy.Tabularizer())
+    lazy_cfg["lazy_version"] = "9.9.0"
+    lazy_cfg["estimator"]["params"]["future_param"] = 1
+    with pytest.raises(TypeError) as lazy_exc:
+        lazy.from_config(lazy_cfg)
+    lazy_msg = str(lazy_exc.value)
+    assert "future_param" in lazy_msg
+    assert "lazy_version='9.9.0'" in lazy_msg
+    assert f"installed {lazy.__version__!r}" in lazy_msg
 
 
 @pytest.mark.parametrize(

@@ -806,11 +806,14 @@ def _decode_source(
     payload: Mapping[Any, Any],
     path: str,
     allowlist: Mapping[str, type[sklearn_base.BaseEstimator]],
+    version_note: str = "",
 ) -> tabularizer.Source:
     """Decodes a tagged :class:`lazy.encoders.Source`."""
     _require_exact_keys(payload, _SOURCE_KEYS, path)
     kwargs = {
-        name: _decode_value(payload[name], f"{path}.{name}", allowlist)
+        name: _decode_value(
+            payload[name], f"{path}.{name}", allowlist, version_note
+        )
         for name in _SOURCE_FIELDS
     }
     try:
@@ -823,11 +826,14 @@ def _decode_supervised(
     payload: Mapping[Any, Any],
     path: str,
     allowlist: Mapping[str, type[sklearn_base.BaseEstimator]],
+    version_note: str = "",
 ) -> _training.Supervised:
     """Decodes a tagged :class:`lazy.encoders.Supervised`."""
     _require_exact_keys(payload, _SUPERVISED_KEYS, path)
     kwargs = {
-        name: _decode_value(payload[name], f"{path}.{name}", allowlist)
+        name: _decode_value(
+            payload[name], f"{path}.{name}", allowlist, version_note
+        )
         for name in _SUPERVISED_FIELDS
     }
     try:
@@ -840,6 +846,7 @@ def _decode_mapping(
     payload: Mapping[Any, Any],
     path: str,
     allowlist: Mapping[str, type[sklearn_base.BaseEstimator]],
+    version_note: str = "",
 ) -> dict[Any, Any]:
     """Decodes a tagged mapping with arbitrary hashable keys."""
     _require_exact_keys(payload, _MAPPING_KEYS, path)
@@ -853,8 +860,12 @@ def _decode_mapping(
                 f"{path}.entries[{index}]: expected [key, value] list of "
                 "length 2"
             )
-        key = _decode_value(entry[0], f"{path}.entries[{index}][0]", allowlist)
-        val = _decode_value(entry[1], f"{path}.entries[{index}][1]", allowlist)
+        key = _decode_value(
+            entry[0], f"{path}.entries[{index}][0]", allowlist, version_note
+        )
+        val = _decode_value(
+            entry[1], f"{path}.entries[{index}][1]", allowlist, version_note
+        )
         try:
             hash(key)
         except TypeError as err:
@@ -876,6 +887,7 @@ def _decode_estimator(
     allowlist: Mapping[str, type[sklearn_base.BaseEstimator]],
     *,
     tagged: bool,
+    version_note: str = "",
 ) -> sklearn_base.BaseEstimator:
     """Decodes an estimator strictly through the static ``allowlist``."""
     if not isinstance(payload, Mapping):
@@ -906,13 +918,13 @@ def _decode_estimator(
                 f"{type(name).__name__}"
             )
         decoded_params[name] = _decode_value(
-            val, _child_key_path(params_path, name), allowlist
+            val, _child_key_path(params_path, name), allowlist, version_note
         )
     try:
         return cls(**decoded_params)
     except (TypeError, ValueError) as err:
         raise type(err)(
-            f"{path}: failed to construct {class_name}: {err}"
+            f"{path}: failed to construct {class_name}: {err}{version_note}"
         ) from err
 
 
@@ -920,6 +932,7 @@ def _decode_value(
     value: Any,
     path: str,
     allowlist: Mapping[str, type[sklearn_base.BaseEstimator]],
+    version_note: str = "",
 ) -> Any:
     """Recursively decodes a strict RFC 8259 JSON value."""
     if value is None or isinstance(value, (bool, int, str)):
@@ -932,7 +945,7 @@ def _decode_value(
         return value
     if isinstance(value, list):
         return [
-            _decode_value(item, f"{path}[{index}]", allowlist)
+            _decode_value(item, f"{path}[{index}]", allowlist, version_note)
             for index, item in enumerate(value)
         ]
     if isinstance(value, Mapping):
@@ -946,7 +959,9 @@ def _decode_value(
                 if not isinstance(items, list):
                     raise ValueError(f"{path}.items: expected list")
                 return tuple(
-                    _decode_value(item, f"{path}.items[{index}]", allowlist)
+                    _decode_value(
+                        item, f"{path}.items[{index}]", allowlist, version_note
+                    )
                     for index, item in enumerate(items)
                 )
             if tag == "float":
@@ -954,9 +969,9 @@ def _decode_value(
             if tag == "grid":
                 return _decode_grid(value, path)
             if tag == "source":
-                return _decode_source(value, path, allowlist)
+                return _decode_source(value, path, allowlist, version_note)
             if tag == "supervised":
-                return _decode_supervised(value, path, allowlist)
+                return _decode_supervised(value, path, allowlist, version_note)
             if tag == "timedelta":
                 return _decode_timedelta(value, path)
             if tag == "ndarray":
@@ -973,9 +988,15 @@ def _decode_value(
                     )
                 return _SCALAR_DTYPE_CLASSES[name]
             if tag == "mapping":
-                return _decode_mapping(value, path, allowlist)
+                return _decode_mapping(value, path, allowlist, version_note)
             if tag == "estimator":
-                return _decode_estimator(value, path, allowlist, tagged=True)
+                return _decode_estimator(
+                    value,
+                    path,
+                    allowlist,
+                    tagged=True,
+                    version_note=version_note,
+                )
             raise ValueError(f"{path}: unknown {_TYPE_TAG!r} tag {tag!r}")
         decoded: dict[str, Any] = {}
         for key, val in value.items():
@@ -985,7 +1006,7 @@ def _decode_value(
                     f"{type(key).__name__}"
                 )
             decoded[key] = _decode_value(
-                val, _child_key_path(path, key), allowlist
+                val, _child_key_path(path, key), allowlist, version_note
             )
         return decoded
     raise TypeError(
@@ -1100,7 +1121,26 @@ def from_config(config: Mapping[str, Any]) -> sklearn_base.BaseEstimator:
             )
     if "estimator" not in config:
         raise ValueError("config: missing required key 'estimator'")
+    import lazy  # noqa: PLC0415 - read runtime version without init cycle.
+
+    mismatches: list[str] = []
+    for meta_key, installed in (
+        ("lazy_version", lazy.__version__),
+        ("sklearn_version", sklearn.__version__),
+    ):
+        recorded = config.get(meta_key)
+        if isinstance(recorded, str) and recorded != installed:
+            mismatches.append(
+                f"{meta_key}={recorded!r} (installed {installed!r})"
+            )
+    version_note = (
+        f"; config recorded {', '.join(mismatches)}" if mismatches else ""
+    )
     allowlist = _allowlist()
     return _decode_estimator(
-        config["estimator"], "estimator", allowlist, tagged=False
+        config["estimator"],
+        "estimator",
+        allowlist,
+        tagged=False,
+        version_note=version_note,
     )
