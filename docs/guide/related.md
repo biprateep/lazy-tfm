@@ -55,8 +55,12 @@ lazy adds the following to every model:
 The packages do things that lazy does not. TabPFN
 (`FinetunedTabPFNRegressor`), TabICL (`FinetunedTabICLRegressor`) and
 `structured-data-models` fine-tune the weights on a dataset, and lazy does not
-(see [Can I fine-tune?](faq.md#can-i-fine-tune)). LimiX-2's package detects categorical columns heuristically,
-whereas lazy encodes only the columns `categorical_features` marks (see
+(see [Can I fine-tune?](faq.md#can-i-fine-tune)). LimiX-2's package detects numeric low-cardinality columns as categorical
+heuristically, whereas lazy never guesses numeric columns as categorical;
+by default (`categorical_features="from_dtype"`), it encodes unordered
+pandas `category` columns and auto-infers string or object categorical
+columns with a warning, or encodes only the columns explicitly passed to
+`categorical_features` (see
 [Categorical columns](limits.md#categorical-columns)). The FAQ lists the
 settings in which lazy differs from TabPFN's own (see [How does this differ
 from calling TabPFN

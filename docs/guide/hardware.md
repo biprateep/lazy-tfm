@@ -92,6 +92,7 @@ and not run.
 | TabFM | Not documented by TabFM; needs a GPU with bfloat16 support under mixed precision |
 | LimiX-2 | Possible in principle through the Triton build that ships with ROCm's PyTorch, which then runs LimiX's Triton kernels on the AMD GPU |
 | Kumo Tabular | Possible in principle: its optional Triton kernels would run through ROCm's Triton, and fall back to PyTorch where Triton is missing |
+| Causilo | Not mentioned by Causilo; v1.0 uses PyTorch's standard attention, and v1.5 disables its optional Triton kernels when `torch.version.hip` is set and falls back to PyTorch, so expected to work |
 
 On a CPU, the models run on Linux, macOS and Windows. On an
 NVIDIA GPU under Windows, LimiX-2 needs `triton`, which PyTorch installs on

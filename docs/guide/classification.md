@@ -288,8 +288,9 @@ and split-conformal prediction sets:
 permutation, and gradient methods (`"shapley"`, `"loco"`, `"permutation"`,
 `"gradient"`, `"integrated_gradients"`, and context `"loo"` and `"gradient"`),
 using {data}`~lazy.interp.CLASS_METRICS` (`"cde_loss"`, `"brier"`,
-`"log_loss"`, `"rps"`) or {data}`~lazy.interp.CLASS_PREDICTIONS`
-(`"p_true"`, `"p:<label>"`, `"entropy"`).
+`"log_loss"`, `"rps"`, plus {data}`~lazy.interp.CLASS_PREDICTIONS`:
+`"p_true"`, `"entropy"`), with `"p:<label>"` accepted alongside
+{data}`~lazy.interp.CLASS_PREDICTIONS`.
 
 Gradient attributions work across all six
 classifying backends, Kumo upstream ECOC, lazy's opt-in
