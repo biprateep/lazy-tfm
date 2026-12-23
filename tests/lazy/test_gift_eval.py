@@ -210,6 +210,14 @@ def test_gift_eval_registry_invariants_and_registered():
 
     unique_shards: dict[str, tuple[str, int]] = {}
     unique_configs: dict[tuple[str, ...], int] = {}
+    source_meta: dict[str, tuple[str, str]] = {}
+    verified_labels = {
+        "CC BY 4.0",
+        "CC BY-ND 4.0",
+        "CC BY-NC 3.0",
+        "CDLA-Sharing-1.0",
+        "not verified",
+    }
     n_fev_ov = 0
     n_chr_ov = 0
     n_m4 = 0
@@ -224,7 +232,17 @@ def test_gift_eval_registry_invariants_and_registered():
         assert task.default_n_rows == exp_rows > 0
         assert task.default_n_features == exp_feats > 0
         assert exp_w >= 1
-        assert task.license.startswith("other (research only; source: https://")
+        assert not task.license.startswith("other (")
+        assert task.license in verified_labels or task.license in (
+            f"not stated ({task.source_url})",
+            f"research only ({task.source_url})",
+        )
+        prev = source_meta.get(task.source)
+        cur = (task.source_url, task.license)
+        if prev is None:
+            source_meta[task.source] = cur
+        else:
+            assert prev == cur
         assert "not verified" in task.training_overlap_note
         assert "arXiv:2403.07815" in task.training_overlap_note
         src, freq_lbl, term = task.task_id.split("/")
@@ -266,6 +284,39 @@ def test_gift_eval_registry_invariants_and_registered():
     assert sum(unique_configs.values()) == 144_246
     assert sum(sz for _, sz in unique_shards.values()) == 1_175_107_096
 
+    assert len(source_meta) == 28
+    assert _gift_eval.DATASETS["m4_yearly_a_short"].license == "CC BY 4.0"
+    assert _gift_eval.DATASETS["electricity_h_short"].license == "CC BY 4.0"
+    assert _gift_eval.DATASETS["jena_weather_h_short"].license == "CC BY 4.0"
+    assert _gift_eval.DATASETS["ett1_h_short"].license == "CC BY-ND 4.0"
+    assert (
+        _gift_eval.DATASETS["hierarchical_sales_d_short"].license
+        == "CC BY-NC 3.0"
+    )
+    assert (
+        _gift_eval.DATASETS["bizitobs_l2c_h_short"].license
+        == "CDLA-Sharing-1.0"
+    )
+    assert (
+        _gift_eval.DATASETS["loop_seattle_h_short"].license
+        == "research only (https://github.com/zhiyongc/Seattle-Loop-Data)"
+    )
+    assert _gift_eval.DATASETS["solar_h_short"].license == (
+        "not stated (https://github.com/laiguokun/multivariate-time-series-data)"
+    )
+    assert (
+        _gift_eval.DATASETS["sz_taxi_h_short"].license
+        == "not stated (https://github.com/lehaifeng/T-GCN)"
+    )
+    assert (
+        _gift_eval.DATASETS["m_dense_h_short"].license
+        == "not stated (https://github.com/rdemedrano/crann_traffic)"
+    )
+    assert _gift_eval.DATASETS["bitbrains_fast_storage_h_short"].license == (
+        "not stated (https://atlarge-research.com/gwa-t-12/)"
+    )
+    assert _gift_eval.DATASETS["restaurant_d_short"].license == "not verified"
+
     listing = datasets.list_datasets()
     ge_rows = listing.loc[
         [name for name in listing.index if name.startswith(_gift_eval.PREFIX)]
@@ -274,6 +325,10 @@ def test_gift_eval_registry_invariants_and_registered():
     assert (ge_rows["n_rows"] > 0).all()
     assert (ge_rows["n_features"] > 0).all()
     assert (ge_rows["source"] == f"Hugging Face {_gift_eval.REPO_ID}").all()
+    expected_idx = [f"{_gift_eval.PREFIX}{t.name}" for t in _gift_eval.TASKS]
+    assert ge_rows.loc[expected_idx, "license"].tolist() == [
+        t.license for t in _gift_eval.TASKS
+    ]
     assert (listing["n_rows"] > 0).all()
 
 

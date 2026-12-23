@@ -135,6 +135,7 @@ class _Config:
     n_past: int
     has_med_long: bool
     source_url: str
+    license: str
     files: tuple[_forecasting.ForecastFile, ...]
     data_freq: str = ""
 
@@ -280,7 +281,6 @@ def _expand(cfg: _Config) -> tuple[_forecasting.ForecastTask, ...]:
         else tuple(f"target_{i}" for i in range(cfg.num_variates))
     )
     past_cols = tuple(f"past_{i}" for i in range(cfg.n_past))
-    license_str = f"other (research only; source: {cfg.source_url})"
     fev_ov = _OVERLAPS_FEV_BENCH.get((cfg.source, cfg.freq), ())
     chr_ov = _OVERLAPS_CHRONOS.get((cfg.source, cfg.freq), ())
     note = _overlap_note(cfg.source)
@@ -314,7 +314,7 @@ def _expand(cfg: _Config) -> tuple[_forecasting.ForecastTask, ...]:
                 files=cfg.files,
                 file_format="arrow_ipc",
                 freq=eff_freq,
-                license=license_str,
+                license=cfg.license,
                 overlaps_fev_bench=fev_ov,
                 overlaps_benchmarks=chr_ov,
                 training_overlap_note=note,
@@ -335,7 +335,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/4656379",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "m4_yearly/data-00000-of-00001.arrow",
@@ -353,7 +354,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/4656410",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "m4_quarterly/data-00000-of-00001.arrow",
@@ -371,7 +373,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/4656480",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "m4_monthly/data-00000-of-00001.arrow",
@@ -388,7 +391,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/4656522",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "m4_weekly/data-00000-of-00001.arrow",
@@ -406,7 +410,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/4656548",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "m4_daily/data-00000-of-00001.arrow",
@@ -423,7 +428,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/4656589",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "m4_hourly/data-00000-of-00001.arrow",
@@ -440,7 +446,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=True,
-        source_url="https://forecastingdata.org/",
+        source_url="https://archive.ics.uci.edu/dataset/321/electricityloaddiagrams20112014",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "electricity/15T/data-00000-of-00001.arrow",
@@ -457,7 +464,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=True,
-        source_url="https://forecastingdata.org/",
+        source_url="https://archive.ics.uci.edu/dataset/321/electricityloaddiagrams20112014",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "electricity/H/data-00000-of-00001.arrow",
@@ -474,7 +482,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://archive.ics.uci.edu/dataset/321/electricityloaddiagrams20112014",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "electricity/D/data-00000-of-00001.arrow",
@@ -491,7 +500,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://archive.ics.uci.edu/dataset/321/electricityloaddiagrams20112014",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "electricity/W/data-00000-of-00001.arrow",
@@ -509,7 +519,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=True,
-        source_url="https://forecastingdata.org/",
+        source_url="https://github.com/laiguokun/multivariate-time-series-data",
+        license="not stated (https://github.com/laiguokun/multivariate-time-series-data)",
         files=(
             _forecasting.ForecastFile(
                 "solar/10T/data-00000-of-00001.arrow",
@@ -526,7 +537,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=True,
-        source_url="https://forecastingdata.org/",
+        source_url="https://github.com/laiguokun/multivariate-time-series-data",
+        license="not stated (https://github.com/laiguokun/multivariate-time-series-data)",
         files=(
             _forecasting.ForecastFile(
                 "solar/H/data-00000-of-00001.arrow",
@@ -543,7 +555,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://github.com/laiguokun/multivariate-time-series-data",
+        license="not stated (https://github.com/laiguokun/multivariate-time-series-data)",
         files=(
             _forecasting.ForecastFile(
                 "solar/D/data-00000-of-00001.arrow",
@@ -560,7 +573,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://github.com/laiguokun/multivariate-time-series-data",
+        license="not stated (https://github.com/laiguokun/multivariate-time-series-data)",
         files=(
             _forecasting.ForecastFile(
                 "solar/W/data-00000-of-00001.arrow",
@@ -578,7 +592,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/4656014",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "hospital/data-00000-of-00001.arrow",
@@ -595,7 +610,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/4656009",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "covid_deaths/data-00000-of-00001.arrow",
@@ -612,7 +628,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/4656049",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "us_births/D/data-00000-of-00001.arrow",
@@ -629,7 +646,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/4656049",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "us_births/M/data-00000-of-00001.arrow",
@@ -646,7 +664,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/4656049",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "us_births/W/data-00000-of-00001.arrow",
@@ -664,7 +683,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/4656058",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "saugeenday/D/data-00000-of-00001.arrow",
@@ -681,7 +701,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/4656058",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "saugeenday/M/data-00000-of-00001.arrow",
@@ -698,7 +719,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/4656058",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "saugeenday/W/data-00000-of-00001.arrow",
@@ -716,7 +738,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/5129073",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "temperature_rain_with_missing/data-00000-of-00001.arrow",
@@ -733,7 +756,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=True,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/4656719",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "kdd_cup_2018_with_missing/H/data-00000-of-00001.arrow",
@@ -750,7 +774,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/4656719",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "kdd_cup_2018_with_missing/D/data-00000-of-00001.arrow",
@@ -767,7 +792,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://zenodo.org/records/4656022",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "car_parts_with_missing/data-00000-of-00001.arrow",
@@ -784,7 +810,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://forecastingdata.org/",
+        source_url="https://www.kaggle.com/competitions/recruit-restaurant-visitor-forecasting",
+        license="not verified",
         files=(
             _forecasting.ForecastFile(
                 "restaurant/data-00000-of-00001.arrow",
@@ -801,7 +828,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://data.mendeley.com/datasets/njdkntcpc9/1",
+        license="CC BY-NC 3.0",
         files=(
             _forecasting.ForecastFile(
                 "hierarchical_sales/D/data-00000-of-00001.arrow",
@@ -819,7 +847,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://data.mendeley.com/datasets/njdkntcpc9/1",
+        license="CC BY-NC 3.0",
         files=(
             _forecasting.ForecastFile(
                 "hierarchical_sales/W/data-00000-of-00001.arrow",
@@ -836,7 +865,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=True,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://github.com/zhiyongc/Seattle-Loop-Data",
+        license="research only (https://github.com/zhiyongc/Seattle-Loop-Data)",
         files=(
             _forecasting.ForecastFile(
                 "LOOP_SEATTLE/5T/data-00000-of-00001.arrow",
@@ -853,7 +883,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=True,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://github.com/zhiyongc/Seattle-Loop-Data",
+        license="research only (https://github.com/zhiyongc/Seattle-Loop-Data)",
         files=(
             _forecasting.ForecastFile(
                 "LOOP_SEATTLE/H/data-00000-of-00001.arrow",
@@ -870,7 +901,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://github.com/zhiyongc/Seattle-Loop-Data",
+        license="research only (https://github.com/zhiyongc/Seattle-Loop-Data)",
         files=(
             _forecasting.ForecastFile(
                 "LOOP_SEATTLE/D/data-00000-of-00001.arrow",
@@ -887,7 +919,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=True,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://github.com/lehaifeng/T-GCN",
+        license="not stated (https://github.com/lehaifeng/T-GCN)",
         files=(
             _forecasting.ForecastFile(
                 "SZ_TAXI/15T/data-00000-of-00001.arrow",
@@ -904,7 +937,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=0,
         has_med_long=False,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://github.com/lehaifeng/T-GCN",
+        license="not stated (https://github.com/lehaifeng/T-GCN)",
         files=(
             _forecasting.ForecastFile(
                 "SZ_TAXI/H/data-00000-of-00001.arrow",
@@ -921,7 +955,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=7,
         has_med_long=True,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://github.com/rdemedrano/crann_traffic",
+        license="not stated (https://github.com/rdemedrano/crann_traffic)",
         files=(
             _forecasting.ForecastFile(
                 "M_DENSE/H/data-00000-of-00001.arrow",
@@ -938,7 +973,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=1,
         n_past=7,
         has_med_long=False,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://github.com/rdemedrano/crann_traffic",
+        license="not stated (https://github.com/rdemedrano/crann_traffic)",
         files=(
             _forecasting.ForecastFile(
                 "M_DENSE/D/data-00000-of-00001.arrow",
@@ -956,6 +992,7 @@ _CONFIGS: tuple[_Config, ...] = (
         n_past=0,
         has_med_long=True,
         source_url="https://github.com/zhouhaoyi/ETDataset",
+        license="CC BY-ND 4.0",
         files=(
             _forecasting.ForecastFile(
                 "ett1/15T/data-00000-of-00001.arrow",
@@ -973,6 +1010,7 @@ _CONFIGS: tuple[_Config, ...] = (
         n_past=0,
         has_med_long=True,
         source_url="https://github.com/zhouhaoyi/ETDataset",
+        license="CC BY-ND 4.0",
         files=(
             _forecasting.ForecastFile(
                 "ett1/H/data-00000-of-00001.arrow",
@@ -990,6 +1028,7 @@ _CONFIGS: tuple[_Config, ...] = (
         n_past=0,
         has_med_long=False,
         source_url="https://github.com/zhouhaoyi/ETDataset",
+        license="CC BY-ND 4.0",
         files=(
             _forecasting.ForecastFile(
                 "ett1/D/data-00000-of-00001.arrow",
@@ -1007,6 +1046,7 @@ _CONFIGS: tuple[_Config, ...] = (
         n_past=0,
         has_med_long=False,
         source_url="https://github.com/zhouhaoyi/ETDataset",
+        license="CC BY-ND 4.0",
         files=(
             _forecasting.ForecastFile(
                 "ett1/W/data-00000-of-00001.arrow",
@@ -1025,6 +1065,7 @@ _CONFIGS: tuple[_Config, ...] = (
         n_past=0,
         has_med_long=True,
         source_url="https://github.com/zhouhaoyi/ETDataset",
+        license="CC BY-ND 4.0",
         files=(
             _forecasting.ForecastFile(
                 "ett2/15T/data-00000-of-00001.arrow",
@@ -1042,6 +1083,7 @@ _CONFIGS: tuple[_Config, ...] = (
         n_past=0,
         has_med_long=True,
         source_url="https://github.com/zhouhaoyi/ETDataset",
+        license="CC BY-ND 4.0",
         files=(
             _forecasting.ForecastFile(
                 "ett2/H/data-00000-of-00001.arrow",
@@ -1059,6 +1101,7 @@ _CONFIGS: tuple[_Config, ...] = (
         n_past=0,
         has_med_long=False,
         source_url="https://github.com/zhouhaoyi/ETDataset",
+        license="CC BY-ND 4.0",
         files=(
             _forecasting.ForecastFile(
                 "ett2/D/data-00000-of-00001.arrow",
@@ -1076,6 +1119,7 @@ _CONFIGS: tuple[_Config, ...] = (
         n_past=0,
         has_med_long=False,
         source_url="https://github.com/zhouhaoyi/ETDataset",
+        license="CC BY-ND 4.0",
         files=(
             _forecasting.ForecastFile(
                 "ett2/W/data-00000-of-00001.arrow",
@@ -1093,7 +1137,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=21,
         n_past=0,
         has_med_long=True,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://www.bgc-jena.mpg.de/wetter/weather_data.html",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "jena_weather/10T/data-00000-of-00001.arrow",
@@ -1110,7 +1155,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=21,
         n_past=0,
         has_med_long=True,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://www.bgc-jena.mpg.de/wetter/weather_data.html",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "jena_weather/H/data-00000-of-00001.arrow",
@@ -1127,7 +1173,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=21,
         n_past=0,
         has_med_long=False,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://www.bgc-jena.mpg.de/wetter/weather_data.html",
+        license="CC BY 4.0",
         files=(
             _forecasting.ForecastFile(
                 "jena_weather/D/data-00000-of-00001.arrow",
@@ -1144,7 +1191,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=2,
         n_past=5,
         has_med_long=True,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://atlarge-research.com/gwa-t-12/",
+        license="not stated (https://atlarge-research.com/gwa-t-12/)",
         files=(
             _forecasting.ForecastFile(
                 "bitbrains_fast_storage/5T/data-00000-of-00001.arrow",
@@ -1161,7 +1209,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=2,
         n_past=5,
         has_med_long=False,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://atlarge-research.com/gwa-t-12/",
+        license="not stated (https://atlarge-research.com/gwa-t-12/)",
         files=(
             _forecasting.ForecastFile(
                 "bitbrains_fast_storage/H/data-00000-of-00001.arrow",
@@ -1178,7 +1227,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=2,
         n_past=5,
         has_med_long=True,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://atlarge-research.com/gwa-t-12/",
+        license="not stated (https://atlarge-research.com/gwa-t-12/)",
         files=(
             _forecasting.ForecastFile(
                 "bitbrains_rnd/5T/data-00000-of-00001.arrow",
@@ -1195,7 +1245,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=2,
         n_past=5,
         has_med_long=False,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://atlarge-research.com/gwa-t-12/",
+        license="not stated (https://atlarge-research.com/gwa-t-12/)",
         files=(
             _forecasting.ForecastFile(
                 "bitbrains_rnd/H/data-00000-of-00001.arrow",
@@ -1212,7 +1263,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=2,
         n_past=35,
         has_med_long=True,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://github.com/BizITObs/BizITObservabilityData",
+        license="CDLA-Sharing-1.0",
         files=(
             _forecasting.ForecastFile(
                 "bizitobs_application/data-00000-of-00001.arrow",
@@ -1229,7 +1281,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=2,
         n_past=34,
         has_med_long=True,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://github.com/BizITObs/BizITObservabilityData",
+        license="CDLA-Sharing-1.0",
         files=(
             _forecasting.ForecastFile(
                 "bizitobs_service/data-00000-of-00001.arrow",
@@ -1246,7 +1299,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=7,
         n_past=2,
         has_med_long=True,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://github.com/BizITObs/BizITObservabilityData",
+        license="CDLA-Sharing-1.0",
         files=(
             _forecasting.ForecastFile(
                 "bizitobs_l2c/5T/data-00000-of-00001.arrow",
@@ -1263,7 +1317,8 @@ _CONFIGS: tuple[_Config, ...] = (
         num_variates=7,
         n_past=2,
         has_med_long=True,
-        source_url="https://huggingface.co/datasets/Salesforce/GiftEval",
+        source_url="https://github.com/BizITObs/BizITObservabilityData",
+        license="CDLA-Sharing-1.0",
         files=(
             _forecasting.ForecastFile(
                 "bizitobs_l2c/H/data-00000-of-00001.arrow",
