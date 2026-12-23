@@ -110,7 +110,7 @@ def _resolve(name: str) -> tuple[str, type[_base.BaseEncoder]]:
         replacement = _DEPRECATED_ENCODERS[name]
         _warnings.warn(
             f"encoder name {name!r} was renamed to {replacement!r};"
-            f" {name!r} will be removed in lazy 0.9.0",
+            f" {name!r} will be removed in lazy 0.12",
             FutureWarning,
         )
         name = replacement

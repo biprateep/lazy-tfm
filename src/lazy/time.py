@@ -3230,7 +3230,7 @@ class Spectrum(PowerSpectrum):
     """Deprecated alias for :class:`PowerSpectrum`.
 
     Emits :class:`FutureWarning` on initialization and will be removed in
-    lazy 0.9.0.
+    lazy 0.12.
     """
 
     def __init__(  # noqa: D107 - arguments documented on PowerSpectrum.
@@ -3246,7 +3246,7 @@ class Spectrum(PowerSpectrum):
     ) -> None:
         _warnings.warn(
             "lazy.time.Spectrum was renamed to lazy.time.PowerSpectrum;"
-            " Spectrum will be removed in lazy 0.9.0",
+            " Spectrum will be removed in lazy 0.12",
             FutureWarning,
         )
         super().__init__(

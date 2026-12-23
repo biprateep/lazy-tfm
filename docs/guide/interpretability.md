@@ -115,7 +115,7 @@ The scores come from the registry of {mod}`lazy.metrics`, which `score` and
 `evaluate` use too, and are negated, so that a positive attribution means that
 the feature improves the prediction. Scores and continuous `"entropy"` are
 computed on one grid for every feature set ({doc}`distributions` defines the
-scores). Pass `y_grid` to choose that grid explicitly. Otherwise, `explain` and
+scores). Pass `y_grid` (or `y_grid="native"` for a fitted estimator's `native_grid`) to choose that grid explicitly. Otherwise, `explain` and
 `buildup` use the fitted model's `grid_` when fitted; on an unfitted model,
 scores use `default_grid` over `y` and `y_context`, whereas `"entropy"` uses
 `default_grid` over `y_context` alone so it does not depend on `y`.

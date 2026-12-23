@@ -130,8 +130,9 @@ Let $z_s$ be the standardized columns of source $s$ in a row: an embedding, or
 a column's block of statistics, as {doc}`encoders` standardizes it, a missing
 item's columns set to 0, or the
 row's columns of the table that `remainder` gives, standardized with the mean
-and standard deviation of the context's finite values (`remainder_mean_` and
-`remainder_scale_`), a missing or infinite value set to 0, the mean. Each
+and standard deviation of the finite values of the support rows and training
+queries (`remainder_mean_` and `remainder_scale_`, excluding validation queries),
+a missing or infinite value set to 0, the mean. Each
 source is multiplied by its factor $w_s$ of `weights_`, as the default ranks it,
 and all by one number $c$, so that the columns of
 
@@ -139,7 +140,9 @@ $$
 x = c\,[w_1 z_1, \dots, w_S z_S]
 $$
 
-have a variance of 1 on average over the context. A source whose factor is 0
+have a variance of 1 on average over the support rows and training queries. When
+the network is kept, these fitting-only moments and weights remain stored on the
+`Tabularizer`; when the default is kept, the full-context moments remain. A source whose factor is 0
 but to which the default still gives columns, as `weight=0` beside a shared
 budget gives it the columns that no other source claims, has $w_s = 1$ here:
 its weight sets its claim on the budget, and the network still reads it. Let
@@ -180,8 +183,9 @@ prediction.
 At step 0, each layer's weights are drawn from a normal distribution of
 variance 1 over its number of inputs, from `random_state`; then each unit is
 scaled and shifted so that its value before $\tanh$, or each output column,
-has mean 0 and variance 1 over the context (over the rows that have the item,
-for a source's own layers). No unit starts saturated, and every column starts
+has mean 0 and variance 1 over the support rows and training queries (excluding
+validation queries, and over the rows among them that have the item for a
+source's own layers). No unit starts saturated, and every column starts
 standardized. Weight decay, `weight_decay` (0.01 by default), shrinks each
 weight at each step, as AdamW does: by `learning_rate * weight_decay` of
 itself. These settings are a first choice, which the pilot will revisit.
@@ -351,13 +355,29 @@ never worse than the default on $V_2$, up to that margin.
 
 `history_` holds
 $L_Q$ at each step run and $L_V$ on $V_1$ where it ran (`NaN` elsewhere), in
-the columns `train_nll` and `validation_nll`, or `train_crps` and
-`validation_crps`; `best_step_` the network's best step; `kept_` whether the
+the columns `train_nll` and `validation_nll`, `train_crps` and
+`validation_crps`, or for classifiers `train_log_loss`/`validation_log_loss`,
+`train_brier`/`validation_brier`, or `train_rps`/`validation_rps`; `best_step_` the network's best step; `kept_` whether the
 Tabularizer kept the network (`"network"`) or the default (`"default"`);
 `default_loss_` $L_V^0$, on $V_2$; and `context_rows_` the rows of the
 model's context. `LazyPipeline.provenance_` records `kept_` under
 `"trained"`, by the step's name. A module has no floor: its best step is
 kept, step 0 is the module as given, and all of $V$ chooses its step.
+
+Pass `validation` on `Tabularizer` (not on `AdaptiveReducer`) and optional
+`groups` to honor grouped or chronological validation splits. An adaptive
+reducer uses **only the last fold** of `validation` and trains once, so
+passing `validation=5` still trains one network, not five. `Tabularizer`
+requests `groups` by default under scikit-learn metadata routing, so grouped
+searches propagate `groups` automatically with no extra `set_fit_request`
+call; explicit `tabularizer__groups=` also works. Leaving `validation=None`
+and `groups=None` preserves the default random split from `random_state`. The
+final resolved fold supplies the training and held-out pools, which are split
+into `(support, queries)` and `(choosing, deciding)` with zero group overlap
+and chronological ordering when applicable; separate `(X_val, y_val)` pairs are
+rejected with `ValueError`. After fitting, `tab.split_provenance_` records the
+resolved `SplitProvenance`. `random_state` still seeds sub-splits, episodes,
+dropout, and step-0 weights while a splitter's own seed governs its outer fold.
 
 A kept network's model reads, as its context, the support rows and the
 validation queries, whose columns the network was never fitted to, and not the
@@ -387,6 +407,14 @@ none, and its model read every row.
   steps and the model once more, and predicts the validation queries of
   $V_2$, for the default's loss. Given parameters, as metadata routing passes them, it
   also fits the model with them on the whole context before the training.
+- During reducer training and validation, `Tabularizer` fits its standardization
+  moments (`mean_`, `scale_`, `remainder_mean_`, `remainder_scale_`, and
+  `weights_`), the global scale $c$, step-0 layer initialization, and clones of
+  steps between `Tabularizer` and the model on the support rows and training
+  queries only, excluding both validation splits ($V_1$ and $V_2$). Steps before
+  `Tabularizer`, `remainder` and `categorical_encoder` transformers fitted
+  during the initial `Tabularizer` pass, and data-dependent encoders such as
+  `stretch="context"` or `Network(train=...)` still read every context row.
 - The items are encoded once, and the network trains on their embeddings, in
   float64 on the CPU. The model's pass runs on the model's device.
 - The model needs a differentiable forward pass, and every step between the
@@ -422,4 +450,9 @@ none, and its model read every row.
   its column, whose gradient is zero ({doc}`interpretability`, "Models that
   rank their inputs"). Training runs on the exact ranks, so the network
   learns only through the values themselves, not through their ranks.
-- Parameters given to `fit` for a step reach the first fit of each step only.
+- Parameters given to `fit` for later steps and the model (via
+  `step__param` or scikit-learn metadata routing) are forwarded to the
+  training support fit, the default comparison fit, and the final fits after
+  training. Scalars and `None` pass through unchanged, row-indexed values
+  matching the context length along axis 0 are sliced to the rows each fit
+  sees, and any other non-scalar value raises `ValueError`.

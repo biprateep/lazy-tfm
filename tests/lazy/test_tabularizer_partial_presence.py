@@ -276,9 +276,10 @@ def test_pls_fold_local_scaling_matches_manual_zero_imputed_nipals():
     held = np.array([0, 1, 2, 6, 7], dtype=np.intp)
     others = np.ones(n_rows, dtype=bool)
     others[held] = False
+    train = np.flatnonzero(others)
 
     fold = tabularizer._Fold.of(
-        np.where(obs, raw, 0.0), y, held, eps, observed=obs
+        np.where(obs, raw, 0.0), y, train, held, eps, observed=obs
     )
     # Fold moments use only training-fold observed values (no leakage).
     train_raw = np.where(obs[others], raw[others], np.nan)
@@ -292,7 +293,7 @@ def test_pls_fold_local_scaling_matches_manual_zero_imputed_nipals():
     raw_pert = raw.copy()
     raw_pert[held] += 100.0
     fold_pert = tabularizer._Fold.of(
-        np.where(obs, raw_pert, 0.0), y, held, eps, observed=obs
+        np.where(obs, raw_pert, 0.0), y, train, held, eps, observed=obs
     )
     step_a = next(fold.steps)
     step_b = next(fold_pert.steps)
