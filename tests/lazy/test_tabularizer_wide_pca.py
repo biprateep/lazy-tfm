@@ -449,7 +449,7 @@ def test_gram_pca_handles_constant_source_and_eigh_failure_fallback(
 
     monkeypatch.setattr(tabularizer.linalg, "eigh", _eigh_fails)
     assert tabularizer._principal_components_gram(rows, 5, eps) is None
-    monkeypatch.setattr(tabularizer, "_GRAM_MIN_BYTES", 0)
+    monkeypatch.setattr(tabularizer, "_LARGE_TABLE_BYTES", 0)
     want = tabularizer._principal_components_svd(rows, 5, eps)
     got = tabularizer._principal_components(rows, 5, eps)
     np.testing.assert_array_equal(got[1], want[1])
@@ -482,12 +482,12 @@ def test_gram_pca_switch_threshold_requires_aspect_and_256_mib_floor(
         assert calls == ["svd"]
 
     # Verify default byte floor is strictly 256 MiB (so 512 x 60,000 stays SVD).
-    assert tabularizer._GRAM_MIN_BYTES == 256 * 1024 * 1024
-    assert 8 * 512 * 60_000 < tabularizer._GRAM_MIN_BYTES
-    assert 8 * 512 * 614_600 >= tabularizer._GRAM_MIN_BYTES
+    assert tabularizer._LARGE_TABLE_BYTES == 256 * 1024 * 1024
+    assert 8 * 512 * 60_000 < tabularizer._LARGE_TABLE_BYTES
+    assert 8 * 512 * 614_600 >= tabularizer._LARGE_TABLE_BYTES
 
     # Lower only the byte floor to verify the p >= 4 * n boundary directly.
-    monkeypatch.setattr(tabularizer, "_GRAM_MIN_BYTES", 0)
+    monkeypatch.setattr(tabularizer, "_LARGE_TABLE_BYTES", 0)
     calls.clear()
     tabularizer._principal_components(rng.normal(size=(32, 127)), 4, eps)
     assert calls == ["svd"]
@@ -505,7 +505,7 @@ def test_gram_pca_end_to_end_fit_caps_peak_allocation(monkeypatch):
     monkeypatch.setattr(tabularizer, "_PROJECT_CHUNK_BYTES", 128 * 1024)
     monkeypatch.setattr(tabularizer, "_PROJECT_MIN_ROWS", 4)
     monkeypatch.setattr(tabularizer, "_VAR_CHUNK_BYTES", 128 * 1024)
-    monkeypatch.setattr(tabularizer, "_GRAM_MIN_BYTES", 0)
+    monkeypatch.setattr(tabularizer, "_LARGE_TABLE_BYTES", 0)
     monkeypatch.setattr(tabularizer, "_GRAM_TILE_BYTES", 128 * 1024)
 
     tab = tabularizer.Tabularizer(

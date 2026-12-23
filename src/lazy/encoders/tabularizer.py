@@ -4225,7 +4225,6 @@ def _context_mean(
 
 # Entry and conditioning thresholds for the column-blocked row-Gram PCA route.
 _GRAM_MIN_ASPECT = 4
-_GRAM_MIN_BYTES = 256 * 1024 * 1024
 _GRAM_TILE_BYTES = 32 * 1024 * 1024
 _GRAM_ERROR_BUDGET = 1e-6
 _GRAM_RANK_SAFETY = 100.0
@@ -4351,7 +4350,7 @@ def _principal_components(
     """
     n_rows, n_cols = standardized.shape
     if n_cols >= _GRAM_MIN_ASPECT * n_rows and 8 * n_rows * n_cols >= (
-        _GRAM_MIN_BYTES
+        _LARGE_TABLE_BYTES
     ):
         gram_result = _principal_components_gram(
             standardized, n_components, eps
