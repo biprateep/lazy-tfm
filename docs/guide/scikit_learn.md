@@ -70,6 +70,40 @@ A search names a parameter of the model `<step>__<parameter>`, here
 `sample_weight`, in `transform` at prediction needs scikit-learn's own
 `Pipeline`.
 
+## Validation splits
+
+Internal validation for {class}`~lazy.encoders.AdaptiveReducer` and
+{class}`~lazy.Tabularizer` with `reducer="pls"` (or `table="pls"`) accepts a
+`validation` parameter with five forms:
+
+- An integer `k >= 2`: K-fold cross-validation (`StratifiedKFold` when
+  classifying, `GroupKFold` or `StratifiedGroupKFold` when `groups` is given,
+  or `KFold` otherwise), shuffled from `random_state` where applicable.
+- A scikit-learn CV splitter (any object with a callable `split` method, such
+  as `GroupKFold` or `TimeSeriesSplit`).
+- An iterable or generator of `(train, val)` integer index pairs.
+- A 1-D array of holdout indices or a boolean holdout mask (accepted by
+  `AdaptiveReducer`; `pls` cross-validation requires at least 2 folds).
+- A separate `(X_val, y_val)` 2-tuple, which is rejected with `ValueError` by
+  internal-only consumers (`AdaptiveReducer` and `pls`).
+
+For `Tabularizer` inside a `LazyPipeline`, pass `groups` either via explicit
+step prefixing (`pipe.fit(X, y, tabularizer__groups=groups)`) or through
+scikit-learn metadata routing (`sklearn.set_config(enable_metadata_routing=True)`
+with `tab.set_fit_request(groups=True)` and `pipe.fit(X, y, groups=groups)`).
+After fitting, `tab.split_provenance_` records the immutable `SplitProvenance`
+describing the resolved split (`kind`, `n_rows`, `n_splits`, `splitter_name`,
+`grouped`, `chronological`, `covered_rows`, `uncovered_rows`, and
+`random_state`).
+
+Changing the fold count changes cost linearly: `pls` fits NIPALS once per fold
+per source it reduces, and `AdaptiveReducer` partitions the final resolved
+fold once with no extra outer refit. Leaving `validation=None` and
+`groups=None` keeps the default random splits and `random_state` seeding. When
+`validation` is passed as a splitter with its own `random_state`, that
+splitter's seed governs its folds while the estimator's `random_state`
+continues to seed sub-splits, dropout, and network initialization.
+
 ## Scorers
 
 scikit-learn's named scorers score `predict`, one number per row.

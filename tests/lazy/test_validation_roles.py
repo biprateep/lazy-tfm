@@ -5,12 +5,15 @@
 from __future__ import annotations
 
 import dataclasses
+import pickle
 from typing import Any
 
 import fakes
 import numpy as np
 import pandas as pd
 import pytest
+import sklearn
+from sklearn import base as sklearn_base
 from sklearn import model_selection
 from sklearn import preprocessing
 
@@ -97,6 +100,7 @@ def _install_role_tracer(
     state: dict[str, Any] = {
         "in_fit_through": False,
         "in_floor": False,
+        "in_resolve_split": False,
         "full_row_ids": None,
         "last_joined": None,
     }
@@ -108,6 +112,7 @@ def _install_role_tracer(
     orig_standardized = tabularizer._standardized
     orig_initial = _adaptive.initial
     orig_split = _adaptive.AdaptiveReducer.split
+    orig_resolve_split = _adaptive.AdaptiveReducer.resolve_split
     orig_scaler_fit = preprocessing.StandardScaler.fit
     orig_model_fit = lazy.LazyModel.fit
 
@@ -131,7 +136,11 @@ def _install_role_tracer(
     def traced_split(self, n_rows, rng, *, stratify=None):
         parts = orig_split(self, n_rows, rng, stratify=stratify)
         row_ids = state["full_row_ids"]
-        if state["in_fit_through"] and row_ids is not None:
+        if (
+            state["in_fit_through"]
+            and not state["in_resolve_split"]
+            and row_ids is not None
+        ):
             support, queries, choosing, deciding = parts
             trace.split_parts.append(
                 (
@@ -142,6 +151,42 @@ def _install_role_tracer(
                 )
             )
         return parts
+
+    def traced_resolve_split(
+        self,
+        X,
+        y,
+        rng,
+        *,
+        groups=None,
+        stratify=None,
+        validation_spec=None,
+    ):
+        state["in_resolve_split"] = True
+        try:
+            result = orig_resolve_split(
+                self,
+                X,
+                y,
+                rng,
+                groups=groups,
+                stratify=stratify,
+                validation_spec=validation_spec,
+            )
+        finally:
+            state["in_resolve_split"] = False
+        row_ids = state["full_row_ids"]
+        if state["in_fit_through"] and row_ids is not None:
+            support, queries, choosing, deciding = result[0]
+            trace.split_parts.append(
+                (
+                    frozenset(row_ids[int(pos)] for pos in support),
+                    frozenset(row_ids[int(pos)] for pos in queries),
+                    frozenset(row_ids[int(pos)] for pos in choosing),
+                    frozenset(row_ids[int(pos)] for pos in deciding),
+                )
+            )
+        return result
 
     def traced_floor(self, *args, **kwargs):
         state["in_floor"] = True
@@ -239,6 +284,9 @@ def _install_role_tracer(
     monkeypatch.setattr(tabularizer, "_standardized", traced_standardized)
     monkeypatch.setattr(_adaptive, "initial", traced_initial)
     monkeypatch.setattr(_adaptive.AdaptiveReducer, "split", traced_split)
+    monkeypatch.setattr(
+        _adaptive.AdaptiveReducer, "resolve_split", traced_resolve_split
+    )
     monkeypatch.setattr(preprocessing.StandardScaler, "fit", traced_scaler_fit)
     monkeypatch.setattr(lazy.LazyModel, "fit", traced_model_fit)
     return trace
@@ -256,6 +304,8 @@ def _make_pipeline(
     with_scaler: bool = True,
     columns: Any = None,
     reducer: Any = None,
+    reducer_validation: Any = None,
+    tab_validation: Any = None,
 ) -> lazy.LazyPipeline:
     """Creates a CPU-only fake-TabPFN pipeline starting with Tabularizer."""
     if columns is None:
@@ -269,6 +319,7 @@ def _make_pipeline(
             validate_first=validate_first,
             validate_every=1,
             patience=None,
+            validation=reducer_validation,
             random_state=random_state,
         )
     tab = lazy.Tabularizer(
@@ -277,6 +328,7 @@ def _make_pipeline(
         table=table,
         statistics=False,
         reducer=reducer,
+        validation=tab_validation,
     )
     model = lazy.LazyModel(
         "tabpfn", n_estimators=2, device="cpu", progress=False, **DIFFERENTIABLE
@@ -746,3 +798,321 @@ def test_supervised_regression_bin_edges_ignore_held_rows(
     q_all, _ = run_trainer(y, 0.0)
     assert len(q_all) == 1
     np.testing.assert_array_equal(np.sort(q_all[0]), np.sort(y))
+
+
+@pytest.mark.parametrize("route_mode", ["prefix", "metadata_routing"])
+def test_grouped_nested_cv_adaptive_reducer_has_zero_group_overlap(
+    monkeypatch: pytest.MonkeyPatch, route_mode: str
+) -> None:
+    fakes.install("tabpfn", monkeypatch)
+    X, y, _ = _make_dataset(n_rows=120, seed=12)
+    groups = np.arange(len(y)) % 12
+    trace = _install_role_tracer(monkeypatch, _row_id_lookup(X))
+
+    outer = model_selection.GroupKFold(n_splits=3)
+    inner = model_selection.GroupKFold(n_splits=2)
+    internal = model_selection.GroupKFold(n_splits=2)
+    base_scorer = metrics.density_scorer("auto")
+
+    for outer_train, outer_test in outer.split(X, y, groups=groups):
+        trace.split_parts.clear()
+        outer_test_set = frozenset(int(i) for i in outer_test)
+        pipe = _make_pipeline(
+            n_steps=1, validate_first=1, hidden=8, reducer_validation=internal
+        )
+        if route_mode == "metadata_routing":
+            with sklearn.config_context(enable_metadata_routing=True):
+                pipe[0].set_fit_request(groups=True)
+                search = model_selection.GridSearchCV(
+                    pipe,
+                    param_grid={"tabularizer__reducer__hidden": [6, 8]},
+                    cv=inner,
+                    scoring=base_scorer,
+                    refit=True,
+                )
+                search.fit(
+                    X.iloc[outer_train],
+                    y[outer_train],
+                    groups=groups[outer_train],
+                )
+        else:
+            search = model_selection.GridSearchCV(
+                pipe,
+                param_grid={"tabularizer__reducer__hidden": [6, 8]},
+                cv=inner,
+                scoring=base_scorer,
+                refit=True,
+            )
+            search.fit(
+                X.iloc[outer_train],
+                y[outer_train],
+                groups=groups[outer_train],
+                tabularizer__groups=groups[outer_train],
+            )
+        assert len(trace.split_parts) == 2 * inner.n_splits + 1
+        for parts in trace.split_parts:
+            part_groups = [
+                frozenset(int(groups[i]) for i in part) for part in parts
+            ]
+            for i in range(4):
+                assert parts[i]
+                assert (parts[i] & outer_test_set) == set()
+                for j in range(i + 1, 4):
+                    assert (part_groups[i] & part_groups[j]) == set()
+        prov = search.best_estimator_[0].split_provenance_
+        assert prov is not None
+        assert prov.grouped is True
+        assert prov.splitter_name == "GroupKFold"
+
+
+@pytest.mark.parametrize("spec_owner", ["reducer", "tabularizer"])
+def test_temporal_nested_cv_adaptive_reducer_is_strictly_chronological(
+    monkeypatch: pytest.MonkeyPatch, spec_owner: str
+) -> None:
+    fakes.install("tabpfn", monkeypatch)
+    X, y, _ = _make_dataset(n_rows=240, seed=13)
+    trace = _install_role_tracer(monkeypatch, _row_id_lookup(X))
+
+    outer = model_selection.TimeSeriesSplit(n_splits=3)
+    inner = model_selection.TimeSeriesSplit(n_splits=2)
+    internal = model_selection.TimeSeriesSplit(n_splits=3)
+    base_scorer = metrics.density_scorer("auto")
+
+    for outer_train, outer_test in outer.split(X, y):
+        trace.split_parts.clear()
+        trace.scaling_rows.clear()
+        trace.later_fit_rows.clear()
+        outer_test_set = frozenset(int(i) for i in outer_test)
+        kw = (
+            {"reducer_validation": internal}
+            if spec_owner == "reducer"
+            else {"tab_validation": internal}
+        )
+        pipe = _make_pipeline(n_steps=1, validate_first=1, hidden=8, **kw)
+        search = model_selection.GridSearchCV(
+            pipe,
+            param_grid={"tabularizer__reducer__hidden": [6, 8]},
+            cv=inner,
+            scoring=base_scorer,
+            refit=True,
+        )
+        search.fit(X.iloc[outer_train], y[outer_train])
+        assert len(trace.split_parts) == 2 * inner.n_splits + 1
+        for parts, scaling, later_rows in zip(
+            trace.split_parts,
+            trace.scaling_rows,
+            trace.later_fit_rows,
+            strict=True,
+        ):
+            support, queries, choosing, deciding = parts
+            assert max(support) < min(queries)
+            assert max(queries) < min(choosing)
+            assert max(choosing) < min(deciding)
+            fitting = support | queries
+            assert scaling == fitting
+            assert later_rows == fitting
+            assert (fitting & outer_test_set) == set()
+        prov = search.best_estimator_[0].split_provenance_
+        assert prov is not None
+        assert prov.chronological is True
+        assert prov.splitter_name == "TimeSeriesSplit"
+
+
+def test_pls_respects_grouped_and_temporal_splits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    X, y, groups = _make_dataset(n_rows=60, seed=14)
+    seen: list[tuple[np.ndarray, np.ndarray]] = []
+    orig_of = tabularizer._Fold.of
+
+    def spy_of(centred, target, train, held, eps, *, observed=None):
+        seen.append((np.asarray(train).copy(), np.asarray(held).copy()))
+        return orig_of(centred, target, train, held, eps, observed=observed)
+
+    monkeypatch.setattr(tabularizer._Fold, "of", spy_of)
+
+    def make_tab(validation):
+        return lazy.Tabularizer(
+            {"curve": lazy.image.Pixels(size=1, n_channels=4)},
+            n_columns=2,
+            table="reduce",
+            reducer="pls",
+            statistics=False,
+            validation=validation,
+        )
+
+    # Explicit GroupKFold(3).
+    seen.clear()
+    tab_gkf = make_tab(model_selection.GroupKFold(n_splits=3))
+    tab_gkf.fit(X, y, groups=groups)
+    assert len(seen) >= 3
+    for train, held in seen:
+        assert not (set(groups[train]) & set(groups[held]))
+    assert tab_gkf.split_provenance_ is not None
+    assert tab_gkf.split_provenance_.grouped is True
+    assert tab_gkf.split_provenance_.n_splits == 3
+
+    # Default validation=None with groups still enforces zero group overlap.
+    seen.clear()
+    tab_grp = make_tab(None)
+    tab_grp.fit(X, y, groups=groups)
+    assert len(seen) >= 5
+    for train, held in seen:
+        assert not (set(groups[train]) & set(groups[held]))
+    assert tab_grp.split_provenance_ is not None
+    assert tab_grp.split_provenance_.grouped is True
+
+    # TimeSeriesSplit(3) enforces strict chronology on every fold.
+    seen.clear()
+    tab_ts = make_tab(model_selection.TimeSeriesSplit(n_splits=3))
+    tab_ts.fit(X, y)
+    assert len(seen) >= 3
+    for train, held in seen:
+        assert int(train.max()) < int(held.min())
+    assert tab_ts.split_provenance_ is not None
+    assert tab_ts.split_provenance_.chronological is True
+    assert tab_ts.split_provenance_.n_splits == 3
+
+
+def test_pls_fold_y_scaling_ignores_held_out_targets() -> None:
+    rng = np.random.default_rng(15)
+    rows = rng.normal(size=(30, 5))
+    centred = rows - rows.mean(axis=0)
+    y = rows[:, 0] * 2.0 - rows[:, 1] + 0.1 * rng.normal(size=30)
+    eps = float(np.finfo(np.float64).eps)
+    train = np.arange(0, 20, dtype=np.intp)
+    held = np.arange(20, 30, dtype=np.intp)
+    y_pert = y.copy()
+    y_pert[held] += 1e6
+
+    fold_clean = tabularizer._Fold.of(centred, y, train, held, eps)
+    fold_pert = tabularizer._Fold.of(centred, y_pert, train, held, eps)
+    assert fold_clean.y_scale == fold_pert.y_scale
+    np.testing.assert_array_equal(fold_clean.guess, fold_pert.guess)
+
+    steps_clean = list(fold_clean.steps)
+    steps_pert = list(fold_pert.steps)
+    assert len(steps_clean) == len(steps_pert) > 0
+    for (w_a, l_a, c_a), (w_b, l_b, c_b) in zip(
+        steps_clean, steps_pert, strict=True
+    ):
+        assert float(np.max(np.abs(w_a - w_b))) == 0.0
+        assert float(np.max(np.abs(l_a - l_b))) == 0.0
+        assert c_a == c_b
+
+    # Stepping both folds keeps guess bit-identical.
+    fold_a = tabularizer._Fold.of(centred, y, train, held, eps)
+    fold_b = tabularizer._Fold.of(centred, y_pert, train, held, eps)
+    while fold_a.step():
+        assert fold_b.step()
+        np.testing.assert_array_equal(fold_a.guess, fold_b.guess)
+
+
+def test_validation_backward_compat_errors_clone_and_pickle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fakes.install("tabpfn", monkeypatch)
+    X, y, _ = _make_dataset(n_rows=40, seed=16)
+
+    # Default AdaptiveReducer.resolve_split matches split() bit-for-bit.
+    red = encoders.AdaptiveReducer(random_state=3)
+    parts_legacy = red.split(len(y), np.random.default_rng(3))
+    parts_new, pool, prov = red.resolve_split(X, y, np.random.default_rng(3))
+    for old_p, new_p in zip(parts_legacy, parts_new, strict=True):
+        np.testing.assert_array_equal(old_p, new_p)
+    np.testing.assert_array_equal(
+        pool, np.setdiff1d(np.arange(len(y)), np.concatenate(parts_legacy[1:]))
+    )
+    assert prov.grouped is False and prov.kind == "holdout"
+
+    # Separate (X_val, y_val) is refused by AdaptiveReducer and pls.
+    sep = (X.iloc[:5], y[:5])
+    with pytest.raises(ValueError, match="does not support separate"):
+        _make_pipeline(reducer_validation=sep, n_steps=1).fit(X, y)
+    tab_sep = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=4)},
+        n_columns=2,
+        table="reduce",
+        reducer="pls",
+        statistics=False,
+        validation=sep,
+    )
+    with pytest.raises(ValueError, match="does not support separate"):
+        tab_sep.fit(X, y)
+
+    # Single-fold holdout is refused by pls.
+    one_fold = [(np.arange(30), np.arange(30, 40))]
+    tab_one = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=4)},
+        n_columns=2,
+        table="reduce",
+        reducer="pls",
+        statistics=False,
+        validation=one_fold,
+    )
+    with pytest.raises(ValueError, match="at least 2 internal folds"):
+        tab_one.fit(X, y)
+
+    # Setting validation on both Tabularizer and AdaptiveReducer raises.
+    with pytest.raises(ValueError, match="not both"):
+        _make_pipeline(reducer_validation=3, tab_validation=3, n_steps=1).fit(
+            X, y
+        )
+
+    # clone / get_params / set_params preserve validation.
+    red_v = encoders.AdaptiveReducer(validation=3)
+    assert red_v.get_params()["validation"] == 3
+    assert sklearn_base.clone(red_v).get_params()["validation"] == 3
+    red_v.set_params(validation=4)
+    assert red_v.validation == 4
+
+    tab_v = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=4)},
+        n_columns=2,
+        table="reduce",
+        reducer="pls",
+        statistics=False,
+        validation=3,
+    )
+    assert sklearn_base.clone(tab_v).get_params()["validation"] == 3
+    tab_v.set_params(validation=4).fit(X, y)
+    assert tab_v.split_provenance_ is not None
+    assert tab_v.split_provenance_.n_splits == 4
+
+    # Pickle round-trip preserves validation and split_provenance_.
+    restored = pickle.loads(pickle.dumps(tab_v))
+    assert restored.validation == 4
+    assert restored.split_provenance_ is not None
+    rp, tp = restored.split_provenance_, tab_v.split_provenance_
+    assert (
+        rp.kind,
+        rp.n_rows,
+        rp.n_splits,
+        rp.splitter_name,
+        rp.grouped,
+        rp.chronological,
+        rp.random_state,
+    ) == (
+        tp.kind,
+        tp.n_rows,
+        tp.n_splits,
+        tp.splitter_name,
+        tp.grouped,
+        tp.chronological,
+        tp.random_state,
+    )
+    np.testing.assert_array_equal(rp.covered_rows, tp.covered_rows)
+    np.testing.assert_array_equal(rp.uncovered_rows, tp.uncovered_rows)
+
+    # Legacy __setstate__ lacking validation restores validation=None.
+    red_state = dict(red_v.__getstate__())
+    red_state.pop("validation", None)
+    old_red = encoders.AdaptiveReducer.__new__(encoders.AdaptiveReducer)
+    old_red.__setstate__(red_state)
+    assert old_red.validation is None
+
+    tab_state = dict(tab_v.__getstate__())
+    tab_state.pop("validation", None)
+    old_tab = tabularizer.Tabularizer.__new__(tabularizer.Tabularizer)
+    old_tab.__setstate__(tab_state)
+    assert old_tab.validation is None
