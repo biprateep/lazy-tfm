@@ -174,7 +174,17 @@ X_test.iloc[multimodal].assign(charges=y_test[multimodal])
 estimates = metrics.grid_point_estimates(grid, pdfs)
 marks = {"mean": "C1", "median": "C2", "mode": "C3"}
 
-shown = multimodal[:4]
+if multimodal.size:
+    selected = multimodal
+else:
+    print(
+        "No test density has two peaks at this threshold; "
+        "showing the 3 rows with the largest |mean - mode| gap."
+    )
+    gap = np.abs(estimates["mean"] - estimates["mode"])
+    selected = np.argsort(gap)[-3:][::-1]
+
+shown = selected[:4]
 fig, axes = plt.subplots(
     1,
     len(shown),
@@ -190,8 +200,9 @@ for ax, i in zip(axes, shown):
     for name, color in marks.items():
         ax.axvline(estimates[name][i] / 1e3, color=color, ls="--", label=name)
     row = X_test.iloc[i]
+    status = "smoker" if row["smoker"] else "non-smoker"
     ax.set_title(
-        f"age {row['age']:.0f}, BMI {row['bmi']:.2f}, smoker", fontsize=9
+        f"age {row['age']:.0f}, BMI {row['bmi']:.2f}, {status}", fontsize=9
     )
     ax.set_xlim(0, 60)
 for ax in axes:
@@ -209,18 +220,18 @@ axes[0].legend(fontsize=8)
 # is split between them.
 
 # %%
-chosen = X_test.iloc[multimodal]
+chosen = X_test.iloc[selected]
 pd.DataFrame(
     {
-        "true": y_test[multimodal],
-        "mean": estimates["mean"][multimodal],
-        "median": estimates["median"][multimodal],
-        "mode": estimates["mode"][multimodal],
+        "true": y_test[selected],
+        "mean": estimates["mean"][selected],
+        "median": estimates["median"][selected],
+        "mode": estimates["mode"][selected],
         "P(> $30k)": 1 - model.predict_distribution(chosen).cdf([30_000])[:, 0],
         "p(mean) / p(mode)": pdfs[
-            multimodal, grid.bin_index(estimates["mean"][multimodal])
+            selected, grid.bin_index(estimates["mean"][selected])
         ]
-        / pdfs[multimodal].max(axis=1),
+        / pdfs[selected].max(axis=1),
     },
     index=chosen.index,
 ).round(2)
@@ -347,7 +358,7 @@ X_test.loc[largest, ["age", "bmi", "smoker"]].assign(
 # for the first multimodal person and compare their histogram with the density.
 
 # %%
-i = multimodal[0]
+i = int(selected[0])
 dist = model.predict_distribution(X_test.iloc[[i]])
 draws = dist.rvs(10_000, random_state=SEED)[0]
 
