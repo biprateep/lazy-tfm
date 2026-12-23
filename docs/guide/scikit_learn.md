@@ -70,6 +70,42 @@ A search names a parameter of the model `<step>__<parameter>`, here
 `sample_weight`, in `transform` at prediction needs scikit-learn's own
 `Pipeline`.
 
+## Validation splits
+
+Pass `validation` on {class}`~lazy.Tabularizer` for `reducer="pls"` (or
+`table="pls"`) and adaptive reducers ({class}`~lazy.encoders.AdaptiveReducer`).
+`pls` cross-validates across every resolved fold; an adaptive reducer uses
+**only the last fold** and trains once, so `validation=5` still trains one
+network, not five. Five forms are accepted:
+
+- An integer `k >= 2`: K-fold cross-validation (`StratifiedKFold` when
+  classifying, `GroupKFold` or `StratifiedGroupKFold` when `groups` is given,
+  or `KFold` otherwise), shuffled from `random_state` where applicable.
+- A scikit-learn CV splitter (any object with a callable `split` method, such
+  as `GroupKFold` or `TimeSeriesSplit`).
+- An iterable or generator of `(train, val)` integer index pairs.
+- A 1-D array of holdout indices or a boolean holdout mask (accepted by
+  adaptive reducers; `pls` cross-validation requires at least 2 folds).
+- A separate `(X_val, y_val)` 2-tuple, which is rejected with `ValueError` by
+  internal-only consumers (adaptive reducers and `pls`).
+
+`Tabularizer` requests `groups` by default under scikit-learn metadata
+routing (`__metadata_request__fit = {"groups": True}`), so grouped searches
+with metadata routing enabled propagate `groups` automatically without
+calling `set_fit_request(groups=True)`. Explicit step prefixing
+(`pipe.fit(X, y, tabularizer__groups=groups)`) also works. After fitting,
+`tab.split_provenance_` records the immutable `SplitProvenance` describing the
+resolved split (`kind`, `n_rows`, `n_splits`, `splitter_name`, `grouped`,
+`chronological`, `covered_rows`, `uncovered_rows`, and `random_state`).
+
+Changing the fold count changes cost linearly for `pls`, which fits NIPALS
+once per fold per source it reduces; an adaptive reducer partitions only the
+final resolved fold once with no extra outer refit. Leaving `validation=None`
+and `groups=None` keeps the default random splits and `random_state` seeding.
+When `validation` is passed as a splitter with its own `random_state`, that
+splitter's seed governs its folds while the estimator's `random_state`
+continues to seed sub-splits, dropout, and network initialization.
+
 ## Scorers
 
 scikit-learn's named scorers score `predict`, one number per row.
