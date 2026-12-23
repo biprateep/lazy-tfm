@@ -286,7 +286,10 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         residual: Whether to zero-initialize the network's output layer(s)
             and add the fitting-only default reduction's output in float64,
             so step 0 matches the default reduction to floating-point
-            precision while hidden layers remain randomly initialized.
+            precision while hidden layers remain randomly initialized. When
+            the default passes a categorical table column directly (such as
+            under ``table="corr"``), that output column comes from the
+            network alone and every other column starts at the default.
         weight_decay: The decoupled weight decay of AdamW, a number of at
             least 0, which shrinks every weight by ``learning_rate *
             weight_decay`` of itself at each step; ``None`` for 0.01 for
@@ -319,9 +322,10 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             ``None`` to run every step. By default, a training whose
             validation loss never falls below step 0's stops at step 20.
         min_delta: Minimum finite improvement in validation loss required to
-            reset early-stopping ``patience`` (non-negative finite float);
-            the kept snapshot still tracks the strictly lowest validation
-            loss.
+            reset early-stopping ``patience`` (non-negative finite float),
+            in validation-objective units (nats per row for ``"nll"``, target
+            units for ``"crps"``); the kept snapshot still tracks the strictly
+            lowest validation loss.
         objective: The loss of the queries, a mean over them: ``"nll"``,
             the negative log-likelihood, in nats; ``"crps"``, the
             continuous ranked probability score of the density on the

@@ -195,10 +195,10 @@ changing defaults (`input_components=None`, `read_passed_table=False`,
 - `residual=True`: initializes each output layer to zero (keeping hidden
   layers randomly initialized and standardized) and adds the fitting-only
   default reduction's columns in float64, so step 0 matches the default
-  reduction to floating-point precision. When the default selects or passes
-  table columns directly (for example `table="corr"`), those columns must be
-  numeric; otherwise use `table="keep"`, `table="reduce"`, or encode them
-  before fitting.
+  reduction to floating-point precision. When the default passes a categorical
+  table column directly (for example under `table="corr"`), that output column
+  comes from the network alone (as without `residual=True`), and step 0 equals
+  the default in every other column.
 
 At step 0, each layer's weights are drawn from a normal distribution of
 variance 1 over its number of inputs, from `random_state`; then each unit is
@@ -337,8 +337,9 @@ prevents early stopping before step `max(validate_first, warmup_steps)`.
 `learning_rate * min_lr_ratio` over the remaining updates, which it would
 reach one update after the last (so the final update stays non-zero even when
 `min_lr_ratio=0.0`). `min_delta` sets the minimum finite improvement needed
-to reset `patience` (while the kept snapshot still tracks the strictly lowest
-validation loss). Setting `validation_objective` decouples validation scoring,
+to reset `patience`, measured in the validation objective's units (nats per row
+for `'nll'`, target units for `'crps'`), while the kept snapshot still tracks
+the strictly lowest validation loss. Setting `validation_objective` decouples validation scoring,
 early stopping, and the default comparison from the training `objective` (for
 example, training with `"nll"` while validating and comparing with `"crps"`),
 naming the columns of
