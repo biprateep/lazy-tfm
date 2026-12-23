@@ -2,17 +2,20 @@
 # Copyright (c) 2025 Biprateep Dey
 """Study comparing coordinated vs independent context bags (#797).
 
-For every ``(dataset, fold, model, bag_fraction, seed, policy)`` slot, each
-single-member forecast is fitted and saved once to an ``.npz`` file (using
-identical member seeds across policies so only the bag draw changes). The
-pooled proper score, secondary per-member mean score, coverage statistics,
-runtime, and peak memory are computed from the saved forecasts.
+For every ``(dataset, fold, model, bag_fraction, seed, policy)`` slot, fits a
+real ``LazyModel(model, n_estimators=8, bag_size=bag_fraction, ...)`` once
+(patching ``lazy.models._members.draw_bags`` to ``draw_coordinated_bags``
+during ``fit`` under ``"coordinated"``) and scores with lazy's native positive
+proper loss ``-est.score(X_test, y_test)`` (CRPS for regression, full Brier
+score for classification). Row coverage statistics come straight from
+``est.context_``.
 """
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+import contextlib
 import functools
 import math
 import pathlib
@@ -29,8 +32,6 @@ import pandas as pd
 from lazy import _ctr23
 from lazy import _tabarena
 from lazy import datasets
-from lazy import distributions
-from lazy import grid as grid_lib
 from lazy import models as models_lib
 from lazy.models import _members
 
@@ -40,9 +41,30 @@ SEEDS: tuple[int, ...] = (0, 1, 2)
 POLICIES: tuple[str, ...] = ("independent", "coordinated")
 N_MEMBERS = 8
 MIN_TRAIN_ROWS = 10_000
+MAX_TRAIN_ROWS = 20_000
+MAX_TEST_ROWS = 2_048
+
+# The four TabArena regression tasks that duplicate CTR23 entries are excluded
+# so only the CTR23 copy is kept (25 unique tasks total).
+_EXCLUDED_DUPLICATES: frozenset[str] = frozenset(
+    {
+        "tabarena_diamonds",
+        "tabarena_houses",
+        "tabarena_physiochemical_protein",
+        "tabarena_superconductivity",
+    }
+)
+
+KEY_COLS: tuple[str, ...] = (
+    "dataset",
+    "fold",
+    "model",
+    "bag_fraction",
+    "seed",
+    "policy",
+)
 COLUMNS: tuple[str, ...] = (
     "dataset",
-    "canonical_dataset",
     "suite",
     "task",
     "fold",
@@ -55,34 +77,18 @@ COLUMNS: tuple[str, ...] = (
     "seed",
     "policy",
     "score",
-    "member_mean_score",
     "uncovered_rows",
     "covered_fraction",
     "min_count",
     "max_count",
     "count_spread",
-    "forecast_seconds",
-    "peak_rss_mb",
-    "peak_vram_mb",
+    "fit_seconds",
+    "score_seconds",
+    "peak_rss_mib",
+    "peak_gpu_mib",
     "status",
     "error",
 )
-
-_CANONICAL_OVERRIDES: dict[str, str] = {
-    "ctr23_diamonds": "diamonds",
-    "tabarena_diamonds": "diamonds",
-    "ctr23_california_housing": "california_housing",
-    "tabarena_houses": "california_housing",
-    "ctr23_physiochemical_protein": "physiochemical_protein",
-    "tabarena_physiochemical_protein": "physiochemical_protein",
-    "ctr23_superconductivity": "superconductivity",
-    "tabarena_superconductivity": "superconductivity",
-}
-
-
-def canonical_dataset(name: str) -> str:
-    """Maps overlapping CTR23 and TabArena regression tasks to one id."""
-    return _CANONICAL_OVERRIDES.get(name, name)
 
 
 def _suite_and_task(name: str) -> tuple[str, str]:
@@ -95,18 +101,21 @@ def _suite_and_task(name: str) -> tuple[str, str]:
 def discover_large_datasets(
     *, min_train_rows: int = MIN_TRAIN_ROWS
 ) -> list[str]:
-    """Lists CTR23 and TabArena tasks with >= ``min_train_rows`` in fold 0."""
+    """Lists unique CTR23 and TabArena tasks with >= ``min_train_rows``."""
     names: list[str] = []
     for prefix, tasks in (
         ("ctr23", _ctr23.TASKS),
         ("tabarena", _tabarena.TASKS),
     ):
         for slug, task_obj in sorted(tasks.items()):
+            full_name = f"{prefix}_{slug}"
+            if full_name in _EXCLUDED_DUPLICATES:
+                continue
             est_train = int(
                 round(task_obj.n_rows * (task_obj.folds - 1) / task_obj.folds)
             )
             if est_train >= min_train_rows:
-                names.append(f"{prefix}_{slug}")
+                names.append(full_name)
     return names
 
 
@@ -114,7 +123,7 @@ def draw_independent_bags(
     n_members: int,
     bag_rows: int,
     n_rows: int,
-    seed: int,
+    seed: int | np.random.SeedSequence,
     strata: np.ndarray[Any, Any] | None = None,
 ) -> list[np.ndarray[Any, Any]]:
     """Delegates independent draws to ``lazy.models._members.draw_bags``."""
@@ -125,7 +134,7 @@ def draw_coordinated_bags(
     n_members: int,
     bag_rows: int,
     n_rows: int,
-    seed: int,
+    seed: int | np.random.SeedSequence,
     strata: np.ndarray[Any, Any] | None = None,
 ) -> list[np.ndarray[Any, Any]]:
     """Deals shuffled rows evenly across members (wrapping cyclically).
@@ -166,6 +175,22 @@ def draw_coordinated_bags(
     return bags
 
 
+@contextlib.contextmanager
+def _patch_draw_bags(policy: str) -> Iterator[None]:
+    """Patches ``lazy.models._members.draw_bags`` for coordinated bagging."""
+    if policy == "independent":
+        yield
+        return
+    if policy != "coordinated":
+        raise ValueError(f"unknown policy: {policy!r}")
+    original = _members.draw_bags
+    _members.draw_bags = draw_coordinated_bags
+    try:
+        yield
+    finally:
+        _members.draw_bags = original
+
+
 def bag_coverage_stats(
     bags: Sequence[np.ndarray[Any, Any]], n_rows: int
 ) -> dict[str, Any]:
@@ -185,6 +210,34 @@ def bag_coverage_stats(
     }
 
 
+def _cap_split(
+    X: pd.DataFrame,
+    y: Any,
+    *,
+    max_rows: int,
+    task: str,
+    seed: int,
+) -> tuple[pd.DataFrame, Any]:
+    """Deterministically caps a split to ``max_rows``."""
+    n = len(y)
+    if n <= max_rows:
+        return X.reset_index(drop=True), y
+    if task == "classification":
+        codes = pd.Categorical(y).codes
+        uniq, counts = np.unique(codes, return_counts=True)
+        if max_rows >= uniq.size and np.all(counts >= 1):
+            rng = np.random.default_rng(seed)
+            take = _members.stratum_counts(counts, max_rows, rng)
+            parts: list[np.ndarray[Any, Any]] = []
+            for cls_code, n_take in zip(uniq, take, strict=True):
+                cls_rows = np.flatnonzero(codes == cls_code)
+                parts.append(rng.choice(cls_rows, int(n_take), replace=False))
+            idx = np.sort(np.concatenate(parts))
+            return X.iloc[idx].reset_index(drop=True), y[idx]
+    idx = _common.draw(n, max_rows, seed)
+    return X.iloc[idx].reset_index(drop=True), y[idx]
+
+
 def _git_state(root: pathlib.Path) -> tuple[str, bool]:
     commit = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=root, text=True
@@ -197,133 +250,21 @@ def _git_state(root: pathlib.Path) -> tuple[str, bool]:
     return commit, dirty
 
 
-def _shared_grid(
-    y_train: np.ndarray[Any, Any], n_bins: int = 256
-) -> grid_lib.Grid:
-    arr = np.asarray(y_train, dtype=np.float64)
-    lo = float(np.min(arr))
-    hi = float(np.max(arr))
-    span = hi - lo
-    pad = 0.2 * span if span > 0.0 else max(abs(lo) * 0.1, 1.0)
-    return grid_lib.Grid.linear(
-        lo - pad, hi + pad, n_bins, normalization="histogram"
+def _build_model(
+    device: str, model: str, n_members: int, bag_fraction: float, seed: int
+) -> Any:
+    return models_lib.LazyModel(
+        model,
+        n_estimators=n_members,
+        bag_size=bag_fraction,
+        random_state=seed,
+        device=device,
+        progress=False,
     )
-
-
-def _member_cache_path(
-    forecast_dir: pathlib.Path,
-    *,
-    dataset: str,
-    fold: int,
-    model: str,
-    bag_fraction: float,
-    seed: int,
-    policy: str,
-    member_idx: int,
-) -> pathlib.Path:
-    pct = f"{round(bag_fraction * 100.0):03d}"
-    fname = (
-        f"{dataset}__f{fold}__{model}__bf{pct}"
-        f"__s{seed}__{policy}__m{member_idx}.npz"
-    )
-    return forecast_dir / fname
-
-
-def _save_or_load_member(
-    path: pathlib.Path,
-    *,
-    task: str,
-    X_bag: pd.DataFrame,
-    y_bag: Any,
-    X_test: pd.DataFrame,
-    edges: np.ndarray[Any, Any],
-    classes: list[str],
-    estimator_factory: Callable[[], Any],
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    """Fits and saves one member forecast once, or loads it from disk."""
-    if path.is_file():
-        with np.load(path, allow_pickle=False) as data:
-            return {
-                "probs": np.asarray(data["probs"], dtype=np.float64),
-                "seconds": float(data["seconds"]),
-                "peak_rss_mb": float(data["peak_rss_mb"]),
-                "peak_vram_mb": float(data["peak_vram_mb"]),
-            }
-    est = estimator_factory()
-    t0 = time.perf_counter()
-    mem: dict[str, float] = {"rss_mb": 0.0, "vram_mb": 0.0}
-    probs_box: list[np.ndarray[Any, Any]] = []
-
-    def _run_one() -> None:
-        est.fit(X_bag, y_bag)
-        if task == "regression":
-            grid = grid_lib.Grid.from_edges(edges, normalization="histogram")
-            dens = np.asarray(
-                est.predict_pdf(X_test, y_grid=grid), dtype=np.float64
-            )
-            mass = dens * np.diff(edges)[None, :]
-            mass = np.maximum(mass, 0.0)
-            mass = mass / np.maximum(mass.sum(axis=1, keepdims=True), 1e-300)
-            probs_box.append(mass)
-        else:
-            raw = np.asarray(est.predict_proba(X_test), dtype=np.float64)
-            est_cls = [str(c) for c in est.classes_]
-            if est_cls == classes:
-                aligned = raw
-            else:
-                aligned = np.zeros(
-                    (len(X_test), len(classes)), dtype=np.float64
-                )
-                for src_i, c in enumerate(est_cls):
-                    if c in classes:
-                        aligned[:, classes.index(c)] = raw[:, src_i]
-            probs_box.append(aligned)
-
-    if dry_run:
-        _run_one()
-    else:
-        with _common.peak_memory() as mem:
-            _run_one()
-    elapsed = time.perf_counter() - t0
-    probs = probs_box[0]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp.npz")
-    np.savez_compressed(
-        tmp,
-        probs=probs,
-        seconds=np.array(elapsed, dtype=np.float64),
-        peak_rss_mb=np.array(float(mem.get("rss_mb", 0.0)), dtype=np.float64),
-        peak_vram_mb=np.array(float(mem.get("vram_mb", 0.0)), dtype=np.float64),
-    )
-    tmp.replace(path)
-    return {
-        "probs": probs,
-        "seconds": float(elapsed),
-        "peak_rss_mb": float(mem.get("rss_mb", 0.0)),
-        "peak_vram_mb": float(mem.get("vram_mb", 0.0)),
-    }
-
-
-def _score_probs(
-    task: str,
-    probs: np.ndarray[Any, Any],
-    y_test_arr: np.ndarray[Any, Any],
-    edges: np.ndarray[Any, Any],
-) -> float:
-    if task == "regression":
-        norm = np.maximum(probs, 0.0)
-        norm = norm / np.maximum(norm.sum(axis=1, keepdims=True), 1e-300)
-        dist = distributions.HistogramDistribution(edges, norm)
-        return float(np.mean(dist.crps(y_test_arr)))
-    clipped = np.clip(probs, 1e-15, 1.0)
-    idx = np.arange(len(y_test_arr))
-    return float(-np.mean(np.log(clipped[idx, y_test_arr])))
 
 
 def run_policy_slot(
     *,
-    forecast_dir: pathlib.Path,
     dataset: str,
     suite: str,
     task: str,
@@ -337,92 +278,60 @@ def run_policy_slot(
     y_train: Any,
     X_test: pd.DataFrame,
     y_test: Any,
-    edges: np.ndarray[Any, Any],
-    classes: list[str],
-    make_member: Callable[[int], Any],
+    make_model: Callable[[str, int, float, int], Any],
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Draws bags, saves/reuses member forecasts, and scores one policy slot."""
-    n_rows = len(y_train)
-    bag_rows = max(1, int(round(bag_fraction * n_rows)))
-    strata: np.ndarray[Any, Any] | None = None
-    if task == "classification":
-        y_cat = pd.Categorical(y_train, categories=classes)
-        strata = np.asarray(y_cat.codes, dtype=np.int64)
-        y_test_arr = np.asarray(
-            pd.Categorical([str(v) for v in y_test], categories=classes).codes,
-            dtype=np.int64,
-        )
+    """Fits one ``LazyModel`` under ``policy`` and scores native loss."""
+    est = make_model(model, n_members, float(bag_fraction), int(seed))
+    mem: dict[str, float] = {
+        "peak_rss_mib": float("nan"),
+        "peak_gpu_mib": float("nan"),
+    }
+    timings: dict[str, float] = {}
+    loss_box: list[float] = []
+
+    def _run_one() -> None:
+        t0 = time.perf_counter()
+        with _patch_draw_bags(policy):
+            est.fit(X_train, y_train)
+        timings["fit_seconds"] = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        loss_box.append(-float(est.score(X_test, y_test)))
+        timings["score_seconds"] = time.perf_counter() - t1
+
+    if dry_run:
+        _run_one()
     else:
-        y_test_arr = np.asarray(y_test, dtype=np.float64)
+        with _common.peak_memory() as mem:
+            _run_one()
 
-    bags = (
-        draw_independent_bags(n_members, bag_rows, n_rows, seed, strata=strata)
-        if policy == "independent"
-        else draw_coordinated_bags(
-            n_members, bag_rows, n_rows, seed, strata=strata
-        )
-    )
-    cov = bag_coverage_stats(bags, n_rows)
-
-    member_probs: list[np.ndarray[Any, Any]] = []
-    member_scores: list[float] = []
-    total_s = 0.0
-    max_rss = 0.0
-    max_vram = 0.0
-    for m_idx, bag in enumerate(bags):
-        m_seed = _members.member_seed(seed, m_idx)
-        m_path = _member_cache_path(
-            forecast_dir,
-            dataset=dataset,
-            fold=fold,
-            model=model,
-            bag_fraction=bag_fraction,
-            seed=seed,
-            policy=policy,
-            member_idx=m_idx,
-        )
-        m_out = _save_or_load_member(
-            m_path,
-            task=task,
-            X_bag=X_train.iloc[bag].reset_index(drop=True),
-            y_bag=y_train[bag],
-            X_test=X_test,
-            edges=edges,
-            classes=classes,
-            estimator_factory=functools.partial(make_member, m_seed),
-            dry_run=dry_run,
-        )
-        member_probs.append(m_out["probs"])
-        member_scores.append(
-            _score_probs(task, m_out["probs"], y_test_arr, edges)
-        )
-        total_s += m_out["seconds"]
-        max_rss = max(max_rss, m_out["peak_rss_mb"])
-        max_vram = max(max_vram, m_out["peak_vram_mb"])
-
-    pooled = np.mean(np.stack(member_probs, axis=0), axis=0)
-    pooled_score = _score_probs(task, pooled, y_test_arr, edges)
+    ctx = est.context_
+    counts = np.asarray(ctx.inclusion_counts, dtype=np.int64)
+    min_c = int(np.min(counts))
+    max_c = int(np.max(counts))
     return {
         "dataset": dataset,
-        "canonical_dataset": canonical_dataset(dataset),
         "suite": suite,
         "task": task,
         "fold": int(fold),
         "model": model,
         "bag_fraction": float(bag_fraction),
-        "bag_rows": int(bag_rows),
-        "n_train": int(n_rows),
-        "n_test": int(len(y_test_arr)),
+        "bag_rows": int(ctx.bag_rows),
+        "n_train": int(len(y_train)),
+        "n_test": int(len(y_test)),
         "n_members": int(n_members),
         "seed": int(seed),
         "policy": policy,
-        "score": pooled_score,
-        "member_mean_score": float(np.mean(member_scores)),
-        **cov,
-        "forecast_seconds": float(total_s),
-        "peak_rss_mb": float(max_rss),
-        "peak_vram_mb": float(max_vram),
+        "score": float(loss_box[0]),
+        "uncovered_rows": int(len(ctx.uncovered_rows)),
+        "covered_fraction": float(ctx.coverage),
+        "min_count": min_c,
+        "max_count": max_c,
+        "count_spread": max_c - min_c,
+        "fit_seconds": float(timings["fit_seconds"]),
+        "score_seconds": float(timings["score_seconds"]),
+        "peak_rss_mib": float(mem.get("peak_rss_mib", float("nan"))),
+        "peak_gpu_mib": float(mem.get("peak_gpu_mib", float("nan"))),
         "status": "ok",
         "error": "",
     }
@@ -447,7 +356,7 @@ def _expected_slots(
                                     name,
                                     int(fold),
                                     mod,
-                                    float(bf),
+                                    round(float(bf), 6),
                                     int(seed),
                                     pol,
                                 )
@@ -463,25 +372,41 @@ def _load_done(
     df = pd.read_csv(out)
     if df.empty:
         return set()
-    ok = df[df["status"] == "ok"]
+    dedup = _common.keep_last_rows(df, KEY_COLS, round_cols={"bag_fraction": 6})
+    done_df = dedup[dedup["status"].isin(["ok", "oom"])]
     return {
         (str(d), int(f), str(m), round(float(bf), 6), int(s), str(p))
         for d, f, m, bf, s, p in zip(
-            ok["dataset"].tolist(),
-            ok["fold"].tolist(),
-            ok["model"].tolist(),
-            ok["bag_fraction"].tolist(),
-            ok["seed"].tolist(),
-            ok["policy"].tolist(),
+            done_df["dataset"].tolist(),
+            done_df["fold"].tolist(),
+            done_df["model"].tolist(),
+            done_df["bag_fraction"].tolist(),
+            done_df["seed"].tolist(),
+            done_df["policy"].tolist(),
             strict=True,
         )
     }
 
 
 def _run_dry() -> int:
-    """Validates >=10k-row task discovery and coverage invariants."""
+    """Validates 25 unique tasks, text encoding, and coverage invariants."""
     large = discover_large_datasets()
-    print(f"bagging_study dry-run: {len(large)} tasks with est train >= 10,000")
+    assert len(large) == 25, f"expected 25 unique tasks, got {len(large)}"
+    assert not any(name in _EXCLUDED_DUPLICATES for name in large)
+    print(f"bagging_study dry-run: {len(large)} unique tasks (>= 10,000 train)")
+
+    for ds_name, col in (
+        ("tabarena_bank_marketing", "poutcome"),
+        ("tabarena_hr_analytics_job_change_of_data_scientists", "experience"),
+    ):
+        tr, te = datasets.load_dataset(ds_name, split=True, fold=0)
+        X_tr, X_te = _common.encode_text_columns(
+            tr.X.iloc[:200], te.X.iloc[:50]
+        )
+        assert isinstance(X_tr[col].dtype, pd.CategoricalDtype)
+        assert isinstance(X_te[col].dtype, pd.CategoricalDtype)
+    print("bagging_study dry-run: text encoding OK")
+
     for bf in BAG_FRACTIONS:
         b = int(round(bf * 10_000))
         indep = bag_coverage_stats(
@@ -501,39 +426,31 @@ def _run_dry() -> int:
     return 0
 
 
-def _build_single_member(model: str, device: str, seed: int) -> Any:
-    return models_lib.LazyModel(
-        model,
-        n_estimators=1,
-        device=device,
-        random_state=seed,
-        progress=False,
-    )
-
-
-def _run_smoke(tmp_dir: pathlib.Path) -> int:
+def _run_smoke() -> int:
     """Runs a tiny CPU real-model smoke on cached tabicl:v2."""
     for name, task in (
         ("ctr23_energy_efficiency", "regression"),
         ("tabarena_blood_transfusion_service_center", "classification"),
     ):
         tr, te = datasets.load_dataset(name, split=True, fold=0)
-        X_tr, y_tr = tr.X.iloc[:60].reset_index(drop=True), tr.y[:60]
-        X_te, y_te = te.X.iloc[:20].reset_index(drop=True), te.y[:20]
-        if task == "regression":
-            edges = np.asarray(
-                _shared_grid(
-                    np.asarray(y_tr, dtype=np.float64), n_bins=64
-                ).edges,
-                dtype=np.float64,
-            )
-            classes: list[str] = []
-        else:
-            edges = np.array([], dtype=np.float64)
-            classes = [str(c) for c in pd.Categorical(y_tr).categories]
+        X_tr_raw, y_tr = tr.X.iloc[:60].reset_index(drop=True), tr.y[:60]
+        X_te_raw, y_te = te.X.iloc[:20].reset_index(drop=True), te.y[:20]
+        X_tr, X_te = _common.encode_text_columns(X_tr_raw, X_te_raw)
         for pol in POLICIES:
+            fitted: list[Any] = []
+
+            def _make(
+                model_name: str,
+                n_est: int,
+                bf: float,
+                seed: int,
+                _box: list[Any] = fitted,
+            ) -> Any:
+                est = _build_model("cpu", model_name, n_est, bf, seed)
+                _box.append(est)
+                return est
+
             row = run_policy_slot(
-                forecast_dir=tmp_dir,
                 dataset=name,
                 suite=_suite_and_task(name)[0],
                 task=task,
@@ -542,24 +459,33 @@ def _run_smoke(tmp_dir: pathlib.Path) -> int:
                 bag_fraction=0.5,
                 seed=0,
                 policy=pol,
-                n_members=2,
+                n_members=4,
                 X_train=X_tr,
                 y_train=y_tr,
                 X_test=X_te,
                 y_test=y_te,
-                edges=edges,
-                classes=classes,
-                make_member=lambda ms: models_lib.LazyModel(
-                    "tabicl",
-                    n_estimators=1,
-                    device="cpu",
-                    random_state=ms,
-                    progress=False,
-                ),
+                make_model=_make,
                 dry_run=True,
             )
             assert math.isfinite(float(row["score"]))
-            print(f"smoke OK {name} {pol}: score={row['score']:.4f}")
+            if pol == "coordinated":
+                assert row["uncovered_rows"] == 0
+                if task == "regression":
+                    assert row["count_spread"] <= 1
+                else:
+                    # Stratified Hamilton shares guarantee spread <= 1 per
+                    # class, though global spread can exceed 1 when rounding
+                    # shifts small- and large-class inclusion rates apart.
+                    counts = np.asarray(fitted[0].context_.inclusion_counts)
+                    codes = pd.Categorical(y_tr).codes
+                    for cls_code in np.unique(codes):
+                        ck = counts[codes == cls_code]
+                        assert int(ck.max() - ck.min()) <= 1
+            print(
+                f"smoke OK {name} {pol}: score={row['score']:.4f},"
+                f" spread={row['count_spread']},"
+                f" uncovered={row['uncovered_rows']}"
+            )
     return 0
 
 
@@ -567,11 +493,6 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--out", type=pathlib.Path, default=pathlib.Path("bagging_study.csv")
-    )
-    parser.add_argument(
-        "--forecast-dir",
-        type=pathlib.Path,
-        default=pathlib.Path("bagging_forecasts"),
     )
     parser.add_argument("--datasets", nargs="+", default=["all"])
     parser.add_argument(
@@ -583,7 +504,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seeds", nargs="+", type=int, default=list(SEEDS))
     parser.add_argument("--n-members", type=int, default=N_MEMBERS)
     parser.add_argument("--folds", nargs="+", type=int, default=[0])
-    parser.add_argument("--max-test", type=int, default=5000)
+    parser.add_argument("--max-train", type=int, default=MAX_TRAIN_ROWS)
+    parser.add_argument("--max-test", type=int, default=MAX_TEST_ROWS)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -604,10 +526,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.dry_run:
         return _run_dry()
     if args.smoke:
-        import tempfile  # noqa: PLC0415
-
-        with tempfile.TemporaryDirectory() as tmp:
-            return _run_smoke(pathlib.Path(tmp))
+        return _run_smoke()
     if args.summarize is not None:
         df = pd.read_csv(args.summarize)
         expected = _expected_slots(
@@ -631,6 +550,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "seeds": args.seeds,
         "n_members": args.n_members,
         "folds": args.folds,
+        "max_train": args.max_train,
         "max_test": args.max_test,
         "device": args.device,
     }
@@ -656,18 +576,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         suite, task = _suite_and_task(name)
         for fold in args.folds:
             tr, te = datasets.load_dataset(name, split=True, fold=fold)
-            test_idx = _common.draw(len(te.y), args.max_test, 797 + fold)
-            X_test = te.X.iloc[test_idx].reset_index(drop=True)
-            y_test = te.y[test_idx]
-            if task == "regression":
-                edges = np.asarray(
-                    _shared_grid(np.asarray(tr.y, dtype=np.float64)).edges,
-                    dtype=np.float64,
-                )
-                classes: list[str] = []
-            else:
-                edges = np.array([], dtype=np.float64)
-                classes = [str(c) for c in pd.Categorical(tr.y).categories]
+            X_tr_raw, y_train = _cap_split(
+                tr.X, tr.y, max_rows=args.max_train, task=task, seed=797 + fold
+            )
+            X_te_raw, y_test = _cap_split(
+                te.X,
+                te.y,
+                max_rows=args.max_test,
+                task=task,
+                seed=797 + 100 + fold,
+            )
+            X_train, X_test = _common.encode_text_columns(X_tr_raw, X_te_raw)
             for mod in args.models:
                 for bf in args.bag_fractions:
                     for seed in args.seeds:
@@ -684,7 +603,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 continue
                             try:
                                 row = run_policy_slot(
-                                    forecast_dir=args.forecast_dir,
                                     dataset=name,
                                     suite=suite,
                                     task=task,
@@ -694,46 +612,46 @@ def main(argv: Sequence[str] | None = None) -> int:
                                     seed=int(seed),
                                     policy=pol,
                                     n_members=args.n_members,
-                                    X_train=tr.X.reset_index(drop=True),
-                                    y_train=tr.y,
+                                    X_train=X_train,
+                                    y_train=y_train,
                                     X_test=X_test,
                                     y_test=y_test,
-                                    edges=edges,
-                                    classes=classes,
-                                    make_member=functools.partial(
-                                        _build_single_member, mod, args.device
+                                    make_model=functools.partial(
+                                        _build_model, args.device
                                     ),
                                 )
                             except Exception as exc:  # noqa: BLE001
+                                status = (
+                                    "oom"
+                                    if _common.is_oom_error(exc)
+                                    else "error"
+                                )
                                 row = {
                                     "dataset": name,
-                                    "canonical_dataset": canonical_dataset(
-                                        name
-                                    ),
                                     "suite": suite,
                                     "task": task,
                                     "fold": int(fold),
                                     "model": mod,
                                     "bag_fraction": float(bf),
                                     "bag_rows": max(
-                                        1, int(round(float(bf) * len(tr.y)))
+                                        1, int(round(float(bf) * len(y_train)))
                                     ),
-                                    "n_train": int(len(tr.y)),
+                                    "n_train": int(len(y_train)),
                                     "n_test": int(len(y_test)),
                                     "n_members": int(args.n_members),
                                     "seed": int(seed),
                                     "policy": pol,
                                     "score": float("nan"),
-                                    "member_mean_score": float("nan"),
                                     "uncovered_rows": -1,
                                     "covered_fraction": float("nan"),
                                     "min_count": -1,
                                     "max_count": -1,
                                     "count_spread": -1,
-                                    "forecast_seconds": float("nan"),
-                                    "peak_rss_mb": float("nan"),
-                                    "peak_vram_mb": float("nan"),
-                                    "status": "error",
+                                    "fit_seconds": float("nan"),
+                                    "score_seconds": float("nan"),
+                                    "peak_rss_mib": float("nan"),
+                                    "peak_gpu_mib": float("nan"),
+                                    "status": status,
                                     "error": _common.message(exc),
                                 }
                             _common.append(row, args.out)

@@ -13,6 +13,21 @@ import pandas as pd
 
 GAIN_THRESHOLD = 0.005  # 0.5% improvement required at some bag size.
 REGRESS_LIMIT = 0.005  # No bag size may regress by more than 0.5% on average.
+KEY_COLS: tuple[str, ...] = (
+    "dataset",
+    "fold",
+    "model",
+    "bag_fraction",
+    "seed",
+    "policy",
+)
+OOM_GROUP_COLS: tuple[str, ...] = (
+    "dataset",
+    "fold",
+    "model",
+    "bag_fraction",
+    "seed",
+)
 
 
 def bonferroni_bootstrap_ci(
@@ -35,13 +50,9 @@ def bonferroni_bootstrap_ci(
     return float(lo), float(hi)
 
 
-def _paired_log_ratios(
-    df: pd.DataFrame, *, group_col: str = "dataset"
-) -> pd.DataFrame:
+def _paired_log_ratios(df: pd.DataFrame) -> pd.DataFrame:
     """Pairs coordinated vs independent rows on matched slots."""
-    keys = [group_col, "dataset", "fold", "model", "bag_fraction", "seed"]
-    if group_col == "dataset":
-        keys = keys[1:]
+    keys = ["dataset", "fold", "model", "bag_fraction", "seed"]
     coord = df[df["policy"] == "coordinated"][[*keys, "score"]].rename(
         columns={"score": "s_coord"}
     )
@@ -66,53 +77,47 @@ def summarize_results(
 ) -> dict[str, Any]:
     """Applies #797's decision rule to a bagging study results table.
 
-    Returns ``verdict="undecided"`` whenever any expected slot is missing or
-    did not finish with ``status == "ok"``.
+    Keeps the last row per slot so ``--resume`` retries supersede earlier
+    failures. Excludes both policies of any
+    ``(dataset, fold, model, bag_fraction, seed)`` pair that hits OOM and lists
+    every excluded case explicitly. Returns ``verdict="undecided"`` if any
+    non-OOM slot is missing or failed.
     """
-    failed_df = (
-        df[df["status"] != "ok"] if "status" in df.columns else df.iloc[0:0]
+    classified = _common.classify_slots(
+        df,
+        key_cols=KEY_COLS,
+        expected_slots=expected_slots,
+        oom_group_cols=OOM_GROUP_COLS,
+        round_cols={"bag_fraction": 6},
     )
-    ok_df = df[df["status"] == "ok"] if "status" in df.columns else df
-    present_ok = {
-        (str(d), int(f), str(m), round(float(bf), 6), int(s), str(p))
-        for d, f, m, bf, s, p in zip(
-            ok_df["dataset"].tolist(),
-            ok_df["fold"].tolist(),
-            ok_df["model"].tolist(),
-            ok_df["bag_fraction"].tolist(),
-            ok_df["seed"].tolist(),
-            ok_df["policy"].tolist(),
-            strict=True,
-        )
+    counts = {
+        "n_expected": classified["n_expected"],
+        "n_active_expected": classified["n_active_expected"],
+        "n_ok": classified["n_ok"],
+        "n_missing": classified["n_missing"],
+        "n_failed": classified["n_failed"],
+        "n_oom_excluded_slots": classified["n_oom_excluded_slots"],
+        "n_oom_excluded_cases": classified["n_oom_excluded_cases"],
+        "excluded_oom_cases": classified["excluded_oom_cases"],
     }
-    norm_expected = {
-        (d, f, m, round(float(bf), 6), s, p)
-        for d, f, m, bf, s, p in expected_slots
-    }
-    missing = norm_expected - present_ok
-    if missing or len(failed_df) > 0:
+    if not classified["complete"]:
         return {
             "verdict": "undecided",
             "reason": (
-                f"incomplete results: {len(missing)} missing slots,"
-                f" {len(failed_df)} failed rows"
+                f"incomplete results: {classified['n_missing']} missing slots,"
+                f" {classified['n_failed']} failed rows"
             ),
-            "n_expected": len(norm_expected),
-            "n_ok": len(present_ok),
-            "n_missing": len(missing),
-            "n_failed": int(len(failed_df)),
+            **counts,
             "by_bag_fraction": {},
         }
 
+    ok_df = classified["ok_df"]
     paired = _paired_log_ratios(ok_df)
     if paired.empty:
         return {
             "verdict": "undecided",
             "reason": "no matched coordinated/independent pairs",
-            "n_expected": len(norm_expected),
-            "n_ok": len(present_ok),
-            "n_missing": 0,
-            "n_failed": 0,
+            **counts,
             "by_bag_fraction": {},
         }
 
@@ -123,6 +128,17 @@ def summarize_results(
     for idx, bf in enumerate(bag_fractions):
         key_bf = round(float(bf), 6)
         sub = paired[paired["bag_fraction"].round(6) == key_bf]
+        if sub.empty:
+            by_bf[f"{bf:.2f}"] = {
+                "n_datasets": 0.0,
+                "mean_log_ratio": float("nan"),
+                "rel_gain": float("nan"),
+                "bonf_ci_lo": float("nan"),
+                "bonf_ci_hi": float("nan"),
+                "uncorr_ci_lo": float("nan"),
+                "uncorr_ci_hi": float("nan"),
+            }
+            continue
         ds_means = sub.groupby("dataset", sort=True)["log_ratio"].mean()
         vals = ds_means.to_numpy(dtype=np.float64)
         mean_lr = float(vals.mean())
@@ -167,20 +183,6 @@ def summarize_results(
             " Bonferroni-corrected CI wholly below 0"
         )
 
-    # Deduplicated sensitivity (shared CTR23/TabArena regression pairs).
-    dedup_bf: dict[str, float] = {}
-    if "canonical_dataset" in ok_df.columns:
-        paired_can = _paired_log_ratios(ok_df, group_col="canonical_dataset")
-        for bf in bag_fractions:
-            key_bf = round(float(bf), 6)
-            sub = paired_can[paired_can["bag_fraction"].round(6) == key_bf]
-            if not sub.empty:
-                can_means = sub.groupby("canonical_dataset", sort=True)[
-                    "log_ratio"
-                ].mean()
-                dedup_bf[f"{bf:.2f}"] = float(can_means.mean())
-
-    # Coverage summary and per-model / per-task breakdowns.
     cov_summary: dict[str, float] = {}
     for pol in ("independent", "coordinated"):
         sub_p = ok_df[ok_df["policy"] == pol]
@@ -215,12 +217,8 @@ def summarize_results(
     return {
         "verdict": verdict,
         "reason": reason,
-        "n_expected": len(norm_expected),
-        "n_ok": len(present_ok),
-        "n_missing": 0,
-        "n_failed": 0,
+        **counts,
         "by_bag_fraction": by_bf,
-        "dedup_mean_log_ratio": dedup_bf,
         "by_model_mean_log_ratio": by_model,
         "by_task_mean_log_ratio": by_task,
         "coverage": cov_summary,
@@ -233,10 +231,16 @@ def format_report(summary: dict[str, Any]) -> str:
         f"verdict: {summary['verdict']}",
         f"reason: {summary['reason']}",
         (
-            f"slots: {summary['n_ok']}/{summary['n_expected']} ok,"
-            f" {summary['n_missing']} missing, {summary['n_failed']} failed"
+            f"slots: {summary['n_ok']}/{summary['n_active_expected']} ok"
+            f" (expected {summary['n_expected']}),"
+            f" {summary['n_missing']} missing, {summary['n_failed']} failed,"
+            f" {summary['n_oom_excluded_slots']} oom_excluded"
         ),
     ]
+    if summary.get("excluded_oom_cases"):
+        lines.append(f"oom_excluded_cases ({summary['n_oom_excluded_cases']}):")
+        for case in summary["excluded_oom_cases"]:
+            lines.append(f"  {case}")
     if summary["verdict"] == "undecided":
         return "\n".join(lines)
     for bf, st in summary["by_bag_fraction"].items():
@@ -247,8 +251,6 @@ def format_report(summary: dict[str, Any]) -> str:
             f" bonf=[{st['bonf_ci_lo']:+.4f}, {st['bonf_ci_hi']:+.4f}]"
             f" uncorr=[{st['uncorr_ci_lo']:+.4f}, {st['uncorr_ci_hi']:+.4f}]"
         )
-    if summary["dedup_mean_log_ratio"]:
-        lines.append(f"dedup_sensitivity: {summary['dedup_mean_log_ratio']}")
     lines.append(f"by_model: {summary['by_model_mean_log_ratio']}")
     lines.append(f"by_task: {summary['by_task_mean_log_ratio']}")
     lines.append(f"coverage: {summary['coverage']}")

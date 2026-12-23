@@ -8,15 +8,12 @@ import math
 import pathlib
 import sys
 
+import fakes
 import numpy as np
 import pandas as pd
 import pytest
-from scipy import stats
 
 import lazy
-from lazy import base
-from lazy import distributions
-from lazy import grid as grid_lib
 from lazy.models import _members
 
 _BENCH_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "benchmarks")
@@ -24,10 +21,43 @@ if _BENCH_DIR not in sys.path:
     sys.path.insert(0, _BENCH_DIR)
 
 import _bagging_study_summary as summary_mod  # noqa: E402
+import _common  # noqa: E402
 import bagging_study as study  # noqa: E402
 
 
-def test_draw_coordinated_bags_regression_oracles():
+def test_discover_25_unique_and_cap_split():
+    large = study.discover_large_datasets()
+    assert len(large) == 25
+    for dup in (
+        "tabarena_diamonds",
+        "tabarena_houses",
+        "tabarena_physiochemical_protein",
+        "tabarena_superconductivity",
+    ):
+        assert dup not in large
+    assert "tabarena_food_delivery_time" in large
+    assert len(set(large)) == 25
+
+    rng = np.random.default_rng(797)
+    X = pd.DataFrame({"a": rng.normal(size=100)})
+    y_reg = rng.normal(size=100)
+    Xc, yc = study._cap_split(X, y_reg, max_rows=30, task="regression", seed=1)
+    Xc2, yc2 = study._cap_split(
+        X, y_reg, max_rows=30, task="regression", seed=1
+    )
+    assert len(Xc) == 30 and len(yc) == 30
+    pd.testing.assert_frame_equal(Xc, Xc2)
+    np.testing.assert_array_equal(yc, yc2)
+
+    y_clf = np.array(["a"] * 70 + ["b"] * 25 + ["c"] * 5)
+    Xcc, ycc = study._cap_split(
+        X, y_clf, max_rows=30, task="classification", seed=2
+    )
+    assert len(Xcc) == 30
+    assert set(ycc.tolist()) == {"a", "b", "c"}
+
+
+def test_draw_coordinated_bags_regression_and_stratified_oracles():
     for n_members, bag_rows, n_rows in (
         (4, 6, 20),  # gcd(4, 20) > 1, m*b > n
         (8, 5, 100),  # m*b < n
@@ -46,8 +76,6 @@ def test_draw_coordinated_bags_regression_oracles():
         if n_members * min(bag_rows, n_rows) >= n_rows:
             assert stats_d["uncovered_rows"] == 0
 
-
-def test_draw_coordinated_bags_stratified_classification():
     rng = np.random.default_rng(797)
     strata = np.array([0] * 70 + [1] * 25 + [2] * 5, dtype=np.int64)
     rng.shuffle(strata)
@@ -73,155 +101,173 @@ def test_draw_coordinated_bags_stratified_classification():
         assert int(occ.max() - occ.min()) <= 1
 
 
-class _StubReg(base.BaseDensityRegressor):
-    def __init__(
-        self, random_state: int, seen_seeds: list[int], calls: list[int]
-    ):
-        self.random_state = random_state
-        self.seen_seeds = seen_seeds
-        self.calls = calls
+def test_patch_draw_bags_restores_and_drives_real_lazy_model(monkeypatch):
+    orig = _members.draw_bags
+    with study._patch_draw_bags("coordinated"):
+        assert _members.draw_bags is study.draw_coordinated_bags
+    assert _members.draw_bags is orig
 
-    def _fit(self, X, y):
-        del X
-        self.seen_seeds.append(self.random_state)
-        self.calls.append(1)
-        self.mu_ = float(np.mean(y))
-        self.native_grid_ = grid_lib.Grid.linear(
-            -4.0, 4.0, 40, normalization="histogram"
-        )
+    with pytest.raises(RuntimeError, match="boom"):
+        with study._patch_draw_bags("coordinated"):
+            assert _members.draw_bags is study.draw_coordinated_bags
+            raise RuntimeError("boom")
+    assert _members.draw_bags is orig
 
-    def _predict_distribution(self, X):
-        means = np.full(len(X), self.mu_, dtype=float)
-        cdf = stats.norm.cdf(
-            self.native_grid_.edges[None, :], means[:, None], 0.8
-        )
-        return distributions.HistogramDistribution(
-            self.native_grid_.edges, np.diff(cdf, axis=1)
-        )
-
-    def _predict_pdf(self, X, grid):
-        return self._predict_distribution(X).on_grid(grid)
-
-    def _default_grid(self):
-        return self.native_grid_
-
-
-class _StubClf(base.BaseDensityRegressor):
-    def __init__(self, random_state: int, calls: list[int]):
-        self.random_state = random_state
-        self.calls = calls
-
-    def _fit(self, X, y):
-        raise NotImplementedError
-
-    def _predict_pdf(self, X, grid):
-        raise NotImplementedError
-
-    def _fit_classes(self, X, y):
-        del X
-        self.calls.append(1)
-        self.p1_ = float(np.mean(y == 1))
-
-    def _predict_class_proba(self, X):
-        p = np.full(len(X), np.clip(self.p1_, 0.05, 0.95), dtype=float)
-        return np.column_stack([1.0 - p, p])
-
-
-def test_saved_member_forecast_reuse_and_matching_seeds(tmp_path):
+    fakes.install("tabicl", monkeypatch)
     rng = np.random.default_rng(797)
-    X_tr = pd.DataFrame({"x0": rng.normal(size=40)})
-    y_tr = rng.normal(size=40)
-    X_te = pd.DataFrame({"x0": rng.normal(size=15)})
-    y_te = rng.normal(size=15)
-    edges = np.linspace(-4.0, 4.0, 41)
+    X_tr = pd.DataFrame(rng.normal(size=(60, 3)), columns=["a", "b", "c"])
+    y_tr = (
+        1.5 * X_tr["a"].to_numpy()
+        - 0.5 * X_tr["b"].to_numpy()
+        + rng.normal(0.0, 0.2, size=60)
+    )
+    X_te = pd.DataFrame(rng.normal(size=(20, 3)), columns=["a", "b", "c"])
+    y_te = 1.5 * X_te["a"].to_numpy() - 0.5 * X_te["b"].to_numpy()
 
-    seeds_by_pol: dict[str, list[int]] = {}
-    calls: list[int] = []
-    for pol in study.POLICIES:
-        seen: list[int] = []
-        row = study.run_policy_slot(
-            forecast_dir=tmp_path,
-            dataset="syn_reg",
-            suite="ctr23",
-            task="regression",
-            fold=0,
-            model="tabpfn",
-            bag_fraction=0.25,
-            seed=5,
-            policy=pol,
-            n_members=4,
-            X_train=X_tr,
-            y_train=y_tr,
-            X_test=X_te,
-            y_test=y_te,
-            edges=edges,
-            classes=[],
-            make_member=lambda ms, s=seen: _StubReg(ms, s, calls),
-            dry_run=True,
-        )
-        seeds_by_pol[pol] = seen
-        assert math.isfinite(float(row["score"]))
-    assert seeds_by_pol["independent"] == seeds_by_pol["coordinated"]
-    assert len(calls) == 8
-
-    # Second run must reuse cached member .npz files without re-calling fit.
-    row_cached = study.run_policy_slot(
-        forecast_dir=tmp_path,
+    row_coord = study.run_policy_slot(
         dataset="syn_reg",
         suite="ctr23",
         task="regression",
         fold=0,
-        model="tabpfn",
-        bag_fraction=0.25,
-        seed=5,
+        model="tabicl",
+        bag_fraction=0.5,
+        seed=0,
         policy="coordinated",
         n_members=4,
         X_train=X_tr,
         y_train=y_tr,
         X_test=X_te,
         y_test=y_te,
-        edges=edges,
-        classes=[],
-        make_member=lambda ms: (_ for _ in ()).throw(
-            AssertionError("must reuse member cache")
+        make_model=lambda m, nm, bf, s: lazy.LazyModel(
+            m,
+            n_estimators=nm,
+            bag_size=bf,
+            random_state=s,
+            device="cpu",
+            progress=False,
         ),
         dry_run=True,
     )
-    assert len(calls) == 8
-    assert row_cached["count_spread"] <= 1
+    assert _members.draw_bags is orig
+    assert row_coord["count_spread"] <= 1
+    assert row_coord["uncovered_rows"] == 0
+    assert math.isfinite(float(row_coord["score"]))
 
-    # Classification slot.
-    clf_calls: list[int] = []
-    y_c = pd.Categorical(rng.choice(["a", "b"], size=55), categories=["a", "b"])
-    row_c = study.run_policy_slot(
-        forecast_dir=tmp_path / "clf",
-        dataset="syn_clf",
-        suite="tabarena",
-        task="classification",
+    # Match direct LazyModel.score sign convention (-est.score).
+    with study._patch_draw_bags("coordinated"):
+        direct = lazy.LazyModel(
+            "tabicl",
+            n_estimators=4,
+            bag_size=0.5,
+            random_state=0,
+            device="cpu",
+            progress=False,
+        ).fit(X_tr, y_tr)
+    assert math.isclose(
+        float(row_coord["score"]),
+        -float(direct.score(X_te, y_te)),
+        rel_tol=1e-12,
+        abs_tol=1e-12,
+    )
+
+    row_indep = study.run_policy_slot(
+        dataset="syn_reg",
+        suite="ctr23",
+        task="regression",
         fold=0,
         model="tabicl",
-        bag_fraction=0.25,
+        bag_fraction=0.5,
         seed=0,
-        policy="coordinated",
+        policy="independent",
         n_members=4,
         X_train=X_tr,
-        y_train=y_c[:40],
+        y_train=y_tr,
         X_test=X_te,
-        y_test=y_c[40:],
-        edges=np.array([], dtype=np.float64),
-        classes=["a", "b"],
-        make_member=lambda ms: _StubClf(ms, clf_calls),
+        y_test=y_te,
+        make_model=lambda m, nm, bf, s: lazy.LazyModel(
+            m,
+            n_estimators=nm,
+            bag_size=bf,
+            random_state=s,
+            device="cpu",
+            progress=False,
+        ),
         dry_run=True,
     )
-    assert len(clf_calls) == 4
-    assert math.isfinite(float(row_c["score"]))
+    assert math.isfinite(float(row_indep["score"]))
+    assert row_indep["count_spread"] >= 2
 
 
-def test_dry_run_and_smoke(tmp_path):
+def test_common_helpers_and_load_done_retry(tmp_path):
+    tr = pd.DataFrame(
+        {
+            "num": [1.0, 2.0],
+            "txt": ["a", "b"],
+            "dt_str": ["2020-01-01", "2020-01-02"],
+        }
+    )
+    te = pd.DataFrame(
+        {"num": [3.0], "txt": ["unseen"], "dt_str": ["2020-01-03"]}
+    )
+    tr_o, te_o = _common.encode_text_columns(tr, te)
+    assert isinstance(tr_o["txt"].dtype, pd.CategoricalDtype)
+    assert pd.isna(te_o["txt"].iloc[0])
+    assert pd.api.types.is_float_dtype(tr_o["dt_str"].dtype)
+    assert _common.is_oom_error(MemoryError("oom"))
+    assert _common.is_oom_error("CUDA out of memory")
+    assert not _common.is_oom_error("shape mismatch")
+
+    csv_path = tmp_path / "bag.csv"
+    base_row = {
+        "dataset": "ds",
+        "suite": "ctr23",
+        "task": "regression",
+        "fold": 0,
+        "model": "tabpfn",
+        "bag_fraction": 0.1000000001,
+        "bag_rows": 1000,
+        "n_train": 10000,
+        "n_test": 500,
+        "n_members": 8,
+        "seed": 0,
+        "score": 1.0,
+        "uncovered_rows": 0,
+        "covered_fraction": 1.0,
+        "min_count": 1,
+        "max_count": 1,
+        "count_spread": 0,
+        "fit_seconds": 0.1,
+        "score_seconds": 0.05,
+        "peak_rss_mib": 10.0,
+        "peak_gpu_mib": float("nan"),
+        "error": "",
+    }
+    rows = [
+        {
+            **base_row,
+            "policy": "independent",
+            "status": "error",
+            "error": "net",
+        },
+        {
+            **base_row,
+            "policy": "coordinated",
+            "status": "error",
+            "error": "net",
+        },
+        {**base_row, "policy": "coordinated", "status": "ok"},
+    ]
+    pd.DataFrame(rows).to_csv(csv_path, index=False)
+    done = study._load_done(csv_path)
+    assert ("ds", 0, "tabpfn", 0.1, 0, "independent") not in done
+    assert ("ds", 0, "tabpfn", 0.1, 0, "coordinated") in done
+
+
+def test_dry_run_and_smoke():
     assert study.main(["--dry-run"]) == 0
     if not lazy.is_cached("tabicl", "v2"):
         pytest.skip("tabicl:v2 not cached")
-    assert study._run_smoke(tmp_path / "smoke") == 0
+    assert study._run_smoke() == 0
 
 
 def _synth_bag_table(
@@ -240,7 +286,6 @@ def _synth_bag_table(
                 rows.append(
                     {
                         "dataset": ds,
-                        "canonical_dataset": ds,
                         "suite": "ctr23",
                         "task": "regression",
                         "fold": 0,
@@ -253,7 +298,6 @@ def _synth_bag_table(
                         "seed": 0,
                         "policy": pol,
                         "score": sc,
-                        "member_mean_score": sc,
                         "uncovered_rows": 0 if pol == "coordinated" else 100,
                         "covered_fraction": 1.0
                         if pol == "coordinated"
@@ -261,9 +305,10 @@ def _synth_bag_table(
                         "min_count": 1 if pol == "coordinated" else 0,
                         "max_count": 2 if pol == "coordinated" else 4,
                         "count_spread": 1 if pol == "coordinated" else 4,
-                        "forecast_seconds": 0.1,
-                        "peak_rss_mb": 100.0,
-                        "peak_vram_mb": 0.0,
+                        "fit_seconds": 0.1,
+                        "score_seconds": 0.05,
+                        "peak_rss_mib": 100.0,
+                        "peak_gpu_mib": float("nan"),
                         "status": "ok",
                         "error": "",
                     }
@@ -271,8 +316,7 @@ def _synth_bag_table(
     return pd.DataFrame(rows), expected
 
 
-def test_summary_bonferroni_rules_and_completeness():
-    # Missing & failed -> undecided.
+def test_summary_bonferroni_rules_and_oom_exclusion():
     df_win, exp_win = _synth_bag_table(
         {
             0.05: [-0.012] * 12,
@@ -280,6 +324,7 @@ def test_summary_bonferroni_rules_and_completeness():
             0.25: [0.001] * 12,
         }
     )
+    # Missing & non-OOM failed -> undecided.
     assert (
         summary_mod.summarize_results(
             df_win.iloc[:-1], expected_slots=exp_win, n_boot=200
@@ -294,12 +339,26 @@ def test_summary_bonferroni_rules_and_completeness():
         )["verdict"]
         == "undecided"
     )
-
-    # Clear >= 0.5% win with Bonferroni CI < 0, no regression -> build_option.
-    res_win = summary_mod.summarize_results(
-        df_win, expected_slots=exp_win, n_boot=200
+    # Retry superseding error row -> build_option.
+    df_retried = pd.concat([df_fail, df_win.iloc[[0]]], ignore_index=True)
+    assert (
+        summary_mod.summarize_results(
+            df_retried, expected_slots=exp_win, n_boot=200
+        )["verdict"]
+        == "build_option"
     )
-    assert res_win["verdict"] == "build_option"
+
+    # OOM on one policy excludes both policies for that pair and lists it.
+    df_oom = df_win.copy()
+    df_oom.loc[1, "status"] = "oom"
+    df_oom.loc[1, "error"] = "CUDA out of memory"
+    res_oom = summary_mod.summarize_results(
+        df_oom, expected_slots=exp_win, n_boot=200
+    )
+    assert res_oom["verdict"] == "build_option"
+    assert res_oom["n_oom_excluded_cases"] == 1
+    assert res_oom["n_oom_excluded_slots"] == 2
+    assert "oom_excluded_cases (1):" in summary_mod.format_report(res_oom)
 
     # Gain < 0.5% -> no_change.
     df_small, exp_small = _synth_bag_table(
@@ -324,46 +383,39 @@ def test_summary_bonferroni_rules_and_completeness():
     )
 
     # Uncorrected 95% CI < 0 but 3-size Bonferroni CI crosses 0 -> no_change.
-    # Search deterministic 12-element sample meeting that exact gap.
     found = None
-    for seed in range(50):
-        rng = np.random.default_rng(seed)
-        arr = np.array(
-            [
-                -0.015,
-                -0.015,
-                -0.012,
-                -0.010,
-                -0.009,
-                -0.008,
-                -0.007,
-                -0.006,
-                -0.005,
-                -0.004,
-                0.002,
-                0.012,
-            ]
+    arr = np.array(
+        [
+            -0.015,
+            -0.015,
+            -0.012,
+            -0.010,
+            -0.009,
+            -0.008,
+            -0.007,
+            -0.006,
+            -0.005,
+            -0.004,
+            0.002,
+            0.012,
+        ]
+    )
+    for pos in np.linspace(0.004, 0.030, 53):
+        cand = arr.copy()
+        cand[-1] = float(pos)
+        df_b, exp_b = _synth_bag_table(
+            {0.05: cand.tolist(), 0.10: [0.0] * 12, 0.25: [0.0] * 12}
         )
-        _ = rng
-        # Try scaling positive outlier until uncorr_hi < 0 <= bonf_hi.
-        for pos in np.linspace(0.004, 0.030, 53):
-            cand = arr.copy()
-            cand[-1] = float(pos)
-            df_b, exp_b = _synth_bag_table(
-                {0.05: cand.tolist(), 0.10: [0.0] * 12, 0.25: [0.0] * 12}
-            )
-            res_b = summary_mod.summarize_results(
-                df_b, expected_slots=exp_b, n_boot=400, seed=797
-            )
-            st = res_b["by_bag_fraction"]["0.05"]
-            if (
-                st["rel_gain"] >= 0.005
-                and st["uncorr_ci_hi"] < 0.0
-                and st["bonf_ci_hi"] >= 0.0
-            ):
-                found = res_b
-                break
-        if found is not None:
+        res_b = summary_mod.summarize_results(
+            df_b, expected_slots=exp_b, n_boot=400, seed=797
+        )
+        st = res_b["by_bag_fraction"]["0.05"]
+        if (
+            st["rel_gain"] >= 0.005
+            and st["uncorr_ci_hi"] < 0.0
+            and st["bonf_ci_hi"] >= 0.0
+        ):
+            found = res_b
             break
     assert found is not None
     assert found["verdict"] == "no_change"
