@@ -48,7 +48,7 @@ X_train, X_test, y_train, y_test = datasets.load_dataset(
 model = lazy.LazyModel("tabpfn", version="v3.5-fast")
 model.fit(X_train, y_train)  # stores the context; nothing trains
 
-pdfs = model.predict_proba(X_test)  # a density for each row, on model.grid
+pdfs = model.predict_proba(X_test)  # a density for each row, on model.grid_
 low, median, high = model.predict_quantiles(X_test, [0.16, 0.5, 0.84]).T
 y_hat = model.predict(X_test)  # each row's median, from its distribution
 model.score(X_test, y_test)  # minus the native CRPS: higher is better (<= 0)

@@ -116,7 +116,7 @@ sees the rows of its bag that fall in that bin.
 
 Everything a member fits on the context is fitted on its own bag: a scaffolded
 transform, the outlier clip and the standardization of the target, along with
-each model's own preprocessing. TabICL, LimiX-2 and Kumo Tabular run each
+each model's own preprocessing. TabICL, LimiX-2, Kumo Tabular and Causilo run each
 bagged member as a model of its own, and so does TabPFN, because its own row
 subsampling would standardize the target and place the buckets using the whole
 context. TabFM keeps the members of its own transforms (`none` and `power`) in
@@ -132,7 +132,7 @@ we recommend passing `y_grid` for a large query set. Two things are taken from
 the whole context rather than from a bag: TabFM's equal-mass bins and their
 number, so that its members answer over the same classes (a constructor grid
 whose bins TabFM takes gives every member those bins), and the range of the
-native grids of TabICL and Kumo Tabular, which span every context target. Kumo
+native grids of TabICL, Kumo Tabular and Causilo, which span every context target. Kumo
 Tabular's trimmed mean is also taken over every member of the ensemble, so
 that a bagged ensemble is combined in the same way as one whose members share
 the context. Each member is also seeded on its own (see
@@ -168,7 +168,7 @@ quantile-uniform with the originals and SVD components and half power; and
 Kumo Tabular's four transforms in turn (none, a power transform, a robust
 scaling with a soft clip at 3, and a Gaussian rank transform), its 4-sigma clip
 and its trimmed mean, which drops the highest and lowest 20% of the members at
-every quantile level.
+every quantile level; and Causilo's version-specific views and 25% trimmed mean in 1.5.
 
 Any explicit value is all the model sees. Those extras are turned off (on
 Kumo Tabular, the members' quantiles are then averaged without the trim), and
@@ -220,13 +220,17 @@ warning.
 Missing values are marked with `NaN`; the masked entries of an astropy
 table or masked array also become `NaN`. Each model handles them in its own
 way: TabPFN and LimiX add missing-value indicators, TabICL and TabFM impute
-them inside their preprocessing, and Kumo Tabular passes them to its network,
-which embeds them itself.
+them inside their preprocessing, and Kumo Tabular and Causilo pass them to their networks,
+which embed them themselves.
 
 A categorical column reaches the model as the codes of its categories, 0 to
 k - 1, where its categories are those the context holds, in the order of its
 pandas type, or sorted for a column marked another way. A missing value, or a
-category that the context did not hold, is missing. A model that encodes
+category that the context did not hold, is read as missing; unseen nominal
+categories, absent or undeclared ordered categories, and numeric values far
+outside the fitted context emit one combined {class}`~lazy.LazyWarning` per
+public call (see [Values outside the fitted
+context](limits.md#values-outside-the-fitted-context)). A model that encodes
 categories itself (TabPFN, Kumo Tabular, Causilo, LimiX-2) is told which
 columns they are; TabICL and TabFM read the codes as numbers (see
 [Categorical columns](limits.md#categorical-columns)). A column of pandas'

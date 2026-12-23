@@ -62,16 +62,15 @@ networks import. Each torchvision release is built for one torch release:
 | ----- | ----------- |
 | 2.9.1 | 0.24.1 |
 | 2.10 | 0.25 |
-| 2.14 | 0.29 |
+| 2.14 to 2.16 | 0.29 |
 
 A torchvision built for another torch cannot load its C++ operators, and
 `lazy.image.Pretrained` then raises an `ImportError` that names both
 versions. Install the two as a pair: if you install torch from another
 index, such as PyTorch's own for a CUDA version, install torchvision from
-it in the same command. torchvision 0.29.1 and 0.29.2 declare
-`torch>=2.14.0` rather than one release, so an installer may pair them
-with a later torch; until a torchvision is published for that torch,
-requiring `torch<2.15` in your own environment keeps the pair.
+it in the same command. torchvision 0.29.2 declares `torch>=2.14.0` and loads with torch 2.14 through
+2.16 (as locked in `uv.lock`); if a later torch release breaks torchvision's
+C++ operators, pin torch and torchvision to a matching pair.
 
 Every model chooses its device when it is fitted (`device="auto"` selects
 CUDA if it is available, then an Apple silicon GPU (`"mps"`), and the CPU

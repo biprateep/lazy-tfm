@@ -21,7 +21,7 @@ returns:
 | `predict_pit(X, y)`                 | `(n_samples,)` PIT values (randomized at atoms), exact.     |
 | `predict(X, method="median")`       | One value per row: `median`, `mean`, `mode` or `peak_mean`. |
 | `score(X, y)`                       | Minus the task's proper score (native CRPS for regression). |
-| `evaluate(X, y)`                    | A one-row table of every diagnostic metric.                 |
+| `evaluate(X, y)`                    | A one-row table of every diagnostic metric (or `Evaluation(summary, rows)` with `rows=True`). |
 
 ## Each model's native output
 
@@ -177,10 +177,15 @@ model.predict_proba(X_test, DC1_GRID)           # the Data Challenge's grid
 model.predict_proba(X_test, np.linspace(0.005, 2.995, 300))   # bin centers
 ```
 
-A grid given at call time takes precedence, and the constructor's `y_grid`
-is the default for prediction and `evaluate` calls that accept a grid; `score`
-ignores the constructor's `y_grid` and scores the native distribution unless
-`y_grid` is passed directly (use `density_scorer("crps", grid)` in a search).
+A grid given at call time takes precedence. The constructor's `y_grid`
+(`model.grid_`) is the default for `predict_proba`, `predict_pdf`,
+`predict_cdf`, and grid-based point estimates (`method="mode"` or `"peak_mean"`
+in `predict` and `evaluate`). By contrast, `predict` (default `"median"`, or
+`"mean"`), `score`, and `evaluate`'s distributional metrics (`crps`, `nll`,
+`cde_loss`, PIT, and intervals) ignore the constructor's `y_grid` when
+`y_grid=None` and evaluate on the native distribution unless an explicit
+`y_grid` (such as `model.grid_`) is passed at call time (use
+`density_scorer("crps", grid)` in a search).
 When both are `None`, a foundation model answers on its **native grid**,
 `model.native_grid_`, which loses no information. The table lists the native
 grid of each backend:
@@ -192,6 +197,7 @@ grid of each backend:
 | `tabicl` | 1,500 equal bins over the context targets, padded by 25% each side. |
 | `tabfm`  | The union of every shifted copy's bin edges.                        |
 | `kumo`   | 1,500 equal bins over the context targets, padded by 25% each side. |
+| `causilo` | 1,500 equal bins over the context targets, padded by 25% each side. |
 
 The native bucket grids reach far into both tails, including below zero.
 Passing a grid restricts the range, and `"native"` asks for the native grid
@@ -298,9 +304,9 @@ from lazy import metrics, plotting
 y_median = model.predict(X_test)
 table_median = model.evaluate(X_test, y_test)
 
-# Explicit 0.7 behavior: default-grid mode on predict/evaluate and grid summaries
+# Explicit 0.7 behavior: default-grid mode (pass y_grid=model.grid_ for grid density scores too)
 y_mode = model.predict(X_test, method="mode")
-table_mode = model.evaluate(X_test, y_test, method="mode")
+table_mode = model.evaluate(X_test, y_test, method="mode", y_grid=model.grid_)
 summary = metrics.summarize(y_test, grid, pdfs, point="mode", label="TabPFN")
 fig = plotting.diagnostic_panel(y_test, grid, pdfs, point="mode")
 
