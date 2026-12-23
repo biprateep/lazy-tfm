@@ -696,7 +696,18 @@ def _run_smoke(args: argparse.Namespace) -> int:
             validate_first=0,
             patience=None,
         )
-        with _with_support_gradient(arm == "queries_and_support") as counts:
+        with contextlib.ExitStack() as stack:
+            if arm == "queries_only":
+                # Match the uncached float32 attention path in _run_smoke so
+                # step-0 equality checks exact parity without KV-cache rounding.
+                orig_cc = differentiable.constant_context
+                differentiable.constant_context = contextlib.nullcontext  # type: ignore[assignment]
+                stack.callback(
+                    setattr, differentiable, "constant_context", orig_cc
+                )
+            counts = stack.enter_context(
+                _with_support_gradient(arm == "queries_and_support")
+            )
             est.fit(X_tr, y_tr)
         assert counts["train_density_calls"] > 0
         if arm == "queries_and_support":
@@ -712,12 +723,12 @@ def _run_smoke(args: argparse.Namespace) -> int:
             f"smoke OK {arm}: crps={sc['crps']:.4f},"
             f" cde_loss={sc['cde_loss']:.4f}"
         )
-    # Step 0 has identical weights; step 1 must reflect support gradient.
+    # Step 0 has identical weights and uncached path; step 1 reflects grad.
     assert math.isclose(
         float(hists["queries_only"]["train_nll"].iloc[0]),
         float(hists["queries_and_support"]["train_nll"].iloc[0]),
-        rel_tol=1e-6,
-        abs_tol=1e-6,
+        rel_tol=1e-12,
+        abs_tol=1e-12,
     )
     assert not math.isclose(
         float(hists["queries_only"]["train_nll"].iloc[1]),
