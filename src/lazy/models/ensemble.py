@@ -1223,11 +1223,13 @@ def _check_class_folds(
         counts = np.bincount(y_codes[tr], minlength=classes.size)
         missing = np.flatnonzero(counts == 0)
         if missing.size:
-            details = ", ".join(
-                f"{classes[c]!r} ({int(total[c])} "
-                f"{'row' if int(total[c]) == 1 else 'rows'})"
-                for c in missing
-            )
+            parts = []
+            for c in missing:
+                raw = classes[c]
+                label = raw.item() if isinstance(raw, np.generic) else raw
+                unit = "row" if int(total[c]) == 1 else "rows"
+                parts.append(f"{label!r} ({int(total[c])} {unit})")
+            details = ", ".join(parts)
             raise ValueError(
                 f"validation fold {fold_idx}'s training split is missing "
                 f"class(es) {details}; merge or drop rare classes, pass "

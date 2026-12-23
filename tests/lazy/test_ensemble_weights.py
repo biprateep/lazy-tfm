@@ -2120,8 +2120,8 @@ def test_ensemble_classification_missing_fold_class_fails_before_fit(
     with pytest.raises(ValueError) as exc_a:
         ens_a.fit(X_single, y_single)
     msg_a = str(exc_a.value)
-    assert "'rare'" in msg_a
-    assert "1 row" in msg_a
+    assert "class(es) 'rare' (1 row)" in msg_a
+    assert "np.str_" not in msg_a
     assert "merge or drop" in msg_a
     assert "validation=(X_val, y_val)" in msg_a
     assert "fixed weights" in msg_a
@@ -2173,6 +2173,7 @@ def test_ensemble_classification_missing_fold_class_fails_before_fit(
         with pytest.raises(ValueError) as exc_b:
             ens_b.fit(X_grp, y_grp, groups=groups)
         assert "'rare'" in str(exc_b.value)
+        assert "np.str_" not in str(exc_b.value)
         assert "2 rows" in str(exc_b.value)
         assert log_b == {}
 
@@ -2198,5 +2199,6 @@ def test_ensemble_classification_missing_fold_class_fails_before_fit(
     with pytest.raises(ValueError) as exc_c:
         ens_c.fit(X_cust, y_cust)
     assert "'rare'" in str(exc_c.value)
+    assert "np.str_" not in str(exc_c.value)
     assert "2 rows" in str(exc_c.value)
     assert log_c == {}
