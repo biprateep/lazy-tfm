@@ -2164,12 +2164,23 @@ def test_a_trained_networks_best_loss_is_what_predict_scores_on_its_columns(
     # model whose steps are fitted on its columns, as a fit on them fits
     # them. The fake TabICL's predict runs on the same member views as its
     # pass, and Causilo runs upstream's own code on a random network.
+    class _Unchosen:
+        """Marks an unchosen validation step with infinite CRPS."""
+
+        def crps(self, targets, grid):
+            return torch.full(
+                (len(targets),), float("inf"), dtype=torch.float64
+            )
+
     validations = []
     density = encoders._adaptive.differentiable.density
 
     def recorded(backend, label, query, context, y_context, **kwargs):
         if not torch.is_grad_enabled():
+            call_idx = len(validations)
             validations.append((context.numpy(), query.numpy()))
+            if call_idx != 1:
+                return _Unchosen()
         return density(backend, label, query, context, y_context, **kwargs)
 
     monkeypatch.setattr(encoders._adaptive.differentiable, "density", recorded)
@@ -2207,9 +2218,10 @@ def test_a_trained_networks_best_loss_is_what_predict_scores_on_its_columns(
     monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: True)
     X, y = _as_images(data[0]), data[1]
     reducer = encoders.AdaptiveReducer(
-        n_steps=20,
+        n_steps=11,
         learning_rate=3e-2,
-        validate_first=20,
+        validate_first=0,
+        validate_every=10,
         patience=None,
         architecture=architecture,
         random_state=3,
@@ -2219,7 +2231,7 @@ def test_a_trained_networks_best_loss_is_what_predict_scores_on_its_columns(
     )
     fitted = _pipeline(model, **reducer.get_params()).fit(X, y)
     tab = fitted[0]
-    assert tab.kept_ == "network" and tab.best_step_ > 0
+    assert tab.kept_ == "network" and tab.best_step_ == 10
     if backend == "tabicl":
         regressor = fitted[-1].handles_[0].regressors[0]
         assert list(regressor.ensemble_generator_.ensemble_configs_) == [
@@ -2229,10 +2241,10 @@ def test_a_trained_networks_best_loss_is_what_predict_scores_on_its_columns(
     support, _, choosing, deciding = reducer.split(
         len(y), np.random.default_rng(reducer.random_state)
     )
-    # The columns that the best step's validation read: its context, then
-    # the validation queries, those that choose first. Every step is
-    # validated, so the k-th validation is step k's.
-    context, queries = validations[tab.best_step_]
+    # Validations run at steps 0, 10, and 11; only step 10 (call 1) returns
+    # a finite validation loss, so step 10 is deterministically kept.
+    context, queries = validations[1]
+    assert not np.allclose(validations[0][0], context, rtol=0, atol=1e-3)
     columns = tab.transform(X).to_numpy(copy=True)
     held = np.concatenate([choosing, deciding])
     # transform maps them again, by numpy: to float rounding.
