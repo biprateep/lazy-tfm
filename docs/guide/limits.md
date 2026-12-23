@@ -23,8 +23,10 @@ predicted.
 ## Values outside the fitted context
 
 At prediction time, lazy emits one combined {class}`~lazy.LazyWarning` per
-public call when query features fall outside the context seen at `fit`,
-without changing predictions:
+public call when query features fall outside the context seen at `fit`.
+Unseen nominal categories, interior ordered levels, and undeclared levels stay
+missing (`NaN`), while declared ordered levels beyond the fitted ends keep
+their place one step past that end:
 
 - **Unseen nominal categories:** Non-missing values absent from the context's
   categories (unordered pandas `category` columns or columns marked via
@@ -32,9 +34,47 @@ without changing predictions:
   affected column, up to five sorted unseen values (plus `(+N more)`), and the
   affected row count.
 - **Ordered categorical levels absent from the context:** For an ordered pandas
-  `category` column, levels that were declared in the fit-time dtype but never
-  appeared in the context are currently read as missing (`NaN`) and reported
-  with a warning. They are not also checked as far-outside numbers.
+  `category` column (not marked nominal via `categorical_features`), a declared
+  level absent from the fitted context receives code `-1` when it lies below
+  the lowest known level and code `k` when it lies above the highest of the `k`
+  known levels. Several new levels past the same end share that code (`-1` or
+  `k`). Known levels keep their codes `0` to `k - 1`, so rows without a new
+  level keep identical predictions. A declared level between two known levels
+  (interior) stays missing (`NaN`). This rule applies to both regression and
+  classification so one rule holds everywhere. Every case emits a
+  {class}`~lazy.LazyWarning` stating whether the value was read as one step
+  past the end or as missing, and ordered columns are not also checked as
+  far-outside numbers. There is no new parameter; to read an end level as
+  missing instead, set it to missing (`NaN`) in the data before predicting.
+
+  In our benchmark across 3,996 fits (all six backends for regression, four for
+  classification; three seeds; 512 context rows), end-level coding lowered
+  regression CRPS on 8 datasets by 11.3% (95% bootstrap interval 2.0% to 24.3%
+  lower; 6 of 6 models improved; 90% interval coverage moved from 79.9% to
+  86.9%). Much of that gain comes from `diamonds`: without `diamonds`, the mean
+  CRPS was 4.5% lower (1.1% to 8.4% lower), with all 6 of 6 models still
+  improving. Interior levels lowered CRPS by 1.0% (7.1% lower to 3.9% higher;
+  4 of 6 models; 90% coverage 88.2% to 88.4%), failing the adoption rule, so
+  interior levels remain missing. On 5 classification datasets (four backends),
+  end-level coding gave no clear gain (log loss 0.3% higher, Brier score 0.6%
+  lower), and was adopted for both tasks so regression and classification
+  follow one rule.
+
+  When a {class}`~lazy.Tabularizer` encodes and reduces the table itself (for
+  example with `table="reduce"`), categorical columns go through its
+  categorical encoder (one-hot encoding by default) rather than the model's
+  ordinal coding, so the `-1` and `k` codes do not apply there. Unseen nominal
+  categories and absent or undeclared ordered levels are ignored by that table
+  encoding and still emit a {class}`~lazy.LazyWarning` stating they were
+  ignored.
+
+  Do not use an ordered `category` type when the order carries no monotonic
+  trend, such as cyclic columns like months or days of the week, or U-shaped
+  relationships (where end coding raised CRPS by 14.5% and reduced 90%
+  coverage from 71% to 57%), or when a level is a sentinel code such as
+  `"not applicable"` (for example, on an airline rating task, level 0 may be
+  such a code, and end coding worsened log loss from 1.60 to 2.19 across all
+  four models).
 - **Ordered categorical levels outside the declared order:** Non-missing values
   not present in the fit-time declared category order have no position in that
   order, so they are read as missing (`NaN`) and reported in the same column
