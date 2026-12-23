@@ -73,6 +73,10 @@ COLUMNS: tuple[str, ...] = (
     "kept",
     "used_fallback",
     "best_step",
+    "best_val_loss",
+    "default_val_loss",
+    "train_density_calls",
+    "support_grad_calls",
     "crps",
     "cde_loss",
     "nll",
@@ -88,13 +92,14 @@ COLUMNS: tuple[str, ...] = (
 
 
 @contextlib.contextmanager
-def _with_support_gradient(enabled: bool) -> Iterator[None]:
-    """Enables gradients through the adaptive reducer's support tensor."""
-    if not enabled:
-        yield
-        return
+def _with_support_gradient(enabled: bool) -> Iterator[dict[str, int]]:
+    """Tracks training density calls and optionally attaches support grad."""
     import torch  # noqa: PLC0415 - torch is an optional extra.
 
+    counts: dict[str, int] = {
+        "train_density_calls": 0,
+        "support_grad_calls": 0,
+    }
     orig_train = _adaptive.train
     orig_density = differentiable.density
     latest: list[Any] = [None]
@@ -109,22 +114,30 @@ def _with_support_gradient(enabled: bool) -> Iterator[None]:
         context_moves: bool = False,
         members: Sequence[int] | None = None,
     ) -> Any:
-        cand = latest[0]
-        if (
-            torch.is_grad_enabled()
-            and cand is not None
-            and getattr(query, "requires_grad", False)
-        ):
-            sup = cand[: len(context)]
-            latest[0] = None
-            if (
-                sup.shape == context.shape
-                and sup.requires_grad
-                and torch.allclose(
-                    context, sup.detach(), rtol=0.0, atol=0.0, equal_nan=True
-                )
-            ):
-                context = sup
+        is_train_call = torch.is_grad_enabled() and bool(
+            getattr(query, "requires_grad", False)
+        )
+        if is_train_call:
+            counts["train_density_calls"] += 1
+            if enabled:
+                cand = latest[0]
+                latest[0] = None
+                if cand is not None:
+                    sup = cand[: len(context)]
+                    if (
+                        sup.shape == context.shape
+                        and sup.requires_grad
+                        and torch.allclose(
+                            context,
+                            sup.detach(),
+                            rtol=0.0,
+                            atol=0.0,
+                            equal_nan=True,
+                        )
+                    ):
+                        context = sup
+            if getattr(context, "requires_grad", False):
+                counts["support_grad_calls"] += 1
         return orig_density(
             model,
             label,
@@ -157,14 +170,59 @@ def _with_support_gradient(enabled: bool) -> Iterator[None]:
         finally:
             latest[0] = None
 
-    _adaptive.train = wrapped_train
+    if enabled:
+        _adaptive.train = wrapped_train
     differentiable.density = wrapped_density
+    completed = False
     try:
-        yield
+        yield counts
+        completed = True
     finally:
         latest[0] = None
-        _adaptive.train = orig_train
+        if enabled:
+            _adaptive.train = orig_train
         differentiable.density = orig_density
+    if completed:
+        if (
+            enabled
+            and counts["support_grad_calls"] != counts["train_density_calls"]
+        ):
+            raise RuntimeError(
+                "support gradient attached on "
+                f"{counts['support_grad_calls']}/"
+                f"{counts['train_density_calls']} training density calls"
+            )
+        if not enabled and counts["support_grad_calls"] != 0:
+            raise RuntimeError(
+                "unexpected support gradient on "
+                f"{counts['support_grad_calls']} training density calls "
+                "in queries_only arm"
+            )
+
+
+def _extract_best_val_loss(tabularizer: Any) -> float:
+    """Reads the best validation loss from a fitted Tabularizer history."""
+    history = getattr(tabularizer, "history_", None)
+    if (
+        not isinstance(history, pd.DataFrame)
+        or history.empty
+        or history.shape[1] < 2
+    ):
+        return math.nan
+    vals = pd.to_numeric(history.iloc[:, 1], errors="coerce").to_numpy(
+        dtype=np.float64
+    )
+    step = getattr(tabularizer, "best_step_", None)
+    if step is not None:
+        try:
+            idx = int(step)
+            if 0 <= idx < len(vals) and math.isfinite(float(vals[idx])):
+                return float(vals[idx])
+        except (TypeError, ValueError):
+            pass
+    if bool(np.isfinite(vals).any()):
+        return float(np.nanmin(vals))
+    return math.nan
 
 
 def build_pipeline(
@@ -237,6 +295,10 @@ def run_slot(
         "kept": "",
         "used_fallback": "",
         "best_step": math.nan,
+        "best_val_loss": math.nan,
+        "default_val_loss": math.nan,
+        "train_density_calls": 0,
+        "support_grad_calls": 0,
         "crps": math.nan,
         "cde_loss": math.nan,
         "nll": math.nan,
@@ -253,6 +315,10 @@ def run_slot(
         "peak_rss_mib": math.nan,
         "peak_gpu_mib": math.nan,
         "peak_gpu_reserved_mib": math.nan,
+    }
+    counts_ref: dict[str, int] = {
+        "train_density_calls": 0,
+        "support_grad_calls": 0,
     }
     try:
         model = (
@@ -280,8 +346,10 @@ def run_slot(
         )
 
         def _exec() -> None:
+            nonlocal counts_ref
             t0 = time.perf_counter()
-            with _with_support_gradient(arm == "queries_and_support"):
+            with _with_support_gradient(arm == "queries_and_support") as counts:
+                counts_ref = counts
                 est.fit(X_tr, y_tr)
             t1 = time.perf_counter()
             row.update(_common.score(est, X_te, y_te))
@@ -292,17 +360,26 @@ def run_slot(
             row["score_seconds"] = float(t2 - t1)
             kept = str(getattr(est[0], "kept_", ""))
             step = getattr(est[0], "best_step_", math.nan)
+            def_loss = getattr(est[0], "default_loss_", math.nan)
             row["kept"] = kept
             row["used_fallback"] = (
                 "1" if kept == "default" else ("0" if kept else "")
             )
             row["best_step"] = float(step) if step is not None else math.nan
+            row["best_val_loss"] = _extract_best_val_loss(est[0])
+            row["default_val_loss"] = (
+                float(def_loss)
+                if def_loss is not None and math.isfinite(float(def_loss))
+                else math.nan
+            )
 
         if dry_run:
             _exec()
         else:
             with _common.peak_memory() as mem:
                 _exec()
+        row["train_density_calls"] = int(counts_ref["train_density_calls"])
+        row["support_grad_calls"] = int(counts_ref["support_grad_calls"])
         row["peak_rss_mib"] = float(mem.get("peak_rss_mib", math.nan))
         row["peak_gpu_mib"] = float(mem.get("peak_gpu_mib", math.nan))
         row["peak_gpu_reserved_mib"] = float(
@@ -311,6 +388,8 @@ def run_slot(
         row["status"] = "ok"
     except Exception as exc:  # noqa: BLE001 - record failure and continue.
         traceback.print_exc()
+        row["train_density_calls"] = int(counts_ref["train_density_calls"])
+        row["support_grad_calls"] = int(counts_ref["support_grad_calls"])
         row["peak_rss_mib"] = float(mem.get("peak_rss_mib", math.nan))
         row["peak_gpu_mib"] = float(mem.get("peak_gpu_mib", math.nan))
         row["peak_gpu_reserved_mib"] = float(
@@ -344,6 +423,36 @@ def probe_max_support_size(
     raise RuntimeError(
         f"no support_size candidate fit without OOM (tried {ordered})"
     ) from last_oom
+
+
+def probe_tables_support_size(
+    tables: Sequence[str],
+    *,
+    candidates: Sequence[int] = PROBE_CANDIDATES,
+    try_fit_table_fn: Callable[[str, int], None],
+) -> tuple[int, dict[str, int]]:
+    """Probes every table and returns the minimum fitting support size."""
+    if not tables:
+        raise ValueError("tables must not be empty")
+    remaining = sorted({int(c) for c in candidates}, reverse=True)
+    per_table: dict[str, int] = {}
+    for table in tables:
+        t_name = str(table)
+
+        def _try_one(cand: int, _t: str = t_name) -> None:
+            try_fit_table_fn(_t, cand)
+
+        found = probe_max_support_size(
+            candidates=remaining,
+            try_fit_fn=_try_one,
+        )
+        per_table[t_name] = found
+        remaining = [c for c in remaining if c <= found]
+        gc.collect()
+        torch = sys.modules.get("torch")
+        if torch is not None and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return min(per_table.values()), per_table
 
 
 def _expected_slots(
@@ -494,8 +603,13 @@ def _check_support_grad_oracle() -> None:
             validate_first=0,
             patience=None,
         )
-        with _with_support_gradient(arm == "queries_and_support"):
+        with _with_support_gradient(arm == "queries_and_support") as counts:
             est.fit(X_df, y)
+        assert counts["train_density_calls"] > 0
+        if arm == "queries_and_support":
+            assert counts["support_grad_calls"] == counts["train_density_calls"]
+        else:
+            assert counts["support_grad_calls"] == 0
         hists[arm] = est[0].history_
     # Step 0 has identical initial weights, so step-0 losses agree.
     assert math.isclose(
@@ -582,8 +696,13 @@ def _run_smoke(args: argparse.Namespace) -> int:
             validate_first=0,
             patience=None,
         )
-        with _with_support_gradient(arm == "queries_and_support"):
+        with _with_support_gradient(arm == "queries_and_support") as counts:
             est.fit(X_tr, y_tr)
+        assert counts["train_density_calls"] > 0
+        if arm == "queries_and_support":
+            assert counts["support_grad_calls"] == counts["train_density_calls"]
+        else:
+            assert counts["support_grad_calls"] == 0
         sc = _common.score(est, X_te, y_te)
         assert math.isfinite(sc["crps"])
         assert math.isfinite(sc["cde_loss"])
@@ -680,22 +799,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     _common.set_gpu_memory_limit(args.gpu_memory_gb)
 
     support_size = int(args.support_size)
+    probed_support_sizes: dict[str, int] | None = None
     if args.probe_support_size:
-        probe_table = args.tables[0]
-        X_p, y_p, mods_p = budget_study._load_multabench_cached(  # noqa: SLF001
-            probe_table, args.data_home, images=not args.no_images
-        )
-        tr_idx, _ = budget_study._make_split(  # noqa: SLF001
-            len(y_p),
-            args.fold,
-            args.context_size,
-            max_test=args.max_test,
-            seed=args.seeds[0],
-        )
-        X_ptr, y_ptr = X_p.iloc[tr_idx].reset_index(drop=True), y_p[tr_idx]
-        cols_p = budget_study._build_column_encoders(mods_p)  # noqa: SLF001
+        probe_data: dict[
+            str, tuple[pd.DataFrame, np.ndarray[Any, Any], dict[str, Any]]
+        ] = {}
+        for probe_table in args.tables:
+            X_p, y_p, mods_p = budget_study._load_multabench_cached(  # noqa: SLF001
+                probe_table, args.data_home, images=not args.no_images
+            )
+            tr_idx, _ = budget_study._make_split(  # noqa: SLF001
+                len(y_p),
+                args.fold,
+                args.context_size,
+                max_test=args.max_test,
+                seed=args.seeds[0],
+            )
+            probe_data[str(probe_table)] = (
+                X_p.iloc[tr_idx].reset_index(drop=True),
+                y_p[tr_idx],
+                budget_study._build_column_encoders(mods_p),  # noqa: SLF001
+            )
 
-        def _try_cand(cand: int) -> None:
+        def _try_table_cand(table: str, cand: int) -> None:
+            X_ptr, y_ptr, cols_p = probe_data[table]
             model_c = _common.make_model(
                 args.model, params, args.seeds[0], task="regression"
             )
@@ -711,10 +838,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             with _with_support_gradient(True):
                 est_c.fit(X_ptr, y_ptr)
 
-        support_size = probe_max_support_size(
-            candidates=args.probe_candidates, try_fit_fn=_try_cand
+        support_size, probed_support_sizes = probe_tables_support_size(
+            args.tables,
+            candidates=args.probe_candidates,
+            try_fit_table_fn=_try_table_cand,
         )
-        print(f"probed max support_size={support_size}")
+        print(
+            f"probed support_size={support_size}"
+            f" (per table: {probed_support_sizes})"
+        )
 
     setup = _common.setup(backend, root=ROOT)
     commit = setup["commit"].removesuffix("-dirty")
@@ -742,6 +874,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "dirty": dirty,
             "setup": setup,
             "command": list(sys.argv),
+            "probed_support_sizes": probed_support_sizes,
             "comparison_settings": settings,
         },
         _common.manifest_path(args.out),

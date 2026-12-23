@@ -12,7 +12,6 @@ from typing import ClassVar
 import numpy as np
 import pandas as pd
 import pytest
-import torch
 
 import lazy
 from lazy import grid as grid_lib
@@ -57,6 +56,8 @@ class _LinearSupportModel(lazy.base.BaseDensityRegressor):
     def _differentiable_density(
         self, query, context, y_context, *, context_moves=False, members=None
     ):
+        import torch  # noqa: PLC0415
+
         del y_context, context_moves, members
         loc = 0.5 * query.mean(dim=1) + 0.9 * context.mean(dim=0).mean()
         edges = torch.tensor(self.native_grid_.edges, dtype=torch.float64)
@@ -68,6 +69,7 @@ class _LinearSupportModel(lazy.base.BaseDensityRegressor):
 
 
 def test_with_support_gradient_matches_finite_diff_and_restores():
+    torch = pytest.importorskip("torch")
     rng = np.random.default_rng(569)
     X = pd.DataFrame(
         {"t": [f"doc {i}" for i in range(40)], "num": rng.normal(size=40)}
@@ -86,9 +88,42 @@ def test_with_support_gradient_matches_finite_diff_and_restores():
             validate_first=0,
             patience=None,
         )
-        with study._with_support_gradient(arm == "queries_and_support"):
+        with study._with_support_gradient(
+            arm == "queries_and_support"
+        ) as counts:
             est.fit(X, y)
+        assert counts["train_density_calls"] == 3
+        if arm == "queries_and_support":
+            assert counts["support_grad_calls"] == 3
+        else:
+            assert counts["support_grad_calls"] == 0
         hists[arm] = est[0].history_
+
+    # run_slot saves both call counts and finite best_val_loss.
+    row_full = study.run_slot(
+        dataset="rotten_tomatoes",
+        fold=0,
+        context_size=40,
+        support_size=16,
+        n_steps=2,
+        model_spec="tabpfn",
+        params_by_backend={},
+        seed=569,
+        refit=0,
+        arm="queries_and_support",
+        train=(X.iloc[:32].reset_index(drop=True), y[:32]),
+        test=(X.iloc[32:].reset_index(drop=True), y[32:]),
+        modalities={"t": "text"},
+        make_model_fn=lambda _seed: _LinearSupportModel(),
+        col_encoders=cols,
+        validate_first=0,
+        patience=None,
+        dry_run=True,
+    )
+    assert row_full["status"] == "ok"
+    assert row_full["train_density_calls"] == 3
+    assert row_full["support_grad_calls"] == 3
+    assert math.isfinite(row_full["best_val_loss"])
 
     # Step 0 has identical weights so losses agree to float rounding.
     assert math.isclose(
@@ -155,6 +190,64 @@ def test_with_support_gradient_matches_finite_diff_and_restores():
     assert differentiable.density is orig_density
 
 
+def test_support_attach_failure_raises_and_records_counts(monkeypatch):
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(569)
+    y = rng.normal(size=6)
+    model = _LinearSupportModel().fit(rng.normal(size=(6, 3)), y)
+    qry = torch.tensor(
+        rng.normal(size=(4, 3)), dtype=torch.float64, requires_grad=True
+    )
+    sup = torch.tensor(
+        rng.normal(size=(6, 3)), dtype=torch.float64, requires_grad=False
+    )
+    with pytest.raises(RuntimeError, match="support gradient attached on 0/1"):
+        with study._with_support_gradient(True):
+            differentiable.density(
+                model, "test", qry, sup, y, context_moves=True
+            )
+
+    # Also verify run_slot records status="error" plus both call counts.
+    X = pd.DataFrame(
+        {"t": [f"doc {i}" for i in range(40)], "num": rng.normal(size=40)}
+    )
+    y_full = rng.normal(size=40)
+    cols = {"t": study._SmokeRandomEncoder(width=8, random_state=569)}
+
+    def _silent_unattached_fit(self, X_in, y_in):
+        del X_in, y_in
+        differentiable.density(model, "test", qry, sup, y, context_moves=True)
+        return self
+
+    monkeypatch.setattr(
+        lazy.pipeline.LazyPipeline, "fit", _silent_unattached_fit
+    )
+    row = study.run_slot(
+        dataset="rotten_tomatoes",
+        fold=0,
+        context_size=40,
+        support_size=16,
+        n_steps=2,
+        model_spec="tabpfn",
+        params_by_backend={},
+        seed=569,
+        refit=0,
+        arm="queries_and_support",
+        train=(X.iloc[:32].reset_index(drop=True), y_full[:32]),
+        test=(X.iloc[32:].reset_index(drop=True), y_full[32:]),
+        modalities={"t": "text"},
+        make_model_fn=lambda _seed: _LinearSupportModel(),
+        col_encoders=cols,
+        validate_first=0,
+        patience=None,
+        dry_run=True,
+    )
+    assert row["status"] == "error"
+    assert "support gradient attached on 0/1" in row["error"]
+    assert row["train_density_calls"] == 1
+    assert row["support_grad_calls"] == 0
+
+
 def test_probe_max_support_size():
     tried: list[int] = []
 
@@ -184,6 +277,33 @@ def test_probe_max_support_size():
                 MemoryError("out of memory")
             ),
         )
+
+    # Multi-table probing takes the minimum across tables in either order.
+    limits = {"rotten_tomatoes": 1536, "amazon_bestseller": 768}
+    min_sz, per_tbl = study.probe_tables_support_size(
+        ("rotten_tomatoes", "amazon_bestseller"),
+        candidates=(2048, 1536, 1024, 768, 512),
+        try_fit_table_fn=lambda t, sz: (
+            (_ for _ in ()).throw(MemoryError("CUDA out of memory"))
+            if sz > limits[t]
+            else None
+        ),
+    )
+    assert min_sz == 768
+    assert per_tbl == {"rotten_tomatoes": 1536, "amazon_bestseller": 768}
+
+    limits_rev = {"rotten_tomatoes": 512, "amazon_bestseller": 1024}
+    min_rev, per_rev = study.probe_tables_support_size(
+        ("rotten_tomatoes", "amazon_bestseller"),
+        candidates=(2048, 1024, 512),
+        try_fit_table_fn=lambda t, sz: (
+            (_ for _ in ()).throw(MemoryError("CUDA out of memory"))
+            if sz > limits_rev[t]
+            else None
+        ),
+    )
+    assert min_rev == 512
+    assert per_rev == {"rotten_tomatoes": 512, "amazon_bestseller": 512}
 
 
 def test_load_done_keep_last_retries_error(tmp_path):
@@ -258,6 +378,14 @@ def _synth_table(
                         "kept": "network",
                         "used_fallback": 0.0,
                         "best_step": 20.0,
+                        "best_val_loss": -0.5
+                        if arm == "queries_and_support"
+                        else -0.4,
+                        "default_val_loss": -0.3,
+                        "train_density_calls": 10,
+                        "support_grad_calls": 10
+                        if arm == "queries_and_support"
+                        else 0,
                         "crps": crps,
                         "cde_loss": -1.0 - gain
                         if arm == "queries_and_support"
@@ -379,9 +507,77 @@ def test_summary_rules_and_oom_handling():
         == "undecided"
     )
 
+    # Matched-refit fallback counts (both, queries_only, full_only, none).
+    df_fb = df_win.copy()
+    # Refit 0 on (rotten_tomatoes, 0): both fall back.
+    m_both = (
+        (df_fb["dataset"] == "rotten_tomatoes")
+        & (df_fb["seed"] == 0)
+        & (df_fb["refit"] == 0)
+    )
+    df_fb.loc[m_both, ["kept", "used_fallback"]] = ["default", 1.0]
+    # Refit 1 on (rotten_tomatoes, 0): queries_only falls back.
+    m_q = (
+        (df_fb["dataset"] == "rotten_tomatoes")
+        & (df_fb["seed"] == 0)
+        & (df_fb["refit"] == 1)
+        & (df_fb["arm"] == "queries_only")
+    )
+    df_fb.loc[m_q, ["kept", "used_fallback"]] = ["default", 1.0]
+    # Refit 0 on (amazon_bestseller, 0): full_only falls back.
+    m_f = (
+        (df_fb["dataset"] == "amazon_bestseller")
+        & (df_fb["seed"] == 0)
+        & (df_fb["refit"] == 0)
+        & (df_fb["arm"] == "queries_and_support")
+    )
+    df_fb.loc[m_f, ["kept", "used_fallback"]] = ["default", 1.0]
+    res_fb = summary_mod.summarize_results(
+        df_fb, expected_slots=exp_win, n_boot=200
+    )
+    assert res_fb["fallback_refits"] == {
+        "n_matched_refits": 12,
+        "both_fallback": 1,
+        "one_fallback": 2,
+        "queries_only_fallback": 1,
+        "full_only_fallback": 1,
+        "no_fallback": 9,
+    }
+    assert math.isclose(
+        res_fb["by_arm"]["queries_only"]["mean_best_val_loss"], -0.4
+    )
+    assert math.isclose(
+        res_fb["by_arm"]["queries_and_support"]["mean_best_val_loss"], -0.5
+    )
+    rep_fb = summary_mod.format_report(res_fb)
+    assert "fallback_refits (n=12): both=1, one=2" in rep_fb
+    assert "best_val_loss=-0.5000" in rep_fb
 
-def test_dry_run_and_smoke():
+
+def test_dry_run_offline(monkeypatch):
+    pytest.importorskip("torch")
+    rng = np.random.default_rng(569)
+    X_stub = pd.DataFrame(
+        {"t": [f"doc {i}" for i in range(44)], "num": rng.normal(size=44)}
+    )
+    y_stub = rng.normal(size=44)
+    monkeypatch.setattr(
+        study.budget_study,
+        "_load_multabench_cached",
+        lambda _name, _home, images=True: (X_stub, y_stub, {"t": "text"}),
+    )
     assert study.main(["--dry-run"]) == 0
+
+
+def test_smoke_cached():
+    pytest.importorskip("torch")
+    pytest.importorskip("tabpfn")
     if not lazy.is_cached("tabpfn"):
         pytest.skip("tabpfn not cached")
+    try:
+        study.budget_study._load_multabench_cached(
+            "rotten_tomatoes", None, images=False
+        )
+    except (FileNotFoundError, RuntimeError):
+        pytest.skip("rotten_tomatoes not cached")
     assert study.main(["--smoke"]) == 0

@@ -36,6 +36,58 @@ OOM_GROUP_COLS: tuple[str, ...] = (
 )
 
 
+def _is_fallback_series(df: pd.DataFrame) -> pd.Series:
+    """Returns a boolean Series flagging rows that fell back to default."""
+    flag = pd.Series(False, index=df.index, dtype=bool)
+    if "kept" in df.columns:
+        flag = flag | (df["kept"].astype(str) == "default")
+    if "used_fallback" in df.columns:
+        fb = pd.to_numeric(df["used_fallback"], errors="coerce")
+        flag = flag | (fb == 1.0)
+    return flag
+
+
+def _fallback_refit_counts(ok_df: pd.DataFrame) -> dict[str, int]:
+    """Counts matched refits where both, one, or neither arm fell back."""
+    fb_df = ok_df[list(OOM_GROUP_COLS)].copy()
+    fb_df["arm"] = ok_df["arm"].astype(str)
+    fb_df["is_fb"] = _is_fallback_series(ok_df)
+    left = fb_df[fb_df["arm"] == "queries_only"].rename(
+        columns={"is_fb": "fb_q"}
+    )
+    right = fb_df[fb_df["arm"] == "queries_and_support"].rename(
+        columns={"is_fb": "fb_f"}
+    )
+    matched = left[[*OOM_GROUP_COLS, "fb_q"]].merge(
+        right[[*OOM_GROUP_COLS, "fb_f"]],
+        on=list(OOM_GROUP_COLS),
+        how="inner",
+    )
+    if matched.empty:
+        return {
+            "n_matched_refits": 0,
+            "both_fallback": 0,
+            "one_fallback": 0,
+            "queries_only_fallback": 0,
+            "full_only_fallback": 0,
+            "no_fallback": 0,
+        }
+    fb_q = matched["fb_q"].to_numpy(dtype=bool)
+    fb_f = matched["fb_f"].to_numpy(dtype=bool)
+    both = int(np.sum(fb_q & fb_f))
+    q_only = int(np.sum(fb_q & ~fb_f))
+    f_only = int(np.sum(~fb_q & fb_f))
+    none = int(np.sum(~fb_q & ~fb_f))
+    return {
+        "n_matched_refits": int(len(matched)),
+        "both_fallback": both,
+        "one_fallback": q_only + f_only,
+        "queries_only_fallback": q_only,
+        "full_only_fallback": f_only,
+        "no_fallback": none,
+    }
+
+
 def _extract_support_size(df: pd.DataFrame) -> int | None:
     if df.empty or "support_size" not in df.columns:
         return None
@@ -217,14 +269,28 @@ def summarize_results(
             )
         else:
             fb_rate = math.nan
+        if "best_val_loss" in sub.columns:
+            val_losses = np.asarray(
+                pd.to_numeric(sub["best_val_loss"], errors="coerce"),
+                dtype=np.float64,
+            )
+            mean_val_loss = (
+                float(np.nanmean(val_losses))
+                if bool(np.isfinite(val_losses).any())
+                else math.nan
+            )
+        else:
+            mean_val_loss = math.nan
         by_arm[arm] = {
             "n_rows": float(len(sub)),
             "mean_fit_seconds": float(sub["fit_seconds"].mean()),
+            "mean_best_val_loss": mean_val_loss,
             "max_peak_gpu_mib": float(sub["peak_gpu_mib"].max()),
             "max_peak_rss_mib": float(sub["peak_rss_mib"].max()),
             "fallback_rate": fb_rate,
         }
 
+    fallback_refits = _fallback_refit_counts(ok_df)
     both_improved = all(per_table[t]["improved"] for t in tables)
     if (
         rel_gain >= MIN_CRPS_GAIN
@@ -259,6 +325,7 @@ def summarize_results(
         "n_pairs_improved": n_pairs_improved,
         "per_table": per_table,
         "by_arm": by_arm,
+        "fallback_refits": fallback_refits,
         "pairs": pair_rows,
     }
 
@@ -293,6 +360,15 @@ def format_report(summary: dict[str, Any]) -> str:
     lines.append(
         f"pairs_improved: {summary['n_pairs_improved']}/{summary['n_pairs']}"
     )
+    fr = summary["fallback_refits"]
+    lines.append(
+        f"fallback_refits (n={fr['n_matched_refits']}):"
+        f" both={fr['both_fallback']},"
+        f" one={fr['one_fallback']}"
+        f" (queries_only={fr['queries_only_fallback']},"
+        f" full_only={fr['full_only_fallback']}),"
+        f" none={fr['no_fallback']}"
+    )
     lines.append("per_table:")
     for table, st in summary["per_table"].items():
         lines.append(
@@ -317,6 +393,7 @@ def format_report(summary: dict[str, Any]) -> str:
     for arm, st in summary["by_arm"].items():
         lines.append(
             f"  {arm}: fit_s={st['mean_fit_seconds']:.2f}"
+            f" best_val_loss={st['mean_best_val_loss']:.4f}"
             f" gpu_mib={st['max_peak_gpu_mib']:.1f}"
             f" rss_mib={st['max_peak_rss_mib']:.1f}"
             f" fallback_rate={st['fallback_rate']:.3f}"
