@@ -16,7 +16,14 @@ from __future__ import annotations
 
 import abc
 import collections
-from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Hashable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 import contextlib
 import contextvars
 import copy
@@ -45,7 +52,6 @@ from lazy import _steps
 from lazy import _typing
 from lazy import _unseen
 from lazy import _warnings
-from lazy import pipeline
 from lazy.encoders import _adaptive
 from lazy.encoders import _base
 from lazy.encoders import _schema
@@ -3130,11 +3136,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self,
         X: Any,
         y: Any,
-        later: Sequence[Any],
-        model: Any,
-        *,
-        later_params: Sequence[tuple[str, Mapping[str, Any]]] | None = None,
-        model_params: tuple[str, Mapping[str, Any]] | None = None,
+        later: Sequence[tuple[str, Any]],
+        model: tuple[str, Any],
+        params_for: Callable[[str, _typing.IntArray], dict[str, Any]],
     ) -> pd.DataFrame:
         """Trains the adaptive reducer through the model that follows.
 
@@ -3167,13 +3171,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             X: The context as this step takes it, with the columns of
                 ``fit``.
             y: Its finite targets, shape (n_rows,).
-            later: The fitted steps between this one and the model, in
-                order; each needs a forward.
-            model: The pipeline's model, which is cloned.
-            later_params: Optional ``(step_name, params)`` pairs matching
-                ``later``, forwarded and sliced per row to refits.
-            model_params: Optional ``(model_name, params)`` pair forwarded
-                and sliced per row to the support and default model fits.
+            later: The fitted ``(name, step)`` pairs between this one and the
+                model, in order; each needs a forward.
+            model: The pipeline's ``(name, model)`` pair, which is cloned.
+            params_for: Callable returning fit parameters for a step or model
+                name sliced to the given row positions.
 
         Returns:
             The trained step's table of ``X``, every row.
@@ -3191,10 +3193,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         reducer = self._settings()
         if reducer is None:
             raise ValueError(f"reducer={self.reducer!r} trains nothing")
+        model_name, estimator = model
         stratify: _typing.IntArray | None = None
         if inputs_lib.are_classes(y) or (
-            hasattr(model, "_requested_task")
-            and model._requested_task() == "classification"  # noqa: SLF001 - package-internal contract.
+            hasattr(estimator, "_requested_task")
+            and estimator._requested_task() == "classification"  # noqa: SLF001 - package-internal contract.
         ):
             encoded = inputs_lib.encode_classes(y, len(X), warn=False)
             stratify = encoded.codes
@@ -3278,7 +3281,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         drops = len(items) > 1 and reducer.block_dropout > 0
         # A missing item's columns, as predict gives them, if the model's
         # pass reads NaN; else 0, their mean.
-        fill = np.nan if differentiable.reads_missing(model) else 0.0
+        fill = np.nan if differentiable.reads_missing(estimator) else 0.0
         if default is None:
             training, weights = self._map.trainable()
         else:
@@ -3302,8 +3305,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 fit_reduced.numpy(), _rows_of(rest, fitting), training
             )
             fit_y = y[fitting]
-            for step in later:
-                cloned = sklearn_base.clone(step).fit(fit_table, fit_y)
+            for name, step in later:
+                cloned = sklearn_base.clone(step).fit(
+                    fit_table, fit_y, **params_for(name, fitting)
+                )
                 train_later.append(cloned)
                 fit_table = cloned.transform(fit_table)
 
@@ -3352,21 +3357,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 f" pass reads, and the model's features at the start of"
                 f" training have an {unread} value"
             )
-        n_total = len(y)
         support = parts[0]
         floor = None
         try:
-            # Post-#938 rebase: also slice later_params for train_later on
-            # fitting rows.
-            support_params = (
-                pipeline._slice_fit_params(  # noqa: SLF001 - shared helper.
-                    model_params[0], model_params[1], support, n_total
-                )
-                if model_params is not None
-                else {}
-            )
-            fitted = sklearn_base.clone(model).fit(
-                start[support], y[support], **support_params
+            fitted = sklearn_base.clone(estimator).fit(
+                start[support], y[support], **params_for(model_name, support)
             )
             backend = differentiable.backend(fitted, label)
             classifies = getattr(fitted, "task_", None) == "classification"
@@ -3388,8 +3383,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     model,
                     (objective, grid),
                     reducer.random_state,
-                    later_params=later_params,
-                    model_params=model_params,
+                    params_for,
                 )
             # A default with no loss to beat is kept, and nothing trains.
             untrained = default is not None and floor is None
@@ -3487,13 +3481,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             _typing.IntArray,
             _typing.IntArray,
         ],
-        later: Sequence[Any],
-        model: Any,
+        later: Sequence[tuple[str, Any]],
+        model: tuple[str, Any],
         scoring: tuple[str, Any],
         random_state: int | None,
-        *,
-        later_params: Sequence[tuple[str, Mapping[str, Any]]] | None = None,
-        model_params: tuple[str, Mapping[str, Any]] | None = None,
+        params_for: Callable[[str, _typing.IntArray], dict[str, Any]],
     ) -> _typing.FloatArray | None:
         """The default reduction's loss of each validation query that decides.
 
@@ -3520,16 +3512,15 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             y: Its targets, shape (n_rows,).
             parts: The split, as
                 :meth:`~lazy.encoders.AdaptiveReducer.split` gives it.
-            later: The fitted steps between this one and the model.
-            model: The pipeline's model, which is cloned.
+            later: The fitted ``(name, step)`` pairs between this one and the
+                model.
+            model: The pipeline's ``(name, model)`` pair, which is cloned.
             scoring: The objective, ``"nll"`` or ``"crps"``, and the grid
                 of the CRPS.
             random_state: The reducer's seed, from which the draw of the
                 training queries is spawned.
-            later_params: Optional ``(step_name, params)`` pairs matching
-                ``later``, forwarded and sliced to ``fitting``.
-            model_params: Optional ``(model_name, params)`` pair forwarded
-                and sliced to the default context rows.
+            params_for: Callable returning fit parameters for a step or model
+                name sliced to the given row positions.
 
         Returns:
             The losses, shape (n_deciding,); ``None``, with a warning,
@@ -3566,34 +3557,19 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         copied.__dict__.update(refitted)
         reduced = copied._reduced(blocks, others)  # noqa: SLF001 - a copy of this step.
         table = copied._table(reduced, rest)  # noqa: SLF001 - likewise.
-        n_total = len(y)
-        step_params_list: Sequence[tuple[str, Mapping[str, Any]] | None] = (
-            later_params if later_params is not None else [None] * len(later)
-        )
-        for step, entry in zip(later, step_params_list, strict=True):
-            step_sliced = (
-                pipeline._slice_fit_params(  # noqa: SLF001 - shared helper.
-                    entry[0], entry[1], fitting, n_total
-                )
-                if entry is not None
-                else {}
-            )
+        for name, step in later:
             refitted = sklearn_base.clone(step).fit(
-                _rows_of(table, fitting), y[fitting], **step_sliced
+                _rows_of(table, fitting),
+                y[fitting],
+                **params_for(name, fitting),
             )
             table = refitted.transform(table)
         reads = _adaptive.default_context(
-            support, queries, n_total, random_state
+            support, queries, len(y), random_state
         )
-        reads_params = (
-            pipeline._slice_fit_params(  # noqa: SLF001 - shared helper.
-                model_params[0], model_params[1], reads, n_total
-            )
-            if model_params is not None
-            else {}
-        )
-        scorer = sklearn_base.clone(model).fit(
-            _rows_of(table, reads), y[reads], **reads_params
+        model_name, estimator = model
+        scorer = sklearn_base.clone(estimator).fit(
+            _rows_of(table, reads), y[reads], **params_for(model_name, reads)
         )
         return _adaptive.scored(
             scorer.predict_distribution(_rows_of(table, deciding)),

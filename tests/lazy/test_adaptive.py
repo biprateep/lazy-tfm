@@ -1569,7 +1569,8 @@ class _ArrayStep(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     def transform(self, X):
         return np.asarray(X, dtype=np.float64)
 
-    def _fit_through(self, X, y, later, model):
+    def _fit_through(self, X, y, later, model, params_for):
+        del later, model, params_for
         self.context_rows_ = np.arange(1, len(y))
         return self.transform(X)
 

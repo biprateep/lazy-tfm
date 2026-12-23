@@ -12,7 +12,14 @@ fitted Tabularizer. None of this is public API.
 
 from __future__ import annotations
 
-from collections.abc import Container, Hashable, Iterable, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Container,
+    Hashable,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 import itertools
 from typing import Any
 
@@ -187,36 +194,27 @@ class Reading(tabularizer.Tabularizer):
         self,
         X: Any,
         y: Any,
-        later: Sequence[Any],
-        model: Any,
-        *,
-        later_params: Sequence[tuple[str, Mapping[str, Any]]] | None = None,
-        model_params: tuple[str, Mapping[str, Any]] | None = None,
+        later: Sequence[tuple[str, Any]],
+        model: tuple[str, Any],
+        params_for: Callable[[str, _typing.IntArray], dict[str, Any]],
     ) -> pd.DataFrame:
         """Trains as the Tabularizer does, unless it reads no column.
 
         Args:
             X: The context, as the Tabularizer's ``_fit_through`` takes it.
             y: Its finite targets, shape (n_rows,).
-            later: The fitted steps between this one and the model.
-            model: The pipeline's model.
-            later_params: Optional ``(step_name, params)`` pairs matching
-                ``later``.
-            model_params: Optional ``(model_name, params)`` pair.
+            later: The fitted ``(name, step)`` pairs between this one and the
+                model.
+            model: The pipeline's ``(name, model)`` pair.
+            params_for: Callable returning fit parameters for a step or model
+                name sliced to the given row positions.
 
         Returns:
             The trained step's table of ``X``.
         """
         if self._idle:
             return self.transform(X)
-        return super()._fit_through(
-            X,
-            y,
-            later,
-            model,
-            later_params=later_params,
-            model_params=model_params,
-        )
+        return super()._fit_through(X, y, later, model, params_for)
 
     def _noise_if_empty(self, table: pd.DataFrame) -> pd.DataFrame:
         """A table, or a column of noise with its index if it has none."""

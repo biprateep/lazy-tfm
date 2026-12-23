@@ -297,7 +297,8 @@ def test_a_trained_step_through_a_classifier_trains_and_sets_context_rows(
         def fit(self, X, y=None):
             return self
 
-        def _fit_through(self, X, y, later, model):
+        def _fit_through(self, X, y, later, model, params_for):
+            del later, model, params_for
             seen["y"] = y
             self.context_rows_ = np.arange(0, len(X), 2)
             return X
@@ -660,8 +661,8 @@ def test_trains_through_pipeline_warns_once_on_boolean_classes():
         def fit(self, X, y=None):
             return self
 
-        def _fit_through(self, X, y, later, model):
-            del y, later, model
+        def _fit_through(self, X, y, later, model, params_for):
+            del y, later, model, params_for
             self.context_rows_ = np.arange(len(X))
             return X
 
@@ -2664,11 +2665,13 @@ def test_adaptive_pipeline_forwards_and_slices_fit_params(
     else:
         assert len(context_rows) == len(y)
 
-    # Scaler: initial full fit, _floor fit on fitting rows, final fit on
-    # context_rows_.
-    assert len(scaler_calls) == 3
+    # Scaler: initial full fit, train_later fit on fitting rows inside
+    # _fit_through, _floor fit on fitting rows, final fit on context_rows_.
+    assert len(scaler_calls) == 4
     for call, expected_rows in zip(
-        scaler_calls, (np.arange(len(y)), fitting, context_rows), strict=True
+        scaler_calls,
+        (np.arange(len(y)), fitting, fitting, context_rows),
+        strict=True,
     ):
         assert call["n_rows"] == len(expected_rows)
         assert call["scale_tag"] == "scalar"
