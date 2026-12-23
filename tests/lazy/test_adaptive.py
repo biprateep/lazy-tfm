@@ -135,9 +135,15 @@ def test_a_network_starts_with_each_column_standardized_on_the_context(
     model, data, beaten
 ):
     X, y = _as_images(data[0]), data[1]
+    _, _, choosing, deciding = encoders.AdaptiveReducer(random_state=0).split(
+        len(y), np.random.default_rng(0)
+    )
+    fitting = np.setdiff1d(
+        np.arange(len(y)), np.concatenate([choosing, deciding])
+    )
     for architecture in _adaptive.ARCHITECTURES:
         tab = _pipeline(model, architecture=architecture, n_steps=0).fit(X, y)
-        out = tab[0].transform(X)
+        out = tab[0].transform(X).iloc[fitting]
         np.testing.assert_allclose(out.mean(), 0.0, atol=1e-12)
         np.testing.assert_allclose(out.std(ddof=0), 1.0, rtol=1e-12)
 
@@ -454,9 +460,9 @@ def _refits_without_the_curve(model, data, monkeypatch, table):
     built = []
     network = tabularizer.Tabularizer._network
 
-    def counted(self, *args):
+    def counted(self, *args, **kwargs):
         built.append(list(self.encoders_))
-        return network(self, *args)
+        return network(self, *args, **kwargs)
 
     monkeypatch.setattr(tabularizer.Tabularizer, "_network", counted)
     tab = lazy.Tabularizer(
@@ -622,11 +628,10 @@ def test_training_keeps_the_step_with_the_lowest_validation_nll(model, data):
 
 def test_a_training_that_only_worsens_keeps_the_start(model, data):
     X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
-    # Through every member, as main trains it: at this seed its one step
-    # worsens the validation NLL, 3.61 to 3.92, where one member's step
-    # lowers it, to 3.38.
+    # Through every member, as main trains it: at this seed and learning rate
+    # its one step worsens the validation NLL (3.57 to 3.62), so step 0 is kept.
     worse = _pipeline(
-        model, n_steps=1, learning_rate=10.0, members_per_step=None
+        model, n_steps=1, learning_rate=20.0, members_per_step=None
     ).fit(X, y)
     nll = worse[0].history_["validation_nll"]
     assert nll[1] > nll[0]
@@ -1387,13 +1392,13 @@ def test_a_module_whose_rows_depend_on_each_other_trains_on_every_row(
         statistics=False,
     )
     fitted = lazy.make_pipeline(tab, model).fit(X, y)
-    # Recorded with every row mapped, and every member run, in each pass of
-    # training; mapping only the rows a pass reads moves them by about
-    # 1e-2. Machines differ
+    # Recorded with every row mapped, every member run, and standardization
+    # fitted on support | queries only (excluding validation queries); mapping
+    # only the rows a pass reads moves them by about 6e-2. Machines differ
     # by about 1e-8, through float rounding over the training steps.
     pinned = [
-        [-0.2517290135105605, -0.49043962786189904, 0.45734075680872627],
-        [-0.25009927231178025, 0.21109147671615452, -0.35132547486828264],
+        [-0.20858595796524004, -0.4381380585571068, 0.4522815054691383],
+        [-0.15585992171317167, 0.23896061015586542, -0.3408137799787273],
     ]
     np.testing.assert_allclose(
         fitted[0].transform(X_test[:2]).iloc[:, :3], pinned, rtol=1e-5

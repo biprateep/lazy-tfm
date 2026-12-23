@@ -130,8 +130,9 @@ Let $z_s$ be the standardized columns of source $s$ in a row: an embedding, or
 a column's block of statistics, as {doc}`encoders` standardizes it, a missing
 item's columns set to 0, or the
 row's columns of the table that `remainder` gives, standardized with the mean
-and standard deviation of the context's finite values (`remainder_mean_` and
-`remainder_scale_`), a missing or infinite value set to 0, the mean. Each
+and standard deviation of the finite values of the support rows and training
+queries (`remainder_mean_` and `remainder_scale_`, excluding validation queries),
+a missing or infinite value set to 0, the mean. Each
 source is multiplied by its factor $w_s$ of `weights_`, as the default ranks it,
 and all by one number $c$, so that the columns of
 
@@ -139,7 +140,9 @@ $$
 x = c\,[w_1 z_1, \dots, w_S z_S]
 $$
 
-have a variance of 1 on average over the context. A source whose factor is 0
+have a variance of 1 on average over the support rows and training queries. When
+the network is kept, these fitting-only moments and weights remain stored on the
+`Tabularizer`; when the default is kept, the full-context moments remain. A source whose factor is 0
 but to which the default still gives columns, as `weight=0` beside a shared
 budget gives it the columns that no other source claims, has $w_s = 1$ here:
 its weight sets its claim on the budget, and the network still reads it. Let
@@ -180,8 +183,9 @@ prediction.
 At step 0, each layer's weights are drawn from a normal distribution of
 variance 1 over its number of inputs, from `random_state`; then each unit is
 scaled and shifted so that its value before $\tanh$, or each output column,
-has mean 0 and variance 1 over the context (over the rows that have the item,
-for a source's own layers). No unit starts saturated, and every column starts
+has mean 0 and variance 1 over the support rows and training queries (excluding
+validation queries, and over the rows among them that have the item for a
+source's own layers). No unit starts saturated, and every column starts
 standardized. Weight decay, `weight_decay` (0.01 by default), shrinks each
 weight at each step, as AdamW does: by `learning_rate * weight_decay` of
 itself. These settings are a first choice, which the pilot will revisit.
@@ -387,6 +391,14 @@ none, and its model read every row.
   steps and the model once more, and predicts the validation queries of
   $V_2$, for the default's loss. Given parameters, as metadata routing passes them, it
   also fits the model with them on the whole context before the training.
+- During reducer training and validation, `Tabularizer` fits its standardization
+  moments (`mean_`, `scale_`, `remainder_mean_`, `remainder_scale_`, and
+  `weights_`), the global scale $c$, step-0 layer initialization, and clones of
+  steps between `Tabularizer` and the model on the support rows and training
+  queries only, excluding both validation splits ($V_1$ and $V_2$). Steps before
+  `Tabularizer`, `remainder` and `categorical_encoder` transformers fitted
+  during the initial `Tabularizer` pass, and data-dependent encoders such as
+  `stretch="context"` or `Network(train=...)` still read every context row.
 - The items are encoded once, and the network trains on their embeddings, in
   float64 on the CPU. The model's pass runs on the model's device.
 - The model needs a differentiable forward pass, and every step between the
