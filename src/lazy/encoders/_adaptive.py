@@ -286,7 +286,10 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         residual: Whether to zero-initialize the network's output layer(s)
             and add the fitting-only default reduction's output in float64,
             so step 0 matches the default reduction to floating-point
-            precision while hidden layers remain randomly initialized.
+            precision while hidden layers remain randomly initialized. When
+            the default passes a categorical table column directly (such as
+            under ``table="corr"``), that output column comes from the
+            network alone and every other column starts at the default.
         weight_decay: The decoupled weight decay of AdamW, a number of at
             least 0, which shrinks every weight by ``learning_rate *
             weight_decay`` of itself at each step; ``None`` for 0.01 for
