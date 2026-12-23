@@ -1001,35 +1001,20 @@ of the model and the table, not of noise.
 
 #### When to use it
 
-Try it when a small context shares the budget between a wide embedding and
-narrower sources that carry the signal. On eight MulTaBench regression
-tables, scored by TabPFN on one split, `noise_floor=True` changed the CRPS
-on 256 training rows by:
+The floor is off by default, because it did not improve the predictions
+enough. A study compared settings of the budget with the default on 36
+regression tables of MulTaBench, with TabPFN-3.5 and TabICL
+([#738](https://github.com/biprateep/lazy-tfm/issues/738)). On 8 tables,
+`noise_floor=True` with `table="keep"` was the best setting. On the 28 other
+tables, it lowered the CRPS by only 0.3% (95% interval: 0.7% lower to 0.2%
+higher), and one table became 3% worse. Fitting and predicting took about 10%
+less time.
 
-- **Better** on four tables, over four fits each: mango_mass by 8.9%,
-  wine_vivino_spain by 6.0%, letterboxd_movies by 5.1% and
-  chocolate_bar_ratings by 1.8%. Each change is beyond twice its standard
-  error.
-- **Worse** on amazon_bestseller, by 5.1% over four fits, where it cut the
-  embedding of the product photo from 103 columns to 18. Its weak
-  directions carry information that the other sources do not.
-- **Within 1%** on the other three, in a single fit each.
-
-On the full training sets, five of the eight tables were unchanged: their
-sources fit the budget, or the floor cut nothing they would keep.
-mango_mass, with 364 rows, improved by 15%. The floor helped in two ways:
-
-- **mango_mass and letterboxd_movies:** the columns it freed went to
-  narrower sources, the image statistics and the table.
-- **wine_vivino_spain and chocolate_bar_ratings:** the tables already passed
-  whole, so the floor only made the output narrower, from 120 columns to 47
-  and 66. The model's context had fewer weak directions of text embeddings.
-
-Neither shows that the columns cut were noise. amazon_bestseller lost with
-the same kind of cut, so the floor is off by default. When wide embeddings
-(512 or more columns) overwhelm narrower sources on small contexts, try
-`noise_floor=True`. When weak embedding directions carry signal, leave it
-`False`.
+Try it on your own validation rows when the context is small and a wide
+embedding shares the budget with narrower sources that carry the signal. The
+largest gain, 9%, was on `mango_mass`, a table of 364 training rows with
+images. Leave the floor off when the embeddings carry most of the signal,
+since a cut can then remove part of it.
 
 The floor applies only to the embeddings of the columns of items that share
 the budget and are reduced by `"pca"`, a `"pls"` that falls back to PCA
@@ -1380,6 +1365,11 @@ With few columns, PLS1 can need more than one component for a direction that
 predicts: its first weight is the columns' covariance with the targets, which
 a direction of large variance pulls on whenever it covaries with them at all
 in the sample.
+
+In the [budget study](https://github.com/biprateep/lazy-tfm/issues/738),
+`"pls"` was the only reduction that kept a synthetic signal in a direction of
+low variance. On the 8 real tables, it made the CRPS 5% worse on average. So
+use it only when you expect such a signal.
 
 A random projection (`"random"`) keeps orthonormal directions of each source
 drawn uniformly at random: the Q of the QR decomposition of
