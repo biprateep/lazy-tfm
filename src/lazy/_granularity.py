@@ -381,11 +381,14 @@ def _through_tabularizer(
             found |= inputs[k].reads or {inputs[k].source}
         return frozenset(found)
 
-    # A network reads the table too, unless the table passes beside it.
+    # A network reads the table too, unless the table passes beside it unread.
     passes = any(
         of == "table" and column is not None for of, column in tab.sources_
     )
-    every = read(items if passes else items + table)
+    reads_passed = bool(
+        getattr(getattr(tab, "_map", None), "reads_passed_table", False)
+    )
+    every = read(items if (passes and not reads_passed) else items + table)
     tabular = read(table)
     kind = "mixed" if tab.mixes_columns else "components"
     pos_by_col = dict(zip(tab.encoders_, tab._positions, strict=True))  # noqa: SLF001 - fitted positions.

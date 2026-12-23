@@ -1263,14 +1263,20 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 and len(plan.passing) > len(blocks)
                 and (not plan.passing[-1] or self._reads_table_whole())
             )
+            reads_passed = (
+                self._reads_passed_table()
+                and kept is not None
+                and kept.shape[1] > 0
+            )
             if kept is not None and not reducing:
                 if self.trains_through_model:
                     # The model reads the table beside the network in
                     # training, through its differentiable pass.
                     _numeric_values(kept.iloc[:0], self._passing_table())
-                kept = None
-            # A table that will pass unchanged is not read as numbers, so
-            # a column the model reads but no encoder takes still passes.
+                if not reads_passed:
+                    kept = None
+            # A table that passes unchanged is not read as numbers unless the
+            # adaptive reducer explicitly asks to read it alongside passing.
             self.table_numeric_ = (
                 [] if kept is None else _numeric_positions(kept)
             )
@@ -1676,6 +1682,16 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             settings is not None
             and not _adaptive.is_module(settings.network)
             and self._table_source().columns is not None
+        )
+
+    def _reads_passed_table(self) -> bool:
+        """Whether an ``"mlp"`` network reads a table that passes beside it."""
+        settings = self._settings()
+        return (
+            settings is not None
+            and not _adaptive.is_module(settings.network)
+            and settings.read_passed_table
+            and self._table_source().columns is None
         )
 
     def _passing_table(self) -> str:
@@ -2260,9 +2276,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     f"an embedding to reduce has {rows.sum()} rows with an"
                     " item that is not missing; it needs at least 2"
                 )
-        # The rows each source is fitted on: the table's are all of them.
+        # The rows each source is fitted on: the table's are all of them when
+        # it is part of the reduction plan.
+        table_in_plan = len(passing) > len(blocks)
         rows_of_source = list(present)
-        if n_tabular:
+        if n_tabular and table_in_plan:
             rows_of_source.append(np.ones(len(others), dtype=bool))
         starts = np.cumsum([0, *widths, n_tabular])
         # A source with no column that varies has nothing to share.
@@ -2529,7 +2547,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         picks = tuple(chosen.get(index) for index in raw)
         kinds = []
         for index in range(table + 1):
-            if index == table and not n_tabular:
+            if index == table and not (n_tabular and table_in_plan):
                 kinds.append("pass" if passed else "")
             elif index in whole or passing[index]:
                 kinds.append("pass")
@@ -3415,17 +3433,40 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         # A missing item's columns, as predict gives them, if the model's
         # pass reads NaN; else 0, their mean.
         fill = np.nan if differentiable.reads_missing(estimator) else 0.0
+        pre_refit: tuple[dict[str, Any] | None, ValueError | None] | None = None
+        base_default: _Components | None = None
+        net_default = default
+        net_width = width
+        if default is not None and reducer.residual:
+            pre_refit = self._refit_default(
+                X, blocks, others, rest, y, fitting, groups
+            )
+            if pre_refit[0] is not None and isinstance(
+                pre_refit[0]["_map"], _Components
+            ):
+                base_default = pre_refit[0]["_map"]
+                base_width = len(base_default.origins(self._item_keys())) - (
+                    0 if passed is None else passed.shape[1]
+                )
+                if not base_width:
+                    return self._table(self._reduced(blocks, others), rest)
+                net_default = base_default
+                net_width = base_width
         if default is None:
             training, weights = self._map.trainable()
         else:
+            assert net_default is not None
             training, weights = self._network(
                 reducer,
-                default,
-                width,
+                net_default,
+                net_width,
                 outside,
                 (joined[fitting], native[fitting]),
                 rng,
                 weights=fit_moments.weights,
+                epsilons=fit_moments.epsilons,
+                base_default=base_default,
+                moments=fit_moments,
             ).trainable()
         train_later: list[Any] = []
         if later:
@@ -3520,6 +3561,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     support_pool=support_pool,
                     groups=groups,
                     resample_queries=reducer.resample_queries,
+                    pre_refit=pre_refit,
                 )
             # A default with no loss to beat is kept, and nothing trains.
             untrained = default is not None and floor is None
@@ -3611,6 +3653,38 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             reduced = self._map(joined, native)
         return self._table(reduced.numpy(), rest)
 
+    def _refit_default(  # noqa: GS030 - scikit-learn's X, y.
+        self,
+        X: Any,
+        blocks: list[_typing.FloatArray],
+        others: _typing.FloatArray,
+        rest: Any,
+        y: Any,
+        fitting: _typing.IntArray,
+        groups: Any,
+    ) -> tuple[dict[str, Any] | None, ValueError | None]:
+        """Refits the default reduction on ``fitting`` rows only."""
+        failed: ValueError | None = None
+        refitted: dict[str, Any] | None = None
+        # The fit warned already, of the context.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", _warnings.LazyWarning)
+            try:
+                refitted = self._fit_reduction(
+                    [block[fitting] for block in blocks],
+                    others[fitting],
+                    self._weights_of(self._given(X)[1]),
+                    y[fitting],
+                    self._plan_of(blocks, self._kept(rest)),
+                    X=_rows_of(X, fitting),
+                    groups=(
+                        None if groups is None else np.asarray(groups)[fitting]
+                    ),
+                )
+            except ValueError as error:
+                failed = error
+        return refitted, failed
+
     def _floor(  # noqa: GS030 - scikit-learn's X, y.
         self,
         X: Any,
@@ -3631,6 +3705,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         support_pool: _typing.IntArray | None = None,
         groups: Any = None,
         resample_queries: bool = False,
+        pre_refit: tuple[dict[str, Any] | None, ValueError | None]
+        | None = None,
     ) -> _typing.FloatArray | None:
         """The default reduction's loss of each validation query that decides.
 
@@ -3671,6 +3747,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             groups: Optional 1-D group labels of length ``len(y)``.
             resample_queries: If ``True``, score the default on ``support``
                 alone to match the deployed full-context ratio.
+            pre_refit: Optional precomputed result of :meth:`_refit_default`
+                to avoid refitting the default twice when ``residual=True``.
 
         Returns:
             The losses, shape (n_deciding,); ``None``, with a warning,
@@ -3685,25 +3763,13 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             else np.union1d(support_pool, queries)
         )
         copied = copy.copy(self)
-        failed: ValueError | None = None
-        # The fit warned already, of the context.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", _warnings.LazyWarning)
-            try:
-                refitted = self._fit_reduction(
-                    [block[fitting] for block in blocks],
-                    others[fitting],
-                    self._weights_of(self._given(X)[1]),
-                    y[fitting],
-                    self._plan_of(blocks, self._kept(rest)),
-                    X=_rows_of(X, fitting),
-                    groups=(
-                        None if groups is None else np.asarray(groups)[fitting]
-                    ),
-                )
-            except ValueError as error:
-                failed = error
-        if failed is not None:
+        if pre_refit is None:
+            refitted, failed = self._refit_default(
+                X, blocks, others, rest, y, fitting, groups
+            )
+        else:
+            refitted, failed = pre_refit
+        if failed is not None or refitted is None:
             _warnings.warn(
                 "the default reduction cannot be fitted again without the"
                 f" validation queries ({failed}), so it has no loss to"
@@ -3739,6 +3805,113 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             *scoring,
         )
 
+    def _input_projection(
+        self,
+        joined: _typing.FloatArray,
+        absent: _typing.BoolArray,
+        raw_starts: _typing.IntArray,
+        max_components: int,
+        epsilons: Sequence[float],
+    ) -> tuple[
+        _typing.FloatArray,
+        _typing.IntArray,
+        tuple[tuple[_typing.FloatArray, _typing.FloatArray] | None, ...],
+    ]:
+        """Projects each item source onto its top fitting-only PCs."""
+        n_items = len(self._item_keys())
+        n_sources = len(raw_starts) - 1
+        parts: list[_typing.FloatArray] = []
+        projections: list[
+            tuple[_typing.FloatArray, _typing.FloatArray] | None
+        ] = []
+        for k in range(n_sources):
+            src = joined[:, int(raw_starts[k]) : int(raw_starts[k + 1])]
+            if k >= n_items or src.shape[1] == 0:
+                parts.append(src)
+                projections.append(None)
+                continue
+            present_k = ~absent[:, k]
+            n_pres = int(present_k.sum())
+            if n_pres < 2:
+                parts.append(src)
+                projections.append(None)
+                continue
+            n_comp = min(max_components, src.shape[1], n_pres - 1)
+            mean_k, basis_k, _ = _principal_components(
+                src[present_k], n_comp, epsilons[k]
+            )
+            proj_k = np.where(
+                absent[:, k : k + 1], 0.0, (src - mean_k) @ basis_k.T
+            )
+            parts.append(proj_k)
+            projections.append((mean_k, basis_k))
+        net_inputs = (
+            np.concatenate(parts, axis=1)
+            if parts
+            else np.empty((len(joined), 0), dtype=np.float64)
+        )
+        net_starts = np.cumsum([0, *(part.shape[1] for part in parts)])
+        return net_inputs, net_starts, tuple(projections)
+
+    def _base_linear_map(
+        self,
+        base_default: _Components,
+        width: int,
+        outside: bool,
+        moments: _FittedMoments,
+    ) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.IntArray]:
+        """Builds exact float64 linear map reproducing ``base_default``."""
+        full_width = int(base_default.starts[-1])
+        n_items = len(self._item_keys())
+        base_weight = np.zeros((width, full_width), dtype=np.float64)
+        base_bias = np.zeros(width, dtype=np.float64)
+        base_blocks = np.empty(width, dtype=np.intp)
+        r = len(base_default.blocks)
+        if r:
+            base_weight[:r, :full_width] = base_default.components
+            base_bias[:r] = -base_default.offset
+            base_blocks[:r] = base_default.blocks
+        item_mean = moments.attributes["mean_"]
+        item_scale = moments.attributes["scale_"]
+        raw_columns = base_default.raw_columns or (None,) * len(
+            base_default.raw
+        )
+        for k, chosen in zip(base_default.raw, raw_columns, strict=True):
+            src_start = int(base_default.starts[k])
+            src_width = int(base_default.starts[k + 1]) - src_start
+            cols = range(src_width) if chosen is None else sorted(chosen)
+            for j in cols:
+                col_idx = src_start + j
+                base_weight[r, col_idx] = item_scale[col_idx]
+                base_bias[r] = item_mean[col_idx]
+                base_blocks[r] = k
+                r += 1
+        if not outside and base_default.table_passes:
+            t_cols = (
+                sorted(base_default.table_positions)
+                if base_default.table_positions is not None
+                else list(range(len(self._rest_names)))
+            )
+            bad = [col for col in t_cols if col not in self.table_numeric_]
+            if bad:
+                names = [self._rest_names[col] for col in bad]
+                raise ValueError(
+                    "residual=True requires numeric table columns when the"
+                    f" default selects or passes table columns {names}; use"
+                    " table='keep', table='reduce', or encode categorical"
+                    " columns before fitting"
+                )
+            t_start = int(base_default.starts[n_items])
+            for col in t_cols:
+                pos = self.table_numeric_.index(col)
+                col_idx = t_start + pos
+                base_weight[r, col_idx] = moments.table_scale[pos]
+                base_bias[r] = moments.table_mean[pos]
+                base_blocks[r] = n_items
+                r += 1
+        assert r == width
+        return base_weight, base_bias, base_blocks
+
     def _network(
         self,
         reducer: _adaptive.AdaptiveReducer,
@@ -3749,18 +3922,22 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         rng: np.random.Generator,
         *,
         weights: _typing.FloatArray | None = None,
+        epsilons: Sequence[float] | None = None,
+        base_default: _Components | None = None,
+        moments: _FittedMoments | None = None,
     ) -> _Network:
         """The ``"mlp"`` network at step 0, as a reduction.
 
         The sources are each embedding and block of statistics, and the
         table, unless it passes by ``columns=None`` (``table="keep"``)
-        beside the network, as :func:`_standardized` lays
-        them out; each is multiplied by its factor of ``weights``, and all
-        by one number, so that a column has a variance of 1 on average over
-        ``context`` (the fitting rows during training). A source of factor 0
-        that the default still gives columns is read at a factor of 1: its
-        weight sets its claim on the budget, and the network does not read it
-        as constant.
+        beside the network (and ``read_passed_table`` is ``False``), as
+        :func:`_standardized` lays them out; each is multiplied by its
+        factor of ``weights``, and all by one number, so that a column has
+        a variance of 1 on average over ``context`` (the fitting rows
+        during training). A source of factor 0 that the default still gives
+        columns, or a passing table read as context, is read at a factor
+        of 1: its weight sets its claim on the budget, and the network does
+        not read it as constant.
 
         Args:
             reducer: The settings.
@@ -3777,19 +3954,29 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             rng: The generator that draws the weights.
             weights: Optional per-source weighting factors, shape
                 (n_sources,); defaults to :attr:`weights_`.
+            epsilons: Optional per-source machine epsilons used when
+                ``input_components`` fits per-source PCA projections.
+            base_default: Optional fitting-only default reduction whose
+                exact float64 output is added when ``residual=True``.
+            moments: Optional fitting-only moments matching
+                ``base_default``.
 
         Returns:
             The reduction, of numpy arrays.
         """
         joined, absent = (part.numpy() for part in context)
         starts = default.starts
-        if outside or starts[-1] == starts[-2]:
-            # The table is no source, or it passes beside the network,
-            # which then does not read it too.
-            starts = starts[: len(self._item_keys()) + 1]
-        joined = joined[:, : starts[-1]]
-        n_sources = len(starts) - 1
-        owners = np.repeat(np.arange(n_sources), np.diff(starts))
+        table_as_context = (
+            outside
+            and reducer.read_passed_table
+            and int(starts[-1]) > int(starts[-2])
+        )
+        if (outside and not table_as_context) or starts[-1] == starts[-2]:
+            # The table is no source, or it passes beside the network unread.
+            raw_starts = starts[: len(self._item_keys()) + 1]
+        else:
+            raw_starts = starts
+        n_sources = len(raw_starts) - 1
         # Each source's place, the table's after the columns of items', of
         # each of the default's columns that the network replaces.
         keys = [*self._item_keys(), ("table", None)]
@@ -3798,33 +3985,76 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             for key in default.origins(self._item_keys())[:width]
         )
         source_weights = self.weights_ if weights is None else weights
-        factor = source_weights[:n_sources].astype(np.float64)
+        factor = source_weights[:n_sources].astype(np.float64).copy()
         factor[(factor == 0) & np.isin(np.arange(n_sources), order)] = 1.0
-        weighted = joined * factor[owners]
-        spread = math.sqrt(float(weighted.var(axis=0).mean()))
-        scale = factor[owners] / (spread if spread > 0 else 1.0)
+        if table_as_context and factor[-1] == 0:
+            factor[-1] = 1.0
+        input_projection: (
+            tuple[tuple[_typing.FloatArray, _typing.FloatArray] | None, ...]
+            | None
+        ) = None
+        if reducer.input_components is not None:
+            eps = (
+                epsilons
+                if epsilons is not None
+                else [float(np.finfo(np.float64).eps)] * n_sources
+            )
+            net_inputs, net_starts, input_projection = self._input_projection(
+                joined, absent, raw_starts, reducer.input_components, eps
+            )
+        else:
+            net_inputs = joined[:, : int(raw_starts[-1])]
+            net_starts = raw_starts
+        net_owners = np.repeat(np.arange(n_sources), np.diff(net_starts))
+        weighted = net_inputs * factor[net_owners]
+        spread = (
+            math.sqrt(float(weighted.var(axis=0).mean()))
+            if weighted.shape[1]
+            else 0.0
+        )
+        scale = factor[net_owners] / (spread if spread > 0 else 1.0)
         shares: tuple[int, ...] = (width,)
         if reducer.architecture == "separate":
             shares = tuple(np.bincount(order, minlength=n_sources).tolist())
         else:
             order = ()
+        init_kwargs: dict[str, Any] = {}
+        if base_default is not None:
+            init_kwargs["zero_output"] = True
+        if table_as_context:
+            init_kwargs["table_context"] = True
         network = _adaptive.initial(
             reducer.architecture,
-            joined * scale,
+            net_inputs * scale,
             absent,
-            starts.tolist(),
+            net_starts.tolist(),
             shares,
             reducer.hidden,
             rng,
+            **init_kwargs,
         )
+        base_weight: _typing.FloatArray | None = None
+        base_bias: _typing.FloatArray | None = None
+        base_blocks: _typing.IntArray | None = None
+        if base_default is not None:
+            assert moments is not None
+            base_weight, base_bias, base_blocks = self._base_linear_map(
+                base_default, width, outside, moments
+            )
         return _Network(
             network,
             reducer.architecture,
-            starts,
+            net_starts,
             scale,
             shares,
             list(default.table_names or []) if outside else None,
             order,
+            raw_starts=(raw_starts if input_projection is not None else None),
+            input_projection=input_projection,
+            reads_passed_table=table_as_context,
+            base_weight=base_weight,
+            base_bias=base_bias,
+            base_blocks=base_blocks,
         )
 
     def _leaves(  # noqa: GS030 - scikit-learn's X.
@@ -6849,15 +7079,36 @@ class _Network(_Standardizing):
     shares: tuple[int, ...]
     table_names: list[Any] | None = None
     order: tuple[int, ...] = ()
+    raw_starts: _typing.IntArray | None = None
+    input_projection: (
+        tuple[tuple[_typing.FloatArray, _typing.FloatArray] | None, ...] | None
+    ) = None
+    reads_passed_table: bool = False
+    base_weight: _typing.FloatArray | None = None
+    base_bias: _typing.FloatArray | None = None
+    base_blocks: _typing.IntArray | None = None
     components: ClassVar[None] = None
     offset: ClassVar[None] = None
     blocks: ClassVar[None] = None
     rowwise: ClassVar[bool] = True
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restores older pickled networks lacking newer optional fields."""
+        for name, value in (
+            ("raw_starts", None),
+            ("input_projection", None),
+            ("reads_passed_table", False),
+            ("base_weight", None),
+            ("base_bias", None),
+            ("base_blocks", None),
+        ):
+            state.setdefault(name, value)
+        self.__dict__.update(state)
+
     @property
     def mixes(self) -> bool:
-        """Whether a column reads every source: in every design but one."""
-        return self.architecture != "separate"
+        """Whether a column reads multiple sources."""
+        return self.architecture != "separate" or self.reads_passed_table
 
     def _owners(self) -> _typing.IntArray:
         """The source of each column of ``"separate"``, shape (n_columns,)."""
@@ -6865,38 +7116,75 @@ class _Network(_Standardizing):
             return np.asarray(self.order)
         return np.repeat(np.arange(len(self.shares)), self.shares)
 
+    def _project_inputs(self, joined: Any, absent: Any) -> Any:
+        """Slices or projects standardized inputs for the network."""
+        if self.input_projection is None:
+            return joined[:, : int(self.starts[-1])]
+        assert self.raw_starts is not None
+        xp = array_api_compat.array_namespace(joined)
+        zero = _constant(np.zeros(()), joined)
+        parts = []
+        for k, proj in enumerate(self.input_projection):
+            block = joined[
+                :, int(self.raw_starts[k]) : int(self.raw_starts[k + 1])
+            ]
+            if proj is None:
+                parts.append(block)
+            else:
+                mean_k, basis_k = proj
+                part = (block - _constant(mean_k, joined)) @ _constant(
+                    basis_k, joined
+                ).T
+                parts.append(xp.where(absent[:, k : k + 1], zero, part))
+        return xp.concat(parts, axis=1) if parts else joined[:, :0]
+
     def __call__(self, joined: Any, absent: Any, fill: float = np.nan) -> Any:
         """The reduced columns of some rows, as the base class says.
 
         ``fill`` is the value of the columns of a missing item, which
-        only ``"separate"`` has.
+        ``"separate"`` and residual reductions carry.
         """
         xp = array_api_compat.array_namespace(joined)
         weights = {
             name: _constant(value, joined)
             for name, value in self.network.items()
         }
-        # A table that passes beside the network is no source of it.
-        joined = joined[:, : int(self.starts[-1])]
-        reduced = _adaptive.forward(
+        net_inputs = self._project_inputs(joined, absent)
+        fwd_kwargs: dict[str, Any] = (
+            {"table_context": True} if self.reads_passed_table else {}
+        )
+        delta = _adaptive.forward(
             weights,
             self.architecture,
-            joined * _constant(self.scale, joined),
+            net_inputs * _constant(self.scale, joined),
             absent,
             self.starts.tolist(),
             self.shares,
+            **fwd_kwargs,
         )
-        if self.mixes:
-            return reduced
-        owners = self._owners()
-        # The network gives each source's columns together; the k-th of a
-        # source goes where the default has its k-th.
-        reduced = reduced[:, np.argsort(np.argsort(owners, kind="stable"))]
+        owners: _typing.IntArray | None = None
+        if self.architecture == "separate":
+            owners = self._owners()
+            # The network gives each source's columns together; the k-th of a
+            # source goes where the default has its k-th.
+            delta = delta[:, np.argsort(np.argsort(owners, kind="stable"))]
+        never = xp.zeros_like(joined[:, :1], dtype=xp.bool)
+        if self.base_weight is not None:
+            assert self.base_blocks is not None and self.base_bias is not None
+            base = joined[:, : self.base_weight.shape[1]] @ _constant(
+                self.base_weight, joined
+            ).T + _constant(self.base_bias, joined)
+            gone = xp.concat([absent, never], axis=1)[:, self.base_blocks]
+            zero = _constant(np.zeros(()), joined)
+            reduced = xp.where(gone, zero, base) + delta
+            return xp.where(gone, _constant(np.full((), fill), joined), reduced)
+        if self.architecture != "separate":
+            return delta
+        assert owners is not None
         # The table, the source after the columns of items, is never
         # missing.
-        never = xp.zeros_like(joined[:, :1], dtype=xp.bool)
         gone = xp.concat([absent, never], axis=1)[:, owners]
-        return xp.where(gone, _constant(np.full((), fill), joined), reduced)
+        return xp.where(gone, _constant(np.full((), fill), joined), delta)
 
     def names(
         self,
@@ -6919,7 +7207,7 @@ class _Network(_Standardizing):
         Returns:
             The name of each output column.
         """
-        if self.mixes:
+        if self.architecture != "separate":
             names = [f"embedding__z{i}" for i in range(sum(self.shares))]
         else:
             grouped = groups or {}
@@ -6949,7 +7237,7 @@ class _Network(_Standardizing):
             follows.
         """
         passed = [("table", None)] * len(self.table_names or [])
-        if self.mixes:
+        if self.architecture != "separate":
             return [(None, None)] * self.shares[0] + passed
         labels = [*keys, ("table", None)]
         return [labels[source] for source in self._owners().tolist()] + passed
@@ -6991,7 +7279,9 @@ class _Network(_Standardizing):
         found: dict[tuple[str, Any], tuple[str, int | None]] = {
             labels[source]: (
                 "mlp",
-                None if self.mixes else self.shares[source],
+                None
+                if self.architecture != "separate"
+                else self.shares[source],
             )
             for source in range(len(self.starts) - 1)
         }
