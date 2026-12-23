@@ -226,12 +226,14 @@ ax = plotting.plot_pit(pit)
 # %% [markdown]
 # ## Scoring
 #
-# `evaluate` scores the predictions with the full set of metrics and returns
-# them as a one-row table. The PDF metrics are the conditional density
+# `evaluate` scores the native distributions with the full set of metrics and
+# returns them as a one-row table. The PDF metrics are the conditional density
 # estimate (CDE) loss, the continuous ranked probability score (`crps`) and
 # the negative log likelihood (`nll`), for all of which lower is better,
-# together with statistics of the PIT values. The point metrics score the
-# mode, in the units of the target. The
+# together with statistics of the PIT values and the empirical coverage and
+# mean width of the 68% and 95% central intervals (`coverage_0.68`,
+# `width_0.68`, `coverage_0.95`, `width_0.95`). The point metrics (including
+# `mae` and `rmse`) score the mode, in the units of the target. The
 # [From model output to distribution](https://lazy-tfm.readthedocs.io/en/latest/guide/distributions.html#metrics)
 # page defines every column.
 
@@ -247,8 +249,9 @@ model.evaluate(X_test, y_test, method="mode").T
 model.score(X_test, y_test)
 
 # %% [markdown]
-# `score` is the negative of the native CRPS in the units of the target (for
-# this histogram model it matches `-crps` from `evaluate` above to rounding).
+# `score` is non-positive: minus the native CRPS in the units of the target
+# (matching `-crps` from `evaluate` above to floating-point rounding, since
+# both score the native distributions).
 # The CRPS is 0.172, in the units of the target (i.e., about \$17,000), and
 # the NLL is $-0.095$. The PIT statistics agree with the histogram above, with
 # a Kolmogorov-Smirnov p-value of 0.26 and no PIT values within $10^{-4}$ of

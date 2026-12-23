@@ -150,13 +150,14 @@ def show(rows: list[pd.DataFrame]) -> pd.DataFrame:
 
 
 # %% [markdown]
-# Every model loads its checkpoint at `fit`, so each time below includes a
-# loading cost that does not depend on the setting. We first run one throwaway
-# fit to exclude the download and the first load of the weights. The GPU of
-# this run was shared with other jobs, so the times are only indicative, and
-# differences of a second or so are noise. For the comparison of ensemble
-# sizes, where the time is the point, we take the shortest of three runs of
-# each.
+# The first fit loads the checkpoint onto the device, and `lazy` keeps that
+# network cached in memory for later fits in the same process (see
+# [Reusing loaded weights](https://lazy-tfm.readthedocs.io/en/latest/guide/scaling.html#reusing-loaded-weights)).
+# We first run one throwaway fit to exclude the download, the weight load and
+# GPU start-up from the times below. The GPU of this run was shared with other
+# jobs, so the times are only indicative, and differences of a second or so
+# are noise. For the comparison of ensemble sizes, where the time is the
+# point, we take the shortest of three runs of each.
 
 # %%
 _ = measure("warm-up", n_estimators=1)
@@ -205,7 +206,7 @@ for ax in axes:
 # of members and approach their best values by 8 members, the default. The
 # time grows too, though more slowly than the number of members (16 members
 # take about 3.4 times as long as one), since at this small size the fixed
-# costs of a fit, such as loading the checkpoint, take a large share of it.
+# costs of a fit take a share of it.
 
 # %% [markdown]
 # ## Feature transforms

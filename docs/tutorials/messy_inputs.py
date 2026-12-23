@@ -248,7 +248,10 @@ print("Same predictions with the columns reversed:", same)
 with warnings.catch_warnings(record=True) as caught:
     warnings.simplefilter("always")
     model.predict(X_test.to_numpy(), method="mode")
-print(caught[-1].message)
+feature_warning = next(
+    w.message for w in caught if "feature names" in str(w.message)
+)
+print(feature_warning)
 
 # %% [markdown]
 # Besides pandas DataFrames, the features can be NumPy arrays, structured
