@@ -480,14 +480,23 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         *,
         ordered: bool = False,
     ) -> None:
-        """Checks pooling and members before preprocessing or fitting."""
-        if task == "classification":
-            self._check_class_pooling(ordered=ordered)
+        """Checks pooling, weights, and members before fitting."""
+        is_class = task == "classification"
+        if is_class:
+            pooling = self._check_class_pooling(ordered=ordered)
         else:
-            _check_pooling(self.pooling)
+            pooling = _check_pooling(self.pooling)
         named = _check_models(self.models)
         members = [(name, _as_estimator(item)) for name, item in named]
         self._check_member_tasks(task, n_classes, members, ordered=ordered)
+        mode = _weights_mode(self.weights)
+        if mode == "auto":
+            _check_weight_objective(
+                self.weight_objective,
+                pooling,
+                is_class=is_class,
+                ordered=ordered,
+            )
 
     def fit(  # noqa: GS030 - scikit-learn's X, y.
         self, X: Any, y: npt.ArrayLike, groups: Any = None
@@ -527,14 +536,20 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 self.weights
             )
             fixed_weights = _arrays.normalized_weights(self.weights, len(named))
-        else:
-            if mode == "auto":
-                canon_obj = _check_weight_objective(
-                    self.weight_objective,
-                    pooling,
-                    is_class=False,
-                    ordered=False,
-                )
+        elif mode == "auto":
+            canon_obj = _check_weight_objective(
+                self.weight_objective,
+                pooling,
+                is_class=False,
+                ordered=False,
+            )
+        members = [
+            (name, _configure(item, self.random_state, self.device, index))
+            for index, (name, item) in enumerate(named)
+        ]
+        self._check_member_tasks("regression", None, members)
+        _check_unique_columns(X)
+        if fixed_weights is None:
             resolved = _validation.resolve_splits(
                 self.validation,
                 X,
@@ -552,12 +567,6 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 sep_val = (x_val, y_val)
             else:
                 _check_disjoint_folds(resolved)
-        members = [
-            (name, _configure(item, self.random_state, self.device, index))
-            for index, (name, item) in enumerate(named)
-        ]
-        self._check_member_tasks("regression", None, members)
-        _check_unique_columns(X)
         if fixed_weights is not None:
             _warn_if_small(len(X), int(np.count_nonzero(fixed_weights)))
             # Before any member fits, so that a column that only a pipeline can
@@ -643,14 +652,27 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 self.weights
             )
             fixed_weights = _arrays.normalized_weights(self.weights, len(named))
-        else:
-            if mode == "auto":
-                canon_obj = _check_weight_objective(
-                    self.weight_objective,
-                    pooling,
-                    is_class=True,
-                    ordered=self.ordered_,
-                )
+        elif mode == "auto":
+            canon_obj = _check_weight_objective(
+                self.weight_objective,
+                pooling,
+                is_class=True,
+                ordered=self.ordered_,
+            )
+        members = [
+            (name, _configure(item, self.random_state, self.device, index))
+            for index, (name, item) in enumerate(named)
+        ]
+        self._check_member_tasks(
+            "classification",
+            self.n_classes_,
+            members,
+            ordered=self.ordered_,
+        )
+        for _, member in members:
+            self._prepare_member(member, is_class=True)
+        _check_unique_columns(X)
+        if fixed_weights is None:
             resolved = _validation.resolve_splits(
                 self.validation,
                 X,
@@ -664,6 +686,23 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 x_val_raw, y_val_raw = resolved.external
                 with _unseen.suppress():
                     x_val = self._check_features(x_val_raw)
+                if self.ordered_:
+                    cats: pd.Index[Any] | None = None
+                    if isinstance(y_val_raw, pd.Categorical):
+                        if y_val_raw.ordered:
+                            cats = y_val_raw.categories
+                    elif (
+                        isinstance(y_val_raw, pd.Series)
+                        and isinstance(y_val_raw.dtype, pd.CategoricalDtype)
+                        and y_val_raw.dtype.ordered
+                    ):
+                        cats = y_val_raw.dtype.categories
+                    if cats is not None and not np.array_equal(
+                        np.asarray(cats), self.classes_
+                    ):
+                        raise ValueError(
+                            "y_val ordered categories must match classes_ order"
+                        )
                 y_val = np.asarray(y_val_raw)
                 if y_val.ndim != 1 or y_val.shape[0] != len(x_val):
                     raise ValueError(
@@ -686,19 +725,6 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 sep_val = (x_val, y_val)
             else:
                 _check_disjoint_folds(resolved)
-        members = [
-            (name, _configure(item, self.random_state, self.device, index))
-            for index, (name, item) in enumerate(named)
-        ]
-        self._check_member_tasks(
-            "classification",
-            self.n_classes_,
-            members,
-            ordered=self.ordered_,
-        )
-        for _, member in members:
-            self._prepare_member(member, is_class=True)
-        _check_unique_columns(X)
         contexts = self._member_features(X, [m for _, m in members])
         labels = pd.Categorical.from_codes(
             y, categories=pd.Index(self.classes_), ordered=self.ordered_
@@ -1203,10 +1229,20 @@ def _fit_member(
     if groups is None:
         member.fit(X, y)
         return
-    if isinstance(member, pipeline.LazyPipeline):
-        if sklearn.get_config()["enable_metadata_routing"]:
+    if sklearn.get_config()["enable_metadata_routing"]:
+        routing = (
+            member.get_metadata_routing()
+            if hasattr(member, "get_metadata_routing")
+            else None
+        )
+        if routing is not None and "groups" in routing.consumes(
+            "fit", ["groups"]
+        ):
             member.fit(X, y, groups=groups)
-            return
+        else:
+            member.fit(X, y)
+        return
+    if isinstance(member, pipeline.LazyPipeline):
         group_params = {
             f"{step_name}__groups": groups
             for step_name, step in member.steps

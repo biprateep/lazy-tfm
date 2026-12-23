@@ -12,8 +12,10 @@ import pandas as pd
 import pytest
 from scipy import optimize
 from scipy import stats
+import sklearn
 from sklearn import base as sklearn_base
 from sklearn import model_selection
+from sklearn import preprocessing
 
 import lazy
 from lazy import base
@@ -1360,6 +1362,18 @@ def test_ensemble_auto_weights_separate_val_matches_oracle_single_fit(
         forecasts, y_va, pooling=pooling, y_grid=opt_grid
     )
     np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+    X_te = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=10)})
+    ens_fixed = ensemble.LazyEnsembleModel(
+        [
+            _CountingGaussian(offset=0.1, scale=0.6),
+            _CountingGaussian(offset=-0.8, scale=1.2),
+        ],
+        pooling=pooling,
+        weights=ref.weights,
+    ).fit(X_tr, y_tr)
+    np.testing.assert_allclose(
+        ens.predict_proba(X_te), ens_fixed.predict_proba(X_te), atol=1e-12
+    )
     meta = ens.provenance_["weight_learning"]
     assert meta["mode"] == "auto"
     assert meta["objective"] == ref.objective
@@ -1413,6 +1427,19 @@ def test_ensemble_auto_weights_classification_matches_oracle(
         forecasts, np.asarray(y_va), pooling=pooling, ordered=ordered
     )
     np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+    X_te = X_va.iloc[:6]
+    ens_fixed = ensemble.LazyEnsembleModel(
+        [
+            _CountingClassifier(p0, classes),
+            _CountingClassifier(p1, classes),
+        ],
+        pooling=pooling,
+        weights=ref.weights,
+        task="classification",
+    ).fit(X_tr, y_tr)
+    np.testing.assert_allclose(
+        ens.predict_proba(X_te), ens_fixed.predict_proba(X_te), atol=1e-12
+    )
     expected_obj = (
         "log_loss"
         if pooling == "geometric"
@@ -1695,3 +1722,376 @@ def test_ensemble_clone_params_and_legacy_pickle():
     restored.__setstate__(state)
     assert restored.validation == 5
     assert restored.weight_objective == "auto"
+
+
+@pytest.mark.parametrize("pooling", ["linear", "geometric", "quantile"])
+def test_ensemble_oof_regression_predictions_match_standalone(pooling):
+    rng = np.random.default_rng(81)
+    n = 45
+    X_tr = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=n)})
+    y_tr = X_tr["x"].to_numpy() + rng.normal(0.0, 0.5, size=n)
+    X_te = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=12)})
+    folds = list(
+        model_selection.KFold(n_splits=3, shuffle=True, random_state=0).split(
+            X_tr, y_tr
+        )
+    )
+    m0: base.BaseDensityRegressor = (
+        _CountingQuantile(offset=0.1, scale=0.6)
+        if pooling == "geometric"
+        else _CountingGaussian(offset=0.1, scale=0.6)
+    )
+    m1: base.BaseDensityRegressor = _CountingGaussian(offset=-0.7, scale=1.1)
+    ens = ensemble.LazyEnsembleModel(
+        [m0, m1],
+        pooling=pooling,
+        weights="auto",
+        validation=3,
+        random_state=0,
+    ).fit(X_tr, y_tr)
+
+    d0_parts, d1_parts = [], []
+    all_va = np.concatenate([va for _, va in folds])
+    order = np.argsort(all_va)
+    for tr, va in folds:
+        f0 = sklearn_base.clone(m0).fit(X_tr.iloc[tr], y_tr[tr])
+        f1 = sklearn_base.clone(m1).fit(X_tr.iloc[tr], y_tr[tr])
+        d0_parts.append(f0.predict_distribution(X_tr.iloc[va]))
+        d1_parts.append(f1.predict_distribution(X_tr.iloc[va]))
+    d0 = distributions.concatenate(d0_parts)[order]
+    d1 = distributions.concatenate(d1_parts)[order]
+    all_grid = ensemble._pool_grid(
+        ens.y_range_,
+        [ensemble._member_grid(est) for est in ens.estimators_],
+        ens.pool_bins,
+    )
+    opt_grid = None if pooling == "linear" else all_grid
+    ref = lazy.optimize_weights(
+        [d0, d1], y_tr, pooling=pooling, y_grid=opt_grid
+    )
+    np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+    ens_fixed = ensemble.LazyEnsembleModel(
+        [m0, m1], pooling=pooling, weights=ref.weights, random_state=0
+    ).fit(X_tr, y_tr)
+    np.testing.assert_allclose(
+        ens.predict_proba(X_te), ens_fixed.predict_proba(X_te), atol=1e-12
+    )
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("pooling", ["linear", "geometric"])
+@pytest.mark.parametrize("grouped", [False, True])
+def test_ensemble_oof_classification_predictions_match_standalone(
+    ordered, pooling, grouped
+):
+    classes = ["low", "mid", "high"]
+    rng = np.random.default_rng(83)
+    n = 36
+    groups = np.arange(n) % 6 if grouped else None
+    y_codes = np.arange(n) % 3
+    rng.shuffle(y_codes)
+    p0: dict[int, np.ndarray] = {}
+    p1: dict[int, np.ndarray] = {}
+    for idx in range(n):
+        oh = np.eye(3)[y_codes[idx]]
+        p0[idx] = 0.72 * oh + 0.28 / 3.0
+        p1[idx] = 0.30 * oh + 0.70 / 3.0
+    X = pd.DataFrame({"k": np.arange(n)})
+    y = pd.Categorical.from_codes(y_codes, categories=classes, ordered=ordered)
+    m0 = _CountingClassifier(p0, classes)
+    m1 = _CountingClassifier(p1, classes)
+    ens = ensemble.LazyEnsembleModel(
+        [m0, m1],
+        pooling=pooling,
+        weights="auto",
+        validation=3,
+        random_state=0,
+        task="classification",
+    ).fit(X, y, groups=groups)
+    splitter = (
+        model_selection.StratifiedGroupKFold(
+            n_splits=3, shuffle=True, random_state=0
+        )
+        if grouped
+        else model_selection.StratifiedKFold(
+            n_splits=3, shuffle=True, random_state=0
+        )
+    )
+    folds = list(splitter.split(X, y_codes, groups))
+    all_va = np.concatenate([va for _, va in folds])
+    order = np.argsort(all_va)
+    d0 = distributions.concatenate(
+        [
+            _CountingClassifier(p0, classes)
+            .fit(X.iloc[tr], y[tr])
+            .predict_distribution(X.iloc[va])
+            for tr, va in folds
+        ]
+    )[order]
+    d1 = distributions.concatenate(
+        [
+            _CountingClassifier(p1, classes)
+            .fit(X.iloc[tr], y[tr])
+            .predict_distribution(X.iloc[va])
+            for tr, va in folds
+        ]
+    )[order]
+    ref = lazy.optimize_weights(
+        [d0, d1], np.asarray(y), pooling=pooling, ordered=ordered
+    )
+    np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+    ens_fixed = ensemble.LazyEnsembleModel(
+        [m0, m1],
+        pooling=pooling,
+        weights=ref.weights,
+        random_state=0,
+        task="classification",
+    ).fit(X, y)
+    np.testing.assert_allclose(
+        ens.predict_proba(X.iloc[:8]),
+        ens_fixed.predict_proba(X.iloc[:8]),
+        atol=1e-12,
+    )
+
+
+@pytest.mark.parametrize(
+    ("pooling", "objective", "convex"),
+    [
+        ("linear", "nll", True),
+        ("geometric", "crps", False),
+    ],
+)
+def test_ensemble_explicit_weight_objective_regression(
+    pooling, objective, convex
+):
+    rng = np.random.default_rng(89)
+    X_tr = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=30)})
+    y_tr = X_tr["x"].to_numpy() + rng.normal(0.0, 0.5, size=30)
+    X_va = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=20)})
+    y_va = X_va["x"].to_numpy() + rng.normal(0.0, 0.5, size=20)
+    ens = ensemble.LazyEnsembleModel(
+        [
+            _CountingGaussian(offset=0.1, scale=0.6),
+            _CountingGaussian(offset=-0.6, scale=1.2),
+        ],
+        pooling=pooling,
+        weights="auto",
+        weight_objective=objective,
+        validation=(X_va, y_va),
+    ).fit(X_tr, y_tr)
+    forecasts = {
+        name: est.predict_distribution(X_va)
+        for name, est in ens.named_estimators_.items()
+    }
+    opt_grid = None if pooling == "linear" else ens.native_grid_
+    ref = lazy.optimize_weights(
+        forecasts, y_va, pooling=pooling, objective=objective, y_grid=opt_grid
+    )
+    np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+    meta = ens.provenance_["weight_learning"]
+    assert meta["objective"] == objective
+    assert meta["convex"] is convex
+
+
+@pytest.mark.parametrize(
+    ("pooling", "objective", "ordered", "convex"),
+    [
+        ("linear", "log_loss", False, True),
+        ("geometric", "brier", False, False),
+        ("geometric", "rps", True, False),
+    ],
+)
+def test_ensemble_explicit_weight_objective_classification(
+    pooling, objective, ordered, convex
+):
+    classes = ["low", "mid", "high"]
+    rng = np.random.default_rng(91)
+    y_codes = rng.integers(0, 3, size=30)
+    p0 = {i: 0.7 * np.eye(3)[y_codes[i]] + 0.1 for i in range(30)}
+    p1 = {i: 0.4 * np.eye(3)[y_codes[i]] + 0.2 for i in range(30)}
+    X_tr = pd.DataFrame({"k": np.arange(18)})
+    X_va = pd.DataFrame({"k": np.arange(18, 30)})
+    y_tr = pd.Categorical.from_codes(
+        y_codes[:18], categories=classes, ordered=ordered
+    )
+    y_va = pd.Categorical.from_codes(
+        y_codes[18:], categories=classes, ordered=ordered
+    )
+    ens = ensemble.LazyEnsembleModel(
+        [
+            _CountingClassifier(p0, classes),
+            _CountingClassifier(p1, classes),
+        ],
+        pooling=pooling,
+        weights="auto",
+        weight_objective=objective,
+        validation=(X_va, y_va),
+        task="classification",
+    ).fit(X_tr, y_tr)
+    forecasts = {
+        name: est.predict_distribution(X_va)
+        for name, est in ens.named_estimators_.items()
+    }
+    ref = lazy.optimize_weights(
+        forecasts,
+        np.asarray(y_va),
+        pooling=pooling,
+        objective=objective,
+        ordered=ordered,
+    )
+    np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+    meta = ens.provenance_["weight_learning"]
+    assert meta["objective"] == objective
+    assert meta["convex"] is convex
+
+
+def test_ensemble_edge_specs_and_invalid_callable(monkeypatch):
+    rng = np.random.default_rng(97)
+    n = 30
+    X = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=n)})
+    y = X["x"].to_numpy() + rng.normal(0.0, 0.5, size=n)
+
+    # Duplicate members receive symmetric weights and unique names.
+    dup = _CountingGaussian(offset=0.2, scale=0.8)
+    ens_dup = ensemble.LazyEnsembleModel(
+        [dup, dup], pooling="linear", weights="auto", validation=3
+    ).fit(X, y)
+    assert len(ens_dup.named_estimators_) == 2
+    np.testing.assert_allclose(ens_dup.weights_, [0.5, 0.5], atol=1e-12)
+
+    # One-shot generator is consumed once and reused across members.
+    folds = [
+        (np.arange(15, n), np.arange(0, 15)),
+        (np.arange(0, 15), np.arange(15, n)),
+    ]
+    ens_gen = ensemble.LazyEnsembleModel(
+        [_CountingGaussian(offset=0.1), _CountingGaussian(offset=-0.5)],
+        pooling="linear",
+        weights="auto",
+        validation=((tr, va) for tr, va in folds),
+    ).fit(X, y)
+    assert ens_gen.provenance_["weight_learning"]["n_rows"] == n
+
+    # Holdout 1-D index array and boolean mask.
+    idx_hold = np.arange(0, 10)
+    mask_hold = np.arange(n) < 10
+    ens_idx = ensemble.LazyEnsembleModel(
+        [_CountingGaussian(offset=0.1), _CountingGaussian(offset=-0.5)],
+        pooling="linear",
+        weights="auto",
+        validation=idx_hold,
+    ).fit(X, y)
+    ens_mask = ensemble.LazyEnsembleModel(
+        [_CountingGaussian(offset=0.1), _CountingGaussian(offset=-0.5)],
+        pooling="linear",
+        weights="auto",
+        validation=mask_hold,
+    ).fit(X, y)
+    np.testing.assert_allclose(ens_idx.weights_, ens_mask.weights_, atol=1e-15)
+    assert ens_idx.provenance_["weight_learning"]["n_rows"] == 10
+
+    # Callable returning invalid weights raises ValueError.
+    for bad_w in ([-1.0, 2.0], [np.nan, 1.0], [0.0, 0.0], [1.0, 2.0, 3.0]):
+        bad = ensemble.LazyEnsembleModel(
+            [_CountingGaussian(), _CountingGaussian()],
+            pooling="linear",
+            weights=lambda _f, _y, out=bad_w: out,
+            validation=2,
+        )
+        with pytest.raises(ValueError):
+            bad.fit(X, y)
+
+    # Reversed ordered Categorical in separate validation fails pre-fit.
+    cls_log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingClassifier, "_fit_log", cls_log)
+    classes = ["low", "mid", "high"]
+    probas = {i: np.array([0.6, 0.3, 0.1]) for i in range(6)}
+    Xc = pd.DataFrame({"k": np.arange(6)})
+    yc = pd.Categorical.from_codes(
+        [0, 1, 2, 0, 1, 2], categories=classes, ordered=True
+    )
+    y_bad = pd.Categorical(
+        ["low", "high"], categories=list(reversed(classes)), ordered=True
+    )
+    bad_ord = ensemble.LazyEnsembleModel(
+        [
+            _CountingClassifier(probas, classes, tag="o"),
+            _CountingClassifier(probas, classes, tag="o"),
+        ],
+        pooling="linear",
+        weights="auto",
+        validation=(Xc.iloc[:2], y_bad),
+        task="classification",
+    )
+    with pytest.raises(ValueError, match="ordered categories"):
+        bad_ord.fit(Xc, yc)
+    assert cls_log == {}
+
+    # Early _check_task_support validates weight_objective.
+    bad_obj = ensemble.LazyEnsembleModel(
+        [_CountingGaussian(), _CountingGaussian()],
+        pooling="linear",
+        weights="auto",
+        weight_objective="brier",
+    )
+    with pytest.raises(ValueError, match="classification"):
+        bad_obj._check_task_support("regression")
+
+
+def test_ensemble_metadata_routing_non_consuming_and_opted_out_pipeline(
+    monkeypatch,
+):
+    rng = np.random.default_rng(101)
+    n = 36
+    X = pd.DataFrame(
+        {
+            "x": rng.normal(0.0, 1.0, size=n),
+            "curve": [rng.normal(size=(1, 1, 4)) for _ in range(n)],
+        }
+    )
+    X_num = X[["x"]]
+    y = X["x"].to_numpy() + rng.normal(0.0, 0.5, size=n)
+    groups = np.arange(n) % 6
+
+    orig_tab_fit_transform = lazy.Tabularizer.fit_transform
+    tab_groups: list[bool] = []
+
+    def spy_tab_fit_transform(self, X_in, y_in=None, groups=None):
+        tab_groups.append(groups is not None)
+        return orig_tab_fit_transform(self, X_in, y_in, groups=groups)
+
+    monkeypatch.setattr(
+        lazy.Tabularizer, "fit_transform", spy_tab_fit_transform
+    )
+
+    pipe_scaler = lazy.make_pipeline(
+        preprocessing.StandardScaler(), _CountingGaussian(offset=0.1, scale=0.7)
+    )
+    with sklearn.config_context(enable_metadata_routing=True):
+        tab_off = lazy.Tabularizer(
+            {"curve": lazy.image.Pixels(size=1, n_channels=4)},
+            n_columns=2,
+            table="reduce",
+            reducer="pls",
+            statistics=False,
+            random_state=0,
+        ).set_fit_request(groups=False)
+        pipe_tab_off = lazy.make_pipeline(
+            tab_off, _CountingGaussian(offset=-0.2, scale=0.9)
+        )
+        ens_scaler = ensemble.LazyEnsembleModel(
+            [pipe_scaler, _CountingGaussian(offset=-0.4, scale=1.0)],
+            pooling="linear",
+            weights="auto",
+            validation=3,
+        ).fit(X_num, y, groups=groups)
+        assert ens_scaler.provenance_["weight_learning"]["split"]["grouped"]
+
+        ens_off = ensemble.LazyEnsembleModel(
+            [pipe_tab_off, pipe_tab_off],
+            pooling="linear",
+            weights="auto",
+            validation=3,
+        ).fit(X, y, groups=groups)
+        assert ens_off.provenance_["weight_learning"]["split"]["grouped"]
+    assert len(tab_groups) == 8 and not any(tab_groups)
