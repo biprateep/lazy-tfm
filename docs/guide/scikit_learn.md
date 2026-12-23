@@ -143,31 +143,3 @@ ordered). For a direct call, invoke
 
 On a classifier, `density_scorer` indexes by `classes_`; for ordered
 categoricals, see [With scikit-learn](classification.md#with-scikit-learn).
-
-## Validation splits
-
-Internal validation helpers accept a single `validation` specification in five
-forms (with no separate `ordered` argument):
-
-| Form | Behavior |
-| ---- | -------- |
-| `int >= 2` | {class}`~sklearn.model_selection.GroupKFold` when `groups` is supplied, else shuffled {class}`~sklearn.model_selection.KFold` seeded by `random_state`. |
-| scikit-learn CV splitter | Calls `splitter.split(X_dummy, y, groups)` and records the splitter name, group status, and chronological ordering. |
-| Explicit sequence of `(train_idx, val_idx)` pairs | Validates each side as non-empty, unique 1-D integer indices in `[0, n_rows)` with disjoint `train` and `val`. |
-| Holdout 1-D integer indices or boolean mask | Uses those rows for validation and the complement in `[0, n_rows)` for training. |
-| Separate `(X_val, y_val)` 2-tuple | Stores the independent {class}`~pandas.DataFrame` or 2-D array-like `X_val` and matching 1-D `y_val` directly without indexing training rows. |
-
-Time order is requested through a splitter such as
-{class}`~sklearn.model_selection.TimeSeriesSplit`, and group separation is
-requested through `groups=` or a grouped splitter such as
-{class}`~sklearn.model_selection.GroupKFold`. Whenever `groups` is supplied
-for internal folds, train and validation groups are checked for zero overlap on
-every fold (raising `ValueError` on leakage); an external `(X_val, y_val)` pair
-bypasses `groups` because it is already separate from training rows.
-
-Each resolved split records `covered_rows` (sorted unique rows held out in at
-least one validation fold) and `uncovered_rows` (training rows never held
-out, such as the initial training window of
-{class}`~sklearn.model_selection.TimeSeriesSplit`, `-1` rows in
-{class}`~sklearn.model_selection.PredefinedSplit`, or the training rows of a
-single holdout). For an external `(X_val, y_val)` pair, both arrays are empty.
