@@ -194,10 +194,13 @@ The networks were chosen from published evaluations of frozen embeddings as
 features, and of embeddings fed to tabular foundation models (TFMs). The
 default network of images and the networks of text were then measured in
 lazy's own pipeline, which predicts a distribution, on the MulTaBench
-benchmark. Those of time series were measured on PYRREGULAR (see
-[Choosing an encoder for irregular series](#choosing-an-encoder-for-irregular-series))
-and on PLAsTiCC, where `Statistics` also scored better than every pretrained
-network tried, for both the redshift and the class. Those of spectra were
+benchmark. Those of time series were measured on irregular-series classification in
+PYRREGULAR (see
+[Choosing an encoder for irregular series](#choosing-an-encoder-for-irregular-series)),
+on PLAsTiCC (where `Statistics` also scored better than every pretrained
+network tried, for both the redshift and the class), and on multi-target
+forecasting in fev-bench (see
+[Forecasting regular series](#forecasting-regular-series)). Those of spectra were
 measured on 5,000 DESI galaxies
 ([#582](https://github.com/biprateep/lazy-tfm/issues/582)), where
 `moment-1-small` pooled by region had a CRPS for the redshift of 0.0029,
@@ -1807,7 +1810,9 @@ mean Brier skill vs `0.531` for `chronos-t5-tiny`, `+0.062 [+0.027, +0.095]`
 across 23 of 31 datasets, and `0.386` for `timesfm-3.0`), while keeping runtime
 low (unlike `tirex` on high-channel tables). These runs compared each encoder
 alone on classification rather than combined with statistics or on regression
-or forecasting tasks.
+or forecasting tasks (see
+[Forecasting regular series](#forecasting-regular-series) for multi-target
+forecasting).
 
 {class}`lazy.time.Statistics` reads irregular long DataFrames with columns
 `('time', 'channel', 'value')` directly, without resampling (including via
@@ -2070,6 +2075,20 @@ and `roughness`) are computed over observed bins with empty bins removed. In
 `forward()`, regular classical encoders raise `BarrierError` on non-finite
 values, while {class}`lazy.time.Pretrained` accepts interior `NaN` gaps and
 trims trailing `NaN` right-padding per channel.
+
+#### Forecasting regular series
+
+For a forecast, first give the table two columns: the last observed value of the target, and its value one season before the time to predict. On the 35 tasks of `fev-bench` with several targets, no encoder clearly improved a table that had them ([#515](https://github.com/biprateep/lazy-tfm/issues/515)). The ratios below compare the CRPS with that table's, so below 1 is better. The brackets give 95% intervals over the 8 sources of data.
+
+| Encoder added to the table | CRPS ratio |
+|---|---|
+| `Pretrained("timesfm-3.0")`, the best network | 0.969 [0.925, 1.015] |
+| `Pretrained("chronos-t5-tiny")` | 1.019 [0.929, 1.115] |
+| `PowerSpectrum` | 1.158 [1.018, 1.347] |
+| `CrossChannel` | 1.204 [1.057, 1.407] |
+| `Statistics` | 1.254 [1.053, 1.507] |
+
+The classical encoders made these forecasts worse. On the classification of irregular series, `Statistics` was the best encoder instead (see [Choosing an encoder for irregular series](#choosing-an-encoder-for-irregular-series)). So compare encoders on your own task. The runs used TabPFN-3.5, at most 512 training rows and one seed.
 
 ### Spectra
 

@@ -103,6 +103,8 @@ spread_global = interp.explain(
 spread_global.importance(signed=False)
 ```
 
+To find what drives the spread, use `"std"`, `"width:<c>"` or `"entropy"`. A feature that changes only the shape of the distribution, such as one peak that becomes two at the same mean and spread, can go unnoticed. In a test on synthetic data with 500 to 2,000 context rows, each target found such a feature in 20% to 70% of the runs, where chance gives 25%. Distances between whole distributions did no better ([#748](https://github.com/biprateep/lazy-tfm/issues/748)).
+
 `y` defaults to `None` in `explain`, `explain_context`, and `buildup`. Omit `y`
 when every requested metric is a prediction that does not read the true target:
 `"mean"`, `"median"`, `"std"`, `"quantile:<q>"`, `"width:<c>"`, `"cdf:<t>"`,
