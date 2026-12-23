@@ -920,7 +920,20 @@ def test_summary_checks_expected_arms_dirty_and_selection_link(
     )
     rd1 = study_mod.summarize_csv(cd1, manifest_path=md1, stage="confirmation")
     assert rd1.decision == "no_conclusion"
+    assert rd1.selection_checked is True
+    assert "not checked against selection" not in (
+        study_mod.format_markdown_report(rd1)
+    )
     assert "design_a" in " ".join(rd1.completeness_issues)
+
+    # (d1b) Confirmation-only CSV notes that selection rows were absent.
+    c_only, m_only = _write_pair(tmp_path, df_conf, [run_conf], "conf_only.csv")
+    r_only = study_mod.summarize_csv(c_only, manifest_path=m_only)
+    assert r_only.selection_checked is False
+    assert (
+        "selection rows absent; confirmation arm choice was not checked "
+        "against selection."
+    ) in study_mod.format_markdown_report(r_only)
 
     # (d2) Combined selection+confirmation where selection stopped at default.
     df_sel_stop = _sim_rows(

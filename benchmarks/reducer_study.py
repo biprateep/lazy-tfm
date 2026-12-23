@@ -609,6 +609,7 @@ class StageSummary:
     vs_current: dict[str, PairedStats]
     arm_stats: dict[str, ArmStats]
     completeness_issues: tuple[str, ...]
+    selection_checked: bool = True
 
 
 def _valid_rows(df: pd.DataFrame) -> pd.DataFrame:
@@ -765,6 +766,11 @@ def summarize_frame(
     stages = sorted(str(s) for s in frame["stage"].unique())
     st = stage if stage is not None else (stages[0] if stages else "selection")
     stage_df = frame.loc[frame["stage"] == st]
+    has_selection = bool((frame["stage"] == "selection").any()) or (
+        manifest_runs is not None
+        and any(r.get("stage") == "selection" for r in manifest_runs)
+    )
+    sel_checked = True if st != "confirmation" else has_selection
     arm_stats = _compute_arm_stats(stage_df)
     arms = [str(a) for a in sorted(stage_df["arm"].unique()) if a != BASELINE]
     vs_def = {
@@ -783,11 +789,13 @@ def summarize_frame(
         return StageSummary(
             st, None, None, None, {}, {}, (), (), vs_def, vs_cur, arm_stats,
             ("no manifest provided: decision withheld",),
+            selection_checked=sel_checked,
         )  # fmt: skip
     if issues := _check_stage_protocol(stage_df, st, manifest_runs, frame):
         return StageSummary(
             st, "no_conclusion", None, None, {}, {}, (), (), vs_def, vs_cur,
             arm_stats, tuple(issues),
+            selection_checked=sel_checked,
         )  # fmt: skip
     if st == "selection":
         r_c = [a for a in vs_def if _is_ridge(a)]
@@ -827,6 +835,7 @@ def summarize_frame(
         return StageSummary(
             st, dec, None, None, beats, reps, beats_arms, rep_arms,
             vs_def, vs_cur, arm_stats, (),
+            selection_checked=sel_checked,
         )  # fmt: skip
     return StageSummary(
         st, "pilot_complete", None, None, {}, {}, (), (), vs_def, vs_cur,
@@ -908,6 +917,11 @@ def format_markdown_report(summary: StageSummary) -> str:
                 f"- **replaces_current_network:** `{rep_txt}`",
             ]
         )
+        if not summary.selection_checked:
+            lines.append(
+                "- **Selection check:** selection rows absent; confirmation"
+                " arm choice was not checked against selection."
+            )
     if summary.completeness_issues:
         lines.append(
             "- **Completeness issues:** "
