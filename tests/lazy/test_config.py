@@ -421,13 +421,16 @@ def test_roundtrip_nonfinite_floats_and_estimators():
         impute.KNNImputer(),
         impute.MissingIndicator(),
         preprocessing.OrdinalEncoder(),
-        impute.IterativeImputer(),
         cluster.OPTICS(),
         linear_model.RANSACRegressor(),
         model_selection.GridSearchCV(
             preprocessing.StandardScaler(), {"with_mean": [True, False]}
         ),
     ]
+    # IterativeImputer is experimental (raises ImportError from __getattr__
+    # unless enabled) in older scikit-learn releases allowed by lazy.
+    if "IterativeImputer" in vars(impute):
+        nonfinite_estimators.append(impute.IterativeImputer())
     for est in nonfinite_estimators:
         _, _, restored = _json_roundtrip(est)
         _assert_estimator_equal(restored, est)
