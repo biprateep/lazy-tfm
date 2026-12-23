@@ -506,3 +506,69 @@ def test_an_ordered_category_column_is_read_as_numbers_in_its_order():
     np.testing.assert_array_equal(model.fitted_on_["grade"], [2, 0, np.nan, 1])
     marked = _Seen(categorical_features=["grade"]).fit(frame, np.arange(4.0))
     assert marked.is_categorical_.all()
+
+
+def test_ordered_end_bounds_and_numeric_frame_ordered_categories():
+    declared = pd.Index(["z0", "z1", "lo", "mid", "high", "top", "ultra"])
+    found = pd.Index(["lo", "high"])
+    assert _inputs.ordered_end_bounds(found, declared) == (2, 4)
+    assert _inputs.ordered_end_bounds(pd.Index([]), declared) is None
+    assert _inputs.ordered_end_bounds(found, pd.Index([])) is None
+    assert _inputs.ordered_end_bounds(pd.Index(["missing"]), declared) is None
+
+    q = pd.DataFrame(
+        {
+            "g": pd.Categorical(
+                [
+                    "z0",
+                    "z1",
+                    "lo",
+                    "mid",
+                    "high",
+                    "top",
+                    "ultra",
+                    "alien",
+                    None,
+                ],
+                categories=[*declared, "alien"],
+                ordered=True,
+            )
+        }
+    )
+    unseen_out: list[tuple[int, np.ndarray]] = []
+    coded = _inputs.numeric_frame(
+        q,
+        True,
+        [found],
+        ordered_categories={0: declared},
+        unseen_out=unseen_out,
+    )
+    np.testing.assert_allclose(
+        coded["g"].to_numpy(),
+        [-1.0, -1.0, 0.0, np.nan, 1.0, 2.0, 2.0, np.nan, np.nan],
+        equal_nan=True,
+    )
+    assert len(unseen_out) == 1
+    assert unseen_out[0][0] == 0
+    np.testing.assert_array_equal(
+        unseen_out[0][1],
+        [True, True, False, True, False, True, True, True, True],
+    )
+
+    # Legacy behavior without ordered_categories keeps all absent as NaN.
+    legacy = _inputs.numeric_frame(q, True, [found])
+    np.testing.assert_allclose(
+        legacy["g"].to_numpy(),
+        [np.nan, np.nan, 0.0, np.nan, 1.0, np.nan, np.nan, np.nan, np.nan],
+        equal_nan=True,
+    )
+
+    # Single known category (k=1).
+    single = pd.Index(["mid"])
+    q_one = pd.DataFrame(
+        {"g": pd.Categorical(["z0", "mid", "top"], ordered=True)}
+    )
+    coded_one = _inputs.numeric_frame(
+        q_one, True, [single], ordered_categories={0: declared}
+    )
+    np.testing.assert_array_equal(coded_one["g"].to_numpy(), [-1.0, 0.0, 1.0])
