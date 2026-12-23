@@ -28,6 +28,7 @@ loss.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import dataclasses
 import math
 import numbers
 from typing import Any
@@ -1378,6 +1379,178 @@ def _draw_queries(
     return _stratified_take(buckets, n_queries, rng)
 
 
+@dataclasses.dataclass(frozen=True)
+class _GroupIndex:
+    """Precomputed integer group metadata over a sorted training pool."""
+
+    pool: _typing.IntArray
+    codes: _typing.IntArray
+    n_groups: int
+    sizes_tuple: tuple[int, ...]
+    min_group_size: int
+    group_classes: tuple[tuple[int, ...], ...] | None
+    class_group_counts: tuple[int, ...] | None
+    class_min_cut: int
+    boundary_cuts: _typing.IntArray | None
+
+
+def _build_group_index(
+    train_pool: _typing.IntArray,
+    groups: np.ndarray[Any, Any],
+    stratify: _typing.IntArray | None,
+    *,
+    chronological: bool,
+) -> _GroupIndex:
+    """Encodes group codes, class memberships, and time cuts once."""
+    pool = np.sort(train_pool)
+    codes_raw, uniques = pd.factorize(groups[pool], sort=False)
+    codes = np.asarray(codes_raw, dtype=np.intp)
+    n_groups = len(uniques)
+    sizes = np.bincount(codes, minlength=n_groups)
+    sizes_tuple = tuple(int(s) for s in sizes)
+    min_group_size = int(sizes.min()) if n_groups else 0
+    if stratify is not None and len(pool):
+        _, cls_codes = np.unique(stratify[pool], return_inverse=True)
+        n_classes = int(cls_codes.max()) + 1
+        pair_keys = codes.astype(np.int64) * n_classes + cls_codes.astype(
+            np.int64
+        )
+        uniq_pairs = np.unique(pair_keys)
+        pair_g = uniq_pairs // n_classes
+        pair_c = uniq_pairs % n_classes
+        class_group_counts: tuple[int, ...] | None = tuple(
+            int(c) for c in np.bincount(pair_c, minlength=n_classes)
+        )
+        starts = np.searchsorted(pair_g, np.arange(n_groups))
+        ends = np.searchsorted(pair_g, np.arange(n_groups), side="right")
+        group_classes: tuple[tuple[int, ...], ...] | None = tuple(
+            tuple(int(c) for c in pair_c[s:e])
+            for s, e in zip(starts, ends, strict=True)
+        )
+        _, first_idx = np.unique(stratify[pool], return_index=True)
+        class_min_cut = int(first_idx.max()) + 1
+    else:
+        group_classes = None
+        class_group_counts = None
+        class_min_cut = 1
+    if chronological and len(pool) > 1:
+        last_pos = np.full(n_groups, -1, dtype=np.intp)
+        np.maximum.at(last_pos, codes, np.arange(len(pool), dtype=np.intp))
+        prefix_max_end = np.maximum.accumulate(last_pos[codes])
+        boundary_cuts: _typing.IntArray | None = (
+            np.flatnonzero(prefix_max_end[:-1] == np.arange(len(pool) - 1)) + 1
+        )
+    elif chronological:
+        boundary_cuts = np.empty(0, dtype=np.intp)
+    else:
+        boundary_cuts = None
+    return _GroupIndex(
+        pool=pool,
+        codes=codes,
+        n_groups=n_groups,
+        sizes_tuple=sizes_tuple,
+        min_group_size=min_group_size,
+        group_classes=group_classes,
+        class_group_counts=class_group_counts,
+        class_min_cut=class_min_cut,
+        boundary_cuts=boundary_cuts,
+    )
+
+
+def _draw_grouped_episode(
+    index: _GroupIndex,
+    n_sup: int,
+    n_q: int,
+    rng: np.random.Generator,
+    askable: _typing.BoolArray | None,
+    stratify: _typing.IntArray | None,
+    *,
+    chronological: bool,
+) -> tuple[_typing.IntArray, _typing.IntArray]:
+    """Draws disjoint grouped ``(support, queries)`` with pure NumPy."""
+    if chronological:
+        assert index.boundary_cuts is not None
+        min_cut = max(n_sup, index.class_min_cut)
+        valid_cuts = index.boundary_cuts[index.boundary_cuts >= min_cut]
+        if len(valid_cuts) == 0:
+            raise ValueError(
+                "cannot chronologically draw support covering every class"
+                " while leaving at least 1 query row"
+            )
+        cut = int(valid_cuts[int(rng.integers(len(valid_cuts)))])
+        step_sup = _cap_support(
+            index.pool[:cut], n_sup, stratify, rng, chronological=False
+        )
+        step_q = _draw_queries(index.pool[cut:], n_q, rng, askable, stratify)
+        return step_sup, step_q
+    if index.n_groups < 2:
+        raise ValueError(
+            f"cannot draw grouped episode with {index.n_groups} group"
+            " (need at least 2; use set_fit_request(groups=False) on"
+            " Tabularizer to ignore groups)"
+        )
+    perm = rng.permutation(index.n_groups)
+    n_total = len(index.pool)
+    max_q = n_total - n_sup
+    rem = (
+        list(index.class_group_counts)
+        if index.class_group_counts is not None
+        else None
+    )
+    q_groups: list[int] = []
+    q_rows = 0
+    for g in perm.tolist():
+        sz = index.sizes_tuple[g]
+        if q_rows + sz > max_q:
+            continue
+        if rem is not None:
+            assert index.group_classes is not None
+            g_cls = index.group_classes[g]
+            if any(rem[c] <= 1 for c in g_cls):
+                continue
+            for c in g_cls:
+                rem[c] -= 1
+        q_groups.append(g)
+        q_rows += sz
+        if q_rows >= n_q or max_q - q_rows < index.min_group_size:
+            break
+    if not q_groups:
+        min_sup_floor = (
+            len(index.class_group_counts)
+            if index.class_group_counts is not None
+            else 1
+        )
+        best_g: int | None = None
+        best_sz = n_total + 1
+        for g in perm.tolist():
+            sz = index.sizes_tuple[g]
+            if n_total - sz < min_sup_floor:
+                continue
+            if rem is not None:
+                assert index.group_classes is not None
+                if any(rem[c] <= 1 for c in index.group_classes[g]):
+                    continue
+            if sz < best_sz:
+                best_g = g
+                best_sz = sz
+        if best_g is None:
+            raise ValueError(
+                "cannot draw grouped support covering every class while"
+                " leaving at least 1 query row (use"
+                " set_fit_request(groups=False) on Tabularizer to ignore"
+                " groups)"
+            )
+        q_groups = [best_g]
+    is_q_group = np.zeros(index.n_groups, dtype=bool)
+    is_q_group[q_groups] = True
+    q_mask = is_q_group[index.codes]
+    sup_pool = index.pool[~q_mask]
+    q_pool = index.pool[q_mask]
+    step_sup = _cap_support(sup_pool, n_sup, stratify, rng, chronological=False)
+    step_q = _draw_queries(q_pool, n_q, rng, askable, stratify)
+    return step_sup, step_q
+
+
 def _episode_fresh(
     train_pool: _typing.IntArray,
     n_support: int,
@@ -1388,41 +1561,41 @@ def _episode_fresh(
     stratify: _typing.IntArray | None = None,
     groups: np.ndarray[Any, Any] | None = None,
     chronological: bool = False,
+    _group_index: _GroupIndex | None = None,
 ) -> tuple[_typing.IntArray, _typing.IntArray]:
     """Draws disjoint ``(support, queries)`` afresh from ``train_pool``."""
     n_sup = min(n_support, len(train_pool) - 1)
     n_q = max(1, min(n_queries, len(train_pool) - n_sup))
-    if groups is not None:
-        sup_pool, q_pool = _split_two(
-            train_pool,
-            n_q / len(train_pool),
+    if _group_index is not None:
+        return _draw_grouped_episode(
+            _group_index,
+            n_sup,
+            n_q,
             rng,
-            groups=groups,
-            stratify=stratify,
+            askable,
+            stratify,
             chronological=chronological,
-            min_first=n_sup,
-            min_first_groups=1,
-            min_second=1,
-            min_second_groups=1,
         )
-        step_sup = _cap_support(
-            sup_pool, n_sup, stratify, rng, chronological=chronological
+    if groups is not None:
+        index = _build_group_index(
+            train_pool, groups, stratify, chronological=chronological
         )
-        step_q = _draw_queries(q_pool, n_q, rng, askable, stratify)
-        return step_sup, step_q
+        return _draw_grouped_episode(
+            index,
+            n_sup,
+            n_q,
+            rng,
+            askable,
+            stratify,
+            chronological=chronological,
+        )
     if chronological:
         ordered = np.sort(train_pool)
         if stratify is None:
             min_cut = n_sup
         else:
-            required = {int(c) for c in np.unique(stratify[ordered])}
-            seen: set[int] = set()
-            min_cut = len(ordered)
-            for cut_i in range(1, len(ordered)):
-                seen.add(int(stratify[ordered[cut_i - 1]]))
-                if required <= seen:
-                    min_cut = max(cut_i, n_sup)
-                    break
+            _, first_idx = np.unique(stratify[ordered], return_index=True)
+            min_cut = max(n_sup, int(first_idx.max()) + 1)
             if min_cut >= len(ordered):
                 raise ValueError(
                     "cannot chronologically draw support covering every class"
@@ -1454,6 +1627,7 @@ def _episode(
     resample: bool = False,
     groups: np.ndarray[Any, Any] | None = None,
     chronological: bool = False,
+    _group_index: _GroupIndex | None = None,
 ) -> tuple[_typing.IntArray, _typing.IntArray]:
     """Draws a step's support rows and training queries, each from its own.
 
@@ -1473,14 +1647,20 @@ def _episode(
             disjoint roles afresh each step.
         groups: Optional 1-D group labels over all context rows.
         chronological: If ``True``, keep support rows earlier than queries.
+        _group_index: Optional precomputed group index for ``train_pool``.
 
     Returns:
         A tuple (support, queries) of sorted row positions, of
         ``supports`` and ``queries``.
     """
     if resample:
+        pool = (
+            _group_index.pool
+            if _group_index is not None
+            else np.union1d(supports, queries)
+        )
         return _episode_fresh(
-            np.union1d(supports, queries),
+            pool,
             n_support,
             n_queries,
             rng,
@@ -1488,6 +1668,7 @@ def _episode(
             stratify=stratify,
             groups=groups,
             chronological=chronological,
+            _group_index=_group_index,
         )
     if stratify is None:
         support = rng.permutation(supports)[:n_support]
@@ -1640,6 +1821,7 @@ def train(  # noqa: GS030 - scikit-learn's y.
         if support_pool is None
         else support_pool
     )
+    train_pool: _typing.IntArray | None = None
     if reducer.resample_queries:
         train_pool = np.union1d(supports, queries)
         q_cap = (
@@ -1664,6 +1846,13 @@ def train(  # noqa: GS030 - scikit-learn's y.
     codes = (
         _inputs.label_codes(y, backend.classes_, n_rows=len(y))
         if classifies
+        else None
+    )
+    group_index = (
+        _build_group_index(
+            train_pool, groups, codes, chronological=chronological
+        )
+        if (train_pool is not None and groups is not None)
         else None
     )
 
@@ -1733,6 +1922,7 @@ def train(  # noqa: GS030 - scikit-learn's y.
                 resample=reducer.resample_queries,
                 groups=groups,
                 chronological=chronological,
+                _group_index=group_index,
             )
             members = (
                 None

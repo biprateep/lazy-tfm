@@ -389,10 +389,10 @@ none, and its model read every row.
 Setting `resample_queries=True` draws disjoint support and query episodes
 afresh at each training step from all training rows, keeping validation rows
 and any purged gaps apart while honoring grouped and chronological splits.
-Because no fixed query pool is held out from the context, both the default
-comparison and a kept network's deployed model read the full context
-(`support` during validation and every row at deployment). The default
-`resample_queries=False` leaves fixed support and query pools unchanged.
+During validation, both the default comparison and the network read the
+support rows. After the choice, a kept network's deployed model reads every
+row. The default `resample_queries=False` leaves fixed support and query
+pools unchanged.
 
 ## Cost and limits
 

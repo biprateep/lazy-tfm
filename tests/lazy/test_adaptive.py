@@ -2848,6 +2848,7 @@ def test_resample_queries_respects_groups_and_chronology(
         sup_groups.update(sg)
         q_groups.update(qg)
     assert sup_groups & q_groups
+    assert len({tuple(q.tolist()) for _, q in drawn}) > 1
 
     drawn.clear()
     tscv = model_selection.TimeSeriesSplit(n_splits=3)
@@ -2873,6 +2874,97 @@ def test_resample_queries_respects_groups_and_chronology(
         sup_rows.update(sup_t.tolist())
         q_rows.update(q_t.tolist())
     assert sup_rows & q_rows
+
+    drawn.clear()
+    pipe_cg = _pipeline(model, **red_c.get_params())
+    pipe_cg[0].set_params(validation=tscv)
+    pipe_cg.fit(X, y, tabularizer__groups=groups)
+    cg_cuts: set[int] = set()
+    for sup_t, q_t in drawn:
+        assert int(sup_t.max()) < int(q_t.min())
+        assert not (set(groups[sup_t].tolist()) & set(groups[q_t].tolist()))
+        cg_cuts.add(int(q_t.min()))
+    assert len(cg_cuts) > 1
+
+
+def test_resample_queries_grouped_preserves_classes_and_varies_cuts():
+    rng = np.random.default_rng(11)
+    # 12 groups of unequal sizes with 3 classes (class 2 present in 2 groups).
+    sizes = [12, 8, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2]
+    groups = np.concatenate(
+        [np.full(sz, gi, dtype=np.intp) for gi, sz in enumerate(sizes)]
+    )
+    n = len(groups)
+    y_cls = np.zeros(n, dtype=np.intp)
+    y_cls[groups % 2 == 1] = 1
+    y_cls[groups == 2] = 2
+    y_cls[groups == 7] = 2
+    pool = np.arange(n, dtype=np.intp)
+    expected_classes = {0, 1, 2}
+
+    idx = _adaptive._build_group_index(pool, groups, y_cls, chronological=False)
+    query_sets: set[tuple[int, ...]] = set()
+    for _ in range(500):
+        sup_t, q_t = _adaptive._episode_fresh(
+            pool,
+            30,
+            12,
+            rng,
+            None,
+            stratify=y_cls,
+            groups=groups,
+            _group_index=idx,
+        )
+        assert not (set(groups[sup_t].tolist()) & set(groups[q_t].tolist()))
+        assert set(y_cls[sup_t].tolist()) == expected_classes
+        query_sets.add(tuple(q_t.tolist()))
+    assert len(query_sets) > 20
+
+    # Chronological + groups with 3 classes must pick multiple boundary cuts.
+    groups_c = np.repeat(np.arange(10), 6)
+    y_c = np.tile(np.array([0, 1, 2]), 20)
+    pool_c = np.arange(len(groups_c), dtype=np.intp)
+    idx_c = _adaptive._build_group_index(
+        pool_c, groups_c, y_c, chronological=True
+    )
+    cuts: set[int] = set()
+    for _ in range(60):
+        sup_t, q_t = _adaptive._episode_fresh(
+            pool_c,
+            18,
+            12,
+            rng,
+            None,
+            stratify=y_c,
+            groups=groups_c,
+            chronological=True,
+            _group_index=idx_c,
+        )
+        assert int(sup_t.max()) < int(q_t.min())
+        assert not (set(groups_c[sup_t].tolist()) & set(groups_c[q_t].tolist()))
+        assert set(y_c[sup_t].tolist()) == expected_classes
+        cuts.add(int(q_t.min()))
+    assert len(cuts) >= 4
+
+    # Single group per class makes leaving every class in support impossible.
+    y_one = np.repeat(np.array([0, 1, 2]), 4)
+    g_one = y_one.copy()
+    pool_one = np.arange(len(y_one), dtype=np.intp)
+    with pytest.raises(ValueError, match="covering every class"):
+        _adaptive._episode_fresh(
+            pool_one, 6, 4, rng, None, stratify=y_one, groups=g_one
+        )
+    with pytest.raises(ValueError, match="cannot chronologically draw"):
+        _adaptive._episode_fresh(
+            pool_one,
+            6,
+            4,
+            rng,
+            None,
+            stratify=y_one,
+            groups=g_one,
+            chronological=True,
+        )
 
 
 def test_resample_queries_classification_context_compat_and_pickle(
