@@ -8,6 +8,7 @@ import math
 import pathlib
 import sys
 
+import joblib
 import numpy as np
 import pandas as pd
 import pytest
@@ -228,6 +229,11 @@ def test_per_member_cache_sharing_and_native_parity(tmp_path):
         y_val=y_val,
         X_test=X_test,
         y_test=y_test,
+        commit="test-commit",
+        seed=751,
+        max_val=n_val,
+        max_fit_rows=n_fit,
+        max_test=n_test,
         make_member=_factory,
         dry_run=True,
     )
@@ -244,6 +250,11 @@ def test_per_member_cache_sharing_and_native_parity(tmp_path):
         y_val=y_val,
         X_test=X_test,
         y_test=y_test,
+        commit="test-commit",
+        seed=751,
+        max_val=n_val,
+        max_fit_rows=n_fit,
+        max_test=n_test,
         make_member=_factory,
         dry_run=True,
     )
@@ -329,6 +340,11 @@ def test_per_member_cache_sharing_and_native_parity(tmp_path):
         y_val=y_clf[n_fit : n_fit + n_val],
         X_test=X_test,
         y_test=y_clf[n_fit + n_val :],
+        commit="test-commit",
+        seed=751,
+        max_val=n_val,
+        max_fit_rows=n_fit,
+        max_test=n_test,
         make_member=lambda mid: _CountingClassifier(
             2.5 if mid == "c0" else 0.1, clf_calls, mid
         ),
@@ -387,6 +403,326 @@ def test_dry_run_and_smoke(tmp_path):
     if not lazy.is_cached("causilo", "v1.0"):
         pytest.skip("causilo:v1.0 not cached")
     assert study._run_smoke(tmp_path / "smoke") == 0
+
+
+def test_forecast_cache_provenance_checks(tmp_path):
+    rng = np.random.default_rng(751)
+    n_fit, n_val, n_test = 30, 25, 20
+    X_all = pd.DataFrame({"x0": rng.normal(size=n_fit + n_val + n_test)})
+    y_all = X_all["x0"].to_numpy() + rng.normal(0.0, 0.35, size=len(X_all))
+    X_fit, y_fit = X_all.iloc[:n_fit], y_all[:n_fit]
+    X_val = X_all.iloc[n_fit : n_fit + n_val]
+    X_test = X_all.iloc[n_fit + n_val :]
+    cache = tmp_path / "syn__f0__tabpfn.joblib"
+    calls: list[str] = []
+
+    base_settings = study._forecast_settings(
+        dataset="syn",
+        fold=0,
+        member_id="tabpfn",
+        seed=751,
+        max_val=25,
+        max_fit_rows=4000,
+        max_test=20,
+        n_fit=n_fit,
+        n_val=n_val,
+        n_test=n_test,
+    )
+    study._save_or_load_member(
+        cache,
+        member_id="tabpfn",
+        task="regression",
+        X_fit=X_fit,
+        y_fit=y_fit,
+        X_val=X_val,
+        X_test=X_test,
+        commit="commit_a",
+        forecast_settings=base_settings,
+        estimator_factory=lambda: _CountingRegressor(0.0, 0.5, calls, "tabpfn"),
+        dry_run=True,
+    )
+    assert len(calls) == 1
+
+    # Matching commit and settings reuse cache without refitting.
+    study._save_or_load_member(
+        cache,
+        member_id="tabpfn",
+        task="regression",
+        X_fit=X_fit,
+        y_fit=y_fit,
+        X_val=X_val,
+        X_test=X_test,
+        commit="commit_a",
+        forecast_settings=base_settings,
+        estimator_factory=lambda: (_ for _ in ()).throw(
+            AssertionError("must reuse cache")
+        ),
+        dry_run=True,
+    )
+    assert len(calls) == 1
+
+    with pytest.raises(ValueError, match="commit"):
+        study._save_or_load_member(
+            cache,
+            member_id="tabpfn",
+            task="regression",
+            X_fit=X_fit,
+            y_fit=y_fit,
+            X_val=X_val,
+            X_test=X_test,
+            commit="commit_b",
+            forecast_settings=base_settings,
+            load_only=True,
+            dry_run=True,
+        )
+
+    for key, bad_val in (
+        ("seed", 752),
+        ("max_fit_rows", 2000),
+        ("max_val", 50),
+        ("max_test", 10),
+    ):
+        altered = {**base_settings, key: bad_val}
+        with pytest.raises(ValueError, match=key):
+            study._save_or_load_member(
+                cache,
+                member_id="tabpfn",
+                task="regression",
+                X_fit=X_fit,
+                y_fit=y_fit,
+                X_val=X_val,
+                X_test=X_test,
+                commit="commit_a",
+                forecast_settings=altered,
+                load_only=True,
+                dry_run=True,
+            )
+
+    legacy = tmp_path / "legacy.joblib"
+    joblib.dump({"member_id": "tabpfn", "task": "regression"}, legacy)
+    with pytest.raises(ValueError, match="provenance metadata"):
+        study._save_or_load_member(
+            legacy,
+            member_id="tabpfn",
+            task="regression",
+            X_fit=X_fit,
+            y_fit=y_fit,
+            X_val=X_val,
+            X_test=X_test,
+            commit="commit_a",
+            forecast_settings=base_settings,
+            load_only=True,
+            dry_run=True,
+        )
+
+
+def test_stage_forecasts_and_scores_separation(tmp_path, monkeypatch):
+    class _Split:
+        def __init__(self, X, y):
+            self.X = X
+            self.y = y
+
+    rng = np.random.default_rng(751)
+    X_tr = pd.DataFrame({"x0": rng.normal(size=260)})
+    y_tr = X_tr["x0"].to_numpy() + rng.normal(0.0, 0.35, size=260)
+    X_te = pd.DataFrame({"x0": rng.normal(size=20)})
+    y_te = X_te["x0"].to_numpy() + rng.normal(0.0, 0.35, size=20)
+    tr_split = _Split(X_tr, y_tr)
+    te_split = _Split(X_te, y_te)
+
+    def _fake_load(name, split=True, fold=0):
+        del name, split, fold
+        return tr_split, te_split
+
+    monkeypatch.setattr(study.datasets, "load_dataset", _fake_load)
+    monkeypatch.setattr(
+        study, "dataset_halves", lambda seed=751: {"syn_a": "selection"}
+    )
+    monkeypatch.setattr(
+        study, "_suite_and_task", lambda name: ("ctr23", "regression")
+    )
+    monkeypatch.setattr(study, "_git_state", lambda root: ("abc123", False))
+
+    fitted: list[str] = []
+    offsets = {
+        "tabpfn": (0.0, 0.4),
+        "tabicl": (0.4, 0.8),
+        "causilo": (-0.3, 0.7),
+        "kumo_small": (0.9, 1.2),
+        "tabpfn_weak": (1.5, 1.8),
+    }
+
+    def _fake_build(mid, *, seed, device):
+        del seed, device
+        off, sc = offsets[mid]
+        return _CountingRegressor(off, sc, fitted, mid)
+
+    monkeypatch.setattr(study, "_build_member", _fake_build)
+    orig_score = study.score_saved_forecasts
+    monkeypatch.setattr(study, "FIXED_CANDIDATES", ("fixed@0.1", "fixed@1"))
+    monkeypatch.setattr(
+        study,
+        "ALL_CANDIDATES",
+        ("equal", "free", "fixed@0.1", "fixed@1", "automatic"),
+    )
+    monkeypatch.setattr(
+        study,
+        "score_saved_forecasts",
+        lambda *a, **kw: orig_score(*a, fixed_grid=(0.1, 1.0), **kw),
+    )
+
+    fdir = tmp_path / "forecasts"
+    out_csv = tmp_path / "scores.csv"
+    base_args = [
+        "--datasets",
+        "syn_a",
+        "--member-sets",
+        "diverse",
+        "one_weak",
+        "--val-sizes",
+        "50",
+        "--forecast-dir",
+        str(fdir),
+        "--out",
+        str(out_csv),
+        "--max-fit-rows",
+        "200",
+        "--max-test",
+        "20",
+        "--seed",
+        "751",
+    ]
+    assert study.main(["--stage", "forecasts", *base_args]) == 0
+    assert not out_csv.exists()
+    assert len(fitted) == 5
+    for mid in ("tabpfn", "tabicl", "causilo", "kumo_small", "tabpfn_weak"):
+        path = fdir / f"syn_a__f0__{mid}.joblib"
+        assert path.is_file()
+        saved = joblib.load(path)
+        assert saved["commit"] == "abc123"
+        assert saved["forecast_settings"]["seed"] == 751
+        assert saved["forecast_settings"]["max_fit_rows"] == 200
+
+    # Scores stage must never fit a model.
+    monkeypatch.setattr(
+        study,
+        "_build_member",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("scores stage must never fit a model")
+        ),
+    )
+    assert study.main(["--stage", "scores", *base_args]) == 0
+    df = pd.read_csv(out_csv)
+    assert set(df["pooling"]) == {"geometric", "linear"}
+    assert set(df["member_set"]) == {"diverse", "one_weak"}
+    assert (df["status"] == "ok").all()
+    assert len(df) == 2 * 2 * len(study.ALL_CANDIDATES)
+
+    # Mismatched seed during scores fails loudly.
+    bad_seed_args = [
+        "--datasets",
+        "syn_a",
+        "--member-sets",
+        "diverse",
+        "--val-sizes",
+        "50",
+        "--forecast-dir",
+        str(fdir),
+        "--out",
+        str(tmp_path / "bad_seed.csv"),
+        "--max-fit-rows",
+        "200",
+        "--max-test",
+        "20",
+        "--seed",
+        "999",
+    ]
+    with pytest.raises(ValueError, match="seed"):
+        study.main(["--stage", "scores", *bad_seed_args])
+
+    # Missing forecast is reported as missing (exit 2) and never refitted.
+    (fdir / "syn_a__f0__kumo_small.joblib").unlink()
+    out_missing = tmp_path / "missing.csv"
+    missing_args = [
+        "--datasets",
+        "syn_a",
+        "--member-sets",
+        "diverse",
+        "one_weak",
+        "--val-sizes",
+        "50",
+        "--forecast-dir",
+        str(fdir),
+        "--out",
+        str(out_missing),
+        "--max-fit-rows",
+        "200",
+        "--max-test",
+        "20",
+        "--seed",
+        "751",
+    ]
+    assert study.main(["--stage", "scores", *missing_args]) == 2
+    df_miss = pd.read_csv(out_missing)
+    assert set(df_miss["member_set"]) == {"one_weak"}
+    expected: set[tuple[str, int, str, int, str, str]] = set()
+    for mset in ("diverse", "one_weak"):
+        for pol in study.POOLINGS:
+            for cand in study.ALL_CANDIDATES:
+                expected.add(("syn_a", 0, mset, 50, pol, cand))
+    res_miss = summary_mod.summarize_results(
+        df_miss,
+        expected_slots=expected,
+        fixed_candidates=study.FIXED_CANDIDATES,
+        n_boot=50,
+    )
+    assert res_miss["verdict"] == "undecided"
+    assert res_miss["n_missing"] == 2 * len(study.ALL_CANDIDATES)
+    assert res_miss["n_failed"] == 0
+
+    # OOM during forecasts persists sentinel and propagates to scores stage.
+    fdir_oom = tmp_path / "forecasts_oom"
+    out_oom = tmp_path / "scores_oom.csv"
+
+    def _oom_build(mid, *, seed, device):
+        del seed, device
+        if mid == "tabpfn_weak":
+            raise MemoryError("CUDA out of memory")
+        off, sc = offsets[mid]
+        return _CountingRegressor(off, sc, [], mid)
+
+    monkeypatch.setattr(study, "_build_member", _oom_build)
+    oom_args = [
+        "--datasets",
+        "syn_a",
+        "--member-sets",
+        "diverse",
+        "one_weak",
+        "--val-sizes",
+        "50",
+        "--forecast-dir",
+        str(fdir_oom),
+        "--out",
+        str(out_oom),
+        "--max-fit-rows",
+        "200",
+        "--max-test",
+        "20",
+        "--seed",
+        "751",
+    ]
+    assert study.main(["--stage", "forecasts", *oom_args]) == 0
+    monkeypatch.setattr(
+        study,
+        "_build_member",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("scores stage must never fit a model")
+        ),
+    )
+    assert study.main(["--stage", "scores", *oom_args]) == 0
+    df_oom = pd.read_csv(out_oom)
+    assert (df_oom[df_oom["member_set"] == "diverse"]["status"] == "ok").all()
+    assert (df_oom[df_oom["member_set"] == "one_weak"]["status"] == "oom").all()
 
 
 def _synth_table(

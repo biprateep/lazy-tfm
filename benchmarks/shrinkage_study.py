@@ -45,6 +45,7 @@ SPLIT_SEED = 751
 VAL_SIZES: tuple[int, ...] = (50, 200, 1000)
 MIN_FIT_ROWS = 200
 AUTO_CV_FOLDS = 5
+STAGES: tuple[str, ...] = ("forecasts", "scores", "both")
 POOLINGS: tuple[Literal["geometric", "linear"], ...] = (
     "geometric",
     "linear",
@@ -287,6 +288,125 @@ def _split_fit_val(
     return np.sort(fit_idx), val_idx
 
 
+class _ForecastMismatchError(ValueError):
+    """Raised when a cached forecast's commit or settings differ."""
+
+
+def _forecast_settings(
+    *,
+    dataset: str,
+    fold: int,
+    member_id: str,
+    seed: int,
+    max_val: int,
+    max_fit_rows: int | None,
+    max_test: int,
+    n_fit: int,
+    n_val: int,
+    n_test: int,
+) -> dict[str, Any]:
+    return {
+        "dataset": str(dataset),
+        "fold": int(fold),
+        "member_id": str(member_id),
+        "seed": int(seed),
+        "max_val": int(max_val),
+        "max_fit_rows": None if max_fit_rows is None else int(max_fit_rows),
+        "max_test": int(max_test),
+        "n_fit": int(n_fit),
+        "n_val": int(n_val),
+        "n_test": int(n_test),
+    }
+
+
+def _validate_cached_member(
+    loaded: dict[str, Any],
+    cache_path: pathlib.Path,
+    *,
+    commit: str,
+    forecast_settings: dict[str, Any],
+) -> None:
+    if "commit" not in loaded or "forecast_settings" not in loaded:
+        raise _ForecastMismatchError(
+            f"cached forecast {cache_path.name} is missing provenance "
+            "metadata (commit/forecast_settings)"
+        )
+    saved_commit = str(loaded["commit"])
+    if saved_commit != str(commit):
+        raise _ForecastMismatchError(
+            f"cached forecast {cache_path.name} commit mismatch: "
+            f"saved={saved_commit!r}, current={str(commit)!r}"
+        )
+    saved_settings = loaded["forecast_settings"]
+    if not isinstance(saved_settings, dict):
+        raise _ForecastMismatchError(
+            f"cached forecast {cache_path.name} has invalid forecast_settings"
+        )
+    all_keys = sorted(set(saved_settings) | set(forecast_settings))
+    diffs: list[str] = []
+    for key in all_keys:
+        if key not in saved_settings:
+            diffs.append(
+                f"{key}: missing vs expected={forecast_settings[key]!r}"
+            )
+        elif key not in forecast_settings:
+            diffs.append(f"{key}: saved={saved_settings[key]!r} vs unexpected")
+        elif saved_settings[key] != forecast_settings[key]:
+            diffs.append(
+                f"{key}: saved={saved_settings[key]!r} vs "
+                f"expected={forecast_settings[key]!r}"
+            )
+    if diffs:
+        raise _ForecastMismatchError(
+            f"cached forecast {cache_path.name} settings mismatch: "
+            + ", ".join(diffs)
+        )
+    if loaded.get("status", "ok") == "ok":
+        n_val = int(forecast_settings["n_val"])
+        n_test = int(forecast_settings["n_test"])
+        if (
+            len(loaded["val_dist"]) != n_val
+            or len(loaded["test_dist"]) != n_test
+        ):
+            raise _ForecastMismatchError(
+                f"cached forecast length mismatch for {cache_path.name}: "
+                f"got ({len(loaded['val_dist'])}, {len(loaded['test_dist'])}), "
+                f"expected ({n_val}, {n_test})"
+            )
+
+
+def _dump_atomic_joblib(
+    cache_path: pathlib.Path, payload: dict[str, Any]
+) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_path.with_name(cache_path.name + ".tmp")
+    joblib.dump(payload, tmp, compress=3)
+    tmp.replace(cache_path)
+
+
+def _save_oom_member(
+    cache_path: pathlib.Path,
+    *,
+    member_id: str,
+    task: str,
+    error: str,
+    commit: str,
+    forecast_settings: dict[str, Any],
+    device: str = "",
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "member_id": member_id,
+        "task": task,
+        "status": "oom",
+        "error": error,
+        "commit": str(commit),
+        "forecast_settings": dict(forecast_settings),
+        "device": device,
+    }
+    _dump_atomic_joblib(cache_path, payload)
+    return payload
+
+
 def _save_or_load_member(
     cache_path: pathlib.Path,
     *,
@@ -296,21 +416,26 @@ def _save_or_load_member(
     y_fit: Any,
     X_val: pd.DataFrame,
     X_test: pd.DataFrame,
-    estimator_factory: Callable[[], Any],
+    commit: str,
+    forecast_settings: dict[str, Any],
+    estimator_factory: Callable[[], Any] | None = None,
+    load_only: bool = False,
+    device: str = "",
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Loads one member's cached native distributions or fits and saves it."""
     if cache_path.is_file():
         loaded = joblib.load(cache_path)
-        if len(loaded["val_dist"]) != len(X_val) or len(
-            loaded["test_dist"]
-        ) != len(X_test):
-            raise ValueError(
-                f"cached forecast length mismatch for {cache_path.name}: "
-                f"got ({len(loaded['val_dist'])}, {len(loaded['test_dist'])}), "
-                f"expected ({len(X_val)}, {len(X_test)})"
-            )
+        _validate_cached_member(
+            loaded,
+            cache_path,
+            commit=commit,
+            forecast_settings=forecast_settings,
+        )
         return dict(loaded)
+    if load_only:
+        raise FileNotFoundError(f"missing cached forecast: {cache_path}")
+    assert estimator_factory is not None
 
     est = estimator_factory()
     t0 = time.perf_counter()
@@ -341,6 +466,11 @@ def _save_or_load_member(
     payload: dict[str, Any] = {
         "member_id": member_id,
         "task": task,
+        "status": "ok",
+        "error": "",
+        "commit": str(commit),
+        "forecast_settings": dict(forecast_settings),
+        "device": device,
         "val_dist": val_dist,
         "test_dist": test_dist,
         "member_grid": member_grid,
@@ -348,10 +478,7 @@ def _save_or_load_member(
         "peak_rss_mib": float(mem.get("peak_rss_mib", float("nan"))),
         "peak_gpu_mib": float(mem.get("peak_gpu_mib", float("nan"))),
     }
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cache_path.with_name(cache_path.name + ".tmp")
-    joblib.dump(payload, tmp, compress=3)
-    tmp.replace(cache_path)
+    _dump_atomic_joblib(cache_path, payload)
     return payload
 
 
@@ -373,10 +500,31 @@ def load_member_set_bundle(
     y_val: Any,
     X_test: pd.DataFrame,
     y_test: Any,
-    make_member: Callable[[str], Any],
+    commit: str,
+    seed: int,
+    max_val: int,
+    max_fit_rows: int | None,
+    max_test: int,
+    make_member: Callable[[str], Any] | None = None,
+    load_only: bool = False,
+    device: str = "",
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Assembles a member set from per-member cached native distributions."""
+    if load_only:
+        missing = [
+            _member_cache_path(forecast_dir, dataset, fold, mid)
+            for mid in member_ids
+            if not _member_cache_path(
+                forecast_dir, dataset, fold, mid
+            ).is_file()
+        ]
+        if missing:
+            raise FileNotFoundError(
+                "missing cached forecast(s): "
+                + ", ".join(str(path) for path in missing)
+            )
+
     val_dists: list[Any] = []
     test_dists: list[Any] = []
     member_grids: list[Any] = []
@@ -385,6 +533,21 @@ def load_member_set_bundle(
     gpu_vals: list[float] = []
     for mid in member_ids:
         cache_path = _member_cache_path(forecast_dir, dataset, fold, mid)
+        f_settings = _forecast_settings(
+            dataset=dataset,
+            fold=fold,
+            member_id=mid,
+            seed=seed,
+            max_val=max_val,
+            max_fit_rows=max_fit_rows,
+            max_test=max_test,
+            n_fit=len(X_fit),
+            n_val=len(X_val),
+            n_test=len(X_test),
+        )
+        factory = (
+            None if make_member is None else functools.partial(make_member, mid)
+        )
         item = _save_or_load_member(
             cache_path,
             member_id=mid,
@@ -393,9 +556,20 @@ def load_member_set_bundle(
             y_fit=y_fit,
             X_val=X_val,
             X_test=X_test,
-            estimator_factory=functools.partial(make_member, mid),
+            commit=commit,
+            forecast_settings=f_settings,
+            estimator_factory=factory,
+            load_only=load_only,
+            device=device,
             dry_run=dry_run,
         )
+        if item.get("status") == "oom":
+            return {
+                "status": "oom",
+                "error": str(item.get("error", "out of memory")),
+                "task": task,
+                "member_names": list(member_ids),
+            }
         val_dists.append(item["val_dist"])
         test_dists.append(item["test_dist"])
         if task == "regression":
@@ -423,6 +597,7 @@ def load_member_set_bundle(
         ordered = bool(val_dists[0].ordered)
 
     return {
+        "status": "ok",
         "task": task,
         "member_names": list(member_ids),
         "val_dists": val_dists,
@@ -878,6 +1053,27 @@ def _run_smoke(tmp_dir: pathlib.Path) -> int:
                 progress=False,
             )
 
+        load_member_set_bundle(
+            tmp_dir,
+            dataset=name,
+            fold=0,
+            task=task,
+            member_ids=("causilo_0", "causilo_1"),
+            X_fit=X_fit,
+            y_fit=y_fit,
+            X_val=X_val,
+            y_val=y_val,
+            X_test=X_test,
+            y_test=y_test,
+            commit="smoke",
+            seed=SPLIT_SEED,
+            max_val=20,
+            max_fit_rows=40,
+            max_test=20,
+            make_member=_make_one,
+            device="cpu",
+            dry_run=True,
+        )
         bundle = load_member_set_bundle(
             tmp_dir,
             dataset=name,
@@ -890,7 +1086,13 @@ def _run_smoke(tmp_dir: pathlib.Path) -> int:
             y_val=y_val,
             X_test=X_test,
             y_test=y_test,
-            make_member=_make_one,
+            commit="smoke",
+            seed=SPLIT_SEED,
+            max_val=20,
+            max_fit_rows=40,
+            max_test=20,
+            make_member=None,
+            load_only=True,
             dry_run=True,
         )
         for pol in POOLINGS:
@@ -939,6 +1141,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-fit-rows", type=int, default=4000)
     parser.add_argument("--max-test", type=int, default=5000)
+    parser.add_argument("--stage", choices=STAGES, default="both")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=SPLIT_SEED)
     parser.add_argument("--resume", action="store_true")
@@ -947,6 +1150,91 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--summarize", type=pathlib.Path, default=None)
     parser.add_argument("--n-boot", type=int, default=10_000)
     return parser
+
+
+def _append_status_rows(
+    out: pathlib.Path,
+    done: set[tuple[str, int, str, int, str, str]],
+    *,
+    name: str,
+    suite: str,
+    task: str,
+    half: str,
+    fold: int,
+    mset: str,
+    needed_pairs: Sequence[tuple[int, Literal["geometric", "linear"]]],
+    n_fit: int,
+    n_test: int,
+    status: str,
+    err: str,
+) -> None:
+    for nv, pol_lit in needed_pairs:
+        for cand in ALL_CANDIDATES:
+            key = (name, fold, mset, nv, pol_lit, cand)
+            if key not in done:
+                _common.append(
+                    {
+                        "dataset": name,
+                        "suite": suite,
+                        "task": task,
+                        "half": half,
+                        "fold": fold,
+                        "member_set": mset,
+                        "n_val": nv,
+                        "pooling": pol_lit,
+                        "n_fit": n_fit,
+                        "n_test": n_test,
+                        "candidate": cand,
+                        "shrinkage": "",
+                        "selected_shrinkage": "",
+                        "score": float("nan"),
+                        "equal_score": float("nan"),
+                        "log_ratio": float("nan"),
+                        "weights_json": "",
+                        "max_weight": float("nan"),
+                        "eff_n_members": float("nan"),
+                        "forecast_seconds": float("nan"),
+                        "opt_seconds": float("nan"),
+                        "peak_rss_mib": float("nan"),
+                        "peak_gpu_mib": float("nan"),
+                        "status": status,
+                        "error": err,
+                    },
+                    out,
+                )
+                done.add(key)
+
+
+def _unique_member_ids(member_sets: Sequence[str]) -> list[str]:
+    unique: list[str] = []
+    for mset in member_sets:
+        for mid in MEMBER_SET_MEMBERS[mset]:
+            if mid not in unique:
+                unique.append(mid)
+    return unique
+
+
+def _needed_pairs_for_set(
+    *,
+    name: str,
+    fold: int,
+    mset: str,
+    val_sizes: Sequence[int],
+    poolings: Sequence[str],
+    done: set[tuple[str, int, str, int, str, str]],
+) -> list[tuple[int, Literal["geometric", "linear"]]]:
+    needed: list[tuple[int, Literal["geometric", "linear"]]] = []
+    for nv in val_sizes:
+        for pol_raw in poolings:
+            pol_lit: Literal["geometric", "linear"] = (
+                "geometric" if pol_raw == "geometric" else "linear"
+            )
+            if any(
+                (name, fold, mset, nv, pol_lit, c) not in done
+                for c in ALL_CANDIDATES
+            ):
+                needed.append((nv, pol_lit))
+    return needed
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -992,27 +1280,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         "poolings": args.poolings,
         "max_fit_rows": args.max_fit_rows,
         "max_test": args.max_test,
-        "device": args.device,
         "seed": args.seed,
     }
-    if args.resume:
-        _common.check_manifest_compatible(
-            args.out, commit=commit, dirty=dirty, settings=settings
+    if args.stage in ("scores", "both"):
+        if args.resume:
+            _common.check_manifest_compatible(
+                args.out, commit=commit, dirty=dirty, settings=settings
+            )
+            _common.check_header(args.out, COLUMNS)
+        _common.save_manifest(
+            {
+                "run": _common.now(),
+                "commit": commit,
+                "dirty": dirty,
+                "setup": setup,
+                "command": list(sys.argv),
+                "comparison_settings": settings,
+            },
+            _common.manifest_path(args.out),
         )
-        _common.check_header(args.out, COLUMNS)
-    _common.save_manifest(
-        {
-            "run": _common.now(),
-            "commit": commit,
-            "dirty": dirty,
-            "setup": setup,
-            "command": list(sys.argv),
-            "comparison_settings": settings,
-        },
-        _common.manifest_path(args.out),
-    )
 
-    done = _load_done(args.out) if args.resume else set()
+    done = (
+        _load_done(args.out)
+        if (args.resume and args.stage in ("scores", "both"))
+        else set()
+    )
+    unique_members = _unique_member_ids(args.member_sets)
+    n_forecast_errors = 0
+    n_missing_cases = 0
+
     for name in names:
         suite, task = _suite_and_task(name)
         half = halves[name]
@@ -1047,20 +1343,86 @@ def main(argv: Sequence[str] | None = None) -> int:
             X_fit, X_val, X_test = _common.encode_text_columns(
                 X_fit_raw, X_val_raw, X_test_raw
             )
-            for mset in args.member_sets:
-                needed_pairs: list[
-                    tuple[int, Literal["geometric", "linear"]]
-                ] = []
-                for nv in val_sizes:
-                    for pol_raw in args.poolings:
-                        pol_lit: Literal["geometric", "linear"] = (
-                            "geometric" if pol_raw == "geometric" else "linear"
+
+            if args.stage == "forecasts":
+                for mid in unique_members:
+                    cache_path = _member_cache_path(
+                        args.forecast_dir, name, fold, mid
+                    )
+                    f_settings = _forecast_settings(
+                        dataset=name,
+                        fold=fold,
+                        member_id=mid,
+                        seed=args.seed,
+                        max_val=max_val,
+                        max_fit_rows=args.max_fit_rows,
+                        max_test=args.max_test,
+                        n_fit=len(fit_idx),
+                        n_val=len(val_idx),
+                        n_test=len(test_idx),
+                    )
+                    try:
+                        _save_or_load_member(
+                            cache_path,
+                            member_id=mid,
+                            task=task,
+                            X_fit=X_fit,
+                            y_fit=y_fit,
+                            X_val=X_val,
+                            X_test=X_test,
+                            commit=commit,
+                            forecast_settings=f_settings,
+                            estimator_factory=functools.partial(
+                                _build_member,
+                                mid,
+                                seed=args.seed + fold,
+                                device=args.device,
+                            ),
+                            load_only=False,
+                            device=args.device,
                         )
-                        if any(
-                            (name, fold, mset, nv, pol_lit, c) not in done
-                            for c in ALL_CANDIDATES
-                        ):
-                            needed_pairs.append((nv, pol_lit))
+                    except _ForecastMismatchError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        err = _common.message(exc)
+                        if _common.is_oom_error(exc):
+                            _save_oom_member(
+                                cache_path,
+                                member_id=mid,
+                                task=task,
+                                error=err,
+                                commit=commit,
+                                forecast_settings=f_settings,
+                                device=args.device,
+                            )
+                        else:
+                            print(
+                                f"forecast error ({name} fold={fold} {mid}): "
+                                f"{err}",
+                                file=sys.stderr,
+                            )
+                            n_forecast_errors += 1
+                continue
+
+            load_only = args.stage == "scores"
+            make_member = (
+                None
+                if load_only
+                else functools.partial(
+                    _build_member,
+                    seed=args.seed + fold,
+                    device=args.device,
+                )
+            )
+            for mset in args.member_sets:
+                needed_pairs = _needed_pairs_for_set(
+                    name=name,
+                    fold=fold,
+                    mset=mset,
+                    val_sizes=val_sizes,
+                    poolings=args.poolings,
+                    done=done,
+                )
                 if not needed_pairs:
                     continue
                 try:
@@ -1076,12 +1438,81 @@ def main(argv: Sequence[str] | None = None) -> int:
                         y_val=y_val,
                         X_test=X_test,
                         y_test=y_test,
-                        make_member=functools.partial(
-                            _build_member,
-                            seed=args.seed + fold,
-                            device=args.device,
-                        ),
+                        commit=commit,
+                        seed=args.seed,
+                        max_val=max_val,
+                        max_fit_rows=args.max_fit_rows,
+                        max_test=args.max_test,
+                        make_member=make_member,
+                        load_only=load_only,
+                        device=args.device,
                     )
+                except _ForecastMismatchError:
+                    raise
+                except FileNotFoundError as exc:
+                    if load_only:
+                        print(
+                            f"missing forecast ({name} fold={fold} {mset}): "
+                            f"{exc}",
+                            file=sys.stderr,
+                        )
+                        n_missing_cases += 1
+                        continue
+                    _append_status_rows(
+                        args.out,
+                        done,
+                        name=name,
+                        suite=suite,
+                        task=task,
+                        half=half,
+                        fold=fold,
+                        mset=mset,
+                        needed_pairs=needed_pairs,
+                        n_fit=len(fit_idx),
+                        n_test=len(test_idx),
+                        status="error",
+                        err=_common.message(exc),
+                    )
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    err = _common.message(exc)
+                    status = "oom" if _common.is_oom_error(exc) else "error"
+                    _append_status_rows(
+                        args.out,
+                        done,
+                        name=name,
+                        suite=suite,
+                        task=task,
+                        half=half,
+                        fold=fold,
+                        mset=mset,
+                        needed_pairs=needed_pairs,
+                        n_fit=len(fit_idx),
+                        n_test=len(test_idx),
+                        status=status,
+                        err=err,
+                    )
+                    continue
+
+                if bundle.get("status") == "oom":
+                    _append_status_rows(
+                        args.out,
+                        done,
+                        name=name,
+                        suite=suite,
+                        task=task,
+                        half=half,
+                        fold=fold,
+                        mset=mset,
+                        needed_pairs=needed_pairs,
+                        n_fit=len(fit_idx),
+                        n_test=len(test_idx),
+                        status="oom",
+                        err=str(bundle.get("error", "out of memory")),
+                    )
+                    continue
+
+                try:
                     for nv, pol_lit in needed_pairs:
                         rows = score_saved_forecasts(
                             bundle,
@@ -1110,41 +1541,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 except Exception as exc:  # noqa: BLE001
                     err = _common.message(exc)
                     status = "oom" if _common.is_oom_error(exc) else "error"
-                    for nv, pol_lit in needed_pairs:
-                        for cand in ALL_CANDIDATES:
-                            key = (name, fold, mset, nv, pol_lit, cand)
-                            if key not in done:
-                                _common.append(
-                                    {
-                                        "dataset": name,
-                                        "suite": suite,
-                                        "task": task,
-                                        "half": half,
-                                        "fold": fold,
-                                        "member_set": mset,
-                                        "n_val": nv,
-                                        "pooling": pol_lit,
-                                        "n_fit": len(fit_idx),
-                                        "n_test": len(test_idx),
-                                        "candidate": cand,
-                                        "shrinkage": "",
-                                        "selected_shrinkage": "",
-                                        "score": float("nan"),
-                                        "equal_score": float("nan"),
-                                        "log_ratio": float("nan"),
-                                        "weights_json": "",
-                                        "max_weight": float("nan"),
-                                        "eff_n_members": float("nan"),
-                                        "forecast_seconds": float("nan"),
-                                        "opt_seconds": float("nan"),
-                                        "peak_rss_mib": float("nan"),
-                                        "peak_gpu_mib": float("nan"),
-                                        "status": status,
-                                        "error": err,
-                                    },
-                                    args.out,
-                                )
-                                done.add(key)
+                    _append_status_rows(
+                        args.out,
+                        done,
+                        name=name,
+                        suite=suite,
+                        task=task,
+                        half=half,
+                        fold=fold,
+                        mset=mset,
+                        needed_pairs=needed_pairs,
+                        n_fit=len(fit_idx),
+                        n_test=len(test_idx),
+                        status=status,
+                        err=err,
+                    )
+    if args.stage == "forecasts":
+        return 1 if n_forecast_errors > 0 else 0
+    if args.stage == "scores":
+        return 2 if n_missing_cases > 0 else 0
     return 0
 
 
