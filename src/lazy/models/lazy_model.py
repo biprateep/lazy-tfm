@@ -508,7 +508,12 @@ class LazyModel(base.BaseDensityRegressor):
         summary = state.get("_unseen_summary_")
         if summary is not None and not _unseen.is_suppressed():
             aligned = self._align_to_fit(frame, named)
-            _unseen.check_raw_frame(aligned, state["categories_"], summary)
+            _unseen.check_raw_frame(
+                aligned,
+                state["categories_"],
+                summary,
+                ordered_categories=self._ordered_categories(summary),
+            )
         pipe = state["pipeline_"]
         with _unseen.suppress():
             transformed = pipe._features(X)  # noqa: SLF001 - match explicit pipeline.

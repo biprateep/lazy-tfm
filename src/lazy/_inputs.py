@@ -33,7 +33,7 @@ Typical usage example:
   target = _inputs.as_target(table["z"])
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import numbers
 from typing import Any, Literal, NamedTuple, TypeAlias
 import warnings
@@ -65,6 +65,7 @@ __all__ = [
     "fit_categories",
     "noise",
     "numeric_frame",
+    "ordered_end_bounds",
     "spread",
     "to_frame",
 ]
@@ -250,11 +251,62 @@ def fit_categories(
     return categories
 
 
+def ordered_end_bounds(
+    found: pd.Index, declared: pd.Index
+) -> tuple[int, int] | None:
+    """Lowest and highest declared positions of the fitted categories.
+
+    Args:
+        found: Categories seen in the fitted context.
+        declared: Fit-time declared category order for an ordered column.
+
+    Returns:
+        ``(min_pos, max_pos)`` inside ``declared``, or ``None`` if either
+        index is empty or any fitted category is missing from ``declared``.
+    """
+    if found.empty or declared.empty:
+        return None
+    found_pos = declared.get_indexer(found)
+    if (found_pos < 0).any():
+        return None
+    return (int(found_pos.min()), int(found_pos.max()))
+
+
+def _fill_ordered_end_codes(
+    encoded: npt.NDArray[np.float64],
+    column: pd.Series,
+    found: pd.Index,
+    declared: pd.Index,
+    neg: npt.NDArray[np.bool_],
+) -> None:
+    """Codes declared absent levels beyond the known ends as ``-1`` or ``k``."""
+    neg_idx = np.flatnonzero(neg)
+    sub = column.iloc[neg_idx]
+    valid_mask = ~pd.isna(sub).to_numpy(dtype=bool, copy=False)
+    if not valid_mask.any():
+        return
+    bounds = ordered_end_bounds(found, declared)
+    if bounds is None:
+        return
+    lo_pos, hi_pos = bounds
+    valid_idx = neg_idx[valid_mask]
+    decl_codes = declared.get_indexer(
+        pd.Index(sub.iloc[np.flatnonzero(valid_mask)])
+    )
+    below = (decl_codes >= 0) & (decl_codes < lo_pos)
+    above = decl_codes > hi_pos
+    if below.any():
+        encoded[valid_idx[below]] = -1.0
+    if above.any():
+        encoded[valid_idx[above]] = float(len(found))
+
+
 def numeric_frame(
     frame: pd.DataFrame,
     named: bool,
     categories: list[pd.Index | None],
     *,
+    ordered_categories: Mapping[int, pd.Index] | None = None,
     unseen_out: list[tuple[int, npt.NDArray[np.bool_]]] | None = None,
     minmax_out: list[npt.NDArray[np.float64]] | None = None,
 ) -> pd.DataFrame:
@@ -262,16 +314,24 @@ def numeric_frame(
 
     A categorical column holds the position of each value in its
     categories, 0 to n_categories - 1, and NaN for a missing value or one
-    that is not among the categories.
+    that is not among the categories. When ``ordered_categories`` supplies
+    a fit-time declared order for a column, non-missing declared levels
+    below the lowest known category encode as ``-1`` and those above the
+    highest of ``k`` known categories encode as ``k``; interior declared
+    levels and undeclared values remain NaN.
 
     Args:
         frame: The features, as :func:`to_frame` returns them.
         named: Whether the column names came from the input.
         categories: For each column, its categories, or ``None`` if it is
             not categorical (:func:`fit_categories`).
+        ordered_categories: Optional mapping from column position to
+            fit-time declared ``dtype.categories`` for non-nominal ordered
+            ``pd.Categorical`` columns.
         unseen_out: Optional list populated with ``(position, neg_mask)``
             pairs for categorical columns where ``get_indexer`` returned
-            at least one negative code (missing or unseen).
+            at least one negative code (missing or unseen). Recorded before
+            end-level ordered codes are filled so warnings still fire.
         minmax_out: Optional list populated with ``[col_min, col_max]``
             (NaN-ignoring, shape (n_features,) each) computed in the same
             pass as the infinity check.
@@ -300,7 +360,19 @@ def numeric_frame(
                 neg = codes < 0
                 if unseen_out is not None and neg.any():
                     unseen_out.append((position, neg))
-                values[:, position] = np.where(neg, np.nan, codes)
+                encoded = np.where(neg, np.nan, codes).astype(
+                    np.float64, copy=False
+                )
+                if (
+                    ordered_categories
+                    and neg.any()
+                    and (declared := ordered_categories.get(position))
+                    is not None
+                ):
+                    _fill_ordered_end_codes(
+                        encoded, column, found, declared, neg
+                    )
+                values[:, position] = encoded
                 continue
             try:
                 values[:, position] = column.to_numpy(
