@@ -164,10 +164,10 @@ multimodal = np.flatnonzero(n_peaks > 1)
 X_test.iloc[multimodal].assign(charges=y_test[multimodal])
 
 # %% [markdown]
-# Only 3 of the 335 test densities have a second peak by this criterion, all of
-# them for smokers whose BMI lies between 29.70 and 30.00, just at or below the
+# Only 2 of the 335 test densities have a second peak by this criterion, both
+# for smokers whose BMI lies between 29.83 and 30.00, just at or below the
 # threshold. Every other density has a single peak above 10% of its maximum.
-# The figure below shows the densities of these three people with their mean,
+# The figure below shows the densities of these two people with their mean,
 # median, mode and true charges.
 
 # %% tags=["thumbnail"]
@@ -201,12 +201,11 @@ axes[0].legend(fontsize=8)
 
 # %% [markdown]
 # We see that each density has one peak in the band of smokers with a BMI up to
-# 30 and a second one in the band above it, which for the person in the middle
-# panel is low and broad. The mode sits on the taller peak, which is the lower
-# one for all three people, and lies within \$400 of the true charges in every
-# case. The mean, in contrast, falls between the two peaks, where the density
-# is low, and the median lands in either band depending on how the probability
-# is split between them.
+# 30 and a second one in the band above it. The mode sits on the taller peak,
+# which is the lower one for both people, and lies within \$400 of the true
+# charges in every case. The mean, in contrast, falls between the two peaks,
+# where the density is low, and the median lands in the upper band for both,
+# since more than half the probability lies above \$30,000.
 
 # %%
 chosen = X_test.iloc[multimodal]
@@ -229,9 +228,9 @@ pd.DataFrame(
 # The table gives the same numbers, together with the probability that the
 # charges exceed \$30,000 (from the CDF of the native distribution) and the
 # density at the mean relative to that at the mode. The density at the mean is
-# between 1% and 3% of that at the mode, so the model itself considers the mean
-# unlikely. For two of the people (rows 137 and 652), more than half of the
-# probability lies above \$30,000 (0.56 and 0.53), although their tallest peak
+# between 1% and 5% of that at the mode, so the model itself considers the mean
+# unlikely. For both people (rows 137 and 652), more than half of the
+# probability lies above \$30,000 (0.58 and 0.53), although their tallest peak
 # lies below it. Therefore, the mode picks the tallest peak, which is not
 # always the band holding most of the probability.
 
@@ -288,13 +287,14 @@ pd.DataFrame(sweep, index=bmi.round(2)).assign(**{"P(> $30k)": upper})[
 # %% [markdown]
 # The top panel shows the four point estimates against BMI, and the bottom
 # panel the probability that the charges exceed \$30,000. We see that the
-# median, the mode and the peak mean stay in the lower band, at about
-# \$22,000, up to a BMI of 30.0, and jump to between \$38,502 and \$39,150
-# at 30.1. The probability of the upper band, however, rises gradually below
-# the threshold, from 0.03 at a BMI of 28.0 to 0.17 at 29.5 and 0.41 at 30.0,
-# before climbing to 0.71 at 30.1 and 0.95 at 30.5. The mean follows this
-# probability rather than either band, and rises smoothly from \$21,944 at a
-# BMI of 28.0 to \$29,793 at 30.0, where neither band has much density.
+# median, the mode and the peak mean stay in the lower band up to a BMI of
+# 30.0 (near \$22,000 for the mode and peak mean, and \$24,292 for the
+# median), and jump to between \$38,609 and \$39,150 at 30.1. The probability
+# of the upper band, however, rises gradually below the threshold, from 0.02
+# at a BMI of 28.0 to 0.17 at 29.5 and 0.48 at 30.0, before climbing to 0.73
+# at 30.1 and 0.98 at 30.5. The mean follows this probability rather than
+# either band, and rises smoothly from \$21,914 at a BMI of 28.0 to \$31,085
+# at 30.0, where neither band has much density.
 # Thus, for a BMI between about 29.5 and 30.1, the model is uncertain which
 # band this person belongs to, which only the full distribution shows.
 
@@ -327,17 +327,17 @@ X_test.loc[largest, ["age", "bmi", "smoker"]].assign(
 
 # %% [markdown]
 # Across the test set, the largest and the smallest of the four estimates
-# differ by \$788 for the median row, by \$1,630 at the 90th percentile, and
-# by up to \$14,052. The second table splits the difference between the mean
+# differ by \$792 for the median row, by \$1,590 at the 90th percentile, and
+# by up to \$14,731. The second table splits the difference between the mean
 # and the mode by smoking status. For non-smokers, the mean exceeds the mode
-# in every row, by \$159 to \$4,375 (with a median of \$872). This might be
+# in every row, by \$158 to \$4,165 (with a median of \$840). This might be
 # because of the sparse scatter above their band in the first figure, which
 # gives their densities a tail toward higher charges that pulls the mean up
 # but leaves the mode in place. For smokers, the typical difference is
-# smaller (a median of \$282), but it reaches \$10,227. The last table lists
-# the eight rows with the largest disagreement. Seven of them are smokers with
-# a BMI between 28.88 and 30.00, the three multimodal people among them, and
-# the eighth is a non-smoker.
+# smaller (a median of \$285), but it reaches \$10,994. The last table lists
+# the eight rows with the largest disagreement. Six of them are smokers with
+# a BMI between 28.88 and 30.00, the two multimodal people among them, and
+# the other two are non-smokers.
 
 # %% [markdown]
 # ## Sampling
@@ -369,8 +369,8 @@ print(f"Probability above $30,000 from the CDF: {dist.sf([30_000])[0, 0]:.3f}")
 
 # %% [markdown]
 # We see that the histogram of the draws follows the density, both peaks
-# included. The fraction of draws above \$30,000 (0.570) is close to the
-# probability computed from the CDF (0.561), given that the standard error of a
+# included. The fraction of draws above \$30,000 (0.589) is close to the
+# probability computed from the CDF (0.581), given that the standard error of a
 # fraction estimated from 10,000 draws is about 0.005. Draws like these can be
 # passed to any downstream calculation (e.g., the total charges of a group of
 # people) without reducing each person to a single number.
@@ -402,11 +402,11 @@ print(f"NLL of the densities:  {metrics.nll(y_test, grid, pdfs):.3f}")
 
 # %% [markdown]
 # No single point estimate is best on both point metrics. The mean has the
-# lowest RMSE (\$5,288) and the highest MAE (\$2,443), while the mode has the
-# lowest MAE (\$1,711). If the densities were exact, the median would have the
+# lowest RMSE (\$5,292) and the highest MAE (\$2,418), while the mode has the
+# lowest MAE (\$1,708). If the densities were exact, the median would have the
 # lowest expected absolute error, whereas here its MAE is slightly higher than
-# that of the mode (\$1,788 vs \$1,711). The CRPS of the densities, \$1,649, is
-# lower than the MAE of each of the four point estimates. The NLL (6.711) has
+# that of the mode (\$1,791 vs \$1,708). The CRPS of the densities, \$1,647, is
+# lower than the MAE of each of the four point estimates. The NLL (6.682) has
 # no point-estimate counterpart and depends on the units of the target (here,
 # densities per dollar), so it serves to compare models on the same target
 # rather than to be read on its own.

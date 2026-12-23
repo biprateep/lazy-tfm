@@ -121,22 +121,14 @@ print(f"{neighborhoods[0]!r} to {len(neighborhoods) - 1} for", end=" ")
 print(f"{neighborhoods[-1]!r}")
 
 # %% [markdown]
-# Since the model is a scikit-learn estimator, `cross_val_score` works on it
-# and refits the context on each of three folds of the full dataset. The
-# score of a `lazy` model is minus the native CRPS, so higher is better and
-# every score is non-positive (0 is perfect).
-
-# %%
-cv = model_selection.KFold(3, shuffle=True, random_state=SEED)
-scores = model_selection.cross_val_score(model, X, y, cv=cv)
-print("Score per fold:", np.round(scores, 4))
-
-# %% [markdown]
 # On the test set, we score the predicted distributions with the continuous
 # ranked probability score (CRPS), which is in the units of the target and
 # reduces to the absolute error for a point prediction, and compute how often
 # the true price falls inside the central 90% interval. We use 400 bins
-# between 0 and 800 thousand USD for the CRPS.
+# between 0 and 800 thousand USD for the CRPS. Calling `predict_distribution`
+# once per batch avoids running the model separately for the grid and the
+# interval. Because the test set holds categories absent from `X_train`, this
+# call emits a `LazyWarning` naming them.
 
 
 # %%
@@ -147,14 +139,33 @@ def scores_on(
     model: lazy.LazyModel, X: pd.DataFrame, y: np.ndarray
 ) -> tuple[float, float]:
     """CRPS [thousand USD] and 90% interval coverage of a fitted model."""
-    pdfs = model.predict_proba(X, y_grid=grid)
-    lo, hi = model.predict_interval(X, 0.9).T
+    dist = model.predict_distribution(X)
+    pdfs = dist.on_grid(grid)
+    lo, hi = dist.interval(0.9).T
     coverage = float(np.mean((lo <= y) & (y <= hi)))
     return metrics.crps(y, grid, pdfs), coverage
 
 
 crps_clean, coverage_clean = scores_on(model, X_test, y_test)
 print(f"CRPS {crps_clean:.2f} thousand USD, 90% coverage {coverage_clean:.1%}")
+
+# %% [markdown]
+# Since the model is a scikit-learn estimator, `cross_val_score` works on it
+# and refits the context on each of three folds of the full dataset. The
+# score of a `lazy` model is minus the native CRPS, so higher is better and
+# every score is non-positive (0 is perfect). Having seen the unseen-category
+# `LazyWarning` above, we silence that repeated warning for the remaining
+# prediction calls in this notebook.
+
+# %%
+warnings.filterwarnings(
+    "ignore",
+    message="Input values outside the fitted context",
+    category=lazy.LazyWarning,
+)
+cv = model_selection.KFold(3, shuffle=True, random_state=SEED)
+scores = model_selection.cross_val_score(model, X, y, cv=cv)
+print("Score per fold:", np.round(scores, 4))
 
 # %% [markdown]
 # ## Missing values
@@ -210,12 +221,12 @@ for f, (c1, v1), (c2, v2) in zip(fractions, test_only, both):
 # %% [markdown]
 # The figure shows the CRPS (left) and the coverage of the 90% interval (right)
 # against the fraction of removed feature cells, and the table gives the same
-# numbers. With no missing values, the CRPS is 8.54 thousand USD, and 92.8% of
+# numbers. With no missing values, the CRPS is 8.60 thousand USD, and 92.5% of
 # the true prices fall inside the 90% interval. When the cells are missing from
-# the test rows only, the CRPS grows to 15.56 thousand USD at 50%, and the
+# the test rows only, the CRPS grows to 15.68 thousand USD at 50%, and the
 # coverage rises to 99.8%, so the distributions are wider than they need to be.
-# When the context has the same gaps, the CRPS grows less (11.48 vs. 15.56
-# thousand USD at 50%), and the coverage stays between 91.4% and 92.8%. This
+# When the context has the same gaps, the CRPS grows less (11.50 vs. 15.68
+# thousand USD at 50%), and the coverage stays between 91.6% and 92.5%. This
 # might be because a context with missing cells shows the model how much the
 # price varies when part of a house's description is unknown, which a complete
 # context cannot. While we removed the cells at random here, which real gaps
