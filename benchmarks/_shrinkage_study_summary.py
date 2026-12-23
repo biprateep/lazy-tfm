@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import math
 from typing import Any
 
@@ -14,6 +15,21 @@ import pandas as pd
 TIE_MARGIN = 0.001  # 0.1% mean log-ratio margin favoring fixed over automatic.
 SMALL_VAL_GAIN = 0.005  # 0.5% improvement over free at n_val = 50.
 SMALL_VAL_SIZE = 50
+KEY_COLS: tuple[str, ...] = (
+    "dataset",
+    "fold",
+    "member_set",
+    "n_val",
+    "pooling",
+    "candidate",
+)
+OOM_GROUP_COLS: tuple[str, ...] = (
+    "dataset",
+    "fold",
+    "member_set",
+    "n_val",
+    "pooling",
+)
 
 
 def _dataset_log_ratios(
@@ -79,68 +95,27 @@ def _breakdown(df: pd.DataFrame, group_col: str) -> list[dict[str, Any]]:
                 "mean_eff_n_members": float(grp["eff_n_members"].mean()),
                 "mean_forecast_seconds": float(grp["forecast_seconds"].mean()),
                 "mean_opt_seconds": float(grp["opt_seconds"].mean()),
-                "max_peak_rss_mb": float(grp["peak_rss_mb"].max()),
-                "max_peak_vram_mb": float(grp["peak_vram_mb"].max()),
+                "max_peak_rss_mib": float(grp["peak_rss_mib"].max()),
+                "max_peak_gpu_mib": float(grp["peak_gpu_mib"].max()),
             }
         )
     return rows
 
 
-def summarize_results(
-    df: pd.DataFrame,
+def _evaluate_one_pooling(
+    ok_df: pd.DataFrame,
     *,
-    expected_slots: set[tuple[str, int, str, int, str]],
     fixed_candidates: tuple[str, ...],
-    n_boot: int = 10_000,
-    seed: int = 751,
+    n_boot: int,
+    seed: int,
 ) -> dict[str, Any]:
-    """Applies #751 Rules 1-4 to a study results table.
-
-    Returns ``verdict="undecided"`` whenever any expected slot is missing or
-    did not finish with ``status == "ok"``.
-    """
-    failed_df = (
-        df[df["status"] != "ok"] if "status" in df.columns else df.iloc[0:0]
-    )
-    ok_df = df[df["status"] == "ok"] if "status" in df.columns else df
-    present_ok = {
-        (str(d), int(f), str(ms), int(nv), str(c))
-        for d, f, ms, nv, c in zip(
-            ok_df["dataset"].tolist(),
-            ok_df["fold"].tolist(),
-            ok_df["member_set"].tolist(),
-            ok_df["n_val"].tolist(),
-            ok_df["candidate"].tolist(),
-            strict=True,
-        )
-    }
-    missing = expected_slots - present_ok
-    if missing or len(failed_df) > 0:
-        return {
-            "verdict": "undecided",
-            "reason": (
-                f"incomplete results: {len(missing)} missing slots,"
-                f" {len(failed_df)} failed rows"
-            ),
-            "n_expected": len(expected_slots),
-            "n_ok": len(present_ok),
-            "n_missing": len(missing),
-            "n_failed": int(len(failed_df)),
-            "selected_fixed": None,
-            "rule1_winner": None,
-            "guide_note_equal_unbeaten": False,
-        }
-
+    """Applies #751 Rules 1-4 to rows from a single pooling mode."""
     sel_df = ok_df[ok_df["half"] == "selection"]
     conf_df = ok_df[ok_df["half"] == "confirmation"]
     if sel_df.empty or conf_df.empty:
         return {
             "verdict": "undecided",
             "reason": "selection or confirmation half has no rows",
-            "n_expected": len(expected_slots),
-            "n_ok": len(present_ok),
-            "n_missing": len(missing),
-            "n_failed": 0,
             "selected_fixed": None,
             "rule1_winner": None,
             "guide_note_equal_unbeaten": False,
@@ -207,10 +182,6 @@ def summarize_results(
     return {
         "verdict": verdict,
         "reason": reason,
-        "n_expected": len(expected_slots),
-        "n_ok": len(present_ok),
-        "n_missing": 0,
-        "n_failed": 0,
         "selected_fixed": best_fixed,
         "rule1_winner": rule1_winner,
         "selection_fixed": fix_sel,
@@ -225,44 +196,136 @@ def summarize_results(
     }
 
 
-def format_report(summary: dict[str, Any]) -> str:
-    """Formats a summary dict as a concise plain-text report."""
-    lines = [
-        f"verdict: {summary['verdict']}",
-        f"reason: {summary['reason']}",
-        (
-            f"slots: {summary['n_ok']}/{summary['n_expected']} ok,"
-            f" {summary['n_missing']} missing, {summary['n_failed']} failed"
-        ),
-    ]
-    if summary["verdict"] == "undecided":
-        return "\n".join(lines)
-    lines.append(
-        f"rule1: fixed={summary['selected_fixed']}"
-        f" (lr={summary['selection_fixed']['mean_log_ratio']:+.4f}),"
-        f" automatic"
-        f" (lr={summary['selection_automatic']['mean_log_ratio']:+.4f})"
-        f" -> {summary['rule1_winner']}"
+def summarize_results(
+    df: pd.DataFrame,
+    *,
+    expected_slots: set[tuple[str, int, str, int, str, str]],
+    fixed_candidates: tuple[str, ...],
+    poolings: Sequence[str] = ("geometric", "linear"),
+    n_boot: int = 10_000,
+    seed: int = 751,
+) -> dict[str, Any]:
+    """Applies #751 Rules 1-4 to geometric (primary) and linear pooling.
+
+    Keeps the last row per slot so ``--resume`` retries supersede earlier
+    failures. Excludes any ``(dataset, fold, member_set, n_val, pooling)``
+    group containing an OOM row and lists every excluded case explicitly.
+    Returns ``verdict="undecided"`` if any non-OOM slot is missing or failed.
+    """
+    classified = _common.classify_slots(
+        df,
+        key_cols=KEY_COLS,
+        expected_slots=expected_slots,
+        oom_group_cols=OOM_GROUP_COLS,
     )
-    sa = summary["confirmation_winner_vs_free"]
-    s50 = summary["confirmation_winner_vs_free_50"]
+    counts = {
+        "n_expected": classified["n_expected"],
+        "n_active_expected": classified["n_active_expected"],
+        "n_ok": classified["n_ok"],
+        "n_missing": classified["n_missing"],
+        "n_failed": classified["n_failed"],
+        "n_oom_excluded_slots": classified["n_oom_excluded_slots"],
+        "n_oom_excluded_cases": classified["n_oom_excluded_cases"],
+        "excluded_oom_cases": classified["excluded_oom_cases"],
+    }
+    if not classified["complete"]:
+        return {
+            "verdict": "undecided",
+            "reason": (
+                f"incomplete results: {classified['n_missing']} missing slots,"
+                f" {classified['n_failed']} failed rows"
+            ),
+            **counts,
+            "primary_pooling": "geometric",
+            "selected_fixed": None,
+            "rule1_winner": None,
+            "guide_note_equal_unbeaten": False,
+        }
+
+    ok_df = classified["ok_df"]
+    primary_pooling = "geometric" if "geometric" in poolings else poolings[0]
+    by_pooling: dict[str, dict[str, Any]] = {}
+    for offset, pol in enumerate(poolings):
+        sub = ok_df[ok_df["pooling"] == pol]
+        by_pooling[str(pol)] = _evaluate_one_pooling(
+            sub,
+            fixed_candidates=fixed_candidates,
+            n_boot=n_boot,
+            seed=seed + 1000 * offset,
+        )
+
+    primary = by_pooling[primary_pooling]
+    result: dict[str, Any] = {
+        **primary,
+        **counts,
+        "primary_pooling": primary_pooling,
+        "geometric": by_pooling.get("geometric"),
+    }
+    if "linear" in by_pooling:
+        result["linear"] = by_pooling["linear"]
+    return result
+
+
+def _format_pooling_section(label: str, res: dict[str, Any]) -> list[str]:
+    lines = [
+        f"[{label}] verdict: {res['verdict']}",
+        f"[{label}] reason: {res['reason']}",
+    ]
+    if res["verdict"] == "undecided":
+        return lines
     lines.append(
-        f"confirmation vs free: overall lr={sa['mean_log_ratio']:+.4f}"
+        f"[{label}] rule1: fixed={res['selected_fixed']}"
+        f" (lr={res['selection_fixed']['mean_log_ratio']:+.4f}),"
+        f" automatic"
+        f" (lr={res['selection_automatic']['mean_log_ratio']:+.4f})"
+        f" -> {res['rule1_winner']}"
+    )
+    sa = res["confirmation_winner_vs_free"]
+    s50 = res["confirmation_winner_vs_free_50"]
+    lines.append(
+        f"[{label}] confirmation vs free:"
+        f" overall lr={sa['mean_log_ratio']:+.4f}"
         f" [{sa['ci_lo']:+.4f}, {sa['ci_hi']:+.4f}],"
         f" n_val=50 gain={100.0 * s50['rel_gain']:+.2f}%"
     )
-    for cand, st in summary["confirmation_vs_equal"].items():
+    for cand, st in res["confirmation_vs_equal"].items():
         lines.append(
-            f"confirmation {cand} vs equal: lr={st['mean_log_ratio']:+.4f}"
+            f"[{label}] confirmation {cand} vs equal:"
+            f" lr={st['mean_log_ratio']:+.4f}"
             f" [{st['ci_lo']:+.4f}, {st['ci_hi']:+.4f}]"
         )
-    if summary["guide_note_equal_unbeaten"]:
+    if res["guide_note_equal_unbeaten"]:
         lines.append(
-            "rule4: no learned candidate beat equal on confirmation;"
+            f"[{label}] rule4: no learned candidate beat equal on confirmation;"
             " document this beside the option in the guide"
         )
     for key in ("by_n_val", "by_suite", "by_member_set"):
-        lines.append(f"{key}:")
-        for row in summary[key]:
+        lines.append(f"[{label}] {key}:")
+        for row in res[key]:
             lines.append(f"  {row}")
+    return lines
+
+
+def format_report(summary: dict[str, Any]) -> str:
+    """Formats a summary dict as a concise plain-text report."""
+    lines = [
+        f"verdict: {summary['verdict']} (primary={summary['primary_pooling']})",
+        f"reason: {summary['reason']}",
+        (
+            f"slots: {summary['n_ok']}/{summary['n_active_expected']} ok"
+            f" (expected {summary['n_expected']}),"
+            f" {summary['n_missing']} missing, {summary['n_failed']} failed,"
+            f" {summary['n_oom_excluded_slots']} oom_excluded"
+        ),
+    ]
+    if summary.get("excluded_oom_cases"):
+        lines.append(f"oom_excluded_cases ({summary['n_oom_excluded_cases']}):")
+        for case in summary["excluded_oom_cases"]:
+            lines.append(f"  {case}")
+    if summary["verdict"] == "undecided":
+        return "\n".join(lines)
+    if summary.get("geometric") is not None:
+        lines.extend(_format_pooling_section("geometric", summary["geometric"]))
+    if summary.get("linear") is not None:
+        lines.extend(_format_pooling_section("linear", summary["linear"]))
     return "\n".join(lines)

@@ -2,11 +2,14 @@
 # Copyright (c) 2025 Biprateep Dey
 """Study comparing ensemble-weight shrinkage strategies (#751).
 
-Each ``(dataset, fold, member_set)`` runs one prediction pass per member,
-saves the validation and outer-test forecasts to an ``.npz`` file, and scores
-``equal``, ``free``, ``fixed@<lam>``, and ``automatic`` (inner CV on the
-validation slice alone) from those saved forecasts. Outer test rows never
-enter weight optimization or shrinkage selection.
+Each ``(dataset, fold, member_id)`` runs one fit and prediction pass, caches
+the member's native validation and outer-test distributions to a ``.joblib``
+file (so ``diverse`` and ``one_weak`` share ``tabpfn``, ``tabicl``, and
+``causilo``), and scores ``equal``, ``free``, ``fixed@<lam>``, and
+``automatic`` (inner CV on the validation slice alone) under both
+``geometric`` (primary) and ``linear`` pooling using ``objective="auto"`` and
+lazy's own pooling helpers and positive proper loss (CRPS or full Brier score).
+Outer test rows never enter weight optimization or shrinkage selection.
 """
 
 from __future__ import annotations
@@ -20,10 +23,11 @@ import pathlib
 import subprocess
 import sys
 import time
-from typing import Any, cast, Literal
+from typing import Any, Literal
 
 import _common
 import _shrinkage_study_summary as _summary
+import joblib
 import numpy as np
 import pandas as pd
 from sklearn import model_selection
@@ -33,12 +37,18 @@ from lazy import _tabarena
 from lazy import datasets
 from lazy import distributions
 from lazy import grid as grid_lib
+from lazy import metrics as metrics_lib
 from lazy import models as models_lib
+from lazy.models import ensemble
 
 SPLIT_SEED = 751
 VAL_SIZES: tuple[int, ...] = (50, 200, 1000)
 MIN_FIT_ROWS = 200
 AUTO_CV_FOLDS = 5
+POOLINGS: tuple[Literal["geometric", "linear"], ...] = (
+    "geometric",
+    "linear",
+)
 FIXED_GRID: tuple[float, ...] = (
     0.01,
     0.05,
@@ -53,6 +63,16 @@ FIXED_GRID: tuple[float, ...] = (
     100.0,
 )
 MEMBER_SETS: tuple[str, ...] = ("diverse", "near_copies", "one_weak")
+MEMBER_SET_MEMBERS: dict[str, tuple[str, ...]] = {
+    "diverse": ("tabpfn", "tabicl", "causilo", "kumo_small"),
+    "near_copies": (
+        "tabpfn_copy0",
+        "tabpfn_copy1",
+        "tabpfn_copy2",
+        "tabpfn_copy3",
+    ),
+    "one_weak": ("tabpfn", "tabicl", "causilo", "tabpfn_weak"),
+}
 FIXED_CANDIDATES: tuple[str, ...] = tuple(
     f"fixed@{lam:g}" for lam in FIXED_GRID
 )
@@ -62,6 +82,14 @@ ALL_CANDIDATES: tuple[str, ...] = (
     *FIXED_CANDIDATES,
     "automatic",
 )
+KEY_COLS: tuple[str, ...] = (
+    "dataset",
+    "fold",
+    "member_set",
+    "n_val",
+    "pooling",
+    "candidate",
+)
 COLUMNS: tuple[str, ...] = (
     "dataset",
     "suite",
@@ -70,6 +98,7 @@ COLUMNS: tuple[str, ...] = (
     "fold",
     "member_set",
     "n_val",
+    "pooling",
     "n_fit",
     "n_test",
     "candidate",
@@ -83,8 +112,8 @@ COLUMNS: tuple[str, ...] = (
     "eff_n_members",
     "forecast_seconds",
     "opt_seconds",
-    "peak_rss_mb",
-    "peak_vram_mb",
+    "peak_rss_mib",
+    "peak_gpu_mib",
     "status",
     "error",
 )
@@ -126,114 +155,53 @@ def _suite_and_task(name: str) -> tuple[str, str]:
     return "tabarena", "classification"
 
 
-def _build_members(
-    member_set: str, *, seed: int, device: str
-) -> list[tuple[str, Any]]:
-    """Builds the named unfitted estimators for one member set."""
-    if member_set == "diverse":
-        return [
-            (
-                "tabpfn",
-                models_lib.LazyModel(
-                    "tabpfn", device=device, random_state=seed, progress=False
-                ),
-            ),
-            (
-                "tabicl",
-                models_lib.LazyModel(
-                    "tabicl",
-                    device=device,
-                    random_state=seed + 1,
-                    progress=False,
-                ),
-            ),
-            (
-                "causilo",
-                models_lib.LazyModel(
-                    "causilo",
-                    device=device,
-                    random_state=seed + 2,
-                    progress=False,
-                ),
-            ),
-            (
-                "kumo_small",
-                models_lib.LazyModel(
-                    "kumo",
-                    version="v1-small",
-                    device=device,
-                    random_state=seed + 3,
-                    progress=False,
-                ),
-            ),
-        ]
-    if member_set == "near_copies":
-        return [
-            (
-                f"tabpfn_{k}",
-                models_lib.LazyModel(
-                    "tabpfn",
-                    n_estimators=4,
-                    device=device,
-                    random_state=seed + k,
-                    progress=False,
-                ),
-            )
-            for k in range(4)
-        ]
-    if member_set == "one_weak":
-        return [
-            (
-                "tabpfn",
-                models_lib.LazyModel(
-                    "tabpfn", device=device, random_state=seed, progress=False
-                ),
-            ),
-            (
-                "tabicl",
-                models_lib.LazyModel(
-                    "tabicl",
-                    device=device,
-                    random_state=seed + 1,
-                    progress=False,
-                ),
-            ),
-            (
-                "causilo",
-                models_lib.LazyModel(
-                    "causilo",
-                    device=device,
-                    random_state=seed + 2,
-                    progress=False,
-                ),
-            ),
-            (
-                "tabpfn_weak",
-                models_lib.LazyModel(
-                    "tabpfn",
-                    bag_size=20,
-                    n_estimators=1,
-                    device=device,
-                    random_state=seed + 99,
-                    progress=False,
-                ),
-            ),
-        ]
-    raise ValueError(f"unknown member_set: {member_set!r}")
+def _build_member(member_id: str, *, seed: int, device: str) -> Any:
+    """Builds one unfitted estimator by shared cache member ID."""
+    if member_id == "tabpfn":
+        return models_lib.LazyModel(
+            "tabpfn", device=device, random_state=seed, progress=False
+        )
+    if member_id == "tabicl":
+        return models_lib.LazyModel(
+            "tabicl", device=device, random_state=seed + 1, progress=False
+        )
+    if member_id == "causilo":
+        return models_lib.LazyModel(
+            "causilo", device=device, random_state=seed + 2, progress=False
+        )
+    if member_id == "kumo_small":
+        return models_lib.LazyModel(
+            "kumo",
+            version="v1-small",
+            device=device,
+            random_state=seed + 3,
+            progress=False,
+        )
+    if member_id == "tabpfn_weak":
+        return models_lib.LazyModel(
+            "tabpfn",
+            bag_size=20,
+            n_estimators=1,
+            device=device,
+            random_state=seed + 99,
+            progress=False,
+        )
+    if member_id.startswith("tabpfn_copy"):
+        k = int(member_id.removeprefix("tabpfn_copy"))
+        return models_lib.LazyModel(
+            "tabpfn",
+            n_estimators=4,
+            device=device,
+            random_state=seed + k,
+            progress=False,
+        )
+    raise ValueError(f"unknown member_id: {member_id!r}")
 
 
-def _shared_grid(
-    y_fit: np.ndarray[Any, Any], n_bins: int = 256
-) -> grid_lib.Grid:
-    """Builds one shared histogram grid strictly from ``y_fit``."""
-    arr = np.asarray(y_fit, dtype=np.float64)
-    lo = float(np.min(arr))
-    hi = float(np.max(arr))
-    span = hi - lo
-    pad = 0.2 * span if span > 0.0 else max(abs(lo) * 0.1, 1.0)
-    return grid_lib.Grid.linear(
-        lo - pad, hi + pad, n_bins, normalization="histogram"
-    )
+def _member_cache_path(
+    forecast_dir: pathlib.Path, dataset: str, fold: int, member_id: str
+) -> pathlib.Path:
+    return forecast_dir / f"{dataset}__f{fold}__{member_id}.joblib"
 
 
 def _split_fit_val(
@@ -244,29 +212,39 @@ def _split_fit_val(
     task: str,
     seed: int,
 ) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]:
-    """Splits outer train indices into ``(fit_idx, val_idx)``."""
+    """Splits outer train indices into ``(fit_idx, val_idx)``.
+
+    For classification, any singleton class (count 1) is pinned to ``fit_idx``
+    so validation targets remain covered by training classes.
+    """
     n = len(y_train)
     rng = np.random.default_rng(seed)
     if task == "classification":
         codes = pd.Categorical(y_train).codes
         uniq, counts = np.unique(codes, return_counts=True)
-        # Stratified draw when every class has >= 2 rows.
-        if np.all(counts >= 2) and max_val >= len(uniq):
+        singletons = uniq[counts == 1]
+        singleton_rows = np.flatnonzero(np.isin(codes, singletons))
+        multi_uniq = uniq[counts >= 2]
+        multi_counts = counts[counts >= 2]
+        multi_rows = np.flatnonzero(np.isin(codes, multi_uniq))
+        if multi_uniq.size > 0 and max_val >= multi_uniq.size:
             val_parts: list[np.ndarray[Any, Any]] = []
-            fit_parts: list[np.ndarray[Any, Any]] = []
+            fit_parts: list[np.ndarray[Any, Any]] = (
+                [singleton_rows] if singleton_rows.size > 0 else []
+            )
             # Allocate exact Hamilton shares so prefixes stay balanced.
-            raw = max_val * counts / n
+            raw = max_val * multi_counts / len(multi_rows)
             take = np.maximum(1, np.floor(raw).astype(np.int64))
-            take = np.minimum(take, counts - 1)
+            take = np.minimum(take, multi_counts - 1)
             while int(take.sum()) < max_val:
                 rem = raw - take
-                rem[take >= counts - 1] = -math.inf
+                rem[take >= multi_counts - 1] = -math.inf
                 take[int(np.argmax(rem))] += 1
             while int(take.sum()) > max_val:
                 rem = take - raw
                 rem[take <= 1] = -math.inf
                 take[int(np.argmax(rem))] -= 1
-            for cls_code, n_take in zip(uniq, take, strict=True):
+            for cls_code, n_take in zip(multi_uniq, take, strict=True):
                 rows = np.flatnonzero(codes == cls_code)
                 perm = rng.permutation(rows)
                 val_parts.append(perm[: int(n_take)])
@@ -276,8 +254,31 @@ def _split_fit_val(
             fit_idx = np.concatenate(fit_parts)
             rng.shuffle(fit_idx)
             if max_fit_rows is not None and len(fit_idx) > max_fit_rows:
-                fit_idx = fit_idx[:max_fit_rows]
+                # Preserve singleton rows when capping fit size.
+                keep = singleton_rows
+                if len(keep) >= max_fit_rows:
+                    fit_idx = keep[:max_fit_rows]
+                else:
+                    rest = fit_idx[~np.isin(fit_idx, keep)]
+                    fit_idx = np.concatenate(
+                        [keep, rest[: max_fit_rows - len(keep)]]
+                    )
             return np.sort(fit_idx), val_idx
+        perm = rng.permutation(multi_rows)
+        val_idx = perm[:max_val]
+        fit_parts_fb: list[np.ndarray[Any, Any]] = [perm[max_val:]]
+        if singleton_rows.size > 0:
+            fit_parts_fb.insert(0, singleton_rows)
+        fit_idx = np.concatenate(fit_parts_fb)
+        if max_fit_rows is not None and len(fit_idx) > max_fit_rows:
+            if len(singleton_rows) >= max_fit_rows:
+                fit_idx = singleton_rows[:max_fit_rows]
+            else:
+                rest = fit_idx[~np.isin(fit_idx, singleton_rows)]
+                fit_idx = np.concatenate(
+                    [singleton_rows, rest[: max_fit_rows - len(singleton_rows)]]
+                )
+        return np.sort(fit_idx), val_idx
     perm = rng.permutation(n)
     val_idx = perm[:max_val]
     fit_idx = perm[max_val:]
@@ -286,163 +287,177 @@ def _split_fit_val(
     return np.sort(fit_idx), val_idx
 
 
-def _save_or_load_forecasts(
+def _save_or_load_member(
     cache_path: pathlib.Path,
     *,
+    member_id: str,
     task: str,
+    X_fit: pd.DataFrame,
+    y_fit: Any,
+    X_val: pd.DataFrame,
+    X_test: pd.DataFrame,
+    estimator_factory: Callable[[], Any],
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Loads one member's cached native distributions or fits and saves it."""
+    if cache_path.is_file():
+        loaded = joblib.load(cache_path)
+        if len(loaded["val_dist"]) != len(X_val) or len(
+            loaded["test_dist"]
+        ) != len(X_test):
+            raise ValueError(
+                f"cached forecast length mismatch for {cache_path.name}: "
+                f"got ({len(loaded['val_dist'])}, {len(loaded['test_dist'])}), "
+                f"expected ({len(X_val)}, {len(X_test)})"
+            )
+        return dict(loaded)
+
+    est = estimator_factory()
+    t0 = time.perf_counter()
+    mem: dict[str, float] = {
+        "peak_rss_mib": float("nan"),
+        "peak_gpu_mib": float("nan"),
+    }
+    out_box: list[tuple[Any, Any, Any]] = []
+
+    def _run_one() -> None:
+        est.fit(X_fit, y_fit)
+        val_dist = est.predict_distribution(X_val)
+        test_dist = est.predict_distribution(X_test)
+        member_grid = (
+            ensemble._member_grid(est)  # noqa: SLF001 - match LazyEnsembleModel.
+            if task == "regression"
+            else None
+        )
+        out_box.append((val_dist, test_dist, member_grid))
+
+    if dry_run:
+        _run_one()
+    else:
+        with _common.peak_memory() as mem:
+            _run_one()
+    elapsed = time.perf_counter() - t0
+    val_dist, test_dist, member_grid = out_box[0]
+    payload: dict[str, Any] = {
+        "member_id": member_id,
+        "task": task,
+        "val_dist": val_dist,
+        "test_dist": test_dist,
+        "member_grid": member_grid,
+        "forecast_seconds": float(elapsed),
+        "peak_rss_mib": float(mem.get("peak_rss_mib", float("nan"))),
+        "peak_gpu_mib": float(mem.get("peak_gpu_mib", float("nan"))),
+    }
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_path.with_name(cache_path.name + ".tmp")
+    joblib.dump(payload, tmp, compress=3)
+    tmp.replace(cache_path)
+    return payload
+
+
+def _nanmax_or_nan(values: Sequence[float]) -> float:
+    finite = [float(v) for v in values if math.isfinite(float(v))]
+    return max(finite) if finite else float("nan")
+
+
+def load_member_set_bundle(
+    forecast_dir: pathlib.Path,
+    *,
+    dataset: str,
+    fold: int,
+    task: str,
+    member_ids: Sequence[str],
     X_fit: pd.DataFrame,
     y_fit: Any,
     X_val: pd.DataFrame,
     y_val: Any,
     X_test: pd.DataFrame,
     y_test: Any,
-    member_builder: Callable[[], list[tuple[str, Any]]],
+    make_member: Callable[[str], Any],
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Loads cached forecasts or runs each member once and writes ``.npz``."""
-    if cache_path.is_file():
-        with np.load(cache_path, allow_pickle=False) as data:
-            return {
-                "task": str(data["task"]),
-                "member_names": [str(x) for x in data["member_names"]],
-                "val_probs": np.asarray(data["val_probs"], dtype=np.float64),
-                "test_probs": np.asarray(data["test_probs"], dtype=np.float64),
-                "y_val": np.asarray(data["y_val"]),
-                "y_test": np.asarray(data["y_test"]),
-                "edges": (
-                    np.asarray(data["edges"], dtype=np.float64)
-                    if "edges" in data
-                    else np.array([], dtype=np.float64)
-                ),
-                "classes": (
-                    [str(x) for x in data["classes"]]
-                    if "classes" in data
-                    else []
-                ),
-                "forecast_seconds": float(data["forecast_seconds"]),
-                "peak_rss_mb": float(data["peak_rss_mb"]),
-                "peak_vram_mb": float(data["peak_vram_mb"]),
-            }
+    """Assembles a member set from per-member cached native distributions."""
+    val_dists: list[Any] = []
+    test_dists: list[Any] = []
+    member_grids: list[Any] = []
+    times: list[float] = []
+    rss_vals: list[float] = []
+    gpu_vals: list[float] = []
+    for mid in member_ids:
+        cache_path = _member_cache_path(forecast_dir, dataset, fold, mid)
+        item = _save_or_load_member(
+            cache_path,
+            member_id=mid,
+            task=task,
+            X_fit=X_fit,
+            y_fit=y_fit,
+            X_val=X_val,
+            X_test=X_test,
+            estimator_factory=functools.partial(make_member, mid),
+            dry_run=dry_run,
+        )
+        val_dists.append(item["val_dist"])
+        test_dists.append(item["test_dist"])
+        if task == "regression":
+            member_grids.append(item["member_grid"])
+        times.append(float(item["forecast_seconds"]))
+        rss_vals.append(float(item["peak_rss_mib"]))
+        gpu_vals.append(float(item["peak_gpu_mib"]))
 
-    members = member_builder()
-    member_names = [m[0] for m in members]
-    edges = np.array([], dtype=np.float64)
-    classes: list[str] = []
     if task == "regression":
-        grid = _shared_grid(np.asarray(y_fit, dtype=np.float64))
-        edges = np.asarray(grid.edges, dtype=np.float64)
-        y_val_arr = np.asarray(y_val, dtype=np.float64)
-        y_test_arr = np.asarray(y_test, dtype=np.float64)
+        y_fit_arr = np.asarray(y_fit, dtype=np.float64)
+        pool_grid: Any = ensemble._pool_grid(  # noqa: SLF001 - exact ensemble grid.
+            (float(np.min(y_fit_arr)), float(np.max(y_fit_arr))),
+            member_grids,
+            pool_bins=None,
+        )
+        y_val_out: Any = np.asarray(y_val, dtype=np.float64)
+        y_test_out: Any = np.asarray(y_test, dtype=np.float64)
+        classes: np.ndarray[Any, Any] | None = None
+        ordered = False
     else:
-        y_fit_cat = pd.Categorical(y_fit)
-        classes = [str(c) for c in y_fit_cat.categories]
-        cat_dtype = pd.CategoricalDtype(categories=classes)
-        y_val_arr = pd.Categorical(
-            [str(v) for v in y_val], dtype=cat_dtype
-        ).codes.astype(np.int64)
-        y_test_arr = pd.Categorical(
-            [str(v) for v in y_test], dtype=cat_dtype
-        ).codes.astype(np.int64)
+        pool_grid = None
+        y_val_out = np.asarray(y_val)
+        y_test_out = np.asarray(y_test)
+        classes = np.asarray(val_dists[0].classes)
+        ordered = bool(val_dists[0].ordered)
 
-    t0 = time.perf_counter()
-    mem: dict[str, float] = {"rss_mb": 0.0, "vram_mb": 0.0}
-    val_list: list[np.ndarray[Any, Any]] = []
-    test_list: list[np.ndarray[Any, Any]] = []
-
-    def _run_all() -> None:
-        for _, est in members:
-            est.fit(X_fit, y_fit)
-            if task == "regression":
-                vp = np.asarray(
-                    est.predict_pdf(X_val, y_grid=grid), dtype=np.float64
-                )
-                tp = np.asarray(
-                    est.predict_pdf(X_test, y_grid=grid), dtype=np.float64
-                )
-                widths = np.diff(edges)[None, :]
-                vp = vp * widths
-                tp = tp * widths
-                vp = vp / np.maximum(vp.sum(axis=1, keepdims=True), 1e-300)
-                tp = tp / np.maximum(tp.sum(axis=1, keepdims=True), 1e-300)
-            else:
-                vp_raw = np.asarray(est.predict_proba(X_val), dtype=np.float64)
-                tp_raw = np.asarray(est.predict_proba(X_test), dtype=np.float64)
-                est_cls = [str(c) for c in est.classes_]
-                if est_cls == classes:
-                    vp, tp = vp_raw, tp_raw
-                else:
-                    vp = np.zeros((len(X_val), len(classes)), dtype=np.float64)
-                    tp = np.zeros((len(X_test), len(classes)), dtype=np.float64)
-                    for src_i, c in enumerate(est_cls):
-                        if c in classes:
-                            dst_i = classes.index(c)
-                            vp[:, dst_i] = vp_raw[:, src_i]
-                            tp[:, dst_i] = tp_raw[:, src_i]
-            val_list.append(vp)
-            test_list.append(tp)
-
-    if dry_run:
-        _run_all()
-    else:
-        with _common.peak_memory() as mem:
-            _run_all()
-    elapsed = time.perf_counter() - t0
-
-    val_probs = np.stack(val_list, axis=0)
-    test_probs = np.stack(test_list, axis=0)
-    payload: dict[str, Any] = {
-        "task": np.array(task),
-        "member_names": np.array(member_names),
-        "val_probs": val_probs,
-        "test_probs": test_probs,
-        "y_val": y_val_arr,
-        "y_test": y_test_arr,
-        "edges": edges,
-        "classes": np.array(classes),
-        "forecast_seconds": np.array(elapsed, dtype=np.float64),
-        "peak_rss_mb": np.array(
-            float(mem.get("rss_mb", 0.0)), dtype=np.float64
-        ),
-        "peak_vram_mb": np.array(
-            float(mem.get("vram_mb", 0.0)), dtype=np.float64
-        ),
-    }
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cache_path.with_name(cache_path.name + ".tmp.npz")
-    np.savez_compressed(tmp, **payload)
-    tmp.replace(cache_path)
     return {
         "task": task,
-        "member_names": member_names,
-        "val_probs": val_probs,
-        "test_probs": test_probs,
-        "y_val": y_val_arr,
-        "y_test": y_test_arr,
-        "edges": edges,
+        "member_names": list(member_ids),
+        "val_dists": val_dists,
+        "test_dists": test_dists,
+        "y_val": y_val_out,
+        "y_test": y_test_out,
+        "pool_grid": pool_grid,
         "classes": classes,
-        "forecast_seconds": float(elapsed),
-        "peak_rss_mb": float(mem.get("rss_mb", 0.0)),
-        "peak_vram_mb": float(mem.get("vram_mb", 0.0)),
+        "ordered": ordered,
+        "forecast_seconds": float(sum(times)),
+        "peak_rss_mib": _nanmax_or_nan(rss_vals),
+        "peak_gpu_mib": _nanmax_or_nan(gpu_vals),
     }
 
 
 def _score_pool(
     task: str,
-    probs: np.ndarray[Any, Any],
-    y: np.ndarray[Any, Any],
+    dists: Sequence[Any],
+    y: Any,
     weights: np.ndarray[Any, Any],
-    edges: np.ndarray[Any, Any],
+    *,
+    pooling: Literal["geometric", "linear"],
+    pool_grid: Any,
+    classes: np.ndarray[Any, Any] | None = None,
+    ordered: bool = False,
 ) -> float:
-    """Computes proper score of linearly pooled saved forecasts."""
-    pooled = np.tensordot(weights, probs, axes=(0, 0))
+    """Computes lazy's positive proper loss (CRPS or full Brier score)."""
     if task == "regression":
-        pooled = np.maximum(pooled, 0.0)
-        pooled = pooled / np.maximum(pooled.sum(axis=1, keepdims=True), 1e-300)
-        dist = distributions.HistogramDistribution(edges, pooled)
-        return float(np.mean(dist.crps(y)))
-    clipped = np.clip(pooled, 1e-15, 1.0)
-    idx = np.arange(len(y))
-    return float(-np.mean(np.log(clipped[idx, y])))
+        pooled = ensemble._pool(dists, weights, pooling, pool_grid)  # noqa: SLF001
+        return float(np.mean(pooled.crps(np.asarray(y, dtype=np.float64))))
+    assert classes is not None
+    probs = ensemble._pool_classes(  # noqa: SLF001
+        dists, weights, pooling, classes, ordered=ordered
+    )
+    return float(metrics_lib.brier_score(y, probs, classes=classes))
 
 
 def _git_state(root: pathlib.Path) -> tuple[str, bool]:
@@ -457,86 +472,55 @@ def _git_state(root: pathlib.Path) -> tuple[str, bool]:
     return commit, dirty
 
 
-def _make_member_dists(
-    task: str,
-    probs: np.ndarray[Any, Any],
-    edges: np.ndarray[Any, Any],
-    classes: Sequence[str] = (),
-) -> list[Any]:
-    if task == "regression":
-        return [
-            distributions.HistogramDistribution(edges, probs[m])
-            for m in range(probs.shape[0])
-        ]
-    labels = (
-        list(classes) if classes else [str(i) for i in range(probs.shape[2])]
-    )
-    labels_arr = np.asarray(labels, dtype=object)
-    return [
-        distributions.CategoricalDistribution(probs[m], labels_arr)
-        for m in range(probs.shape[0])
-    ]
-
-
 def _fit_weights(
     task: str,
-    probs: np.ndarray[Any, Any],
-    y: np.ndarray[Any, Any],
-    edges: np.ndarray[Any, Any],
+    dists: Sequence[Any],
+    y: Any,
     *,
-    pooling: str,
+    pooling: Literal["geometric", "linear"],
     shrinkage: float,
-    classes: Sequence[str] = (),
+    pool_grid: Any,
+    ordered: bool = False,
 ) -> np.ndarray[Any, Any]:
-    obj = "crps" if task == "regression" else "log_loss"
-    members = _make_member_dists(task, probs, edges, classes=classes)
-    pool_lit = cast(Literal["linear", "geometric"], pooling)
-    if task == "classification":
-        labels = (
-            list(classes)
-            if classes
-            else [str(i) for i in range(probs.shape[2])]
-        )
-        y_opt: Any = np.array([labels[int(c)] for c in y], dtype=object)
-        res = models_lib.optimize_weights(
-            members,
-            y_opt,
-            pooling=pool_lit,
-            objective=obj,
-            shrinkage=shrinkage,
-        )
-    else:
-        res = models_lib.optimize_weights(
-            members,
-            np.asarray(y, dtype=np.float64),
-            pooling=pool_lit,
-            objective=obj,
-            shrinkage=shrinkage,
-        )
+    y_opt: Any = np.asarray(y, dtype=np.float64) if task == "regression" else y
+    y_grid = (
+        pool_grid if (task == "regression" and pooling == "geometric") else None
+    )
+    res = models_lib.optimize_weights(
+        dists,
+        y_opt,
+        pooling=pooling,
+        objective="auto",
+        y_grid=y_grid,
+        shrinkage=shrinkage,
+        ordered=ordered,
+    )
     return np.asarray(res.weights, dtype=np.float64)
 
 
 def _select_auto_shrinkage(
     task: str,
-    val_probs: np.ndarray[Any, Any],
-    y_val: np.ndarray[Any, Any],
-    edges: np.ndarray[Any, Any],
+    val_dists: Sequence[Any],
+    y_val: Any,
     *,
-    pooling: str,
+    pooling: Literal["geometric", "linear"],
+    pool_grid: Any,
+    classes: np.ndarray[Any, Any] | None,
+    ordered: bool,
     seed: int,
     grid: Sequence[float] = FIXED_GRID,
-    classes: Sequence[str] = (),
 ) -> float:
     """Selects shrinkage strictly via inner CV on the validation slice."""
     n = len(y_val)
     k = min(AUTO_CV_FOLDS, n)
     if task == "classification":
-        _, counts = np.unique(y_val, return_counts=True)
+        codes = pd.Categorical(y_val).codes
+        _, counts = np.unique(codes, return_counts=True)
         if np.all(counts >= k) and k >= 2:
             splitter: Any = model_selection.StratifiedKFold(
                 n_splits=k, shuffle=True, random_state=seed
             )
-            folds = list(splitter.split(np.zeros(n), y_val))
+            folds = list(splitter.split(np.zeros(n), codes))
         else:
             splitter = model_selection.KFold(
                 n_splits=k, shuffle=True, random_state=seed
@@ -554,17 +538,28 @@ def _select_auto_shrinkage(
     for lam in candidates:
         fold_scores: list[float] = []
         for tr_i, va_i in folds:
+            tr_dists = [d[tr_i] for d in val_dists]
+            va_dists = [d[va_i] for d in val_dists]
             w = _fit_weights(
                 task,
-                val_probs[:, tr_i, :],
+                tr_dists,
                 y_val[tr_i],
-                edges,
                 pooling=pooling,
                 shrinkage=lam,
-                classes=classes,
+                pool_grid=pool_grid,
+                ordered=ordered,
             )
             fold_scores.append(
-                _score_pool(task, val_probs[:, va_i, :], y_val[va_i], w, edges)
+                _score_pool(
+                    task,
+                    va_dists,
+                    y_val[va_i],
+                    w,
+                    pooling=pooling,
+                    pool_grid=pool_grid,
+                    classes=classes,
+                    ordered=ordered,
+                )
             )
         mean_score = float(np.mean(fold_scores))
         # Break ties in favor of stronger shrinkage.
@@ -586,21 +581,31 @@ def score_saved_forecasts(
     member_set: str,
     n_val: int,
     n_fit: int,
-    pooling: str,
+    pooling: Literal["geometric", "linear"],
     seed: int,
     fixed_grid: Sequence[float] = FIXED_GRID,
 ) -> list[dict[str, Any]]:
-    """Scores equal, free, fixed@*, and automatic from saved forecasts."""
-    task = bundle["task"]
-    val_probs = bundle["val_probs"][:, :n_val, :]
-    test_probs = bundle["test_probs"]
+    """Scores equal, free, fixed@*, and automatic from native forecasts."""
+    task = str(bundle["task"])
+    val_dists = [d[:n_val] for d in bundle["val_dists"]]
+    test_dists = bundle["test_dists"]
     y_val = bundle["y_val"][:n_val]
     y_test = bundle["y_test"]
-    edges = bundle["edges"]
-    classes: list[str] = bundle.get("classes", [])
-    n_members = val_probs.shape[0]
+    pool_grid = bundle["pool_grid"]
+    classes: np.ndarray[Any, Any] | None = bundle["classes"]
+    ordered = bool(bundle["ordered"])
+    n_members = len(val_dists)
     u_w = np.full(n_members, 1.0 / n_members, dtype=np.float64)
-    eq_score = _score_pool(task, test_probs, y_test, u_w, edges)
+    eq_score = _score_pool(
+        task,
+        test_dists,
+        y_test,
+        u_w,
+        pooling=pooling,
+        pool_grid=pool_grid,
+        classes=classes,
+        ordered=ordered,
+    )
 
     rows: list[dict[str, Any]] = []
     specs: list[tuple[str, float | None]] = [
@@ -617,38 +622,53 @@ def score_saved_forecasts(
         elif cand == "automatic":
             chosen_lam = _select_auto_shrinkage(
                 task,
-                val_probs,
+                val_dists,
                 y_val,
-                edges,
                 pooling=pooling,
+                pool_grid=pool_grid,
+                classes=classes,
+                ordered=ordered,
                 seed=seed + n_val,
                 grid=fixed_grid,
-                classes=classes,
             )
             w = _fit_weights(
                 task,
-                val_probs,
+                val_dists,
                 y_val,
-                edges,
                 pooling=pooling,
                 shrinkage=chosen_lam,
-                classes=classes,
+                pool_grid=pool_grid,
+                ordered=ordered,
             )
         else:
             assert lam is not None
             chosen_lam = lam
             w = _fit_weights(
                 task,
-                val_probs,
+                val_dists,
                 y_val,
-                edges,
                 pooling=pooling,
                 shrinkage=lam,
-                classes=classes,
+                pool_grid=pool_grid,
+                ordered=ordered,
             )
         opt_s = time.perf_counter() - t0
-        sc = _score_pool(task, test_probs, y_test, w, edges)
+        sc = _score_pool(
+            task,
+            test_dists,
+            y_test,
+            w,
+            pooling=pooling,
+            pool_grid=pool_grid,
+            classes=classes,
+            ordered=ordered,
+        )
         eff_n = float(1.0 / np.sum(w * w))
+        log_ratio = (
+            float(math.log(sc / eq_score))
+            if (sc > 0.0 and eq_score > 0.0)
+            else float("nan")
+        )
         rows.append(
             {
                 "dataset": dataset,
@@ -658,6 +678,7 @@ def score_saved_forecasts(
                 "fold": fold,
                 "member_set": member_set,
                 "n_val": n_val,
+                "pooling": pooling,
                 "n_fit": n_fit,
                 "n_test": int(len(y_test)),
                 "candidate": cand,
@@ -667,14 +688,14 @@ def score_saved_forecasts(
                 ),
                 "score": sc,
                 "equal_score": eq_score,
-                "log_ratio": float(math.log(sc / eq_score)),
+                "log_ratio": log_ratio,
                 "weights_json": json.dumps([float(x) for x in w]),
                 "max_weight": float(np.max(w)),
                 "eff_n_members": eff_n,
-                "forecast_seconds": bundle["forecast_seconds"],
+                "forecast_seconds": float(bundle["forecast_seconds"]),
                 "opt_seconds": float(opt_s),
-                "peak_rss_mb": bundle["peak_rss_mb"],
-                "peak_vram_mb": bundle["peak_vram_mb"],
+                "peak_rss_mib": float(bundle["peak_rss_mib"]),
+                "peak_gpu_mib": float(bundle["peak_gpu_mib"]),
                 "status": "ok",
                 "error": "",
             }
@@ -688,9 +709,10 @@ def _expected_slots(
     member_sets: Sequence[str],
     val_sizes: Sequence[int],
     *,
+    poolings: Sequence[str] = POOLINGS,
     candidates: Sequence[str] = ALL_CANDIDATES,
-) -> set[tuple[str, int, str, int, str]]:
-    slots: set[tuple[str, int, str, int, str]] = set()
+) -> set[tuple[str, int, str, int, str, str]]:
+    slots: set[tuple[str, int, str, int, str, str]] = set()
     for name in names:
         meta = _ctr23.TASKS if name.startswith("ctr23_") else _tabarena.TASKS
         slug = name.removeprefix("ctr23_").removeprefix("tabarena_")
@@ -701,33 +723,38 @@ def _expected_slots(
             )
             for n_val in eligible_val_sizes(n_tr, val_sizes):
                 for mset in member_sets:
-                    for cand in candidates:
-                        slots.add((name, int(fold), mset, n_val, cand))
+                    for pol in poolings:
+                        for cand in candidates:
+                            slots.add(
+                                (name, int(fold), mset, n_val, str(pol), cand)
+                            )
     return slots
 
 
-def _load_done(out: pathlib.Path) -> set[tuple[str, int, str, int, str]]:
+def _load_done(out: pathlib.Path) -> set[tuple[str, int, str, int, str, str]]:
     if not out.exists():
         return set()
     df = pd.read_csv(out)
     if df.empty:
         return set()
-    ok = df[df["status"] == "ok"]
+    dedup = _common.keep_last_rows(df, KEY_COLS)
+    done_df = dedup[dedup["status"].isin(["ok", "oom"])]
     return {
-        (str(d), int(f), str(ms), int(nv), str(c))
-        for d, f, ms, nv, c in zip(
-            ok["dataset"].tolist(),
-            ok["fold"].tolist(),
-            ok["member_set"].tolist(),
-            ok["n_val"].tolist(),
-            ok["candidate"].tolist(),
+        (str(d), int(f), str(ms), int(nv), str(p), str(c))
+        for d, f, ms, nv, p, c in zip(
+            done_df["dataset"].tolist(),
+            done_df["fold"].tolist(),
+            done_df["member_set"].tolist(),
+            done_df["n_val"].tolist(),
+            done_df["pooling"].tolist(),
+            done_df["candidate"].tolist(),
             strict=True,
         )
     }
 
 
 def _run_dry() -> int:
-    """Validates dataset discovery, halves, and rescaling invariance."""
+    """Validates halves, text/date encoding, and pooling invariance."""
     halves = dataset_halves()
     ctr = [k for k in halves if k.startswith("ctr23_")]
     tab = [k for k in halves if k.startswith("tabarena_")]
@@ -737,6 +764,27 @@ def _run_dry() -> int:
         f" {len(tab)} tabarena"
         f" ({sum(halves[k] == 'selection' for k in tab)} sel)"
     )
+
+    tr_bm, te_bm = datasets.load_dataset(
+        "tabarena_bank_marketing", split=True, fold=0
+    )
+    X_bm_tr, X_bm_te = _common.encode_text_columns(
+        tr_bm.X.iloc[:200], te_bm.X.iloc[:50]
+    )
+    assert isinstance(X_bm_tr["poutcome"].dtype, pd.CategoricalDtype)
+    assert isinstance(X_bm_te["poutcome"].dtype, pd.CategoricalDtype)
+
+    tr_mc, te_mc = datasets.load_dataset(
+        "tabarena_marketing_campaign", split=True, fold=0
+    )
+    X_mc_tr, X_mc_te = _common.encode_text_columns(
+        tr_mc.X.iloc[:200], te_mc.X.iloc[:50]
+    )
+    assert pd.api.types.is_float_dtype(X_mc_tr["Dt_Customer"].dtype)
+    assert bool(X_mc_tr["Dt_Customer"].notna().all())
+    assert bool(X_mc_te["Dt_Customer"].notna().all())
+    print("shrinkage_study dry-run: text/date encoding OK")
+
     rng = np.random.default_rng(SPLIT_SEED)
     y = rng.normal(size=40)
     # Use exact binary float64 inputs so affine rescaling stays exact.
@@ -747,21 +795,61 @@ def _run_dry() -> int:
         raw_m = np.exp(-0.5 * ((mids[None, :] - (y + off)[:, None]) / sc) ** 2)
         raw_m = raw_m / raw_m.sum(axis=1, keepdims=True)
         cdfs.append(distributions.HistogramDistribution(edges, raw_m))
-    base_probs = np.stack([d.probabilities for d in cdfs], axis=0)
-    w0 = _fit_weights(
-        "regression", base_probs, y, edges, pooling="linear", shrinkage=0.25
+    scaled_edges = 1024.0 * edges + 50.0
+    scaled_y = 1024.0 * y + 50.0
+    scaled_cdfs = [
+        distributions.HistogramDistribution(scaled_edges, d.probabilities)
+        for d in cdfs
+    ]
+    g0 = grid_lib.Grid.from_edges(edges, normalization="histogram")
+    g1 = grid_lib.Grid.from_edges(scaled_edges, normalization="histogram")
+    for pooling in POOLINGS:
+        w0 = _fit_weights(
+            "regression",
+            cdfs,
+            y,
+            pooling=pooling,
+            shrinkage=0.25,
+            pool_grid=g0,
+        )
+        w1 = _fit_weights(
+            "regression",
+            scaled_cdfs,
+            scaled_y,
+            pooling=pooling,
+            shrinkage=0.25,
+            pool_grid=g1,
+        )
+        diff = float(np.max(np.abs(w0 - w1)))
+        assert diff < 1e-10, f"{pooling} rescaling diff too large: {diff}"
+        print(
+            f"shrinkage_study dry-run: {pooling} rescaling max |dw|={diff:.3e}"
+            " OK"
+        )
+    # Check native QuantileDistribution pooling works directly.
+    q_levels = np.array([0.1, 0.25, 0.5, 0.75, 0.9], dtype=np.float64)
+    q_dists = [
+        distributions.QuantileDistribution(
+            q_levels,
+            y[:, None] + np.array([-1.2, -0.5, 0.0, 0.5, 1.2])[None, :],
+        ),
+        distributions.QuantileDistribution(
+            q_levels,
+            y[:, None] + np.array([-0.8, -0.3, 0.2, 0.7, 1.4])[None, :],
+        ),
+    ]
+    w_q = np.array([0.5, 0.5], dtype=np.float64)
+    assert math.isfinite(
+        _score_pool(
+            "regression", q_dists, y, w_q, pooling="geometric", pool_grid=g0
+        )
     )
-    w1 = _fit_weights(
-        "regression",
-        base_probs,
-        1024.0 * y + 50.0,
-        1024.0 * edges + 50.0,
-        pooling="linear",
-        shrinkage=0.25,
+    assert math.isfinite(
+        _score_pool(
+            "regression", q_dists, y, w_q, pooling="linear", pool_grid=g0
+        )
     )
-    diff = float(np.max(np.abs(w0 - w1)))
-    assert diff < 1e-10, f"rescaling diff too large: {diff}"
-    print(f"shrinkage_study dry-run: rescaling max |dw|={diff:.3e} OK")
+    print("shrinkage_study dry-run: QuantileDistribution pooling OK")
     return 0
 
 
@@ -772,54 +860,56 @@ def _run_smoke(tmp_dir: pathlib.Path) -> int:
         ("tabarena_blood_transfusion_service_center", "classification"),
     ):
         tr, te = datasets.load_dataset(name, split=True, fold=0)
-        X_fit, y_fit = tr.X.iloc[:40].reset_index(drop=True), tr.y[:40]
-        X_val, y_val = tr.X.iloc[40:60].reset_index(drop=True), tr.y[40:60]
-        X_test, y_test = te.X.iloc[:20].reset_index(drop=True), te.y[:20]
+        X_fit_raw, y_fit = tr.X.iloc[:40].reset_index(drop=True), tr.y[:40]
+        X_val_raw, y_val = tr.X.iloc[40:60].reset_index(drop=True), tr.y[40:60]
+        X_test_raw, y_test = te.X.iloc[:20].reset_index(drop=True), te.y[:20]
+        X_fit, X_val, X_test = _common.encode_text_columns(
+            X_fit_raw, X_val_raw, X_test_raw
+        )
 
-        def _build(seed_offset: int = 0) -> list[tuple[str, Any]]:
-            return [
-                (
-                    f"causilo_{k}",
-                    models_lib.LazyModel(
-                        "causilo",
-                        version="v1.0",
-                        n_estimators=1,
-                        device="cpu",
-                        random_state=seed_offset + k,
-                        progress=False,
-                    ),
-                )
-                for k in range(2)
-            ]
+        def _make_one(mid: str) -> Any:
+            k = int(mid.removeprefix("causilo_"))
+            return models_lib.LazyModel(
+                "causilo",
+                version="v1.0",
+                n_estimators=1,
+                device="cpu",
+                random_state=k,
+                progress=False,
+            )
 
-        bundle = _save_or_load_forecasts(
-            tmp_dir / f"{name}.npz",
+        bundle = load_member_set_bundle(
+            tmp_dir,
+            dataset=name,
+            fold=0,
             task=task,
+            member_ids=("causilo_0", "causilo_1"),
             X_fit=X_fit,
             y_fit=y_fit,
             X_val=X_val,
             y_val=y_val,
             X_test=X_test,
             y_test=y_test,
-            member_builder=_build,
+            make_member=_make_one,
             dry_run=True,
         )
-        rows = score_saved_forecasts(
-            bundle,
-            dataset=name,
-            suite=_suite_and_task(name)[0],
-            half="selection",
-            fold=0,
-            member_set="smoke",
-            n_val=20,
-            n_fit=40,
-            pooling="linear",
-            seed=SPLIT_SEED,
-            fixed_grid=(0.1, 1.0),
-        )
-        assert len(rows) == 5
-        assert all(math.isfinite(float(r["score"])) for r in rows)
-        print(f"smoke OK {name}: {len(rows)} candidates scored")
+        for pol in POOLINGS:
+            rows = score_saved_forecasts(
+                bundle,
+                dataset=name,
+                suite=_suite_and_task(name)[0],
+                half="selection",
+                fold=0,
+                member_set="smoke",
+                n_val=20,
+                n_fit=40,
+                pooling=pol,
+                seed=SPLIT_SEED,
+                fixed_grid=(0.1, 1.0),
+            )
+            assert len(rows) == 5
+            assert all(math.isfinite(float(r["score"])) for r in rows)
+            print(f"smoke OK {name} {pol}: {len(rows)} candidates scored")
     return 0
 
 
@@ -845,7 +935,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--val-sizes", nargs="+", type=int, default=list(VAL_SIZES)
     )
     parser.add_argument(
-        "--pooling", choices=("linear", "geometric"), default="linear"
+        "--poolings", nargs="+", choices=POOLINGS, default=list(POOLINGS)
     )
     parser.add_argument("--max-fit-rows", type=int, default=4000)
     parser.add_argument("--max-test", type=int, default=5000)
@@ -875,12 +965,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.summarize is not None:
         df = pd.read_csv(args.summarize)
         expected = _expected_slots(
-            names, args.folds, args.member_sets, args.val_sizes
+            names,
+            args.folds,
+            args.member_sets,
+            args.val_sizes,
+            poolings=args.poolings,
         )
         summary = _summary.summarize_results(
             df,
             expected_slots=expected,
             fixed_candidates=FIXED_CANDIDATES,
+            poolings=tuple(args.poolings),
             n_boot=args.n_boot,
             seed=args.seed,
         )
@@ -894,7 +989,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "folds": args.folds,
         "member_sets": args.member_sets,
         "val_sizes": args.val_sizes,
-        "pooling": args.pooling,
+        "poolings": args.poolings,
         "max_fit_rows": args.max_fit_rows,
         "max_test": args.max_test,
         "device": args.device,
@@ -937,48 +1032,57 @@ def main(argv: Sequence[str] | None = None) -> int:
             test_idx = _common.draw(
                 len(te.y), args.max_test, args.seed + 17 + fold
             )
-            X_fit, y_fit = (
+            X_fit_raw, y_fit = (
                 tr.X.iloc[fit_idx].reset_index(drop=True),
                 tr.y[fit_idx],
             )
-            X_val, y_val = (
+            X_val_raw, y_val = (
                 tr.X.iloc[val_idx].reset_index(drop=True),
                 tr.y[val_idx],
             )
-            X_test, y_test = (
+            X_test_raw, y_test = (
                 te.X.iloc[test_idx].reset_index(drop=True),
                 te.y[test_idx],
             )
+            X_fit, X_val, X_test = _common.encode_text_columns(
+                X_fit_raw, X_val_raw, X_test_raw
+            )
             for mset in args.member_sets:
-                needed = [
-                    nv
-                    for nv in val_sizes
-                    if any(
-                        (name, fold, mset, nv, c) not in done
-                        for c in ALL_CANDIDATES
-                    )
-                ]
-                if not needed:
+                needed_pairs: list[
+                    tuple[int, Literal["geometric", "linear"]]
+                ] = []
+                for nv in val_sizes:
+                    for pol_raw in args.poolings:
+                        pol_lit: Literal["geometric", "linear"] = (
+                            "geometric" if pol_raw == "geometric" else "linear"
+                        )
+                        if any(
+                            (name, fold, mset, nv, pol_lit, c) not in done
+                            for c in ALL_CANDIDATES
+                        ):
+                            needed_pairs.append((nv, pol_lit))
+                if not needed_pairs:
                     continue
-                cache_path = args.forecast_dir / f"{name}__f{fold}__{mset}.npz"
                 try:
-                    bundle = _save_or_load_forecasts(
-                        cache_path,
+                    bundle = load_member_set_bundle(
+                        args.forecast_dir,
+                        dataset=name,
+                        fold=fold,
                         task=task,
+                        member_ids=MEMBER_SET_MEMBERS[mset],
                         X_fit=X_fit,
                         y_fit=y_fit,
                         X_val=X_val,
                         y_val=y_val,
                         X_test=X_test,
                         y_test=y_test,
-                        member_builder=functools.partial(
-                            _build_members,
-                            mset,
+                        make_member=functools.partial(
+                            _build_member,
                             seed=args.seed + fold,
                             device=args.device,
                         ),
                     )
-                    for nv in needed:
+                    for nv, pol_lit in needed_pairs:
                         rows = score_saved_forecasts(
                             bundle,
                             dataset=name,
@@ -988,19 +1092,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                             member_set=mset,
                             n_val=nv,
                             n_fit=len(fit_idx),
-                            pooling=args.pooling,
+                            pooling=pol_lit,
                             seed=args.seed + fold,
                         )
                         for row in rows:
-                            key = (name, fold, mset, nv, str(row["candidate"]))
+                            key = (
+                                name,
+                                fold,
+                                mset,
+                                nv,
+                                pol_lit,
+                                str(row["candidate"]),
+                            )
                             if key not in done:
                                 _common.append(row, args.out)
                                 done.add(key)
                 except Exception as exc:  # noqa: BLE001
                     err = _common.message(exc)
-                    for nv in needed:
+                    status = "oom" if _common.is_oom_error(exc) else "error"
+                    for nv, pol_lit in needed_pairs:
                         for cand in ALL_CANDIDATES:
-                            key = (name, fold, mset, nv, cand)
+                            key = (name, fold, mset, nv, pol_lit, cand)
                             if key not in done:
                                 _common.append(
                                     {
@@ -1011,6 +1123,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                         "fold": fold,
                                         "member_set": mset,
                                         "n_val": nv,
+                                        "pooling": pol_lit,
                                         "n_fit": len(fit_idx),
                                         "n_test": len(test_idx),
                                         "candidate": cand,
@@ -1024,9 +1137,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                                         "eff_n_members": float("nan"),
                                         "forecast_seconds": float("nan"),
                                         "opt_seconds": float("nan"),
-                                        "peak_rss_mb": float("nan"),
-                                        "peak_vram_mb": float("nan"),
-                                        "status": "error",
+                                        "peak_rss_mib": float("nan"),
+                                        "peak_gpu_mib": float("nan"),
+                                        "status": status,
                                         "error": err,
                                     },
                                     args.out,

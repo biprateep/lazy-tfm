@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import pathlib
 import sys
@@ -18,11 +17,14 @@ import lazy
 from lazy import base
 from lazy import distributions
 from lazy import grid as grid_lib
+from lazy import metrics as metrics_lib
+from lazy.models import ensemble
 
 _BENCH_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "benchmarks")
 if _BENCH_DIR not in sys.path:
     sys.path.insert(0, _BENCH_DIR)
 
+import _common  # noqa: E402
 import _shrinkage_study_summary as summary_mod  # noqa: E402
 import shrinkage_study as study  # noqa: E402
 
@@ -35,14 +37,17 @@ def _hist_probs(
 
 
 class _CountingRegressor(base.BaseDensityRegressor):
-    def __init__(self, offset: float, scale: float, counter: list[int]):
+    def __init__(
+        self, offset: float, scale: float, counter: list[str], name: str
+    ):
         self.offset = offset
         self.scale = scale
         self.counter = counter
+        self.name = name
 
     def _fit(self, X, y):
         del X
-        self.counter.append(1)
+        self.counter.append(self.name)
         arr = np.asarray(y, dtype=float)
         self.native_grid_ = grid_lib.Grid.linear(
             float(arr.min()) - 4.0,
@@ -65,10 +70,41 @@ class _CountingRegressor(base.BaseDensityRegressor):
         return self.native_grid_
 
 
+class _CountingQuantileRegressor(base.BaseDensityRegressor):
+    def __init__(self, offset: float, spread: float):
+        self.offset = offset
+        self.spread = spread
+
+    def _fit(self, X, y):
+        del X
+        arr = np.asarray(y, dtype=float)
+        self.native_grid_ = grid_lib.Grid.linear(
+            float(arr.min()) - 4.0,
+            float(arr.max()) + 4.0,
+            64,
+            normalization="histogram",
+        )
+
+    def _predict_distribution(self, X):
+        x0 = X["x0"].to_numpy(dtype=float)
+        q = np.array([0.1, 0.25, 0.5, 0.75, 0.9], dtype=np.float64)
+        offsets = np.array([-1.28, -0.67, 0.0, 0.67, 1.28]) * self.spread
+        return distributions.QuantileDistribution(
+            q, (x0 + self.offset)[:, None] + offsets[None, :]
+        )
+
+    def _predict_pdf(self, X, grid):
+        return self._predict_distribution(X).on_grid(grid)
+
+    def _default_grid(self):
+        return self.native_grid_
+
+
 class _CountingClassifier(base.BaseDensityRegressor):
-    def __init__(self, sharp: float, counter: list[int]):
+    def __init__(self, sharp: float, counter: list[str], name: str):
         self.sharp = sharp
         self.counter = counter
+        self.name = name
 
     def _fit(self, X, y):
         raise NotImplementedError
@@ -78,12 +114,64 @@ class _CountingClassifier(base.BaseDensityRegressor):
 
     def _fit_classes(self, X, y):
         del X, y
-        self.counter.append(1)
+        self.counter.append(self.name)
 
     def _predict_class_proba(self, X):
         z = X["x0"].to_numpy(dtype=float) * self.sharp
         p1 = 1.0 / (1.0 + np.exp(-np.clip(z, -20.0, 20.0)))
         return np.column_stack([1.0 - p1, p1])
+
+
+def test_common_encode_text_and_oom_helpers():
+    tr = pd.DataFrame(
+        {
+            "num": [1.0, 2.0, 3.0],
+            "cat": pd.Categorical(["x", "y", "x"]),
+            "text_cat": ["alpha", None, "beta"],
+            "range_str": ["40-50 years", "f 50 - 99", "40-50 years"],
+            "date_str": ["2013-01-11", "2013-01-12", None],
+            "dt": pd.to_datetime(["2020-01-01", "2020-01-02", "2020-01-03"]),
+        }
+    )
+    te = pd.DataFrame(
+        {
+            "num": [4.0],
+            "cat": pd.Categorical(["y"], categories=["x", "y"]),
+            "text_cat": ["unseen_label"],
+            "range_str": ["other"],
+            "date_str": ["2013-01-13"],
+            "dt": pd.to_datetime(["2020-01-04"]),
+        }
+    )
+    tr_out, te_out = _common.encode_text_columns(tr, te)
+    assert tr_out["num"].tolist() == [1.0, 2.0, 3.0]
+    assert isinstance(tr_out["cat"].dtype, pd.CategoricalDtype)
+    assert isinstance(tr_out["text_cat"].dtype, pd.CategoricalDtype)
+    assert list(tr_out["text_cat"].cat.categories) == ["alpha", "beta"]
+    assert pd.isna(tr_out["text_cat"].iloc[1])
+    assert pd.isna(te_out["text_cat"].iloc[0])
+    # Non-date strings containing '-' must stay categorical.
+    assert isinstance(tr_out["range_str"].dtype, pd.CategoricalDtype)
+    assert pd.isna(te_out["range_str"].iloc[0])
+    # Date strings become float64 UTC days since 1970.
+    assert pd.api.types.is_float_dtype(tr_out["date_str"].dtype)
+    assert tr_out["date_str"].iloc[1] - tr_out["date_str"].iloc[0] == 1.0
+    assert pd.isna(tr_out["date_str"].iloc[2])
+    assert te_out["date_str"].iloc[0] - tr_out["date_str"].iloc[1] == 1.0
+    assert pd.api.types.is_float_dtype(tr_out["dt"].dtype)
+
+    class OutOfMemoryError(RuntimeError):
+        pass
+
+    assert _common.is_oom_error(MemoryError("boom"))
+    assert _common.is_oom_error(OutOfMemoryError("alloc failed"))
+    assert _common.is_oom_error("CUDA out of memory. Tried to allocate 2 GiB")
+    assert _common.is_oom_error("CUBLAS_STATUS_ALLOC_FAILED")
+    chained = RuntimeError("wrapper")
+    chained.__cause__ = RuntimeError("cannot allocate memory")
+    assert _common.is_oom_error(chained)
+    assert not _common.is_oom_error(ValueError("room full"))
+    assert not _common.is_oom_error("invalid feature dtype")
 
 
 def test_dataset_halves_and_eligible_val_sizes():
@@ -102,7 +190,7 @@ def test_dataset_halves_and_eligible_val_sizes():
     assert study.eligible_val_sizes(1200) == [50, 200, 1000]
 
 
-def test_save_once_reuse_poison_test_and_rescaling(tmp_path):
+def test_per_member_cache_sharing_and_native_parity(tmp_path):
     rng = np.random.default_rng(751)
     n_fit, n_val, n_test = 30, 25, 20
     X_all = pd.DataFrame({"x0": rng.normal(size=n_fit + n_val + n_test)})
@@ -114,138 +202,184 @@ def test_save_once_reuse_poison_test_and_rescaling(tmp_path):
     )
     X_test, y_test = X_all.iloc[n_fit + n_val :], y_all[n_fit + n_val :]
 
-    calls: list[int] = []
-    cache = tmp_path / "reg.npz"
-    b1 = study._save_or_load_forecasts(
-        cache,
+    # diverse and one_weak share tabpfn, tabicl, causilo -> 5 total fits, not 8.
+    fitted: list[str] = []
+
+    def _factory(mid: str):
+        offsets = {
+            "tabpfn": (0.0, 0.4),
+            "tabicl": (0.4, 0.8),
+            "causilo": (-0.3, 0.7),
+            "kumo_small": (0.9, 1.2),
+            "tabpfn_weak": (1.5, 1.8),
+        }
+        off, sc = offsets[mid]
+        return _CountingRegressor(off, sc, fitted, mid)
+
+    b_div = study.load_member_set_bundle(
+        tmp_path,
+        dataset="syn",
+        fold=0,
         task="regression",
+        member_ids=study.MEMBER_SET_MEMBERS["diverse"],
         X_fit=X_fit,
         y_fit=y_fit,
         X_val=X_val,
         y_val=y_val,
         X_test=X_test,
         y_test=y_test,
-        member_builder=lambda: [
-            ("m0", _CountingRegressor(0.0, 0.4, calls)),
-            ("m1", _CountingRegressor(0.9, 1.2, calls)),
-        ],
+        make_member=_factory,
         dry_run=True,
     )
-    assert len(calls) == 2
-    b2 = study._save_or_load_forecasts(
-        cache,
+    assert len(fitted) == 4
+    b_weak = study.load_member_set_bundle(
+        tmp_path,
+        dataset="syn",
+        fold=0,
         task="regression",
+        member_ids=study.MEMBER_SET_MEMBERS["one_weak"],
         X_fit=X_fit,
         y_fit=y_fit,
         X_val=X_val,
         y_val=y_val,
         X_test=X_test,
         y_test=y_test,
-        member_builder=lambda: (_ for _ in ()).throw(
-            AssertionError("must reuse cache")
-        ),
+        make_member=_factory,
         dry_run=True,
     )
-    assert len(calls) == 2
-    assert b2["member_names"] == b1["member_names"]
+    assert len(fitted) == 5
+    assert fitted.count("tabpfn") == 1
+    assert fitted.count("tabicl") == 1
+    assert fitted.count("causilo") == 1
+    assert b_weak["member_names"] == list(study.MEMBER_SET_MEMBERS["one_weak"])
 
-    # Poisoning outer test targets must not change any learned weight.
-    rows_clean = study.score_saved_forecasts(
-        b2,
-        dataset="syn",
-        suite="ctr23",
-        half="selection",
-        fold=0,
-        member_set="diverse",
-        n_val=20,
-        n_fit=n_fit,
-        pooling="linear",
-        seed=751,
-        fixed_grid=(0.1, 1.0),
-    )
-    poison = dict(b2, y_test=y_test + 1e6)
-    rows_poison = study.score_saved_forecasts(
-        poison,
-        dataset="syn",
-        suite="ctr23",
-        half="selection",
-        fold=0,
-        member_set="diverse",
-        n_val=20,
-        n_fit=n_fit,
-        pooling="linear",
-        seed=751,
-        fixed_grid=(0.1, 1.0),
-    )
-    for rc, rp in zip(rows_clean, rows_poison, strict=True):
-        assert rc["weights_json"] == rp["weights_json"]
-        assert rc["selected_shrinkage"] == rp["selected_shrinkage"]
-
-    # Affine rescaling of targets/edges preserves regression weights.
-    scaled = dict(
-        b2,
-        y_val=1024.0 * b2["y_val"] + 50.0,
-        y_test=1024.0 * b2["y_test"] + 50.0,
-        edges=1024.0 * b2["edges"] + 50.0,
-    )
-    rows_scaled = study.score_saved_forecasts(
-        scaled,
-        dataset="syn",
-        suite="ctr23",
-        half="selection",
-        fold=0,
-        member_set="diverse",
-        n_val=20,
-        n_fit=n_fit,
-        pooling="linear",
-        seed=751,
-        fixed_grid=(0.1, 1.0),
-    )
-    for rc, rs in zip(rows_clean, rows_scaled, strict=True):
-        np.testing.assert_allclose(
-            json.loads(rs["weights_json"]),
-            json.loads(rc["weights_json"]),
-            rtol=1e-10,
-            atol=1e-12,
+    # Native Quantile + Histogram parity against LazyEnsembleModel.
+    q_m0 = _CountingQuantileRegressor(0.0, 0.6)
+    q_m1 = _CountingRegressor(0.6, 1.1, [], "h1")
+    w_cmp = np.array([0.35, 0.65], dtype=np.float64)
+    for pooling in study.POOLINGS:
+        ens = ensemble.LazyEnsembleModel(
+            [q_m0, q_m1], pooling=pooling, weights=w_cmp
+        )
+        ens.fit(X_fit, y_fit)
+        expected_loss = -float(ens.score(X_test, y_test))
+        d0 = ens.estimators_[0].predict_distribution(X_test)
+        d1 = ens.estimators_[1].predict_distribution(X_test)
+        got_loss = study._score_pool(
+            "regression",
+            [d0, d1],
+            y_test,
+            w_cmp,
+            pooling=pooling,
+            pool_grid=ens.native_grid_,
+        )
+        assert math.isclose(
+            got_loss, expected_loss, rel_tol=1e-12, abs_tol=1e-12
         )
 
-    # Classification forecast-once reuse.
-    clf_calls: list[int] = []
+    # Outer test poison check and both poolings scored.
+    for pooling in study.POOLINGS:
+        rows_clean = study.score_saved_forecasts(
+            b_div,
+            dataset="syn",
+            suite="ctr23",
+            half="selection",
+            fold=0,
+            member_set="diverse",
+            n_val=20,
+            n_fit=n_fit,
+            pooling=pooling,
+            seed=751,
+            fixed_grid=(0.1, 1.0),
+        )
+        poison = dict(b_div, y_test=y_test + 1e6)
+        rows_poison = study.score_saved_forecasts(
+            poison,
+            dataset="syn",
+            suite="ctr23",
+            half="selection",
+            fold=0,
+            member_set="diverse",
+            n_val=20,
+            n_fit=n_fit,
+            pooling=pooling,
+            seed=751,
+            fixed_grid=(0.1, 1.0),
+        )
+        for rc, rp in zip(rows_clean, rows_poison, strict=True):
+            assert rc["pooling"] == pooling
+            assert rc["weights_json"] == rp["weights_json"]
+            assert rc["selected_shrinkage"] == rp["selected_shrinkage"]
+
+    # Classification parity: positive loss == full Brier score == -ens.score.
+    clf_calls: list[str] = []
     y_clf = pd.Categorical(
         np.where(X_all["x0"].to_numpy() > 0, "pos", "neg"),
         categories=["neg", "pos"],
     )
-    b_clf = study._save_or_load_forecasts(
-        tmp_path / "clf.npz",
+    b_clf = study.load_member_set_bundle(
+        tmp_path / "clf",
+        dataset="syn_clf",
+        fold=0,
         task="classification",
+        member_ids=("c0", "c1"),
         X_fit=X_fit,
         y_fit=y_clf[:n_fit],
         X_val=X_val,
         y_val=y_clf[n_fit : n_fit + n_val],
         X_test=X_test,
         y_test=y_clf[n_fit + n_val :],
-        member_builder=lambda: [
-            ("c0", _CountingClassifier(2.5, clf_calls)),
-            ("c1", _CountingClassifier(0.1, clf_calls)),
-        ],
+        make_member=lambda mid: _CountingClassifier(
+            2.5 if mid == "c0" else 0.1, clf_calls, mid
+        ),
         dry_run=True,
     )
     assert len(clf_calls) == 2
-    clf_rows = study.score_saved_forecasts(
-        b_clf,
-        dataset="syn_clf",
-        suite="tabarena",
-        half="confirmation",
-        fold=0,
-        member_set="diverse",
-        n_val=20,
-        n_fit=n_fit,
-        pooling="linear",
-        seed=751,
-        fixed_grid=(0.1, 1.0),
-    )
-    assert len(clf_rows) == 5
-    assert all(math.isfinite(float(r["score"])) for r in clf_rows)
+    for pooling in study.POOLINGS:
+        c_rows = study.score_saved_forecasts(
+            b_clf,
+            dataset="syn_clf",
+            suite="tabarena",
+            half="confirmation",
+            fold=0,
+            member_set="diverse",
+            n_val=20,
+            n_fit=n_fit,
+            pooling=pooling,
+            seed=751,
+            fixed_grid=(0.1, 1.0),
+        )
+        assert len(c_rows) == 5
+        eq_row = c_rows[0]
+        ens_c = ensemble.LazyEnsembleModel(
+            [
+                _CountingClassifier(2.5, [], "c0"),
+                _CountingClassifier(0.1, [], "c1"),
+            ],
+            pooling=pooling,
+            weights=[0.5, 0.5],
+        ).fit(X_fit, y_clf[:n_fit])
+        ref_brier = -float(ens_c.score(X_test, y_clf[n_fit + n_val :]))
+        assert math.isclose(
+            float(eq_row["score"]), ref_brier, rel_tol=1e-12, abs_tol=1e-12
+        )
+        probs = ensemble._pool_classes(
+            b_clf["test_dists"],
+            np.array([0.5, 0.5]),
+            pooling,
+            b_clf["classes"],
+            ordered=False,
+        )
+        assert math.isclose(
+            float(eq_row["score"]),
+            float(
+                metrics_lib.brier_score(
+                    y_clf[n_fit + n_val :], probs, classes=b_clf["classes"]
+                )
+            ),
+            rel_tol=1e-12,
+            abs_tol=1e-12,
+        )
 
 
 def test_dry_run_and_smoke(tmp_path):
@@ -257,113 +391,174 @@ def test_dry_run_and_smoke(tmp_path):
 
 def _synth_table(
     *,
-    sel_fixed_mult: float,
-    sel_auto_mult: float,
-    conf_free_mult: float,
-    conf_fixed_mult: float,
-    conf_auto_mult: float,
+    geom_mults: dict[str, float],
+    lin_mults: dict[str, float] | None = None,
     conf_fixed_50_mult: float | None = None,
-) -> tuple[pd.DataFrame, set[tuple[str, int, str, int, str]]]:
+) -> tuple[pd.DataFrame, set[tuple[str, int, str, int, str, str]]]:
     fixed_cands = ("fixed@0.1", "fixed@1")
     all_cands = ("equal", "free", *fixed_cands, "automatic")
+    lin = geom_mults if lin_mults is None else lin_mults
     rows: list[dict[str, object]] = []
-    expected: set[tuple[str, int, str, int, str]] = set()
+    expected: set[tuple[str, int, str, int, str, str]] = set()
     rng = np.random.default_rng(751)
-    for half in ("selection", "confirmation"):
-        for di in range(10):
-            ds = f"{half}_{di}"
-            jitter = float(rng.normal(0.0, 0.0005))
-            for n_val in (50, 200):
-                eq = 1.0
-                for cand in all_cands:
-                    expected.add((ds, 0, "diverse", n_val, cand))
-                    if cand == "equal":
-                        mult = 1.0
-                    elif half == "selection":
-                        mult = (
-                            sel_fixed_mult
-                            if cand == "fixed@1"
-                            else (
-                                sel_fixed_mult * 1.03
-                                if cand == "fixed@0.1"
-                                else (
-                                    sel_auto_mult
-                                    if cand == "automatic"
-                                    else 1.0
-                                )
-                            )
-                        )
-                    else:
-                        if cand == "free":
-                            mult = conf_free_mult
-                        elif cand == "fixed@1":
-                            mult = (
-                                conf_fixed_50_mult
-                                if (
-                                    n_val == 50
-                                    and conf_fixed_50_mult is not None
-                                )
-                                else conf_fixed_mult
-                            )
-                        elif cand == "fixed@0.1":
-                            mult = conf_fixed_mult * 1.03
+    for pooling, mults in (("geometric", geom_mults), ("linear", lin)):
+        for half in ("selection", "confirmation"):
+            for di in range(10):
+                ds = f"{half}_{di}"
+                jitter = float(rng.normal(0.0, 0.0005))
+                for n_val in (50, 200):
+                    eq = 1.0
+                    for cand in all_cands:
+                        expected.add((ds, 0, "diverse", n_val, pooling, cand))
+                        if cand == "equal":
+                            mult = 1.0
+                        elif half == "selection":
+                            if cand == "fixed@1":
+                                mult = mults["sel_fixed"]
+                            elif cand == "fixed@0.1":
+                                mult = mults["sel_fixed"] * 1.03
+                            elif cand == "automatic":
+                                mult = mults["sel_auto"]
+                            else:
+                                mult = 1.0
                         else:
-                            mult = conf_auto_mult
-                    sc = max(
-                        1e-6,
-                        eq
-                        * mult
-                        * math.exp(jitter if cand != "equal" else 0.0),
-                    )
-                    rows.append(
-                        {
-                            "dataset": ds,
-                            "suite": "ctr23",
-                            "task": "regression",
-                            "half": half,
-                            "fold": 0,
-                            "member_set": "diverse",
-                            "n_val": n_val,
-                            "n_fit": 300,
-                            "n_test": 100,
-                            "candidate": cand,
-                            "shrinkage": cand,
-                            "selected_shrinkage": "1",
-                            "score": sc,
-                            "equal_score": eq,
-                            "log_ratio": math.log(sc / eq),
-                            "weights_json": "[0.5, 0.5]",
-                            "max_weight": 0.5,
-                            "eff_n_members": 2.0,
-                            "forecast_seconds": 0.1,
-                            "opt_seconds": 0.01,
-                            "peak_rss_mb": 100.0,
-                            "peak_vram_mb": 0.0,
-                            "status": "ok",
-                            "error": "",
-                        }
-                    )
+                            if cand == "free":
+                                mult = mults["conf_free"]
+                            elif cand == "fixed@1":
+                                mult = (
+                                    conf_fixed_50_mult
+                                    if (
+                                        pooling == "geometric"
+                                        and n_val == 50
+                                        and conf_fixed_50_mult is not None
+                                    )
+                                    else mults["conf_fixed"]
+                                )
+                            elif cand == "fixed@0.1":
+                                mult = mults["conf_fixed"] * 1.03
+                            else:
+                                mult = mults["conf_auto"]
+                        sc = max(
+                            1e-6,
+                            eq
+                            * mult
+                            * math.exp(jitter if cand != "equal" else 0.0),
+                        )
+                        rows.append(
+                            {
+                                "dataset": ds,
+                                "suite": "ctr23",
+                                "task": "regression",
+                                "half": half,
+                                "fold": 0,
+                                "member_set": "diverse",
+                                "n_val": n_val,
+                                "pooling": pooling,
+                                "n_fit": 300,
+                                "n_test": 100,
+                                "candidate": cand,
+                                "shrinkage": cand,
+                                "selected_shrinkage": "1",
+                                "score": sc,
+                                "equal_score": eq,
+                                "log_ratio": math.log(sc / eq),
+                                "weights_json": "[0.5, 0.5]",
+                                "max_weight": 0.5,
+                                "eff_n_members": 2.0,
+                                "forecast_seconds": 0.1,
+                                "opt_seconds": 0.01,
+                                "peak_rss_mib": 100.0,
+                                "peak_gpu_mib": float("nan"),
+                                "status": "ok",
+                                "error": "",
+                            }
+                        )
     return pd.DataFrame(rows), expected
 
 
-def test_summary_rules_and_completeness():
+def test_load_done_keep_last_retries_error(tmp_path):
+    csv_path = tmp_path / "study.csv"
+    base_row = {
+        "dataset": "ds",
+        "suite": "ctr23",
+        "task": "regression",
+        "half": "selection",
+        "fold": 0,
+        "member_set": "diverse",
+        "n_val": 50,
+        "pooling": "geometric",
+        "n_fit": 200,
+        "n_test": 50,
+        "shrinkage": "1",
+        "selected_shrinkage": "1",
+        "score": 1.0,
+        "equal_score": 1.0,
+        "log_ratio": 0.0,
+        "weights_json": "[0.5, 0.5]",
+        "max_weight": 0.5,
+        "eff_n_members": 2.0,
+        "forecast_seconds": 0.1,
+        "opt_seconds": 0.01,
+        "peak_rss_mib": 10.0,
+        "peak_gpu_mib": float("nan"),
+        "error": "",
+    }
+    rows = [
+        {**base_row, "candidate": "a", "status": "error", "error": "boom"},
+        {**base_row, "candidate": "b", "status": "error", "error": "boom"},
+        {**base_row, "candidate": "b", "status": "ok"},
+        {
+            **base_row,
+            "candidate": "c",
+            "status": "oom",
+            "error": "out of memory",
+        },
+    ]
+    pd.DataFrame(rows).to_csv(csv_path, index=False)
+    done = study._load_done(csv_path)
+    assert ("ds", 0, "diverse", 50, "geometric", "a") not in done
+    assert ("ds", 0, "diverse", 50, "geometric", "b") in done
+    assert ("ds", 0, "diverse", 50, "geometric", "c") in done
+
+
+def test_summary_rules_oom_exclusion_and_dual_pooling():
     fixed = ("fixed@0.1", "fixed@1")
+    geom_fixed = {
+        "sel_fixed": 0.9505,
+        "sel_auto": 0.9500,
+        "conf_free": 0.98,
+        "conf_fixed": 0.95,
+        "conf_auto": 0.96,
+    }
+    lin_free = {
+        "sel_fixed": 0.95,
+        "sel_auto": 0.96,
+        "conf_free": 0.94,
+        "conf_fixed": 0.97,
+        "conf_auto": 0.97,
+    }
+    df, exp = _synth_table(geom_mults=geom_fixed, lin_mults=lin_free)
+
+    # Primary verdict follows geometric; linear verdict reported beside it.
+    res_dual = summary_mod.summarize_results(
+        df, expected_slots=exp, fixed_candidates=fixed, n_boot=200
+    )
+    assert res_dual["primary_pooling"] == "geometric"
+    assert res_dual["rule1_winner"] == "fixed@1"
+    assert res_dual["verdict"] == "default_fixed"
+    assert res_dual["linear"]["verdict"] == "default_free"
+    report = summary_mod.format_report(res_dual)
+    assert "[geometric] verdict: default_fixed" in report
+    assert "[linear] verdict: default_free" in report
 
     # Missing slot -> undecided.
-    df, exp = _synth_table(
-        sel_fixed_mult=0.95,
-        sel_auto_mult=0.95,
-        conf_free_mult=0.98,
-        conf_fixed_mult=0.95,
-        conf_auto_mult=0.95,
-    )
     res_miss = summary_mod.summarize_results(
         df.iloc[:-1], expected_slots=exp, fixed_candidates=fixed, n_boot=200
     )
     assert res_miss["verdict"] == "undecided"
     assert res_miss["n_missing"] == 1
 
-    # Failed row -> undecided.
+    # Non-OOM failed row -> undecided, unless superseded by later ok row.
     df_fail = df.copy()
     df_fail.loc[0, "status"] = "error"
     res_fail = summary_mod.summarize_results(
@@ -372,28 +567,35 @@ def test_summary_rules_and_completeness():
     assert res_fail["verdict"] == "undecided"
     assert res_fail["n_failed"] == 1
 
-    # Rule 1 tie-break (< 0.1% favors fixed) + Rule 2a (default_fixed).
-    df_tie, exp_tie = _synth_table(
-        sel_fixed_mult=0.9505,
-        sel_auto_mult=0.9500,
-        conf_free_mult=0.98,
-        conf_fixed_mult=0.95,
-        conf_auto_mult=0.96,
+    df_retried = pd.concat([df_fail, df.iloc[[0]]], ignore_index=True)
+    res_retried = summary_mod.summarize_results(
+        df_retried, expected_slots=exp, fixed_candidates=fixed, n_boot=200
     )
-    res_tie = summary_mod.summarize_results(
-        df_tie, expected_slots=exp_tie, fixed_candidates=fixed, n_boot=200
-    )
-    assert res_tie["rule1_winner"] == "fixed@1"
-    assert res_tie["verdict"] == "default_fixed"
-    assert res_tie["guide_note_equal_unbeaten"] is False
+    assert res_retried["verdict"] == "default_fixed"
 
-    # Rule 1 automatic wins (> 0.1%) + Rule 2a (default_automatic).
+    # OOM row excludes its full (dataset, fold, member_set, n_val, pooling).
+    df_oom = df.copy()
+    df_oom.loc[0, "status"] = "oom"
+    df_oom.loc[0, "error"] = "CUDA out of memory"
+    res_oom = summary_mod.summarize_results(
+        df_oom, expected_slots=exp, fixed_candidates=fixed, n_boot=200
+    )
+    assert res_oom["verdict"] == "default_fixed"
+    assert res_oom["n_oom_excluded_cases"] == 1
+    assert res_oom["n_oom_excluded_slots"] == 5
+    oom_report = summary_mod.format_report(res_oom)
+    assert "oom_excluded_cases (1):" in oom_report
+    assert "selection_0" in oom_report
+
+    # Rule 1 automatic win + Rule 2b small-val tie + Rule 4 equal unbeaten.
     df_auto, exp_auto = _synth_table(
-        sel_fixed_mult=0.96,
-        sel_auto_mult=0.94,
-        conf_free_mult=0.98,
-        conf_fixed_mult=0.97,
-        conf_auto_mult=0.94,
+        geom_mults={
+            "sel_fixed": 0.96,
+            "sel_auto": 0.94,
+            "conf_free": 0.98,
+            "conf_fixed": 0.97,
+            "conf_auto": 0.94,
+        }
     )
     res_auto = summary_mod.summarize_results(
         df_auto, expected_slots=exp_auto, fixed_candidates=fixed, n_boot=200
@@ -401,13 +603,14 @@ def test_summary_rules_and_completeness():
     assert res_auto["rule1_winner"] == "automatic"
     assert res_auto["verdict"] == "default_automatic"
 
-    # Rule 2b: overall tie with free, >= 0.5% gain at n_val=50 -> default_fixed.
     df_50, exp_50 = _synth_table(
-        sel_fixed_mult=0.95,
-        sel_auto_mult=0.96,
-        conf_free_mult=0.98,
-        conf_fixed_mult=0.99,
-        conf_auto_mult=0.99,
+        geom_mults={
+            "sel_fixed": 0.95,
+            "sel_auto": 0.96,
+            "conf_free": 0.98,
+            "conf_fixed": 0.99,
+            "conf_auto": 0.99,
+        },
         conf_fixed_50_mult=0.97,
     )
     res_50 = summary_mod.summarize_results(
@@ -415,26 +618,14 @@ def test_summary_rules_and_completeness():
     )
     assert res_50["verdict"] == "default_fixed"
 
-    # Rule 3: neither 2a nor 2b -> default_free.
-    df_free, exp_free = _synth_table(
-        sel_fixed_mult=0.95,
-        sel_auto_mult=0.96,
-        conf_free_mult=0.95,
-        conf_fixed_mult=0.97,
-        conf_auto_mult=0.97,
-    )
-    res_free = summary_mod.summarize_results(
-        df_free, expected_slots=exp_free, fixed_candidates=fixed, n_boot=200
-    )
-    assert res_free["verdict"] == "default_free"
-
-    # Rule 4: nothing beats equal on confirmation -> flag set.
     df_eq, exp_eq = _synth_table(
-        sel_fixed_mult=0.99,
-        sel_auto_mult=0.99,
-        conf_free_mult=1.02,
-        conf_fixed_mult=1.01,
-        conf_auto_mult=1.01,
+        geom_mults={
+            "sel_fixed": 0.99,
+            "sel_auto": 0.99,
+            "conf_free": 1.02,
+            "conf_fixed": 1.01,
+            "conf_auto": 1.01,
+        }
     )
     res_eq = summary_mod.summarize_results(
         df_eq, expected_slots=exp_eq, fixed_candidates=fixed, n_boot=200
