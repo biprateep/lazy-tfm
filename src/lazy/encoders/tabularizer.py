@@ -5528,6 +5528,8 @@ def _numeric_values(
     return frame.to_numpy(dtype=np.float64)
 
 
+# Minimum float64 table size (256 MiB) for large-table low-memory routes.
+_LARGE_TABLE_BYTES = 256 * 1024 * 1024
 # Byte budgets and row floor for chunked moments, standardization, projection,
 # and total-variance accumulation on wide embeddings.
 _MOMENT_CHUNK_BYTES = 32 * 1024 * 1024
@@ -6208,6 +6210,7 @@ class _Standardizing(abc.ABC):
             self.rowwise
             and n_rows > 0
             and total_width > 0
+            and 8 * n_rows * total_width >= _LARGE_TABLE_BYTES
             and not array_api_compat.is_torch_array(others)
             and all(not array_api_compat.is_torch_array(b) for b in blocks)
         ):
