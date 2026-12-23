@@ -2836,18 +2836,26 @@ def test_shrinkage_linear_exact_2_and_3_member_oracles():
 
 def test_shrinkage_crps_affine_target_rescaling_invariance():
     rng = np.random.default_rng(752)
-    y = rng.normal(0.0, 1.0, size=35)
-    edges = np.linspace(-5.0, 5.0, 31)
+    step = 2.0**16
+    y = np.round(rng.normal(0.0, 1.0, size=35) * step) / step
+    edges = np.arange(-5.0, 5.25, 0.25)
     quants = np.linspace(0.05, 0.95, 19)
     h0 = _hist_from_gaussians(edges, y + 0.05, 0.45)
     h1 = _hist_from_gaussians(edges, y + 0.9, 1.1)
     h2 = _hist_from_gaussians(edges, y - 0.5, 0.8)
-    q0 = _quant_from_gaussians(quants, y + 0.05, 0.45)
-    q1 = _quant_from_gaussians(quants, y + 0.9, 1.1)
-    q2 = _quant_from_gaussians(quants, y - 0.5, 0.8)
+    q0, q1, q2 = (
+        distributions.QuantileDistribution(
+            q.quants, np.round(q.locs * step) / step
+        )
+        for q in (
+            _quant_from_gaussians(quants, y + 0.05, 0.45),
+            _quant_from_gaussians(quants, y + 0.9, 1.1),
+            _quant_from_gaussians(quants, y - 0.5, 0.8),
+        )
+    )
     base_grid = grid_lib.Grid.from_edges(edges, normalization="histogram")
 
-    transforms = ((1000.0, -50.0), (1e-3, 25.0), (7.5, 0.0))
+    transforms = ((1024.0, -50.0), (2.0**-10, 25.0), (8.0, 0.0))
     for lam in (0.0, 0.25, 2.0, 50.0):
         # Linear CRPS (native and explicit grid).
         for use_grid in (False, True):
