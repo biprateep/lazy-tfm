@@ -1209,3 +1209,92 @@ def test_skewed_group_stays_in_support_not_deciding() -> None:
         for i in range(4):
             for j in range(i + 1, 4):
                 assert not (part_groups[i] & part_groups[j])
+
+
+@pytest.mark.parametrize("with_classes", [False, True])
+def test_grouped_resolve_split_succeeds_across_400_feasible_draws(
+    with_classes: bool,
+) -> None:
+    rng = np.random.default_rng(2026 + int(with_classes))
+    reducer = encoders.AdaptiveReducer(random_state=0)
+    fixed_sizes = [20, 15, 1, 1, 1]
+    for draw in range(400):
+        if draw < 20:
+            sizes = fixed_sizes
+        else:
+            n_g = int(rng.integers(5, 13))
+            raw = rng.dirichlet(np.full(n_g, 0.5)) * float(rng.integers(24, 90))
+            sizes = [max(1, int(round(s))) for s in raw]
+            while sum(sizes) < 6:
+                sizes[0] += 1
+        groups = np.repeat(np.arange(len(sizes)), sizes)
+        n_rows = len(groups)
+        X = np.zeros((n_rows, 2), dtype=np.float64)
+        y = np.arange(n_rows, dtype=np.float64)
+        codes = np.arange(n_rows, dtype=np.intp) % 2 if with_classes else None
+        (support, queries, choosing, deciding), _, prov = reducer.resolve_split(
+            X, y, np.random.default_rng(draw), groups=groups, stratify=codes
+        )
+        assert prov.grouped is True
+        assert len(support) >= 1 and len(queries) >= 1
+        assert len(choosing) >= 1 and len(deciding) >= 2
+        if codes is not None:
+            assert {0, 1} <= set(codes[support].tolist())
+        part_groups = [
+            set(groups[p].tolist())
+            for p in (support, queries, choosing, deciding)
+        ]
+        for i in range(4):
+            for j in range(i + 1, 4):
+                assert not (part_groups[i] & part_groups[j])
+
+
+def test_group_shortage_errors_name_counts_and_opt_out() -> None:
+    X, y, _ = _make_dataset(n_rows=40, seed=19)
+    two_groups = np.repeat([0, 1], 20)
+    with sklearn.config_context(enable_metadata_routing=True):
+        tab = lazy.Tabularizer(
+            {"curve": lazy.image.Pixels(size=1, n_channels=4)},
+            n_columns=2,
+            table="reduce",
+            reducer="pls",
+            statistics=False,
+        )
+        pipe = sklearn_pipeline.make_pipeline(tab, linear_model.Ridge())
+        with pytest.raises(ValueError) as exc_info:
+            model_selection.GridSearchCV(
+                pipe,
+                {"ridge__alpha": [1.0]},
+                cv=model_selection.GroupKFold(n_splits=2),
+                error_score="raise",
+            ).fit(X, y, groups=two_groups)
+        msg = str(exc_info.value)
+        assert "at least 2 distinct groups" in msg
+        assert "got 1" in msg
+        assert "set_fit_request(groups=False)" in msg
+
+        tab_off = lazy.Tabularizer(
+            {"curve": lazy.image.Pixels(size=1, n_channels=4)},
+            n_columns=2,
+            table="reduce",
+            reducer="pls",
+            statistics=False,
+        ).set_fit_request(groups=False)
+        pipe_off = sklearn_pipeline.make_pipeline(tab_off, linear_model.Ridge())
+        model_selection.GridSearchCV(
+            pipe_off,
+            {"ridge__alpha": [1.0]},
+            cv=model_selection.GroupKFold(n_splits=2),
+            error_score="raise",
+        ).fit(X, y, groups=two_groups)
+
+    three_groups = np.arange(len(y)) % 3
+    reducer = encoders.AdaptiveReducer(random_state=0)
+    with pytest.raises(ValueError) as red_exc:
+        reducer.resolve_split(
+            X, y, np.random.default_rng(0), groups=three_groups
+        )
+    red_msg = str(red_exc.value)
+    assert "got 3 distinct group(s)" in red_msg
+    assert "at least 4" in red_msg
+    assert "set_fit_request(groups=False)" in red_msg

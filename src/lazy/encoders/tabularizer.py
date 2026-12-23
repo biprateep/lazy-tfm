@@ -4598,7 +4598,8 @@ def _resolve_pls_full(
         if n_groups < 2:
             raise ValueError(
                 "pls cross-validation with groups requires at least 2 distinct"
-                " groups"
+                f" groups, got {n_groups}; call set_fit_request(groups=False)"
+                " on Tabularizer to ignore groups"
             )
         spec: Any = min(_PLS_FOLDS, n_groups)
     else:

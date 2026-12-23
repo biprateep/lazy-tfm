@@ -650,21 +650,25 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
                 rng,
                 groups=grp,
                 stratify=codes,
+                min_first=(
+                    2 if codes is None else max(2, len(np.unique(codes)))
+                ),
+                min_first_groups=2,
                 min_second=(1 if module else 3),
                 min_second_groups=(1 if module else 2),
             )
-            is_chrono = bool(
-                train_pool.size
-                and held_pool.size
-                and int(train_pool.max()) < int(held_pool.min())
-            )
+            is_chrono = False
             prov = _validation.SplitProvenance(
                 kind="holdout",
                 n_rows=n_rows,
                 n_splits=1,
                 splitter_name=None,
                 grouped=True,
-                chronological=is_chrono,
+                chronological=bool(
+                    train_pool.size
+                    and held_pool.size
+                    and int(train_pool.max()) < int(held_pool.min())
+                ),
                 covered_rows=held_pool,
                 uncovered_rows=train_pool,
                 random_state=self.random_state,
@@ -729,9 +733,20 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             f"{name} ({got} < {req})" for name, got, req in needed if got < req
         ]
         if bad:
+            extra = ""
+            if grp is not None:
+                n_groups = len(set(grp.tolist()))
+                need_groups = 3 if module else 4
+                extra = (
+                    f" (got {n_groups} distinct group(s); grouped split needs"
+                    f" at least {need_groups}; call"
+                    " set_fit_request(groups=False) on Tabularizer to ignore"
+                    " groups)"
+                )
             raise ValueError(
                 "cannot partition rows into valid adaptive reducer parts: "
                 + ", ".join(bad)
+                + extra
             )
         if codes is not None and not (
             set(np.unique(codes).tolist()) <= set(codes[support].tolist())
@@ -772,6 +787,8 @@ def _split_two(
     groups: np.ndarray[Any, Any] | None = None,
     stratify: _typing.IntArray | None = None,
     chronological: bool = False,
+    min_first: int = 1,
+    min_first_groups: int = 1,
     min_second: int = 1,
     min_second_groups: int = 1,
 ) -> tuple[_typing.IntArray, _typing.IntArray]:
@@ -787,15 +804,24 @@ def _split_two(
 
     def score(
         first: _typing.IntArray, second: _typing.IntArray
-    ) -> tuple[int, int, int, int]:
+    ) -> tuple[int, int, int, int, int]:
         missing = (
             0
             if (all_classes is None or stratify is None)
             else len(all_classes - set(stratify[first].tolist()))
         )
+        short_groups = 0
+        if groups is not None:
+            n_fg = len(set(groups[first].tolist()))
+            n_sg = len(set(groups[second].tolist()))
+            short_groups = int(n_fg < min_first_groups) + int(
+                n_sg < min_second_groups
+            )
+        short_rows = int(len(first) < min_first) + int(len(second) < min_second)
         return (
+            short_groups,
+            short_rows,
             missing,
-            int(len(second) < min_second),
             abs(len(second) - target_second),
             len(second),
         )
@@ -832,11 +858,11 @@ def _split_two(
             else n_groups
         )
         k = max(2, min(n_groups, cap, k))
-        y_strat = (
-            np.zeros(n, dtype=np.intp)
-            if stratify is None
-            else stratify[ordered]
-        )
+        y_strat = np.zeros(n, dtype=np.intp)
+        if stratify is not None:
+            _, counts = np.unique(stratify[ordered], return_counts=True)
+            if len(counts) >= 2 and int(counts.min()) >= k:
+                y_strat = stratify[ordered]
         splitter = model_selection.StratifiedGroupKFold(
             n_splits=k, shuffle=True, random_state=seed
         )
@@ -854,7 +880,27 @@ def _split_two(
             )
             for tr, va in folds
         ]
-        return min(cands, key=lambda pair: score(*pair))
+        best = min(cands, key=lambda pair: score(*pair))
+        best_score = score(*best)
+        if (best_score[0] > 0 or best_score[1] > 0) and (
+            n_groups >= min_first_groups + min_second_groups
+        ):
+            n_test_g = max(
+                min_second_groups,
+                min(
+                    n_groups - min_first_groups,
+                    round(second_fraction * n_groups),
+                ),
+            )
+            gss = model_selection.GroupShuffleSplit(
+                n_splits=16, test_size=n_test_g, random_state=seed
+            )
+            extra = [
+                (np.sort(ordered[tr]), np.sort(ordered[va]))
+                for tr, va in gss.split(ordered, groups=g)
+            ]
+            best = min([*cands, *extra], key=lambda pair: score(*pair))
+        return best
     strat_y: _typing.IntArray | None = None
     if stratify is not None and all_classes is not None:
         labels = stratify[ordered]
