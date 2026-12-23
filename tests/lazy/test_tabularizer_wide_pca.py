@@ -56,25 +56,35 @@ def test_chunked_finite_moments_match_unchunked_with_missing_and_constants(
     monkeypatch,
 ):
     rng = np.random.default_rng(9701)
-    values = rng.normal(size=(35, 12))
-    values[:, 0] = 5.0  # constant
-    values[:, 1] = np.nan  # all missing
-    values[3, 2] = np.nan
-    values[7, 2] = np.inf
-    values[11, 3] = -np.inf
-    values[0:30, 4] = 2.0
-    values[30:, 4] = 2.0 + 1e-12
+    base = rng.normal(size=(35, 13))
+    base[:, 0] = 5.0  # constant
+    base[:, 1] = np.nan  # all missing
+    base[3, 2] = np.nan
+    base[7, 2] = np.inf
+    base[11, 3] = -np.inf
+    base[0:30, 4] = 2.0
+    base[30:, 4] = 2.0 + 1e-12
     eps = float(np.finfo(np.float32).eps)
 
-    want_mean, want_scale, want_varies = tabularizer._finite_moments(
-        values, eps
-    )
-    monkeypatch.setattr(tabularizer, "_MOMENT_CHUNK_BYTES", 8 * 12 * 6)
-    got_mean, got_scale, got_varies = tabularizer._finite_moments(values, eps)
-
-    np.testing.assert_allclose(got_mean, want_mean, rtol=1e-14, atol=1e-15)
-    np.testing.assert_allclose(got_scale, want_scale, rtol=1e-14, atol=1e-15)
-    np.testing.assert_array_equal(got_varies, want_varies)
+    for order in ("C", "F"):
+        values = np.array(base, order=order, copy=True)
+        monkeypatch.setattr(
+            tabularizer, "_MOMENT_CHUNK_BYTES", 32 * 1024 * 1024
+        )
+        want_mean, want_scale, want_varies = tabularizer._finite_moments(
+            values, eps
+        )
+        # step = 4 and step = 2 both leave 13 % step == 1 trailing column.
+        for tile_cols in (4, 2):
+            monkeypatch.setattr(
+                tabularizer, "_MOMENT_CHUNK_BYTES", 8 * len(values) * tile_cols
+            )
+            got_mean, got_scale, got_varies = tabularizer._finite_moments(
+                values, eps
+            )
+            np.testing.assert_array_equal(got_mean, want_mean)
+            np.testing.assert_array_equal(got_scale, want_scale)
+            np.testing.assert_array_equal(got_varies, want_varies)
 
 
 def test_in_place_standardization_preserves_inputs_and_matches_reference(
@@ -178,7 +188,44 @@ def test_blocked_projection_single_block_empty_spans_torch_and_module(
     rng = np.random.default_rng(9704)
     block = rng.normal(size=(20, 12))
     others = rng.normal(size=(20, 2))
-    assert tabularizer._side_by_side([block], others) is block
+    copied = tabularizer._side_by_side([block], others)
+    assert copied is not block
+    assert not np.shares_memory(copied, block)
+    np.testing.assert_array_equal(copied, block)
+
+    passthrough = tabularizer._Passthrough(feature_names=[], feature_sources=[])
+    passed_out = passthrough.reduce(
+        [block],
+        others,
+        (np.zeros(12), np.ones(12), np.zeros(2), np.ones(2)),
+    )
+    assert not np.shares_memory(passed_out, block)
+    np.testing.assert_array_equal(passed_out, block)
+
+    # _standardized skips _side_by_side for a single block without mutating it.
+    block_orig = block.copy()
+    std_moments = (
+        rng.normal(size=12),
+        np.abs(rng.normal(size=12)) + 0.5,
+        rng.normal(size=2),
+        np.abs(rng.normal(size=2)) + 0.5,
+    )
+    want_joined, _ = tabularizer._standardized(
+        [block[:, :6], block[:, 6:]], others, *std_moments
+    )
+    want_absent = np.all(np.isnan(block), axis=1, keepdims=True)
+
+    def _no_side_by_side(*args, **kwargs):
+        raise AssertionError("_side_by_side should not be called")
+
+    monkeypatch.setattr(tabularizer, "_side_by_side", _no_side_by_side)
+    got_joined, got_absent = tabularizer._standardized(
+        [block], others, *std_moments
+    )
+    np.testing.assert_array_equal(got_joined, want_joined)
+    np.testing.assert_array_equal(got_absent, want_absent)
+    np.testing.assert_array_equal(block, block_orig)
+    monkeypatch.undo()
 
     # Empty spans skip _standardized completely.
     empty = tabularizer._Components(

@@ -5649,6 +5649,36 @@ def _standardize_table(
     return buf
 
 
+def _finite_moments_tile(
+    values: _typing.FloatArray, eps: float
+) -> tuple[_typing.FloatArray, _typing.FloatArray, npt.NDArray[np.bool_]]:
+    """The mean and standard deviation of each column in one tile.
+
+    Args:
+        values: Column slice of one source in the context, shape
+            ``(n_rows, n_tile_columns)``.
+        eps: The machine epsilon of the precision the source was
+            computed in.
+
+    Returns:
+        A tuple ``(mean, scale, varies)``, each of shape
+        ``(n_tile_columns,)``.
+    """
+    finite = np.isfinite(values)
+    count = np.maximum(finite.sum(axis=0), 1)
+    mean = np.where(finite, values, 0.0).sum(axis=0) / count
+    variance = np.where(finite, values - mean, 0.0) ** 2
+    scale = np.sqrt(variance.sum(axis=0) / count)
+    # Equal values are constant whatever the rounding of their mean, whose
+    # error grows with the rows summed. A column constant but for rounding
+    # has a scale of that rounding, relative to its value: a column in
+    # small units still varies.
+    highest = values.max(axis=0, where=finite, initial=-np.inf)
+    lowest = values.min(axis=0, where=finite, initial=np.inf)
+    varying = (highest > lowest) & (scale > 10 * eps * np.abs(mean))
+    return mean, np.where(varying, scale, 1.0), varying
+
+
 def _finite_moments(
     values: _typing.FloatArray, eps: float
 ) -> tuple[_typing.FloatArray, _typing.FloatArray, npt.NDArray[np.bool_]]:
@@ -5668,46 +5698,27 @@ def _finite_moments(
         varies.
     """
     n_rows, n_cols = values.shape
-    step = _chunk_rows(n_rows, n_cols, _MOMENT_CHUNK_BYTES)
-    if n_rows <= step:
-        finite = np.isfinite(values)
-        count = np.maximum(finite.sum(axis=0), 1)
-        mean = np.where(finite, values, 0.0).sum(axis=0) / count
-        variance = np.where(finite, values - mean, 0.0) ** 2
-        scale = np.sqrt(variance.sum(axis=0) / count)
-        # Equal values are constant whatever the rounding of their mean, whose
-        # error grows with the rows summed. A column constant but for rounding
-        # has a scale of that rounding, relative to its value: a column in
-        # small units still varies.
-        highest = values.max(axis=0, where=finite, initial=-np.inf)
-        lowest = values.min(axis=0, where=finite, initial=np.inf)
-        varying = (highest > lowest) & (scale > 10 * eps * np.abs(mean))
-        return mean, np.where(varying, scale, 1.0), varying
-    counts = np.zeros(n_cols, dtype=np.int64)
-    totals = np.zeros(n_cols, dtype=np.float64)
-    highest = np.full(n_cols, -np.inf, dtype=np.float64)
-    lowest = np.full(n_cols, np.inf, dtype=np.float64)
-    for start in range(0, n_rows, step):
-        chunk = values[start : start + step]
-        finite = np.isfinite(chunk)
-        counts += finite.sum(axis=0)
-        totals += np.where(finite, chunk, 0.0).sum(axis=0)
-        highest = np.fmax(
-            highest, chunk.max(axis=0, where=finite, initial=-np.inf)
+    step = max(2, _MOMENT_CHUNK_BYTES // max(8 * n_rows, 1))
+    if n_cols <= step:
+        return _finite_moments_tile(values, eps)
+    mean = np.empty(n_cols, dtype=np.float64)
+    scale = np.empty(n_cols, dtype=np.float64)
+    varying = np.empty(n_cols, dtype=bool)
+    start = 0
+    while start < n_cols:
+        end = min(start + step, n_cols)
+        # Avoid a 1-column trailing tile, which numpy can sum in a different
+        # order than a multi-column slice.
+        if n_cols - end == 1:
+            end = n_cols
+        tile_mean, tile_scale, tile_varying = _finite_moments_tile(
+            values[:, start:end], eps
         )
-        lowest = np.fmin(
-            lowest, chunk.min(axis=0, where=finite, initial=np.inf)
-        )
-    count = np.maximum(counts, 1)
-    mean = totals / count
-    sq_totals = np.zeros(n_cols, dtype=np.float64)
-    for start in range(0, n_rows, step):
-        chunk = values[start : start + step]
-        finite = np.isfinite(chunk)
-        sq_totals += (np.where(finite, chunk - mean, 0.0) ** 2).sum(axis=0)
-    scale = np.sqrt(sq_totals / count)
-    varying = (highest > lowest) & (scale > 10 * eps * np.abs(mean))
-    return mean, np.where(varying, scale, 1.0), varying
+        mean[start:end] = tile_mean
+        scale[start:end] = tile_scale
+        varying[start:end] = tile_varying
+        start = end
+    return mean, scale, varying
 
 
 def _frame(X: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
@@ -5988,8 +5999,6 @@ def _side_by_side(blocks: Sequence[Any], others: Any) -> Any:
     """
     if not blocks:
         return others[:, :0]
-    if len(blocks) == 1:
-        return blocks[0]
     xp = array_api_compat.array_namespace(*blocks)
     return xp.concat(list(blocks), axis=1)
 
@@ -6057,7 +6066,8 @@ def _standardized(
         (n_rows, n_item_sources), one column per source of items, an
         embedding or a block of statistics.
     """
-    wide = _side_by_side(blocks, others)
+    # _standardized never mutates wide, so a single block needs no copy.
+    wide = blocks[0] if len(blocks) == 1 else _side_by_side(blocks, others)
     xp = array_api_compat.array_namespace(wide)
     absent = (
         xp.stack([xp.all(xp.isnan(block), axis=1) for block in blocks], axis=1)
