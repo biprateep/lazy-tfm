@@ -2,7 +2,7 @@
 # Copyright (c) 2025 Biprateep Dey
 """Causal loading and windowing for multi-target forecasting benchmarks.
 
-Parquet files are fetched exclusively through
+Parquet and Arrow IPC stream files are fetched exclusively through
 :func:`huggingface_hub.hf_hub_download` (honoring ``HF_HUB_OFFLINE``), verified
 against pinned SHA-256 digests via :mod:`lazy._checksum`, and read with
 :mod:`pyarrow` (the ``multabench`` extra).
@@ -15,7 +15,8 @@ import dataclasses
 import math
 import os
 import pathlib
-from typing import Any
+import re
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -24,6 +25,38 @@ from lazy import _checksum
 
 SERIES_COLUMN = "series"
 """Feature column holding each row's past-observed context window."""
+
+_LEGACY_FREQ = {
+    "A": "YE",
+    "AS": "YS",
+    "Y": "YE",
+    "Q": "QE",
+    "M": "ME",
+    "H": "h",
+    "T": "min",
+    "S": "s",
+    "L": "ms",
+    "U": "us",
+    "N": "ns",
+}
+_FREQ_RE = re.compile(r"^(\d*)([A-Za-z]+)(-[A-Za-z]+)?$")
+_TEST_SPLIT = 0.1
+_MAX_WINDOW = 20
+
+
+@dataclasses.dataclass(frozen=True)
+class ForecastFile:
+    """One pinned file inside a forecasting dataset repository.
+
+    Attributes:
+        path: Relative path to the file inside the repository.
+        sha256: Pinned 64-character lowercase hex SHA-256 digest.
+        size_bytes: Exact file size in bytes at the task revision.
+    """
+
+    path: str
+    sha256: str
+    size_bytes: int
 
 
 @dataclasses.dataclass(frozen=True)
@@ -37,9 +70,11 @@ class ForecastTask:
         source: Source family label used for grouped reporting.
         repo_id: Hugging Face Hub dataset repository identifier.
         revision: Pinned 40-character Hugging Face commit hash.
-        parquet_path: Relative path to the parquet file inside the repository.
-        sha256: Pinned 64-character lowercase hex SHA-256 digest.
-        size_bytes: Exact parquet file size in bytes at ``revision``.
+        parquet_path: Relative path to a single legacy parquet file inside the
+            repository (superseded by ``files`` when non-empty).
+        sha256: Pinned 64-character lowercase hex SHA-256 digest for
+            ``parquet_path``.
+        size_bytes: Exact file size in bytes for ``parquet_path``.
         n_series: Number of entity series reported upstream.
         targets: Ordered target column names.
         known_dynamic_columns: Covariate columns known at forecast horizon
@@ -49,7 +84,8 @@ class ForecastTask:
         static_columns: Time-invariant entity metadata columns.
         horizon: Forecast horizon ``H`` in time steps (``>= 1``).
         num_windows: Number of non-overlapping evaluation windows ``W``
-            (``>= 1``).
+            (``>= 1``), or ``None`` to derive ``W`` dynamically from series
+            length and horizon.
         seasonality: Seasonal lag period ``S`` in time steps.
         source_url: Upstream source page whose terms apply.
         default_n_rows: Finite row count (train plus test) for ``targets[0]``
@@ -57,6 +93,16 @@ class ForecastTask:
             ``n_test=None``).
         default_n_features: Feature column count (including ``"series"``) for
             ``targets[0]`` under default options.
+        files: Ordered shard specifications for single- or multi-file tasks.
+        file_format: Storage format, ``"parquet"`` or ``"arrow_ipc"``.
+        offset: Optional split boundary offset (negative counts from series
+            end) used to place test origin 0.
+        freq: Optional pandas frequency string overriding per-row metadata.
+        license: Upstream license label and terms summary.
+        overlaps_fev_bench: Matching ``fev_bench/*`` task names, if any.
+        overlaps_benchmarks: Matching task names in other benchmark suites
+            (e.g. ``chronos/*``), if any.
+        training_overlap_note: Sourced encoder training-overlap notes.
     """
 
     name: str
@@ -65,27 +111,53 @@ class ForecastTask:
     source: str
     repo_id: str
     revision: str
-    parquet_path: str
-    sha256: str
-    size_bytes: int
-    n_series: int
-    targets: tuple[str, ...]
-    known_dynamic_columns: tuple[str, ...]
-    past_dynamic_columns: tuple[str, ...]
-    static_columns: tuple[str, ...]
-    horizon: int
-    num_windows: int
-    seasonality: int
-    source_url: str
+    parquet_path: str = ""
+    sha256: str = ""
+    size_bytes: int = 0
+    n_series: int = 0
+    targets: tuple[str, ...] = ()
+    known_dynamic_columns: tuple[str, ...] = ()
+    past_dynamic_columns: tuple[str, ...] = ()
+    static_columns: tuple[str, ...] = ()
+    horizon: int = 1
+    num_windows: int | None = None
+    seasonality: int = 1
+    source_url: str = ""
     default_n_rows: int = 0
     default_n_features: int = 0
+    files: tuple[ForecastFile, ...] = ()
+    file_format: Literal["parquet", "arrow_ipc"] = "parquet"
+    offset: int | None = None
+    freq: str | None = None
+    license: str = ""
+    overlaps_fev_bench: tuple[str, ...] = ()
+    overlaps_benchmarks: tuple[str, ...] = ()
+    training_overlap_note: str = ""
+
+    @property
+    def resolved_files(self) -> tuple[ForecastFile, ...]:
+        """Ordered pinned files for this task."""
+        if self.files:
+            return self.files
+        if self.parquet_path:
+            return (
+                ForecastFile(self.parquet_path, self.sha256, self.size_bytes),
+            )
+        return ()
+
+    @property
+    def total_size_bytes(self) -> int:
+        """Total download size across all pinned files in bytes."""
+        return sum(spec.size_bytes for spec in self.resolved_files)
 
     @property
     def url(self) -> str:
-        """Pinned Hugging Face Hub blob URL for this task's parquet file."""
+        """Pinned Hugging Face Hub blob URL for this task's primary file."""
+        resolved = self.resolved_files
+        path = resolved[0].path if resolved else self.parquet_path
         return (
             f"https://huggingface.co/datasets/{self.repo_id}/blob/"
-            f"{self.revision}/{self.parquet_path}"
+            f"{self.revision}/{path}"
         )
 
     @property
@@ -243,23 +315,24 @@ def _offline() -> bool:
     return os.environ.get("HF_HUB_OFFLINE", "").lower() in ("1", "true", "yes")
 
 
-def _require_pyarrow() -> Any:
-    """Imports ``pyarrow.parquet``, naming the ``multabench`` extra if absent.
+def _require_pyarrow() -> tuple[Any, Any]:
+    """Imports ``pyarrow`` and ``pyarrow.parquet``, naming ``multabench``.
 
     Raises:
         ImportError: If ``pyarrow`` itself is not installed, or re-raises any
             transitive import failure untouched.
     """
     try:
+        import pyarrow as pa  # noqa: PLC0415 - optional extra.
         import pyarrow.parquet as pq  # noqa: PLC0415 - optional extra.
     except ImportError as error:
         if (error.name or "").partition(".")[0] != "pyarrow":
             raise
         raise ImportError(
-            "Forecasting benchmark tables are parquet files, which pyarrow"
-            " reads: pip install 'lazy-tfm[multabench]'"
+            "Forecasting benchmark tables require pyarrow:"
+            " pip install 'lazy-tfm[multabench]'"
         ) from error
-    return pq
+    return pa, pq
 
 
 def _validate_positive_int(
@@ -292,29 +365,40 @@ def _validate_target(task: ForecastTask, target: str | None) -> str:
     return target
 
 
-def _cached_file(task: ForecastTask, folder: pathlib.Path) -> pathlib.Path:
-    """Returns a checksum-verified local parquet path, downloading if absent."""
-    target = folder / task.parquet_path
-    if target.is_file():
-        _checksum.verify_path(target, task.sha256, task.parquet_path)
-        return target
-    fetched = _fetch(task, folder)
-    try:
-        _checksum.verify_path(fetched, task.sha256, task.parquet_path)
-    except OSError:
-        fetched.unlink(missing_ok=True)
-        raise
-    return fetched
+def _cached_files(
+    task: ForecastTask, folder: pathlib.Path
+) -> list[pathlib.Path]:
+    """Returns checksum-verified local paths, downloading missing shards."""
+    resolved = task.resolved_files
+    if not resolved:
+        raise ValueError(f"task {task.task_id!r} defines no files")
+    paths: list[pathlib.Path] = []
+    for spec in resolved:
+        target = folder / spec.path
+        if target.is_file():
+            _checksum.verify_path(target, spec.sha256, spec.path)
+            paths.append(target)
+            continue
+        fetched = _fetch(task, spec.path, folder)
+        try:
+            _checksum.verify_path(fetched, spec.sha256, spec.path)
+        except OSError:
+            fetched.unlink(missing_ok=True)
+            raise
+        paths.append(fetched)
+    return paths
 
 
-def _fetch(task: ForecastTask, folder: pathlib.Path) -> pathlib.Path:
-    """Downloads one parquet file at the pinned Hub commit."""
+def _fetch(
+    task: ForecastTask, filename: str, folder: pathlib.Path
+) -> pathlib.Path:
+    """Downloads one file at the pinned Hub commit."""
     import huggingface_hub  # noqa: PLC0415 - kept out of `import lazy`.
 
     return pathlib.Path(
         huggingface_hub.hf_hub_download(
             repo_id=task.repo_id,
-            filename=task.parquet_path,
+            filename=filename,
             repo_type="dataset",
             revision=task.revision,
             local_dir=folder,
@@ -323,38 +407,59 @@ def _fetch(task: ForecastTask, folder: pathlib.Path) -> pathlib.Path:
     )
 
 
-def _to_float64(values: Sequence[Any]) -> np.ndarray:
-    """Converts a sequence column entry to 1-D ``float64`` with NaNs."""
-    return np.fromiter(
-        (np.nan if v is None else float(v) for v in values),
-        dtype=np.float64,
-        count=len(values),
-    )
+def _normalize_freq(freq: str) -> str:
+    """Normalizes legacy pandas frequency aliases to pandas 3 names."""
+    match = _FREQ_RE.fullmatch(freq.strip())
+    if match is None:
+        return freq
+    mult, unit, anchor = match.groups()
+    mapped = _LEGACY_FREQ.get(unit, unit)
+    return f"{mult}{mapped}{anchor or ''}"
 
 
-def load_entities(task: ForecastTask, root: pathlib.Path) -> list[EntitySeries]:
-    """Downloads a task parquet once, verifies SHA-256, and reads entities.
+def _is_nested_sequence(value: Any) -> bool:
+    """True when ``value`` is a non-empty sequence of sequences/arrays."""
+    if not isinstance(value, (list, tuple, np.ndarray)) or len(value) == 0:
+        return False
+    first = value[0]
+    return isinstance(first, (list, tuple, np.ndarray))
 
-    Checks for ``pyarrow`` before touching the cache or calling Hugging Face
-    Hub.
 
-    Args:
-        task: Pinned task definition.
-        root: Cache root directory (``data_home()``).
+def _unpack_channel_field(
+    raw: Any,
+    names: tuple[str, ...],
+    field_name: str,
+    entity_id: str,
+) -> dict[str, np.ndarray]:
+    """Unpacks a 1-D or 2-D ``(n_channels, n_steps)`` sequence field."""
+    if _is_nested_sequence(raw):
+        if len(raw) != len(names):
+            raise ValueError(
+                f"entity {entity_id!r} field {field_name!r} has {len(raw)}"
+                f" channels, expected {len(names)}"
+            )
+        return {
+            name: _to_float64(series)
+            for name, series in zip(names, raw, strict=True)
+        }
+    if len(names) != 1:
+        raise ValueError(
+            f"entity {entity_id!r} field {field_name!r} is 1-D, expected"
+            f" {len(names)} channels"
+        )
+    return {names[0]: _to_float64(raw)}
 
-    Returns:
-        Non-empty list of :class:`EntitySeries` records.
 
-    Raises:
-        ImportError: If ``pyarrow`` is not installed.
-        OSError: If downloading fails or SHA-256 verification fails.
-        ValueError: If required columns are missing, lengths disagree, or the
-            parquet table contains no rows.
-    """
-    pq = _require_pyarrow()
-    folder = (root / task.suite / task.revision).resolve()
-    path = _cached_file(task, folder)
-    table = pq.read_table(path)
+def _read_parquet_entities(
+    task: ForecastTask, paths: Sequence[pathlib.Path], pq: Any
+) -> list[EntitySeries]:
+    """Reads entity rows from one or more parquet files."""
+    if len(paths) == 1:
+        table = pq.read_table(paths[0])
+    else:
+        import pyarrow as pa  # noqa: PLC0415 - optional extra.
+
+        table = pa.concat_tables([pq.read_table(p) for p in paths])
     missing = sorted(
         (set(task.series_columns) | set(task.static_columns))
         - set(table.column_names)
@@ -386,6 +491,137 @@ def load_entities(task: ForecastTask, root: pathlib.Path) -> list[EntitySeries]:
             ts = parsed
         static = {c: row[c] for c in task.static_columns}
         entities.append(EntitySeries(eid, ts, vals, static))
+    return entities
+
+
+def _read_arrow_ipc_entities(
+    task: ForecastTask, paths: Sequence[pathlib.Path], pa: Any
+) -> list[EntitySeries]:
+    """Reads entity rows from one or more Arrow IPC stream shards."""
+    norm_task_freq = _normalize_freq(task.freq) if task.freq else None
+    entities: list[EntitySeries] = []
+    idx = 0
+    for path in paths:
+        with pa.OSFile(str(path), "rb") as source:
+            table = pa.ipc.open_stream(source).read_all()
+        col_names = set(table.column_names)
+        has_id = "id" in col_names
+        has_item = "item_id" in col_names
+        has_start = "start" in col_names
+        has_freq = "freq" in col_names
+        packed = "target" in col_names and not all(
+            c in col_names for c in task.series_columns if c != "target"
+        )
+        required = set(task.static_columns)
+        if packed:
+            required.add("target")
+            if task.past_dynamic_columns:
+                required.add("past_feat_dynamic_real")
+            if task.known_dynamic_columns:
+                required.update(task.known_dynamic_columns)
+        else:
+            required.update(task.series_columns)
+        missing = sorted(required - col_names)
+        if missing:
+            raise ValueError(
+                f"task {task.task_id!r} missing columns: {missing}"
+            )
+        for row in table.to_pylist():
+            eid = (
+                str(row["id"])
+                if has_id
+                else (str(row["item_id"]) if has_item else f"series_{idx}")
+            )
+            idx += 1
+            if packed:
+                vals = _unpack_channel_field(
+                    row["target"], task.targets, "target", eid
+                )
+                if task.past_dynamic_columns:
+                    vals.update(
+                        _unpack_channel_field(
+                            row["past_feat_dynamic_real"],
+                            task.past_dynamic_columns,
+                            "past_feat_dynamic_real",
+                            eid,
+                        )
+                    )
+                for col in task.known_dynamic_columns:
+                    vals[col] = _to_float64(row[col])
+            else:
+                vals = {c: _to_float64(row[c]) for c in task.series_columns}
+            lens = {len(a) for a in vals.values()}
+            if len(lens) != 1:
+                raise ValueError(
+                    f"entity {eid!r} has mismatched lengths: {lens}"
+                )
+            length = next(iter(lens))
+            ts: pd.DatetimeIndex | None = None
+            raw_freq = (
+                norm_task_freq
+                if norm_task_freq is not None
+                else (
+                    _normalize_freq(str(row["freq"]))
+                    if has_freq and row["freq"] is not None
+                    else None
+                )
+            )
+            if has_start and row["start"] is not None and raw_freq is not None:
+                start_ts = pd.Timestamp(row["start"])
+                if start_ts.tzinfo is not None:
+                    start_ts = start_ts.tz_convert("UTC").tz_localize(None)
+                ts = pd.date_range(
+                    start=start_ts, periods=length, freq=raw_freq
+                )
+                if len(ts) != length:
+                    raise ValueError(
+                        f"entity {eid!r} timestamp length mismatch"
+                    )
+            static = {c: row[c] for c in task.static_columns}
+            entities.append(EntitySeries(eid, ts, vals, static))
+    return entities
+
+
+def _to_float64(values: Sequence[Any]) -> np.ndarray:
+    """Converts a sequence column entry to 1-D ``float64`` with NaNs."""
+    return np.fromiter(
+        (np.nan if v is None else float(v) for v in values),
+        dtype=np.float64,
+        count=len(values),
+    )
+
+
+def load_entities(task: ForecastTask, root: pathlib.Path) -> list[EntitySeries]:
+    """Downloads task files once, verifies SHA-256, and reads entities.
+
+    Checks for ``pyarrow`` before touching the cache or calling Hugging Face
+    Hub.
+
+    Args:
+        task: Pinned task definition.
+        root: Cache root directory (``data_home()``).
+
+    Returns:
+        Non-empty list of :class:`EntitySeries` records.
+
+    Raises:
+        ImportError: If ``pyarrow`` is not installed.
+        OSError: If downloading fails or SHA-256 verification fails.
+        ValueError: If required columns are missing, lengths disagree,
+            ``file_format`` is unsupported, or the table contains no rows.
+    """
+    if task.file_format not in ("parquet", "arrow_ipc"):
+        raise ValueError(
+            f"unsupported file_format {task.file_format!r} for"
+            f" task {task.task_id!r}"
+        )
+    pa, pq = _require_pyarrow()
+    folder = (root / task.suite / task.revision).resolve()
+    paths = _cached_files(task, folder)
+    if task.file_format == "parquet":
+        entities = _read_parquet_entities(task, paths, pq)
+    else:
+        entities = _read_arrow_ipc_entities(task, paths, pa)
     if not entities:
         raise ValueError(f"task {task.task_id!r} contains no series rows")
     return entities
@@ -426,26 +662,55 @@ def _seasonal_lag_value(
     return float("nan")
 
 
-def _entity_test_origins(
-    length: int, horizon: int, num_windows: int
-) -> np.ndarray:
-    """Computes non-overlapping test origin indices ending at ``length - 1``.
+def _dynamic_num_windows(min_length: int, horizon: int) -> int:
+    """Computes GIFT-Eval's dynamic window count from shortest series."""
+    w = math.ceil(_TEST_SPLIT * min_length / horizon)
+    return min(max(1, w), _MAX_WINDOW)
 
-    Matches ``autogluon/fev``'s default cutoff formula:
-    ``initial_cutoff = -n_w * horizon``, so the past ends at
-    ``first = length - 1 - n_w * horizon`` and the final horizon-end target
-    lands at ``length - 1``.
+
+def _entity_test_origins(
+    length: int,
+    horizon: int,
+    num_windows: int | None,
+    *,
+    offset: int | None = None,
+) -> np.ndarray:
+    """Computes non-overlapping test origin indices.
+
+    When ``offset`` is ``None``, matches ``autogluon/fev``'s default cutoff:
+    ``initial_cutoff = -n_w * horizon``, so the final horizon-end target lands
+    at ``length - 1``. When ``offset`` is provided, negative values count from
+    ``length`` (matching GluonTS ``split(..., offset=offset)``) and positive
+    values count from ``0``.
     """
     if horizon < 1:
         raise ValueError(f"horizon must be >= 1, got {horizon}")
-    if num_windows < 1:
+    if num_windows is not None and num_windows < 1:
         raise ValueError(f"num_windows must be >= 1, got {num_windows}")
     if length < horizon + 1:
         raise ValueError(
             f"series length {length} must be >= horizon + 1 ({horizon + 1})"
         )
+    if offset is not None:
+        split_idx = length + offset if offset < 0 else offset
+        first = split_idx - 1
+        if first < 0:
+            raise ValueError(
+                f"offset {offset} leaves no past observations for length"
+                f" {length}"
+            )
+        max_w = (length - 1 - first) // horizon
+        if max_w < 1:
+            raise ValueError(
+                f"offset {offset} leaves no horizon={horizon} test window for"
+                f" length {length}"
+            )
+        n_w = max_w if num_windows is None else min(num_windows, max_w)
+        return np.array(
+            [first + w * horizon for w in range(n_w)], dtype=np.int64
+        )
     max_w = (length - 1) // horizon
-    n_w = min(num_windows, max_w)
+    n_w = max_w if num_windows is None else min(num_windows, max_w)
     first = length - 1 - n_w * horizon
     return np.array([first + w * horizon for w in range(n_w)], dtype=np.int64)
 
@@ -548,9 +813,19 @@ def build_split(
             kept.append(e)
     if not kept:
         raise ValueError(f"task {task.task_id!r} has no entities >= {min_len}")
+    effective_windows = (
+        task.num_windows
+        if task.num_windows is not None
+        else _dynamic_num_windows(
+            min(len(e.values[task.targets[0]]) for e in kept), task.horizon
+        )
+    )
     test_by_ent = [
         _entity_test_origins(
-            len(e.values[task.targets[0]]), task.horizon, task.num_windows
+            len(e.values[task.targets[0]]),
+            task.horizon,
+            effective_windows,
+            offset=task.offset,
         )
         for e in kept
     ]
