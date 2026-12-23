@@ -1001,33 +1001,20 @@ of the model and the table, not of noise.
 
 #### When to use it
 
-A two-stage study on 36 MulTaBench regression tables (TabPFN v3.5 and
-TabICL v2, 3 folds, 256, 1,024 and 4,096 context rows;
-[#738](https://github.com/biprateep/lazy-tfm/issues/738)) kept the default
-(`table="corr"`, `noise_floor=False`, `n_columns=120`, `reducer="pca"`):
+The floor is off by default, because it did not improve the predictions
+enough. A study compared settings of the budget with the default on 36
+regression tables of MulTaBench, with TabPFN-3.5 and TabICL
+([#738](https://github.com/biprateep/lazy-tfm/issues/738)). On 8 tables,
+`noise_floor=True` with `table="keep"` was the best setting. On the 28 other
+tables, it lowered the CRPS by only 0.3% (95% interval: 0.7% lower to 0.2%
+higher), and one table became 3% worse. Fitting and predicting took about 10%
+less time.
 
-- **Selection (8 tables):** `table="keep"` with `noise_floor=True` led at
-  -1.59% CRPS (95% CI [-3.90%, -0.05%]), driven largely by `mango_mass`
-  (-9.0%), ahead of `noise_floor=True` alone (-1.57%) and `table="keep"`
-  alone (-0.10%). `n_columns=60` (+0.15%), high table weight
-  (`table=lazy.Source(method="corr", weight=1000.0)`, +0.16%) and
-  `reducer="pls"` (+5.37%, worse on all 8 tables) did not beat the default.
-- **Confirmation (28 new tables):** `table="keep"` with `noise_floor=True`
-  moved the CRPS by -0.28% ([-0.66%, +0.15%]; -0.58% without the 7 tables
-  used earlier to choose image settings), short of the 1% bar, at 0.89x the
-  median fit-and-score time and 1.00x peak GPU memory. Only `khaadi_clothes`
-  (+3.2%, a 2-column table with images) was more than 2% worse; post hoc,
-  the 16 text-only tables averaged -0.69% and the 12 image tables +0.27%.
-  (12 of 1,512 runs failed on `babies_prices` at 256 rows from an
-  all-missing categorical column, which cannot change the outcome.)
-
-Leave `noise_floor=False` by default, especially when image embeddings carry
-most of the signal. Try `noise_floor=True` (alone or with `table="keep"`)
-when a small context or wide embeddings dilute narrower sources, or for a
-~10% speed-up, and check on a validation split. On the synthetic check,
-`reducer="pls"` was the only option that kept a signal in a low-variance
-direction of an embedding, while costing +5.4% CRPS on the 8 real tables —
-use it only when you expect that structure.
+Try it on your own validation rows when the context is small and a wide
+embedding shares the budget with narrower sources that carry the signal. The
+largest gain, 9%, was on `mango_mass`, a table of 364 training rows with
+images. Leave the floor off when the embeddings carry most of the signal,
+since a cut can then remove part of it.
 
 The floor applies only to the embeddings of the columns of items that share
 the budget and are reduced by `"pca"`, a `"pls"` that falls back to PCA
@@ -1379,11 +1366,10 @@ predicts: its first weight is the columns' covariance with the targets, which
 a direction of large variance pulls on whenever it covaries with them at all
 in the sample.
 
-In the 8-table selection benchmark
-([#738](https://github.com/biprateep/lazy-tfm/issues/738)), `reducer="pls"`
-was the only option that recovered a synthetic signal in a low-variance
-embedding direction, but was 5.4% worse in CRPS on the real tables; keep
-`reducer="pca"` as the default unless you expect that structure.
+In the [budget study](https://github.com/biprateep/lazy-tfm/issues/738),
+`"pls"` was the only reduction that kept a synthetic signal in a direction of
+low variance. On the 8 real tables, it made the CRPS 5% worse on average. So
+use it only when you expect such a signal.
 
 A random projection (`"random"`) keeps orthonormal directions of each source
 drawn uniformly at random: the Q of the QR decomposition of
