@@ -3231,3 +3231,72 @@ def test_ensemble_weight_shrinkage_integration_and_provenance(monkeypatch):
         with pytest.raises(ValueError, match="shrinkage"):
             bad.fit(X_tr, y_tr)
     assert err_log == {}
+
+
+def test_quantile_pool_convergence_polish_seeds():
+    def _make_members(kind: str, seed: int):
+        rng = np.random.default_rng(seed)
+        n_rows, n_members = 80, 4
+        y = rng.normal(size=n_rows) * 1.3
+        out = []
+        for _ in range(n_members):
+            loc = y * rng.uniform(0.2, 0.95) + rng.normal(
+                size=n_rows
+            ) * rng.uniform(0.2, 0.9)
+            sc = np.full(n_rows, rng.uniform(0.4, 1.2))
+            if kind == "h":
+                edges = np.linspace(-9.0, 9.0, 61)
+                centers = 0.5 * (edges[1:] + edges[:-1])
+                pdf = (
+                    np.exp(-0.5 * ((centers - loc[:, None]) / sc[:, None]) ** 2)
+                    + 1e-9
+                )
+                widths = np.diff(edges)
+                masses = pdf / (pdf * widths).sum(axis=1, keepdims=True)
+                out.append(distributions.HistogramDistribution(edges, masses))
+            else:
+                q = np.arange(1, 50) / 50.0
+                locs = loc[:, None] + sc[:, None] * stats.norm.ppf(q)
+                out.append(distributions.QuantileDistribution(q, locs))
+        return out, y
+
+    for kind, lam, seed in (
+        ("q", 1.0, 2),
+        ("h", 0.0, 36),
+        ("h", 0.1, 10),
+        ("h", 1.0, 2),
+    ):
+        members, y = _make_members(kind, seed)
+        res = lazy.optimize_weights(
+            members, y, pooling="quantile", shrinkage=lam
+        )
+        assert res.converged is True, f"{kind=} {lam=} {seed=}"
+        assert res.loss <= res.equal_loss + 1e-14
+
+        prob = _pool_weights._build_reg_problem(
+            members, y, "quantile", "auto", None, False, "raise"
+        )
+        u = np.full(4, 0.25, dtype=np.float64)
+        eq_l, g0, _ = prob.eval_fn(u, False)
+        pen_c = lam * max(eq_l, 0.0)
+        scale = max(abs(eq_l), float(np.max(np.abs(g0))), 2.0 * pen_c)
+        _, g_opt, _ = prob.eval_fn(res.weights, False)
+        pen_g = (g_opt + 2.0 * pen_c * (res.weights - u)) / scale
+        assert _pool_weights._kkt_gap(res.weights, pen_g) <= 1e-6
+
+        def pen_obj(w: np.ndarray, p=prob, pc=pen_c, sc=scale, un=u) -> float:
+            val, _, _ = p.eval_fn(np.asarray(w, dtype=np.float64), False)
+            diff = np.asarray(w, dtype=np.float64) - un
+            return float((val + pc * float(diff @ diff)) / sc)
+
+        ref = optimize.minimize(
+            pen_obj,
+            u,
+            method="SLSQP",
+            bounds=[(0.0, 1.0)] * 4,
+            constraints={"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)},
+            options={"ftol": 1e-14, "maxiter": 500},
+        )
+        w_ref = _pool_weights._project_simplex(ref.x)
+        np.testing.assert_allclose(res.weights, w_ref, atol=1e-4)
+        assert pen_obj(res.weights) <= pen_obj(w_ref) + 1e-11
