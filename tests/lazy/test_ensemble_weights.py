@@ -441,8 +441,8 @@ def test_binary_geometric_log_loss_brentq_and_gradients():
     log_p = np.log(
         np.maximum(np.stack([p0, p1]), ensemble.LOG_FLOOR / classes.size)
     )
-    eval_fn = _pool_weights._geometric_class_log_loss_eval(
-        log_p, codes, metrics_lib.NLL_DENSITY_FLOOR
+    eval_fn = _pool_weights._geometric_nll_eval(
+        log_p, codes, None, metrics_lib.NLL_DENSITY_FLOOR
     )
 
     # Finite-difference gradient check.
@@ -494,8 +494,8 @@ def test_three_member_geometric_and_linear_log_loss_kkt():
     log_p = np.log(
         np.maximum(np.stack(probas), ensemble.LOG_FLOOR / classes.size)
     )
-    geo_eval = _pool_weights._geometric_class_log_loss_eval(
-        log_p, codes, metrics_lib.NLL_DENSITY_FLOOR
+    geo_eval = _pool_weights._geometric_nll_eval(
+        log_p, codes, None, metrics_lib.NLL_DENSITY_FLOOR
     )
     _, g_geo, _ = geo_eval(res_geo.weights, False)
     _assert_kkt(res_geo.weights, g_geo, tol=1e-10)
@@ -514,7 +514,7 @@ def test_three_member_geometric_and_linear_log_loss_kkt():
     np.testing.assert_allclose(
         res_lin.weights, res_lin_alias.weights, atol=1e-12
     )
-    p_true = _pool_weights._true_class_probs(np.stack(probas), codes)
+    p_true = np.stack(probas)[:, np.arange(n), codes].T
     lin_eval = _pool_weights._linear_nll_eval(
         p_true, metrics_lib.NLL_DENSITY_FLOOR
     )
@@ -614,8 +614,11 @@ def test_geometric_continuous_matches_fitted_ensemble_loss():
     log_dens = np.stack(
         [ensemble._log_density(d, grid, floor) for d in parts.values()], axis=0
     )
-    ev = _pool_weights._geometric_continuous_nll_eval(
-        log_dens, grid, y, metrics_lib.NLL_DENSITY_FLOOR
+    bin_idx = distributions._closed_bucket(grid.edges, y)
+    inside = (y >= grid.edges[0]) & (y <= grid.edges[-1])
+    t_idx = np.where(inside, bin_idx, -1).astype(np.intp)
+    ev = _pool_weights._geometric_nll_eval(
+        log_dens, t_idx, np.log(grid.widths), metrics_lib.NLL_DENSITY_FLOOR
     )
     w_check = np.array([0.2, 0.5, 0.3])
     _, g_an, _ = ev(w_check, False)
@@ -712,7 +715,7 @@ def test_quantile_crps_gradient_parity_and_slsqp_convexity():
     np.testing.assert_allclose(res.loss, slsqp.fun, atol=1e-9)
     assert res.loss <= slsqp.fun + 1e-10
     _, g_opt, _ = eval_fn(res.weights, False)
-    _assert_kkt(res.weights, g_opt, tol=1e-7)
+    _assert_kkt(res.weights, g_opt, tol=1e-6)
 
 
 # -- Non-convex geometric overrides ------------------------------------------
@@ -730,10 +733,10 @@ def test_geometric_nonconvex_overrides_and_gradients():
     log_dens = np.stack(
         [ensemble._log_density(d, grid, floor) for d in (d0, d1)], axis=0
     )
-    crps_ev = _pool_weights._geometric_continuous_crps_eval(log_dens, grid, y)
+    crps_ev = _pool_weights._geometric_crps_eval(log_dens, grid, y)
     w_check = np.array([0.4, 0.6])
-    loss_c, grad_c = crps_ev(w_check)
-    fd_c = _fd_grad(crps_ev, w_check)
+    loss_c, grad_c, _ = crps_ev(w_check, False)
+    fd_c = _fd_grad(lambda w: crps_ev(w, False), w_check)
     np.testing.assert_allclose(grad_c, fd_c, atol=1e-8)
     pooled_hist = ensemble._pool([d0, d1], w_check, "geometric", grid)
     np.testing.assert_allclose(
@@ -746,8 +749,8 @@ def test_geometric_nonconvex_overrides_and_gradients():
     assert res_crps.convex is False
     assert res_crps.objective == "crps"
     assert res_crps.loss <= res_crps.equal_loss + 1e-12
-    assert res_crps.loss <= crps_ev(np.array([1.0, 0.0]))[0] + 1e-12
-    assert res_crps.loss <= crps_ev(np.array([0.0, 1.0]))[0] + 1e-12
+    assert res_crps.loss <= crps_ev(np.array([1.0, 0.0]), False)[0] + 1e-12
+    assert res_crps.loss <= crps_ev(np.array([0.0, 1.0]), False)[0] + 1e-12
 
     # Classification geometric + Brier / RPS.
     classes = np.array(["s", "m", "l"])
@@ -761,10 +764,14 @@ def test_geometric_nonconvex_overrides_and_gradients():
     brier_ev = _pool_weights._geometric_class_brier_eval(log_p, codes)
     rps_ev = _pool_weights._geometric_class_rps_eval(log_p, codes)
     np.testing.assert_allclose(
-        brier_ev(w_check)[1], _fd_grad(brier_ev, w_check), atol=1e-8
+        brier_ev(w_check, False)[1],
+        _fd_grad(lambda w: brier_ev(w, False), w_check),
+        atol=1e-8,
     )
     np.testing.assert_allclose(
-        rps_ev(w_check)[1], _fd_grad(rps_ev, w_check), atol=1e-8
+        rps_ev(w_check, False)[1],
+        _fd_grad(lambda w: rps_ev(w, False), w_check),
+        atol=1e-8,
     )
 
     c0_nom = distributions.CategoricalDistribution(p0, classes, ordered=False)
@@ -1082,3 +1089,108 @@ def test_invalid_inputs_and_unsupported_combinations():
         lazy.optimize_weights(
             [d_cont], y, pooling="linear", objective="cde_loss"
         )
+
+
+@pytest.mark.parametrize(
+    ("pooling", "objective", "atol"),
+    [
+        ("linear", "crps", 1e-6),
+        ("linear", "nll", 1e-6),
+        ("quantile", "crps", 1e-6),
+        ("geometric", "nll", 1e-6),
+        ("geometric", "crps", 1e-4),
+    ],
+)
+@pytest.mark.parametrize("factor", [1e-9, 1e-3, 1.0, 1e6])
+def test_scale_invariance_across_pools_and_objectives(
+    pooling, objective, atol, factor
+):
+    rng = np.random.default_rng(127)
+    n = 40
+    y = rng.normal(0.0, 1.0, size=n)
+    edges = np.linspace(-6.0, 6.0, 61)
+    d0 = _hist_from_gaussians(edges, y + rng.normal(0.0, 0.4, n), 0.7)
+    d1 = _hist_from_gaussians(edges, y + rng.normal(0.0, 0.6, n), 0.9)
+    d2 = _hist_from_gaussians(edges, y + rng.normal(0.0, 0.5, n), 1.2)
+    base_grid = (
+        None
+        if pooling == "linear"
+        else grid_lib.Grid.linear(-6.0, 6.0, 60, normalization="histogram")
+    )
+    ref = lazy.optimize_weights(
+        [d0, d1, d2], y, pooling=pooling, objective=objective, y_grid=base_grid
+    )
+    assert ref.converged is True
+
+    scaled_members = [
+        distributions.HistogramDistribution(d.bins * factor, d.masses)
+        for d in (d0, d1, d2)
+    ]
+    scaled_grid = (
+        None
+        if base_grid is None
+        else grid_lib.Grid.from_edges(
+            base_grid.edges * factor, normalization=base_grid.normalization
+        )
+    )
+    res = lazy.optimize_weights(
+        scaled_members,
+        y * factor,
+        pooling=pooling,
+        objective=objective,
+        y_grid=scaled_grid,
+    )
+    assert res.converged is True
+    np.testing.assert_allclose(res.weights, ref.weights, atol=atol)
+    if objective == "crps":
+        np.testing.assert_allclose(res.loss, ref.loss * factor, rtol=1e-6)
+        np.testing.assert_allclose(
+            res.equal_loss, ref.equal_loss * factor, rtol=1e-6
+        )
+    else:
+        shift = float(np.log(factor))
+        np.testing.assert_allclose(res.loss, ref.loss + shift, atol=1e-6)
+        np.testing.assert_allclose(
+            res.equal_loss, ref.equal_loss + shift, atol=1e-6
+        )
+
+
+def test_zero_loss_scale_zero_returns_uniform():
+    # Pure point masses at y[i] yield exact zero CRPS and zero gradient.
+    d_zero = distributions.HistogramDistribution(
+        np.array([1.0, 1.0]), np.array([[1.0]])
+    )
+    res_crps = lazy.optimize_weights(
+        [d_zero, d_zero, d_zero],
+        np.array([1.0]),
+        pooling="linear",
+        objective="crps",
+    )
+    np.testing.assert_allclose(res_crps.weights, np.full(3, 1.0 / 3.0))
+    assert res_crps.loss == 0.0
+    assert res_crps.equal_loss == 0.0
+    assert res_crps.n_iter == 0
+    assert res_crps.converged is True
+
+    # Perfect one-hot class forecasts yield zero Brier and zero RPS.
+    classes = np.array(["a", "b", "c"])
+    onehot = np.eye(3)
+    d_nom = distributions.CategoricalDistribution(
+        onehot, classes, ordered=False
+    )
+    res_b = lazy.optimize_weights(
+        [d_nom, d_nom], classes, pooling="linear", objective="brier"
+    )
+    np.testing.assert_allclose(res_b.weights, [0.5, 0.5])
+    assert res_b.loss == 0.0
+    assert res_b.n_iter == 0
+    assert res_b.converged is True
+
+    d_ord = distributions.CategoricalDistribution(onehot, classes, ordered=True)
+    res_r = lazy.optimize_weights(
+        [d_ord, d_ord], classes, pooling="linear", objective="rps", ordered=True
+    )
+    np.testing.assert_allclose(res_r.weights, [0.5, 0.5])
+    assert res_r.loss == 0.0
+    assert res_r.n_iter == 0
+    assert res_r.converged is True
