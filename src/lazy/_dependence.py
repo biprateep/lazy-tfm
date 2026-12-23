@@ -1,30 +1,21 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""Distributional partial dependence and individual conditional expectation.
-
-:func:`dependence` varies one feature over a grid while holding every other
-feature fixed at each evaluated row's observed values, calling
-``model.predict_distribution`` in chunks. For regression, the partial
-dependence median and each central interval's lower and upper endpoints are
-the averages across rows of each row's predicted median and interval endpoints
-(not the median or interval of the averaged mixture distribution). For
-classification, the partial dependence probability of each class is the
-average across rows of each row's predicted probability, aligned to the
-model's ``classes_`` order.
-"""
+"""Distributional partial dependence and individual conditional expectation."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 import math
 import numbers
+import pathlib
 import typing
 from typing import Any, Literal
 
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+from PIL import Image
 
 from lazy import _paths
 from lazy import _typing
@@ -38,44 +29,25 @@ if typing.TYPE_CHECKING:
 
 __all__ = ["Dependence", "dependence"]
 
-_CORRELATION_THRESHOLD = 0.5
+_FLOAT_FIELDS = frozenset(
+    {"median", "ice_median", "probabilities", "ice_probabilities"}
+)
+_DICT_FIELDS = frozenset({"lower", "upper", "ice_lower", "ice_upper"})
+_ITEM_TYPES = (np.ndarray, list, dict, set, Image.Image, pathlib.PurePath)
+_ITEM_NAMES = frozenset({"Spectrum", "TimeSeries"})
 
 
-def _freeze_array(
-    array: npt.NDArray[Any], *, dtype: Any = None
-) -> npt.NDArray[Any]:
-    """Returns a read-only copy of ``array``."""
+def _freeze(array: npt.NDArray[Any], dtype: Any = None) -> npt.NDArray[Any]:
     out = np.array(array, dtype=dtype, copy=True)
     out.flags.writeable = False
     return out
 
 
-def _freeze_mapping(
-    mapping: dict[float, _typing.FloatArray] | None,
-) -> dict[float, _typing.FloatArray] | None:
-    """Returns a dict copy whose float64 array values are read-only."""
-    if mapping is None:
-        return None
-    return {
-        float(level): _freeze_array(values, dtype=np.float64)
-        for level, values in mapping.items()
-    }
-
-
-def _final_model(model: Any) -> Any:
-    """Unwraps any outer explicit or auto-built ``LazyPipeline``."""
-    while (pipe := _paths.pipeline_of(model)) is not None:
-        model = pipe.steps[-1][1]
-    return model
-
-
-def _is_bool_scalar(value: Any) -> bool:
-    """Whether ``value`` is a Python or NumPy boolean."""
+def _is_bool(value: Any) -> bool:
     return isinstance(value, (bool, np.bool_))
 
 
-def _is_numeric_non_bool(dtype: Any) -> bool:
-    """Whether a pandas or NumPy dtype is numeric and not boolean."""
+def _is_numeric(dtype: Any) -> bool:
     return bool(
         pd.api.types.is_numeric_dtype(dtype)
         and not pd.api.types.is_bool_dtype(dtype)
@@ -83,10 +55,9 @@ def _is_numeric_non_bool(dtype: Any) -> bool:
 
 
 def _check_positive_int(value: Any, name: str) -> int:
-    """Validates a strictly positive integer argument (rejecting bool)."""
     if (
         not isinstance(value, numbers.Integral)
-        or _is_bool_scalar(value)
+        or _is_bool(value)
         or int(value) < 1
     ):
         raise ValueError(f"{name} must be a positive integer: {value!r}")
@@ -94,402 +65,293 @@ def _check_positive_int(value: Any, name: str) -> int:
 
 
 def _check_levels(levels: Sequence[float]) -> tuple[float, ...]:
-    """Validates a non-empty sequence of distinct coverage levels in (0, 1)."""
-    if isinstance(levels, (str, bytes)) or not isinstance(levels, Sequence):
-        raise ValueError(
-            f"levels must be a non-empty sequence in (0, 1): {levels!r}"
-        )
-    if not levels:
-        raise ValueError("levels must be non-empty")
-    checked: list[float] = []
-    seen: set[float] = set()
+    if (
+        isinstance(levels, (str, bytes))
+        or not isinstance(levels, Sequence)
+        or not levels
+    ):
+        raise ValueError(f"levels must be a non-empty sequence: {levels!r}")
+    out: list[float] = []
     for raw in levels:
-        if _is_bool_scalar(raw) or not isinstance(raw, numbers.Real):
-            raise ValueError(
-                f"each level must be a float strictly in (0, 1): {raw!r}"
-            )
-        level = float(raw)
-        if not math.isfinite(level) or not 0.0 < level < 1.0:
+        if _is_bool(raw) or not isinstance(raw, numbers.Real):
+            raise ValueError(f"each level must be in (0, 1): {raw!r}")
+        val = float(raw)
+        if not math.isfinite(val) or not 0.0 < val < 1.0:
             raise ValueError(f"each level must be strictly in (0, 1): {raw!r}")
-        if level in seen:
-            raise ValueError(f"levels contains duplicate value: {level!r}")
-        seen.add(level)
-        checked.append(level)
-    return tuple(checked)
+        if val in out:
+            raise ValueError(f"levels contains duplicate value: {val!r}")
+        out.append(val)
+    return tuple(out)
 
 
 def _to_dataframe(X: pd.DataFrame | npt.ArrayLike) -> pd.DataFrame:
-    """Converts a DataFrame or non-empty 2-D array-like into a DataFrame."""
     if isinstance(X, pd.DataFrame):
-        if X.shape[0] == 0 or X.shape[1] == 0:
+        if X.empty:
             raise ValueError(f"X must be non-empty: got shape {X.shape}")
         return X
     arr = np.asarray(X)
-    if arr.ndim != 2:
-        raise ValueError(f"X must be 2-D: got shape {arr.shape}")
-    if arr.shape[0] == 0 or arr.shape[1] == 0:
-        raise ValueError(f"X must be non-empty: got shape {arr.shape}")
+    if arr.ndim != 2 or arr.size == 0:
+        raise ValueError(f"X must be non-empty 2-D: got shape {arr.shape}")
     return pd.DataFrame(arr)
 
 
 def _resolve_feature(
     frame: pd.DataFrame, feature: str | int
-) -> tuple[int, Any, str]:
-    """Resolves ``feature`` by column name or non-negative integer position.
-
-    Args:
-        frame: Input table.
-        feature: Column label or integer position.
-
-    Returns:
-        Tuple ``(col_pos, col_name, feature_label)``.
-
-    Raises:
-        ValueError: If ``feature`` is boolean, matches duplicate columns, or
-            is an out-of-range integer position.
-        KeyError: If a non-integer label is missing from ``frame.columns``.
-    """
-    if _is_bool_scalar(feature):
-        raise ValueError(f"feature must be a column name or int: {feature!r}")
+) -> tuple[int, str]:
+    if _is_bool(feature):
+        raise ValueError(f"feature must be a name or int: {feature!r}")
     if feature in frame.columns:
         loc = frame.columns.get_loc(feature)
         if not isinstance(loc, (int, np.integer)):
-            raise ValueError(
-                f"feature {feature!r} matches multiple columns in X"
-            )
-        pos = int(loc)
-        name = frame.columns[pos]
-        return pos, name, str(name)
+            raise ValueError(f"feature {feature!r} matches multiple columns")
+        return int(loc), str(frame.columns[int(loc)])
+    if (
+        isinstance(feature, (int, np.integer))
+        and 0 <= int(feature) < frame.shape[1]
+    ):
+        return int(feature), str(frame.columns[int(feature)])
     if isinstance(feature, (int, np.integer)):
-        idx = int(feature)
-        if idx < 0 or idx >= frame.shape[1]:
-            raise ValueError(
-                f"feature index {idx} is out of range for X with "
-                f"{frame.shape[1]} columns"
-            )
-        name = frame.columns[idx]
-        return idx, name, str(name)
+        raise ValueError(f"feature index {int(feature)} out of range")
     raise KeyError(
         f"feature {feature!r} not found in X columns {list(frame.columns)}"
     )
 
 
+def _final_model(model: Any) -> Any:
+    while (pipe := _paths.pipeline_of(model)) is not None:
+        model = pipe.steps[-1][1]
+    return model
+
+
+def _is_item(value: Any) -> bool:
+    if isinstance(value, _ITEM_TYPES):
+        return True
+    cls = type(value)
+    if cls.__name__ in _ITEM_NAMES and cls.__module__.startswith("lazy."):
+        return True
+    try:
+        if pd.isna(value):
+            return False
+        hash(value)
+    except (TypeError, ValueError):
+        return True
+    return False
+
+
+def _check_not_items(
+    model: Any, col: pd.Series, col_name: Any, label: str
+) -> None:
+    msg = (
+        f"feature {label!r} holds items; "
+        "dependence needs a column of numbers or categories"
+    )
+    cur = model
+    while (pipe := _paths.pipeline_of(cur)) is not None:
+        for _, step in pipe.steps:
+            encoders = getattr(step, "encoders_", None)
+            if isinstance(encoders, Mapping) and (
+                col_name in encoders or label in encoders
+            ):
+                raise ValueError(msg)
+        cur = pipe.steps[-1][1]
+    if (
+        isinstance(col.dtype, pd.CategoricalDtype)
+        or _is_numeric(col.dtype)
+        or pd.api.types.is_bool_dtype(col.dtype)
+    ):
+        return
+    if any(_is_item(v) for v in col):
+        raise ValueError(msg)
+
+
 def _select_rows(
-    n_total: int,
-    rows: int | npt.ArrayLike | None,
-    random_state: int,
+    n_total: int, rows: int | npt.ArrayLike | None, random_state: int
 ) -> _typing.IntArray:
-    """Returns 1-D integer row positions in ``[0, n_total)``."""
     if rows is None:
         return np.arange(n_total, dtype=np.intp)
-    if _is_bool_scalar(rows):
-        raise ValueError(
-            f"rows must be None, a positive int, or ints: {rows!r}"
-        )
+    if _is_bool(rows):
+        raise ValueError(f"rows must be None, positive int, or ints: {rows!r}")
     if isinstance(rows, numbers.Integral):
-        n_select = int(rows)
-        if n_select <= 0:
+        n_sel = int(rows)
+        if n_sel <= 0:
             raise ValueError(f"rows must be a positive integer: {rows!r}")
-        if n_select >= n_total:
+        if n_sel >= n_total:
             return np.arange(n_total, dtype=np.intp)
-        rng = np.random.default_rng(random_state)
-        chosen = rng.choice(n_total, size=n_select, replace=False)
+        chosen = np.random.default_rng(random_state).choice(
+            n_total, size=n_sel, replace=False
+        )
         return np.sort(chosen).astype(np.intp)
     raw = np.asarray(rows)
     if raw.ndim != 1 or raw.size == 0:
-        raise ValueError(
-            f"rows must be a non-empty 1-D sequence of integers: {rows!r}"
-        )
+        raise ValueError(f"rows must be non-empty 1-D integers: {rows!r}")
     if raw.dtype == np.bool_:
-        raise ValueError("rows must contain integer positions, not booleans")
+        raise ValueError("rows must contain integers without booleans")
     if raw.dtype == object:
-        parsed: list[int] = []
-        for item in raw:
-            if _is_bool_scalar(item) or not isinstance(item, numbers.Integral):
-                raise ValueError(
-                    "rows must contain integer positions without booleans: "
-                    f"got {item!r}"
-                )
-            parsed.append(int(item))
-        indices = np.asarray(parsed, dtype=np.intp)
+        if any(_is_bool(v) or not isinstance(v, numbers.Integral) for v in raw):
+            raise ValueError("rows must contain integers without booleans")
+        idx = np.asarray([int(v) for v in raw], dtype=np.intp)
     elif np.issubdtype(raw.dtype, np.integer):
-        indices = raw.astype(np.intp)
+        idx = raw.astype(np.intp)
     else:
-        raise ValueError(
-            f"rows must contain integer positions, got dtype {raw.dtype}"
-        )
-    if (indices < 0).any() or (indices >= n_total).any():
-        raise ValueError(
-            f"rows indices must lie in [0, {n_total - 1}], got "
-            f"[{int(indices.min())}, {int(indices.max())}]"
-        )
-    return indices
-
-
-def _categorical_index_contains(
-    categories: pd.Index, values: Sequence[Any]
-) -> list[Any]:
-    """Returns values from ``values`` absent from ``categories``."""
-    cat_values = pd.Index(categories, dtype=object).tolist()
-    missing: list[Any] = []
-    for value in values:
-        found = False
-        is_bool = _is_bool_scalar(value)
-        for candidate in cat_values:
-            if _is_bool_scalar(candidate) != is_bool:
-                continue
-            if candidate == value:
-                found = True
-                break
-        if not found:
-            missing.append(value)
-    return missing
+        raise ValueError(f"rows must contain integers, got {raw.dtype}")
+    if (idx < 0).any() or (idx >= n_total).any():
+        raise ValueError(f"rows indices must lie in [0, {n_total - 1}]")
+    return idx
 
 
 def _build_grid(
     col: pd.Series,
-    feature_label: str,
+    label: str,
     grid: Sequence[Any] | npt.ArrayLike | None,
     n_grid: int,
-) -> tuple[npt.NDArray[Any], bool, pd.CategoricalDtype | None]:
-    """Constructs the evaluation grid and category metadata for one column."""
+) -> tuple[npt.NDArray[Any], bool, bool, pd.CategoricalDtype | None]:
     cat_dtype: pd.CategoricalDtype | None = (
         col.dtype if isinstance(col.dtype, pd.CategoricalDtype) else None
     )
-    is_numeric = _is_numeric_non_bool(col.dtype)
-    is_categorical = not is_numeric
-
+    is_num = _is_numeric(col.dtype)
+    ordered = bool(cat_dtype.ordered) if cat_dtype is not None else is_num
     if grid is not None:
         if isinstance(grid, (str, bytes)) or not isinstance(
             grid, (Sequence, np.ndarray, pd.Index, pd.Series)
         ):
-            raise ValueError(
-                f"grid must be a non-empty 1-D sequence of values: {grid!r}"
-            )
+            raise ValueError(f"grid must be a 1-D sequence: {grid!r}")
         if isinstance(grid, np.ndarray) and grid.ndim != 1:
             raise ValueError(f"grid must be 1-D: got shape {grid.shape}")
-        grid_values = list(grid)
-        if not grid_values:
+        vals = list(grid)
+        if not vals:
             raise ValueError("grid must be non-empty")
         if cat_dtype is not None:
-            missing = _categorical_index_contains(
-                cat_dtype.categories, grid_values
-            )
+            allowed = pd.Index(cat_dtype.categories, dtype=object).tolist()
+            missing = [
+                v
+                for v in vals
+                if not any(
+                    _is_bool(c) == _is_bool(v) and c == v for c in allowed
+                )
+            ]
             if missing:
                 raise ValueError(
-                    f"grid values {missing} are not in declared categories "
-                    f"{list(cat_dtype.categories)} for feature "
-                    f"{feature_label!r}"
+                    f"grid {missing} not in declared categories "
+                    f"{list(cat_dtype.categories)} for {label!r}"
                 )
-            return np.array(grid_values, dtype=object), True, cat_dtype
-        if is_categorical:
-            return np.array(grid_values, dtype=object), True, None
+        if not is_num:
+            return np.array(vals, dtype=object), True, ordered, cat_dtype
         try:
-            numeric_grid = np.array(grid_values, dtype=np.float64)
+            return np.array(vals, dtype=np.float64), False, True, None
         except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"grid values for numeric feature {feature_label!r} must be "
-                "convertible to float"
-            ) from exc
-        return numeric_grid, False, None
-
+            raise ValueError(f"numeric grid required for {label!r}") from exc
     if cat_dtype is not None:
-        categories = cat_dtype.categories.tolist()
-        if not categories:
-            raise ValueError(
-                f"categorical feature {feature_label!r} has no declared "
-                "categories"
-            )
-        return np.array(categories, dtype=object), True, cat_dtype
-
-    if is_categorical:
-        unique_vals = pd.unique(col.dropna()).tolist()
-        if not unique_vals:
-            raise ValueError(
-                f"feature {feature_label!r} has no non-null values"
-            )
-        return np.array(unique_vals, dtype=object), True, None
-
-    values = col.to_numpy(dtype=np.float64, na_value=np.nan)
-    finite = values[np.isfinite(values)]
+        cats = cat_dtype.categories.tolist()
+        if not cats:
+            raise ValueError(f"feature {label!r} has no declared categories")
+        return np.array(cats, dtype=object), True, ordered, cat_dtype
+    if not is_num:
+        uniq_cat = pd.unique(col.dropna()).tolist()
+        if not uniq_cat:
+            raise ValueError(f"feature {label!r} has no non-null values")
+        return np.array(uniq_cat, dtype=object), True, False, None
+    raw = col.to_numpy(dtype=np.float64, na_value=np.nan)
+    finite = raw[np.isfinite(raw)]
     if finite.size == 0:
-        raise ValueError(f"feature {feature_label!r} has no finite values")
-    unique_finite = np.unique(finite)
-    if unique_finite.size <= n_grid:
-        return unique_finite.astype(np.float64, copy=True), False, None
-    quantiles = np.quantile(finite, np.linspace(0.0, 1.0, n_grid))
-    return np.unique(quantiles).astype(np.float64, copy=True), False, None
+        raise ValueError(f"feature {label!r} has no finite values")
+    uniq = np.unique(finite)
+    pts = (
+        uniq
+        if uniq.size <= n_grid
+        else np.unique(np.quantile(finite, np.linspace(0.0, 1.0, n_grid)))
+    )
+    return pts.astype(np.float64, copy=True), False, True, None
 
 
 def _correlated_features(
-    frame: pd.DataFrame, col_pos: int, feature_label: str
+    frame: pd.DataFrame, col_pos: int, label: str
 ) -> tuple[tuple[str, float], ...]:
-    """Finds non-bool numeric columns with pairwise-finite ``|r| > 0.5``."""
-    col = frame.iloc[:, col_pos]
-    if not _is_numeric_non_bool(col.dtype):
+    if not _is_numeric(frame.iloc[:, col_pos].dtype):
         return ()
-    x_vals = col.to_numpy(dtype=np.float64, na_value=np.nan)
-    x_fin = np.isfinite(x_vals)
+    x = frame.iloc[:, col_pos].to_numpy(dtype=np.float64, na_value=np.nan)
+    x_fin = np.isfinite(x)
     found: list[tuple[str, float]] = []
     for j in range(frame.shape[1]):
-        if j == col_pos:
+        if j == col_pos or not _is_numeric(frame.iloc[:, j].dtype):
             continue
-        other = frame.iloc[:, j]
-        if not _is_numeric_non_bool(other.dtype):
-            continue
-        y_vals = other.to_numpy(dtype=np.float64, na_value=np.nan)
-        mask = x_fin & np.isfinite(y_vals)
+        y = frame.iloc[:, j].to_numpy(dtype=np.float64, na_value=np.nan)
+        mask = x_fin & np.isfinite(y)
         if int(mask.sum()) < 2:
             continue
-        xs = x_vals[mask]
-        ys = y_vals[mask]
-        xc = xs - xs.mean()
-        yc = ys - ys.mean()
-        x_scale = float(np.max(np.abs(xc)))
-        y_scale = float(np.max(np.abs(yc)))
-        if x_scale == 0.0 or y_scale == 0.0:
+        xc, yc = x[mask] - x[mask].mean(), y[mask] - y[mask].mean()
+        xs, ys = float(np.max(np.abs(xc))), float(np.max(np.abs(yc)))
+        if xs == 0.0 or ys == 0.0:
             continue
-        xn = xc / x_scale
-        yn = yc / y_scale
+        xn, yn = xc / xs, yc / ys
         denom = math.sqrt(float(np.dot(xn, xn)) * float(np.dot(yn, yn)))
         if denom == 0.0 or not math.isfinite(denom):
             continue
         r = max(-1.0, min(1.0, float(np.dot(xn, yn)) / denom))
-        if abs(r) > _CORRELATION_THRESHOLD:
+        if abs(r) > 0.5:
             found.append((str(frame.columns[j]), r))
     found.sort(key=lambda pair: (-abs(pair[1]), pair[0]))
     if found:
-        summary = ", ".join(f"{name} (r={r:+.2f})" for name, r in found)
+        names = ", ".join(f"{name} (r={r:+.2f})" for name, r in found)
         _warnings.warn(
-            f"feature {feature_label!r} is correlated with {summary}; "
+            f"feature {label!r} is correlated with {names}; "
             "some rows evaluated on the plot may not occur in practice",
             _warnings.LazyWarning,
         )
     return tuple(found)
 
 
-def _align_class_probabilities(
-    distribution: distributions.CategoricalDistribution,
-    classes: npt.NDArray[Any],
+def _align_probs(
+    dist: distributions.CategoricalDistribution, classes: npt.NDArray[Any]
 ) -> _typing.FloatArray:
-    """Aligns ``distribution.probabilities`` to ``classes``.
-
-    Zero-fills any class absent from ``distribution.classes`` and raises
-    ``ValueError`` if predicted classes contain unknown labels.
-    """
-    probs = np.asarray(distribution.probabilities, dtype=np.float64)
-    if np.array_equal(distribution.classes, classes):
+    probs = np.asarray(dist.probabilities, dtype=np.float64)
+    if np.array_equal(dist.classes, classes):
         return probs
-    aligned = np.zeros((distribution.npdf, classes.size), dtype=np.float64)
-    index = pd.Index(classes, dtype=object).get_indexer(
-        pd.Index(distribution.classes, dtype=object)
+    idx = pd.Index(classes, dtype=object).get_indexer(
+        pd.Index(dist.classes, dtype=object)
     )
-    if (index < 0).any():
-        extra = list(dict.fromkeys(distribution.classes[index < 0]))
-        raise ValueError(
-            f"predicted classes {extra} are not among {list(classes)}"
-        )
-    aligned[:, index] = probs
+    if (idx < 0).any():
+        extra = list(dict.fromkeys(dist.classes[idx < 0]))
+        raise ValueError(f"predicted classes {extra} not among {list(classes)}")
+    aligned = np.zeros((dist.npdf, classes.size), dtype=np.float64)
+    aligned[:, idx] = probs
     return aligned
-
-
-def _resolve_classes(
-    model: Any, distribution: distributions.CategoricalDistribution
-) -> npt.NDArray[Any]:
-    """Resolves canonical class order from ``model.classes_`` or fallback."""
-    end = _final_model(model)
-    classes = getattr(end, "classes_", None)
-    if classes is None:
-        classes = getattr(model, "classes_", None)
-    if classes is None:
-        classes = distribution.classes
-    out = np.array(classes, copy=True)
-    if out.ndim != 1 or out.size == 0:
-        raise ValueError(
-            f"model classes_ must be a non-empty 1-D array, got {out.shape}"
-        )
-    return out
-
-
-def _make_chunk(
-    base_rows: pd.DataFrame,
-    col_pos: int,
-    grid_values: npt.NDArray[Any],
-    g_idx: _typing.IntArray,
-    r_idx: _typing.IntArray,
-    *,
-    is_categorical: bool,
-    cat_dtype: pd.CategoricalDtype | None,
-) -> pd.DataFrame:
-    """Builds one evaluation chunk with original dtypes preserved."""
-    chunk = base_rows.iloc[r_idx].copy()
-    selected = grid_values[g_idx]
-    values: Any
-    if cat_dtype is not None:
-        values = pd.Categorical(
-            selected.tolist(),
-            categories=cat_dtype.categories,
-            ordered=cat_dtype.ordered,
-        )
-    elif is_categorical:
-        values = selected.tolist()
-    else:
-        values = np.asarray(selected, dtype=np.float64)
-    chunk.isetitem(col_pos, values)
-    return chunk
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class Dependence:
     """Result of :func:`dependence` for one feature.
 
-    For regression, ``median``, ``lower[c]``, and ``upper[c]`` are the averages
+    For regression, ``median``, ``lower[c]``, and ``upper[c]`` are averages
     across ``row_indices`` of each row's predicted median and central-interval
     endpoints (not the median or interval of the averaged mixture
-    distribution). For classification, ``probabilities`` is the average across
-    ``row_indices`` of each row's class probabilities in ``classes`` order.
+    distribution). For classification, ``probabilities`` averages predicted
+    class probabilities in ``classes`` order.
 
     Attributes:
-        feature: Feature name as a string.
+        feature: Feature name.
         grid: Evaluation grid values, shape ``(n_grid,)``, read-only.
-        is_categorical: Whether the feature is treated as categorical.
-        task: Either ``"regression"`` or ``"classification"``.
-        row_indices: Integer row positions from ``X`` that were evaluated,
-            shape ``(n_rows,)``, dtype ``np.intp``, read-only.
-        correlated_features: Other non-bool numeric columns with pairwise-finite
-            ``|r| > 0.5`` against ``feature`` in the full ``X``, sorted by
-            descending ``|r|`` (ties by column name).
-        levels: Central interval coverage levels for regression, or ``()`` for
-            classification.
-        median: Average across rows of each row's predicted median, shape
-            ``(n_grid,)``, float64, read-only; ``None`` for classification.
-        lower: Map from level ``c`` to average across rows of the
-            ``(1 - c) / 2`` quantile, shape ``(n_grid,)``, float64, read-only;
-            ``None`` for classification.
-        upper: Map from level ``c`` to average across rows of the
-            ``(1 + c) / 2`` quantile, shape ``(n_grid,)``, float64, read-only;
-            ``None`` for classification.
-        ice_median: Per-row predicted medians, shape ``(n_grid, n_rows)``,
-            float64, read-only; ``None`` for classification.
-        ice_lower: Map from level ``c`` to per-row ``(1 - c) / 2`` quantiles,
-            shape ``(n_grid, n_rows)``, float64, read-only; ``None`` for
-            classification.
-        ice_upper: Map from level ``c`` to per-row ``(1 + c) / 2`` quantiles,
-            shape ``(n_grid, n_rows)``, float64, read-only; ``None`` for
-            classification.
-        classes: Class labels in ``classes_`` order, shape ``(n_classes,)``,
-            read-only; ``None`` for regression.
-        probabilities: Average across rows of predicted class probabilities,
-            shape ``(n_grid, n_classes)``, float64, read-only; ``None`` for
-            regression.
-        ice_probabilities: Per-row predicted class probabilities, shape
-            ``(n_grid, n_rows, n_classes)``, float64, read-only; ``None`` for
-            regression.
+        is_categorical: Whether the feature is categorical.
+        ordered: ``True`` for numeric and ordered ``pd.Categorical`` columns.
+        task: ``"regression"`` or ``"classification"``.
+        row_indices: Evaluated row positions, shape ``(n_rows,)``, ``np.intp``.
+        correlated_features: ``(name, r)`` pairs with ``|r| > 0.5`` on full
+            ``X``, sorted by descending ``|r|``.
+        levels: Regression coverage levels, or ``()`` for classification.
+        median: Average row median ``(n_grid,)``, float64.
+        lower: Level to average ``(1 - c) / 2`` quantile ``(n_grid,)``.
+        upper: Level to average ``(1 + c) / 2`` quantile ``(n_grid,)``.
+        ice_median: Per-row medians ``(n_grid, n_rows)``, float64.
+        ice_lower: Level to per-row ``(1 - c) / 2`` quantiles.
+        ice_upper: Level to per-row ``(1 + c) / 2`` quantiles.
+        classes: Class labels in ``classes_`` order ``(n_classes,)``.
+        probabilities: Average class probabilities ``(n_grid, n_classes)``.
+        ice_probabilities: Per-row probabilities ``(n_grid, n_rows, n_cls)``.
     """
 
     feature: str
     grid: npt.NDArray[Any]
     is_categorical: bool
+    ordered: bool
     task: Literal["regression", "classification"]
     row_indices: _typing.IntArray
     correlated_features: tuple[tuple[str, float], ...]
@@ -506,56 +368,35 @@ class Dependence:
     _categories: tuple[Any, ...] | None = dataclasses.field(
         default=None, repr=False
     )
-    _ordered: bool = dataclasses.field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.task not in ("regression", "classification"):
-            raise ValueError(
-                "task must be 'regression' or 'classification': "
-                f"got {self.task!r}"
-            )
-        object.__setattr__(self, "grid", _freeze_array(self.grid))
-        object.__setattr__(self, "is_categorical", bool(self.is_categorical))
-        object.__setattr__(
-            self, "row_indices", _freeze_array(self.row_indices, dtype=np.intp)
-        )
-        object.__setattr__(
-            self,
-            "correlated_features",
-            tuple((str(k), float(v)) for k, v in self.correlated_features),
-        )
-        object.__setattr__(self, "levels", tuple(float(c) for c in self.levels))
-        if self.median is not None:
-            object.__setattr__(
-                self, "median", _freeze_array(self.median, dtype=np.float64)
-            )
-        object.__setattr__(self, "lower", _freeze_mapping(self.lower))
-        object.__setattr__(self, "upper", _freeze_mapping(self.upper))
-        if self.ice_median is not None:
-            object.__setattr__(
-                self,
-                "ice_median",
-                _freeze_array(self.ice_median, dtype=np.float64),
-            )
-        object.__setattr__(self, "ice_lower", _freeze_mapping(self.ice_lower))
-        object.__setattr__(self, "ice_upper", _freeze_mapping(self.ice_upper))
-        if self.classes is not None:
-            object.__setattr__(self, "classes", _freeze_array(self.classes))
-        if self.probabilities is not None:
-            object.__setattr__(
-                self,
-                "probabilities",
-                _freeze_array(self.probabilities, dtype=np.float64),
-            )
-        if self.ice_probabilities is not None:
-            object.__setattr__(
-                self,
-                "ice_probabilities",
-                _freeze_array(self.ice_probabilities, dtype=np.float64),
-            )
-        if self._categories is not None:
-            object.__setattr__(self, "_categories", tuple(self._categories))
-        object.__setattr__(self, "_ordered", bool(self._ordered))
+            raise ValueError(f"invalid task: {self.task!r}")
+        for field in dataclasses.fields(self):
+            name, val = field.name, getattr(self, field.name)
+            if val is None or name in ("feature", "task"):
+                continue
+            if name in _DICT_FIELDS:
+                frozen: Any = {
+                    float(k): _freeze(v, np.float64) for k, v in val.items()
+                }
+            elif name in _FLOAT_FIELDS:
+                frozen = _freeze(val, np.float64)
+            elif name == "row_indices":
+                frozen = _freeze(val, np.intp)
+            elif name in ("grid", "classes"):
+                frozen = _freeze(val)
+            elif name in ("is_categorical", "ordered"):
+                frozen = bool(val)
+            elif name == "correlated_features":
+                frozen = tuple((str(k), float(v)) for k, v in val)
+            else:
+                frozen = (
+                    tuple(float(c) for c in val)
+                    if name == "levels"
+                    else tuple(val)
+                )
+            object.__setattr__(self, name, frozen)
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         for key, value in state.items():
@@ -563,45 +404,41 @@ class Dependence:
         self.__post_init__()
 
     def table(self) -> pd.DataFrame:
-        """Returns one row per grid point summarizing the dependence.
-
-        For regression, columns are ``[feature, "median", "lower_<c>",
-        "upper_<c>", ...]`` for each level ``c`` in :attr:`levels`. For
-        classification, columns are ``[feature, "p_<label>", ...]`` in
-        :attr:`classes` order. When the source feature had a
-        ``pd.CategoricalDtype``, the feature column preserves that dtype and
-        declared category order.
+        """Returns one row per grid point, preserving ``pd.Categorical`` order.
 
         Returns:
-            Summary DataFrame with one row per grid point.
+            DataFrame with ``[feature, "median", "lower_<c>", "upper_<c>",
+            ...]`` for regression or ``[feature, "p_<label>", ...]`` in
+            ``classes_`` order for classification.
         """
-        if self._categories is not None:
-            feat_col: Any = pd.Categorical(
-                self.grid.tolist(),
-                categories=list(self._categories),
-                ordered=self._ordered,
+        feat: Any = (
+            pd.Categorical(
+                self.grid.tolist(), list(self._categories), self.ordered
             )
-        elif self.is_categorical:
-            feat_col = self.grid.tolist()
-        else:
-            feat_col = self.grid.copy()
-
-        columns: dict[str, Any] = {}
+            if self._categories is not None
+            else (
+                self.grid.tolist() if self.is_categorical else self.grid.copy()
+            )
+        )
+        cols: dict[str, Any] = {}
         if self.task == "regression":
-            if self.median is None or self.lower is None or self.upper is None:
-                raise ValueError("regression Dependence is missing arrays")
-            columns["median"] = self.median.copy()
-            for level in self.levels:
-                columns[f"lower_{level}"] = self.lower[level].copy()
-                columns[f"upper_{level}"] = self.upper[level].copy()
+            assert (
+                self.median is not None
+                and self.lower is not None
+                and self.upper is not None
+            )
+            cols["median"] = self.median.copy()
+            for lvl in self.levels:
+                cols[f"lower_{lvl}"], cols[f"upper_{lvl}"] = (
+                    self.lower[lvl].copy(),
+                    self.upper[lvl].copy(),
+                )
         else:
-            if self.classes is None or self.probabilities is None:
-                raise ValueError("classification Dependence is missing arrays")
+            assert self.classes is not None and self.probabilities is not None
             for k, label in enumerate(self.classes):
-                columns[f"p_{label}"] = self.probabilities[:, k].copy()
-
-        frame = pd.DataFrame(columns)
-        frame.insert(0, self.feature, feat_col, allow_duplicates=True)
+                cols[f"p_{label}"] = self.probabilities[:, k].copy()
+        frame = pd.DataFrame(cols)
+        frame.insert(0, self.feature, feat, allow_duplicates=True)
         return frame
 
     def plot(
@@ -614,24 +451,8 @@ class Dependence:
         classes: Sequence[Any] | None = None,
         **kwargs: Any,
     ) -> plotting.DependencePlot:
-        """Plots this dependence via :func:`lazy.plotting.plot_dependence`.
-
-        Args:
-            ax: Axes to draw into; a new figure if ``None``.
-            ice: Whether to overlay individual conditional expectation curves.
-            level: Coverage level or sequence of levels for regression bands;
-                ``None`` draws all stored levels.
-            max_ice: Maximum number of ICE curves drawn when ``ice=True``.
-            classes: Subset of class labels to plot for classification;
-                ``None`` plots all classes in ``classes_`` order.
-            **kwargs: Forwarded to :func:`lazy.plotting.plot_dependence`.
-
-        Returns:
-            A :class:`lazy.plotting.DependencePlot` holding the figure, axes,
-            plotted table, and caption.
-        """
-        # Matplotlib is optional and slow to import.
-        from lazy import plotting  # noqa: PLC0415 - see above.
+        """Plots this dependence via :func:`lazy.plotting.plot_dependence`."""
+        from lazy import plotting  # noqa: PLC0415 - matplotlib is optional.
 
         return plotting.plot_dependence(
             self,
@@ -658,209 +479,167 @@ def dependence(
 ) -> Dependence:
     """Computes distributional partial dependence and ICE curves.
 
-    For each grid value ``v`` and selected row ``i``, evaluates
-    ``model.predict_distribution`` on a copy of row ``i`` with ``feature`` set
-    to ``v`` while keeping every other column at row ``i``'s observed value
-    and preserving ``pd.CategoricalDtype`` and other column dtypes.
-
-    For regression, the partial dependence ``median`` and each interval's
-    ``lower[c]`` and ``upper[c]`` are the **average across rows of each row's
-    predicted median and each row's lower/upper interval endpoints** (with
-    quantile levels ``(1 - c) / 2`` and ``(1 + c) / 2``), not the median or
-    interval of the averaged mixture distribution. For classification,
-    ``probabilities`` is the average across rows of each row's predicted class
-    probabilities aligned to ``model.classes_`` order.
-
-    When ``feature`` is non-bool numeric, computes pairwise-finite Pearson
-    correlations against every other non-bool numeric column in the full ``X``
-    and emits exactly one :class:`lazy._warnings.LazyWarning` if any column has
-    ``|r| > 0.5``, warning that some rows evaluated on the plot may not occur
-    in practice.
+    Evaluates ``model.predict_distribution`` in chunks of at most
+    ``chunk_size`` pairs, keeping other columns fixed and preserving
+    ``pd.CategoricalDtype`` and untouched dtypes. For regression, ``median``,
+    ``lower[c]``, and ``upper[c]`` average each row's predicted median and
+    ``(1 - c) / 2``, ``(1 + c) / 2`` quantiles (not the median or interval of
+    the averaged mixture distribution). For classification, probabilities are
+    averaged in ``classes_`` order. Emits one
+    :class:`lazy._warnings.LazyWarning` when any other numeric non-bool column
+    has pairwise-finite ``|r| > 0.5``.
 
     Args:
         model: Fitted estimator implementing ``predict_distribution(X)``.
-        X: Feature table, shape ``(n_total, n_features)``, as a pandas
-            DataFrame or 2-D array-like. Non-DataFrames are converted to a
-            DataFrame with integer column names ``0, ..., n_features - 1``.
-        feature: Column label or non-negative integer position in ``X``.
-        grid: Optional explicit grid values whose exact order is preserved.
-            When ``None``, ``pd.Categorical`` columns use declared
-            ``cat.categories`` order, string/object/bool columns use unique
-            non-null appearance order, and numeric columns use sorted unique
-            finite values when at most ``n_grid`` exist or unique quantiles on
-            ``np.linspace(0.0, 1.0, n_grid)`` otherwise.
-        n_grid: Maximum number of automatic numeric grid points (positive int).
-        levels: Central interval coverage levels strictly in ``(0, 1)`` for
-            regression. Validated even for classification models.
-        rows: ``None`` to evaluate all rows, a positive int to sample
-            ``min(rows, n_total)`` rows without replacement (sorted) via
-            ``np.random.default_rng(random_state)``, or a 1-D sequence of
-            integer row positions.
-        random_state: Seed for row subsampling when ``rows`` is an int.
-        chunk_size: Maximum number of ``(grid_point, row)`` pairs passed to
-            ``model.predict_distribution`` per call (positive int).
+        X: Feature table, shape ``(n_total, n_features)``.
+        feature: Column label or non-negative integer position.
+        grid: Optional explicit 1-D grid preserving exact order.
+        n_grid: Maximum automatic numeric grid points (positive int).
+        levels: Distinct coverage levels strictly in ``(0, 1)``.
+        rows: ``None``, positive int sample count, or 1-D integer positions.
+        random_state: Seed when ``rows`` is an int.
+        chunk_size: Maximum rows per ``predict_distribution`` call.
 
     Returns:
-        Frozen :class:`Dependence` containing summary curves, per-row ICE
-        curves, grid values, row indices, and correlated-feature metadata.
+        Frozen :class:`Dependence`.
 
     Raises:
-        ValueError: If inputs fail validation, a numeric feature has no finite
-            values, a categorical grid includes undeclared categories, a
-            chunk mixes regression and classification outputs, or predicted
-            classes contain labels absent from ``classes_``.
+        ValueError: On invalid inputs, item columns, non-finite numeric
+            features, undeclared categories, or unknown predicted classes.
         KeyError: If a non-integer ``feature`` label is missing from ``X``.
-        TypeError: If ``model.predict_distribution`` returns inconsistent
-            distribution types across chunks.
+        TypeError: If distribution types vary across chunks.
     """
-    n_grid_int = _check_positive_int(n_grid, "n_grid")
+    n_grid_i = _check_positive_int(n_grid, "n_grid")
     checked_levels = _check_levels(levels)
-    chunk_int = _check_positive_int(chunk_size, "chunk_size")
+    chunk_i = _check_positive_int(chunk_size, "chunk_size")
     frame = _to_dataframe(X)
-    col_pos, _col_name, feature_label = _resolve_feature(frame, feature)
-    row_indices = _select_rows(len(frame), rows, random_state)
+    col_pos, label = _resolve_feature(frame, feature)
     col = frame.iloc[:, col_pos]
-    grid_arr, is_categorical, cat_dtype = _build_grid(
-        col, feature_label, grid, n_grid_int
+    _check_not_items(model, col, frame.columns[col_pos], label)
+    row_indices = _select_rows(len(frame), rows, random_state)
+    grid_arr, is_cat, ordered, cat_dtype = _build_grid(
+        col, label, grid, n_grid_i
     )
-    correlated = _correlated_features(frame, col_pos, feature_label)
-
+    correlated = _correlated_features(frame, col_pos, label)
     base_rows = frame.iloc[row_indices]
-    n_rows = int(row_indices.size)
-    n_pts = int(grid_arr.size)
-    total = n_pts * n_rows
-
-    task: Literal["regression", "classification"] | None = None
-    classes: npt.NDArray[Any] | None = None
-    ice_probs: _typing.FloatArray | None = None
-    ice_median: _typing.FloatArray | None = None
-    ice_lower: dict[float, _typing.FloatArray] | None = None
-    ice_upper: dict[float, _typing.FloatArray] | None = None
+    n_rows, n_pts, n_lvl = (
+        int(row_indices.size),
+        int(grid_arr.size),
+        len(checked_levels),
+    )
     q_levels = np.array(
         [
             0.5,
-            *((1.0 - c) / 2.0 for c in checked_levels),
-            *((1.0 + c) / 2.0 for c in checked_levels),
+            *((1 - c) / 2 for c in checked_levels),
+            *((1 + c) / 2 for c in checked_levels),
         ],
         dtype=np.float64,
     )
-    n_levels = len(checked_levels)
+    task: Literal["regression", "classification"] | None = None
+    classes: npt.NDArray[Any] | None = None
+    ice_probs: _typing.FloatArray | None = None
+    ice_med: _typing.FloatArray | None = None
+    ice_lo: dict[float, _typing.FloatArray] | None = None
+    ice_hi: dict[float, _typing.FloatArray] | None = None
 
-    for start in range(0, total, chunk_int):
-        stop = min(start + chunk_int, total)
+    for start in range(0, n_pts * n_rows, chunk_i):
+        stop = min(start + chunk_i, n_pts * n_rows)
         flat = np.arange(start, stop, dtype=np.intp)
-        g_idx = flat // n_rows
-        r_idx = flat % n_rows
-        chunk = _make_chunk(
-            base_rows,
-            col_pos,
-            grid_arr,
-            g_idx,
-            r_idx,
-            is_categorical=is_categorical,
-            cat_dtype=cat_dtype,
-        )
-        dist = model.predict_distribution(chunk)
-        is_class_dist = isinstance(dist, distributions.CategoricalDistribution)
-
-        if task is None:
-            if is_class_dist:
-                task = "classification"
-                classes = _resolve_classes(model, dist)
-                ice_probs = np.empty(
-                    (n_pts, n_rows, classes.size), dtype=np.float64
-                )
-            else:
-                task = "regression"
-                ice_median = np.empty((n_pts, n_rows), dtype=np.float64)
-                ice_lower = {
-                    c: np.empty((n_pts, n_rows), dtype=np.float64)
-                    for c in checked_levels
-                }
-                ice_upper = {
-                    c: np.empty((n_pts, n_rows), dtype=np.float64)
-                    for c in checked_levels
-                }
-        elif (task == "classification") != is_class_dist:
-            raise TypeError(
-                "model.predict_distribution returned inconsistent distribution "
-                "types across chunks"
+        g_idx, r_idx = flat // n_rows, flat % n_rows
+        chunk = base_rows.iloc[r_idx].copy()
+        sel = grid_arr[g_idx]
+        vals: Any = (
+            pd.Categorical(
+                sel.tolist(), cat_dtype.categories, cat_dtype.ordered
             )
-
+            if cat_dtype is not None
+            else (sel.tolist() if is_cat else np.asarray(sel, dtype=np.float64))
+        )
+        chunk.isetitem(col_pos, vals)
+        dist = model.predict_distribution(chunk)
+        is_cls = isinstance(dist, distributions.CategoricalDistribution)
+        if task is None:
+            task = "classification" if is_cls else "regression"
+            if is_cls:
+                raw_cls = getattr(_final_model(model), "classes_", None)
+                classes = np.array(
+                    getattr(model, "classes_", dist.classes)
+                    if raw_cls is None
+                    else raw_cls,
+                    copy=True,
+                )
+                if classes.ndim != 1 or classes.size == 0:
+                    raise ValueError(f"invalid classes_ shape {classes.shape}")
+                ice_probs = np.empty((n_pts, n_rows, classes.size), np.float64)
+            else:
+                ice_med = np.empty((n_pts, n_rows), np.float64)
+                ice_lo = {
+                    c: np.empty((n_pts, n_rows), np.float64)
+                    for c in checked_levels
+                }
+                ice_hi = {
+                    c: np.empty((n_pts, n_rows), np.float64)
+                    for c in checked_levels
+                }
+        elif (task == "classification") != is_cls:
+            raise TypeError("predict_distribution changed type across chunks")
         if task == "classification":
             assert classes is not None and ice_probs is not None
-            aligned = _align_class_probabilities(dist, classes)
+            aligned = _align_probs(dist, classes)
             if aligned.shape != (stop - start, classes.size):
                 raise ValueError(
-                    "predicted probability array has shape "
-                    f"{aligned.shape}, expected {(stop - start, classes.size)}"
+                    f"unexpected probability shape {aligned.shape}"
                 )
             ice_probs[g_idx, r_idx, :] = aligned
         else:
             assert (
-                ice_median is not None
-                and ice_lower is not None
-                and ice_upper is not None
+                ice_med is not None
+                and ice_lo is not None
+                and ice_hi is not None
             )
             q_vals = np.asarray(dist.ppf(q_levels), dtype=np.float64)
-            expected_shape = (stop - start, q_levels.size)
-            if q_vals.shape != expected_shape:
-                raise ValueError(
-                    f"dist.ppf returned shape {q_vals.shape}, "
-                    f"expected {expected_shape}"
-                )
-            ice_median[g_idx, r_idx] = q_vals[:, 0]
-            for idx, level in enumerate(checked_levels):
-                ice_lower[level][g_idx, r_idx] = q_vals[:, 1 + idx]
-                ice_upper[level][g_idx, r_idx] = q_vals[:, 1 + n_levels + idx]
+            if q_vals.shape != (stop - start, q_levels.size):
+                raise ValueError(f"unexpected dist.ppf shape {q_vals.shape}")
+            ice_med[g_idx, r_idx] = q_vals[:, 0]
+            for idx, lvl in enumerate(checked_levels):
+                ice_lo[lvl][g_idx, r_idx] = q_vals[:, 1 + idx]
+                ice_hi[lvl][g_idx, r_idx] = q_vals[:, 1 + n_lvl + idx]
 
-    categories = (
-        tuple(cat_dtype.categories.tolist()) if cat_dtype is not None else None
-    )
-    ordered = bool(cat_dtype.ordered) if cat_dtype is not None else False
-
+    common: dict[str, Any] = {
+        "feature": label,
+        "grid": grid_arr,
+        "is_categorical": is_cat,
+        "ordered": ordered,
+        "task": task,
+        "row_indices": row_indices,
+        "correlated_features": correlated,
+        "_categories": tuple(cat_dtype.categories.tolist())
+        if cat_dtype is not None
+        else None,
+    }
     if task == "classification":
-        assert classes is not None and ice_probs is not None
+        assert ice_probs is not None
         return Dependence(
-            feature=feature_label,
-            grid=grid_arr,
-            is_categorical=is_categorical,
-            task="classification",
-            row_indices=row_indices,
-            correlated_features=correlated,
+            **common,
             levels=(),
             classes=classes,
             probabilities=np.mean(ice_probs, axis=1, dtype=np.float64),
             ice_probabilities=ice_probs,
-            _categories=categories,
-            _ordered=ordered,
         )
-
-    assert (
-        ice_median is not None
-        and ice_lower is not None
-        and ice_upper is not None
-    )
+    assert ice_med is not None and ice_lo is not None and ice_hi is not None
     return Dependence(
-        feature=feature_label,
-        grid=grid_arr,
-        is_categorical=is_categorical,
-        task="regression",
-        row_indices=row_indices,
-        correlated_features=correlated,
+        **common,
         levels=checked_levels,
-        median=np.mean(ice_median, axis=1, dtype=np.float64),
+        median=np.mean(ice_med, axis=1, dtype=np.float64),
         lower={
-            c: np.mean(ice_lower[c], axis=1, dtype=np.float64)
+            c: np.mean(ice_lo[c], axis=1, dtype=np.float64)
             for c in checked_levels
         },
         upper={
-            c: np.mean(ice_upper[c], axis=1, dtype=np.float64)
+            c: np.mean(ice_hi[c], axis=1, dtype=np.float64)
             for c in checked_levels
         },
-        ice_median=ice_median,
-        ice_lower=ice_lower,
-        ice_upper=ice_upper,
-        _categories=categories,
-        _ordered=ordered,
+        ice_median=ice_med,
+        ice_lower=ice_lo,
+        ice_upper=ice_hi,
     )

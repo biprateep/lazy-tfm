@@ -1216,23 +1216,38 @@ and the underlying per-row curves (`ice_median`, `ice_lower[c]`, `ice_upper[c]`)
 and {func}`lazy.plotting.plot_dependence` repeats this definition in
 `drawn.caption`.
 
-### Categorical ordering, ICE curves, and classification
+### Categorical ordering, single rows, and classification
 
 When `grid` is omitted, a column with a `pd.CategoricalDtype` uses all declared
 `cat.categories` in their declared order (even when non-alphabetical), string,
 object, and boolean columns use unique non-null values in appearance order, and
 numeric non-boolean columns use sorted unique finite values when at most
 `n_grid` exist or unique quantiles over `np.linspace(0.0, 1.0, n_grid)`
-otherwise. The original `pd.CategoricalDtype` (and the dtypes of all other
-columns) are preserved in every chunk passed to `model.predict_distribution`, in
-`dep.table()`, and in the x-tick labels of
+otherwise. Columns that hold items (such as `np.ndarray`, `list`, `dict`,
+`set`, `PIL.Image.Image`, `pathlib.Path`, or columns declared as item columns
+by a fitted `Tabularizer`) raise `ValueError` stating that `dependence` needs
+a column of numbers or categories. The original `pd.CategoricalDtype` (and the
+dtypes of all other columns) are preserved in every chunk passed to
+`model.predict_distribution`, in `dep.table()`, and in the x-tick labels of
 {func}`lazy.plotting.plot_dependence`, which plots categories at integer
 positions `0..n_grid - 1`. Passing an explicit `grid` preserves its exact
 order and rejects values outside declared categorical levels.
 
-Pass `ice=True` to overlay faint individual conditional expectation curves
-behind the summary curves (subsampled deterministically to at most `max_ice`
-rows, 50 by default). Pass `level=` on regression to draw a subset of the
+Numeric columns and ordered `pd.Categorical` columns (`dep.ordered=True`) are
+drawn with joined lines and shaded nested bands (labelled `mean row median` and
+`mean <pct> interval`). Unordered categories (`dep.ordered=False`: unordered
+`pd.Categorical`, strings, object categories, and booleans) and single-point
+grids draw points with vertical interval bars for regression and horizontally
+offset points for multi-class classification, without connecting lines or
+shaded bands. When creating a new figure (`ax=None`),
+{func}`lazy.plotting.plot_dependence` places the legend above the axes so it
+never covers the data.
+
+Pass `ice=True` to overlay individual rows behind the summary (subsampled
+deterministically to at most `max_ice` rows, 50 by default, and labelled
+`single rows (<k>)` for regression). Ordered and numeric features draw thin
+lines; unordered categories and single-point grids draw small jittered points
+with no connecting lines. Pass `level=` on regression to draw a subset of the
 stored bands, ordered widest to narrowest.
 
 For classifiers returning `CategoricalDistribution`, `dep.probabilities`

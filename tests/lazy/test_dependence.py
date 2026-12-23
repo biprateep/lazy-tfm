@@ -3,20 +3,25 @@
 """Tests for distributional partial dependence and ICE plots."""
 
 import inspect
+import pathlib
 import pickle
 import warnings
 
 import fakes
+from matplotlib import collections as mpl_collections
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from PIL import Image
 import pytest
 from scipy import stats
 import standins
 
 from lazy import _warnings
 from lazy import distributions
+from lazy import encoders
 from lazy import interp
+from lazy import pipeline as pipeline_lib
 from lazy import plotting
 
 
@@ -447,6 +452,7 @@ def test_pd_categorical_order_and_dtype_preserved():
     dep = interp.dependence(model, X, "grp", chunk_size=3)
 
     assert dep.is_categorical
+    assert dep.ordered
     assert list(dep.grid) == cats
     # Confirm every chunk kept CategoricalDtype(categories, ordered=True)
     # and preserved float32 on the untouched column.
@@ -466,10 +472,35 @@ def test_pd_categorical_order_and_dtype_preserved():
         table["median"], np.array([12.5, 0.5, 5.5]), atol=1e-10
     )
 
-    drawn = dep.plot()
+    drawn = dep.plot(ice=True)
     try:
         tick_labels = [t.get_text() for t in drawn.ax.get_xticklabels()]
         assert tick_labels == cats
+        assert any(
+            isinstance(c, mpl_collections.PolyCollection)
+            for c in drawn.ax.collections
+        )
+        legend_texts = [t.get_text() for t in drawn.ax.get_legend().get_texts()]
+        assert "single rows (4)" in legend_texts
+        assert "mean 68% interval" in legend_texts
+        assert "mean 95% interval" in legend_texts
+        assert "mean row median" in legend_texts
+        # Ordered categorical keeps joined median line.
+        med_line = next(
+            line
+            for line in drawn.ax.lines
+            if line.get_label() == "mean row median"
+        )
+        assert med_line.get_linestyle() != "None"
+        # Standalone legend sits outside above the data axes.
+        drawn.figure.canvas.draw()
+        renderer = drawn.figure.canvas.get_renderer()
+        ax_bbox = drawn.ax.get_window_extent(renderer)
+        leg_bbox = drawn.ax.get_legend().get_window_extent(renderer)
+        assert (
+            leg_bbox.ymin >= ax_bbox.ymax - 1e-6
+            or leg_bbox.xmin >= ax_bbox.xmax - 1e-6
+        )
     finally:
         plt.close(drawn.figure)
 
@@ -532,8 +563,134 @@ def test_rows_grid_array_input_pickle_readonly_and_ice():
     drawn_one = dep_rows.plot()
     try:
         assert drawn_one.data.shape[0] == 1
+        assert not any(
+            isinstance(c, mpl_collections.PolyCollection)
+            for c in drawn_one.ax.collections
+        )
+        assert all(
+            line.get_linestyle() == "None" for line in drawn_one.ax.lines
+        )
     finally:
         plt.close(drawn_one.figure)
+
+
+def test_unordered_categories_draw_points_and_bars_without_lines():
+    cats = ["high", "low", "mid"]
+    cat_type = pd.CategoricalDtype(categories=cats, ordered=False)
+    X = pd.DataFrame(
+        {
+            "grp": pd.Series(["mid", "low", "mid", "low"], dtype=cat_type),
+            "num": np.array([1.0, 2.0, 3.0, 4.0]),
+        }
+    )
+    reg_model = _CategoricalSpyModel({"high": 10.0, "low": -2.0, "mid": 3.0})
+    dep_reg = interp.dependence(reg_model, X, "grp")
+    assert dep_reg.is_categorical
+    assert not dep_reg.ordered
+
+    drawn_reg = dep_reg.plot(ice=True)
+    try:
+        # No shaded PolyCollection, vertical bars via LineCollection, no lines.
+        assert not any(
+            isinstance(c, mpl_collections.PolyCollection)
+            for c in drawn_reg.ax.collections
+        )
+        assert any(
+            isinstance(c, mpl_collections.LineCollection)
+            for c in drawn_reg.ax.collections
+        )
+        assert all(
+            line.get_linestyle() == "None" for line in drawn_reg.ax.lines
+        )
+        single_line = next(
+            line
+            for line in drawn_reg.ax.lines
+            if line.get_label() == "single rows (4)"
+        )
+        assert single_line.get_marker() == "."
+        drawn_reg.figure.canvas.draw()
+        renderer = drawn_reg.figure.canvas.get_renderer()
+        ax_bbox = drawn_reg.ax.get_window_extent(renderer)
+        leg_bbox = drawn_reg.ax.get_legend().get_window_extent(renderer)
+        assert (
+            leg_bbox.ymin >= ax_bbox.ymax - 1e-6
+            or leg_bbox.xmin >= ax_bbox.xmax - 1e-6
+        )
+    finally:
+        plt.close(drawn_reg.figure)
+
+    # Classification unordered categories draw horizontally offset points.
+    class _CatClassifier:
+        classes_ = np.array(["a", "b", "c"])
+
+        def predict_distribution(self, X_in):
+            n = len(X_in)
+            probs = np.tile(np.array([0.5, 0.3, 0.2]), (n, 1))
+            return distributions.CategoricalDistribution(probs, self.classes_)
+
+    dep_cls = interp.dependence(_CatClassifier(), X, "grp")
+    assert not dep_cls.ordered
+    drawn_cls = dep_cls.plot(ice=True)
+    try:
+        assert all(
+            line.get_linestyle() == "None" for line in drawn_cls.ax.lines
+        )
+        summary_lines = [
+            line
+            for line in drawn_cls.ax.lines
+            if line.get_label() in ("a", "b", "c")
+        ]
+        assert len(summary_lines) == 3
+        xs = [line.get_xdata()[0] for line in summary_lines]
+        assert xs[0] < xs[1] < xs[2]
+        drawn_cls.figure.canvas.draw()
+        renderer = drawn_cls.figure.canvas.get_renderer()
+        ax_bbox = drawn_cls.ax.get_window_extent(renderer)
+        leg_bbox = drawn_cls.ax.get_legend().get_window_extent(renderer)
+        assert (
+            leg_bbox.ymin >= ax_bbox.ymax - 1e-6
+            or leg_bbox.xmin >= ax_bbox.xmax - 1e-6
+        )
+    finally:
+        plt.close(drawn_cls.figure)
+
+
+def test_item_columns_raise_clear_value_error():
+    model = _AdditiveNormalModel()
+    img = Image.new("RGB", (4, 4))
+    X = pd.DataFrame(
+        {
+            "arr": [np.zeros((2, 2)), np.ones((2, 2))],
+            "lst": [[1, 2], [3, 4]],
+            "pic": [img, img],
+            "pth": [pathlib.Path("a.png"), pathlib.Path("b.png")],
+            "dct": [{"k": 1}, {"k": 2}],
+            "num": [0.0, 1.0],
+        }
+    )
+    for col in ("arr", "lst", "pic", "pth", "dct"):
+        with pytest.raises(
+            ValueError,
+            match=(
+                rf"'{col}' holds items.*"
+                r"needs a column of numbers or categories"
+            ),
+        ):
+            interp.dependence(model, X, col)
+
+    # Also detect string-path item columns declared by a fitted Tabularizer.
+    tab = encoders.Tabularizer({"img_path": "image_pixels"})
+    tab.encoders_ = {"img_path": object()}
+    pipe = pipeline_lib.LazyPipeline([("tab", tab), ("model", model)])
+    X_paths = pd.DataFrame({"img_path": ["a.png", "b.png"], "num": [0.0, 1.0]})
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"'img_path' holds items.*"
+            r"needs a column of numbers or categories"
+        ),
+    ):
+        interp.dependence(pipe, X_paths, "img_path")
 
 
 def test_string_and_bool_auto_grid_and_numeric_unique_grid():
