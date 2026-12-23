@@ -194,9 +194,15 @@ The networks were chosen from published evaluations of frozen embeddings as
 features, and of embeddings fed to tabular foundation models (TFMs). The
 default network of images and the networks of text were then measured in
 lazy's own pipeline, which predicts a distribution, on the MulTaBench
-benchmark; those of time series were measured on PYRREGULAR (see
-[Choosing an encoder for irregular series](#choosing-an-encoder-for-irregular-series));
-those of spectra remain unmeasured.
+benchmark. Those of time series were measured on PYRREGULAR (see
+[Choosing an encoder for irregular series](#choosing-an-encoder-for-irregular-series))
+and on PLAsTiCC, where `Statistics` also scored better than every pretrained
+network tried, for both the redshift and the class. Those of spectra were
+measured on 5,000 DESI galaxies
+([#582](https://github.com/biprateep/lazy-tfm/issues/582)), where
+`moment-1-small` pooled by region had a CRPS for the redshift of 0.0029,
+against 0.0151 when averaged over the whole spectrum; a PCA of the flux on a
+common wavelength grid did better still, at 0.0011.
 
 - **Text.** On tables, a text encoder's rank on the MTEB leaderboard predicts
   its value poorly: on MulTaBench text regression and on STRABLE, TF-IDF
