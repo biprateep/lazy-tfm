@@ -5,12 +5,15 @@
 from __future__ import annotations
 
 import dataclasses
+import pickle
 
 import numpy as np
 import pandas as pd
 import pytest
 from scipy import optimize
 from scipy import stats
+from sklearn import base as sklearn_base
+from sklearn import model_selection
 
 import lazy
 from lazy import base
@@ -1194,3 +1197,501 @@ def test_zero_loss_scale_zero_returns_uniform():
     assert res_r.loss == 0.0
     assert res_r.n_iter == 0
     assert res_r.converged is True
+
+
+# -- LazyEnsembleModel integration tests (750-2) -----------------------------
+
+
+class _CountingGaussian(base.BaseDensityRegressor):
+    """Fake estimator recording fits and optionally varying histogram edges."""
+
+    _fit_log: dict[str, list[np.ndarray]] | None = None
+
+    def __init__(
+        self,
+        offset: float = 0.0,
+        scale: float = 1.0,
+        vary_edges: bool = False,
+        with_atom: bool = False,
+        tag: str = "",
+    ):
+        self.offset = offset
+        self.scale = scale
+        self.vary_edges = vary_edges
+        self.with_atom = with_atom
+        self.tag = tag
+
+    def _fit(self, X, y):
+        if self._fit_log is not None:
+            self._fit_log.setdefault(self.tag, []).append(
+                X.iloc[:, 0].to_numpy(copy=True)
+            )
+        if self.vary_edges:
+            lo = float(np.min(y)) - 3.0
+            hi = float(np.max(y)) + 3.0
+            edges = np.linspace(lo, hi, 41)
+            if self.with_atom:
+                atom = round(float(np.median(y)), 3)
+                edges = np.sort(np.concatenate([edges, [atom, atom]]))
+            self.native_grid_ = grid_lib.Grid.linear(
+                lo, hi, 40, normalization="histogram"
+            )
+            self._edges_ = edges
+        else:
+            self.native_grid_ = grid_lib.Grid.linear(
+                -6.0, 6.0, 80, normalization="histogram"
+            )
+            self._edges_ = self.native_grid_.edges
+
+    def _predict_distribution(self, X):
+        frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        means = self.offset + frame.iloc[:, 0].to_numpy(dtype=float)
+        if not self.with_atom:
+            return _hist_from_gaussians(self._edges_, means, self.scale)
+        edges = self._edges_
+        cdf = stats.norm.cdf(edges[None, :], means[:, None], self.scale)
+        masses = np.diff(cdf, axis=1)
+        atom_idx = int(np.flatnonzero(np.diff(edges) == 0.0)[0])
+        masses[:, atom_idx] = 0.1
+        masses /= masses.sum(axis=1, keepdims=True)
+        return distributions.HistogramDistribution(edges, masses)
+
+    def _predict_pdf(self, X, grid):
+        return self._predict_distribution(X).on_grid(grid)
+
+    def _default_grid(self):
+        return self.native_grid_
+
+
+class _CountingQuantile(base.BaseDensityRegressor):
+    """Fake estimator returning QuantileDistributions with varying levels."""
+
+    def __init__(
+        self,
+        offset: float = 0.0,
+        scale: float = 1.0,
+        vary_levels: bool = False,
+    ):
+        self.offset = offset
+        self.scale = scale
+        self.vary_levels = vary_levels
+
+    def _fit(self, X, y):
+        self.native_grid_ = grid_lib.Grid.linear(
+            -6.0, 6.0, 80, normalization="histogram"
+        )
+        n_q = 9 + (len(y) % 4) if self.vary_levels else 11
+        self._quants_ = np.linspace(0.05, 0.95, n_q)
+
+    def _predict_distribution(self, X):
+        frame = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        means = self.offset + frame.iloc[:, 0].to_numpy(dtype=float)
+        return _quant_from_gaussians(self._quants_, means, self.scale)
+
+    def _predict_pdf(self, X, grid):
+        return self._predict_distribution(X).on_grid(grid)
+
+    def _default_grid(self):
+        return self.native_grid_
+
+
+class _CountingClassifier(base.BaseDensityRegressor):
+    """Fake classifier recording fits and seen training rows."""
+
+    _fit_log: dict[str, list[np.ndarray]] | None = None
+
+    def __init__(
+        self,
+        proba_by_key: dict[int, np.ndarray],
+        classes: list[str],
+        tag: str = "",
+    ):
+        self.proba_by_key = proba_by_key
+        self.classes = classes
+        self.tag = tag
+
+    def _fit(self, X, y):
+        raise NotImplementedError("classification only")
+
+    def _predict_pdf(self, X, grid):
+        raise NotImplementedError("classification only")
+
+    def _fit_classes(self, X, y):
+        del y
+        if self._fit_log is not None:
+            self._fit_log.setdefault(self.tag, []).append(
+                X.iloc[:, 0].to_numpy(copy=True)
+            )
+
+    def _predict_class_proba(self, X):
+        keys = X.iloc[:, 0].to_numpy(dtype=int)
+        return np.stack([self.proba_by_key[int(k)] for k in keys], axis=0)
+
+
+@pytest.mark.parametrize("pooling", ["linear", "geometric", "quantile"])
+def test_ensemble_auto_weights_separate_val_matches_oracle_single_fit(
+    pooling, monkeypatch
+):
+    rng = np.random.default_rng(21)
+    X_tr = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=40)})
+    y_tr = X_tr["x"].to_numpy() + rng.normal(0.0, 0.5, size=40)
+    X_va = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=25)})
+    y_va = X_va["x"].to_numpy() + 0.1 + rng.normal(0.0, 0.4, size=25)
+
+    log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingGaussian, "_fit_log", log)
+    m0 = _CountingGaussian(offset=0.1, scale=0.6, tag="m0")
+    m1 = _CountingGaussian(offset=-0.8, scale=1.2, tag="m1")
+    ens = ensemble.LazyEnsembleModel(
+        [m0, m1], pooling=pooling, weights="auto", validation=(X_va, y_va)
+    )
+    ens.fit(X_tr, y_tr)
+
+    # Separate validation fits each member exactly once (no refits).
+    assert len(log["m0"]) == 1 and len(log["m1"]) == 1
+    assert len(log["m0"][0]) == 40 and len(log["m1"][0]) == 40
+
+    forecasts = {
+        name: est.predict_distribution(X_va)
+        for name, est in ens.named_estimators_.items()
+    }
+    opt_grid = None if pooling == "linear" else ens.native_grid_
+    ref = lazy.optimize_weights(
+        forecasts, y_va, pooling=pooling, y_grid=opt_grid
+    )
+    np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+    meta = ens.provenance_["weight_learning"]
+    assert meta["mode"] == "auto"
+    assert meta["objective"] == ref.objective
+    assert meta["n_rows"] == 25
+    assert meta["converged"] is True
+    assert meta["split"]["kind"] == "separate"
+    assert meta["split"]["n_splits"] == 0
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("pooling", ["linear", "geometric"])
+def test_ensemble_auto_weights_classification_matches_oracle(
+    ordered, pooling, monkeypatch
+):
+    classes = ["low", "mid", "high"]
+    rng = np.random.default_rng(31)
+    n_tr, n_va = 30, 18
+    p0: dict[int, np.ndarray] = {}
+    p1: dict[int, np.ndarray] = {}
+    y_all = rng.integers(0, 3, size=n_tr + n_va)
+    for idx in range(n_tr + n_va):
+        onehot = np.eye(3)[y_all[idx]]
+        p0[idx] = 0.75 * onehot + 0.25 / 3.0
+        p1[idx] = 0.35 * onehot + 0.65 / 3.0
+    X_tr = pd.DataFrame({"k": np.arange(n_tr)})
+    X_va = pd.DataFrame({"k": np.arange(n_tr, n_tr + n_va)})
+    y_tr = pd.Categorical.from_codes(
+        y_all[:n_tr], categories=classes, ordered=ordered
+    )
+    y_va = pd.Categorical.from_codes(
+        y_all[n_tr:], categories=classes, ordered=ordered
+    )
+    log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingClassifier, "_fit_log", log)
+    m0 = _CountingClassifier(p0, classes, tag="c0")
+    m1 = _CountingClassifier(p1, classes, tag="c1")
+    ens = ensemble.LazyEnsembleModel(
+        [m0, m1],
+        pooling=pooling,
+        weights="auto",
+        validation=(X_va, y_va),
+        task="classification",
+    )
+    ens.fit(X_tr, y_tr)
+    assert len(log["c0"]) == 1 and len(log["c1"]) == 1
+    forecasts = {
+        name: est.predict_distribution(X_va)
+        for name, est in ens.named_estimators_.items()
+    }
+    ref = lazy.optimize_weights(
+        forecasts, np.asarray(y_va), pooling=pooling, ordered=ordered
+    )
+    np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+    expected_obj = (
+        "log_loss"
+        if pooling == "geometric"
+        else ("rps" if ordered else "brier")
+    )
+    assert ens.provenance_["weight_learning"]["objective"] == expected_obj
+
+
+def test_ensemble_oof_varying_histogram_bins_with_atoms_and_quantile_levels():
+    rng = np.random.default_rng(41)
+    n = 36
+    X = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=n)})
+    y = X["x"].to_numpy() + rng.normal(0.0, 0.5, size=n)
+    folds = [
+        (np.arange(12, n), np.arange(0, 12)),
+        (
+            np.concatenate([np.arange(0, 12), np.arange(24, n)]),
+            np.arange(12, 24),
+        ),
+        (np.arange(0, 24), np.arange(24, n)),
+    ]
+    # Varying histogram edges including repeated atom edge.
+    m0 = _CountingGaussian(
+        offset=0.1, scale=0.6, vary_edges=True, with_atom=True
+    )
+    m1 = _CountingGaussian(
+        offset=-0.7, scale=1.1, vary_edges=True, with_atom=False
+    )
+    ens = ensemble.LazyEnsembleModel(
+        [m0, m1], pooling="linear", weights="auto", validation=folds
+    )
+    ens.fit(X, y)
+
+    # Independent standalone OOF reconstruction using exact union edges.
+    d0_parts, d1_parts = [], []
+    for tr, va in folds:
+        f0 = _CountingGaussian(
+            offset=0.1, scale=0.6, vary_edges=True, with_atom=True
+        ).fit(X.iloc[tr], y[tr])
+        f1 = _CountingGaussian(
+            offset=-0.7, scale=1.1, vary_edges=True, with_atom=False
+        ).fit(X.iloc[tr], y[tr])
+        d0_parts.append(f0.predict_distribution(X.iloc[va]))
+        d1_parts.append(f1.predict_distribution(X.iloc[va]))
+    u0 = ensemble._union_edges(d0_parts)
+    u1 = ensemble._union_edges(d1_parts)
+    assert np.any(np.diff(u0) == 0.0)
+    d0_all = distributions.concatenate([d.histogramize(u0) for d in d0_parts])
+    d1_all = distributions.concatenate([d.histogramize(u1) for d in d1_parts])
+    ref = lazy.optimize_weights([d0_all, d1_all], y, pooling="linear")
+    np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+
+    # Varying QuantileDistribution levels across folds.
+    q0 = _CountingQuantile(offset=0.05, scale=0.6, vary_levels=True)
+    q1 = _CountingQuantile(offset=-0.8, scale=1.2, vary_levels=True)
+    ens_q = ensemble.LazyEnsembleModel(
+        [q0, q1], pooling="linear", weights="auto", validation=folds
+    )
+    ens_q.fit(X, y)
+    assert ens_q.provenance_["weight_learning"]["converged"] is True
+    assert ens_q.weights_[0] > ens_q.weights_[1]
+
+
+def test_ensemble_oof_fallback_when_union_exceeds_limit(monkeypatch):
+    rng = np.random.default_rng(43)
+    X = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=24)})
+    y = X["x"].to_numpy() + rng.normal(0.0, 0.4, size=24)
+    folds = [
+        (np.arange(12, 24), np.arange(0, 12)),
+        (np.arange(0, 12), np.arange(12, 24)),
+    ]
+    monkeypatch.setattr(ensemble, "_EXACT_PPF_MAX_EDGES", 5)
+    m0 = _CountingGaussian(offset=0.1, scale=0.6, vary_edges=True)
+    m1 = _CountingGaussian(offset=-0.6, scale=1.0, vary_edges=True)
+    ens = ensemble.LazyEnsembleModel(
+        [m0, m1], pooling="linear", weights="auto", validation=folds
+    )
+    ens.fit(X, y)
+    assert np.isclose(ens.weights_.sum(), 1.0, atol=1e-15)
+    assert ens.provenance_["weight_learning"]["converged"] is True
+
+
+def test_ensemble_timeseries_split_uses_only_covered_rows():
+    rng = np.random.default_rng(51)
+    n = 40
+    X = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=n)})
+    y = X["x"].to_numpy() + rng.normal(0.0, 0.5, size=n)
+    tscv = model_selection.TimeSeriesSplit(n_splits=3)
+    folds = list(tscv.split(X, y))
+    covered = np.unique(np.concatenate([va for _, va in folds]))
+    assert covered.size < n
+
+    m0 = _CountingGaussian(offset=0.1, scale=0.6)
+    m1 = _CountingGaussian(offset=-0.8, scale=1.1)
+    ens = ensemble.LazyEnsembleModel(
+        [m0, m1], pooling="linear", weights="auto", validation=tscv
+    )
+    ens.fit(X, y)
+    split_meta = ens.provenance_["weight_learning"]["split"]
+    assert split_meta["chronological"] is True
+    assert split_meta["n_covered"] == int(covered.size)
+    assert split_meta["n_uncovered"] == int(n - covered.size)
+    assert ens.provenance_["weight_learning"]["n_rows"] == int(covered.size)
+
+    d0 = distributions.concatenate(
+        [
+            _CountingGaussian(offset=0.1, scale=0.6)
+            .fit(X.iloc[tr], y[tr])
+            .predict_distribution(X.iloc[va])
+            for tr, va in folds
+        ]
+    )
+    d1 = distributions.concatenate(
+        [
+            _CountingGaussian(offset=-0.8, scale=1.1)
+            .fit(X.iloc[tr], y[tr])
+            .predict_distribution(X.iloc[va])
+            for tr, va in folds
+        ]
+    )
+    ref = lazy.optimize_weights([d0, d1], y[covered], pooling="linear")
+    np.testing.assert_allclose(ens.weights_, ref.weights, atol=1e-12)
+
+
+def test_ensemble_callable_weight_strategy_and_group_kfold(monkeypatch):
+    rng = np.random.default_rng(61)
+    n = 36
+    X = pd.DataFrame({"x": np.arange(n, dtype=float)})
+    y = rng.normal(0.0, 1.0, size=n)
+    groups = np.arange(n) % 6
+    seen_args: list[tuple[list[str], int]] = []
+
+    def strategy(forecasts, y_eval):
+        seen_args.append((list(forecasts), int(len(y_eval))))
+        return [3.0, 1.0]
+
+    log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingGaussian, "_fit_log", log)
+    m0 = _CountingGaussian(offset=0.0, scale=0.7, tag="m0")
+    m1 = _CountingGaussian(offset=0.5, scale=1.0, tag="m1")
+    ens = ensemble.LazyEnsembleModel(
+        [m0, m1], pooling="linear", weights=strategy, validation=3
+    )
+    ens.fit(X, y, groups=groups)
+    np.testing.assert_allclose(ens.weights_, [0.75, 0.25], atol=1e-15)
+    assert seen_args == [(list(ens.named_estimators_), n)]
+    assert ens.provenance_["weight_learning"]["mode"] == "callable"
+    assert ens.provenance_["weight_learning"]["split"]["grouped"] is True
+    # 1 full fit + 3 fold fits per member.
+    assert len(log["m0"]) == 4 and len(log["m1"]) == 4
+    # Full fit saw all rows; fold fits saw strict subsets with group separation.
+    assert len(log["m0"][0]) == n
+    for tr_x in log["m0"][1:]:
+        tr_idx = tr_x.astype(int)
+        va_idx = np.setdiff1d(np.arange(n), tr_idx)
+        assert not (set(groups[tr_idx]) & set(groups[va_idx]))
+
+
+def test_ensemble_defaults_identity_single_member_and_errors(monkeypatch):
+    rng = np.random.default_rng(71)
+    X = pd.DataFrame({"x": rng.normal(0.0, 1.0, size=24)})
+    y = X["x"].to_numpy() + rng.normal(0.0, 0.5, size=24)
+    m0 = _CountingGaussian(offset=0.0, scale=0.7)
+    m1 = _CountingGaussian(offset=0.4, scale=1.0)
+
+    # Default weights=None and fixed weights keep provenance unchanged.
+    ens_eq = ensemble.LazyEnsembleModel([m0, m1], pooling="linear").fit(X, y)
+    np.testing.assert_allclose(ens_eq.weights_, [0.5, 0.5], atol=0.0)
+    assert "weight_learning" not in ens_eq.provenance_
+    ens_fx = ensemble.LazyEnsembleModel(
+        [m0, m1], pooling="linear", weights=[2.0, 6.0]
+    ).fit(X, y)
+    np.testing.assert_allclose(ens_fx.weights_, [0.25, 0.75], atol=0.0)
+    assert "weight_learning" not in ens_fx.provenance_
+
+    # Single member with weights="auto" skips K-fold refits.
+    single_log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingGaussian, "_fit_log", single_log)
+    ens_one = ensemble.LazyEnsembleModel(
+        [_CountingGaussian(tag="only")],
+        pooling="linear",
+        weights="auto",
+        validation=4,
+    ).fit(X, y)
+    assert len(single_log["only"]) == 1
+    np.testing.assert_allclose(ens_one.weights_, [1.0], atol=0.0)
+    assert ens_one.provenance_["weight_learning"]["skipped"] == "single_member"
+
+    # Constant target does not crash with learned weights.
+    y_const = np.full(len(X), 3.0)
+    ens_c = ensemble.LazyEnsembleModel(
+        [_CountingGaussian(offset=0.0), _CountingGaussian(offset=1.0)],
+        pooling="linear",
+        weights="auto",
+        validation=3,
+    ).fit(X, y_const)
+    assert np.isclose(ens_c.weights_.sum(), 1.0, atol=1e-15)
+
+    # Early errors leave fit_count == 0.
+    err_log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingGaussian, "_fit_log", err_log)
+    bad_cases = [
+        dict(weights="bogus"),
+        dict(weights="auto", weight_objective="brier"),
+        dict(weights="auto", validation=1),
+        dict(
+            weights="auto",
+            validation=[
+                (np.arange(0, 12), np.arange(12, 24)),
+                (np.arange(14, 24), np.arange(0, 14)),
+            ],
+        ),
+        dict(weights="auto", validation=(X.iloc[:5], y[:4])),
+        dict(weights="auto", validation=(pd.DataFrame({"z": [1.0]}), [1.0])),
+    ]
+    for kwargs in bad_cases:
+        bad = ensemble.LazyEnsembleModel(
+            [
+                _CountingGaussian(tag="bad"),
+                _CountingGaussian(tag="bad"),
+            ],
+            pooling="linear",
+            **kwargs,
+        )
+        with pytest.raises(ValueError):
+            bad.fit(X, y)
+    assert err_log == {}
+
+    # Unseen class label in separate validation fails before any member fits.
+    cls_log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingClassifier, "_fit_log", cls_log)
+    classes = ["a", "b"]
+    probas = {i: np.array([0.7, 0.3]) for i in range(6)}
+    Xc = pd.DataFrame({"k": np.arange(6)})
+    yc = np.array(["a", "b", "a", "b", "a", "b"])
+    bad_cls = ensemble.LazyEnsembleModel(
+        [
+            _CountingClassifier(probas, classes, tag="bad_c"),
+            _CountingClassifier(probas, classes, tag="bad_c"),
+        ],
+        pooling="linear",
+        weights="auto",
+        validation=(Xc.iloc[:2], np.array(["a", "unseen"])),
+        task="classification",
+    )
+    with pytest.raises(ValueError):
+        bad_cls.fit(Xc, yc)
+    assert cls_log == {}
+
+
+def test_ensemble_clone_params_and_legacy_pickle():
+    ens = ensemble.LazyEnsembleModel(
+        [_CountingGaussian(offset=0.1), _CountingGaussian(offset=-0.2)],
+        pooling="linear",
+        weights="auto",
+        validation=3,
+        weight_objective="crps",
+    )
+    params = ens.get_params(deep=False)
+    assert params["validation"] == 3
+    assert params["weight_objective"] == "crps"
+    cloned = sklearn_base.clone(ens)
+    assert cloned.validation == 3
+    assert cloned.weight_objective == "crps"
+    cloned.set_params(validation=4, weight_objective="nll")
+    assert cloned.validation == 4
+    assert cloned.weight_objective == "nll"
+
+    X = pd.DataFrame({"x": np.linspace(-1.0, 1.0, 10)})
+    y = X["x"].to_numpy()
+    fitted = ensemble.LazyEnsembleModel(
+        [_CountingGaussian(offset=0.1), _CountingGaussian(offset=-0.2)],
+        pooling="linear",
+    ).fit(X, y)
+    state = fitted.__dict__.copy()
+    state.pop("validation")
+    state.pop("weight_objective")
+    raw = pickle.dumps(fitted)
+    restored = pickle.loads(raw)
+    restored.__setstate__(state)
+    assert restored.validation == 5
+    assert restored.weight_objective == "auto"
