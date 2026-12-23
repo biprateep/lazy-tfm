@@ -1218,11 +1218,18 @@ def test_tabularizer_table_reduce_warns_ignored_for_unseen_levels(task):
     p_msg = str(pipe_warns[0].message)
     assert "'nom':" in p_msg and "'ord':" in p_msg
     assert p_msg.count("ignored by table encoding") == 3
-    pred_known, kw_warns = _capture_lazy_warnings(
-        lambda: call(pipe, q.iloc[[0]].copy())
+    q_known = q.copy()
+    q_known["nom"] = pd.Categorical(
+        ["a", "b", "b", "a", "a", "b"], categories=["a", "b"]
     )
+    q_known["ord"] = pd.Categorical(
+        ["lo", "high", "lo", "high", "lo", "high"],
+        categories=X_tr["ord"].cat.categories,
+        ordered=True,
+    )
+    pred_known, kw_warns = _capture_lazy_warnings(lambda: call(pipe, q_known))
     assert kw_warns == []
-    np.testing.assert_array_equal(pred_mixed[[0]], pred_known)
+    np.testing.assert_array_equal(pred_mixed[[0]], pred_known[[0]])
 
 
 def test_tabularizer_table_reduce_declared_cat_no_double_warn_and_pickle():
