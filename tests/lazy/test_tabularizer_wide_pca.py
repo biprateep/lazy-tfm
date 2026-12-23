@@ -159,6 +159,7 @@ def test_fit_reduction_keeps_input_blocks_unmutated_and_matches_reference(
     out_ref = tab_ref.fit_transform(frame)
 
     monkeypatch.setattr(tabularizer, "_MOMENT_CHUNK_BYTES", 8 * 18 * 5)
+    monkeypatch.setattr(tabularizer, "_LARGE_TABLE_BYTES", 0)
     monkeypatch.setattr(tabularizer, "_PROJECT_CHUNK_BYTES", 8 * 21 * 4)
     monkeypatch.setattr(tabularizer, "_PROJECT_MIN_ROWS", 4)
     monkeypatch.setattr(tabularizer, "_VAR_CHUNK_BYTES", 8 * 18 * 3)
@@ -258,6 +259,7 @@ def test_blocked_projection_single_block_empty_spans_torch_and_module(
         return orig_std(*args, **kwargs)
 
     monkeypatch.setattr(tabularizer, "_standardized", _spy)
+    monkeypatch.setattr(tabularizer, "_LARGE_TABLE_BYTES", 0)
     monkeypatch.setattr(tabularizer, "_PROJECT_CHUNK_BYTES", 8 * 14 * 3)
     monkeypatch.setattr(tabularizer, "_PROJECT_MIN_ROWS", 3)
 
@@ -298,6 +300,7 @@ def test_chunked_helpers_keep_peak_allocation_small(monkeypatch):
     eps = float(np.finfo(np.float32).eps)
     rows = np.ones(len(block), dtype=bool)
     monkeypatch.setattr(tabularizer, "_MOMENT_CHUNK_BYTES", 256 * 1024)
+    monkeypatch.setattr(tabularizer, "_LARGE_TABLE_BYTES", 0)
     monkeypatch.setattr(tabularizer, "_PROJECT_CHUNK_BYTES", 256 * 1024)
     monkeypatch.setattr(tabularizer, "_PROJECT_MIN_ROWS", 4)
 
@@ -324,6 +327,48 @@ def test_chunked_helpers_keep_peak_allocation_small(monkeypatch):
     assert peak_moments < 0.5 * one_copy
     assert peak_std < 1.3 * one_copy
     assert peak_proj - cur_before_proj < 0.7 * one_copy
+
+
+def test_projection_below_large_table_threshold_uses_single_call(monkeypatch):
+    assert tabularizer._LARGE_TABLE_BYTES == 256 * 1024 * 1024
+    assert 8 * 900 * 4661 < tabularizer._LARGE_TABLE_BYTES
+
+    rng = np.random.default_rng(9713)
+    block = rng.normal(size=(20, 12))
+    others = rng.normal(size=(20, 2))
+    joined_bytes = 8 * 20 * 14
+    moments = (np.zeros(12), np.ones(12), np.zeros(2), np.ones(2))
+    comp = tabularizer._Components(
+        components=rng.normal(size=(3, 14)),
+        offset=rng.normal(size=3),
+        blocks=np.zeros(3, dtype=int),
+        starts=np.array([0, 14]),
+    )
+    calls: list[int] = []
+    orig_std = tabularizer._standardized
+
+    def _spy(*args, **kwargs):
+        calls.append(args[0][0].shape[0])
+        return orig_std(*args, **kwargs)
+
+    monkeypatch.setattr(tabularizer, "_standardized", _spy)
+    monkeypatch.setattr(tabularizer, "_PROJECT_CHUNK_BYTES", 8 * 14 * 4)
+    monkeypatch.setattr(tabularizer, "_PROJECT_MIN_ROWS", 4)
+
+    want = comp.reduce([block], others, moments)
+    assert calls == [20]
+
+    calls.clear()
+    monkeypatch.setattr(tabularizer, "_LARGE_TABLE_BYTES", joined_bytes + 1)
+    below = comp.reduce([block], others, moments)
+    assert calls == [20]
+    np.testing.assert_array_equal(below, want)
+
+    calls.clear()
+    monkeypatch.setattr(tabularizer, "_LARGE_TABLE_BYTES", joined_bytes)
+    blocked = comp.reduce([block], others, moments)
+    assert calls == [4, 4, 4, 4, 4]
+    np.testing.assert_allclose(blocked, want, rtol=1e-13, atol=1e-13)
 
 
 def _planted_wide_matrix(
