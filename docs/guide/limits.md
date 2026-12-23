@@ -47,24 +47,34 @@ their place one step past that end:
   far-outside numbers. There is no new parameter; to read an end level as
   missing instead, set it to missing (`NaN`) in the data before predicting.
 
-  In our benchmark across 3,996 fits (all six backends, three seeds, 512
-  context rows), end-level coding improved regression CRPS on 8 datasets by
-  -11.3% (95% bootstrap interval -24.3% to -2.0%; 6 of 6 models improved; 90%
-  interval coverage moved from 79.9% to 86.9%). Much of that gain comes from
-  `diamonds`: without `diamonds`, the mean CRPS change was -4.5% (-8.4% to
-  -1.1%), with all 6 of 6 models still improving. Interior levels changed CRPS
-  by -1.0% (-7.1% to +3.9%; 4 of 6 models; 90% coverage 88.2% to 88.4%),
-  failing the adoption rule, so interior levels remain missing. On 5
-  classification datasets, end-level coding gave no clear gain (log loss +0.3%,
-  Brier score -0.6%), and was adopted for both tasks so regression and
-  classification follow one rule.
+  In our benchmark across 3,996 fits (all six backends for regression, four for
+  classification; three seeds; 512 context rows), end-level coding lowered
+  regression CRPS on 8 datasets by 11.3% (95% bootstrap interval 2.0% to 24.3%
+  lower; 6 of 6 models improved; 90% interval coverage moved from 79.9% to
+  86.9%). Much of that gain comes from `diamonds`: without `diamonds`, the mean
+  CRPS was 4.5% lower (1.1% to 8.4% lower), with all 6 of 6 models still
+  improving. Interior levels lowered CRPS by 1.0% (7.1% lower to 3.9% higher;
+  4 of 6 models; 90% coverage 88.2% to 88.4%), failing the adoption rule, so
+  interior levels remain missing. On 5 classification datasets (four backends),
+  end-level coding gave no clear gain (log loss 0.3% higher, Brier score 0.6%
+  lower), and was adopted for both tasks so regression and classification
+  follow one rule.
+
+  When a {class}`~lazy.Tabularizer` encodes and reduces the table itself (for
+  example with `table="reduce"`), categorical columns go through its
+  categorical encoder (one-hot encoding by default) rather than the model's
+  ordinal coding, so the `-1` and `k` codes do not apply there. Unseen nominal
+  categories and absent or undeclared ordered levels are ignored by that table
+  encoding and still emit a {class}`~lazy.LazyWarning` stating they were
+  ignored.
 
   Do not use an ordered `category` type when the order carries no monotonic
   trend, such as cyclic columns like months or days of the week, or U-shaped
-  relationships (where end coding degraded CRPS by +14.5% and reduced 90%
+  relationships (where end coding raised CRPS by 14.5% and reduced 90%
   coverage from 71% to 57%), or when a level is a sentinel code such as
-  `"not applicable"` (for example, a zero rating on an airline rating task
-  worsened log loss from 1.60 to 2.19).
+  `"not applicable"` (for example, on an airline rating task, level 0 may be
+  such a code, and end coding worsened log loss from 1.60 to 2.19 across all
+  four models).
 - **Ordered categorical levels outside the declared order:** Non-missing values
   not present in the fit-time declared category order have no position in that
   order, so they are read as missing (`NaN`) and reported in the same column

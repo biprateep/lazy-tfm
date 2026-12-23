@@ -1123,3 +1123,156 @@ def test_old_pickles_with_ordered_categoricals_load_and_predict():
         [np.nan, 0.0, np.nan, 1.0, np.nan],
         equal_nan=True,
     )
+
+
+def _table_reduce_frame() -> tuple[pd.DataFrame, np.ndarray, pd.DataFrame]:
+    rng = np.random.default_rng(11)
+    n = 24
+    declared = ["z0", "lo", "mid", "high", "top"]
+    ord_dtype = pd.CategoricalDtype(declared, ordered=True)
+    X_tr = pd.DataFrame(
+        {
+            "x": rng.uniform(0.0, 1.0, size=n),
+            "nom": pd.Categorical(["a", "b"] * (n // 2)),
+            "ord": pd.Categorical(["lo", "high"] * (n // 2), dtype=ord_dtype),
+            "curve": [np.linspace(0.0, 1.0, 8) + 0.1 * i for i in range(n)],
+        }
+    )
+    y_tr = rng.normal(size=n)
+    q = pd.DataFrame(
+        {
+            "x": [0.2, 0.4, 0.6, 0.8, 0.3, 0.5],
+            "nom": pd.Categorical(
+                ["a", "new_nom", "b", "a", np.nan, "b"],
+                categories=["a", "b", "new_nom"],
+            ),
+            "ord": pd.Categorical(
+                ["lo", "z0", "mid", "top", "alien", np.nan],
+                categories=[*declared, "alien"],
+                ordered=True,
+            ),
+            "curve": [np.linspace(0.0, 1.0, 8) + 0.1 * i for i in range(6)],
+        }
+    )
+    return X_tr, y_tr, q
+
+
+@pytest.mark.parametrize("task", ["regression", "classification"])
+def test_tabularizer_table_reduce_warns_ignored_for_unseen_levels(task):
+    X_tr, y_num, q = _table_reduce_frame()
+    y = (
+        pd.Categorical(["c0", "c1"] * (len(y_num) // 2))
+        if task == "classification"
+        else y_num
+    )
+    tab = tabularizer.Tabularizer(
+        columns={"curve": lazy.time.Statistics()},
+        table="reduce",
+        n_columns=4,
+    )
+    _, fit_warns = _capture_lazy_warnings(lambda: tab.fit(X_tr, y))
+    assert not any(
+        "outside the fitted context" in str(w.message) for w in fit_warns
+    )
+    assert tab.table_encoders_
+
+    # Direct transform emits one combined warning for nominal and ordered.
+    _, tr_warns = _capture_lazy_warnings(lambda: tab.transform(q))
+    assert len(tr_warns) == 1
+    msg = str(tr_warns[0].message)
+    assert (
+        "'nom': unseen categories ['new_nom']"
+        " (1/6 rows; ignored by table encoding)" in msg
+    )
+    assert (
+        "'ord': ordered categories absent from context ['mid', 'top', 'z0']"
+        " (3/6 rows; ignored by table encoding) and outside declared order"
+        " ['alien'] (1/6 rows; ignored by table encoding)" in msg
+    )
+
+    # NaN-only missing query stays silent.
+    q_nan = q.iloc[[0]].copy()
+    q_nan["nom"] = pd.Categorical([np.nan], categories=["a", "b"])
+    q_nan["ord"] = pd.Categorical(
+        [np.nan], categories=X_tr["ord"].cat.categories, ordered=True
+    )
+    _, nan_warns = _capture_lazy_warnings(lambda: tab.transform(q_nan))
+    assert nan_warns == []
+
+    # Pipeline emits one combined warning and keeps known rows unchanged.
+    pipe = pipeline.make_pipeline(
+        tabularizer.Tabularizer(
+            columns={"curve": lazy.time.Statistics()},
+            table="reduce",
+            n_columns=4,
+        ),
+        _FeatureSensitiveFake(task=task),
+    ).fit(X_tr, y)
+    call = (
+        (lambda p, f: p.predict_proba(f))
+        if task == "classification"
+        else (lambda p, f: p.predict(f))
+    )
+    pred_mixed, pipe_warns = _capture_lazy_warnings(lambda: call(pipe, q))
+    assert len(pipe_warns) == 1
+    p_msg = str(pipe_warns[0].message)
+    assert "'nom':" in p_msg and "'ord':" in p_msg
+    assert p_msg.count("ignored by table encoding") == 3
+    pred_known, kw_warns = _capture_lazy_warnings(
+        lambda: call(pipe, q.iloc[[0]].copy())
+    )
+    assert kw_warns == []
+    np.testing.assert_array_equal(pred_mixed[[0]], pred_known)
+
+
+def test_tabularizer_table_reduce_declared_cat_no_double_warn_and_pickle():
+    rng = np.random.default_rng(12)
+    n = 20
+    cat_dtype = pd.CategoricalDtype(["a", "b", "unused"])
+    X_tr = pd.DataFrame(
+        {
+            "x": rng.uniform(0.0, 1.0, size=n),
+            "c": pd.Categorical(["a", "b"] * (n // 2), dtype=cat_dtype),
+            "curve": [np.linspace(0.0, 1.0, 8) + 0.1 * i for i in range(n)],
+        }
+    )
+    y_tr = rng.normal(size=n)
+    tab = tabularizer.Tabularizer(
+        columns={"curve": lazy.time.Statistics(), "c": "categorical"},
+        table="reduce",
+        n_columns=4,
+    ).fit(X_tr, y_tr)
+    assert tab.table_encoders_
+
+    q = pd.DataFrame(
+        {
+            "x": [0.2, 0.4, 0.6],
+            "c": pd.Categorical(
+                ["a", "unused", "ghost"],
+                categories=["a", "b", "unused", "ghost"],
+            ),
+            "curve": [np.linspace(0.0, 1.0, 8) + 0.1 * i for i in range(3)],
+        }
+    )
+    _, warns = _capture_lazy_warnings(lambda: tab.transform(q))
+    assert len(warns) == 1
+    msg = str(warns[0].message)
+    assert (
+        "'c': unseen categories ['ghost'] (1/3 rows; read as missing);"
+        " unseen categories ['unused'] (1/3 rows; ignored by table encoding)"
+        in msg
+    )
+    assert msg.count("'ghost'") == 1
+    assert msg.count("'unused'") == 1
+
+    # Old pickle without _table_encoder_categories uses encoder.categories_.
+    state = dict(vars(tab))
+    state.pop("_table_encoder_categories", None)
+    restored = object.__new__(tabularizer.Tabularizer)
+    restored.__setstate__(state)
+    roundtripped = pickle.loads(pickle.dumps(restored))
+    _, old_warns = _capture_lazy_warnings(lambda: roundtripped.transform(q))
+    assert len(old_warns) == 1
+    old_msg = str(old_warns[0].message)
+    assert "'ghost'" in old_msg and "read as missing" in old_msg
+    assert "'unused'" in old_msg and "ignored by table encoding" in old_msg

@@ -39,9 +39,12 @@ MAX_LISTED_VALUES: int = 5
 
 _FindingKind = Literal[
     "nominal",
+    "nominal_ignored",
     "ordered_end",
     "ordered_interior",
+    "ordered_absent_ignored",
     "ordered_undeclared",
+    "ordered_undeclared_ignored",
     "far",
 ]
 
@@ -403,6 +406,67 @@ def check_kept_categoricals(
     _emit_or_collect(findings, state)
 
 
+def check_encoded_categoricals(
+    entries: Sequence[tuple[int, str, pd.Series, pd.Index, pd.Index | None]],
+) -> None:
+    """Checks table-encoded categoricals inside ``Tabularizer._others``.
+
+    Args:
+        entries: Tuples ``(position, column_name, series, found, declared)``
+            where ``found`` holds the non-missing categories seen in ``fit``
+            and ``declared`` holds fit-time declared categories for ordered
+            ``pd.Categorical`` columns (or ``None`` otherwise).
+    """
+    state = _STATE.get()
+    if state is False or not entries:
+        return
+    findings: list[_Finding] = []
+    for pos, col_name, series, found, declared_order in entries:
+        n_rows = len(series)
+        if n_rows == 0:
+            continue
+        neg = found.get_indexer(pd.Index(series)) < 0
+        if not neg.any():
+            continue
+        sub = series.iloc[np.flatnonzero(neg)]
+        not_na = ~pd.isna(sub).to_numpy(dtype=bool, copy=False)
+        if not not_na.any():
+            continue
+        unseen = sub.iloc[np.flatnonzero(not_na)]
+        if declared_order is None:
+            findings.append(
+                _Finding(
+                    column=col_name,
+                    kind="nominal_ignored",
+                    n_rows=int(not_na.sum()),
+                    total_rows=n_rows,
+                    values=_unique_values(unseen),
+                    position=pos,
+                )
+            )
+            continue
+        is_declared = declared_order.get_indexer(pd.Index(unseen)) >= 0
+        pairs: tuple[tuple[npt.NDArray[np.bool_], _FindingKind], ...] = (
+            (is_declared, "ordered_absent_ignored"),
+            (~is_declared, "ordered_undeclared_ignored"),
+        )
+        for mask, kind in pairs:
+            if mask.any():
+                findings.append(
+                    _Finding(
+                        column=col_name,
+                        kind=kind,
+                        n_rows=int(mask.sum()),
+                        total_rows=n_rows,
+                        values=_unique_values(
+                            unseen.iloc[np.flatnonzero(mask)]
+                        ),
+                        position=pos,
+                    )
+                )
+    _emit_or_collect(findings, state)
+
+
 def _category_findings(
     series: pd.Series,
     neg: npt.NDArray[np.bool_],
@@ -548,6 +612,13 @@ def _emit(findings: Sequence[_Finding]) -> None:
                 f"unseen categories {_format_values(f.values)}"
                 f" ({f.n_rows}/{f.total_rows} rows; read as missing)"
             )
+        if "nominal_ignored" in by_kind:
+            f = by_kind["nominal_ignored"]
+            parts.append(
+                f"unseen categories {_format_values(f.values)}"
+                f" ({f.n_rows}/{f.total_rows} rows;"
+                " ignored by table encoding)"
+            )
         ord_parts: list[str] = []
         if "ordered_end" in by_kind:
             f = by_kind["ordered_end"]
@@ -585,6 +656,29 @@ def _emit(findings: Sequence[_Finding]) -> None:
             parts.append(f"{ord_parts[0]} and {ord_parts[1]}")
         elif len(ord_parts) > 2:
             parts.append(f"{', '.join(ord_parts[:-1])} and {ord_parts[-1]}")
+        ord_ignored_parts: list[str] = []
+        if "ordered_absent_ignored" in by_kind:
+            f = by_kind["ordered_absent_ignored"]
+            ord_ignored_parts.append(
+                f"ordered categories absent from context"
+                f" {_format_values(f.values)}"
+                f" ({f.n_rows}/{f.total_rows} rows;"
+                " ignored by table encoding)"
+            )
+        if "ordered_undeclared_ignored" in by_kind:
+            f = by_kind["ordered_undeclared_ignored"]
+            lead = (
+                "outside declared order"
+                if ord_ignored_parts
+                else "categories outside declared order"
+            )
+            ord_ignored_parts.append(
+                f"{lead} {_format_values(f.values)}"
+                f" ({f.n_rows}/{f.total_rows} rows;"
+                " ignored by table encoding)"
+            )
+        if ord_ignored_parts:
+            parts.append(" and ".join(ord_ignored_parts))
         if "far" in by_kind:
             f = by_kind["far"]
             parts.append(
