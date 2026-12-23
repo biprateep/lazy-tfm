@@ -214,7 +214,8 @@ def _write_manifest(
 def _cls_rows(
     bench: Any,
     *,
-    n_ds: int = 12,
+    dataset_names: list[str] | tuple[str, ...] | None = None,
+    seeds: tuple[int, ...] = (0, 1, 2),
     cand_deltas: dict[str, float] | None = None,
     tiny_ds_boost: dict[str, float] | None = None,
     tabicl_deltas: dict[str, float] | None = None,
@@ -222,6 +223,8 @@ def _cls_rows(
     after_resample_drop: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Constructs synthetic PYRREGULAR CSV rows with exact known dBSS."""
+    if dataset_names is None:
+        dataset_names = bench.PYRREGULAR_DATASETS
     if cand_deltas is None:
         cand_deltas = {}
     if tiny_ds_boost is None:
@@ -229,8 +232,7 @@ def _cls_rows(
     if tabicl_deltas is None:
         tabicl_deltas = {}
     rows: list[dict[str, Any]] = []
-    for di in range(n_ds):
-        ds = f"ds_{di:02d}"
+    for di, ds in enumerate(dataset_names):
         is_tiny = di < 2
         n_test = 10 if is_tiny else 50
         n_ch = 1 if di % 3 == 0 else (3 if di % 3 == 1 else 10)
@@ -277,8 +279,8 @@ def _cls_rows(
         if include_tabicl:
             backends.append(("tabicl", "v2"))
         for bk, ver in backends:
-            for sd in (0, 1):
-                jitter = 0.0005 * (sd - 0.5)
+            for sd in seeds:
+                jitter = 0.0005 * (sd - 1)
                 rows.append(
                     {
                         **base_row,
@@ -333,6 +335,99 @@ def _cls_rows(
                             "seed": sd,
                             "brier": base_brier * (1.0 - bss),
                         }
+                    )
+    return rows
+
+
+def _reg_rows(
+    bench: Any,
+    *,
+    seeds: tuple[int, ...] = (0, 1, 2),
+    plasticc_crps_mult: dict[str, float | dict[int, float]] | None = None,
+    fev_crps_mult: dict[str, float] | None = None,
+    excluded_fev: set[str] | frozenset[str] = frozenset(),
+    drop_plasticc: bool = False,
+    drop_fev: set[str] | frozenset[str] = frozenset(),
+) -> list[dict[str, Any]]:
+    """Constructs synthetic complete PLAsTiCC and fev-bench regression rows."""
+    if plasticc_crps_mult is None:
+        plasticc_crps_mult = {}
+    if fev_crps_mult is None:
+        fev_crps_mult = {}
+    all_arms = (
+        "stats",
+        "+classical",
+        "+minirocket",
+        "+t5-tiny",
+        "+bolt-small",
+        "+chronos-2",
+        "+mantis",
+    )
+    rows: list[dict[str, Any]] = []
+
+    def _make(
+        ds: str,
+        src: str,
+        target: str,
+        arm: str,
+        sd: int,
+        status: str,
+        crps: float | None,
+    ) -> dict[str, Any]:
+        row = {col: None for col in bench.COLUMNS}
+        row.update(
+            {
+                "suite": "regression",
+                "dataset": ds,
+                "source": src,
+                "target": target,
+                "arm": arm,
+                "arm_group": bench._arm_group(arm),
+                "backend": "tabpfn",
+                "version": "v3.5",
+                "params": "{}",
+                "seed": sd,
+                "status": status,
+                "crps": crps,
+                "run": "r0",
+            }
+        )
+        return row
+
+    if not drop_plasticc:
+        for sd in seeds:
+            for arm in all_arms:
+                spec = plasticc_crps_mult.get(arm, 1.0)
+                mult = spec[sd] if isinstance(spec, dict) else float(spec)
+                rows.append(
+                    _make(
+                        "plasticc_ddf",
+                        "plasticc_ddf",
+                        "true_z",
+                        arm,
+                        sd,
+                        "ok",
+                        mult,
+                    )
+                )
+    for si, slug in enumerate(bench.FEV_DATASETS):
+        ds = f"fev_bench/{slug}"
+        if ds in drop_fev or slug in drop_fev:
+            continue
+        src = _fev_bench.DATASETS[slug].source
+        target = _fev_bench.DATASETS[slug].targets[0]
+        is_excl = ds in excluded_fev or slug in excluded_fev
+        for sd in seeds:
+            for arm in all_arms:
+                if is_excl:
+                    rows.append(
+                        _make(ds, src, target, arm, sd, "excluded", None)
+                    )
+                else:
+                    mult = fev_crps_mult.get(arm, 1.0)
+                    spread = 1.0 + 0.002 * ((si % 5) - 2)
+                    rows.append(
+                        _make(ds, src, target, arm, sd, "ok", mult * spread)
                     )
     return rows
 
@@ -703,6 +798,10 @@ def test_end_to_end_pyrregular_and_resume_and_regression(
 def test_summary_verdicts_splits_diagnostic_and_regression_disagreement(
     bench: Any, tmp_path: pathlib.Path
 ) -> None:
+    p_reg_ok = tmp_path / "reg_ok.csv"
+    pd.DataFrame(_reg_rows(bench)).to_csv(p_reg_ok, index=False)
+    _write_manifest(p_reg_ok)
+
     # 1. Network adds cleanly -> run_layers_and_pooling_for_winning_networks.
     p_adds = tmp_path / "adds.csv"
     pd.DataFrame(
@@ -713,7 +812,7 @@ def test_summary_verdicts_splits_diagnostic_and_regression_disagreement(
         )
     ).to_csv(p_adds, index=False)
     _write_manifest(p_adds)
-    res_adds = bench.summarize(p_adds, n_boot=500, seed=0)
+    res_adds = bench.summarize([p_adds, p_reg_ok], n_boot=500, seed=0)
     assert (
         res_adds["classification"]["candidates"]["+bolt-small"]["verdict"]
         == "adds"
@@ -740,7 +839,7 @@ def test_summary_verdicts_splits_diagnostic_and_regression_disagreement(
         p_cls, index=False
     )
     _write_manifest(p_cls)
-    res_cls = bench.summarize(p_cls, n_boot=500, seed=0)
+    res_cls = bench.summarize([p_cls, p_reg_ok], n_boot=500, seed=0)
     assert res_cls["next_step"] == "propose_stats_plus_classical_default"
     assert res_cls["winners"] == ["+minirocket"]
 
@@ -750,7 +849,7 @@ def test_summary_verdicts_splits_diagnostic_and_regression_disagreement(
         _cls_rows(bench, cand_deltas={"+mantis": 0.05}, include_tabicl=False)
     ).to_csv(p_notab, index=False)
     _write_manifest(p_notab)
-    res_notab = bench.summarize(p_notab, n_boot=500, seed=0)
+    res_notab = bench.summarize([p_notab, p_reg_ok], n_boot=500, seed=0)
     cand_m = res_notab["classification"]["candidates"]["+mantis"]
     assert cand_m["verdict"] == "undecided"
     assert any("tabicl check missing" in r for r in cand_m["reasons"])
@@ -765,46 +864,26 @@ def test_summary_verdicts_splits_diagnostic_and_regression_disagreement(
         )
     ).to_csv(p_tiny, index=False)
     _write_manifest(p_tiny)
-    res_tiny = bench.summarize(p_tiny, n_boot=500, seed=0)
+    res_tiny = bench.summarize([p_tiny, p_reg_ok], n_boot=500, seed=0)
     assert (
         res_tiny["classification"]["candidates"]["+chronos-2"]["verdict"]
         == "undecided"
     )
 
-    # 5. All 6 do not add -> propose_statistics_default.
+    # 5. All 6 do not add -> propose_statistics_default (with complete reg).
     p_none = tmp_path / "none.csv"
     pd.DataFrame(_cls_rows(bench, cand_deltas={})).to_csv(p_none, index=False)
     _write_manifest(p_none)
-    res_none = bench.summarize(p_none, n_boot=500, seed=0)
+    res_none = bench.summarize([p_none, p_reg_ok], n_boot=500, seed=0)
     assert res_none["next_step"] == "propose_statistics_default"
 
-    # 6. Regression disagrees (cluster CI upper < 0 vs cls does_not_add).
-    p_reg = tmp_path / "reg_sum.csv"
-    reg_rows: list[dict[str, Any]] = []
-    for si in range(6):
-        src = f"src_{si}"
-        for arm, crps in (("stats", 1.0), ("+bolt-small", 0.8 + 0.01 * si)):
-            row = {col: None for col in bench.COLUMNS}
-            row.update(
-                {
-                    "suite": "regression",
-                    "dataset": f"fev_bench/t_{si}",
-                    "source": src,
-                    "target": "y",
-                    "arm": arm,
-                    "arm_group": bench._arm_group(arm),
-                    "backend": "tabpfn",
-                    "version": "v3.5",
-                    "params": "{}",
-                    "seed": 0,
-                    "status": "ok",
-                    "crps": crps,
-                }
-            )
-            reg_rows.append(row)
-    pd.DataFrame(reg_rows).to_csv(p_reg, index=False)
-    _write_manifest(p_reg)
-    res_dis = bench.summarize([p_none, p_reg], n_boot=500, seed=0)
+    # 6. Regression disagrees (fev-bench cluster CI upper < 0 vs does_not_add).
+    p_reg_dis = tmp_path / "reg_dis.csv"
+    pd.DataFrame(_reg_rows(bench, fev_crps_mult={"+bolt-small": 0.8})).to_csv(
+        p_reg_dis, index=False
+    )
+    _write_manifest(p_reg_dis)
+    res_dis = bench.summarize([p_none, p_reg_dis], n_boot=500, seed=0)
     assert res_dis["regression_disagrees"] is True
     assert res_dis["next_step"] == "defer_to_maintainer_regression_disagreement"
 
@@ -814,3 +893,217 @@ def test_summary_verdicts_splits_diagnostic_and_regression_disagreement(
     _write_manifest(p_bad, settings={"reducer": "pls"})
     with pytest.raises(ValueError, match="mixed settings"):
         bench.summarize([p_none, p_bad], n_boot=100, seed=0)
+
+
+def test_summary_completeness_requirements_and_plasticc_rule(
+    bench: Any, tmp_path: pathlib.Path
+) -> None:
+    p_reg_ok = tmp_path / "reg_ok.csv"
+    pd.DataFrame(_reg_rows(bench)).to_csv(p_reg_ok, index=False)
+    _write_manifest(p_reg_ok)
+
+    def _run(
+        cls_rows: list[dict[str, Any]],
+        reg_path: pathlib.Path | None = p_reg_ok,
+        tag: str = "case",
+    ) -> dict[str, Any]:
+        p_cls = tmp_path / f"{tag}.csv"
+        pd.DataFrame(cls_rows).to_csv(p_cls, index=False)
+        _write_manifest(p_cls)
+        paths = [p_cls] if reg_path is None else [p_cls, reg_path]
+        return bench.summarize(paths, n_boot=300, seed=0)
+
+    # Row 1: 6 of 31 datasets -> undecided, missing datasets named.
+    r1 = _run(
+        _cls_rows(
+            bench,
+            dataset_names=bench.PYRREGULAR_DATASETS[:6],
+            cand_deltas={"+mantis": 0.03},
+        ),
+        tag="r1_6ds",
+    )
+    m1 = r1["classification"]["candidates"]["+mantis"]
+    assert m1["verdict"] == "undecided"
+    assert len(m1["completeness"]["missing_datasets"]) == 25
+    assert any("missing 25 dataset(s)" in s for s in m1["reasons"])
+    assert r1["next_step"] == "undecided"
+
+    # Row 2: 1 seed of 3 -> undecided.
+    r2 = _run(
+        _cls_rows(bench, seeds=(0,), cand_deltas={"+mantis": 0.03}),
+        tag="r2_1seed",
+    )
+    m2 = r2["classification"]["candidates"]["+mantis"]
+    assert m2["verdict"] == "undecided"
+    assert m2["completeness"]["missing_seeds"] == [1, 2]
+    assert r2["next_step"] == "undecided"
+
+    # Row 3: 8 datasets where both +mantis and stats failed -> undecided.
+    rows3 = _cls_rows(bench, cand_deltas={"+mantis": 0.03})
+    fail8 = set(bench.PYRREGULAR_DATASETS[:8])
+    for row in rows3:
+        if (
+            row["backend"] == "tabpfn"
+            and row["dataset"] in fail8
+            and row["arm"] in ("+mantis", "stats")
+        ):
+            row["status"] = "error"
+            row["brier"] = None
+            row["error"] = "boom"
+    r3 = _run(rows3, tag="r3_both_failed")
+    m3 = r3["classification"]["candidates"]["+mantis"]
+    assert m3["verdict"] == "undecided"
+    assert set(m3["completeness"]["failed_both_datasets"]) == fail8
+    assert any("both failed on 8 dataset(s)" in s for s in m3["reasons"])
+    assert r3["next_step"] == "undecided"
+
+    # Row 4: 8 datasets missing no_series class frequencies row -> undecided.
+    rows4 = [
+        row
+        for row in _cls_rows(bench, cand_deltas={"+mantis": 0.03})
+        if not (row["arm"] == "no_series" and row["dataset"] in fail8)
+    ]
+    r4 = _run(rows4, tag="r4_no_baseline")
+    m4 = r4["classification"]["candidates"]["+mantis"]
+    assert m4["verdict"] == "undecided"
+    assert set(m4["completeness"]["missing_baselines"]) == fail8
+    assert any("missing no_series baseline" in s for s in m4["reasons"])
+    assert r4["next_step"] == "undecided"
+
+    # Row 5: TabICL on 1 dataset only -> undecided.
+    only_one = bench.PYRREGULAR_DATASETS[0]
+    rows5 = [
+        row
+        for row in _cls_rows(bench, cand_deltas={"+mantis": 0.03})
+        if not (row["backend"] == "tabicl" and row["dataset"] != only_one)
+    ]
+    r5 = _run(rows5, tag="r5_tabicl_1ds")
+    m5 = r5["classification"]["candidates"]["+mantis"]
+    assert m5["verdict"] == "undecided"
+    assert m5["tabicl_check"]["complete"] is False
+    assert len(m5["tabicl_check"]["missing_datasets"]) == 30
+    assert any("tabicl incomplete" in s for s in m5["reasons"])
+    assert r5["next_step"] == "undecided"
+
+    # Row 6: TabICL +mantis failed on 20 datasets -> undecided.
+    fail20 = set(bench.PYRREGULAR_DATASETS[:20])
+    rows6 = _cls_rows(bench, cand_deltas={"+mantis": 0.03})
+    for row in rows6:
+        if (
+            row["backend"] == "tabicl"
+            and row["dataset"] in fail20
+            and row["arm"] == "+mantis"
+        ):
+            row["status"] = "error"
+            row["brier"] = None
+            row["error"] = "oom"
+    r6 = _run(rows6, tag="r6_tabicl_fail20")
+    m6 = r6["classification"]["candidates"]["+mantis"]
+    assert m6["verdict"] == "undecided"
+    assert m6["tabicl_check"]["complete"] is False
+    assert set(m6["tabicl_check"]["incomplete_datasets"]) == fail20
+    assert any("tabicl incomplete" in s for s in m6["reasons"])
+    assert r6["next_step"] == "undecided"
+
+    # Row 7: No regression results -> no next_step (both adds and all-no cases).
+    r7_add = _run(
+        _cls_rows(bench, cand_deltas={"+mantis": 0.03}),
+        reg_path=None,
+        tag="r7_noreg_add",
+    )
+    assert (
+        r7_add["classification"]["candidates"]["+mantis"]["verdict"] == "adds"
+    )
+    assert r7_add["next_step"] == "undecided"
+    assert r7_add["next_step_reasons"]
+
+    r7_none = _run(
+        _cls_rows(bench, cand_deltas={}), reg_path=None, tag="r7_noreg_none"
+    )
+    assert r7_none["next_step"] == "undecided"
+    assert r7_none["next_step_reasons"]
+
+    # Partial regression: missing PLAsTiCC or 1 fev-bench task -> undecided;
+    # cleanly excluded fev-bench tasks still count as complete.
+    p_cls_add = tmp_path / "cls_bolt_add.csv"
+    pd.DataFrame(_cls_rows(bench, cand_deltas={"+bolt-small": 0.03})).to_csv(
+        p_cls_add, index=False
+    )
+    _write_manifest(p_cls_add)
+
+    p_no_pl = tmp_path / "reg_no_pl.csv"
+    pd.DataFrame(_reg_rows(bench, drop_plasticc=True)).to_csv(
+        p_no_pl, index=False
+    )
+    _write_manifest(p_no_pl)
+    assert (
+        bench.summarize([p_cls_add, p_no_pl], n_boot=200, seed=0)["next_step"]
+        == "undecided"
+    )
+
+    p_miss_fev = tmp_path / "reg_miss_fev.csv"
+    pd.DataFrame(_reg_rows(bench, drop_fev={bench.FEV_DATASETS[0]})).to_csv(
+        p_miss_fev, index=False
+    )
+    _write_manifest(p_miss_fev)
+    res_mf = bench.summarize([p_cls_add, p_miss_fev], n_boot=200, seed=0)
+    assert res_mf["next_step"] == "undecided"
+    assert res_mf["regression"]["complete"] is False
+
+    p_excl_fev = tmp_path / "reg_excl_fev.csv"
+    pd.DataFrame(
+        _reg_rows(bench, excluded_fev=set(bench.FEV_DATASETS[:2]))
+    ).to_csv(p_excl_fev, index=False)
+    _write_manifest(p_excl_fev)
+    res_ef = bench.summarize([p_cls_add, p_excl_fev], n_boot=200, seed=0)
+    assert res_ef["regression"]["complete"] is True
+    assert res_ef["next_step"] == "run_layers_and_pooling_for_winning_networks"
+
+    # PLAsTiCC 2% / all-3-seeds disagreement rule.
+    p_cls_none = tmp_path / "cls_none_pl.csv"
+    pd.DataFrame(_cls_rows(bench, cand_deltas={})).to_csv(
+        p_cls_none, index=False
+    )
+    _write_manifest(p_cls_none)
+
+    p_pl_up3 = tmp_path / "reg_pl_up3.csv"
+    pd.DataFrame(
+        _reg_rows(bench, plasticc_crps_mult={"+bolt-small": 1.03})
+    ).to_csv(p_pl_up3, index=False)
+    _write_manifest(p_pl_up3)
+    res_up3 = bench.summarize([p_cls_add, p_pl_up3], n_boot=200, seed=0)
+    assert res_up3["regression_disagrees"] is True
+    assert res_up3["next_step"] == "defer_to_maintainer_regression_disagreement"
+    assert any("PLAsTiCC" in r for r in res_up3["disagreement_reasons"])
+
+    p_pl_dn3 = tmp_path / "reg_pl_dn3.csv"
+    pd.DataFrame(
+        _reg_rows(bench, plasticc_crps_mult={"+bolt-small": 0.97})
+    ).to_csv(p_pl_dn3, index=False)
+    _write_manifest(p_pl_dn3)
+    res_dn3 = bench.summarize([p_cls_none, p_pl_dn3], n_boot=200, seed=0)
+    assert res_dn3["regression_disagrees"] is True
+    assert res_dn3["next_step"] == "defer_to_maintainer_regression_disagreement"
+
+    p_pl_mix = tmp_path / "reg_pl_mix.csv"
+    pd.DataFrame(
+        _reg_rows(
+            bench,
+            plasticc_crps_mult={"+bolt-small": {0: 1.03, 1: 1.03, 2: 1.01}},
+        )
+    ).to_csv(p_pl_mix, index=False)
+    _write_manifest(p_pl_mix)
+    res_mix = bench.summarize([p_cls_add, p_pl_mix], n_boot=200, seed=0)
+    assert res_mix["regression_disagrees"] is False
+    assert res_mix["next_step"] == "run_layers_and_pooling_for_winning_networks"
+
+    p_pl_small = tmp_path / "reg_pl_small.csv"
+    pd.DataFrame(
+        _reg_rows(bench, plasticc_crps_mult={"+bolt-small": 1.015})
+    ).to_csv(p_pl_small, index=False)
+    _write_manifest(p_pl_small)
+    res_small = bench.summarize([p_cls_add, p_pl_small], n_boot=200, seed=0)
+    assert res_small["regression_disagrees"] is False
+    assert (
+        res_small["next_step"] == "run_layers_and_pooling_for_winning_networks"
+    )

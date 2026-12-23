@@ -13,6 +13,9 @@ import _common
 import numpy as np
 import pandas as pd
 
+from lazy import _fev_bench
+from lazy import _pyrregular
+
 KEY_COLUMNS = (
     "suite",
     "dataset",
@@ -51,6 +54,17 @@ STANDALONE_ARMS = ("stats_120", "mantis_only", "minirocket_only")
 MIN_PAIRED_DATASETS = 5
 MIN_SENSITIVITY_TEST_ROWS = 30
 EFFECT_THRESHOLD = 0.01
+PYRREGULAR_EXCLUDED = frozenset(
+    {"geolife_supervised", "insect_wingbeat", "pamap2"}
+)
+EXPECTED_PYRREGULAR_DATASETS: tuple[str, ...] = tuple(
+    sorted(set(_pyrregular.DATASETS) - PYRREGULAR_EXCLUDED)
+)
+EXPECTED_FEV_DATASETS: tuple[str, ...] = tuple(
+    f"fev_bench/{slug}" for slug in sorted(_fev_bench.DATASETS)
+)
+EXPECTED_SEEDS: tuple[int, ...] = (0, 1, 2)
+PLASTICC_DISAGREE_REL = 0.02
 _SHARED_SETTING_KEYS = (
     "reducer",
     "candidate_columns",
@@ -280,18 +294,143 @@ def _pair_errors_for_arm(
     return one_sided, both_failed
 
 
+def _as_float(value: Any) -> float:
+    """Coerces a scalar value to float, returning NaN when missing/invalid."""
+    if value is None or isinstance(value, bool):
+        return float("nan")
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def _format_names(items: Sequence[str], *, limit: int = 8) -> str:
+    """Formats a compact comma-separated list of names with overflow count."""
+    if len(items) <= limit:
+        return ", ".join(items)
+    shown = ", ".join(items[:limit])
+    return f"{shown}, +{len(items) - limit} more"
+
+
+def _check_cls_completeness(
+    backend_df: pd.DataFrame | None,
+    baselines: Mapping[str, float],
+    arm: str,
+    ref_arm: str,
+) -> dict[str, Any]:
+    """Checks all 31 expected datasets and 3 seeds for a paired arm."""
+    missing_baselines = [
+        ds for ds in EXPECTED_PYRREGULAR_DATASETS if ds not in baselines
+    ]
+    missing_datasets: list[str] = []
+    failed_both_datasets: list[str] = []
+    incomplete_datasets: list[str] = []
+    missing_seeds: set[int] = set()
+    lookup: dict[tuple[str, int, str], tuple[str, float]] = {}
+    if backend_df is not None and not backend_df.empty:
+        sub = backend_df.loc[
+            backend_df["dataset"].isin(EXPECTED_PYRREGULAR_DATASETS)
+            & backend_df["arm"].isin((arm, ref_arm))
+            & backend_df["seed"].isin(EXPECTED_SEEDS)
+        ]
+        for rec in sub.to_dict(orient="records"):
+            brier = _as_float(rec.get("brier"))
+            lookup[(str(rec["dataset"]), int(rec["seed"]), str(rec["arm"]))] = (
+                str(rec.get("status", "")),
+                brier,
+            )
+    for ds in EXPECTED_PYRREGULAR_DATASETS:
+        seen_any = False
+        for sd in EXPECTED_SEEDS:
+            if (ds, sd, arm) in lookup or (ds, sd, ref_arm) in lookup:
+                seen_any = True
+                break
+        if not seen_any:
+            missing_datasets.append(ds)
+            missing_seeds.update(EXPECTED_SEEDS)
+            continue
+        ds_incomplete = False
+        ds_both_failed = False
+        for sd in EXPECTED_SEEDS:
+            ra = lookup.get((ds, sd, arm))
+            rr = lookup.get((ds, sd, ref_arm))
+            arm_ok = ra is not None and ra[0] == "ok" and math.isfinite(ra[1])
+            ref_ok = rr is not None and rr[0] == "ok" and math.isfinite(rr[1])
+            if (
+                ra is not None
+                and rr is not None
+                and (ra[0] == "error" and rr[0] == "error")
+            ):
+                ds_both_failed = True
+            if not (arm_ok and ref_ok):
+                ds_incomplete = True
+                missing_seeds.add(sd)
+        if ds_both_failed:
+            failed_both_datasets.append(ds)
+        elif ds_incomplete:
+            incomplete_datasets.append(ds)
+    reasons: list[str] = []
+    if backend_df is None or backend_df.empty:
+        reasons.append(
+            f"missing all {len(EXPECTED_PYRREGULAR_DATASETS)} datasets"
+        )
+    else:
+        if missing_datasets:
+            reasons.append(
+                f"missing {len(missing_datasets)} dataset(s): "
+                f"{_format_names(missing_datasets)}"
+            )
+        if failed_both_datasets:
+            reasons.append(
+                f"both failed on {len(failed_both_datasets)} dataset(s): "
+                f"{_format_names(failed_both_datasets)}"
+            )
+        if incomplete_datasets:
+            reasons.append(
+                f"incomplete/failed on {len(incomplete_datasets)} dataset(s): "
+                f"{_format_names(incomplete_datasets)}"
+            )
+    if missing_baselines:
+        reasons.append(
+            f"missing no_series baseline on {len(missing_baselines)} "
+            f"dataset(s): {_format_names(missing_baselines)}"
+        )
+    complete = (
+        backend_df is not None
+        and not backend_df.empty
+        and not missing_baselines
+        and not missing_datasets
+        and not failed_both_datasets
+        and not incomplete_datasets
+    )
+    return {
+        "complete": complete,
+        "missing_baselines": missing_baselines,
+        "missing_datasets": missing_datasets,
+        "failed_both_datasets": failed_both_datasets,
+        "incomplete_datasets": incomplete_datasets,
+        "missing_seeds": sorted(missing_seeds),
+        "reasons": reasons,
+    }
+
+
 def _paired_dataset_frame(
     backend_df: pd.DataFrame,
     baselines: Mapping[str, float],
     arm: str,
     ref_arm: str,
+    *,
+    expected_datasets: Sequence[str] | None = None,
 ) -> pd.DataFrame:
     """Computes seed-averaged dataset-level paired BSS differences."""
-    ok = backend_df.loc[
+    mask = (
         backend_df["arm"].isin((arm, ref_arm))
         & (backend_df["status"] == "ok")
         & backend_df["dataset"].isin(baselines)
-    ].copy()
+    )
+    if expected_datasets is not None:
+        mask = mask & backend_df["dataset"].isin(expected_datasets)
+    ok = backend_df.loc[mask].copy()
     if ok.empty:
         return pd.DataFrame()
     ok["brier"] = pd.to_numeric(ok["brier"], errors="coerce")
@@ -304,6 +443,31 @@ def _paired_dataset_frame(
     ok = ok.loc[np.isfinite(ok["bss"])]
     if ok.empty:
         return pd.DataFrame()
+    # Keep only (dataset, seed) pairs where both arms completed cleanly.
+    arm_ok = ok.loc[ok["arm"] == arm]
+    ref_ok = ok.loc[ok["arm"] == ref_arm]
+    arm_keys = set(
+        zip(
+            arm_ok["dataset"].astype(str),
+            arm_ok["seed"].astype(int),
+            strict=True,
+        )
+    )
+    ref_keys = set(
+        zip(
+            ref_ok["dataset"].astype(str),
+            ref_ok["seed"].astype(int),
+            strict=True,
+        )
+    )
+    shared_keys = arm_keys & ref_keys
+    if not shared_keys:
+        return pd.DataFrame()
+    keep = [
+        (str(ds), int(sd)) in shared_keys
+        for ds, sd in zip(ok["dataset"], ok["seed"], strict=True)
+    ]
+    ok = ok.loc[keep].copy()
     per_ds_arm = ok.groupby(["dataset", "arm"], as_index=False).agg(
         bss=("bss", "mean"),
         total_seconds=("total_seconds", "mean"),
@@ -465,7 +629,16 @@ def _evaluate_candidate(
     seed: int,
 ) -> dict[str, Any]:
     """Evaluates one candidate arm against all 5 protocol rules."""
-    paired = _paired_dataset_frame(primary_df, baselines, arm, REFERENCE_ARM)
+    primary_comp = _check_cls_completeness(
+        primary_df, baselines, arm, REFERENCE_ARM
+    )
+    paired = _paired_dataset_frame(
+        primary_df,
+        baselines,
+        arm,
+        REFERENCE_ARM,
+        expected_datasets=EXPECTED_PYRREGULAR_DATASETS,
+    )
     one_sided, both_failed = _pair_errors_for_arm(
         primary_df, arm, REFERENCE_ARM
     )
@@ -486,18 +659,33 @@ def _evaluate_candidate(
         "ci95": sens_summary["ci95"],
         "excluded_datasets": excl_tiny,
     }
+    sec_comp = _check_cls_completeness(
+        secondary_df, baselines, arm, REFERENCE_ARM
+    )
     if secondary_df is not None and not secondary_df.empty:
         sec_paired = _paired_dataset_frame(
-            secondary_df, baselines, arm, REFERENCE_ARM
+            secondary_df,
+            baselines,
+            arm,
+            REFERENCE_ARM,
+            expected_datasets=EXPECTED_PYRREGULAR_DATASETS,
         )
         sec_summary = _stats_summary(sec_paired, n_boot=n_boot, seed=seed)
         tabicl_check = {
-            "checked": sec_summary["n_datasets"] > 0,
+            "checked": True,
+            "complete": sec_comp["complete"],
             "n_datasets": sec_summary["n_datasets"],
             "mean_dbss": sec_summary["mean_dbss"],
             "ci95": sec_summary["ci95"],
+            "missing_datasets": sec_comp["missing_datasets"],
+            "incomplete_datasets": sec_comp["incomplete_datasets"],
+            "failed_both_datasets": sec_comp["failed_both_datasets"],
+            "missing_baselines": sec_comp["missing_baselines"],
+            "reasons": sec_comp["reasons"],
             "passed": bool(
-                sec_summary["n_datasets"] > 0
+                sec_comp["complete"]
+                and sec_summary["n_datasets"]
+                == len(EXPECTED_PYRREGULAR_DATASETS)
                 and math.isfinite(sec_summary["mean_dbss"])
                 and sec_summary["mean_dbss"] > 0.0
             ),
@@ -505,21 +693,29 @@ def _evaluate_candidate(
     else:
         tabicl_check = {
             "checked": False,
+            "complete": False,
             "n_datasets": 0,
             "mean_dbss": float("nan"),
             "ci95": (float("nan"), float("nan")),
+            "missing_datasets": sec_comp["missing_datasets"],
+            "incomplete_datasets": sec_comp["incomplete_datasets"],
+            "failed_both_datasets": sec_comp["failed_both_datasets"],
+            "missing_baselines": sec_comp["missing_baselines"],
+            "reasons": sec_comp["reasons"],
             "passed": False,
         }
     reasons: list[str] = []
     if load_errors:
         reasons.append(f"load_error datasets: {list(load_errors)}")
+    if not primary_comp["complete"]:
+        reasons.extend(primary_comp["reasons"])
     if one_sided:
         reasons.append(f"{len(one_sided)} one-sided error/missing pair(s)")
     n_ds = int(summary["n_datasets"])
-    if n_ds < MIN_PAIRED_DATASETS:
-        reasons.append(f"only {n_ds} paired datasets (< {MIN_PAIRED_DATASETS})")
     can_decide = (
-        not load_errors and not one_sided and n_ds >= MIN_PAIRED_DATASETS
+        not load_errors
+        and primary_comp["complete"]
+        and n_ds == len(EXPECTED_PYRREGULAR_DATASETS)
     )
     ci95 = summary["ci95"]
     ci992 = summary["ci992"]
@@ -535,6 +731,7 @@ def _evaluate_candidate(
         and math.isfinite(sens["ci95"][0])
         and sens["ci95"][0] > 0.0
         and tabicl_check["checked"]
+        and tabicl_check["complete"]
         and tabicl_check["passed"]
     )
     if can_decide and adds_checks:
@@ -562,6 +759,10 @@ def _evaluate_candidate(
                 reasons.append("n_test>=30 sensitivity failed")
             if not tabicl_check["checked"]:
                 reasons.append("tabicl check missing")
+            elif not tabicl_check["complete"]:
+                reasons.append(
+                    f"tabicl incomplete: {'; '.join(tabicl_check['reasons'])}"
+                )
             elif not tabicl_check["passed"]:
                 reasons.append(
                     f"tabicl mean dBSS {tabicl_check['mean_dbss']:.4f} <= 0"
@@ -570,6 +771,7 @@ def _evaluate_candidate(
         **summary,
         "verdict": verdict,
         "reasons": reasons,
+        "completeness": primary_comp,
         "sens_n_test_ge_30": sens,
         "tabicl_check": tabicl_check,
         "one_sided_errors": one_sided,
@@ -692,104 +894,228 @@ def _summarize_regression(
 ) -> dict[str, Any]:
     """Summarizes the PLAsTiCC and ``fev-bench`` regression check suite."""
     if reg_df.empty:
-        return {"present": False}
+        return {
+            "present": False,
+            "complete": False,
+            "missing": ["regression check results missing"],
+        }
+    reg_load_errors = sorted(
+        reg_df.loc[
+            (reg_df["arm_group"] == "load_error")
+            | (reg_df["arm"] == "load_dataset"),
+            "dataset",
+        ]
+        .astype(str)
+        .unique()
+        .tolist()
+    )
     primary, _ = _select_backends(reg_df)
     if primary is None:
         return {
             "present": True,
+            "complete": False,
+            "missing": ["no regression backend present"],
+            "load_errors": reg_load_errors,
             "primary_backend": None,
             "plasticc": {},
             "fev_bench": {},
         }
-    pdf = reg_df.loc[
-        (reg_df["backend"] == primary) & (reg_df["status"] == "ok")
-    ].copy()
+    pdf = reg_df.loc[reg_df["backend"] == primary].copy()
     pdf["crps"] = pd.to_numeric(pdf["crps"], errors="coerce")
-    pdf["source"] = pdf["source"].fillna("").astype(str)
-    arms = [
-        arm
-        for arm in (*CANDIDATE_ARMS, NOISE_ARM)
-        if arm in set(pdf["arm"].unique())
-    ]
+    pdf["source"] = pdf["source"].where(pdf["source"].notna(), "").astype(str)
+    lookup: dict[tuple[str, str, int], tuple[str, float, str]] = {}
+    for rec in pdf.to_dict(orient="records"):
+        crps = _as_float(rec.get("crps"))
+        lookup[(str(rec["dataset"]), str(rec["arm"]), int(rec["seed"]))] = (
+            str(rec.get("status", "")),
+            crps,
+            str(rec.get("source", "")),
+        )
+    arms = list(CANDIDATE_ARMS)
+    if NOISE_ARM in set(pdf["arm"].unique()):
+        arms.append(NOISE_ARM)
     plasticc_out: dict[str, dict[str, Any]] = {}
     fev_out: dict[str, dict[str, Any]] = {}
-    pl_df = pdf.loc[pdf["dataset"] == "plasticc_ddf"]
-    fv_df = pdf.loc[pdf["dataset"].str.startswith("fev_bench/")]
+    missing_reg: list[str] = []
+    if reg_load_errors:
+        missing_reg.append(
+            f"regression load_error datasets: {_format_names(reg_load_errors)}"
+        )
     for arm in arms:
-        if not pl_df.empty:
-            sub = pl_df.loc[pl_df["arm"].isin((arm, REFERENCE_ARM))]
-            grp = sub.groupby(["dataset", "target", "arm"], as_index=False)[
-                "crps"
-            ].mean()
-            arm_g = grp.loc[grp["arm"] == arm].set_index(["dataset", "target"])
-            ref_g = grp.loc[grp["arm"] == REFERENCE_ARM].set_index(
-                ["dataset", "target"]
+        # PLAsTiCC: require all 3 seeds paired with finite positive CRPS.
+        per_seed_rel: dict[int, float] = {}
+        pl_missing_seeds: list[int] = []
+        pl_arm_vals: list[float] = []
+        pl_ref_vals: list[float] = []
+        for sd in EXPECTED_SEEDS:
+            ra = lookup.get(("plasticc_ddf", arm, sd))
+            rr = lookup.get(("plasticc_ddf", REFERENCE_ARM, sd))
+            ok_pair = (
+                ra is not None
+                and rr is not None
+                and ra[0] == "ok"
+                and rr[0] == "ok"
+                and math.isfinite(ra[1])
+                and math.isfinite(rr[1])
+                and ra[1] > 0.0
+                and rr[1] > 0.0
             )
-            common = sorted(set(arm_g.index) & set(ref_g.index))
-            logs = [
-                _safe_log_ratio(
-                    float(arm_g.loc[k, "crps"]), float(ref_g.loc[k, "crps"])
+            if not ok_pair:
+                pl_missing_seeds.append(sd)
+                continue
+            assert ra is not None and rr is not None
+            per_seed_rel[sd] = (ra[1] - rr[1]) / rr[1]
+            pl_arm_vals.append(ra[1])
+            pl_ref_vals.append(rr[1])
+        pl_complete = not pl_missing_seeds and not reg_load_errors
+        worsens_all = bool(
+            pl_complete
+            and all(
+                rel > PLASTICC_DISAGREE_REL for rel in per_seed_rel.values()
+            )
+        )
+        improves_all = bool(
+            pl_complete
+            and all(
+                rel < -PLASTICC_DISAGREE_REL for rel in per_seed_rel.values()
+            )
+        )
+        pl_logs = [
+            _safe_log_ratio(av, rv)
+            for av, rv in zip(pl_arm_vals, pl_ref_vals, strict=True)
+        ]
+        plasticc_out[arm] = {
+            "complete": pl_complete,
+            "missing_seeds": pl_missing_seeds,
+            "per_seed_rel_diff": per_seed_rel,
+            "worsens_all_seeds_2pct": worsens_all,
+            "improves_all_seeds_2pct": improves_all,
+            "n_targets": 1 if pl_arm_vals else 0,
+            "mean_crps": (
+                float(np.mean(pl_arm_vals)) if pl_arm_vals else float("nan")
+            ),
+            "stats_mean_crps": (
+                float(np.mean(pl_ref_vals)) if pl_ref_vals else float("nan")
+            ),
+            "mean_log_ratio": (
+                float(np.mean(pl_logs)) if pl_logs else float("nan")
+            ),
+            "gmr": _geom_ratio(pl_logs),
+            "wins": sum(1 for lv in pl_logs if lv < 0.0),
+        }
+        if arm in CANDIDATE_ARMS and pl_missing_seeds:
+            missing_reg.append(
+                f"plasticc_ddf {arm} missing/failed seeds {pl_missing_seeds}"
+            )
+
+        # fev-bench: every task must be excluded on all 3 seeds or ok on all 3.
+        excluded_tasks: list[str] = []
+        missing_tasks: list[str] = []
+        pair_rows: list[dict[str, Any]] = []
+        for ds in EXPECTED_FEV_DATASETS:
+            slug = ds.removeprefix("fev_bench/")
+            all_excl = True
+            all_ok = True
+            arm_vals: list[float] = []
+            ref_vals: list[float] = []
+            src = _fev_bench.DATASETS[slug].source
+            for sd in EXPECTED_SEEDS:
+                ra = lookup.get((ds, arm, sd))
+                rr = lookup.get((ds, REFERENCE_ARM, sd))
+                if not (
+                    ra is not None
+                    and rr is not None
+                    and ra[0] == "excluded"
+                    and rr[0] == "excluded"
+                ):
+                    all_excl = False
+                ok_pair = (
+                    ra is not None
+                    and rr is not None
+                    and ra[0] == "ok"
+                    and rr[0] == "ok"
+                    and math.isfinite(ra[1])
+                    and math.isfinite(rr[1])
+                    and ra[1] > 0.0
+                    and rr[1] > 0.0
                 )
-                for k in common
-            ]
-            finite_logs = [lv for lv in logs if math.isfinite(lv)]
-            if finite_logs:
-                plasticc_out[arm] = {
-                    "n_targets": len(finite_logs),
-                    "mean_crps": float(
-                        np.mean([float(arm_g.loc[k, "crps"]) for k in common])
-                    ),
-                    "stats_mean_crps": float(
-                        np.mean([float(ref_g.loc[k, "crps"]) for k in common])
-                    ),
-                    "mean_log_ratio": float(np.mean(finite_logs)),
-                    "gmr": _geom_ratio(finite_logs),
-                    "wins": sum(1 for lv in finite_logs if lv < 0.0),
-                }
-        if not fv_df.empty:
-            sub = fv_df.loc[fv_df["arm"].isin((arm, REFERENCE_ARM))]
-            grp = sub.groupby(
-                ["source", "dataset", "target", "arm"], as_index=False
-            )["crps"].mean()
-            arm_g = grp.loc[grp["arm"] == arm].set_index(
-                ["source", "dataset", "target"]
-            )
-            ref_g = grp.loc[grp["arm"] == REFERENCE_ARM].set_index(
-                ["source", "dataset", "target"]
-            )
-            common = sorted(set(arm_g.index) & set(ref_g.index))
-            pair_rows: list[dict[str, Any]] = []
-            dropped = 0
-            for key in common:
+                if not ok_pair:
+                    all_ok = False
+                else:
+                    assert ra is not None and rr is not None
+                    arm_vals.append(ra[1])
+                    ref_vals.append(rr[1])
+                    if ra[2]:
+                        src = ra[2]
+            if all_excl:
+                excluded_tasks.append(ds)
+                continue
+            if all_ok:
                 lr = _safe_log_ratio(
-                    float(arm_g.loc[key, "crps"]), float(ref_g.loc[key, "crps"])
+                    float(np.mean(arm_vals)), float(np.mean(ref_vals))
                 )
                 if math.isfinite(lr):
-                    pair_rows.append({"source": key[0], "log_ratio": lr})
-                else:
-                    dropped += 1
-            if pair_rows:
-                pf = pd.DataFrame(pair_rows)
-                src_means = pf.groupby("source")["log_ratio"].mean()
-                vals = src_means.to_numpy(dtype=np.float64)
-                ci95 = bootstrap_mean_ci(
-                    vals,
-                    low_q=ALPHA_95_CI[0],
-                    high_q=ALPHA_95_CI[1],
-                    n_boot=n_boot,
-                    seed=seed,
-                )
-                fev_out[arm] = {
-                    "n_sources": int(vals.size),
-                    "n_tasks": int(len(pair_rows)),
-                    "dropped_nonpositive": dropped,
-                    "mean_log_ratio": float(np.mean(vals)),
-                    "gmr": float(math.exp(float(np.mean(vals)))),
-                    "ci95": ci95,
-                    "wins": int(np.sum(vals < 0.0)),
-                }
+                    pair_rows.append({"source": src, "log_ratio": lr})
+                    continue
+            missing_tasks.append(ds)
+        fev_complete = (
+            not missing_tasks and not reg_load_errors and bool(pair_rows)
+        )
+        if pair_rows:
+            pf = pd.DataFrame(pair_rows)
+            src_means = pf.groupby("source")["log_ratio"].mean()
+            vals = src_means.to_numpy(dtype=np.float64)
+            ci95 = bootstrap_mean_ci(
+                vals,
+                low_q=ALPHA_95_CI[0],
+                high_q=ALPHA_95_CI[1],
+                n_boot=n_boot,
+                seed=seed,
+            )
+            fev_out[arm] = {
+                "complete": fev_complete,
+                "missing_tasks": missing_tasks,
+                "excluded_tasks": excluded_tasks,
+                "n_sources": int(vals.size),
+                "n_tasks": int(len(pair_rows)),
+                "dropped_nonpositive": 0,
+                "mean_log_ratio": float(np.mean(vals)),
+                "gmr": float(math.exp(float(np.mean(vals)))),
+                "ci95": ci95,
+                "wins": int(np.sum(vals < 0.0)),
+            }
+        else:
+            fev_out[arm] = {
+                "complete": False,
+                "missing_tasks": missing_tasks,
+                "excluded_tasks": excluded_tasks,
+                "n_sources": 0,
+                "n_tasks": 0,
+                "dropped_nonpositive": 0,
+                "mean_log_ratio": float("nan"),
+                "gmr": float("nan"),
+                "ci95": (float("nan"), float("nan")),
+                "wins": 0,
+            }
+        if arm in CANDIDATE_ARMS and (missing_tasks or not pair_rows):
+            detail = (
+                _format_names(missing_tasks)
+                if missing_tasks
+                else "no completed non-excluded tasks"
+            )
+            missing_reg.append(
+                f"fev_bench {arm} incomplete ({len(missing_tasks)} missing): "
+                f"{detail}"
+            )
+    reg_complete = not reg_load_errors and all(
+        plasticc_out[arm]["complete"] and fev_out[arm]["complete"]
+        for arm in CANDIDATE_ARMS
+    )
     return {
         "present": True,
+        "complete": reg_complete,
+        "missing": missing_reg,
+        "load_errors": reg_load_errors,
         "primary_backend": primary,
         "plasticc": plasticc_out,
         "fev_bench": fev_out,
@@ -799,8 +1125,13 @@ def _summarize_regression(
 def _decide_next_step(
     cls_summary: Mapping[str, Any],
     reg_summary: Mapping[str, Any],
-) -> tuple[str, list[str], bool, list[str]]:
-    """Computes overall ``next_step`` following ``triage/953-protocol.md``."""
+) -> tuple[str, list[str], bool, list[str], list[str]]:
+    """Computes overall ``next_step`` following the issue #953 protocol."""
+    if not reg_summary.get("present") or not reg_summary.get("complete"):
+        missing = list(reg_summary.get("missing", ()))
+        if not missing:
+            missing = ["regression check incomplete or missing"]
+        return "undecided", [], False, [], missing
     candidates: Mapping[str, Any] = cls_summary.get("candidates", {})
     adds_nets = [
         arm
@@ -818,32 +1149,52 @@ def _decide_next_step(
     )
     disagreements: list[str] = []
     fev_map: Mapping[str, Any] = reg_summary.get("fev_bench", {})
+    pl_map: Mapping[str, Any] = reg_summary.get("plasticc", {})
     for arm in CANDIDATE_ARMS:
-        fev = fev_map.get(arm)
-        if not fev:
-            continue
-        ci_low, ci_high = fev["ci95"]
         verdict = candidates.get(arm, {}).get("verdict")
-        if verdict == "adds" and math.isfinite(ci_low) and ci_low > 0.0:
-            disagreements.append(
-                f"{arm} adds in classification but worsens fev_bench"
-                f" (log-ratio 95% CI [{ci_low:.4f}, {ci_high:.4f}])"
+        fev = fev_map.get(arm)
+        if fev:
+            ci_low, ci_high = fev["ci95"]
+            if verdict == "adds" and math.isfinite(ci_low) and ci_low > 0.0:
+                disagreements.append(
+                    f"{arm} adds in classification but worsens fev_bench"
+                    f" (log-ratio 95% CI [{ci_low:.4f}, {ci_high:.4f}])"
+                )
+            elif (
+                verdict == "does_not_add"
+                and math.isfinite(ci_high)
+                and ci_high < 0.0
+            ):
+                disagreements.append(
+                    f"{arm} does_not_add in classification but improves"
+                    f" fev_bench (log-ratio 95% CI [{ci_low:.4f},"
+                    f" {ci_high:.4f}])"
+                )
+        pl = pl_map.get(arm)
+        if pl and pl.get("complete"):
+            pct = ", ".join(
+                f"s{sd}:{100.0 * rel:+.2f}%"
+                for sd, rel in sorted(pl.get("per_seed_rel_diff", {}).items())
             )
-        elif (
-            verdict == "does_not_add"
-            and math.isfinite(ci_high)
-            and ci_high < 0.0
-        ):
-            disagreements.append(
-                f"{arm} does_not_add in classification but improves fev_bench"
-                f" (log-ratio 95% CI [{ci_low:.4f}, {ci_high:.4f}])"
-            )
+            if verdict == "adds" and pl.get("worsens_all_seeds_2pct"):
+                disagreements.append(
+                    f"{arm} adds in classification but worsens PLAsTiCC CRPS"
+                    f" by >2% in all 3 seeds ({pct})"
+                )
+            elif verdict == "does_not_add" and pl.get(
+                "improves_all_seeds_2pct"
+            ):
+                disagreements.append(
+                    f"{arm} does_not_add in classification but improves"
+                    f" PLAsTiCC CRPS by >2% in all 3 seeds ({pct})"
+                )
     if disagreements:
         return (
             "defer_to_maintainer_regression_disagreement",
             [*adds_nets, *adds_cls],
             True,
             disagreements,
+            [],
         )
     if adds_nets:
         return (
@@ -851,12 +1202,13 @@ def _decide_next_step(
             adds_nets,
             False,
             [],
+            [],
         )
     if adds_cls:
-        return "propose_stats_plus_classical_default", adds_cls, False, []
+        return "propose_stats_plus_classical_default", adds_cls, False, [], []
     if all_no:
-        return "propose_statistics_default", [], False, []
-    return "undecided", [], False, []
+        return "propose_statistics_default", [], False, [], []
+    return "undecided", [], False, [], []
 
 
 def summarize(
@@ -900,14 +1252,15 @@ def summarize(
     )
     cls_summary = _summarize_classification(cls_df, n_boot=n_boot, seed=seed)
     reg_summary = _summarize_regression(reg_df, n_boot=n_boot, seed=seed)
-    next_step, winners, reg_disagrees, dis_reasons = _decide_next_step(
-        cls_summary, reg_summary
+    next_step, winners, reg_disagrees, dis_reasons, next_reasons = (
+        _decide_next_step(cls_summary, reg_summary)
     )
     return {
         "paths": [str(p) for p in paths],
         "classification": cls_summary,
         "regression": reg_summary,
         "next_step": next_step,
+        "next_step_reasons": next_reasons,
         "winners": winners,
         "regression_disagrees": reg_disagrees,
         "disagreement_reasons": dis_reasons,
@@ -967,21 +1320,36 @@ def print_summary(result: Mapping[str, Any]) -> None:
             )
     reg_s = result.get("regression", {})
     if reg_s.get("present"):
-        print(f"\nRegression check (primary={reg_s.get('primary_backend')})")
+        print(
+            f"\nRegression check (primary={reg_s.get('primary_backend')},"
+            f" complete={reg_s.get('complete')})"
+        )
+        for item in reg_s.get("missing", ()):
+            print(f"  missing: {item}")
         for arm, row in sorted(reg_s.get("plasticc", {}).items()):
+            pct = ", ".join(
+                f"s{sd}:{100.0 * rel:+.2f}%"
+                for sd, rel in sorted(row.get("per_seed_rel_diff", {}).items())
+            )
+            suffix = f", {pct}" if pct else ""
             print(
                 f"  plasticc {arm:14s}: CRPS={row['mean_crps']:.4f}"
-                f" (stats={row['stats_mean_crps']:.4f}, GMR={row['gmr']:.4f})"
+                f" (stats={row['stats_mean_crps']:.4f}, GMR={row['gmr']:.4f},"
+                f" complete={row['complete']}{suffix})"
             )
         for arm, row in sorted(reg_s.get("fev_bench", {}).items()):
             ci = row["ci95"]
             print(
                 f"  fev_bench {arm:13s}: sources={row['n_sources']}"
+                f" tasks={row['n_tasks']}"
                 f" GMR={row['gmr']:.4f}"
                 f" log95=[{ci[0]:+.4f}, {ci[1]:+.4f}]"
                 f" wins={row['wins']}/{row['n_sources']}"
+                f" complete={row['complete']}"
             )
     print(f"\nnext_step: {result.get('next_step')}")
+    for reason in result.get("next_step_reasons", ()):
+        print(f"  next_step reason: {reason}")
     if result.get("winners"):
         print(f"winners: {', '.join(result['winners'])}")
     if result.get("disagreement_reasons"):

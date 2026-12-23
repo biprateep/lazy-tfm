@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-r"""Step 1 combination benchmark for issue #953 (``triage/953-protocol.md``).
+r"""Step 1 combination benchmark for the issue #953 protocol.
 
 Tests whether any candidate encoder placed beside unreduced
 :class:`lazy.time.Statistics` improves over :class:`lazy.time.Statistics`
