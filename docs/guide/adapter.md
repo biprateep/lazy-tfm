@@ -423,4 +423,9 @@ none, and its model read every row.
   its column, whose gradient is zero ({doc}`interpretability`, "Models that
   rank their inputs"). Training runs on the exact ranks, so the network
   learns only through the values themselves, not through their ranks.
-- Parameters given to `fit` for a step reach the first fit of each step only.
+- Parameters given to `fit` for later steps and the model (via
+  `step__param` or scikit-learn metadata routing) are forwarded to the
+  training support fit, the default comparison fit, and the final fits after
+  training. Scalars and `None` pass through unchanged, row-indexed values
+  matching the context length along axis 0 are sliced to the rows each fit
+  sees, and any other non-scalar value raises `ValueError`.

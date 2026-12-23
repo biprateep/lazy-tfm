@@ -184,7 +184,14 @@ class Reading(tabularizer.Tabularizer):
         return self._noise_if_empty(super().transform(X))
 
     def _fit_through(  # noqa: GS030 - scikit-learn's X, y.
-        self, X: Any, y: Any, later: Sequence[Any], model: Any
+        self,
+        X: Any,
+        y: Any,
+        later: Sequence[Any],
+        model: Any,
+        *,
+        later_params: Sequence[tuple[str, Mapping[str, Any]]] | None = None,
+        model_params: tuple[str, Mapping[str, Any]] | None = None,
     ) -> pd.DataFrame:
         """Trains as the Tabularizer does, unless it reads no column.
 
@@ -193,13 +200,23 @@ class Reading(tabularizer.Tabularizer):
             y: Its finite targets, shape (n_rows,).
             later: The fitted steps between this one and the model.
             model: The pipeline's model.
+            later_params: Optional ``(step_name, params)`` pairs matching
+                ``later``.
+            model_params: Optional ``(model_name, params)`` pair.
 
         Returns:
             The trained step's table of ``X``.
         """
         if self._idle:
             return self.transform(X)
-        return super()._fit_through(X, y, later, model)
+        return super()._fit_through(
+            X,
+            y,
+            later,
+            model,
+            later_params=later_params,
+            model_params=model_params,
+        )
 
     def _noise_if_empty(self, table: pd.DataFrame) -> pd.DataFrame:
         """A table, or a column of noise with its index if it has none."""

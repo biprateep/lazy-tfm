@@ -36,7 +36,7 @@ step.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import inspect
 from typing import Any, Literal, overload
 import warnings
@@ -99,6 +99,82 @@ def _context_rows(
     return rows
 
 
+def _slice_fit_params(
+    step_name: str,
+    step_params: Mapping[str, Any],
+    rows: _typing.IntArray,
+    n_total: int,
+) -> dict[str, Any]:
+    """Slices row-indexed fit parameters for ``step_name`` to ``rows``.
+
+    Scalars and ``None`` pass through unchanged. Row-indexed values whose
+    first dimension matches ``n_total`` (arrays, pandas objects, sparse
+    matrices, array-likes, lists, and tuples) are indexed along axis 0 with
+    :func:`sklearn.utils._safe_indexing`, preserving ``tuple`` inputs. Any
+    other non-scalar value raises :class:`ValueError` naming
+    ``f"{step_name}__{key}"``.
+
+    Args:
+        step_name: Name of the pipeline step, used in error messages.
+        step_params: Keyword arguments routed to the step's fit method.
+        rows: Positional row indices to keep, shape (n_kept,).
+        n_total: Total number of context rows before slicing.
+
+    Returns:
+        A dict of fit parameters aligned with ``rows``.
+
+    Raises:
+        ValueError: If a parameter value cannot be sliced from ``n_total``
+            rows to ``rows``.
+    """
+    if not step_params or (
+        len(rows) == n_total and np.array_equal(rows, np.arange(n_total))
+    ):
+        return dict(step_params)
+    sliced: dict[str, Any] = {}
+    for key, val in step_params.items():
+        if val is None or isinstance(
+            val, (bool, int, float, str, bytes, np.generic)
+        ):
+            sliced[key] = val
+            continue
+        shape = getattr(val, "shape", None)
+        is_row_array = (
+            shape is not None and len(shape) >= 1 and shape[0] == n_total
+        )
+        is_row_seq = isinstance(val, (list, tuple)) and len(val) == n_total
+        if is_row_array or is_row_seq:
+            try:
+                indexed = sklearn_utils._safe_indexing(val, rows)  # noqa: SLF001 - scikit-learn's row indexer.
+            except (TypeError, ValueError, IndexError) as error:
+                raise ValueError(
+                    f"fit parameter {step_name}__{key} ({key!r}) cannot be"
+                    f" sliced to {len(rows)} rows when a step trains through"
+                    " the model"
+                ) from error
+            sliced[key] = tuple(indexed) if isinstance(val, tuple) else indexed
+            continue
+        raise ValueError(
+            f"fit parameter {step_name}__{key} ({key!r}) cannot be sliced"
+            f" to {len(rows)} rows when a step trains through the model"
+        )
+    return sliced
+
+
+def _routed_step_params(
+    routed: Mapping[str, Any], name: str, *, prefer_fit_transform: bool
+) -> dict[str, Any]:
+    """Extracts routed ``fit_transform`` or ``fit`` parameters for ``name``."""
+    entry = routed.get(name)
+    if not entry:
+        return {}
+    if prefer_fit_transform:
+        found = entry.get("fit_transform") or entry.get("fit") or {}
+    else:
+        found = entry.get("fit") or {}
+    return dict(found)
+
+
 def _last_step_has(name: str) -> Callable[[LazyPipeline], bool]:
     """A check that a pipeline's last step has the method ``name``."""
 
@@ -158,18 +234,23 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             X: Features as the first step takes them, n_samples rows.
             y: The targets, shape (n_samples,).
             **params: Parameters of the steps' ``fit``, as
-                :meth:`sklearn.pipeline.Pipeline.fit` takes them. The fits
-                that follow a step trained through the model do not get
-                them again.
+                :meth:`sklearn.pipeline.Pipeline.fit` takes them. When a step
+                trains through the model, routed parameters are forwarded to
+                the later steps' and the model's fits (including the training
+                support fit and default comparison fit). Scalars and ``None``
+                pass through unchanged, and row-indexed values matching
+                ``n_samples`` along axis 0 are sliced to the rows seen by each
+                fit.
 
         Returns:
             The pipeline itself.
 
         Raises:
             ValueError: If a step trains through the model and ``y`` is
-                not finite target values, one per row; or as such a step
-                raises it: a later step with no forward, say, or a model
-                with no differentiable forward pass.
+                not finite target values, one per row; if a fit parameter
+                forwarded to a refit cannot be sliced to the subset of rows;
+                or as such a step raises it: a later step with no forward,
+                say, or a model with no differentiable forward pass.
         """
         try:
             from lazy.models import lazy_model  # noqa: PLC0415 - avoid cycle.
@@ -195,23 +276,77 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             finally:
                 self.steps[-1] = model
             # The rows that the model reads as its context.
-            rows = np.arange(len(targets))
+            n_total = len(targets)
+            rows = np.arange(n_total)
+            routed = (
+                self._check_method_params(method="fit", props=params)
+                if params
+                else None
+            )
+            model_params: tuple[str, Mapping[str, Any]] | None = (
+                (
+                    model[0],
+                    _routed_step_params(
+                        routed, model[0], prefer_fit_transform=False
+                    ),
+                )
+                if routed is not None
+                else None
+            )
             for index in trained:
                 step = self.steps[index][1]
-                later = [
-                    inner
-                    for _, inner in self.steps[index + 1 : -1]
+                later_steps = [
+                    (name, inner)
+                    for name, inner in self.steps[index + 1 : -1]
                     if inner is not None and inner != "passthrough"
                 ]
-                table = step._fit_through(  # noqa: SLF001 - the hook of such a step.
-                    self._through(X, index), targets, later, model[1]
+                later = [inner for _, inner in later_steps]
+                later_params = (
+                    [
+                        (
+                            name,
+                            _routed_step_params(
+                                routed, name, prefer_fit_transform=True
+                            ),
+                        )
+                        for name, _ in later_steps
+                    ]
+                    if routed is not None
+                    else None
                 )
+                if later_params is not None and model_params is not None:
+                    table = step._fit_through(  # noqa: SLF001 - the hook of such a step.
+                        self._through(X, index),
+                        targets,
+                        later,
+                        model[1],
+                        later_params=later_params,
+                        model_params=model_params,
+                    )
+                else:
+                    table = step._fit_through(  # noqa: SLF001 - the hook of such a step.
+                        self._through(X, index), targets, later, model[1]
+                    )
                 rows = _context_rows([step], rows)
                 table = sklearn_utils._safe_indexing(table, rows)  # noqa: SLF001 - scikit-learn's indexing of a table's rows.
-                for inner in later:
-                    table = inner.fit_transform(table, targets[rows])
+                for step_pos, (name, inner) in enumerate(later_steps):
+                    sliced = (
+                        _slice_fit_params(
+                            name, later_params[step_pos][1], rows, n_total
+                        )
+                        if later_params is not None
+                        else {}
+                    )
+                    table = inner.fit_transform(table, targets[rows], **sliced)
+            model_sliced = (
+                _slice_fit_params(
+                    model_params[0], model_params[1], rows, n_total
+                )
+                if model_params is not None
+                else {}
+            )
             with lazy_model._suppress_auto_routing(model[1]):  # noqa: SLF001 - opt-out inside pipeline.
-                model[1].fit(table, targets[rows])
+                model[1].fit(table, targets[rows], **model_sliced)
         except BaseException:
             # Any failed fit leaves the whole pipeline cleanly unfitted,
             # including nested composites such as FeatureUnion.

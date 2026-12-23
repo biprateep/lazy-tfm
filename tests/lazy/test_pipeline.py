@@ -2520,3 +2520,314 @@ def test_pipeline_row_scores_forwards_unseen():
     np.testing.assert_allclose(
         rows.terms["brier"], ev.rows["brier"].to_numpy(), rtol=1e-12, atol=1e-12
     )
+
+
+def _adaptive_fit_params_data():
+    """60-row image+tabular regression table and non-uniform sample weights."""
+    rng = np.random.default_rng(933)
+    n = 60
+    curves = rng.normal(size=(n, 8))
+    X = pd.DataFrame(
+        {
+            "noise": rng.normal(size=n),
+            "signal": np.linspace(-2.0, 2.0, n),
+            "curve": [row.reshape(1, 1, 8) for row in curves],
+        }
+    )
+    y = 1.5 * X["signal"].to_numpy() + 0.1 * rng.normal(size=n)
+    # Strongly skewed weights so weighted and uniform scalings clearly differ.
+    weights = np.exp(np.linspace(-2.0, 2.5, n))
+    return X, y, weights
+
+
+def _adaptive_mlp_tabularizer(random_state=0, n_steps=2):
+    """Adaptive Tabularizer with deterministic split and short training."""
+    return lazy.Tabularizer(
+        {
+            "curve": lazy.Source(
+                lazy.image.Pixels(size=1, n_channels=8), columns=1
+            )
+        },
+        n_columns=2,
+        table=lazy.Source(method="corr", columns=1),
+        reducer=encoders.AdaptiveReducer(
+            n_steps=n_steps,
+            validate_first=n_steps,
+            learning_rate=1e-2,
+            random_state=random_state,
+        ),
+        statistics=False,
+    )
+
+
+@pytest.mark.parametrize("routing", [False, True])
+@pytest.mark.parametrize("keep_mode", ["network", "default"])
+def test_adaptive_pipeline_forwards_and_slices_fit_params(
+    routing, keep_mode, monkeypatch
+):
+    torch = pytest.importorskip("torch")
+    from lazy.encoders import _adaptive  # noqa: PLC0415 - optional torch.
+
+    fakes.install("tabpfn", monkeypatch)
+    if keep_mode == "network":
+        monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: True)
+    else:
+        monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: False)
+
+    X, y, sw = _adaptive_fit_params_data()
+    scaler_calls = []
+    model_calls = []
+
+    class _RecordingScaler(preprocessing.StandardScaler):
+        gradient_kind = "differentiable"
+
+        def fit(self, X, y=None, sample_weight=None, scale_tag=None):
+            scaler_calls.append(
+                {
+                    "n_rows": len(X),
+                    "sample_weight": (
+                        None
+                        if sample_weight is None
+                        else np.array(sample_weight, dtype=np.float64)
+                    ),
+                    "scale_tag": scale_tag,
+                }
+            )
+            return super().fit(X, y, sample_weight=sample_weight)
+
+        def forward(self, X):
+            mean = torch.as_tensor(self.mean_, dtype=X.dtype, device=X.device)
+            scale = torch.as_tensor(self.scale_, dtype=X.dtype, device=X.device)
+            return (X - mean) / scale
+
+    class _RecordingTabPFN(lazy.LazyModel):
+        def fit(self, X, y, sample_weight=None, model_tag=None):
+            model_calls.append(
+                {
+                    "n_rows": len(X),
+                    "sample_weight": (
+                        None
+                        if sample_weight is None
+                        else np.array(sample_weight, dtype=np.float64)
+                    ),
+                    "model_tag": model_tag,
+                }
+            )
+            return super().fit(X, y)
+
+    tab = _adaptive_mlp_tabularizer(random_state=0, n_steps=2)
+    reducer = tab.reducer
+    parts = reducer.split(len(y), np.random.default_rng(reducer.random_state))
+    support, queries = parts[0], parts[1]
+    fitting = np.setdiff1d(np.arange(len(y)), np.concatenate(parts[2:]))
+    reads = _adaptive.default_context(
+        support, queries, len(y), reducer.random_state
+    )
+
+    model_kwargs = {
+        "model": "tabpfn",
+        "task": "regression",
+        "n_estimators": 2,
+        "device": "cpu",
+        "progress": False,
+        "transforms": ("none",),
+        "outlier_threshold": None,
+    }
+    if routing:
+        with sklearn.config_context(enable_metadata_routing=True):
+            scaler = _RecordingScaler().set_fit_request(
+                sample_weight=True, scale_tag=True
+            )
+            model = _RecordingTabPFN(**model_kwargs).set_fit_request(
+                sample_weight=True, model_tag=True
+            )
+            pipe = lazy.make_pipeline(tab, scaler, model)
+            pipe.fit(X, y, sample_weight=sw, scale_tag="scalar", model_tag=7)
+    else:
+        pipe = lazy.make_pipeline(
+            tab, _RecordingScaler(), _RecordingTabPFN(**model_kwargs)
+        )
+        pipe.fit(
+            X,
+            y,
+            _recordingscaler__sample_weight=sw,
+            _recordingscaler__scale_tag="scalar",
+            _recordingtabpfn__sample_weight=sw,
+            _recordingtabpfn__model_tag=7,
+        )
+
+    assert pipe[0].kept_ == keep_mode
+    context_rows = pipe[0].context_rows_
+    if keep_mode == "network":
+        assert pipe[0].best_step_ > 0
+        assert len(context_rows) < len(y)
+    else:
+        assert len(context_rows) == len(y)
+
+    # Scaler: initial full fit, _floor fit on fitting rows, final fit on
+    # context_rows_.
+    assert len(scaler_calls) == 3
+    for call, expected_rows in zip(
+        scaler_calls, (np.arange(len(y)), fitting, context_rows), strict=True
+    ):
+        assert call["n_rows"] == len(expected_rows)
+        assert call["scale_tag"] == "scalar"
+        np.testing.assert_array_equal(call["sample_weight"], sw[expected_rows])
+
+    # Model: initial full fit, support fit in _fit_through, default comparison
+    # fit in _floor, final fit on context_rows_.
+    assert len(model_calls) == 4
+    for call, expected_rows in zip(
+        model_calls,
+        (np.arange(len(y)), support, reads, context_rows),
+        strict=True,
+    ):
+        assert call["n_rows"] == len(expected_rows)
+        assert call["model_tag"] == 7
+        np.testing.assert_array_equal(call["sample_weight"], sw[expected_rows])
+
+
+@pytest.mark.parametrize("routing", [False, True])
+@pytest.mark.parametrize("keep_mode", ["network", "default"])
+def test_adaptive_standard_scaler_matches_direct_weighted_fit(
+    routing, keep_mode, monkeypatch
+):
+    pytest.importorskip("torch")
+    from lazy.encoders import _adaptive  # noqa: PLC0415 - optional torch.
+
+    fakes.install("tabpfn", monkeypatch)
+    if keep_mode == "network":
+        monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: True)
+    else:
+        monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: False)
+
+    X, y, sw = _adaptive_fit_params_data()
+    tab_w = _adaptive_mlp_tabularizer(random_state=0, n_steps=2)
+    tab_u = _adaptive_mlp_tabularizer(random_state=0, n_steps=2)
+    if routing:
+        with sklearn.config_context(enable_metadata_routing=True):
+            scaler_w = preprocessing.StandardScaler().set_fit_request(
+                sample_weight=True
+            )
+            pipe_w = lazy.make_pipeline(
+                tab_w, scaler_w, _tabpfn_regressor("regression")
+            )
+            pipe_w.fit(X, y, sample_weight=sw)
+    else:
+        pipe_w = lazy.make_pipeline(
+            tab_w,
+            preprocessing.StandardScaler(),
+            _tabpfn_regressor("regression"),
+        )
+        pipe_w.fit(X, y, standardscaler__sample_weight=sw)
+
+    pipe_u = lazy.make_pipeline(
+        tab_u, preprocessing.StandardScaler(), _tabpfn_regressor("regression")
+    ).fit(X, y)
+
+    assert pipe_w[0].kept_ == keep_mode
+    rows = pipe_w[0].context_rows_
+    assert (
+        (len(rows) < len(y))
+        if keep_mode == "network"
+        else (len(rows) == len(y))
+    )
+    table = pipe_w[0].transform(X).iloc[rows]
+    direct = preprocessing.StandardScaler().fit(table, sample_weight=sw[rows])
+    np.testing.assert_allclose(
+        pipe_w[1].mean_, direct.mean_, rtol=0, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        pipe_w[1].scale_, direct.scale_, rtol=0, atol=1e-12
+    )
+    assert not np.allclose(pipe_w[1].mean_, pipe_u[1].mean_)
+    assert not np.allclose(pipe_w[1].scale_, pipe_u[1].scale_)
+
+
+def test_adaptive_pipeline_rejects_unslicable_fit_params(monkeypatch):
+    torch = pytest.importorskip("torch")
+    fakes.install("tabpfn", monkeypatch)
+    X, y, _ = _adaptive_fit_params_data()
+
+    class _ExtraParamScaler(preprocessing.StandardScaler):
+        gradient_kind = "differentiable"
+
+        def fit(self, X, y=None, extra=None):
+            del extra
+            return super().fit(X, y)
+
+        def forward(self, X):
+            mean = torch.as_tensor(self.mean_, dtype=X.dtype, device=X.device)
+            scale = torch.as_tensor(self.scale_, dtype=X.dtype, device=X.device)
+            return (X - mean) / scale
+
+    class _Opaque:
+        pass
+
+    for bad_value in (
+        [1.0] * (len(y) - 1),
+        np.ones(len(y) - 1),
+        _Opaque(),
+    ):
+        pipe = lazy.make_pipeline(
+            _adaptive_mlp_tabularizer(random_state=0, n_steps=1),
+            _ExtraParamScaler(),
+            _tabpfn_regressor("regression"),
+        )
+        with pytest.raises(ValueError, match="_extraparamscaler__extra"):
+            pipe.fit(X, y, _extraparamscaler__extra=bad_value)
+
+
+def test_slice_fit_params_handles_supported_and_unsupported_values():
+    from scipy import sparse  # noqa: PLC0415 - only here.
+
+    from lazy import pipeline as pipeline_mod  # noqa: PLC0415 - private helper.
+
+    rows = np.array([3, 1], dtype=np.intp)
+    n_total = 4
+    series = pd.Series([10.0, 20.0, 30.0, 40.0], index=[100, 200, 300, 400])
+    frame = pd.DataFrame({"a": [1, 2, 3, 4]}, index=[10, 20, 30, 40])
+    mat = sparse.csr_matrix(np.arange(8).reshape(4, 2))
+    params = {
+        "none": None,
+        "flag": True,
+        "count": 3,
+        "rate": 0.5,
+        "label": "tag",
+        "raw": b"abc",
+        "np_scalar": np.float64(2.5),
+        "arr": np.array([0.0, 1.0, 2.0, 3.0]),
+        "lst": [10, 20, 30, 40],
+        "tup": (10, 20, 30, 40),
+        "ser": series,
+        "df": frame,
+        "csr": mat,
+    }
+    got = pipeline_mod._slice_fit_params("step", params, rows, n_total)
+    assert got["none"] is None
+    assert got["flag"] is True
+    assert got["count"] == 3
+    assert got["rate"] == 0.5
+    assert got["label"] == "tag"
+    assert got["raw"] == b"abc"
+    assert got["np_scalar"] == np.float64(2.5)
+    np.testing.assert_array_equal(got["arr"], np.array([3.0, 1.0]))
+    assert got["lst"] == [40, 20]
+    assert got["tup"] == (40, 20)
+    assert isinstance(got["tup"], tuple)
+    pd.testing.assert_series_equal(got["ser"], series.iloc[rows])
+    pd.testing.assert_frame_equal(got["df"], frame.iloc[rows])
+    np.testing.assert_array_equal(got["csr"].toarray(), mat.toarray()[rows])
+
+    # Identity row order returns values unchanged without slicing.
+    same = pipeline_mod._slice_fit_params(
+        "step", {"bad": object()}, np.arange(n_total), n_total
+    )
+    assert "bad" in same
+
+    class _Unindexable:
+        shape = (n_total,)
+
+    for bad in (np.array(1.0), {"a": 1}, [1, 2], _Unindexable()):
+        with pytest.raises(ValueError, match="step__bad"):
+            pipeline_mod._slice_fit_params("step", {"bad": bad}, rows, n_total)

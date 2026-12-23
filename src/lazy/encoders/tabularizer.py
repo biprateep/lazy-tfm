@@ -45,6 +45,7 @@ from lazy import _steps
 from lazy import _typing
 from lazy import _unseen
 from lazy import _warnings
+from lazy import pipeline
 from lazy.encoders import _adaptive
 from lazy.encoders import _base
 from lazy.encoders import _schema
@@ -3081,7 +3082,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
 
     @_ensemble.own_precision()
     def _fit_through(  # noqa: GS030 - scikit-learn's X, y.
-        self, X: Any, y: Any, later: Sequence[Any], model: Any
+        self,
+        X: Any,
+        y: Any,
+        later: Sequence[Any],
+        model: Any,
+        *,
+        later_params: Sequence[tuple[str, Mapping[str, Any]]] | None = None,
+        model_params: tuple[str, Mapping[str, Any]] | None = None,
     ) -> pd.DataFrame:
         """Trains the adaptive reducer through the model that follows.
 
@@ -3111,6 +3119,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             later: The fitted steps between this one and the model, in
                 order; each needs a forward.
             model: The pipeline's model, which is cloned.
+            later_params: Optional ``(step_name, params)`` pairs matching
+                ``later``, forwarded and sliced per row to refits.
+            model_params: Optional ``(model_name, params)`` pair forwarded
+                and sliced per row to the support and default model fits.
 
         Returns:
             The trained step's table of ``X``, every row.
@@ -3118,9 +3130,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         Raises:
             ValueError: If an embedding's feature is infinite, a later
                 step is a barrier, the model has no differentiable forward
-                pass, a part of the split has no row, or a table that
-                passes by ``columns=None`` (``table="keep"``) has a column
-                that is not numeric.
+                pass, a part of the split has no row, a forwarded fit
+                parameter cannot be sliced to the subset of rows, or a table
+                that passes by ``columns=None`` (``table="keep"``) has a
+                column that is not numeric.
         """
         import torch  # noqa: PLC0415 - torch is an optional, heavy extra.
 
@@ -3257,10 +3270,22 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 f" pass reads, and the model's features at the start of"
                 f" training have an {unread} value"
             )
+        n_total = len(y)
         support = parts[0]
         floor = None
         try:
-            fitted = sklearn_base.clone(model).fit(start[support], y[support])
+            # Post-#938 rebase: also slice later_params for train_later on
+            # fitting rows.
+            support_params = (
+                pipeline._slice_fit_params(  # noqa: SLF001 - shared helper.
+                    model_params[0], model_params[1], support, n_total
+                )
+                if model_params is not None
+                else {}
+            )
+            fitted = sklearn_base.clone(model).fit(
+                start[support], y[support], **support_params
+            )
             backend = differentiable.backend(fitted, label)
             classifies = getattr(fitted, "task_", None) == "classification"
             # The model's buckets, which the output grid need not span.
@@ -3281,6 +3306,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     model,
                     (objective, grid),
                     reducer.random_state,
+                    later_params=later_params,
+                    model_params=model_params,
                 )
             # A default with no loss to beat is kept, and nothing trains.
             untrained = default is not None and floor is None
@@ -3379,6 +3406,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         model: Any,
         scoring: tuple[str, Any],
         random_state: int | None,
+        *,
+        later_params: Sequence[tuple[str, Mapping[str, Any]]] | None = None,
+        model_params: tuple[str, Mapping[str, Any]] | None = None,
     ) -> _typing.FloatArray | None:
         """The default reduction's loss of each validation query that decides.
 
@@ -3411,6 +3441,10 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 of the CRPS.
             random_state: The reducer's seed, from which the draw of the
                 training queries is spawned.
+            later_params: Optional ``(step_name, params)`` pairs matching
+                ``later``, forwarded and sliced to ``fitting``.
+            model_params: Optional ``(model_name, params)`` pair forwarded
+                and sliced to the default context rows.
 
         Returns:
             The losses, shape (n_deciding,); ``None``, with a warning,
@@ -3447,15 +3481,35 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         copied.__dict__.update(refitted)
         reduced = copied._reduced(blocks, others)  # noqa: SLF001 - a copy of this step.
         table = copied._table(reduced, rest)  # noqa: SLF001 - likewise.
-        for step in later:
+        n_total = len(y)
+        step_params_list: Sequence[tuple[str, Mapping[str, Any]] | None] = (
+            later_params if later_params is not None else [None] * len(later)
+        )
+        for step, entry in zip(later, step_params_list, strict=True):
+            step_sliced = (
+                pipeline._slice_fit_params(  # noqa: SLF001 - shared helper.
+                    entry[0], entry[1], fitting, n_total
+                )
+                if entry is not None
+                else {}
+            )
             refitted = sklearn_base.clone(step).fit(
-                _rows_of(table, fitting), y[fitting]
+                _rows_of(table, fitting), y[fitting], **step_sliced
             )
             table = refitted.transform(table)
         reads = _adaptive.default_context(
-            support, queries, len(y), random_state
+            support, queries, n_total, random_state
         )
-        scorer = sklearn_base.clone(model).fit(_rows_of(table, reads), y[reads])
+        reads_params = (
+            pipeline._slice_fit_params(  # noqa: SLF001 - shared helper.
+                model_params[0], model_params[1], reads, n_total
+            )
+            if model_params is not None
+            else {}
+        )
+        scorer = sklearn_base.clone(model).fit(
+            _rows_of(table, reads), y[reads], **reads_params
+        )
         return _adaptive.scored(
             scorer.predict_distribution(_rows_of(table, deciding)),
             y[deciding],
