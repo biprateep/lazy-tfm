@@ -1001,35 +1001,33 @@ of the model and the table, not of noise.
 
 #### When to use it
 
-Try it when a small context shares the budget between a wide embedding and
-narrower sources that carry the signal. On eight MulTaBench regression
-tables, scored by TabPFN on one split, `noise_floor=True` changed the CRPS
-on 256 training rows by:
+A two-stage study on 36 MulTaBench regression tables (TabPFN v3.5 and
+TabICL v2, 3 folds, 256, 1,024 and 4,096 context rows;
+[#738](https://github.com/biprateep/lazy-tfm/issues/738)) kept the default
+(`table="corr"`, `noise_floor=False`, `n_columns=120`, `reducer="pca"`):
 
-- **Better** on four tables, over four fits each: mango_mass by 8.9%,
-  wine_vivino_spain by 6.0%, letterboxd_movies by 5.1% and
-  chocolate_bar_ratings by 1.8%. Each change is beyond twice its standard
-  error.
-- **Worse** on amazon_bestseller, by 5.1% over four fits, where it cut the
-  embedding of the product photo from 103 columns to 18. Its weak
-  directions carry information that the other sources do not.
-- **Within 1%** on the other three, in a single fit each.
+- **Selection (8 tables):** `table="keep"` with `noise_floor=True` led at
+  -1.59% CRPS (95% CI [-3.90%, -0.05%]), driven largely by `mango_mass`
+  (-9.0%), ahead of `noise_floor=True` alone (-1.57%) and `table="keep"`
+  alone (-0.10%). `n_columns=60` (+0.15%), high table weight
+  (`table=lazy.Source(method="corr", weight=1000.0)`, +0.16%) and
+  `reducer="pls"` (+5.37%, worse on all 8 tables) did not beat the default.
+- **Confirmation (28 new tables):** `table="keep"` with `noise_floor=True`
+  moved the CRPS by -0.28% ([-0.66%, +0.15%]; -0.58% without the 7 tables
+  used earlier to choose image settings), short of the 1% bar, at 0.89x the
+  median fit-and-score time and 1.00x peak GPU memory. Only `khaadi_clothes`
+  (+3.2%, a 2-column table with images) was more than 2% worse; post hoc,
+  the 16 text-only tables averaged -0.69% and the 12 image tables +0.27%.
+  (12 of 1,512 runs failed on `babies_prices` at 256 rows from an
+  all-missing categorical column, which cannot change the outcome.)
 
-On the full training sets, five of the eight tables were unchanged: their
-sources fit the budget, or the floor cut nothing they would keep.
-mango_mass, with 364 rows, improved by 15%. The floor helped in two ways:
-
-- **mango_mass and letterboxd_movies:** the columns it freed went to
-  narrower sources, the image statistics and the table.
-- **wine_vivino_spain and chocolate_bar_ratings:** the tables already passed
-  whole, so the floor only made the output narrower, from 120 columns to 47
-  and 66. The model's context had fewer weak directions of text embeddings.
-
-Neither shows that the columns cut were noise. amazon_bestseller lost with
-the same kind of cut, so the floor is off by default. When wide embeddings
-(512 or more columns) overwhelm narrower sources on small contexts, try
-`noise_floor=True`. When weak embedding directions carry signal, leave it
-`False`.
+Leave `noise_floor=False` by default, especially when image embeddings carry
+most of the signal. Try `noise_floor=True` (alone or with `table="keep"`)
+when a small context or wide embeddings dilute narrower sources, or for a
+~10% speed-up, and check on a validation split. On the synthetic check,
+`reducer="pls"` was the only option that kept a signal in a low-variance
+direction of an embedding, while costing +5.4% CRPS on the 8 real tables —
+use it only when you expect that structure.
 
 The floor applies only to the embeddings of the columns of items that share
 the budget and are reduced by `"pca"`, a `"pls"` that falls back to PCA
@@ -1380,6 +1378,12 @@ With few columns, PLS1 can need more than one component for a direction that
 predicts: its first weight is the columns' covariance with the targets, which
 a direction of large variance pulls on whenever it covaries with them at all
 in the sample.
+
+In the 8-table selection benchmark
+([#738](https://github.com/biprateep/lazy-tfm/issues/738)), `reducer="pls"`
+was the only option that recovered a synthetic signal in a low-variance
+embedding direction, but was 5.4% worse in CRPS on the real tables; keep
+`reducer="pca"` as the default unless you expect that structure.
 
 A random projection (`"random"`) keeps orthonormal directions of each source
 drawn uniformly at random: the Q of the QR decomposition of
