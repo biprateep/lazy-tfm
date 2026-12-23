@@ -28,10 +28,10 @@ loss.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import dataclasses
 import math
 import numbers
 from typing import Any
-import warnings
 
 import array_api_compat
 import numpy as np
@@ -701,7 +701,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
                 held_frac,
                 rng,
                 groups=grp,
-                stratify=codes,
+                stratify=(None if grp is not None else codes),
                 chronological=is_chrono,
                 min_second=2,
             )
@@ -779,6 +779,219 @@ def validate_groups(groups: Any, n_rows: int) -> np.ndarray[Any, Any]:
     return grp
 
 
+@dataclasses.dataclass(frozen=True)
+class _GroupIndex:
+    """Precomputed integer group metadata over a sorted row pool."""
+
+    pool: _typing.IntArray
+    codes: _typing.IntArray
+    n_groups: int
+    sizes_tuple: tuple[int, ...]
+    min_group_size: int
+    group_classes: tuple[tuple[int, ...], ...] | None
+    class_group_counts: tuple[int, ...] | None
+    class_min_cut: int
+    boundary_cuts: _typing.IntArray | None
+
+
+def _build_group_index(
+    pool: _typing.IntArray,
+    groups: np.ndarray[Any, Any],
+    stratify: _typing.IntArray | None,
+    *,
+    chronological: bool = False,
+) -> _GroupIndex:
+    """Encodes group codes, class memberships, and time cuts once."""
+    ordered = np.sort(pool)
+    codes_raw, uniques = pd.factorize(groups[ordered], sort=False)
+    codes = np.asarray(codes_raw, dtype=np.intp)
+    n_groups = len(uniques)
+    sizes = np.bincount(codes, minlength=n_groups)
+    sizes_tuple = tuple(int(s) for s in sizes)
+    min_group_size = int(sizes.min()) if n_groups else 0
+    if stratify is not None and len(ordered):
+        _, cls_codes = np.unique(stratify[ordered], return_inverse=True)
+        n_classes = int(cls_codes.max()) + 1
+        pair_keys = codes.astype(np.int64) * n_classes + cls_codes.astype(
+            np.int64
+        )
+        uniq_pairs = np.unique(pair_keys)
+        pair_g = uniq_pairs // n_classes
+        pair_c = uniq_pairs % n_classes
+        class_group_counts: tuple[int, ...] | None = tuple(
+            int(c) for c in np.bincount(pair_c, minlength=n_classes)
+        )
+        starts = np.searchsorted(pair_g, np.arange(n_groups))
+        ends = np.searchsorted(pair_g, np.arange(n_groups), side="right")
+        group_classes: tuple[tuple[int, ...], ...] | None = tuple(
+            tuple(int(c) for c in pair_c[s:e])
+            for s, e in zip(starts, ends, strict=True)
+        )
+        _, first_idx = np.unique(stratify[ordered], return_index=True)
+        class_min_cut = int(first_idx.max()) + 1
+    else:
+        group_classes = None
+        class_group_counts = None
+        class_min_cut = 1
+    if chronological and len(ordered) > 1:
+        last_pos = np.full(n_groups, -1, dtype=np.intp)
+        np.maximum.at(last_pos, codes, np.arange(len(ordered), dtype=np.intp))
+        prefix_max_end = np.maximum.accumulate(last_pos[codes])
+        boundary_cuts: _typing.IntArray | None = (
+            np.flatnonzero(prefix_max_end[:-1] == np.arange(len(ordered) - 1))
+            + 1
+        )
+    elif chronological:
+        boundary_cuts = np.empty(0, dtype=np.intp)
+    else:
+        boundary_cuts = None
+    return _GroupIndex(
+        pool=ordered,
+        codes=codes,
+        n_groups=n_groups,
+        sizes_tuple=sizes_tuple,
+        min_group_size=min_group_size,
+        group_classes=group_classes,
+        class_group_counts=class_group_counts,
+        class_min_cut=class_min_cut,
+        boundary_cuts=boundary_cuts,
+    )
+
+
+def _split_groups(
+    index: _GroupIndex,
+    target_second: int,
+    rng: np.random.Generator,
+    *,
+    min_first: int = 1,
+    min_first_groups: int = 1,
+    min_second: int = 1,
+    min_second_groups: int = 1,
+    require_classes_in_first: bool = True,
+) -> tuple[_typing.IntArray, _typing.IntArray]:
+    """Splits whole groups using NumPy alone, independent of sklearn."""
+    n_total = len(index.pool)
+    if (
+        index.n_groups < min_first_groups + min_second_groups
+        or n_total < min_first + min_second
+    ):
+        return index.pool, np.empty(0, dtype=np.intp)
+    max_sec_rows = n_total - min_first
+    max_sec_groups = index.n_groups - min_first_groups
+    perm = rng.permutation(index.n_groups).tolist()
+    perm_pos = {g: i for i, g in enumerate(perm)}
+    rem = (
+        list(index.class_group_counts)
+        if (require_classes_in_first and index.class_group_counts is not None)
+        else None
+    )
+    sec_groups: list[int] = []
+    sec_set: set[int] = set()
+    sec_rows = 0
+
+    def _class_ok(g: int) -> bool:
+        if rem is None:
+            return True
+        assert index.group_classes is not None
+        return not any(rem[c] <= 1 for c in index.group_classes[g])
+
+    def _take(g: int) -> None:
+        nonlocal sec_rows
+        if rem is not None:
+            assert index.group_classes is not None
+            for c in index.group_classes[g]:
+                rem[c] -= 1
+        sec_groups.append(g)
+        sec_set.add(g)
+        sec_rows += index.sizes_tuple[g]
+
+    # Pass 1: random permutation capped at target_second keeps giant groups in
+    # the first part.
+    soft_cap = min(max_sec_rows, max(target_second, min_second))
+    for g in perm:
+        sz = index.sizes_tuple[g]
+        if (
+            sec_rows + sz > soft_cap
+            or len(sec_groups) + 1 > max_sec_groups
+            or not _class_ok(g)
+        ):
+            continue
+        _take(g)
+        if (
+            sec_rows >= target_second and len(sec_groups) >= min_second_groups
+        ) or (
+            sec_rows >= min_second
+            and len(sec_groups) >= min_second_groups
+            and soft_cap - sec_rows < index.min_group_size
+        ):
+            break
+
+    # Pass 2: fill shortages smallest-first (ties broken randomly by perm).
+    if sec_rows < min_second or len(sec_groups) < min_second_groups:
+        untaken = sorted(
+            (g for g in perm if g not in sec_set),
+            key=lambda g: (index.sizes_tuple[g], perm_pos[g]),
+        )
+        for g in untaken:
+            sz = index.sizes_tuple[g]
+            if (
+                sec_rows + sz > max_sec_rows
+                or len(sec_groups) + 1 > max_sec_groups
+                or not _class_ok(g)
+            ):
+                continue
+            _take(g)
+            if sec_rows >= min_second and len(sec_groups) >= min_second_groups:
+                break
+
+    # Pass 3: if group cap blocked reaching min_second, swap a smaller selected
+    # group for the smallest larger untaken group that fits.
+    while sec_rows < min_second and sec_groups:
+        swapped = False
+        for s_out in sorted(sec_groups, key=lambda g: index.sizes_tuple[g]):
+            out_sz = index.sizes_tuple[s_out]
+            if rem is not None:
+                assert index.group_classes is not None
+                for c in index.group_classes[s_out]:
+                    rem[c] += 1
+            candidates = sorted(
+                (
+                    g
+                    for g in perm
+                    if g not in sec_set and index.sizes_tuple[g] > out_sz
+                ),
+                key=lambda g: (index.sizes_tuple[g], perm_pos[g]),
+            )
+            chosen: int | None = None
+            for g_in in candidates:
+                in_sz = index.sizes_tuple[g_in]
+                if sec_rows - out_sz + in_sz <= max_sec_rows and _class_ok(
+                    g_in
+                ):
+                    chosen = g_in
+                    break
+            if chosen is not None:
+                sec_groups.remove(s_out)
+                sec_set.remove(s_out)
+                sec_rows -= out_sz
+                _take(chosen)
+                swapped = True
+                break
+            if rem is not None:
+                assert index.group_classes is not None
+                for c in index.group_classes[s_out]:
+                    rem[c] -= 1
+        if not swapped:
+            break
+
+    if sec_rows < min_second or len(sec_groups) < min_second_groups:
+        return index.pool, np.empty(0, dtype=np.intp)
+    is_sec = np.zeros(index.n_groups, dtype=bool)
+    is_sec[sec_groups] = True
+    mask = is_sec[index.codes]
+    return index.pool[~mask], index.pool[mask]
+
+
 def _split_two(
     pool: _typing.IntArray,
     second_fraction: float,
@@ -792,7 +1005,7 @@ def _split_two(
     min_second: int = 1,
     min_second_groups: int = 1,
 ) -> tuple[_typing.IntArray, _typing.IntArray]:
-    """Splits ``pool`` into two disjoint sorted arrays using sklearn."""
+    """Splits ``pool`` into two disjoint sorted arrays."""
     ordered = np.sort(pool)
     n = len(ordered)
     if n < 2:
@@ -844,63 +1057,21 @@ def _split_two(
             for cut in range(1, len(parts))
         ]
         return min(cands, key=lambda pair: score(*pair))
-    seed = int(rng.integers(2**31 - 1))
     if groups is not None:
-        g = groups[ordered]
-        n_groups = len(set(g.tolist()))
-        if n_groups < 2:
-            return ordered, np.empty(0, dtype=np.intp)
-        frac = min(second_fraction, 1.0 - second_fraction)
-        k = max(2, round(1.0 / frac)) if frac > 0 else n_groups
-        cap = (
-            n_groups // min_second_groups
-            if n_groups >= 2 * min_second_groups
-            else n_groups
+        index = _build_group_index(
+            ordered, groups, stratify, chronological=False
         )
-        k = max(2, min(n_groups, cap, k))
-        y_strat = np.zeros(n, dtype=np.intp)
-        if stratify is not None:
-            _, counts = np.unique(stratify[ordered], return_counts=True)
-            if len(counts) >= 2 and int(counts.min()) >= k:
-                y_strat = stratify[ordered]
-        splitter = model_selection.StratifiedGroupKFold(
-            n_splits=k, shuffle=True, random_state=seed
+        return _split_groups(
+            index,
+            target_second,
+            rng,
+            min_first=min_first,
+            min_first_groups=min_first_groups,
+            min_second=min_second,
+            min_second_groups=min_second_groups,
+            require_classes_in_first=(stratify is not None),
         )
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message="The least populated class in y has only",
-                category=UserWarning,
-            )
-            folds = list(splitter.split(ordered, y_strat, g))
-        cands = [
-            (
-                np.sort(ordered[va if second_fraction > 0.5 else tr]),
-                np.sort(ordered[tr if second_fraction > 0.5 else va]),
-            )
-            for tr, va in folds
-        ]
-        best = min(cands, key=lambda pair: score(*pair))
-        best_score = score(*best)
-        if (best_score[0] > 0 or best_score[1] > 0) and (
-            n_groups >= min_first_groups + min_second_groups
-        ):
-            n_test_g = max(
-                min_second_groups,
-                min(
-                    n_groups - min_first_groups,
-                    round(second_fraction * n_groups),
-                ),
-            )
-            gss = model_selection.GroupShuffleSplit(
-                n_splits=16, test_size=n_test_g, random_state=seed
-            )
-            extra = [
-                (np.sort(ordered[tr]), np.sort(ordered[va]))
-                for tr, va in gss.split(ordered, groups=g)
-            ]
-            best = min([*cands, *extra], key=lambda pair: score(*pair))
-        return best
+    seed = int(rng.integers(2**31 - 1))
     strat_y: _typing.IntArray | None = None
     if stratify is not None and all_classes is not None:
         labels = stratify[ordered]
