@@ -141,6 +141,33 @@ For classifiers, `metric` takes `"auto"` (matching `model.score`), names from
 {data}`lazy.interp.CLASS_PREDICTIONS` (`"p_true"`, `"entropy"`, or
 `"p:<label>"` for a single class).
 
+For custom summaries in gradient-free methods (`"loco"`, `"permutation"`, and
+`"shapley"` in `explain`, `buildup`, and `method="loo"` in `explain_context`),
+`metric` also accepts a bare callable `fn(distribution)` or a non-empty mapping
+`{name: fn}` (preserving key order):
+
+```python
+interp.explain(
+    model, X_test, None, X_train, y_train,
+    metric={"p_above_0": lambda d: d.sf(0.0)[:, 0]},
+)
+```
+
+Callable and mapping targets work with `y=None` and need no `y_grid`, including
+in `explain(..., method="permutation")` when the fitted model has no `grid_`.
+A bare callable takes its `__name__` when non-empty and not `"<lambda>"`, and
+`"target"` otherwise; mapping keys must be non-empty strings (raising
+`TypeError` for non-string keys or non-callable values, and `ValueError` for an
+empty mapping or empty string key). Every callable must return a value that
+converts to a 1-D real numeric `float64` array of length `len(distribution)`;
+booleans, strings, objects, complex values, scalars, 2-D or higher arrays (such
+as unindexed `d.sf(t)` or `d.ppf(q)`), and wrong lengths raise `ValueError`
+naming the target and expected shape and dtype. Passing callable or mapping
+targets to `"gradient"`, `"integrated_gradients"`, or
+`explain_context(method="gradient")` raises `ValueError` before fitting or
+running passes, naming the target and the supported gradient-free methods.
+Custom targets have no direction (`directed=False`) and `units="custom units"`.
+
 Removal methods (`"shapley"`, `"loco"`, `"permutation"`),
 {func}`~lazy.interp.buildup`, {func}`~lazy.interp.explain_context` (`"loo"` and
 `"gradient"`), and the gradient methods (`"gradient"`, `"integrated_gradients"`)
