@@ -1713,9 +1713,20 @@ $$
 
 with midpoint ties following floating-point division
 $\lfloor t_i / \Delta t + 1/2 \rfloor$ (so bin 0 spans $[0, \Delta t / 2)$) and
-empty bins left as `NaN`. The default `method="bin"` is provisional and may
-change after the irregular-series benchmark; pass
-`[lazy.time.Resample(method=...), "time"]` to pin a method.
+empty bins left as `NaN`. `method="bin"` is the default, confirmed on the
+PYRREGULAR irregular-series benchmark (32 of 34 classification datasets,
+TabPFN v3.5, up to 1,000 train and 1,000 test rows, 3 seeds, 10 pretrained
+networks). On those datasets, `"bin"` and `"linear"` produced identical
+resampled arrays on 19 datasets and differed on 12 (`geolife_supervised`
+exceeded `max_length`). Across the 12 differing datasets, the paired Brier
+skill difference (`"linear"` minus `"bin"`) was `+0.006` (95% bootstrap
+interval `[-0.017, +0.028]`; `-0.001 [-0.023, +0.020]` without 6-test-row
+`garment`), with essentially identical runtime (`1.02x`) and GPU memory
+(`1.00x`). No network favored `"linear"` beyond noise, while `chronos-2` and
+`timesfm-2.5-200m` leaned slightly toward `"bin"`. Because `"bin"` keeps empty
+bins as `NaN` rather than interpolating across gaps, `"bin"` stays the default
+and is no longer provisional; pass `[lazy.time.Resample(method="linear"),
+"time"]` to use linear interpolation.
 
 With `method="linear"`, duplicate timestamps within each channel are averaged
 first to $(\tilde t_j, \tilde v_j)$ with $\tilde t_0 < \dots < \tilde t_{r-1}$.
@@ -1732,7 +1743,12 @@ $$
 
 and points outside $[\tilde t_0, \tilde t_{r-1}]$ stay `NaN` (no
 extrapolation). `max_length` (default `16_384`) caps each series' grid length
-and raises `ValueError` if exceeded. Both methods are linear in the values, so
+and raises `ValueError` if exceeded. Series with a long time span at a fine
+median gap (such as `geolife_supervised` or 100 Hz `pamap2`) can exceed this
+cap; pass a coarser `step`, raise `max_length` (keeping pretrained context
+windows in mind), or use a classical irregular encoder (`Statistics`,
+`PowerSpectrum`, `CrossChannel`), which reads timestamps directly without
+building a grid. Both methods are linear in the values, so
 `forward()` keeps gradients through the values while timestamps and masks are
 detached. When unfitted or fitted on regular (or all-missing) inputs,
 `gradient_kind` is `"differentiable"` and `barrier_reason` is `""`. When fitted
@@ -1759,6 +1775,24 @@ with a reason pointing to `forward(values, times, mask)` or perturbation
 explanations. `chronos-t5-*` keeps `gradient_kind == "barrier"` with its
 tokenization reason in every mode, while unfitted and regular-fitted
 differentiable models remain `"differentiable"` with `barrier_reason == ""`.
+
+**Choosing an encoder for irregular series.** On the 31 PYRREGULAR
+classification datasets where all encoders ran with TabPFN v3.5,
+{class}`lazy.time.Statistics` alone (median 17 columns, no weights download,
+and no `max_length` limit) achieved the highest mean Brier skill (`0.677`),
+beating every pretrained network on 21 of 31 datasets and beating the best
+pretrained network (`chronos-bolt-small`, `0.593`) by `+0.085` (95% bootstrap
+interval `[+0.029, +0.148]`, better on 23 of 31). For classifying irregular
+time series, start with {class}`lazy.time.Statistics`, and consider
+{class}`lazy.time.CrossChannel` for 2 to 20 correlated channels or
+{class}`lazy.time.PowerSpectrum` for oscillatory signals. When using
+{class}`lazy.time.Pretrained` on resampled irregular series (for example on
+sparse clinical or complex waveform tasks), `model="chronos-bolt-small"` scored
+highest among the ten networks (`0.593` mean Brier skill vs `0.531` for
+`chronos-t5-tiny`, `+0.062 [+0.027, +0.095]` across 23 of 31 datasets, and
+`0.386` for `timesfm-3.0`), while keeping runtime low (unlike `tirex` on
+high-channel tables). These runs compared each encoder alone on classification
+rather than combined with statistics or on regression or forecasting tasks.
 
 {class}`lazy.time.Statistics` reads irregular long DataFrames with columns
 `('time', 'channel', 'value')` directly, without resampling (including via
