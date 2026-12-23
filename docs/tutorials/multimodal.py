@@ -77,8 +77,9 @@ X, y = data.X.copy(), data.y
 X.head()
 
 # %% [markdown]
-# Since the models accept only numbers, we first replace each categorical
-# column by its integer codes (the
+# We replace each categorical column by its integer codes here so we can slice
+# on them directly below (models also accept pandas `category` columns
+# directly; the
 # [messy_inputs](https://lazy-tfm.readthedocs.io/en/latest/tutorials/messy_inputs.html)
 # tutorial covers this and other preparation in more detail). We then hold out
 # a quarter of the rows as the test set, which leaves 1,003 rows as the

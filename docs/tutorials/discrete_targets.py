@@ -69,11 +69,13 @@ rng = np.random.default_rng(SEED)
 # in Washington, DC, together with the season, the hour, the weather and
 # similar columns (see
 # [Demo datasets](https://lazy-tfm.readthedocs.io/en/latest/guide/datasets.html)).
-# Five of its columns are categorical, and since every model treats every
-# column as numeric, we replace each of them by its integer codes. To keep
-# the tutorial quick, we use a random 5,000 hours as the context and another
-# 2,000 as the test set. The full dataset (17,379 hours) is well within the
-# context limit of TabPFN, so a full-size run needs only more time and GPU
+# Five of its columns are categorical; we replace each of them by its integer
+# codes here (models also accept pandas `category` columns directly under
+# `categorical_features="from_dtype"`; see
+# [messy_inputs](https://lazy-tfm.readthedocs.io/en/latest/tutorials/messy_inputs.html)).
+# To keep the tutorial quick, we use a random 5,000 hours as the context and
+# another 2,000 as the test set. The full dataset (17,379 hours) is well within
+# the context limit of TabPFN, so a full-size run needs only more time and GPU
 # memory.
 
 

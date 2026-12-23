@@ -37,13 +37,17 @@
 # %% [markdown]
 # ## Setup
 #
-# On Google Colab, the cell below installs the package with all five
-# backends. The code of LimiX and the package of Kumo Tabular are not on PyPI,
-# so their extras install only their dependencies, and the second line
-# (commented out) installs them (see
+# On Google Colab, the cell below installs the package with the five backends
+# compared here (lazy has six backends in all, including
+# [Causilo](https://lazy-tfm.readthedocs.io/en/latest/models/causilo.html),
+# which installs with the `causilo` extra). LimiX's source and TabFM's
+# streaming repository build are not on PyPI, so `lazy setup` (commented out on
+# the second line) installs them, while Kumo Tabular's `structured-data-models`
+# package installs from PyPI with its extra (see
 # [Installation](https://lazy-tfm.readthedocs.io/en/latest/installation.html)).
-# Without it, the loop below skips LimiX-2 and Kumo Tabular with a printed
-# note, as it does for any other model whose package is missing.
+# Without `lazy setup`, LimiX's source downloads on first use and TabFM runs
+# slowly from its PyPI release; the loop below skips any model whose package is
+# missing with a printed note.
 #
 # The licenses of the weights differ between the models. TabICLv2 is
 # BSD-licensed and those of Kumo Tabular are under the OpenMDW License, which

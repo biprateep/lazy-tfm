@@ -104,7 +104,9 @@ X_train[categorical[:6]].head()
 # the codes as numbers, in the order of the categories (see
 # [Limits](https://lazy-tfm.readthedocs.io/en/latest/guide/limits.html#categorical-columns)).
 # A column of pandas' ordered `category` type is not marked by default, and
-# its codes reach every model as numbers, in the order of its categories.
+# its codes reach every model as numbers, in the order of its categories (with
+# declared levels absent from the context coded one step past the known ends,
+# and interior absent or undeclared levels read as `NaN` with a warning).
 # Numeric columns stay numeric unless marked. To mark other columns, we
 # would pass their names, positions or a boolean mask, such as
 # `categorical_features=[*categorical, "Mo_Sold"]` to read the month of sale
