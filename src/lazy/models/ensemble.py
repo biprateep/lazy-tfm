@@ -194,9 +194,12 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             callable: an ``int >= 2`` (K-fold, stratified on classes, grouped
             when ``groups`` is passed), a scikit-learn CV splitter, an
             iterable of disjoint ``(train, val)`` index pairs, 1-D holdout
-            indices or boolean mask, or an ``(X_val, y_val)`` 2-tuple (which
-            fits each member once). Ignored for ``None`` or fixed numeric
-            weights.
+            indices or boolean mask, or an ``(X_val, y_val)`` 2-tuple. With
+            ``k`` internal folds, each member is fitted ``k + 1`` times
+            (``k`` fold fits plus one full-data refit) and predicts every
+            covered validation row once; an ``(X_val, y_val)`` 2-tuple fits
+            each member once without refitting. Ignored for ``None`` or fixed
+            numeric weights.
         weight_objective: Proper scoring objective passed to
             :func:`lazy.optimize_weights` when ``weights="auto"`` (default
             ``"auto"``).
@@ -725,6 +728,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 sep_val = (x_val, y_val)
             else:
                 _check_disjoint_folds(resolved)
+                _check_class_folds(resolved, y, self.classes_)
         contexts = self._member_features(X, [m for _, m in members])
         labels = pd.Categorical.from_codes(
             y, categories=pd.Index(self.classes_), ordered=self.ordered_
@@ -1206,6 +1210,29 @@ def _check_disjoint_folds(resolved: _validation.ResolvedSplits) -> None:
             "learned weights require disjoint validation folds without "
             "repeated validation rows"
         )
+
+
+def _check_class_folds(
+    resolved: _validation.ResolvedSplits,
+    y_codes: _typing.IntArray,
+    classes: npt.NDArray[Any],
+) -> None:
+    """Refuses folds whose training split omits any class."""
+    total = np.bincount(y_codes, minlength=classes.size)
+    for fold_idx, (tr, _) in enumerate(resolved.folds):
+        counts = np.bincount(y_codes[tr], minlength=classes.size)
+        missing = np.flatnonzero(counts == 0)
+        if missing.size:
+            details = ", ".join(
+                f"{classes[c]!r} ({int(total[c])} "
+                f"{'row' if int(total[c]) == 1 else 'rows'})"
+                for c in missing
+            )
+            raise ValueError(
+                f"validation fold {fold_idx}'s training split is missing "
+                f"class(es) {details}; merge or drop rare classes, pass "
+                "validation=(X_val, y_val), or use fixed weights"
+            )
 
 
 def _accepts_groups(estimator: Any) -> bool:

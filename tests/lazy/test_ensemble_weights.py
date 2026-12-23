@@ -2095,3 +2095,108 @@ def test_ensemble_metadata_routing_non_consuming_and_opted_out_pipeline(
         ).fit(X, y, groups=groups)
         assert ens_off.provenance_["weight_learning"]["split"]["grouped"]
     assert len(tab_groups) == 8 and not any(tab_groups)
+
+
+def test_ensemble_classification_missing_fold_class_fails_before_fit(
+    monkeypatch,
+):
+    classes = ["a", "b", "rare"]
+    # Case A: single-row rare class with default 5-fold CV.
+    y_single = np.array(["a"] * 10 + ["b"] * 10 + ["rare"])
+    X_single = pd.DataFrame({"k": np.arange(len(y_single))})
+    probas_a = {i: np.array([0.5, 0.3, 0.2]) for i in range(len(y_single) + 3)}
+    log_a: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingClassifier, "_fit_log", log_a)
+    ens_a = ensemble.LazyEnsembleModel(
+        [
+            _CountingClassifier(probas_a, classes, tag="a0"),
+            _CountingClassifier(probas_a, classes, tag="a1"),
+        ],
+        pooling="linear",
+        weights="auto",
+        validation=5,
+        task="classification",
+    )
+    with pytest.raises(ValueError) as exc_a:
+        ens_a.fit(X_single, y_single)
+    msg_a = str(exc_a.value)
+    assert "'rare'" in msg_a
+    assert "1 row" in msg_a
+    assert "merge or drop" in msg_a
+    assert "validation=(X_val, y_val)" in msg_a
+    assert "fixed weights" in msg_a
+    assert log_a == {}
+
+    # Same single-row data fits cleanly with equal weights or separate val.
+    ens_eq = ensemble.LazyEnsembleModel(
+        [
+            _CountingClassifier(probas_a, classes),
+            _CountingClassifier(probas_a, classes),
+        ],
+        pooling="linear",
+        task="classification",
+    ).fit(X_single, y_single)
+    np.testing.assert_allclose(ens_eq.weights_, [0.5, 0.5], atol=0.0)
+    X_va = pd.DataFrame({"k": np.arange(len(y_single), len(y_single) + 3)})
+    y_va = np.array(["a", "b", "rare"])
+    ens_sep = ensemble.LazyEnsembleModel(
+        [
+            _CountingClassifier(probas_a, classes, tag="s0"),
+            _CountingClassifier(probas_a, classes, tag="s1"),
+        ],
+        pooling="linear",
+        weights="auto",
+        validation=(X_va, y_va),
+        task="classification",
+    ).fit(X_single, y_single)
+    assert len(log_a["s0"]) == 1 and len(log_a["s1"]) == 1
+    assert np.isclose(ens_sep.weights_.sum(), 1.0, atol=1e-15)
+
+    # Case B: rare class confined to one group (2 rows) with GroupKFold.
+    y_grp = np.array(["a", "b", "a", "b"] * 3 + ["rare", "rare"])
+    groups = np.repeat(np.arange(7), 2)
+    X_grp = pd.DataFrame({"k": np.arange(len(y_grp))})
+    probas_b = {i: np.array([0.4, 0.4, 0.2]) for i in range(len(y_grp))}
+    log_b: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingClassifier, "_fit_log", log_b)
+    for val in (model_selection.GroupKFold(n_splits=3), 3):
+        ens_b = ensemble.LazyEnsembleModel(
+            [
+                _CountingClassifier(probas_b, classes, tag="b0"),
+                _CountingClassifier(probas_b, classes, tag="b1"),
+            ],
+            pooling="linear",
+            weights="auto",
+            validation=val,
+            task="classification",
+        )
+        with pytest.raises(ValueError) as exc_b:
+            ens_b.fit(X_grp, y_grp, groups=groups)
+        assert "'rare'" in str(exc_b.value)
+        assert "2 rows" in str(exc_b.value)
+        assert log_b == {}
+
+    # Case C: custom (train, val) fold omitting a class from training.
+    y_cust = np.array(["a", "a", "b", "b", "rare", "rare"])
+    X_cust = pd.DataFrame({"k": np.arange(6)})
+    folds_cust = [
+        (np.array([0, 1, 2, 3]), np.array([4, 5])),
+        (np.array([2, 3, 4, 5]), np.array([0, 1])),
+    ]
+    log_c: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingClassifier, "_fit_log", log_c)
+    ens_c = ensemble.LazyEnsembleModel(
+        [
+            _CountingClassifier(probas_b, classes, tag="c0"),
+            _CountingClassifier(probas_b, classes, tag="c1"),
+        ],
+        pooling="linear",
+        weights="auto",
+        validation=folds_cust,
+        task="classification",
+    )
+    with pytest.raises(ValueError) as exc_c:
+        ens_c.fit(X_cust, y_cust)
+    assert "'rare'" in str(exc_c.value)
+    assert "2 rows" in str(exc_c.value)
+    assert log_c == {}
