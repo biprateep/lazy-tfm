@@ -214,36 +214,33 @@ plt.show()
 # The figure shows that no model is the best on every dataset. Since these
 # numbers come from a single random split and a few hundred test rows at most,
 # the comparison is indicative only. Kumo Tabular Large has the lowest CRPS on
-# `concrete` (1.171 vs. 1.204 for TabPFN-3.5) and on `kin8nm`, and it ties
-# with Kumo Tabular Small for the lowest on `yacht`, where LimiX-2 is within
-# 0.002 of both. LimiX-2 has the lowest CRPS on `energy`, where the margin is
-# also the largest, and the other six models have between 1.6 and 2.2 times
-# its CRPS there (0.175 for Kumo Tabular Large, the closest of them, against
-# 0.112). On `concrete`, all of the models lie within about 10% of the best
-# except TabFM, and on `kin8nm` within about 17%. Kumo Tabular Large also has
-# the lowest NLL on every dataset but `energy`. TabFM is the worst on the three
-# smaller datasets, and the most so on `yacht`, where its CRPS of 0.517 is
-# about three times the best. TabFM picks the number of its bins from the size
-# of the context, aiming at about five context rows per bin with at most 10 by
-# 10 bins, which gives 7 by 7 on the 277 rows of `yacht` and 10 by 10 on the
-# other datasets. Part of its gap might be because it runs with half as many
-# members as the others. The 68% coverage lies between 0.620 and 0.903 across
-# the table. With 31 to 200 test rows per dataset, these fractions are
-# uncertain by several percentage points, and only LimiX-2 on `energy` (0.857
-# on 77 rows) differs clearly from 0.68, with Kumo Tabular Small on `yacht`
-# (0.903 on 31 rows) less clearly so.
+# `concrete` (1.182 vs. 1.184 for TabPFN-3.5) and on `kin8nm`. Kumo Tabular
+# Small has the lowest CRPS on `yacht` (0.167), where Kumo Tabular Large
+# (0.171) and LimiX-2 (0.174) are close behind. LimiX-2 has the lowest CRPS on
+# `energy`, where the margin is also the largest, and the other six models
+# have between 1.5 and 2.1 times its CRPS there (0.173 for Kumo Tabular Large,
+# the closest of them, against 0.112). On `concrete`, all of the models lie
+# within about 10% of the best except TabFM, and on `kin8nm` within about 17%.
+# Kumo Tabular Large also has the lowest NLL on every dataset but `energy`.
+# TabFM is the worst on the three smaller datasets, and the most so on `yacht`,
+# where its CRPS of 0.519 is about three times the best. TabFM picks the number
+# of its bins from the size of the context, aiming at about five context rows
+# per bin with at most 10 by 10 bins, which gives 7 by 7 on the 277 rows of
+# `yacht` and 10 by 10 on the other datasets. Part of its gap might be because
+# it runs with half as many members as the others. The 68% coverage lies
+# between 0.625 and 0.935 across the table. With 31 to 200 test rows per
+# dataset, these fractions are uncertain by several percentage points, and
+# only LimiX-2 on `energy` (0.857 on 77 rows) and Kumo Tabular Small on
+# `yacht` (0.935 on 31 rows) stand noticeably above 0.68.
 #
-# The times are from this run, on an otherwise idle GPU, and they differ by
-# more than an order of magnitude between the models. TabICLv2,
-# TabPFN-3.5-fast and Kumo Tabular Small are the fastest, and Kumo Tabular
-# Large takes about as long as TabPFN-3.5. LimiX-2 takes longer than
-# TabPFN-3.5 in `predict_proba` on every dataset and in `fit` on all but
-# `yacht`, where TabPFN-3.5 is the first model to run and its time likely
-# includes the start-up of the GPU, as Kumo Tabular Large's first fit likely
-# includes loading its network. TabFM does all of its work in
-# `predict_proba`, where it takes the longest of all (between 10.0 and
-# 12.8 s). A choice for real work should rest on several splits of the data at
-# hand, and
+# The times are from this run, on an idle GPU, and they differ by more than an
+# order of magnitude between the models. After the first fits on `yacht` (which
+# include GPU start-up and weight loading for TabPFN-3.5, LimiX-2 and Kumo
+# Tabular Large), TabPFN-3.5-fast, TabPFN-3.5 and TabICLv2 each finish in under
+# about 1.5 s, Kumo Tabular Small and Large take about 1 to 2.5 s, and LimiX-2
+# takes a few to several seconds per dataset. TabFM does all of its work in
+# `predict_proba`, where it takes the longest of all (about 30 to 40 s). A
+# choice for real work should rest on several splits of the data at hand, and
 # [Choosing a model](https://lazy-tfm.readthedocs.io/en/latest/guide/choosing.html)
 # gives our recommendations.
 

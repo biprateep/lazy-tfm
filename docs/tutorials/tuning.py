@@ -50,6 +50,7 @@ if "google.colab" in sys.modules:
 # %%
 import importlib.util  # To check for the optional TabFM backend
 import time  # Wall-clock timing
+import warnings  # Suppressing repeated warnings
 
 import matplotlib.pyplot as plt  # Plotting
 import numpy as np  # Arrays
@@ -154,10 +155,9 @@ def show(rows: list[pd.DataFrame]) -> pd.DataFrame:
 # network cached in memory for later fits in the same process (see
 # [Reusing loaded weights](https://lazy-tfm.readthedocs.io/en/latest/guide/scaling.html#reusing-loaded-weights)).
 # We first run one throwaway fit to exclude the download, the weight load and
-# GPU start-up from the times below. The GPU of this run was shared with other
-# jobs, so the times are only indicative, and differences of a second or so
-# are noise. For the comparison of ensemble sizes, where the time is the
-# point, we take the shortest of three runs of each.
+# GPU start-up from the times below. Wall-clock times depend on the hardware
+# and load, so they are only indicative. For the comparison of ensemble sizes,
+# where the time is the point, we take the shortest of three runs of each.
 
 # %%
 _ = measure("warm-up", n_estimators=1)
@@ -201,11 +201,11 @@ for ax in axes:
 # %% [markdown]
 # The left panel shows the CRPS against the number of members, and the right
 # panel shows the time each run took. We see that, on this dataset, the CRPS
-# improves by less than 1% from one member to 4 and changes little after
+# improves by about 1% from one member to 4 and changes little after
 # that. The NLL and the coverage in the table also improve with the number
 # of members and approach their best values by 8 members, the default. The
 # time grows too, though more slowly than the number of members (16 members
-# take about 3.4 times as long as one), since at this small size the fixed
+# take about three times as long as one), since at this small size the fixed
 # costs of a fit take a share of it.
 
 # %% [markdown]
@@ -230,17 +230,16 @@ by_transforms = show(
 by_transforms
 
 # %% [markdown]
-# The table shows that `("none",)` and `("power",)` score as well as the
-# default in CRPS and NLL, or marginally better, on this dataset, though
-# their coverage is slightly lower (0.6735 and 0.6720 vs. 0.6785). Every
-# recipe with the quantile transform scores worse in both CRPS and NLL.
-# Since the joint angles of `kin8nm` are spread evenly over their range, a
-# power transform has little to straighten out, and mapping them to a normal
-# distribution may discard some of the information in their spacing. The
-# power and mixed recipes also take somewhat longer, by less than the noise
-# of these times. TabPFN runs only `none` natively, so `lazy` applies the
-# other transforms itself, and the mixed recipe needs two calls of the
-# model, one for each transform.
+# The table shows that `("none",)` and `("power",)` match the default in CRPS
+# and stay within about 0.001 in NLL and coverage (0.6735 and 0.6720 vs.
+# 0.6725). Every recipe with the quantile transform scores worse in both CRPS
+# and NLL. Since the joint angles of `kin8nm` are spread evenly over their
+# range, a power transform has little to straighten out, and mapping them to a
+# normal distribution may discard some of the information in their spacing.
+# The quantile and power recipes take slightly longer than the default, and the
+# mixed recipe takes roughly twice as long. TabPFN runs only `none` natively,
+# so `lazy` applies the other transforms itself, and the mixed recipe needs two
+# calls of the model, one for each transform.
 
 # %% [markdown]
 # ## Feature shuffling
@@ -297,8 +296,8 @@ ax.legend(loc="lower center")
 # 1, the signature of distributions that are too narrow, and the highest one
 # piles them in the middle, the signature of distributions that are too wide.
 # The coverage column of the table agrees, rising steadily with the temperature
-# from 58.6% at T = 0.7 to 73.8% at T = 1.3, while the default stays close to
-# 68% (67.9%). The CRPS changes much less than the coverage, and the NLL is
+# from 59.2% at T = 0.7 to 73.7% at T = 1.3, while the default stays close to
+# 68% (67.3%). The CRPS changes much less than the coverage, and the NLL is
 # best at the default.
 
 # %% [markdown]
@@ -318,25 +317,34 @@ X_bad = X_test.iloc[:200].copy()
 X_bad.iloc[:, 0] = 20.0
 y_bad = y_test[:200]
 
-by_outliers = show(
-    [
-        measure("clean rows", X_test.iloc[:200], y_bad)[0],
-        measure("corrupted, auto clip", X_bad, y_bad)[0],
-        measure("corrupted, no clip", X_bad, y_bad, outlier_threshold=None)[0],
-        measure("corrupted, clip at 4", X_bad, y_bad, outlier_threshold=4.0)[0],
-    ]
-)
+clean_row = measure("clean rows", X_test.iloc[:200], y_bad)[0]
+auto_row = measure("corrupted, auto clip", X_bad, y_bad)[0]
+with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore",
+        message="Input values outside the fitted context",
+        category=lazy.LazyWarning,
+    )
+    no_clip_row = measure(
+        "corrupted, no clip", X_bad, y_bad, outlier_threshold=None
+    )[0]
+    clip4_row = measure(
+        "corrupted, clip at 4", X_bad, y_bad, outlier_threshold=4.0
+    )[0]
+by_outliers = show([clean_row, auto_row, no_clip_row, clip4_row])
 by_outliers
 
 # %% [markdown]
-# The table compares the same 200 rows scored clean and corrupted. A
-# corrupted angle carries no information about the arm, so the corrupted
-# rows score far worse than the clean ones with any setting. The clip changes
-# the scores only modestly, and no setting is best on every metric: the clip
-# at 4 standard deviations gives the lowest CRPS, while no clip gives the
-# lowest NLL and the best coverage. Since the clean angles lie far inside
-# every bound, we expect the clip to change little on clean data like that
-# of `kin8nm`.
+# The table compares the same 200 rows scored clean and corrupted. The first
+# corrupted call emits a `LazyWarning` reporting that `theta1` lies far outside
+# the fitted context range; we silence that repeated warning for the other two
+# settings. A corrupted angle carries no information about the arm, so the
+# corrupted rows score far worse than the clean ones with any setting. The clip
+# changes the scores only modestly, and no setting is best on every metric: the
+# clip at 4 standard deviations gives the lowest CRPS, while no clip gives the
+# lowest NLL and the best coverage. Since the clean angles lie far inside every
+# bound, we expect the clip to change little on clean data like that of
+# `kin8nm`.
 
 # %% [markdown]
 # ## Precision and device
@@ -383,10 +391,11 @@ else:
 
 # %% [markdown]
 # The table shows that three dithers improve the CRPS slightly and the NLL
-# more clearly, since the mixture of shifted histograms is smoother, and that
-# they take a little over twice as long as one (the loading of the model does
-# not repeat). With only 1,000 context rows and 4 members, these scores are
-# not comparable with those of TabPFN above.
+# more clearly, since the mixture of shifted histograms is smoother. The
+# first call also loads the model, and TabFM's times vary between runs, so
+# the two times do not measure the cost of dithering. With only 1,000 context
+# rows and 4 members, these scores are not comparable with those of TabPFN
+# above.
 
 # %% [markdown]
 # ## Next steps

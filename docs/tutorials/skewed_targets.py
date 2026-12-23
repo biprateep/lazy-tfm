@@ -238,10 +238,10 @@ table[["crps", "nll", "cde_loss", "pit_ks", "coverage_68"]].round(4)
 
 # %% [markdown]
 # We see that the two models score almost the same. The model fitted on the
-# price has a CRPS lower by 0.5 USD (190.7 USD vs. 191.2 USD), while the model
-# fitted on the logarithm has a slightly lower negative log likelihood (6.590
+# price has a CRPS lower by 0.6 USD (190.5 USD vs. 191.1 USD), while the model
+# fitted on the logarithm has a slightly lower negative log likelihood (6.591
 # vs. 6.612) and CDE loss (-0.0042 vs. -0.0037). Both are well calibrated,
-# with 69.5% and 69.9% of the test prices inside their 68% intervals.
+# with 69.3% of the test prices inside their 68% intervals for both models.
 # Therefore, for TabPFN on this dataset, the logarithm does not seem to be
 # needed. This might be because the buckets of
 # its bar distribution are placed according to the targets of the context, so
@@ -274,13 +274,13 @@ by_size.round(3)
 # %% [markdown]
 # The table shows the number of test diamonds in each bin of weight, the
 # median ratio of the width of the 68% interval to the median price, and the
-# coverage of each model. The relative width grows from 10.4% for the
-# lightest diamonds to 15.2% for the heaviest, so the width in dollars grows
-# somewhat faster than the price itself. The coverage stays between 67.0% and
-# 73.0% in every bin for both models. With 223 to 690 diamonds per bin, the
+# coverage of each model. The relative width grows from 10.5% for the
+# lightest diamonds to 15.4% for the heaviest, so the width in dollars grows
+# somewhat faster than the price itself. The coverage stays between 66.8% and
+# 72.6% in every bin for both models. With 223 to 690 diamonds per bin, the
 # statistical uncertainty of each coverage is about 2 to 3 percentage points,
 # so the bins are broadly consistent with 68%, the largest departure being the
-# 73.0% of the lightest diamonds covered by the model fitted on the price.
+# 72.6% of the lightest diamonds covered by the model fitted on the price.
 
 # %% [markdown]
 # ## The output grid
@@ -304,7 +304,7 @@ print(f"Mean probability of a negative price: {below_zero.mean():.1e}")
 # %% [markdown]
 # The native grid of the model fitted on the price spans about
 # $\pm 5 \times 10^5$ USD, although no diamond costs less than 326 USD, and the
-# model puts a mean probability of $9.0 \times 10^{-5}$ on negative prices.
+# model puts a mean probability of $8.9 \times 10^{-5}$ on negative prices.
 # This is small here but not zero, and it can matter for a target closer to
 # zero. The model fitted on the logarithm cannot predict a negative price.
 #
@@ -341,8 +341,8 @@ plt.show()
 # The figure shows the density of this diamond on the native grid and on the
 # grid that stops at 5,000 USD, along with its true price (about
 # 6,000 USD). On the native grid, the density peaks close to the true price. The
-# short grid holds only 8.0% of the probability of this diamond, and since that
-# 8.0% is renormalized to one, the density piles up against the end of the grid,
+# short grid holds only 8.2% of the probability of this diamond, and since that
+# 8.2% is renormalized to one, the density piles up against the end of the grid,
 # with its peak at 5,000 USD and almost twice as high as the peak on the native
 # grid. Therefore, a grid must cover the targets, and the log-spaced grid we
 # used above, from 100 to 40,000 USD, covers every price in the dataset.

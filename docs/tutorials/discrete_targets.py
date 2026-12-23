@@ -162,8 +162,8 @@ _ = axes[0, 0].legend()
 # were rented, the predicted density peaks at a count of one or two, and part
 # of its lower tail spills below zero. No count in the context is below one,
 # so this mass is on values that cannot occur. Averaged over all test hours,
-# it is small (0.25%), since most hours have medians far from the floor, but
-# it reaches 6.8% to 13.1% on these six hours.
+# it is small (0.27%), since most hours have medians far from the floor, but
+# it reaches 8.1% to 13.3% on these six hours.
 #
 # ## Intervals near the floor
 #
@@ -227,7 +227,7 @@ for lo, hi in [(0, 10), (10, 50), (50, 200), (200, 500), (500, np.inf)]:
 # for the busiest, without our telling the model anything about counts. The
 # table under it shows that the spread grows faster than the Poisson
 # expectation: the median ratio of the half-width to $\sqrt{\mu}$ rises from
-# 1.40 below a median of 10 to between 2.38 and 2.47 above 50. We suspect
+# 1.41 below a median of 10 to between 2.35 and 2.45 above 50. We suspect
 # this is because hours with the same features still differ in ways the
 # features do not record (e.g., events in the city), which adds to the
 # Poisson noise.
@@ -286,7 +286,7 @@ pd.DataFrame(
 # narrow spikes at the scores the context contains. Almost all of it lies
 # between 2.5 and 9.5, and the average probability of each level matches its
 # observed frequency to within 0.02. The most probable level is the true score
-# for 67.6% of the test wines (printed below). The figure then shows the level
+# for 68.1% of the test wines (printed below). The figure then shows the level
 # probabilities and the CDF of six random test wines.
 
 # %%
@@ -364,10 +364,10 @@ _ = ax.legend(loc="lower center")
 # few wines near 0 and 1 and a lumpy excess in between, highest near 0.3,
 # which would usually be read as distributions that are too wide. This is an
 # artifact of the discrete target: the plain PIT sits near the middle of the
-# jump at the true score (0.52 of the way up it, in the median), and therefore
+# jump at the true score (0.51 of the way up it, in the median), and therefore
 # rarely reaches the ends of $[0, 1]$. The randomized PIT is consistent with a
 # uniform distribution, with a Kolmogorov-Smirnov $p$-value of 0.25 (vs.
-# $9 \times 10^{-25}$ for the plain PIT), so we find no evidence that the
+# $2 \times 10^{-26}$ for the plain PIT), so we find no evidence that the
 # predicted distributions are miscalibrated at this sample size.
 #
 # For the next steps, we suggest the following pages:
