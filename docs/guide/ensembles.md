@@ -202,6 +202,16 @@ simplex weights. Overriding a geometric pool with CRPS, Brier score, or RPS is
 non-convex (`convex=False`); multi-start optimization searches from several
 starts but may settle in a local minimum.
 
+To shrink learned weights toward equal weights $u = 1 / M$, pass `shrinkage` to
+`optimize_weights` or `weight_shrinkage` to
+{class}`~lazy.models.ensemble.LazyEnsembleModel`. This adds the scale-aware
+quadratic penalty $\lambda \cdot s \cdot \|w - u\|_2^2$ inside the objective,
+where $s$ is the equal-pool validation CRPS for `"crps"` (so weights do not
+depend on target units) and $1$ for unitless scores (`"nll"`, `"log_loss"`,
+`"brier"`, `"rps"`). The default `0.0` turns the penalty off, and `math.inf`
+returns equal weights directly; reported `loss` and `equal_loss` are always
+unpenalized proper scores.
+
 When members contain an {class}`~lazy.encoders.AdaptiveReducer`,
 weight-learning validation rows remain isolated from each fold's fit and from
 the reducer's own `choosing`/`deciding` pools. After fitting,
@@ -209,9 +219,11 @@ the reducer's own `choosing`/`deciding` pools. After fitting,
 {class}`~lazy.models.ensemble.WeightProvenance` record holding `mode`,
 `objective`, `pooling`, `convex`, `split`, read-only `folds`,
 `member_losses`, `fold_member_losses`, `learned_loss`, `equal_loss`,
-`member_fits`, `refits`, `n_rows`, `n_iter`, `converged`, and `skipped`. For
-`weights="auto"` and callable weights, `provenance_["weight_learning"]` stores
-a concise JSON-serializable summary; fixed and equal weights omit that key.
+`member_fits`, `refits`, `n_rows`, `n_iter`, `converged`, `skipped`, and
+`shrinkage`. For `weights="auto"` and callable weights,
+`provenance_["weight_learning"]` stores a concise JSON-serializable summary
+(encoding `math.inf` shrinkage as `"inf"`); fixed and equal weights omit that
+key.
 
 ## Results on DC1
 

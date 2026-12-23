@@ -128,6 +128,8 @@ class WeightProvenance:
             optimizer ran.
         skipped: Reason optimization was skipped (e.g. ``"single_member"``),
             or ``None``.
+        shrinkage: Non-negative L2 shrinkage strength toward equal weights used
+            when ``mode="auto"``, or ``None`` when no optimizer ran.
     """
 
     mode: Literal["equal", "fixed", "auto", "callable"]
@@ -146,6 +148,7 @@ class WeightProvenance:
     n_iter: int | None = None
     converged: bool | None = None
     skipped: str | None = None
+    shrinkage: float | None = None
 
     def __post_init__(self) -> None:
         frozen_folds: list[tuple[_typing.IntArray, _typing.IntArray]] = []
@@ -284,6 +287,11 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         weight_objective: Proper scoring objective passed to
             :func:`lazy.optimize_weights` when ``weights="auto"`` (default
             ``"auto"``).
+        weight_shrinkage: Non-negative strength in ``[0.0, inf]`` of the
+            scale-aware quadratic penalty toward equal weights passed to
+            :func:`lazy.optimize_weights` when ``weights="auto"`` (default
+            ``0.0`` disables the penalty; ``math.inf`` returns equal weights;
+            scaled by equal-pool CRPS for ``"crps"`` and ``1.0`` otherwise).
         pool_bins: The number of bins of the pooling grid, or ``None`` to
             choose it: as fine as the finest member's median bin width
             inside the grid's range, within :data:`MIN_POOL_BINS` and
@@ -382,6 +390,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         class_prior: Any = "context",
         validation: Any = 5,
         weight_objective: str = "auto",
+        weight_shrinkage: float = 0.0,
     ):
         self.models = models
         self.pooling = pooling
@@ -396,6 +405,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         self.class_prior = class_prior
         self.validation = validation
         self.weight_objective = weight_objective
+        self.weight_shrinkage = weight_shrinkage
 
     # -- naming ------------------------------------------------------------
 
@@ -586,6 +596,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 is_class=is_class,
                 ordered=ordered,
             )
+            _check_weight_shrinkage(self.weight_shrinkage)
 
     def fit(  # noqa: GS030 - scikit-learn's X, y.
         self, X: Any, y: npt.ArrayLike, groups: Any = None
@@ -632,6 +643,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 is_class=False,
                 ordered=False,
             )
+            _check_weight_shrinkage(self.weight_shrinkage)
         members = [
             (name, _configure(item, self.random_state, self.device, index))
             for index, (name, item) in enumerate(named)
@@ -750,6 +762,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 is_class=True,
                 ordered=self.ordered_,
             )
+            _check_weight_shrinkage(self.weight_shrinkage)
         members = [
             (name, _configure(item, self.random_state, self.device, index))
             for index, (name, item) in enumerate(named)
@@ -896,6 +909,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         prov = resolved.provenance
         n_members = len(members)
         if mode == "auto" and n_members == 1:
+            shrink = _check_weight_shrinkage(self.weight_shrinkage)
             n_eval = (
                 len(sep_val[1])
                 if sep_val is not None
@@ -916,6 +930,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 refits=0,
                 n_rows=n_eval,
                 skipped="single_member",
+                shrinkage=shrink,
             )
             meta: dict[str, Any] = {
                 "mode": "auto",
@@ -924,6 +939,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 "member_fits": 1,
                 "refits": 0,
                 "skipped": "single_member",
+                "shrinkage": _json_shrinkage(shrink),
                 "split": _split_summary(prov),
             }
             return np.array([1.0], dtype=np.float64), meta, wp
@@ -1023,6 +1039,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             pooling=pooling,
             objective=self.weight_objective,
             y_grid=opt_grid,
+            shrinkage=self.weight_shrinkage,
             ordered=self.ordered_ if is_class else False,
         )
         eval_grid = (
@@ -1064,6 +1081,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             n_rows=result.n_rows,
             n_iter=result.n_iter,
             converged=result.converged,
+            shrinkage=result.shrinkage,
         )
         meta = {
             "mode": "auto",
@@ -1077,6 +1095,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             "refits": refits,
             "n_iter": result.n_iter,
             "converged": result.converged,
+            "shrinkage": _json_shrinkage(result.shrinkage),
             "split": _split_summary(prov),
         }
         return result.weights.copy(), meta, wp
@@ -1154,6 +1173,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         state.setdefault("weights", None)
         state.setdefault("validation", 5)
         state.setdefault("weight_objective", "auto")
+        state.setdefault("weight_shrinkage", 0.0)
         state.setdefault("class_prior", "context")
         super().__setstate__(state)
         if "provenance_" in state:
@@ -1390,6 +1410,18 @@ def _check_weight_objective(
         objective, pooling, is_class=is_class, ordered=ordered
     )
     return canon
+
+
+def _check_weight_shrinkage(shrinkage: float) -> float:
+    """Validates ``weight_shrinkage`` via the shared optimizer check."""
+    from lazy.models import _pool_weights  # noqa: PLC0415 - avoid cycle.
+
+    return _pool_weights._check_shrinkage(shrinkage)  # noqa: SLF001 - package-internal contract.
+
+
+def _json_shrinkage(shrinkage: float) -> float | str:
+    """Encodes ``shrinkage`` cleanly for strict RFC 8259 JSON metadata."""
+    return "inf" if math.isinf(shrinkage) else shrinkage
 
 
 def _check_disjoint_folds(resolved: _validation.ResolvedSplits) -> None:

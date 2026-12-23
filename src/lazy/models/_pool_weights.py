@@ -58,20 +58,22 @@ class WeightOptimizationResult:
     """Result of optimizing pooling weights on the probability simplex.
 
     Attributes:
-        weights: Optimal (or shrunk) weights, shape ``(n_members,)``, float64,
+        weights: Optimal weights, shape ``(n_members,)``, float64,
             read-only, non-negative, summing to ``1.0``.
         objective: Resolved objective: ``"crps"``, ``"nll"``, ``"brier"``,
             ``"log_loss"``, or ``"rps"``.
         pooling: Pool rule: ``"linear"``, ``"geometric"``, or ``"quantile"``.
-        loss: Objective at returned ``weights`` (including ``shrinkage``), in
-            target units (CRPS), nats (NLL/log loss), or dimensionless
-            (Brier/RPS).
-        equal_loss: Objective at equal weights ``1 / n_members``.
+        loss: Unpenalized objective at returned ``weights``, in target units
+            (CRPS), nats (NLL/log loss), or dimensionless (Brier/RPS).
+        equal_loss: Unpenalized objective at equal weights ``1 / n_members``.
         convex: ``True`` for convex formulations, ``False`` for geometric
             overrides with CRPS, Brier, or RPS.
         n_rows: Number of target rows used.
         n_iter: Optimizer iterations (summed across starts for multi-start).
-        converged: Whether the scaled simplex KKT duality gap is ``<= 1e-6``.
+        converged: Whether the scaled simplex KKT duality gap of the penalized
+            objective is ``<= 1e-6``.
+        shrinkage: Non-negative L2 penalty strength toward equal weights
+            (``0.0`` disables the penalty; ``math.inf`` returns equal weights).
     """
 
     weights: _typing.FloatArray
@@ -83,6 +85,7 @@ class WeightOptimizationResult:
     n_rows: int
     n_iter: int
     converged: bool
+    shrinkage: float = 0.0
 
     def __post_init__(self) -> None:
         arr = np.array(self.weights, dtype=np.float64, copy=True)
@@ -146,9 +149,16 @@ def optimize_weights(
             :data:`~lazy.models.ensemble.MIN_POOL_BINS`, and
             :data:`~lazy.models.ensemble.MAX_POOL_BINS` when ``None`` (using
             member union support when ``y`` is constant). Refused for classes.
-        shrinkage: Linear shrinkage toward uniform weights in ``[0.0, 1.0]``.
-            Applied as ``(1.0 - shrinkage) * w + shrinkage / n_members``;
-            ``loss`` is evaluated at the shrunk weights.
+        shrinkage: Non-negative strength in ``[0.0, inf]`` of the scale-aware
+            quadratic penalty ``shrinkage * scale * ||w - u||_2^2`` toward
+            equal weights ``u = 1 / n_members`` added inside the objective.
+            ``scale`` is the equal-pool validation CRPS for ``"crps"`` (so the
+            penalty carries target units and weights are invariant to positive
+            affine target rescaling) and ``1.0`` for unitless scores
+            (``"nll"``, ``"log_loss"``, ``"brier"``, ``"rps"``). ``0.0``
+            disables the penalty (``free``); ``math.inf`` returns equal weights.
+            Returned ``loss`` and ``equal_loss`` report the unpenalized proper
+            score.
         ordered: Enforce ordered classes (all members ``ordered=True`` with
             identical ``classes`` order); if ``False`` and any member is
             ordered, consistency is still enforced. Refused for regression.
@@ -198,15 +208,19 @@ def optimize_weights(
 
 
 def _check_shrinkage(shrinkage: float) -> float:
-    """Validates finite real ``shrinkage`` in ``[0.0, 1.0]``."""
+    """Validates non-negative real ``shrinkage`` in ``[0.0, inf]``."""
     if isinstance(shrinkage, bool) or not isinstance(
         shrinkage, (int, float, np.integer, np.floating)
     ):
-        raise ValueError(f"shrinkage must be in [0.0, 1.0]: {shrinkage=}")
+        raise ValueError(
+            f"shrinkage must be non-negative (0.0 to inf): {shrinkage=}"
+        )
     val = float(shrinkage)
-    if not (math.isfinite(val) and 0.0 <= val <= 1.0):
-        raise ValueError(f"shrinkage must be in [0.0, 1.0]: {shrinkage=}")
-    return val
+    if math.isnan(val) or val < 0.0:
+        raise ValueError(
+            f"shrinkage must be non-negative (0.0 to inf): {shrinkage=}"
+        )
+    return 0.0 if val == 0.0 else val
 
 
 def _check_forecasts(
@@ -861,18 +875,19 @@ def _quantile_crps_eval(
 ) -> _EvalFn:
     """Exact convex quantile-pool CRPS via the pinball integral."""
     m_cnt, n_rows, n_knots = q_stack.shape
-    q_flat = np.ascontiguousarray(q_stack.reshape(m_cnt, -1))
+    q_centered = np.ascontiguousarray(
+        (q_stack - truth[None, :, None]).reshape(m_cnt, -1)
+    )
     dtau = (levels[1:] - levels[:-1])[None, :]
     c0 = (2.0 * levels[:-1] + levels[1:])[None, :] / 3.0
     c1 = (levels[:-1] + 2.0 * levels[1:])[None, :] / 3.0
-    y_col = truth[:, None]
 
     def evaluate(
         w: _typing.FloatArray, need_hess: bool = False
     ) -> tuple[float, _typing.FloatArray, _typing.FloatArray | None]:
         del need_hess
-        locs = (w @ q_flat).reshape(n_rows, n_knots)
-        u0, u1 = locs[:, :-1] - y_col, locs[:, 1:] - y_col
+        locs = (w @ q_centered).reshape(n_rows, n_knots)
+        u0, u1 = locs[:, :-1], locs[:, 1:]
         straddle = (u0 < 0.0) & (u1 > 0.0)
         s = np.where(
             u1 <= 0.0,
@@ -885,7 +900,7 @@ def _quantile_crps_eval(
         d_locs = np.zeros((n_rows, n_knots), dtype=np.float64)
         d_locs[:, :-1] += d_q0
         d_locs[:, 1:] += d_q1
-        return loss, (q_flat @ d_locs.ravel()) / float(n_rows), None
+        return loss, (q_centered @ d_locs.ravel()) / float(n_rows), None
 
     return evaluate
 
@@ -1046,15 +1061,16 @@ def _kkt_gap(w: _typing.FloatArray, grad: _typing.FloatArray) -> float:
 def _solve_problem(
     problem: _Problem, shrinkage: float
 ) -> WeightOptimizationResult:
-    """Scales ``problem``, runs solver, checks scaled KKT, and builds result."""
+    """Scales ``problem``, applies L2 penalty, runs solver, builds result."""
     m = problem.n_members
     uniform = np.full(m, 1.0 / float(m), dtype=np.float64)
     eq_loss, g0, _ = problem.eval_fn(uniform, False)
+    pen_scale = max(float(eq_loss), 0.0) if problem.objective == "crps" else 1.0
     if problem.objective in _NONNEG_OBJECTIVES:
-        offset, scale = 0.0, max(abs(eq_loss), float(np.max(np.abs(g0))))
+        offset, base_scale = 0.0, max(abs(eq_loss), float(np.max(np.abs(g0))))
     else:
-        offset, scale = eq_loss, max(float(np.max(np.abs(g0))), 1.0)
-    if m == 1 or shrinkage == 1.0 or scale == 0.0:
+        offset, base_scale = eq_loss, max(float(np.max(np.abs(g0))), 1.0)
+    if m == 1 or math.isinf(shrinkage) or base_scale == 0.0:
         return WeightOptimizationResult(
             weights=uniform,
             objective=problem.objective,
@@ -1065,12 +1081,39 @@ def _solve_problem(
             n_rows=problem.n_rows,
             n_iter=0,
             converged=True,
+            shrinkage=shrinkage,
         )
+    pen_coeff = shrinkage * pen_scale
+    if not math.isfinite(2.0 * pen_coeff):
+        return WeightOptimizationResult(
+            weights=uniform,
+            objective=problem.objective,
+            pooling=problem.pooling,
+            loss=float(eq_loss),
+            equal_loss=float(eq_loss),
+            convex=problem.convex,
+            n_rows=problem.n_rows,
+            n_iter=0,
+            converged=True,
+            shrinkage=shrinkage,
+        )
+    scale = max(base_scale, 2.0 * pen_coeff)
+    eye_m = (
+        np.eye(m, dtype=np.float64)
+        if pen_coeff > 0.0 and problem.has_hessian
+        else None
+    )
 
     def scaled_eval(
         w: _typing.FloatArray, need_hess: bool = False
     ) -> tuple[float, _typing.FloatArray, _typing.FloatArray | None]:
         val, g, h = problem.eval_fn(w, need_hess)
+        if pen_coeff > 0.0:
+            diff = w - uniform
+            val = val + pen_coeff * float(diff @ diff)
+            g = g + (2.0 * pen_coeff) * diff
+            if h is not None and eye_m is not None:
+                h = h + (2.0 * pen_coeff) * eye_m
         return (
             (val - offset) / scale,
             g / scale,
@@ -1085,11 +1128,7 @@ def _solve_problem(
         )
     _, s_grad, _ = scaled_eval(w_opt, False)
     converged = bool(_kkt_gap(w_opt, s_grad) <= _KKT_ACCEPT_TOL)
-    weights = (
-        _project_simplex(w_opt)
-        if shrinkage == 0.0
-        else _project_simplex((1.0 - shrinkage) * w_opt + shrinkage / float(m))
-    )
+    weights = _project_simplex(w_opt)
     loss, _, _ = problem.eval_fn(weights, False)
     return WeightOptimizationResult(
         weights=weights,
@@ -1101,6 +1140,7 @@ def _solve_problem(
         n_rows=problem.n_rows,
         n_iter=n_iter,
         converged=converged,
+        shrinkage=shrinkage,
     )
 
 

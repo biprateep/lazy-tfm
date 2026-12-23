@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import pickle
 
 import numpy as np
@@ -889,17 +890,33 @@ def test_shrinkage_single_member_single_row_and_single_class():
     d1 = _hist_from_gaussians(edges, y + 1.0, 1.2)
     r0 = lazy.optimize_weights([d0, d1], y, pooling="linear", shrinkage=0.0)
     r_s = lazy.optimize_weights([d0, d1], y, pooling="linear", shrinkage=0.4)
-    expected_w = 0.6 * r0.weights + 0.4 * np.array([0.5, 0.5])
+    gram = _pool_weights._linear_crps_native_gram([d0, d1], y)
+    pen_c = 0.4 * r0.equal_loss
+    w0_exact = float(
+        np.clip(
+            (gram[1, 1] - gram[0, 1] + pen_c)
+            / (gram[0, 0] + gram[1, 1] - 2.0 * gram[0, 1] + 2.0 * pen_c),
+            0.0,
+            1.0,
+        )
+    )
+    expected_w = np.array([w0_exact, 1.0 - w0_exact], dtype=np.float64)
     np.testing.assert_allclose(r_s.weights, expected_w, atol=1e-12)
+    assert r_s.shrinkage == 0.4
     mix_s = distributions.MixtureDistribution([d0, d1], r_s.weights)
     np.testing.assert_allclose(
         r_s.loss, float(mix_s.crps(y).mean()), atol=1e-12
     )
     np.testing.assert_allclose(r_s.equal_loss, r0.equal_loss, atol=1e-12)
 
-    r1 = lazy.optimize_weights([d0, d1], y, pooling="linear", shrinkage=1.0)
-    np.testing.assert_allclose(r1.weights, [0.5, 0.5], atol=1e-15)
-    np.testing.assert_allclose(r1.loss, r1.equal_loss, atol=1e-15)
+    r_inf = lazy.optimize_weights(
+        [d0, d1], y, pooling="linear", shrinkage=math.inf
+    )
+    np.testing.assert_allclose(r_inf.weights, [0.5, 0.5], atol=1e-15)
+    assert r_inf.n_iter == 0
+    assert r_inf.converged is True
+    assert math.isinf(r_inf.shrinkage)
+    np.testing.assert_allclose(r_inf.loss, r_inf.equal_loss, atol=1e-15)
 
     # Single member (M = 1).
     solo = lazy.optimize_weights([d0], y, pooling="linear")
@@ -1058,11 +1075,15 @@ def test_invalid_inputs_and_unsupported_combinations():
     with pytest.raises(ValueError, match="shrinkage"):
         lazy.optimize_weights([d_cont], y, pooling="linear", shrinkage=-0.1)
     with pytest.raises(ValueError, match="shrinkage"):
-        lazy.optimize_weights([d_cont], y, pooling="linear", shrinkage=1.1)
+        lazy.optimize_weights(
+            [d_cont], y, pooling="linear", shrinkage=-math.inf
+        )
     with pytest.raises(ValueError, match="shrinkage"):
         lazy.optimize_weights([d_cont], y, pooling="linear", shrinkage=np.nan)
     with pytest.raises(ValueError, match="shrinkage"):
         lazy.optimize_weights([d_cont], y, pooling="linear", shrinkage=True)
+    with pytest.raises(ValueError, match="shrinkage"):
+        lazy.optimize_weights([d_cont], y, pooling="linear", shrinkage="0.5")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="ordered=True"):
         lazy.optimize_weights([d_cont], y, pooling="linear", ordered=True)
     with pytest.raises(ValueError, match="unseen"):
@@ -2495,3 +2516,718 @@ def test_weight_provenance_json_summary_and_pickle_round_trip():
         np.testing.assert_array_equal(va_a, va_b)
         assert not tr_a.flags.writeable and not va_a.flags.writeable
     assert restored.provenance_["weight_learning"] == summary
+
+
+# -- Scale-aware shrinkage (#751) --------------------------------------------
+
+
+def _exact_qp_2(gram: np.ndarray, pen_c: float) -> np.ndarray:
+    denom = float(gram[0, 0] + gram[1, 1] - 2.0 * gram[0, 1] + 2.0 * pen_c)
+    w0 = float(np.clip((gram[1, 1] - gram[0, 1] + pen_c) / denom, 0.0, 1.0))
+    return np.array([w0, 1.0 - w0], dtype=np.float64)
+
+
+def _exact_kkt_active_solve(
+    gram: np.ndarray, pen_c: float, active: np.ndarray
+) -> np.ndarray:
+    m = gram.shape[0]
+    u = np.full(m, 1.0 / float(m), dtype=np.float64)
+    k = active.size
+    mat = np.zeros((k + 1, k + 1), dtype=np.float64)
+    mat[:k, :k] = gram[np.ix_(active, active)] + pen_c * np.eye(
+        k, dtype=np.float64
+    )
+    mat[:k, k] = -1.0
+    mat[k, :k] = 1.0
+    rhs = np.concatenate([pen_c * u[active], [1.0]])
+    return np.linalg.solve(mat, rhs)[:k]
+
+
+def _brentq_2_member(eval_fn, pen_c: float) -> np.ndarray:
+    def dphi(t: float) -> float:
+        w = np.array([t, 1.0 - t], dtype=np.float64)
+        _, g, _ = eval_fn(w, False)
+        return float(g[0] - g[1] + 4.0 * pen_c * (t - 0.5))
+
+    if dphi(0.0) >= 0.0:
+        return np.array([0.0, 1.0], dtype=np.float64)
+    if dphi(1.0) <= 0.0:
+        return np.array([1.0, 0.0], dtype=np.float64)
+    w0 = float(optimize.brentq(dphi, 0.0, 1.0, xtol=1e-14, rtol=1e-14))
+    return np.array([w0, 1.0 - w0], dtype=np.float64)
+
+
+def test_shrinkage_linear_exact_2_and_3_member_oracles():
+    rng = np.random.default_rng(751)
+    y = rng.normal(0.0, 1.0, size=40)
+    edges = np.linspace(-5.0, 5.0, 41)
+    grid = grid_lib.Grid.from_edges(edges, normalization="histogram")
+    d0 = _hist_from_gaussians(edges, y + 0.05, 0.45)
+    d1 = _hist_from_gaussians(edges, y + 0.75, 1.05)
+    d2 = _hist_from_gaussians(edges, y - 0.40, 0.70)
+    d_bad = _hist_from_gaussians(edges, y + 2.8, 1.8)
+
+    classes = np.array(["a", "b", "c"])
+    yc = rng.choice(classes, size=50)
+    idx = np.searchsorted(classes, yc)
+    base_p = np.full((50, 3), 0.1)
+    base_p[np.arange(50), idx] = 0.8
+    p0 = 0.75 * base_p + 0.25 * rng.dirichlet([1.0, 1.0, 1.0], size=50)
+    p1 = 0.45 * base_p + 0.55 * rng.dirichlet([1.0, 1.0, 1.0], size=50)
+    p_bad = np.roll(base_p, shift=1, axis=1)
+    c0 = distributions.CategoricalDistribution(p0, classes, ordered=True)
+    c1 = distributions.CategoricalDistribution(p1, classes, ordered=True)
+    c_bad = distributions.CategoricalDistribution(p_bad, classes, ordered=True)
+    c2 = distributions.CategoricalDistribution(
+        0.60 * base_p + 0.40 * rng.dirichlet([1.0, 1.0, 1.0], size=50),
+        classes,
+        ordered=True,
+    )
+    codes = np.searchsorted(classes, yc)
+
+    cases = [
+        (
+            "crps_native",
+            [d0, d1],
+            [d0, d1, d2],
+            [d0, d_bad],
+            y,
+            "linear",
+            "crps",
+            None,
+            False,
+            _pool_weights._linear_crps_native_gram([d0, d1], y),
+            _pool_weights._linear_crps_native_gram([d0, d1, d2], y),
+            _pool_weights._linear_crps_native_gram([d0, d_bad], y),
+            True,
+        ),
+        (
+            "crps_grid",
+            [d0, d1],
+            [d0, d1, d2],
+            [d0, d_bad],
+            y,
+            "linear",
+            "crps",
+            grid,
+            False,
+            _pool_weights._linear_crps_grid_gram([d0, d1], y, grid),
+            _pool_weights._linear_crps_grid_gram([d0, d1, d2], y, grid),
+            _pool_weights._linear_crps_grid_gram([d0, d_bad], y, grid),
+            True,
+        ),
+        (
+            "brier",
+            [c0, c1],
+            [c0, c1, c2],
+            [c0, c_bad],
+            yc,
+            "linear",
+            "brier",
+            None,
+            False,
+            _pool_weights._linear_brier_gram(np.stack([p0, p1], axis=0), codes),
+            _pool_weights._linear_brier_gram(
+                np.stack([p0, p1, c2.probabilities], axis=0), codes
+            ),
+            _pool_weights._linear_brier_gram(
+                np.stack([p0, p_bad], axis=0), codes
+            ),
+            False,
+        ),
+        (
+            "rps",
+            [c0, c1],
+            [c0, c1, c2],
+            [c0, c_bad],
+            yc,
+            "linear",
+            "rps",
+            None,
+            True,
+            _pool_weights._linear_rps_gram(np.stack([p0, p1], axis=0), codes),
+            _pool_weights._linear_rps_gram(
+                np.stack([p0, p1, c2.probabilities], axis=0), codes
+            ),
+            _pool_weights._linear_rps_gram(
+                np.stack([p0, p_bad], axis=0), codes
+            ),
+            False,
+        ),
+    ]
+    strengths = (0.0, 0.1, 1.0, 10.0, 1e4)
+    for (
+        label,
+        m2,
+        m3,
+        mb,
+        yt,
+        pool,
+        obj,
+        yg,
+        ordered,
+        g2,
+        g3,
+        gb,
+        is_crps,
+    ) in cases:
+        for lam in strengths:
+            for pair, gram in ((m2, g2), (mb, gb)):
+                r2 = lazy.optimize_weights(
+                    pair,
+                    yt,
+                    pooling=pool,
+                    objective=obj,
+                    y_grid=yg,
+                    shrinkage=lam,
+                    ordered=ordered,
+                )
+                pen_c = lam * (r2.equal_loss if is_crps else 1.0)
+                expected = _exact_qp_2(gram, pen_c)
+                np.testing.assert_allclose(
+                    r2.weights,
+                    expected,
+                    rtol=1e-10,
+                    atol=1e-10,
+                    err_msg=f"{label} 2-member lam={lam}",
+                )
+                assert r2.loss <= r2.equal_loss + 1e-14
+                assert r2.converged is True
+
+            r3 = lazy.optimize_weights(
+                m3,
+                yt,
+                pooling=pool,
+                objective=obj,
+                y_grid=yg,
+                shrinkage=lam,
+                ordered=ordered,
+            )
+            pen_c3 = lam * (r3.equal_loss if is_crps else 1.0)
+            u3 = np.full(3, 1.0 / 3.0, dtype=np.float64)
+            pen_grad = 2.0 * (g3 @ r3.weights) + 2.0 * pen_c3 * (
+                r3.weights - u3
+            )
+            _assert_kkt(r3.weights, pen_grad, tol=1e-10)
+            active = np.flatnonzero(r3.weights > 1e-8)
+            w_exact = _exact_kkt_active_solve(g3, pen_c3, active)
+            np.testing.assert_allclose(
+                r3.weights[active],
+                w_exact,
+                rtol=1e-10,
+                atol=1e-10,
+                err_msg=f"{label} 3-member active KKT lam={lam}",
+            )
+
+    # Boundary-active 3-member CRPS where weak member drops to 0 at lam=0
+    # and re-enters at larger lam.
+    r_free = lazy.optimize_weights(
+        [d0, d2, d_bad], y, pooling="linear", objective="crps", shrinkage=0.0
+    )
+    r_big = lazy.optimize_weights(
+        [d0, d2, d_bad], y, pooling="linear", objective="crps", shrinkage=5.0
+    )
+    assert r_free.weights[2] < 1e-8
+    assert r_big.weights[2] > 0.1
+    g_bnd = _pool_weights._linear_crps_native_gram([d0, d2, d_bad], y)
+    pen_cb = 5.0 * r_big.equal_loss
+    _assert_kkt(
+        r_big.weights,
+        2.0 * (g_bnd @ r_big.weights)
+        + 2.0 * pen_cb * (r_big.weights - np.full(3, 1.0 / 3.0)),
+        tol=1e-10,
+    )
+
+    # Linear NLL and geometric log_loss: 2-member brentq & 3-member KKT.
+    prob_lnll_2 = _pool_weights._build_reg_problem(
+        [d0, d1], y, "linear", "nll", None, False, "raise"
+    )
+    prob_lnll_3 = _pool_weights._build_reg_problem(
+        [d0, d1, d2], y, "linear", "nll", None, False, "raise"
+    )
+    prob_gll_2 = _pool_weights._build_class_problem(
+        [None, None], [c0, c1], yc, "geometric", "log_loss", None, True, "raise"
+    )
+    prob_gll_3 = _pool_weights._build_class_problem(
+        [None, None, None],
+        [c0, c1, c2],
+        yc,
+        "geometric",
+        "log_loss",
+        None,
+        True,
+        "raise",
+    )
+    for label, m2, m3, yt, pool, obj, ordered, pr2, pr3 in (
+        (
+            "linear_nll",
+            [d0, d1],
+            [d0, d1, d2],
+            y,
+            "linear",
+            "nll",
+            False,
+            prob_lnll_2,
+            prob_lnll_3,
+        ),
+        (
+            "geo_log_loss",
+            [c0, c1],
+            [c0, c1, c2],
+            yc,
+            "geometric",
+            "log_loss",
+            True,
+            prob_gll_2,
+            prob_gll_3,
+        ),
+    ):
+        for lam in (0.0, 0.1, 1.0, 10.0):
+            r2 = lazy.optimize_weights(
+                m2,
+                yt,
+                pooling=pool,
+                objective=obj,
+                shrinkage=lam,
+                ordered=ordered,
+            )
+            w_ref = _brentq_2_member(pr2.eval_fn, lam)
+            np.testing.assert_allclose(
+                r2.weights,
+                w_ref,
+                rtol=1e-10,
+                atol=1e-10,
+                err_msg=f"{label} 2-member lam={lam}",
+            )
+            r3 = lazy.optimize_weights(
+                m3,
+                yt,
+                pooling=pool,
+                objective=obj,
+                shrinkage=lam,
+                ordered=ordered,
+            )
+            _, g3_val, _ = pr3.eval_fn(r3.weights, False)
+            pen_g = g3_val + 2.0 * lam * (r3.weights - np.full(3, 1.0 / 3.0))
+            _assert_kkt(r3.weights, pen_g, tol=1e-10)
+
+    # Duplicate/identical members with shrinkage > 0 -> exact equal weights.
+    dup = lazy.optimize_weights(
+        [d0, d0, d0], y, pooling="linear", shrinkage=0.5
+    )
+    np.testing.assert_allclose(dup.weights, np.full(3, 1.0 / 3.0), atol=1e-12)
+
+    # Monotonic non-increasing distance from equal weights.
+    u3 = np.full(3, 1.0 / 3.0, dtype=np.float64)
+    dists = [
+        float(
+            np.linalg.norm(
+                lazy.optimize_weights(
+                    [d0, d1, d2], y, pooling="linear", shrinkage=lam
+                ).weights
+                - u3
+            )
+        )
+        for lam in (0.0, 0.05, 0.5, 5.0, 50.0, math.inf)
+    ]
+    for prev, curr in zip(dists[:-1], dists[1:], strict=True):
+        assert curr <= prev + 1e-12
+
+
+def test_shrinkage_crps_affine_target_rescaling_invariance():
+    rng = np.random.default_rng(752)
+    y = rng.normal(0.0, 1.0, size=35)
+    edges = np.linspace(-5.0, 5.0, 31)
+    quants = np.linspace(0.05, 0.95, 19)
+    h0 = _hist_from_gaussians(edges, y + 0.05, 0.45)
+    h1 = _hist_from_gaussians(edges, y + 0.9, 1.1)
+    h2 = _hist_from_gaussians(edges, y - 0.5, 0.8)
+    q0 = _quant_from_gaussians(quants, y + 0.05, 0.45)
+    q1 = _quant_from_gaussians(quants, y + 0.9, 1.1)
+    q2 = _quant_from_gaussians(quants, y - 0.5, 0.8)
+    base_grid = grid_lib.Grid.from_edges(edges, normalization="histogram")
+
+    transforms = ((1000.0, -50.0), (1e-3, 25.0), (7.5, 0.0))
+    for lam in (0.0, 0.25, 2.0, 50.0):
+        # Linear CRPS (native and explicit grid).
+        for use_grid in (False, True):
+            g_base = base_grid if use_grid else None
+            r_base = lazy.optimize_weights(
+                [h0, h1, h2],
+                y,
+                pooling="linear",
+                objective="crps",
+                y_grid=g_base,
+                shrinkage=lam,
+            )
+            for a, b in transforms:
+                yt = a * y + b
+                et = a * edges + b
+                ht = [
+                    distributions.HistogramDistribution(et, m.probabilities)
+                    for m in (h0, h1, h2)
+                ]
+                gt = (
+                    grid_lib.Grid.from_edges(et, normalization="histogram")
+                    if use_grid
+                    else None
+                )
+                rt = lazy.optimize_weights(
+                    ht,
+                    yt,
+                    pooling="linear",
+                    objective="crps",
+                    y_grid=gt,
+                    shrinkage=lam,
+                )
+                np.testing.assert_allclose(
+                    rt.weights,
+                    r_base.weights,
+                    rtol=1e-10,
+                    atol=1e-12,
+                    err_msg=f"linear crps grid={use_grid} lam={lam} ({a},{b})",
+                )
+                np.testing.assert_allclose(
+                    rt.loss, a * r_base.loss, rtol=1e-10, atol=0.0
+                )
+
+        # Quantile CRPS and geometric CRPS (explicit rescaled y_grid).
+        for pooling, base_members, obj in (
+            ("quantile", (q0, q1, q2), "crps"),
+            ("geometric", (h0, h1, h2), "crps"),
+        ):
+            r_base = lazy.optimize_weights(
+                list(base_members),
+                y,
+                pooling=pooling,
+                objective=obj,
+                y_grid=base_grid,
+                shrinkage=lam,
+            )
+            for a, b in transforms:
+                yt = a * y + b
+                et = a * edges + b
+                gt = grid_lib.Grid.from_edges(et, normalization="histogram")
+                if pooling == "quantile":
+                    mt = [
+                        distributions.QuantileDistribution(
+                            m.quants, a * m.locs + b
+                        )
+                        for m in base_members
+                    ]
+                else:
+                    mt = [
+                        distributions.HistogramDistribution(et, m.probabilities)
+                        for m in base_members
+                    ]
+                rt = lazy.optimize_weights(
+                    mt,
+                    yt,
+                    pooling=pooling,
+                    objective=obj,
+                    y_grid=gt,
+                    shrinkage=lam,
+                )
+                np.testing.assert_allclose(
+                    rt.weights,
+                    r_base.weights,
+                    rtol=1e-10,
+                    atol=1e-12,
+                    err_msg=f"{pooling} crps lam={lam} ({a},{b})",
+                )
+                np.testing.assert_allclose(
+                    rt.loss, a * r_base.loss, rtol=1e-10, atol=0.0
+                )
+
+        # Linear and geometric NLL (weights unchanged; loss shifts by log(a)).
+        for pooling in ("linear", "geometric"):
+            r_base = lazy.optimize_weights(
+                [h0, h1, h2],
+                y,
+                pooling=pooling,
+                objective="nll",
+                y_grid=base_grid,
+                shrinkage=lam,
+            )
+            for a, b in transforms:
+                yt = a * y + b
+                et = a * edges + b
+                gt = grid_lib.Grid.from_edges(et, normalization="histogram")
+                ht = [
+                    distributions.HistogramDistribution(et, m.probabilities)
+                    for m in (h0, h1, h2)
+                ]
+                rt = lazy.optimize_weights(
+                    ht,
+                    yt,
+                    pooling=pooling,
+                    objective="nll",
+                    y_grid=gt,
+                    shrinkage=lam,
+                )
+                np.testing.assert_allclose(
+                    rt.weights,
+                    r_base.weights,
+                    rtol=1e-10,
+                    atol=1e-12,
+                    err_msg=f"{pooling} nll lam={lam} ({a},{b})",
+                )
+                np.testing.assert_allclose(
+                    rt.loss,
+                    r_base.loss + math.log(a),
+                    rtol=1e-10,
+                    atol=1e-10,
+                )
+
+
+def test_shrinkage_zero_infinite_and_extreme_limits():
+    rng = np.random.default_rng(753)
+    y = rng.normal(0.0, 1.0, size=25)
+    edges = np.linspace(-4.0, 4.0, 21)
+    d0 = _hist_from_gaussians(edges, y + 0.1, 0.5)
+    d1 = _hist_from_gaussians(edges, y - 0.5, 0.9)
+    d2 = _hist_from_gaussians(edges, y + 0.8, 1.2)
+    classes = np.array(["a", "b"])
+    yc = rng.choice(classes, size=25)
+    c0 = distributions.CategoricalDistribution(
+        np.tile([0.75, 0.25], (25, 1)), classes
+    )
+    c1 = distributions.CategoricalDistribution(
+        np.tile([0.35, 0.65], (25, 1)), classes
+    )
+
+    for pooling in ("linear", "geometric", "quantile"):
+        r_omit = lazy.optimize_weights([d0, d1, d2], y, pooling=pooling)
+        r_zero = lazy.optimize_weights(
+            [d0, d1, d2], y, pooling=pooling, shrinkage=0.0
+        )
+        np.testing.assert_array_equal(r_zero.weights, r_omit.weights)
+        assert r_zero.loss == r_omit.loss
+        assert r_zero.shrinkage == 0.0
+
+        r_neg0 = lazy.optimize_weights(
+            [d0, d1, d2], y, pooling=pooling, shrinkage=-0.0
+        )
+        assert r_neg0.shrinkage == 0.0
+        assert math.copysign(1.0, r_neg0.shrinkage) > 0.0
+
+        r_inf = lazy.optimize_weights(
+            [d0, d1, d2], y, pooling=pooling, shrinkage=math.inf
+        )
+        np.testing.assert_allclose(
+            r_inf.weights, np.full(3, 1.0 / 3.0), atol=1e-15
+        )
+        assert r_inf.n_iter == 0
+        assert r_inf.converged is True
+        assert r_inf.loss == r_inf.equal_loss
+
+        r_huge = lazy.optimize_weights(
+            [d0, d1, d2], y, pooling=pooling, shrinkage=1e308
+        )
+        assert np.isfinite(r_huge.weights).all()
+        assert r_huge.converged is True
+        np.testing.assert_allclose(
+            r_huge.weights, np.full(3, 1.0 / 3.0), atol=1e-12
+        )
+
+    for pooling in ("linear", "geometric"):
+        rc_inf = lazy.optimize_weights(
+            [c0, c1], yc, pooling=pooling, shrinkage=math.inf
+        )
+        np.testing.assert_allclose(rc_inf.weights, [0.5, 0.5], atol=1e-15)
+        assert rc_inf.n_iter == 0
+        assert rc_inf.converged is True
+        assert rc_inf.loss == rc_inf.equal_loss
+
+    # Zero-loss edge cases (CRPS = 0 and Brier/RPS = 0).
+    h_exact = distributions.HistogramDistribution(
+        np.array([0.0, 0.0, 1.0]), np.array([[1.0, 0.0], [1.0, 0.0]])
+    )
+    r_zcrps = lazy.optimize_weights(
+        [h_exact, h_exact],
+        np.array([0.0, 0.0]),
+        pooling="linear",
+        objective="crps",
+        shrinkage=1.0,
+    )
+    np.testing.assert_allclose(r_zcrps.weights, [0.5, 0.5], atol=1e-15)
+    assert r_zcrps.n_iter == 0 and r_zcrps.converged is True
+    assert r_zcrps.loss == 0.0
+
+    c_exact = distributions.CategoricalDistribution(
+        np.array([[1.0, 0.0], [0.0, 1.0]]),
+        np.array(["a", "b"]),
+        ordered=True,
+    )
+    for obj in ("brier", "rps"):
+        r_zc = lazy.optimize_weights(
+            [c_exact, c_exact],
+            np.array(["a", "b"]),
+            pooling="linear",
+            objective=obj,
+            ordered=True,
+            shrinkage=1.0,
+        )
+        np.testing.assert_allclose(r_zc.weights, [0.5, 0.5], atol=1e-15)
+        assert r_zc.n_iter == 0 and r_zc.converged is True
+        assert r_zc.loss == 0.0
+
+
+def test_ensemble_weight_shrinkage_integration_and_provenance(monkeypatch):
+    rng = np.random.default_rng(754)
+    n = 36
+    X_tr = pd.DataFrame({"x": rng.normal(size=n)})
+    y_tr = X_tr["x"].to_numpy() + 0.3 * rng.normal(size=n)
+    folds = list(model_selection.KFold(n_splits=3).split(X_tr))
+
+    for pooling in ("linear", "geometric", "quantile"):
+        ens_def = ensemble.LazyEnsembleModel(
+            [
+                _FixedGaussian(offset=0.0, scale=0.4),
+                _FixedGaussian(offset=0.6, scale=0.9),
+            ],
+            pooling=pooling,
+            weights="auto",
+            validation=folds,
+        ).fit(X_tr, y_tr)
+        ens_z = ensemble.LazyEnsembleModel(
+            [
+                _FixedGaussian(offset=0.0, scale=0.4),
+                _FixedGaussian(offset=0.6, scale=0.9),
+            ],
+            pooling=pooling,
+            weights="auto",
+            validation=folds,
+            weight_shrinkage=0.0,
+        ).fit(X_tr, y_tr)
+        np.testing.assert_array_equal(ens_z.weights_, ens_def.weights_)
+
+        ens_s = ensemble.LazyEnsembleModel(
+            [
+                _FixedGaussian(offset=0.0, scale=0.4),
+                _FixedGaussian(offset=0.6, scale=0.9),
+            ],
+            pooling=pooling,
+            weights="auto",
+            validation=folds,
+            weight_shrinkage=0.75,
+        ).fit(X_tr, y_tr)
+        oof = {}
+        for name, est in zip(
+            ens_s.named_estimators_.keys(),
+            [
+                _FixedGaussian(offset=0.0, scale=0.4),
+                _FixedGaussian(offset=0.6, scale=0.9),
+            ],
+            strict=True,
+        ):
+            parts = []
+            for tr, va in folds:
+                m = sklearn_base.clone(est).fit(X_tr.iloc[tr], y_tr[tr])
+                parts.append(m.predict_distribution(X_tr.iloc[va]))
+            order = np.argsort(np.concatenate([va for _, va in folds]))
+            oof[name] = ensemble._stitch_oof_member(
+                parts, order, pool_grid=ens_s.native_grid_
+            )
+        opt_grid = None if pooling == "linear" else ens_s.native_grid_
+        standalone = lazy.optimize_weights(
+            oof, y_tr, pooling=pooling, y_grid=opt_grid, shrinkage=0.75
+        )
+        np.testing.assert_allclose(
+            ens_s.weights_, standalone.weights, atol=1e-12
+        )
+        assert ens_s.weight_provenance_.shrinkage == 0.75
+        assert ens_s.provenance_["weight_learning"]["shrinkage"] == 0.75
+
+    # Classification parity (linear and geometric).
+    classes = ["a", "b"]
+    Xc = pd.DataFrame({"k": np.arange(18)})
+    yc = np.array(["a", "b"] * 9)
+    p0_map = {
+        i: np.array([0.8, 0.2] if yc[i] == "a" else [0.2, 0.8])
+        for i in range(18)
+    }
+    p1_map = {
+        i: np.array([0.55, 0.45] if yc[i] == "a" else [0.45, 0.55])
+        for i in range(18)
+    }
+    cfolds = list(model_selection.StratifiedKFold(n_splits=3).split(Xc, yc))
+    for pooling in ("linear", "geometric"):
+        ens_c = ensemble.LazyEnsembleModel(
+            [
+                _CountingClassifier(p0_map, classes, tag="c0"),
+                _CountingClassifier(p1_map, classes, tag="c1"),
+            ],
+            pooling=pooling,
+            weights="auto",
+            validation=cfolds,
+            task="classification",
+            weight_shrinkage=0.5,
+        ).fit(Xc, yc)
+        d_c0 = distributions.CategoricalDistribution(
+            np.stack([p0_map[i] for i in range(18)]), np.array(classes)
+        )
+        d_c1 = distributions.CategoricalDistribution(
+            np.stack([p1_map[i] for i in range(18)]), np.array(classes)
+        )
+        sc = lazy.optimize_weights(
+            [d_c0, d_c1], yc, pooling=pooling, shrinkage=0.5
+        )
+        np.testing.assert_allclose(ens_c.weights_, sc.weights, atol=1e-12)
+        assert ens_c.weight_provenance_.shrinkage == 0.5
+
+    # Equal weights leave shrinkage=None; inf encodes strictly as "inf".
+    ens_eq = ensemble.LazyEnsembleModel(
+        [
+            _FixedGaussian(offset=0.0, scale=0.4),
+            _FixedGaussian(offset=0.6, scale=0.9),
+        ],
+        pooling="linear",
+    ).fit(X_tr, y_tr)
+    assert ens_eq.weight_provenance_.shrinkage is None
+
+    ens_inf = ensemble.LazyEnsembleModel(
+        [
+            _FixedGaussian(offset=0.0, scale=0.4),
+            _FixedGaussian(offset=0.6, scale=0.9),
+        ],
+        pooling="linear",
+        weights="auto",
+        validation=folds,
+        weight_shrinkage=math.inf,
+    ).fit(X_tr, y_tr)
+    np.testing.assert_allclose(ens_inf.weights_, [0.5, 0.5], atol=1e-15)
+    assert math.isinf(ens_inf.weight_provenance_.shrinkage)
+    strict_json = json.dumps(
+        ens_inf.provenance_["weight_learning"], allow_nan=False
+    )
+    assert json.loads(strict_json)["shrinkage"] == "inf"
+
+    # clone / get_params / set_params / legacy __setstate__.
+    params = ens_inf.get_params(deep=False)
+    assert math.isinf(params["weight_shrinkage"])
+    cloned = sklearn_base.clone(ens_inf)
+    assert math.isinf(cloned.weight_shrinkage)
+    cloned.set_params(weight_shrinkage=0.25)
+    assert cloned.weight_shrinkage == 0.25
+    state = ens_eq.__dict__.copy()
+    state.pop("weight_shrinkage")
+    restored = pickle.loads(pickle.dumps(ens_eq))
+    restored.__setstate__(state)
+    assert restored.weight_shrinkage == 0.0
+
+    # Early validation rejects invalid weight_shrinkage with 0 member fits.
+    err_log: dict[str, list[np.ndarray]] = {}
+    monkeypatch.setattr(_CountingGaussian, "_fit_log", err_log)
+    for bad_val in (-0.1, -math.inf, np.nan, True, "bad"):
+        bad = ensemble.LazyEnsembleModel(
+            [_CountingGaussian(tag="s0"), _CountingGaussian(tag="s1")],
+            pooling="linear",
+            weights="auto",
+            weight_shrinkage=bad_val,  # type: ignore[arg-type]
+        )
+        with pytest.raises(ValueError, match="shrinkage"):
+            bad._check_task_support("regression")
+        with pytest.raises(ValueError, match="shrinkage"):
+            bad.fit(X_tr, y_tr)
+    assert err_log == {}
