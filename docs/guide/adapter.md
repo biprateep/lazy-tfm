@@ -337,8 +337,9 @@ prevents early stopping before step `max(validate_first, warmup_steps)`.
 `learning_rate * min_lr_ratio` over the remaining updates, which it would
 reach one update after the last (so the final update stays non-zero even when
 `min_lr_ratio=0.0`). `min_delta` sets the minimum finite improvement needed
-to reset `patience` (while the kept snapshot still tracks the strictly lowest
-validation loss). Setting `validation_objective` decouples validation scoring,
+to reset `patience`, measured in the validation objective's units (nats per row
+for `'nll'`, target units for `'crps'`), while the kept snapshot still tracks
+the strictly lowest validation loss. Setting `validation_objective` decouples validation scoring,
 early stopping, and the default comparison from the training `objective` (for
 example, training with `"nll"` while validating and comparing with `"crps"`),
 naming the columns of

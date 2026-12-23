@@ -322,9 +322,10 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             ``None`` to run every step. By default, a training whose
             validation loss never falls below step 0's stops at step 20.
         min_delta: Minimum finite improvement in validation loss required to
-            reset early-stopping ``patience`` (non-negative finite float);
-            the kept snapshot still tracks the strictly lowest validation
-            loss.
+            reset early-stopping ``patience`` (non-negative finite float),
+            in validation-objective units (nats per row for ``"nll"``, target
+            units for ``"crps"``); the kept snapshot still tracks the strictly
+            lowest validation loss.
         objective: The loss of the queries, a mean over them: ``"nll"``,
             the negative log-likelihood, in nats; ``"crps"``, the
             continuous ranked probability score of the density on the
