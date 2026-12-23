@@ -33,7 +33,8 @@ class Supervised:
     """Trains a network on the targets, through a head that it then drops.
 
     The head is a linear map from the embedding to ``n_bins`` logits. Each
-    target is labelled by its bin, between quantiles of the targets, and
+    target is labelled by its bin, between quantiles of the training
+    targets, and
     the loss is the cross-entropy of the labels. AdamW updates the
     network's weights and the head's together, in batches of items of one
     shape. ``validation_fraction`` of the items, drawn at random, are held
@@ -159,14 +160,16 @@ class Supervised:
             held = _Groups(items, labels, held_rows, weight)
             fitted = _Groups(items, labels, fit_rows, weight)
         else:
-            labels = _labels(y, self.n_bins)
-            n_labels = int(labels.max()) + 1
             order = rng.permutation(len(items))
             n_held = int(round(self.validation_fraction * len(items)))
             if n_held == len(items):
                 n_held = 0
-            held = _Groups(items, labels, order[:n_held], weight)
-            fitted = _Groups(items, labels, order[n_held:], weight)
+            held_rows = order[:n_held]
+            fit_rows = order[n_held:]
+            labels = _labels(y, self.n_bins, fit_rows=fit_rows)
+            n_labels = int(labels.max()) + 1
+            held = _Groups(items, labels, held_rows, weight)
+            fitted = _Groups(items, labels, fit_rows, weight)
         head = torch.nn.Linear(network.width, n_labels)
         with torch.no_grad():
             head.weight.copy_(
@@ -316,16 +319,23 @@ def _stratified_holdout(
     )
 
 
-def _labels(y: _typing.FloatArray, n_bins: int) -> Any:
-    """Each target's bin, between quantiles of the targets.
+def _labels(
+    y: _typing.FloatArray,
+    n_bins: int,
+    fit_rows: _typing.IntArray | None = None,
+) -> npt.NDArray[np.int64]:
+    """Each target's bin, between quantiles of the training targets.
 
     Args:
         y: The targets, finite, shape (n,).
         n_bins: The most bins.
+        fit_rows: Positions of the rows whose targets set the quantile
+            edges; ``None`` uses every row of ``y``.
 
     Returns:
         The labels, an int64 array of shape (n,), from 0 to the number of
         distinct inner edges.
     """
-    inner = np.quantile(y, np.linspace(0.0, 1.0, n_bins + 1)[1:-1])
+    reference = y if fit_rows is None else y[fit_rows]
+    inner = np.quantile(reference, np.linspace(0.0, 1.0, n_bins + 1)[1:-1])
     return np.searchsorted(np.unique(inner), y, side="right").astype(np.int64)
