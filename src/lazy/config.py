@@ -8,9 +8,12 @@ JSON-safe dictionary tagged with ``schema_version``, ``lazy_version``, and
 using a static allowlist of concrete public :mod:`lazy` and
 scikit-learn estimators without dynamic imports.
 
-Fitted state, context rows, weights, callables, RNG instances, and
-``joblib.Memory`` objects are never exported. Local ``cache`` and ``memory``
-paths are refused unless ``include_paths=True``.
+Fitted state, context rows, weights, callables, kernel objects, RNG
+instances, and ``joblib.Memory`` objects are never exported. Non-finite floats
+(``NaN``, ``inf``, ``-inf``) are encoded with a tagged object so strict RFC
+8259 JSON (``allow_nan=False``) round-trips them cleanly; ``Grid`` edges must
+remain finite. Local ``cache`` and ``memory`` paths are refused unless
+``include_paths=True``.
 
 Typical usage example::
 
@@ -64,34 +67,23 @@ _ENVELOPE_KEYS = frozenset(
 _ESTIMATOR_KEYS = frozenset({"class", "params"})
 _TAGGED_ESTIMATOR_KEYS = frozenset({_TYPE_TAG, "class", "params"})
 _TUPLE_KEYS = frozenset({_TYPE_TAG, "items"})
+_FLOAT_KEYS = frozenset({_TYPE_TAG, "value"})
 _GRID_KEYS = frozenset({_TYPE_TAG, "edges", "normalization"})
 _TIMEDELTA_KEYS = frozenset({_TYPE_TAG, "value"})
 _NDARRAY_KEYS = frozenset({_TYPE_TAG, "dtype", "shape", "values"})
 _DTYPE_KEYS = frozenset({_TYPE_TAG, "name"})
 _MAPPING_KEYS = frozenset({_TYPE_TAG, "entries"})
+_NONFINITE_FLOATS: dict[str, float] = {
+    "nan": math.nan,
+    "inf": math.inf,
+    "-inf": -math.inf,
+}
 _SOURCE_FIELDS = tuple(f.name for f in dataclasses.fields(tabularizer.Source))
 _SOURCE_KEYS = frozenset({_TYPE_TAG, *_SOURCE_FIELDS})
 _SUPERVISED_FIELDS = tuple(
     f.name for f in dataclasses.fields(_training.Supervised)
 )
 _SUPERVISED_KEYS = frozenset({_TYPE_TAG, *_SUPERVISED_FIELDS})
-_ALLOWED_NDARRAY_DTYPES: dict[str, np.dtype[Any]] = {
-    name: np.dtype(name)
-    for name in (
-        "bool",
-        "int8",
-        "int16",
-        "int32",
-        "int64",
-        "uint8",
-        "uint16",
-        "uint32",
-        "uint64",
-        "float16",
-        "float32",
-        "float64",
-    )
-}
 _SCALAR_DTYPE_CLASSES: dict[str, type[Any]] = {
     "bool": np.bool_,
     "int8": np.int8,
@@ -113,15 +105,14 @@ _UNICODE_DTYPE_RE = re.compile(r"^[<>=]?U([0-9]+)$")
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
-def _class_key(cls: type[Any]) -> str:
-    """Returns the canonical ``<module>.<qualname>`` key for a class."""
-    return f"{cls.__module__}.{cls.__qualname__}"
-
-
 def _collect_estimators(
-    module: Any, out: dict[str, type[sklearn_base.BaseEstimator]]
+    module: Any,
+    by_path: dict[str, type[sklearn_base.BaseEstimator]],
+    paths_by_class: dict[type[sklearn_base.BaseEstimator], list[str]],
 ) -> None:
-    """Adds concrete public ``BaseEstimator`` subclasses from ``module``."""
+    """Adds concrete public ``BaseEstimator`` subclasses owned by ``module``."""
+    mod_name = module.__name__
+    mod_prefix = f"{mod_name}."
     names = getattr(module, "__all__", None)
     if names is not None:
         candidates = (
@@ -135,19 +126,27 @@ def _collect_estimators(
             for name, obj in inspect.getmembers(module, inspect.isclass)
             if not name.startswith("_")
         )
-    for _, obj in candidates:
+    for name, obj in candidates:
         if not inspect.isclass(obj):
             continue
         if not issubclass(obj, sklearn_base.BaseEstimator):
             continue
         if obj is sklearn_base.BaseEstimator or inspect.isabstract(obj):
             continue
-        out[_class_key(obj)] = obj
+        owner = obj.__module__
+        if owner != mod_name and not owner.startswith(mod_prefix):
+            continue
+        public_path = f"{mod_name}.{name}"
+        by_path[public_path] = obj
+        paths_by_class.setdefault(obj, []).append(public_path)
 
 
 @functools.cache
-def _allowlist() -> dict[str, type[sklearn_base.BaseEstimator]]:
-    """Builds the static estimator allowlist without dynamic imports.
+def _registry() -> tuple[
+    dict[str, type[sklearn_base.BaseEstimator]],
+    dict[type[sklearn_base.BaseEstimator], str],
+]:
+    """Builds public allowlist and canonical path maps without dynamic imports.
 
     Imports the public :mod:`lazy` and scikit-learn estimator modules
     explicitly rather than calling :func:`sklearn.utils.all_estimators`, which
@@ -191,6 +190,7 @@ def _allowlist() -> dict[str, type[sklearn_base.BaseEstimator]]:
     from sklearn.feature_extraction import image as sk_fe_image  # noqa: PLC0415
     from sklearn.feature_extraction import text as sk_fe_text  # noqa: PLC0415
 
+    import lazy  # noqa: PLC0415
     from lazy import augment  # noqa: PLC0415
     from lazy import calibration  # noqa: PLC0415
     from lazy import encoders  # noqa: PLC0415
@@ -201,8 +201,10 @@ def _allowlist() -> dict[str, type[sklearn_base.BaseEstimator]]:
     from lazy import text  # noqa: PLC0415
     from lazy import time as lazy_time  # noqa: PLC0415
 
-    allowed: dict[str, type[sklearn_base.BaseEstimator]] = {}
+    by_path: dict[str, type[sklearn_base.BaseEstimator]] = {}
+    paths_by_class: dict[type[sklearn_base.BaseEstimator], list[str]] = {}
     lazy_modules = (
+        lazy,
         augment,
         calibration,
         encoders,
@@ -214,7 +216,7 @@ def _allowlist() -> dict[str, type[sklearn_base.BaseEstimator]]:
         lazy_time,
     )
     for mod in lazy_modules:
-        _collect_estimators(mod, allowed)
+        _collect_estimators(mod, by_path, paths_by_class)
 
     sklearn_modules = (
         sk_calibration,
@@ -253,20 +255,23 @@ def _allowlist() -> dict[str, type[sklearn_base.BaseEstimator]]:
         sk_tree,
     )
     for mod in sklearn_modules:
-        _collect_estimators(mod, allowed)
+        _collect_estimators(mod, by_path, paths_by_class)
 
-    # Guarantee the core scikit-learn meta-estimators are always registered.
-    for cls in (
-        sk_pipeline.Pipeline,
-        sk_compose.ColumnTransformer,
-        sk_pipeline.FeatureUnion,
-        sk_compose.TransformedTargetRegressor,
-        sk_ms.GridSearchCV,
-        sk_ms.RandomizedSearchCV,
-    ):
-        allowed[_class_key(cls)] = cls
+    canonical = {
+        cls: min(paths, key=lambda path: (path.count("."), path))
+        for cls, paths in paths_by_class.items()
+    }
+    return by_path, canonical
 
-    return allowed
+
+def _allowlist() -> dict[str, type[sklearn_base.BaseEstimator]]:
+    """Returns the static mapping from public class path to estimator class."""
+    return _registry()[0]
+
+
+def _canonical_paths() -> dict[type[sklearn_base.BaseEstimator], str]:
+    """Returns the canonical shortest public path for each allowed class."""
+    return _registry()[1]
 
 
 def _is_torch_module(value: object) -> bool:
@@ -287,6 +292,24 @@ def _child_key_path(path: str, key: object) -> str:
     return f"{path}[{key!r}]"
 
 
+def _encode_float_scalar(value: float) -> float | dict[str, str]:
+    """Encodes a Python float, tagging non-finite values for RFC 8259 JSON."""
+    if math.isnan(value):
+        return {_TYPE_TAG: "float", "value": "nan"}
+    if math.isinf(value):
+        return {_TYPE_TAG: "float", "value": "inf" if value > 0 else "-inf"}
+    return value
+
+
+def _encode_ndarray_floats(values: Any) -> Any:
+    """Recursively tags non-finite floats inside ``ndarray.tolist()`` output."""
+    if isinstance(values, list):
+        return [_encode_ndarray_floats(item) for item in values]
+    if isinstance(values, float):
+        return _encode_float_scalar(values)
+    return values
+
+
 def _encode_ndarray(value: np.ndarray[Any, Any], path: str) -> dict[str, Any]:
     """Encodes a numeric, boolean, or Unicode NumPy array as tagged JSON.
 
@@ -296,28 +319,27 @@ def _encode_ndarray(value: np.ndarray[Any, Any], path: str) -> dict[str, Any]:
 
     Returns:
         Tagged dictionary holding ``dtype``, ``shape``, and nested ``values``.
+        Non-finite entries in floating-point arrays are encoded using the
+        ``"float"`` tag.
 
     Raises:
         TypeError: If ``value`` has a structured, object, complex, bytes, or
             other unsupported dtype.
-        ValueError: If a floating-point array contains ``NaN`` or infinity.
     """
     dt = value.dtype
     if dt.names is not None or dt.subdtype is not None:
         raise TypeError(
             f"{path}: ndarray dtype {dt!r} is not supported in config JSON"
         )
-    if dt.kind == "f" and dt.name in _ALLOWED_NDARRAY_DTYPES:
-        if value.size > 0 and not np.isfinite(value).all():
-            raise ValueError(
-                f"{path}: non-finite values in ndarray are not valid RFC 8259 "
-                "JSON"
-            )
+    if dt.kind == "f" and dt.name in _SCALAR_DTYPE_CLASSES:
         dtype_name = dt.name
-    elif dt.kind in ("b", "i", "u") and dt.name in _ALLOWED_NDARRAY_DTYPES:
+        encoded_values: Any = _encode_ndarray_floats(value.tolist())
+    elif dt.kind in ("b", "i", "u") and dt.name in _SCALAR_DTYPE_CLASSES:
         dtype_name = dt.name
+        encoded_values = value.tolist()
     elif dt.kind == "U":
         dtype_name = f"U{dt.itemsize // 4}"
+        encoded_values = value.tolist()
     else:
         raise TypeError(
             f"{path}: ndarray dtype {dt!r} is not supported in config JSON"
@@ -326,7 +348,7 @@ def _encode_ndarray(value: np.ndarray[Any, Any], path: str) -> dict[str, Any]:
         _TYPE_TAG: "ndarray",
         "dtype": dtype_name,
         "shape": [int(dim) for dim in value.shape],
-        "values": value.tolist(),
+        "values": encoded_values,
     }
 
 
@@ -339,10 +361,12 @@ def _encode_estimator(
     tagged: bool,
 ) -> dict[str, Any]:
     """Encodes an allowlisted estimator's unfitted constructor parameters."""
-    class_name = _class_key(type(estimator))
-    if class_name not in _allowlist():
+    cls = type(estimator)
+    class_name = _canonical_paths().get(cls)
+    if class_name is None:
+        fallback = f"{cls.__module__}.{cls.__qualname__}"
         raise ValueError(
-            f"{path}: estimator class {class_name!r} is not in the static "
+            f"{path}: estimator class {fallback!r} is not in the static "
             "estimator allowlist"
         )
     obj_id = id(estimator)
@@ -404,22 +428,13 @@ def _encode_value(
     if value is None or isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError(
-                f"{path}: non-finite float {value!r} is not valid RFC 8259 JSON"
-            )
-        return value
+        return _encode_float_scalar(value)
     if isinstance(value, np.bool_):
         return bool(value)
     if isinstance(value, np.integer):
         return int(value)
     if isinstance(value, np.floating):
-        scalar = float(value)
-        if not math.isfinite(scalar):
-            raise ValueError(
-                f"{path}: non-finite float {value!r} is not valid RFC 8259 JSON"
-            )
-        return scalar
+        return _encode_float_scalar(float(value))
     if isinstance(value, joblib.Memory):
         raise TypeError(
             f"{path}: joblib.Memory is not serializable to portable config "
@@ -633,21 +648,49 @@ def _require_exact_keys(
         )
 
 
-def _validate_ndarray_values(
+def _decode_nonfinite_float(payload: Mapping[Any, Any], path: str) -> float:
+    """Decodes a tagged non-finite float (``nan``, ``inf``, or ``-inf``)."""
+    _require_exact_keys(payload, _FLOAT_KEYS, path)
+    raw = payload["value"]
+    if not isinstance(raw, str) or raw not in _NONFINITE_FLOATS:
+        raise ValueError(
+            f"{path}.value: expected one of {sorted(_NONFINITE_FLOATS)}, "
+            f"got {raw!r}"
+        )
+    return _NONFINITE_FLOATS[raw]
+
+
+def _decode_ndarray_values(
     values: Any, shape: tuple[int, ...], kind: str, path: str
-) -> None:
-    """Validates that nested JSON ``values`` match ``shape`` and ``kind``."""
+) -> Any:
+    """Validates nested JSON ``values`` and decodes tagged non-finite floats."""
     if not shape:
+        if kind == "f":
+            if isinstance(values, Mapping) and _TYPE_TAG in values:
+                tag = values[_TYPE_TAG]
+                if tag != "float":
+                    raise ValueError(
+                        f"{path}: unexpected {_TYPE_TAG!r} tag {tag!r} in "
+                        "float ndarray"
+                    )
+                return _decode_nonfinite_float(values, path)
+            if isinstance(values, (int, float)) and not isinstance(
+                values, bool
+            ):
+                if not math.isfinite(float(values)):
+                    raise ValueError(
+                        f"{path}: non-finite float {values!r} is not valid "
+                        "RFC 8259 JSON"
+                    )
+                return values
+            raise ValueError(
+                f"{path}: ndarray element {values!r} does not match dtype kind "
+                f"{kind!r}"
+            )
         if kind == "b":
             valid = isinstance(values, bool)
         elif kind in ("i", "u"):
             valid = isinstance(values, int) and not isinstance(values, bool)
-        elif kind == "f":
-            valid = (
-                isinstance(values, (int, float))
-                and not isinstance(values, bool)
-                and math.isfinite(float(values))
-            )
         else:
             valid = isinstance(values, str)
         if not valid:
@@ -655,7 +698,7 @@ def _validate_ndarray_values(
                 f"{path}: ndarray element {values!r} does not match dtype kind "
                 f"{kind!r}"
             )
-        return
+        return values
     if not isinstance(values, list):
         raise ValueError(
             f"{path}: expected list for ndarray axis of length {shape[0]}, "
@@ -667,8 +710,10 @@ def _validate_ndarray_values(
             f"shape {shape}"
         )
     rest = shape[1:]
-    for index, item in enumerate(values):
-        _validate_ndarray_values(item, rest, kind, f"{path}[{index}]")
+    return [
+        _decode_ndarray_values(item, rest, kind, f"{path}[{index}]")
+        for index, item in enumerate(values)
+    ]
 
 
 def _decode_ndarray(
@@ -680,8 +725,8 @@ def _decode_ndarray(
     if not isinstance(dtype_name, str):
         raise ValueError(f"{path}.dtype: expected str")
     unicode_match = _UNICODE_DTYPE_RE.match(dtype_name)
-    if dtype_name in _ALLOWED_NDARRAY_DTYPES:
-        dt = _ALLOWED_NDARRAY_DTYPES[dtype_name]
+    if dtype_name in _SCALAR_DTYPE_CLASSES:
+        dt = np.dtype(_SCALAR_DTYPE_CLASSES[dtype_name])
     elif unicode_match is not None:
         dt = np.dtype(f"U{unicode_match.group(1)}")
     else:
@@ -697,19 +742,15 @@ def _decode_ndarray(
             f"{path}.shape: expected list of non-negative integers"
         )
     shape = tuple(raw_shape)
-    values = payload["values"]
-    _validate_ndarray_values(values, shape, dt.kind, f"{path}.values")
+    decoded_values = _decode_ndarray_values(
+        payload["values"], shape, dt.kind, f"{path}.values"
+    )
     if 0 in shape:
         return np.empty(shape, dtype=dt)
-    arr = np.asarray(values, dtype=dt)
+    arr = np.asarray(decoded_values, dtype=dt)
     if arr.shape != shape:
         raise ValueError(
             f"{path}.values: decoded shape {arr.shape} does not match {shape}"
-        )
-    if dt.kind == "f" and not np.isfinite(arr).all():
-        raise ValueError(
-            f"{path}.values: non-finite values in ndarray are not valid "
-            "RFC 8259 JSON"
         )
     return arr
 
@@ -908,6 +949,8 @@ def _decode_value(
                     _decode_value(item, f"{path}.items[{index}]", allowlist)
                     for index, item in enumerate(items)
                 )
+            if tag == "float":
+                return _decode_nonfinite_float(value, path)
             if tag == "grid":
                 return _decode_grid(value, path)
             if tag == "source":
@@ -957,9 +1000,12 @@ def to_config(
 
     Only constructor parameters returned by ``get_params(deep=False)`` are
     exported recursively, even when ``estimator`` is fitted. No fitted
-    attributes, context rows, weights, callables, RNG instances, or
-    ``joblib.Memory`` objects are included. The returned dictionary is strict
-    RFC 8259 JSON (passing ``json.dumps(cfg, allow_nan=False)``).
+    attributes, context rows, weights, callables, kernel objects, RNG
+    instances, or ``joblib.Memory`` objects are included. Class names are
+    written using canonical public paths (never private ``_`` modules).
+    Non-finite floats (``NaN``, ``inf``, ``-inf``) are tagged so the returned
+    dictionary is strict RFC 8259 JSON (passing
+    ``json.dumps(cfg, allow_nan=False)``).
 
     Args:
         estimator: Concrete allowlisted :mod:`lazy` or scikit-learn
@@ -974,12 +1020,12 @@ def to_config(
     Raises:
         TypeError: If ``estimator`` is not a ``BaseEstimator`` or any
             parameter contains an unserializable object such as a
-            ``torch.nn.Module``, callable, ``joblib.Memory``, RNG instance, or
-            unsupported NumPy dtype.
+            ``torch.nn.Module``, callable, kernel object, ``joblib.Memory``,
+            RNG instance, or unsupported NumPy dtype.
         ValueError: If ``estimator`` (or a nested estimator) is outside the
-            static allowlist, any float/array value is non-finite, a reference
-            cycle is present, or a local ``cache``/``memory`` path is found
-            while ``include_paths=False``.
+            static allowlist, ``Grid`` edges are non-finite, a reference cycle
+            is present, or a local ``cache``/``memory`` path is found while
+            ``include_paths=False``.
     """
     if not isinstance(estimator, sklearn_base.BaseEstimator):
         raise TypeError(
@@ -1007,9 +1053,10 @@ def to_config(
 def from_config(config: Mapping[str, Any]) -> sklearn_base.BaseEstimator:
     """Reconstructs an unfitted estimator from a :func:`to_config` dictionary.
 
-    Instantiates classes exclusively from a static allowlist of concrete public
-    :mod:`lazy` and scikit-learn estimators. Never imports modules from
-    class names stored in ``config``.
+    Instantiates classes exclusively from a static allowlist of canonical
+    public :mod:`lazy` and scikit-learn estimator paths (private ``_`` module
+    paths are refused). Never imports modules from class names stored in
+    ``config``.
 
     Args:
         config: Versioned RFC 8259 JSON-compatible dictionary produced by
@@ -1023,8 +1070,8 @@ def from_config(config: Mapping[str, Any]) -> sklearn_base.BaseEstimator:
         TypeError: If ``config`` is not a mapping or contains a non-JSON value
             type.
         ValueError: If ``schema_version`` is missing or unsupported, the
-            envelope or a tagged value is malformed, a float or array element
-            is non-finite, or a class name is not in the static allowlist.
+            envelope or a tagged value is malformed, a bare non-finite float is
+            encountered, or a class name is not in the static allowlist.
     """
     if not isinstance(config, Mapping):
         raise TypeError(

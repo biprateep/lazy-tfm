@@ -66,13 +66,20 @@ with open("config.json", encoding="utf-8") as handle:
 ```
 
 The document is strict RFC 8259 JSON carrying `schema_version: 1`,
-`lazy_version`, and `sklearn_version`, and {func}`~lazy.from_config` resolves
-classes exclusively from a static allowlist of public `lazy` and `scikit-learn`
-estimators. Constructor settings such as `y_grid` and `class_prior` are
-exported verbatim, while fitted attributes, context rows, weights, callables,
-RNG objects, and `joblib.Memory` instances are never written. Local `cache`
-and `memory` paths are refused unless you pass `include_paths=True`. Fitted
-state and training context stay in trusted `pickle` or `joblib` files.
+`lazy_version`, and `sklearn_version`, with canonical public class paths
+(private `_` modules are neither written nor accepted).
+{func}`~lazy.from_config` resolves classes exclusively from a static allowlist
+of public `lazy` and `scikit-learn` estimators. Non-finite floats (`NaN`,
+`inf`, `-inf`), including inside floating-point NumPy arrays, are encoded with
+tagged objects so estimators such as `SimpleImputer()` and `GridSearchCV`
+export cleanly while `allow_nan=False` holds; `Grid` edges must remain finite.
+Constructor settings such as `y_grid` and `class_prior` are exported verbatim,
+while fitted attributes, context rows, weights, RNG objects, and
+`joblib.Memory` instances are never written. In a `scikit-learn` step, a
+function (such as the `score_func` of `SelectKBest`) and a kernel object (such
+as a Gaussian-process kernel) are refused. Local `cache` and `memory` paths are
+refused unless you pass `include_paths=True`. Fitted state and training context
+stay in trusted `pickle` or `joblib` files.
 
 ## Across versions
 

@@ -6,9 +6,11 @@ import builtins
 import importlib
 import inspect
 import json
+import math
 import pathlib
 import subprocess
 import sys
+import warnings
 
 import fakes
 import joblib
@@ -17,11 +19,15 @@ import pandas as pd
 import pytest
 import sklearn
 from sklearn import base as sklearn_base
+from sklearn import cluster
 from sklearn import compose
+from sklearn import gaussian_process
+from sklearn import impute
 from sklearn import linear_model
 from sklearn import model_selection
 from sklearn import pipeline as sk_pipeline
 from sklearn import preprocessing
+from sklearn import svm
 from sklearn import utils as sk_utils
 import tiny_classifiers
 
@@ -95,6 +101,22 @@ def _assert_value_equal(actual, expected):
         for key in expected:
             _assert_value_equal(actual[key], expected[key])
         return
+    if isinstance(expected, (bool, np.bool_)):
+        assert type(actual) is bool
+        assert actual == bool(expected)
+        return
+    if isinstance(expected, (int, np.integer)):
+        assert type(actual) is int
+        assert actual == int(expected)
+        return
+    if isinstance(expected, (float, np.floating)):
+        assert type(actual) is float
+        expected_float = float(expected)
+        if math.isnan(expected_float):
+            assert math.isnan(actual)
+        else:
+            assert actual == expected_float
+        return
     assert type(actual) is type(expected)
     assert actual == expected
 
@@ -137,6 +159,15 @@ def test_envelope_metadata_and_strict_json():
     assert cfg["schema_version"] == 1
     assert cfg["lazy_version"] == lazy.__version__
     assert cfg["sklearn_version"] == sklearn.__version__
+    assert cfg["estimator"]["class"] == "lazy.LazyPipeline"
+    assert (
+        cfg["estimator"]["params"]["steps"][0]["items"][1]["class"]
+        == "sklearn.preprocessing.StandardScaler"
+    )
+    assert (
+        cfg["estimator"]["params"]["steps"][1]["items"][1]["class"]
+        == "lazy.LazyModel"
+    )
     _assert_estimator_equal(restored, est)
     assert isinstance(restored.transform_input, tuple)
 
@@ -317,6 +348,10 @@ def test_roundtrip_class_prior_and_ensemble():
         np.array(3.5, dtype=np.float64),
         np.empty((0, 3), dtype=np.float64),
         np.empty((2, 0), dtype=np.int64),
+        np.array([0.0, np.nan, np.inf, -np.inf], dtype=np.float64),
+        np.array([[1.0, np.nan], [-np.inf, np.inf]], dtype=np.float32),
+        np.array([np.nan, np.inf, -np.inf, 2.5], dtype=np.float16),
+        np.array(np.nan, dtype=np.float64),
     ],
     ids=[
         "float64",
@@ -329,6 +364,10 @@ def test_roundtrip_class_prior_and_ensemble():
         "scalar-0d",
         "empty-0x3",
         "empty-2x0",
+        "float64-nonfinite",
+        "float32-nonfinite",
+        "float16-nonfinite",
+        "scalar-0d-nan",
     ],
 )
 def test_roundtrip_ndarrays(arr):
@@ -353,6 +392,46 @@ def test_roundtrip_numpy_scalars():
     assert type(restored.feature_shuffle) is bool
 
 
+def test_roundtrip_nonfinite_floats_and_estimators():
+    for raw, tag_val in (
+        (float("nan"), "nan"),
+        (float("inf"), "inf"),
+        (float("-inf"), "-inf"),
+        (np.float64("nan"), "nan"),
+        (np.float32("-inf"), "-inf"),
+        (np.float16("inf"), "inf"),
+    ):
+        est = lazy.LazyModel("tabpfn", softmax_temperature=raw)
+        cfg, _, restored = _json_roundtrip(est)
+        assert cfg["estimator"]["params"]["softmax_temperature"] == {
+            "__lazy_type__": "float",
+            "value": tag_val,
+        }
+        expected = float(raw)
+        actual = restored.softmax_temperature
+        assert type(actual) is float
+        if math.isnan(expected):
+            assert math.isnan(actual)
+        else:
+            assert actual == expected
+
+    nonfinite_estimators = [
+        impute.SimpleImputer(),
+        impute.KNNImputer(),
+        impute.MissingIndicator(),
+        preprocessing.OrdinalEncoder(),
+        impute.IterativeImputer(),
+        cluster.OPTICS(),
+        linear_model.RANSACRegressor(),
+        model_selection.GridSearchCV(
+            preprocessing.StandardScaler(), {"with_mean": [True, False]}
+        ),
+    ]
+    for est in nonfinite_estimators:
+        _, _, restored = _json_roundtrip(est)
+        _assert_estimator_equal(restored, est)
+
+
 def test_roundtrip_sklearn_meta_estimators():
     meta_estimators = [
         sk_pipeline.Pipeline([("s", preprocessing.StandardScaler())]),
@@ -365,37 +444,27 @@ def test_roundtrip_sklearn_meta_estimators():
             transformer=preprocessing.StandardScaler(),
         ),
         model_selection.GridSearchCV(
-            linear_model.Ridge(),
-            param_grid={"alpha": [0.1, 1.0]},
-            error_score="raise",
+            linear_model.Ridge(), param_grid={"alpha": [0.1, 1.0]}
         ),
         model_selection.RandomizedSearchCV(
             linear_model.Ridge(),
             param_distributions={"alpha": [0.1, 1.0, 10.0]},
             n_iter=2,
             random_state=0,
-            error_score="raise",
         ),
     ]
     for est in meta_estimators:
         _, _, restored = _json_roundtrip(est)
         _assert_estimator_equal(restored, est)
 
-    # Default GridSearchCV uses error_score=np.nan, which RFC 8259 refuses.
-    with pytest.raises(ValueError, match=r"estimator\.params\.error_score"):
-        lazy.to_config(
-            model_selection.GridSearchCV(
-                linear_model.Ridge(), param_grid={"alpha": [1.0]}
-            )
-        )
-
 
 def test_allowlist_covers_sklearn_and_lazy_without_importing_torch():
     code = (
         "import sys, lazy; from lazy import config; "
         "allowed = config._allowlist(); "
+        "canonical = config._canonical_paths(); "
         "assert 'torch' not in sys.modules; "
-        "print(len(allowed))"
+        "print(len(allowed), len(canonical))"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
@@ -403,14 +472,27 @@ def test_allowlist_covers_sklearn_and_lazy_without_importing_torch():
         text=True,
         check=True,
     )
-    assert int(proc.stdout.strip()) > 200
+    n_allowed, n_canonical = map(int, proc.stdout.strip().split())
+    assert n_allowed >= n_canonical > 200
 
     allowed = lazy_config._allowlist()
+    canonical = lazy_config._canonical_paths()
     for _, cls in sk_utils.all_estimators():
-        key = f"{cls.__module__}.{cls.__qualname__}"
-        assert key in allowed
+        assert cls in canonical
+        assert allowed[canonical[cls]] is cls
+
+    for name in (
+        "Pipeline",
+        "ColumnTransformer",
+        "FeatureUnion",
+        "TransformedTargetRegressor",
+        "GridSearchCV",
+        "RandomizedSearchCV",
+    ):
+        assert any(cls.__name__ == name for cls in allowed.values())
 
     for mod in (
+        lazy,
         augment,
         lazy.calibration,
         encoders,
@@ -428,8 +510,130 @@ def test_allowlist_covers_sklearn_and_lazy_without_importing_torch():
                 and issubclass(obj, sklearn_base.BaseEstimator)
                 and not inspect.isabstract(obj)
             ):
-                key = f"{obj.__module__}.{obj.__qualname__}"
-                assert key in allowed
+                assert obj in canonical
+                assert allowed[canonical[obj]] is obj
+
+
+def test_canonical_public_paths_and_private_paths_refused():
+    allowed = lazy_config._allowlist()
+    canonical = lazy_config._canonical_paths()
+
+    for path in allowed:
+        assert not any(part.startswith("_") for part in path.split(".")), path
+    for path in canonical.values():
+        assert not any(part.startswith("_") for part in path.split(".")), path
+
+    assert canonical[lazy.LazyModel] == "lazy.LazyModel"
+    assert canonical[lazy.Tabularizer] == "lazy.Tabularizer"
+    assert canonical[lazy.LazyPipeline] == "lazy.LazyPipeline"
+    assert (
+        canonical[preprocessing.StandardScaler]
+        == "sklearn.preprocessing.StandardScaler"
+    )
+    assert canonical[svm.LinearSVC] == "sklearn.svm.LinearSVC"
+    assert (
+        canonical[encoders.AdaptiveReducer] == "lazy.encoders.AdaptiveReducer"
+    )
+
+    # Secondary public paths still reconstruct cleanly.
+    for secondary, expected_cls in (
+        ("lazy.models.LazyModel", lazy.LazyModel),
+        ("lazy.encoders.Tabularizer", lazy.Tabularizer),
+        ("lazy.pipeline.LazyPipeline", lazy.LazyPipeline),
+    ):
+        restored = lazy.from_config(
+            {
+                "schema_version": 1,
+                "estimator": {"class": secondary, "params": {}},
+            }
+            if expected_cls is not lazy.LazyPipeline
+            else {
+                "schema_version": 1,
+                "estimator": {
+                    "class": secondary,
+                    "params": {
+                        "steps": [
+                            {
+                                "__lazy_type__": "tuple",
+                                "items": [
+                                    "m",
+                                    {
+                                        "__lazy_type__": "estimator",
+                                        "class": "lazy.models.LazyModel",
+                                        "params": {},
+                                    },
+                                ],
+                            }
+                        ]
+                    },
+                },
+            }
+        )
+        assert type(restored) is expected_cls
+
+    # Private module paths are never written and are refused on load.
+    for private_path in (
+        "sklearn.preprocessing._data.StandardScaler",
+        "lazy.models.lazy_model.LazyModel",
+        "lazy.encoders._adaptive.AdaptiveReducer",
+    ):
+        with pytest.raises(ValueError, match="not in the static estimator"):
+            lazy.from_config(
+                {
+                    "schema_version": 1,
+                    "estimator": {"class": private_path, "params": {}},
+                }
+            )
+
+
+def test_all_default_estimators_roundtrip():
+    canonical = lazy_config._canonical_paths()
+    ok = 0
+    no_default = 0
+    refused: dict[str, str] = {}
+    for cls, class_path in sorted(canonical.items(), key=lambda item: item[1]):
+        if cls is lazy_time.Spectrum:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)
+                est = cls()
+                _, _, restored = _json_roundtrip(est)
+            _assert_estimator_equal(restored, est)
+            ok += 1
+            continue
+        try:
+            est = cls()
+        except TypeError:
+            no_default += 1
+            continue
+        try:
+            _, _, restored = _json_roundtrip(est)
+        except TypeError as err:
+            refused[cls.__name__] = str(err)
+            continue
+        _assert_estimator_equal(restored, est)
+        ok += 1
+
+    assert ok > 180
+    assert no_default > 0
+    assert set(refused) == {
+        "FeatureAgglomeration",
+        "GenericUnivariateSelect",
+        "SelectFdr",
+        "SelectFpr",
+        "SelectFwe",
+        "SelectKBest",
+        "SelectPercentile",
+    }
+    for name, message in refused.items():
+        assert "callable" in message, f"{name}: {message}"
+
+
+def test_gaussian_process_kernel_refused():
+    est = gaussian_process.GaussianProcessRegressor(
+        kernel=gaussian_process.kernels.RBF()
+    )
+    with pytest.raises(TypeError, match=r"estimator\.params\.kernel"):
+        lazy.to_config(est)
 
 
 def test_bit_identical_cpu_predictions_after_roundtrip(monkeypatch, tmp_path):
@@ -546,47 +750,30 @@ def test_forged_class_refused_without_import(monkeypatch, forged_class):
 @pytest.mark.parametrize(
     "bad_cfg",
     [
-        {
-            "estimator": {
-                "class": "lazy.models.lazy_model.LazyModel",
-                "params": {},
-            }
-        },
+        {"estimator": {"class": "lazy.LazyModel", "params": {}}},
         {
             "schema_version": 99,
-            "estimator": {
-                "class": "lazy.models.lazy_model.LazyModel",
-                "params": {},
-            },
+            "estimator": {"class": "lazy.LazyModel", "params": {}},
         },
         {
             "schema_version": True,
-            "estimator": {
-                "class": "lazy.models.lazy_model.LazyModel",
-                "params": {},
-            },
+            "estimator": {"class": "lazy.LazyModel", "params": {}},
         },
         {
             "schema_version": 1,
             "extra": "nope",
-            "estimator": {
-                "class": "lazy.models.lazy_model.LazyModel",
-                "params": {},
-            },
+            "estimator": {"class": "lazy.LazyModel", "params": {}},
         },
         {
             "schema_version": 1,
             "lazy_version": 123,
-            "estimator": {
-                "class": "lazy.models.lazy_model.LazyModel",
-                "params": {},
-            },
+            "estimator": {"class": "lazy.LazyModel", "params": {}},
         },
         {"schema_version": 1},
         {
             "schema_version": 1,
             "estimator": {
-                "class": "lazy.models.lazy_model.LazyModel",
+                "class": "lazy.LazyModel",
                 "params": {"y_grid": {"__lazy_type__": "bogus"}},
             },
         },
@@ -600,17 +787,11 @@ def test_malformed_envelope_and_unknown_tag_refused(bad_cfg):
 @pytest.mark.parametrize(
     "bad_value", [float("inf"), float("-inf"), float("nan")]
 )
-def test_nonfinite_floats_refused(bad_value):
-    est = lazy.LazyModel("tabpfn", softmax_temperature=bad_value)
-    with pytest.raises(
-        ValueError, match=r"estimator\.params\.softmax_temperature"
-    ):
-        lazy.to_config(est)
-
+def test_bare_nonfinite_floats_refused_on_load(bad_value):
     cfg = {
         "schema_version": 1,
         "estimator": {
-            "class": "lazy.models.lazy_model.LazyModel",
+            "class": "lazy.LazyModel",
             "params": {"softmax_temperature": bad_value},
         },
     }
@@ -619,19 +800,87 @@ def test_nonfinite_floats_refused(bad_value):
     ):
         lazy.from_config(cfg)
 
+    arr_cfg = {
+        "schema_version": 1,
+        "estimator": {
+            "class": "lazy.LazyModel",
+            "params": {
+                "y_grid": {
+                    "__lazy_type__": "ndarray",
+                    "dtype": "float64",
+                    "shape": [2],
+                    "values": [0.0, bad_value],
+                }
+            },
+        },
+    }
+    with pytest.raises(ValueError, match=r"estimator\.params\.y_grid\.values"):
+        lazy.from_config(arr_cfg)
 
-def test_nonfinite_ndarray_and_numpy_scalar_refused():
-    est_arr = lazy.LazyModel(
-        "tabpfn", y_grid=np.array([0.0, np.inf, 1.0], dtype=np.float64)
-    )
-    with pytest.raises(ValueError, match=r"estimator\.params\.y_grid"):
-        lazy.to_config(est_arr)
+    grid_cfg = {
+        "schema_version": 1,
+        "estimator": {
+            "class": "lazy.LazyModel",
+            "params": {
+                "y_grid": {
+                    "__lazy_type__": "grid",
+                    "edges": [0.0, bad_value, 2.0],
+                    "normalization": "histogram",
+                }
+            },
+        },
+    }
+    with pytest.raises(ValueError, match=r"estimator\.params\.y_grid\.edges"):
+        lazy.from_config(grid_cfg)
 
-    est_scalar = lazy.LazyModel("tabpfn", softmax_temperature=np.float64("nan"))
-    with pytest.raises(
-        ValueError, match=r"estimator\.params\.softmax_temperature"
+
+def test_malformed_float_tag_and_nonfinite_grid_refused():
+    for bad_tag in (
+        {"__lazy_type__": "float", "value": "bogus"},
+        {"__lazy_type__": "float", "value": "nan", "extra": 1},
+        {"__lazy_type__": "float"},
     ):
-        lazy.to_config(est_scalar)
+        cfg = {
+            "schema_version": 1,
+            "estimator": {
+                "class": "lazy.LazyModel",
+                "params": {"softmax_temperature": bad_tag},
+            },
+        }
+        with pytest.raises(
+            ValueError, match=r"estimator\.params\.softmax_temperature"
+        ):
+            lazy.from_config(cfg)
+
+    # Tagged non-finite float is rejected inside Grid edges and int ndarrays.
+    for param_val in (
+        {
+            "__lazy_type__": "grid",
+            "edges": [0.0, {"__lazy_type__": "float", "value": "nan"}, 2.0],
+            "normalization": "histogram",
+        },
+        {
+            "__lazy_type__": "ndarray",
+            "dtype": "int64",
+            "shape": [1],
+            "values": [{"__lazy_type__": "float", "value": "nan"}],
+        },
+        {
+            "__lazy_type__": "ndarray",
+            "dtype": "float64",
+            "shape": [1],
+            "values": [{"__lazy_type__": "tuple", "items": [1.0]}],
+        },
+    ):
+        cfg = {
+            "schema_version": 1,
+            "estimator": {
+                "class": "lazy.LazyModel",
+                "params": {"y_grid": param_val},
+            },
+        }
+        with pytest.raises(ValueError, match=r"estimator\.params\.y_grid"):
+            lazy.from_config(cfg)
 
 
 def test_torch_module_refused_with_full_path_without_importing_torch():
@@ -711,7 +960,7 @@ def test_forged_ndarray_and_mapping_errors_on_load():
     bad_dtype = {
         "schema_version": 1,
         "estimator": {
-            "class": "lazy.models.lazy_model.LazyModel",
+            "class": "lazy.LazyModel",
             "params": {
                 "y_grid": {
                     "__lazy_type__": "ndarray",
@@ -728,7 +977,7 @@ def test_forged_ndarray_and_mapping_errors_on_load():
     bad_shape = {
         "schema_version": 1,
         "estimator": {
-            "class": "lazy.models.lazy_model.LazyModel",
+            "class": "lazy.LazyModel",
             "params": {
                 "y_grid": {
                     "__lazy_type__": "ndarray",
@@ -745,7 +994,7 @@ def test_forged_ndarray_and_mapping_errors_on_load():
     dup_key = {
         "schema_version": 1,
         "estimator": {
-            "class": "lazy.models.lazy_model.LazyModel",
+            "class": "lazy.LazyModel",
             "params": {
                 "class_prior": {
                     "__lazy_type__": "mapping",
@@ -760,7 +1009,7 @@ def test_forged_ndarray_and_mapping_errors_on_load():
     unhashable_key = {
         "schema_version": 1,
         "estimator": {
-            "class": "lazy.models.lazy_model.LazyModel",
+            "class": "lazy.LazyModel",
             "params": {
                 "class_prior": {
                     "__lazy_type__": "mapping",
@@ -775,7 +1024,7 @@ def test_forged_ndarray_and_mapping_errors_on_load():
     bad_dtype_cls = {
         "schema_version": 1,
         "estimator": {
-            "class": "lazy.models.lazy_model.LazyModel",
+            "class": "lazy.LazyModel",
             "params": {"y_grid": {"__lazy_type__": "dtype", "name": "object"}},
         },
     }
