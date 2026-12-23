@@ -29,105 +29,55 @@ import lazy
 from lazy import encoders
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SELECTION_TABLES, CONFIRMATION_TABLES = (
-    _bss.SELECTION_TABLES,
-    _bss.CONFIRMATION_TABLES,
-)
+SELECTION_TABLES = _bss.SELECTION_TABLES
+CONFIRMATION_TABLES = _bss.CONFIRMATION_TABLES
 PILOT_TABLES: tuple[str, ...] = SELECTION_TABLES[:2]
-DEFAULT_MODELS, DEFAULT_FOLDS, DEFAULT_MAX_TEST = (
-    _bss.DEFAULT_MODELS,
-    _bss.DEFAULT_FOLDS,
-    _bss.DEFAULT_MAX_TEST,
-)
+DEFAULT_MODELS = _bss.DEFAULT_MODELS
+DEFAULT_FOLDS = _bss.DEFAULT_FOLDS
+DEFAULT_MAX_TEST = _bss.DEFAULT_MAX_TEST
 DEFAULT_CONTEXT_SIZES: tuple[int, ...] = (1024, 4096)
+REQUIRED_BACKENDS: tuple[str, ...] = ("tabpfn", "tabicl")
+REQUIRED_FOLDS: tuple[int, ...] = (0, 1, 2)
+REQUIRED_CONTEXT_SIZES: tuple[int, ...] = (1024, 4096)
 DEFAULT_SEED, DEFAULT_N_REFITS, DEFAULT_RIDGE_FOLDS = 0, 3, 5
 DEFAULT_RIDGE_ALPHAS: tuple[float, ...] = tuple(
     float(a) for a in np.logspace(-1, 5, 13)
 )
 BOOTSTRAP_DRAWS, BOOTSTRAP_SEED = _bss.BOOTSTRAP_DRAWS, _bss.BOOTSTRAP_SEED
-BASELINE, CURRENT_NETWORK, RIDGE_ARM = (
-    "default",
-    "adaptive_current",
-    "ridge_columns",
-)
+BASELINE, CURRENT_NETWORK = "default", "adaptive_current"
+RIDGE_ARM = "ridge_columns"
 REFERENCE_ARMS: tuple[str, ...] = ("tabular_only",)
 ARMS: tuple[str, ...] = (BASELINE, CURRENT_NETWORK, RIDGE_ARM, *REFERENCE_ARMS)
 CONFIRM_MIN_GAIN_RATIO, CONFIRM_TABLE_WORSE_RATIO = 0.99, 1.02
 CONFIRM_MAX_WORSE_TABLES = 3
 COLUMNS: tuple[str, ...] = (
-    "stage",
-    "dataset",
-    "fold",
-    "context_size",
-    "arm",
-    "backend",
-    "version",
-    "params",
-    "seed",
-    "refit",
-    "n_train",
-    "n_test",
-    "n_table_raw",
-    "n_item_cols",
-    "n_features",
-    "kept",
-    "used_fallback",
-    "best_step",
-    "crps",
-    "cde_loss",
-    "nll",
-    "rmse",
-    "fit_seconds",
-    "score_seconds",
-    "peak_rss_mib",
-    "peak_gpu_mib",
-    "peak_gpu_reserved_mib",
-    "run",
-    "error",
-)
+    "stage", "dataset", "fold", "context_size", "arm", "backend", "version",
+    "params", "seed", "refit", "n_train", "n_test", "n_table_raw",
+    "n_item_cols", "n_features", "kept", "used_fallback", "best_step", "crps",
+    "cde_loss", "nll", "rmse", "fit_seconds", "score_seconds", "peak_rss_mib",
+    "peak_gpu_mib", "peak_gpu_reserved_mib", "run", "error",
+)  # fmt: skip
 KEY_COLUMNS: tuple[str, ...] = (
-    "stage",
-    "dataset",
-    "fold",
-    "context_size",
-    "backend",
-    "version",
-    "arm",
-    "seed",
-    "refit",
-)
+    "stage", "dataset", "fold", "context_size", "backend", "version", "arm",
+    "seed", "refit",
+)  # fmt: skip
 REQUIRED_COLUMNS: tuple[str, ...] = (
-    *KEY_COLUMNS,
-    "n_train",
-    "n_test",
-    "n_features",
-    "kept",
-    "used_fallback",
-    "best_step",
-    "crps",
-    "fit_seconds",
-    "score_seconds",
-    "peak_gpu_mib",
+    *KEY_COLUMNS, "n_train", "n_test", "n_features", "kept", "used_fallback",
+    "best_step", "crps", "fit_seconds", "score_seconds", "peak_gpu_mib",
     "error",
-)
+)  # fmt: skip
 _FLOATS: tuple[str, ...] = (
-    "n_train",
-    "n_test",
-    "n_table_raw",
-    "n_item_cols",
-    "n_features",
-    "best_step",
-    "crps",
-    "cde_loss",
-    "nll",
-    "rmse",
-    "fit_seconds",
-    "score_seconds",
-    "peak_rss_mib",
-    "peak_gpu_mib",
-    "peak_gpu_reserved_mib",
-)
-_SLOT_COLS = ["dataset", "backend", "version", "context_size", "fold", "seed"]
+    "n_train", "n_test", "n_table_raw", "n_item_cols", "n_features",
+    "best_step", "crps", "cde_loss", "nll", "rmse", "fit_seconds",
+    "score_seconds", "peak_rss_mib", "peak_gpu_mib", "peak_gpu_reserved_mib",
+)  # fmt: skip
+_STR_COLS: tuple[str, ...] = (
+    "stage", "dataset", "arm", "backend", "version", "kept", "error",
+)  # fmt: skip
+_INT_COLS: tuple[str, ...] = ("fold", "context_size", "seed", "refit")
+_SLOT_COLS: tuple[str, ...] = (
+    "dataset", "backend", "version", "context_size", "fold", "seed",
+)  # fmt: skip
 
 
 def _load_multabench_cached(
@@ -184,7 +134,8 @@ def _fit_ridge(
     bad = ~np.isfinite(sub)
     if bool(bad.any()):
         sub[bad] = np.take(mean, np.nonzero(bad)[1])
-    std = np.where(sub.std(axis=0) > 0.0, sub.std(axis=0), 1.0)
+    raw_std = sub.std(axis=0)
+    std = np.where(raw_std > 0.0, raw_std, 1.0)
     model = linear_model.RidgeCV(alphas=alphas).fit(
         (sub - mean) / std, y_tr[ok]
     )
@@ -235,9 +186,8 @@ class CrossFittedRidgeTabularizer(
     ) -> pd.DataFrame:
         """Fits tabularizer and returns OOF ridge columns beside its output."""
         cols = dict(self.columns)
-        tab_cols = cast(Mapping[Hashable, Any], cols)
         self.tabularizer_ = lazy.Tabularizer(
-            tab_cols, random_state=self.random_state
+            cast(Mapping[Hashable, Any], cols), random_state=self.random_state
         )
         Z_tr = self.tabularizer_.fit_transform(X, y)
         y_arr = np.asarray(y, dtype=np.float64)
@@ -310,8 +260,7 @@ def build_estimator(
     if arm == CURRENT_NETWORK:
         red = encoders.AdaptiveReducer(random_state=seed)
         return lazy.make_pipeline(
-            lazy.Tabularizer(tab_cols, reducer=red, random_state=seed),
-            model,
+            lazy.Tabularizer(tab_cols, reducer=red, random_state=seed), model
         )
     if arm == RIDGE_ARM:
         tab = CrossFittedRidgeTabularizer(
@@ -404,42 +353,15 @@ def _parse_fallback_col(series: pd.Series) -> pd.Series:
 
 def read_results_csv(csv_path: pathlib.Path) -> pd.DataFrame:
     """Reads a study CSV with exact identifiers and validated unique keys."""
-    df = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
-    if missing := [c for c in REQUIRED_COLUMNS if c not in df.columns]:
-        raise ValueError(f"{csv_path} is missing columns: {missing}")
-    df = df.copy()
-    for col in _FLOATS:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col].replace("", np.nan), errors="raise")
-    for col in ("fold", "context_size", "seed", "refit"):
-        df[col] = pd.to_numeric(df[col], errors="raise").astype(int)
-    for col in (
-        "stage",
-        "dataset",
-        "arm",
-        "backend",
-        "version",
-        "kept",
-        "error",
-    ):
-        df[col] = df[col].astype(str)
+    df = _common.read_study_csv(
+        csv_path,
+        required_columns=REQUIRED_COLUMNS,
+        key_columns=KEY_COLUMNS,
+        float_columns=_FLOATS,
+        int_columns=_INT_COLS,
+        str_columns=_STR_COLS,
+    )
     df["used_fallback"] = _parse_fallback_col(df["used_fallback"])
-    if not df.empty:
-        dupes = df.duplicated(subset=list(KEY_COLUMNS), keep=False)
-        if bool(dupes.any()):
-            sample = df.loc[dupes, list(KEY_COLUMNS)].iloc[0].to_dict()
-            raise ValueError(f"{csv_path} has duplicate key row: {sample}")
-        slot_grp = df.groupby(
-            ["stage", "dataset", "fold", "context_size"], sort=True
-        )
-        for key, grp in slot_grp:
-            if (
-                grp["n_train"].dropna().astype(int).nunique() > 1
-                or grp["n_test"].dropna().astype(int).nunique() > 1
-            ):
-                raise ValueError(
-                    f"{csv_path} has inconsistent n_train/n_test for {key}"
-                )
     return df
 
 
@@ -460,6 +382,22 @@ def _stage_tables(stage: str) -> tuple[str, ...]:
     if stage == "pilot":
         return PILOT_TABLES
     return SELECTION_TABLES if stage == "selection" else CONFIRMATION_TABLES
+
+
+def _row_key(
+    stage: str,
+    table: str,
+    fold: int,
+    ctx: int,
+    model_entry: Mapping[str, Any],
+    arm: str,
+    seed: int,
+    refit: int,
+) -> tuple[Any, ...]:
+    return (
+        stage, table, int(fold), int(ctx), model_entry["backend"],
+        model_entry["version"], arm, int(seed), int(refit),
+    )  # fmt: skip
 
 
 def _run_stage(
@@ -490,10 +428,8 @@ def _run_stage(
     _common.check_header(args.out, COLUMNS)
     _common.set_gpu_memory_limit(args.gpu_memory_gb)
     setup = _common.setup(*backends, root=ROOT)
-    commit, dirty = (
-        setup["commit"].removesuffix("-dirty"),
-        setup["commit"].endswith("-dirty"),
-    )
+    commit = setup["commit"].removesuffix("-dirty")
+    dirty = setup["commit"].endswith("-dirty")
     mpath = args.manifest_path or _common.manifest_path(args.out)
     done: set[tuple[Any, ...]] = set()
     if args.out.exists():
@@ -531,6 +467,7 @@ def _run_stage(
     }
     _common.save_manifest(manifest, mpath)
     slot_idx, active_spec = 0, None
+    non_ref_arms = tuple(a for a in arms if a != "tabular_only")
     for table_name in tables:
         X, y, mods = _load_multabench_cached(
             table_name, args.data_home, images=not args.no_images
@@ -549,26 +486,16 @@ def _run_stage(
                 "train_sha256": _common.digest(tr_i),
                 "test_sha256": _common.digest(te_i),
             }
+        pre_grid = itertools.product(
+            args.folds,
+            args.context_sizes,
+            model_entries,
+            non_ref_arms,
+            range(args.n_refits),
+        )
         needs_pre = any(
-            (
-                stage,
-                table_name,
-                int(f),
-                int(c),
-                m["backend"],
-                m["version"],
-                arm,
-                int(args.seed),
-                int(r),
-            )
-            not in done
-            for f, c, m, arm, r in itertools.product(
-                args.folds,
-                args.context_sizes,
-                model_entries,
-                (a for a in arms if a != "tabular_only"),
-                range(args.n_refits),
-            )
+            _row_key(stage, table_name, f, c, m, a, args.seed, r) not in done
+            for f, c, m, a, r in pre_grid
         )
         if needs_pre and mods and splits:
             parts: list[Any] = []
@@ -584,37 +511,26 @@ def _run_stage(
                     lazy.clear_model_cache()
                 active_spec = m["spec"]
                 for refit in range(args.n_refits):
-                    ordered = budget_study._rotated_arms(arms, slot_idx)  # noqa: SLF001
+                    ordered = budget_study._rotated_arms(  # noqa: SLF001
+                        arms, slot_idx
+                    )
                     slot_idx += 1
                     for arm in ordered:
-                        key = (
-                            stage,
-                            table_name,
-                            int(fold),
-                            int(ctx),
-                            m["backend"],
-                            m["version"],
-                            arm,
-                            int(args.seed),
-                            int(refit),
-                        )
+                        key = _row_key(
+                            stage, table_name, fold, ctx, m, arm,
+                            args.seed, refit,
+                        )  # fmt: skip
                         if key in done:
                             continue
                         row: dict[str, Any] = {
-                            "stage": stage,
-                            "dataset": table_name,
-                            "fold": int(fold),
-                            "context_size": int(ctx),
-                            "arm": arm,
-                            "backend": m["backend"],
-                            "version": m["version"],
-                            "params": m["params"],
-                            "seed": int(args.seed),
-                            "refit": int(refit),
-                            "n_train": int(len(tr_i)),
-                            "n_test": int(len(te_i)),
+                            "stage": stage, "dataset": table_name,
+                            "fold": int(fold), "context_size": int(ctx),
+                            "arm": arm, "backend": m["backend"],
+                            "version": m["version"], "params": m["params"],
+                            "seed": int(args.seed), "refit": int(refit),
+                            "n_train": int(len(tr_i)), "n_test": int(len(te_i)),
                             "run": run_id,
-                        }
+                        }  # fmt: skip
                         with _common.peak_memory() as peaks:
                             row |= _fit_and_score_row(
                                 model_spec=m["spec"],
@@ -643,10 +559,8 @@ def _is_ridge(arm: str) -> bool:
 
 def _is_design(arm: str) -> bool:
     return arm not in {
-        BASELINE,
-        CURRENT_NETWORK,
-        *REFERENCE_ARMS,
-    } and not _is_ridge(arm)
+        BASELINE, CURRENT_NETWORK, *REFERENCE_ARMS,
+    } and not _is_ridge(arm)  # fmt: skip
 
 
 @dataclasses.dataclass(frozen=True)
@@ -664,10 +578,8 @@ class PairedStats:
     ci_geom_low: float
     ci_geom_high: float
     n_tables_worse_2pct: int
-    worse_tables_2pct: tuple[str, ...]
     time_ratio: float
     gpu_mem_ratio: float
-    fallback_rate: float
 
 
 @dataclasses.dataclass(frozen=True)
@@ -691,7 +603,8 @@ class StageSummary:
     selected_design: str | None
     beats_default: dict[str, bool]
     replaces_current_network: dict[str, bool]
-    criteria_by_arm: dict[str, dict[str, bool]]
+    beats_default_arms: tuple[str, ...]
+    replaces_current_arms: tuple[str, ...]
     vs_default: dict[str, PairedStats]
     vs_current: dict[str, PairedStats]
     arm_stats: dict[str, ArmStats]
@@ -730,165 +643,115 @@ def _compute_paired(
     stage_df: pd.DataFrame, arm: str, *, baseline: str = BASELINE
 ) -> PairedStats | None:
     """Averages CRPS over refits, folds, contexts, backends, and tables."""
-    valid = _valid_rows(stage_df)
-    valid["total_time"] = valid["fit_seconds"].to_numpy(float) + valid[
-        "score_seconds"
-    ].to_numpy(float)
-    slots = (
-        valid.groupby([*_SLOT_COLS, "arm"], sort=True)
-        .agg(
-            crps=("crps", "mean"),
-            total_time=("total_time", "mean"),
-            peak_gpu_mib=("peak_gpu_mib", "max"),
-        )
-        .reset_index()
-    )
-    cand, base = (
-        slots.loc[slots["arm"] == arm],
-        slots.loc[slots["arm"] == baseline],
-    )
-    if cand.empty or base.empty:
-        return None
-    cols = [*_SLOT_COLS, "crps", "total_time", "peak_gpu_mib"]
-    m = pd.merge(
-        cand[cols],
-        base[cols],
-        on=_SLOT_COLS,
-        suffixes=("_c", "_b"),
-        how="inner",
-    )
-    if m.empty:
-        return None
-    m["lr"] = np.log(m["crps_c"].to_numpy(float) / m["crps_b"].to_numpy(float))
-    by_table = (
-        m.groupby(["dataset", "backend", "version", "context_size"], sort=True)[
-            "lr"
-        ]
-        .mean()
-        .groupby(level=[0, 1, 2])
-        .mean()
-        .groupby(level=0)
-        .mean()
-    )
-    vals = by_table.to_numpy(dtype=np.float64)
-    mean_lr = float(np.mean(vals))
-    geom = float(math.exp(mean_lr))
-    ci_lo, ci_hi = _common.paired_bootstrap_ci(
-        vals, n_boot=BOOTSTRAP_DRAWS, seed=BOOTSTRAP_SEED
-    )
-    worse = tuple(
-        sorted(
-            str(t)
-            for t, v in by_table.items()
-            if math.exp(float(v)) > CONFIRM_TABLE_WORSE_RATIO
-        )
-    )
-    tc, tb = (
-        m["total_time_c"].to_numpy(float),
-        m["total_time_b"].to_numpy(float),
-    )
-    ft = np.isfinite(tc) & np.isfinite(tb) & (tc > 0.0) & (tb > 0.0)
-    gc, gb = (
-        m["peak_gpu_mib_c"].to_numpy(float),
-        m["peak_gpu_mib_b"].to_numpy(float),
-    )
-    fg = np.isfinite(gc) & np.isfinite(gb) & (gc > 0.0) & (gb > 0.0)
-    fb = valid.loc[valid["arm"] == arm, "used_fallback"].to_numpy(float)
-    ffb = fb[np.isfinite(fb)]
-    return PairedStats(
+    metrics = _common.paired_log_ratio_metrics(
+        _valid_rows(stage_df),
         arm,
         baseline,
-        int(len(by_table)),
-        mean_lr,
-        geom,
-        (geom - 1.0) * 100.0,
-        ci_lo,
-        ci_hi,
-        math.exp(ci_lo) if math.isfinite(ci_lo) else math.nan,
-        math.exp(ci_hi) if math.isfinite(ci_hi) else math.nan,
-        len(worse),
-        worse,
-        float(np.median(tc[ft]) / np.median(tb[ft]))
-        if bool(ft.any())
-        else math.nan,
-        float(np.max(gc[fg]) / np.max(gb[fg])) if bool(fg.any()) else math.nan,
-        float(np.mean(ffb)) if ffb.size else math.nan,
+        slot_cols=_SLOT_COLS,
+        worse_ratio=CONFIRM_TABLE_WORSE_RATIO,
+        n_boot=BOOTSTRAP_DRAWS,
+        seed=BOOTSTRAP_SEED,
+    )
+    if metrics is None:
+        return None
+    return PairedStats(
+        arm=arm,
+        baseline=baseline,
+        n_tables=metrics["n_tables"],
+        mean_log_ratio=metrics["mean_log_ratio"],
+        geom_ratio=metrics["geom_ratio"],
+        pct_change=metrics["pct_change"],
+        ci_log_low=metrics["ci_log_low"],
+        ci_log_high=metrics["ci_log_high"],
+        ci_geom_low=metrics["ci_geom_low"],
+        ci_geom_high=metrics["ci_geom_high"],
+        n_tables_worse_2pct=metrics["n_tables_worse_2pct"],
+        time_ratio=metrics["time_ratio"],
+        gpu_mem_ratio=metrics["gpu_mem_ratio"],
     )
 
 
-def _check_completeness(
+def _check_stage_protocol(
     stage_df: pd.DataFrame,
     stage: str,
     manifest_runs: Sequence[Mapping[str, Any]],
+    frame: pd.DataFrame,
 ) -> list[str]:
-    runs = [dict(r) for r in manifest_runs if r.get("stage") == stage]
-    if not runs:
-        return [f"manifest has no run entry for stage {stage!r}"]
-    issues: list[str] = []
-    ref, ref_s = (
-        runs[0],
-        _common._canonical_settings(runs[0].get("comparison_settings", {})),  # noqa: SLF001
+    """Checks manifest consistency, dirtiness, protocol grid, and all slots."""
+    stage_runs, issues = _common.check_stage_manifest_consistent(
+        manifest_runs, stage, check_expected_arms=True, reject_dirty=True
     )
-    for run in runs[1:]:
-        cur = _common._canonical_settings(run.get("comparison_settings", {}))  # noqa: SLF001
-        if diffs := _common._diff_run_keys(  # noqa: SLF001
-            str(ref.get("commit", "")),
-            bool(ref.get("dirty", False)),
-            ref_s,
-            str(run.get("commit", "")),
-            bool(run.get("dirty", False)),
-            cur,
+    if not stage_runs:
+        return issues
+    manifest_arms = tuple(
+        str(a) for a in stage_runs[0].get("expected_arms", [])
+    )
+    if stage == "pilot":
+        table_set: set[str] = set()
+        for run in stage_runs:
+            table_set.update(str(t) for t in run.get("expected_tables", []))
+        issues.extend(
+            _common.check_protocol_slots(
+                stage_df,
+                stage,
+                stage_runs,
+                protocol_tables=sorted(table_set),
+                expected_arms=manifest_arms,
+                required_backends=(),
+                required_folds=(),
+                required_context_sizes=(),
+                require_gpu=False,
+                check_refits=True,
+            )  # fmt: skip
+        )
+        return issues
+
+    protocol_tables = (
+        SELECTION_TABLES if stage == "selection" else CONFIRMATION_TABLES
+    )
+    required_arms: list[str] = [BASELINE, CURRENT_NETWORK]
+    has_selection = stage == "confirmation" and (
+        bool((frame["stage"] == "selection").any())
+        or any(r.get("stage") == "selection" for r in manifest_runs)
+    )
+    if has_selection:
+        sel = summarize_frame(frame, manifest_runs, stage="selection")
+        if sel.decision is None or sel.decision == "no_conclusion":
+            issues.append(
+                f"selection stage has no valid decision ({sel.decision!r}); "
+                "cannot evaluate confirmation"
+            )
+        elif sel.decision == "stop_keep_default" or not (
+            sel.selected_ridge or sel.selected_design
         ):
-            issues.append(f"stage {stage!r} mixes runs: {', '.join(diffs)}")
-    table_set: set[str] = set()
-    for r in runs:
-        table_set.update(str(t) for t in r.get("expected_tables", []))
-    tables = sorted(table_set)
-    arms = [str(a) for a in ref.get("expected_arms", [])]
-    models = [
-        (str(e["backend"]), str(e["version"]))
-        if isinstance(e, Mapping)
-        else (str(e).partition(":")[0], str(e).partition(":")[2])
-        for e in ref_s.get("models", [])
-    ]
-    folds = [int(f) for f in ref_s.get("folds", [])]
-    ctxs = [int(c) for c in ref_s.get("context_sizes", [])]
-    seed, n_refits = (
-        int(ref_s.get("seed", DEFAULT_SEED)),
-        int(ref_s.get("n_refits", 1)),
-    )
-    if not (tables and arms and models and folds and ctxs):
-        return [*issues, f"stage {stage!r} manifest lacks expected grid"]
-    lookup = {
-        (
-            str(r["dataset"]),
-            str(r["backend"]),
-            str(r["version"]),
-            int(r["context_size"]),
-            int(r["fold"]),
-            str(r["arm"]),
-            int(r["seed"]),
-            int(r["refit"]),
-        ): r
-        for r in stage_df.to_dict(orient="records")
-    }
-    miss = bad = 0
-    for table, (backend, ver), ctx, fold, arm, refit in itertools.product(
-        tables, models, ctxs, folds, arms, range(n_refits)
-    ):
-        rec = lookup.get((table, backend, ver, ctx, fold, arm, seed, refit))
-        if rec is None:
-            miss += 1
+            issues.append(
+                f"selection stage stopped at default ({sel.decision!r}); "
+                "cannot evaluate confirmation"
+            )
         else:
-            crps = float(rec.get("crps", math.nan))
-            if str(rec.get("error", "")).strip() or not (
-                math.isfinite(crps) and crps > 0.0
-            ):
-                bad += 1
-    if miss:
-        issues.append(f"missing {miss} expected slot(s) in {stage}")
-    if bad:
-        issues.append(f"invalid/failed {bad} expected slot(s) in {stage}")
+            for chosen in (sel.selected_ridge, sel.selected_design):
+                if chosen is not None and chosen not in required_arms:
+                    required_arms.append(chosen)
+    elif not any(_is_ridge(a) or _is_design(a) for a in manifest_arms):
+        issues.append(
+            f"stage {stage!r} manifest expected_arms includes no ridge or"
+            " design candidate arm"
+        )
+    check_arms = tuple(dict.fromkeys([*manifest_arms, *required_arms]))
+    issues.extend(
+        _common.check_protocol_slots(
+            stage_df,
+            stage,
+            stage_runs,
+            protocol_tables=protocol_tables,
+            expected_arms=check_arms,
+            required_backends=REQUIRED_BACKENDS,
+            required_folds=REQUIRED_FOLDS,
+            required_context_sizes=REQUIRED_CONTEXT_SIZES,
+            require_gpu=False,
+            check_refits=True,
+        )  # fmt: skip
+    )
     return issues
 
 
@@ -900,7 +763,7 @@ def summarize_frame(
 ) -> StageSummary:
     """Applies pre-registered #455 decision rules to a results DataFrame."""
     stages = sorted(str(s) for s in frame["stage"].unique())
-    st = stage or (stages[0] if stages else "selection")
+    st = stage if stage is not None else (stages[0] if stages else "selection")
     stage_df = frame.loc[frame["stage"] == st]
     arm_stats = _compute_arm_stats(stage_df)
     arms = [str(a) for a in sorted(stage_df["arm"].unique()) if a != BASELINE]
@@ -916,34 +779,16 @@ def summarize_frame(
         and (p := _compute_paired(stage_df, a, baseline=CURRENT_NETWORK))
         is not None
     }
-
-    def _make(
-        dec: str | None,
-        issues: tuple[str, ...] = (),
-        sel_r: str | None = None,
-        sel_d: str | None = None,
-        beats: dict[str, bool] | None = None,
-        reps: dict[str, bool] | None = None,
-        crit: dict[str, dict[str, bool]] | None = None,
-    ) -> StageSummary:
-        return StageSummary(
-            st,
-            dec,
-            sel_r,
-            sel_d,
-            beats or {},
-            reps or {},
-            crit or {},
-            vs_def,
-            vs_cur,
-            arm_stats,
-            issues,
-        )
-
     if manifest_runs is None:
-        return _make(None, ("no manifest provided: decision withheld",))
-    if issues := _check_completeness(stage_df, st, manifest_runs):
-        return _make("no_conclusion", tuple(issues))
+        return StageSummary(
+            st, None, None, None, {}, {}, (), (), vs_def, vs_cur, arm_stats,
+            ("no manifest provided: decision withheld",),
+        )  # fmt: skip
+    if issues := _check_stage_protocol(stage_df, st, manifest_runs, frame):
+        return StageSummary(
+            st, "no_conclusion", None, None, {}, {}, (), (), vs_def, vs_cur,
+            arm_stats, tuple(issues),
+        )  # fmt: skip
     if st == "selection":
         r_c = [a for a in vs_def if _is_ridge(a)]
         d_c = [a for a in vs_def if _is_design(a)]
@@ -951,27 +796,22 @@ def summarize_frame(
         bd = min(d_c, key=lambda a: vs_def[a].mean_log_ratio) if d_c else None
         sel_r = br if br and vs_def[br].mean_log_ratio < 0.0 else None
         sel_d = bd if bd and vs_def[bd].mean_log_ratio < 0.0 else None
-        return _make(
-            "proceed" if (sel_r or sel_d) else "stop_keep_default",
-            sel_r=sel_r,
-            sel_d=sel_d,
+        dec = "proceed" if (sel_r or sel_d) else "stop_keep_default"
+        return StageSummary(
+            st, dec, sel_r, sel_d, {}, {}, (), (), vs_def, vs_cur, arm_stats, ()
         )
     if st == "confirmation":
-        beats, reps, crit_map = {}, {}, {}
+        beats: dict[str, bool] = {}
+        reps: dict[str, bool] = {}
         for arm, stats in sorted(vs_def.items()):
             if not (_is_ridge(arm) or _is_design(arm)):
                 continue
-            crit = {
-                "gain_ge_1pct": stats.geom_ratio <= CONFIRM_MIN_GAIN_RATIO,
-                "ci_below_0": (
-                    math.isfinite(stats.ci_log_high) and stats.ci_log_high < 0.0
-                ),
-                "at_most_3_tables_worse_2pct": (
-                    stats.n_tables_worse_2pct <= CONFIRM_MAX_WORSE_TABLES
-                ),
-            }
-            crit_map[arm] = crit
-            beats[arm] = all(crit.values())
+            beats[arm] = (
+                stats.geom_ratio <= CONFIRM_MIN_GAIN_RATIO
+                and math.isfinite(stats.ci_log_high)
+                and stats.ci_log_high < 0.0
+                and stats.n_tables_worse_2pct <= CONFIRM_MAX_WORSE_TABLES
+            )
             if _is_design(arm):
                 pc = vs_cur.get(arm)
                 reps[arm] = bool(
@@ -979,16 +819,19 @@ def summarize_frame(
                     and math.isfinite(pc.ci_log_high)
                     and pc.ci_log_high < 0.0
                 )
-        winners = sorted(
-            a for a in set(beats) | set(reps) if beats.get(a) or reps.get(a)
-        )
-        return _make(
-            f"adopt:{','.join(winners)}" if winners else "keep_default",
-            beats=beats,
-            reps=reps,
-            crit=crit_map,
-        )
-    return _make("pilot_complete")
+        beats_arms = tuple(sorted(a for a, ok in beats.items() if ok))
+        rep_arms = tuple(sorted(a for a, ok in reps.items() if ok))
+        beats_txt = ",".join(beats_arms) or "none"
+        rep_txt = ",".join(rep_arms) or "none"
+        dec = f"beats_default: {beats_txt}; replaces_current_network: {rep_txt}"
+        return StageSummary(
+            st, dec, None, None, beats, reps, beats_arms, rep_arms,
+            vs_def, vs_cur, arm_stats, (),
+        )  # fmt: skip
+    return StageSummary(
+        st, "pilot_complete", None, None, {}, {}, (), (), vs_def, vs_cur,
+        arm_stats, (),
+    )  # fmt: skip
 
 
 def summarize_csv(
@@ -1020,7 +863,8 @@ def _fmt_paired_section(
     )
     lines = ["", f"## {title}", "", head, sep]
     for arm, ps in sorted(stats_map.items()):
-        lo, hi = (ps.ci_geom_low - 1.0) * 100.0, (ps.ci_geom_high - 1.0) * 100.0
+        lo = (ps.ci_geom_low - 1.0) * 100.0
+        hi = (ps.ci_geom_high - 1.0) * 100.0
         ci = (
             f"[{lo:+.2f}%, {hi:+.2f}%]"
             if math.isfinite(lo) and math.isfinite(hi)
@@ -1050,6 +894,18 @@ def format_markdown_report(summary: StageSummary) -> str:
             [
                 f"- **Selected ridge:** `{summary.selected_ridge}`",
                 f"- **Selected design:** `{summary.selected_design}`",
+            ]
+        )
+    elif summary.stage == "confirmation":
+        if summary.decision in (None, "no_conclusion"):
+            beats_txt = rep_txt = "withheld"
+        else:
+            beats_txt = ",".join(summary.beats_default_arms) or "none"
+            rep_txt = ",".join(summary.replaces_current_arms) or "none"
+        lines.extend(
+            [
+                f"- **beats_default:** `{beats_txt}`",
+                f"- **replaces_current_network:** `{rep_txt}`",
             ]
         )
     if summary.completeness_issues:
@@ -1122,13 +978,10 @@ def _dry_run(
                 )
                 for arm in arms:
                     build_estimator(
-                        arm,
-                        cols,
-                        _DryRunModel(),
-                        seed=args.seed,
+                        arm, cols, _DryRunModel(), seed=args.seed,
                         n_ridge_folds=args.ridge_folds,
                         ridge_alphas=args.ridge_alphas,
-                    )
+                    )  # fmt: skip
                 planned += len(args.models) * len(arms) * args.n_refits
             print(
                 f"OK {table_name}: rows={len(y)} "
@@ -1149,7 +1002,7 @@ def _dry_run(
 
 
 def _parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     p.add_argument(
         "--stage", choices=("pilot", "selection", "confirmation"), default=None
     )
@@ -1160,37 +1013,26 @@ def _parser() -> argparse.ArgumentParser:
         "--param", action="append", type=_common.parse_param, default=[]
     )
     p.add_argument(
-        "--folds",
-        type=int,
-        nargs="+",
-        choices=range(6),
+        "--folds", type=int, nargs="+", choices=range(6),
         default=list(DEFAULT_FOLDS),
-    )
+    )  # fmt: skip
     p.add_argument(
-        "--context-sizes",
-        type=int,
-        nargs="+",
+        "--context-sizes", type=int, nargs="+",
         default=list(DEFAULT_CONTEXT_SIZES),
-    )
+    )  # fmt: skip
     p.add_argument("--max-test", type=int, default=DEFAULT_MAX_TEST)
     p.add_argument("--seed", type=int, default=DEFAULT_SEED)
     p.add_argument("--n-refits", type=int, default=DEFAULT_N_REFITS)
     p.add_argument("--ridge-folds", type=int, default=DEFAULT_RIDGE_FOLDS)
     p.add_argument(
-        "--ridge-alphas",
-        type=float,
-        nargs="+",
+        "--ridge-alphas", type=float, nargs="+",
         default=list(DEFAULT_RIDGE_ALPHAS),
-    )
+    )  # fmt: skip
     p.add_argument("--data-home", default=None)
     for flag in (
-        "--no-images",
-        "--resume",
-        "--retry-errors",
-        "--dry-run",
-        "--summarize",
-        "--download-weights",
-    ):
+        "--no-images", "--resume", "--retry-errors", "--dry-run",
+        "--summarize", "--download-weights",
+    ):  # fmt: skip
         p.add_argument(flag, action="store_true")
     p.add_argument("--gpu-memory-gb", type=float, default=14.0)
     p.add_argument("--out", type=pathlib.Path, default=None)
@@ -1209,7 +1051,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         print(format_markdown_report(s), end="")
         return
-    stage = args.stage or "pilot"
+    stage = args.stage if args.stage is not None else "pilot"
     tables = tuple(args.tables) if args.tables else _stage_tables(stage)
     arms = tuple(args.arms)
     if args.dry_run:
@@ -1221,20 +1063,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.param, [s.partition(":")[0] for s in args.models]
     )
     _common.check_backends(
-        args.models,
-        params,
-        task="regression",
-        check_weights=True,
+        args.models, params, task="regression", check_weights=True,
         download_weights=args.download_weights,
+    )  # fmt: skip
+    budget_study._check_encoder_caches(  # noqa: SLF001
+        download_weights=args.download_weights
     )
-    budget_study._check_encoder_caches(download_weights=args.download_weights)  # noqa: SLF001
     _run_stage(
-        stage=stage,
-        tables=tables,
-        arms=arms,
-        args=args,
+        stage=stage, tables=tables, arms=arms, args=args,
         params_by_backend=params,
-    )
+    )  # fmt: skip
     s = summarize_csv(args.out, manifest_path=args.manifest_path, stage=stage)
     print(format_markdown_report(s), end="", flush=True)
 

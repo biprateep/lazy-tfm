@@ -422,21 +422,30 @@ def _make_manifest(
     *,
     run_id: str = "run-1",
     commit: str = "abc123",
+    dirty: bool = False,
+    models: list[dict[str, str]] | None = None,
+    folds: tuple[int, ...] = (0, 1, 2),
+    ctxs: tuple[int, ...] = (1024, 4096),
 ) -> dict[str, Any]:
+    resolved_models = (
+        models
+        if models is not None
+        else [
+            {"spec": "tabpfn:v3.5", "backend": "tabpfn", "version": "v3.5"},
+            {"spec": "tabicl:v2", "backend": "tabicl", "version": "v2"},
+        ]
+    )
     return {
         "run": run_id,
         "stage": stage,
         "expected_tables": list(tables),
         "expected_arms": list(arms),
         "commit": commit,
-        "dirty": False,
+        "dirty": dirty,
         "comparison_settings": {
-            "models": [
-                {"spec": "tabpfn:v3.5", "backend": "tabpfn", "version": "v3.5"},
-                {"spec": "tabicl:v2", "backend": "tabicl", "version": "v2"},
-            ],
-            "folds": [0, 1, 2],
-            "context_sizes": [1024, 4096],
+            "models": resolved_models,
+            "folds": list(folds),
+            "context_sizes": list(ctxs),
             "max_test": 2000,
             "seed": 0,
             "n_refits": 2,
@@ -623,9 +632,17 @@ def test_summary_confirmation_rules_3_4_5(tmp_path: pathlib.Path) -> None:
     cp, mp = _write_pair(tmp_path, df_pass, [run], "pass.csv")
     rp = study_mod.summarize_csv(cp, manifest_path=mp)
     assert rp.beats_default == {"ridge_columns": True, "design_x": True}
+    assert rp.beats_default_arms == ("design_x", "ridge_columns")
     assert rp.replaces_current_network == {"design_x": True}
-    assert rp.decision == "adopt:design_x,ridge_columns"
+    assert rp.replaces_current_arms == ("design_x",)
+    assert (
+        rp.decision == "beats_default: design_x,ridge_columns;"
+        " replaces_current_network: design_x"
+    )
     md = study_mod.format_markdown_report(rp)
+    assert "adopt" not in md.lower()
+    assert "- **beats_default:** `design_x,ridge_columns`" in md
+    assert "- **replaces_current_network:** `design_x`" in md
     assert all(
         tok in md
         for tok in (
@@ -664,9 +681,13 @@ def test_summary_confirmation_rules_3_4_5(tmp_path: pathlib.Path) -> None:
         )
         rc = study_mod.summarize_csv(c, manifest_path=m)
         assert rc.beats_default["ridge_columns"] is False
-        assert rc.decision == "keep_default"
+        assert rc.beats_default_arms == ()
+        assert rc.replaces_current_arms == ()
+        assert (
+            rc.decision == "beats_default: none; replaces_current_network: none"
+        )
 
-    # Rule 4 alone adopts independently of Rule 3.
+    # replaces_current_network passes independently of beats_default.
     df_r4_only = _sim_rows(
         "confirmation",
         tables,
@@ -680,10 +701,14 @@ def test_summary_confirmation_rules_3_4_5(tmp_path: pathlib.Path) -> None:
     c4, m4 = _write_pair(tmp_path, df_r4_only, [run], "r4_only.csv")
     r4 = study_mod.summarize_csv(c4, manifest_path=m4)
     assert r4.beats_default["design_x"] is False
+    assert r4.beats_default_arms == ()
     assert r4.replaces_current_network["design_x"] is True
-    assert r4.decision == "adopt:design_x"
+    assert r4.replaces_current_arms == ("design_x",)
+    assert (
+        r4.decision == "beats_default: none; replaces_current_network: design_x"
+    )
 
-    # Rule 3 alone adopts even when CI vs adaptive_current crosses 0.
+    # beats_default passes independently when CI vs adaptive_current crosses 0.
     df_r3_only = _sim_rows(
         "confirmation",
         tables,
@@ -701,12 +726,19 @@ def test_summary_confirmation_rules_3_4_5(tmp_path: pathlib.Path) -> None:
     c3, m3 = _write_pair(tmp_path, df_r3_only, [run], "r3_only.csv")
     r3 = study_mod.summarize_csv(c3, manifest_path=m3)
     assert r3.beats_default["design_x"] is True
+    assert r3.beats_default_arms == ("design_x",)
     assert r3.replaces_current_network["design_x"] is False
-    assert r3.decision == "adopt:design_x"
+    assert r3.replaces_current_arms == ()
+    assert (
+        r3.decision == "beats_default: design_x; replaces_current_network: none"
+    )
 
     # Rule 5 completeness checks.
     c_nom, _ = _write_pair(tmp_path, df_pass, None, "nom.csv")
-    assert study_mod.summarize_csv(c_nom).decision is None
+    r_nom = study_mod.summarize_csv(c_nom)
+    assert r_nom.decision is None
+    assert r_nom.beats_default_arms == ()
+    assert r_nom.replaces_current_arms == ()
     df_err, df_np = df_pass.copy(), df_pass.copy()
     df_err.loc[0, "error"] = "boom"
     df_np.loc[0, "crps"] = 0.0
@@ -720,10 +752,189 @@ def test_summary_confirmation_rules_3_4_5(tmp_path: pathlib.Path) -> None:
         ("mix.csv", df_pass, [run, run_mix]),
     ):
         cx, mx = _write_pair(tmp_path, frame, runs, name)
-        assert (
-            study_mod.summarize_csv(cx, manifest_path=mx).decision
-            == "no_conclusion"
-        )
+        rx = study_mod.summarize_csv(cx, manifest_path=mx)
+        assert rx.decision == "no_conclusion"
+        assert rx.beats_default_arms == ()
+        assert rx.replaces_current_arms == ()
+
+
+def test_summary_rejects_shrunk_protocol_grid(tmp_path: pathlib.Path) -> None:
+    arms = ("default", "adaptive_current", "ridge_columns", "design_x")
+    small_tables = study_mod.CONFIRMATION_TABLES[:2]
+    small_models = [
+        {"spec": "tabpfn:v3.5", "backend": "tabpfn", "version": "v3.5"}
+    ]
+    run_small = _make_manifest(
+        "confirmation",
+        small_tables,
+        arms,
+        models=small_models,
+        folds=(0,),
+        ctxs=(1024,),
+    )
+    df_small = _sim_rows(
+        "confirmation",
+        small_tables,
+        arms,
+        lambda t, a, r: 0.95 if a in ("ridge_columns", "design_x") else 1.0,
+        models=(("tabpfn", "v3.5"),),
+        folds=(0,),
+        ctxs=(1024,),
+    )
+    cp, mp = _write_pair(tmp_path, df_small, [run_small], "conf_small.csv")
+    res = study_mod.summarize_csv(cp, manifest_path=mp)
+    assert res.decision == "no_conclusion"
+    assert res.beats_default_arms == ()
+    assert res.replaces_current_arms == ()
+    joined = " ".join(res.completeness_issues)
+    assert "tabicl" in joined
+    assert "fold" in joined and "1" in joined and "2" in joined
+    assert "4096" in joined
+    assert "26 protocol table(s)" in joined
+
+    sel_small_tables = study_mod.SELECTION_TABLES[:2]
+    run_sel_small = _make_manifest("selection", sel_small_tables, arms)
+    df_sel_small = _sim_rows(
+        "selection",
+        sel_small_tables,
+        arms,
+        lambda t, a, r: 0.95 if a == "ridge_columns" else 1.0,
+    )
+    cs, ms = _write_pair(
+        tmp_path, df_sel_small, [run_sel_small], "sel_small.csv"
+    )
+    res_sel = study_mod.summarize_csv(cs, manifest_path=ms)
+    assert res_sel.decision == "no_conclusion"
+    assert "6 protocol table(s)" in " ".join(res_sel.completeness_issues)
+
+
+def test_summary_beats_default_and_replaces_current_separate(
+    tmp_path: pathlib.Path,
+) -> None:
+    tables = study_mod.CONFIRMATION_TABLES
+    arms = ("default", "adaptive_current", "ridge_columns", "design_x")
+    run = _make_manifest("confirmation", tables, arms)
+    ratios = {
+        "default": 1.00,
+        "adaptive_current": 1.15,
+        "ridge_columns": 1.00,
+        "design_x": 1.05,
+    }
+    cp, mp = _write_pair(
+        tmp_path,
+        _sim_rows("confirmation", tables, arms, lambda t, a, r: ratios[a]),
+        [run],
+        "separate.csv",
+    )
+    res = study_mod.summarize_csv(cp, manifest_path=mp)
+    assert res.beats_default_arms == ()
+    assert res.replaces_current_arms == ("design_x",)
+    assert (
+        res.decision
+        == "beats_default: none; replaces_current_network: design_x"
+    )
+    md = study_mod.format_markdown_report(res)
+    assert "adopt" not in md.lower()
+    assert "- **beats_default:** `none`" in md
+    assert "- **replaces_current_network:** `design_x`" in md
+
+
+def test_summary_checks_expected_arms_dirty_and_selection_link(
+    tmp_path: pathlib.Path,
+) -> None:
+    conf_tables = study_mod.CONFIRMATION_TABLES
+    sel_tables = study_mod.SELECTION_TABLES
+    full_arms = ("default", "adaptive_current", "ridge_columns", "design_x")
+    run_conf = _make_manifest("confirmation", conf_tables, full_arms)
+    df_conf = _sim_rows(
+        "confirmation",
+        conf_tables,
+        full_arms,
+        lambda t, a, r: 0.95 if a in ("ridge_columns", "design_x") else 1.0,
+    )
+
+    # (a) Second manifest run with different expected_arms.
+    run_arms_diff = _make_manifest(
+        "confirmation",
+        conf_tables,
+        ("default", "adaptive_current", "ridge_columns"),
+        run_id="run-2",
+    )
+    ca, ma = _write_pair(
+        tmp_path, df_conf, [run_conf, run_arms_diff], "arms_diff.csv"
+    )
+    ra = study_mod.summarize_csv(ca, manifest_path=ma)
+    assert ra.decision == "no_conclusion"
+    assert "expected_arms" in " ".join(ra.completeness_issues)
+
+    # (b) Manifest run recorded on a dirty working tree.
+    run_dirty = _make_manifest(
+        "confirmation", conf_tables, full_arms, dirty=True
+    )
+    cb, mb = _write_pair(tmp_path, df_conf, [run_dirty], "dirty.csv")
+    rb = study_mod.summarize_csv(cb, manifest_path=mb)
+    assert rb.decision == "no_conclusion"
+    assert "dirty" in " ".join(rb.completeness_issues)
+
+    # (c) Confirmation missing adaptive_current.
+    no_cur_arms = ("default", "ridge_columns", "design_x")
+    run_no_cur = _make_manifest("confirmation", conf_tables, no_cur_arms)
+    df_no_cur = _sim_rows(
+        "confirmation",
+        conf_tables,
+        no_cur_arms,
+        lambda t, a, r: 0.95 if a in ("ridge_columns", "design_x") else 1.0,
+    )
+    cc, mc = _write_pair(tmp_path, df_no_cur, [run_no_cur], "no_cur.csv")
+    rc = study_mod.summarize_csv(cc, manifest_path=mc)
+    assert rc.decision == "no_conclusion"
+    assert "adaptive_current" in " ".join(rc.completeness_issues)
+
+    # (d1) Combined selection+confirmation omitting a selection-chosen arm.
+    sel_arms = ("default", "adaptive_current", "ridge_columns", "design_a")
+    run_sel = _make_manifest("selection", sel_tables, sel_arms, run_id="sel-1")
+    sel_ratios = {
+        "default": 1.0,
+        "adaptive_current": 1.0,
+        "ridge_columns": 0.96,
+        "design_a": 0.94,
+    }
+    df_sel = _sim_rows(
+        "selection", sel_tables, sel_arms, lambda t, a, r: sel_ratios[a]
+    )
+    omit_arms = ("default", "adaptive_current", "ridge_columns")
+    run_omit = _make_manifest(
+        "confirmation", conf_tables, omit_arms, run_id="conf-1"
+    )
+    df_omit = _sim_rows(
+        "confirmation",
+        conf_tables,
+        omit_arms,
+        lambda t, a, r: 0.95 if a == "ridge_columns" else 1.0,
+    )
+    cd1, md1 = _write_pair(
+        tmp_path,
+        pd.concat([df_sel, df_omit], ignore_index=True),
+        [run_sel, run_omit],
+        "omit_chosen.csv",
+    )
+    rd1 = study_mod.summarize_csv(cd1, manifest_path=md1, stage="confirmation")
+    assert rd1.decision == "no_conclusion"
+    assert "design_a" in " ".join(rd1.completeness_issues)
+
+    # (d2) Combined selection+confirmation where selection stopped at default.
+    df_sel_stop = _sim_rows(
+        "selection", sel_tables, sel_arms, lambda t, a, r: 1.0
+    )
+    cd2, md2 = _write_pair(
+        tmp_path,
+        pd.concat([df_sel_stop, df_conf], ignore_index=True),
+        [run_sel, run_conf],
+        "sel_stop_conf.csv",
+    )
+    rd2 = study_mod.summarize_csv(cd2, manifest_path=md2, stage="confirmation")
+    assert rd2.decision == "no_conclusion"
+    assert "stop_keep_default" in " ".join(rd2.completeness_issues)
 
 
 def test_summary_averages_refits_before_log_ratio() -> None:
