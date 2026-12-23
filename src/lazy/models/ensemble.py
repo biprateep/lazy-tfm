@@ -1155,7 +1155,13 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         named = "feature_names_in_" in vars(self)
         if all(isinstance(m, pipeline.LazyPipeline) for m in members):
             return [X] * len(members)
-        numbers = _inputs.numeric_frame(X, named, self.categories_)
+        summary = getattr(self, "_unseen_summary_", None)
+        numbers = _inputs.numeric_frame(
+            X,
+            named,
+            self.categories_,
+            ordered_categories=self._ordered_categories(summary),
+        )
         if not named:
             numbers = numbers.set_axis(X.columns, axis=1)
         return [

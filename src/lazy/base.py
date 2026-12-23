@@ -1761,6 +1761,18 @@ class BaseDensityRegressor(
         ]:
             delattr(self, name)
 
+    def _ordered_categories(
+        self, summary: _unseen.ContextSummary | None
+    ) -> dict[int, pd.Index]:
+        """Fit-time declared categories for non-nominal ordered columns."""
+        if summary is None or not summary.ordered_categories:
+            return {}
+        return {
+            pos: cats
+            for pos, cats in summary.ordered_categories.items()
+            if not bool(self.is_categorical_[pos])
+        }
+
     def _check_features(self, X: _Features) -> pd.DataFrame:
         """Coerces features to a DataFrame, consistent with those of ``fit``.
 
@@ -1795,18 +1807,30 @@ class BaseDensityRegressor(
         self._check_not_empty(frame)
         frame = self._align_to_fit(frame, named)
         summary = getattr(self, "_unseen_summary_", None)
+        ordered_cats = self._ordered_categories(summary)
         if not self._numeric_features:
             if summary is not None and not _unseen.is_suppressed():
-                _unseen.check_raw_frame(frame, self.categories_, summary)
+                _unseen.check_raw_frame(
+                    frame,
+                    self.categories_,
+                    summary,
+                    ordered_categories=ordered_cats,
+                )
             return frame
         if summary is None or _unseen.is_suppressed():
-            return _inputs.numeric_frame(frame, True, self.categories_)
+            return _inputs.numeric_frame(
+                frame,
+                True,
+                self.categories_,
+                ordered_categories=ordered_cats,
+            )
         unseen_cats: list[tuple[int, npt.NDArray[np.bool_]]] = []
         minmax: list[npt.NDArray[np.float64]] = []
         result = _inputs.numeric_frame(
             frame,
             True,
             self.categories_,
+            ordered_categories=ordered_cats,
             unseen_out=unseen_cats,
             minmax_out=minmax,
         )
@@ -1816,6 +1840,8 @@ class BaseDensityRegressor(
             summary,
             unseen_cats,
             minmax,
+            categories=self.categories_,
+            ordered_categories=ordered_cats,
         )
         return result
 
