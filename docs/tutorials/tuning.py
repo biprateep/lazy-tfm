@@ -340,12 +340,11 @@ by_outliers
 # the fitted context range; we silence that repeated warning for the other two
 # settings. A corrupted angle carries no information about the arm, so the
 # corrupted rows score far worse than the clean ones with any setting. The clip
-# changes
-# the scores only modestly, and no setting is best on every metric: the clip
-# at 4 standard deviations gives the lowest CRPS, while no clip gives the
-# lowest NLL and the best coverage. Since the clean angles lie far inside
-# every bound, we expect the clip to change little on clean data like that
-# of `kin8nm`.
+# changes the scores only modestly, and no setting is best on every metric: the
+# clip at 4 standard deviations gives the lowest CRPS, while no clip gives the
+# lowest NLL and the best coverage. Since the clean angles lie far inside every
+# bound, we expect the clip to change little on clean data like that of
+# `kin8nm`.
 
 # %% [markdown]
 # ## Precision and device
@@ -392,11 +391,11 @@ else:
 
 # %% [markdown]
 # The table shows that three dithers improve the CRPS slightly and the NLL
-# more clearly, since the mixture of shifted histograms is smoother. Because
-# the first call (`n_dither=1`) includes the weight load and GPU start-up, both
-# wall-clock times look similar here (~70–80 s); once the model is loaded,
-# three dithers cost proportionally more than one. With only 1,000 context rows
-# and 4 members, these scores are not comparable with those of TabPFN above.
+# more clearly, since the mixture of shifted histograms is smoother. The
+# first call also loads the model, and TabFM's times vary between runs, so
+# the two times do not measure the cost of dithering. With only 1,000 context
+# rows and 4 members, these scores are not comparable with those of TabPFN
+# above.
 
 # %% [markdown]
 # ## Next steps
