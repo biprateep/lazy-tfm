@@ -351,8 +351,9 @@ never worse than the default on $V_2$, up to that margin.
 
 `history_` holds
 $L_Q$ at each step run and $L_V$ on $V_1$ where it ran (`NaN` elsewhere), in
-the columns `train_nll` and `validation_nll`, or `train_crps` and
-`validation_crps`; `best_step_` the network's best step; `kept_` whether the
+the columns `train_nll` and `validation_nll`, `train_crps` and
+`validation_crps`, or for classifiers `train_log_loss`/`validation_log_loss`,
+`train_brier`/`validation_brier`, or `train_rps`/`validation_rps`; `best_step_` the network's best step; `kept_` whether the
 Tabularizer kept the network (`"network"`) or the default (`"default"`);
 `default_loss_` $L_V^0$, on $V_2$; and `context_rows_` the rows of the
 model's context. `LazyPipeline.provenance_` records `kept_` under

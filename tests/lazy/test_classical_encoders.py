@@ -209,10 +209,10 @@ def test_the_spectrum_keeps_the_mean_and_the_scale_its_shares_remove():
 
 
 def test_deprecated_time_spectrum_aliases_warn_and_clone():
-    with pytest.warns(FutureWarning, match=r"lazy 0\.9\.0") as warnings_seen:
+    with pytest.warns(FutureWarning, match=r"lazy 0\.12") as warnings_seen:
         legacy = lazy.time.Spectrum(n_octaves=4)
     assert "PowerSpectrum" in str(warnings_seen[0].message)
-    with pytest.warns(FutureWarning, match=r"lazy 0\.9\.0"):
+    with pytest.warns(FutureWarning, match=r"lazy 0\.12"):
         cloned = sklearn_base.clone(legacy)
     assert isinstance(legacy, lazy.time.PowerSpectrum)
     assert cloned.get_params() == legacy.get_params()
@@ -220,7 +220,7 @@ def test_deprecated_time_spectrum_aliases_warn_and_clone():
         legacy.fit_transform(ITEMS["time"]),
         lazy.time.PowerSpectrum(n_octaves=4).fit_transform(ITEMS["time"]),
     )
-    with pytest.warns(FutureWarning, match=r"lazy 0\.9\.0") as by_name_warns:
+    with pytest.warns(FutureWarning, match=r"lazy 0\.12") as by_name_warns:
         by_name = encoders.get_encoder("time_spectrum", n_octaves=3)
     assert "time_power_spectrum" in str(by_name_warns[0].message)
     assert type(by_name) is lazy.time.PowerSpectrum
