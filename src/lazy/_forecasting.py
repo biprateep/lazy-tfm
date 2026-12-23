@@ -42,6 +42,9 @@ _LEGACY_FREQ = {
 _FREQ_RE = re.compile(r"^(\d*)([A-Za-z]+)(-[A-Za-z]+)?$")
 _TEST_SPLIT = 0.1
 _MAX_WINDOW = 20
+_BINARY_SELECT_THRESHOLD = 1_000_000
+_NS_MIN = pd.Timestamp("1678-01-01")
+_NS_MAX = pd.Timestamp("2261-12-31")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -383,7 +386,8 @@ def _cached_files(
         try:
             _checksum.verify_path(fetched, spec.sha256, spec.path)
         except OSError:
-            fetched.unlink(missing_ok=True)
+            if fetched.resolve().is_relative_to(folder.resolve()):
+                fetched.unlink(missing_ok=True)
             raise
         paths.append(fetched)
     return paths
@@ -392,9 +396,19 @@ def _cached_files(
 def _fetch(
     task: ForecastTask, filename: str, folder: pathlib.Path
 ) -> pathlib.Path:
-    """Downloads one file at the pinned Hub commit."""
+    """Downloads one file at the pinned Hub commit, reusing the HF cache."""
     import huggingface_hub  # noqa: PLC0415 - kept out of `import lazy`.
 
+    cached = huggingface_hub.try_to_load_from_cache(
+        repo_id=task.repo_id,
+        filename=filename,
+        repo_type="dataset",
+        revision=task.revision,
+    )
+    if isinstance(cached, str):
+        cached_path = pathlib.Path(cached)
+        if cached_path.is_file():
+            return cached_path
     return pathlib.Path(
         huggingface_hub.hf_hub_download(
             repo_id=task.repo_id,
@@ -499,6 +513,7 @@ def _read_arrow_ipc_entities(
 ) -> list[EntitySeries]:
     """Reads entity rows from one or more Arrow IPC stream shards."""
     norm_task_freq = _normalize_freq(task.freq) if task.freq else None
+    date_cache: dict[tuple[pd.Timestamp, int, str], pd.DatetimeIndex] = {}
     entities: list[EntitySeries] = []
     idx = 0
     for path in paths:
@@ -558,25 +573,25 @@ def _read_arrow_ipc_entities(
             length = next(iter(lens))
             ts: pd.DatetimeIndex | None = None
             raw_freq = (
-                norm_task_freq
-                if norm_task_freq is not None
-                else (
-                    _normalize_freq(str(row["freq"]))
-                    if has_freq and row["freq"] is not None
-                    else None
-                )
+                _normalize_freq(str(row["freq"]))
+                if has_freq and row["freq"] is not None
+                else norm_task_freq
             )
             if has_start and row["start"] is not None and raw_freq is not None:
                 start_ts = pd.Timestamp(row["start"])
                 if start_ts.tzinfo is not None:
                     start_ts = start_ts.tz_convert("UTC").tz_localize(None)
-                ts = pd.date_range(
-                    start=start_ts, periods=length, freq=raw_freq
-                )
-                if len(ts) != length:
-                    raise ValueError(
-                        f"entity {eid!r} timestamp length mismatch"
+                grid_key = (start_ts, length, raw_freq)
+                ts = date_cache.get(grid_key)
+                if ts is None:
+                    ts = pd.date_range(
+                        start=start_ts, periods=length, freq=raw_freq
                     )
+                    if len(ts) != length:
+                        raise ValueError(
+                            f"entity {eid!r} timestamp length mismatch"
+                        )
+                    date_cache[grid_key] = ts
             static = {c: row[c] for c in task.static_columns}
             entities.append(EntitySeries(eid, ts, vals, static))
     return entities
@@ -715,6 +730,144 @@ def _entity_test_origins(
     return np.array([first + w * horizon for w in range(n_w)], dtype=np.int64)
 
 
+def _select_train_pairs(
+    kept: Sequence[EntitySeries],
+    train_ranges: Sequence[tuple[int, int, int]],
+    horizon: int,
+    *,
+    has_ts: bool,
+    cap_tr: int | None,
+) -> list[tuple[int, int]]:
+    """Selects ``(ei, t0)`` pairs in exact ``(sk, ei, t0)`` sorted order."""
+    if not train_ranges:
+        return []
+    use_ns = has_ts and all(
+        e.timestamps is not None
+        and e.timestamps[0] >= _NS_MIN
+        and e.timestamps[-1] <= _NS_MAX
+        for e in kept
+    )
+    unit: Literal["ns", "us"] = "ns" if use_ns else "us"
+    slices: list[tuple[int, int, np.ndarray]] = []
+    total = 0
+    monotone = True
+    for ei, min_orig, max_tr in train_ranges:
+        if has_ts:
+            ts = kept[ei].timestamps
+            assert ts is not None
+            ts_i64 = ts.as_unit(unit).asi8
+            sk_ei = ts_i64[min_orig + horizon : max_tr + 1 + horizon]
+        else:
+            sk_ei = np.arange(
+                min_orig + horizon, max_tr + 1 + horizon, dtype=np.int64
+            )
+        slices.append((ei, min_orig, sk_ei))
+        total += len(sk_ei)
+        if (
+            monotone
+            and len(sk_ei) > 1
+            and not bool(np.all(sk_ei[:-1] <= sk_ei[1:]))
+        ):
+            monotone = False
+
+    if (
+        cap_tr is None
+        or total <= cap_tr
+        or total <= _BINARY_SELECT_THRESHOLD
+        or not monotone
+    ):
+        sk_all = np.concatenate([sk for _, _, sk in slices])
+        ei_all = np.concatenate(
+            [np.full(len(sk), ei, dtype=np.int64) for ei, _, sk in slices]
+        )
+        t0_all = np.concatenate(
+            [
+                np.arange(min_orig, min_orig + len(sk), dtype=np.int64)
+                for _, min_orig, sk in slices
+            ]
+        )
+        order = np.lexsort((t0_all, ei_all, sk_all))
+        if cap_tr is not None and total > cap_tr:
+            pos = np.linspace(0, total - 1, cap_tr, dtype=np.int64)
+            order = order[pos]
+        return [(int(ei_all[i]), int(t0_all[i])) for i in order]
+
+    pos = np.linspace(0, total - 1, cap_tr, dtype=np.int64)
+    k_count = len(pos)
+    groups_by_key: dict[tuple[int, int, int], list[list[Any]]] = {}
+    min_key = min(int(sk[0]) for _, _, sk in slices)
+    max_key = max(int(sk[-1]) for _, _, sk in slices)
+    for _, _, sk in slices:
+        gkey = (int(sk[0]), int(sk[-1]), len(sk))
+        bucket = groups_by_key.setdefault(gkey, [])
+        for entry in bucket:
+            if np.array_equal(entry[0], sk):
+                entry[1] += 1
+                break
+        else:
+            bucket.append([sk, 1])
+    unique_groups: list[tuple[np.ndarray, int]] = []
+    for bucket in groups_by_key.values():
+        for entry in bucket:
+            unique_groups.append((entry[0], entry[1]))
+
+    lo = np.full(k_count, min_key, dtype=np.int64)
+    hi = np.full(k_count, max_key, dtype=np.int64)
+    while bool(np.any(lo < hi)):
+        # Overflow-free floor midpoint for signed int64 keys.
+        mid = (lo & hi) + ((lo ^ hi) >> 1)
+        cnt = np.zeros(k_count, dtype=np.int64)
+        for arr, w in unique_groups:
+            cnt += w * np.searchsorted(arr, mid, side="right")
+        gt = cnt > pos
+        hi = np.where(gt, mid, hi)
+        lo = np.where(gt, lo, mid + 1)
+
+    uniq_t = np.unique(lo)
+    cnt_lt_arr = np.zeros(len(uniq_t), dtype=np.int64)
+    for arr, w in unique_groups:
+        cnt_lt_arr += w * np.searchsorted(arr, uniq_t, side="left")
+    count_lt = {int(t): int(c) for t, c in zip(uniq_t, cnt_lt_arr, strict=True)}
+
+    need: dict[int, list[tuple[int, int]]] = {}
+    for k in range(k_count):
+        t_val = int(lo[k])
+        rem = int(pos[k]) - count_lt[t_val]
+        need.setdefault(t_val, []).append((rem, k))
+    for reqs in need.values():
+        reqs.sort()
+    ptrs = {t_val: 0 for t_val in need}
+    seen = {t_val: 0 for t_val in need}
+    out: list[tuple[int, int] | None] = [None] * k_count
+
+    for ei, min_orig, sk_ei in slices:
+        s_lo, s_hi = int(sk_ei[0]), int(sk_ei[-1])
+        i0 = int(np.searchsorted(uniq_t, s_lo, side="left"))
+        i1 = int(np.searchsorted(uniq_t, s_hi, side="right"))
+        for idx in range(i0, i1):
+            t_val = int(uniq_t[idx])
+            reqs = need[t_val]
+            p = ptrs[t_val]
+            if p >= len(reqs):
+                continue
+            left = int(np.searchsorted(sk_ei, t_val, side="left"))
+            right = int(np.searchsorted(sk_ei, t_val, side="right"))
+            c = right - left
+            base = seen[t_val]
+            while p < len(reqs) and reqs[p][0] < base + c:
+                rem, out_k = reqs[p]
+                out[out_k] = (ei, min_orig + left + (rem - base))
+                p += 1
+            ptrs[t_val] = p
+            seen[t_val] = base + c
+
+    filled: list[tuple[int, int]] = []
+    for item in out:
+        assert item is not None
+        filled.append(item)
+    return filled
+
+
 def _subsample_pairs(
     pairs: list[tuple[Any, int, int]], cap: int | None
 ) -> list[tuple[Any, int, int]]:
@@ -837,7 +990,7 @@ def build_split(
         if has_ts
         else None
     )
-    tr_cand: list[tuple[Any, int, int]] = []
+    train_ranges: list[tuple[int, int, int]] = []
     te_cand: list[tuple[Any, int, int]] = []
     hist_limits: list[int] = []
     no_train: list[str] = []
@@ -860,29 +1013,26 @@ def build_split(
         if max_tr < min_orig:
             no_train.append(e.entity_id)
         else:
-            for t0 in range(min_orig, max_tr + 1):
-                sk: Any = (
-                    e.timestamps[t0 + task.horizon]
-                    if has_ts and e.timestamps is not None
-                    else t0 + task.horizon
-                )
-                tr_cand.append((sk, ei, t0))
+            train_ranges.append((ei, min_orig, max_tr))
         for t0 in origs:
             ti = int(t0)
-            sk = e.timestamps[ti] if has_ts and e.timestamps is not None else ti
+            sk: Any = (
+                e.timestamps[ti] if has_ts and e.timestamps is not None else ti
+            )
             te_cand.append((sk, ei, ti))
-    if not tr_cand:
+    if not train_ranges:
         raise ValueError(f"task {task.task_id!r} has no training origins")
-    tr_cand.sort(key=lambda x: (x[0], x[1], x[2]))
+    tr_pairs = _select_train_pairs(
+        kept, train_ranges, task.horizon, has_ts=has_ts, cap_tr=cap_tr
+    )
     te_cand.sort(key=lambda x: (x[0], x[1], x[2]))
-    tr_pairs = _subsample_pairs(tr_cand, cap_tr)
-    te_pairs = _subsample_pairs(te_cand, cap_te)
+    te_pairs = [(ei, ti) for _, ei, ti in _subsample_pairs(te_cand, cap_te)]
     inc_id = len(kept) > 1
     ent_cats = list(dict.fromkeys(e.entity_id for e in kept))
     univariate = task.n_channels == 1
 
     def _split_part(
-        pairs: list[tuple[Any, int, int]],
+        pairs: list[tuple[int, int]],
     ) -> tuple[
         pd.DataFrame,
         dict[str, np.ndarray],
@@ -902,7 +1052,7 @@ def build_split(
             c: np.empty(len(pairs), dtype=np.float64) for c in task.targets
         }
         lags = {c: np.empty(len(pairs), dtype=np.float64) for c in task.targets}
-        for ri, (_, ei, t0) in enumerate(pairs):
+        for ri, (ei, t0) in enumerate(pairs):
             e = kept[ei]
             st = 0 if ctx is None else max(0, t0 - ctx + 1)
             if univariate:

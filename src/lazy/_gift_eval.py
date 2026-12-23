@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""The 97 forecasting tasks of GIFT-Eval (not yet registered in ``datasets``).
+"""The 97 forecasting tasks of GIFT-Eval registered in ``lazy.datasets``.
 
-Each task reads one or more Arrow IPC stream shards from
+Each task reads one or more Arrow IPC stream files from
 ``Salesforce/GiftEval`` on the Hugging Face Hub, pinned to :data:`REVISION`
 and verified against pinned SHA-256 digests. Task configurations match
 ``SalesforceAIResearch/gift-eval`` at commit :data:`UPSTREAM_COMMIT`.
 
-Registration in :mod:`lazy.datasets` waits until real ``default_n_rows``
-counts are measured after download approval so ``list_datasets()`` keeps
-positive integer row counts.
+The 97 tasks share 55 Arrow IPC configs totaling 1.175 GB (144,246 series).
+The duplicate top-level ``jena_weather/`` shard and stray Hugging Face cache
+files under ``electricity/15T/`` are excluded. ``restaurant`` holds 807
+series in its Arrow file although upstream ``dataset_info.json`` reports 809.
 """
 
 from __future__ import annotations
@@ -164,6 +165,108 @@ def _overlap_note(source: str) -> str:
     )
 
 
+DEFAULT_COUNTS: dict[str, tuple[int, int, int]] = {
+    "m4_yearly_a_short": (23486, 18, 1),
+    "m4_quarterly_q_short": (24512, 18, 1),
+    "m4_monthly_m_short": (48512, 18, 1),
+    "m4_weekly_w_short": (871, 18, 1),
+    "m4_daily_d_short": (4739, 18, 1),
+    "m4_hourly_h_short": (926, 18, 1),
+    "electricity_15t_short": (7786, 18, 20),
+    "electricity_15t_medium": (7810, 18, 20),
+    "electricity_15t_long": (7809, 18, 20),
+    "electricity_h_short": (7807, 18, 20),
+    "electricity_h_medium": (3363, 18, 8),
+    "electricity_h_long": (2257, 18, 5),
+    "electricity_d_short": (2256, 18, 5),
+    "electricity_w_short": (1514, 18, 3),
+    "solar_10t_short": (3252, 18, 20),
+    "solar_10t_medium": (2019, 18, 11),
+    "solar_10t_long": (1608, 18, 8),
+    "solar_h_short": (3115, 18, 19),
+    "solar_h_medium": (786, 18, 2),
+    "solar_h_long": (786, 18, 2),
+    "solar_d_short": (786, 18, 2),
+    "solar_w_short": (649, 18, 1),
+    "hospital_m_short": (1279, 18, 1),
+    "covid_deaths_d_short": (778, 18, 1),
+    "us_births_d_short": (532, 17, 20),
+    "us_births_m_short": (205, 17, 2),
+    "us_births_w_short": (526, 17, 14),
+    "saugeen_d_short": (532, 17, 20),
+    "saugeen_m_short": (519, 17, 7),
+    "saugeen_w_short": (532, 17, 20),
+    "temperature_rain_d_short": (96684, 18, 3),
+    "kdd_cup_2018_h_short": (5228, 18, 20),
+    "kdd_cup_2018_h_medium": (849, 18, 2),
+    "kdd_cup_2018_h_long": (872, 18, 2),
+    "kdd_cup_2018_d_short": (930, 18, 2),
+    "car_parts_m_short": (2995, 18, 1),
+    "restaurant_d_short": (1238, 18, 1),
+    "hierarchical_sales_d_short": (1211, 18, 7),
+    "hierarchical_sales_w_short": (984, 18, 4),
+    "loop_seattle_5t_short": (6972, 18, 20),
+    "loop_seattle_5t_medium": (6972, 18, 20),
+    "loop_seattle_5t_long": (5357, 18, 15),
+    "loop_seattle_h_short": (6649, 18, 19),
+    "loop_seattle_h_medium": (1158, 18, 2),
+    "loop_seattle_h_long": (1158, 18, 2),
+    "loop_seattle_d_short": (1158, 18, 2),
+    "sz_taxi_15t_short": (1604, 18, 7),
+    "sz_taxi_15t_medium": (668, 18, 1),
+    "sz_taxi_15t_long": (668, 18, 1),
+    "sz_taxi_h_short": (824, 18, 2),
+    "m_dense_h_short": (1112, 18, 20),
+    "m_dense_h_medium": (632, 18, 4),
+    "m_dense_h_long": (602, 18, 3),
+    "m_dense_d_short": (602, 18, 3),
+    "ett1_15t_short": (532, 17, 20),
+    "ett1_15t_medium": (527, 17, 15),
+    "ett1_15t_long": (522, 17, 10),
+    "ett1_h_short": (532, 17, 20),
+    "ett1_h_medium": (516, 17, 4),
+    "ett1_h_long": (515, 17, 3),
+    "ett1_d_short": (515, 17, 3),
+    "ett1_w_short": (74, 17, 2),
+    "ett2_15t_short": (532, 17, 20),
+    "ett2_15t_medium": (527, 17, 15),
+    "ett2_15t_long": (522, 17, 10),
+    "ett2_h_short": (532, 17, 20),
+    "ett2_h_medium": (516, 17, 4),
+    "ett2_h_long": (515, 17, 3),
+    "ett2_d_short": (515, 17, 3),
+    "ett2_w_short": (74, 17, 2),
+    "jena_weather_10t_short": (532, 17, 20),
+    "jena_weather_10t_medium": (523, 17, 11),
+    "jena_weather_10t_long": (520, 17, 8),
+    "jena_weather_h_short": (531, 17, 19),
+    "jena_weather_h_medium": (514, 17, 2),
+    "jena_weather_h_long": (514, 17, 2),
+    "jena_weather_d_short": (257, 17, 2),
+    "bitbrains_fast_storage_5t_short": (22379, 18, 18),
+    "bitbrains_fast_storage_5t_medium": (2923, 18, 2),
+    "bitbrains_fast_storage_5t_long": (2921, 18, 2),
+    "bitbrains_fast_storage_h_short": (2930, 18, 2),
+    "bitbrains_rnd_5t_short": (9285, 18, 18),
+    "bitbrains_rnd_5t_medium": (1421, 18, 2),
+    "bitbrains_rnd_5t_long": (1424, 18, 2),
+    "bitbrains_rnd_h_short": (1435, 18, 2),
+    "bizitobs_application_10s_short": (527, 17, 15),
+    "bizitobs_application_10s_medium": (514, 17, 2),
+    "bizitobs_application_10s_long": (513, 17, 1),
+    "bizitobs_service_10s_short": (827, 18, 15),
+    "bizitobs_service_10s_medium": (554, 18, 2),
+    "bizitobs_service_10s_long": (533, 18, 1),
+    "bizitobs_l2c_5t_short": (532, 17, 20),
+    "bizitobs_l2c_5t_medium": (519, 17, 7),
+    "bizitobs_l2c_5t_long": (517, 17, 5),
+    "bizitobs_l2c_h_short": (518, 17, 6),
+    "bizitobs_l2c_h_medium": (513, 17, 1),
+    "bizitobs_l2c_h_long": (513, 17, 1),
+}
+"""Measured ``(default_n_rows, default_n_features, default_num_windows)``."""
+
+
 def _expand(cfg: _Config) -> tuple[_forecasting.ForecastTask, ...]:
     """Expands one shared Arrow config into its benchmark term tasks."""
     terms = ("short", "medium", "long") if cfg.has_med_long else ("short",)
@@ -182,7 +285,7 @@ def _expand(cfg: _Config) -> tuple[_forecasting.ForecastTask, ...]:
     chr_ov = _OVERLAPS_CHRONOS.get((cfg.source, cfg.freq), ())
     note = _overlap_note(cfg.source)
     eff_freq = cfg.data_freq or cfg.freq
-    season = _SEASONALITY[eff_freq]
+    season = _SEASONALITY[cfg.freq]
     out: list[_forecasting.ForecastTask] = []
     for term in terms:
         out.append(
@@ -202,8 +305,12 @@ def _expand(cfg: _Config) -> tuple[_forecasting.ForecastTask, ...]:
                 num_windows=1 if is_m4 else None,
                 seasonality=season,
                 source_url=cfg.source_url,
-                default_n_rows=0,
-                default_n_features=0,
+                default_n_rows=DEFAULT_COUNTS[
+                    f"{cfg.source}_{freq_slug}_{term}"
+                ][0],
+                default_n_features=DEFAULT_COUNTS[
+                    f"{cfg.source}_{freq_slug}_{term}"
+                ][1],
                 files=cfg.files,
                 file_format="arrow_ipc",
                 freq=eff_freq,
@@ -236,6 +343,7 @@ _CONFIGS: tuple[_Config, ...] = (
                 4068256,
             ),
         ),
+        data_freq="A-DEC",
     ),
     _Config(
         source="m4_quarterly",
@@ -253,6 +361,7 @@ _CONFIGS: tuple[_Config, ...] = (
                 10343408,
             ),
         ),
+        data_freq="Q-DEC",
     ),
     _Config(
         source="m4_monthly",
@@ -287,6 +396,7 @@ _CONFIGS: tuple[_Config, ...] = (
                 1497280,
             ),
         ),
+        data_freq="W-SUN",
     ),
     _Config(
         source="m4_daily",
@@ -332,16 +442,6 @@ _CONFIGS: tuple[_Config, ...] = (
         has_med_long=True,
         source_url="https://forecastingdata.org/",
         files=(
-            _forecasting.ForecastFile(
-                "electricity/15T/cache-1318815c7ce7bc45.arrow",
-                "d5074a4bbd2a1588bbbd29707f331b81e5602b34704634f0d8a8b1ed62025ec5",
-                207592288,
-            ),
-            _forecasting.ForecastFile(
-                "electricity/15T/cache-178ededf6d74e118.arrow",
-                "04f557ca35a2c25318456c0c9a64c5370cbebeeda7517bfb257d7da8baa9f971",
-                207592288,
-            ),
             _forecasting.ForecastFile(
                 "electricity/15T/data-00000-of-00001.arrow",
                 "0ccc5977e36618e1c7c50824892ec25a2f35320609e5783e3b695e7a5c805bc5",
@@ -399,6 +499,7 @@ _CONFIGS: tuple[_Config, ...] = (
                 320344,
             ),
         ),
+        data_freq="W-FRI",
     ),
     _Config(
         source="solar",
@@ -467,6 +568,7 @@ _CONFIGS: tuple[_Config, ...] = (
                 33928,
             ),
         ),
+        data_freq="W-FRI",
     ),
     _Config(
         source="hospital",
@@ -552,6 +654,7 @@ _CONFIGS: tuple[_Config, ...] = (
                 5224,
             ),
         ),
+        data_freq="W-TUE",
     ),
     _Config(
         source="saugeen",
@@ -603,6 +706,7 @@ _CONFIGS: tuple[_Config, ...] = (
                 14616,
             ),
         ),
+        data_freq="W-THU",
     ),
     _Config(
         source="temperature_rain",
@@ -676,7 +780,7 @@ _CONFIGS: tuple[_Config, ...] = (
         source="restaurant",
         freq="D",
         domain="Sales",
-        n_series=809,
+        n_series=807,
         num_variates=1,
         n_past=0,
         has_med_long=False,
@@ -910,6 +1014,7 @@ _CONFIGS: tuple[_Config, ...] = (
                 4096,
             ),
         ),
+        data_freq="W-THU",
     ),
     _Config(
         source="ett2",
@@ -978,6 +1083,7 @@ _CONFIGS: tuple[_Config, ...] = (
                 4096,
             ),
         ),
+        data_freq="W-THU",
     ),
     _Config(
         source="jena_weather",

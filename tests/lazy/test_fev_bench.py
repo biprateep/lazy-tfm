@@ -99,6 +99,9 @@ def _install_fake_hub(
         dest.write_bytes(payload)
         return str(dest)
 
+    monkeypatch.setattr(
+        huggingface_hub, "try_to_load_from_cache", lambda **kwargs: None
+    )
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", hf_hub_download)
     monkeypatch.setenv("LAZY_DATA_HOME", str(tmp_path / "home"))
     return calls
@@ -285,6 +288,9 @@ def test_wrong_checksum_unlinks_download_and_refuses_corrupt_cache(
         written.append(dest)
         return str(dest)
 
+    monkeypatch.setattr(
+        huggingface_hub, "try_to_load_from_cache", lambda **kwargs: None
+    )
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", hf_hub_download)
     monkeypatch.setenv("LAZY_DATA_HOME", str(tmp_path / "home"))
     with pytest.raises(OSError, match=r"ETT/1W/.*expected SHA-256"):
@@ -1011,6 +1017,9 @@ def test_arrow_ipc_multishard_packed_targets_and_freq_normalization(
         dest.write_bytes(payloads[name])
         return str(dest)
 
+    monkeypatch.setattr(
+        huggingface_hub, "try_to_load_from_cache", lambda **kwargs: None
+    )
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", hf_hub_download)
     entities = _forecasting.load_entities(task, tmp_path / "cache")
     assert [e.entity_id for e in entities] == ["s0", "s1"]

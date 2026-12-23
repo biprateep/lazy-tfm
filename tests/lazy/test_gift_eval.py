@@ -37,10 +37,16 @@ _EXPECTED_SEASON = {
     "H": 24,
     "D": 1,
     "W": 1,
+    "W-SUN": 1,
+    "W-TUE": 1,
     "W-WED": 1,
+    "W-THU": 1,
+    "W-FRI": 1,
     "M": 12,
     "Q": 4,
+    "Q-DEC": 4,
     "A": 1,
+    "A-DEC": 1,
 }
 _EXPECTED_TASK_IDS = {
     "bitbrains_fast_storage/5T/long",
@@ -178,23 +184,32 @@ def _install_fake_shards(
         dest.write_bytes(payloads[name])
         return str(dest)
 
+    monkeypatch.setattr(
+        huggingface_hub, "try_to_load_from_cache", lambda **kwargs: None
+    )
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", hf_hub_download)
     monkeypatch.setattr(_checksum, "CHECKED", set())
     monkeypatch.setattr(_checksum, "SETTLED_NS", 0)
     return patched, calls
 
 
-def test_gift_eval_registry_invariants_and_unregistered():
+def test_gift_eval_registry_invariants_and_registered():
     assert len(_gift_eval.TASKS) == 97
     assert len(_gift_eval.DATASETS) == 97
     assert len(_gift_eval.TASKS_BY_ID) == 97
+    assert len(_gift_eval.DEFAULT_COUNTS) == 97
     assert set(_gift_eval.TASKS_BY_ID) == _EXPECTED_TASK_IDS
     assert len(_gift_eval.REVISION) == 40
     assert len(_gift_eval.UPSTREAM_COMMIT) == 40
     assert _gift_eval.DATASETS["hierarchical_sales_w_short"].freq == "W-WED"
+    assert _gift_eval.DATASETS["electricity_w_short"].freq == "W-FRI"
+    assert _gift_eval.DATASETS["restaurant_d_short"].n_series == 807
+    elec15t = _gift_eval.DATASETS["electricity_15t_short"]
+    assert len(elec15t.resolved_files) == 1
+    assert "cache-" not in elec15t.resolved_files[0].path
 
     unique_shards: dict[str, tuple[str, int]] = {}
-    unique_configs: set[tuple[str, ...]] = set()
+    unique_configs: dict[tuple[str, ...], int] = {}
     n_fev_ov = 0
     n_chr_ov = 0
     n_m4 = 0
@@ -205,8 +220,10 @@ def test_gift_eval_registry_invariants_and_unregistered():
         assert task.n_series > 0
         assert task.freq in _EXPECTED_SEASON
         assert task.seasonality == _EXPECTED_SEASON[task.freq]
-        assert task.default_n_rows == 0
-        assert task.default_n_features == 0
+        exp_rows, exp_feats, exp_w = _gift_eval.DEFAULT_COUNTS[task.name]
+        assert task.default_n_rows == exp_rows > 0
+        assert task.default_n_features == exp_feats > 0
+        assert exp_w >= 1
         assert task.license.startswith("other (research only; source: https://")
         assert "not verified" in task.training_overlap_note
         assert "arXiv:2403.07815" in task.training_overlap_note
@@ -222,9 +239,11 @@ def test_gift_eval_registry_invariants_and_unregistered():
             assert task.num_windows == 1
         else:
             assert task.num_windows is None
-        unique_configs.add(tuple(spec.path for spec in task.resolved_files))
+        cfg_key = tuple(spec.path for spec in task.resolved_files)
+        unique_configs[cfg_key] = task.n_series
         for spec in task.resolved_files:
             assert spec.path.endswith(".arrow")
+            assert "cache-" not in spec.path
             assert re.fullmatch(r"[0-9a-f]{64}", spec.sha256)
             assert spec.size_bytes > 0
             unique_shards[spec.path] = (spec.sha256, spec.size_bytes)
@@ -243,11 +262,18 @@ def test_gift_eval_registry_invariants_and_unregistered():
     assert n_fev_ov == 29
     assert n_chr_ov == 21
     assert len(unique_configs) == 55
-    assert len(unique_shards) == 57
-    assert sum(sz for _, sz in unique_shards.values()) == 1_590_291_672
+    assert len(unique_shards) == 55
+    assert sum(unique_configs.values()) == 144_246
+    assert sum(sz for _, sz in unique_shards.values()) == 1_175_107_096
 
     listing = datasets.list_datasets()
-    assert not any(name.startswith(_gift_eval.PREFIX) for name in listing.index)
+    ge_rows = listing.loc[
+        [name for name in listing.index if name.startswith(_gift_eval.PREFIX)]
+    ]
+    assert len(ge_rows) == 97
+    assert (ge_rows["n_rows"] > 0).all()
+    assert (ge_rows["n_features"] > 0).all()
+    assert (ge_rows["source"] == f"Hugging Face {_gift_eval.REPO_ID}").all()
     assert (listing["n_rows"] > 0).all()
 
 
@@ -337,15 +363,22 @@ def test_gift_eval_univariate_m4_and_multivariate_with_past_covariates(
 def test_gift_eval_three_shard_shared_cache_causality_and_sha_rejection(
     monkeypatch, tmp_path
 ):
-    short_task = _gift_eval.DATASETS["electricity_15t_short"]
+    base_short = _gift_eval.DATASETS["electricity_15t_short"]
     med_task = _gift_eval.DATASETS["electricity_15t_medium"]
     long_task = _gift_eval.DATASETS["electricity_15t_long"]
-    assert (short_task.horizon, med_task.horizon, long_task.horizon) == (
+    assert (base_short.horizon, med_task.horizon, long_task.horizon) == (
         48,
         480,
         720,
     )
-    assert len(short_task.resolved_files) == 3
+    assert len(base_short.resolved_files) == 1
+    synth_files = tuple(
+        _forecasting.ForecastFile(
+            f"electricity/15T/part-{si}-of-00003.arrow", "a" * 64, 1
+        )
+        for si in range(3)
+    )
+    short_task = dataclasses.replace(base_short, files=synth_files)
 
     n_steps = 1600
     t = np.arange(n_steps, dtype=np.float64)
@@ -422,3 +455,161 @@ def test_gift_eval_three_shard_shared_cache_causality_and_sha_rejection(
         / _gift_eval.REVISION
         / patched_short.files[0].path
     ).exists()
+
+
+def test_gift_eval_trusts_arrow_row_count_over_metadata(monkeypatch, tmp_path):
+    base = _gift_eval.DATASETS["restaurant_d_short"]
+    assert base.n_series == 807
+    n_rows = 7
+    tbl = pa.table(
+        {
+            "item_id": [f"r{i}" for i in range(n_rows)],
+            "start": [pd.Timestamp("2020-01-01")] * n_rows,
+            "freq": ["D"] * n_rows,
+            "target": [
+                (np.arange(90, dtype=np.float64) + i).tolist()
+                for i in range(n_rows)
+            ],
+        }
+    )
+    spec = base.resolved_files[0]
+    payload = _write_arrow(tmp_path / "src" / "restaurant.arrow", tbl)
+    # Pretend task metadata claimed 9 rows while the Arrow file holds 7.
+    mismatched = dataclasses.replace(base, n_series=9)
+    patched, _ = _install_fake_shards(
+        monkeypatch, mismatched, {spec.path: payload}
+    )
+    ents = _forecasting.load_entities(patched, tmp_path / "cache")
+    assert len(ents) == n_rows
+    split = _forecasting.build_split(patched, ents, n_train=20)
+    assert len(split.X_test) == n_rows
+
+
+def test_select_train_pairs_binary_search_matches_lexsort_oracle(monkeypatch):
+    rng = np.random.default_rng(123)
+    base_ts = pd.Timestamp("2020-01-01")
+    entities = []
+    # Mix of shared grids, shifted starts, duplicate timestamps, and lengths.
+    specs = [
+        (0, 60, 0),
+        (1, 60, 0),
+        (2, 45, 5),
+        (3, 55, 2),
+        (4, 60, 0),
+    ]
+    for ei, length, shift in specs:
+        ts = pd.date_range(
+            base_ts + pd.Timedelta(days=shift), periods=length, freq="D"
+        )
+        if ei == 3:
+            # Inject duplicate timestamp ties while keeping monotonic order.
+            arr = ts.to_numpy().copy()
+            arr[12] = arr[11]
+            arr[25] = arr[24]
+            ts = pd.DatetimeIndex(arr)
+        vals = {"target": rng.normal(size=length).astype(np.float64)}
+        entities.append(_forecasting.EntitySeries(f"e{ei}", ts, vals, {}))
+
+    task = _forecasting.ForecastTask(
+        name="oracle",
+        task_id="oracle",
+        suite="gift_eval",
+        source="synth",
+        repo_id="org/repo",
+        revision="0" * 40,
+        n_series=len(entities),
+        targets=("target",),
+        known_dynamic_columns=(),
+        past_dynamic_columns=(),
+        static_columns=(),
+        horizon=4,
+        num_windows=2,
+        seasonality=1,
+        source_url="https://example.org/",
+        default_n_rows=1,
+        default_n_features=1,
+        file_format="arrow_ipc",
+    )
+    for cap in (1, 17, 50, 10_000):
+        monkeypatch.setattr(_forecasting, "_BINARY_SELECT_THRESHOLD", 10**9)
+        sp_lex = _forecasting.build_split(
+            task, entities, context_length=8, n_train=cap
+        )
+        monkeypatch.setattr(_forecasting, "_BINARY_SELECT_THRESHOLD", 0)
+        sp_bin = _forecasting.build_split(
+            task, entities, context_length=8, n_train=cap
+        )
+        np.testing.assert_array_equal(
+            sp_bin.train_entity_idx, sp_lex.train_entity_idx
+        )
+        np.testing.assert_array_equal(
+            sp_bin.train_origins, sp_lex.train_origins
+        )
+        np.testing.assert_array_equal(
+            sp_bin.train_target_idx, sp_lex.train_target_idx
+        )
+
+
+def test_cached_files_reuses_hf_cache_offline_without_deleting_on_mismatch(
+    monkeypatch, tmp_path
+):
+    huggingface_hub = pytest.importorskip("huggingface_hub")
+
+    task = _gift_eval.DATASETS["restaurant_d_short"]
+    spec = task.resolved_files[0]
+    ext_file = tmp_path / "hf_hub_cache" / "restaurant.arrow"
+    ext_file.parent.mkdir(parents=True)
+    payload = b"synthetic-arrow-payload"
+    ext_file.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setattr(
+        huggingface_hub,
+        "try_to_load_from_cache",
+        lambda **kwargs: str(ext_file),
+    )
+
+    def fail_download(**kwargs):
+        raise AssertionError("hf_hub_download must not be called on cache hit")
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fail_download)
+
+    good_task = dataclasses.replace(
+        task,
+        files=(dataclasses.replace(spec, sha256=digest),),
+    )
+    local_dir = tmp_path / "lazy_data_home"
+    paths = _forecasting._cached_files(good_task, local_dir)
+    assert paths == [ext_file]
+
+    bad_task = dataclasses.replace(
+        task,
+        files=(dataclasses.replace(spec, sha256="0" * 64),),
+    )
+    with pytest.raises(OSError, match="SHA-256"):
+        _forecasting._cached_files(bad_task, local_dir)
+    # External shared HF cache file must NEVER be unlinked on mismatch.
+    assert ext_file.is_file()
+
+
+def test_arrow_ipc_preserves_anchored_weekly_freq(tmp_path):
+    base = _gift_eval.DATASETS["electricity_w_short"]
+    assert base.freq == "W-FRI"
+    # Generic task.freq="W" must not override Arrow row freq="W-FRI".
+    generic = dataclasses.replace(base, freq="W")
+    tbl = pa.table(
+        {
+            "item_id": ["s0"],
+            "start": [pd.Timestamp("2020-01-03")],  # Friday
+            "freq": ["W-FRI"],
+            "target": [np.arange(16, dtype=np.float64).tolist()],
+        }
+    )
+    arrow_path = tmp_path / "weekly.arrow"
+    _write_arrow(arrow_path, tbl)
+    ents = _forecasting._read_arrow_ipc_entities(generic, [arrow_path], pa)
+    assert len(ents) == 1
+    ts = ents[0].timestamps
+    assert ts is not None
+    assert (ts.day_of_week == 4).all()
