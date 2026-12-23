@@ -315,9 +315,7 @@ def _draw_classification(
             zorder=zorder,
             **cls_opts,
         )
-    ax.set_ylabel(
-        "mean predicted probability", color=_interp_style.INK_SECONDARY
-    )
+    ax.set_ylabel("mean probability", color=_interp_style.INK_SECONDARY)
     ax.set_ylim(-0.02, 1.02)
 
 
@@ -338,7 +336,7 @@ def plot_dependence(
     and shaded nested bands. Unordered categories and single-point grids draw
     points with vertical interval bars (or horizontally offset points for
     multi-class classification) and jittered single-row dots when ``ice=True``.
-    Standalone figures place the legend above the axes so it never covers data.
+    Standalone figures place the legend below the axes so it never covers data.
 
     Args:
         dep: Output of :func:`lazy.interp.dependence`.
@@ -364,13 +362,14 @@ def plot_dependence(
         raise ValueError("level applies only to regression dependence")
 
     created = ax is None
-    target_ax = (
-        plt.figure(
-            figsize=style.figsize("column"), layout="constrained"
+    if ax is None:
+        col_w = style.figsize("column")[0]
+        fig_h = 3.45 if (dep.task == "regression" and ice) else 3.25
+        target_ax = plt.figure(
+            figsize=(col_w, fig_h), layout="constrained"
         ).add_subplot(1, 1, 1)
-        if ax is None
-        else ax
-    )
+    else:
+        target_ax = ax
     if dep.is_categorical:
         x = np.arange(dep.grid.size, dtype=np.float64)
         target_ax.set_xticks(x, [str(v) for v in dep.grid])
@@ -436,22 +435,27 @@ def plot_dependence(
         labelcolor=_interp_style.INK_SECONDARY,
     )
     if created:
-        n_h = len(target_ax.get_legend_handles_labels()[0])
-        ncol = min(max(n_h, 1), 2 if dep.task == "regression" else 3)
-        target_ax.legend(
-            loc="lower left",
-            bbox_to_anchor=(0.0, 1.02),
-            ncol=ncol,
-            frameon=False,
-            fontsize="small",
-            borderaxespad=0.0,
-        )
+        handles, labels = target_ax.get_legend_handles_labels()
+        ncol = min(max(len(handles), 1), 2 if dep.task == "regression" else 3)
         target_ax.figure.suptitle(
             f"Dependence on {dep.feature}",
             color=_interp_style.INK,
-            x=0.0,
+            x=0.02,
             ha="left",
             fontweight="bold",
+        )
+        target_ax.figure.legend(
+            handles,
+            labels,
+            loc="outside lower left",
+            ncol=ncol,
+            frameon=False,
+            fontsize="x-small",
+            handlelength=1.2,
+            handletextpad=0.4,
+            columnspacing=0.8,
+            labelspacing=0.25,
+            borderaxespad=0.0,
         )
     else:
         target_ax.legend(frameon=False, fontsize="small")

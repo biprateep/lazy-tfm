@@ -1240,7 +1240,7 @@ drawn with joined lines and shaded nested bands (labelled `mean row median` and
 grids draw points with vertical interval bars for regression and horizontally
 offset points for multi-class classification, without connecting lines or
 shaded bands. When creating a new figure (`ax=None`),
-{func}`lazy.plotting.plot_dependence` places the legend above the axes so it
+{func}`lazy.plotting.plot_dependence` places the legend below the axes so it
 never covers the data.
 
 Pass `ice=True` to overlay individual rows behind the summary (subsampled

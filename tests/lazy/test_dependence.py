@@ -410,11 +410,11 @@ def test_classification_alignment_plot_order_and_fallback():
     # Subset classes preserves classes_ order.
     drawn_sub = plotting.plot_dependence(dep, classes=["m", "z"])
     try:
-        legend_labels = [
-            t.get_text() for t in drawn_sub.ax.get_legend().get_texts()
-        ]
+        legend = drawn_sub.ax.get_legend() or drawn_sub.figure.legends[0]
+        legend_labels = [t.get_text() for t in legend.get_texts()]
         assert legend_labels == ["z", "m"]
         assert list(drawn_sub.data.columns) == ["x0", "p_z", "p_m"]
+        _assert_standalone_layout(drawn_sub)
     finally:
         plt.close(drawn_sub.figure)
 
@@ -480,7 +480,8 @@ def test_pd_categorical_order_and_dtype_preserved():
             isinstance(c, mpl_collections.PolyCollection)
             for c in drawn.ax.collections
         )
-        legend_texts = [t.get_text() for t in drawn.ax.get_legend().get_texts()]
+        legend = drawn.ax.get_legend() or drawn.figure.legends[0]
+        legend_texts = [t.get_text() for t in legend.get_texts()]
         assert "single rows (4)" in legend_texts
         assert "mean 68% interval" in legend_texts
         assert "mean 95% interval" in legend_texts
@@ -492,15 +493,7 @@ def test_pd_categorical_order_and_dtype_preserved():
             if line.get_label() == "mean row median"
         )
         assert med_line.get_linestyle() != "None"
-        # Standalone legend sits outside above the data axes.
-        drawn.figure.canvas.draw()
-        renderer = drawn.figure.canvas.get_renderer()
-        ax_bbox = drawn.ax.get_window_extent(renderer)
-        leg_bbox = drawn.ax.get_legend().get_window_extent(renderer)
-        assert (
-            leg_bbox.ymin >= ax_bbox.ymax - 1e-6
-            or leg_bbox.xmin >= ax_bbox.xmax - 1e-6
-        )
+        _assert_standalone_layout(drawn)
     finally:
         plt.close(drawn.figure)
 
@@ -608,14 +601,7 @@ def test_unordered_categories_draw_points_and_bars_without_lines():
             if line.get_label() == "single rows (4)"
         )
         assert single_line.get_marker() == "."
-        drawn_reg.figure.canvas.draw()
-        renderer = drawn_reg.figure.canvas.get_renderer()
-        ax_bbox = drawn_reg.ax.get_window_extent(renderer)
-        leg_bbox = drawn_reg.ax.get_legend().get_window_extent(renderer)
-        assert (
-            leg_bbox.ymin >= ax_bbox.ymax - 1e-6
-            or leg_bbox.xmin >= ax_bbox.xmax - 1e-6
-        )
+        _assert_standalone_layout(drawn_reg)
     finally:
         plt.close(drawn_reg.figure)
 
@@ -643,14 +629,8 @@ def test_unordered_categories_draw_points_and_bars_without_lines():
         assert len(summary_lines) == 3
         xs = [line.get_xdata()[0] for line in summary_lines]
         assert xs[0] < xs[1] < xs[2]
-        drawn_cls.figure.canvas.draw()
-        renderer = drawn_cls.figure.canvas.get_renderer()
-        ax_bbox = drawn_cls.ax.get_window_extent(renderer)
-        leg_bbox = drawn_cls.ax.get_legend().get_window_extent(renderer)
-        assert (
-            leg_bbox.ymin >= ax_bbox.ymax - 1e-6
-            or leg_bbox.xmin >= ax_bbox.xmax - 1e-6
-        )
+        assert drawn_cls.ax.get_ylabel() == "mean probability"
+        _assert_standalone_layout(drawn_cls)
     finally:
         plt.close(drawn_cls.figure)
 
@@ -820,7 +800,51 @@ def test_standin_classifier_smoke():
 
     drawn = dep.plot(ice=True)
     try:
-        labels = [t.get_text() for t in drawn.ax.get_legend().get_texts()]
+        legend = drawn.ax.get_legend() or drawn.figure.legends[0]
+        labels = [t.get_text() for t in legend.get_texts()]
         assert labels == [str(c) for c in model.classes_]
+        _assert_standalone_layout(drawn)
+    finally:
+        plt.close(drawn.figure)
+
+
+def _assert_standalone_layout(drawn: plotting.DependencePlot) -> None:
+    fig = drawn.figure
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    fig_box = fig.bbox
+    assert len(fig.legends) == 1
+    assert fig._suptitle is not None
+    boxes = {
+        "legend": fig.legends[0].get_window_extent(renderer),
+        "title": fig._suptitle.get_window_extent(renderer),
+        "axes": drawn.ax.get_window_extent(renderer),
+        "xlabel": drawn.ax.xaxis.label.get_window_extent(renderer),
+        "ylabel": drawn.ax.yaxis.label.get_window_extent(renderer),
+    }
+    for name, box in boxes.items():
+        assert box.x0 >= fig_box.x0 - 1.0, f"{name} clipped left: {box}"
+        assert box.x1 <= fig_box.x1 + 1.0, f"{name} clipped right: {box}"
+        assert box.y0 >= fig_box.y0 - 1.0, f"{name} clipped bottom: {box}"
+        assert box.y1 <= fig_box.y1 + 1.0, f"{name} clipped top: {box}"
+    names = list(boxes)
+    for idx, a_name in enumerate(names):
+        for b_name in names[idx + 1 :]:
+            assert not boxes[a_name].overlaps(boxes[b_name]), (
+                f"{a_name} overlaps {b_name}: {boxes[a_name]} vs "
+                f"{boxes[b_name]}"
+            )
+    assert boxes["axes"].height / fig_box.height >= 0.45
+
+
+def test_standalone_numeric_regression_layout():
+    rng = np.random.default_rng(7)
+    X = pd.DataFrame(
+        {"feature": np.linspace(-2.0, 2.0, 25), "x1": rng.normal(size=25)}
+    )
+    dep = interp.dependence(_AdditiveNormalModel(), X, "feature")
+    drawn = dep.plot(ice=True)
+    try:
+        _assert_standalone_layout(drawn)
     finally:
         plt.close(drawn.figure)
