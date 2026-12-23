@@ -30,6 +30,22 @@ torch = pytest.importorskip("torch")
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BENCHMARKS = ROOT / "benchmarks"
+_IRREGULAR_DATASETS: frozenset[str] = frozenset(
+    {
+        "abf",
+        "animals",
+        "dodger_loop_day",
+        "dodger_loop_game",
+        "dodger_loop_weekend",
+        "garment",
+        "ldfpa",
+        "melbourne_pedestrian",
+        "mimic3",
+        "physionet2012",
+        "physionet2019",
+        "vehicles",
+    }
+)
 
 
 @pytest.fixture(name="bench")
@@ -236,7 +252,7 @@ def _cls_rows(
         is_tiny = di < 2
         n_test = 10 if is_tiny else 50
         n_ch = 1 if di % 3 == 0 else (3 if di % 3 == 1 else 10)
-        is_irr = di % 2 == 0
+        is_irr = ds in _IRREGULAR_DATASETS
         med_len = 32.0 if di % 3 == 0 else (128.0 if di % 3 == 1 else 300.0)
         base_brier = 0.5
         stats_bss = 0.5
@@ -796,7 +812,9 @@ def test_end_to_end_pyrregular_and_resume_and_regression(
 
 
 def test_summary_verdicts_splits_diagnostic_and_regression_disagreement(
-    bench: Any, tmp_path: pathlib.Path
+    bench: Any,
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     p_reg_ok = tmp_path / "reg_ok.csv"
     pd.DataFrame(_reg_rows(bench)).to_csv(p_reg_ok, index=False)
@@ -825,13 +843,29 @@ def test_summary_verdicts_splits_diagnostic_and_regression_disagreement(
         res_adds["next_step"] == "run_layers_and_pooling_for_winning_networks"
     )
     assert res_adds["winners"] == ["+bolt-small"]
+    assert res_adds["classification"]["n_irregular"] == 12
+    assert res_adds["classification"]["n_regular"] == 19
+    assert (
+        res_adds["classification"]["after_resample_diagnostic"]["n_datasets"]
+        == 12
+    )
+    assert (
+        res_adds["classification"]["after_resample_diagnostic"]["n_irregular"]
+        == 12
+    )
     assert res_adds["classification"]["after_resample_diagnostic"][
         "tabularizer_pre_resample_followup"
     ]
     splits = res_adds["classification"]["candidates"]["+bolt-small"]["splits"]
     assert set(splits["by_irregularity"]) == {"irregular", "regular_tie"}
+    assert splits["by_irregularity"]["irregular"]["n_datasets"] == 12
+    assert splits["by_irregularity"]["regular_tie"]["n_datasets"] == 19
     assert set(splits["by_channels"]) == {"1", "2-4", "5+"}
     assert set(splits["by_length"]) == {"<64", "64-255", ">=256"}
+    bench._time_combinations_summary.print_summary(res_adds)
+    stdout = capsys.readouterr().out
+    assert "irregular=12" in stdout
+    assert "pre_vs_post_resample (irregular): n=12" in stdout
 
     # 2. Only classical adds -> propose_stats_plus_classical_default.
     p_cls = tmp_path / "cls_win.csv"
@@ -1107,3 +1141,104 @@ def test_summary_completeness_requirements_and_plasticc_rule(
     assert (
         res_small["next_step"] == "run_layers_and_pooling_for_winning_networks"
     )
+
+
+def test_as_bool_numbers_strings_and_unknown_values(
+    bench: Any, tmp_path: pathlib.Path
+) -> None:
+    as_bool = bench._time_combinations_summary._as_bool
+    for truthy in (
+        True,
+        np.bool_(True),
+        1,
+        np.int64(1),
+        1.0,
+        np.float64(1.0),
+        "true",
+        " True ",
+        "1",
+        "1.0",
+        "yes",
+        "YES",
+    ):
+        assert as_bool(truthy) is True
+    for falsy in (
+        False,
+        np.bool_(False),
+        0,
+        np.int64(0),
+        0.0,
+        -0.0,
+        np.float64(0.0),
+        "false",
+        " False ",
+        "0",
+        "0.0",
+        "no",
+        "NO",
+    ):
+        assert as_bool(falsy) is False
+    for invalid in (
+        None,
+        float("nan"),
+        np.nan,
+        float("inf"),
+        -float("inf"),
+        2,
+        -1,
+        0.5,
+        1.5,
+        "",
+        "maybe",
+        "2",
+        "nan",
+        object(),
+    ):
+        with pytest.raises(ValueError, match="invalid boolean value"):
+            as_bool(invalid)
+
+    p_reg_ok = tmp_path / "reg_ok.csv"
+    pd.DataFrame(_reg_rows(bench)).to_csv(p_reg_ok, index=False)
+    _write_manifest(p_reg_ok)
+
+    num_rows = _cls_rows(
+        bench,
+        cand_deltas={"+bolt-small": 0.04},
+        after_resample_drop=0.025,
+    )
+    for row in num_rows:
+        row["is_irregular"] = 1.0 if row["is_irregular"] else 0.0
+    p_num = tmp_path / "num_irr.csv"
+    pd.DataFrame(num_rows).to_csv(p_num, index=False)
+    _write_manifest(p_num)
+    res_num = bench.summarize([p_num, p_reg_ok], n_boot=300, seed=0)
+    assert res_num["classification"]["n_irregular"] == 12
+    assert (
+        res_num["classification"]["after_resample_diagnostic"]["n_datasets"]
+        == 12
+    )
+    assert res_num["classification"]["after_resample_diagnostic"][
+        "tabularizer_pre_resample_followup"
+    ]
+
+    bad_str_rows = _cls_rows(bench, cand_deltas={})
+    for row in bad_str_rows:
+        if row["status"] == "ok" and row["backend"] == "tabpfn":
+            row["is_irregular"] = "maybe"
+            break
+    p_bad_str = tmp_path / "bad_str.csv"
+    pd.DataFrame(bad_str_rows).to_csv(p_bad_str, index=False)
+    _write_manifest(p_bad_str)
+    with pytest.raises(ValueError, match="invalid boolean value"):
+        bench.summarize([p_bad_str, p_reg_ok], n_boot=100, seed=0)
+
+    bad_na_rows = _cls_rows(bench, cand_deltas={})
+    for row in bad_na_rows:
+        if row["status"] == "ok" and row["backend"] == "tabpfn":
+            row["is_irregular"] = None
+            break
+    p_bad_na = tmp_path / "bad_na.csv"
+    pd.DataFrame(bad_na_rows).to_csv(p_bad_na, index=False)
+    _write_manifest(p_bad_na)
+    with pytest.raises(ValueError, match="invalid boolean value"):
+        bench.summarize([p_bad_na, p_reg_ok], n_boot=100, seed=0)

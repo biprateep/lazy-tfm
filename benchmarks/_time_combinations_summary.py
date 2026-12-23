@@ -129,14 +129,29 @@ def _safe_log_ratio(num: float, den: float) -> float:
 
 
 def _as_bool(value: Any) -> bool:
-    """Coerces CSV boolean values robustly."""
-    if isinstance(value, bool):
-        return value
-    if pd.isna(value):
-        return False
-    if isinstance(value, (int, np.integer)):
+    """Coerces a CSV/DataFrame boolean flag, raising on unknown values."""
+    if isinstance(value, (bool, np.bool_)):
         return bool(value)
-    return str(value).strip().lower() in ("true", "1", "yes")
+    if isinstance(value, (int, np.integer)):
+        ival = int(value)
+        if ival in (0, 1):
+            return bool(ival)
+        raise ValueError(f"invalid boolean value: {value!r}")
+    if isinstance(value, (float, np.floating)):
+        fval = float(value)
+        if fval == 0.0:
+            return False
+        if fval == 1.0:
+            return True
+        raise ValueError(f"invalid boolean value: {value!r}")
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "1", "1.0", "yes"):
+            return True
+        if text in ("false", "0", "0.0", "no"):
+            return False
+        raise ValueError(f"invalid boolean value: {value!r}")
+    raise ValueError(f"invalid boolean value: {value!r}")
 
 
 def _check_cross_file_manifests(paths: Sequence[pathlib.Path]) -> None:
@@ -808,12 +823,29 @@ def _summarize_classification(
             "secondary_backend": None,
             "load_errors": load_errors,
             "baseline_excluded": base_excluded,
+            "n_irregular": 0,
+            "n_regular": 0,
             "candidates": {},
             "noise_control": {},
             "standalone": {},
             "after_resample_diagnostic": {},
         }
     primary_df = cls_df.loc[cls_df["backend"] == primary].copy()
+    irr_by_ds: dict[str, bool] = {}
+    ok_irr = primary_df.loc[
+        primary_df["status"] == "ok", ["dataset", "is_irregular"]
+    ]
+    for rec in ok_irr.to_dict(orient="records"):
+        ds_name = str(rec["dataset"])
+        flag = _as_bool(rec["is_irregular"])
+        if ds_name in irr_by_ds and irr_by_ds[ds_name] != flag:
+            raise ValueError(
+                f"conflicting is_irregular values for dataset {ds_name!r}:"
+                f" {irr_by_ds[ds_name]!r} vs {flag!r}"
+            )
+        irr_by_ds[ds_name] = flag
+    n_irregular = sum(1 for flag in irr_by_ds.values() if flag)
+    n_regular = sum(1 for flag in irr_by_ds.values() if not flag)
     secondary_df = (
         cls_df.loc[cls_df["backend"] == secondary].copy()
         if secondary is not None
@@ -856,7 +888,11 @@ def _summarize_classification(
             "vs_stats_120": _stats_summary(vs_120, n_boot=n_boot, seed=seed),
         }
     diag_paired = _paired_dataset_frame(
-        primary_df, baselines, BOLT_ARM, AFTER_RESAMPLE_ARM
+        primary_df,
+        baselines,
+        BOLT_ARM,
+        AFTER_RESAMPLE_ARM,
+        expected_datasets=EXPECTED_PYRREGULAR_DATASETS,
     )
     if not diag_paired.empty:
         diag_irr = diag_paired.loc[diag_paired["is_irregular"]].copy()
@@ -865,6 +901,7 @@ def _summarize_classification(
     diag_stats = _stats_summary(diag_irr, n_boot=n_boot, seed=seed)
     after_diag = {
         **diag_stats,
+        "n_irregular": int(diag_stats["n_datasets"]),
         "tabularizer_pre_resample_followup": bool(
             diag_stats["n_datasets"] > 0
             and math.isfinite(diag_stats["mean_dbss"])
@@ -879,6 +916,8 @@ def _summarize_classification(
         "secondary_backend": secondary,
         "load_errors": load_errors,
         "baseline_excluded": base_excluded,
+        "n_irregular": n_irregular,
+        "n_regular": n_regular,
         "candidates": candidates,
         "noise_control": noise_control,
         "standalone": standalone,
@@ -1276,7 +1315,9 @@ def print_summary(result: Mapping[str, Any]) -> None:
         secondary_b = cls_s.get("secondary_backend")
         print(
             f"\nPYRREGULAR classification (primary={primary_b},"
-            f" secondary={secondary_b})"
+            f" secondary={secondary_b},"
+            f" irregular={cls_s.get('n_irregular', 0)},"
+            f" regular={cls_s.get('n_regular', 0)})"
         )
         if cls_s.get("load_errors"):
             print(f"  load_errors: {', '.join(cls_s['load_errors'])}")
@@ -1311,13 +1352,20 @@ def print_summary(result: Mapping[str, Any]) -> None:
                 f" wins={nc['wins']}/{nc['n_datasets']}"
             )
         diag = cls_s.get("after_resample_diagnostic", {})
-        if diag and diag.get("n_datasets", 0) > 0:
-            print(
-                f"  pre_vs_post_resample (irregular): n={diag['n_datasets']}"
-                f" mean={diag['mean_dbss']:+.4f}"
-                f" 95%=[{diag['ci95'][0]:+.4f}, {diag['ci95'][1]:+.4f}]"
-                f" followup={diag['tabularizer_pre_resample_followup']}"
-            )
+        if diag:
+            if diag.get("n_datasets", 0) > 0:
+                print(
+                    "  pre_vs_post_resample (irregular):"
+                    f" n={diag['n_datasets']}"
+                    f" mean={diag['mean_dbss']:+.4f}"
+                    f" 95%=[{diag['ci95'][0]:+.4f}, {diag['ci95'][1]:+.4f}]"
+                    f" followup={diag['tabularizer_pre_resample_followup']}"
+                )
+            else:
+                print(
+                    "  pre_vs_post_resample (irregular): n=0"
+                    f" followup={diag['tabularizer_pre_resample_followup']}"
+                )
     reg_s = result.get("regression", {})
     if reg_s.get("present"):
         print(
