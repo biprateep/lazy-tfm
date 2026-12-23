@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Biprateep Dey
-"""Adaptive-reducer study harness for issue #455."""
+"""Adaptive-reducer study harness for issue #455.
+
+Notes:
+    TabICL trains on CRPS by default (``objective="auto"`` resolves to
+    ``"crps"``), so for TabICL ``design_residual_crps_val`` and
+    ``design_crps_train`` are identical to ``design_residual_pca``; only
+    TabPFN distinguishes them.
+"""
 
 from __future__ import annotations
 
@@ -13,7 +20,7 @@ import pathlib
 import sys
 import time
 import traceback
-from typing import Any, cast
+from typing import Any, cast, ClassVar
 import uuid
 
 import _budget_study_summary as _bss
@@ -21,12 +28,14 @@ import _common
 import budget_study
 import numpy as np
 import pandas as pd
+from scipy import stats
 from sklearn import base as sklearn_base
 from sklearn import linear_model
 from sklearn import model_selection
 
 import lazy
 from lazy import encoders
+from lazy.models import _differentiable
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SELECTION_TABLES = _bss.SELECTION_TABLES
@@ -56,6 +65,16 @@ BASELINE_ARMS: tuple[str, ...] = (
 MAX_DESIGN_ARMS = 6
 DESIGN_GRID: dict[str, dict[str, Any]] = {
     "design_fresh": {"resample_queries": True},
+    "design_pca": {
+        "resample_queries": True,
+        "input_components": 128,
+        "residual": False,
+        "hidden": 32,
+        "learning_rate": 1e-2,
+        "lr_schedule": "cosine",
+        "warmup_steps": 10,
+        "min_lr_ratio": 0.1,
+    },
     "design_residual_pca": {
         "resample_queries": True,
         "input_components": 128,
@@ -66,48 +85,32 @@ DESIGN_GRID: dict[str, dict[str, Any]] = {
         "warmup_steps": 10,
         "min_lr_ratio": 0.1,
     },
-    "design_residual_table": {
-        "resample_queries": True,
-        "input_components": 128,
-        "read_passed_table": True,
-        "residual": True,
-        "hidden": 32,
-        "learning_rate": 1e-2,
-        "lr_schedule": "cosine",
-        "warmup_steps": 10,
-        "min_lr_ratio": 0.1,
-    },
     "design_residual_crps_val": {
         "resample_queries": True,
         "input_components": 128,
-        "read_passed_table": True,
         "residual": True,
         "hidden": 32,
         "learning_rate": 1e-2,
         "lr_schedule": "cosine",
         "warmup_steps": 10,
         "min_lr_ratio": 0.1,
-        "min_delta": 1e-4,
         "validation_objective": "crps",
     },
     "design_crps_train": {
         "resample_queries": True,
         "input_components": 128,
-        "read_passed_table": True,
         "residual": True,
         "hidden": 32,
         "learning_rate": 1e-2,
         "lr_schedule": "cosine",
         "warmup_steps": 10,
         "min_lr_ratio": 0.1,
-        "min_delta": 1e-4,
         "objective": "crps",
         "validation_objective": "crps",
     },
     "design_small_reg": {
         "resample_queries": True,
         "input_components": 64,
-        "read_passed_table": True,
         "residual": True,
         "hidden": 16,
         "weight_decay": 0.1,
@@ -115,7 +118,6 @@ DESIGN_GRID: dict[str, dict[str, Any]] = {
         "lr_schedule": "linear",
         "warmup_steps": 10,
         "min_lr_ratio": 0.1,
-        "min_delta": 1e-4,
         "validation_objective": "crps",
     },
 }
@@ -189,6 +191,111 @@ class _DryRunModel(sklearn_base.BaseEstimator):
     def fit(self, X: Any, y: Any) -> _DryRunModel:  # noqa: GS030
         del X, y
         return self
+
+
+class _DryRunRandomEncoder(encoders.BaseEncoder):
+    """Deterministic random embeddings for offline dry-run checks."""
+
+    modality = "text"
+
+    def __init__(
+        self,
+        *,
+        width: int = 16,
+        random_state: int = 0,
+        batch_size: int = 64,
+        cache: bool = False,
+    ) -> None:
+        self.width = width
+        self.random_state = random_state
+        self.batch_size = batch_size
+        self.cache = cache
+
+    def _width(self) -> int:
+        return self.width
+
+    def _encode(self, items: list[Any]) -> np.ndarray[Any, Any]:
+        rng = np.random.default_rng(self.random_state)
+        return rng.standard_normal((len(items), self.width)).astype(np.float32)
+
+
+class _DryRunDiffModel(lazy.base.BaseDensityRegressor):
+    """CPU float64 differentiable stand-in model for offline dry-run fits."""
+
+    differentiable_missing: ClassVar[bool] = True
+    native_output: ClassVar[str] = "density"
+
+    def __init__(self, device: str = "cpu") -> None:
+        self.device = device
+
+    def _fit(self, X: pd.DataFrame, y: Any) -> None:
+        del X
+        y_arr = np.asarray(y, dtype=np.float64)
+        lo, hi = float(np.min(y_arr)), float(np.max(y_arr))
+        pad = max((hi - lo) * 0.5, 1.0)
+        self.native_grid_ = lazy.grid.Grid.linear(
+            lo - pad, hi + pad, 32, normalization="histogram"
+        )
+        self._loc_ = float(np.mean(y_arr))
+        self._scale_ = max(float(np.std(y_arr)), 1e-2)
+
+    def _default_grid(self) -> lazy.grid.Grid:
+        return self.native_grid_
+
+    def _predict_distribution(
+        self, X: pd.DataFrame
+    ) -> lazy.distributions.HistogramDistribution:
+        edges = self.native_grid_.edges
+        cdf = stats.norm.cdf(edges[None, :], self._loc_, self._scale_)
+        masses = np.repeat(np.diff(cdf, axis=1), len(X), axis=0)
+        return lazy.distributions.HistogramDistribution(edges, masses)
+
+    def _predict_pdf(
+        self, X: pd.DataFrame, grid: lazy.grid.Grid
+    ) -> np.ndarray[Any, Any]:
+        return self._predict_distribution(X).on_grid(grid)
+
+    def _differentiable_density(
+        self,
+        query: Any,
+        context: Any,
+        y_context: Any,
+        *,
+        context_moves: bool = False,
+    ) -> Any:
+        import torch  # noqa: PLC0415 - optional heavy extra.
+
+        del context_moves
+        q = torch.as_tensor(query, dtype=torch.float64, device="cpu")
+        c = torch.as_tensor(context, dtype=torch.float64, device="cpu")
+        yc = torch.as_tensor(y_context, dtype=torch.float64, device="cpu")
+        q_clean = torch.where(torch.isfinite(q), q, torch.zeros_like(q))
+        c_clean = torch.where(torch.isfinite(c), c, torch.zeros_like(c))
+        edges_t = torch.as_tensor(
+            np.array(self.native_grid_.edges, dtype=np.float64, copy=True),
+            dtype=torch.float64,
+            device="cpu",
+        )
+        centers = 0.5 * (edges_t[:-1] + edges_t[1:])
+        q_feat = (
+            q_clean.mean(dim=1)
+            if q_clean.shape[1]
+            else torch.zeros(len(q_clean), dtype=torch.float64, device="cpu")
+        )
+        c_feat = (
+            c_clean.mean(dim=1)
+            if c_clean.shape[1]
+            else torch.zeros(len(c_clean), dtype=torch.float64, device="cpu")
+        )
+        dist2 = (q_feat[:, None] - c_feat[None, :]) ** 2
+        attn = torch.softmax(-dist2, dim=1)
+        loc = attn @ yc
+        scale = yc.std(unbiased=False).clamp(min=1e-2)
+        logits = -0.5 * ((centers[None, :] - loc[:, None]) / scale) ** 2
+        log_masses = torch.log_softmax(logits, dim=1)
+        return _differentiable.TorchHistogram(
+            self.native_grid_.edges, log_masses
+        )
 
 
 def _fit_ridge(
@@ -1081,6 +1188,21 @@ def format_markdown_report(summary: StageSummary) -> str:
                     f"- `{arm}` replaces_current_network: "
                     f"**{'PASS' if rep else 'FAIL'}**"
                 )
+    if (
+        "design_residual_crps_val" in summary.arm_stats
+        or "design_crps_train" in summary.arm_stats
+    ):
+        lines.extend(
+            [
+                "",
+                "## Notes",
+                "",
+                "- TabICL trains on CRPS by default (`objective='auto'` -> "
+                "`'crps'`), so for TabICL `design_residual_crps_val` and "
+                "`design_crps_train` are equal to `design_residual_pca`; "
+                "only TabPFN distinguishes them.",
+            ]
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -1100,22 +1222,47 @@ def _dry_run(
                 table_name, args.data_home, images=not args.no_images
             )
             cols = _build_column_encoders(mods)
+            fit_cols: dict[str, Any] = {
+                col: _DryRunRandomEncoder(
+                    width=16, random_state=int(args.seed) + idx
+                )
+                for idx, col in enumerate(mods)
+            }
+            valid = np.flatnonzero(np.isfinite(y))
+            sample = valid[: min(len(valid), 64)]
+            X_sub = X.iloc[sample]
+            y_sub = y[sample]
             for fold, ctx in itertools.product(args.folds, args.context_sizes):
                 budget_study._make_split(  # noqa: SLF001
                     len(y), fold, ctx, max_test=args.max_test, seed=args.seed
                 )
-                for arm in arms:
-                    est = build_estimator(
-                        arm, cols, _DryRunModel(), seed=args.seed,
+                planned += len(args.models) * len(arms) * args.n_refits
+            for arm in arms:
+                est = build_estimator(
+                    arm, cols, _DryRunModel(), seed=args.seed,
+                    n_ridge_folds=args.ridge_folds,
+                    ridge_alphas=args.ridge_alphas,
+                )  # fmt: skip
+                if isinstance(est, lazy.LazyPipeline) and isinstance(
+                    getattr(est[0], "reducer", None),
+                    encoders.AdaptiveReducer,
+                ):
+                    est[0].reducer.check()
+                    fit_est = build_estimator(
+                        arm, fit_cols, _DryRunDiffModel(device="cpu"),
+                        seed=args.seed,
                         n_ridge_folds=args.ridge_folds,
                         ridge_alphas=args.ridge_alphas,
                     )  # fmt: skip
-                    if isinstance(est, lazy.LazyPipeline) and isinstance(
-                        getattr(est[0], "reducer", None),
-                        encoders.AdaptiveReducer,
-                    ):
-                        est[0].reducer.check()
-                planned += len(args.models) * len(arms) * args.n_refits
+                    fit_est[0].reducer.set_params(
+                        n_steps=1,
+                        validate_first=0,
+                        validate_every=1,
+                        patience=None,
+                        warmup_steps=0,
+                    )
+                    fit_est.fit(X_sub, y_sub)
+                    fit_est[0].transform(X_sub)
             print(
                 f"OK {table_name}: rows={len(y)} "
                 f"table_cols={X.shape[1] - len(mods)} modalities={dict(mods)}",
