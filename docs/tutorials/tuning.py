@@ -268,7 +268,8 @@ by_shuffle
 # one sharpens the distribution of each member and a temperature above one
 # widens it. `"auto"` is the calibrated value of the checkpoint, which is 1.0
 # for TabPFN-3.5 (and 0.9 for TabPFN's other versions, LimiX-2 and TabFM).
-# TabICL has no softmax, so it accepts only `"auto"`.
+# TabICL's regressor has no softmax, so it accepts only `"auto"`, and Kumo
+# Tabular and Causilo are the same.
 
 # %%
 temperatures = [0.7, 0.9, 1.1, 1.3]
@@ -350,7 +351,8 @@ by_outliers
 #
 # TabFM builds a density from in-context classifiers over equal-mass bins of
 # the target: `n_coarse_bins` classes at the first level and `n_fine_bins`
-# within each, so that the default 10 by 10 gives 100 bins, which set the
+# within each, which default to `"auto"` and size to the context (giving 10 by
+# 10, or 100 bins, once the context has at least 500 rows), setting the
 # resolution of the histogram. `n_dither` repeats the whole hierarchy with
 # its bin edges shifted by a fraction of a bin and mixes the copies, which
 # smooths the steps of the histogram at a proportional cost. Since TabFM

@@ -68,9 +68,9 @@ plt.rcParams["figure.dpi"] = 110  # Readable in a notebook
 # round-cut diamonds, with their weight (carat), their dimensions and three
 # quality grades: the cut, the color and the clarity (see
 # [Demo datasets](https://lazy-tfm.readthedocs.io/en/latest/guide/datasets.html)).
-# The grades are ordered categories, from worst to best. Since every model
-# treats every column as a number, we replace each grade by its code in that
-# order (see
+# The grades are ordered categories, from worst to best. We replace each grade
+# by its code in that order here (models also accept ordered pandas `category`
+# columns directly; see
 # [Limits and pitfalls](https://lazy-tfm.readthedocs.io/en/latest/guide/limits.html)).
 
 # %%
