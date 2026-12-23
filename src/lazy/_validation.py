@@ -219,6 +219,48 @@ def _run_cv(
     return _finalize(raw, n, kind, name, grp, seed)
 
 
+def _resolve_separate(xv: Any, yv: Any, n_rows: int) -> ResolvedSplits:
+    if isinstance(xv, pd.DataFrame):
+        nv = len(xv)
+    else:
+        xa = np.asarray(xv)
+        if xa.ndim != 2:
+            raise ValueError("X_val must be 2-D or a DataFrame")
+        nv = int(xa.shape[0])
+    if yv is None or isinstance(yv, str | bytes | Mapping | pd.DataFrame):
+        raise ValueError("y_val must be a 1-D array-like")
+    ya = np.asarray(yv)
+    if ya.ndim != 1 or nv < 1 or ya.shape[0] != nv:
+        raise ValueError("X_val and y_val must match and be non-empty")
+    e = np.empty(0, dtype=np.intp)
+    prov = SplitProvenance(
+        "separate", n_rows, 0, None, False, False, e, e, None
+    )
+    return ResolvedSplits((), prov, (xv, yv))
+
+
+def _resolve_holdout(
+    validation: Any, n_rows: int, groups: Any
+) -> ResolvedSplits:
+    arr = np.asarray(validation)
+    if arr.ndim != 1 or arr.size == 0:
+        raise ValueError(f"{_ACCEPTED}; got {type(validation).__name__}")
+    if arr.dtype.kind == "b":
+        if arr.shape[0] != n_rows:
+            raise ValueError(f"boolean holdout mask needs length {n_rows}")
+        val, train = np.flatnonzero(arr), np.flatnonzero(~arr)
+    elif arr.dtype.kind in ("i", "u"):
+        val = _check_idx(validation, n_rows, "validation")
+        mask = np.zeros(n_rows, dtype=bool)
+        mask[val] = True
+        train = np.flatnonzero(~mask)
+    else:
+        raise ValueError(f"{_ACCEPTED}; got dtype {arr.dtype}")
+    if train.size == 0 or val.size == 0:
+        raise ValueError("holdout split must leave non-empty train and val")
+    return _finalize([(train, val)], n_rows, "holdout", None, groups)
+
+
 def resolve_splits(
     validation: Any,
     X: Any,  # noqa: GS030 - scikit-learn's X.
@@ -261,25 +303,7 @@ def resolve_splits(
     if isinstance(validation, tuple) and len(validation) == 2:
         xv, yv = validation
         if _is_separate(xv, yv):
-            if isinstance(xv, pd.DataFrame):
-                nv = len(xv)
-            else:
-                xa = np.asarray(xv)
-                if xa.ndim != 2:
-                    raise ValueError("X_val must be 2-D or a DataFrame")
-                nv = int(xa.shape[0])
-            if yv is None or isinstance(
-                yv, str | bytes | Mapping | pd.DataFrame
-            ):
-                raise ValueError("y_val must be a 1-D array-like")
-            ya = np.asarray(yv)
-            if ya.ndim != 1 or nv < 1 or ya.shape[0] != nv:
-                raise ValueError("X_val and y_val must match and be non-empty")
-            e = np.empty(0, dtype=np.intp)
-            prov = SplitProvenance(
-                "separate", n, 0, None, False, False, e, e, None
-            )
-            return ResolvedSplits((), prov, (xv, yv))
+            return _resolve_separate(xv, yv, n)
     if n < 2:
         raise ValueError(f"X must have at least 2 rows: {n=}")
     grp = None
@@ -319,23 +343,7 @@ def resolve_splits(
         and bool(validation)
         and all(map(_is_scalar, validation))
     ):
-        arr = np.asarray(validation)
-        if arr.ndim != 1 or arr.size == 0:
-            raise ValueError(f"{_ACCEPTED}; got {type(validation).__name__}")
-        if arr.dtype.kind == "b":
-            if arr.shape[0] != n:
-                raise ValueError(f"boolean holdout mask needs length {n}")
-            val, train = np.flatnonzero(arr), np.flatnonzero(~arr)
-        elif arr.dtype.kind in ("i", "u"):
-            val = _check_idx(validation, n, "validation")
-            mask = np.zeros(n, dtype=bool)
-            mask[val] = True
-            train = np.flatnonzero(~mask)
-        else:
-            raise ValueError(f"{_ACCEPTED}; got dtype {arr.dtype}")
-        if train.size == 0 or val.size == 0:
-            raise ValueError("holdout split must leave non-empty train and val")
-        return _finalize([(train, val)], n, "holdout", None, grp)
+        return _resolve_holdout(validation, n, grp)
     if isinstance(validation, Iterator):
         return _run_cv(validation, X, n, "folds", y, grp)
     if _is_seq(validation) and not isinstance(validation, _ARRAYS):
