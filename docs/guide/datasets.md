@@ -723,6 +723,11 @@ The table below lists default counts for each task (`context_length=512`,
 | `chronos/monash_m3_yearly` | 668 | 18 | 645 | 6 | -6 | 1 | `monash_m3` | CC BY 4.0 |
 | `chronos/monash_m3_quarterly` | 843 | 18 | 756 | 8 | -8 | 4 | `monash_m3` | CC BY 4.0 |
 
+Some tasks have very few training rows by default (for example 23 for
+`chronos/monash_m3_yearly` and 59 for `chronos/monash_m3_monthly`) because
+every training target must precede the earliest test window of any series in
+the task.
+
 If you use these tasks, cite Ansari et al. 2024, *Chronos: Learning the
 Language of Time Series*, Transactions on Machine Learning Research
 (arXiv:2403.07815).
