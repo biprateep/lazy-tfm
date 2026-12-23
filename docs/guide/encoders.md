@@ -2078,39 +2078,17 @@ trims trailing `NaN` right-padding per channel.
 
 #### Forecasting regular series
 
-For a forecasting task, first give the table the target's last observed value
-and a seasonal lag alongside calendar and known covariates before adding a
-time-series encoder. On the 35 multi-target tasks of `fev-bench` (8 sources,
-161 targets, TabPFN v3.5, 512 time steps of history, up to 512 training rows,
-1 seed, scoring the last step of each horizon, with each encoder reduced by
-PCA to at most 120 columns;
-[#515](https://github.com/biprateep/lazy-tfm/issues/515)), no encoder clearly
-improved CRPS over that plain lag table (`tabular`). Reporting source-weighted
-CRPS ratios against `tabular` (below 1 is better, with 95% source-cluster
-bootstrap intervals):
+For a forecast, first give the table two columns: the last observed value of the target, and its value one season before the time to predict. On the 35 tasks of `fev-bench` with several targets, no encoder clearly improved a table that had them ([#515](https://github.com/biprateep/lazy-tfm/issues/515)). The ratios below compare the CRPS with that table's, so below 1 is better. The brackets give 95% intervals over the 8 sources of data.
 
-- The strongest pretrained networks were `timesfm-3.0` (`0.969 [0.925, 1.015]`),
-  `tirex` (`0.974 [0.916, 1.035]`), `timesfm-2.5-200m`
-  (`0.976 [0.905, 1.057]`), `t0-gamma` (`0.990 [0.925, 1.057]`), and
-  `chronos-bolt-small` (`0.998 [0.919, 1.078]`), while `chronos-2`
-  (`1.007 [0.931, 1.088]`), `chronos-t5-tiny` (`1.019 [0.929, 1.115]`), and
-  `timesfm-2.0-500m` (`1.089 [0.971, 1.246]`) sat at or above `tabular`.
-- Adding a classical encoder on top of the lag table worsened CRPS:
-  {class}`lazy.time.Statistics` gave `1.254 [1.053, 1.507]` (worse on the 7
-  tasks with fewer than 250 training rows, `1.50`, than on the rest, `1.22`),
-  {class}`lazy.time.PowerSpectrum` gave `1.158 [1.018, 1.347]`, and
-  {class}`lazy.time.CrossChannel` gave `1.204 [1.057, 1.407]`. Against
-  `Statistics`, 9 of 10 pretrained networks scored `0.773` to `0.812` (with
-  intervals below 1) and `tabular` scored `0.798 [0.663, 0.950]`, so the
-  networks' apparent gain over `Statistics` came mainly from `Statistics`'s
-  extra columns hurting the lag table.
-- Pretrained networks that attend jointly across channels showed no consistent
-  gain over per-channel networks after PCA (`timesfm-3.0` against
-  `timesfm-2.5-200m`: `0.993 [0.947, 1.033]`).
+| Encoder added to the table | CRPS ratio |
+|---|---|
+| `Pretrained("timesfm-3.0")`, the best network | 0.969 [0.925, 1.015] |
+| `Pretrained("chronos-t5-tiny")` | 1.019 [0.929, 1.115] |
+| `PowerSpectrum` | 1.158 [1.018, 1.347] |
+| `CrossChannel` | 1.204 [1.057, 1.407] |
+| `Statistics` | 1.254 [1.053, 1.507] |
 
-Because `Statistics` beat every network on PYRREGULAR irregular classification
-([#516](https://github.com/biprateep/lazy-tfm/issues/516)) but hurt on
-`fev-bench` forecasting, one encoder choice does not suit both kinds of task.
+The classical encoders made these forecasts worse. On the classification of irregular series, `Statistics` was the best encoder instead (see [Choosing an encoder for irregular series](#choosing-an-encoder-for-irregular-series)). So compare encoders on your own task. The runs used TabPFN-3.5, at most 512 training rows and one seed.
 
 ### Spectra
 

@@ -103,20 +103,7 @@ spread_global = interp.explain(
 spread_global.importance(signed=False)
 ```
 
-To find what drives the spread, use `"std"`, `"width:<c>"`, or `"entropy"` (or
-`"crps"` when `y` is available). In a synthetic comparison of `method="loco"`
-over independent features (40 seeds across TabPFN and TabICL at 500 and 2,000
-context rows; [#748](https://github.com/biprateep/lazy-tfm/issues/748)), every
-target found a shift in the mean (100% of runs) and a change in the spread
-(90% to 100%, with `"mean"` reacting too, though more weakly than the spread
-targets). A pure change of shape — splitting one peak into two at a fixed mean
-and standard deviation — went unnoticed in most runs at these context sizes
-(20% to 40% at 500 rows and on TabICL at 2,000 rows against 25% chance, rising
-to 52% to 70% on TabPFN at 2,000 rows, highest for `"width:0.5"` at 70%).
-Whole-distribution distances (Cramér and Wasserstein) missed the shape effect at
-the same rate (25% to 60%; Wasserstein minus `"entropy"` was `-0.6` percentage
-points, 95% interval `-7.5` to `+6.2` points), so lazy keeps these scalar
-targets rather than adding a separate distance target.
+To find what drives the spread, use `"std"`, `"width:<c>"` or `"entropy"`. A feature that changes only the shape of the distribution, such as one peak that becomes two at the same mean and spread, can go unnoticed. In a test on synthetic data with 500 to 2,000 context rows, each target found such a feature in 20% to 70% of the runs, where chance gives 25%. Distances between whole distributions did no better ([#748](https://github.com/biprateep/lazy-tfm/issues/748)).
 
 `y` defaults to `None` in `explain`, `explain_context`, and `buildup`. Omit `y`
 when every requested metric is a prediction that does not read the true target:
