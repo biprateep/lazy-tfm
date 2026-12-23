@@ -261,8 +261,10 @@ def _slot_lookup(
         n_test = int(n_test_raw) if math.isfinite(n_test_raw) else 0
         fit_s = _as_float(rec.get("fit_seconds"))
         score_s = _as_float(rec.get("score_seconds"))
+        enc_s = _as_float(rec.get("encode_seconds"))
+        enc_add = enc_s if math.isfinite(enc_s) else 0.0
         total_s = (
-            (fit_s + score_s)
+            (fit_s + score_s + enc_add)
             if math.isfinite(fit_s) and math.isfinite(score_s)
             else float("nan")
         )
@@ -1120,7 +1122,7 @@ def summarize(
     )
     _check_cross_file_manifests(paths)
     patch_sets, patch_counts = _expected_patch_sets(paths)
-    frames = [pd.read_csv(path) for path in paths]
+    frames = [pd.read_csv(path, dtype={"patch": str}) for path in paths]
     combined = (
         pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     )

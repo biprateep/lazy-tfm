@@ -89,6 +89,7 @@ COLUMNS: tuple[str, ...] = (
     "rmse",
     "fit_seconds",
     "score_seconds",
+    "encode_seconds",
     "n_features",
     "peak_rss_mib",
     "peak_gpu_mib",
@@ -97,6 +98,15 @@ COLUMNS: tuple[str, ...] = (
     "run",
     "error",
 )
+_PRETRAINED_ENCODER_SPEC: dict[str, tuple[str, str, str]] = {
+    "default": ("spectrum", "moment-1-small", "spatial"),
+    "moment": ("spectrum", "moment-1-small", "spatial"),
+    "moment+stats": ("spectrum", "moment-1-small", "spatial"),
+    "mantis": ("spectrum", "mantis-v2", "spatial"),
+    "mantis+stats": ("spectrum", "mantis-v2", "spatial"),
+    "moment_mean": ("spectrum", "moment-1-small", "mean"),
+    "chronos2": ("time", "chronos-2", "spatial"),
+}
 
 
 def summarize(
@@ -552,9 +562,7 @@ def _prepare_arm_frame(
     if arm == "none":
         if keep_phot:
             return X[keep_phot].copy()
-        return pd.DataFrame(
-            {"_const": np.zeros(len(X), dtype=np.float64)}, index=X.index
-        )
+        return pd.DataFrame(index=X.index)
     if arm == "flux_pca" or arm == "flux_pca_512":
         return X[["spectrum_grid", "flux_scale", *keep_phot]].copy()
     if arm == "flux_pca+stats":
@@ -692,7 +700,7 @@ def _load_done_keys(
     """Loads completed result keys from an existing CSV for ``--resume``."""
     if not out.exists():
         return set()
-    df = pd.read_csv(out)
+    df = pd.read_csv(out, dtype={"patch": str})
     done: set[tuple[str, str, str, str, str, str, str, str, int, int, str]] = (
         set()
     )
@@ -739,6 +747,87 @@ def _score_by_patch(
     return out
 
 
+def _empirical_crps(
+    y_tr: np.ndarray[Any, Any], y_te: np.ndarray[Any, Any]
+) -> np.ndarray[Any, Any]:
+    """Computes exact CRPS of the empirical training target distribution."""
+    s = np.sort(np.asarray(y_tr, dtype=np.float64))
+    m = s.size
+    cs = np.concatenate(([0.0], np.cumsum(s)))
+    idx = np.arange(m, dtype=np.float64)
+    half_spread = float(np.dot(2.0 * idx - float(m - 1), s)) / float(m * m)
+    y = np.asarray(y_te, dtype=np.float64)
+    k = np.searchsorted(s, y, side="right")
+    return ((2.0 * k - float(m)) * y + cs[m] - 2.0 * cs[k]) / float(
+        m
+    ) - half_spread
+
+
+def _score_empirical_floor(
+    y_tr: np.ndarray[Any, Any],
+    y_te: np.ndarray[Any, Any],
+    patches_te: np.ndarray[Any, Any],
+) -> dict[str, dict[str, float]]:
+    """Scores the empirical training target distribution per sky patch."""
+    crps = _empirical_crps(y_tr, y_te)
+    mean_tr = float(np.mean(np.asarray(y_tr, dtype=np.float64)))
+    y_arr = np.asarray(y_te, dtype=np.float64)
+    out: dict[str, dict[str, float]] = {}
+    for patch in sorted({str(p) for p in patches_te}):
+        mask = patches_te == patch
+        out[patch] = {
+            "n_test": int(mask.sum()),
+            "crps": float(np.mean(crps[mask])),
+            "nll": float("nan"),
+            "rmse": float(np.sqrt(np.mean((mean_tr - y_arr[mask]) ** 2))),
+        }
+    return out
+
+
+def _sync_cuda() -> None:
+    """Synchronizes CUDA when torch is loaded and a GPU is available."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None and torch_mod.cuda.is_available():
+        torch_mod.cuda.synchronize()
+
+
+def _measure_encode_seconds(
+    arm: str,
+    spectra: pd.Series,
+    *,
+    dry_run: bool = False,
+) -> float:
+    """Times one uncached pretrained encoder pass across ``spectra``."""
+    spec = _PRETRAINED_ENCODER_SPEC.get(arm)
+    if spec is None:
+        return 0.0
+    kind, model_name, pooling = spec
+    if dry_run:
+        enc: Any = _DryRunSpectrumEncoder(width=128, seed=0, cache=False)
+    elif kind == "spectrum":
+        enc = lazy_spectrum.Pretrained(
+            model=model_name, pooling=pooling, cache=False
+        )
+    else:
+        enc = lazy_time.Pretrained(
+            model=model_name, pooling=pooling, cache=False
+        )
+    if dry_run:
+        t0 = time.perf_counter()
+        enc.fit_transform(spectra)
+        elapsed = time.perf_counter() - t0
+        del enc
+        return float(elapsed)
+    _sync_cuda()
+    t0 = time.perf_counter()
+    enc.fit_transform(spectra)
+    _sync_cuda()
+    elapsed = time.perf_counter() - t0
+    del enc
+    gc.collect()
+    return float(elapsed)
+
+
 def _run_fold_arm(
     arm: str,
     X_tr: pd.DataFrame,
@@ -751,9 +840,26 @@ def _run_fold_arm(
     model_spec: str,
     params: Mapping[str, Mapping[str, Any]],
     seed: int,
+    encode_seconds: float = 0.0,
     dry_run: bool = False,
 ) -> tuple[dict[str, dict[str, float]], dict[str, Any]]:
     """Fits one arm on one fold and returns per-patch metrics and cost stats."""
+    if arm == "none" and X_tr.shape[1] == 0:
+        with _common.peak_memory() as floor_mem:
+            t0 = time.perf_counter()
+            per_patch = _score_empirical_floor(y_tr, y_te, patches_te)
+            score_s = time.perf_counter() - t0
+        return per_patch, {
+            "fit_seconds": 0.0,
+            "score_seconds": score_s,
+            "encode_seconds": 0.0,
+            "n_features": 0,
+            "peak_rss_mib": floor_mem["peak_rss_mib"],
+            "peak_gpu_mib": floor_mem["peak_gpu_mib"],
+            "peak_gpu_reserved_mib": floor_mem["peak_gpu_reserved_mib"],
+            "status": "ok",
+            "error": "",
+        }
     pipe = _build_pipeline(
         arm,
         n_columns=n_columns,
@@ -762,13 +868,26 @@ def _run_fold_arm(
         seed=seed,
         dry_run=dry_run,
     )
-    with _common.peak_memory() as mem:
+    if dry_run:
         t0 = time.perf_counter()
         pipe.fit(X_tr, y_tr)
         fit_s = time.perf_counter() - t0
         t1 = time.perf_counter()
         per_patch = _score_by_patch(pipe, X_te, y_te, patches_te)
         score_s = time.perf_counter() - t1
+        mem: dict[str, float] = {
+            "peak_rss_mib": float("nan"),
+            "peak_gpu_mib": float("nan"),
+            "peak_gpu_reserved_mib": float("nan"),
+        }
+    else:
+        with _common.peak_memory() as mem:
+            t0 = time.perf_counter()
+            pipe.fit(X_tr, y_tr)
+            fit_s = time.perf_counter() - t0
+            t1 = time.perf_counter()
+            per_patch = _score_by_patch(pipe, X_te, y_te, patches_te)
+            score_s = time.perf_counter() - t1
     if arm == "none":
         n_feat = int(X_tr.shape[1])
     else:
@@ -776,6 +895,7 @@ def _run_fold_arm(
     meta = {
         "fit_seconds": fit_s,
         "score_seconds": score_s,
+        "encode_seconds": float(encode_seconds),
         "n_features": n_feat,
         "peak_rss_mib": mem["peak_rss_mib"],
         "peak_gpu_mib": mem["peak_gpu_mib"],
@@ -784,7 +904,6 @@ def _run_fold_arm(
         "error": "",
     }
     del pipe
-    gc.collect()
     return per_patch, meta
 
 
@@ -926,8 +1045,19 @@ def _dry_run(args: argparse.Namespace) -> int:
         y_all, keep = bundle["targets"][tname]
         tr = np.flatnonzero(keep & (bundle["fold_ids"] != 0))
         te = np.flatnonzero(keep & (bundle["fold_ids"] == 0))
+        encode_times: dict[tuple[str, str, tuple[str, str, str]], float] = {}
         for arm in arms:
             try:
+                enc_spec = _PRETRAINED_ENCODER_SPEC.get(arm)
+                if enc_spec is None:
+                    enc_s = 0.0
+                else:
+                    ek = (bundle["survey"], mask_mode, enc_spec)
+                    if ek not in encode_times:
+                        encode_times[ek] = _measure_encode_seconds(
+                            arm, bundle["X"]["spectrum"], dry_run=True
+                        )
+                    enc_s = encode_times[ek]
                 X_full = _prepare_arm_frame(
                     bundle["X"],
                     arm,
@@ -945,6 +1075,7 @@ def _dry_run(args: argparse.Namespace) -> int:
                     model_spec="dry_run",
                     params={},
                     seed=0,
+                    encode_seconds=enc_s,
                     dry_run=True,
                 )
                 print(
@@ -1112,6 +1243,7 @@ def _run_benchmark(args: argparse.Namespace) -> int:
         _manifest_entry(args, run_id, setup, expected_patches),
         _common.manifest_path(out),
     )
+    encode_times: dict[tuple[str, str, tuple[str, str, str]], float] = {}
     for bundle, fset, mask_mode, arms in bundles:
         survey = bundle["survey"]
         target_names = [
@@ -1175,6 +1307,18 @@ def _run_benchmark(args: argparse.Namespace) -> int:
                                 "run": run_id,
                             }
                             try:
+                                enc_spec = _PRETRAINED_ENCODER_SPEC.get(arm)
+                                if enc_spec is None:
+                                    enc_s = 0.0
+                                else:
+                                    ek = (survey, mask_mode, enc_spec)
+                                    if ek not in encode_times:
+                                        encode_times[ek] = (
+                                            _measure_encode_seconds(
+                                                arm, bundle["X"]["spectrum"]
+                                            )
+                                        )
+                                    enc_s = encode_times[ek]
                                 per_patch, meta = _run_fold_arm(
                                     arm,
                                     X_full.iloc[tr],
@@ -1186,6 +1330,7 @@ def _run_benchmark(args: argparse.Namespace) -> int:
                                     model_spec=spec,
                                     params=params,
                                     seed=sd,
+                                    encode_seconds=enc_s,
                                 )
                                 for patch, scores in per_patch.items():
                                     key = (

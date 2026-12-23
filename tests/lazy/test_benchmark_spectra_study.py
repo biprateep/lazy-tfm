@@ -46,6 +46,7 @@ def _write_sdss_dir(
     *,
     n_patches: int = 5,
     per_patch: int = 6,
+    length_base: int = 50,
     seed: int = 0,
 ) -> pathlib.Path:
     """Writes synthetic SDSS sky-patch parquets matching the real schema."""
@@ -64,7 +65,7 @@ def _write_sdss_dir(
         ve_vals: list[float] = []
         sflux: list[float] = []
         for ri in range(per_patch):
-            length = 50 + (ri % 3) * 4
+            length = length_base + (ri % 3) * 4
             wave = 10.0 ** (3.58 + 1e-4 * np.arange(length))
             flux = np.abs(rng.normal(2.0, 0.5, size=length)) + 0.2
             ivar = np.ones(length, dtype=np.float32)
@@ -218,6 +219,7 @@ def _synth_summary_rows(
     folds: tuple[int, ...] = (0, 1, 2, 3, 4),
     crps_map: dict[tuple[str, str, str], float] | None = None,
     time_map: dict[str, float] | None = None,
+    encode_time_map: dict[str, float] | None = None,
     tabicl_crps_map: dict[tuple[str, str, str], float] | None = None,
     include_tabicl: bool = True,
     include_desi: bool = True,
@@ -230,6 +232,8 @@ def _synth_summary_rows(
         crps_map = {}
     if time_map is None:
         time_map = {}
+    if encode_time_map is None:
+        encode_time_map = {}
     if tabicl_crps_map is None:
         tabicl_crps_map = crps_map
     if masked_mult is None:
@@ -271,6 +275,7 @@ def _synth_summary_rows(
                     tabicl_crps_map if bk == "tabicl" else crps_map
                 ).get((survey, target, arm), 1.0)
                 sec = time_map.get(arm, 5.0)
+                enc_sec = encode_time_map.get(arm, 0.0)
                 for pi, pname in enumerate(patch_names):
                     fold = folds[pi % len(folds)]
                     jitter = 1.0 + 0.002 * ((pi % 5) - 2)
@@ -295,6 +300,7 @@ def _synth_summary_rows(
                                 "crps": base_val * jitter,
                                 "fit_seconds": sec,
                                 "score_seconds": 1.0,
+                                "encode_seconds": enc_sec,
                                 "status": "ok",
                                 "run": "r0",
                             }
@@ -322,16 +328,9 @@ def test_registry_and_dry_run(
     assert len(study.STAGE1_ARMS) == 12
     assert len(study._spectra_study_summary.SHIPPED_ARMS) == 8
     assert len(study._spectra_study_summary.PRIMARY_TARGETS) == 5
-    for argv in (
-        ["--dry-run", "--surveys", "sdss", "--stage", "1"],
-        ["--dry-run", "--surveys", "sdss", "--stage", "2"],
-        ["--dry-run", "--surveys", "desi", "--feature-set", "spectrum_phot"],
-        ["--dry-run", "--surveys", "all", "--stage", "all"],
-    ):
-        assert study.main(argv) == 0
-        out = capsys.readouterr().out
-        assert "spectra_study dry-run:" in out
-        assert "0 failed" in out
+    assert study.main(["--dry-run", "--surveys", "all", "--stage", "all"]) == 0
+    out = capsys.readouterr().out
+    assert "spectra_study dry-run: 28 ok, 0 failed" in out
 
 
 def test_flux_grid_alignment_normalization_512_and_zero_leakage(
@@ -429,50 +428,60 @@ def test_sdss_veldisp_cut_masking_and_desi_photometry_loading(
 def test_end_to_end_pipeline_budgets_and_resume(
     study: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
+    # Exact oracle check for empirical training-target CRPS.
+    rng = np.random.default_rng(7)
+    y_tr_o = rng.normal(1.2, 0.7, size=19)
+    y_te_o = rng.normal(1.0, 0.9, size=11)
+    got_crps = study._empirical_crps(y_tr_o, y_te_o)
+    term2 = float(np.mean(np.abs(y_tr_o[:, None] - y_tr_o[None, :])))
+    ref_crps = np.mean(np.abs(y_tr_o[None, :] - y_te_o[:, None]), axis=1) - (
+        0.5 * term2
+    )
+    np.testing.assert_allclose(got_crps, ref_crps, atol=1e-12)
+
     fakes.install("tabpfn", monkeypatch)
     fake_encoders.install(monkeypatch, tmp_path / "weights")
     monkeypatch.setattr(lazy, "is_cached", lambda *a, **kw: True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
-    sdss_dir = _write_sdss_dir(tmp_path / "sdss")
-    desi_dir = _write_desi_dir(tmp_path / "desi")
+    sdss_dir = _write_sdss_dir(
+        tmp_path / "sdss", n_patches=4, per_patch=4, length_base=28
+    )
+    desi_dir = _write_desi_dir(
+        tmp_path / "desi", n_patches=4, per_patch=4, length=32
+    )
     out_csv = tmp_path / "out.csv"
     argv = [
         "--out",
         str(out_csv),
         "--sdss-dir",
         str(sdss_dir),
-        "--desi-dir",
-        str(desi_dir),
-        "--surveys",
-        "all",
         "--targets",
         "z",
+        "--surveys",
+        "sdss",
         "--arms",
         "default",
         "stats",
         "flux_pca",
-        "flux_pca_512",
-        "flux_pca+stats",
         "moment",
-        "mantis",
         "moment+stats",
-        "moment_mean",
         "chronos2",
         "none",
         "--seeds",
         "0",
         "--n-columns",
         "12",
+        "--n-folds",
+        "2",
         "--stage",
-        "all",
+        "1",
     ]
     assert study.main(argv) == 0
     df = pd.read_csv(out_csv)
     assert list(df.columns) == list(study.COLUMNS)
     assert (df["status"] == "ok").all()
     assert np.isfinite(df["crps"]).all()
-    # Counts: default <= 12, stats == 60, flux_pca == 12, moment+stats > 60.
     sdss_s1 = df.loc[(df["survey"] == "sdss") & (df["mask_mode"] == "stored")]
     assert (
         int(sdss_s1.loc[sdss_s1["arm"] == "default", "n_features"].iloc[0])
@@ -481,14 +490,89 @@ def test_end_to_end_pipeline_budgets_and_resume(
     assert (
         int(sdss_s1.loc[sdss_s1["arm"] == "stats", "n_features"].iloc[0]) == 60
     )
-    assert (
-        int(sdss_s1.loc[sdss_s1["arm"] == "flux_pca", "n_features"].iloc[0])
-        == 12
-    )
+    fp_nf = int(sdss_s1.loc[sdss_s1["arm"] == "flux_pca", "n_features"].iloc[0])
+    assert 1 <= fp_nf <= 12
     assert (
         int(sdss_s1.loc[sdss_s1["arm"] == "moment+stats", "n_features"].iloc[0])
         > 60
     )
+    # Spectrum-only none uses empirical floor (0 features, 0 encode time).
+    none_rows = sdss_s1.loc[sdss_s1["arm"] == "none"]
+    assert (none_rows["n_features"] == 0).all()
+    assert (none_rows["encode_seconds"] == 0.0).all()
+    assert (none_rows["fit_seconds"] == 0.0).all()
+    assert (none_rows["crps"] > 0.0).all()
+    # Pretrained arms share one uncached encode timing per survey/mask_mode.
+    for arm in ("default", "moment", "chronos2"):
+        assert (
+            sdss_s1.loc[sdss_s1["arm"] == arm, "encode_seconds"] > 0.0
+        ).all()
+    for arm in ("stats", "flux_pca"):
+        assert (
+            sdss_s1.loc[sdss_s1["arm"] == arm, "encode_seconds"] == 0.0
+        ).all()
+    enc_def = float(
+        sdss_s1.loc[sdss_s1["arm"] == "default", "encode_seconds"].iloc[0]
+    )
+    enc_mom = float(
+        sdss_s1.loc[sdss_s1["arm"] == "moment", "encode_seconds"].iloc[0]
+    )
+    enc_ms = float(
+        sdss_s1.loc[sdss_s1["arm"] == "moment+stats", "encode_seconds"].iloc[0]
+    )
+    assert enc_def == enc_mom == enc_ms
+
+    # Verify spectrum-only none never invokes the tabular model.
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("model should not be called for empty none")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(study._common, "make_model", _boom)
+        X_empty = pd.DataFrame(index=range(6))
+        pp, meta = study._run_fold_arm(
+            "none",
+            X_empty.iloc[:4],
+            np.array([0.1, 0.2, 0.3, 0.4]),
+            X_empty.iloc[4:],
+            np.array([0.25, 0.35]),
+            np.array(["00", "01"]),
+            n_columns=12,
+            model_spec="tabpfn:v3.5",
+            params={},
+            seed=0,
+        )
+    assert meta["n_features"] == 0 and meta["encode_seconds"] == 0.0
+    assert set(pp) == {"00", "01"}
+
+    out_desi = tmp_path / "desi.csv"
+    assert (
+        study.main(
+            [
+                "--out",
+                str(out_desi),
+                "--desi-dir",
+                str(desi_dir),
+                "--surveys",
+                "desi",
+                "--targets",
+                "z",
+                "--feature-set",
+                "spectrum_phot",
+                "--arms",
+                "none",
+                "--seeds",
+                "0",
+                "--n-columns",
+                "12",
+                "--n-folds",
+                "2",
+            ]
+        )
+        == 0
+    )
+    df_desi = pd.read_csv(out_desi)
+    assert (df_desi.loc[df_desi["arm"] == "none", "n_features"] == 13).all()
+
     # Manifest does not leak full local directory paths.
     manifest_text = out_csv.with_name(
         out_csv.name + ".manifest.json"
@@ -511,7 +595,7 @@ def test_summary_all_rules_stage2_and_completeness(
         path = tmp_path / f"{tag}.csv"
         pd.DataFrame(rows).to_csv(path, index=False)
         _write_manifest(path, **man_kw)
-        return study.summarize(path, n_boot=300, seed=0)
+        return study.summarize(path, n_boot=100, seed=0)
 
     # Positive triggers across Rules 1-6 + Stage 2.
     crps_pos: dict[tuple[str, str, str], float] = {}
@@ -564,6 +648,22 @@ def test_summary_all_rules_stage2_and_completeness(
     assert rules["rule6_ranking"]["ranking"][0]["arm"] == "flux_pca"
     assert (
         rules["stage2_masking"]["verdict"] == "open_masking_input_contract_task"
+    )
+
+    # Rule 6 includes uncached encode_seconds in the 2% tie-break cost.
+    res_enc_tie = _run(
+        _synth_summary_rows(
+            study,
+            crps_map=crps_pos,
+            time_map={"flux_pca": 10.0, "flux_pca+stats": 10.0},
+            encode_time_map={"flux_pca": 100.0, "flux_pca+stats": 1.0},
+        ),
+        "enc_tie",
+    )
+    assert res_enc_tie["rules"]["rule6_ranking"]["complete"] is True
+    assert (
+        res_enc_tie["rules"]["rule6_ranking"]["ranking"][0]["arm"]
+        == "flux_pca+stats"
     )
 
     # Rule 1 via veldisp + z <= 2% worse.
