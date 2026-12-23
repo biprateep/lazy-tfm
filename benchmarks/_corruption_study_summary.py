@@ -117,6 +117,63 @@ def _paired_rate_stats(
     }
 
 
+def _is_fallback_series(df: pd.DataFrame) -> pd.Series:
+    """Returns a boolean Series flagging rows that fell back to default."""
+    flag = pd.Series(False, index=df.index, dtype=bool)
+    if "kept" in df.columns:
+        flag = flag | (df["kept"].astype(str) == "default")
+    if "used_fallback" in df.columns:
+        fb = pd.to_numeric(df["used_fallback"], errors="coerce")
+        flag = flag | (fb == 1.0)
+    return flag
+
+
+def _fallback_refit_counts(ok_df: pd.DataFrame) -> dict[str, int]:
+    """Counts matched refits where both, one, or neither arm fell back."""
+    fb_df = ok_df[list(OOM_GROUP_COLS)].copy()
+    fb_df["arm"] = ok_df["arm"].astype(str)
+    fb_df["is_fb"] = _is_fallback_series(ok_df)
+    per_fit = (
+        fb_df.groupby([*OOM_GROUP_COLS, "arm"], sort=True)["is_fb"]
+        .any()
+        .reset_index()
+    )
+    left = per_fit[per_fit["arm"] == BASELINE_ARM].rename(
+        columns={"is_fb": "fb_base"}
+    )
+    right = per_fit[per_fit["arm"] == CORRUPT_ARM].rename(
+        columns={"is_fb": "fb_corr"}
+    )
+    matched = left[[*OOM_GROUP_COLS, "fb_base"]].merge(
+        right[[*OOM_GROUP_COLS, "fb_corr"]],
+        on=list(OOM_GROUP_COLS),
+        how="inner",
+    )
+    if matched.empty:
+        return {
+            "n_matched_refits": 0,
+            "both_fallback": 0,
+            "one_fallback": 0,
+            "baseline_only_fallback": 0,
+            "corrupt_only_fallback": 0,
+            "no_fallback": 0,
+        }
+    fb_b = matched["fb_base"].to_numpy(dtype=bool)
+    fb_c = matched["fb_corr"].to_numpy(dtype=bool)
+    both = int(np.sum(fb_b & fb_c))
+    b_only = int(np.sum(fb_b & ~fb_c))
+    c_only = int(np.sum(~fb_b & fb_c))
+    none = int(np.sum(~fb_b & ~fb_c))
+    return {
+        "n_matched_refits": int(len(matched)),
+        "both_fallback": both,
+        "one_fallback": b_only + c_only,
+        "baseline_only_fallback": b_only,
+        "corrupt_only_fallback": c_only,
+        "no_fallback": none,
+    }
+
+
 def _summarize_attributions(
     attributions_df: pd.DataFrame | None,
 ) -> dict[str, Any] | None:
@@ -131,6 +188,15 @@ def _summarize_attributions(
         "item_share_clean",
         "item_share_corrupt",
         "spearman_rank_corr",
+        "removal_mean_item_delta_clean",
+        "removal_mean_item_delta_corrupt",
+        "removal_mean_table_delta_clean",
+        "removal_mean_table_delta_corrupt",
+        "removal_item_share_clean",
+        "removal_item_share_corrupt",
+        "removal_spearman_rank_corr",
+        "removal_vs_perm_spearman_clean",
+        "removal_vs_perm_spearman_corrupt",
     ):
         if col in attributions_df.columns:
             vals = pd.to_numeric(attributions_df[col], errors="coerce")
@@ -226,6 +292,7 @@ def summarize_results(
         "removed_25": rem_25,
         "removed_50": rem_50,
         "removed_combined": rem_comb,
+        "fallback_refits": _fallback_refit_counts(ok_df),
         "attribution_summary": _summarize_attributions(attributions_df),
     }
 
@@ -248,6 +315,15 @@ def format_report(summary: dict[str, Any]) -> str:
             lines.append(f"  {case}")
     if summary["verdict"] == "undecided":
         return "\n".join(lines)
+    fr = summary["fallback_refits"]
+    lines.append(
+        f"fallback_refits (n={fr['n_matched_refits']}):"
+        f" both={fr['both_fallback']},"
+        f" one={fr['one_fallback']}"
+        f" (baseline_only={fr['baseline_only_fallback']},"
+        f" corrupt_only={fr['corrupt_only_fallback']}),"
+        f" none={fr['no_fallback']}"
+    )
     for label in ("complete", "removed_25", "removed_50", "removed_combined"):
         st = summary[label]
         lines.append(

@@ -44,7 +44,7 @@ DEFAULT_MODELS: tuple[str, ...] = ("tabpfn", "tabicl")
 DEFAULT_CONTEXT_SIZE = 4096
 DEFAULT_FOLD = 0
 DEFAULT_SEEDS: tuple[int, ...] = (0,)
-DEFAULT_N_REFITS = 1
+DEFAULT_N_REFITS = 3
 DEFAULT_MAX_TEST = 1000
 DEFAULT_EXPLAIN_ROWS = 32
 DEFAULT_EXPLAIN_REPEATS = 5
@@ -65,6 +65,8 @@ COLUMNS: tuple[str, ...] = (
     "kept",
     "used_fallback",
     "best_step",
+    "best_val_loss",
+    "default_val_loss",
     "crps",
     "cde_loss",
     "nll",
@@ -81,6 +83,35 @@ COLUMNS: tuple[str, ...] = (
 
 def _attr_path(out: pathlib.Path) -> pathlib.Path:
     return out.with_name(f"{out.stem}_attributions.csv")
+
+
+def _col_attr_path(out: pathlib.Path) -> pathlib.Path:
+    return out.with_name(f"{out.stem}_column_attributions.csv")
+
+
+def _extract_best_val_loss(tabularizer: Any) -> float:
+    """Reads the best validation loss from a fitted Tabularizer history."""
+    history = getattr(tabularizer, "history_", None)
+    if (
+        not isinstance(history, pd.DataFrame)
+        or history.empty
+        or history.shape[1] < 2
+    ):
+        return math.nan
+    vals = pd.to_numeric(history.iloc[:, 1], errors="coerce").to_numpy(
+        dtype=np.float64
+    )
+    step = getattr(tabularizer, "best_step_", None)
+    if step is not None:
+        try:
+            idx = int(step)
+            if 0 <= idx < len(vals) and math.isfinite(float(vals[idx])):
+                return float(vals[idx])
+        except (TypeError, ValueError):
+            pass
+    if bool(np.isfinite(vals).any()):
+        return float(np.nanmin(vals))
+    return math.nan
 
 
 def _expected_slots(
@@ -190,6 +221,8 @@ def _fit_and_score_arm(
         "kept": "",
         "used_fallback": "",
         "best_step": math.nan,
+        "best_val_loss": math.nan,
+        "default_val_loss": math.nan,
         "fit_seconds": math.nan,
         "score_seconds": math.nan,
         "peak_rss_mib": math.nan,
@@ -225,6 +258,7 @@ def _fit_and_score_arm(
             final = getattr(est, "_final_estimator", est)
             kept = str(getattr(est[0], "kept_", ""))
             step = getattr(est[0], "best_step_", math.nan)
+            def_loss = getattr(est[0], "default_loss_", math.nan)
             base_row["n_features"] = float(final.n_features_in_)
             base_row["fit_seconds"] = float(fit_s)
             base_row["kept"] = kept
@@ -233,6 +267,12 @@ def _fit_and_score_arm(
             )
             base_row["best_step"] = (
                 float(step) if step is not None else math.nan
+            )
+            base_row["best_val_loss"] = _extract_best_val_loss(est[0])
+            base_row["default_val_loss"] = (
+                float(def_loss)
+                if def_loss is not None and math.isfinite(float(def_loss))
+                else math.nan
             )
             for rate in removal_rates:
                 X_eval = _fresh_corruption.remove_test_items(
@@ -555,7 +595,14 @@ def _run_smoke(args: argparse.Namespace) -> int:
         n_rows=10,
         n_repeats=2,
     )
-    print(f"smoke OK attributions: {attr}")
+    per_column = attr.pop("per_column", [])
+    assert len(per_column) == X_te.shape[1]
+    assert all(
+        math.isfinite(float(c["removal_delta_crps_clean"]))
+        and math.isfinite(float(c["removal_delta_crps_corrupt"]))
+        for c in per_column
+    )
+    print(f"smoke OK attributions (n_cols={len(per_column)}): {attr}")
     return 0
 
 
@@ -667,6 +714,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     done = _load_done(args.out) if args.resume else set()
     attr_out = _attr_path(args.out)
+    col_attr_out = _col_attr_path(args.out)
     for table_name in args.tables:
         X, y, mods = budget_study._load_multabench_cached(  # noqa: SLF001
             table_name, args.data_home, images=not args.no_images
@@ -753,18 +801,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                                     n_repeats=args.explain_repeats,
                                 )
                             )
+                            per_column = attr.pop("per_column", [])
+                            prefix = {
+                                "dataset": table_name,
+                                "fold": int(args.fold),
+                                "context_size": int(args.context_size),
+                                "backend": backend,
+                                "seed": int(seed),
+                                "refit": int(refit),
+                            }
                             _common.append(
-                                {
-                                    "dataset": table_name,
-                                    "fold": int(args.fold),
-                                    "context_size": int(args.context_size),
-                                    "backend": backend,
-                                    "seed": int(seed),
-                                    "refit": int(refit),
-                                    **attr,
-                                },
+                                {**prefix, **attr},
                                 attr_out,
                             )
+                            for col_row in per_column:
+                                _common.append(
+                                    {**prefix, **col_row},
+                                    col_attr_out,
+                                )
                         except Exception:  # noqa: BLE001 - keep remaining rows.
                             traceback.print_exc()
     return 0

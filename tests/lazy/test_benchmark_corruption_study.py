@@ -319,6 +319,84 @@ def test_check3_zero_corruption_matches_455_2(block_dropout: float):
     )
 
 
+def test_corrupt_query_frame_table_column_types():
+    rng = np.random.default_rng(574)
+    n = 120
+    X = pd.DataFrame(
+        {
+            "txt": [f"word{i} tok{i}" for i in range(n)],
+            "cat": pd.Categorical(rng.choice(["a", "b", "c"], size=n)),
+            "flag_int": rng.integers(0, 2, size=n, dtype=np.int64),
+            "year_int": rng.integers(1950, 2025, size=n, dtype=np.int64),
+            "flag_bool": rng.choice([False, True], size=n),
+            "flag_flt": rng.choice([0.0, 1.0], size=n).astype(np.float64),
+            "cont_flt": rng.normal(size=n).astype(np.float64),
+        }
+    )
+    cat_before = X["cat"].copy()
+    fi_before = X["flag_int"].to_numpy().copy()
+    yi_before = X["year_int"].to_numpy().copy()
+    fb_before = X["flag_bool"].to_numpy().copy()
+    ff_before = X["flag_flt"].to_numpy().copy()
+    cf_before = X["cont_flt"].to_numpy().copy()
+
+    cfg = fc.FreshCorruptionConfig(
+        item_drop_rate=0.0,
+        text_dropout_fraction=0.0,
+        table_mask_rate=0.25,
+        table_noise_scale=0.5,
+    )
+    out = fc.corrupt_query_frame(X, {"txt": "text"}, cfg, step_seed=77)
+    # Input frame must stay completely unmutated.
+    assert out["cat"].dtype == X["cat"].dtype
+    assert list(X["cat"]) == list(cat_before)
+    np.testing.assert_array_equal(X["flag_int"].to_numpy(), fi_before)
+    np.testing.assert_array_equal(X["year_int"].to_numpy(), yi_before)
+    np.testing.assert_array_equal(X["flag_bool"].to_numpy(), fb_before)
+    np.testing.assert_array_equal(X["flag_flt"].to_numpy(), ff_before)
+    np.testing.assert_array_equal(X["cont_flt"].to_numpy(), cf_before)
+
+    # Every non-continuous column is masked ONLY (never noised).
+    assert int(out["cat"].isna().sum()) > 0
+    for col, orig in (
+        ("flag_int", fi_before),
+        ("year_int", yi_before),
+        ("flag_bool", fb_before),
+        ("flag_flt", ff_before),
+    ):
+        vals = out[col].to_numpy(dtype=np.float64)
+        missing = np.isnan(vals)
+        assert bool(missing.any()), col
+        np.testing.assert_array_equal(
+            vals[~missing], orig[~missing].astype(float)
+        )
+
+    # Continuous float column with >2 distinct values gets BOTH noise and mask.
+    cf_out = out["cont_flt"].to_numpy(dtype=np.float64)
+    cf_miss = np.isnan(cf_out)
+    assert bool(cf_miss.any())
+    assert not np.array_equal(cf_out[~cf_miss], cf_before[~cf_miss])
+
+    # mango_mass-shaped frame: 1 item column + 2 categorical table columns.
+    X_mango = pd.DataFrame(
+        {
+            "photo": [
+                rng.integers(0, 255, size=(16, 16, 3), dtype=np.uint8)
+                for _ in range(n)
+            ],
+            "color": pd.Categorical(rng.choice(["yellow", "green"], size=n)),
+            "grade": pd.Categorical(rng.choice(["A", "B", "C"], size=n)),
+        }
+    )
+    out_m = fc.corrupt_query_frame(
+        X_mango, {"photo": "image"}, cfg, step_seed=91
+    )
+    assert int(out_m["color"].isna().sum()) > 0
+    assert int(out_m["grade"].isna().sum()) > 0
+    assert isinstance(out_m["color"].dtype, pd.CategoricalDtype)
+    assert isinstance(out_m["grade"].dtype, pd.CategoricalDtype)
+
+
 def test_remove_items_attributions_and_reducer_arm():
     pytest.importorskip("torch")
     X, y = _mixed_frame(44, seed=31)
@@ -374,6 +452,17 @@ def test_remove_items_attributions_and_reducer_arm():
             return lazy.distributions.HistogramDistribution(edges, masses)
 
     cols = {"txt": _CachingTextEncoder(), "img": _ImageStatEncoder()}
+    rng_a = np.random.default_rng(31)
+    X_attr = X.copy()
+    X_attr["cat"] = pd.Categorical(
+        rng_a.choice(["low", "mid", "high"], size=len(X_attr))
+    )
+    X_attr["flag"] = rng_a.integers(0, 2, size=len(X_attr), dtype=np.int64)
+    y_attr = (
+        y
+        + 0.7 * X_attr["flag"].to_numpy(dtype=np.float64)
+        + 0.5 * (X_attr["cat"].astype(str) == "high").to_numpy(dtype=np.float64)
+    )
     est_a = lazy.make_pipeline(
         lazy.Tabularizer(
             cols,
@@ -385,12 +474,12 @@ def test_remove_items_attributions_and_reducer_arm():
             ),
         ),
         _FeatureSensitiveDiffModel(device="cpu"),
-    ).fit(X.iloc[:32], y[:32])
+    ).fit(X_attr.iloc[:32], y_attr[:32])
     attr = fc.compare_removal_attributions(
         est_a,
         est_a,
-        X.iloc[32:],
-        y[32:],
+        X_attr.iloc[32:],
+        y_attr[32:],
         modalities=mods,
         seed=31,
         n_rows=12,
@@ -403,6 +492,17 @@ def test_remove_items_attributions_and_reducer_arm():
     )
     assert math.isfinite(attr["item_share_clean"])
     assert math.isfinite(attr["mean_table_importance_clean"])
+    per_col = attr["per_column"]
+    assert len(per_col) == X_attr.shape[1]
+    for entry in per_col:
+        assert math.isfinite(entry["removal_delta_crps_clean"])
+        assert math.isfinite(entry["removal_delta_crps_corrupt"])
+        assert math.isfinite(entry["perm_importance_clean"])
+        assert math.isfinite(entry["perm_importance_corrupt"])
+    assert math.isfinite(attr["removal_spearman_rank_corr"])
+    assert math.isclose(
+        attr["removal_spearman_rank_corr"], 1.0, rel_tol=1e-9, abs_tol=1e-9
+    )
 
 
 def _synth_corr_table(
@@ -460,6 +560,7 @@ def _synth_corr_table(
 
 
 def test_summary_rules_resume_and_oom():
+    assert study.DEFAULT_N_REFITS == 3
     df_go, exp_go = _synth_corr_table(
         complete_mult=1.001, rem25_mult=0.98, rem50_mult=0.97
     )
@@ -468,6 +569,65 @@ def test_summary_rules_resume_and_oom():
     )
     assert res_go["verdict"] == "proceed_574_1"
     assert "proceed_574_1" in summary_mod.format_report(res_go)
+    assert res_go["fallback_refits"] == {
+        "n_matched_refits": len(study.TABLES),
+        "both_fallback": 0,
+        "one_fallback": 0,
+        "baseline_only_fallback": 0,
+        "corrupt_only_fallback": 0,
+        "no_fallback": len(study.TABLES),
+    }
+
+    # Matched-refit fallback counts deduplicate across the 3 removal rates.
+    df_fb = df_go.copy()
+    t0, t1, t2 = study.TABLES[0], study.TABLES[1], study.TABLES[2]
+    df_fb.loc[df_fb["dataset"] == t0, ["kept", "used_fallback"]] = [
+        "default",
+        1.0,
+    ]
+    df_fb.loc[
+        (df_fb["dataset"] == t1) & (df_fb["arm"] == summary_mod.BASELINE_ARM),
+        ["kept", "used_fallback"],
+    ] = ["default", 1.0]
+    df_fb.loc[
+        (df_fb["dataset"] == t2) & (df_fb["arm"] == summary_mod.CORRUPT_ARM),
+        ["kept", "used_fallback"],
+    ] = ["default", 1.0]
+    attr_df = pd.DataFrame(
+        [
+            {
+                "mean_item_importance_clean": 0.2,
+                "mean_item_importance_corrupt": 0.3,
+                "spearman_rank_corr": 0.8,
+                "removal_mean_item_delta_clean": 0.15,
+                "removal_mean_item_delta_corrupt": 0.25,
+                "removal_spearman_rank_corr": 0.9,
+                "removal_vs_perm_spearman_clean": 0.7,
+                "removal_vs_perm_spearman_corrupt": 0.85,
+            }
+        ]
+    )
+    res_fb = summary_mod.summarize_results(
+        df_fb, expected_slots=exp_go, attributions_df=attr_df, n_boot=200
+    )
+    assert res_fb["fallback_refits"] == {
+        "n_matched_refits": len(study.TABLES),
+        "both_fallback": 1,
+        "one_fallback": 2,
+        "baseline_only_fallback": 1,
+        "corrupt_only_fallback": 1,
+        "no_fallback": len(study.TABLES) - 3,
+    }
+    assert math.isclose(
+        res_fb["attribution_summary"]["removal_spearman_rank_corr"], 0.9
+    )
+    assert math.isclose(
+        res_fb["attribution_summary"]["spearman_rank_corr"], 0.8
+    )
+    assert (
+        f"fallback_refits (n={len(study.TABLES)}): both=1, one=2"
+        in summary_mod.format_report(res_fb)
+    )
 
     # < 1% gain on removed items -> stop_no_gain.
     df_small, exp_small = _synth_corr_table(

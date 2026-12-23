@@ -19,6 +19,7 @@ import math
 import os
 from typing import Any
 
+import _common
 import numpy as np
 import pandas as pd
 from PIL import Image
@@ -134,6 +135,42 @@ def _corrupt_text(item: Any, config: FreshCorruptionConfig, seed: int) -> Any:
     return drop.fit([item]).transform([item])[0]
 
 
+def _is_continuous_column(series: pd.Series) -> bool:
+    """Returns whether a column is float-typed with >2 distinct values."""
+    if not pd.api.types.is_float_dtype(series.dtype):
+        return False
+    return int(series.dropna().nunique()) > 2
+
+
+def _mask_table_column(
+    series: pd.Series, mask: np.ndarray[Any, Any]
+) -> pd.Series:
+    """Masks selected entries of any table column dtype on a copy."""
+    dt = series.dtype
+    if isinstance(dt, pd.CategoricalDtype):
+        out = series.copy()
+        if bool(mask.any()):
+            out.iloc[np.flatnonzero(mask)] = np.nan
+        return out
+    if pd.api.types.is_float_dtype(dt):
+        arr = series.to_numpy(dtype=np.float64, copy=True)
+        arr[mask] = np.nan
+        return pd.Series(arr, index=series.index)
+    if pd.api.types.is_integer_dtype(dt) or pd.api.types.is_bool_dtype(dt):
+        arr = series.to_numpy(dtype=np.float64, copy=True)
+        arr[mask] = np.nan
+        return pd.Series(arr, index=series.index)
+    if pd.api.types.is_datetime64_any_dtype(dt):
+        out = series.copy()
+        if bool(mask.any()):
+            out.iloc[np.flatnonzero(mask)] = pd.NaT
+        return out
+    out_obj = series.astype(object).copy()
+    if bool(mask.any()):
+        out_obj.iloc[np.flatnonzero(mask)] = None
+    return out_obj
+
+
 def corrupt_query_frame(
     X_query: pd.DataFrame,
     modalities: Mapping[str, str],
@@ -141,6 +178,7 @@ def corrupt_query_frame(
     *,
     step_seed: int,
     table_stds: Mapping[str, float] | None = None,
+    continuous_cols: frozenset[str] | set[str] | None = None,
 ) -> pd.DataFrame:
     """Applies fresh per-step corruptions to a copy of query rows."""
     out = X_query.copy()
@@ -148,13 +186,14 @@ def corrupt_query_frame(
         return out
     rng = np.random.default_rng(int(step_seed))
     item_cols = [col for col in out.columns if col in modalities]
-    scalar_cols = [
-        col
-        for col in out.columns
-        if col not in modalities
-        and pd.api.types.is_numeric_dtype(out[col].dtype)
-        and not pd.api.types.is_bool_dtype(out[col].dtype)
-    ]
+    table_cols = [col for col in out.columns if col not in modalities]
+    eff_continuous: frozenset[str] = (
+        frozenset(str(c) for c in continuous_cols)
+        if continuous_cols is not None
+        else frozenset(
+            str(col) for col in table_cols if _is_continuous_column(out[col])
+        )
+    )
 
     # Store corrupted item columns as object lists so None/arrays fit cleanly.
     col_vals: dict[str, list[Any]] = {
@@ -175,8 +214,8 @@ def corrupt_query_frame(
                 for col in present
                 if float(rng.random()) < config.item_drop_rate
             ]
-            # Preserve at least one item if there are no numeric table columns.
-            if not scalar_cols and len(dropped) == len(present):
+            # Preserve at least one item if there are no table columns.
+            if not table_cols and len(dropped) == len(present):
                 keep_col = present[int(rng.integers(len(present)))]
                 dropped.remove(keep_col)
             for col in dropped:
@@ -203,47 +242,51 @@ def corrupt_query_frame(
                 vals[row_i] = _corrupt_series(item, mod, config, item_seed)
         out[col] = pd.Series(vals, index=out.index, dtype=object)
 
-    for col in scalar_cols:
-        arr = out[col].to_numpy(dtype=np.float64, copy=True)
-        finite = np.isfinite(arr)
-        if config.table_noise_scale > 0.0 and bool(finite.any()):
-            if table_stds is not None and col in table_stds:
-                std = float(table_stds[col])
-            else:
-                std = float(np.std(arr[finite]))
-                if not math.isfinite(std) or std <= 0.0:
-                    std = 1.0
-            noise = rng.normal(
-                0.0, config.table_noise_scale * std, size=arr.shape
-            )
-            arr[finite] = arr[finite] + noise[finite]
-        if config.table_mask_rate > 0.0:
-            mask = rng.random(arr.shape) < config.table_mask_rate
-            arr[mask] = np.nan
-        out[col] = arr
+    for col in table_cols:
+        if str(col) in eff_continuous:
+            arr = out[col].to_numpy(dtype=np.float64, copy=True)
+            finite = np.isfinite(arr)
+            if config.table_noise_scale > 0.0 and bool(finite.any()):
+                if table_stds is not None and col in table_stds:
+                    std = float(table_stds[col])
+                else:
+                    std = float(np.std(arr[finite]))
+                    if not math.isfinite(std) or std <= 0.0:
+                        std = 1.0
+                noise = rng.normal(
+                    0.0, config.table_noise_scale * std, size=arr.shape
+                )
+                arr[finite] = arr[finite] + noise[finite]
+            if config.table_mask_rate > 0.0:
+                mask = rng.random(arr.shape) < config.table_mask_rate
+                arr[mask] = np.nan
+            out[col] = arr
+        elif config.table_mask_rate > 0.0:
+            mask = rng.random(n_rows) < config.table_mask_rate
+            if bool(mask.any()):
+                out[col] = _mask_table_column(out[col], mask)
     return out
 
 
-def _compute_table_stds(
+def _analyze_table_columns(
     X_fit: pd.DataFrame, modalities: Mapping[str, str]
-) -> dict[str, float]:
+) -> tuple[dict[str, float], frozenset[str]]:
     stds: dict[str, float] = {}
+    continuous: set[str] = set()
     for col in X_fit.columns:
         if col in modalities:
             continue
-        if pd.api.types.is_numeric_dtype(
-            X_fit[col].dtype
-        ) and not pd.api.types.is_bool_dtype(X_fit[col].dtype):
+        if _is_continuous_column(X_fit[col]):
+            col_s = str(col)
+            continuous.add(col_s)
             arr = X_fit[col].to_numpy(dtype=np.float64)
             finite = arr[np.isfinite(arr)]
             if finite.size >= 2:
                 val = float(np.std(finite))
-                stds[str(col)] = (
-                    val if (math.isfinite(val) and val > 0.0) else 1.0
-                )
+                stds[col_s] = val if (math.isfinite(val) and val > 0.0) else 1.0
             else:
-                stds[str(col)] = 1.0
-    return stds
+                stds[col_s] = 1.0
+    return stds, frozenset(continuous)
 
 
 class CorruptingTabularizer(lazy.Tabularizer):
@@ -442,7 +485,7 @@ class CorruptingTabularizer(lazy.Tabularizer):
                 else sup_pool
             )
             fitting = np.union1d(supports, parts[1])
-            table_stds = _compute_table_stds(
+            table_stds, continuous_cols = _analyze_table_columns(
                 X_packed.iloc[fitting], inferred_mods
             )
             clean_joined, clean_native = tabularizer_lib._standardized(  # noqa: SLF001
@@ -511,6 +554,7 @@ class CorruptingTabularizer(lazy.Tabularizer):
                     cfg,
                     step_seed=step_seed,
                     table_stds=table_stds,
+                    continuous_cols=continuous_cols,
                 )
                 with torch.no_grad(), self._uncached_encoders():
                     q_blocks, q_rest = self._encoded(X_q_corr)
@@ -661,6 +705,37 @@ def remove_test_items(
     return out
 
 
+def _drop_column_missing(
+    X: pd.DataFrame,
+    col: Any,
+    modalities: Mapping[str, str],
+    *,
+    seed: int,
+) -> pd.DataFrame:
+    """Returns a copy of ``X`` with one column set missing in every row."""
+    if col in modalities:
+        return remove_test_items(
+            X, {str(col): modalities[str(col)]}, 1.0, seed=seed
+        )
+    out = X.copy()
+    out[col] = _mask_table_column(out[col], np.ones(len(out), dtype=bool))
+    return out
+
+
+def _safe_spearman(a: np.ndarray[Any, Any], b: np.ndarray[Any, Any]) -> float:
+    """Computes Spearman rank correlation, returning NaN on constant inputs."""
+    if (
+        len(a) < 2
+        or len(a) != len(b)
+        or not bool(np.all(np.isfinite(a)))
+        or not bool(np.all(np.isfinite(b)))
+        or float(np.ptp(a)) == 0.0
+        or float(np.ptp(b)) == 0.0
+    ):
+        return math.nan
+    return float(stats.spearmanr(a, b).statistic)
+
+
 def compare_removal_attributions(
     est_clean: Any,
     est_corrupt: Any,
@@ -672,7 +747,7 @@ def compare_removal_attributions(
     n_rows: int = 32,
     n_repeats: int = 5,
 ) -> dict[str, Any]:
-    """Compares permutation removal attributions with and without corruption."""
+    """Compares permutation and missing-removal attributions across arms."""
     k = min(int(n_rows), len(X_test))
     X_sub = X_test.iloc[:k].reset_index(drop=True)
     y_sub = np.asarray(y_test[:k], dtype=np.float64)
@@ -727,11 +802,73 @@ def compare_removal_attributions(
         if abs_corr > 0.0 and item_mask.any()
         else math.nan
     )
-    rho = (
-        float(stats.spearmanr(v_clean, v_corr).statistic)
-        if len(common_cols) >= 2
+    rho = _safe_spearman(v_clean, v_corr)
+
+    # Per-column missing-removal CRPS delta (rate=1.0) with both fits frozen.
+    base_crps_clean = float(_common.score(est_clean, X_sub, y_sub)["crps"])
+    base_crps_corrupt = float(_common.score(est_corrupt, X_sub, y_sub)["crps"])
+    per_column: list[dict[str, Any]] = []
+    rem_clean_vals: list[float] = []
+    rem_corr_vals: list[float] = []
+    perm_clean_aligned: list[float] = []
+    perm_corr_aligned: list[float] = []
+    rem_item_flags: list[bool] = []
+    for col_i, col in enumerate(X_sub.columns):
+        X_miss = _drop_column_missing(
+            X_sub, col, modalities, seed=int(seed) + col_i
+        )
+        delta_clean = (
+            float(_common.score(est_clean, X_miss, y_sub)["crps"])
+            - base_crps_clean
+        )
+        delta_corr = (
+            float(_common.score(est_corrupt, X_miss, y_sub)["crps"])
+            - base_crps_corrupt
+        )
+        p_clean = float(imp_clean[col]) if col in imp_clean.index else math.nan
+        p_corr = float(imp_corr[col]) if col in imp_corr.index else math.nan
+        is_item = col in modalities
+        rem_clean_vals.append(delta_clean)
+        rem_corr_vals.append(delta_corr)
+        perm_clean_aligned.append(p_clean)
+        perm_corr_aligned.append(p_corr)
+        rem_item_flags.append(is_item)
+        per_column.append(
+            {
+                "column": str(col),
+                "kind": "item" if is_item else "table",
+                "modality": str(modalities[str(col)]) if is_item else "table",
+                "removal_delta_crps_clean": delta_clean,
+                "removal_delta_crps_corrupt": delta_corr,
+                "perm_importance_clean": p_clean,
+                "perm_importance_corrupt": p_corr,
+            }
+        )
+    r_clean = np.asarray(rem_clean_vals, dtype=np.float64)
+    r_corr = np.asarray(rem_corr_vals, dtype=np.float64)
+    pa_clean = np.asarray(perm_clean_aligned, dtype=np.float64)
+    pa_corr = np.asarray(perm_corr_aligned, dtype=np.float64)
+    r_item = np.asarray(rem_item_flags, dtype=bool)
+    r_tab = ~r_item
+    rem_clean_item = (
+        float(np.mean(r_clean[r_item])) if r_item.any() else math.nan
+    )
+    rem_corr_item = float(np.mean(r_corr[r_item])) if r_item.any() else math.nan
+    rem_clean_tab = float(np.mean(r_clean[r_tab])) if r_tab.any() else math.nan
+    rem_corr_tab = float(np.mean(r_corr[r_tab])) if r_tab.any() else math.nan
+    rem_abs_clean = float(np.sum(np.abs(r_clean)))
+    rem_abs_corr = float(np.sum(np.abs(r_corr)))
+    rem_share_clean = (
+        float(np.sum(np.abs(r_clean[r_item])) / rem_abs_clean)
+        if rem_abs_clean > 0.0 and r_item.any()
         else math.nan
     )
+    rem_share_corr = (
+        float(np.sum(np.abs(r_corr[r_item])) / rem_abs_corr)
+        if rem_abs_corr > 0.0 and r_item.any()
+        else math.nan
+    )
+
     return {
         "n_rows_explained": int(k),
         "mean_item_importance_clean": clean_item,
@@ -741,4 +878,16 @@ def compare_removal_attributions(
         "item_share_clean": share_clean,
         "item_share_corrupt": share_corr,
         "spearman_rank_corr": rho,
+        "base_crps_clean": base_crps_clean,
+        "base_crps_corrupt": base_crps_corrupt,
+        "removal_mean_item_delta_clean": rem_clean_item,
+        "removal_mean_item_delta_corrupt": rem_corr_item,
+        "removal_mean_table_delta_clean": rem_clean_tab,
+        "removal_mean_table_delta_corrupt": rem_corr_tab,
+        "removal_item_share_clean": rem_share_clean,
+        "removal_item_share_corrupt": rem_share_corr,
+        "removal_spearman_rank_corr": _safe_spearman(r_clean, r_corr),
+        "removal_vs_perm_spearman_clean": _safe_spearman(r_clean, pa_clean),
+        "removal_vs_perm_spearman_corrupt": _safe_spearman(r_corr, pa_corr),
+        "per_column": per_column,
     }
