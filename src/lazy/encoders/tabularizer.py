@@ -3573,6 +3573,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 backend, label, reducer.members_per_step
             )
             objective = reducer.objective_for(fitted)
+            val_objective = reducer.validation_objective_for(fitted)
             if default is not None:
                 floor = self._floor(
                     X,
@@ -3581,7 +3582,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     parts,
                     later,
                     model,
-                    (objective, grid),
+                    (val_objective, grid),
                     reducer.random_state,
                     params_for,
                     support_pool=support_pool,
@@ -3599,6 +3600,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     askable: _typing.BoolArray | None = None
                 else:
                     askable = (y >= buckets.y_min) & (y <= buckets.y_max)
+                train_kwargs: dict[str, Any] = (
+                    {"val_objective": val_objective}
+                    if val_objective != objective
+                    else {}
+                )
                 found, history, self.best_step_ = _adaptive.train(
                     reducer,
                     weights,
@@ -3618,6 +3624,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     support_pool=support_pool,
                     groups=(None if groups is None else np.asarray(groups)),
                     chronological=provenance.chronological,
+                    **train_kwargs,
                 )
         finally:
             training.train(False)
@@ -3638,20 +3645,21 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             # expects so transform() uses the same standardization as training.
             self.__dict__.update(fit_moments.attributes)
         self.history_ = pd.DataFrame(
-            history, columns=[f"train_{objective}", f"validation_{objective}"]
+            history,
+            columns=[f"train_{objective}", f"validation_{val_objective}"],
         ).rename_axis("step")
-        name = _adaptive.objective_label(objective)
-        validation = self.history_[f"validation_{objective}"]
+        name = _adaptive.objective_label(val_objective)
+        validation = self.history_[f"validation_{val_objective}"]
         ran = reducer.n_steps and not untrained
         if ran and not np.isfinite(validation).any():
             reason = (
                 "a validation query's target is outside the model's buckets,"
                 " which the support rows' targets set; another random_state"
                 " splits the rows differently"
-                if objective == "nll"
+                if val_objective == "nll"
                 else "a validation query predicted zero probability or the"
                 " network's columns were not finite"
-                if objective == "log_loss"
+                if val_objective == "log_loss"
                 else "the network's columns were not finite"
             )
             kept_as = (
