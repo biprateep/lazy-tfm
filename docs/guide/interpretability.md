@@ -136,10 +136,10 @@ Parametric targets normalize their numeric suffixes with `repr(float(...))`, so
 `"quantile:.9"` and `"quantile:0.9"` refer to the same target.
 
 For classifiers, `metric` takes `"auto"` (matching `model.score`), names from
-{data}`lazy.interp.CLASS_METRICS` (`"cde_loss"`, `"brier"`, `"log_loss"`, and
-`"rps"` for ordered classes) or predictions from
-{data}`lazy.interp.CLASS_PREDICTIONS` (`"p_true"`, `"entropy"`, or
-`"p:<label>"` for a single class).
+{data}`lazy.interp.CLASS_METRICS` (`"cde_loss"`, `"brier"`, `"log_loss"`,
+`"rps"` for ordered classes, plus {data}`lazy.interp.CLASS_PREDICTIONS`:
+`"p_true"` and `"entropy"`), or `"p:<label>"` for a single class (accepted
+alongside {data}`~lazy.interp.CLASS_PREDICTIONS`).
 
 Removal methods (`"shapley"`, `"loco"`, `"permutation"`),
 {func}`~lazy.interp.buildup`, {func}`~lazy.interp.explain_context` (`"loo"` and
@@ -638,9 +638,10 @@ depend on the context.
 
 A {class}`~lazy.Tabularizer` is entered column by column. Its reduction is
 differentiable, and so are {class}`lazy.spectrum.Pretrained` (over fixed
-spectral grids, with missing values filled linearly on the graph) and the
-classical encoders of images and time series (`image_pixels`,
-`image_statistics`, `time_statistics`, `time_power_spectrum`). The gradient
+spectral grids, with missing values filled linearly on the graph),
+{class}`lazy.time.Resample` (on regular series), and the classical encoders
+of images and time series (`image_pixels`, `image_statistics`,
+`time_statistics`, `time_power_spectrum`, `time_cross_channel`). The gradient
 therefore reaches the pixels of an image or the values of a series or spectrum
 when the items of a column have one shape. The value of such a column is the sum over its elements, and
 `explanation.item_values` keeps the value of each element, such as a map over

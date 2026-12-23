@@ -104,8 +104,8 @@ or a tabular column to keep them explicit.
 ## Pretrained encoders
 
 The pretrained encoders need the `encoders` extra, which installs PyTorch,
-Hugging Face `transformers`, `safetensors`, `chronos-forecasting`, `timm` and
-`timesfm`:
+`torchvision`, Hugging Face `transformers`, `safetensors`, `chronos-forecasting`,
+`timm` and `timesfm`:
 
 ```console
 pip install 'lazy-tfm[encoders]'

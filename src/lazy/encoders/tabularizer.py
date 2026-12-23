@@ -652,10 +652,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         history_: Set when a pipeline trains the reducer: the mean loss of
             the training queries and of the validation queries that choose
             the best step before each step's update, one row per step from
-            0 to the last step run, in the columns ``"train_nll"`` and
-            ``"validation_nll"``, or ``"train_crps"`` and
-            ``"validation_crps"``, by the reducer's ``objective``; the
-            validation loss is ``NaN`` at a step that ran no validation.
+            0 to the last step run, in the columns ``"train_<objective>"``
+            and ``"validation_<objective>"`` (``"nll"`` or ``"crps"`` for
+            regression; ``"log_loss"``, ``"brier"``, or ``"rps"`` for
+            classification); the validation loss is ``NaN`` at a step that
+            ran no validation.
         best_step_: Set with ``history_``: the network's best step, the
             row of ``history_`` with the lowest validation loss; 0 if none
             is finite.

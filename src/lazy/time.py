@@ -924,7 +924,10 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     When every context item in :meth:`fit` is missing or empty, ``fit``
     raises ``ValueError`` if ``step=None``. With an explicit ``step``, it
     sets ``channels_=(0,)``, ``step_`` from ``step``, and ``time_unit_``
-    from ``step``. Downstream classical encoders (:class:`Statistics`,
+    from ``step``. On irregular fits, unknown channels passed to
+    :meth:`transform` alongside at least one known channel with a finite
+    observation are dropped with a :class:`~lazy.LazyWarning` before computing
+    ``t0`` and ``span``. Downstream classical encoders (:class:`Statistics`,
     :class:`PowerSpectrum`, and :class:`CrossChannel`) drop or compress
     non-finite entries in ``transform``, so ``Statistics`` reads observed
     bins as one contiguous series (meaning after ``method="bin"``,
@@ -1450,8 +1453,12 @@ class Statistics(_SeriesEncoder):
     inputs and infers ``channels_``, ``n_channels_``, ``time_unit_``, and
     ``lag_edges_``. An all-missing irregular context requires an explicit
     ``lag_range`` and sets ``channels_=(0,)``, matching :class:`Resample`,
-    so later irregular frames must use channel ``0`` (named channels raise
-    ``ValueError``). Each channel replaces ``autocorrelation`` with
+    so later irregular frames must include at least one finite observation in
+    channel ``0``. Across irregular fits, unknown channels passed alongside at
+    least one known channel with a finite observation are dropped with a
+    :class:`~lazy.LazyWarning` before computing ``t0`` and ``span``, while
+    frames with no finite observation in any known channel raise
+    ``ValueError``. Each channel replaces ``autocorrelation`` with
     ``n_lags`` normalized structure-function bins (``structure_function0``
     .. ``structure_function{n_lags - 1}``), computes time-aware ``slope``
     and duplicate-collapsed ``roughness`` per unit time, and appends one
@@ -2673,7 +2680,12 @@ class PowerSpectrum(_SeriesEncoder):
     time unit) spanning ``[f_min_, f_max_]``. An all-missing irregular
     context requires ``frequency_range`` and sets ``channels_=(0,)`` and
     ``time_unit_="numeric"``, matching :class:`Resample`, so later irregular
-    frames must use channel ``0`` (named channels raise ``ValueError``).
+    frames must include at least one finite observation in channel ``0``.
+    Across irregular fits, unknown channels passed alongside at least one
+    known channel with a finite observation are dropped with a
+    :class:`~lazy.LazyWarning` before computing ``t0`` and ``span``, while
+    frames with no finite observation in any known channel raise
+    ``ValueError``.
     Each channel computes the floating-mean generalized Lomb-Scargle (GLS)
     periodogram with rank-aware 2x2 diagonalization, aggregates power shares
     into octaves downward from ``f_max_``, records ``peak``, ``mean``, and
@@ -3916,7 +3928,9 @@ class CrossChannel(_SeriesEncoder):
     ``scale``, and one trailing item-level ``span``. Unobserved channels (one
     :class:`~lazy.LazyWarning` per call), constant channels (pairs only;
     regular fits keep ``0``), and bins with fewer than ``min_pairs`` pairs
-    return ``NaN``.
+    return ``NaN``. Unknown channels passed to :meth:`transform` alongside at
+    least one known channel with a finite observation are dropped with a
+    :class:`~lazy.LazyWarning` before computing ``t0`` and ``span``.
 
     On evenly spaced grids, ``corr0`` matches the regular encoder only while
     ``lag_step_`` stays below twice the sampling step (up to 512 evenly spaced

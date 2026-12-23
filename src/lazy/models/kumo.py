@@ -223,7 +223,7 @@ class KumoQuantile(
             ``False``, the gradient methods of :func:`lazy.interp.explain`
             and an adapter's training also read a constant context from
             upstream's cache.
-        y_grid: Default output grid; the native grid has 1,000 equal bins
+        y_grid: Default output grid; the native grid has 1,500 equal bins
             across the training targets' range, extended by a quarter of
             that range on each side. Tabulating a row that puts more than 1%
             of its probability outside the native grid warns.
