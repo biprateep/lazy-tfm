@@ -3894,6 +3894,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         _typing.FloatArray,
         _typing.IntArray,
         _typing.IntArray | None,
+        _typing.BoolArray,
     ]:
         """Builds exact float64 linear map reproducing ``base_default``."""
         full_width = int(base_default.starts[-1])
@@ -3902,6 +3903,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         base_bias = np.zeros(width, dtype=np.float64)
         base_blocks = np.empty(width, dtype=np.intp)
         base_raw_cols = np.full(width, -1, dtype=np.intp)
+        has_base = np.ones(width, dtype=bool)
         r = len(base_default.blocks)
         if r:
             base_weight[:r, :full_width] = base_default.components
@@ -3929,23 +3931,19 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 if base_default.table_positions is not None
                 else list(range(len(self._rest_names)))
             )
-            bad = [col for col in t_cols if col not in self.table_numeric_]
-            if bad:
-                names = [self._rest_names[col] for col in bad]
-                raise ValueError(
-                    "residual=True requires numeric table columns when the"
-                    f" default selects or passes table columns {names}; use"
-                    " table='keep', table='reduce', or encode categorical"
-                    " columns before fitting"
-                )
             t_start = int(base_default.starts[n_items])
             for col in t_cols:
-                pos = self.table_numeric_.index(col)
-                col_idx = t_start + pos
-                base_weight[r, col_idx] = moments.table_scale[pos]
-                base_bias[r] = moments.table_mean[pos]
                 base_blocks[r] = n_items
-                base_raw_cols[r] = col_idx
+                if col in self.table_numeric_:
+                    pos = self.table_numeric_.index(col)
+                    col_idx = t_start + pos
+                    base_weight[r, col_idx] = moments.table_scale[pos]
+                    base_bias[r] = moments.table_mean[pos]
+                    base_raw_cols[r] = col_idx
+                else:
+                    # Categorical table columns passed by the default come from
+                    # the network alone, as without residual=True.
+                    has_base[r] = False
                 r += 1
         assert r == width
         return (
@@ -3953,6 +3951,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             base_bias,
             base_blocks,
             base_raw_cols if bool((base_raw_cols >= 0).any()) else None,
+            has_base,
         )
 
     def _network(
@@ -4061,8 +4060,18 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             shares = tuple(np.bincount(order, minlength=n_sources).tolist())
         else:
             order = ()
-        init_kwargs: dict[str, Any] = {}
+        base_weight: _typing.FloatArray | None = None
+        base_bias: _typing.FloatArray | None = None
+        base_blocks: _typing.IntArray | None = None
+        base_raw_cols: _typing.IntArray | None = None
+        has_base: _typing.BoolArray | None = None
         if base_default is not None:
+            assert moments is not None
+            base_weight, base_bias, base_blocks, base_raw_cols, has_base = (
+                self._base_linear_map(base_default, width, outside, moments)
+            )
+        init_kwargs: dict[str, Any] = {}
+        if has_base is not None and bool(has_base.all()):
             init_kwargs["zero_output"] = True
         if table_as_context:
             init_kwargs["table_context"] = True
@@ -4076,14 +4085,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             rng,
             **init_kwargs,
         )
-        base_weight: _typing.FloatArray | None = None
-        base_bias: _typing.FloatArray | None = None
-        base_blocks: _typing.IntArray | None = None
-        base_raw_cols: _typing.IntArray | None = None
-        if base_default is not None:
-            assert moments is not None
-            base_weight, base_bias, base_blocks, base_raw_cols = (
-                self._base_linear_map(base_default, width, outside, moments)
+        if has_base is not None and not bool(has_base.all()):
+            _zero_residual_outputs(
+                network, reducer.architecture, order, shares, has_base
             )
         return _Network(
             network,
@@ -7091,6 +7095,32 @@ class _Module(_Standardizing):
         return dataclasses.replace(
             self, network=copy.deepcopy(self.network).eval()
         )
+
+
+def _zero_residual_outputs(
+    network: dict[str, _typing.FloatArray],
+    architecture: str,
+    order: tuple[int, ...],
+    shares: tuple[int, ...],
+    has_base: _typing.BoolArray,
+) -> None:
+    """Zeroes output rows that carry a fitting-only default base column."""
+    if architecture != "separate":
+        network["output_weight"][has_base] = 0.0
+        network["output_bias"][has_base] = 0.0
+        return
+    owners = (
+        np.asarray(order)
+        if order
+        else np.repeat(np.arange(len(shares)), shares)
+    )
+    for k, share in enumerate(shares):
+        if not share:
+            continue
+        mask = has_base[owners == k]
+        if mask.any():
+            network[f"output{k}_weight"][mask] = 0.0
+            network[f"output{k}_bias"][mask] = 0.0
 
 
 @dataclasses.dataclass

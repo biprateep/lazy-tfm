@@ -3052,11 +3052,11 @@ def test_resample_queries_classification_context_compat_and_pickle(
     assert old.resample_queries is False
 
 
-def _pipeline_with_table(model, table, **reducer):
+def _pipeline_with_table(model, table, *, n_columns=3, **reducer):
     """Pipeline with a 6-channel curve and explicit table handling."""
     tab = lazy.Tabularizer(
         {"curve": lazy.image.Pixels(size=1, n_channels=6)},
-        n_columns=3,
+        n_columns=n_columns,
         reducer=encoders.AdaptiveReducer(**reducer) if reducer else "pca",
         table=table,
         statistics=False,
@@ -3267,13 +3267,6 @@ def test_residual_trains_handles_categorical_corr_and_failed_refit(
         for name, w in tab.network_.items()
         if name.startswith("output")
     )
-    # Categorical column selected by table="corr" is refused with residual=True.
-    X_cat = X.copy()
-    X_cat["cat"] = pd.Categorical(np.where(y > np.median(y), "a", "b"))
-    with pytest.raises(ValueError, match="residual=True requires numeric"):
-        _pipeline_with_table(
-            model, "corr", residual=True, n_steps=0, random_state=0
-        ).fit(X_cat, y)
     # Refit failure (< 2 present items in fitting) warns and keeps default.
     X_sparse = X.copy()
     fitting = _fitting_rows(len(y), random_state=0)
@@ -3284,6 +3277,108 @@ def test_residual_trains_handles_categorical_corr_and_failed_refit(
         )
     assert failed[0].kept_ == "default"
     assert np.isnan(failed[0].default_loss_)
+
+
+@pytest.mark.parametrize("architecture", ["separate", "joint"])
+@pytest.mark.parametrize("with_numeric", [False, True])
+def test_residual_categorical_corr_with_missing_item_step_0(
+    model, data, beaten, architecture, with_numeric
+):
+    X_base, y_raw = _as_images(data[0]), data[1]
+    y = y_raw.copy()
+    X = X_base.copy()
+    cat_vals = np.where(y > np.median(y), "a", "b")
+    X["cat"] = pd.Categorical(cat_vals)
+    y = y + np.where(cat_vals == "a", 2.0, -2.0)
+    if with_numeric:
+        num = 0.8 * y + np.linspace(-0.5, 0.5, len(y))
+        num[1] = np.nan
+        X["num"] = num
+    # Missing item row: item NaNs stay NaN while cat output stays finite.
+    X.iloc[0, X.columns.get_loc("curve")] = None
+
+    fitting = _fitting_rows(len(y), random_state=0)
+    default_tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=4,
+        table="corr",
+        statistics=False,
+        random_state=0,
+    ).fit(X.iloc[fitting], y[fitting])
+    default_df = default_tab.transform(X)
+    assert "remainder__cat" in default_df.columns
+    if with_numeric:
+        assert "remainder__num" in default_df.columns
+    cat_col_idx = int(default_df.columns.get_loc("remainder__cat"))
+    other_cols = [i for i in range(default_df.shape[1]) if i != cat_col_idx]
+    default_other = default_df.iloc[:, other_cols].to_numpy(dtype=np.float64)
+    assert default_tab._map.table_passes
+
+    plain = _pipeline_with_table(
+        model,
+        "corr",
+        n_columns=4,
+        architecture=architecture,
+        residual=False,
+        n_steps=0,
+        random_state=0,
+    ).fit(X, y)
+    assert plain[0].kept_ == "network"
+    plain_out = plain[0].transform(X).to_numpy(dtype=np.float64)
+
+    res = _pipeline_with_table(
+        model,
+        "corr",
+        n_columns=4,
+        architecture=architecture,
+        residual=True,
+        n_steps=0,
+        random_state=0,
+    ).fit(X, y)
+    assert res[0].kept_ == "network"
+    res_out = res[0].transform(X).to_numpy(dtype=np.float64)
+
+    # Every non-categorical column equals the fitting-only default (NaNs kept).
+    np.testing.assert_allclose(
+        res_out[:, other_cols],
+        default_other,
+        atol=1e-10,
+        rtol=0.0,
+        equal_nan=True,
+    )
+    if with_numeric:
+        num_col_idx = int(default_df.columns.get_loc("remainder__num"))
+        assert np.isnan(res_out[1, num_col_idx])
+    # Item columns on the missing row stay NaN for separate architecture.
+    if architecture == "separate":
+        item_cols = [
+            i
+            for i, origin in enumerate(res[0].origins_)
+            if origin != ("table", None)
+        ]
+        assert np.isnan(res_out[0, item_cols]).all()
+    # Categorical output comes from the network alone (matches residual=False).
+    np.testing.assert_allclose(
+        res_out[:, cat_col_idx],
+        plain_out[:, cat_col_idx],
+        atol=1e-12,
+        rtol=0.0,
+    )
+    assert np.all(np.isfinite(res_out[:, cat_col_idx]))
+    assert np.std(res_out[:, cat_col_idx]) > 0.0
+
+    # Also trains cleanly for 2 steps.
+    trained = _pipeline_with_table(
+        model,
+        "corr",
+        n_columns=4,
+        architecture=architecture,
+        residual=True,
+        n_steps=2,
+        learning_rate=1e-2,
+        random_state=0,
+    ).fit(X, y)
+    assert np.isfinite(trained[0].history_["train_nll"]).all()
 
 
 @pytest.mark.parametrize("architecture", _adaptive.ARCHITECTURES)
