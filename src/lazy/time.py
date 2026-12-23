@@ -908,9 +908,10 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
     coordinates. For ``method="bin"``, bins are centered on grid points
     (``-step_ / 2 <= t - k * step_ < step_ / 2``) with midpoint ties
     following floating-point division ``floor(t / step_ + 0.5)``, so bin 0
-    spans ``[0, step_ / 2)``. The default ``method="bin"`` is provisional and
-    may change after the irregular-series benchmark; pass
-    ``[lazy.time.Resample(method=...), "time"]`` to pin a method.
+    spans ``[0, step_ / 2)``. ``method="bin"`` is the default, confirmed on
+    the PYRREGULAR irregular-series benchmark; pass
+    ``[lazy.time.Resample(method="linear"), "time"]`` for linear
+    interpolation.
 
     After fitting on regular or irregular items, :meth:`transform` and
     :meth:`forward` reject the opposite layout (missing items are skipped
@@ -946,7 +947,9 @@ class Resample(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             between consecutive distinct times across all channels pooled
             over the non-missing context series.
         max_length: Upper bound on resampled grid length per series (default
-            16,384, matching the TimesFM 2.5 context window).
+            16,384, matching the TimesFM 2.5 context window); pass a coarser
+            ``step`` or use classical irregular encoders directly when a
+            series' span exceeds it.
 
     Attributes:
         step_: Fitted float64 grid spacing (in seconds for datetime/timedelta
