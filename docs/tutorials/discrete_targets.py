@@ -75,7 +75,7 @@ rng = np.random.default_rng(SEED)
 # [messy_inputs](https://lazy-tfm.readthedocs.io/en/latest/tutorials/messy_inputs.html)).
 # To keep the tutorial quick, we use a random 5,000 hours as the context and
 # another 2,000 as the test set. The full dataset (17,379 hours) is well within
-# context limit of TabPFN, so a full-size run needs only more time and GPU
+# the context limit of TabPFN, so a full-size run needs only more time and GPU
 # memory.
 
 

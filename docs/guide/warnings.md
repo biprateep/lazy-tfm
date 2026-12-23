@@ -82,8 +82,9 @@ The warnings below are issued directly as {class}`~lazy.LazyWarning`.
 
 ### Encoders
 
-- A {class}`~lazy.Tabularizer` infers item column roles or emits path notices
-  when `columns=` is not declared explicitly (see
+- A {class}`~lazy.Tabularizer` infers item column roles or flags a column
+  that looks like it holds file paths when `columns=` is not declared
+  explicitly (see
   [Inspecting and inferring schemas](encoders.md#inspecting-and-inferring-schemas)).
 - A {class}`~lazy.Tabularizer` skips a non-numeric column of the table that has
   no non-missing value in `fit`, giving it zero encoded columns.
