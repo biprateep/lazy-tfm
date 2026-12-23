@@ -300,8 +300,10 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             linearly from ``learning_rate / warmup_steps`` to
             ``learning_rate``; early stopping never triggers before step
             ``max(validate_first, warmup_steps)``.
-        min_lr_ratio: Floor multiplier on ``learning_rate`` reached at the
-            end of ``"cosine"`` or ``"linear"`` decay, in ``[0, 1]``.
+        min_lr_ratio: Floor multiplier on ``learning_rate`` that ``"cosine"``
+            or ``"linear"`` decay moves towards, in ``[0, 1]``; the rate would
+            reach ``learning_rate * min_lr_ratio`` one update after the last,
+            so the final update still takes a non-zero step when this is 0.
         validate_first: The last of the first steps, which are each
             validated, a non-negative integer: steps 0 through
             ``validate_first`` are, so that a validation loss that is lowest

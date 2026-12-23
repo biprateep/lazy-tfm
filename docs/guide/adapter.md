@@ -333,13 +333,15 @@ Optional schedule and stopping settings keep the defaults unchanged
 `min_delta=0.0`, `validation_objective=None`). Setting `warmup_steps` ramps
 the learning rate linearly to `learning_rate` over the first updates and
 prevents early stopping before step `max(validate_first, warmup_steps)`.
-`lr_schedule="cosine"` or `"linear"` decays the rate down to
-`learning_rate * min_lr_ratio` over the remaining updates. `min_delta` sets
-the minimum finite improvement needed to reset `patience` (while the kept
-snapshot still tracks the strictly lowest validation loss). Setting
-`validation_objective` decouples validation scoring, early stopping, and the
-default comparison from the training `objective` (for example, training with
-`"nll"` while validating and comparing with `"crps"`), naming the columns of
+`lr_schedule="cosine"` or `"linear"` decays the rate towards
+`learning_rate * min_lr_ratio` over the remaining updates, which it would
+reach one update after the last (so the final update stays non-zero even when
+`min_lr_ratio=0.0`). `min_delta` sets the minimum finite improvement needed
+to reset `patience` (while the kept snapshot still tracks the strictly lowest
+validation loss). Setting `validation_objective` decouples validation scoring,
+early stopping, and the default comparison from the training `objective` (for
+example, training with `"nll"` while validating and comparing with `"crps"`),
+naming the columns of
 `history_` accordingly.
 
 The default reduction's loss on $V_2$, $L_V^0$, is the floor. The network's
