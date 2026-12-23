@@ -325,6 +325,8 @@ def test_runner_preencode_rotation_splits_fallback_and_resume(
         "pilot",
         "--tables",
         "toy_tbl",
+        "--arms",
+        *study_mod.BASELINE_ARMS,
         "--models",
         "tabpfn:v3.5",
         "--folds",
@@ -346,16 +348,16 @@ def test_runner_preencode_rotation_splits_fallback_and_resume(
     assert _CountingCachedEncoder.encode_calls > 0
     assert len(rec) == 16
     assert all(r["delta"] == 0 for r in rec)
-    n_arms = len(study_mod.ARMS)
+    n_arms = len(study_mod.BASELINE_ARMS)
     first_arms = []
     for slot in range(4):
         chunk = rec[slot * n_arms : (slot + 1) * n_arms]
         first_arms.append(chunk[0]["arm"])
-        assert {r["arm"] for r in chunk} == set(study_mod.ARMS)
+        assert {r["arm"] for r in chunk} == set(study_mod.BASELINE_ARMS)
         assert len({r["seed"] for r in chunk}) == 1
         assert len({r["tr"] for r in chunk}) == 1
         assert len({r["te"] for r in chunk}) == 1
-    assert first_arms == list(study_mod.ARMS)
+    assert first_arms == list(study_mod.BASELINE_ARMS)
 
     df = study_mod.read_results_csv(out_csv)
     assert len(df) == 16 and bool((df["error"].str.strip() == "").all())
@@ -407,12 +409,27 @@ def test_dry_run_pilot_and_selection_offline(
             cols[tbl.image_column] = [f"images/{i}.png" for i in range(24)]
             (folder / "images").mkdir(parents=True, exist_ok=True)
         pd.DataFrame(cols).to_parquet(folder / "data.parquet", index=False)
-    for stage, expected in (("pilot", "2/2"), ("selection", "8/8")):
+    n_arms = len(study_mod.ARMS)
+    assert n_arms == 10
+    for stage, expected, n_tbl in (
+        ("pilot", "2/2", 2),
+        ("selection", "8/8", 8),
+    ):
         study_mod.main(
             ["--stage", stage, "--dry-run", "--data-home", str(data_home)]
         )
         out = capsys.readouterr().out
-        assert f"{expected} tables ok" in out and "0 weights loaded" in out
+        planned = (
+            n_tbl
+            * len(study_mod.DEFAULT_FOLDS)
+            * len(study_mod.DEFAULT_CONTEXT_SIZES)
+            * len(study_mod.DEFAULT_MODELS)
+            * n_arms
+            * study_mod.DEFAULT_N_REFITS
+        )
+        assert f"{expected} tables ok" in out
+        assert f"{planned} planned run rows" in out
+        assert "0 weights loaded" in out
 
 
 def _make_manifest(
@@ -965,3 +982,213 @@ def test_summary_averages_refits_before_log_ratio() -> None:
     stats = study_mod._compute_paired(df, "ridge_columns", baseline="default")
     assert stats is not None
     assert stats.mean_log_ratio == pytest.approx(0.0, abs=1e-12)
+
+
+def test_design_grid_arms_configure_check_and_fit_with_fallback_logging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("torch")
+    fakes.install("tabpfn", monkeypatch)
+    assert len(study_mod.DESIGN_GRID) == 6
+    assert len(study_mod.DESIGN_GRID) <= study_mod.MAX_DESIGN_ARMS
+    assert set(study_mod.DESIGN_ARMS) == set(study_mod.DESIGN_GRID)
+    assert study_mod.ARMS == (
+        *study_mod.BASELINE_ARMS,
+        *study_mod.DESIGN_ARMS,
+    )
+
+    covered_options: set[str] = set()
+    cols = {"curve": lazy.image.Pixels(size=1, n_channels=4)}
+    for arm, kwargs in study_mod.DESIGN_GRID.items():
+        covered_options.update(kwargs)
+        est = study_mod.build_estimator(
+            arm, cols, _LinearGaussianFake(), seed=11
+        )
+        red = est[0].reducer
+        assert isinstance(red, encoders.AdaptiveReducer)
+        assert red.random_state == 11
+        red.check()
+        for key, val in kwargs.items():
+            assert getattr(red, key) == val
+
+    expected_opts = {
+        "resample_queries",
+        "input_components",
+        "read_passed_table",
+        "residual",
+        "lr_schedule",
+        "warmup_steps",
+        "min_lr_ratio",
+        "min_delta",
+        "objective",
+        "validation_objective",
+    }
+    assert expected_opts <= covered_options
+
+    rng = np.random.default_rng(13)
+    n_tr, n_te = 48, 12
+    X_tr = pd.DataFrame(
+        {
+            "x": rng.normal(size=n_tr),
+            "curve": [rng.normal(size=(1, 1, 4)) for _ in range(n_tr)],
+        }
+    )
+    y_tr = X_tr["x"].to_numpy() + rng.normal(0.0, 0.2, size=n_tr)
+    X_te = pd.DataFrame(
+        {
+            "x": rng.normal(size=n_te),
+            "curve": [rng.normal(size=(1, 1, 4)) for _ in range(n_te)],
+        }
+    )
+    y_te = X_te["x"].to_numpy() + rng.normal(0.0, 0.2, size=n_te)
+    monkeypatch.setattr(
+        study_mod,
+        "_build_column_encoders",
+        lambda mods: {"curve": lazy.image.Pixels(size=1, n_channels=4)},
+    )
+    row = study_mod._fit_and_score_row(
+        model_spec="tabpfn:v3.5",
+        params_by_backend={},
+        arm="design_fresh",
+        train=(X_tr, y_tr),
+        test=(X_te, y_te),
+        modalities={"curve": "image"},
+        seed=0,
+        n_ridge_folds=3,
+        ridge_alphas=(1.0,),
+    )
+    assert row.get("error", "") == ""
+    assert row["kept"] in {"network", "default"}
+    assert row["used_fallback"] == ("1" if row["kept"] == "default" else "0")
+    assert math.isfinite(row["best_step"])
+
+
+def test_design_grid_restricted_to_tuning_tables_only(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("pyarrow")
+    data_home = tmp_path / "data"
+    rng = np.random.default_rng(1)
+    tbl_name = study_mod.CONFIRMATION_TABLES[0]
+    tbl = _multabench.DATASETS[tbl_name]
+    folder = data_home / "multabench" / f"{tbl.repo}@{tbl.revision}"
+    folder.mkdir(parents=True, exist_ok=True)
+    cols: dict[str, Any] = {
+        tbl.target: rng.normal(size=24),
+        "f0": rng.normal(size=24),
+        "txt": [f"item {i}" for i in range(24)],
+    }
+    if tbl.image_column is not None:
+        cols[tbl.image_column] = [f"images/{i}.png" for i in range(24)]
+        (folder / "images").mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(cols).to_parquet(folder / "data.parquet", index=False)
+
+    with pytest.raises(ValueError, match="requires explicit --arms"):
+        study_mod.main(
+            [
+                "--stage",
+                "confirmation",
+                "--tables",
+                tbl_name,
+                "--dry-run",
+                "--data-home",
+                str(data_home),
+            ]
+        )
+
+    with pytest.raises(ValueError, match="at most 1 selected design arm"):
+        study_mod.main(
+            [
+                "--stage",
+                "confirmation",
+                "--tables",
+                tbl_name,
+                "--arms",
+                "default",
+                "adaptive_current",
+                "design_fresh",
+                "design_residual_pca",
+                "--dry-run",
+                "--data-home",
+                str(data_home),
+            ]
+        )
+
+    study_mod.main(
+        [
+            "--stage",
+            "confirmation",
+            "--tables",
+            tbl_name,
+            "--arms",
+            "default",
+            "adaptive_current",
+            "ridge_columns",
+            "design_residual_crps_val",
+            "--dry-run",
+            "--data-home",
+            str(data_home),
+        ]
+    )
+    assert "1/1 tables ok" in capsys.readouterr().out
+
+    with pytest.raises(ValueError, match="at most 6 design arms"):
+        study_mod._validate_stage_arms(
+            "selection",
+            (*study_mod.ARMS, "design_extra_7"),
+        )
+
+    bad_arms = (
+        "default",
+        "adaptive_current",
+        "design_fresh",
+        "design_residual_pca",
+    )
+    df = _sim_rows(
+        "confirmation",
+        study_mod.CONFIRMATION_TABLES,
+        bad_arms,
+        lambda t, a, r: 1.0,
+    )
+    run = _make_manifest(
+        "confirmation", study_mod.CONFIRMATION_TABLES, bad_arms
+    )
+    cp, mp = _write_pair(tmp_path, df, [run], "bad_conf.csv")
+    summary = study_mod.summarize_csv(
+        cp, manifest_path=mp, stage="confirmation"
+    )
+    assert summary.decision == "no_conclusion"
+    assert "at most 1 selected design arm" in " ".join(
+        summary.completeness_issues
+    )
+
+
+def test_manifest_design_grid_resume_mismatch(tmp_path: pathlib.Path) -> None:
+    out_csv = tmp_path / "study.csv"
+    mpath = tmp_path / "study.manifest.json"
+    settings = {
+        "models": [],
+        "design_grid": {"design_fresh": {"resample_queries": True}},
+    }
+    manifest = {
+        "run": "r1",
+        "stage": "pilot",
+        "commit": "abc",
+        "dirty": False,
+        "comparison_settings": settings,
+    }
+    _common.save_manifest(manifest, mpath)
+    out_csv.write_text("stage\npilot\n", encoding="utf-8")
+    changed = {
+        "models": [],
+        "design_grid": {"design_fresh": {"resample_queries": False}},
+    }
+    with pytest.raises(ValueError, match="refusing to resume"):
+        budget_study._check_resume_compatible(
+            out_csv,
+            manifest_path=mpath,
+            stage="pilot",
+            commit="abc",
+            dirty=False,
+            comparison_settings=changed,
+        )

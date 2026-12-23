@@ -47,7 +47,80 @@ BOOTSTRAP_DRAWS, BOOTSTRAP_SEED = _bss.BOOTSTRAP_DRAWS, _bss.BOOTSTRAP_SEED
 BASELINE, CURRENT_NETWORK = "default", "adaptive_current"
 RIDGE_ARM = "ridge_columns"
 REFERENCE_ARMS: tuple[str, ...] = ("tabular_only",)
-ARMS: tuple[str, ...] = (BASELINE, CURRENT_NETWORK, RIDGE_ARM, *REFERENCE_ARMS)
+BASELINE_ARMS: tuple[str, ...] = (
+    BASELINE,
+    CURRENT_NETWORK,
+    RIDGE_ARM,
+    *REFERENCE_ARMS,
+)
+MAX_DESIGN_ARMS = 6
+DESIGN_GRID: dict[str, dict[str, Any]] = {
+    "design_fresh": {"resample_queries": True},
+    "design_residual_pca": {
+        "resample_queries": True,
+        "input_components": 128,
+        "residual": True,
+        "hidden": 32,
+        "learning_rate": 1e-2,
+        "lr_schedule": "cosine",
+        "warmup_steps": 10,
+        "min_lr_ratio": 0.1,
+    },
+    "design_residual_table": {
+        "resample_queries": True,
+        "input_components": 128,
+        "read_passed_table": True,
+        "residual": True,
+        "hidden": 32,
+        "learning_rate": 1e-2,
+        "lr_schedule": "cosine",
+        "warmup_steps": 10,
+        "min_lr_ratio": 0.1,
+    },
+    "design_residual_crps_val": {
+        "resample_queries": True,
+        "input_components": 128,
+        "read_passed_table": True,
+        "residual": True,
+        "hidden": 32,
+        "learning_rate": 1e-2,
+        "lr_schedule": "cosine",
+        "warmup_steps": 10,
+        "min_lr_ratio": 0.1,
+        "min_delta": 1e-4,
+        "validation_objective": "crps",
+    },
+    "design_crps_train": {
+        "resample_queries": True,
+        "input_components": 128,
+        "read_passed_table": True,
+        "residual": True,
+        "hidden": 32,
+        "learning_rate": 1e-2,
+        "lr_schedule": "cosine",
+        "warmup_steps": 10,
+        "min_lr_ratio": 0.1,
+        "min_delta": 1e-4,
+        "objective": "crps",
+        "validation_objective": "crps",
+    },
+    "design_small_reg": {
+        "resample_queries": True,
+        "input_components": 64,
+        "read_passed_table": True,
+        "residual": True,
+        "hidden": 16,
+        "weight_decay": 0.1,
+        "learning_rate": 5e-3,
+        "lr_schedule": "linear",
+        "warmup_steps": 10,
+        "min_lr_ratio": 0.1,
+        "min_delta": 1e-4,
+        "validation_objective": "crps",
+    },
+}
+DESIGN_ARMS: tuple[str, ...] = tuple(DESIGN_GRID)
+ARMS: tuple[str, ...] = (*BASELINE_ARMS, *DESIGN_ARMS)
 CONFIRM_MIN_GAIN_RATIO, CONFIRM_TABLE_WORSE_RATIO = 0.99, 1.02
 CONFIRM_MAX_WORSE_TABLES = 3
 COLUMNS: tuple[str, ...] = (
@@ -262,6 +335,11 @@ def build_estimator(
         return lazy.make_pipeline(
             lazy.Tabularizer(tab_cols, reducer=red, random_state=seed), model
         )
+    if arm in DESIGN_GRID:
+        red = encoders.AdaptiveReducer(random_state=seed, **DESIGN_GRID[arm])
+        return lazy.make_pipeline(
+            lazy.Tabularizer(tab_cols, reducer=red, random_state=seed), model
+        )
     if arm == RIDGE_ARM:
         tab = CrossFittedRidgeTabularizer(
             dict(columns), n_ridge_folds, ridge_alphas, seed
@@ -325,7 +403,7 @@ def _fit_and_score_row(
             "score_seconds": t2 - t1,
             "n_features": int(final.n_features_in_),
         }
-        if arm == CURRENT_NETWORK:
+        if arm == CURRENT_NETWORK or _is_design(arm):
             kept = str(getattr(est[0], "kept_", ""))
             step = getattr(est[0], "best_step_", np.nan)
             found["kept"] = kept
@@ -400,6 +478,21 @@ def _row_key(
     )  # fmt: skip
 
 
+def _validate_stage_arms(stage: str, arms: Sequence[str]) -> None:
+    """Enforces the #455 design cap and tuning-tables-only restriction."""
+    design_arms = [a for a in arms if _is_design(a)]
+    if len(design_arms) > MAX_DESIGN_ARMS:
+        raise ValueError(
+            f"at most {MAX_DESIGN_ARMS} design arms are allowed; "
+            f"got {len(design_arms)}"
+        )
+    if stage == "confirmation" and len(design_arms) > 1:
+        raise ValueError(
+            "confirmation stage accepts at most 1 selected design arm; the "
+            "design grid runs on tuning (pilot/selection) tables only"
+        )
+
+
 def _run_stage(
     *,
     stage: str,
@@ -408,6 +501,7 @@ def _run_stage(
     args: argparse.Namespace,
     params_by_backend: Mapping[str, Mapping[str, Any]],
 ) -> None:
+    _validate_stage_arms(stage, arms)
     if args.n_refits < 1 or args.ridge_folds < 2:
         raise ValueError("--n-refits must be >= 1 and --ridge-folds >= 2")
     backends = [spec.partition(":")[0] for spec in args.models]
@@ -424,6 +518,9 @@ def _run_stage(
         "ridge_folds": int(args.ridge_folds),
         "ridge_alphas": [float(a) for a in args.ridge_alphas],
         "data_home": args.data_home,
+        "design_grid": {
+            a: dict(DESIGN_GRID[a]) for a in arms if a in DESIGN_GRID
+        },
     }
     _common.check_header(args.out, COLUMNS)
     _common.set_gpu_memory_limit(args.gpu_memory_gb)
@@ -687,6 +784,18 @@ def _check_stage_protocol(
     manifest_arms = tuple(
         str(a) for a in stage_runs[0].get("expected_arms", [])
     )
+    n_design = sum(1 for a in manifest_arms if _is_design(a))
+    if n_design > MAX_DESIGN_ARMS:
+        issues.append(
+            f"manifest expected_arms lists {n_design} design arms; at most "
+            f"{MAX_DESIGN_ARMS} are allowed"
+        )
+    if stage == "confirmation" and n_design > 1:
+        issues.append(
+            f"confirmation manifest expected_arms lists {n_design} design "
+            "arms; at most 1 selected design arm is allowed (the design grid "
+            "runs on tuning tables only)"
+        )
     if stage == "pilot":
         table_set: set[str] = set()
         for run in stage_runs:
@@ -976,8 +1085,13 @@ def format_markdown_report(summary: StageSummary) -> str:
 
 
 def _dry_run(
-    tables: Sequence[str], arms: Sequence[str], args: argparse.Namespace
+    tables: Sequence[str],
+    arms: Sequence[str],
+    args: argparse.Namespace,
+    *,
+    stage: str = "pilot",
 ) -> None:
+    _validate_stage_arms(stage, arms)
     failures: list[str] = []
     planned = 0
     for table_name in tables:
@@ -991,11 +1105,16 @@ def _dry_run(
                     len(y), fold, ctx, max_test=args.max_test, seed=args.seed
                 )
                 for arm in arms:
-                    build_estimator(
+                    est = build_estimator(
                         arm, cols, _DryRunModel(), seed=args.seed,
                         n_ridge_folds=args.ridge_folds,
                         ridge_alphas=args.ridge_alphas,
                     )  # fmt: skip
+                    if isinstance(est, lazy.LazyPipeline) and isinstance(
+                        getattr(est[0], "reducer", None),
+                        encoders.AdaptiveReducer,
+                    ):
+                        est[0].reducer.check()
                 planned += len(args.models) * len(arms) * args.n_refits
             print(
                 f"OK {table_name}: rows={len(y)} "
@@ -1021,7 +1140,7 @@ def _parser() -> argparse.ArgumentParser:
         "--stage", choices=("pilot", "selection", "confirmation"), default=None
     )
     p.add_argument("--tables", nargs="+", default=None)
-    p.add_argument("--arms", nargs="+", default=list(ARMS))
+    p.add_argument("--arms", nargs="+", default=None)
     p.add_argument("--models", nargs="+", default=list(DEFAULT_MODELS))
     p.add_argument(
         "--param", action="append", type=_common.parse_param, default=[]
@@ -1067,9 +1186,18 @@ def main(argv: Sequence[str] | None = None) -> None:
         return
     stage = args.stage if args.stage is not None else "pilot"
     tables = tuple(args.tables) if args.tables else _stage_tables(stage)
-    arms = tuple(args.arms)
+    if args.arms is None:
+        if stage == "confirmation":
+            raise ValueError(
+                "--stage confirmation requires explicit --arms (at most 1 "
+                "selected design arm); the design grid runs on tuning tables "
+                "only"
+            )
+        arms = ARMS
+    else:
+        arms = tuple(args.arms)
     if args.dry_run:
-        _dry_run(tables, arms, args)
+        _dry_run(tables, arms, args, stage=stage)
         return
     if args.out is None:
         raise ValueError("--out is required unless --dry-run")
