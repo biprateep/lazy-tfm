@@ -4,10 +4,13 @@
 
 Builds the exact 5,000-galaxy SDSS and DESI datasets consumed by
 ``benchmarks/spectra_study.py`` from pinned Hugging Face Hub revisions,
-without downloading Legacy Surveys image cutouts for DESI. Every build
-finishes by checking row identifiers, array shapes, dtypes, byte SHA-256
-digests, and column sums against the pinned reference fingerprints and
-exiting non-zero on any mismatch.
+without downloading Legacy Surveys image cutouts for DESI. Building
+``--survey desi`` from Hugging Face requires
+``pip install lsdb==0.12.0 hats==0.12.0`` because cross-match ordering
+depends on those exact versions. Every build finishes by checking row
+identifiers, array shapes, dtypes, byte SHA-256 digests, and column sums
+against the pinned reference fingerprints and exiting non-zero on any
+mismatch.
 
 Usage::
 
@@ -591,8 +594,9 @@ def _open_desi_catalog(key: str, **kwargs: Any) -> Any:
     except ImportError as exc:
         raise ImportError(
             "Building the DESI survey from Hugging Face requires optional "
-            "packages 'lsdb' and 'hats'. Install them with: "
-            "pip install lsdb hats"
+            "packages 'lsdb' and 'hats' (match order depends on these "
+            "versions). Install them with: "
+            "pip install lsdb==0.12.0 hats==0.12.0"
         ) from exc
     repo, _ = DESI_REPOS[key]
     rev = DESI_REVISIONS[key]
