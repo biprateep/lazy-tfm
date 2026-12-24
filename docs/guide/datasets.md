@@ -463,6 +463,179 @@ source's license and terms; `lazy` grants no rights to any dataset. If you use
 them, cite Shchur et al. 2025, *fev-bench: A Realistic Benchmark for Time Series
 Forecasting*, arXiv:2509.26468.
 
+## GIFT-Eval
+
+[GIFT-Eval](https://arxiv.org/abs/2410.10393) is a general time-series
+forecasting benchmark spanning Econ/Fin, Energy, Healthcare, Nature, Sales,
+Transport, and Web/CloudOps. Its 97 tasks load by name as `"gift_eval/<name>"`
+from the [Hugging Face Hub](https://huggingface.co/datasets/Salesforce/GiftEval),
+pinned to commit `30841734ac5c` (upstream task definitions at
+`SalesforceAIResearch/gift-eval` commit `ba660bb5c2a5`), verified against pinned
+SHA-256 checksums, and read from Arrow IPC stream files via `pyarrow` (the
+`multabench` extra; no `datasets` dependency):
+
+```console
+pip install 'lazy-tfm[multabench]'
+```
+
+Loads reuse existing files from the Hugging Face Hub cache when present (for
+example with `HF_HUB_OFFLINE=1`) and otherwise download into
+{func}`~lazy.datasets.data_home`. `medium` and `long` tasks share the
+underlying `.arrow` file with `short`, so the 97 tasks cover 55 unique Arrow
+configs totaling 1.175 GB (1.094 GiB) and 144,246 series (excluding the
+duplicate top-level `jena_weather/` shard and stray `cache-*.arrow` files
+under `electricity/15T/`). Note that `restaurant` holds 807 series in its Arrow
+file although its upstream `dataset_info.json` reports 809; `lazy` trusts the
+Arrow file.
+
+```{warning}
+Always use `split=True` when evaluating on `gift_eval/<name>`. With
+`split=False`, training and test windows are concatenated in order, so random
+splitting leaks future values. Random cross-validation inside `train` leaks
+too; validate by time.
+```
+
+As in `fev-bench`, only the horizon-end step `t0 + H` is predicted (`H` is
+`1x`, `10x`, or `15x` the base horizon for `short`, `medium`, and `long`).
+Rolling windows are fixed at `W = 1` for M4 and computed dynamically as
+`min(max(1, ceil(0.1 * L_min / H)), 20)` otherwise, and rows with non-finite
+targets are dropped after subsampling. Options match `fev-bench` (`target`,
+`context_length=512`, `n_train=512`, `n_test=None`). On anchored weekly,
+quarterly, and yearly configs (`W-FRI`, `W-TUE`, `W-THU`, `W-SUN`, `W-WED`,
+`Q-DEC`, `A-DEC`), timestamps follow the anchor stored in the Arrow file.
+
+**Licences.** The `Salesforce/GiftEval` repository declares Apache-2.0 metadata
+with an `AI_ETHICS.md` / README notice limiting the release to research purposes
+in support of an academic paper. Each task carries its upstream source's own
+licence in `list_datasets()` and a short label in the table below, checked
+directly on each source's page: `CC BY 4.0` for the 13 Monash Zenodo archives
+(`m4_yearly`, `m4_quarterly`, `m4_monthly`, `m4_weekly`, `m4_daily`,
+`m4_hourly`, `hospital`, `covid_deaths`, `us_births`, `saugeen`,
+`temperature_rain`, `kdd_cup_2018`, `car_parts`), UCI `electricity`, and
+MPI-BGC `jena_weather`; `CC BY-ND 4.0` for `ett1` and `ett2`; `CC BY-NC 3.0`
+for `hierarchical_sales` (Mendeley Data); `CDLA-Sharing-1.0` for
+`bizitobs_application`, `bizitobs_service`, and `bizitobs_l2c`; `research only`
+for `loop_seattle`; `not stated` (with the upstream link in `list_datasets()`)
+for `solar`, `sz_taxi`, `m_dense`, `bitbrains_fast_storage`, and
+`bitbrains_rnd` (whose source page requires acknowledging Bitbrains IT Services
+Inc. and citing Shen et al. 2015); and `not verified` for `restaurant` (its
+Kaggle competition rules page requires interactive access). `lazy` grants no
+rights to any dataset.
+
+**Overlaps.** Twenty-nine tasks across 13 configs (`ett1`, `ett2`,
+`jena_weather`, `bizitobs_l2c`) overlap with `fev_bench/*`, and 21 tasks
+overlap with Chronos Benchmark II. Among pretrained encoders, Chronos-T5 and
+Chronos-Bolt trained on `electricity`, `kdd_cup_2018`, `m4_daily`, `m4_hourly`,
+`m4_monthly`, `m4_weekly`, and `temperature_rain` (in-domain corpus,
+arXiv:2403.07815); overlaps for Chronos-2, TimesFM, TiRex, and `t0-gamma` are
+marked `"not verified"` in task metadata where no primary source exists.
+
+The table below lists default counts for each task's first target
+(`context_length=512`, `n_train=512`, `n_test=None`).
+
+| Name | Rows | Features | Targets | Series | H | W | S | Domain | Source | License |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| `gift_eval/m4_yearly_a_short` | 23486 | 18 | 1 | 22974 | 6 | 1 | 1 | Econ/Fin | `m4_yearly` | CC BY 4.0 |
+| `gift_eval/m4_quarterly_q_short` | 24512 | 18 | 1 | 24000 | 8 | 1 | 4 | Econ/Fin | `m4_quarterly` | CC BY 4.0 |
+| `gift_eval/m4_monthly_m_short` | 48512 | 18 | 1 | 48000 | 18 | 1 | 12 | Econ/Fin | `m4_monthly` | CC BY 4.0 |
+| `gift_eval/m4_weekly_w_short` | 871 | 18 | 1 | 359 | 13 | 1 | 1 | Econ/Fin | `m4_weekly` | CC BY 4.0 |
+| `gift_eval/m4_daily_d_short` | 4739 | 18 | 1 | 4227 | 14 | 1 | 1 | Econ/Fin | `m4_daily` | CC BY 4.0 |
+| `gift_eval/m4_hourly_h_short` | 926 | 18 | 1 | 414 | 48 | 1 | 24 | Econ/Fin | `m4_hourly` | CC BY 4.0 |
+| `gift_eval/electricity_15t_short` | 7786 | 18 | 1 | 370 | 48 | 20 | 96 | Energy | `electricity` | CC BY 4.0 |
+| `gift_eval/electricity_15t_medium` | 7810 | 18 | 1 | 370 | 480 | 20 | 96 | Energy | `electricity` | CC BY 4.0 |
+| `gift_eval/electricity_15t_long` | 7809 | 18 | 1 | 370 | 720 | 20 | 96 | Energy | `electricity` | CC BY 4.0 |
+| `gift_eval/electricity_h_short` | 7807 | 18 | 1 | 370 | 48 | 20 | 24 | Energy | `electricity` | CC BY 4.0 |
+| `gift_eval/electricity_h_medium` | 3363 | 18 | 1 | 370 | 480 | 8 | 24 | Energy | `electricity` | CC BY 4.0 |
+| `gift_eval/electricity_h_long` | 2257 | 18 | 1 | 370 | 720 | 5 | 24 | Energy | `electricity` | CC BY 4.0 |
+| `gift_eval/electricity_d_short` | 2256 | 18 | 1 | 370 | 30 | 5 | 1 | Energy | `electricity` | CC BY 4.0 |
+| `gift_eval/electricity_w_short` | 1514 | 18 | 1 | 370 | 8 | 3 | 1 | Energy | `electricity` | CC BY 4.0 |
+| `gift_eval/solar_10t_short` | 3252 | 18 | 1 | 137 | 48 | 20 | 144 | Energy | `solar` | not stated |
+| `gift_eval/solar_10t_medium` | 2019 | 18 | 1 | 137 | 480 | 11 | 144 | Energy | `solar` | not stated |
+| `gift_eval/solar_10t_long` | 1608 | 18 | 1 | 137 | 720 | 8 | 144 | Energy | `solar` | not stated |
+| `gift_eval/solar_h_short` | 3115 | 18 | 1 | 137 | 48 | 19 | 24 | Energy | `solar` | not stated |
+| `gift_eval/solar_h_medium` | 786 | 18 | 1 | 137 | 480 | 2 | 24 | Energy | `solar` | not stated |
+| `gift_eval/solar_h_long` | 786 | 18 | 1 | 137 | 720 | 2 | 24 | Energy | `solar` | not stated |
+| `gift_eval/solar_d_short` | 786 | 18 | 1 | 137 | 30 | 2 | 1 | Energy | `solar` | not stated |
+| `gift_eval/solar_w_short` | 649 | 18 | 1 | 137 | 8 | 1 | 1 | Energy | `solar` | not stated |
+| `gift_eval/hospital_m_short` | 1279 | 18 | 1 | 767 | 12 | 1 | 12 | Healthcare | `hospital` | CC BY 4.0 |
+| `gift_eval/covid_deaths_d_short` | 778 | 18 | 1 | 266 | 30 | 1 | 1 | Healthcare | `covid_deaths` | CC BY 4.0 |
+| `gift_eval/us_births_d_short` | 532 | 17 | 1 | 1 | 30 | 20 | 1 | Healthcare | `us_births` | CC BY 4.0 |
+| `gift_eval/us_births_m_short` | 205 | 17 | 1 | 1 | 12 | 2 | 12 | Healthcare | `us_births` | CC BY 4.0 |
+| `gift_eval/us_births_w_short` | 526 | 17 | 1 | 1 | 8 | 14 | 1 | Healthcare | `us_births` | CC BY 4.0 |
+| `gift_eval/saugeen_d_short` | 532 | 17 | 1 | 1 | 30 | 20 | 1 | Nature | `saugeen` | CC BY 4.0 |
+| `gift_eval/saugeen_m_short` | 519 | 17 | 1 | 1 | 12 | 7 | 12 | Nature | `saugeen` | CC BY 4.0 |
+| `gift_eval/saugeen_w_short` | 532 | 17 | 1 | 1 | 8 | 20 | 1 | Nature | `saugeen` | CC BY 4.0 |
+| `gift_eval/temperature_rain_d_short` | 96684 | 18 | 1 | 32072 | 30 | 3 | 1 | Nature | `temperature_rain` | CC BY 4.0 |
+| `gift_eval/kdd_cup_2018_h_short` | 5228 | 18 | 1 | 270 | 48 | 20 | 24 | Nature | `kdd_cup_2018` | CC BY 4.0 |
+| `gift_eval/kdd_cup_2018_h_medium` | 849 | 18 | 1 | 270 | 480 | 2 | 24 | Nature | `kdd_cup_2018` | CC BY 4.0 |
+| `gift_eval/kdd_cup_2018_h_long` | 872 | 18 | 1 | 270 | 720 | 2 | 24 | Nature | `kdd_cup_2018` | CC BY 4.0 |
+| `gift_eval/kdd_cup_2018_d_short` | 930 | 18 | 1 | 270 | 30 | 2 | 1 | Nature | `kdd_cup_2018` | CC BY 4.0 |
+| `gift_eval/car_parts_m_short` | 2995 | 18 | 1 | 2674 | 12 | 1 | 12 | Sales | `car_parts` | CC BY 4.0 |
+| `gift_eval/restaurant_d_short` | 1238 | 18 | 1 | 807 | 30 | 1 | 1 | Sales | `restaurant` | not verified |
+| `gift_eval/hierarchical_sales_d_short` | 1211 | 18 | 1 | 118 | 30 | 7 | 1 | Sales | `hierarchical_sales` | CC BY-NC 3.0 |
+| `gift_eval/hierarchical_sales_w_short` | 984 | 18 | 1 | 118 | 8 | 4 | 1 | Sales | `hierarchical_sales` | CC BY-NC 3.0 |
+| `gift_eval/loop_seattle_5t_short` | 6972 | 18 | 1 | 323 | 48 | 20 | 288 | Transport | `loop_seattle` | research only |
+| `gift_eval/loop_seattle_5t_medium` | 6972 | 18 | 1 | 323 | 480 | 20 | 288 | Transport | `loop_seattle` | research only |
+| `gift_eval/loop_seattle_5t_long` | 5357 | 18 | 1 | 323 | 720 | 15 | 288 | Transport | `loop_seattle` | research only |
+| `gift_eval/loop_seattle_h_short` | 6649 | 18 | 1 | 323 | 48 | 19 | 24 | Transport | `loop_seattle` | research only |
+| `gift_eval/loop_seattle_h_medium` | 1158 | 18 | 1 | 323 | 480 | 2 | 24 | Transport | `loop_seattle` | research only |
+| `gift_eval/loop_seattle_h_long` | 1158 | 18 | 1 | 323 | 720 | 2 | 24 | Transport | `loop_seattle` | research only |
+| `gift_eval/loop_seattle_d_short` | 1158 | 18 | 1 | 323 | 30 | 2 | 1 | Transport | `loop_seattle` | research only |
+| `gift_eval/sz_taxi_15t_short` | 1604 | 18 | 1 | 156 | 48 | 7 | 96 | Transport | `sz_taxi` | not stated |
+| `gift_eval/sz_taxi_15t_medium` | 668 | 18 | 1 | 156 | 480 | 1 | 96 | Transport | `sz_taxi` | not stated |
+| `gift_eval/sz_taxi_15t_long` | 668 | 18 | 1 | 156 | 720 | 1 | 96 | Transport | `sz_taxi` | not stated |
+| `gift_eval/sz_taxi_h_short` | 824 | 18 | 1 | 156 | 48 | 2 | 24 | Transport | `sz_taxi` | not stated |
+| `gift_eval/m_dense_h_short` | 1112 | 18 | 1 | 30 | 48 | 20 | 24 | Transport | `m_dense` | not stated |
+| `gift_eval/m_dense_h_medium` | 632 | 18 | 1 | 30 | 480 | 4 | 24 | Transport | `m_dense` | not stated |
+| `gift_eval/m_dense_h_long` | 602 | 18 | 1 | 30 | 720 | 3 | 24 | Transport | `m_dense` | not stated |
+| `gift_eval/m_dense_d_short` | 602 | 18 | 1 | 30 | 30 | 3 | 1 | Transport | `m_dense` | not stated |
+| `gift_eval/ett1_15t_short` | 532 | 17 | 7 | 1 | 48 | 20 | 96 | Energy | `ett1` | CC BY-ND 4.0 |
+| `gift_eval/ett1_15t_medium` | 527 | 17 | 7 | 1 | 480 | 15 | 96 | Energy | `ett1` | CC BY-ND 4.0 |
+| `gift_eval/ett1_15t_long` | 522 | 17 | 7 | 1 | 720 | 10 | 96 | Energy | `ett1` | CC BY-ND 4.0 |
+| `gift_eval/ett1_h_short` | 532 | 17 | 7 | 1 | 48 | 20 | 24 | Energy | `ett1` | CC BY-ND 4.0 |
+| `gift_eval/ett1_h_medium` | 516 | 17 | 7 | 1 | 480 | 4 | 24 | Energy | `ett1` | CC BY-ND 4.0 |
+| `gift_eval/ett1_h_long` | 515 | 17 | 7 | 1 | 720 | 3 | 24 | Energy | `ett1` | CC BY-ND 4.0 |
+| `gift_eval/ett1_d_short` | 515 | 17 | 7 | 1 | 30 | 3 | 1 | Energy | `ett1` | CC BY-ND 4.0 |
+| `gift_eval/ett1_w_short` | 74 | 17 | 7 | 1 | 8 | 2 | 1 | Energy | `ett1` | CC BY-ND 4.0 |
+| `gift_eval/ett2_15t_short` | 532 | 17 | 7 | 1 | 48 | 20 | 96 | Energy | `ett2` | CC BY-ND 4.0 |
+| `gift_eval/ett2_15t_medium` | 527 | 17 | 7 | 1 | 480 | 15 | 96 | Energy | `ett2` | CC BY-ND 4.0 |
+| `gift_eval/ett2_15t_long` | 522 | 17 | 7 | 1 | 720 | 10 | 96 | Energy | `ett2` | CC BY-ND 4.0 |
+| `gift_eval/ett2_h_short` | 532 | 17 | 7 | 1 | 48 | 20 | 24 | Energy | `ett2` | CC BY-ND 4.0 |
+| `gift_eval/ett2_h_medium` | 516 | 17 | 7 | 1 | 480 | 4 | 24 | Energy | `ett2` | CC BY-ND 4.0 |
+| `gift_eval/ett2_h_long` | 515 | 17 | 7 | 1 | 720 | 3 | 24 | Energy | `ett2` | CC BY-ND 4.0 |
+| `gift_eval/ett2_d_short` | 515 | 17 | 7 | 1 | 30 | 3 | 1 | Energy | `ett2` | CC BY-ND 4.0 |
+| `gift_eval/ett2_w_short` | 74 | 17 | 7 | 1 | 8 | 2 | 1 | Energy | `ett2` | CC BY-ND 4.0 |
+| `gift_eval/jena_weather_10t_short` | 532 | 17 | 21 | 1 | 48 | 20 | 144 | Nature | `jena_weather` | CC BY 4.0 |
+| `gift_eval/jena_weather_10t_medium` | 523 | 17 | 21 | 1 | 480 | 11 | 144 | Nature | `jena_weather` | CC BY 4.0 |
+| `gift_eval/jena_weather_10t_long` | 520 | 17 | 21 | 1 | 720 | 8 | 144 | Nature | `jena_weather` | CC BY 4.0 |
+| `gift_eval/jena_weather_h_short` | 531 | 17 | 21 | 1 | 48 | 19 | 24 | Nature | `jena_weather` | CC BY 4.0 |
+| `gift_eval/jena_weather_h_medium` | 514 | 17 | 21 | 1 | 480 | 2 | 24 | Nature | `jena_weather` | CC BY 4.0 |
+| `gift_eval/jena_weather_h_long` | 514 | 17 | 21 | 1 | 720 | 2 | 24 | Nature | `jena_weather` | CC BY 4.0 |
+| `gift_eval/jena_weather_d_short` | 257 | 17 | 21 | 1 | 30 | 2 | 1 | Nature | `jena_weather` | CC BY 4.0 |
+| `gift_eval/bitbrains_fast_storage_5t_short` | 22379 | 18 | 2 | 1250 | 48 | 18 | 288 | Web/CloudOps | `bitbrains_fast_storage` | not stated |
+| `gift_eval/bitbrains_fast_storage_5t_medium` | 2923 | 18 | 2 | 1250 | 480 | 2 | 288 | Web/CloudOps | `bitbrains_fast_storage` | not stated |
+| `gift_eval/bitbrains_fast_storage_5t_long` | 2921 | 18 | 2 | 1250 | 720 | 2 | 288 | Web/CloudOps | `bitbrains_fast_storage` | not stated |
+| `gift_eval/bitbrains_fast_storage_h_short` | 2930 | 18 | 2 | 1250 | 48 | 2 | 24 | Web/CloudOps | `bitbrains_fast_storage` | not stated |
+| `gift_eval/bitbrains_rnd_5t_short` | 9285 | 18 | 2 | 500 | 48 | 18 | 288 | Web/CloudOps | `bitbrains_rnd` | not stated |
+| `gift_eval/bitbrains_rnd_5t_medium` | 1421 | 18 | 2 | 500 | 480 | 2 | 288 | Web/CloudOps | `bitbrains_rnd` | not stated |
+| `gift_eval/bitbrains_rnd_5t_long` | 1424 | 18 | 2 | 500 | 720 | 2 | 288 | Web/CloudOps | `bitbrains_rnd` | not stated |
+| `gift_eval/bitbrains_rnd_h_short` | 1435 | 18 | 2 | 500 | 48 | 2 | 24 | Web/CloudOps | `bitbrains_rnd` | not stated |
+| `gift_eval/bizitobs_application_10s_short` | 527 | 17 | 2 | 1 | 60 | 15 | 360 | Web/CloudOps | `bizitobs_application` | CDLA-Sharing-1.0 |
+| `gift_eval/bizitobs_application_10s_medium` | 514 | 17 | 2 | 1 | 600 | 2 | 360 | Web/CloudOps | `bizitobs_application` | CDLA-Sharing-1.0 |
+| `gift_eval/bizitobs_application_10s_long` | 513 | 17 | 2 | 1 | 900 | 1 | 360 | Web/CloudOps | `bizitobs_application` | CDLA-Sharing-1.0 |
+| `gift_eval/bizitobs_service_10s_short` | 827 | 18 | 2 | 21 | 60 | 15 | 360 | Web/CloudOps | `bizitobs_service` | CDLA-Sharing-1.0 |
+| `gift_eval/bizitobs_service_10s_medium` | 554 | 18 | 2 | 21 | 600 | 2 | 360 | Web/CloudOps | `bizitobs_service` | CDLA-Sharing-1.0 |
+| `gift_eval/bizitobs_service_10s_long` | 533 | 18 | 2 | 21 | 900 | 1 | 360 | Web/CloudOps | `bizitobs_service` | CDLA-Sharing-1.0 |
+| `gift_eval/bizitobs_l2c_5t_short` | 532 | 17 | 7 | 1 | 48 | 20 | 288 | Web/CloudOps | `bizitobs_l2c` | CDLA-Sharing-1.0 |
+| `gift_eval/bizitobs_l2c_5t_medium` | 519 | 17 | 7 | 1 | 480 | 7 | 288 | Web/CloudOps | `bizitobs_l2c` | CDLA-Sharing-1.0 |
+| `gift_eval/bizitobs_l2c_5t_long` | 517 | 17 | 7 | 1 | 720 | 5 | 288 | Web/CloudOps | `bizitobs_l2c` | CDLA-Sharing-1.0 |
+| `gift_eval/bizitobs_l2c_h_short` | 518 | 17 | 7 | 1 | 48 | 6 | 24 | Web/CloudOps | `bizitobs_l2c` | CDLA-Sharing-1.0 |
+| `gift_eval/bizitobs_l2c_h_medium` | 513 | 17 | 7 | 1 | 480 | 1 | 24 | Web/CloudOps | `bizitobs_l2c` | CDLA-Sharing-1.0 |
+| `gift_eval/bizitobs_l2c_h_long` | 513 | 17 | 7 | 1 | 720 | 1 | 24 | Web/CloudOps | `bizitobs_l2c` | CDLA-Sharing-1.0 |
+
+If you use these tasks, cite Aksu et al. 2024, *GIFT-Eval: A Benchmark For
+General Time Series Forecasting Model Evaluation*, arXiv:2410.10393.
+
 ## PLAsTiCC
 
 The Photometric LSST Astronomical Time-Series Classification Challenge

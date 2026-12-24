@@ -99,6 +99,7 @@ from lazy import _checksum
 from lazy import _ctr23
 from lazy import _fev_bench
 from lazy import _forecasting
+from lazy import _gift_eval
 from lazy import _home
 from lazy import _inputs
 from lazy import _multabench
@@ -1871,6 +1872,33 @@ _REGISTRY.update(
             task="regression",
         )
         for name, task in _fev_bench.DATASETS.items()
+    }
+)
+
+# GIFT-Eval's 97 forecasting tasks across 55 shared Arrow IPC configs.
+_REGISTRY.update(
+    {
+        f"{_gift_eval.PREFIX}{name}": _Entry(
+            data_id=None,
+            target=task.targets[0],
+            n_rows=task.default_n_rows,
+            n_features=task.default_n_features,
+            description=(
+                f"GIFT-Eval ({task.source}): {task.n_series} series,"
+                f" {len(task.targets)} targets, horizon {task.horizon},"
+                f" {_gift_eval.DEFAULT_COUNTS[name][2]} windows,"
+                f" season {task.seasonality}"
+            ),
+            license=task.license,
+            citation=_gift_eval.CITATION,
+            forecast=task,
+            options=frozenset(
+                {"target", "context_length", "n_train", "n_test"}
+            ),
+            has_split=True,
+            task="regression",
+        )
+        for name, task in _gift_eval.DATASETS.items()
     }
 )
 
