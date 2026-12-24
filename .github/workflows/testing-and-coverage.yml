@@ -108,7 +108,11 @@ jobs:
     - name: Run unit tests with pytest
       # This job also runs the tests that need a backend package, so it
       # holds coverage to a higher floor than pyproject.toml's.
-      run: .venv/bin/python -m pytest --cov --cov-fail-under=93
+      env:
+        OMP_NUM_THREADS: "1"
+        OPENBLAS_NUM_THREADS: "1"
+        MKL_NUM_THREADS: "1"
+      run: .venv/bin/python -m pytest -n logical --dist loadfile --cov --cov-fail-under=93
 
   # The same build and checks the release runs, on every push and pull request,
   # so a packaging mistake surfaces here rather than on release day.
