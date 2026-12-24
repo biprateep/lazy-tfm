@@ -1366,10 +1366,34 @@ predicts: its first weight is the columns' covariance with the targets, which
 a direction of large variance pulls on whenever it covaries with them at all
 in the sample.
 
-In the [budget study](https://github.com/biprateep/lazy-tfm/issues/738),
-`"pls"` was the only reduction that kept a synthetic signal in a direction of
-low variance. On the 8 real tables, it made the CRPS 5% worse on average. So
-use it only when you expect such a signal.
+Cross-validated $Q^2$ is the out-of-fold $R^2$ of a linear regression on the
+source's scores, so `"pls"` keeps only what a linear model reads and discards
+directions that only a nonlinear model can use. On MulTaBench
+([issue #663](https://github.com/biprateep/lazy-tfm/issues/663)), $Q^2$ peaked
+at 2 to 5 components per source, leaving 1 to 20 columns where `"pca"` kept
+120.
+
+That gap is not target leakage. On `amazon_bestseller` with CLIP embeddings,
+the 3 PLS columns held as much linear information as PCA's 120 (ridge test
+$R^2$ 0.525 vs 0.516; context $R^2$ 0.535), and their mean $|r|$ with the
+target was 0.392 on the context and 0.402 on the test rows, yet TabPFN scored
+CRPS 0.384 on those 3 columns versus 0.280 on PCA's 120. On the same table,
+`"pls"` dropped the 4-column table source because its linear $Q^2$ peaked at
+0.022, even though TabPFN on those 4 columns alone scored CRPS 0.524 against
+0.582 for the training targets' marginal distribution.
+
+Across all 40 MulTaBench runs in
+[issue #663](https://github.com/biprateep/lazy-tfm/issues/663) (8 tables, 2 to
+3 models and 2 encoders each), `"pls"` had a higher CRPS than `"pca"` in every
+run (median 7.3% higher, range 0.7% to 45.9% higher), and scored worse than
+the table alone on `letterboxd_movies` and the classical arm of
+`chocolate_bar_ratings`. In the
+[budget study](https://github.com/biprateep/lazy-tfm/issues/738), `"pls"` was
+the only reduction that kept a synthetic linear signal in a direction of low
+variance, while on the 8 real selection tables it made CRPS 5% worse on
+average. `"pls"` is therefore not a candidate default (`"pca"` remains the
+default); use `"pls"` only when you expect a linear target signal in a
+low-variance direction of an embedding.
 
 A random projection (`"random"`) keeps orthonormal directions of each source
 drawn uniformly at random: the Q of the QR decomposition of
