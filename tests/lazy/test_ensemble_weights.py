@@ -3532,3 +3532,212 @@ def test_single_class_int_provenance_is_json_serializable():
     assert ens.provenance_["constant_class"] == 7
     dumped = json.loads(json.dumps(ens.provenance_, allow_nan=False))
     assert dumped["constant_class"] == 7
+
+
+@pytest.mark.parametrize("n", [10, 100, 1000])
+@pytest.mark.parametrize("n_members", [2, 3])
+@pytest.mark.parametrize("p_bad", [0.0, 1e-305])
+def test_linear_log_loss_zero_density_corner(n, n_members, p_bad):
+    classes = np.array(["a", "b"])
+    p0 = np.tile([0.9, 0.1], (n, 1))
+    p0[0] = [p_bad, 1.0 - p_bad]
+    probs = [p0] + [
+        np.tile([0.6 - 0.05 * j, 0.4 + 0.05 * j], (n, 1))
+        for j in range(1, n_members)
+    ]
+    dists = [distributions.CategoricalDistribution(p, classes) for p in probs]
+    y = np.array(["a"] * n)
+
+    res = lazy.optimize_weights(
+        dists, y, pooling="linear", objective="log_loss"
+    )
+    assert res.converged is True
+    assert res.loss <= res.equal_loss
+
+    p_true = np.stack([p[:, 0] for p in probs], axis=1)
+    eval_fn = _pool_weights._linear_nll_eval(
+        p_true, metrics_lib.NLL_DENSITY_FLOOR
+    )
+    _, grad, _ = eval_fn(res.weights, False)
+    assert _pool_weights._kkt_gap(res.weights, grad) <= 1e-10
+    _assert_kkt(res.weights, grad, tol=1e-10)
+
+    if n_members == 2:
+        w0_ref = optimize.brentq(
+            lambda w0: float(
+                (g := eval_fn(np.array([w0, 1.0 - w0]), False)[1])[0] - g[1]
+            ),
+            1e-9,
+            1.0 - 1e-9,
+            xtol=1e-14,
+            rtol=1e-14,
+        )
+        ref_loss = eval_fn(np.array([w0_ref, 1.0 - w0_ref]), False)[0]
+        assert abs(res.loss - ref_loss) <= 1e-10
+        assert abs(float(res.weights[0]) - w0_ref) <= 1e-7
+
+
+def test_linear_continuous_nll_zero_density_row():
+    n = 100
+    edges = np.array([-2.0, 0.0, 2.0])
+    masses_0 = np.tile([0.05, 0.95], (n, 1))
+    masses_0[0] = [1.0, 0.0]
+    masses_1 = np.tile([0.5, 0.5], (n, 1))
+    y = np.full(n, 1.0)
+    d0 = distributions.HistogramDistribution(edges, masses_0)
+    d1 = distributions.HistogramDistribution(edges, masses_1)
+
+    res = lazy.optimize_weights([d0, d1], y, pooling="linear", objective="nll")
+    assert res.converged is True
+    assert res.loss <= res.equal_loss
+
+    p_true = _pool_weights._continuous_density_at_truth([d0, d1], y, None)
+    eval_fn = _pool_weights._linear_nll_eval(
+        p_true, metrics_lib.NLL_DENSITY_FLOOR
+    )
+    _, grad, _ = eval_fn(res.weights, False)
+    assert _pool_weights._kkt_gap(res.weights, grad) <= 1e-10
+    _assert_kkt(res.weights, grad, tol=1e-10)
+
+    ref = optimize.minimize_scalar(
+        lambda w0: eval_fn(np.array([w0, 1.0 - w0]), False)[0],
+        bounds=(0.0, 1.0),
+        method="bounded",
+        options={"xatol": 1e-14},
+    )
+    assert abs(res.loss - float(ref.fun)) <= 1e-10
+    assert abs(float(res.weights[0]) - float(ref.x)) <= 1e-7
+
+
+@pytest.mark.parametrize("k", [2, 3])
+def test_identical_members_geometric_crps_exact_equal_weights(k):
+    y = np.random.default_rng(123).normal(size=10)
+    edges = np.linspace(-4.0, 4.0, 21)
+    d = _hist_from_gaussians(edges, y, 0.8)
+
+    res = lazy.optimize_weights(
+        [d] * k, y, pooling="geometric", objective="crps"
+    )
+    expected = np.full(k, 1.0 / float(k), dtype=np.float64)
+    np.testing.assert_array_equal(res.weights, expected)
+    assert res.loss == res.equal_loss
+    assert res.converged is True
+
+
+@pytest.mark.parametrize("shrinkage", [0.0, 0.1])
+def test_convex_never_exceeds_equal_weight_objective(shrinkage):
+    rng = np.random.default_rng(994)
+    n = 40
+    y = rng.normal(size=n)
+    edges = np.linspace(-5.0, 5.0, 41)
+    d0 = _hist_from_gaussians(edges, y + 0.1, 0.5)
+    d1 = _hist_from_gaussians(edges, y - 0.5, 1.0)
+    classes = np.array(["a", "b"])
+    p0 = np.tile([0.9, 0.1], (n, 1))
+    p0[0] = [1e-305, 1.0 - 1e-305]
+    p1 = np.tile([0.55, 0.45], (n, 1))
+    c0 = distributions.CategoricalDistribution(p0, classes)
+    c1 = distributions.CategoricalDistribution(p1, classes)
+    u = np.array([0.5, 0.5], dtype=np.float64)
+
+    cases = [
+        ([d0, d1], y, "linear", "crps"),
+        ([d0, d1], y, "linear", "nll"),
+        ([d0, d1], y, "geometric", "nll"),
+        ([d0, d1], y, "quantile", "crps"),
+        ([c0, c1], np.array(["a"] * n), "linear", "log_loss"),
+        ([c0, c1], np.array(["a"] * n), "geometric", "log_loss"),
+    ]
+    for members, truth, pooling, objective in cases:
+        res = lazy.optimize_weights(
+            members,
+            truth,
+            pooling=pooling,
+            objective=objective,
+            shrinkage=shrinkage,
+        )
+        pen_scale = (
+            max(float(res.equal_loss), 0.0) if objective == "crps" else 1.0
+        )
+        pen_val = res.loss + shrinkage * pen_scale * float(
+            np.sum((res.weights - u) ** 2)
+        )
+        assert pen_val <= res.equal_loss
+        if shrinkage == 0.0:
+            assert res.loss <= res.equal_loss
+        assert res.converged is True
+
+
+def test_linear_log_loss_seeded_fuzz_floor_regimes():
+    floor = metrics_lib.NLL_DENSITY_FLOOR
+    classes = np.array(["a", "b"])
+    rng = np.random.default_rng(20260994)
+    grid = np.unique(
+        np.r_[
+            np.linspace(0.0, 1.0, 2001),
+            np.logspace(-13, -3, 200),
+            1.0 - np.logspace(-13, -3, 200),
+        ]
+    )
+    kinds = ("zero", "allbelow", "mixed")
+    for idx in range(210):
+        kind = kinds[idx % 3]
+        n = int(rng.choice([8, 30, 200, 1000]))
+        p = rng.beta(5.0, 2.0, size=(n, 2))
+        k = int(rng.integers(1, 4))
+        if kind == "zero":
+            p[:k, 0] = 0.0
+        elif kind == "allbelow":
+            p[:k] = 10.0 ** rng.uniform(-16.0, -12.05, size=(k, 2))
+        else:
+            p[:k, 0] = 10.0 ** rng.uniform(-14.0, -9.0, size=k)
+            p[:k, 1] = 10.0 ** rng.uniform(-14.0, -2.0, size=k)
+        dists = [
+            distributions.CategoricalDistribution(
+                np.column_stack([p[:, j], 1.0 - p[:, j]]), classes
+            )
+            for j in (0, 1)
+        ]
+        q = np.maximum(p, floor)
+
+        def loss_at(alpha: float, _q: np.ndarray = q) -> float:
+            return float(-np.mean(np.log(_q @ np.array([alpha, 1.0 - alpha]))))
+
+        res = lazy.optimize_weights(
+            dists, np.array(["a"] * n), pooling="linear", objective="log_loss"
+        )
+        vals = np.array([loss_at(float(a)) for a in grid])
+        best_i = int(np.argmin(vals))
+        opt = optimize.minimize_scalar(
+            loss_at,
+            bounds=(
+                float(grid[max(best_i - 1, 0)]),
+                float(grid[min(best_i + 1, grid.size - 1)]),
+            ),
+            method="bounded",
+            options={"xatol": 1e-15},
+        )
+        ref = min(float(opt.fun), float(vals[best_i]))
+        assert res.converged is True, f"case {idx} ({kind}, n={n})"
+        assert res.loss <= res.equal_loss, f"case {idx} ({kind}, n={n})"
+        assert res.loss - ref <= 1e-9, (
+            f"case {idx} ({kind}, n={n}): {res.loss - ref}"
+        )
+
+
+def test_solve_newton_rejects_uphill_full_step_even_if_kkt_gap_drops():
+    # Synthetic evaluator whose full Newton step lands at [1, 0] with a smaller
+    # KKT gap (0.0) but strictly higher objective value than [0.5, 0.5].
+    def fake_eval(w: np.ndarray, need_hess: bool = False):
+        if float(w[0]) > 0.99:
+            val, grad = 10.0, np.array([0.0, 1.0], dtype=np.float64)
+        else:
+            val = float((w[0] - 0.5) ** 2)
+            grad = np.array([float(w[0] - 1.0), 0.0], dtype=np.float64)
+        hess = np.eye(2, dtype=np.float64) if need_hess else None
+        return val, grad, hess
+
+    w_opt, _ = _pool_weights._solve_newton(fake_eval, 2, max_iter=1)
+    assert float(fake_eval(w_opt, False)[0]) <= float(
+        fake_eval(np.array([0.5, 0.5]), False)[0]
+    )
