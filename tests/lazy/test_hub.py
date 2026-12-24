@@ -461,5 +461,35 @@ def test_offline_missing_checkpoint_names_weights_and_download_step(
     message = str(exc)
     assert "TabPFN-3.5" in message
     assert "Prior-Labs/tabpfn_3_5" in message
+    assert spec.revision in message
     assert "lazy download tabpfn" in message
     assert "online" in message
+
+
+@pytest.mark.filterwarnings("ignore::lazy.LicenseWarning")
+@pytest.mark.parametrize("key", list(PINNED))
+def test_all_pinned_checkpoints_name_repo_revision_and_download_command(
+    monkeypatch, key
+):
+    def missing(*args, **kwargs):
+        del args, kwargs
+        raise utils.LocalEntryNotFoundError("not cached offline")
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", missing)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", missing)
+    spec = PINNED[key]
+    with pytest.raises(FileNotFoundError) as exc_info:
+        spec.download(local_files_only=True)
+
+    exc = exc_info.value
+    assert exc.__cause__ is None
+    message = str(exc)
+    assert spec.repo_id in message
+    assert spec.revision in message
+    assert f"lazy download {spec.key}" in message
+    _, defaults = _hub.tables(spec.backend)
+    if (
+        defaults.get(spec.backend) == spec.version
+        and spec.task != "classification"
+    ):
+        assert f"lazy download {spec.backend}" in message

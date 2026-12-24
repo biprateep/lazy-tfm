@@ -211,7 +211,9 @@ def fit_categories(
     categories it holds, in the order of its type; any other categorical
     column takes its distinct values that are not missing, sorted. Codes are
     therefore 0 to k - 1 for the k categories present, and encoding the
-    codes again changes nothing.
+    codes again changes nothing. A categorical column with no non-missing
+    value returns an empty :class:`pandas.Index`, so every row encodes as
+    ``NaN``, matching an all-missing numeric column.
 
     Args:
         frame: The features, as :func:`to_frame` returns them.
@@ -221,8 +223,8 @@ def fit_categories(
         For each column, its categories, or ``None`` if it is read as it is.
 
     Raises:
-        ValueError: If a categorical column has no value that is not
-            missing.
+        ValueError: If a non-category categorical column holds values of
+            incomparable types that cannot be ordered.
     """
     categories: list[pd.Index | None] = []
     for position, is_categorical in enumerate(mask):
@@ -242,11 +244,6 @@ def fit_categories(
                     " values that cannot be ordered, such as text and"
                     " numbers; give it one type, or pandas' category type"
                 ) from None
-        if found.empty:
-            raise ValueError(
-                f"categorical column {frame.columns[position]!r} has no value"
-                " that is not missing"
-            )
         categories.append(found)
     return categories
 

@@ -99,6 +99,9 @@ def _install_fake_hub(
         dest.write_bytes(payload)
         return str(dest)
 
+    monkeypatch.setattr(
+        huggingface_hub, "try_to_load_from_cache", lambda **kwargs: None
+    )
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", hf_hub_download)
     monkeypatch.setenv("LAZY_DATA_HOME", str(tmp_path / "home"))
     return calls
@@ -285,6 +288,9 @@ def test_wrong_checksum_unlinks_download_and_refuses_corrupt_cache(
         written.append(dest)
         return str(dest)
 
+    monkeypatch.setattr(
+        huggingface_hub, "try_to_load_from_cache", lambda **kwargs: None
+    )
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", hf_hub_download)
     monkeypatch.setenv("LAZY_DATA_HOME", str(tmp_path / "home"))
     with pytest.raises(OSError, match=r"ETT/1W/.*expected SHA-256"):
@@ -866,3 +872,219 @@ def test_load_dataset_parity_with_benchmark_script(monkeypatch, tmp_path):
                 np.testing.assert_array_equal(a, b)
     finally:
         sys.modules.pop(spec.name, None)
+
+
+def _write_arrow_stream(path: pathlib.Path, table: object) -> bytes:
+    """Writes a synthetic Arrow IPC stream file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with pa.OSFile(str(path), "wb") as sink:
+        with pa.ipc.new_stream(sink, table.schema) as writer:  # type: ignore[attr-defined]
+            writer.write_table(table)
+    return path.read_bytes()
+
+
+def test_forecast_task_multifile_properties_and_empty_error(tmp_path):
+    legacy = _forecasting.ForecastTask(
+        "pos",
+        "pos_id",
+        "fev_bench",
+        "synth",
+        "org/repo",
+        "0" * 40,
+        "a/train.parquet",
+        "a" * 64,
+        123,
+        1,
+        ("y",),
+        (),
+        (),
+        (),
+        2,
+        3,
+        1,
+        "https://example.invalid",
+    )
+    assert legacy.resolved_files == (
+        _forecasting.ForecastFile("a/train.parquet", "a" * 64, 123),
+    )
+    assert legacy.total_size_bytes == 123
+    assert legacy.url.endswith("/a/train.parquet")
+
+    multi = _forecasting.ForecastTask(
+        name="multi",
+        task_id="multi_id",
+        suite="gift_eval",
+        source="synth",
+        repo_id="org/repo",
+        revision="1" * 40,
+        files=(
+            _forecasting.ForecastFile("d/s0.arrow", "b" * 64, 100),
+            _forecasting.ForecastFile("d/s1.arrow", "c" * 64, 250),
+        ),
+        file_format="arrow_ipc",
+        targets=("target",),
+    )
+    assert multi.total_size_bytes == 350
+    assert multi.url.endswith("/d/s0.arrow")
+
+    empty = dataclasses.replace(multi, files=(), parquet_path="")
+    assert empty.resolved_files == ()
+    with pytest.raises(ValueError, match="defines no files"):
+        _forecasting.load_entities(empty, tmp_path)
+
+    bad_fmt = dataclasses.replace(multi, file_format="csv")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unsupported file_format"):
+        _forecasting.load_entities(bad_fmt, tmp_path)
+
+
+def test_arrow_ipc_multishard_packed_targets_and_freq_normalization(
+    monkeypatch, tmp_path
+):
+    huggingface_hub = pytest.importorskip("huggingface_hub")
+    assert _forecasting._normalize_freq("15T") == "15min"
+    assert _forecasting._normalize_freq("10S") == "10s"
+    assert _forecasting._normalize_freq("H") == "h"
+    assert _forecasting._normalize_freq("M") == "ME"
+    assert _forecasting._normalize_freq("Q") == "QE"
+    assert _forecasting._normalize_freq("A") == "YE"
+    assert _forecasting._normalize_freq("A-DEC") == "YE-DEC"
+    assert _forecasting._normalize_freq("W-WED") == "W-WED"
+
+    t0 = pa.table(
+        {
+            "item_id": ["s0"],
+            "start": [pd.Timestamp("2024-01-01 02:00:00+02:00")],
+            "freq": ["15T"],
+            "target": [
+                [
+                    [1.0, 2.0, None, 4.0, 5.0, 6.0],
+                    [10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
+                ]
+            ],
+            "past_feat_dynamic_real": [
+                [[100.0, 101.0, 102.0, 103.0, 104.0, 105.0]]
+            ],
+        }
+    )
+    t1 = pa.table(
+        {
+            "item_id": ["s1"],
+            "start": [pd.Timestamp("2024-01-01 00:00:00+00:00")],
+            "freq": ["15T"],
+            "target": [
+                [
+                    [7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+                    [70.0, 80.0, 90.0, 100.0, 110.0, 120.0],
+                ]
+            ],
+            "past_feat_dynamic_real": [
+                [[200.0, 201.0, 202.0, 203.0, 204.0, 205.0]]
+            ],
+        }
+    )
+    b0 = _write_arrow_stream(tmp_path / "src" / "s0.arrow", t0)
+    b1 = _write_arrow_stream(tmp_path / "src" / "s1.arrow", t1)
+    payloads = {"d/s0.arrow": b0, "d/s1.arrow": b1}
+    task = _forecasting.ForecastTask(
+        name="packed_demo",
+        task_id="packed_demo",
+        suite="gift_eval",
+        source="synth",
+        repo_id="org/repo",
+        revision="2" * 40,
+        n_series=2,
+        targets=("c0", "c1"),
+        past_dynamic_columns=("p0",),
+        horizon=2,
+        num_windows=1,
+        seasonality=4,
+        files=(
+            _forecasting.ForecastFile(
+                "d/s0.arrow", hashlib.sha256(b0).hexdigest(), len(b0)
+            ),
+            _forecasting.ForecastFile(
+                "d/s1.arrow", hashlib.sha256(b1).hexdigest(), len(b1)
+            ),
+        ),
+        file_format="arrow_ipc",
+        freq="15T",
+    )
+
+    def hf_hub_download(**kwargs: object) -> str:
+        name = str(kwargs["filename"])
+        dest = pathlib.Path(str(kwargs["local_dir"])) / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(payloads[name])
+        return str(dest)
+
+    monkeypatch.setattr(
+        huggingface_hub, "try_to_load_from_cache", lambda **kwargs: None
+    )
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", hf_hub_download)
+    entities = _forecasting.load_entities(task, tmp_path / "cache")
+    assert [e.entity_id for e in entities] == ["s0", "s1"]
+    assert entities[0].timestamps is not None
+    assert entities[0].timestamps.tz is None
+    assert entities[0].timestamps[0] == pd.Timestamp("2024-01-01 00:00:00")
+    assert entities[0].timestamps[1] == pd.Timestamp("2024-01-01 00:15:00")
+    assert np.isnan(entities[0].values["c0"][2])
+    np.testing.assert_array_equal(
+        entities[1].values["p0"],
+        np.array([200.0, 201.0, 202.0, 203.0, 204.0, 205.0]),
+    )
+
+    bad_task = dataclasses.replace(
+        task,
+        files=(
+            _forecasting.ForecastFile("d/s0.arrow", "0" * 64, len(b0)),
+            task.files[1],
+        ),
+    )
+    with pytest.raises(OSError, match="SHA-256"):
+        _forecasting.load_entities(bad_task, tmp_path / "bad_cache")
+    assert not (
+        tmp_path / "bad_cache" / "gift_eval" / ("2" * 40) / "d/s0.arrow"
+    ).exists()
+
+
+def test_dynamic_num_windows_and_explicit_offset_oracles():
+    assert _forecasting._dynamic_num_windows(100, 10) == 1
+    assert _forecasting._dynamic_num_windows(101, 10) == 2
+    assert _forecasting._dynamic_num_windows(5000, 5) == 20
+
+    np.testing.assert_array_equal(
+        _forecasting._entity_test_origins(100, 10, 3, offset=-30),
+        np.array([69, 79, 89]),
+    )
+    np.testing.assert_array_equal(
+        _forecasting._entity_test_origins(100, 10, None, offset=60),
+        np.array([59, 69, 79, 89]),
+    )
+    with pytest.raises(ValueError, match="no past observations"):
+        _forecasting._entity_test_origins(10, 2, 1, offset=-10)
+    with pytest.raises(ValueError, match="no horizon=5 test window"):
+        _forecasting._entity_test_origins(10, 5, 1, offset=-3)
+
+    task = _forecasting.ForecastTask(
+        name="dyn",
+        task_id="dyn",
+        suite="gift_eval",
+        source="synth",
+        repo_id="org/repo",
+        revision="3" * 40,
+        n_series=1,
+        targets=("target",),
+        horizon=5,
+        num_windows=None,
+        seasonality=1,
+    )
+    ent = _forecasting.EntitySeries(
+        "s0",
+        pd.date_range("2024-01-01", periods=105, freq="D"),
+        {"target": np.arange(105, dtype=np.float64)},
+        {},
+    )
+    sp = _forecasting.build_split(task, [ent], context_length=16, n_train=None)
+    # ceil(0.1 * 105 / 5) == 3 windows ending at index 104.
+    np.testing.assert_array_equal(sp.test_origins, np.array([89, 94, 99]))
+    np.testing.assert_array_equal(sp.test_target_idx, np.array([94, 99, 104]))

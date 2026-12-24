@@ -9,6 +9,7 @@ import copy
 import pickle
 import warnings
 
+import fakes as backend_fakes
 import numpy as np
 import pandas as pd
 import pytest
@@ -1283,3 +1284,255 @@ def test_tabularizer_table_reduce_declared_cat_no_double_warn_and_pickle():
     old_msg = str(old_warns[0].message)
     assert "'ghost'" in old_msg and "read as missing" in old_msg
     assert "'unused'" in old_msg and "ignored by table encoding" in old_msg
+
+
+def _all_missing_tab_frame():
+    n = 12
+    X_tr = pd.DataFrame(
+        {
+            "x": np.linspace(0.0, 1.0, n),
+            "notes": [f"item text number {i}" for i in range(n)],
+            "cat_empty": pd.Series([None] * n, dtype="category"),
+            "cat_decl": pd.Categorical([None] * n, categories=["a", "b"]),
+            "cat_ord": pd.Categorical(
+                [None] * n, categories=["lo", "mid", "hi"], ordered=True
+            ),
+            "cat_obj": pd.Series([None] * n, dtype=object),
+        }
+    )
+    y_tr = np.linspace(1.0, 10.0, n)
+    q_nan = pd.DataFrame(
+        {
+            "x": [0.25, 0.75],
+            "notes": ["item text number 0", "item text number 1"],
+            "cat_empty": pd.Series([None, None], dtype="category"),
+            "cat_decl": pd.Categorical([None, None], categories=["a", "b"]),
+            "cat_ord": pd.Categorical(
+                [None, None], categories=["lo", "mid", "hi"], ordered=True
+            ),
+            "cat_obj": pd.Series([None, None], dtype=object),
+        }
+    )
+    q_val = pd.DataFrame(
+        {
+            "x": [0.25, 0.75],
+            "notes": ["item text number 0", "item text number 1"],
+            "cat_empty": pd.Categorical(["u", None], categories=["u"]),
+            "cat_decl": pd.Categorical(
+                ["a", "ghost"], categories=["a", "b", "ghost"]
+            ),
+            "cat_ord": pd.Categorical(
+                ["lo", "extra"],
+                categories=["lo", "mid", "hi", "extra"],
+                ordered=True,
+            ),
+            "cat_obj": pd.Series(["w", None], dtype=object),
+        }
+    )
+    return X_tr, y_tr, q_nan, q_val
+
+
+def test_tabularizer_keep_all_missing_categorical_warns_on_values():
+    X_tr, y_tr, q_nan, q_val = _all_missing_tab_frame()
+    pipe = pipeline.make_pipeline(
+        tabularizer.Tabularizer(
+            columns={"notes": "text_hashing", "cat_obj": "categorical"},
+            n_columns=4,
+            table="keep",
+        ),
+        _FakeEstimator(),
+    ).fit(X_tr, y_tr)
+    ref, nan_warns = _capture_lazy_warnings(lambda: pipe.predict(q_nan))
+    assert nan_warns == []
+    got, val_warns = _capture_lazy_warnings(lambda: pipe.predict(q_val))
+    assert len(val_warns) == 1
+    msg = str(val_warns[0].message)
+    assert "'remainder__cat_empty': unseen categories ['u']" in msg
+    assert "'remainder__cat_decl': unseen categories ['a', 'ghost']" in msg
+    assert (
+        "'remainder__cat_ord': ordered categories absent from context ['lo']"
+        in msg
+    )
+    assert "outside declared order ['extra']" in msg
+    assert "'cat_obj': unseen categories ['w']" in msg
+    np.testing.assert_array_equal(got, ref)
+
+
+def test_tabularizer_reduce_all_missing_categorical_warns_ignored():
+    X_tr, y_tr, q_nan, q_val = _all_missing_tab_frame()
+    tab = tabularizer.Tabularizer(
+        columns={"notes": "text_hashing"},
+        n_columns=4,
+        table="reduce",
+    )
+    pipe = pipeline.make_pipeline(tab, _FakeEstimator())
+    with warnings.catch_warnings(record=True) as fit_warns:
+        warnings.simplefilter("always", lazy.LazyWarning)
+        pipe.fit(X_tr, y_tr)
+    zero_msgs = [
+        str(w.message)
+        for w in fit_warns
+        if issubclass(w.category, lazy.LazyWarning)
+        and "0 encoded columns" in str(w.message)
+    ]
+    assert len(zero_msgs) == 4
+    ref, nan_warns = _capture_lazy_warnings(lambda: pipe.predict(q_nan))
+    assert nan_warns == []
+    got, val_warns = _capture_lazy_warnings(lambda: pipe.predict(q_val))
+    assert len(val_warns) == 1
+    msg = str(val_warns[0].message)
+    for expected in (
+        "'cat_empty': unseen categories ['u'] (1/2 rows; ignored by table"
+        " encoding)",
+        "'cat_decl': unseen categories ['a', 'ghost'] (2/2 rows; ignored by"
+        " table encoding)",
+        "'cat_ord': ordered categories absent from context ['lo'] (1/2 rows;"
+        " ignored by table encoding) and outside declared order ['extra']"
+        " (1/2 rows; ignored by table encoding)",
+        "'cat_obj': unseen categories ['w'] (1/2 rows; read as missing)",
+    ):
+        assert expected in msg
+    assert "'cat_obj'" not in msg.replace(
+        "'cat_obj': unseen categories ['w'] (1/2 rows; read as missing)", ""
+    )
+    np.testing.assert_array_equal(got, ref)
+
+
+def test_tabularizer_reduce_only_all_missing_categorical_remainder():
+    n = 12
+    X_tr = pd.DataFrame(
+        {
+            "notes": [f"item text number {i}" for i in range(n)],
+            "cat_empty": pd.Series([None] * n, dtype="category"),
+        }
+    )
+    y_tr = np.linspace(1.0, 10.0, n)
+    tab = tabularizer.Tabularizer(
+        columns={"notes": "text_hashing"},
+        n_columns=4,
+        table="reduce",
+    )
+    with pytest.warns(lazy.LazyWarning, match="'cat_empty'.*0 encoded"):
+        fit_out = tab.fit_transform(X_tr, y_tr)
+    assert fit_out.shape[0] == n
+    assert not tab.table_numeric_
+    assert not tab.table_encoders_
+    q_nan = pd.DataFrame(
+        {
+            "notes": ["item text number 0", "item text number 1"],
+            "cat_empty": pd.Series([None, None], dtype="category"),
+        }
+    )
+    ref, nan_warns = _capture_lazy_warnings(lambda: tab.transform(q_nan))
+    assert nan_warns == []
+    q_val = pd.DataFrame(
+        {
+            "notes": ["item text number 0", "item text number 1"],
+            "cat_empty": pd.Categorical(["u", None], categories=["u"]),
+        }
+    )
+    got, val_warns = _capture_lazy_warnings(lambda: tab.transform(q_val))
+    assert len(val_warns) == 1
+    assert (
+        "'cat_empty': unseen categories ['u'] (1/2 rows; ignored by table"
+        " encoding)" in str(val_warns[0].message)
+    )
+    pd.testing.assert_frame_equal(got, ref, check_exact=True)
+
+
+def test_tabularizer_reduce_declared_all_missing_cat_no_double_warn():
+    X_tr, y_tr, _, q_val = _all_missing_tab_frame()
+    tab = tabularizer.Tabularizer(
+        columns={
+            "notes": "text_hashing",
+            "cat_obj": "categorical",
+            "cat_decl": "categorical",
+        },
+        n_columns=4,
+        table="reduce",
+    )
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always", lazy.LazyWarning)
+        tab.fit(X_tr, y_tr)
+    _, warns = _capture_lazy_warnings(lambda: tab.transform(q_val))
+    assert len(warns) == 1
+    msg = str(warns[0].message)
+    assert (
+        "'cat_obj': unseen categories ['w'] (1/2 rows; read as missing)" in msg
+    )
+    assert "'cat_obj'" not in msg.replace(
+        "'cat_obj': unseen categories ['w'] (1/2 rows; read as missing)", ""
+    )
+    assert (
+        "'cat_decl': unseen categories ['ghost'] (1/2 rows; read as missing);"
+        " unseen categories ['a'] (1/2 rows; ignored by table encoding)" in msg
+    )
+
+
+def test_auto_lazy_model_all_missing_categorical_warns_on_values(monkeypatch):
+    backend_fakes.install("tabicl", monkeypatch)
+    monkeypatch.setitem(
+        lazy.encoders.registry.DEFAULT_ENCODERS, "image", "image_statistics"
+    )
+    rng = np.random.default_rng(0)
+    n = 12
+    X_tr = pd.DataFrame(
+        {
+            "x": np.linspace(0.0, 1.0, n),
+            "img": [
+                rng.integers(0, 255, size=(6, 6, 3), dtype=np.uint8)
+                for _ in range(n)
+            ],
+            "cat_empty": pd.Series([None] * n, dtype="category"),
+            "cat_decl": pd.Categorical([None] * n, categories=["a", "b"]),
+            "cat_obj": pd.Series([None] * n, dtype=object),
+        }
+    )
+    y_tr = np.linspace(1.0, 10.0, n)
+    model = lazy.LazyModel(
+        "tabicl",
+        device="cpu",
+        progress=False,
+        **backend_fakes.settings("tabicl"),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", lazy.LazyWarning)
+        model.fit(X_tr, y_tr)
+    assert "pipeline_" in vars(model)
+    imgs_q = [
+        rng.integers(0, 255, size=(6, 6, 3), dtype=np.uint8) for _ in range(2)
+    ]
+    q_nan = pd.DataFrame(
+        {
+            "x": [0.25, 0.75],
+            "img": imgs_q,
+            "cat_empty": pd.Series([None, None], dtype="category"),
+            "cat_decl": pd.Categorical([None, None], categories=["a", "b"]),
+            "cat_obj": pd.Series([None, None], dtype=object),
+        }
+    )
+    ref, nan_warns = _capture_lazy_warnings(lambda: model.predict(q_nan))
+    assert nan_warns == []
+    q_val = pd.DataFrame(
+        {
+            "x": [0.25, 0.75],
+            "img": imgs_q,
+            "cat_empty": pd.Categorical(["u", None], categories=["u"]),
+            "cat_decl": pd.Categorical(["a", None], categories=["a", "b"]),
+            "cat_obj": pd.Series(["w", None], dtype=object),
+        }
+    )
+    got, val_warns = _capture_lazy_warnings(lambda: model.predict(q_val))
+    assert len(val_warns) == 1
+    msg = str(val_warns[0].message)
+    assert (
+        "'cat_empty': unseen categories ['u'] (1/2 rows; read as missing)"
+        in msg
+    )
+    assert (
+        "'cat_decl': unseen categories ['a'] (1/2 rows; read as missing)" in msg
+    )
+    assert (
+        "'cat_obj': unseen categories ['w'] (1/2 rows; read as missing)" in msg
+    )
+    np.testing.assert_array_equal(got, ref)

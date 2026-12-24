@@ -4,6 +4,7 @@
 
 import warnings
 
+import fakes as backend_fakes
 import numpy as np
 import pandas as pd
 import pytest
@@ -441,10 +442,367 @@ def test_a_bad_marking_is_refused_by_name(table, marked, error, message):
         _Seen(categorical_features=marked).fit(frame, z)
 
 
-def test_a_categorical_column_without_values_is_refused():
-    frame = pd.DataFrame({"kind": pd.Categorical([None, None])})
-    with pytest.raises(ValueError, match="'kind' has no value"):
-        _Seen().fit(frame, [0.0, 1.0])
+def test_an_all_missing_categorical_column_is_accepted_and_warns_on_values():
+    frame = pd.DataFrame(
+        {
+            "x": [1.0, 2.0, 3.0],
+            "empty": pd.Series([None, None, None], dtype="category"),
+            "decl": pd.Categorical([None, None, None], categories=["a", "b"]),
+            "ord": pd.Categorical(
+                [None, None, None],
+                categories=["lo", "mid", "hi"],
+                ordered=True,
+            ),
+            "obj": pd.Series([None, None, None], dtype=object),
+        }
+    )
+    model = _Seen(categorical_features=["empty", "decl", "obj"]).fit(
+        frame, [0.0, 1.0, 2.0]
+    )
+    assert model.is_categorical_.tolist() == [False, True, True, False, True]
+    assert model.categories_[0] is None
+    for idx in (1, 2, 3, 4):
+        assert isinstance(model.categories_[idx], pd.Index)
+        assert model.categories_[idx].empty
+        assert model.fitted_on_.iloc[:, idx].isna().all()
+
+    q_nan = pd.DataFrame(
+        {
+            "x": [1.5, 2.5],
+            "empty": pd.Series([None, None], dtype="category"),
+            "decl": pd.Categorical([None, None], categories=["a", "b"]),
+            "ord": pd.Categorical(
+                [None, None], categories=["lo", "mid", "hi"], ordered=True
+            ),
+            "obj": pd.Series([None, None], dtype=object),
+        }
+    )
+    with warnings.catch_warnings(record=True) as nan_warns:
+        warnings.simplefilter("always", lazy.LazyWarning)
+        ref = model.predict_proba(q_nan)
+    assert not [
+        w for w in nan_warns if issubclass(w.category, lazy.LazyWarning)
+    ]
+
+    q_val = pd.DataFrame(
+        {
+            "x": [1.5, 2.5],
+            "empty": pd.Categorical(["u", None], categories=["u"]),
+            "decl": pd.Categorical(["a", "c"], categories=["a", "b", "c"]),
+            "ord": pd.Categorical(
+                ["lo", "extra"],
+                categories=["lo", "mid", "hi", "extra"],
+                ordered=True,
+            ),
+            "obj": pd.Series(["z", None], dtype=object),
+        }
+    )
+    with warnings.catch_warnings(record=True) as val_warns:
+        warnings.simplefilter("always", lazy.LazyWarning)
+        got = model.predict_proba(q_val)
+    lazy_warns = [
+        w for w in val_warns if issubclass(w.category, lazy.LazyWarning)
+    ]
+    assert len(lazy_warns) == 1
+    msg = str(lazy_warns[0].message)
+    assert "'empty': unseen categories ['u'] (1/2 rows; read as missing)" in msg
+    assert (
+        "'decl': unseen categories ['a', 'c'] (2/2 rows; read as missing)"
+        in msg
+    )
+    assert (
+        "'ord': ordered categories absent from context ['lo'] (1/2 rows;"
+        " read as missing) and outside declared order ['extra'] (1/2 rows;"
+        " read as missing)" in msg
+    )
+    assert "'obj': unseen categories ['z'] (1/2 rows; read as missing)" in msg
+    for col in ("empty", "decl", "ord", "obj"):
+        assert model.queried_[col].isna().all()
+    np.testing.assert_array_equal(got, ref)
+
+
+@pytest.mark.parametrize(
+    "backend", ["tabpfn", "tabicl", "limix", "tabfm", "kumo", "causilo"]
+)
+def test_all_missing_categorical_accepted_by_every_backend_fake(
+    backend, monkeypatch
+):
+    model_cls = backend_fakes.Backend(backend, monkeypatch)
+    n = 12
+    X = pd.DataFrame(
+        {
+            "x": np.linspace(0.0, 1.0, n),
+            "cat": pd.Categorical([None] * n, categories=["a", "b"]),
+        }
+    )
+    y = np.linspace(1.0, 10.0, n)
+    q_nan = pd.DataFrame(
+        {
+            "x": [0.25, 0.75],
+            "cat": pd.Categorical([None, None], categories=["a", "b"]),
+        }
+    )
+    q_val = pd.DataFrame(
+        {
+            "x": [0.25, 0.75],
+            "cat": pd.Categorical(["a", None], categories=["a", "b"]),
+        }
+    )
+    model = model_cls(random_state=0).fit(X, y)
+    assert model.is_categorical_.tolist() == [False, True]
+    assert model.categories_[1].empty
+    with warnings.catch_warnings(record=True) as nan_warns:
+        warnings.simplefilter("always", lazy.LazyWarning)
+        ref = model.predict_distribution(q_nan).mean()
+    assert np.isfinite(ref).all()
+    assert not [
+        w for w in nan_warns if issubclass(w.category, lazy.LazyWarning)
+    ]
+    with warnings.catch_warnings(record=True) as val_warns:
+        warnings.simplefilter("always", lazy.LazyWarning)
+        got = model.predict_distribution(q_val).mean()
+    lazy_warns = [
+        w for w in val_warns if issubclass(w.category, lazy.LazyWarning)
+    ]
+    assert len(lazy_warns) == 1
+    assert "'cat': unseen categories ['a'] (1/2 rows; read as missing)" in str(
+        lazy_warns[0].message
+    )
+    np.testing.assert_allclose(got, ref, rtol=1e-6, atol=1e-6)
+
+    # A bag holding no value of a partially populated categorical column.
+    X_bag = pd.DataFrame(
+        {
+            "x": np.linspace(0.0, 1.0, 20),
+            "cat": pd.Categorical(
+                [None] * 18 + ["a", "b"], categories=["a", "b"]
+            ),
+        }
+    )
+    y_bag = np.linspace(1.0, 10.0, 20)
+    bagged = model_cls(n_estimators=6, bag_size=4, random_state=0).fit(
+        X_bag, y_bag
+    )
+    empty_bags = 0
+    for group in bagged.member_groups_:
+        group_rows = (
+            (group.rows,)
+            if group.rows is not None
+            else (group.member_rows or ())
+        )
+        for rows in group_rows:
+            if X_bag.iloc[rows]["cat"].isna().all():
+                empty_bags += 1
+    assert empty_bags >= 1
+    q_known = pd.DataFrame(
+        {
+            "x": [0.2, 0.8],
+            "cat": pd.Categorical(["a", "b"], categories=["a", "b"]),
+        }
+    )
+    assert np.isfinite(bagged.predict_distribution(q_known).mean()).all()
+    q_unseen = pd.DataFrame(
+        {
+            "x": [0.2, 0.8],
+            "cat": pd.Categorical(["c", None], categories=["a", "b", "c"]),
+        }
+    )
+    with pytest.warns(lazy.LazyWarning, match="'cat': unseen categories"):
+        assert np.isfinite(bagged.predict_distribution(q_unseen).mean()).all()
+
+
+def test_lazy_ensemble_accepts_all_missing_categorical_and_empty_bag(
+    monkeypatch,
+):
+    tabicl_cls = backend_fakes.Backend("tabicl", monkeypatch)
+    tabpfn_cls = backend_fakes.Backend("tabpfn", monkeypatch)
+    n = 20
+    X_empty = pd.DataFrame(
+        {
+            "x": np.linspace(0.0, 1.0, n),
+            "cat": pd.Series([None] * n, dtype="category"),
+        }
+    )
+    y = np.linspace(1.0, 10.0, n)
+    ens = ensemble.LazyEnsembleModel(
+        [tabicl_cls(random_state=0), tabpfn_cls(random_state=1)]
+    ).fit(X_empty, y)
+    q_val = pd.DataFrame(
+        {"x": [0.2, 0.8], "cat": pd.Categorical(["u", None], categories=["u"])}
+    )
+    with pytest.warns(lazy.LazyWarning, match="'cat': unseen categories"):
+        assert np.isfinite(ens.predict(q_val)).all()
+
+    X_bag = pd.DataFrame(
+        {
+            "x": np.linspace(0.0, 1.0, n),
+            "cat": pd.Categorical(
+                [None] * 18 + ["a", "b"], categories=["a", "b"]
+            ),
+        }
+    )
+    bagged_ens = ensemble.LazyEnsembleModel(
+        [
+            tabicl_cls(n_estimators=6, bag_size=4, random_state=0),
+            tabpfn_cls(n_estimators=6, bag_size=4, random_state=1),
+        ]
+    ).fit(X_bag, y)
+    for member in bagged_ens.estimators_:
+        assert any(
+            group.rows is not None
+            and X_bag.iloc[group.rows]["cat"].isna().all()
+            for group in member.member_groups_
+        )
+    q_known = pd.DataFrame(
+        {
+            "x": [0.2, 0.8],
+            "cat": pd.Categorical(["a", "b"], categories=["a", "b"]),
+        }
+    )
+    assert np.isfinite(bagged_ens.predict(q_known)).all()
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize(
+    ("backend", "version", "classifies"),
+    [
+        ("tabpfn", "v2", True),
+        ("tabicl", "v2", True),
+        ("limix", "v2", True),
+        ("tabfm", "v1.0", False),
+        ("kumo", "v1-small", True),
+        ("causilo", "v1.0", True),
+        ("causilo", "v1.5", True),
+    ],
+)
+def test_real_backends_accept_all_missing_categorical(
+    backend, version, classifies
+):
+    n = 12
+    X = pd.DataFrame(
+        {
+            "x": np.linspace(0.0, 1.0, n),
+            "cat": pd.Categorical([None] * n, categories=["a", "b"]),
+        }
+    )
+    q_nan = pd.DataFrame(
+        {
+            "x": [0.25, 0.75],
+            "cat": pd.Categorical([None, None], categories=["a", "b"]),
+        }
+    )
+    q_val = pd.DataFrame(
+        {
+            "x": [0.25, 0.75],
+            "cat": pd.Categorical(["a", None], categories=["a", "b"]),
+        }
+    )
+    n_est = 1 if backend == "tabfm" else 2
+    model = lazy.LazyModel(
+        backend,
+        version=version,
+        n_estimators=n_est,
+        device="cpu",
+        random_state=0,
+        progress=False,
+    ).fit(X, np.linspace(1.0, 10.0, n))
+    with warnings.catch_warnings(record=True) as nan_warns:
+        warnings.simplefilter("always", lazy.LazyWarning)
+        ref = model.predict_distribution(q_nan).mean()
+    assert np.isfinite(ref).all()
+    assert not [
+        w for w in nan_warns if issubclass(w.category, lazy.LazyWarning)
+    ]
+    with warnings.catch_warnings(record=True) as val_warns:
+        warnings.simplefilter("always", lazy.LazyWarning)
+        got = model.predict_distribution(q_val).mean()
+    assert any(
+        issubclass(w.category, lazy.LazyWarning)
+        and "'cat': unseen categories ['a']" in str(w.message)
+        for w in val_warns
+    )
+    np.testing.assert_allclose(got, ref, rtol=1e-6, atol=1e-6)
+
+    if classifies:
+        y_cls = np.array(["c0", "c1"] * (n // 2))
+        clf = lazy.LazyModel(
+            backend,
+            version=version,
+            n_estimators=n_est,
+            device="cpu",
+            random_state=0,
+            progress=False,
+        ).fit(X, y_cls)
+        with warnings.catch_warnings(record=True) as c_nan_warns:
+            warnings.simplefilter("always", lazy.LazyWarning)
+            p_ref = clf.predict_proba(q_nan)
+        assert np.isfinite(p_ref).all()
+        assert not [
+            w for w in c_nan_warns if issubclass(w.category, lazy.LazyWarning)
+        ]
+        with warnings.catch_warnings(record=True) as c_val_warns:
+            warnings.simplefilter("always", lazy.LazyWarning)
+            p_got = clf.predict_proba(q_val)
+        assert any(
+            issubclass(w.category, lazy.LazyWarning)
+            and "'cat': unseen categories ['a']" in str(w.message)
+            for w in c_val_warns
+        )
+        np.testing.assert_allclose(p_got, p_ref, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.checkpoint
+@pytest.mark.parametrize(
+    ("backend", "version"),
+    [
+        ("tabpfn", "v2"),
+        ("tabicl", "v2"),
+        ("limix", "v2"),
+        ("kumo", "v1-small"),
+        ("causilo", "v1.0"),
+        ("causilo", "v1.5"),
+    ],
+)
+def test_real_backends_bag_with_no_categorical_values(backend, version):
+    n = 20
+    X_bag = pd.DataFrame(
+        {
+            "x": np.linspace(0.0, 1.0, n),
+            "cat": pd.Categorical(
+                [None] * 18 + ["a", "b"], categories=["a", "b"]
+            ),
+        }
+    )
+    model = lazy.LazyModel(
+        backend,
+        version=version,
+        n_estimators=6,
+        bag_size=4,
+        device="cpu",
+        random_state=0,
+        progress=False,
+    ).fit(X_bag, np.linspace(1.0, 10.0, n))
+    empty_bags = sum(
+        1
+        for group in model.estimator_.member_groups_
+        if group.rows is not None and X_bag.iloc[group.rows]["cat"].isna().all()
+    )
+    assert empty_bags >= 1
+    q_known = pd.DataFrame(
+        {
+            "x": [0.2, 0.8],
+            "cat": pd.Categorical(["a", "b"], categories=["a", "b"]),
+        }
+    )
+    assert np.isfinite(model.predict_distribution(q_known).mean()).all()
+    q_unseen = pd.DataFrame(
+        {
+            "x": [0.2, 0.8],
+            "cat": pd.Categorical(["c", None], categories=["a", "b", "c"]),
+        }
+    )
+    with pytest.warns(lazy.LazyWarning, match="'cat': unseen categories"):
+        assert np.isfinite(model.predict_distribution(q_unseen).mean()).all()
 
 
 def test_a_model_pickled_before_categorical_columns_still_predicts(table):

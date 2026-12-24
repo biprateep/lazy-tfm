@@ -4,9 +4,9 @@
 
 :func:`to_config` converts an estimator's constructor parameters into a plain,
 JSON-safe dictionary tagged with ``schema_version``, ``lazy_version``, and
-``sklearn_version``. :func:`from_config` reconstructs an unfitted estimator
-using a static allowlist of concrete public :mod:`lazy` and
-scikit-learn estimators without dynamic imports.
+:func:`from_config` reconstructs an unfitted estimator using a static allowlist
+of concrete public :mod:`lazy` and scikit-learn estimators and concrete public
+:mod:`sklearn.model_selection` CV splitters without dynamic imports.
 
 Fitted state, context rows, weights, callables, kernel objects, RNG
 instances, and ``joblib.Memory`` objects are never exported. Non-finite floats
@@ -66,6 +66,7 @@ _ENVELOPE_KEYS = frozenset(
 )
 _ESTIMATOR_KEYS = frozenset({"class", "params"})
 _TAGGED_ESTIMATOR_KEYS = frozenset({_TYPE_TAG, "class", "params"})
+_CV_SPLITTER_KEYS = frozenset({_TYPE_TAG, "class", "params"})
 _TUPLE_KEYS = frozenset({_TYPE_TAG, "items"})
 _FLOAT_KEYS = frozenset({_TYPE_TAG, "value"})
 _GRID_KEYS = frozenset({_TYPE_TAG, "edges", "normalization"})
@@ -274,6 +275,95 @@ def _canonical_paths() -> dict[type[sklearn_base.BaseEstimator], str]:
     return _registry()[1]
 
 
+@functools.cache
+def _splitter_registry() -> tuple[
+    dict[str, type[Any]],
+    dict[type[Any], str],
+    dict[type[Any], tuple[str, ...]],
+    frozenset[type[Any]],
+]:
+    """Builds the static allowlist of concrete public CV splitters."""
+    # Deferred so importing lazy stays fast and avoids loading model_selection
+    # until a CV splitter is serialized or deserialized.
+    from sklearn import model_selection as sk_ms  # noqa: PLC0415
+
+    specs: tuple[tuple[str, type[Any], tuple[str, ...]], ...] = (
+        ("KFold", sk_ms.KFold, ("n_splits", "shuffle", "random_state")),
+        (
+            "StratifiedKFold",
+            sk_ms.StratifiedKFold,
+            ("n_splits", "shuffle", "random_state"),
+        ),
+        (
+            "GroupKFold",
+            sk_ms.GroupKFold,
+            ("n_splits", "shuffle", "random_state"),
+        ),
+        (
+            "StratifiedGroupKFold",
+            sk_ms.StratifiedGroupKFold,
+            ("n_splits", "shuffle", "random_state"),
+        ),
+        (
+            "TimeSeriesSplit",
+            sk_ms.TimeSeriesSplit,
+            ("n_splits", "max_train_size", "test_size", "gap"),
+        ),
+        ("PredefinedSplit", sk_ms.PredefinedSplit, ("test_fold",)),
+        ("LeaveOneOut", sk_ms.LeaveOneOut, ()),
+        ("LeavePOut", sk_ms.LeavePOut, ("p",)),
+        ("LeaveOneGroupOut", sk_ms.LeaveOneGroupOut, ()),
+        ("LeavePGroupsOut", sk_ms.LeavePGroupsOut, ("n_groups",)),
+        (
+            "ShuffleSplit",
+            sk_ms.ShuffleSplit,
+            ("n_splits", "test_size", "train_size", "random_state"),
+        ),
+        (
+            "GroupShuffleSplit",
+            sk_ms.GroupShuffleSplit,
+            ("n_splits", "test_size", "train_size", "random_state"),
+        ),
+        (
+            "StratifiedShuffleSplit",
+            sk_ms.StratifiedShuffleSplit,
+            ("n_splits", "test_size", "train_size", "random_state"),
+        ),
+        (
+            "RepeatedKFold",
+            sk_ms.RepeatedKFold,
+            ("n_splits", "n_repeats", "random_state"),
+        ),
+        (
+            "RepeatedStratifiedKFold",
+            sk_ms.RepeatedStratifiedKFold,
+            ("n_splits", "n_repeats", "random_state"),
+        ),
+    )
+    by_path: dict[str, type[Any]] = {}
+    canonical: dict[type[Any], str] = {}
+    params_by_class: dict[type[Any], tuple[str, ...]] = {}
+    for name, cls, param_names in specs:
+        public_path = f"sklearn.model_selection.{name}"
+        by_path[public_path] = cls
+        canonical[cls] = public_path
+        params_by_class[cls] = param_names
+    repeated_classes = frozenset(
+        {sk_ms.RepeatedKFold, sk_ms.RepeatedStratifiedKFold}
+    )
+    return by_path, canonical, params_by_class, repeated_classes
+
+
+def _splitter_allowlist() -> dict[str, type[Any]]:
+    """Returns the static mapping from public path to CV splitter class."""
+    return _splitter_registry()[0]
+
+
+def _splitter_canonical_paths() -> dict[type[Any], str]:
+    """Returns the canonical public path for each allowlisted CV splitter."""
+    return _splitter_registry()[1]
+
+
 def _is_torch_module(value: object) -> bool:
     """Whether ``value`` is a ``torch.nn.Module`` without importing torch."""
     torch_mod = sys.modules.get("torch")
@@ -394,6 +484,47 @@ def _encode_estimator(
     return payload
 
 
+def _encode_splitter(
+    splitter: Any,
+    class_name: str,
+    path: str,
+    *,
+    include_paths: bool,
+    seen: set[int],
+) -> dict[str, Any]:
+    """Encodes an allowlisted scikit-learn CV splitter by parameter name."""
+    _, _, params_by_class, repeated_classes = _splitter_registry()
+    cls = type(splitter)
+    obj_id = id(splitter)
+    if obj_id in seen:
+        raise ValueError(f"{path}: cyclic reference detected during export")
+    seen.add(obj_id)
+    try:
+        is_repeated = cls in repeated_classes
+        params_path = f"{path}.params"
+        encoded_params: dict[str, Any] = {}
+        for name in params_by_class[cls]:
+            raw_val = (
+                splitter.cvargs[name]
+                if is_repeated and name in splitter.cvargs
+                else getattr(splitter, name)
+            )
+            encoded_params[name] = _encode_value(
+                raw_val,
+                _child_key_path(params_path, name),
+                include_paths=include_paths,
+                seen=seen,
+                param_name=name,
+            )
+    finally:
+        seen.remove(obj_id)
+    return {
+        _TYPE_TAG: "cv_splitter",
+        "class": class_name,
+        "params": encoded_params,
+    }
+
+
 def _encode_value(
     value: Any,
     path: str,
@@ -499,6 +630,17 @@ def _encode_value(
             include_paths=include_paths,
             seen=seen,
         )
+    value_cls = type(value)
+    if value_cls.__module__.startswith("sklearn.model_selection"):
+        splitter_path = _splitter_canonical_paths().get(value_cls)
+        if splitter_path is not None:
+            return _encode_splitter(
+                value,
+                splitter_path,
+                path,
+                include_paths=include_paths,
+                seen=seen,
+            )
     if isinstance(value, type) and value in _SCALAR_DTYPE_NAMES:
         return {_TYPE_TAG: "dtype", "name": _SCALAR_DTYPE_NAMES[value]}
     if callable(value):
@@ -928,6 +1070,45 @@ def _decode_estimator(
         ) from err
 
 
+def _decode_splitter(
+    payload: Mapping[Any, Any],
+    path: str,
+    allowlist: Mapping[str, type[sklearn_base.BaseEstimator]],
+    version_note: str = "",
+) -> Any:
+    """Decodes a tagged CV splitter strictly through the static allowlist."""
+    _require_exact_keys(payload, _CV_SPLITTER_KEYS, path)
+    class_name = payload["class"]
+    if not isinstance(class_name, str):
+        raise ValueError(f"{path}.class: expected str")
+    cls = _splitter_allowlist().get(class_name)
+    if cls is None:
+        raise ValueError(
+            f"{path}.class: {class_name!r} is not in the static CV splitter "
+            "allowlist"
+        )
+    raw_params = payload["params"]
+    if not isinstance(raw_params, Mapping):
+        raise ValueError(f"{path}.params: expected mapping")
+    params_path = f"{path}.params"
+    decoded_params: dict[str, Any] = {}
+    for name, val in raw_params.items():
+        if not isinstance(name, str):
+            raise ValueError(
+                f"{params_path}: parameter name must be str, got "
+                f"{type(name).__name__}"
+            )
+        decoded_params[name] = _decode_value(
+            val, _child_key_path(params_path, name), allowlist, version_note
+        )
+    try:
+        return cls(**decoded_params)
+    except (TypeError, ValueError) as err:
+        raise type(err)(
+            f"{path}: failed to construct {class_name}: {err}{version_note}"
+        ) from err
+
+
 def _decode_value(
     value: Any,
     path: str,
@@ -997,6 +1178,8 @@ def _decode_value(
                     tagged=True,
                     version_note=version_note,
                 )
+            if tag == "cv_splitter":
+                return _decode_splitter(value, path, allowlist, version_note)
             raise ValueError(f"{path}: unknown {_TYPE_TAG!r} tag {tag!r}")
         decoded: dict[str, Any] = {}
         for key, val in value.items():
@@ -1030,7 +1213,8 @@ def to_config(
 
     Args:
         estimator: Concrete allowlisted :mod:`lazy` or scikit-learn
-            estimator (fitted or unfitted).
+            estimator (fitted or unfitted). Parameters may include concrete
+            public :mod:`sklearn.model_selection` CV splitters.
         include_paths: Whether to export non-empty string or path-like values
             for ``cache`` and ``memory`` parameters. Defaults to ``False``.
 
@@ -1075,8 +1259,9 @@ def from_config(config: Mapping[str, Any]) -> sklearn_base.BaseEstimator:
     """Reconstructs an unfitted estimator from a :func:`to_config` dictionary.
 
     Instantiates classes exclusively from a static allowlist of canonical
-    public :mod:`lazy` and scikit-learn estimator paths (private ``_`` module
-    paths are refused). Never imports modules from class names stored in
+    public :mod:`lazy` and scikit-learn estimator paths and concrete public
+    :mod:`sklearn.model_selection` CV splitters (private ``_`` module paths
+    are refused). Never imports modules from class names stored in
     ``config``.
 
     Args:

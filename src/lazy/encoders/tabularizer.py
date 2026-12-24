@@ -1288,9 +1288,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 if kept is None
                 else _table_encoders(kept, self.categorical_encoder)
             )
-            self._table_encoder_categories = _table_encoder_categories(
-                kept, self.table_encoders_
-            )
+            self._table_encoder_categories = _table_encoder_categories(kept)
             with _unseen.suppress():
                 others = self._others(rest)
             seen_labels: dict[str, Hashable] = {}
@@ -2313,15 +2311,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             rows = rows_of_source[index]
             if index < len(blocks):
                 mean, scale, _ = moments[index]
-                block_rows = blocks[index][rows]
-                obs = ~np.isnan(block_rows)
-                safe = np.where(obs, block_rows, 0.0)
-                sources[index] = np.where(obs, (safe - mean) / scale, 0.0)
-                observed_of[index] = None if bool(obs.all()) else obs
+                sources[index], observed_of[index] = _standardize_source(
+                    blocks[index], rows, mean, scale
+                )
             else:
-                standardized = (others - table_mean) / table_scale
-                sources[index] = np.where(
-                    np.isfinite(standardized), standardized, 0.0
+                sources[index] = _standardize_table(
+                    others, table_mean, table_scale
                 )
                 observed_of[index] = None
         # The number of columns each source passes whole: the table's as
@@ -3027,10 +3022,15 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             )
             cut = None
             if floor is not None:
-                # The trace of the covariance, over every component.
-                total_variance = float(np.square(source - mean).sum()) / max(
-                    len(source) - 1, 1
+                # The trace of the covariance, summed in row blocks.
+                sq_sum = 0.0
+                step = _chunk_rows(
+                    len(source), source.shape[1], _VAR_CHUNK_BYTES
                 )
+                for start in range(0, len(source), step):
+                    diff = source[start : start + step] - mean
+                    sq_sum += float(np.square(diff).sum())
+                total_variance = sq_sum / max(len(source) - 1, 1)
                 above, edge = _above_noise(
                     variances, total_variance, floor, len(source)
                 )
@@ -4441,7 +4441,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             :meth:`_reduced` reads none of them, unless ``every``.
         """
         # A table that passes unchanged is not read as numbers.
-        if not (self.table_numeric_ or self.table_encoders_):
+        stored_cats = getattr(self, "_table_encoder_categories", None)
+        if not (self.table_numeric_ or self.table_encoders_ or stored_cats):
             return np.empty((len(rest), 0))
         if self._selects_table() and not every:
             # The reduction reads none of a selected table's columns, so
@@ -4458,11 +4459,12 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         )
         parts = [numeric.to_numpy(dtype=np.float64)]
         check_unseen = not _unseen.is_suppressed()
-        stored_cats = getattr(self, "_table_encoder_categories", None)
+        encoded_positions: set[int] = set()
         encoded_unseen: list[
             tuple[int, str, pd.Series, pd.Index, pd.Index | None]
         ] = []
         for position, encoder, width in self.table_encoders_:
+            encoded_positions.add(position)
             values = kept.iloc[:, [position]]
             missing = values.iloc[:, 0].isna().to_numpy()
             # A missing category is NaN in its columns, which then read
@@ -4492,8 +4494,25 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                             )
                         )
             parts.append(block)
+        if check_unseen and stored_cats:
+            for position, (found, declared) in stored_cats.items():
+                if position in encoded_positions or position >= kept.shape[1]:
+                    continue
+                series = kept.iloc[:, position]
+                if not series.isna().all():
+                    encoded_unseen.append(
+                        (
+                            position,
+                            str(kept.columns[position]),
+                            series,
+                            found,
+                            declared,
+                        )
+                    )
         if encoded_unseen:
             _unseen.check_encoded_categoricals(encoded_unseen)
+        if not (self.table_numeric_ or self.table_encoders_):
+            return np.empty((len(rest), 0))
         return np.hstack(parts)
 
     def _spread(self, n_tabular: int) -> _typing.FloatArray:
@@ -4804,15 +4823,109 @@ def _context_mean(
     return np.where(count > 0, total / np.maximum(count, 1), fallback)
 
 
+# Entry and conditioning thresholds for the column-blocked row-Gram PCA route.
+_GRAM_MIN_ASPECT = 4
+_GRAM_TILE_BYTES = 32 * 1024 * 1024
+_GRAM_ERROR_BUDGET = 1e-6
+_GRAM_RANK_SAFETY = 100.0
+
+
+def _principal_components_svd(
+    standardized: _typing.FloatArray, n_components: int, eps: float
+) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
+    """Full-SVD principal components (exact scikit-learn ``PCA`` match)."""
+    mean = standardized.mean(axis=0)
+    centred = standardized - mean
+    try:
+        u, singular, vt = linalg.svd(centred, full_matrices=False)
+    except np.linalg.LinAlgError:
+        u, singular, vt = linalg.svd(
+            centred, full_matrices=False, lapack_driver="gesvd"
+        )
+    _, vt = extmath.svd_flip(u, vt, u_based_decision=False)
+    variances = singular**2 / (len(standardized) - 1)
+    tolerance = singular[0] * standardized.shape[1] * eps
+    # A constant source keeps its first component, so a Tabularizer always
+    # has a column.
+    n_kept = min(n_components, max(1, int((singular > tolerance).sum())))
+    return mean, vt[:n_kept], variances[:n_kept]
+
+
+def _principal_components_gram(
+    standardized: _typing.FloatArray, n_components: int, eps: float
+) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray] | None:
+    """Leading principal components via a column-blocked row-Gram matrix.
+
+    Centers column tiles before accumulating ``G = C @ C.T``, eigendecomposes
+    ``G``, checks conditioning and rank-cutoff proximity against the Gram
+    roundoff floor ``sqrt(p * u)``, and recovers only the ``n_kept`` right
+    singular vectors with row renormalization (no Gram-Schmidt pass).
+
+    Args:
+        standardized: Standardized rows, shape ``(n_rows, n_columns)``.
+        n_components: Maximum components to keep, at most
+            ``min(n_rows - 1, n_columns)``.
+        eps: Machine epsilon of the source's precision.
+
+    Returns:
+        ``(mean, components, variances)`` on success, or ``None`` if ``eigh``
+        fails or the a posteriori conditioning or rank-boundary gate triggers
+        a fallback to :func:`_principal_components_svd`.
+    """
+    n_rows, n_cols = standardized.shape
+    u_eps = float(np.finfo(np.float64).eps) / 2.0
+    mean = standardized.mean(axis=0)
+    tile_cols = min(n_cols, max(1, _GRAM_TILE_BYTES // max(8 * n_rows, 1)))
+    gram = np.zeros((n_rows, n_rows), dtype=np.float64)
+    for c0 in range(0, n_cols, tile_cols):
+        tile = standardized[:, c0 : c0 + tile_cols] - mean[c0 : c0 + tile_cols]
+        gram += tile @ tile.T
+    gram = 0.5 * (gram + gram.T)
+    try:
+        eigvals, left = linalg.eigh(gram)
+    except np.linalg.LinAlgError:
+        return None
+    eigvals = np.maximum(eigvals[::-1], 0.0)
+    left = left[:, ::-1]
+    singular = np.sqrt(eigvals)
+    variances = eigvals / (n_rows - 1)
+    if singular[0] == 0.0:
+        vt = np.zeros((1, n_cols), dtype=np.float64)
+        vt[0, 0] = 1.0
+        return mean, vt, np.array([0.0], dtype=np.float64)
+    tolerance = singular[0] * n_cols * eps
+    n_kept = min(n_components, max(1, int((singular > tolerance).sum())))
+    floor = math.sqrt(n_cols * u_eps)
+    if singular[n_kept - 1] < singular[0] * (
+        floor / math.sqrt(_GRAM_ERROR_BUDGET)
+    ):
+        return None
+    if (
+        n_kept < min(n_components, n_rows - 1)
+        and tolerance < _GRAM_RANK_SAFETY * floor * singular[0]
+    ):
+        return None
+    proj = (left[:, :n_kept] / singular[:n_kept]).T
+    vt = np.empty((n_kept, n_cols), dtype=np.float64)
+    for c0 in range(0, n_cols, tile_cols):
+        tile = standardized[:, c0 : c0 + tile_cols] - mean[c0 : c0 + tile_cols]
+        vt[:, c0 : c0 + tile_cols] = proj @ tile
+    norms = np.linalg.norm(vt, axis=1, keepdims=True)
+    vt /= np.maximum(norms, np.finfo(np.float64).tiny)
+    _, vt = extmath.svd_flip(None, vt, u_based_decision=False)
+    return mean, vt, variances[:n_kept]
+
+
 def _principal_components(
     standardized: _typing.FloatArray, n_components: int, eps: float
 ) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
     """The leading principal components of the rows of one source.
 
-    This is scikit-learn's ``PCA(svd_solver="full")``: the same SVD, sign
-    convention and variances. LAPACK's default driver, ``gesdd``, fails to
-    converge on some matrices and platforms; then the SVD runs again with the
-    ``gesvd`` driver.
+    Uses scikit-learn's ``PCA(svd_solver="full")`` (with ``gesdd -> gesvd``
+    fallback) for ordinary matrices. For very wide matrices (``p >= 4 * n``
+    and at least 256 MiB in float64), tries a column-blocked row-Gram
+    eigendecomposition first and falls back to the full SVD if ``eigh`` fails
+    or the conditioning or rank-cutoff safety gate triggers.
 
     Unlike scikit-learn's, it keeps only the components that the rows
     span, as :func:`numpy.linalg.matrix_rank` counts them at ``eps`` but
@@ -4835,21 +4948,16 @@ def _principal_components(
     Raises:
         numpy.linalg.LinAlgError: If neither driver converges.
     """
-    mean = standardized.mean(axis=0)
-    centred = standardized - mean
-    try:
-        u, singular, vt = linalg.svd(centred, full_matrices=False)
-    except np.linalg.LinAlgError:
-        u, singular, vt = linalg.svd(
-            centred, full_matrices=False, lapack_driver="gesvd"
+    n_rows, n_cols = standardized.shape
+    if n_cols >= _GRAM_MIN_ASPECT * n_rows and 8 * n_rows * n_cols >= (
+        _LARGE_TABLE_BYTES
+    ):
+        gram_result = _principal_components_gram(
+            standardized, n_components, eps
         )
-    _, vt = extmath.svd_flip(u, vt, u_based_decision=False)
-    variances = singular**2 / (len(standardized) - 1)
-    tolerance = singular[0] * standardized.shape[1] * eps
-    # A constant source keeps its first component, so a Tabularizer always
-    # has a column.
-    n_kept = min(n_components, max(1, int((singular > tolerance).sum())))
-    return mean, vt[:n_kept], variances[:n_kept]
+        if gram_result is not None:
+            return gram_result
+    return _principal_components_svd(standardized, n_components, eps)
 
 
 def _noise_edge(n_varying: int, n_rows: int) -> float:
@@ -6174,13 +6282,13 @@ def _table_encoders(
 
 def _table_encoder_categories(
     kept: pd.DataFrame | None,
-    encoders: Sequence[tuple[int, Any, int]],
 ) -> dict[int, tuple[pd.Index, pd.Index | None]]:
-    """Records fit-time present and declared categories for encoded columns."""
-    if kept is None or not encoders:
+    """Records fit-time present and declared categories for table columns."""
+    if kept is None:
         return {}
+    numeric = set(_numeric_positions(kept))
     out: dict[int, tuple[pd.Index, pd.Index | None]] = {}
-    for position, _, _ in encoders:
+    for position in (k for k in range(kept.shape[1]) if k not in numeric):
         series = kept.iloc[:, position]
         if isinstance(series.dtype, pd.CategoricalDtype):
             found = series.cat.remove_unused_categories().cat.categories
@@ -6234,6 +6342,159 @@ def _numeric_values(
     return frame.to_numpy(dtype=np.float64)
 
 
+# Minimum float64 table size (256 MiB) for large-table low-memory routes.
+_LARGE_TABLE_BYTES = 256 * 1024 * 1024
+# Byte budgets and row floor for chunked moments, standardization, projection,
+# and total-variance accumulation on wide embeddings.
+_MOMENT_CHUNK_BYTES = 32 * 1024 * 1024
+_PROJECT_CHUNK_BYTES = 32 * 1024 * 1024
+_PROJECT_MIN_ROWS = 16
+_VAR_CHUNK_BYTES = 16 * 1024 * 1024
+
+
+def _chunk_rows(
+    n_rows: int, n_cols: int, budget_bytes: int, min_rows: int = 1
+) -> int:
+    """Chooses a row-chunk size capped by ``budget_bytes`` in float64.
+
+    Args:
+        n_rows: Total number of rows to process.
+        n_cols: Number of columns per row.
+        budget_bytes: Target byte budget per chunk (8 bytes per entry).
+        min_rows: Minimum rows per chunk when ``n_rows`` allows it.
+
+    Returns:
+        Row count in ``[min(n_rows, min_rows), n_rows]``, or ``1`` if empty.
+    """
+    if n_rows <= 0:
+        return 1
+    per_row = max(8 * n_cols, 1)
+    return min(n_rows, max(min_rows, budget_bytes // per_row))
+
+
+def _standardize_source(
+    block: _typing.FloatArray,
+    rows: npt.NDArray[np.bool_],
+    mean: _typing.FloatArray,
+    scale: _typing.FloatArray,
+) -> tuple[_typing.FloatArray, npt.NDArray[np.bool_] | None]:
+    """Copies present rows of one item block and standardizes in place.
+
+    Isolated in a helper so loop temporaries do not stay alive on
+    :meth:`Tabularizer._fit_reduction`'s frame during PCA. Never mutates
+    ``block``.
+
+    Args:
+        block: Raw item-block matrix, shape (n_all_rows, n_cols).
+        rows: Boolean mask selecting present rows, shape (n_all_rows,).
+        mean: Column means, shape (n_cols,).
+        scale: Column scales (at least 1 for constant columns), shape (n_cols,).
+
+    Returns:
+        A tuple ``(standardized, observed)``: owned float64 array of shape
+        (n_present, n_cols) with ``NaN`` entries set to ``0.0``, and either
+        ``None`` if no entry is ``NaN`` or a bool observation mask of shape
+        (n_present, n_cols).
+    """
+    buf = (
+        np.array(block, dtype=np.float64, copy=True)
+        if bool(rows.all())
+        else block[rows].astype(np.float64, copy=True)
+    )
+    n_rows, n_cols = buf.shape
+    step = _chunk_rows(n_rows, n_cols, _MOMENT_CHUNK_BYTES)
+    has_nan = any(
+        bool(np.isnan(buf[start : start + step]).any())
+        for start in range(0, n_rows, step)
+    )
+    if not has_nan:
+        buf -= mean
+        buf /= scale
+        return buf, None
+    obs = np.empty(buf.shape, dtype=bool)
+    for start in range(0, n_rows, step):
+        chunk = buf[start : start + step]
+        mask = obs[start : start + step]
+        np.isnan(chunk, out=mask)
+        np.logical_not(mask, out=mask)
+        missing = ~mask
+        chunk[missing] = 0.0
+        chunk -= mean
+        chunk /= scale
+        chunk[missing] = 0.0
+    return buf, obs
+
+
+def _standardize_table(
+    others: _typing.FloatArray,
+    mean: _typing.FloatArray,
+    scale: _typing.FloatArray,
+) -> _typing.FloatArray:
+    """Copies the numeric table block and standardizes in place by row chunk.
+
+    Never mutates ``others``. Non-finite inputs and any overflow after division
+    are replaced with ``0.0``.
+
+    Args:
+        others: Raw table matrix, shape (n_rows, n_cols).
+        mean: Column means, shape (n_cols,).
+        scale: Column scales, shape (n_cols,).
+
+    Returns:
+        Owned standardized float64 array, shape (n_rows, n_cols).
+    """
+    buf = np.array(others, dtype=np.float64, copy=True)
+    n_rows, n_cols = buf.shape
+    if n_rows and n_cols:
+        step = _chunk_rows(n_rows, n_cols, _MOMENT_CHUNK_BYTES)
+        for start in range(0, n_rows, step):
+            chunk = buf[start : start + step]
+            finite = np.isfinite(chunk)
+            if bool(finite.all()):
+                chunk -= mean
+                chunk /= scale
+            else:
+                invalid = ~finite
+                chunk[invalid] = 0.0
+                chunk -= mean
+                chunk /= scale
+                chunk[invalid] = 0.0
+            post_finite = np.isfinite(chunk)
+            if not bool(post_finite.all()):
+                chunk[~post_finite] = 0.0
+    return buf
+
+
+def _finite_moments_tile(
+    values: _typing.FloatArray, eps: float
+) -> tuple[_typing.FloatArray, _typing.FloatArray, npt.NDArray[np.bool_]]:
+    """The mean and standard deviation of each column in one tile.
+
+    Args:
+        values: Column slice of one source in the context, shape
+            ``(n_rows, n_tile_columns)``.
+        eps: The machine epsilon of the precision the source was
+            computed in.
+
+    Returns:
+        A tuple ``(mean, scale, varies)``, each of shape
+        ``(n_tile_columns,)``.
+    """
+    finite = np.isfinite(values)
+    count = np.maximum(finite.sum(axis=0), 1)
+    mean = np.where(finite, values, 0.0).sum(axis=0) / count
+    variance = np.where(finite, values - mean, 0.0) ** 2
+    scale = np.sqrt(variance.sum(axis=0) / count)
+    # Equal values are constant whatever the rounding of their mean, whose
+    # error grows with the rows summed. A column constant but for rounding
+    # has a scale of that rounding, relative to its value: a column in
+    # small units still varies.
+    highest = values.max(axis=0, where=finite, initial=-np.inf)
+    lowest = values.min(axis=0, where=finite, initial=np.inf)
+    varying = (highest > lowest) & (scale > 10 * eps * np.abs(mean))
+    return mean, np.where(varying, scale, 1.0), varying
+
+
 def _finite_moments(
     values: _typing.FloatArray, eps: float
 ) -> tuple[_typing.FloatArray, _typing.FloatArray, npt.NDArray[np.bool_]]:
@@ -6252,19 +6513,28 @@ def _finite_moments(
         scale is at most ``10 * eps * |mean|``; and whether each column
         varies.
     """
-    finite = np.isfinite(values)
-    count = np.maximum(finite.sum(axis=0), 1)
-    mean = np.where(finite, values, 0.0).sum(axis=0) / count
-    variance = np.where(finite, values - mean, 0.0) ** 2
-    scale = np.sqrt(variance.sum(axis=0) / count)
-    # Equal values are constant whatever the rounding of their mean, whose
-    # error grows with the rows summed. A column constant but for rounding
-    # has a scale of that rounding, relative to its value: a column in
-    # small units still varies.
-    highest = values.max(axis=0, where=finite, initial=-np.inf)
-    lowest = values.min(axis=0, where=finite, initial=np.inf)
-    varying = (highest > lowest) & (scale > 10 * eps * np.abs(mean))
-    return mean, np.where(varying, scale, 1.0), varying
+    n_rows, n_cols = values.shape
+    step = max(2, _MOMENT_CHUNK_BYTES // max(8 * n_rows, 1))
+    if n_cols <= step:
+        return _finite_moments_tile(values, eps)
+    mean = np.empty(n_cols, dtype=np.float64)
+    scale = np.empty(n_cols, dtype=np.float64)
+    varying = np.empty(n_cols, dtype=bool)
+    start = 0
+    while start < n_cols:
+        end = min(start + step, n_cols)
+        # Avoid a 1-column trailing tile, which numpy can sum in a different
+        # order than a multi-column slice.
+        if n_cols - end == 1:
+            end = n_cols
+        tile_mean, tile_scale, tile_varying = _finite_moments_tile(
+            values[:, start:end], eps
+        )
+        mean[start:end] = tile_mean
+        scale[start:end] = tile_scale
+        varying[start:end] = tile_varying
+        start = end
+    return mean, scale, varying
 
 
 def _frame(X: Any) -> pd.DataFrame:  # noqa: GS030 - scikit-learn's X, y.
@@ -6612,7 +6882,8 @@ def _standardized(
         (n_rows, n_item_sources), one column per source of items, an
         embedding or a block of statistics.
     """
-    wide = _side_by_side(blocks, others)
+    # _standardized never mutates wide, so a single block needs no copy.
+    wide = blocks[0] if len(blocks) == 1 else _side_by_side(blocks, others)
     xp = array_api_compat.array_namespace(wide)
     absent = (
         xp.stack([xp.all(xp.isnan(block), axis=1) for block in blocks], axis=1)
@@ -6778,6 +7049,31 @@ class _Standardizing(abc.ABC):
         Returns:
             The columns, of that kind and of shape (n_rows, n_columns).
         """
+        n_rows = others.shape[0]
+        total_width = sum(block.shape[1] for block in blocks) + others.shape[1]
+        if (
+            self.rowwise
+            and n_rows > 0
+            and total_width > 0
+            and 8 * n_rows * total_width >= _LARGE_TABLE_BYTES
+            and not array_api_compat.is_torch_array(others)
+            and all(not array_api_compat.is_torch_array(b) for b in blocks)
+        ):
+            step = _chunk_rows(
+                n_rows, total_width, _PROJECT_CHUNK_BYTES, _PROJECT_MIN_ROWS
+            )
+            if n_rows > step:
+                parts = [
+                    self(
+                        *_standardized(
+                            [block[start : start + step] for block in blocks],
+                            others[start : start + step],
+                            *moments,
+                        )
+                    )
+                    for start in range(0, n_rows, step)
+                ]
+                return np.concatenate(parts, axis=0)
         return self(*_standardized(blocks, others, *moments))
 
     @abc.abstractmethod
@@ -6892,7 +7188,11 @@ class _Components(_Standardizing):
             The columns, of the kind of ``others`` and of shape (n_rows,
             n_kept + n_raw_columns).
         """
-        reduced = super().reduce(blocks, others, moments)
+        reduced = (
+            others[:, :0]
+            if not self.spans
+            else super().reduce(blocks, others, moments)
+        )
         if not self.raw:
             return reduced
         passed = [

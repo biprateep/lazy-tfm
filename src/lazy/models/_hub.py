@@ -372,12 +372,24 @@ class Checkpoint:
     def _missing_offline(self) -> FileNotFoundError:
         """Clear offline error naming missing weights and how to cache them."""
         name = self.display_name or self.repo_id
+        location = (
+            f"{self.repo_id}@{self.revision}" if self.revision else self.repo_id
+        )
         if self.backend:
-            cmd = f"lazy download {self.backend}"
-            if self.key != self.backend:
-                cmd += f"` (or `lazy download {self.key}"
+            _, defaults = tables(self.backend)
+            is_default = (
+                defaults.get(self.backend) == self.version
+                and self.task != "classification"
+            )
+            if is_default and self.key != self.backend:
+                cmd = (
+                    f"`lazy download {self.backend}`"
+                    f" (or `lazy download {self.key}`)"
+                )
+            else:
+                cmd = f"`lazy download {self.key}`"
             step = (
-                f"go online or run `{cmd}` while online to download them into "
+                f"go online or run {cmd} while online to download them into "
                 "the local Hugging Face cache"
             )
         else:
@@ -385,7 +397,7 @@ class Checkpoint:
                 "go online to download them into the local Hugging Face cache"
             )
         return FileNotFoundError(
-            f"The {name} weights ({self.repo_id}) are not in the local "
+            f"The {name} weights ({location}) are not in the local "
             f"Hugging Face cache; {step}."
         )
 

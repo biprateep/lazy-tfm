@@ -887,6 +887,68 @@ def test_fitting_a_transposed_multi_channel_series_warns():
         lazy.time.Statistics().fit([np.ones(3)])
 
 
+def test_short_first_item_before_longer_series_does_not_warn_of_transposition():
+    short = np.ones((1, 5))
+    long_series = np.ones((80, 5))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", lazy.LazyWarning)
+        for encoder in (
+            lazy.time.Statistics(),
+            lazy.time.Statistics(n_channels=5),
+            lazy.time.PowerSpectrum(),
+            lazy.time.CrossChannel(),
+        ):
+            sklearn_base.clone(encoder).fit([short, long_series])
+            sklearn_base.clone(encoder).fit([long_series, short])
+        lazy.time.Statistics().fit(
+            [None, short, np.full((80, 5), np.nan), long_series]
+        )
+        lazy.time.Statistics().fit(
+            [pd.DataFrame(short), pd.DataFrame(long_series)]
+        )
+        lazy.time.Statistics().fit(np.ones((2, 80, 5)))
+        lazy.time.Statistics().fit([np.ones((5, 5))])
+        lazy.time.Statistics().fit([None, np.full((3, 100), np.nan)])
+        lazy.time.Statistics().fit(np.full((2, 3, 100), np.nan))
+        lazy.time.Statistics().fit([np.ones((10, 5)), np.ones((10, 20))])
+        lazy.time.Statistics().fit([np.ones((10, 20)), np.ones((10, 5))])
+
+
+def test_transposed_table_warns_regardless_of_item_order():
+    for table in (
+        [np.ones((3, 100)), np.ones((3, 100))],
+        np.ones((2, 3, 100)),
+        [pd.DataFrame(np.ones((3, 100))), pd.DataFrame(np.ones((3, 100)))],
+    ):
+        with pytest.warns(lazy.LazyWarning, match=r"\(length, n_channels\)"):
+            lazy.time.Statistics().fit(table)
+
+    for first_pair, second_pair in (
+        (
+            [np.ones((1, 5)), np.ones((3, 5))],
+            [np.ones((3, 5)), np.ones((1, 5))],
+        ),
+        (
+            [np.ones((3, 50)), np.ones((3, 100))],
+            [np.ones((3, 100)), np.ones((3, 50))],
+        ),
+        (
+            [None, np.ones((3, 100)), np.full((80, 100), np.nan)],
+            [np.full((80, 100), np.nan), np.ones((3, 100)), None],
+        ),
+    ):
+        with warnings.catch_warnings(record=True) as rec_a:
+            warnings.simplefilter("always")
+            lazy.time.Statistics().fit(first_pair)
+        with warnings.catch_warnings(record=True) as rec_b:
+            warnings.simplefilter("always")
+            lazy.time.Statistics().fit(second_pair)
+        assert len(rec_a) == 1
+        assert len(rec_b) == 1
+        assert str(rec_a[0].message) == str(rec_b[0].message)
+        assert "(length, n_channels)" in str(rec_a[0].message)
+
+
 def test_one_dimensional_time_series_keeps_names_shapes_and_cache_identity():
     assert lazy.time.Statistics()._width() == len(lazy.time.STATISTICS)
     assert lazy.time.PowerSpectrum(n_octaves=4)._width() == 7

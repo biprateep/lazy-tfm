@@ -25,6 +25,7 @@ import uuid
 
 import _budget_study_summary as _bss
 import _common
+import _fresh_corruption
 import budget_study
 import numpy as np
 import pandas as pd
@@ -123,6 +124,7 @@ DESIGN_GRID: dict[str, dict[str, Any]] = {
 }
 DESIGN_ARMS: tuple[str, ...] = tuple(DESIGN_GRID)
 ARMS: tuple[str, ...] = (*BASELINE_ARMS, *DESIGN_ARMS)
+CORRUPTION_ARM = "design_fresh_corrupted"
 CONFIRM_MIN_GAIN_RATIO, CONFIRM_TABLE_WORSE_RATIO = 0.99, 1.02
 CONFIRM_MAX_WORSE_TABLES = 3
 COLUMNS: tuple[str, ...] = (
@@ -447,6 +449,16 @@ def build_estimator(
         return lazy.make_pipeline(
             lazy.Tabularizer(tab_cols, reducer=red, random_state=seed), model
         )
+    if arm == CORRUPTION_ARM:
+        red = encoders.AdaptiveReducer(resample_queries=True, random_state=seed)
+        tab_c = _fresh_corruption.CorruptingTabularizer(
+            tab_cols,
+            reducer=red,
+            corruption=_fresh_corruption.FreshCorruptionConfig(),
+            corruption_seed=seed,
+            random_state=seed,
+        )
+        return lazy.make_pipeline(tab_c, model)
     if arm == RIDGE_ARM:
         tab = CrossFittedRidgeTabularizer(
             dict(columns), n_ridge_folds, ridge_alphas, seed
@@ -510,7 +522,7 @@ def _fit_and_score_row(
             "score_seconds": t2 - t1,
             "n_features": int(final.n_features_in_),
         }
-        if arm == CURRENT_NETWORK or _is_design(arm):
+        if arm == CURRENT_NETWORK or _is_design(arm) or arm == CORRUPTION_ARM:
             kept = str(getattr(est[0], "kept_", ""))
             step = getattr(est[0], "best_step_", np.nan)
             found["kept"] = kept

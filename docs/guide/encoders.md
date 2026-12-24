@@ -1366,10 +1366,17 @@ predicts: its first weight is the columns' covariance with the targets, which
 a direction of large variance pulls on whenever it covaries with them at all
 in the sample.
 
+`"pls"` reads each source linearly. It chooses the number of components by
+the cross-validated $Q^2$, the $R^2$ of a linear regression on held-out rows,
+so it drops what only a nonlinear model can use. On MulTaBench, that left 1
+to 20 columns where `"pca"` kept 120, and `"pls"` had a higher CRPS in all 40
+runs of [issue #663](https://github.com/biprateep/lazy-tfm/issues/663): by
+7.3% at the median, and by 0.7% to 45.9% (8 tables, one split each).
+
 In the [budget study](https://github.com/biprateep/lazy-tfm/issues/738),
-`"pls"` was the only reduction that kept a synthetic signal in a direction of
-low variance. On the 8 real tables, it made the CRPS 5% worse on average. So
-use it only when you expect such a signal.
+`"pls"` made the CRPS 5% worse on average on 8 real tables. But it was the
+only reduction that kept a synthetic linear signal in a direction of low
+variance. So use it only when you expect such a signal.
 
 A random projection (`"random"`) keeps orthonormal directions of each source
 drawn uniformly at random: the Q of the QR decomposition of
