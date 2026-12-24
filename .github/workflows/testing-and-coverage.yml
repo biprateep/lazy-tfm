@@ -112,7 +112,7 @@ jobs:
         OMP_NUM_THREADS: "1"
         OPENBLAS_NUM_THREADS: "1"
         MKL_NUM_THREADS: "1"
-      run: .venv/bin/python -m pytest -n auto --dist loadfile --cov --cov-fail-under=93
+      run: .venv/bin/python -m pytest -n logical --dist loadfile --cov --cov-fail-under=93
 
   # The same build and checks the release runs, on every push and pull request,
   # so a packaging mistake surfaces here rather than on release day.
