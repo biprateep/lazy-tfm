@@ -185,10 +185,10 @@ pd.concat(
 ).set_index("model").T
 
 # %% [markdown]
-# We find that TabPFN-3.5 gives the lower CDE loss (-14.69 vs. -13.46), the
-# smaller scatter ($\sigma_\mathrm{IQR}$ of 0.0141 vs. 0.0149) and fewer
-# outliers (5.86% vs. 6.32%), while TabICL gives the smaller PIT statistics
-# (a KS statistic of 0.026 vs. 0.036), i.e., slightly better calibrated
+# We find that TabPFN-3.5 gives the lower CDE loss (-14.68 vs. -13.45), the
+# smaller scatter ($\sigma_\mathrm{IQR}$ of 0.0141 vs. 0.0150) and fewer
+# outliers (5.86% vs. 6.36%), while TabICL gives the smaller PIT statistics
+# (a KS statistic of 0.025 vs. 0.033), i.e., slightly better calibrated
 # PDFs.
 #
 # To see where the two models differ, we pick six galaxies at random from the
@@ -217,11 +217,12 @@ plt.show()
 # %% [markdown]
 # The figure shows the PDFs of both models for these six galaxies, with
 # their true redshifts as dashed lines. Five of the six have two or more
-# peaks (the top middle one has a single broad peak), and the two models place
+# peaks (the top left one has a single broad peak), and the two models place
 # the peaks at similar redshifts, although they often weigh them differently
 # and the TabICL PDFs are noisier. In one of them (bottom middle), the true
-# redshift lies under a small secondary peak, which is where a point estimate
-# fails while the PDF still holds the right answer.
+# redshift lies under the left of two well-separated peaks (a smaller
+# secondary peak for TabICL), which is where a point estimate can fail while
+# the PDF still holds the right answer.
 
 # %% [markdown]
 # ## A biased training set
@@ -307,10 +308,10 @@ table_biased
 
 # %% [markdown]
 # We see that adding 1,000 representative galaxies to the 10,000 biased ones
-# lowers the CDE loss from -13.42 to -13.83, the scatter from 0.0158 to
-# 0.0152 and the outlier fraction from 8.10% to 7.28%. The largest change is
+# lowers the CDE loss from -13.43 to -13.86, the scatter from 0.0159 to
+# 0.0150 and the outlier fraction from 8.00% to 7.20%. The largest change is
 # above $z = 1.5$, which holds 0.1% of the biased context but 3.8% of the test
-# galaxies, and where the outlier fraction falls from 70.4% to 58.2%.
+# galaxies, and where the outlier fraction falls from 69.3% to 56.6%.
 
 # %%
 fig, axes = plt.subplots(

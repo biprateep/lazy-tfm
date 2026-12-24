@@ -234,13 +234,12 @@ plt.show()
 # `yacht` (0.935 on 31 rows) stand noticeably above 0.68.
 #
 # The times are from this run, on an idle GPU, and they differ by more than an
-# order of magnitude between the models. After the first fits on `yacht` (which
-# include GPU start-up and weight loading for TabPFN-3.5, LimiX-2 and Kumo
-# Tabular Large), TabPFN-3.5-fast, TabPFN-3.5 and TabICLv2 each finish in under
-# about 1.5 s, Kumo Tabular Small and Large take about 1 to 2.5 s, and LimiX-2
-# takes a few to several seconds per dataset. TabFM does all of its work in
-# `predict_proba`, where it takes the longest of all (about 30 to 40 s). A
-# choice for real work should rest on several splits of the data at hand, and
+# order of magnitude between the models. The first fits on `yacht` include the
+# start-up of the GPU and the loading of the weights. After them, every model
+# but TabFM takes at most a few seconds per dataset, and LimiX-2 is the slowest
+# of those. TabFM does all of its work in `predict_proba`, where it takes tens
+# of seconds, the longest of all. A choice for real work should rest on several
+# splits of the data at hand, and
 # [Choosing a model](https://lazy-tfm.readthedocs.io/en/latest/guide/choosing.html)
 # gives our recommendations.
 
