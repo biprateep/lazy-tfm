@@ -375,6 +375,18 @@ def test_separate_dataframe_and_ndarray_pairs():
     assert res_nested.provenance.kind == "separate"
 
 
+def test_separate_list_rows_with_text_labels():
+    X_rows = [[1.0, 2.0], [3.0, 4.0]]
+    y_labels = ["cat", "dog"]
+    resolved = _validation.resolve_splits((X_rows, y_labels), _features(4))
+    assert resolved.provenance.kind == "separate"
+    assert resolved.provenance.n_splits == 0
+    assert not resolved.folds and isinstance(resolved.folds, tuple)
+    assert resolved.external is not None
+    assert resolved.external[0] is X_rows
+    assert resolved.external[1] is y_labels
+
+
 def test_arrays_are_readonly_and_survive_pickle_roundtrip():
     resolved = _validation.resolve_splits(
         model_selection.TimeSeriesSplit(n_splits=2, test_size=3), _features(12)
