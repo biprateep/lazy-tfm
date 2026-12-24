@@ -47,7 +47,9 @@ leaving each context row out::
     explanation.top(5)  # Each row's 5 most influential context rows.
 
 :func:`buildup` shows how one row's predicted distribution changes as its
-features are added one at a time, from none to all.
+features are added one at a time, from none to all. :func:`dependence` computes
+distributional partial-dependence and individual conditional expectation curves
+for one feature while holding all other columns at each row's observed values.
 
 The values of a score are of minus the score, so that a positive value
 means the feature, or the context row, improves the prediction. Explain rows
@@ -91,6 +93,12 @@ from lazy import distributions
 from lazy import grid as grid_lib
 from lazy import metrics
 from lazy import pipeline
+from lazy._dependence import (
+    Dependence,  # noqa: GS001 - re-exports the public name.
+)
+from lazy._dependence import (
+    dependence,  # noqa: GS001 - re-exports the public name.
+)
 from lazy.encoders import _base
 from lazy.encoders import _reading
 from lazy.encoders import _schema
@@ -116,9 +124,11 @@ __all__ = [
     "Barrier",
     "Buildup",
     "ContextExplanation",
+    "Dependence",
     "Explanation",
     "Metric",
     "buildup",
+    "dependence",
     "explain",
     "explain_context",
     "groups_by",

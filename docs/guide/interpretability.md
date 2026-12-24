@@ -1215,3 +1215,95 @@ its tabular panel, and the neighbours' influence, where what helps and what
 hurts the row are read side by side. The plots of the population, which
 average over the rows, draw negative bars solid, and the bar's direction
 shows the sign.
+
+## Dependence plots
+
+{func}`lazy.interp.dependence` measures how a fitted model's predicted
+distributions vary with one feature while every other feature stays fixed at
+each evaluated row's observed values. It calls `model.predict_distribution` in
+chunks of at most `chunk_size` rows and needs no refitting and no target `y`,
+so it works on every model that exposes `predict_distribution`:
+
+```python
+from lazy import interp
+from lazy import plotting
+
+dep = interp.dependence(model, X_test, "color", levels=(0.68, 0.95), rows=100)
+dep.table()
+drawn = dep.plot(ice=True)  # delegates to plotting.plot_dependence
+```
+
+### Per-row average definition
+
+For regression, {func}`lazy.interp.dependence` evaluates each row's predicted
+median and central-interval endpoints at quantile levels $(1 - c) / 2$ and
+$(1 + c) / 2$ for every coverage level $c$ in `levels`, then averages those
+per-row summaries across the evaluated rows:
+
+$$
+\bar{q}_\alpha(v) = \frac{1}{n}\sum_{i=1}^{n} \hat{F}_i^{-1}(\alpha \mid x_{i,j} = v).
+$$
+
+This is **not** the median or interval of the averaged mixture distribution
+$\frac{1}{n}\sum_{i=1}^{n} \hat{F}_i(\cdot \mid x_{i,j} = v)$. When rows sit
+in separated regimes, the average of per-row medians stays near the weighted
+average of the regime centers, whereas the median of the mixture shifts toward
+the denser regime and its interval spans the full spread between regimes.
+`Dependence` stores both the averaged curves (`median`, `lower[c]`, `upper[c]`)
+and the underlying per-row curves (`ice_median`, `ice_lower[c]`, `ice_upper[c]`),
+and {func}`lazy.plotting.plot_dependence` repeats this definition in
+`drawn.caption`.
+
+### Categorical ordering, single rows, and classification
+
+When `grid` is omitted, a column with a `pd.CategoricalDtype` uses all declared
+`cat.categories` in their declared order (even when non-alphabetical), string,
+object, and boolean columns use unique non-null values in appearance order, and
+numeric non-boolean columns use sorted unique finite values when at most
+`n_grid` exist or unique quantiles over `np.linspace(0.0, 1.0, n_grid)`
+otherwise. Columns that hold items (such as `np.ndarray`, `list`, `dict`,
+`set`, `PIL.Image.Image`, `pathlib.Path`, or columns declared as item columns
+by a fitted `Tabularizer`) raise `ValueError` stating that `dependence` needs
+a column of numbers or categories. The original `pd.CategoricalDtype` (and the
+dtypes of all other columns) are preserved in every chunk passed to
+`model.predict_distribution`, in `dep.table()`, and in the x-tick labels of
+{func}`lazy.plotting.plot_dependence`, which plots categories at integer
+positions `0..n_grid - 1`. Passing an explicit `grid` preserves its exact
+order and rejects values outside declared categorical levels.
+
+Numeric columns and ordered `pd.Categorical` columns (`dep.ordered=True`) are
+drawn with joined lines and shaded nested bands (labelled `mean row median` and
+`mean <pct> interval`). Unordered categories (`dep.ordered=False`: unordered
+`pd.Categorical`, strings, object categories, and booleans) and single-point
+grids draw points with vertical interval bars for regression and horizontally
+offset points for multi-class classification, without connecting lines or
+shaded bands. When creating a new figure (`ax=None`),
+{func}`lazy.plotting.plot_dependence` places the legend below the axes so it
+never covers the data.
+
+Pass `ice=True` to overlay individual rows behind the summary (subsampled
+deterministically to at most `max_ice` rows, 50 by default, and labelled
+`single rows (<k>)` for regression). Ordered and numeric features draw thin
+lines; unordered categories and single-point grids draw small jittered points
+with no connecting lines. Pass `level=` on regression to draw a subset of the
+stored bands, ordered widest to narrowest.
+
+For classifiers returning `CategoricalDistribution`, `dep.probabilities`
+averages each row's predicted class probabilities in the model's `classes_`
+order (falling back to the first chunk's `distribution.classes` if `classes_`
+is absent), zero-filling classes missing from a chunk and raising `ValueError`
+if an unknown class appears. `dep.table()` emits `p_<label>` columns in that
+same order, and {func}`lazy.plotting.plot_dependence` draws one line per class
+in `classes_` order (or a selected `classes=` subset), with optional per-class
+ICE curves.
+
+### Correlated features
+
+When the target feature is non-boolean numeric, `dependence` computes
+pairwise-finite Pearson correlations against every other non-boolean numeric
+column in the full `X` (skipping columns that are constant or have fewer than
+two paired finite rows). All columns with $|r| > 0.5$ are recorded in
+`dep.correlated_features`, sorted by descending $|r|$ (ties by column name),
+and trigger exactly one `LazyWarning` noting those columns and warning that
+some rows evaluated on the plot may not occur in practice. The same caveat is
+appended to `drawn.caption`.
