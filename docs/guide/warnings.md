@@ -27,7 +27,7 @@ lazy also issues warnings of other classes:
 
 | Class | Issued when |
 | ----- | ----------- |
-| `FutureWarning` | A deprecated name, argument or input is used: a boolean target under `task="auto"` (read as two classes on a classifier, or as a regression on 0 and 1 until a model supports classification), {class}`lazy.time.Spectrum` (renamed to {class}`lazy.time.PowerSpectrum`, removed in lazy 0.12), or deprecated encoder aliases such as `"time_spectrum"` (removed in lazy 0.12). |
+| `FutureWarning` | A deprecated name, argument or input is used: a boolean target under `task="auto"` (read as two classes on a classifier, or as a regression on 0 and 1 until a model supports classification), {class}`lazy.time.Spectrum` (renamed to {class}`lazy.time.PowerSpectrum`, removed in lazy 0.13), or deprecated encoder aliases such as `"time_spectrum"` (removed in lazy 0.13). |
 | `RuntimeWarning` | A cached checkpoint, loaded with downloads disabled, cannot be confirmed complete. The embedding cache of an encoder cannot be written, so the embeddings are computed without it. {func}`~lazy.models.tabpfn.bucket_masses` gets no regressor and some float32 bucket borders coincide. |
 | {class}`sklearn.exceptions.DataConversionWarning` | The target has shape `(n_samples, 1)` and is flattened, as in scikit-learn. |
 

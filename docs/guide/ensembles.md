@@ -164,7 +164,8 @@ grid is used: `"geometric"` pools normalized class probabilities in log space
 
 ## Learning member weights
 
-Equal weights (`weights=None`) remain the default. Learned weights are
+Equal weights (`weights=None`) stay the default, and no benchmark yet shows
+on which data learned weights win over equal weights. Learned weights are
 strictly opt-in, either inside {class}`~lazy.models.ensemble.LazyEnsembleModel`
 or standalone via {func}`~lazy.optimize_weights`:
 
@@ -210,7 +211,10 @@ where $s$ is the equal-pool validation CRPS for `"crps"` (so weights do not
 depend on target units) and $1$ for unitless scores (`"nll"`, `"log_loss"`,
 `"brier"`, `"rps"`). The default `0.0` turns the penalty off, and `math.inf`
 returns equal weights directly; reported `loss` and `equal_loss` are always
-unpenalized proper scores.
+unpenalized proper scores. Both `shrinkage` and `weight_shrinkage` are new, off
+by default (`0.0`), and have not yet been compared with equal or unpenalized
+learned weights ([#751](https://github.com/biprateep/lazy-tfm/issues/751)); a
+later release may change or remove them.
 
 When members contain an {class}`~lazy.encoders.AdaptiveReducer`,
 weight-learning validation rows remain isolated from each fold's fit and from
