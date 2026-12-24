@@ -81,6 +81,18 @@ as a Gaussian-process kernel) are refused. Local `cache` and `memory` paths are
 refused unless you pass `include_paths=True`. Fitted state and training context
 stay in trusted `pickle` or `joblib` files.
 
+## Choosing between a pickle and a config
+
+Use a trusted `pickle` or `joblib` file to restore a fitted pipeline, and
+{func}`lazy.to_config` / {func}`lazy.from_config` to share unfitted settings:
+
+| Aspect | Trusted fitted file (`pickle` / `joblib`) | Unfitted JSON config (`to_config` / `from_config`) |
+| --- | --- | --- |
+| What is stored | Parameters, fitted attributes (`provenance_`, `classes_`, `weights_`, adapters, schema, bags), and the context rows. | Unfitted constructor settings, `schema_version`, `lazy_version`, and `sklearn_version` only. |
+| Privacy of context rows | Carries the training rows that each member saw, so treat the file with the same access and privacy rules as the training data. | Carries no context rows, fitted weights, or RNG state; user-supplied settings such as `y_grid` and `class_prior` are exported. |
+| Trust boundary | Arbitrary code execution on load; open only files from a source you trust. | Strict RFC 8259 JSON resolved exclusively against a static allowlist of public `lazy` and `scikit-learn` estimators. |
+| Offline weights | Does not embed network weights. With `HF_HUB_OFFLINE=1`, reloads reuse pinned `repo@revision` checkpoints warmed via `lazy download <key>`, raising `FileNotFoundError` naming the repository, revision, and download command if missing. | No weights are read until the rebuilt estimator is fitted and predicts. |
+
 ## Across versions
 
 Loading does not check which versions of lazy and of the backend's package
