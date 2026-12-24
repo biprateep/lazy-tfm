@@ -220,6 +220,16 @@ _ValueFunction = Callable[[npt.NDArray[np.bool_]], _typing.FloatArray]
 # each explained row.
 _DistributionFunction = Callable[[npt.NDArray[np.bool_]], Any]
 
+# A user-defined summary of a predicted distribution, returning a 1-D real
+# numeric array of length ``len(distribution)``.
+_TargetCallable = Callable[
+    [distributions.Distribution | distributions.CategoricalDistribution],
+    npt.ArrayLike,
+]
+_MetricInput = (
+    str | Sequence[str] | _TargetCallable | Mapping[str, _TargetCallable]
+)
+
 # A method's attributions: the values, shape (n_metrics, n_rows,
 # n_features); the scores with every feature and with none, each shape
 # (n_metrics, n_rows), the latter None where there is none; and any draws
@@ -387,6 +397,126 @@ def _check_metric(metric: str | Sequence[str]) -> tuple[Metric, ...]:
     if len(set(canonical_names)) < len(canonical_names):
         raise ValueError(f"metric names a metric twice: {metric=}")
     return tuple(built)
+
+
+def _is_callable_metric(metric: Any) -> bool:
+    """Whether ``metric`` specifies custom callable target(s)."""
+    return callable(metric) or isinstance(metric, Mapping)
+
+
+def _callable_target_name(fn: Callable[..., Any]) -> str:
+    """Derives the metric name for a bare callable target."""
+    raw = getattr(fn, "__name__", "")
+    if isinstance(raw, str) and raw.strip() and raw != "<lambda>":
+        return raw
+    return "target"
+
+
+def _check_callable_metric(
+    metric: _TargetCallable | Mapping[str, _TargetCallable],
+) -> tuple[tuple[Metric, ...], dict[str, _TargetCallable]]:
+    """Validates a bare callable target or a mapping of named targets.
+
+    Args:
+        metric: A callable mapping a distribution to a 1-D real numeric array
+            of length ``len(distribution)``, or a non-empty mapping from
+            non-empty strings to such callables.
+
+    Returns:
+        A pair ``(metrics, targets)`` preserving key order, where each
+        :class:`Metric` has ``directed=False`` and ``units="custom units"``.
+
+    Raises:
+        ValueError: If the mapping is empty or contains an empty string key.
+        TypeError: If a mapping key is not a ``str`` or a value is not
+            callable.
+    """
+    if callable(metric):
+        name = _callable_target_name(metric)
+        targets: dict[str, _TargetCallable] = {name: metric}
+    else:
+        if not metric:
+            raise ValueError("metric mapping must be non-empty")
+        targets = {}
+        for key, fn in metric.items():
+            if not isinstance(key, str):
+                raise TypeError(
+                    "metric mapping keys must be non-empty strings, got "
+                    f"{type(key).__name__}: {key!r}"
+                )
+            if not key.strip():
+                raise ValueError(
+                    f"metric mapping keys must be non-empty strings: {key!r}"
+                )
+            if not callable(fn):
+                raise TypeError(
+                    f"metric mapping value for {key!r} must be callable, got "
+                    f"{type(fn).__name__}"
+                )
+            targets[key] = fn
+    built = tuple(
+        Metric(name, name, "custom units", directed=False) for name in targets
+    )
+    return built, targets
+
+
+def _refuse_callable_gradient(
+    targets: Mapping[str, _TargetCallable] | None,
+    method: str,
+    *,
+    supported: str,
+) -> None:
+    """Refuses callable targets on gradient methods before running passes."""
+    if not targets or method not in _GRADIENT_METHODS:
+        return
+    names = ", ".join(repr(name) for name in targets)
+    plural = "s" if len(targets) != 1 else ""
+    raise ValueError(
+        f"callable metric target{plural} ({names}) cannot be used with "
+        f"method={method!r}; use a gradient-free method: {supported}"
+    )
+
+
+def _eval_callable_target(
+    name: str,
+    fn: _TargetCallable,
+    distribution: Any,
+) -> _typing.FloatArray:
+    """Evaluates and validates a callable target on ``distribution``.
+
+    Args:
+        name: Target name, used in validation errors.
+        fn: User callable mapping ``distribution`` to a 1-D real numeric array.
+        distribution: Predicted continuous or categorical distribution of
+            length ``n_rows``.
+
+    Returns:
+        Validated 1-D ``float64`` array of shape ``(len(distribution),)``.
+
+    Raises:
+        ValueError: If the return value cannot be converted to a 1-D real
+            numeric ``float64`` array of length ``len(distribution)``.
+    """
+    expected = len(distribution)
+    raw = fn(distribution)
+    try:
+        arr = np.asarray(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"callable target {name!r} must return a 1-D real numeric float64 "
+            f"array of shape ({expected},), got {type(raw).__name__}"
+        ) from exc
+    if arr.dtype.kind not in ("f", "i", "u"):
+        raise ValueError(
+            f"callable target {name!r} must return a 1-D real numeric float64 "
+            f"array of shape ({expected},), got dtype {arr.dtype}"
+        )
+    if arr.ndim != 1 or arr.shape[0] != expected:
+        raise ValueError(
+            f"callable target {name!r} must return a 1-D real numeric float64 "
+            f"array of shape ({expected},), got shape {arr.shape}"
+        )
+    return np.asarray(arr, dtype=np.float64)
 
 
 def _check_class_metric_syntax(
@@ -1653,7 +1783,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
     X_context: Any = None,
     y_context: npt.ArrayLike | None = None,
     *,
-    metric: str | Sequence[str] = "auto",
+    metric: _MetricInput = "auto",
     method: str = "auto",
     groups: Mapping[str, Sequence[str]] | None = None,
     expand: Mapping[str, Any] | None = None,
@@ -1828,15 +1958,23 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         y_context: Its true targets, shape (n_context,).
         metric: What to attribute, one name of :data:`METRICS`, a parametric
             target (``"quantile:<q>"``, ``"width:<c>"``, ``"cdf:<t>"``, or
-            ``"sf:<t>"``), or for classifiers :data:`CLASS_METRICS` /
-            ``"p:<label>"``, or a list of them. Scores of
+            ``"sf:<t>"``), for classifiers :data:`CLASS_METRICS` /
+            ``"p:<label>"``, a list of them, a callable taking the predicted
+            distribution and returning a 1-D real numeric array of length
+            ``len(distribution)``, or a non-empty mapping from non-empty string
+            names to such callables (preserving key order). Bare callables
+            use ``__name__`` when non-empty and not ``"<lambda>"``, else
+            ``"target"``. Callable targets work with ``y=None``, need no
+            ``y_grid``, and are supported only by gradient-free methods
+            (``"loco"``, ``"permutation"``, and ``"shapley"``). Scores of
             :data:`lazy.metrics.DENSITY_SCORES` /
             :data:`lazy.metrics.CLASS_SCORES` are attributed as minus the
             score at each row's true target; predictions (``"mean"``,
             ``"median"``, ``"std"``, ``"entropy"``, ``"quantile:<q>"``,
             ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``, ``"p_true"``,
-            ``"p:<label>"``) have no direction. Continuous ``"entropy"`` is
-            evaluated on ``y_grid``; classifier ``"entropy"`` is exact.
+            ``"p:<label>"``) and callable targets have no direction.
+            Continuous ``"entropy"`` is evaluated on ``y_grid``; classifier
+            ``"entropy"`` is exact.
             ``"auto"``, the default, picks the task's proper score matching
             ``score``'s metric: ``"crps"`` for regression (evaluated on the
             model's grid here, whereas ``score`` uses the native distribution
@@ -1938,14 +2076,18 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
             not one of the model's stages, the members of an ensemble
             differ up to it, ``at`` leaves a barrier between the stage
             (including explicit ``"input"``) and a gradient method's model,
-            ``y`` is ``None`` for a score or ``"p_true"``, a quantile-based
+            ``y`` is ``None`` for a score or ``"p_true"``, a callable target
+            is passed to a gradient method or returns something other than a
+            1-D real numeric array of length ``len(distribution)``, a metric
+            mapping is empty or has an empty string key, a quantile-based
             target (``"median"``, ``"quantile:<q>"``, ``"width:<c>"``) hits
             zero density under a gradient method (the error names the row of
             ``X``, the target, and a removal method), or ``expand``
             asks for what the stage does not hold, such as the elements of
             texts.
         TypeError: If ``n_permutations``, ``n_repeats`` or ``n_steps`` is
-            not an integer.
+            not an integer, or a metric mapping has a non-string key or a
+            non-callable value.
         sklearn.exceptions.NotFittedError: If ``method`` is
             ``"permutation"`` or a gradient method, or ``exact`` is
             ``False`` on a pipeline, and ``model`` is not fitted.
@@ -1961,12 +2103,24 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         y_context,
         uses_fitted=resolved_method in ("permutation", *_GRADIENT_METHODS),
     )
-    metric_spec: tuple[str, ...] | tuple[Metric, ...] = (
-        _check_class_metric_syntax(metric)
-        if classifies
-        else _check_metric(metric)
-    )
-    _check_y_for_metrics(y, metric_spec, classifies=classifies)
+    targets: dict[str, _TargetCallable] | None = None
+    if _is_callable_metric(metric):
+        metric_spec: tuple[str, ...] | tuple[Metric, ...]
+        metric_spec, targets = _check_callable_metric(
+            typing.cast(_TargetCallable | Mapping[str, _TargetCallable], metric)
+        )
+        _refuse_callable_gradient(
+            targets,
+            resolved_method,
+            supported="'loco', 'permutation', or 'shapley'",
+        )
+    else:
+        metric_spec = (
+            _check_class_metric_syntax(typing.cast(str | Sequence[str], metric))
+            if classifies
+            else _check_metric(typing.cast(str | Sequence[str], metric))
+        )
+        _check_y_for_metrics(y, metric_spec, classifies=classifies)
     method = _check_method(method, X_context, y_context)
     _check_options(
         method,
@@ -2000,6 +2154,7 @@ def explain(  # noqa: GS030 - scikit-learn's X, y.
         n_repeats=n_repeats,
         n_steps=n_steps,
         baseline=baseline,
+        targets=targets,
     )
     explanation = _explain(
         run,
@@ -2237,6 +2392,7 @@ class _Run:
     baseline: _typing.FloatArray | None
     classes: npt.NDArray[Any] | None = None
     entropy_grid: grid_lib.Grid | None = None
+    targets: Mapping[str, _TargetCallable] | None = None
 
 
 def _checked_run(
@@ -2253,6 +2409,7 @@ def _checked_run(
     n_repeats: int | None = None,
     n_steps: int | None = None,
     baseline: npt.ArrayLike | None = None,
+    targets: Mapping[str, _TargetCallable] | None = None,
 ) -> _Run:
     """Checks the baseline, targets and context, and resolves metrics and grid.
 
@@ -2271,6 +2428,7 @@ def _checked_run(
         n_steps: ``n_steps`` as given.
         baseline: ``baseline`` as given, ``None`` but for a gradient
             method.
+        targets: Optional mapping from metric name to callable target.
 
     Returns:
         The checked arguments of the run.
@@ -2283,7 +2441,6 @@ def _checked_run(
     checked = _check_baseline(baseline)
     classes: npt.NDArray[Any] | None = None
     if classifies:
-        names = typing.cast(tuple[str, ...], metric_spec)
         if method == "permutation":
             validation.check_is_fitted(prepared.model)
             context = None
@@ -2304,7 +2461,11 @@ def _checked_run(
             if y is None
             else _check_class_targets(y, len(prepared.X), classes)
         )
-        attributed = _resolve_class_metrics(names, classes, ordered)
+        if targets is not None:
+            attributed = typing.cast(tuple[Metric, ...], metric_spec)
+        else:
+            names = typing.cast(tuple[str, ...], metric_spec)
+            attributed = _resolve_class_metrics(names, classes, ordered)
         grid = None
         entropy_grid = None
     else:
@@ -2312,7 +2473,9 @@ def _checked_run(
         checked_y = (
             None if y is None else _inputs.check_target(y, len(prepared.X))
         )
-        needs_grid = any(m.directed or m.name == "entropy" for m in attributed)
+        needs_grid = not targets and any(
+            m.directed or m.name == "entropy" for m in attributed
+        )
         if method == "permutation":
             validation.check_is_fitted(prepared.model)
             context = None
@@ -2355,6 +2518,7 @@ def _checked_run(
         checked,
         classes,
         entropy_grid,
+        targets,
     )
 
 
@@ -2423,6 +2587,7 @@ def _explain(
                 classes=run.classes,
                 entropy_grid=entropy_grid,
                 empty_entropy_rows=empty_entropy_rows,
+                targets=run.targets,
             )
             return values, full, None, draws
 
@@ -2479,6 +2644,7 @@ def _explain(
                 classes=run.classes,
                 entropy_grid=entropy_grid,
                 empty_entropy_rows=empty_entropy_rows,
+                targets=run.targets,
             )
             if method == "loco":
                 return *_loco(value_function, n_features), None, None
@@ -2576,7 +2742,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     X_context: Any = None,
     y_context: npt.ArrayLike | None = None,
     *,
-    metric: str | Sequence[str] = "auto",
+    metric: _MetricInput = "auto",
     method: str = "gradient",
     y_grid: grid_lib.GridLike = None,
     baseline: npt.ArrayLike | None = None,
@@ -2637,7 +2803,8 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         X_context: The context, shape (n_context, n_columns), with the
             columns of ``X``.
         y_context: Its true targets, shape (n_context,).
-        metric: What to attribute, as :func:`explain` takes it.
+        metric: What to attribute, as :func:`explain` takes it. Callable and
+            mapping targets are supported only for ``method="loo"``.
         method: One of :data:`CONTEXT_METHODS`.
         y_grid: The grid on which continuous density scores and continuous
             ``"entropy"`` are computed; ``"native"`` resolves to the fitted
@@ -2682,7 +2849,10 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
     Raises:
         ValueError: If an argument is not as described above, ``X_context``
             or ``y_context`` is omitted, ``y`` is ``None`` for a score or
-            ``"p_true"``, an option is given to the method that does not
+            ``"p_true"``, a callable target is passed to ``method="gradient"``
+            or returns something other than a 1-D real numeric array of
+            length ``len(distribution)``, a metric mapping is empty or has an
+            empty string key, an option is given to the method that does not
             use it, a quantile-based target (``"median"``, ``"quantile:<q>"``,
             ``"width:<c>"``) hits zero density under ``method="gradient"``
             (the error names the row of ``X``, the target, and ``"loo"``),
@@ -2691,21 +2861,39 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             has no differentiable forward pass, ``exact=False`` is given
             where only the whole model refits, or the fitted pipeline of
             ``exact=False`` was not fitted on ``X_context``.
+        TypeError: If a metric mapping has a non-string key or a non-callable
+            value.
         sklearn.exceptions.NotFittedError: If ``method`` is ``"gradient"``
             and ``model`` is not fitted.
     """
     classifies = _is_classification_run(
         model, y, y_context, uses_fitted=method == "gradient"
     )
-    metric_names = _check_class_metric_syntax(metric) if classifies else None
-    attributed = () if classifies else _check_metric(metric)
-    _check_y_for_metrics(
-        y,
-        typing.cast(tuple[str, ...], metric_names)
-        if classifies
-        else attributed,
-        classifies=classifies,
-    )
+    targets: dict[str, _TargetCallable] | None = None
+    if _is_callable_metric(metric):
+        attributed, targets = _check_callable_metric(
+            typing.cast(_TargetCallable | Mapping[str, _TargetCallable], metric)
+        )
+        _refuse_callable_gradient(targets, method, supported="'loo'")
+        metric_names: tuple[str, ...] | None = None
+    else:
+        metric_names = (
+            _check_class_metric_syntax(typing.cast(str | Sequence[str], metric))
+            if classifies
+            else None
+        )
+        attributed = (
+            ()
+            if classifies
+            else _check_metric(typing.cast(str | Sequence[str], metric))
+        )
+        _check_y_for_metrics(
+            y,
+            typing.cast(tuple[str, ...], metric_names)
+            if classifies
+            else attributed,
+            classifies=classifies,
+        )
     if method not in CONTEXT_METHODS:
         raise ValueError(f"method must be one of {CONTEXT_METHODS}: {method=}")
     _check_required_context(X_context, y_context, "explain_context")
@@ -2751,11 +2939,12 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         checked_y = (
             None if y is None else _check_class_targets(y, len(X), classes)
         )
-        attributed = _resolve_class_metrics(
-            typing.cast(tuple[str, ...], metric_names),
-            classes,
-            bool(context_targets.ordered),
-        )
+        if targets is None:
+            attributed = _resolve_class_metrics(
+                typing.cast(tuple[str, ...], metric_names),
+                classes,
+                bool(context_targets.ordered),
+            )
         grid: grid_lib.Grid | None = None
         entropy_grid: grid_lib.Grid | None = None
     else:
@@ -2824,6 +3013,7 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
             check=frozen,
             classes=classes,
             entropy_grid=entropy_grid,
+            targets=targets,
         )
     return ContextExplanation(
         method,
@@ -2949,7 +3139,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
     at: str | None = None,
     exact: bool | None = None,
     y_grid: grid_lib.GridLike = None,
-    metric: str | Sequence[str] = "auto",
+    metric: _MetricInput = "auto",
     random_state: int = 0,
 ) -> Buildup:
     """How one row's predicted distribution changes as features are added.
@@ -3026,9 +3216,11 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         metric: ``"auto"`` (the task's proper score, matching ``score``'s
             metric; evaluated on the model's grid for regression), a name of
             :data:`METRICS` or parametric target (``"quantile:<q>"``,
-            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``), or for classifiers
-            :data:`CLASS_METRICS` / ``"p:<label>"``, or a list of distinct
-            names.
+            ``"width:<c>"``, ``"cdf:<t>"``, ``"sf:<t>"``), for classifiers
+            :data:`CLASS_METRICS` / ``"p:<label>"``, a list of distinct names,
+            a callable taking the predicted distribution and returning a 1-D
+            real numeric array of length ``len(distribution)``, or a non-empty
+            mapping from non-empty string names to such callables.
         random_state: The seed of the column of noise of the first step.
 
     Returns:
@@ -3039,19 +3231,29 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
             ``None`` for a score or ``"p_true"``, ``row`` is not a position
             in ``X``, ``order`` names an unknown feature or one twice,
             ``explanation`` has other features, stage or rows,
-            ``max_features`` is not positive, or as :func:`explain` raises
-            for its other arguments.
-        TypeError: If ``row`` or ``max_features`` is not an integer.
+            ``max_features`` is not positive, a callable target returns
+            something other than a 1-D real numeric array of length
+            ``len(distribution)``, a metric mapping is empty or has an empty
+            string key, or as :func:`explain` raises for its other arguments.
+        TypeError: If ``row`` or ``max_features`` is not an integer, or a
+            metric mapping has a non-string key or a non-callable value.
         sklearn.exceptions.NotFittedError: If ``exact=False`` on a pipeline
             that is not fitted.
     """
     classifies = _is_classification_run(model, y, y_context)
-    metric_spec: tuple[str, ...] | tuple[Metric, ...] = (
-        _check_class_metric_syntax(metric)
-        if classifies
-        else _check_metric(metric)
-    )
-    _check_y_for_metrics(y, metric_spec, classifies=classifies)
+    callable_targets: dict[str, _TargetCallable] | None = None
+    if _is_callable_metric(metric):
+        metric_spec: tuple[str, ...] | tuple[Metric, ...]
+        metric_spec, callable_targets = _check_callable_metric(
+            typing.cast(_TargetCallable | Mapping[str, _TargetCallable], metric)
+        )
+    else:
+        metric_spec = (
+            _check_class_metric_syntax(typing.cast(str | Sequence[str], metric))
+            if classifies
+            else _check_metric(typing.cast(str | Sequence[str], metric))
+        )
+        _check_y_for_metrics(y, metric_spec, classifies=classifies)
     _check_required_context(X_context, y_context, "buildup")
     if max_features is not None:
         validation.check_scalar(
@@ -3077,7 +3279,9 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         prepared.y_context,
         y_grid,
         classifies=classifies,
+        targets=callable_targets,
     )
+    targets_map = run.targets
     targets: Any = run.y
     attributed = run.attributed
     grid = run.grid
@@ -3130,6 +3334,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
                 attributed,
                 classes=classes,
                 entropy_grid=entropy_grid,
+                targets=targets_map,
             ),
             len(names),
         )
@@ -3173,6 +3378,7 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
                     classes=classes,
                     entropy_grid=entropy_grid,
                     entropy_empty_out=empty_batch,
+                    targets=targets_map,
                 )
             )[:, 0]
         )
@@ -4236,6 +4442,7 @@ def _metric_values(
     classes: npt.NDArray[Any] | None = None,
     entropy_grid: grid_lib.Grid | None = None,
     entropy_empty_out: list[_typing.BoolArray] | None = None,
+    targets: Mapping[str, _TargetCallable] | None = None,
 ) -> _typing.FloatArray:
     """Every attributed metric of each row's predicted distribution.
 
@@ -4255,6 +4462,7 @@ def _metric_values(
         entropy_grid: Optional separate grid for continuous ``"entropy"``.
         entropy_empty_out: Optional list receiving boolean zero-mass row masks
             from continuous ``"entropy"``.
+        targets: Optional mapping from metric name to callable target.
 
     Returns:
         The metrics, in the order of ``attributed``, shape (n_metrics, n).
@@ -4270,6 +4478,7 @@ def _metric_values(
             classes=classes,
             entropy_grid=entropy_grid,
             entropy_empty_out=entropy_empty_out,
+            targets=targets,
         )
     )
 
@@ -4323,6 +4532,7 @@ def _distribution_metrics(
     zero_density_remedy: str = (
         "use a removal method such as 'loco' or 'shapley'"
     ),
+    targets: Mapping[str, _TargetCallable] | None = None,
 ) -> list[Any]:
     """The attributed metrics of numpy's or torch's distributions, in order.
 
@@ -4357,11 +4567,21 @@ def _distribution_metrics(
             ``None`` outside gradient passes.
         zero_density_remedy: Suggestion appended to translated zero-density
             ``ppf`` gradient errors.
+        targets: Optional mapping from metric name to callable target; when
+            provided, each metric is evaluated via ``targets[metric.name]``
+            instead of built-in dispatch.
 
     Returns:
         The metrics, in the order of ``attributed``, each of the
         distribution's array kind and shape (n,).
     """
+    if targets is not None:
+        return [
+            _eval_callable_target(
+                metric.name, targets[metric.name], distribution
+            )
+            for metric in attributed
+        ]
     if isinstance(
         distribution,
         (
@@ -4623,6 +4843,7 @@ def _value_function(
     classes: npt.NDArray[Any] | None = None,
     entropy_grid: grid_lib.Grid | None = None,
     empty_entropy_rows: _typing.BoolArray | None = None,
+    targets: Mapping[str, _TargetCallable] | None = None,
 ) -> _ValueFunction:
     """The value function that scores each coalition's distributions.
 
@@ -4640,6 +4861,7 @@ def _value_function(
         entropy_grid: Optional separate grid for continuous ``"entropy"``.
         empty_entropy_rows: Optional boolean array updated when any row has no
             probability mass on the entropy grid.
+        targets: Optional mapping from metric name to callable target.
 
     Returns:
         The value function.
@@ -4660,6 +4882,7 @@ def _value_function(
                         classes=classes,
                         entropy_grid=entropy_grid,
                         entropy_empty_out=empty_batch,
+                        targets=targets,
                     )
                 )
             )
@@ -5168,6 +5391,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
     *,
     classes: npt.NDArray[Any] | None = None,
     entropy_grid: grid_lib.Grid | None = None,
+    targets: Mapping[str, _TargetCallable] | None = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray]:
     """What each metric loses when a clone is fitted without a row.
 
@@ -5192,6 +5416,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             ``_QUERY_BUDGET`` rows.
         classes: Canonical ``classes_`` order when attributing a classifier.
         entropy_grid: Optional separate grid for continuous ``"entropy"``.
+        targets: Optional mapping from metric name to callable target.
 
     Returns:
         A tuple (values, full): each metric with the whole context minus
@@ -5239,6 +5464,7 @@ def _leave_one_out(  # noqa: GS030 - scikit-learn's X, y.
             classes=classes,
             entropy_grid=entropy_grid,
             entropy_empty_out=empty_batch,
+            targets=targets,
         )
         if empty_batch:
             np.logical_or(
@@ -5401,6 +5627,7 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
     classes: npt.NDArray[Any] | None = None,
     entropy_grid: grid_lib.Grid | None = None,
     empty_entropy_rows: _typing.BoolArray | None = None,
+    targets: Mapping[str, _TargetCallable] | None = None,
 ) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
     """What each metric loses when one feature is shuffled among rows.
 
@@ -5425,6 +5652,7 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
         entropy_grid: Optional separate grid for continuous ``"entropy"``.
         empty_entropy_rows: Optional boolean array updated when any row has no
             probability mass on the entropy grid.
+        targets: Optional mapping from metric name to callable target.
 
     Returns:
         A tuple (values, full, draws): the mean loss of each metric, shape
@@ -5444,6 +5672,7 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
         classes=classes,
         entropy_grid=entropy_grid,
         entropy_empty_out=empty_batch,
+        targets=targets,
     )
     if empty_entropy_rows is not None and empty_batch:
         empty_entropy_rows |= empty_batch[-1]
@@ -5469,6 +5698,7 @@ def _permutation(  # noqa: GS030 - scikit-learn's X, y.
                 classes=classes,
                 entropy_grid=entropy_grid,
                 entropy_empty_out=empty_batch,
+                targets=targets,
             )
             if empty_entropy_rows is not None and empty_batch:
                 np.logical_or(
