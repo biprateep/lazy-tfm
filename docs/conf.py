@@ -620,7 +620,11 @@ nitpick_ignore_regex = [
     ("py:.*", r"(.*\.)?_[A-Za-z]\w*(\..*)?"),
     # Type aliases that their modules leave out of __all__, so that autoapi
     # does not document them; a signature spells their names.
-    ("py:class", r"Ancil|FeatureMode|Member|Normalization|Pooling"),
+    (
+        "py:class",
+        r"Ancil|FeatureMode|Member|Normalization"
+        r"|(lazy\.models\.ensemble\.)?Pooling",
+    ),
     # Not in matplotlib's inventory.
     ("py:class", r"matplotlib\.typing\.RcKeyType"),
     # Pillow publishes no inventory that the docs load.

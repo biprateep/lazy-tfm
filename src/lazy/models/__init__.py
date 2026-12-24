@@ -37,6 +37,8 @@ from lazy.models._hub import list_versions
 from lazy.models._hub import UnknownNameError
 from lazy.models._limix_source import LimiXSourceWarning
 from lazy.models._members import ContextRecord
+from lazy.models._pool_weights import optimize_weights
+from lazy.models._pool_weights import WeightOptimizationResult
 from lazy.models._quantile_head import GridCoverageWarning
 from lazy.models._quantile_head import quantile_levels
 from lazy.models._quantile_head import QuantileHead
@@ -86,6 +88,7 @@ __all__ = [
     "TabICLQuantile",
     "TabPFNBarDistribution",
     "UnknownNameError",
+    "WeightOptimizationResult",
     "capabilities",
     "clear_model_cache",
     "download_checkpoint",
@@ -95,6 +98,7 @@ __all__ = [
     "list_estimators",
     "list_versions",
     "model_cache_enabled",
+    "optimize_weights",
     "quantile_levels",
     "register",
     "set_model_cache",
