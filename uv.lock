@@ -2056,7 +2056,7 @@ wheels = [
 
 [[package]]
 name = "lazy-tfm"
-version = "0.11.0"
+version = "0.12.0.dev0"
 source = { editable = "." }
 dependencies = [
     { name = "array-api-compat" },
