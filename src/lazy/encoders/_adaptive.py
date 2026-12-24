@@ -84,6 +84,9 @@ def objective_label(objective: str) -> str:
 ARCHITECTURES = ("separate", "shared", "joint", "linear")
 """The values of :attr:`AdaptiveReducer.architecture`."""
 
+LR_SCHEDULES: tuple[str, ...] = ("constant", "cosine", "linear")
+"""The values of :attr:`AdaptiveReducer.lr_schedule`."""
+
 WEIGHT_DECAY = 1e-2
 """The weight decay of the ``"mlp"`` network when ``weight_decay=None``."""
 
@@ -116,6 +119,68 @@ NETWORK_SETTINGS: dict[str, Any] = {
     "residual": False,
 }
 """The settings added for smaller, table-reading, and residual networks."""
+
+SCHEDULE_SETTINGS: dict[str, Any] = {
+    "lr_schedule": "constant",
+    "warmup_steps": 0,
+    "min_lr_ratio": 0.0,
+    "min_delta": 0.0,
+    "validation_objective": None,
+}
+"""The settings added for LR schedule, stopping, and validation objective."""
+
+
+def _lr_factor(
+    step: int,
+    n_steps: int,
+    schedule: str,
+    warmup_steps: int,
+    min_lr_ratio: float,
+) -> float:
+    """Learning-rate multiplier for optimization update ``step``."""
+    if n_steps <= 0:
+        return 1.0
+    w = min(warmup_steps, n_steps)
+    if w > 0 and step < w:
+        return (step + 1) / w
+    if schedule == "constant":
+        return 1.0
+    progress = (step - w) / (n_steps - w)
+    if schedule == "linear":
+        return min_lr_ratio + (1.0 - min_lr_ratio) * (1.0 - progress)
+    return min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (
+        1.0 + math.cos(math.pi * progress)
+    )
+
+
+def _resolve_objective(
+    objective: str, backend: Any, param: str = "objective"
+) -> str:
+    """Resolves ``"auto"`` and validates ``objective`` against ``backend``."""
+    estimator = getattr(backend, "estimator_", backend)
+    classifies = getattr(backend, "task_", None) == "classification"
+    if classifies:
+        if objective == "auto":
+            return "log_loss"
+        if objective in REGRESSION_OBJECTIVES:
+            raise ValueError(
+                f"{param}={objective!r} is for regression, not classifiers;"
+                f" choose from {('auto', *CLASS_OBJECTIVES)}"
+            )
+        if objective == "rps" and not getattr(backend, "ordered_", False):
+            raise ValueError(
+                f"{param}='rps' needs ordered classes; choose 'log_loss' or"
+                " 'brier' for nominal classes"
+            )
+        return str(objective)
+    if objective in CLASS_OBJECTIVES:
+        raise ValueError(
+            f"{param}={objective!r} is for classifiers, not regression;"
+            f" choose from {('auto', *REGRESSION_OBJECTIVES)}"
+        )
+    if objective != "auto":
+        return str(objective)
+    return "crps" if estimator.native_output == "quantiles" else "nll"
 
 
 class AdaptiveReducer(sklearn_base.BaseEstimator):
@@ -233,6 +298,16 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             given.
         n_steps: The most steps of Adam; 0 keeps the network as it starts.
         learning_rate: Adam's learning rate.
+        lr_schedule: Learning-rate decay schedule after warm-up:
+            ``"constant"`` (default), ``"cosine"``, or ``"linear"``.
+        warmup_steps: Number of initial updates ramping the learning rate
+            linearly from ``learning_rate / warmup_steps`` to
+            ``learning_rate``; early stopping never triggers before step
+            ``max(validate_first, warmup_steps)``.
+        min_lr_ratio: Floor multiplier on ``learning_rate`` that ``"cosine"``
+            or ``"linear"`` decay moves towards, in ``[0, 1]``; the rate would
+            reach ``learning_rate * min_lr_ratio`` one update after the last,
+            so the final update still takes a non-zero step when this is 0.
         validate_first: The last of the first steps, which are each
             validated, a non-negative integer: steps 0 through
             ``validate_first`` are, so that a validation loss that is lowest
@@ -247,6 +322,11 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             ``validate_first`` at the earliest, a positive integer, or
             ``None`` to run every step. By default, a training whose
             validation loss never falls below step 0's stops at step 20.
+        min_delta: Minimum finite improvement in validation loss required to
+            reset early-stopping ``patience`` (non-negative finite float),
+            in validation-objective units (nats per row for ``"nll"``, target
+            units for ``"crps"``); the kept snapshot still tracks the strictly
+            lowest validation loss.
         objective: The loss of the queries, a mean over them. For
             regression: ``"nll"``, the negative log-likelihood, in nats;
             ``"crps"``, the continuous ranked probability score of the density
@@ -258,6 +338,9 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             everywhere. For classification: ``"log_loss"``, ``"brier"``,
             ``"rps"`` (ordered classes only), or ``"auto"`` (which selects
             ``"log_loss"``).
+        validation_objective: Optional objective used for validation loss,
+            early stopping, best-step selection, and default comparison;
+            ``None`` matches ``objective``.
         validation_fraction: The share of the context's rows held out as
             validation queries, in (0, 1). For ``"mlp"``, half of them
             choose the best step and the other half decide whether it
@@ -311,10 +394,15 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         weight_decay: float | None = None,
         n_steps: int = 200,
         learning_rate: float = 1e-3,
+        lr_schedule: str = "constant",
+        warmup_steps: int = 0,
+        min_lr_ratio: float = 0.0,
         validate_first: int = 20,
         validate_every: int = 10,
         patience: int | None = 3,
+        min_delta: float = 0.0,
         objective: str = "auto",
+        validation_objective: str | None = None,
         validation_fraction: float = 0.2,
         query_fraction: float = 0.2,
         support_size: int | None = None,
@@ -333,10 +421,15 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         self.weight_decay = weight_decay
         self.n_steps = n_steps
         self.learning_rate = learning_rate
+        self.lr_schedule = lr_schedule
+        self.warmup_steps = warmup_steps
+        self.min_lr_ratio = min_lr_ratio
         self.validate_first = validate_first
         self.validate_every = validate_every
         self.patience = patience
+        self.min_delta = min_delta
         self.objective = objective
+        self.validation_objective = validation_objective
         self.validation_fraction = validation_fraction
         self.query_fraction = query_fraction
         self.support_size = support_size
@@ -361,9 +454,10 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         default design. A module trains as before, by Adam without decay.
         A pickle from before ``members_per_step`` runs every member at
         each step (:data:`MEMBER_SETTINGS`), as it trained. Pickles from
-        before ``resample_queries`` or the smaller/residual network flags
-        restore their defaults (:data:`EPISODE_SETTINGS`,
-        :data:`NETWORK_SETTINGS`).
+        before ``resample_queries``, the smaller/residual network flags,
+        or the LR schedule/stopping/validation-objective settings restore
+        their defaults (:data:`EPISODE_SETTINGS`, :data:`NETWORK_SETTINGS`,
+        :data:`SCHEDULE_SETTINGS`).
 
         Args:
             state: The pickled ``__dict__``.
@@ -374,6 +468,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             **MEMBER_SETTINGS,
             **EPISODE_SETTINGS,
             **NETWORK_SETTINGS,
+            **SCHEDULE_SETTINGS,
         }.items():
             state.setdefault(name, value)
         super().__setstate__(state)
@@ -394,6 +489,41 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
                 f"objective must be one of {OBJECTIVES}:"
                 f" objective={self.objective!r}"
             )
+        if (
+            self.validation_objective is not None
+            and self.validation_objective not in OBJECTIVES
+        ):
+            raise ValueError(
+                f"validation_objective must be None or one of {OBJECTIVES}:"
+                f" validation_objective={self.validation_objective!r}"
+            )
+        if self.lr_schedule not in LR_SCHEDULES:
+            raise ValueError(
+                f"lr_schedule must be one of {LR_SCHEDULES}:"
+                f" lr_schedule={self.lr_schedule!r}"
+            )
+        if isinstance(self.warmup_steps, (bool, np.bool_)):
+            raise TypeError("warmup_steps must be a non-negative integer")
+        validation.check_scalar(
+            self.warmup_steps, "warmup_steps", numbers.Integral, min_val=0
+        )
+        if isinstance(self.min_lr_ratio, (bool, np.bool_)):
+            raise TypeError("min_lr_ratio must be a number in [0, 1]")
+        validation.check_scalar(
+            self.min_lr_ratio,
+            "min_lr_ratio",
+            numbers.Real,
+            min_val=0.0,
+            max_val=1.0,
+            include_boundaries="both",
+        )
+        if isinstance(self.min_delta, (bool, np.bool_)):
+            raise TypeError("min_delta must be a non-negative finite number")
+        validation.check_scalar(
+            self.min_delta, "min_delta", numbers.Real, min_val=0.0
+        )
+        if not math.isfinite(float(self.min_delta)):
+            raise ValueError("min_delta must be finite")
         if not (is_module(self.network) or self.network == "mlp"):
             raise ValueError(
                 "network must be 'mlp' or a torch.nn.Module:"
@@ -509,32 +639,15 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             ValueError: If the configured objective is incompatible with the
                 backend's task or class ordering.
         """
-        estimator = getattr(backend, "estimator_", backend)
-        classifies = getattr(backend, "task_", None) == "classification"
-        if classifies:
-            if self.objective == "auto":
-                return "log_loss"
-            if self.objective in REGRESSION_OBJECTIVES:
-                raise ValueError(
-                    f"objective={self.objective!r} is for regression, not"
-                    f" classifiers; choose from {('auto', *CLASS_OBJECTIVES)}"
-                )
-            if self.objective == "rps" and not getattr(
-                backend, "ordered_", False
-            ):
-                raise ValueError(
-                    "objective='rps' needs ordered classes; choose 'log_loss'"
-                    " or 'brier' for nominal classes"
-                )
-            return str(self.objective)
-        if self.objective in CLASS_OBJECTIVES:
-            raise ValueError(
-                f"objective={self.objective!r} is for classifiers, not"
-                f" regression; choose from {('auto', *REGRESSION_OBJECTIVES)}"
-            )
-        if self.objective != "auto":
-            return str(self.objective)
-        return "crps" if estimator.native_output == "quantiles" else "nll"
+        return _resolve_objective(self.objective, backend, "objective")
+
+    def validation_objective_for(self, backend: Any) -> str:
+        """Resolves ``validation_objective``, defaulting to ``objective``."""
+        if self.validation_objective is None:
+            return self.objective_for(backend)
+        return _resolve_objective(
+            self.validation_objective, backend, "validation_objective"
+        )
 
     def split(
         self,
@@ -1898,6 +2011,7 @@ def train(  # noqa: GS030 - scikit-learn's y.
     *,
     groups: np.ndarray[Any, Any] | None = None,
     chronological: bool = False,
+    val_objective: str | None = None,
 ) -> tuple[Any, list[tuple[float, float]], int]:
     """Trains a network's weights by Adam, through a frozen backend.
 
@@ -1955,6 +2069,9 @@ def train(  # noqa: GS030 - scikit-learn's y.
             support rows from; defaults to every row not in ``parts[1:]``.
         groups: Optional 1-D group labels used when ``resample_queries=True``.
         chronological: If ``True``, keep fresh episodes chronological.
+        val_objective: Optional validation objective used for stopping,
+            best-step selection, and default comparison; defaults to
+            ``objective``.
 
     Returns:
         A tuple (kept, history, step): the snapshot of the step with the
@@ -2017,11 +2134,14 @@ def train(  # noqa: GS030 - scikit-learn's y.
         else None
     )
 
+    eval_objective = objective if val_objective is None else val_objective
+
     def losses(
         columns: Any,
         context: _typing.IntArray,
         rows: _typing.IntArray,
         members: list[int] | None = None,
+        metric: str = objective,
     ) -> Any:
         """The loss of each of some rows, whose columns follow the context's.
 
@@ -2042,12 +2162,12 @@ def train(  # noqa: GS030 - scikit-learn's y.
         )
         if isinstance(density, differentiable.TorchCategorical):
             assert codes is not None
-            if objective == "log_loss":
+            if metric == "log_loss":
                 return -density.log_prob(codes[rows])
-            if objective == "brier":
+            if metric == "brier":
                 return density.brier(codes[rows])
             return density.rps(codes[rows])
-        if objective == "crps":
+        if metric == "crps":
             assert grid is not None
             return density.crps(y[rows], grid)
         return -density.log_prob(y[rows])
@@ -2064,6 +2184,9 @@ def train(  # noqa: GS030 - scikit-learn's y.
         else torch.optim.Adam(weights, lr=reducer.learning_rate)
     )
     kept, best, best_step = snapshot(), math.inf, 0
+    stopping_best = math.inf
+    min_stop_step = max(reducer.validate_first, reducer.warmup_steps)
+    scheduled = reducer.lr_schedule != "constant" or reducer.warmup_steps > 0
     # The kept step's loss of each validation query that decides.
     kept_losses = None
     # The validations since the kept step's.
@@ -2106,23 +2229,40 @@ def train(  # noqa: GS030 - scikit-learn's y.
                     checked = features(False, checking)
                     if diverged(checked):
                         break
-                    held_losses = losses(checked, support, held_out)
+                    held_losses = losses(
+                        checked, support, held_out, None, eval_objective
+                    )
                     held = float(held_losses[: len(choosing)].mean())
-            value = losses(columns, *episode, members).mean()
+            value = losses(columns, *episode, members, objective).mean()
             history.append((float(value.detach()), held))
             if held < best:
-                kept, best, best_step, waited = snapshot(), held, step, 0
+                kept, best, best_step = snapshot(), held, step
                 kept_losses = held_losses[len(choosing) :].numpy()
+            if math.isfinite(held) and (
+                stopping_best == math.inf
+                or held < stopping_best - reducer.min_delta
+            ):
+                stopping_best, waited = held, 0
             elif validated and step:
                 # Step 0 is kept whether or not its loss is finite.
                 waited += 1
             if (
                 reducer.patience is not None
                 and waited >= reducer.patience
-                and step >= reducer.validate_first
+                and step >= min_stop_step
             ):
                 break
             if step < reducer.n_steps and bool(value.isfinite()):
+                if scheduled:
+                    step_lr = reducer.learning_rate * _lr_factor(
+                        step,
+                        reducer.n_steps,
+                        reducer.lr_schedule,
+                        reducer.warmup_steps,
+                        reducer.min_lr_ratio,
+                    )
+                    for group in optimizer.param_groups:
+                        group["lr"] = step_lr
                 optimizer.zero_grad()
                 value.backward()
                 optimizer.step()
