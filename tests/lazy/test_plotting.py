@@ -1023,6 +1023,27 @@ def test_wrap_text_prefers_underscores_and_spaces_before_midword_breaks():
     [
         (("feat_a", "feat_b", "feat_c"), None, None),
         (("feat_a",), 3, "very_long_custom_preprocessing_stage"),
+        (
+            (
+                "photometric_redshift_colour_g_minus_r_corrected_for_extinction",
+                "feat_b",
+                "feat_c",
+            ),
+            None,
+            None,
+        ),
+        (
+            (
+                "photometric_redshift_colour_g_minus_r_corrected_for_extinction",
+                (
+                    "spectroscopic_metallicity_iron_over_hydrogen_"
+                    "aperture_corrected"
+                ),
+                "feat_c",
+            ),
+            None,
+            None,
+        ),
     ],
 )
 def test_plot_importance_wraps_column_width_title_without_clipping_or_overlap(
@@ -1061,6 +1082,26 @@ def test_plot_importance_wraps_column_width_title_without_clipping_or_overlap(
             assert st_box.x0 >= fig_box.x0 - 1.0
             assert st_box.x1 <= fig_box.x1 + 1.0
             assert st_box.y0 >= title_box.y1 - 1.0
+            assert ax_box.width >= 0.45 * fig_box.width
             assert ax_box.height > 15.0
+            tick_items = [
+                (label.get_text(), label.get_window_extent(renderer=renderer))
+                for label in drawn.axes[0].get_yticklabels()
+            ]
+            for text, box in tick_items:
+                assert box.x0 >= fig_box.x0 - 1.0
+                assert box.x1 <= fig_box.x1 + 1.0
+                assert box.y0 >= fig_box.y0 - 1.0
+                assert box.y1 <= st_box.y0 + 1.0
+                lines = text.split("\n")
+                raw = "".join(lines)
+                assert raw in names
+                if len(lines) > 1:
+                    assert all(line.endswith("_") for line in lines[:-1])
+            ordered = sorted(tick_items, key=lambda item: -item[1].y0)
+            for (_, upper), (_, lower) in zip(
+                ordered, ordered[1:], strict=False
+            ):
+                assert upper.y0 >= lower.y1 - 1.0
     finally:
         plt.close(drawn.figure)

@@ -42,6 +42,7 @@ from matplotlib import cm
 from matplotlib import collections as mpl_collections
 from matplotlib import colors
 from matplotlib import figure as mpl_figure
+from matplotlib import font_manager
 from matplotlib import ticker
 import matplotlib.pyplot as plt
 import numpy as np
@@ -87,6 +88,10 @@ _DENSITY_POINTS = 128
 _FEATURE_HEIGHT = {"bar": 0.2, "violin": 0.3, "beeswarm": 0.3}
 # Extra figure height, in inches, reserved per wrapped suptitle line.
 _TITLE_LINE_HEIGHT = 0.24
+# Vertical height, in inches, per line of a wrapped y-axis feature label.
+_TICK_LINE_HEIGHT = 0.17
+# Maximum fraction of figure width reserved for wrapped y-axis feature labels.
+_YLABEL_MAX_FRACTION = 0.4
 # The noun of each kind's marks, for a caption.
 _MARKS = {"bar": "Bars", "violin": "Violins", "beeswarm": "Dots"}
 # The height of a row of an expanded column's features, in inches.
@@ -388,10 +393,26 @@ def plot_importance(
         for source in (opening.source for opening in opened)
     }
     rows: dict[str, tuple[mpl_axes.Axes, ...]] = {}
+    level_of = dict(zip(top.feature_names, top.levels, strict=False))
+    raw_labels = [
+        f"{name} (mixed)" if level_of.get(name) == "mixed" else name
+        for name in frame.index
+    ]
+    figure = (
+        (fig if fig is not None else _figure(len(chosen), len(frame), kind))
+        if created
+        else axes[0].figure
+    )
+    fig_w_pt = (figure.bbox.width / figure.dpi) * 72.0
+    tick_font = font_manager.FontProperties(
+        family=_interp_style.RC_PARAMS["font.family"],
+        size=mpl.rcParams["ytick.labelsize"],
+    )
+    max_label_pt = _YLABEL_MAX_FRACTION * fig_w_pt
+    labels = [
+        _figures.wrap_text(raw, max_label_pt, tick_font) for raw in raw_labels
+    ]
     if created:
-        figure = (
-            fig if fig is not None else _figure(len(chosen), len(frame), kind)
-        )
         barriers = frame.attrs.get("barriers") or ()
         barrier_steps = dict.fromkeys(b.step for b in barriers)
         stage = frame.attrs["stage"] or (
@@ -419,17 +440,47 @@ def plot_importance(
             wrap=True,
         )
         extra_title_lines = title.get_text().count("\n")
+        line_counts = [lbl.count("\n") + 1 for lbl in labels]
         # A subfigure has no size of its own, only its box.
         width = figure.bbox.width / figure.dpi
         top_height = figure.bbox.height / figure.dpi
-        if fig is None and extra_title_lines > 0:
+        if fig is None:
             top_height += _TITLE_LINE_HEIGHT * extra_title_lines
+            if line_counts and max(line_counts) > 1:
+                row_need = max(
+                    (
+                        (a + b) / 2.0
+                        for a, b in zip(
+                            line_counts, line_counts[1:], strict=False
+                        )
+                    ),
+                    default=float(line_counts[0]),
+                )
+                row_height = max(
+                    _FEATURE_HEIGHT[kind],
+                    _TICK_LINE_HEIGHT * row_need + 0.06,
+                )
+                edge_extra = (
+                    0.5
+                    * _TICK_LINE_HEIGHT
+                    * (
+                        max(0.0, line_counts[0] - row_need)
+                        + max(0.0, line_counts[-1] - row_need)
+                    )
+                )
+                needed_top = (
+                    0.9
+                    + row_height * len(frame)
+                    + edge_extra
+                    + _TITLE_LINE_HEIGHT * extra_title_lines
+                )
+                top_height = max(top_height, needed_top)
         panel = width / len(chosen)
         heights = [
             _row_height(opening, panel, caps[opening.source], kind)
             for opening in opened
         ]
-        if fig is None:
+        if fig is None and isinstance(figure, mpl_figure.Figure):
             figure.set_figheight(top_height + sum(heights))
         grid = figure.add_gridspec(
             1 + len(opened), len(chosen), height_ratios=[top_height, *heights]
@@ -445,11 +496,6 @@ def plot_importance(
             )
             for r, source in enumerate(opening.source for opening in opened)
         }
-    level_of = dict(zip(top.feature_names, top.levels, strict=False))
-    labels = [
-        f"{name} (mixed)" if level_of.get(name) == "mixed" else name
-        for name in frame.index
-    ]
     index = [top.feature_names.index(name) for name in frame.index]
     logs = [
         _bars(
