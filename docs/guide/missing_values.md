@@ -55,7 +55,7 @@ The snippet `docs/snippets/missing_values.py` runs this recipe end to end with
 :language: python
 ```
 
-Run it from a checkout with the `tabpfn` extra installed:
+Run it from a checkout with `lazy-tfm` installed (TabPFN is included in the base install):
 
 ```bash
 python docs/snippets/missing_values.py

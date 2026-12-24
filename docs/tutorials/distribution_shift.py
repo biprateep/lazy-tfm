@@ -204,13 +204,13 @@ pd.concat(tables).set_index("model")[COLUMNS].round(3)
 
 # %% [markdown]
 # With the representative context, the densities are close to calibrated,
-# with a 68% coverage of 66.9%, a PIT KS distance of 0.029 and a CRPS of
+# with a 68% coverage of 66.7%, a PIT KS distance of 0.026 and a CRPS of
 # 0.159. With the biased context, the CRPS is more than three times as large
-# (0.539), the 68% interval holds the true value for only 43.2% of the
-# districts, and the median mode is lower than the truth by 0.682 (68,200
+# (0.528), the 68% interval holds the true value for only 44.2% of the
+# districts, and the median mode is lower than the truth by 0.680 (68,000
 # USD). Adding 300 northern districts to the biased context (i.e., 9% of its
-# 3,300 rows) brings the coverage to 67.3%, the KS distance to 0.039 and the
-# bias to -0.016. However, its CRPS of 0.206 is still about 30% above that of
+# 3,300 rows) brings the coverage to 66.5%, the KS distance to 0.036 and the
+# bias to -0.016. However, its CRPS of 0.207 is still about 30% above that of
 # the representative context. We see the same in the PIT distributions
 # below.
 
@@ -278,10 +278,10 @@ ax_cov.legend()
 # number of calibration districts in the context, on a scale that is linear
 # below 30 and logarithmic above it, with the representative context as the
 # dashed line. We see that most of the gain comes from the first 30
-# districts (1% of the context), which lower the CRPS from 0.539 to 0.255
-# and bring the coverage from 43.2% to 66.9%. The rest of the PIT takes
-# longer to recover, with a KS distance of 0.104 and a bias of -0.139 at 30
-# districts, which fall to 0.039 and -0.016 at 300. More districts keep
+# districts (1% of the context), which lower the CRPS from 0.528 to 0.254
+# and bring the coverage from 44.2% to 66.8%. The rest of the PIT takes
+# longer to recover, with a KS distance of 0.099 and a bias of -0.135 at 30
+# districts, which fall to 0.036 and -0.016 at 300. More districts keep
 # lowering the CRPS, to 0.174 with 1,000, which is still above the 0.159 of
 # the representative context. Therefore, a calibration sample of a few
 # hundred rows drawn like the test set repairs the calibration of the
@@ -319,12 +319,12 @@ comparison
 
 # %% [markdown]
 # On the biased context alone, LimiX-2 has a lower CRPS than TabPFN-3.5
-# (0.498 vs. 0.539) and a 68% coverage closer to nominal (61.4% vs. 43.2%).
-# However, its bias is larger (-0.794 vs. -0.682), and its CRPS is still
+# (0.498 vs. 0.528) and a 68% coverage closer to nominal (61.1% vs. 44.2%).
+# However, its bias is larger (-0.792 vs. -0.680), and its CRPS is still
 # about three times that of the representative context, so neither model
 # recovers from the selection on its own. With 300 calibration districts,
-# the two models are very similar (a CRPS of 0.202 vs. 0.206, and a coverage
-# of 65.1% vs. 67.3%). Therefore, on this dataset, LimiX-2 is the better of
+# the two models are very similar (a CRPS of 0.202 vs. 0.207, and a coverage
+# of 65.1% vs. 66.5%). Therefore, on this dataset, LimiX-2 is the better of
 # the two on a biased context only by a small margin in CRPS, and the
 # calibration sample matters far more than the choice of model. This is one
 # split of one dataset with one seed, which is not enough to confirm or rule

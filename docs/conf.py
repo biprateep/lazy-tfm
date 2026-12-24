@@ -56,6 +56,7 @@ exclude_patterns = [
     "build",
     "**.ipynb_checkpoints",
     "_templates",
+    "_intersphinx",
     "tutorials/_gallery.md",
     "models/_overview.md",
     "guide/_backends.md",
@@ -591,12 +592,21 @@ add_module_names = False
 # fitted attributes (grid_, provenance_, ...) render without it.
 strip_signature_backslash = True
 
+# Wait briefly for external inventories so an unreachable host falls back
+# quickly instead of holding up the build. SciPy ships a local fallback copy
+# refreshed with:
+#   curl -fsSL https://docs.scipy.org/doc/scipy/objects.inv \
+#       -o docs/_intersphinx/scipy.inv
+intersphinx_timeout = 15
 intersphinx_mapping = {
     "python": ("https://docs.python.org/3", None),
     "numpy": ("https://numpy.org/doc/stable", None),
     "pandas": ("https://pandas.pydata.org/docs", None),
     "sklearn": ("https://scikit-learn.org/stable", None),
-    "scipy": ("https://docs.scipy.org/doc/scipy", None),
+    "scipy": (
+        "https://docs.scipy.org/doc/scipy",
+        (None, "_intersphinx/scipy.inv"),
+    ),
     "matplotlib": ("https://matplotlib.org/stable", None),
 }
 

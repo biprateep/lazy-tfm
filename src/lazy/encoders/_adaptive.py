@@ -84,6 +84,9 @@ def objective_label(objective: str) -> str:
 ARCHITECTURES = ("separate", "shared", "joint", "linear")
 """The values of :attr:`AdaptiveReducer.architecture`."""
 
+LR_SCHEDULES: tuple[str, ...] = ("constant", "cosine", "linear")
+"""The values of :attr:`AdaptiveReducer.lr_schedule`."""
+
 WEIGHT_DECAY = 1e-2
 """The weight decay of the ``"mlp"`` network when ``weight_decay=None``."""
 
@@ -107,6 +110,78 @@ MEMBER_SETTINGS: dict[str, Any] = {"members_per_step": None}
 """The setting added with steps through some members, at the value of the
 training before it, which ran every member."""
 
+EPISODE_SETTINGS: dict[str, Any] = {"resample_queries": False}
+"""The setting added with fresh per-step episode draws, at its default."""
+
+NETWORK_SETTINGS: dict[str, Any] = {
+    "input_components": None,
+    "read_passed_table": False,
+    "residual": False,
+}
+"""The settings added for smaller, table-reading, and residual networks."""
+
+SCHEDULE_SETTINGS: dict[str, Any] = {
+    "lr_schedule": "constant",
+    "warmup_steps": 0,
+    "min_lr_ratio": 0.0,
+    "min_delta": 0.0,
+    "validation_objective": None,
+}
+"""The settings added for LR schedule, stopping, and validation objective."""
+
+
+def _lr_factor(
+    step: int,
+    n_steps: int,
+    schedule: str,
+    warmup_steps: int,
+    min_lr_ratio: float,
+) -> float:
+    """Learning-rate multiplier for optimization update ``step``."""
+    if n_steps <= 0:
+        return 1.0
+    w = min(warmup_steps, n_steps)
+    if w > 0 and step < w:
+        return (step + 1) / w
+    if schedule == "constant":
+        return 1.0
+    progress = (step - w) / (n_steps - w)
+    if schedule == "linear":
+        return min_lr_ratio + (1.0 - min_lr_ratio) * (1.0 - progress)
+    return min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (
+        1.0 + math.cos(math.pi * progress)
+    )
+
+
+def _resolve_objective(
+    objective: str, backend: Any, param: str = "objective"
+) -> str:
+    """Resolves ``"auto"`` and validates ``objective`` against ``backend``."""
+    estimator = getattr(backend, "estimator_", backend)
+    classifies = getattr(backend, "task_", None) == "classification"
+    if classifies:
+        if objective == "auto":
+            return "log_loss"
+        if objective in REGRESSION_OBJECTIVES:
+            raise ValueError(
+                f"{param}={objective!r} is for regression, not classifiers;"
+                f" choose from {('auto', *CLASS_OBJECTIVES)}"
+            )
+        if objective == "rps" and not getattr(backend, "ordered_", False):
+            raise ValueError(
+                f"{param}='rps' needs ordered classes; choose 'log_loss' or"
+                " 'brier' for nominal classes"
+            )
+        return str(objective)
+    if objective in CLASS_OBJECTIVES:
+        raise ValueError(
+            f"{param}={objective!r} is for classifiers, not regression;"
+            f" choose from {('auto', *REGRESSION_OBJECTIVES)}"
+        )
+    if objective != "auto":
+        return str(objective)
+    return "crps" if estimator.native_output == "quantiles" else "nll"
+
 
 class AdaptiveReducer(sklearn_base.BaseEstimator):
     """The settings of a reducer that trains through the model.
@@ -118,10 +193,11 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
     The context is split once into support rows, training queries and
     validation queries, apart. Each step of Adam lowers the mean loss of the
     training queries under the model given the support rows, both mapped by
-    the network: the negative log-likelihood (NLL), or the CRPS for a model
-    that predicts quantiles (``objective``). The step with the lowest
-    validation loss, on half of the validation queries, is the network's
-    best, step 0 included.
+    the network: for regression, the negative log-likelihood (NLL), or the
+    CRPS for a model that predicts quantiles; for classification, the log
+    loss, or the Brier score or ranked probability score (RPS) via
+    ``objective``. The step with the lowest validation loss, on half of the
+    validation queries, is the network's best, step 0 included.
 
     The ``"mlp"`` network competes with the Tabularizer's default
     reduction: each source cut by its own method, as ``reducer="pca"``
@@ -200,6 +276,21 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         hidden: The units of each hidden layer of the ``"mlp"`` network:
             of ``"joint"``'s one, and of each source's for ``"separate"``
             and ``"shared"``.
+        input_components: Maximum number of leading principal components kept
+            per item source as the network's frozen linear input projection,
+            fitted on the fitting rows only, or ``None`` to read standardized
+            embeddings at full width. Missing items map to 0.
+        read_passed_table: Whether the ``"mlp"`` network also reads the
+            standardized numeric table columns when the table passes
+            unchanged beside it (``table="keep"`` or ``columns=None``).
+            The raw table columns still pass unchanged.
+        residual: Whether to zero-initialize the network's output layer(s)
+            and add the fitting-only default reduction's output in float64,
+            so step 0 matches the default reduction to floating-point
+            precision while hidden layers remain randomly initialized. When
+            the default passes a categorical table column directly (such as
+            under ``table="corr"``), that output column comes from the
+            network alone and every other column starts at the default.
         weight_decay: The decoupled weight decay of AdamW, a number of at
             least 0, which shrinks every weight by ``learning_rate *
             weight_decay`` of itself at each step; ``None`` for 0.01 for
@@ -207,6 +298,16 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             given.
         n_steps: The most steps of Adam; 0 keeps the network as it starts.
         learning_rate: Adam's learning rate.
+        lr_schedule: Learning-rate decay schedule after warm-up:
+            ``"constant"`` (default), ``"cosine"``, or ``"linear"``.
+        warmup_steps: Number of initial updates ramping the learning rate
+            linearly from ``learning_rate / warmup_steps`` to
+            ``learning_rate``; early stopping never triggers before step
+            ``max(validate_first, warmup_steps)``.
+        min_lr_ratio: Floor multiplier on ``learning_rate`` that ``"cosine"``
+            or ``"linear"`` decay moves towards, in ``[0, 1]``; the rate would
+            reach ``learning_rate * min_lr_ratio`` one update after the last,
+            so the final update still takes a non-zero step when this is 0.
         validate_first: The last of the first steps, which are each
             validated, a non-negative integer: steps 0 through
             ``validate_first`` are, so that a validation loss that is lowest
@@ -221,15 +322,25 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             ``validate_first`` at the earliest, a positive integer, or
             ``None`` to run every step. By default, a training whose
             validation loss never falls below step 0's stops at step 20.
-        objective: The loss of the queries, a mean over them: ``"nll"``,
-            the negative log-likelihood, in nats; ``"crps"``, the
-            continuous ranked probability score of the density on the
-            model's grid, in the target's units, as
-            :func:`lazy.metrics.crps` gives it; or ``"auto"``, the CRPS for
-            a model that predicts quantiles and the NLL otherwise. A
-            quantile model's density is 0 beyond its tails, so a query
-            there has an infinite NLL and would stop the step's update;
-            its CRPS is finite everywhere.
+        min_delta: Minimum finite improvement in validation loss required to
+            reset early-stopping ``patience`` (non-negative finite float),
+            in validation-objective units (nats per row for ``"nll"``, target
+            units for ``"crps"``); the kept snapshot still tracks the strictly
+            lowest validation loss.
+        objective: The loss of the queries, a mean over them. For
+            regression: ``"nll"``, the negative log-likelihood, in nats;
+            ``"crps"``, the continuous ranked probability score of the density
+            on the model's grid, in the target's units, as
+            :func:`lazy.metrics.crps` gives it; or ``"auto"``, the CRPS for a
+            model that predicts quantiles and the NLL otherwise. A quantile
+            model's density is 0 beyond its tails, so a query there has an
+            infinite NLL and would stop the step's update; its CRPS is finite
+            everywhere. For classification: ``"log_loss"``, ``"brier"``,
+            ``"rps"`` (ordered classes only), or ``"auto"`` (which selects
+            ``"log_loss"``).
+        validation_objective: Optional objective used for validation loss,
+            early stopping, best-step selection, and default comparison;
+            ``None`` matches ``objective``.
         validation_fraction: The share of the context's rows held out as
             validation queries, in (0, 1). For ``"mlp"``, half of them
             choose the best step and the other half decide whether it
@@ -248,6 +359,10 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             from the ``query_fraction`` of the rows, a positive integer, or
             ``None`` for every one of them. The autograd graph of a step
             grows with it.
+        resample_queries: Whether each step draws disjoint support and query
+            rows afresh from all training rows (excluding validation rows
+            and any purged gaps), while respecting grouping and chronology.
+            Defaults to ``False`` to preserve the fixed support/query split.
         members_per_step: The members of the model's ensemble that each
             training step runs, a positive integer, or ``None`` for every
             member. They are drawn anew at each step, without replacement,
@@ -273,17 +388,26 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         *,
         architecture: str = "separate",
         hidden: int = 32,
+        input_components: int | None = None,
+        read_passed_table: bool = False,
+        residual: bool = False,
         weight_decay: float | None = None,
         n_steps: int = 200,
         learning_rate: float = 1e-3,
+        lr_schedule: str = "constant",
+        warmup_steps: int = 0,
+        min_lr_ratio: float = 0.0,
         validate_first: int = 20,
         validate_every: int = 10,
         patience: int | None = 3,
+        min_delta: float = 0.0,
         objective: str = "auto",
+        validation_objective: str | None = None,
         validation_fraction: float = 0.2,
         query_fraction: float = 0.2,
         support_size: int | None = None,
         query_size: int | None = 256,
+        resample_queries: bool = False,
         members_per_step: int | None = 1,
         block_dropout: float = 0.1,
         random_state: int | None = 0,
@@ -291,17 +415,26 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         self.network = network
         self.architecture = architecture
         self.hidden = hidden
+        self.input_components = input_components
+        self.read_passed_table = read_passed_table
+        self.residual = residual
         self.weight_decay = weight_decay
         self.n_steps = n_steps
         self.learning_rate = learning_rate
+        self.lr_schedule = lr_schedule
+        self.warmup_steps = warmup_steps
+        self.min_lr_ratio = min_lr_ratio
         self.validate_first = validate_first
         self.validate_every = validate_every
         self.patience = patience
+        self.min_delta = min_delta
         self.objective = objective
+        self.validation_objective = validation_objective
         self.validation_fraction = validation_fraction
         self.query_fraction = query_fraction
         self.support_size = support_size
         self.query_size = query_size
+        self.resample_queries = resample_queries
         self.members_per_step = members_per_step
         self.block_dropout = block_dropout
         self.random_state = random_state
@@ -320,7 +453,11 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         principal components, no longer trains, so a refit trains the
         default design. A module trains as before, by Adam without decay.
         A pickle from before ``members_per_step`` runs every member at
-        each step (:data:`MEMBER_SETTINGS`), as it trained.
+        each step (:data:`MEMBER_SETTINGS`), as it trained. Pickles from
+        before ``resample_queries``, the smaller/residual network flags,
+        or the LR schedule/stopping/validation-objective settings restore
+        their defaults (:data:`EPISODE_SETTINGS`, :data:`NETWORK_SETTINGS`,
+        :data:`SCHEDULE_SETTINGS`).
 
         Args:
             state: The pickled ``__dict__``.
@@ -329,6 +466,9 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             **FORMER_SETTINGS,
             **LATER_SETTINGS,
             **MEMBER_SETTINGS,
+            **EPISODE_SETTINGS,
+            **NETWORK_SETTINGS,
+            **SCHEDULE_SETTINGS,
         }.items():
             state.setdefault(name, value)
         super().__setstate__(state)
@@ -349,6 +489,41 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
                 f"objective must be one of {OBJECTIVES}:"
                 f" objective={self.objective!r}"
             )
+        if (
+            self.validation_objective is not None
+            and self.validation_objective not in OBJECTIVES
+        ):
+            raise ValueError(
+                f"validation_objective must be None or one of {OBJECTIVES}:"
+                f" validation_objective={self.validation_objective!r}"
+            )
+        if self.lr_schedule not in LR_SCHEDULES:
+            raise ValueError(
+                f"lr_schedule must be one of {LR_SCHEDULES}:"
+                f" lr_schedule={self.lr_schedule!r}"
+            )
+        if isinstance(self.warmup_steps, (bool, np.bool_)):
+            raise TypeError("warmup_steps must be a non-negative integer")
+        validation.check_scalar(
+            self.warmup_steps, "warmup_steps", numbers.Integral, min_val=0
+        )
+        if isinstance(self.min_lr_ratio, (bool, np.bool_)):
+            raise TypeError("min_lr_ratio must be a number in [0, 1]")
+        validation.check_scalar(
+            self.min_lr_ratio,
+            "min_lr_ratio",
+            numbers.Real,
+            min_val=0.0,
+            max_val=1.0,
+            include_boundaries="both",
+        )
+        if isinstance(self.min_delta, (bool, np.bool_)):
+            raise TypeError("min_delta must be a non-negative finite number")
+        validation.check_scalar(
+            self.min_delta, "min_delta", numbers.Real, min_val=0.0
+        )
+        if not math.isfinite(float(self.min_delta)):
+            raise ValueError("min_delta must be finite")
         if not (is_module(self.network) or self.network == "mlp"):
             raise ValueError(
                 "network must be 'mlp' or a torch.nn.Module:"
@@ -410,6 +585,32 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             validation.check_scalar(
                 self.random_state, "random_state", numbers.Integral, min_val=0
             )
+        if self.input_components is not None:
+            if isinstance(self.input_components, (bool, np.bool_)):
+                raise TypeError(
+                    "input_components must be a positive integer or None"
+                )
+            validation.check_scalar(
+                self.input_components,
+                "input_components",
+                numbers.Integral,
+                min_val=1,
+            )
+        if not isinstance(self.read_passed_table, bool):
+            raise TypeError("read_passed_table must be a bool")
+        if not isinstance(self.residual, bool):
+            raise TypeError("residual must be a bool")
+        if is_module(self.network) and (
+            self.input_components is not None
+            or self.read_passed_table
+            or self.residual
+        ):
+            raise ValueError(
+                "input_components, read_passed_table, and residual are only"
+                " supported for network='mlp', not a custom torch.nn.Module"
+            )
+        if not isinstance(self.resample_queries, bool):
+            raise TypeError("resample_queries must be a bool")
         if self.validation_fraction + self.query_fraction >= 1:
             raise ValueError(
                 "validation_fraction + query_fraction must be below 1, to"
@@ -438,32 +639,15 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             ValueError: If the configured objective is incompatible with the
                 backend's task or class ordering.
         """
-        estimator = getattr(backend, "estimator_", backend)
-        classifies = getattr(backend, "task_", None) == "classification"
-        if classifies:
-            if self.objective == "auto":
-                return "log_loss"
-            if self.objective in REGRESSION_OBJECTIVES:
-                raise ValueError(
-                    f"objective={self.objective!r} is for regression, not"
-                    f" classifiers; choose from {('auto', *CLASS_OBJECTIVES)}"
-                )
-            if self.objective == "rps" and not getattr(
-                backend, "ordered_", False
-            ):
-                raise ValueError(
-                    "objective='rps' needs ordered classes; choose 'log_loss'"
-                    " or 'brier' for nominal classes"
-                )
-            return str(self.objective)
-        if self.objective in CLASS_OBJECTIVES:
-            raise ValueError(
-                f"objective={self.objective!r} is for classifiers, not"
-                f" regression; choose from {('auto', *REGRESSION_OBJECTIVES)}"
-            )
-        if self.objective != "auto":
-            return str(self.objective)
-        return "crps" if estimator.native_output == "quantiles" else "nll"
+        return _resolve_objective(self.objective, backend, "objective")
+
+    def validation_objective_for(self, backend: Any) -> str:
+        """Resolves ``validation_objective``, defaulting to ``objective``."""
+        if self.validation_objective is None:
+            return self.objective_for(backend)
+        return _resolve_objective(
+            self.validation_objective, backend, "validation_objective"
+        )
 
     def split(
         self,
@@ -1215,6 +1399,8 @@ def _walk(
     starts: Sequence[int],
     shares: Sequence[int],
     layer: Callable[[str, Any, int | None, int | None], Any],
+    *,
+    table_context: bool = False,
 ) -> Any:
     """Runs a design of the ``"mlp"`` network, layer by layer.
 
@@ -1232,6 +1418,9 @@ def _walk(
             name, its input, its number of outputs (``None`` for a hidden
             layer) and the source whose rows it reads (``None`` for
             every row).
+        table_context: When ``True`` with ``architecture="separate"``,
+            concatenate the trailing passing table source onto each active
+            item source's input.
 
     Returns:
         The columns, shape (n_rows, sum(shares)), each source's together
@@ -1258,11 +1447,21 @@ def _walk(
         ]
         both = xp.concat([*codes, present], axis=1)
         return layer("output", both, shares[0], None)
+    context = sources[-1] if table_context else None
     return xp.concat(
         [
             layer(
                 f"output{k}",
-                xp.tanh(layer(f"hidden{k}", source, None, k)),
+                xp.tanh(
+                    layer(
+                        f"hidden{k}",
+                        xp.concat([source, context], axis=1)
+                        if context is not None
+                        else source,
+                        None,
+                        k,
+                    )
+                ),
                 share,
                 k,
             )
@@ -1283,6 +1482,9 @@ def initial(
     shares: Sequence[int],
     hidden: int,
     rng: np.random.Generator,
+    *,
+    zero_output: bool = False,
+    table_context: bool = False,
 ) -> dict[str, _typing.FloatArray]:
     """The ``"mlp"`` network at step 0, drawn at random, scaled on ``inputs``.
 
@@ -1291,7 +1493,9 @@ def initial(
     value before ``tanh`` (or the output) has mean 0 and variance 1 over
     the rows passed in ``inputs``, those that have the source for a
     source's own layers. So no unit starts saturated, and every output
-    column starts standardized on those rows.
+    column starts standardized on those rows. When ``zero_output`` is
+    ``True``, output layers start at zero while hidden layers keep their
+    standardized random initialization.
 
     Args:
         architecture: One of ``"separate"``, ``"shared"``, ``"joint"`` or
@@ -1304,6 +1508,9 @@ def initial(
         shares: Likewise.
         hidden: The units of each hidden layer.
         rng: The generator that draws the weights.
+        zero_output: Whether to initialize output layer weights and biases
+            to zero for residual mode.
+        table_context: Passed through to :func:`_walk`.
 
     Returns:
         The network as float64 arrays by name, as :func:`forward` reads
@@ -1321,6 +1528,12 @@ def initial(
         The rows are those that have the source, or every row if fewer
         than 2 do, or the source is the table or ``None``.
         """
+        if zero_output and width is not None:
+            network[f"{name}_weight"] = np.zeros(
+                (width, x.shape[1]), dtype=np.float64
+            )
+            network[f"{name}_bias"] = np.zeros(width, dtype=np.float64)
+            return np.zeros((len(x), width), dtype=np.float64)
         rows = every
         if (
             source is not None
@@ -1347,6 +1560,7 @@ def initial(
         starts,
         shares,
         layer,
+        table_context=table_context,
     )
     return network
 
@@ -1358,6 +1572,8 @@ def forward(
     absent: Any,
     starts: Sequence[int],
     shares: Sequence[int],
+    *,
+    table_context: bool = False,
 ) -> Any:
     """The ``"mlp"`` network's columns, of the kind of ``inputs``.
 
@@ -1374,6 +1590,7 @@ def forward(
             (n_rows, n_items).
         starts: As :func:`_walk` takes them.
         shares: Likewise.
+        table_context: Passed through to :func:`_walk`.
 
     Returns:
         The columns, as :func:`_walk` gives them.
@@ -1391,6 +1608,7 @@ def forward(
         starts,
         shares,
         layer,
+        table_context=table_context,
     )
 
 
@@ -1512,6 +1730,165 @@ def scored(
         return -np.log(density)
 
 
+def _draw_queries(
+    pool: _typing.IntArray,
+    n_queries: int,
+    rng: np.random.Generator,
+    askable: _typing.BoolArray | None,
+    stratify: _typing.IntArray | None,
+) -> _typing.IntArray:
+    """Draws up to ``n_queries`` sorted rows from ``pool``."""
+    eligible = (
+        pool[askable[pool]]
+        if askable is not None and askable[pool].any()
+        else pool
+    )
+    if n_queries >= len(eligible):
+        return np.sort(eligible)
+    if stratify is None:
+        return np.sort(rng.permutation(eligible)[:n_queries])
+    codes = stratify[eligible]
+    buckets = [
+        eligible[rng.permutation(np.flatnonzero(codes == code))].tolist()
+        for code in np.unique(codes)
+    ]
+    return _stratified_take(buckets, n_queries, rng)
+
+
+def _draw_grouped_episode(
+    index: _GroupIndex,
+    n_sup: int,
+    n_q: int,
+    rng: np.random.Generator,
+    askable: _typing.BoolArray | None,
+    stratify: _typing.IntArray | None,
+    *,
+    chronological: bool,
+) -> tuple[_typing.IntArray, _typing.IntArray]:
+    """Draws disjoint grouped ``(support, queries)`` via ``_split_groups``."""
+    if chronological:
+        assert index.boundary_cuts is not None
+        min_cut = max(n_sup, index.class_min_cut)
+        valid_cuts = index.boundary_cuts[index.boundary_cuts >= min_cut]
+        if len(valid_cuts) == 0:
+            raise ValueError(
+                "cannot chronologically draw support covering every class"
+                " while leaving at least 1 query row"
+            )
+        cut = int(valid_cuts[int(rng.integers(len(valid_cuts)))])
+        step_sup = _cap_support(
+            index.pool[:cut], n_sup, stratify, rng, chronological=False
+        )
+        step_q = _draw_queries(index.pool[cut:], n_q, rng, askable, stratify)
+        return step_sup, step_q
+    if index.n_groups < 2:
+        raise ValueError(
+            f"cannot draw grouped episode with {index.n_groups} group"
+            " (need at least 2; use set_fit_request(groups=False) on"
+            " Tabularizer to ignore groups)"
+        )
+    sup_pool, q_pool = _split_groups(
+        index,
+        n_q,
+        rng,
+        min_first=n_sup,
+        min_first_groups=1,
+        min_second=1,
+        min_second_groups=1,
+        require_classes_in_first=(stratify is not None),
+    )
+    if q_pool.size == 0:
+        min_sup_floor = (
+            len(index.class_group_counts)
+            if index.class_group_counts is not None
+            else 1
+        )
+        sup_pool, q_pool = _split_groups(
+            index,
+            1,
+            rng,
+            min_first=min_sup_floor,
+            min_first_groups=1,
+            min_second=1,
+            min_second_groups=1,
+            require_classes_in_first=(stratify is not None),
+        )
+        if q_pool.size == 0:
+            raise ValueError(
+                "cannot draw grouped support covering every class while"
+                " leaving at least 1 query row (use"
+                " set_fit_request(groups=False) on Tabularizer to ignore"
+                " groups)"
+            )
+    step_sup = _cap_support(sup_pool, n_sup, stratify, rng, chronological=False)
+    step_q = _draw_queries(q_pool, n_q, rng, askable, stratify)
+    return step_sup, step_q
+
+
+def _episode_fresh(
+    train_pool: _typing.IntArray,
+    n_support: int,
+    n_queries: int,
+    rng: np.random.Generator,
+    askable: _typing.BoolArray | None,
+    *,
+    stratify: _typing.IntArray | None = None,
+    groups: np.ndarray[Any, Any] | None = None,
+    chronological: bool = False,
+    _group_index: _GroupIndex | None = None,
+) -> tuple[_typing.IntArray, _typing.IntArray]:
+    """Draws disjoint ``(support, queries)`` afresh from ``train_pool``."""
+    n_sup = min(n_support, len(train_pool) - 1)
+    n_q = max(1, min(n_queries, len(train_pool) - n_sup))
+    if _group_index is not None:
+        return _draw_grouped_episode(
+            _group_index,
+            n_sup,
+            n_q,
+            rng,
+            askable,
+            stratify,
+            chronological=chronological,
+        )
+    if groups is not None:
+        index = _build_group_index(
+            train_pool, groups, stratify, chronological=chronological
+        )
+        return _draw_grouped_episode(
+            index,
+            n_sup,
+            n_q,
+            rng,
+            askable,
+            stratify,
+            chronological=chronological,
+        )
+    if chronological:
+        ordered = np.sort(train_pool)
+        if stratify is None:
+            min_cut = n_sup
+        else:
+            _, first_idx = np.unique(stratify[ordered], return_index=True)
+            min_cut = max(n_sup, int(first_idx.max()) + 1)
+            if min_cut >= len(ordered):
+                raise ValueError(
+                    "cannot chronologically draw support covering every class"
+                    " while leaving at least 1 query row"
+                )
+        cut = int(rng.integers(min_cut, len(ordered)))
+        step_sup = _cap_support(
+            ordered[:cut], n_sup, stratify, rng, chronological=False
+        )
+        step_q = _draw_queries(ordered[cut:], n_q, rng, askable, stratify)
+        return step_sup, step_q
+    step_sup = _cap_support(
+        train_pool, n_sup, stratify, rng, chronological=False
+    )
+    rem = np.setdiff1d(train_pool, step_sup)
+    step_q = _draw_queries(rem, n_q, rng, askable, stratify)
+    return step_sup, step_q
+
+
 def _episode(
     supports: _typing.IntArray,
     queries: _typing.IntArray,
@@ -1521,6 +1898,10 @@ def _episode(
     askable: _typing.BoolArray | None = None,
     *,
     stratify: _typing.IntArray | None = None,
+    resample: bool = False,
+    groups: np.ndarray[Any, Any] | None = None,
+    chronological: bool = False,
+    _group_index: _GroupIndex | None = None,
 ) -> tuple[_typing.IntArray, _typing.IntArray]:
     """Draws a step's support rows and training queries, each from its own.
 
@@ -1536,11 +1917,33 @@ def _episode(
             most as many as there are; else ``n_queries`` of the others.
             ``None`` prefers every row.
         stratify: Optional integer class codes over all context rows.
+        resample: If ``True``, pool ``supports`` and ``queries`` and draw
+            disjoint roles afresh each step.
+        groups: Optional 1-D group labels over all context rows.
+        chronological: If ``True``, keep support rows earlier than queries.
+        _group_index: Optional precomputed group index for ``train_pool``.
 
     Returns:
         A tuple (support, queries) of sorted row positions, of
         ``supports`` and ``queries``.
     """
+    if resample:
+        pool = (
+            _group_index.pool
+            if _group_index is not None
+            else np.union1d(supports, queries)
+        )
+        return _episode_fresh(
+            pool,
+            n_support,
+            n_queries,
+            rng,
+            askable,
+            stratify=stratify,
+            groups=groups,
+            chronological=chronological,
+            _group_index=_group_index,
+        )
     if stratify is None:
         support = rng.permutation(supports)[:n_support]
         order = rng.permutation(queries)
@@ -1605,6 +2008,10 @@ def train(  # noqa: GS030 - scikit-learn's y.
     takes_nan: bool,
     floor: _typing.FloatArray | None = None,
     support_pool: _typing.IntArray | None = None,
+    *,
+    groups: np.ndarray[Any, Any] | None = None,
+    chronological: bool = False,
+    val_objective: str | None = None,
 ) -> tuple[Any, list[tuple[float, float]], int]:
     """Trains a network's weights by Adam, through a frozen backend.
 
@@ -1660,6 +2067,11 @@ def train(  # noqa: GS030 - scikit-learn's y.
             :func:`improves` on them. ``None`` keeps the best step.
         support_pool: Optional uncapped support row positions to draw episode
             support rows from; defaults to every row not in ``parts[1:]``.
+        groups: Optional 1-D group labels used when ``resample_queries=True``.
+        chronological: If ``True``, keep fresh episodes chronological.
+        val_objective: Optional validation objective used for stopping,
+            best-step selection, and default comparison; defaults to
+            ``objective``.
 
     Returns:
         A tuple (kept, history, step): the snapshot of the step with the
@@ -1687,12 +2099,23 @@ def train(  # noqa: GS030 - scikit-learn's y.
         if support_pool is None
         else support_pool
     )
-    sizes = (len(support), min(len(queries), reducer.query_size or len(y)))
+    train_pool: _typing.IntArray | None = None
+    if reducer.resample_queries:
+        train_pool = np.union1d(supports, queries)
+        q_cap = (
+            len(queries) if reducer.query_size is None else reducer.query_size
+        )
+        sizes = (
+            len(support),
+            max(1, min(len(train_pool) - len(support), q_cap)),
+        )
+    else:
+        sizes = (len(support), min(len(queries), reducer.query_size or len(y)))
     # A backend fitted on a constant target has no members, and refuses the
     # pass with its own error.
     inner = getattr(backend, "estimator_", backend)
-    groups = getattr(inner, "member_groups_", None) or ()
-    n_members = sum(group.n_members for group in groups)
+    member_groups = getattr(inner, "member_groups_", None) or ()
+    n_members = sum(group.n_members for group in member_groups)
     per_step = reducer.members_per_step
     if per_step is not None and per_step >= n_members:
         per_step = None
@@ -1703,12 +2126,22 @@ def train(  # noqa: GS030 - scikit-learn's y.
         if classifies
         else None
     )
+    group_index = (
+        _build_group_index(
+            train_pool, groups, codes, chronological=chronological
+        )
+        if (train_pool is not None and groups is not None)
+        else None
+    )
+
+    eval_objective = objective if val_objective is None else val_objective
 
     def losses(
         columns: Any,
         context: _typing.IntArray,
         rows: _typing.IntArray,
         members: list[int] | None = None,
+        metric: str = objective,
     ) -> Any:
         """The loss of each of some rows, whose columns follow the context's.
 
@@ -1729,12 +2162,12 @@ def train(  # noqa: GS030 - scikit-learn's y.
         )
         if isinstance(density, differentiable.TorchCategorical):
             assert codes is not None
-            if objective == "log_loss":
+            if metric == "log_loss":
                 return -density.log_prob(codes[rows])
-            if objective == "brier":
+            if metric == "brier":
                 return density.brier(codes[rows])
             return density.rps(codes[rows])
-        if objective == "crps":
+        if metric == "crps":
             assert grid is not None
             return density.crps(y[rows], grid)
         return -density.log_prob(y[rows])
@@ -1751,6 +2184,9 @@ def train(  # noqa: GS030 - scikit-learn's y.
         else torch.optim.Adam(weights, lr=reducer.learning_rate)
     )
     kept, best, best_step = snapshot(), math.inf, 0
+    stopping_best = math.inf
+    min_stop_step = max(reducer.validate_first, reducer.warmup_steps)
+    scheduled = reducer.lr_schedule != "constant" or reducer.warmup_steps > 0
     # The kept step's loss of each validation query that decides.
     kept_losses = None
     # The validations since the kept step's.
@@ -1761,7 +2197,16 @@ def train(  # noqa: GS030 - scikit-learn's y.
     with torch.enable_grad(), differentiable.constant_context():
         for step in range(reducer.n_steps + 1):
             episode = _episode(
-                supports, queries, *sizes, rng, askable, stratify=codes
+                supports,
+                queries,
+                *sizes,
+                rng,
+                askable,
+                stratify=codes,
+                resample=reducer.resample_queries,
+                groups=groups,
+                chronological=chronological,
+                _group_index=group_index,
             )
             members = (
                 None
@@ -1784,23 +2229,40 @@ def train(  # noqa: GS030 - scikit-learn's y.
                     checked = features(False, checking)
                     if diverged(checked):
                         break
-                    held_losses = losses(checked, support, held_out)
+                    held_losses = losses(
+                        checked, support, held_out, None, eval_objective
+                    )
                     held = float(held_losses[: len(choosing)].mean())
-            value = losses(columns, *episode, members).mean()
+            value = losses(columns, *episode, members, objective).mean()
             history.append((float(value.detach()), held))
             if held < best:
-                kept, best, best_step, waited = snapshot(), held, step, 0
+                kept, best, best_step = snapshot(), held, step
                 kept_losses = held_losses[len(choosing) :].numpy()
+            if math.isfinite(held) and (
+                stopping_best == math.inf
+                or held < stopping_best - reducer.min_delta
+            ):
+                stopping_best, waited = held, 0
             elif validated and step:
                 # Step 0 is kept whether or not its loss is finite.
                 waited += 1
             if (
                 reducer.patience is not None
                 and waited >= reducer.patience
-                and step >= reducer.validate_first
+                and step >= min_stop_step
             ):
                 break
             if step < reducer.n_steps and bool(value.isfinite()):
+                if scheduled:
+                    step_lr = reducer.learning_rate * _lr_factor(
+                        step,
+                        reducer.n_steps,
+                        reducer.lr_schedule,
+                        reducer.warmup_steps,
+                        reducer.min_lr_ratio,
+                    )
+                    for group in optimizer.param_groups:
+                        group["lr"] = step_lr
                 optimizer.zero_grad()
                 value.backward()
                 optimizer.step()
