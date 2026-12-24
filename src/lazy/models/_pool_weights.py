@@ -164,7 +164,9 @@ def optimize_weights(
             (``"nll"``, ``"log_loss"``, ``"brier"``, ``"rps"``). ``0.0``
             disables the penalty (``free``); ``math.inf`` returns equal weights.
             Returned ``loss`` and ``equal_loss`` report the unpenalized proper
-            score.
+            score. New and off by default; not yet compared with equal or
+            unpenalized learned weights (issue ``#751``), and may change or be
+            removed in a later release.
         ordered: Enforce ordered classes (all members ``ordered=True`` with
             identical ``classes`` order); if ``False`` and any member is
             ordered, consistency is still enforced. Refused for regression.

@@ -16,6 +16,13 @@ research question, [#331](https://github.com/biprateep/lazy-tfm/issues/331),
 and the designs below have not been measured yet
 ([#678](https://github.com/biprateep/lazy-tfm/issues/678)).
 
+The opt-in options `resample_queries`, `input_components`, `read_passed_table`,
+`residual`, `lr_schedule`, `warmup_steps`, `min_lr_ratio`, `min_delta`, and
+`validation_objective` are new, off by default (or set to their
+backward-compatible defaults), and have not yet been compared with the default
+reduction ([#455](https://github.com/biprateep/lazy-tfm/issues/455)). A later
+release may change or remove them.
+
 ```python
 import lazy
 

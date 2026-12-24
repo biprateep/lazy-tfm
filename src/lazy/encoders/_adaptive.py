@@ -248,6 +248,13 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
     column, as TabPFN v3.5 does, trains through its exact ranks, whose
     gradient is zero: the network learns through the values alone.
 
+    The opt-in options ``resample_queries``, ``input_components``,
+    ``read_passed_table``, ``residual``, ``lr_schedule``, ``warmup_steps``,
+    ``min_lr_ratio``, ``min_delta``, and ``validation_objective`` are off by
+    default (or at their backward-compatible defaults), have not yet been
+    compared with the default reduction (issue ``#455``), and may change or
+    be removed in a later release.
+
     Attributes:
         network: ``"mlp"``, a network of the design ``architecture``
             that reads every source at its full width, or a

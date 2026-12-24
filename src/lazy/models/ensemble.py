@@ -273,8 +273,9 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         weights: Each member's weight in the pool, in the order of
             ``models``: finite, non-negative numbers with a positive, finite
             sum, which ``fit`` divides by it; ``None`` weights the members
-            equally; ``"auto"`` learns simplex weights via
-            :func:`lazy.optimize_weights` on ``validation`` forecasts; or a
+            equally (the default; no benchmark yet shows on which data learned
+            weights win over equal weights); ``"auto"`` learns simplex weights
+            via :func:`lazy.optimize_weights` on ``validation`` forecasts; or a
             callable ``(forecasts, y) -> weights`` returning one non-negative
             weight per member. A member of weight zero has no influence on the
             pool or its grid, but is still fitted and evaluated.
@@ -296,6 +297,9 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             :func:`lazy.optimize_weights` when ``weights="auto"`` (default
             ``0.0`` disables the penalty; ``math.inf`` returns equal weights;
             scaled by equal-pool CRPS for ``"crps"`` and ``1.0`` otherwise).
+            New and off by default; not yet compared with equal or unpenalized
+            learned weights (issue ``#751``), and may change or be removed in
+            a later release.
         pool_bins: The number of bins of the pooling grid, or ``None`` to
             choose it: as fine as the finest member's median bin width
             inside the grid's range, within :data:`MIN_POOL_BINS` and

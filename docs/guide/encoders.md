@@ -2085,7 +2085,7 @@ For a forecast, first give the table two columns: the last observed value of the
 | `CrossChannel` | 1.204 [1.057, 1.407] |
 | `Statistics` | 1.254 [1.053, 1.507] |
 
-The classical encoders made these forecasts worse. On the classification of irregular series, `Statistics` was the best encoder instead (see [Choosing an encoder for irregular series](#choosing-an-encoder-for-irregular-series)). So compare encoders on your own task. The runs used TabPFN-3.5, at most 512 training rows and one seed.
+The classical encoders made these forecasts worse. On the classification of irregular series, `Statistics` was the best encoder instead (see [Choosing an encoder for irregular series](#choosing-an-encoder-for-irregular-series)). So compare encoders on your own task. The runs used TabPFN-3.5, at most 512 training rows and one seed. Lazy's own comparison on GIFT-Eval and Chronos Benchmark II has not run yet ([#914](https://github.com/biprateep/lazy-tfm/issues/914)).
 
 ### Spectra
 
