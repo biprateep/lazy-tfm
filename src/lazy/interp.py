@@ -2640,7 +2640,8 @@ def explain_context(  # noqa: GS030 - scikit-learn's X, y.
         metric: What to attribute, as :func:`explain` takes it.
         method: One of :data:`CONTEXT_METHODS`.
         y_grid: The grid on which continuous density scores and continuous
-            ``"entropy"`` are computed; ``None`` for
+            ``"entropy"`` are computed; ``"native"`` resolves to the fitted
+            model's ``native_grid_``, and ``None`` uses
             :func:`lazy.base.default_grid` over the targets of the rows and of
             the context for scores, or over the context targets alone for
             ``"entropy"`` (so ``"entropy"`` does not depend on ``y``).
@@ -3015,7 +3016,9 @@ def buildup(  # noqa: GS030 - scikit-learn's X, y.
         at: As :func:`explain` takes it.
         exact: As :func:`explain` takes it for ``"shapley"``.
         y_grid: The grid of the densities, continuous scores, and continuous
-            ``"entropy"``; ``None`` for the fitted model's grid, or on an
+            ``"entropy"``; ``"native"`` resolves to the fitted model's
+            ``native_grid_``, and ``None`` uses the fitted model's grid, or on
+            an
             unfitted model :func:`lazy.base.default_grid` over the targets of
             the rows and of the context for scores, or over the context targets
             alone for ``"entropy"`` (so ``"entropy"`` does not depend on

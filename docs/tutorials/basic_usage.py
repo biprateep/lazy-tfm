@@ -129,8 +129,8 @@ points.head()
 
 # %% [markdown]
 # For these five districts, the three estimates agree to within about
-# \$22,000, and the largest difference is between the mean and the mode of
-# the fifth district (2.86 vs. 2.64). To obtain several point estimates
+# \$19,000, and the largest difference is between the mean and the mode of
+# the fifth district (2.83 vs. 2.64). To obtain several point estimates
 # without running the model once for each, we can call `predict_proba` once
 # and pass its output to `model.point_estimates`.
 
@@ -190,7 +190,7 @@ plt.show()
 # lies far below its interval, whose median is near \$380,000. The three most
 # expensive districts in the sample sit at the cap of the data, and the model
 # predicts them with medians below it (two near \$480,000 and one near
-# \$390,000).
+# \$380,000).
 
 # %% [markdown]
 # ## Calibration
@@ -221,17 +221,19 @@ ax = plotting.plot_pit(pit)
 # distribution expected for calibrated predictions (dashed line). We see
 # that the histogram is close to flat, with no U shape (which would mean
 # intervals that are too narrow), no dome (too wide) and no slope (biased).
-# This agrees with the 68.9% coverage of the 68% interval above.
+# This agrees with the 69.4% coverage of the 68% interval above.
 
 # %% [markdown]
 # ## Scoring
 #
-# `evaluate` scores the predictions with the full set of metrics and returns
-# them as a one-row table. The PDF metrics are the conditional density
+# `evaluate` scores the native distributions with the full set of metrics and
+# returns them as a one-row table. The PDF metrics are the conditional density
 # estimate (CDE) loss, the continuous ranked probability score (`crps`) and
 # the negative log likelihood (`nll`), for all of which lower is better,
-# together with statistics of the PIT values. The point metrics score the
-# mode, in the units of the target. The
+# together with statistics of the PIT values and the empirical coverage and
+# mean width of the 68% and 95% central intervals (`coverage_0.68`,
+# `width_0.68`, `coverage_0.95`, `width_0.95`). The point metrics (including
+# `mae` and `rmse`) score the mode, in the units of the target. The
 # [From model output to distribution](https://lazy-tfm.readthedocs.io/en/latest/guide/distributions.html#metrics)
 # page defines every column.
 
@@ -247,11 +249,12 @@ model.evaluate(X_test, y_test, method="mode").T
 model.score(X_test, y_test)
 
 # %% [markdown]
-# `score` is the negative of the native CRPS in the units of the target (for
-# this histogram model it matches `-crps` from `evaluate` above to rounding).
+# `score` is non-positive: minus the native CRPS in the units of the target
+# (matching `-crps` from `evaluate` above to floating-point rounding, since
+# both score the native distributions).
 # The CRPS is 0.172, in the units of the target (i.e., about \$17,000), and
-# the NLL is $-0.095$. The PIT statistics agree with the histogram above, with
-# a Kolmogorov-Smirnov p-value of 0.26 and no PIT values within $10^{-4}$ of
+# the NLL is $-0.093$. The PIT statistics agree with the histogram above, with
+# a Kolmogorov-Smirnov p-value of 0.17 and no PIT values within $10^{-4}$ of
 # 0 or 1 (`pit_outlier_rate`), which would mark catastrophic failures. These
 # numbers are most useful when compared with those of another model or
 # another context on the same test set.

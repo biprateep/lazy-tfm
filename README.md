@@ -98,8 +98,9 @@ warning.
   `lazy.interp.explain_context` attributes it to the context rows.
 - **Datasets.** `lazy.datasets.load_dataset` loads regression and
   classification benchmarks: OpenML datasets, the tasks of TabArena and the
-  regression tasks of OpenML-CTR23 with their splits, MulTaBench, the DC1
-  photometric-redshift catalog, PLAsTiCC, and generated data.
+  regression tasks of OpenML-CTR23 with their splits, MulTaBench,
+  PYRREGULAR, fev-bench, the DC1 photometric-redshift catalog, PLAsTiCC,
+  and generated data.
 
 ### Models
 

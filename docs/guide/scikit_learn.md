@@ -1,8 +1,9 @@
 # Using scikit-learn
 
-Every model in lazy is a scikit-learn regressor. Its tags declare that it
+Every model in lazy is a scikit-learn estimator: a regressor, or a classifier
+for a target of classes. Its tags declare that it
 accepts `NaN` features and requires a target. Four methods differ from those
-of a usual regressor:
+of a usual estimator:
 
 | Method          | A usual scikit-learn estimator      | A lazy model                                                                                       |
 | --------------- | ----------------------------------- | -------------------------------------------------------------------------------------------------- |

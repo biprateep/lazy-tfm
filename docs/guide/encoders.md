@@ -104,8 +104,8 @@ or a tabular column to keep them explicit.
 ## Pretrained encoders
 
 The pretrained encoders need the `encoders` extra, which installs PyTorch,
-Hugging Face `transformers`, `safetensors`, `chronos-forecasting`, `timm` and
-`timesfm`:
+`torchvision`, Hugging Face `transformers`, `safetensors`, `chronos-forecasting`,
+`timm` and `timesfm`:
 
 ```console
 pip install 'lazy-tfm[encoders]'
@@ -192,13 +192,27 @@ returns the embeddings with a warning that it could not count the tokens.
 
 The networks were chosen from published evaluations of frozen embeddings as
 features, and of embeddings fed to tabular foundation models (TFMs). The
-default network of images was then measured in lazy's own pipeline, which
-predicts a distribution, on the MulTaBench benchmark; those of spectra, text
-and time series are not yet measured there.
+default network of images and the networks of text were then measured in
+lazy's own pipeline, which predicts a distribution, on the MulTaBench
+benchmark. Those of time series were measured on irregular-series classification in
+PYRREGULAR (see
+[Choosing an encoder for irregular series](#choosing-an-encoder-for-irregular-series)),
+on PLAsTiCC (where `Statistics` also scored better than every pretrained
+network tried, for both the redshift and the class), and on multi-target
+forecasting in fev-bench (see
+[Forecasting regular series](#forecasting-regular-series)). Those of spectra were
+measured on 5,000 DESI galaxies
+([#582](https://github.com/biprateep/lazy-tfm/issues/582)), where
+`moment-1-small` pooled by region had a CRPS for the redshift of 0.0029,
+against 0.0151 when averaged over the whole spectrum; a PCA of the flux on a
+common wavelength grid did better still, at 0.0011.
 
 - **Text.** On tables, a text encoder's rank on the MTEB leaderboard predicts
   its value poorly: on MulTaBench text regression and on STRABLE, TF-IDF
-  features match or beat sentence encoders. The default, E5-small-v2, is the
+  features match or beat sentence encoders. In lazy's own pipeline on 20
+  tables of text from MulTaBench (version 0.7, TabPFN), E5-small-v2 lowered
+  the median CRPS by 21.0% against the tabular columns alone, and text hashing
+  by 19.3%. The default, E5-small-v2, is the
   text encoder of MulTaBench and of the TabPFN-3.5 report, so results compare
   directly with theirs. BGE-small-en-v1.5 scores higher on MTEB at the same
   size, and GTE-ModernBERT-base is the strongest MTEB model near 150 million
@@ -987,35 +1001,20 @@ of the model and the table, not of noise.
 
 #### When to use it
 
-Try it when a small context shares the budget between a wide embedding and
-narrower sources that carry the signal. On eight MulTaBench regression
-tables, scored by TabPFN on one split, `noise_floor=True` changed the CRPS
-on 256 training rows by:
+The floor is off by default, because it did not improve the predictions
+enough. A study compared settings of the budget with the default on 36
+regression tables of MulTaBench, with TabPFN-3.5 and TabICL
+([#738](https://github.com/biprateep/lazy-tfm/issues/738)). On 8 tables,
+`noise_floor=True` with `table="keep"` was the best setting. On the 28 other
+tables, it lowered the CRPS by only 0.3% (95% interval: 0.7% lower to 0.2%
+higher), and one table became 3% worse. Fitting and predicting took about 10%
+less time.
 
-- **Better** on four tables, over four fits each: mango_mass by 8.9%,
-  wine_vivino_spain by 6.0%, letterboxd_movies by 5.1% and
-  chocolate_bar_ratings by 1.8%. Each change is beyond twice its standard
-  error.
-- **Worse** on amazon_bestseller, by 5.1% over four fits, where it cut the
-  embedding of the product photo from 103 columns to 18. Its weak
-  directions carry information that the other sources do not.
-- **Within 1%** on the other three, in a single fit each.
-
-On the full training sets, five of the eight tables were unchanged: their
-sources fit the budget, or the floor cut nothing they would keep.
-mango_mass, with 364 rows, improved by 15%. The floor helped in two ways:
-
-- **mango_mass and letterboxd_movies:** the columns it freed went to
-  narrower sources, the image statistics and the table.
-- **wine_vivino_spain and chocolate_bar_ratings:** the tables already passed
-  whole, so the floor only made the output narrower, from 120 columns to 47
-  and 66. The model's context had fewer weak directions of text embeddings.
-
-Neither shows that the columns cut were noise. amazon_bestseller lost with
-the same kind of cut, so the floor is off by default. When wide embeddings
-(512 or more columns) overwhelm narrower sources on small contexts, try
-`noise_floor=True`. When weak embedding directions carry signal, leave it
-`False`.
+Try it on your own validation rows when the context is small and a wide
+embedding shares the budget with narrower sources that carry the signal. The
+largest gain, 9%, was on `mango_mass`, a table of 364 training rows with
+images. Leave the floor off when the embeddings carry most of the signal,
+since a cut can then remove part of it.
 
 The floor applies only to the embeddings of the columns of items that share
 the budget and are reduced by `"pca"`, a `"pls"` that falls back to PCA
@@ -1367,6 +1366,11 @@ predicts: its first weight is the columns' covariance with the targets, which
 a direction of large variance pulls on whenever it covaries with them at all
 in the sample.
 
+In the [budget study](https://github.com/biprateep/lazy-tfm/issues/738),
+`"pls"` was the only reduction that kept a synthetic signal in a direction of
+low variance. On the 8 real tables, it made the CRPS 5% worse on average. So
+use it only when you expect such a signal.
+
 A random projection (`"random"`) keeps orthonormal directions of each source
 drawn uniformly at random: the Q of the QR decomposition of
 $\min(w_k, n)$ rows of standard normal draws, from
@@ -1713,9 +1717,20 @@ $$
 
 with midpoint ties following floating-point division
 $\lfloor t_i / \Delta t + 1/2 \rfloor$ (so bin 0 spans $[0, \Delta t / 2)$) and
-empty bins left as `NaN`. The default `method="bin"` is provisional and may
-change after the irregular-series benchmark; pass
-`[lazy.time.Resample(method=...), "time"]` to pin a method.
+empty bins left as `NaN`. `method="bin"` is the default, confirmed on the
+PYRREGULAR irregular-series benchmark (32 of 34 classification datasets,
+TabPFN v3.5, up to 1,000 train and 1,000 test rows, 3 seeds, 10 pretrained
+networks). On those datasets, `"bin"` and `"linear"` produced identical
+resampled arrays on 19 datasets and differed on 12 (`geolife_supervised`
+exceeded `max_length`). Across the 12 differing datasets, the paired Brier
+skill difference (`"linear"` minus `"bin"`) was `+0.006` (95% bootstrap
+interval `[-0.017, +0.028]`; `-0.001 [-0.023, +0.020]` without 6-test-row
+`garment`), with essentially identical runtime (`1.02x`) and GPU memory
+(`1.00x`). No network favored `"linear"` beyond noise, while `chronos-2` and
+`timesfm-2.5-200m` leaned slightly toward `"bin"`. Because `"bin"` keeps empty
+bins as `NaN` rather than interpolating across gaps, `"bin"` stays the default;
+pass `[lazy.time.Resample(method="linear"), "time"]` to use linear
+interpolation.
 
 With `method="linear"`, duplicate timestamps within each channel are averaged
 first to $(\tilde t_j, \tilde v_j)$ with $\tilde t_0 < \dots < \tilde t_{r-1}$.
@@ -1732,7 +1747,12 @@ $$
 
 and points outside $[\tilde t_0, \tilde t_{r-1}]$ stay `NaN` (no
 extrapolation). `max_length` (default `16_384`) caps each series' grid length
-and raises `ValueError` if exceeded. Both methods are linear in the values, so
+and raises `ValueError` if exceeded. Series with a long time span at a fine
+median gap (such as `geolife_supervised`) can exceed this
+cap; pass a coarser `step`, raise `max_length` (keeping pretrained context
+windows in mind), or use a classical irregular encoder (`Statistics`,
+`PowerSpectrum`, `CrossChannel`), which reads timestamps directly without
+building a grid. Both methods are linear in the values, so
 `forward()` keeps gradients through the values while timestamps and masks are
 detached. When unfitted or fitted on regular (or all-missing) inputs,
 `gradient_kind` is `"differentiable"` and `barrier_reason` is `""`. When fitted
@@ -1759,6 +1779,30 @@ with a reason pointing to `forward(values, times, mask)` or perturbation
 explanations. `chronos-t5-*` keeps `gradient_kind == "barrier"` with its
 tokenization reason in every mode, while unfitted and regular-fitted
 differentiable models remain `"differentiable"` with `barrier_reason == ""`.
+
+#### Choosing an encoder for irregular series
+
+On the 31 PYRREGULAR classification datasets where `Statistics` and all ten
+networks ran with TabPFN v3.5, {class}`lazy.time.Statistics` alone (median 17
+columns, no weights download, and no `max_length` limit) achieved the highest
+mean Brier skill (`0.677`), beating every pretrained network on 21 of 31
+datasets. Against the best pretrained network (`chronos-bolt-small`, `0.593`),
+`Statistics` raised mean Brier skill by `+0.085` (95% bootstrap interval
+`[+0.029, +0.148]`), scoring higher on 23 of 31 datasets. For classifying
+irregular time series, start with {class}`lazy.time.Statistics`.
+{class}`lazy.time.CrossChannel` (for 2 to 20 correlated channels) and
+{class}`lazy.time.PowerSpectrum` (for oscillatory signals) each scored below
+`Statistics` on average, and higher on 6 of 14 and 6 of 32 datasets
+respectively, so they are worth a try beside it. When using
+{class}`lazy.time.Pretrained` on resampled irregular series,
+`model="chronos-bolt-small"` scored highest among the ten networks (`0.593`
+mean Brier skill vs `0.531` for `chronos-t5-tiny`, `+0.062 [+0.027, +0.095]`
+across 23 of 31 datasets, and `0.386` for `timesfm-3.0`), while keeping runtime
+low (unlike `tirex` on high-channel tables). These runs compared each encoder
+alone on classification rather than combined with statistics or on regression
+or forecasting tasks (see
+[Forecasting regular series](#forecasting-regular-series) for multi-target
+forecasting).
 
 {class}`lazy.time.Statistics` reads irregular long DataFrames with columns
 `('time', 'channel', 'value')` directly, without resampling (including via
@@ -2021,6 +2065,20 @@ and `roughness`) are computed over observed bins with empty bins removed. In
 `forward()`, regular classical encoders raise `BarrierError` on non-finite
 values, while {class}`lazy.time.Pretrained` accepts interior `NaN` gaps and
 trims trailing `NaN` right-padding per channel.
+
+#### Forecasting regular series
+
+For a forecast, first give the table two columns: the last observed value of the target, and its value one season before the time to predict. On the 35 tasks of `fev-bench` with several targets, no encoder clearly improved a table that had them ([#515](https://github.com/biprateep/lazy-tfm/issues/515)). The ratios below compare the CRPS with that table's, so below 1 is better. The brackets give 95% intervals over the 8 sources of data.
+
+| Encoder added to the table | CRPS ratio |
+|---|---|
+| `Pretrained("timesfm-3.0")`, the best network | 0.969 [0.925, 1.015] |
+| `Pretrained("chronos-t5-tiny")` | 1.019 [0.929, 1.115] |
+| `PowerSpectrum` | 1.158 [1.018, 1.347] |
+| `CrossChannel` | 1.204 [1.057, 1.407] |
+| `Statistics` | 1.254 [1.053, 1.507] |
+
+The classical encoders made these forecasts worse. On the classification of irregular series, `Statistics` was the best encoder instead (see [Choosing an encoder for irregular series](#choosing-an-encoder-for-irregular-series)). So compare encoders on your own task. The runs used TabPFN-3.5, at most 512 training rows and one seed.
 
 ### Spectra
 

@@ -91,7 +91,8 @@ __all__ = [
 def _native_transforms() -> dict[str, tuple[str, bool]]:
     """Uniform transform names TabPFN implements, as (name, append_original).
 
-    Only ``none``: TabPFN's other transforms are not lazy's, so they are
+    Only ``none`` and ``none+original``: TabPFN's other transforms are not
+    lazy's, so they are
     scaffolded. Its ``power`` is the same Yeo-Johnson but fills missing
     values with the column mean first; its ``quantile_norm`` takes
     ``n // 5`` quantiles, not ``min(1000, n)``; its ``quantile_uni``
