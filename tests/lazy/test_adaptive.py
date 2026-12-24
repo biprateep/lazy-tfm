@@ -817,6 +817,40 @@ def test_training_after_a_step_reuses_fit_transform_without_retransforming(
     assert fit_through_inputs[0] is fit_transform_outputs[0]
 
 
+def test_training_after_a_step_with_memory_falls_back_to_through_on_cache_hit(
+    model, data, monkeypatch, tmp_path
+):
+    X, y = _as_images(data[0]), data[1]
+    pre = compose.ColumnTransformer(
+        [("number", preprocessing.StandardScaler(), ["number"])],
+        remainder="passthrough",
+        verbose_feature_names_out=False,
+    ).set_output(transform="pandas")
+    pipe = lazy.LazyPipeline(
+        [("pre", pre), *lazy.make_pipeline(*_pipeline(model, n_steps=1)).steps],
+        memory=str(tmp_path),
+    )
+    transform_calls = 0
+    orig_transform = compose.ColumnTransformer.transform
+
+    def spy_transform(self, X, **params):
+        nonlocal transform_calls
+        if self is pipe[0]:
+            transform_calls += 1
+        return orig_transform(self, X, **params)
+
+    monkeypatch.setattr(compose.ColumnTransformer, "transform", spy_transform)
+    pipe.fit(X, y)
+    assert transform_calls == 0
+    # Run 2 hits the pre-step cache and caches the Tabularizer keyed on the
+    # unpickled DataFrame; run 3 loads the Tabularizer from joblib memory
+    # without _context, so the pipeline falls back to _through.
+    pipe.fit(X, y)
+    assert transform_calls == 0
+    pipe.fit(X, y)
+    assert transform_calls == 1
+
+
 def test_the_reducer_trains_and_reduces_outside_the_callers_autocast(
     model, data, monkeypatch
 ):

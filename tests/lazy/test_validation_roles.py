@@ -1487,3 +1487,62 @@ def test_resolve_split_clears_chronological_when_groups_interleave() -> None:
     assert int(s_mc.max()) < int(q_mc.min())
     assert int(q_mc.max()) < int(c_mc.min())
     assert prov_mc.chronological is True
+
+
+@pytest.mark.parametrize("with_pre_step", [False, True])
+@pytest.mark.parametrize("routing", [False, True])
+def test_pipeline_memory_cache_hit_preserves_groups(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    with_pre_step: bool,
+    routing: bool,
+) -> None:
+    """A joblib cache hit drops _context yet keeps groups via params_for."""
+    fakes.install("tabpfn", monkeypatch)
+    X, y, _ = _make_dataset(n_rows=60, seed=31)
+    groups = np.arange(len(y)) % 10
+    trace = _install_role_tracer(monkeypatch, _row_id_lookup(X))
+
+    inner_pipe = _make_pipeline(n_steps=1, validate_first=1, hidden=8)
+    steps = (
+        [("pre", _CountingPreStep()), *inner_pipe.steps]
+        if with_pre_step
+        else list(inner_pipe.steps)
+    )
+    pipe = lazy.LazyPipeline(steps, memory=str(tmp_path))
+    tab_name = "tabularizer"
+    fit_kwargs = (
+        {"groups": groups} if routing else {f"{tab_name}__groups": groups}
+    )
+
+    provenances = []
+    # Run 3 fits: with a pre-step, joblib hits the pre-step cache on run 2
+    # (re-fitting the Tabularizer on the unpickled frame) and hits the
+    # Tabularizer cache without _context on run 3.
+    for _ in range(3):
+        with sklearn.config_context(enable_metadata_routing=routing):
+            pipe.fit(X, y, **fit_kwargs)
+        prov = pipe[tab_name].split_provenance_
+        assert prov is not None
+        assert prov.grouped is True
+        provenances.append(prov)
+
+    assert len(trace.split_parts) == 3
+    for parts in trace.split_parts:
+        part_groups = [
+            frozenset(int(groups[i]) for i in part) for part in parts
+        ]
+        for i in range(4):
+            assert part_groups[i]
+            for j in range(i + 1, 4):
+                assert (part_groups[i] & part_groups[j]) == set()
+    assert trace.split_parts[1] == trace.split_parts[0]
+    assert trace.split_parts[2] == trace.split_parts[0]
+    for prov in provenances[1:]:
+        assert prov.kind == provenances[0].kind
+        assert prov.n_rows == provenances[0].n_rows
+        assert prov.n_splits == provenances[0].n_splits
+        assert prov.splitter_name == provenances[0].splitter_name
+        assert prov.grouped == provenances[0].grouped
+        assert prov.chronological == provenances[0].chronological
+        assert prov.random_state == provenances[0].random_state
