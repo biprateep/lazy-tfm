@@ -26,12 +26,14 @@ the model after it, which a scikit-learn step never sees, declares
 ``trains_through_model`` and implements ``_fit_through(X, y, later, model,
 params_for)``, where ``later`` holds ``(name, step)`` pairs, ``model`` is
 ``(name, estimator)``, and ``params_for(name, rows)`` returns fit parameters
-sliced to ``rows``. The hook returns its table of every row of ``X`` and may
+sliced to ``rows`` (passing ``None`` for the step's own fit parameters). The
+hook returns its table of every row of ``X`` and may
 set ``context_rows_``, the positions of the rows that the model may read as
 its context. :meth:`LazyPipeline.fit` fits the steps, calls the hook on the
-context as the step takes it, then fits the later steps again and the model
-on what the trained step gives of those rows. Unless ``fit`` is given
-parameters, the model is fitted only then, not also before the training.
+step's cached fit input when present (or transforms ``X`` through earlier steps
+after a ``memory`` cache hit), then fits the later steps again and the model
+on what the trained step gives of those rows. Unless ``fit`` routes parameters
+to the model, the model is fitted only then, not also before the training.
 The adaptive reducer of :class:`~lazy.encoders.Tabularizer` is such a
 step.
 """
@@ -163,10 +165,32 @@ def _slice_fit_params(
     return sliced
 
 
-def _no_params(name: str, rows: _typing.IntArray) -> dict[str, Any]:
+def _no_params(name: str | None, rows: _typing.IntArray) -> dict[str, Any]:
     """Returns empty fit parameters when ``fit`` received none."""
     del name, rows  # Unused.
     return {}
+
+
+def _cached_input(step: Any, n_rows: int) -> Any:
+    """Returns ``step``'s cached fit input when it matches ``n_rows``."""
+    context = getattr(step, "_context", None)
+    if not (isinstance(context, tuple) and context):
+        return None
+    cached = context[0]
+    cached_rows = cached.shape[0] if hasattr(cached, "shape") else len(cached)
+    return cached if cached_rows == n_rows else None
+
+
+def _bind_step_params(
+    params_for: Callable[[str, _typing.IntArray], dict[str, Any]],
+    step_name: str,
+) -> Callable[[str | None, _typing.IntArray], dict[str, Any]]:
+    """Wraps ``params_for`` so ``name=None`` resolves to ``step_name``."""
+
+    def lookup(name: str | None, rows: _typing.IntArray) -> dict[str, Any]:
+        return params_for(step_name if name is None else name, rows)
+
+    return lookup
 
 
 def _last_step_has(name: str) -> Callable[[LazyPipeline], bool]:
@@ -218,8 +242,9 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         once before earlier steps fit so supervised preprocessing receives
         float64 targets for regression and class labels for classification.
         If a step trains through the model, ``y`` is checked first, and,
-        unless ``params`` are given, the model is fitted once, after the
-        training, on what the trained step gives of the rows it leaves the
+        unless ``params`` route arguments to the model, the model is fitted
+        once, after the training, on what the trained step gives of the rows
+        it leaves the
         model as its context (a Tabularizer's ``context_rows_``). A failed
         fit resets every step of the pipeline to unfitted so subsequent
         predictions raise :class:`sklearn.exceptions.NotFittedError`.
@@ -261,26 +286,46 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
                 with lazy_model._suppress_auto_routing(self.steps[-1][1]):  # noqa: SLF001 - opt-out inside pipeline.
                     return super().fit(X, fit_y, **params)
             model = self.steps[-1]
-            if not params:
+            routed = (
+                self._check_method_params(method="fit", props=params)
+                if params
+                else None
+            )
+            model_has_params = bool(
+                routed and (routed.get(model[0]) or {}).get("fit")
+            )
+            if not model_has_params:
                 # The model is fitted once, after the training. Metadata
                 # routed to it needs it in place.
                 self.steps[-1] = (model[0], "passthrough")
             try:
-                super().fit(X, fit_y, **params)
+                with lazy_model._suppress_auto_routing(model[1]):  # noqa: SLF001 - opt-out inside pipeline.
+                    super().fit(X, fit_y, **params)
             finally:
                 self.steps[-1] = model
             # The rows that the model reads as its context.
             rows = np.arange(len(targets))
-            params_for = self._params_for(params, len(targets))
+            params_for = self._params_for(params, len(targets), routed=routed)
             for index in trained:
-                step = self.steps[index][1]
+                step_name, step = self.steps[index]
                 later = [
                     (name, inner)
                     for name, inner in self.steps[index + 1 : -1]
                     if inner is not None and inner != "passthrough"
                 ]
+                step_input = (
+                    _cached_input(step, len(targets))
+                    if index == trained[0]
+                    else None
+                )
+                if step_input is None:
+                    step_input = self._through(X, index)
                 table = step._fit_through(  # noqa: SLF001 - the hook of such a step.
-                    self._through(X, index), targets, later, model, params_for
+                    step_input,
+                    targets,
+                    later,
+                    model,
+                    _bind_step_params(params_for, step_name),
                 )
                 rows = _context_rows([step], rows)
                 table = sklearn_utils._safe_indexing(table, rows)  # noqa: SLF001 - scikit-learn's indexing of a table's rows.
@@ -358,12 +403,17 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
         return found
 
     def _params_for(
-        self, params: Mapping[str, Any], n_total: int
+        self,
+        params: Mapping[str, Any],
+        n_total: int,
+        *,
+        routed: Mapping[str, Any] | None = None,
     ) -> Callable[[str, _typing.IntArray], dict[str, Any]]:
         """Builds a lookup returning fit parameters sliced to ``rows``."""
         if not params:
             return _no_params
-        routed = self._check_method_params(method="fit", props=params)
+        if routed is None:
+            routed = self._check_method_params(method="fit", props=params)
         model_name = self.steps[-1][0]
         per_step: dict[str, dict[str, Any]] = {}
         for name, _ in self.steps:
@@ -373,7 +423,10 @@ class LazyPipeline(sklearn_pipeline.Pipeline):
             if name == model_name:
                 found = entry.get("fit") or {}
             else:
-                found = entry.get("fit_transform") or entry.get("fit") or {}
+                found = {
+                    **(entry.get("fit") or {}),
+                    **(entry.get("fit_transform") or {}),
+                }
             per_step[name] = dict(found)
         return lambda name, rows: _slice_fit_params(
             name, per_step.get(name, {}), rows, n_total

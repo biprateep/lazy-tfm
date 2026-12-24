@@ -343,8 +343,7 @@ _FITTED = (
     "_rest_names",
     "_map",
     "_context",
-    "_fit_groups",
-    "_fit_validation",
+    "_materialized_validation",
     "split_provenance_",
     "n_features_in_",
     "feature_names_in_",
@@ -1109,8 +1108,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         self.fit_transform(X, y, groups=groups)
         # Only a pipeline's training uses it.
         self.__dict__.pop("_context", None)
-        self.__dict__.pop("_fit_groups", None)
-        self.__dict__.pop("_fit_validation", None)
+        self.__dict__.pop("_materialized_validation", None)
         return self
 
     def fit_transform(  # noqa: GS030 - scikit-learn's X, y.
@@ -1307,10 +1305,9 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                     )
                 seen_labels[label] = col
             self._rest_names = self._names_of(rest)
+            is_val_iter = isinstance(self.validation, Iterator)
             val_spec = (
-                tuple(self.validation)
-                if isinstance(self.validation, Iterator)
-                else self.validation
+                tuple(self.validation) if is_val_iter else self.validation
             )
             self.__dict__.update(
                 self._fit_reduction(
@@ -1338,8 +1335,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         if self.trains_through_model:
             # For _fit_through, which then encodes no item of X again.
             self._context = (X, blocks, rest)
-            self._fit_groups = groups
-            self._fit_validation = val_spec
+            if is_val_iter:
+                self._materialized_validation = val_spec
         return table
 
     def _check_parameters(self) -> None:
@@ -1955,8 +1952,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         """
         state = dict(super().__getstate__())
         state.pop("_context", None)
-        state.pop("_fit_groups", None)
-        state.pop("_fit_validation", None)
+        state.pop("_materialized_validation", None)
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -3284,7 +3280,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         y: Any,
         later: Sequence[tuple[str, Any]],
         model: tuple[str, Any],
-        params_for: Callable[[str, _typing.IntArray], dict[str, Any]],
+        params_for: Callable[[str | None, _typing.IntArray], dict[str, Any]],
     ) -> pd.DataFrame:
         """Trains the adaptive reducer through the model that follows.
 
@@ -3355,20 +3351,19 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         else:
             y = np.asarray(y, dtype=np.float64)
         context = self.__dict__.pop("_context", None)
-        fit_groups = self.__dict__.pop("_fit_groups", None)
-        fit_validation = self.__dict__.pop("_fit_validation", None)
+        materialized_val = self.__dict__.pop("_materialized_validation", None)
         if isinstance(self._map, _Passthrough):
             # Every source passes, so there is nothing to train.
             return self.transform(X)
         if context is not None and context[0] is X:
             blocks, rest = context[1:]
-            groups = fit_groups
-            effective_val = fit_validation
         else:
             blocks, rest = self._encoded(self._packed(X))
-            groups = None
-            effective_val = self.validation
-        del context, fit_groups, fit_validation
+        del context
+        groups = params_for(None, np.arange(len(y))).get("groups")
+        effective_val = (
+            self.validation if materialized_val is None else materialized_val
+        )
         # The fitted reduction: the module, or the default that an "mlp"
         # network must beat.
         default = None if _adaptive.is_module(reducer.network) else self._map
@@ -3572,6 +3567,28 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         support = parts[0]
         floor = None
         try:
+            from lazy.models import lazy_model  # noqa: PLC0415 - avoids cycle.
+            from lazy.models import (  # noqa: PLC0415 - avoids cycle.
+                registry as model_registry,
+            )
+
+            target = (
+                model_registry.ESTIMATORS.get(estimator.model)
+                if isinstance(estimator, lazy_model.LazyModel)
+                else estimator
+            )
+            if target is not None and not hasattr(
+                target, "_differentiable_density"
+            ):
+                name = (
+                    target.__name__
+                    if isinstance(target, type)
+                    else type(target).__name__
+                )
+                raise ValueError(
+                    f"{label} needs a lazy backend, whose forward pass is"
+                    f" differentiable; {name} has none"
+                )
             fitted = sklearn_base.clone(estimator).fit(
                 start[support], y[support], **params_for(model_name, support)
             )
@@ -3752,7 +3769,7 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         model: tuple[str, Any],
         scoring: tuple[str, Any],
         random_state: int | None,
-        params_for: Callable[[str, _typing.IntArray], dict[str, Any]],
+        params_for: Callable[[str | None, _typing.IntArray], dict[str, Any]],
         *,
         support_pool: _typing.IntArray | None = None,
         groups: Any = None,
