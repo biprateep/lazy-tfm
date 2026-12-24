@@ -7,6 +7,7 @@ import importlib
 import inspect
 import json
 import math
+import os
 import pathlib
 import subprocess
 import sys
@@ -1136,3 +1137,398 @@ def test_cycle_and_custom_estimator_refused():
 
     with pytest.raises(ValueError, match="not in the static estimator"):
         lazy.to_config(CustomEstimator())
+
+
+def _assert_splitter_equal(actual, expected):
+    assert type(actual) is type(expected)
+    if isinstance(expected, model_selection.PredefinedSplit):
+        assert actual.test_fold.dtype == expected.test_fold.dtype
+        assert actual.test_fold.shape == expected.test_fold.shape
+        np.testing.assert_array_equal(actual.test_fold, expected.test_fold)
+        np.testing.assert_array_equal(
+            actual.unique_folds, expected.unique_folds
+        )
+        return
+    if hasattr(expected, "cvargs"):
+        assert actual.cvargs == expected.cvargs
+        assert actual.n_repeats == expected.n_repeats
+        assert actual.random_state == expected.random_state
+        return
+    for name, value in vars(expected).items():
+        if not name.startswith("_"):
+            _assert_value_equal(getattr(actual, name), value)
+
+
+def _all_nondefault_splitters():
+    return [
+        model_selection.KFold(n_splits=4, shuffle=True, random_state=7),
+        model_selection.StratifiedKFold(
+            n_splits=4, shuffle=True, random_state=11
+        ),
+        model_selection.GroupKFold(n_splits=3, shuffle=True, random_state=13),
+        model_selection.StratifiedGroupKFold(
+            n_splits=3, shuffle=True, random_state=17
+        ),
+        model_selection.TimeSeriesSplit(
+            n_splits=4, max_train_size=12, test_size=3, gap=2
+        ),
+        model_selection.PredefinedSplit(test_fold=[0, 0, -1, 1, 1, 2]),
+        model_selection.LeaveOneOut(),
+        model_selection.LeavePOut(p=2),
+        model_selection.LeaveOneGroupOut(),
+        model_selection.LeavePGroupsOut(n_groups=2),
+        model_selection.ShuffleSplit(
+            n_splits=4, test_size=0.25, train_size=0.5, random_state=19
+        ),
+        model_selection.GroupShuffleSplit(
+            n_splits=3, test_size=2, train_size=3, random_state=23
+        ),
+        model_selection.StratifiedShuffleSplit(
+            n_splits=3, test_size=0.2, train_size=0.6, random_state=29
+        ),
+        model_selection.RepeatedKFold(n_splits=3, n_repeats=4, random_state=31),
+        model_selection.RepeatedStratifiedKFold(
+            n_splits=3, n_repeats=2, random_state=37
+        ),
+    ]
+
+
+def test_splitter_allowlist_covers_public_sklearn_without_torch():
+    code = (
+        "import sys; from lazy import config; "
+        "allowed = config._splitter_allowlist(); "
+        "canonical = config._splitter_canonical_paths(); "
+        "assert 'torch' not in sys.modules; "
+        "print(len(allowed), len(canonical))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    n_allowed, n_canonical = map(int, proc.stdout.strip().split())
+    assert n_allowed == n_canonical == 15
+
+    allowed = lazy_config._splitter_allowlist()
+    canonical = lazy_config._splitter_canonical_paths()
+    nondefault = _all_nondefault_splitters()
+    assert {type(sp) for sp in nondefault} == set(canonical)
+    for path, cls in allowed.items():
+        assert not any(part.startswith("_") for part in path.split("."))
+        assert canonical[cls] == path
+    assert model_selection.BaseCrossValidator not in canonical
+    assert model_selection.BaseShuffleSplit not in canonical
+
+
+@pytest.mark.parametrize(
+    "splitter",
+    _all_nondefault_splitters(),
+    ids=lambda sp: type(sp).__name__,
+)
+def test_roundtrip_all_allowlisted_cv_splitters(splitter):
+    ens = lazy.LazyEnsembleModel(
+        [lazy.LazyModel("tabpfn"), lazy.LazyModel("tabfm")],
+        weights="auto",
+        validation=splitter,
+    )
+    cfg_ens, _, restored_ens = _json_roundtrip(ens)
+    val_node = cfg_ens["estimator"]["params"]["validation"]
+    assert val_node["__lazy_type__"] == "cv_splitter"
+    assert val_node["class"] == (
+        f"sklearn.model_selection.{type(splitter).__name__}"
+    )
+    _assert_splitter_equal(restored_ens.validation, splitter)
+
+    tab = lazy.Tabularizer(validation=splitter)
+    cfg_tab, _, restored_tab = _json_roundtrip(tab)
+    assert cfg_tab["estimator"]["params"]["validation"] == val_node
+    _assert_splitter_equal(restored_tab.validation, splitter)
+
+
+def test_cv_splitter_negative_cases():
+    class CustomCV(model_selection.BaseCrossValidator):
+        def get_n_splits(self, X=None, y=None, groups=None):
+            return 2
+
+        def split(self, X, y=None, groups=None):
+            yield np.array([0]), np.array([1])
+
+    class SubclassKFold(model_selection.KFold):
+        pass
+
+    for bad_cv in (CustomCV(), SubclassKFold(n_splits=3)):
+        est = lazy.LazyEnsembleModel(
+            [lazy.LazyModel("tabpfn"), lazy.LazyModel("tabfm")],
+            weights="auto",
+            validation=bad_cv,
+        )
+        expected_msg = (
+            r"^estimator\.params\.validation: unsupported type "
+            f"{type(bad_cv).__name__} is not serializable to config JSON$"
+        )
+        with pytest.raises(TypeError, match=expected_msg):
+            lazy.to_config(est)
+
+    for rng_splitter in (
+        model_selection.KFold(
+            n_splits=3, shuffle=True, random_state=np.random.RandomState(0)
+        ),
+        model_selection.RepeatedKFold(
+            n_splits=3, n_repeats=2, random_state=np.random.RandomState(0)
+        ),
+    ):
+        est = lazy.Tabularizer(validation=rng_splitter)
+        with pytest.raises(
+            TypeError,
+            match=r"estimator\.params\.validation\.params\.random_state",
+        ):
+            lazy.to_config(est)
+
+    class UnsupportedObj:
+        pass
+
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"^estimator\.params\.validation: unsupported type UnsupportedObj "
+            r"is not serializable to config JSON$"
+        ),
+    ):
+        lazy.to_config(lazy.Tabularizer(validation=UnsupportedObj()))
+
+    for bad_class in (
+        "sklearn.model_selection._split.KFold",
+        "sklearn.model_selection.BaseShuffleSplit",
+        "sklearn.model_selection.BaseCrossValidator",
+        "sklearn.model_selection.GridSearchCV",
+        "subprocess.Popen",
+        "sklearn.model_selection.NoSuchSplitter",
+    ):
+        bad_cfg = {
+            "schema_version": 1,
+            "estimator": {
+                "class": "lazy.Tabularizer",
+                "params": {
+                    "validation": {
+                        "__lazy_type__": "cv_splitter",
+                        "class": bad_class,
+                        "params": {},
+                    }
+                },
+            },
+        }
+        with pytest.raises(
+            ValueError, match="not in the static CV splitter allowlist"
+        ):
+            lazy.from_config(bad_cfg)
+
+    for bad_payload in (
+        {
+            "__lazy_type__": "cv_splitter",
+            "class": "sklearn.model_selection.KFold",
+        },
+        {
+            "__lazy_type__": "cv_splitter",
+            "class": "sklearn.model_selection.KFold",
+            "params": {},
+            "extra": 1,
+        },
+        {
+            "__lazy_type__": "cv_splitter",
+            "class": "sklearn.model_selection.KFold",
+            "params": [],
+        },
+        {
+            "__lazy_type__": "cv_splitter",
+            "class": 123,
+            "params": {},
+        },
+    ):
+        bad_cfg = {
+            "schema_version": 1,
+            "estimator": {
+                "class": "lazy.Tabularizer",
+                "params": {"validation": bad_payload},
+            },
+        }
+        with pytest.raises(ValueError):
+            lazy.from_config(bad_cfg)
+
+    # Unexpected constructor parameter raises TypeError referencing class.
+    bad_kw = {
+        "schema_version": 1,
+        "estimator": {
+            "class": "lazy.Tabularizer",
+            "params": {
+                "validation": {
+                    "__lazy_type__": "cv_splitter",
+                    "class": "sklearn.model_selection.LeaveOneOut",
+                    "params": {"n_splits": 3},
+                }
+            },
+        },
+    }
+    with pytest.raises(TypeError, match="LeaveOneOut"):
+        lazy.from_config(bad_kw)
+
+
+def _make_splitter_regression_data(*, seed=19, n_rows=36):
+    rng = np.random.default_rng(seed)
+    X_train = pd.DataFrame(
+        {
+            "x0": rng.normal(size=n_rows),
+            "x1": rng.normal(size=n_rows),
+            "x2": rng.normal(size=n_rows),
+        }
+    )
+    y_train = (
+        np.sin(X_train["x0"].to_numpy())
+        + 0.3 * X_train["x1"].to_numpy()
+        + 0.1 * rng.normal(size=n_rows)
+    )
+    groups = np.arange(n_rows) % 6
+    X_test = pd.DataFrame(
+        {
+            "x0": rng.normal(size=10),
+            "x1": rng.normal(size=10),
+            "x2": rng.normal(size=10),
+        }
+    )
+    grid = lazy.Grid.linear(float(y_train.min()), float(y_train.max()), 24)
+    return X_train, y_train, groups, X_test, grid
+
+
+def _build_splitter_ensemble(splitter):
+    settings = {**fakes.settings("tabpfn"), "device": "cpu", "progress": False}
+    return lazy.LazyEnsembleModel(
+        [
+            lazy.LazyModel("tabpfn", **settings),
+            lazy.make_pipeline(
+                preprocessing.StandardScaler(),
+                lazy.LazyModel("tabpfn", **settings),
+            ),
+        ],
+        pooling="linear",
+        weights="auto",
+        validation=splitter,
+    )
+
+
+@pytest.mark.parametrize(
+    ("splitter", "use_groups"),
+    [
+        (model_selection.GroupKFold(n_splits=3), True),
+        (model_selection.TimeSeriesSplit(n_splits=3), False),
+    ],
+    ids=["group_kfold", "time_series_split"],
+)
+def test_fresh_process_config_roundtrip_refit_bit_identical(
+    monkeypatch, tmp_path, splitter, use_groups
+):
+    """Exports config JSON, reloads in a fresh process, and matches refits."""
+    pytest.importorskip("tabpfn")
+    fakes.install("tabpfn", monkeypatch)
+
+    X_train, y_train, groups, X_test, grid = _make_splitter_regression_data()
+    est = _build_splitter_ensemble(splitter)
+
+    config_path = tmp_path / "config.json"
+    data_path = tmp_path / "data.npz"
+    out_path = tmp_path / "fresh_out.npz"
+    meta_path = tmp_path / "fresh_meta.json"
+
+    cfg = lazy.to_config(est)
+    config_path.write_text(json.dumps(cfg, allow_nan=False), encoding="utf-8")
+
+    np.savez(
+        data_path,
+        X_train=X_train.to_numpy(),
+        y_train=y_train,
+        groups=groups,
+        X_test=X_test.to_numpy(),
+        edges=grid.edges,
+    )
+
+    if use_groups:
+        est.fit(X_train, y_train, groups=groups)
+    else:
+        est.fit(X_train, y_train)
+
+    expected_weights = np.asarray(est.weights_, dtype=np.float64)
+    expected_pred = np.asarray(est.predict(X_test), dtype=np.float64)
+    expected_proba = np.asarray(
+        est.predict_proba(X_test, grid), dtype=np.float64
+    )
+    expected_split = est.provenance_["weight_learning"]["split"]
+
+    tests_dir = pathlib.Path(__file__).resolve().parent
+    child_code = f"""
+import json, sys
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import pytest
+
+sys.path.insert(0, {str(tests_dir)!r})
+import fakes
+import lazy
+
+mp = pytest.MonkeyPatch()
+try:
+    fakes.install("tabpfn", mp)
+    cfg = json.loads(Path({str(config_path)!r}).read_text(encoding="utf-8"))
+    restored = lazy.from_config(cfg)
+    data = np.load({str(data_path)!r})
+    cols = ["x0", "x1", "x2"]
+    X_tr = pd.DataFrame(data["X_train"], columns=cols)
+    y_tr = data["y_train"]
+    X_te = pd.DataFrame(data["X_test"], columns=cols)
+    grid = lazy.Grid(data["edges"])
+    if {use_groups!r}:
+        restored.fit(X_tr, y_tr, groups=data["groups"])
+    else:
+        restored.fit(X_tr, y_tr)
+    np.savez(
+        {str(out_path)!r},
+        weights=np.asarray(restored.weights_, dtype=np.float64),
+        pred=np.asarray(restored.predict(X_te), dtype=np.float64),
+        proba=np.asarray(restored.predict_proba(X_te, grid), dtype=np.float64),
+    )
+    meta = {{
+        "splitter_class": type(restored.validation).__name__,
+        "n_splits": restored.validation.n_splits,
+        "split": restored.provenance_["weight_learning"]["split"],
+    }}
+    Path({str(meta_path)!r}).write_text(json.dumps(meta), encoding="utf-8")
+finally:
+    mp.undo()
+"""
+    env = dict(os.environ)
+    env.update(
+        {
+            "CUDA_VISIBLE_DEVICES": "",
+            "HF_HUB_OFFLINE": "1",
+            "OMP_NUM_THREADS": "2",
+            "OPENBLAS_NUM_THREADS": "2",
+            "MKL_NUM_THREADS": "2",
+            "TORCH_NUM_THREADS": "2",
+        }
+    )
+    subprocess.run(
+        [sys.executable, "-c", child_code],
+        check=True,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    fresh = np.load(out_path)
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    assert meta["splitter_class"] == type(splitter).__name__
+    assert meta["n_splits"] == splitter.n_splits
+    assert meta["split"] == expected_split
+    np.testing.assert_array_equal(fresh["weights"], expected_weights)
+    np.testing.assert_array_equal(fresh["pred"], expected_pred)
+    np.testing.assert_array_equal(fresh["proba"], expected_proba)
