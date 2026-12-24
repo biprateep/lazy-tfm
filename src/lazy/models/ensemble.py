@@ -39,7 +39,7 @@ search objects reach the members' parameters as ``<member>__<parameter>``.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import functools
 import inspect
 import math
@@ -48,6 +48,7 @@ from typing import Any, Literal, TypeAlias
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+import sklearn
 from sklearn import base as sklearn_base
 from sklearn import utils as sklearn_utils
 from sklearn.utils import validation
@@ -57,10 +58,12 @@ from lazy import _calibration
 from lazy import _inputs
 from lazy import _typing
 from lazy import _unseen
+from lazy import _validation
 from lazy import _warnings
 from lazy import base
 from lazy import distributions
 from lazy import grid as grid_lib
+from lazy import metrics as metrics_lib
 from lazy import pipeline
 from lazy.models import _ensemble
 from lazy.models import _hub
@@ -88,6 +91,20 @@ Pooling: TypeAlias = Literal["geometric", "linear", "quantile"]
 Member: TypeAlias = str | base.BaseDensityRegressor | pipeline.LazyPipeline
 """What a member may be given as: a backend name, an estimator, or a
 pipeline that ends in one."""
+
+WeightStrategy: TypeAlias = Callable[
+    [
+        Mapping[
+            str,
+            distributions.Distribution | distributions.CategoricalDistribution,
+        ],
+        npt.NDArray[Any],
+    ],
+    npt.ArrayLike,
+]
+"""Callable mapping aligned member forecasts and targets to weights."""
+
+_EXACT_UNION_MAX_BYTES = 128 * 2**20
 
 POOL_PADDING = 0.25
 """How far the pooling grid extends past the training targets, as a fraction of
@@ -168,8 +185,24 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         weights: Each member's weight in the pool, in the order of
             ``models``: finite, non-negative numbers with a positive, finite
             sum, which ``fit`` divides by it; ``None`` weights the members
-            equally. A member of weight zero has no influence on the pool or
-            its grid, but is still fitted and evaluated.
+            equally; ``"auto"`` learns simplex weights via
+            :func:`lazy.optimize_weights` on ``validation`` forecasts; or a
+            callable ``(forecasts, y) -> weights`` returning one non-negative
+            weight per member. A member of weight zero has no influence on the
+            pool or its grid, but is still fitted and evaluated.
+        validation: Validation scheme used when ``weights`` is ``"auto"`` or a
+            callable: an ``int >= 2`` (K-fold, stratified on classes, grouped
+            when ``groups`` is passed), a scikit-learn CV splitter, an
+            iterable of disjoint ``(train, val)`` index pairs, 1-D holdout
+            indices or boolean mask, or an ``(X_val, y_val)`` 2-tuple. With
+            ``k`` internal folds, each member is fitted ``k + 1`` times
+            (``k`` fold fits plus one full-data refit) and predicts every
+            covered validation row once; an ``(X_val, y_val)`` 2-tuple fits
+            each member once without refitting. Ignored for ``None`` or fixed
+            numeric weights.
+        weight_objective: Proper scoring objective passed to
+            :func:`lazy.optimize_weights` when ``weights="auto"`` (default
+            ``"auto"``).
         pool_bins: The number of bins of the pooling grid, or ``None`` to
             choose it: as fine as the finest member's median bin width
             inside the grid's range, within :data:`MIN_POOL_BINS` and
@@ -243,12 +276,16 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
     # Each member checks its own features, so that a pipeline gets items.
     _numeric_features = False
 
+    # Request groups by default so grouped searches with metadata routing
+    # enabled succeed without calling set_fit_request(groups=True).
+    __metadata_request__fit = {"groups": True}
+
     def __init__(  # noqa: D107 - arguments documented on the class.
         self,
         models: Sequence[Member],
         *,
         pooling: Pooling = "geometric",
-        weights: npt.ArrayLike | None = None,
+        weights: npt.ArrayLike | Literal["auto"] | WeightStrategy | None = None,
         pool_bins: int | None = None,
         chunk_size: int = _ensemble.UNIFORM_DEFAULTS["chunk_size"],
         y_grid: grid_lib.GridLike = None,
@@ -257,6 +294,8 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         device: str = "auto",
         task: _inputs.Task = "auto",
         class_prior: Any = "context",
+        validation: Any = 5,
+        weight_objective: str = "auto",
     ):
         self.models = models
         self.pooling = pooling
@@ -269,6 +308,8 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         self.device = device
         self.task = task
         self.class_prior = class_prior
+        self.validation = validation
+        self.weight_objective = weight_objective
 
     # -- naming ------------------------------------------------------------
 
@@ -442,38 +483,139 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         *,
         ordered: bool = False,
     ) -> None:
-        """Checks pooling and members before preprocessing or fitting."""
-        if task == "classification":
-            self._check_class_pooling(ordered=ordered)
+        """Checks pooling, weights, and members before fitting."""
+        is_class = task == "classification"
+        if is_class:
+            pooling = self._check_class_pooling(ordered=ordered)
         else:
-            _check_pooling(self.pooling)
+            pooling = _check_pooling(self.pooling)
         named = _check_models(self.models)
         members = [(name, _as_estimator(item)) for name, item in named]
         self._check_member_tasks(task, n_classes, members, ordered=ordered)
+        mode = _weights_mode(self.weights)
+        if mode == "auto":
+            _check_weight_objective(
+                self.weight_objective,
+                pooling,
+                is_class=is_class,
+                ordered=ordered,
+            )
+
+    def fit(  # noqa: GS030 - scikit-learn's X, y.
+        self, X: Any, y: npt.ArrayLike, groups: Any = None
+    ) -> LazyEnsembleModel:
+        """Fits each member and resolves or learns the pooling weights.
+
+        Args:
+            X: Features, shape (n_samples, n_features).
+            y: Target values or class labels, shape (n_samples,).
+            groups: Optional 1-D group labels used for grouped validation
+                splits when learning weights and forwarded to pipeline steps
+                or members that accept ``groups``.
+
+        Returns:
+            The fitted ensemble itself.
+        """
+        self._fit_groups = groups
+        try:
+            return self._fit_tabular(X, y)
+        finally:
+            self.__dict__.pop("_fit_groups", None)
 
     def _fit(self, X: pd.DataFrame, y: _typing.FloatArray) -> None:
         pooling = _check_pooling(self.pooling)
         _check_options(self.pool_bins, self.chunk_size)
         _calibration.check_class_prior_spec(self.class_prior)
         named = _check_models(self.models)
-        weights = _arrays.normalized_weights(self.weights, len(named))
+        mode = _weights_mode(self.weights)
+        groups_raw = getattr(self, "_fit_groups", None)
+        groups_arr = None if groups_raw is None else np.asarray(groups_raw)
+        canon_obj: str | None = None
+        resolved: _validation.ResolvedSplits | None = None
+        fixed_weights: _typing.FloatArray | None = None
+        sep_val: tuple[pd.DataFrame, _typing.FloatArray] | None = None
+        if mode in ("equal", "fixed"):
+            assert not isinstance(self.weights, str) and not callable(
+                self.weights
+            )
+            fixed_weights = _arrays.normalized_weights(self.weights, len(named))
+        elif mode == "auto":
+            canon_obj = _check_weight_objective(
+                self.weight_objective,
+                pooling,
+                is_class=False,
+                ordered=False,
+            )
         members = [
             (name, _configure(item, self.random_state, self.device, index))
             for index, (name, item) in enumerate(named)
         ]
         self._check_member_tasks("regression", None, members)
-        _warn_if_small(len(X), int(np.count_nonzero(weights)))
         _check_unique_columns(X)
-        # Before any member fits, so that a column that only a pipeline can
-        # read fails at once.
-        contexts = self._member_features(X, [m for _, m in members])
-        for (_, member), context in zip(members, contexts, strict=True):
-            # A model reads the columns as this ensemble marks them. A
-            # pipeline takes no such parameter: its model marks the columns
-            # its steps make.
-            if "categorical_features" in member.get_params(deep=False):
-                member.set_params(categorical_features=self.is_categorical_)
-            member.fit(context, y)
+        if fixed_weights is None:
+            resolved = _validation.resolve_splits(
+                self.validation,
+                X,
+                y=y,
+                groups=groups_raw,
+                classifier=False,
+                random_state=self.random_state,
+            )
+            if resolved.provenance.kind == "separate":
+                assert resolved.external is not None
+                x_val_raw, y_val_raw = resolved.external
+                with _unseen.suppress():
+                    x_val = self._check_features(x_val_raw)
+                y_val = _inputs.check_target(y_val_raw, len(x_val))
+                sep_val = (x_val, y_val)
+            else:
+                _check_disjoint_folds(resolved)
+        if fixed_weights is not None:
+            _warn_if_small(len(X), int(np.count_nonzero(fixed_weights)))
+            # Before any member fits, so that a column that only a pipeline can
+            # read fails at once.
+            contexts = self._member_features(X, [m for _, m in members])
+            for (_, member), context in zip(members, contexts, strict=True):
+                self._prepare_member(member, is_class=False)
+                _fit_member(member, context, y, groups_arr)
+            weights = fixed_weights
+            weight_meta: dict[str, Any] | None = None
+        else:
+            assert resolved is not None
+            contexts = self._member_features(X, [m for _, m in members])
+            if sep_val is not None:
+                val_contexts = self._member_features(
+                    sep_val[0], [m for _, m in members]
+                )
+            for (_, member), context in zip(members, contexts, strict=True):
+                self._prepare_member(member, is_class=False)
+                _fit_member(member, context, y, groups_arr)
+            if y.min() == y.max():
+                all_pool_grid = _ensemble.constant_grid(float(y[0]))
+            else:
+                all_pool_grid = _pool_grid(
+                    self.y_range_,
+                    [_member_grid(_model(m)) for _, m in members],
+                    self.pool_bins,
+                )
+            opt_grid = None if pooling == "linear" else all_pool_grid
+            weights, weight_meta = self._learn_weights(
+                named=named,
+                members=members,
+                contexts=contexts,
+                y=y,
+                groups=groups_arr,
+                pooling=pooling,
+                mode=mode,
+                canon_obj=canon_obj,
+                resolved=resolved,
+                is_class=False,
+                pool_grid=all_pool_grid,
+                opt_grid=opt_grid,
+                sep_val=sep_val,
+                val_contexts=val_contexts if sep_val is not None else None,
+            )
+            _warn_if_small(len(X), int(np.count_nonzero(weights)))
         self.estimators_ = [member for _, member in members]
         self.named_estimators_ = sklearn_utils.Bunch(**dict(members))
         self.weights_ = weights
@@ -495,13 +637,31 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 ],
                 self.pool_bins,
             )
-        self.provenance_ = self._provenance(members)
+        self.provenance_ = self._provenance(members, weight_meta=weight_meta)
 
     def _fit_classes(self, X: pd.DataFrame, y: _typing.IntArray) -> None:
         pooling = self._check_class_pooling(ordered=self.ordered_)
         _check_options(self.pool_bins, self.chunk_size)
         named = _check_models(self.models)
-        weights = _arrays.normalized_weights(self.weights, len(named))
+        mode = _weights_mode(self.weights)
+        groups_raw = getattr(self, "_fit_groups", None)
+        groups_arr = None if groups_raw is None else np.asarray(groups_raw)
+        canon_obj: str | None = None
+        resolved: _validation.ResolvedSplits | None = None
+        fixed_weights: _typing.FloatArray | None = None
+        sep_val: tuple[pd.DataFrame, npt.NDArray[Any]] | None = None
+        if mode in ("equal", "fixed"):
+            assert not isinstance(self.weights, str) and not callable(
+                self.weights
+            )
+            fixed_weights = _arrays.normalized_weights(self.weights, len(named))
+        elif mode == "auto":
+            canon_obj = _check_weight_objective(
+                self.weight_objective,
+                pooling,
+                is_class=True,
+                ordered=self.ordered_,
+            )
         members = [
             (name, _configure(item, self.random_state, self.device, index))
             for index, (name, item) in enumerate(named)
@@ -513,28 +673,229 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             ordered=self.ordered_,
         )
         for _, member in members:
+            self._prepare_member(member, is_class=True)
+        _check_unique_columns(X)
+        if fixed_weights is None:
+            resolved = _validation.resolve_splits(
+                self.validation,
+                X,
+                y=y,
+                groups=groups_raw,
+                classifier=True,
+                random_state=self.random_state,
+            )
+            if resolved.provenance.kind == "separate":
+                assert resolved.external is not None
+                x_val_raw, y_val_raw = resolved.external
+                with _unseen.suppress():
+                    x_val = self._check_features(x_val_raw)
+                if self.ordered_:
+                    cats: pd.Index[Any] | None = None
+                    if isinstance(y_val_raw, pd.Categorical):
+                        if y_val_raw.ordered:
+                            cats = y_val_raw.categories
+                    elif (
+                        isinstance(y_val_raw, pd.Series)
+                        and isinstance(y_val_raw.dtype, pd.CategoricalDtype)
+                        and y_val_raw.dtype.ordered
+                    ):
+                        cats = y_val_raw.dtype.categories
+                    if cats is not None and not np.array_equal(
+                        np.asarray(cats), self.classes_
+                    ):
+                        raise ValueError(
+                            "y_val ordered categories must match classes_ order"
+                        )
+                y_val = np.asarray(y_val_raw)
+                if y_val.ndim != 1 or y_val.shape[0] != len(x_val):
+                    raise ValueError(
+                        "X_val and y_val must match and be non-empty"
+                    )
+                if mode == "auto":
+                    uniform = np.full(
+                        (len(x_val), self.n_classes_),
+                        1.0 / self.n_classes_,
+                        dtype=np.float64,
+                    )
+                    metrics_lib._class_rows(  # noqa: SLF001 - package-internal contract.
+                        y_val,
+                        uniform,
+                        self.classes_,
+                        "raise",
+                        has_rps=(canon_obj == "rps"),
+                        normalized=True,
+                    )
+                sep_val = (x_val, y_val)
+            else:
+                _check_disjoint_folds(resolved)
+                _check_class_folds(resolved, y, self.classes_)
+        contexts = self._member_features(X, [m for _, m in members])
+        labels = pd.Categorical.from_codes(
+            y, categories=pd.Index(self.classes_), ordered=self.ordered_
+        )
+        if fixed_weights is not None:
+            _warn_if_small(len(X), int(np.count_nonzero(fixed_weights)))
+            for (_, member), context in zip(members, contexts, strict=True):
+                _fit_member(member, context, labels, groups_arr)
+            self._align_fitted_classes(members)
+            weights = fixed_weights
+            weight_meta: dict[str, Any] | None = None
+        else:
+            assert resolved is not None
+            if sep_val is not None:
+                val_contexts = self._member_features(
+                    sep_val[0], [m for _, m in members]
+                )
+            for (_, member), context in zip(members, contexts, strict=True):
+                _fit_member(member, context, labels, groups_arr)
+            self._align_fitted_classes(members)
+            weights, weight_meta = self._learn_weights(
+                named=named,
+                members=members,
+                contexts=contexts,
+                y=labels,
+                groups=groups_arr,
+                pooling=pooling,
+                mode=mode,
+                canon_obj=canon_obj,
+                resolved=resolved,
+                is_class=True,
+                pool_grid=None,
+                opt_grid=None,
+                sep_val=sep_val,
+                val_contexts=val_contexts if sep_val is not None else None,
+            )
+            _warn_if_small(len(X), int(np.count_nonzero(weights)))
+        self.estimators_ = [member for _, member in members]
+        self.named_estimators_ = sklearn_utils.Bunch(**dict(members))
+        self.weights_ = weights
+        self.pooling_ = pooling
+        self.provenance_ = self._provenance(members, weight_meta=weight_meta)
+
+    def _prepare_member(self, member: Any, *, is_class: bool) -> None:
+        """Applies task and categorical overrides to a cloned member."""
+        if is_class:
             end = _model(member)
             if (
                 end._requested_task() == "auto"  # noqa: SLF001 - package-internal contract.
                 and "task" in end.get_params(deep=False)
             ):
                 end.set_params(task="classification")
-        _warn_if_small(len(X), int(np.count_nonzero(weights)))
-        _check_unique_columns(X)
-        contexts = self._member_features(X, [m for _, m in members])
-        labels = pd.Categorical.from_codes(
-            y, categories=pd.Index(self.classes_), ordered=self.ordered_
+        if "categorical_features" in member.get_params(deep=False):
+            member.set_params(categorical_features=self.is_categorical_)
+
+    def _learn_weights(
+        self,
+        *,
+        named: list[tuple[str, Member]],
+        members: list[tuple[str, Any]],
+        contexts: list[pd.DataFrame],
+        y: Any,
+        groups: npt.NDArray[Any] | None,
+        pooling: Pooling,
+        mode: str,
+        canon_obj: str | None,
+        resolved: _validation.ResolvedSplits,
+        is_class: bool,
+        pool_grid: grid_lib.Grid | None,
+        opt_grid: grid_lib.Grid | None,
+        sep_val: tuple[pd.DataFrame, Any] | None,
+        val_contexts: list[pd.DataFrame] | None,
+    ) -> tuple[_typing.FloatArray, dict[str, Any]]:
+        """Learns normalized simplex weights from separate or OOF forecasts."""
+        prov = resolved.provenance
+        if mode == "auto" and len(members) == 1:
+            n_eval = (
+                len(sep_val[1])
+                if sep_val is not None
+                else int(prov.covered_rows.size)
+            )
+            return np.array([1.0], dtype=np.float64), {
+                "mode": "auto",
+                "objective": canon_obj,
+                "n_rows": n_eval,
+                "skipped": "single_member",
+                "split": _split_summary(prov),
+            }
+        if sep_val is not None:
+            assert val_contexts is not None
+            forecasts: dict[
+                str,
+                distributions.Distribution
+                | distributions.CategoricalDistribution,
+            ] = {}
+            with _unseen.suppress():
+                for (name, member), vctx in zip(
+                    members, val_contexts, strict=True
+                ):
+                    dist = member.predict_distribution(vctx)
+                    if is_class:
+                        dist = _align_member_distribution(
+                            dist, self.classes_, self.ordered_, member=name
+                        )
+                    forecasts[name] = dist
+            y_eval = np.asarray(sep_val[1])
+        else:
+            all_va = np.concatenate([va for _, va in resolved.folds])
+            order = np.argsort(all_va)
+            forecasts = {}
+            for index, ((name, item), ctx) in enumerate(
+                zip(named, contexts, strict=True)
+            ):
+                fold_dists = []
+                for tr, va in resolved.folds:
+                    fold_member = _configure(
+                        item, self.random_state, self.device, index
+                    )
+                    self._prepare_member(fold_member, is_class=is_class)
+                    fold_groups = None if groups is None else groups[tr]
+                    _fit_member(
+                        fold_member,
+                        ctx.iloc[tr],
+                        _slice_target(y, tr),
+                        fold_groups,
+                    )
+                    with _unseen.suppress():
+                        dist = fold_member.predict_distribution(ctx.iloc[va])
+                    if is_class:
+                        dist = _align_member_distribution(
+                            dist, self.classes_, self.ordered_, member=name
+                        )
+                    fold_dists.append(dist)
+                forecasts[name] = _stitch_oof_member(
+                    fold_dists, order, pool_grid=pool_grid
+                )
+            y_eval = np.asarray(_slice_target(y, prov.covered_rows))
+        if mode == "callable":
+            assert callable(self.weights)
+            raw = self.weights(forecasts, y_eval)
+            weights = _arrays.normalized_weights(raw, len(named))
+            return weights, {
+                "mode": "callable",
+                "n_rows": int(y_eval.shape[0]),
+                "split": _split_summary(prov),
+            }
+        from lazy.models import _pool_weights  # noqa: PLC0415 - avoid cycle.
+
+        result = _pool_weights.optimize_weights(
+            forecasts,
+            y_eval,
+            pooling=pooling,
+            objective=self.weight_objective,
+            y_grid=opt_grid,
+            ordered=self.ordered_ if is_class else False,
         )
-        for (_, member), context in zip(members, contexts, strict=True):
-            if "categorical_features" in member.get_params(deep=False):
-                member.set_params(categorical_features=self.is_categorical_)
-            member.fit(context, labels)
-        self._align_fitted_classes(members)
-        self.estimators_ = [member for _, member in members]
-        self.named_estimators_ = sklearn_utils.Bunch(**dict(members))
-        self.weights_ = weights
-        self.pooling_ = pooling
-        self.provenance_ = self._provenance(members)
+        return result.weights.copy(), {
+            "mode": "auto",
+            "objective": result.objective,
+            "loss": result.loss,
+            "equal_loss": result.equal_loss,
+            "convex": result.convex,
+            "n_rows": result.n_rows,
+            "n_iter": result.n_iter,
+            "converged": result.converged,
+            "split": _split_summary(prov),
+        }
 
     def _align_fitted_classes(self, members: list[tuple[str, Any]]) -> None:
         """Validates member classes against ``self.classes_``."""
@@ -553,7 +914,12 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 continue
             _class_permutation(member_classes, self.classes_, member=name)
 
-    def _provenance(self, members: list[tuple[str, Any]]) -> dict[str, Any]:
+    def _provenance(
+        self,
+        members: list[tuple[str, Any]],
+        *,
+        weight_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """What answered, for ``provenance_``."""
         names = [name for name, _ in members]
         recipe: dict[str, Any] = {
@@ -564,6 +930,8 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 for name, member in members
             },
         }
+        if weight_meta is not None:
+            recipe["weight_learning"] = weight_meta
         if self._classifies():
             recipe["task"] = "classification"
             recipe["n_classes"] = self.n_classes_
@@ -600,6 +968,8 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         """
         # Pickles from before ``weights`` existed hold equal weights.
         state.setdefault("weights", None)
+        state.setdefault("validation", 5)
+        state.setdefault("weight_objective", "auto")
         state.setdefault("class_prior", "context")
         super().__setstate__(state)
         if "provenance_" in state:
@@ -808,6 +1178,232 @@ def _check_unique_columns(X: pd.DataFrame) -> None:
             f"X has duplicate column labels {dups}; give every column a"
             " unique label before fitting"
         )
+
+
+def _weights_mode(weights: Any) -> str:
+    """Classifies ``weights`` into equal, fixed, auto, or callable."""
+    if weights is None:
+        return "equal"
+    if isinstance(weights, str):
+        if weights == "auto":
+            return "auto"
+        raise ValueError(
+            "weights must be None, 'auto', a callable, or a sequence of "
+            f"numbers, got {weights!r}"
+        )
+    if callable(weights):
+        return "callable"
+    return "fixed"
+
+
+def _check_weight_objective(
+    objective: str, pooling: Pooling, *, is_class: bool, ordered: bool
+) -> str:
+    """Validates ``weight_objective`` against task and pooling."""
+    from lazy.models import _pool_weights  # noqa: PLC0415 - avoid cycle.
+
+    canon, _ = _pool_weights._resolve_objective(  # noqa: SLF001 - package-internal contract.
+        objective, pooling, is_class=is_class, ordered=ordered
+    )
+    return canon
+
+
+def _check_disjoint_folds(resolved: _validation.ResolvedSplits) -> None:
+    """Refuses overlapping validation rows across folds."""
+    total_val = sum(int(va.size) for _, va in resolved.folds)
+    if total_val != int(resolved.provenance.covered_rows.size):
+        raise ValueError(
+            "learned weights require disjoint validation folds without "
+            "repeated validation rows"
+        )
+
+
+def _check_class_folds(
+    resolved: _validation.ResolvedSplits,
+    y_codes: _typing.IntArray,
+    classes: npt.NDArray[Any],
+) -> None:
+    """Refuses folds whose training split omits any class."""
+    total = np.bincount(y_codes, minlength=classes.size)
+    for fold_idx, (tr, _) in enumerate(resolved.folds):
+        counts = np.bincount(y_codes[tr], minlength=classes.size)
+        missing = np.flatnonzero(counts == 0)
+        if missing.size:
+            parts = []
+            for c in missing:
+                raw = classes[c]
+                label = raw.item() if isinstance(raw, np.generic) else raw
+                unit = "row" if int(total[c]) == 1 else "rows"
+                parts.append(f"{label!r} ({int(total[c])} {unit})")
+            details = ", ".join(parts)
+            raise ValueError(
+                f"validation fold {fold_idx}'s training split is missing "
+                f"class(es) {details}; merge or drop rare classes, pass "
+                "validation=(X_val, y_val), or use fixed weights"
+            )
+
+
+def _accepts_groups(estimator: Any) -> bool:
+    """Whether ``estimator.fit`` declares a ``groups`` parameter."""
+    fit = getattr(estimator, "fit", None)
+    if not callable(fit):
+        return False
+    try:
+        return "groups" in inspect.signature(fit).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _fit_member(
+    member: Any,
+    X: pd.DataFrame,
+    y: Any,
+    groups: npt.NDArray[Any] | None,
+) -> None:
+    """Fits one member, forwarding ``groups`` when supported."""
+    if groups is None:
+        member.fit(X, y)
+        return
+    if sklearn.get_config()["enable_metadata_routing"]:
+        routing = (
+            member.get_metadata_routing()
+            if hasattr(member, "get_metadata_routing")
+            else None
+        )
+        if routing is not None and "groups" in routing.consumes(
+            "fit", ["groups"]
+        ):
+            member.fit(X, y, groups=groups)
+        else:
+            member.fit(X, y)
+        return
+    if isinstance(member, pipeline.LazyPipeline):
+        group_params = {
+            f"{step_name}__groups": groups
+            for step_name, step in member.steps
+            if step is not None
+            and step != "passthrough"
+            and _accepts_groups(step)
+        }
+        member.fit(X, y, **group_params)
+        return
+    if _accepts_groups(member):
+        member.fit(X, y, groups=groups)
+        return
+    member.fit(X, y)
+
+
+def _slice_target(y: Any, idx: _typing.IntArray) -> Any:
+    """Positional slice of an array or Categorical target."""
+    if isinstance(y, pd.Categorical):
+        return y[idx]
+    return np.asarray(y)[idx]
+
+
+def _split_summary(prov: _validation.SplitProvenance) -> dict[str, Any]:
+    """JSON-friendly summary of a ``SplitProvenance`` record."""
+    return {
+        "kind": prov.kind,
+        "n_rows": prov.n_rows,
+        "n_splits": prov.n_splits,
+        "splitter_name": prov.splitter_name,
+        "grouped": prov.grouped,
+        "chronological": prov.chronological,
+        "n_covered": int(prov.covered_rows.size),
+        "n_uncovered": int(prov.uncovered_rows.size),
+        "random_state": prov.random_state,
+    }
+
+
+def _union_edges(
+    parts: Sequence[distributions.HistogramDistribution],
+) -> _typing.FloatArray:
+    """Sorted union of histogram bin edges preserving atom multiplicities."""
+    counts: dict[float, int] = {}
+    for part in parts:
+        vals, cnts = np.unique(part.bins, return_counts=True)
+        for val, cnt in zip(vals.tolist(), cnts.tolist(), strict=True):
+            if cnt > counts.get(val, 0):
+                counts[val] = cnt
+    keys = sorted(counts)
+    return np.repeat(
+        np.asarray(keys, dtype=np.float64),
+        np.asarray([counts[k] for k in keys], dtype=np.intp),
+    )
+
+
+def _stitch_oof_member(
+    fold_dists: Sequence[
+        distributions.Distribution | distributions.CategoricalDistribution
+    ],
+    order: _typing.IntArray,
+    *,
+    pool_grid: grid_lib.Grid | None,
+) -> distributions.Distribution | distributions.CategoricalDistribution:
+    """Concatenates fold distributions and reorders to sorted row order."""
+    first = fold_dists[0]
+    if isinstance(first, distributions.CategoricalDistribution):
+        return distributions.concatenate(fold_dists)[order]  # type: ignore[arg-type]
+    cont = list(fold_dists)
+    if all(isinstance(d, distributions.HistogramDistribution) for d in cont):
+        hists = [
+            d
+            for d in cont
+            if isinstance(d, distributions.HistogramDistribution)
+        ]
+        if all(np.array_equal(h.bins, hists[0].bins) for h in hists[1:]):
+            return distributions.concatenate(hists)[order]
+        union = _union_edges(hists)
+        n_total = sum(len(h) for h in hists)
+        n_bins = max(int(union.size) - 1, 1)
+        if (
+            union.size <= _EXACT_PPF_MAX_EDGES
+            and n_total * n_bins * 8 <= _EXACT_UNION_MAX_BYTES
+        ):
+            return distributions.concatenate(
+                [h.histogramize(union) for h in hists]
+            )[order]
+        assert pool_grid is not None
+        return distributions.concatenate(
+            [h.histogramize(pool_grid.edges) for h in hists]
+        )[order]
+    if all(isinstance(d, distributions.QuantileDistribution) for d in cont):
+        quants = [
+            d for d in cont if isinstance(d, distributions.QuantileDistribution)
+        ]
+        if all(np.array_equal(q.quants, quants[0].quants) for q in quants[1:]):
+            return distributions.concatenate(quants)[order]
+        union_q = np.unique(np.concatenate([q.quants for q in quants]))
+        n_total = sum(len(q) for q in quants)
+        if (
+            union_q.size <= _EXACT_PPF_MAX_EDGES
+            and n_total * int(union_q.size) * 8 <= _EXACT_UNION_MAX_BYTES
+        ):
+            return distributions.concatenate(
+                [
+                    distributions.QuantileDistribution(union_q, q.ppf(union_q))
+                    for q in quants
+                ]
+            )[order]
+        assert pool_grid is not None
+        return distributions.concatenate(
+            [q.histogramize(pool_grid.edges) for q in quants]
+        )[order]
+    if all(isinstance(d, distributions.MixtureDistribution) for d in cont):
+        mixes = [
+            d for d in cont if isinstance(d, distributions.MixtureDistribution)
+        ]
+        try:
+            return distributions.concatenate(mixes)[order]
+        except (TypeError, ValueError):
+            pass
+    assert pool_grid is not None
+    rebinned: list[distributions.Distribution] = [
+        d.histogramize(pool_grid.edges)
+        for d in cont
+        if not isinstance(d, distributions.CategoricalDistribution)
+    ]
+    return distributions.concatenate(rebinned)[order]
 
 
 def _as_items(models: object) -> list[Any]:

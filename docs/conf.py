@@ -623,7 +623,7 @@ nitpick_ignore_regex = [
     (
         "py:class",
         r"Ancil|FeatureMode|Member|Normalization"
-        r"|(lazy\.models\.ensemble\.)?Pooling",
+        r"|(lazy\.models\.ensemble\.)?(Pooling|WeightStrategy)",
     ),
     # Not in matplotlib's inventory.
     ("py:class", r"matplotlib\.typing\.RcKeyType"),
