@@ -11,15 +11,20 @@ Benchmark II:
   provenance (unverified networks remain ``"descriptive_only"``).
 * Averages ``log(CRPS(arm) / CRPS(stats))`` strictly
   ``seeds -> targets -> configs -> canonical sources`` in ``float64`` using
-  ``_common.paired_bootstrap_ci`` with Bonferroni adjustment over the
-  evaluated network arms, plus unadjusted per-suite 95% CIs.
+  ``_common.paired_bootstrap_ci`` with Bonferroni adjustment over all
+  evaluated network arms (``0.05 / len(network_arms)``), plus unadjusted
+  per-suite 95% CIs.
+* When both ``stats+<net>`` and ``pretrained:<net>`` are present for the same
+  network, also computes direct paired ``combo_vs_alone``
+  (``stats+<net> / pretrained:<net>``) GMRs and unadjusted 95% CIs (pooled,
+  per-suite, and TabICL).
 * Emits one of four verdicts per network arm: ``"replicates"``,
   ``"does_not_replicate"``, ``"mixed"``, or ``"descriptive_only"``.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import math
 import pathlib
 from typing import Any
@@ -579,6 +584,116 @@ def _split_breakdown(
     return out
 
 
+def _pair_combo_vs_alone_slice(
+    short_df: pd.DataFrame,
+    valid_df: pd.DataFrame,
+    combo_arm: str,
+    alone_arm: str,
+    *,
+    n_boot: int,
+    seed: int,
+    overlap_registry: Mapping[str, Mapping[str, Mapping[str, Any]]] | None,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Computes paired ``stats+<net> / pretrained:<net>`` on one backend."""
+    c_tag, _, c_oom, _ = _expected_keys_and_oom(
+        short_df, arm=combo_arm, overlap_registry=overlap_registry
+    )
+    a_tag, _, a_oom, _ = _expected_keys_and_oom(
+        short_df, arm=alone_arm, overlap_registry=overlap_registry
+    )
+    clean_ds = set(
+        c_tag.loc[c_tag["_overlap"] == "clean", "dataset"].astype(str)
+    ) & set(a_tag.loc[a_tag["_overlap"] == "clean", "dataset"].astype(str))
+    oom_src = c_oom | a_oom
+    active_clean = c_tag.loc[
+        (c_tag["_overlap"] == "clean")
+        & (c_tag["dataset"].isin(clean_ds))
+        & (c_tag["status"] != "excluded")
+        & (c_tag["arm"] != "load_error")
+        & (~c_tag["canonical_source"].astype(str).isin(oom_src))
+    ]
+    exp_keys = {
+        (str(r["dataset"]), str(r["target"]), int(r["seed"]))
+        for r in active_clean.to_dict(orient="records")
+    }
+    combo_ok = valid_df.loc[
+        (valid_df["arm"] == combo_arm)
+        & (valid_df["dataset"].isin(clean_ds))
+        & (~valid_df["canonical_source"].astype(str).isin(oom_src))
+    ]
+    alone_ok = valid_df.loc[
+        (valid_df["arm"] == alone_arm)
+        & (valid_df["dataset"].isin(clean_ds))
+        & (~valid_df["canonical_source"].astype(str).isin(oom_src))
+    ]
+    pooled = _paired_vs_ref(
+        combo_ok, alone_ok, exp_keys, alpha=0.05, n_boot=n_boot, seed=seed
+    )
+    suites: dict[str, dict[str, Any]] = {}
+    for suite in ("gift_eval", "chronos"):
+        c_suite = combo_ok.loc[combo_ok["suite"] == suite]
+        a_suite = alone_ok.loc[alone_ok["suite"] == suite]
+        suite_keys = {
+            (str(r["dataset"]), str(r["target"]), int(r["seed"]))
+            for r in a_suite.to_dict(orient="records")
+        }
+        suites[suite] = _paired_vs_ref(
+            c_suite, a_suite, suite_keys, alpha=0.05, n_boot=n_boot, seed=seed
+        )
+    return pooled, suites
+
+
+def _summarize_combo_vs_alone(
+    all_arms: Sequence[str],
+    pfn_short: pd.DataFrame,
+    pfn_valid: pd.DataFrame,
+    icl_short: pd.DataFrame,
+    icl_valid: pd.DataFrame,
+    *,
+    n_boot: int,
+    seed: int,
+    overlap_registry: Mapping[str, Mapping[str, Mapping[str, Any]]] | None,
+) -> dict[str, dict[str, Any]]:
+    """Builds direct paired ``stats+<net>`` vs ``pretrained:<net>`` records."""
+    arm_set = set(all_arms)
+    out: dict[str, dict[str, Any]] = {}
+    for combo_arm in all_arms:
+        if not combo_arm.startswith("stats+") or combo_arm == CONTROL_ARM:
+            continue
+        net = combo_arm.partition("+")[2]
+        alone_arm = f"pretrained:{net}"
+        if not net or alone_arm not in arm_set:
+            continue
+        pooled, suites = _pair_combo_vs_alone_slice(
+            pfn_short,
+            pfn_valid,
+            combo_arm,
+            alone_arm,
+            n_boot=n_boot,
+            seed=seed,
+            overlap_registry=overlap_registry,
+        )
+        tabicl_pooled: dict[str, Any] | None = None
+        if not icl_short.empty:
+            tabicl_pooled, _ = _pair_combo_vs_alone_slice(
+                icl_short,
+                icl_valid,
+                combo_arm,
+                alone_arm,
+                n_boot=n_boot,
+                seed=seed,
+                overlap_registry=overlap_registry,
+            )
+        out[net] = {
+            "combo_arm": combo_arm,
+            "alone_arm": alone_arm,
+            "pooled": pooled,
+            "suites": suites,
+            "tabicl_pooled": tabicl_pooled,
+        }
+    return out
+
+
 def summarize_results(
     df: pd.DataFrame,
     *,
@@ -861,9 +976,27 @@ def summarize_results(
             "secondary": _secondary_metrics(arm_clean_ok),
         }
 
+    combo_vs_alone = _summarize_combo_vs_alone(
+        all_arms,
+        pfn_short,
+        pfn_valid,
+        icl_short,
+        icl_valid,
+        n_boot=n_boot,
+        seed=seed,
+        overlap_registry=overlap_registry,
+    )
+    for arm, info in arm_summaries.items():
+        if arm.startswith("stats+") and arm != CONTROL_ARM:
+            net = arm.partition("+")[2]
+            info["vs_alone"] = combo_vs_alone.get(net)
+        else:
+            info["vs_alone"] = None
+
     return {
         "arms": arm_summaries,
         "network_arms": network_arms,
+        "combo_vs_alone": combo_vs_alone,
         "bonferroni_alpha": bonferroni_alpha,
         "n_boot": n_boot,
         "seed": seed,
@@ -940,4 +1073,31 @@ def format_summary(summary: Mapping[str, Any]) -> str:
         ]
         if suite_parts:
             lines.append("    per-suite: " + " | ".join(suite_parts))
+    combo_vs_alone = summary.get("combo_vs_alone") or {}
+    if combo_vs_alone:
+        lines.append(
+            "Combo vs alone (GMR = stats+net / pretrained:net, "
+            "<1 favors combo):"
+        )
+        for net, pair in combo_vs_alone.items():
+            p = pair["pooled"]
+            icl = pair["tabicl_pooled"]
+            icl_str = (
+                f"{icl['gmr']:.3f}"
+                if icl is not None and icl["n_sources"] > 0
+                else "n/a"
+            )
+            parts = [
+                f"  {net}: GMR={p['gmr']:.3f} "
+                f"[{p['ci_low']:.3f},{p['ci_high']:.3f}] "
+                f"(n={p['n_sources']}, win={p['source_win_rate']:.1%})",
+                f"icl={icl_str}",
+            ]
+            for s_name, st in pair["suites"].items():
+                if st["n_sources"] > 0:
+                    parts.append(
+                        f"{s_name}={st['gmr']:.3f} "
+                        f"[{st['ci_low']:.3f},{st['ci_high']:.3f}]"
+                    )
+            lines.append(" | ".join(parts))
     return "\n".join(lines)
