@@ -80,7 +80,7 @@ The table below shows how each model provides these parameters;
 | --------------------- | ---------------------------------------- | ----------------------------------------- | ------------------------------------- | ----------------------------------------- | ---------------------------------- | ---------------------------------- |
 | `kv_cache`            | its fit-time cache, at full precision    | ported                                    | its key/value cache                   | its streaming prefill/decode              | its fitted context cache           | its key/value cache                |
 | `feature_shuffle`     | `FEATURE_SHIFT_METHOD="shuffle"`         | its column shuffler                       | Latin-square shuffles                 | `feat_shuffle_method="random"`            | Latin-square shuffles              | none to switch: see its page       |
-| `transforms`          | `none` native, the rest scaffolded       | `none`, `quantile_uniform` native         | `none` native, the rest scaffolded    | `none`, `power` native                    | `none` native, the rest scaffolded | `none` native, the rest scaffolded |
+| `transforms`          | `none`, `none+original` native, the rest scaffolded | `none`, `none+original`, `quantile_uniform` native | `none` native, the rest scaffolded    | `none`, `power` native                    | `none` native, the rest scaffolded | `none` native, the rest scaffolded |
 | `max_features`        | scaffolded: one regressor per subset     | scaffolded: one member per subset, shuffled by its shuffler | scaffolded: one regressor per subset | scaffolded: one member per subset | scaffolded: one member per subset | scaffolded: one member per subset  |
 | `bag_size`            | scaffolded: one regressor per bag        | scaffolded: one member per bag            | scaffolded: one regressor per bag     | its members, given `lazy`'s bags          | scaffolded: one member per bag     | scaffolded: one member per bag     |
 | `softmax_temperature` | its own; `"auto"` 0.9, v3.5 and fast 1.0 | its own; `"auto"` 0.9                     | no softmax: only `"auto"`             | its own; `"auto"` 0.9                     | no softmax: only `"auto"`          | no softmax: only `"auto"`          |
@@ -225,8 +225,12 @@ which embed them themselves.
 
 A categorical column reaches the model as the codes of its categories, 0 to
 k - 1, where its categories are those the context holds, in the order of its
-pandas type, or sorted for a column marked another way. A missing value, or a
-category that the context did not hold, is read as missing; unseen nominal
+pandas type, or sorted for a column marked another way. For a nominal
+categorical column, a missing value or a category that the context did not hold
+is read as missing. For an ordered pandas `category` column (not marked
+nominal), declared levels beyond the known ends are coded `-1` (below the
+lowest known level) or `k` (above the highest of `k` known levels), while
+interior declared levels and undeclared values stay missing. Unseen nominal
 categories, absent or undeclared ordered categories, and numeric values far
 outside the fitted context emit one combined {class}`~lazy.LazyWarning` per
 public call (see [Values outside the fitted

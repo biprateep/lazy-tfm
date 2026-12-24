@@ -20,7 +20,7 @@ over the context and the queries (see {doc}`tfm`). For a user, this means:
 
 ## scikit-learn's API and tools first
 
-Every model is a scikit-learn regressor, so `clone`, pipelines,
+Every model is a scikit-learn estimator: a regressor, or a classifier for a target of classes, so `clone`, pipelines,
 cross-validation and the hyperparameter searches work with it (see
 {doc}`scikit_learn`). Every backend takes the same parameters with the same
 defaults (see {doc}`interface`), so a user who knows one model knows them

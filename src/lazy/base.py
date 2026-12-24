@@ -171,9 +171,13 @@ class BaseDensityRegressor(
             reaches the model as the codes 0 to n_categories - 1 of its
             categories, with NaN for a missing value or a category that
             ``fit`` did not see. A column of pandas' ordered ``category``
-            type that is not marked reaches it as the same codes, read as
-            numbers in the order of its categories. Integer or boolean
-            columns stay numeric unless marked.
+            type that is not marked reaches it as codes ``0`` to ``k - 1``
+            for its ``k`` levels seen in ``fit``; declared levels absent
+            from ``fit`` reach it as ``-1`` below the lowest known level or
+            ``k`` above the highest, while interior declared levels and
+            undeclared values become ``NaN`` (with a
+            :class:`~lazy.LazyWarning`). Integer or boolean columns stay
+            numeric unless marked.
         is_categorical_: Which columns are categorical, a boolean array of
             shape (``n_features_in_``,).
         categories_: Each column's categories, in the order of its codes,
@@ -1018,8 +1022,9 @@ class BaseDensityRegressor(
         for a regression model, ``crps``, ``nll``, ``cde_loss``, central
         intervals (``coverage_<level>``, ``width_<level>``), and PIT values
         are computed directly on the native distribution (with ``metrics=None``,
-        rows with a point mass at the true value report ``NaN`` for ``nll``
-        and ``cde_loss`` with one ``LazyWarning``). Pass an explicit ``y_grid``
+        rows with a point mass at the true value report ``NaN`` for ``nll``,
+        and rows with a point mass anywhere report ``NaN`` for ``cde_loss``,
+        with one ``LazyWarning``). Pass an explicit ``y_grid``
         (such as ``model.grid_``) to score on a grid. When ``y_grid`` is
         ``None`` and ``method`` is ``"median"`` (the regression default) or
         ``"mean"``, point estimates come from the same native forecasts;
@@ -1761,6 +1766,18 @@ class BaseDensityRegressor(
         ]:
             delattr(self, name)
 
+    def _ordered_categories(
+        self, summary: _unseen.ContextSummary | None
+    ) -> dict[int, pd.Index]:
+        """Fit-time declared categories for non-nominal ordered columns."""
+        if summary is None or not summary.ordered_categories:
+            return {}
+        return {
+            pos: cats
+            for pos, cats in summary.ordered_categories.items()
+            if not bool(self.is_categorical_[pos])
+        }
+
     def _check_features(self, X: _Features) -> pd.DataFrame:
         """Coerces features to a DataFrame, consistent with those of ``fit``.
 
@@ -1795,18 +1812,30 @@ class BaseDensityRegressor(
         self._check_not_empty(frame)
         frame = self._align_to_fit(frame, named)
         summary = getattr(self, "_unseen_summary_", None)
+        ordered_cats = self._ordered_categories(summary)
         if not self._numeric_features:
             if summary is not None and not _unseen.is_suppressed():
-                _unseen.check_raw_frame(frame, self.categories_, summary)
+                _unseen.check_raw_frame(
+                    frame,
+                    self.categories_,
+                    summary,
+                    ordered_categories=ordered_cats,
+                )
             return frame
         if summary is None or _unseen.is_suppressed():
-            return _inputs.numeric_frame(frame, True, self.categories_)
+            return _inputs.numeric_frame(
+                frame,
+                True,
+                self.categories_,
+                ordered_categories=ordered_cats,
+            )
         unseen_cats: list[tuple[int, npt.NDArray[np.bool_]]] = []
         minmax: list[npt.NDArray[np.float64]] = []
         result = _inputs.numeric_frame(
             frame,
             True,
             self.categories_,
+            ordered_categories=ordered_cats,
             unseen_out=unseen_cats,
             minmax_out=minmax,
         )
@@ -1816,6 +1845,8 @@ class BaseDensityRegressor(
             summary,
             unseen_cats,
             minmax,
+            categories=self.categories_,
+            ordered_categories=ordered_cats,
         )
         return result
 

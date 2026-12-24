@@ -66,7 +66,8 @@ downloading it once and caching it under :func:`data_home`, and
 
     X, y = datasets.load_dataset("california_housing", return_X_y=True)
 
-DC1 and the chirp come with a train/test split of their own, one flag away::
+DC1, the chirp, TabArena, OpenML-CTR23, MulTaBench, PYRREGULAR, and
+``fev-bench`` come with a train/test split of their own, one flag away::
 
     X_train, X_test, y_train, y_test = datasets.load_dataset(
         "chirp", split=True, return_X_y=True, random_state=0
@@ -2089,8 +2090,9 @@ def load_dataset(
             history, default 512), ``n_train`` (training row cap applied before
             non-finite targets are dropped, or ``None``, default 512), and
             ``n_test`` (test row cap applied before non-finite targets are
-            dropped, or ``None``, default ``None``). PLAsTiCC's option:
-            ``raw`` (whether to
+            dropped, or ``None``, default ``None``). ``"plasticc_ddf"``'s
+            option (``"plasticc_ddf_classes"`` accepts none): ``raw`` (whether
+            to
             return every object and every column of the files, default
             ``False``).
 

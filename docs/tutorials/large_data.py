@@ -165,7 +165,7 @@ for ax in (ax_crps, ax_time):
 # The figure shows the CRPS on the test set (left) and the time taken to fit
 # the model and predict the test set (right) against the number of context
 # rows. We see that the CRPS falls at every step as the context grows, from
-# 1.871 Å on 1,000 rows to 0.967 Å on the full pool of 43,730 rows, so on this
+# 1.866 Å on 1,000 rows to 0.966 Å on the full pool of 43,730 rows, so on this
 # dataset the extra context keeps improving the densities. However, the time
 # grows with the context as well, since the model processes the whole context
 # in every member and every test row attends to every context row. Therefore,
@@ -200,7 +200,7 @@ knobs.round(3)
 # The table shows that the CRPS is the same to the digits shown in all three
 # rows, and the printed difference between the densities of one pass and of
 # small chunks is at the level of floating-point rounding.
-# The smaller chunks lower the peak memory only a little here, since with
+# The smaller chunks barely change the peak memory here, since with
 # 2,000 test rows the memory is dominated by the context rather than by the
 # queries, and `chunk_size` matters most when many rows are predicted at once.
 #

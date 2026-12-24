@@ -4721,6 +4721,7 @@ def test_constant_window_cache_tag_only_bumps_affected_recipes(monkeypatch):
         "timesfm-2.0-500m",
         "timesfm-2.5-200m",
         "timesfm-3.0",
+        "tirex",
         "t0-gamma",
     ],
 )

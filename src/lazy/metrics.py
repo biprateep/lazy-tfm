@@ -1351,9 +1351,10 @@ def density_scorer(
 
     Each call of the scorer predicts ``X`` once, and computes only its own
     score. For regression with ``y_grid=None``, scores are computed directly
-    on the native distribution (raising ``ValueError`` if ``"nll"`` or
-    ``"cde_loss"`` encounters a point mass at the true value); pass an
-    explicit ``y_grid`` to score on a grid. For a classifier it indexes
+    on the native distribution (raising ``ValueError`` if ``"nll"`` encounters
+    a point mass at the true value or ``"cde_loss"`` encounters a point mass
+    anywhere); pass an explicit ``y_grid`` to score on a grid. For a classifier
+    it indexes
     ``predict_proba`` by ``estimator.classes_`` (see
     :doc:`/guide/classification`). The estimator
     must be a model or a :class:`~lazy.pipeline.LazyPipeline`, not a

@@ -333,6 +333,7 @@ _FITTED = (
     "_resolved_columns",
     "_inferred_categoricals",
     "_categorical_dtypes",
+    "_table_encoder_categories",
     "_schema_warnings",
     "_groups",
     "_positions",
@@ -658,10 +659,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         history_: Set when a pipeline trains the reducer: the mean loss of
             the training queries and of the validation queries that choose
             the best step before each step's update, one row per step from
-            0 to the last step run, in the columns ``"train_nll"`` and
-            ``"validation_nll"``, or ``"train_crps"`` and
-            ``"validation_crps"``, by the reducer's ``objective``; the
-            validation loss is ``NaN`` at a step that ran no validation.
+            0 to the last step run, in the columns ``"train_<objective>"``
+            and ``"validation_<objective>"`` (``"nll"`` or ``"crps"`` for
+            regression; ``"log_loss"``, ``"brier"``, or ``"rps"`` for
+            classification); the validation loss is ``NaN`` at a step that
+            ran no validation.
         best_step_: Set with ``history_``: the network's best step, the
             row of ``history_`` with the lowest validation loss; 0 if none
             is finite.
@@ -1218,7 +1220,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             self._positions = positions
             blocks = self._split(encoded)
             del encoded
-            kept = self._kept(rest)
+            with _unseen.suppress():
+                kept = self._kept(rest)
             plan = self._plan_of(blocks, kept)
             reducing = (
                 kept is not None
@@ -1241,7 +1244,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
                 if kept is None
                 else _table_encoders(kept, self.categorical_encoder)
             )
-            others = self._others(rest)
+            self._table_encoder_categories = _table_encoder_categories(
+                kept, self.table_encoders_
+            )
+            with _unseen.suppress():
+                others = self._others(rest)
             seen_labels: dict[str, Hashable] = {}
             for col in self.encoders_:
                 label = self._source_label(col)
@@ -3030,7 +3037,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         X = self._align_query(self._packed(X))
         validation.validate_data(self, X, reset=False, skip_check_array=True)
         blocks, rest = self._encoded(X)
-        return self._table(self._reduced(blocks, self._others(rest)), rest)
+        with _unseen.collect():
+            return self._table(self._reduced(blocks, self._others(rest)), rest)
 
     def _encoded(self, X: Any) -> tuple[list[_typing.FloatArray], pd.DataFrame]:  # noqa: GS030 - scikit-learn's X.
         """Each source's columns of a table's items, and its other columns.
@@ -3220,7 +3228,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         # The fitted reduction: the module, or the default that an "mlp"
         # network must beat.
         default = None if _adaptive.is_module(reducer.network) else self._map
-        others = self._others(rest, every=True)
+        with _unseen.suppress():
+            others = self._others(rest, every=True)
         # The columns of a table that passes by columns=None
         # (table="keep"), which the model reads beside the network's, in
         # training too; an "mlp" network reads a table that its default
@@ -3230,7 +3239,8 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             and getattr(self._map, "table_positions", None) is None
             and not self._reads_table_whole()
         )
-        kept = self._kept(rest) if outside else None
+        with _unseen.suppress():
+            kept = self._kept(rest) if outside else None
         passed = (
             None
             if kept is None or not kept.shape[1]
@@ -3536,12 +3546,14 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", _warnings.LazyWarning)
             try:
+                with _unseen.suppress():
+                    kept_plan = self._kept(rest)
                 refitted = self._fit_reduction(
                     [block[fitting] for block in blocks],
                     others[fitting],
                     self._weights_of(self._given(X)[1]),
                     y[fitting],
-                    self._plan_of(blocks, self._kept(rest)),
+                    self._plan_of(blocks, kept_plan),
                 )
             except ValueError as error:
                 failed = error
@@ -3994,6 +4006,11 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             pd.to_numeric, errors="coerce"
         )
         parts = [numeric.to_numpy(dtype=np.float64)]
+        check_unseen = not _unseen.is_suppressed()
+        stored_cats = getattr(self, "_table_encoder_categories", None)
+        encoded_unseen: list[
+            tuple[int, str, pd.Series, pd.Index, pd.Index | None]
+        ] = []
         for position, encoder, width in self.table_encoders_:
             values = kept.iloc[:, [position]]
             missing = values.iloc[:, 0].isna().to_numpy()
@@ -4002,7 +4019,30 @@ class Tabularizer(sklearn_base.TransformerMixin, sklearn_base.BaseEstimator):
             block = np.full((len(kept), width), np.nan)
             if (~missing).any():
                 block[~missing] = _dense(encoder.transform(values[~missing]))
+                if check_unseen:
+                    entry = (
+                        None
+                        if stored_cats is None
+                        else stored_cats.get(position)
+                    )
+                    if entry is None:
+                        enc_cats = getattr(encoder, "categories_", None)
+                        if enc_cats:
+                            entry = (pd.Index(enc_cats[0]), None)
+                    if entry is not None:
+                        found, declared = entry
+                        encoded_unseen.append(
+                            (
+                                position,
+                                str(kept.columns[position]),
+                                values.iloc[:, 0],
+                                found,
+                                declared,
+                            )
+                        )
             parts.append(block)
+        if encoded_unseen:
+            _unseen.check_encoded_categoricals(encoded_unseen)
         return np.hstack(parts)
 
     def _spread(self, n_tabular: int) -> _typing.FloatArray:
@@ -5554,6 +5594,28 @@ def _table_encoders(
         fitted = sklearn_base.clone(encoder).fit(present)
         found.append((position, fitted, len(fitted.get_feature_names_out())))
     return found
+
+
+def _table_encoder_categories(
+    kept: pd.DataFrame | None,
+    encoders: Sequence[tuple[int, Any, int]],
+) -> dict[int, tuple[pd.Index, pd.Index | None]]:
+    """Records fit-time present and declared categories for encoded columns."""
+    if kept is None or not encoders:
+        return {}
+    out: dict[int, tuple[pd.Index, pd.Index | None]] = {}
+    for position, _, _ in encoders:
+        series = kept.iloc[:, position]
+        if isinstance(series.dtype, pd.CategoricalDtype):
+            found = series.cat.remove_unused_categories().cat.categories
+            declared = (
+                series.dtype.categories.copy() if series.dtype.ordered else None
+            )
+        else:
+            found = pd.Index(series.dropna().unique())
+            declared = None
+        out[position] = (found, declared)
+    return out
 
 
 _DEFAULT_NUMERIC_REMEDY = (

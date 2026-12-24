@@ -80,7 +80,7 @@ plt.rcParams["figure.dpi"] = 110  # Readable in a notebook
 # protein structure from the true one, in ångströms, given nine
 # physicochemical properties of the structure. Our tests found that pooling
 # pays off on contexts of at least several thousand rows, so we draw a random
-# context of 10,000 rows, which keeps the run to about ten minutes on a GPU, and
+# context of 10,000 rows, which keeps the run to a few minutes on a GPU, and
 # a random test set of 2,000 other rows. We score every model on one grid of
 # 0.02 Å bins over the range of the target, about the width of TabPFN-3.5's
 # own buckets on this context.
@@ -166,24 +166,24 @@ results = pd.DataFrame(records).set_index("model")
 results.round(3)
 
 # %% [markdown]
-# The table shows that the geometric pool has the lowest NLL (1.405 vs.
+# The table shows that the geometric pool has the lowest NLL (1.406 vs.
 # 1.413 for LimiX-2, the best of the single models by NLL) and the lowest CDE
-# loss (−1.071 vs. −0.989 for TabPFN-3.5), while its CRPS (1.260 Å) is that
-# of TabFM (1.259 Å), the best single model by CRPS. The linear pool comes
+# loss (−1.066 vs. −0.985 for TabPFN-3.5), while its CRPS (1.261 Å) is that
+# of TabFM (1.260 Å), the best single model by CRPS. The linear pool comes
 # second among the pools on all three metrics. The quantile pool is the worst
-# of the three pools on every metric, and its CDE loss (−0.903) is worse than
-# that of TabPFN-3.5 and LimiX-2. The 68% coverage lies between 0.682 and
-# 0.706 for every model, and with 2,000 test rows each of these fractions is
+# of the three pools on every metric, and its CDE loss (−0.900) is worse than
+# that of TabPFN-3.5 and LimiX-2. The 68% coverage lies between 0.676 and
+# 0.710 for every model, and with 2,000 test rows each of these fractions is
 # uncertain by about 0.01, so all of them are close to calibrated at this
 # level, with the linear pool, the widest of the pools, covering slightly
-# more than 68%. Each pool took between 134.9 and 140.8 s, close to the
-# 155.8 s of its three members run one by one, since a pool runs every
-# member in full. The times come from a single run on a GPU that was shared
-# with another job, which is also why LimiX-2 warns above that it ran some of
-# its members without the key/value cache (this changes the time, not the
-# answers). To see whether the differences in CRPS are larger than their
-# noise, we compare the geometric pool with each model row by row, and give
-# the mean difference with its standard error.
+# more than 68%. A pool runs every member in full. Its time is close to that of
+# TabFM alone, by far the slowest member, and the first run of each model also
+# loads its weights. The times come from a single run. LimiX-2 warns above that
+# it ran its members without the key/value cache, since the caches would not
+# fit safely in the memory left on this 16 GB GPU (this changes the time, not
+# the answers). To see whether the differences in CRPS are larger than their
+# noise, we compare the geometric pool with each model row by row, and give the
+# mean difference with its standard error.
 
 # %%
 for label in ["TabPFN-3.5", "LimiX-2", "TabFM"]:
@@ -192,7 +192,7 @@ for label in ["TabPFN-3.5", "LimiX-2", "TabFM"]:
     print(f"geometric pool - {label}: {diff.mean():+.3f} ± {error:.3f} Å")
 
 # %% [markdown]
-# The geometric pool lowers the CRPS of TabPFN-3.5 by 0.058 ± 0.009 Å, and
+# The geometric pool lowers the CRPS of TabPFN-3.5 by 0.059 ± 0.009 Å, and
 # that of LimiX-2 by 0.012 ± 0.009 Å, which is within its noise, while it
 # matches TabFM (+0.001 ± 0.007 Å). Therefore, on this dataset the pool is as
 # good as the best of its members in CRPS, without our having to know in
