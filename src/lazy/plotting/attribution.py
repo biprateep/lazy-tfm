@@ -85,6 +85,8 @@ _DENSITY_POINTS = 128
 # The height of a row of the top panels, and of an expanded column's
 # ranked features, per feature, in inches, by kind.
 _FEATURE_HEIGHT = {"bar": 0.2, "violin": 0.3, "beeswarm": 0.3}
+# Extra figure height, in inches, reserved per wrapped suptitle line.
+_TITLE_LINE_HEIGHT = 0.24
 # The noun of each kind's marks, for a caption.
 _MARKS = {"bar": "Bars", "violin": "Violins", "beeswarm": "Dots"}
 # The height of a row of an expanded column's features, in inches.
@@ -390,9 +392,38 @@ def plot_importance(
         figure = (
             fig if fig is not None else _figure(len(chosen), len(frame), kind)
         )
+        barriers = frame.attrs.get("barriers") or ()
+        barrier_steps = dict.fromkeys(b.step for b in barriers)
+        stage = frame.attrs["stage"] or (
+            "different steps"
+            if len(barrier_steps) > 1
+            else "a barrier"
+            if barrier_steps
+            else "the input"
+        )
+        label = _figures.METHOD_LABELS.get(
+            frame.attrs["method"], frame.attrs["method"]
+        )
+        levels = [*frame.attrs["levels"], *(one.level for one in opened)]
+        title = _figures.suptitle(
+            figure,
+            f"{label} at {stage}{_level(levels)}",
+            explanation.n_members,
+            f"{what}, row {example}"
+            if example is not None
+            else f"mean {what}"
+            if kind == "bar"
+            else f"{what} on each explained row"
+            if context
+            else f"{what} of each row",
+            wrap=True,
+        )
+        extra_title_lines = title.get_text().count("\n")
         # A subfigure has no size of its own, only its box.
         width = figure.bbox.width / figure.dpi
         top_height = figure.bbox.height / figure.dpi
+        if fig is None and extra_title_lines > 0:
+            top_height += _TITLE_LINE_HEIGHT * extra_title_lines
         panel = width / len(chosen)
         heights = [
             _row_height(opening, panel, caps[opening.source], kind)
@@ -414,31 +445,6 @@ def plot_importance(
             )
             for r, source in enumerate(opening.source for opening in opened)
         }
-        barriers = frame.attrs.get("barriers") or ()
-        barrier_steps = dict.fromkeys(b.step for b in barriers)
-        stage = frame.attrs["stage"] or (
-            "different steps"
-            if len(barrier_steps) > 1
-            else "a barrier"
-            if barrier_steps
-            else "the input"
-        )
-        label = _figures.METHOD_LABELS.get(
-            frame.attrs["method"], frame.attrs["method"]
-        )
-        levels = [*frame.attrs["levels"], *(one.level for one in opened)]
-        _figures.suptitle(
-            figure,
-            f"{label} at {stage}{_level(levels)}",
-            explanation.n_members,
-            f"{what}, row {example}"
-            if example is not None
-            else f"mean {what}"
-            if kind == "bar"
-            else f"{what} on each explained row"
-            if context
-            else f"{what} of each row",
-        )
     level_of = dict(zip(top.feature_names, top.levels, strict=False))
     labels = [
         f"{name} (mixed)" if level_of.get(name) == "mixed" else name

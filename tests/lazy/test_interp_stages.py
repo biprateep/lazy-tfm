@@ -4111,7 +4111,7 @@ def test_importance_attrs_and_caption_record_barriers_sum_error_and_gap(
     assert syn_imp.attrs["smoothing_gap"] == {"cde_loss": 0.25}
     syn_plot = synthetic.plot(metric="cde_loss", kind="violin")
     try:
-        title = syn_plot.figure._suptitle.get_text()
+        title = " ".join(syn_plot.figure._suptitle.get_text().split())
         assert "at different steps" in title
         assert (
             "The gradient stops at the steps b_step, c_step, so the violins"
