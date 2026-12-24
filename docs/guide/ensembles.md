@@ -162,6 +162,57 @@ grid is used: `"geometric"` pools normalized class probabilities in log space
 `"quantile"` is refused (for ordered classes, averaging CDFs equals
 `"linear"`). `class_prior` applies post-pooling by Bayes' rule.
 
+## Learning member weights
+
+Equal weights (`weights=None`) remain the default. Learned weights are
+strictly opt-in, either inside {class}`~lazy.models.ensemble.LazyEnsembleModel`
+or standalone via {func}`~lazy.optimize_weights`:
+
+```python
+# Out-of-fold learned weights (default validation=5 runs 5-fold validation)
+model = lazy.LazyEnsembleModel(
+    ["tabpfn", "tabfm"],
+    pooling="linear",
+    weights="auto",
+    validation=5,
+)
+model.fit(X_train, y_train)
+
+# Standalone optimization on already-computed validation distributions
+forecasts = model.predict_members(X_val)
+result = lazy.optimize_weights(forecasts, y_val, pooling="linear")
+```
+
+You can also pass `weights=fn`, a callable receiving `(forecasts, y_eval)` and
+returning non-negative weights (normalized to sum to one). Use `groups` to keep
+grouped rows together in validation splits and `validation=(X_val, y_val)` to
+score an independent holdout set.
+
+With `weight_objective="auto"`, the optimizer minimizes the task's proper score
+for the chosen pool:
+
+| `pooling` | Regression default | Nominal classes default | Ordered classes default |
+| --- | --- | --- | --- |
+| `"geometric"` | NLL (`"nll"`) | log loss (`"log_loss"`) | log loss (`"log_loss"`) |
+| `"linear"` | CRPS (`"crps"`) | Brier score (`"brier"`) | RPS (`"rps"`) |
+| `"quantile"` | CRPS (`"crps"`) | refused | refused |
+
+All default formulations and linear/quantile combinations are convex in the
+simplex weights. Overriding a geometric pool with CRPS, Brier score, or RPS is
+non-convex (`convex=False`); multi-start optimization searches from several
+starts but may settle in a local minimum.
+
+When members contain an {class}`~lazy.encoders.AdaptiveReducer`,
+weight-learning validation rows remain isolated from each fold's fit and from
+the reducer's own `choosing`/`deciding` pools. After fitting,
+`weight_provenance_` exposes a
+{class}`~lazy.models.ensemble.WeightProvenance` record holding `mode`,
+`objective`, `pooling`, `convex`, `split`, read-only `folds`,
+`member_losses`, `fold_member_losses`, `learned_loss`, `equal_loss`,
+`member_fits`, `refits`, `n_rows`, `n_iter`, `converged`, and `skipped`. For
+`weights="auto"` and callable weights, `provenance_["weight_learning"]` stores
+a concise JSON-serializable summary; fixed and equal weights omit that key.
+
 ## Results on DC1
 
 Runs on the DC1 photometric redshift benchmark show that pooling different
@@ -221,7 +272,13 @@ about 37 ms per row with one quantile member and one member of 32 bags). Use
 `predict_proba` or `dist.histogramize(model.native_grid_.edges)` when speed
 matters more than exact off-grid quantiles.
 
-The default weights are equal, and lazy does not fit them. In the same runs, fitted exponents lowered the
+Equal weights remain the default even though learned weights are available
+via `weights="auto"`. Learning weights requires additional fits: `K * M + M`
+member fits for `K`-fold out-of-fold validation (`6 * M` at the default
+`K=5`, i.e., `K` fold fits plus one full-data refit per member), `M` fits and
+`0` refits for an independent holdout `validation=(X_val, y_val)`, and `0`
+model fits for standalone {func}`~lazy.optimize_weights` on retained
+distributions. In the DC1 runs above, fitted exponents lowered the
 CDE loss of the geometric pool by 0.378 ± 0.025 relative to TabPFN-3.5, but
 they also made its densities too sharp: 12 var(PIT), which is 1 for
 calibrated densities, was 1.057 against 0.977 for the equal pool, and the

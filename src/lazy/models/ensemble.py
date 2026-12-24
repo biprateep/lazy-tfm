@@ -40,6 +40,7 @@ search objects reach the members' parameters as ``<member>__<parameter>``.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+import dataclasses
 import functools
 import inspect
 import math
@@ -81,12 +82,92 @@ __all__ = [
     "SMALL_CONTEXT_ROWS",
     "EnsembleSizeWarning",
     "LazyEnsembleModel",
+    "WeightProvenance",
 ]
 
 POOLINGS: tuple[str, ...] = ("geometric", "linear", "quantile")
 """The accepted values of ``pooling``."""
 
 Pooling: TypeAlias = Literal["geometric", "linear", "quantile"]
+
+
+@dataclasses.dataclass(frozen=True)
+class WeightProvenance:
+    """Provenance record for how a :class:`LazyEnsembleModel` set its weights.
+
+    Attributes:
+        mode: Weighting mode: ``"equal"``, ``"fixed"``, ``"auto"``, or
+            ``"callable"``.
+        objective: Resolved optimization objective (``"crps"``, ``"nll"``,
+            ``"brier"``, ``"log_loss"``, or ``"rps"``), or ``None`` when no
+            optimizer ran.
+        pooling: Pool rule used by the ensemble.
+        convex: Whether the optimization formulation is convex, or ``None``
+            when no optimizer ran.
+        split: :class:`~lazy._validation.SplitProvenance` for the validation
+            scheme, or ``None`` for equal/fixed weights.
+        folds: Training and validation index pairs ``(train, val)`` used for
+            out-of-fold learning; empty for fixed, separate-holdout, or
+            single-member fits. Arrays are read-only copies.
+        member_losses: Mapping from member name to its overall held-out loss
+            under ``objective`` (computed via :func:`lazy.metrics.evaluate`).
+        fold_member_losses: Per-fold mappings from member name to validation
+            loss under ``objective`` for out-of-fold fits.
+        learned_loss: Objective value at the learned ``weights_``, or ``None``
+            when no optimizer ran.
+        equal_loss: Objective value at equal weights, or ``None`` when no
+            optimizer ran.
+        member_fits: Total member ``.fit()`` calls performed (``K * M + M``
+            for ``K``-fold out-of-fold, ``M`` for fixed or holdout).
+        refits: Number of full-data member refits after out-of-fold learning
+            (``M`` for ``K``-fold out-of-fold, ``0`` otherwise).
+        n_rows: Number of validation rows used to determine weights (``0`` for
+            equal or fixed weights).
+        n_iter: Optimizer iteration count, or ``None`` when no optimizer ran.
+        converged: Whether the optimizer converged, or ``None`` when no
+            optimizer ran.
+        skipped: Reason optimization was skipped (e.g. ``"single_member"``),
+            or ``None``.
+    """
+
+    mode: Literal["equal", "fixed", "auto", "callable"]
+    objective: str | None
+    pooling: Pooling
+    convex: bool | None
+    split: _validation.SplitProvenance | None
+    folds: tuple[tuple[_typing.IntArray, _typing.IntArray], ...]
+    member_losses: dict[str, float]
+    fold_member_losses: tuple[dict[str, float], ...]
+    learned_loss: float | None
+    equal_loss: float | None
+    member_fits: int
+    refits: int
+    n_rows: int
+    n_iter: int | None = None
+    converged: bool | None = None
+    skipped: str | None = None
+
+    def __post_init__(self) -> None:
+        frozen_folds: list[tuple[_typing.IntArray, _typing.IntArray]] = []
+        for tr, va in self.folds:
+            tr_copy = np.array(tr, dtype=np.intp, copy=True)
+            va_copy = np.array(va, dtype=np.intp, copy=True)
+            tr_copy.flags.writeable = False
+            va_copy.flags.writeable = False
+            frozen_folds.append((tr_copy, va_copy))
+        object.__setattr__(self, "folds", tuple(frozen_folds))
+        object.__setattr__(self, "member_losses", dict(self.member_losses))
+        object.__setattr__(
+            self,
+            "fold_member_losses",
+            tuple(dict(entry) for entry in self.fold_member_losses),
+        )
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        for key, value in state.items():
+            object.__setattr__(self, key, value)
+        self.__post_init__()
+
 
 Member: TypeAlias = str | base.BaseDensityRegressor | pipeline.LazyPipeline
 """What a member may be given as: a backend name, an estimator, or a
@@ -261,7 +342,12 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         provenance_: What answered: each member's own ``provenance_`` by
             name, and the pooling, weights and pooling grid. A pipeline's
             entry holds the names of its steps and its model's
-            ``provenance_``.
+            ``provenance_``. When weights are learned or computed by a
+            callable, ``provenance_["weight_learning"]`` stores a concise
+            summary.
+        weight_provenance_: A :class:`WeightProvenance` record describing
+            the weighting mode, validation folds, fit and refit counts, and
+            per-member and equal-vs-learned losses.
 
     Examples:
         >>> model = LazyEnsembleModel(["tabpfn", "tabfm"])
@@ -580,6 +666,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                 _fit_member(member, context, y, groups_arr)
             weights = fixed_weights
             weight_meta: dict[str, Any] | None = None
+            weight_prov = _fixed_weight_provenance(mode, pooling, len(members))
         else:
             assert resolved is not None
             contexts = self._member_features(X, [m for _, m in members])
@@ -599,7 +686,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                     self.pool_bins,
                 )
             opt_grid = None if pooling == "linear" else all_pool_grid
-            weights, weight_meta = self._learn_weights(
+            weights, weight_meta, weight_prov = self._learn_weights(
                 named=named,
                 members=members,
                 contexts=contexts,
@@ -620,6 +707,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         self.named_estimators_ = sklearn_utils.Bunch(**dict(members))
         self.weights_ = weights
         self.pooling_ = pooling
+        self.weight_provenance_ = weight_prov
         if y.min() == y.max():
             # A pool would smear the point mass across a pooling bin, so
             # the ensemble answers it directly, as each backend does.
@@ -740,6 +828,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             self._align_fitted_classes(members)
             weights = fixed_weights
             weight_meta: dict[str, Any] | None = None
+            weight_prov = _fixed_weight_provenance(mode, pooling, len(members))
         else:
             assert resolved is not None
             if sep_val is not None:
@@ -749,7 +838,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             for (_, member), context in zip(members, contexts, strict=True):
                 _fit_member(member, context, labels, groups_arr)
             self._align_fitted_classes(members)
-            weights, weight_meta = self._learn_weights(
+            weights, weight_meta, weight_prov = self._learn_weights(
                 named=named,
                 members=members,
                 contexts=contexts,
@@ -770,6 +859,7 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         self.named_estimators_ = sklearn_utils.Bunch(**dict(members))
         self.weights_ = weights
         self.pooling_ = pooling
+        self.weight_provenance_ = weight_prov
         self.provenance_ = self._provenance(members, weight_meta=weight_meta)
 
     def _prepare_member(self, member: Any, *, is_class: bool) -> None:
@@ -801,22 +891,43 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
         opt_grid: grid_lib.Grid | None,
         sep_val: tuple[pd.DataFrame, Any] | None,
         val_contexts: list[pd.DataFrame] | None,
-    ) -> tuple[_typing.FloatArray, dict[str, Any]]:
+    ) -> tuple[_typing.FloatArray, dict[str, Any], WeightProvenance]:
         """Learns normalized simplex weights from separate or OOF forecasts."""
         prov = resolved.provenance
-        if mode == "auto" and len(members) == 1:
+        n_members = len(members)
+        if mode == "auto" and n_members == 1:
             n_eval = (
                 len(sep_val[1])
                 if sep_val is not None
                 else int(prov.covered_rows.size)
             )
-            return np.array([1.0], dtype=np.float64), {
+            wp = WeightProvenance(
+                mode="auto",
+                objective=canon_obj,
+                pooling=pooling,
+                convex=None,
+                split=prov,
+                folds=(),
+                member_losses={},
+                fold_member_losses=(),
+                learned_loss=None,
+                equal_loss=None,
+                member_fits=1,
+                refits=0,
+                n_rows=n_eval,
+                skipped="single_member",
+            )
+            meta: dict[str, Any] = {
                 "mode": "auto",
                 "objective": canon_obj,
                 "n_rows": n_eval,
+                "member_fits": 1,
+                "refits": 0,
                 "skipped": "single_member",
                 "split": _split_summary(prov),
             }
+            return np.array([1.0], dtype=np.float64), meta, wp
+        fold_dists_by_member: dict[str, list[Any]] = {}
         if sep_val is not None:
             assert val_contexts is not None
             forecasts: dict[
@@ -835,6 +946,10 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                         )
                     forecasts[name] = dist
             y_eval = np.asarray(sep_val[1])
+            folds_out: tuple[
+                tuple[_typing.IntArray, _typing.IntArray], ...
+            ] = ()
+            member_fits, refits = n_members, 0
         else:
             all_va = np.concatenate([va for _, va in resolved.folds])
             order = np.argsort(all_va)
@@ -862,19 +977,44 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
                             dist, self.classes_, self.ordered_, member=name
                         )
                     fold_dists.append(dist)
+                fold_dists_by_member[name] = fold_dists
                 forecasts[name] = _stitch_oof_member(
                     fold_dists, order, pool_grid=pool_grid
                 )
             y_eval = np.asarray(_slice_target(y, prov.covered_rows))
+            folds_out = tuple(
+                (tr.copy(), va.copy()) for tr, va in resolved.folds
+            )
+            member_fits = len(resolved.folds) * n_members + n_members
+            refits = n_members
         if mode == "callable":
             assert callable(self.weights)
             raw = self.weights(forecasts, y_eval)
             weights = _arrays.normalized_weights(raw, len(named))
-            return weights, {
+            n_eval = int(y_eval.shape[0])
+            wp = WeightProvenance(
+                mode="callable",
+                objective=None,
+                pooling=pooling,
+                convex=None,
+                split=prov,
+                folds=folds_out,
+                member_losses={},
+                fold_member_losses=(),
+                learned_loss=None,
+                equal_loss=None,
+                member_fits=member_fits,
+                refits=refits,
+                n_rows=n_eval,
+            )
+            meta = {
                 "mode": "callable",
-                "n_rows": int(y_eval.shape[0]),
+                "n_rows": n_eval,
+                "member_fits": member_fits,
+                "refits": refits,
                 "split": _split_summary(prov),
             }
+            return weights, meta, wp
         from lazy.models import _pool_weights  # noqa: PLC0415 - avoid cycle.
 
         result = _pool_weights.optimize_weights(
@@ -885,17 +1025,61 @@ class LazyEnsembleModel(base.BaseDensityRegressor):
             y_grid=opt_grid,
             ordered=self.ordered_ if is_class else False,
         )
-        return result.weights.copy(), {
+        eval_grid = (
+            opt_grid if (not is_class and result.objective == "nll") else None
+        )
+        member_losses = {
+            name: _score_member_loss(
+                y_eval, forecasts[name], result.objective, y_grid=eval_grid
+            )
+            for name in forecasts
+        }
+        fold_losses: tuple[dict[str, float], ...] = ()
+        if sep_val is None:
+            fold_losses = tuple(
+                {
+                    name: _score_member_loss(
+                        _slice_target(y, va),
+                        fold_dists_by_member[name][fi],
+                        result.objective,
+                        y_grid=eval_grid,
+                    )
+                    for name in forecasts
+                }
+                for fi, (_, va) in enumerate(resolved.folds)
+            )
+        wp = WeightProvenance(
+            mode="auto",
+            objective=result.objective,
+            pooling=pooling,
+            convex=result.convex,
+            split=prov,
+            folds=folds_out,
+            member_losses=member_losses,
+            fold_member_losses=fold_losses,
+            learned_loss=result.loss,
+            equal_loss=result.equal_loss,
+            member_fits=member_fits,
+            refits=refits,
+            n_rows=result.n_rows,
+            n_iter=result.n_iter,
+            converged=result.converged,
+        )
+        meta = {
             "mode": "auto",
             "objective": result.objective,
             "loss": result.loss,
             "equal_loss": result.equal_loss,
+            "member_losses": dict(member_losses),
             "convex": result.convex,
             "n_rows": result.n_rows,
+            "member_fits": member_fits,
+            "refits": refits,
             "n_iter": result.n_iter,
             "converged": result.converged,
             "split": _split_summary(prov),
         }
+        return result.weights.copy(), meta, wp
 
     def _align_fitted_classes(self, members: list[tuple[str, Any]]) -> None:
         """Validates member classes against ``self.classes_``."""
@@ -1298,6 +1482,42 @@ def _slice_target(y: Any, idx: _typing.IntArray) -> Any:
     if isinstance(y, pd.Categorical):
         return y[idx]
     return np.asarray(y)[idx]
+
+
+def _fixed_weight_provenance(
+    mode: str, pooling: Pooling, n_members: int
+) -> WeightProvenance:
+    """Provenance record for equal or user-supplied fixed weights."""
+    fixed_mode: Literal["equal", "fixed"] = (
+        "equal" if mode == "equal" else "fixed"
+    )
+    return WeightProvenance(
+        mode=fixed_mode,
+        objective=None,
+        pooling=pooling,
+        convex=None,
+        split=None,
+        folds=(),
+        member_losses={},
+        fold_member_losses=(),
+        learned_loss=None,
+        equal_loss=None,
+        member_fits=n_members,
+        refits=0,
+        n_rows=0,
+    )
+
+
+def _score_member_loss(
+    y_true: Any,
+    dist: distributions.Distribution | distributions.CategoricalDistribution,
+    objective: str,
+    *,
+    y_grid: grid_lib.Grid | None,
+) -> float:
+    """Evaluates one member's held-out loss via ``lazy.metrics.evaluate``."""
+    table = metrics_lib.evaluate(y_true, dist, metrics=objective, y_grid=y_grid)
+    return float(table.iloc[0][objective])
 
 
 def _split_summary(prov: _validation.SplitProvenance) -> dict[str, Any]:

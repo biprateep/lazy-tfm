@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import pickle
 
 import numpy as np
@@ -2202,3 +2203,295 @@ def test_ensemble_classification_missing_fold_class_fails_before_fit(
     assert "np.str_" not in str(exc_c.value)
     assert "2 rows" in str(exc_c.value)
     assert log_c == {}
+
+
+class _ProvenanceCountingGaussian(_FixedGaussian):
+    """Fake regressor recording every ``fit`` call by tag."""
+
+    _fit_log: dict[str, int] = {}
+
+    def __init__(self, offset: float = 0.0, scale: float = 1.0, tag: str = ""):
+        super().__init__(offset=offset, scale=scale)
+        self.tag = tag
+
+    def _fit(self, X, y):
+        self._fit_log[self.tag] = self._fit_log.get(self.tag, 0) + 1
+        super()._fit(X, y)
+
+
+def test_weight_provenance_exact_fit_and_refit_counts(monkeypatch):
+    rng = np.random.default_rng(7)
+    n = 30
+    x = rng.normal(size=n)
+    X = pd.DataFrame({"x": x})
+    y = x + 0.1 * rng.normal(size=n)
+    X_val = pd.DataFrame({"x": rng.normal(size=10)})
+    y_val = X_val["x"].to_numpy() + 0.1 * rng.normal(size=10)
+
+    def _members(n_mem: int) -> list[_ProvenanceCountingGaussian]:
+        return [
+            _ProvenanceCountingGaussian(
+                offset=0.2 * i, scale=0.5 + 0.5 * i, tag=f"m{i}"
+            )
+            for i in range(n_mem)
+        ]
+
+    # Equal weights: M fits, 0 refits, no weight_learning summary.
+    log: dict[str, int] = {}
+    monkeypatch.setattr(_ProvenanceCountingGaussian, "_fit_log", log)
+    eq = ensemble.LazyEnsembleModel(_members(2), pooling="linear").fit(X, y)
+    wp_eq = eq.weight_provenance_
+    assert wp_eq.mode == "equal"
+    assert (wp_eq.member_fits, wp_eq.refits) == (2, 0)
+    assert sum(log.values()) == 2
+    assert wp_eq.folds == () and wp_eq.split is None
+    assert "weight_learning" not in eq.provenance_
+
+    # K=3 out-of-fold auto: K*M + M = 8 fits, M = 2 refits, read-only folds.
+    log = {}
+    monkeypatch.setattr(_ProvenanceCountingGaussian, "_fit_log", log)
+    oof = ensemble.LazyEnsembleModel(
+        _members(2), pooling="linear", weights="auto", validation=3
+    ).fit(X, y)
+    wp_oof = oof.weight_provenance_
+    assert wp_oof.mode == "auto"
+    assert (wp_oof.member_fits, wp_oof.refits) == (8, 2)
+    assert sum(log.values()) == 8
+    assert len(wp_oof.folds) == 3 and wp_oof.split is not None
+    assert wp_oof.split.n_splits == 3
+    for tr, va in wp_oof.folds:
+        assert not tr.flags.writeable and not va.flags.writeable
+
+    # Separate holdout: M fits, 0 refits, empty folds.
+    log = {}
+    monkeypatch.setattr(_ProvenanceCountingGaussian, "_fit_log", log)
+    sep = ensemble.LazyEnsembleModel(
+        _members(2),
+        pooling="linear",
+        weights="auto",
+        validation=(X_val, y_val),
+    ).fit(X, y)
+    wp_sep = sep.weight_provenance_
+    assert (wp_sep.member_fits, wp_sep.refits) == (2, 0)
+    assert sum(log.values()) == 2
+    assert wp_sep.folds == () and wp_sep.fold_member_losses == ()
+
+    # Single member with weights="auto": 1 fit, 0 refits, skipped.
+    log = {}
+    monkeypatch.setattr(_ProvenanceCountingGaussian, "_fit_log", log)
+    one = ensemble.LazyEnsembleModel(
+        _members(1), pooling="linear", weights="auto", validation=3
+    ).fit(X, y)
+    wp_one = one.weight_provenance_
+    assert (wp_one.member_fits, wp_one.refits) == (1, 0)
+    assert sum(log.values()) == 1
+    assert wp_one.skipped == "single_member"
+
+    # Callable weights with K=3 OOF: K*M + M = 8 fits, M = 2 refits.
+    log = {}
+    monkeypatch.setattr(_ProvenanceCountingGaussian, "_fit_log", log)
+    call_ens = ensemble.LazyEnsembleModel(
+        _members(2),
+        pooling="linear",
+        weights=lambda forecasts, y_eval: [0.3, 0.7],
+        validation=3,
+    ).fit(X, y)
+    wp_call = call_ens.weight_provenance_
+    assert wp_call.mode == "callable"
+    assert (wp_call.member_fits, wp_call.refits) == (8, 2)
+    assert sum(log.values()) == 8
+
+
+@pytest.mark.parametrize(
+    ("pooling", "objective", "expected_obj", "expected_convex"),
+    [
+        ("linear", "auto", "crps", True),
+        ("geometric", "auto", "nll", True),
+        ("geometric", "crps", "crps", False),
+    ],
+)
+def test_weight_provenance_regression_losses_match_evaluate_oracle(
+    pooling, objective, expected_obj, expected_convex
+):
+    rng = np.random.default_rng(11)
+    n = 30
+    x = rng.normal(size=n)
+    X = pd.DataFrame({"x": x})
+    y = x + 0.15 * rng.normal(size=n)
+    members = [
+        _FixedGaussian(offset=0.0, scale=0.35),
+        _FixedGaussian(offset=0.8, scale=0.9),
+    ]
+    ens = ensemble.LazyEnsembleModel(
+        members,
+        pooling=pooling,
+        weights="auto",
+        weight_objective=objective,
+        validation=3,
+    ).fit(X, y)
+    wp = ens.weight_provenance_
+    assert wp.objective == expected_obj
+    assert wp.convex is expected_convex
+    if expected_convex:
+        assert wp.learned_loss is not None and wp.equal_loss is not None
+        assert wp.learned_loss <= wp.equal_loss + 1e-12
+
+    opt_grid = (
+        ensemble._pool_grid(
+            ens.y_range_,
+            [m._default_grid() for m in ens.estimators_],
+            ens.pool_bins,
+        )
+        if expected_obj == "nll"
+        else None
+    )
+    names = list(ens.named_estimators_)
+    fold_sizes = np.array([len(va) for _, va in wp.folds], dtype=np.float64)
+    all_va = np.concatenate([va for _, va in wp.folds])
+    order = np.argsort(all_va)
+    for name, est in zip(names, ens.estimators_, strict=True):
+        fold_dists = [
+            est.predict_distribution(X.iloc[va]) for _, va in wp.folds
+        ]
+        for fi, ((_, va), dist) in enumerate(
+            zip(wp.folds, fold_dists, strict=True)
+        ):
+            oracle_f = float(
+                metrics_lib.evaluate(
+                    y[va], dist, metrics=expected_obj, y_grid=opt_grid
+                ).iloc[0][expected_obj]
+            )
+            assert abs(wp.fold_member_losses[fi][name] - oracle_f) <= 1e-12
+        oof_dist = distributions.concatenate(fold_dists)[order]
+        oracle_all = float(
+            metrics_lib.evaluate(
+                y[all_va[order]],
+                oof_dist,
+                metrics=expected_obj,
+                y_grid=opt_grid,
+            ).iloc[0][expected_obj]
+        )
+        assert abs(wp.member_losses[name] - oracle_all) <= 1e-12
+        wmean = float(
+            np.average(
+                [fl[name] for fl in wp.fold_member_losses], weights=fold_sizes
+            )
+        )
+        assert abs(wmean - wp.member_losses[name]) <= 1e-12
+
+
+@pytest.mark.parametrize(
+    ("pooling", "ordered", "expected_obj"),
+    [
+        ("linear", False, "brier"),
+        ("geometric", False, "log_loss"),
+        ("linear", True, "rps"),
+    ],
+)
+def test_weight_provenance_classification_losses_match_evaluate_oracle(
+    pooling, ordered, expected_obj
+):
+    classes = ["c0", "c1", "c2"]
+    n = 18
+    X = pd.DataFrame({"k": np.arange(n)})
+    codes = np.array([0, 1, 2] * 6)
+    y = pd.Categorical.from_codes(codes, categories=classes, ordered=ordered)
+    p_good = {
+        i: (
+            np.array([0.8, 0.15, 0.05])
+            if codes[i] == 0
+            else (
+                np.array([0.1, 0.8, 0.1])
+                if codes[i] == 1
+                else np.array([0.05, 0.15, 0.8])
+            )
+        )
+        for i in range(n)
+    }
+    p_weak = {i: np.array([0.4, 0.3, 0.3]) for i in range(n)}
+    ens = ensemble.LazyEnsembleModel(
+        [
+            _FixedClassifier(p_good, classes),
+            _FixedClassifier(p_weak, classes),
+        ],
+        pooling=pooling,
+        weights="auto",
+        validation=3,
+        task="classification",
+    ).fit(X, y)
+    wp = ens.weight_provenance_
+    assert wp.objective == expected_obj
+    assert wp.convex is True
+    assert wp.learned_loss is not None and wp.equal_loss is not None
+    assert wp.learned_loss <= wp.equal_loss + 1e-12
+
+    all_va = np.concatenate([va for _, va in wp.folds])
+    order = np.argsort(all_va)
+    fold_sizes = np.array([len(va) for _, va in wp.folds], dtype=np.float64)
+    for name, est in zip(ens.named_estimators_, ens.estimators_, strict=True):
+        fold_dists = [
+            est.predict_distribution(X.iloc[va]) for _, va in wp.folds
+        ]
+        for fi, ((_, va), dist) in enumerate(
+            zip(wp.folds, fold_dists, strict=True)
+        ):
+            oracle_f = float(
+                metrics_lib.evaluate(y[va], dist, metrics=expected_obj).iloc[0][
+                    expected_obj
+                ]
+            )
+            assert abs(wp.fold_member_losses[fi][name] - oracle_f) <= 1e-12
+        oof_dist = distributions.concatenate(fold_dists)[order]
+        oracle_all = float(
+            metrics_lib.evaluate(
+                y[all_va[order]], oof_dist, metrics=expected_obj
+            ).iloc[0][expected_obj]
+        )
+        assert abs(wp.member_losses[name] - oracle_all) <= 1e-12
+        wmean = float(
+            np.average(
+                [fl[name] for fl in wp.fold_member_losses], weights=fold_sizes
+            )
+        )
+        assert abs(wmean - wp.member_losses[name]) <= 1e-12
+
+
+def test_weight_provenance_json_summary_and_pickle_round_trip():
+    rng = np.random.default_rng(19)
+    n = 24
+    x = rng.normal(size=n)
+    X = pd.DataFrame({"x": x})
+    y = x + 0.1 * rng.normal(size=n)
+    ens = ensemble.LazyEnsembleModel(
+        [
+            _FixedGaussian(offset=0.0, scale=0.4),
+            _FixedGaussian(offset=0.5, scale=0.8),
+        ],
+        pooling="linear",
+        weights="auto",
+        validation=3,
+    ).fit(X, y)
+    summary = ens.provenance_["weight_learning"]
+    dumped = json.loads(json.dumps(summary))
+    wp = ens.weight_provenance_
+    assert dumped["mode"] == wp.mode
+    assert dumped["objective"] == wp.objective
+    assert dumped["member_losses"] == wp.member_losses
+    assert dumped["member_fits"] == wp.member_fits
+    assert dumped["refits"] == wp.refits
+    assert dumped["loss"] == wp.learned_loss
+    assert dumped["equal_loss"] == wp.equal_loss
+
+    restored = pickle.loads(pickle.dumps(ens))
+    rwp = restored.weight_provenance_
+    assert rwp.mode == wp.mode
+    assert rwp.objective == wp.objective
+    assert rwp.member_losses == wp.member_losses
+    assert rwp.fold_member_losses == wp.fold_member_losses
+    assert (rwp.member_fits, rwp.refits) == (wp.member_fits, wp.refits)
+    assert len(rwp.folds) == len(wp.folds)
+    for (tr_a, va_a), (tr_b, va_b) in zip(rwp.folds, wp.folds, strict=True):
+        np.testing.assert_array_equal(tr_a, tr_b)
+        np.testing.assert_array_equal(va_a, va_b)
+        assert not tr_a.flags.writeable and not va_a.flags.writeable
+    assert restored.provenance_["weight_learning"] == summary
