@@ -935,3 +935,42 @@ def test_plot_width_vs_error_collapses_rounding_ties_only():
     ax_close = plotting.plot_width_vs_error(w_close, e_close, n_bins=4)
     assert len(ax_close.lines[0].get_xdata()) == 2
     np.testing.assert_allclose(ax_close.lines[0].get_ydata(), [0.3, 0.7])
+
+
+def test_beeswarm_omits_nonfinite_attributions_and_reports_count():
+    metric = lazy.interp.Metric("entropy", "entropy", "nats", directed=False)
+    # 3 non-finite values: nan, +inf, -inf; 1 finite zero; 2 finite non-zero.
+    vals = np.array([[[np.nan, 0.0], [np.inf, 1.0], [-np.inf, 2.0]]])
+    full = np.array([[np.nan, 1.0, 2.0]])
+    exp = lazy.interp.Explanation(
+        "loco", (metric,), ("a", "b"), vals, full, None
+    )
+    drawn = exp.plot(kind="beeswarm", highlight=0)
+    try:
+        drawn.figure.canvas.draw()
+        assert "Omitted: 3 non-finite points." in drawn.caption
+        zero_texts = [
+            ann.get_text()
+            for ann in drawn.axes[0].texts
+            if ann.get_gid() == "zero_count"
+        ]
+        assert zero_texts == ["0\N{MULTIPLICATION SIGN}1"]
+    finally:
+        plt.close(drawn.figure)
+
+    # All-non-finite attributions render cleanly with finite axis limits.
+    all_bad = lazy.interp.Explanation(
+        "loco",
+        (metric,),
+        ("a", "b"),
+        np.full((1, 2, 2), np.nan),
+        np.full((1, 2), np.nan),
+        None,
+    )
+    drawn_bad = all_bad.plot(kind="beeswarm")
+    try:
+        drawn_bad.figure.canvas.draw()
+        assert all(np.isfinite(drawn_bad.axes[0].get_xlim()))
+        assert "Omitted: 4 non-finite points." in drawn_bad.caption
+    finally:
+        plt.close(drawn_bad.figure)

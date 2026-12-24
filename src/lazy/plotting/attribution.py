@@ -496,6 +496,11 @@ def plot_importance(
     metric_labels = {
         one.name: one.label.removeprefix("minus ") for one in chosen
     }
+    omitted = 0
+    for axis in panels:
+        for artist in axis.artists:
+            if isinstance(artist, _Spread):
+                omitted += artist.omitted
     caption = _caption(
         frame.attrs,
         what,
@@ -505,6 +510,7 @@ def plot_importance(
         coloured,
         ticked,
         metric_labels=metric_labels,
+        omitted=omitted,
     )
     caption += _rows_caption(
         shapes,
@@ -1061,7 +1067,11 @@ def _bars(
         )
         return False
     # How far each feature's marks reach from zero: its bar, or its rows.
-    reach = np.abs(values) if kind == "bar" else np.abs(samples).max(axis=0)
+    reach = (
+        np.abs(values)
+        if kind == "bar"
+        else np.where(np.isfinite(samples), np.abs(samples), 0.0).max(axis=0)
+    )
     log, linthresh = _figures.log_scale(reach, kind, scale)
     if log:
         # Before the marks, which a violin or a swarm places on the axis's
@@ -1186,30 +1196,41 @@ def _marks(
         if highlight is not None:
             _diamond(ax, samples[highlight], positions)
         return
-    placed = forward(samples)
+    finite = np.isfinite(samples)
+    placed = forward(samples[finite])
     # Zero stays in view, as the bars and violins keep it.
-    low, high = min(placed.min(), 0.0), max(placed.max(), 0.0)
+    low, high = (
+        (min(float(placed.min()), 0.0), max(float(placed.max()), 0.0))
+        if placed.size
+        else (0.0, 0.0)
+    )
     pad = 0.04 * (high - low) or 0.5
     ax.set_xlim(*inverse(np.array([low - pad, high + pad])))
-    # Rows of exactly zero are counted by a tick, not piled into dots.
-    nonzero = samples != 0
+    # Rows of exactly zero are counted by a tick, not piled into dots;
+    # non-finite values are omitted and counted in the caption.
+    kept = finite & (samples != 0)
     rows = np.broadcast_to(positions, samples.shape)
     swarm = ax.scatter(
-        samples[nonzero],
-        rows[nonzero],
+        samples[kept],
+        rows[kept],
         s=_DOT**2,
-        c=_faces(color, samples.shape, shades)[nonzero],
+        c=_faces(color, samples.shape, shades)[kept],
         linewidths=0,
         zorder=3,
         gid="swarm",
     )
     diamond = None
     if highlight is not None:
-        diamond = _diamond(ax, samples[highlight], positions)
+        row_vals = samples[highlight]
+        diamond = _diamond(
+            ax,
+            np.where(np.isfinite(row_vals), row_vals, np.nan),
+            positions,
+        )
     ax.add_artist(_Spread(ax, swarm, diamond, samples, positions, highlight))
     _zero_ticks(
         ax,
-        np.count_nonzero(~nonzero, axis=0),
+        np.count_nonzero(finite & (samples == 0), axis=0),
         positions,
         color if shades is None else _interp_style.NEUTRAL,
     )
@@ -1326,6 +1347,7 @@ class _Spread(mpl_artist.Artist):
         self._samples = samples
         self._positions = positions
         self._highlight = highlight
+        self.omitted = int(np.count_nonzero(~np.isfinite(samples)))
 
     def draw(self, renderer: typing.Any) -> None:
         """Moves the dots, and the diamonds onto theirs, to their offsets.
@@ -1343,8 +1365,10 @@ class _Spread(mpl_artist.Artist):
         across = ax.bbox.width * points / abs(high - low)
         down = ax.bbox.height * points / abs(top - bottom)
         samples = self._samples
-        kept = samples != 0
-        placed = forward(samples) * across
+        finite = np.isfinite(samples)
+        kept = finite & (samples != 0)
+        placed = np.zeros_like(samples, dtype=np.float64)
+        placed[kept] = forward(samples[kept]) * across
         heights = np.broadcast_to(self._positions, samples.shape).copy()
         for k in range(samples.shape[1]):
             spread = _swarm(placed[kept[:, k], k], 1.1 * _DOT, _HALF * down)
@@ -1352,9 +1376,8 @@ class _Spread(mpl_artist.Artist):
         self._swarm.set_offsets(np.column_stack([samples[kept], heights[kept]]))
         if self._diamond is not None:
             row = self._highlight
-            self._diamond.set_offsets(
-                np.column_stack([samples[row], heights[row]])
-            )
+            row_vals = np.where(np.isfinite(samples[row]), samples[row], np.nan)
+            self._diamond.set_offsets(np.column_stack([row_vals, heights[row]]))
 
 
 def _faces(
@@ -1501,6 +1524,7 @@ def _caption(
     ticked: bool,
     *,
     metric_labels: Mapping[str, str] | None = None,
+    omitted: int = 0,
 ) -> str:
     """What the marks and their error bars are, and what is not drawn.
 
@@ -1517,6 +1541,7 @@ def _caption(
             ``None`` without ``color_by``.
         ticked: Whether a tick at zero counts a swarm's rows of zero.
         metric_labels: Display label for each metric name, matching the panels.
+        omitted: Number of non-finite beeswarm points left out of the plot.
 
     Returns:
         A caption of a few sentences.
@@ -1627,6 +1652,9 @@ def _caption(
     if log:
         word = "influence" if noun == "context row" else "attribution"
         caption += _figures.symlog_caption(kind, noun, word)
+    if omitted > 0:
+        noun_pt = "point" if omitted == 1 else "points"
+        caption += f" Omitted: {omitted:,} non-finite {noun_pt}."
     return caption
 
 

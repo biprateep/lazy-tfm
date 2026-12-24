@@ -34,7 +34,6 @@ _FLOAT_FIELDS = frozenset(
 )
 _DICT_FIELDS = frozenset({"lower", "upper", "ice_lower", "ice_upper"})
 _ITEM_TYPES = (np.ndarray, list, dict, set, Image.Image, pathlib.PurePath)
-_ITEM_NAMES = frozenset({"Spectrum", "TimeSeries"})
 
 
 def _freeze(array: npt.NDArray[Any], dtype: Any = None) -> npt.NDArray[Any]:
@@ -126,9 +125,6 @@ def _final_model(model: Any) -> Any:
 def _is_item(value: Any) -> bool:
     if isinstance(value, _ITEM_TYPES):
         return True
-    cls = type(value)
-    if cls.__name__ in _ITEM_NAMES and cls.__module__.startswith("lazy."):
-        return True
     try:
         if pd.isna(value):
             return False
@@ -145,15 +141,29 @@ def _check_not_items(
         f"feature {label!r} holds items; "
         "dependence needs a column of numbers or categories"
     )
-    cur = model
-    while (pipe := _paths.pipeline_of(cur)) is not None:
-        for _, step in pipe.steps:
-            encoders = getattr(step, "encoders_", None)
-            if isinstance(encoders, Mapping) and (
-                col_name in encoders or label in encoders
-            ):
-                raise ValueError(msg)
-        cur = pipe.steps[-1][1]
+    stack: list[Any] = [model]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if (pipe := _paths.pipeline_of(cur)) is not None:
+            for _, step in pipe.steps:
+                encoders = getattr(step, "encoders_", None)
+                if isinstance(encoders, Mapping) and col_name in encoders:
+                    raise ValueError(msg)
+            stack.append(pipe.steps[-1][1])
+            continue
+        estimators = getattr(cur, "estimators_", None)
+        if isinstance(estimators, Sequence) and not isinstance(
+            estimators, (str, bytes)
+        ):
+            stack.extend(estimators)
+        elif hasattr(cur, "models") and isinstance(
+            getattr(cur, "models", None), Sequence
+        ):
+            stack.extend(member for _, member in _paths._members(cur))  # noqa: SLF001 - shared path traversal.
     if (
         isinstance(col.dtype, pd.CategoricalDtype)
         or _is_numeric(col.dtype)
@@ -225,8 +235,12 @@ def _build_grid(
             missing = [
                 v
                 for v in vals
-                if not any(
-                    _is_bool(c) == _is_bool(v) and c == v for c in allowed
+                if bool(pd.isna(v))
+                or not any(
+                    not bool(pd.isna(c))
+                    and _is_bool(c) == _is_bool(v)
+                    and c == v
+                    for c in allowed
                 )
             ]
             if missing:

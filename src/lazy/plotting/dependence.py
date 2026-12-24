@@ -8,6 +8,7 @@ from collections.abc import Sequence
 import dataclasses
 import math
 import numbers
+import textwrap
 from typing import Any
 
 import matplotlib as mpl
@@ -283,6 +284,7 @@ def _draw_classification(
         else np.zeros(n_cls)
     )
     rng = np.random.default_rng(0)
+    jitter = min(0.05, 0.35 * (span / (n_cls - 1))) if span > 0 else 0.05
     for k, pos in enumerate(cls_pos):
         color = (
             override_color
@@ -299,7 +301,7 @@ def _draw_classification(
                 color=color,
                 alpha=0.18,
                 lw=0.6,
-                jitter=0.05,
+                jitter=jitter,
                 rng=rng,
             )
         cls_opts = dict(opts)
@@ -415,7 +417,10 @@ def plot_dependence(
         else table.iloc[:, idx].copy()
     )
 
-    target_ax.set_xlabel(dep.feature, color=_interp_style.INK_SECONDARY)
+    xlabel = textwrap.fill(
+        dep.feature, width=30, break_long_words=True, break_on_hyphens=True
+    )
+    target_ax.set_xlabel(xlabel, color=_interp_style.INK_SECONDARY)
     target_ax.spines["top"].set_visible(False)
     target_ax.spines["right"].set_visible(False)
     target_ax.spines["bottom"].set(color=_interp_style.BASELINE, linewidth=0.6)
@@ -437,8 +442,14 @@ def plot_dependence(
     if created:
         handles, labels = target_ax.get_legend_handles_labels()
         ncol = min(max(len(handles), 1), 2 if dep.task == "regression" else 3)
-        target_ax.figure.suptitle(
+        title = textwrap.fill(
             f"Dependence on {dep.feature}",
+            width=30,
+            break_long_words=True,
+            break_on_hyphens=True,
+        )
+        target_ax.figure.suptitle(
+            title,
             color=_interp_style.INK,
             x=0.02,
             ha="left",

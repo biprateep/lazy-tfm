@@ -700,7 +700,7 @@ def reading(
         for key, col in inferred_cats.items():
             if key not in declared_roles:
                 carried[col] = "categorical"
-        params["columns"] = carried
+        params["columns"] = carried or None
         if (
             isinstance(params["remainder"], str)
             and params["remainder"] == "infer"
