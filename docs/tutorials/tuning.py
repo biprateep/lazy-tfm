@@ -204,9 +204,8 @@ for ax in axes:
 # improves by about 1% from one member to 4 and changes little after
 # that. The NLL and the coverage in the table also improve with the number
 # of members and approach their best values by 8 members, the default. The
-# time grows too, though more slowly than the number of members (16 members
-# take about three times as long as one), since at this small size the fixed
-# costs of a fit take a share of it.
+# time grows too, though more slowly than the number of members, since at this
+# small size the fixed costs of a fit take a share of it.
 
 # %% [markdown]
 # ## Feature transforms
@@ -236,10 +235,9 @@ by_transforms
 # and NLL. Since the joint angles of `kin8nm` are spread evenly over their
 # range, a power transform has little to straighten out, and mapping them to a
 # normal distribution may discard some of the information in their spacing.
-# The quantile and power recipes take slightly longer than the default, and the
-# mixed recipe takes roughly twice as long. TabPFN runs only `none` natively,
-# so `lazy` applies the other transforms itself, and the mixed recipe needs two
-# calls of the model, one for each transform.
+# TabPFN runs only `none` natively, so `lazy` applies the other transforms
+# itself, and the mixed recipe takes longest, since it needs two calls of the
+# model, one for each transform.
 
 # %% [markdown]
 # ## Feature shuffling
