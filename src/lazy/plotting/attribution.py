@@ -88,6 +88,9 @@ _DENSITY_POINTS = 128
 _FEATURE_HEIGHT = {"bar": 0.2, "violin": 0.3, "beeswarm": 0.3}
 # Extra figure height, in inches, reserved per wrapped suptitle line.
 _TITLE_LINE_HEIGHT = 0.24
+# Vertical height, in inches, reserved for title and axis chrome around the
+# feature rows of plot_importance.
+_TOP_CHROME_HEIGHT = 1.0
 # Vertical height, in inches, per line of a wrapped y-axis feature label.
 _TICK_LINE_HEIGHT = 0.17
 # Maximum fraction of figure width reserved for wrapped y-axis feature labels.
@@ -469,7 +472,7 @@ def plot_importance(
                     )
                 )
                 needed_top = (
-                    0.9
+                    _TOP_CHROME_HEIGHT
                     + row_height * len(frame)
                     + edge_extra
                     + _TITLE_LINE_HEIGHT * extra_title_lines
@@ -1029,7 +1032,7 @@ def _figure(n_panels: int, n_features: int, kind: str) -> mpl_figure.Figure:
         width = max(width, 1.75 * n_panels)
     height = max(
         style.GOLDEN * width / max(n_panels, 2),
-        0.9 + _FEATURE_HEIGHT[kind] * n_features,
+        _TOP_CHROME_HEIGHT + _FEATURE_HEIGHT[kind] * n_features,
     )
     return plt.figure(figsize=(width, height), layout="constrained")
 
