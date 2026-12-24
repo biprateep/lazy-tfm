@@ -59,7 +59,7 @@ width of the network's output; they do not cut its input:
 |---|---|---|
 | `method` | how the source is cut to its share | how the floor cuts it; the network reads the whole source |
 | `columns`, a budget | the source's share | the floor's share, and so the network's number of columns for that source |
-| `columns=None`, or `table="keep"` | passes whole, outside the budget | passes whole, beside the network; a table can, a column of items is refused |
+| `columns=None`, or `table="keep"` | passes whole, outside the budget | passes whole, beside the network (and optionally read as input with `read_passed_table=True`); a table can, a column of items is refused |
 | `weight` | its claim on the budget | its claim on the budget, and its factor in the network's input (0 read as 1) |
 
 A table that the default selects from, with `table="corr"`, the default, for
@@ -176,9 +176,29 @@ default's division into sources, which {doc}`interpretability` reads.
 the table's place follows them).
 
 With `table="keep"`, which is `table=lazy.Source(columns=None)`, the table is
-no source: the network reads the embeddings alone, and the model reads the
-table's columns as they are, beside the network's, in training as at
-prediction.
+no source by default: the network reads the embeddings alone, and the model reads
+the table's columns as they are, beside the network's, in training as at
+prediction. Setting `read_passed_table=True` feeds the standardized numeric
+columns of that passing table into the network as conditioning input as well,
+while still passing the raw table columns unchanged beside it; for
+`"separate"`, the passing table is concatenated onto each active item source's
+input, and `mixes_columns` is `True`.
+
+Two additional opt-in options support smaller and residual networks without
+changing defaults (`input_components=None`, `read_passed_table=False`,
+`residual=False`):
+
+- `input_components=m`: projects each item source onto at most its top `m`
+  principal components fitted on the support rows and training queries only
+  (leaving table columns unprojected and mapping missing items to 0), before
+  applying source weighting and global scaling.
+- `residual=True`: initializes each output layer to zero (keeping hidden
+  layers randomly initialized and standardized) and adds the fitting-only
+  default reduction's columns in float64, so step 0 matches the default
+  reduction to floating-point precision. When the default passes a categorical
+  table column directly (for example under `table="corr"`), that output column
+  comes from the network alone (as without `residual=True`), and step 0 equals
+  the default in every other column.
 
 At step 0, each layer's weights are drawn from a normal distribution of
 variance 1 over its number of inputs, from `random_state`; then each unit is

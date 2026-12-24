@@ -22,6 +22,7 @@ import standins
 import tiny_classifiers
 
 import lazy
+from lazy import _granularity
 from lazy import _inputs
 from lazy import _stages
 from lazy import encoders
@@ -3049,3 +3050,553 @@ def test_resample_queries_classification_context_compat_and_pickle(
     old = encoders.AdaptiveReducer.__new__(encoders.AdaptiveReducer)
     old.__setstate__(state)
     assert old.resample_queries is False
+
+
+def _pipeline_with_table(model, table, *, n_columns=3, **reducer):
+    """Pipeline with a 6-channel curve and explicit table handling."""
+    tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=n_columns,
+        reducer=encoders.AdaptiveReducer(**reducer) if reducer else "pca",
+        table=table,
+        statistics=False,
+    )
+    return lazy.make_pipeline(tab, sklearn_base.clone(model))
+
+
+def _fitting_rows(n_rows, random_state=0):
+    """Rows outside validation queries for default AdaptiveReducer split."""
+    _, _, choosing, deciding = encoders.AdaptiveReducer(
+        random_state=random_state
+    ).split(n_rows, np.random.default_rng(random_state))
+    return np.setdiff1d(np.arange(n_rows), np.concatenate([choosing, deciding]))
+
+
+def test_network_options_validation_and_default_identity(model, data):
+    X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
+    for bad in (0, -1, 1.5, "4"):
+        with pytest.raises((TypeError, ValueError)):
+            encoders.AdaptiveReducer(input_components=bad).check()  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="input_components"):
+        encoders.AdaptiveReducer(input_components=True).check()  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="read_passed_table must be a bool"):
+        encoders.AdaptiveReducer(read_passed_table=1).check()  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="residual must be a bool"):
+        encoders.AdaptiveReducer(residual="yes").check()  # type: ignore[arg-type]
+    mod = torch.nn.Linear(8, 3).double()
+    for kwargs in (
+        {"input_components": 2},
+        {"read_passed_table": True},
+        {"residual": True},
+    ):
+        with pytest.raises(ValueError, match="network='mlp'"):
+            encoders.AdaptiveReducer(network=mod, **kwargs).check()
+    p_def = _pipeline(model, n_steps=2, random_state=7).fit(X, y)
+    p_exp = _pipeline(
+        model,
+        n_steps=2,
+        random_state=7,
+        input_components=None,
+        read_passed_table=False,
+        residual=False,
+    ).fit(X, y)
+    pd.testing.assert_frame_equal(
+        p_def[0].transform(X_test), p_exp[0].transform(X_test)
+    )
+
+
+@pytest.mark.parametrize("architecture", _adaptive.ARCHITECTURES)
+@pytest.mark.parametrize("input_components", [None, 3])
+@pytest.mark.parametrize(
+    ("table", "read_passed_table"),
+    [
+        ("reduce", False),
+        ("keep", False),
+        ("keep", True),
+        ("corr", False),
+    ],
+)
+def test_residual_step_zero_matches_default_in_float64(
+    model,
+    data,
+    beaten,
+    architecture,
+    input_components,
+    table,
+    read_passed_table,
+):
+    X, y, X_test = (
+        _as_images(data[0]).copy(),
+        data[1],
+        _as_images(data[2]).copy(),
+    )
+    X.iloc[3, X.columns.get_loc("curve")] = None
+    X_test.iloc[1, X_test.columns.get_loc("curve")] = None
+    _, _, choosing, deciding = encoders.AdaptiveReducer(random_state=0).split(
+        len(y), np.random.default_rng(0)
+    )
+    fitting = np.setdiff1d(
+        np.arange(len(y)), np.concatenate([choosing, deciding])
+    )
+    num_col = X.columns.get_loc("number")
+    X.iloc[fitting[2], num_col] = np.nan
+    X.iloc[choosing[0], num_col] = np.nan
+    X_test.iloc[2, X_test.columns.get_loc("number")] = np.nan
+    tab_def = _pipeline_with_table(model, table)[0].fit(
+        X.iloc[fitting], y[fitting]
+    )
+    pipe_res = _pipeline_with_table(
+        model,
+        table,
+        architecture=architecture,
+        input_components=input_components,
+        read_passed_table=read_passed_table,
+        residual=True,
+        n_steps=0,
+        random_state=0,
+    ).fit(X, y)
+    tab_res = pipe_res[0]
+    assert tab_res.kept_ == "network" and tab_res.best_step_ == 0
+    for frame, miss_row in ((X, fitting[2]), (X_test, 2)):
+        got_df = tab_res.transform(frame)
+        exp_df = tab_def.transform(frame)
+        if table == "corr":
+            assert "remainder__number" in exp_df.columns
+            assert np.isnan(exp_df["remainder__number"].iloc[miss_row])
+            assert np.isnan(got_df.iloc[miss_row, -1])
+        got = got_df.to_numpy(dtype=np.float64)
+        exp = exp_df.to_numpy(dtype=np.float64)
+        assert got.shape == exp.shape
+        np.testing.assert_array_equal(np.isnan(got), np.isnan(exp))
+        ok = ~np.isnan(exp)
+        np.testing.assert_allclose(got[ok], exp[ok], rtol=0.0, atol=1e-10)
+
+
+def test_residual_corr_missing_table_cells_fill_and_pickle(
+    model, data, monkeypatch
+):
+    X, y, X_test = (
+        _as_images(data[0]).copy(),
+        data[1],
+        _as_images(data[2]).copy(),
+    )
+    fitting = _fitting_rows(len(y), random_state=0)
+    _, _, choosing, _ = encoders.AdaptiveReducer(random_state=0).split(
+        len(y), np.random.default_rng(0)
+    )
+    miss_fit = int(fitting[2])
+    miss_val = int(choosing[0])
+    num_col = X.columns.get_loc("number")
+    X.iloc[miss_fit, num_col] = np.nan
+    X.iloc[miss_val, num_col] = np.nan
+    X_test.iloc[2, X_test.columns.get_loc("number")] = np.nan
+    monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: True)
+    diff_mod = encoders._adaptive.differentiable
+
+    # reads_missing=False (fill=0.0): training sees finite 0.0, transform NaN.
+    seen_zero = []
+    orig_density = diff_mod.density
+
+    def record_zero(backend, label, query, context, y_context, **kwargs):
+        seen_zero.append((query.detach().numpy(), context.detach().numpy()))
+        return orig_density(backend, label, query, context, y_context, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(diff_mod, "reads_missing", lambda est: False)
+        mp.setattr(diff_mod, "density", record_zero)
+        pipe_zero = _pipeline_with_table(
+            model,
+            "corr",
+            residual=True,
+            n_steps=2,
+            learning_rate=1e-2,
+            random_state=0,
+        ).fit(X, y)
+    assert pipe_zero[0].kept_ == "network"
+    assert seen_zero and all(
+        np.isfinite(q).all() and np.isfinite(c).all() for q, c in seen_zero
+    )
+    out_zero = pipe_zero[0].transform(X_test)
+    assert np.isnan(out_zero.iloc[2, -1])
+
+    # reads_missing=True (fill=NaN): training carries NaN and pickle matches.
+    seen_nan = []
+
+    def record_nan(backend, label, query, context, y_context, **kwargs):
+        seen_nan.append((query.detach().numpy(), context.detach().numpy()))
+        return orig_density(backend, label, query, context, y_context, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(diff_mod, "reads_missing", lambda est: True)
+        mp.setattr(diff_mod, "density", record_nan)
+        pipe_nan = _pipeline_with_table(
+            model,
+            "corr",
+            residual=True,
+            n_steps=2,
+            learning_rate=1e-2,
+            random_state=0,
+        ).fit(X, y)
+    assert pipe_nan[0].kept_ == "network"
+    assert any(np.isnan(q[:, -1]).any() for q, _ in seen_nan)
+    expected = pipe_nan[0].transform(X_test)
+    assert np.isnan(expected.iloc[2, -1])
+    restored = pickle.loads(pickle.dumps(pipe_nan[0]))
+    pd.testing.assert_frame_equal(restored.transform(X_test), expected)
+
+
+def test_residual_trains_handles_categorical_corr_and_failed_refit(
+    model, data, monkeypatch
+):
+    X, y = _as_images(data[0]), data[1]
+    monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: True)
+    pipe = _pipeline(
+        model,
+        architecture="separate",
+        input_components=3,
+        residual=True,
+        n_steps=5,
+        learning_rate=1e-2,
+        random_state=0,
+    ).fit(X, y)
+    tab = pipe[0]
+    assert tab.kept_ == "network"
+    assert np.isfinite(tab.history_["train_nll"]).all()
+    assert any(
+        np.any(w != 0.0)
+        for name, w in tab.network_.items()
+        if name.startswith("output")
+    )
+    # Refit failure (< 2 present items in fitting) warns and keeps default.
+    X_sparse = X.copy()
+    fitting = _fitting_rows(len(y), random_state=0)
+    X_sparse.iloc[fitting[1:], X_sparse.columns.get_loc("curve")] = None
+    with pytest.warns(lazy.LazyWarning, match="cannot be fitted again"):
+        failed = _pipeline(model, residual=True, n_steps=2, random_state=0).fit(
+            X_sparse, y
+        )
+    assert failed[0].kept_ == "default"
+    assert np.isnan(failed[0].default_loss_)
+
+
+@pytest.mark.parametrize("architecture", ["separate", "joint"])
+@pytest.mark.parametrize("with_numeric", [False, True])
+def test_residual_categorical_corr_with_missing_item_step_0(
+    model, data, beaten, architecture, with_numeric
+):
+    X_base, y_raw = _as_images(data[0]), data[1]
+    y = y_raw.copy()
+    X = X_base.copy()
+    cat_vals = np.where(y > np.median(y), "a", "b")
+    X["cat"] = pd.Categorical(cat_vals)
+    y = y + np.where(cat_vals == "a", 2.0, -2.0)
+    if with_numeric:
+        num = 0.8 * y + np.linspace(-0.5, 0.5, len(y))
+        num[1] = np.nan
+        X["num"] = num
+    # Missing item row: item NaNs stay NaN while cat output stays finite.
+    X.iloc[0, X.columns.get_loc("curve")] = None
+
+    fitting = _fitting_rows(len(y), random_state=0)
+    default_tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=4,
+        table="corr",
+        statistics=False,
+        random_state=0,
+    ).fit(X.iloc[fitting], y[fitting])
+    default_df = default_tab.transform(X)
+    assert "remainder__cat" in default_df.columns
+    if with_numeric:
+        assert "remainder__num" in default_df.columns
+    cat_col_idx = int(default_df.columns.get_loc("remainder__cat"))
+    other_cols = [i for i in range(default_df.shape[1]) if i != cat_col_idx]
+    default_other = default_df.iloc[:, other_cols].to_numpy(dtype=np.float64)
+    assert default_tab._map.table_passes
+
+    plain = _pipeline_with_table(
+        model,
+        "corr",
+        n_columns=4,
+        architecture=architecture,
+        residual=False,
+        n_steps=0,
+        random_state=0,
+    ).fit(X, y)
+    assert plain[0].kept_ == "network"
+    plain_out = plain[0].transform(X).to_numpy(dtype=np.float64)
+
+    res = _pipeline_with_table(
+        model,
+        "corr",
+        n_columns=4,
+        architecture=architecture,
+        residual=True,
+        n_steps=0,
+        random_state=0,
+    ).fit(X, y)
+    assert res[0].kept_ == "network"
+    res_out = res[0].transform(X).to_numpy(dtype=np.float64)
+
+    # Every non-categorical column equals the fitting-only default (NaNs kept).
+    np.testing.assert_allclose(
+        res_out[:, other_cols],
+        default_other,
+        atol=1e-10,
+        rtol=0.0,
+        equal_nan=True,
+    )
+    if with_numeric:
+        num_col_idx = int(default_df.columns.get_loc("remainder__num"))
+        assert np.isnan(res_out[1, num_col_idx])
+    # Item columns on the missing row stay NaN for separate architecture.
+    if architecture == "separate":
+        item_cols = [
+            i
+            for i, origin in enumerate(res[0].origins_)
+            if origin != ("table", None)
+        ]
+        assert np.isnan(res_out[0, item_cols]).all()
+    # Categorical output comes from the network alone (matches residual=False).
+    np.testing.assert_allclose(
+        res_out[:, cat_col_idx],
+        plain_out[:, cat_col_idx],
+        atol=1e-12,
+        rtol=0.0,
+    )
+    assert np.all(np.isfinite(res_out[:, cat_col_idx]))
+    assert np.std(res_out[:, cat_col_idx]) > 0.0
+
+    # Also trains cleanly for 2 steps.
+    trained = _pipeline_with_table(
+        model,
+        "corr",
+        n_columns=4,
+        architecture=architecture,
+        residual=True,
+        n_steps=2,
+        learning_rate=1e-2,
+        random_state=0,
+    ).fit(X, y)
+    assert np.isfinite(trained[0].history_["train_nll"]).all()
+
+
+@pytest.mark.parametrize("architecture", _adaptive.ARCHITECTURES)
+def test_input_components_shrinks_weights_masks_missing_and_isolates_val(
+    model, data, beaten, architecture
+):
+    X, y, X_test = (
+        _as_images(data[0]).copy(),
+        data[1],
+        _as_images(data[2]).copy(),
+    )
+    X_test.iloc[0, X_test.columns.get_loc("curve")] = None
+    pipe = _pipeline(
+        model,
+        architecture=architecture,
+        input_components=3,
+        hidden=16,
+        n_steps=3,
+        block_dropout=0.3,
+        random_state=0,
+    ).fit(X, y)
+    tab = pipe[0]
+    net = tab._map
+    assert net.input_projection is not None
+    mean_0, basis_0 = net.input_projection[0]
+    assert basis_0.shape == (3, 6)
+    assert net.input_projection[1] is None  # Table stays unprojected.
+    if architecture in ("separate", "shared"):
+        assert tab.network_["hidden0_weight"].shape == (16, 3)
+    elif architecture == "joint":
+        # 3 PCs + 1 table + 1 mask.
+        assert tab.network_["hidden_weight"].shape == (16, 5)
+    else:
+        assert tab.network_["output_weight"].shape == (3, 5)
+
+    # Validation rows must not affect fitting-only input PCA or step-0 weights.
+    _, _, choosing, deciding = encoders.AdaptiveReducer(random_state=0).split(
+        len(y), np.random.default_rng(0)
+    )
+    val_rows = np.concatenate([choosing, deciding])
+    X_pert = X.copy()
+    for pos in val_rows:
+        X_pert.iloc[pos, X_pert.columns.get_loc("curve")] = np.full(
+            (1, 1, 6), 100.0
+        )
+    p0 = _pipeline(
+        model,
+        architecture=architecture,
+        input_components=3,
+        n_steps=0,
+        random_state=0,
+    ).fit(X, y)[0]
+    p1 = _pipeline(
+        model,
+        architecture=architecture,
+        input_components=3,
+        n_steps=0,
+        random_state=0,
+    ).fit(X_pert, y)[0]
+    np.testing.assert_allclose(
+        p0._map.input_projection[0][0], p1._map.input_projection[0][0]
+    )
+    np.testing.assert_allclose(
+        p0._map.input_projection[0][1], p1._map.input_projection[0][1]
+    )
+    for name in p0.network_:
+        np.testing.assert_allclose(p0.network_[name], p1.network_[name])
+
+    # Missing item maps to exact 0.0 after projection (not -mean @ basis.T).
+    joined_miss = np.zeros((2, 7), dtype=np.float64)
+    absent_miss = np.array([[True], [False]])
+    proj = net._project_inputs(joined_miss, absent_miss)
+    np.testing.assert_array_equal(proj[0, :3], 0.0)
+    np.testing.assert_allclose(proj[1, :3], -mean_0 @ basis_0.T)
+
+    # Gradients flow through _forward_leaves back to raw item leaf.
+    leaves, through, _ = tab._leaves(X_test.iloc[1:4], X, True, "tabularizer")
+    tensors = [
+        torch.tensor(leaf.queries, dtype=torch.float64, requires_grad=True)
+        for leaf in leaves
+    ]
+    out = tab._forward_leaves(tensors, through)
+    out.sum().backward()
+    assert tensors[0].grad is not None
+    assert float(tensors[0].grad.abs().sum()) > 0.0
+
+
+@pytest.mark.parametrize("architecture", _adaptive.ARCHITECTURES)
+def test_read_passed_table_conditions_network_and_passes_raw_table(
+    model, data, beaten, architecture
+):
+    X, y, X_test = (
+        _as_images(data[0]).copy(),
+        data[1],
+        _as_images(data[2]).copy(),
+    )
+    p_on = _pipeline_with_table(
+        model,
+        "keep",
+        architecture=architecture,
+        read_passed_table=True,
+        n_steps=2,
+        learning_rate=1e-2,
+        random_state=0,
+    ).fit(X, y)
+    p_off = _pipeline_with_table(
+        model,
+        "keep",
+        architecture=architecture,
+        read_passed_table=False,
+        n_steps=2,
+        learning_rate=1e-2,
+        random_state=0,
+    ).fit(X, y)
+    tab_on, tab_off = p_on[0], p_off[0]
+    assert tab_on.mixes_columns is True
+    assert tab_on.methods_["table", None] == ("pass", 1)
+    out_on = tab_on.transform(X_test)
+    np.testing.assert_array_equal(
+        out_on["remainder__number"].to_numpy(), X_test["number"].to_numpy()
+    )
+
+    X_shift = X_test.copy()
+    X_shift["number"] = X_shift["number"] + 10.0
+    out_on_shift = tab_on.transform(X_shift)
+    out_off = tab_off.transform(X_test)
+    out_off_shift = tab_off.transform(X_shift)
+    item_cols_on = [c for c in out_on.columns if c != "remainder__number"]
+    item_cols_off = [c for c in out_off.columns if c != "remainder__number"]
+    assert (
+        np.max(
+            np.abs(
+                out_on[item_cols_on].to_numpy()
+                - out_on_shift[item_cols_on].to_numpy()
+            )
+        )
+        > 1e-4
+    )
+    np.testing.assert_array_equal(
+        out_off[item_cols_off].to_numpy(),
+        out_off_shift[item_cols_off].to_numpy(),
+    )
+
+    # Gradients flow from network item outputs to passing table leaf.
+    leaves, through, _ = tab_on._leaves(X_test.iloc[:4], X, True, "tabularizer")
+    tensors = [
+        torch.tensor(leaf.queries, dtype=torch.float64, requires_grad=True)
+        for leaf in leaves
+    ]
+    out = tab_on._forward_leaves(tensors, through)
+    out[:, :-1].sum().backward()
+    assert tensors[-1].grad is not None
+    assert float(tensors[-1].grad.abs().sum()) > 0.0
+
+    # Granularity reports item outputs as reading the passing table too.
+    described = _granularity._through_tabularizer(
+        tab_on, None, list(out_on.columns)
+    )
+    for col in described[:-1]:
+        assert "number" in col.reads
+
+    # Edge cases: table="keep" with remainder="drop" and table="reduce".
+    tab_drop = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=3,
+        reducer=encoders.AdaptiveReducer(
+            architecture=architecture,
+            read_passed_table=True,
+            n_steps=1,
+            random_state=0,
+        ),
+        table="keep",
+        remainder="drop",
+        statistics=False,
+    )
+    fitted_drop = lazy.make_pipeline(tab_drop, sklearn_base.clone(model)).fit(
+        X, y
+    )
+    assert fitted_drop[0].transform(X_test).shape == (len(X_test), 3)
+    fitted_red = _pipeline_with_table(
+        model,
+        "reduce",
+        architecture=architecture,
+        read_passed_table=True,
+        n_steps=1,
+        random_state=0,
+    ).fit(X, y)
+    assert fitted_red[0].transform(X_test).shape == (len(X_test), 3)
+
+
+def test_network_and_reducer_pickle_backward_compat(model, data, beaten):
+    X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
+    red = encoders.AdaptiveReducer(n_steps=2, random_state=0)
+    r_state = dict(red.__getstate__())
+    for key in _adaptive.NETWORK_SETTINGS:
+        r_state.pop(key, None)
+    old_red = encoders.AdaptiveReducer.__new__(encoders.AdaptiveReducer)
+    old_red.__setstate__(r_state)
+    assert old_red.input_components is None
+    assert old_red.read_passed_table is False
+    assert old_red.residual is False
+
+    fitted = _pipeline(model, n_steps=2, random_state=0).fit(X, y)
+    tab = fitted[0]
+    expected = tab.transform(X_test)
+    net_state = dict(tab._map.__dict__)
+    for key in (
+        "raw_starts",
+        "input_projection",
+        "reads_passed_table",
+        "base_weight",
+        "base_bias",
+        "base_blocks",
+        "base_raw_cols",
+    ):
+        net_state.pop(key, None)
+    old_net = tabularizer._Network.__new__(tabularizer._Network)
+    old_net.__setstate__(net_state)
+    restored = pickle.loads(pickle.dumps(tab))
+    restored._map = old_net
+    pd.testing.assert_frame_equal(restored.transform(X_test), expected)

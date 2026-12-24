@@ -110,6 +110,13 @@ training before it, which ran every member."""
 EPISODE_SETTINGS: dict[str, Any] = {"resample_queries": False}
 """The setting added with fresh per-step episode draws, at its default."""
 
+NETWORK_SETTINGS: dict[str, Any] = {
+    "input_components": None,
+    "read_passed_table": False,
+    "residual": False,
+}
+"""The settings added for smaller, table-reading, and residual networks."""
+
 
 class AdaptiveReducer(sklearn_base.BaseEstimator):
     """The settings of a reducer that trains through the model.
@@ -204,6 +211,21 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         hidden: The units of each hidden layer of the ``"mlp"`` network:
             of ``"joint"``'s one, and of each source's for ``"separate"``
             and ``"shared"``.
+        input_components: Maximum number of leading principal components kept
+            per item source as the network's frozen linear input projection,
+            fitted on the fitting rows only, or ``None`` to read standardized
+            embeddings at full width. Missing items map to 0.
+        read_passed_table: Whether the ``"mlp"`` network also reads the
+            standardized numeric table columns when the table passes
+            unchanged beside it (``table="keep"`` or ``columns=None``).
+            The raw table columns still pass unchanged.
+        residual: Whether to zero-initialize the network's output layer(s)
+            and add the fitting-only default reduction's output in float64,
+            so step 0 matches the default reduction to floating-point
+            precision while hidden layers remain randomly initialized. When
+            the default passes a categorical table column directly (such as
+            under ``table="corr"``), that output column comes from the
+            network alone and every other column starts at the default.
         weight_decay: The decoupled weight decay of AdamW, a number of at
             least 0, which shrinks every weight by ``learning_rate *
             weight_decay`` of itself at each step; ``None`` for 0.01 for
@@ -283,6 +305,9 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         *,
         architecture: str = "separate",
         hidden: int = 32,
+        input_components: int | None = None,
+        read_passed_table: bool = False,
+        residual: bool = False,
         weight_decay: float | None = None,
         n_steps: int = 200,
         learning_rate: float = 1e-3,
@@ -302,6 +327,9 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         self.network = network
         self.architecture = architecture
         self.hidden = hidden
+        self.input_components = input_components
+        self.read_passed_table = read_passed_table
+        self.residual = residual
         self.weight_decay = weight_decay
         self.n_steps = n_steps
         self.learning_rate = learning_rate
@@ -332,7 +360,10 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         principal components, no longer trains, so a refit trains the
         default design. A module trains as before, by Adam without decay.
         A pickle from before ``members_per_step`` runs every member at
-        each step (:data:`MEMBER_SETTINGS`), as it trained.
+        each step (:data:`MEMBER_SETTINGS`), as it trained. Pickles from
+        before ``resample_queries`` or the smaller/residual network flags
+        restore their defaults (:data:`EPISODE_SETTINGS`,
+        :data:`NETWORK_SETTINGS`).
 
         Args:
             state: The pickled ``__dict__``.
@@ -342,6 +373,7 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             **LATER_SETTINGS,
             **MEMBER_SETTINGS,
             **EPISODE_SETTINGS,
+            **NETWORK_SETTINGS,
         }.items():
             state.setdefault(name, value)
         super().__setstate__(state)
@@ -422,6 +454,30 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
         if self.random_state is not None:
             validation.check_scalar(
                 self.random_state, "random_state", numbers.Integral, min_val=0
+            )
+        if self.input_components is not None:
+            if isinstance(self.input_components, (bool, np.bool_)):
+                raise TypeError(
+                    "input_components must be a positive integer or None"
+                )
+            validation.check_scalar(
+                self.input_components,
+                "input_components",
+                numbers.Integral,
+                min_val=1,
+            )
+        if not isinstance(self.read_passed_table, bool):
+            raise TypeError("read_passed_table must be a bool")
+        if not isinstance(self.residual, bool):
+            raise TypeError("residual must be a bool")
+        if is_module(self.network) and (
+            self.input_components is not None
+            or self.read_passed_table
+            or self.residual
+        ):
+            raise ValueError(
+                "input_components, read_passed_table, and residual are only"
+                " supported for network='mlp', not a custom torch.nn.Module"
             )
         if not isinstance(self.resample_queries, bool):
             raise TypeError("resample_queries must be a bool")
@@ -1230,6 +1286,8 @@ def _walk(
     starts: Sequence[int],
     shares: Sequence[int],
     layer: Callable[[str, Any, int | None, int | None], Any],
+    *,
+    table_context: bool = False,
 ) -> Any:
     """Runs a design of the ``"mlp"`` network, layer by layer.
 
@@ -1247,6 +1305,9 @@ def _walk(
             name, its input, its number of outputs (``None`` for a hidden
             layer) and the source whose rows it reads (``None`` for
             every row).
+        table_context: When ``True`` with ``architecture="separate"``,
+            concatenate the trailing passing table source onto each active
+            item source's input.
 
     Returns:
         The columns, shape (n_rows, sum(shares)), each source's together
@@ -1273,11 +1334,21 @@ def _walk(
         ]
         both = xp.concat([*codes, present], axis=1)
         return layer("output", both, shares[0], None)
+    context = sources[-1] if table_context else None
     return xp.concat(
         [
             layer(
                 f"output{k}",
-                xp.tanh(layer(f"hidden{k}", source, None, k)),
+                xp.tanh(
+                    layer(
+                        f"hidden{k}",
+                        xp.concat([source, context], axis=1)
+                        if context is not None
+                        else source,
+                        None,
+                        k,
+                    )
+                ),
                 share,
                 k,
             )
@@ -1298,6 +1369,9 @@ def initial(
     shares: Sequence[int],
     hidden: int,
     rng: np.random.Generator,
+    *,
+    zero_output: bool = False,
+    table_context: bool = False,
 ) -> dict[str, _typing.FloatArray]:
     """The ``"mlp"`` network at step 0, drawn at random, scaled on ``inputs``.
 
@@ -1306,7 +1380,9 @@ def initial(
     value before ``tanh`` (or the output) has mean 0 and variance 1 over
     the rows passed in ``inputs``, those that have the source for a
     source's own layers. So no unit starts saturated, and every output
-    column starts standardized on those rows.
+    column starts standardized on those rows. When ``zero_output`` is
+    ``True``, output layers start at zero while hidden layers keep their
+    standardized random initialization.
 
     Args:
         architecture: One of ``"separate"``, ``"shared"``, ``"joint"`` or
@@ -1319,6 +1395,9 @@ def initial(
         shares: Likewise.
         hidden: The units of each hidden layer.
         rng: The generator that draws the weights.
+        zero_output: Whether to initialize output layer weights and biases
+            to zero for residual mode.
+        table_context: Passed through to :func:`_walk`.
 
     Returns:
         The network as float64 arrays by name, as :func:`forward` reads
@@ -1336,6 +1415,12 @@ def initial(
         The rows are those that have the source, or every row if fewer
         than 2 do, or the source is the table or ``None``.
         """
+        if zero_output and width is not None:
+            network[f"{name}_weight"] = np.zeros(
+                (width, x.shape[1]), dtype=np.float64
+            )
+            network[f"{name}_bias"] = np.zeros(width, dtype=np.float64)
+            return np.zeros((len(x), width), dtype=np.float64)
         rows = every
         if (
             source is not None
@@ -1362,6 +1447,7 @@ def initial(
         starts,
         shares,
         layer,
+        table_context=table_context,
     )
     return network
 
@@ -1373,6 +1459,8 @@ def forward(
     absent: Any,
     starts: Sequence[int],
     shares: Sequence[int],
+    *,
+    table_context: bool = False,
 ) -> Any:
     """The ``"mlp"`` network's columns, of the kind of ``inputs``.
 
@@ -1389,6 +1477,7 @@ def forward(
             (n_rows, n_items).
         starts: As :func:`_walk` takes them.
         shares: Likewise.
+        table_context: Passed through to :func:`_walk`.
 
     Returns:
         The columns, as :func:`_walk` gives them.
@@ -1406,6 +1495,7 @@ def forward(
         starts,
         shares,
         layer,
+        table_context=table_context,
     )
 
 
