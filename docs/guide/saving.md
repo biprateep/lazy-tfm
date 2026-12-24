@@ -70,7 +70,7 @@ The document is strict RFC 8259 JSON carrying `schema_version: 1`,
 (private `_` modules are neither written nor accepted).
 {func}`~lazy.from_config` resolves classes exclusively from a static allowlist
 of public `lazy` and `scikit-learn` estimators and public
-`scikit-learn.model_selection` cross-validation splitters. Non-finite floats (`NaN`,
+`sklearn.model_selection` cross-validation splitters. Non-finite floats (`NaN`,
 `inf`, `-inf`), including inside floating-point NumPy arrays, are encoded with
 tagged objects so estimators such as `SimpleImputer()` and `GridSearchCV`
 export cleanly while `allow_nan=False` holds; `Grid` edges must remain finite.

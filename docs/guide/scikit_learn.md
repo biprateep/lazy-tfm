@@ -91,7 +91,7 @@ network, not five. Five forms are accepted:
   internal-only consumers (adaptive reducers and `pls`).
 
 `Tabularizer` requests `groups` by default under scikit-learn metadata
-routing (`__metadata_request__fit = {"groups": True}`), so grouped searches
+routing, so grouped searches
 with metadata routing enabled propagate `groups` automatically without
 calling `set_fit_request(groups=True)`. Explicit step prefixing
 (`pipe.fit(X, y, tabularizer__groups=groups)`) also works. After fitting,

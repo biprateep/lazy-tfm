@@ -220,7 +220,11 @@ the reducer's own `choosing`/`deciding` pools. After fitting,
 `objective`, `pooling`, `convex`, `split`, read-only `folds`,
 `member_losses`, `fold_member_losses`, `learned_loss`, `equal_loss`,
 `member_fits`, `refits`, `n_rows`, `n_iter`, `converged`, `skipped`, and
-`shrinkage`. For `weights="auto"` and callable weights,
+`shrinkage`. Here `member_losses` (and per-fold `fold_member_losses`) holds
+each member's loss under the chosen pooling objective (using the same grid,
+floor, and quantile clipping as the optimizer), and `skipped` is set to
+`"single_member"` or `"constant_target"` when optimization is skipped without
+running cross-validation. For `weights="auto"` and callable weights,
 `provenance_["weight_learning"]` stores a concise JSON-serializable summary
 (encoding `math.inf` shrinkage as `"inf"`); fixed and equal weights omit that
 key.
