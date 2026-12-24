@@ -4806,15 +4806,109 @@ def _context_mean(
     return np.where(count > 0, total / np.maximum(count, 1), fallback)
 
 
+# Entry and conditioning thresholds for the column-blocked row-Gram PCA route.
+_GRAM_MIN_ASPECT = 4
+_GRAM_TILE_BYTES = 32 * 1024 * 1024
+_GRAM_ERROR_BUDGET = 1e-6
+_GRAM_RANK_SAFETY = 100.0
+
+
+def _principal_components_svd(
+    standardized: _typing.FloatArray, n_components: int, eps: float
+) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
+    """Full-SVD principal components (exact scikit-learn ``PCA`` match)."""
+    mean = standardized.mean(axis=0)
+    centred = standardized - mean
+    try:
+        u, singular, vt = linalg.svd(centred, full_matrices=False)
+    except np.linalg.LinAlgError:
+        u, singular, vt = linalg.svd(
+            centred, full_matrices=False, lapack_driver="gesvd"
+        )
+    _, vt = extmath.svd_flip(u, vt, u_based_decision=False)
+    variances = singular**2 / (len(standardized) - 1)
+    tolerance = singular[0] * standardized.shape[1] * eps
+    # A constant source keeps its first component, so a Tabularizer always
+    # has a column.
+    n_kept = min(n_components, max(1, int((singular > tolerance).sum())))
+    return mean, vt[:n_kept], variances[:n_kept]
+
+
+def _principal_components_gram(
+    standardized: _typing.FloatArray, n_components: int, eps: float
+) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray] | None:
+    """Leading principal components via a column-blocked row-Gram matrix.
+
+    Centers column tiles before accumulating ``G = C @ C.T``, eigendecomposes
+    ``G``, checks conditioning and rank-cutoff proximity against the Gram
+    roundoff floor ``sqrt(p * u)``, and recovers only the ``n_kept`` right
+    singular vectors with row renormalization (no Gram-Schmidt pass).
+
+    Args:
+        standardized: Standardized rows, shape ``(n_rows, n_columns)``.
+        n_components: Maximum components to keep, at most
+            ``min(n_rows - 1, n_columns)``.
+        eps: Machine epsilon of the source's precision.
+
+    Returns:
+        ``(mean, components, variances)`` on success, or ``None`` if ``eigh``
+        fails or the a posteriori conditioning or rank-boundary gate triggers
+        a fallback to :func:`_principal_components_svd`.
+    """
+    n_rows, n_cols = standardized.shape
+    u_eps = float(np.finfo(np.float64).eps) / 2.0
+    mean = standardized.mean(axis=0)
+    tile_cols = min(n_cols, max(1, _GRAM_TILE_BYTES // max(8 * n_rows, 1)))
+    gram = np.zeros((n_rows, n_rows), dtype=np.float64)
+    for c0 in range(0, n_cols, tile_cols):
+        tile = standardized[:, c0 : c0 + tile_cols] - mean[c0 : c0 + tile_cols]
+        gram += tile @ tile.T
+    gram = 0.5 * (gram + gram.T)
+    try:
+        eigvals, left = linalg.eigh(gram)
+    except np.linalg.LinAlgError:
+        return None
+    eigvals = np.maximum(eigvals[::-1], 0.0)
+    left = left[:, ::-1]
+    singular = np.sqrt(eigvals)
+    variances = eigvals / (n_rows - 1)
+    if singular[0] == 0.0:
+        vt = np.zeros((1, n_cols), dtype=np.float64)
+        vt[0, 0] = 1.0
+        return mean, vt, np.array([0.0], dtype=np.float64)
+    tolerance = singular[0] * n_cols * eps
+    n_kept = min(n_components, max(1, int((singular > tolerance).sum())))
+    floor = math.sqrt(n_cols * u_eps)
+    if singular[n_kept - 1] < singular[0] * (
+        floor / math.sqrt(_GRAM_ERROR_BUDGET)
+    ):
+        return None
+    if (
+        n_kept < min(n_components, n_rows - 1)
+        and tolerance < _GRAM_RANK_SAFETY * floor * singular[0]
+    ):
+        return None
+    proj = (left[:, :n_kept] / singular[:n_kept]).T
+    vt = np.empty((n_kept, n_cols), dtype=np.float64)
+    for c0 in range(0, n_cols, tile_cols):
+        tile = standardized[:, c0 : c0 + tile_cols] - mean[c0 : c0 + tile_cols]
+        vt[:, c0 : c0 + tile_cols] = proj @ tile
+    norms = np.linalg.norm(vt, axis=1, keepdims=True)
+    vt /= np.maximum(norms, np.finfo(np.float64).tiny)
+    _, vt = extmath.svd_flip(None, vt, u_based_decision=False)
+    return mean, vt, variances[:n_kept]
+
+
 def _principal_components(
     standardized: _typing.FloatArray, n_components: int, eps: float
 ) -> tuple[_typing.FloatArray, _typing.FloatArray, _typing.FloatArray]:
     """The leading principal components of the rows of one source.
 
-    This is scikit-learn's ``PCA(svd_solver="full")``: the same SVD, sign
-    convention and variances. LAPACK's default driver, ``gesdd``, fails to
-    converge on some matrices and platforms; then the SVD runs again with the
-    ``gesvd`` driver.
+    Uses scikit-learn's ``PCA(svd_solver="full")`` (with ``gesdd -> gesvd``
+    fallback) for ordinary matrices. For very wide matrices (``p >= 4 * n``
+    and at least 256 MiB in float64), tries a column-blocked row-Gram
+    eigendecomposition first and falls back to the full SVD if ``eigh`` fails
+    or the conditioning or rank-cutoff safety gate triggers.
 
     Unlike scikit-learn's, it keeps only the components that the rows
     span, as :func:`numpy.linalg.matrix_rank` counts them at ``eps`` but
@@ -4837,21 +4931,16 @@ def _principal_components(
     Raises:
         numpy.linalg.LinAlgError: If neither driver converges.
     """
-    mean = standardized.mean(axis=0)
-    centred = standardized - mean
-    try:
-        u, singular, vt = linalg.svd(centred, full_matrices=False)
-    except np.linalg.LinAlgError:
-        u, singular, vt = linalg.svd(
-            centred, full_matrices=False, lapack_driver="gesvd"
+    n_rows, n_cols = standardized.shape
+    if n_cols >= _GRAM_MIN_ASPECT * n_rows and 8 * n_rows * n_cols >= (
+        _LARGE_TABLE_BYTES
+    ):
+        gram_result = _principal_components_gram(
+            standardized, n_components, eps
         )
-    _, vt = extmath.svd_flip(u, vt, u_based_decision=False)
-    variances = singular**2 / (len(standardized) - 1)
-    tolerance = singular[0] * standardized.shape[1] * eps
-    # A constant source keeps its first component, so a Tabularizer always
-    # has a column.
-    n_kept = min(n_components, max(1, int((singular > tolerance).sum())))
-    return mean, vt[:n_kept], variances[:n_kept]
+        if gram_result is not None:
+            return gram_result
+    return _principal_components_svd(standardized, n_components, eps)
 
 
 def _noise_edge(n_varying: int, n_rows: int) -> float:

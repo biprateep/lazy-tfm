@@ -29,7 +29,8 @@ class _ArrayEncoder(_base.BaseEncoder):
         return self.width
 
     def _encode(self, items: list[object]) -> np.ndarray:
-        return np.stack(list(items)).astype(np.float64)
+        arr = np.stack(list(items))
+        return arr if arr.dtype == np.float64 else arr.astype(np.float64)
 
     def fit(self, items, y=None):
         del items, y
@@ -37,7 +38,8 @@ class _ArrayEncoder(_base.BaseEncoder):
         return self
 
     def transform(self, items):
-        return np.stack(list(items)).astype(np.float64)
+        arr = np.stack(list(items))
+        return arr if arr.dtype == np.float64 else arr.astype(np.float64)
 
     def get_feature_names_out(self, input_features=None):
         del input_features
@@ -367,3 +369,187 @@ def test_projection_below_large_table_threshold_uses_single_call(monkeypatch):
     blocked = comp.reduce([block], others, moments)
     assert calls == [4, 4, 4, 4, 4]
     np.testing.assert_allclose(blocked, want, rtol=1e-13, atol=1e-13)
+
+
+def _planted_wide_matrix(
+    seed: int, n_rows: int, n_cols: int, spectrum: np.ndarray
+) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    u, _ = np.linalg.qr(rng.normal(size=(n_rows, len(spectrum))))
+    v, _ = np.linalg.qr(rng.normal(size=(n_cols, len(spectrum))))
+    u = u - u.mean(axis=0, keepdims=True)
+    return (u * spectrum) @ v.T
+
+
+def test_gram_pca_matches_full_svd_on_wide_well_conditioned_matrix(monkeypatch):
+    monkeypatch.setattr(tabularizer, "_GRAM_TILE_BYTES", 8 * 32 * 50)
+    spectrum = np.geomspace(10.0, 0.5, 10)
+    rows = _planted_wide_matrix(9706, 32, 256, spectrum)
+    eps = float(np.finfo(np.float32).eps)
+
+    want_mean, want_vt, want_var = tabularizer._principal_components_svd(
+        rows, 8, eps
+    )
+    got = tabularizer._principal_components_gram(rows, 8, eps)
+    assert got is not None
+    got_mean, got_vt, got_var = got
+
+    np.testing.assert_array_equal(got_mean, want_mean)
+    np.testing.assert_allclose(got_var, want_var, rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(got_vt, want_vt, rtol=1e-10, atol=1e-10)
+    gram_vt = got_vt @ got_vt.T
+    np.testing.assert_allclose(gram_vt, np.eye(8), rtol=1e-11, atol=1e-11)
+
+
+def test_gram_pca_falls_back_on_ill_conditioned_float64():
+    eps = float(np.finfo(np.float64).eps)
+    good = _planted_wide_matrix(9707, 32, 256, np.geomspace(1.0, 1e-2, 8))
+    assert tabularizer._principal_components_gram(good, 8, eps) is not None
+
+    bad = _planted_wide_matrix(9708, 32, 256, np.array([1.0, 0.5, 0.2, 1e-9]))
+    assert tabularizer._principal_components_gram(bad, 4, eps) is None
+
+    want_mean, want_vt, want_var = tabularizer._principal_components_svd(
+        bad, 4, eps
+    )
+    got_mean, got_vt, got_var = tabularizer._principal_components(bad, 4, eps)
+    np.testing.assert_array_equal(got_mean, want_mean)
+    np.testing.assert_array_equal(got_vt, want_vt)
+    np.testing.assert_array_equal(got_var, want_var)
+
+
+def test_gram_pca_rank_boundary_falls_back_for_float64_near_noise_floor():
+    eps = float(np.finfo(np.float64).eps)
+    # 4th singular value (1e-8) is above p * eps_64 (~5.7e-14) but below
+    # 100 * sqrt(p * u) (~1.7e-5), so Gram must decline and defer to SVD.
+    rows = _planted_wide_matrix(9709, 32, 256, np.array([1.0, 0.5, 0.1, 1e-8]))
+    assert tabularizer._principal_components_gram(rows, 8, eps) is None
+    want = tabularizer._principal_components_svd(rows, 8, eps)
+    got = tabularizer._principal_components(rows, 8, eps)
+    assert got[1].shape == want[1].shape
+
+
+def test_gram_pca_handles_constant_source_and_eigh_failure_fallback(
+    monkeypatch,
+):
+    eps = float(np.finfo(np.float32).eps)
+    zeros = np.zeros((16, 128), dtype=np.float64)
+    got_zero = tabularizer._principal_components_gram(zeros, 4, eps)
+    assert got_zero is not None
+    _, vt_zero, var_zero = got_zero
+    assert vt_zero.shape == (1, 128)
+    np.testing.assert_allclose(np.linalg.norm(vt_zero, axis=1), [1.0])
+    np.testing.assert_array_equal(var_zero, [0.0])
+
+    rows = _planted_wide_matrix(9710, 32, 256, np.geomspace(10.0, 1.0, 6))
+
+    def _eigh_fails(*args, **kwargs):
+        del args, kwargs
+        raise np.linalg.LinAlgError("eigh did not converge")
+
+    monkeypatch.setattr(tabularizer.linalg, "eigh", _eigh_fails)
+    assert tabularizer._principal_components_gram(rows, 5, eps) is None
+    monkeypatch.setattr(tabularizer, "_LARGE_TABLE_BYTES", 0)
+    want = tabularizer._principal_components_svd(rows, 5, eps)
+    got = tabularizer._principal_components(rows, 5, eps)
+    np.testing.assert_array_equal(got[1], want[1])
+
+
+def test_gram_pca_switch_threshold_requires_aspect_and_256_mib_floor(
+    monkeypatch,
+):
+    calls: list[str] = []
+    orig_gram = tabularizer._principal_components_gram
+    orig_svd = tabularizer._principal_components_svd
+
+    def _spy_gram(*args, **kwargs):
+        calls.append("gram")
+        return orig_gram(*args, **kwargs)
+
+    def _spy_svd(*args, **kwargs):
+        calls.append("svd")
+        return orig_svd(*args, **kwargs)
+
+    monkeypatch.setattr(tabularizer, "_principal_components_gram", _spy_gram)
+    monkeypatch.setattr(tabularizer, "_principal_components_svd", _spy_svd)
+
+    eps = float(np.finfo(np.float32).eps)
+    # Ordinary and < 256 MiB shapes stay on SVD under default thresholds.
+    rng = np.random.default_rng(9711)
+    for shape in ((16, 8), (32, 127), (32, 128)):
+        calls.clear()
+        tabularizer._principal_components(rng.normal(size=shape), 4, eps)
+        assert calls == ["svd"]
+
+    # Verify default byte floor is strictly 256 MiB (so 512 x 60,000 stays SVD).
+    assert tabularizer._LARGE_TABLE_BYTES == 256 * 1024 * 1024
+    assert 8 * 512 * 60_000 < tabularizer._LARGE_TABLE_BYTES
+    assert 8 * 512 * 614_600 >= tabularizer._LARGE_TABLE_BYTES
+
+    # Lower only the byte floor to verify the p >= 4 * n boundary directly.
+    monkeypatch.setattr(tabularizer, "_LARGE_TABLE_BYTES", 0)
+    calls.clear()
+    tabularizer._principal_components(rng.normal(size=(32, 127)), 4, eps)
+    assert calls == ["svd"]
+    calls.clear()
+    tabularizer._principal_components(rng.normal(size=(32, 128)), 4, eps)
+    assert calls == ["gram"]
+
+
+def test_gram_pca_end_to_end_fit_caps_peak_allocation(monkeypatch):
+    rng = np.random.default_rng(9712)
+    block = rng.normal(size=(64, 4000))
+    one_copy = block.nbytes
+    frame = _table_from_block(block)
+    monkeypatch.setattr(tabularizer, "_MOMENT_CHUNK_BYTES", 128 * 1024)
+    monkeypatch.setattr(tabularizer, "_PROJECT_CHUNK_BYTES", 128 * 1024)
+    monkeypatch.setattr(tabularizer, "_PROJECT_MIN_ROWS", 4)
+    monkeypatch.setattr(tabularizer, "_VAR_CHUNK_BYTES", 128 * 1024)
+    monkeypatch.setattr(tabularizer, "_LARGE_TABLE_BYTES", 0)
+    monkeypatch.setattr(tabularizer, "_GRAM_TILE_BYTES", 128 * 1024)
+
+    tab = tabularizer.Tabularizer(
+        {"emb": _ArrayEncoder(block.shape[1])},
+        n_columns=4,
+        statistics=False,
+        noise_floor=True,
+        remainder="drop",
+    )
+    peaks: dict[str, int] = {}
+    orig_fit_reduction = tabularizer.Tabularizer._fit_reduction
+    orig_reduced = tabularizer.Tabularizer._reduced
+
+    def _wrap_fit_reduction(self, *args, **kwargs):
+        c0, _ = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        result = orig_fit_reduction(self, *args, **kwargs)
+        _, peak = tracemalloc.get_traced_memory()
+        peaks["fit_reduction"] = peak - c0
+        return result
+
+    def _wrap_reduced(self, *args, **kwargs):
+        c0, _ = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        result = orig_reduced(self, *args, **kwargs)
+        _, peak = tracemalloc.get_traced_memory()
+        peaks["reduced"] = peak - c0
+        return result
+
+    monkeypatch.setattr(
+        tabularizer.Tabularizer, "_fit_reduction", _wrap_fit_reduction
+    )
+    monkeypatch.setattr(tabularizer.Tabularizer, "_reduced", _wrap_reduced)
+
+    # Measure stage peaks relative to the already-materialized embedding block.
+    tracemalloc.start()
+    try:
+        tab.fit_transform(frame)
+    finally:
+        tracemalloc.stop()
+
+    assert set(peaks) == {"fit_reduction", "reduced"}
+    assert peaks["fit_reduction"] < 1.6 * one_copy
+    assert peaks["reduced"] < 0.5 * one_copy
+    assert tab.components_ is not None
+    assert 1 <= tab.components_.shape[0] <= 4
+    assert tab.components_.shape[1] == 4000
