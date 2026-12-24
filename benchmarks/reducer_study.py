@@ -991,6 +991,11 @@ def summarize_frame(
     stage: str | None = None,
 ) -> StageSummary:
     """Applies pre-registered #455 decision rules to a results DataFrame."""
+    if not frame.empty and set(KEY_COLUMNS).issubset(frame.columns):
+        dupes = frame.duplicated(subset=list(KEY_COLUMNS), keep=False)
+        if bool(dupes.any()):
+            sample = frame.loc[dupes, list(KEY_COLUMNS)].iloc[0].to_dict()
+            raise ValueError(f"frame has duplicate key row: {sample}")
     stages = sorted(str(s) for s in frame["stage"].unique())
     st = stage if stage is not None else (stages[0] if stages else "selection")
     stage_df = frame.loc[frame["stage"] == st]

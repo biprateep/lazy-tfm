@@ -106,6 +106,8 @@ def _evaluate_one_pooling(
     ok_df: pd.DataFrame,
     *,
     fixed_candidates: tuple[str, ...],
+    expected_sel_tables: set[str],
+    expected_conf_tables: set[str],
     n_boot: int,
     seed: int,
 ) -> dict[str, Any]:
@@ -123,15 +125,41 @@ def _evaluate_one_pooling(
 
     # Rule 1: selection half picks best fixed lambda, then fixed vs automatic.
     fixed_scores: dict[str, dict[str, float]] = {}
+    sel_ds_sets: list[set[str]] = []
     for idx, cand in enumerate(fixed_candidates):
-        vals, _ = _dataset_log_ratios(sel_df, cand, "equal")
+        vals, ds_names = _dataset_log_ratios(sel_df, cand, "equal")
         fixed_scores[cand] = _stats(vals, n_boot=n_boot, seed=seed + idx)
+        sel_ds_sets.append(set(ds_names))
+    auto_sel_vals, auto_ds = _dataset_log_ratios(sel_df, "automatic", "equal")
+    auto_sel = _stats(auto_sel_vals, n_boot=n_boot, seed=seed + 101)
+    sel_ds_sets.append(set(auto_ds))
+    sel_surv = set.intersection(*sel_ds_sets) if sel_ds_sets else set()
+    sel_ok, sel_msg = _common.check_surviving_tables(
+        expected_sel_tables, sel_surv, label="selection tables"
+    )
+    if not sel_ok:
+        return {
+            "verdict": "undecided",
+            "reason": str(sel_msg),
+            "selected_fixed": None,
+            "rule1_winner": None,
+            "guide_note_equal_unbeaten": False,
+        }
+    if any(
+        not math.isfinite(st["mean_log_ratio"])
+        for st in (*fixed_scores.values(), auto_sel)
+    ):
+        return {
+            "verdict": "undecided",
+            "reason": "non-finite selection log ratio",
+            "selected_fixed": None,
+            "rule1_winner": None,
+            "guide_note_equal_unbeaten": False,
+        }
     best_fixed = min(
         fixed_candidates,
         key=lambda c: fixed_scores[c]["mean_log_ratio"],
     )
-    auto_sel_vals, _ = _dataset_log_ratios(sel_df, "automatic", "equal")
-    auto_sel = _stats(auto_sel_vals, n_boot=n_boot, seed=seed + 101)
     fix_sel = fixed_scores[best_fixed]
     # Favor fixed if difference is below 0.1%.
     if fix_sel["mean_log_ratio"] - auto_sel["mean_log_ratio"] < TIE_MARGIN:
@@ -142,17 +170,50 @@ def _evaluate_one_pooling(
         winner_kind = "automatic"
 
     # Rule 2 & 3: confirmation half compares winner vs free overall & at n=50.
-    win_vs_free_all, _ = _dataset_log_ratios(conf_df, rule1_winner, "free")
+    win_vs_free_all, conf_win_ds = _dataset_log_ratios(
+        conf_df, rule1_winner, "free"
+    )
     win_vs_free_50, _ = _dataset_log_ratios(
         conf_df, rule1_winner, "free", n_val=SMALL_VAL_SIZE
     )
     s_all = _stats(win_vs_free_all, n_boot=n_boot, seed=seed + 201)
     s_50 = _stats(win_vs_free_50, n_boot=n_boot, seed=seed + 202)
+    # Rule 4: check whether any learned candidate beats equal on confirmation.
+    vs_equal: dict[str, dict[str, float]] = {}
+    conf_ds_sets: list[set[str]] = [set(conf_win_ds)]
+    for offset, cand in enumerate(("free", best_fixed, "automatic")):
+        vals, ds_names = _dataset_log_ratios(conf_df, cand, "equal")
+        vs_equal[cand] = _stats(vals, n_boot=n_boot, seed=seed + 301 + offset)
+        conf_ds_sets.append(set(ds_names))
+    conf_surv = set.intersection(*conf_ds_sets) if conf_ds_sets else set()
+    conf_ok, conf_msg = _common.check_surviving_tables(
+        expected_conf_tables, conf_surv, label="confirmation tables"
+    )
+    if not conf_ok:
+        return {
+            "verdict": "undecided",
+            "reason": str(conf_msg),
+            "selected_fixed": best_fixed,
+            "rule1_winner": rule1_winner,
+            "guide_note_equal_unbeaten": False,
+        }
+    if not (
+        math.isfinite(s_all["mean_log_ratio"])
+        and math.isfinite(s_all["ci_lo"])
+        and math.isfinite(s_all["ci_hi"])
+        and math.isfinite(s_50["rel_gain"])
+        and all(math.isfinite(st["ci_hi"]) for st in vs_equal.values())
+    ):
+        return {
+            "verdict": "undecided",
+            "reason": "non-finite confirmation statistic",
+            "selected_fixed": best_fixed,
+            "rule1_winner": rule1_winner,
+            "guide_note_equal_unbeaten": False,
+        }
     beats_overall = s_all["ci_hi"] < 0.0
     ties_overall = s_all["ci_lo"] <= 0.0 <= s_all["ci_hi"]
-    beats_50 = (
-        not math.isnan(s_50["rel_gain"]) and s_50["rel_gain"] >= SMALL_VAL_GAIN
-    )
+    beats_50 = s_50["rel_gain"] >= SMALL_VAL_GAIN
     if beats_overall or (ties_overall and beats_50):
         verdict = f"default_{winner_kind}"
         reason = (
@@ -170,11 +231,6 @@ def _evaluate_one_pooling(
             f" n_val={SMALL_VAL_SIZE}"
         )
 
-    # Rule 4: check whether any learned candidate beats equal on confirmation.
-    vs_equal: dict[str, dict[str, float]] = {}
-    for offset, cand in enumerate(("free", best_fixed, "automatic")):
-        vals, _ = _dataset_log_ratios(conf_df, cand, "equal")
-        vs_equal[cand] = _stats(vals, n_boot=n_boot, seed=seed + 301 + offset)
     guide_note_equal_unbeaten = all(
         stat["ci_hi"] >= 0.0 for stat in vs_equal.values()
     )
@@ -244,12 +300,47 @@ def summarize_results(
 
     ok_df = classified["ok_df"]
     primary_pooling = "geometric" if "geometric" in poolings else poolings[0]
+    bad_scores = _common.find_invalid_scores(
+        ok_df, score_col="score", key_cols=KEY_COLS
+    )
+    if bad_scores:
+        return {
+            "verdict": "undecided",
+            "reason": (
+                f"{len(bad_scores)} ok row(s) with non-finite or non-positive"
+                f" score (first: {bad_scores[0]})"
+            ),
+            "invalid_score_rows": bad_scores,
+            **counts,
+            "primary_pooling": primary_pooling,
+            "selected_fixed": None,
+            "rule1_winner": None,
+            "guide_note_equal_unbeaten": False,
+        }
+    half_map: dict[str, str] = {}
+    if not df.empty and "half" in df.columns:
+        for ds_val, half_val in (
+            df[["dataset", "half"]]
+            .drop_duplicates()
+            .itertuples(index=False, name=None)
+        ):
+            half_map[str(ds_val)] = str(half_val)
     by_pooling: dict[str, dict[str, Any]] = {}
     for offset, pol in enumerate(poolings):
+        pol_str = str(pol)
+        pol_exp_tables = {
+            str(s[0]) for s in expected_slots if str(s[4]) == pol_str
+        }
+        exp_sel = {t for t in pol_exp_tables if half_map.get(t) == "selection"}
+        exp_conf = {
+            t for t in pol_exp_tables if half_map.get(t) == "confirmation"
+        }
         sub = ok_df[ok_df["pooling"] == pol]
-        by_pooling[str(pol)] = _evaluate_one_pooling(
+        by_pooling[pol_str] = _evaluate_one_pooling(
             sub,
             fixed_candidates=fixed_candidates,
+            expected_sel_tables=exp_sel,
+            expected_conf_tables=exp_conf,
             n_boot=n_boot,
             seed=seed + 1000 * offset,
         )
@@ -296,7 +387,9 @@ def _format_pooling_section(label: str, res: dict[str, Any]) -> list[str]:
         )
     if res["guide_note_equal_unbeaten"]:
         lines.append(
-            f"[{label}] rule4: no learned candidate beat equal on confirmation;"
+            f"[{label}] rule4: equal weights were not beaten by any learned"
+            " candidate on the confirmation set; the verdict above chooses"
+            " only the default within learned weights (weights='auto'), so"
             " document this beside the option in the guide"
         )
     for key in ("by_n_val", "by_suite", "by_member_set"):
@@ -324,6 +417,12 @@ def format_report(summary: dict[str, Any]) -> str:
             lines.append(f"  {case}")
     if summary["verdict"] == "undecided":
         return "\n".join(lines)
+    if summary.get("guide_note_equal_unbeaten"):
+        lines.append(
+            "note: equal weights were not beaten by any learned candidate on"
+            " the confirmation set (verdict applies only within learned"
+            " weights)"
+        )
     if summary.get("geometric") is not None:
         lines.extend(_format_pooling_section("geometric", summary["geometric"]))
     if summary.get("linear") is not None:

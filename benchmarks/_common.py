@@ -16,7 +16,7 @@ columns. The benchmarks import this module from their own folder::
 """
 
 import argparse
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 import contextlib
 import csv
 import datetime
@@ -1755,3 +1755,55 @@ def classify_slots(
         "n_oom_excluded_cases": len(excluded_oom_cases),
         "complete": not missing_slots and failed_df.empty,
     }
+
+
+MIN_SURVIVING_TABLE_FRACTION = 0.80
+
+
+def find_invalid_scores(
+    df: pd.DataFrame,
+    *,
+    score_col: str,
+    key_cols: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Returns keys of rows whose ``score_col`` is not finite and positive."""
+    if df.empty or score_col not in df.columns:
+        return []
+    vals = pd.to_numeric(df[score_col], errors="coerce").to_numpy(
+        dtype=np.float64
+    )
+    bad_mask = ~(np.isfinite(vals) & (vals > 0.0))
+    if not bool(bad_mask.any()):
+        return []
+    keys = [c for c in key_cols if c in df.columns]
+    bad_df = df.loc[bad_mask, keys]
+    return [
+        {col: val for col, val in zip(keys, row, strict=True)}
+        for row in bad_df.itertuples(index=False, name=None)
+    ]
+
+
+def check_surviving_tables(
+    expected_tables: Collection[str],
+    surviving_tables: Collection[str],
+    *,
+    label: str = "tables",
+    min_fraction: float = MIN_SURVIVING_TABLE_FRACTION,
+) -> tuple[bool, str | None]:
+    """Checks that at least ``min_fraction`` of expected tables survive."""
+    exp_set = {str(t) for t in expected_tables}
+    n_exp = len(exp_set)
+    if n_exp == 0:
+        return False, f"no expected {label}"
+    surv_set = {str(t) for t in surviving_tables} & exp_set
+    n_surv = len(surv_set)
+    min_required = math.ceil(min_fraction * n_exp - 1e-12)
+    if n_surv >= min_required:
+        return True, None
+    pct = 100.0 * n_surv / n_exp
+    req_pct = 100.0 * min_fraction
+    return (
+        False,
+        f"only {n_surv}/{n_exp} {label} ({pct:.1f}%) survived after OOM"
+        f" exclusions; need at least {req_pct:.0f}% ({min_required}/{n_exp})",
+    )

@@ -147,6 +147,19 @@ def summarize_results(
             "reason": "no completed rows remain after OOM exclusions",
             **counts,
         }
+    bad_scores = _common.find_invalid_scores(
+        ok_df, score_col="crps", key_cols=KEY_COLS
+    )
+    if bad_scores:
+        return {
+            "verdict": "undecided",
+            "reason": (
+                f"{len(bad_scores)} ok row(s) with non-finite or non-positive"
+                f" crps (first: {bad_scores[0]})"
+            ),
+            "invalid_score_rows": bad_scores,
+            **counts,
+        }
 
     agg = (
         ok_df.groupby(["dataset", "seed", "arm"], sort=True)[

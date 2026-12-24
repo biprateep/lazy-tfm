@@ -686,6 +686,35 @@ def test_summary_rules_resume_and_oom():
     assert res_oom["n_oom_excluded_slots"] == 6
     assert "oom_excluded_cases (1):" in summary_mod.format_report(res_oom)
 
+    # S1-consistency: ok row with NaN or <= 0 crps -> undecided, naming row.
+    for bad_val in (float("nan"), 0.0, -0.2):
+        df_bad = df_go.copy()
+        df_bad.loc[0, "crps"] = bad_val
+        res_bad = summary_mod.summarize_results(
+            df_bad, expected_slots=exp_go, n_boot=200
+        )
+        assert res_bad["verdict"] == "undecided"
+        assert str(df_bad.loc[0, "dataset"]) in res_bad["reason"]
+        assert res_bad["invalid_score_rows"]
+
+    # S4: 2/8 tables OOM -> 6/8 (75%) -> undecided; 1/8 -> 7/8 (87.5%) -> ok.
+    df_oom2 = df_go.copy()
+    mask2 = (
+        df_oom2["dataset"].isin(list(study.TABLES[:2]))
+        & (df_oom2["arm"] == summary_mod.BASELINE_ARM)
+        & (df_oom2["removal_rate"] == 0.0)
+    )
+    df_oom2.loc[mask2, ["status", "crps", "error"]] = [
+        "oom",
+        float("nan"),
+        "CUDA out of memory",
+    ]
+    res_oom2 = summary_mod.summarize_results(
+        df_oom2, expected_slots=exp_go, n_boot=200
+    )
+    assert res_oom2["verdict"] == "undecided"
+    assert "6/8 tables" in res_oom2["reason"]
+
 
 def test_dry_run_offline(monkeypatch):
     pytest.importorskip("torch")

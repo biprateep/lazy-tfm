@@ -112,6 +112,20 @@ def summarize_results(
         }
 
     ok_df = classified["ok_df"]
+    bad_scores = _common.find_invalid_scores(
+        ok_df, score_col="score", key_cols=KEY_COLS
+    )
+    if bad_scores:
+        return {
+            "verdict": "undecided",
+            "reason": (
+                f"{len(bad_scores)} ok row(s) with non-finite or non-positive"
+                f" score (first: {bad_scores[0]})"
+            ),
+            "invalid_score_rows": bad_scores,
+            **counts,
+            "by_bag_fraction": {},
+        }
     paired = _paired_log_ratios(ok_df)
     if paired.empty:
         return {
@@ -125,8 +139,12 @@ def summarize_results(
     by_bf: dict[str, dict[str, float]] = {}
     any_win = False
     any_regress = False
+    coverage_issues: list[str] = []
     for idx, bf in enumerate(bag_fractions):
         key_bf = round(float(bf), 6)
+        exp_tables = {
+            str(s[0]) for s in expected_slots if round(float(s[3]), 6) == key_bf
+        }
         sub = paired[paired["bag_fraction"].round(6) == key_bf]
         if sub.empty:
             by_bf[f"{bf:.2f}"] = {
@@ -138,8 +156,20 @@ def summarize_results(
                 "uncorr_ci_lo": float("nan"),
                 "uncorr_ci_hi": float("nan"),
             }
+            _, cov_msg = _common.check_surviving_tables(
+                exp_tables, set(), label=f"tables at bag_fraction={bf:.2f}"
+            )
+            if cov_msg is not None:
+                coverage_issues.append(cov_msg)
             continue
         ds_means = sub.groupby("dataset", sort=True)["log_ratio"].mean()
+        cov_ok, cov_msg = _common.check_surviving_tables(
+            exp_tables,
+            set(ds_means.index.astype(str)),
+            label=f"tables at bag_fraction={bf:.2f}",
+        )
+        if not cov_ok and cov_msg is not None:
+            coverage_issues.append(cov_msg)
         vals = ds_means.to_numpy(dtype=np.float64)
         mean_lr = float(vals.mean())
         bonf_lo, bonf_hi = bonferroni_bootstrap_ci(
@@ -150,6 +180,10 @@ def summarize_results(
         )
         rel_gain = 1.0 - math.exp(mean_lr)
         rel_worse = math.exp(mean_lr) - 1.0
+        if not (math.isfinite(mean_lr) and math.isfinite(bonf_hi)):
+            coverage_issues.append(
+                f"non-finite statistic at bag_fraction={bf:.2f}"
+            )
         if rel_gain >= GAIN_THRESHOLD and bonf_hi < 0.0:
             any_win = True
         if rel_worse > REGRESS_LIMIT:
@@ -162,6 +196,14 @@ def summarize_results(
             "bonf_ci_hi": bonf_hi,
             "uncorr_ci_lo": unc_lo,
             "uncorr_ci_hi": unc_hi,
+        }
+
+    if coverage_issues:
+        return {
+            "verdict": "undecided",
+            "reason": "; ".join(coverage_issues),
+            **counts,
+            "by_bag_fraction": by_bf,
         }
 
     if any_win and not any_regress:

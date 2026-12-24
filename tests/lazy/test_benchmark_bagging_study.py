@@ -419,3 +419,51 @@ def test_summary_bonferroni_rules_and_oom_exclusion():
             break
     assert found is not None
     assert found["verdict"] == "no_change"
+
+
+def test_summary_rejects_invalid_ok_scores_and_under_80pct_oom_coverage():
+    df_win, exp_win = _synth_bag_table(
+        {0.05: [-0.012] * 12, 0.10: [-0.002] * 12, 0.25: [0.001] * 12}
+    )
+    # S1: status="ok" with NaN or non-positive score -> undecided, naming row.
+    for bad_val in (float("nan"), 0.0, -0.5):
+        df_bad = df_win.copy()
+        df_bad.loc[0, "score"] = bad_val
+        res_bad = summary_mod.summarize_results(
+            df_bad, expected_slots=exp_win, n_boot=200
+        )
+        assert res_bad["verdict"] == "undecided"
+        assert str(df_bad.loc[0, "dataset"]) in res_bad["reason"]
+        assert res_bad["invalid_score_rows"]
+
+    # S4: 3/12 tables OOM at bag_fraction=0.05 -> 9/12 (75%) -> undecided.
+    df_oom3 = df_win.copy()
+    bad_ds = sorted(df_oom3["dataset"].unique())[:3]
+    mask3 = (df_oom3["dataset"].isin(bad_ds)) & (
+        df_oom3["bag_fraction"] == 0.05
+    )
+    df_oom3.loc[mask3, ["status", "score", "error"]] = [
+        "oom",
+        float("nan"),
+        "CUDA out of memory",
+    ]
+    res_oom3 = summary_mod.summarize_results(
+        df_oom3, expected_slots=exp_win, n_boot=200
+    )
+    assert res_oom3["verdict"] == "undecided"
+    assert "9/12" in res_oom3["reason"]
+
+    # 2/12 tables OOM at bag_fraction=0.05 -> 10/12 (83.3%) -> build_option.
+    df_oom2 = df_win.copy()
+    mask2 = (df_oom2["dataset"].isin(bad_ds[:2])) & (
+        df_oom2["bag_fraction"] == 0.05
+    )
+    df_oom2.loc[mask2, ["status", "score", "error"]] = [
+        "oom",
+        float("nan"),
+        "CUDA out of memory",
+    ]
+    res_oom2 = summary_mod.summarize_results(
+        df_oom2, expected_slots=exp_win, n_boot=200
+    )
+    assert res_oom2["verdict"] == "build_option"

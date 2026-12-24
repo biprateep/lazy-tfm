@@ -1269,3 +1269,45 @@ def test_manifest_design_grid_resume_mismatch(tmp_path: pathlib.Path) -> None:
             dirty=False,
             comparison_settings=changed,
         )
+
+
+def test_summarize_frame_rejects_duplicate_keys_and_retry_resume(
+    tmp_path: pathlib.Path,
+) -> None:
+    sel_arms = ("default", "adaptive_current", "ridge_columns", "design_fresh")
+    df = _sim_rows(
+        "selection",
+        study_mod.SELECTION_TABLES,
+        sel_arms,
+        lambda t, a, r: 0.95 if a == "design_fresh" else 1.0,
+    )
+    run = _make_manifest("selection", study_mod.SELECTION_TABLES, sel_arms)
+    dup = pd.concat([df, df.iloc[[0]]], ignore_index=True)
+    with pytest.raises(ValueError, match="duplicate key row"):
+        study_mod.summarize_frame(dup, [run], stage="selection")
+
+    # End-to-end error row -> --retry-errors rewrite -> clean resume & summary.
+    df_err = df.copy()
+    err_idx = df_err.index[0]
+    err_row = df_err.loc[[err_idx]].copy()
+    df_err.loc[err_idx, ["crps", "error"]] = [float("nan"), "transient failure"]
+    cp, mp = _write_pair(tmp_path, df_err, [run], "retry.csv")
+    # Strict reader sees the single error row (no duplicate keys).
+    assert (
+        study_mod.summarize_csv(
+            cp, manifest_path=mp, stage="selection"
+        ).decision
+        == "no_conclusion"
+    )
+    # Simulate --resume --retry-errors: record remaining done keys, drop error
+    # rows in place, append the retried ok row, and verify read + summarize.
+    done = study_mod._existing_keys(cp, retry_errors=True)
+    err_key = tuple(err_row.iloc[0][c] for c in study_mod.KEY_COLUMNS)
+    assert err_key not in done
+    budget_study._rewrite_without_errors(cp)
+    err_row.to_csv(cp, mode="a", header=False, index=False)
+    loaded = study_mod.read_results_csv(cp)
+    assert len(loaded) == len(df)
+    summary = study_mod.summarize_csv(cp, manifest_path=mp, stage="selection")
+    assert summary.decision == "proceed"
+    assert summary.selected_design == "design_fresh"

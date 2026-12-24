@@ -967,4 +967,120 @@ def test_summary_rules_oom_exclusion_and_dual_pooling():
         df_eq, expected_slots=exp_eq, fixed_candidates=fixed, n_boot=200
     )
     assert res_eq["guide_note_equal_unbeaten"] is True
-    assert "rule4:" in summary_mod.format_report(res_eq)
+    eq_report = summary_mod.format_report(res_eq)
+    assert "rule4:" in eq_report
+    assert "equal weights were not beaten by any learned candidate" in eq_report
+
+
+def test_summary_rejects_invalid_ok_scores_and_under_80pct_oom_per_half():
+    fixed = ("fixed@0.1", "fixed@1")
+    geom = {
+        "sel_fixed": 0.9505,
+        "sel_auto": 0.9500,
+        "conf_free": 0.98,
+        "conf_fixed": 0.95,
+        "conf_auto": 0.96,
+    }
+    df, exp = _synth_table(geom_mults=geom)
+
+    # S2: single ok row with NaN or <= 0 score -> undecided, naming row.
+    for half in ("selection", "confirmation"):
+        for bad_val in (float("nan"), 0.0, -1.0):
+            df_bad = df.copy()
+            idx = df_bad[
+                (df_bad["half"] == half)
+                & (df_bad["pooling"] == "geometric")
+                & (df_bad["candidate"] == "fixed@1")
+            ].index[0]
+            df_bad.loc[idx, "score"] = bad_val
+            res_bad = summary_mod.summarize_results(
+                df_bad, expected_slots=exp, fixed_candidates=fixed, n_boot=200
+            )
+            assert res_bad["verdict"] == "undecided"
+            assert str(df_bad.loc[idx, "dataset"]) in res_bad["reason"]
+            assert res_bad["invalid_score_rows"]
+
+    # S2: all n_val rows NaN for one dataset -> undecided (not fallthrough).
+    for ds_name in ("selection_0", "confirmation_0"):
+        df_ds = df.copy()
+        m_ds = (
+            (df_ds["dataset"] == ds_name)
+            & (df_ds["pooling"] == "geometric")
+            & (df_ds["candidate"] == "fixed@1")
+        )
+        df_ds.loc[m_ds, "score"] = float("nan")
+        res_ds = summary_mod.summarize_results(
+            df_ds, expected_slots=exp, fixed_candidates=fixed, n_boot=200
+        )
+        assert res_ds["verdict"] == "undecided"
+        assert ds_name in res_ds["reason"]
+
+    # S4: 3/10 OOM tables in selection -> 7/10 (70%) -> undecided.
+    df_s_oom = df.copy()
+    m_sel = (
+        (
+            df_s_oom["dataset"].isin(
+                ["selection_0", "selection_1", "selection_2"]
+            )
+        )
+        & (df_s_oom["pooling"] == "geometric")
+        & (df_s_oom["candidate"] == "fixed@1")
+    )
+    df_s_oom.loc[m_sel, ["status", "score", "error"]] = [
+        "oom",
+        float("nan"),
+        "CUDA out of memory",
+    ]
+    res_s_oom = summary_mod.summarize_results(
+        df_s_oom, expected_slots=exp, fixed_candidates=fixed, n_boot=200
+    )
+    assert res_s_oom["verdict"] == "undecided"
+    assert "7/10 selection tables" in res_s_oom["reason"]
+
+    # S4: 3/10 OOM tables in confirmation -> 7/10 (70%) -> undecided.
+    df_c_oom = df.copy()
+    m_conf = (
+        (
+            df_c_oom["dataset"].isin(
+                ["confirmation_0", "confirmation_1", "confirmation_2"]
+            )
+        )
+        & (df_c_oom["pooling"] == "geometric")
+        & (df_c_oom["candidate"] == "fixed@1")
+    )
+    df_c_oom.loc[m_conf, ["status", "score", "error"]] = [
+        "oom",
+        float("nan"),
+        "CUDA out of memory",
+    ]
+    res_c_oom = summary_mod.summarize_results(
+        df_c_oom, expected_slots=exp, fixed_candidates=fixed, n_boot=200
+    )
+    assert res_c_oom["verdict"] == "undecided"
+    assert "7/10 confirmation tables" in res_c_oom["reason"]
+
+    # S4: 2/10 OOM tables in each half -> 8/10 (80%) -> default_fixed.
+    df_ok8 = df.copy()
+    m_ok8 = (
+        (
+            df_ok8["dataset"].isin(
+                [
+                    "selection_0",
+                    "selection_1",
+                    "confirmation_0",
+                    "confirmation_1",
+                ]
+            )
+        )
+        & (df_ok8["pooling"] == "geometric")
+        & (df_ok8["candidate"] == "fixed@1")
+    )
+    df_ok8.loc[m_ok8, ["status", "score", "error"]] = [
+        "oom",
+        float("nan"),
+        "CUDA out of memory",
+    ]
+    res_ok8 = summary_mod.summarize_results(
+        df_ok8, expected_slots=exp, fixed_candidates=fixed, n_boot=200
+    )
+    assert res_ok8["verdict"] == "default_fixed"
