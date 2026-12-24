@@ -129,7 +129,9 @@ def _is_separate(xv: Any, yv: Any) -> bool:
         and all(_is_seq(r) or isinstance(r, np.ndarray) for r in xv)
     )
     y_ok = (isinstance(yv, _ARRAYS) and yv.ndim == 1) or (
-        _is_seq(yv) and not isinstance(yv, _ARRAYS) and all(map(_is_scalar, yv))
+        _is_seq(yv)
+        and not isinstance(yv, _ARRAYS)
+        and all(_is_scalar(v) or isinstance(v, str) for v in yv)
     )
     return rows_ok and y_ok
 

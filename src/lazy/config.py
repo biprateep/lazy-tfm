@@ -560,29 +560,8 @@ def _encode_value(
     if (
         param_name == "validation"
         and _validation._is_seq(value)  # noqa: SLF001 - shared validation contract.
-        and not isinstance(
-            value, (np.ndarray, pd.Series, pd.Index, pd.DataFrame)
-        )
         and len(value) == 2
-        and (
-            _validation._is_separate(value[0], value[1])  # noqa: SLF001 - shared validation contract.
-            or (
-                _validation._is_seq(value[0])  # noqa: SLF001 - shared validation contract.
-                and not isinstance(
-                    value[0], (np.ndarray, pd.Series, pd.Index, pd.DataFrame)
-                )
-                and bool(value[0])
-                and all(
-                    _validation._is_seq(r) or isinstance(r, np.ndarray)  # noqa: SLF001 - shared validation contract.
-                    for r in value[0]
-                )
-                and _validation._is_seq(value[1])  # noqa: SLF001 - shared validation contract.
-                and not isinstance(
-                    value[1], (np.ndarray, pd.Series, pd.Index, pd.DataFrame)
-                )
-                and all(isinstance(v, str) for v in value[1])
-            )
-        )
+        and _validation._is_separate(*value)  # noqa: SLF001 - shared validation contract.
     ):
         raise ValueError(
             f"{path}: separate (X_val, y_val) validation data is not "
