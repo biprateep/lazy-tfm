@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import dataclasses
+import datetime
 import math
 import os
 import pathlib
@@ -45,6 +46,7 @@ _MAX_WINDOW = 20
 _BINARY_SELECT_THRESHOLD = 1_000_000
 _NS_MIN = pd.Timestamp("1678-01-01")
 _NS_MAX = pd.Timestamp("2261-12-31")
+_EPOCH = datetime.datetime(1970, 1, 1)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -106,6 +108,9 @@ class ForecastTask:
         overlaps_benchmarks: Matching task names in other benchmark suites
             (e.g. ``chronos/*``), if any.
         training_overlap_note: Sourced encoder training-overlap notes.
+        unroll_columns: Multivariate parquet columns to unroll into separate
+            univariate entity series ``f"{entity_id}__{col}"`` mapped to
+            ``targets[0]``.
     """
 
     name: str
@@ -136,6 +141,7 @@ class ForecastTask:
     overlaps_fev_bench: tuple[str, ...] = ()
     overlaps_benchmarks: tuple[str, ...] = ()
     training_overlap_note: str = ""
+    unroll_columns: tuple[str, ...] = ()
 
     @property
     def resolved_files(self) -> tuple[ForecastFile, ...]:
@@ -464,47 +470,159 @@ def _unpack_channel_field(
     return {names[0]: _to_float64(raw)}
 
 
+def _extract_float_list_column(col: Any, pa: Any) -> list[np.ndarray]:
+    """Extracts a list-of-float Arrow column into 1-D float64 NumPy arrays."""
+    out: list[np.ndarray] = []
+    for chunk in col.chunks:
+        ctype = chunk.type
+        if (
+            pa.types.is_list(ctype) or pa.types.is_large_list(ctype)
+        ) and chunk.null_count == 0:
+            offsets = chunk.offsets.to_numpy(zero_copy_only=False)
+            vals = chunk.values.cast(pa.float64()).to_numpy(
+                zero_copy_only=False
+            )
+            for i in range(len(chunk)):
+                out.append(vals[int(offsets[i]) : int(offsets[i + 1])])
+        else:
+            out.extend(_to_float64(v) for v in chunk.to_pylist())
+    return out
+
+
+def _extract_timestamp_list_column(
+    col: Any, pa: Any
+) -> list[pd.DatetimeIndex | None]:
+    """Extracts a list-of-timestamp Arrow column with grid caching."""
+    cache: dict[
+        tuple[int, int, int, str], list[tuple[np.ndarray, pd.DatetimeIndex]]
+    ] = {}
+    out: list[pd.DatetimeIndex | None] = []
+    for chunk in col.chunks:
+        ctype = chunk.type
+        if (
+            (pa.types.is_list(ctype) or pa.types.is_large_list(ctype))
+            and pa.types.is_timestamp(ctype.value_type)
+            and chunk.null_count == 0
+        ):
+            vt = ctype.value_type
+            vals_arr = chunk.values
+            if vt.tz is not None:
+                vals_arr = vals_arr.cast(pa.timestamp(vt.unit, tz="UTC")).cast(
+                    pa.timestamp(vt.unit)
+                )
+            np_vals = vals_arr.to_numpy(zero_copy_only=False)
+            np_i8 = np_vals.view(np.int64)
+            offsets = chunk.offsets.to_numpy(zero_copy_only=False)
+            dtype_str = str(np_vals.dtype)
+            for i in range(len(chunk)):
+                s_idx = int(offsets[i])
+                e_idx = int(offsets[i + 1])
+                seg = np_vals[s_idx:e_idx]
+                if seg.size == 0:
+                    out.append(pd.DatetimeIndex(seg))
+                    continue
+                seg_i8 = np_i8[s_idx:e_idx]
+                key = (
+                    int(seg_i8[0]),
+                    int(seg_i8[-1]),
+                    int(seg_i8.size),
+                    dtype_str,
+                )
+                bucket = cache.setdefault(key, [])
+                hit: pd.DatetimeIndex | None = None
+                for cached_seg, cached_idx in bucket:
+                    if np.array_equal(cached_seg, seg_i8):
+                        hit = cached_idx
+                        break
+                if hit is None:
+                    hit = pd.DatetimeIndex(seg)
+                    bucket.append((seg_i8, hit))
+                out.append(hit)
+        else:
+            for raw in chunk.to_pylist():
+                if raw is None:
+                    out.append(None)
+                else:
+                    parsed = pd.DatetimeIndex(pd.to_datetime(raw))
+                    if parsed.tz is not None:
+                        parsed = parsed.tz_convert("UTC").tz_localize(None)
+                    out.append(parsed)
+    return out
+
+
 def _read_parquet_entities(
-    task: ForecastTask, paths: Sequence[pathlib.Path], pq: Any
+    task: ForecastTask, paths: Sequence[pathlib.Path], pa: Any, pq: Any
 ) -> list[EntitySeries]:
     """Reads entity rows from one or more parquet files."""
+    if task.unroll_columns:
+        if (
+            len(task.targets) != 1
+            or task.past_dynamic_columns
+            or task.known_dynamic_columns
+        ):
+            raise ValueError(
+                f"task {task.task_id!r} unroll_columns requires exactly one"
+                " target and no dynamic covariates"
+            )
+        value_cols = task.unroll_columns
+    else:
+        value_cols = task.series_columns
+
     if len(paths) == 1:
         table = pq.read_table(paths[0])
     else:
-        import pyarrow as pa  # noqa: PLC0415 - optional extra.
-
         table = pa.concat_tables([pq.read_table(p) for p in paths])
     missing = sorted(
-        (set(task.series_columns) | set(task.static_columns))
-        - set(table.column_names)
+        (set(value_cols) | set(task.static_columns)) - set(table.column_names)
     )
     if missing:
         raise ValueError(f"task {task.task_id!r} missing columns: {missing}")
+
+    n_rows = table.num_rows
     has_id = "id" in table.column_names
     has_item = "item_id" in table.column_names
     has_ts = "timestamp" in table.column_names
-    entities: list[EntitySeries] = []
-    for idx, row in enumerate(table.to_pylist()):
-        eid = (
-            str(row["id"])
-            if has_id
-            else (str(row["item_id"]) if has_item else f"series_{idx}")
+    ids = (
+        [str(v) for v in table["id"].to_pylist()]
+        if has_id
+        else (
+            [str(v) for v in table["item_id"].to_pylist()]
+            if has_item
+            else [f"series_{i}" for i in range(n_rows)]
         )
-        vals = {c: _to_float64(row[c]) for c in task.series_columns}
+    )
+    static_cols = {c: table[c].to_pylist() for c in task.static_columns}
+    col_arrays = {
+        c: _extract_float_list_column(table[c], pa) for c in value_cols
+    }
+    timestamps: list[pd.DatetimeIndex | None] = (
+        _extract_timestamp_list_column(table["timestamp"], pa)
+        if has_ts
+        else [None] * n_rows
+    )
+
+    entities: list[EntitySeries] = []
+    for idx in range(n_rows):
+        eid = ids[idx]
+        ts = timestamps[idx]
+        static = {c: static_cols[c][idx] for c in task.static_columns}
+        vals = {c: col_arrays[c][idx] for c in value_cols}
         lens = {len(a) for a in vals.values()}
         if len(lens) != 1:
             raise ValueError(f"entity {eid!r} has mismatched lengths: {lens}")
         length = next(iter(lens))
-        ts: pd.DatetimeIndex | None = None
-        if has_ts and row["timestamp"] is not None:
-            parsed = pd.DatetimeIndex(pd.to_datetime(row["timestamp"]))
-            if parsed.tz is not None:
-                parsed = parsed.tz_convert("UTC").tz_localize(None)
-            if len(parsed) != length:
-                raise ValueError(f"entity {eid!r} timestamp length mismatch")
-            ts = parsed
-        static = {c: row[c] for c in task.static_columns}
-        entities.append(EntitySeries(eid, ts, vals, static))
+        if ts is not None and len(ts) != length:
+            raise ValueError(f"entity {eid!r} timestamp length mismatch")
+        if task.unroll_columns:
+            target_name = task.targets[0]
+            for col in task.unroll_columns:
+                entities.append(
+                    EntitySeries(
+                        f"{eid}__{col}", ts, {target_name: vals[col]}, static
+                    )
+                )
+        else:
+            entities.append(EntitySeries(eid, ts, vals, static))
     return entities
 
 
@@ -634,7 +752,7 @@ def load_entities(task: ForecastTask, root: pathlib.Path) -> list[EntitySeries]:
     folder = (root / task.suite / task.revision).resolve()
     paths = _cached_files(task, folder)
     if task.file_format == "parquet":
-        entities = _read_parquet_entities(task, paths, pq)
+        entities = _read_parquet_entities(task, paths, pa, pq)
     else:
         entities = _read_arrow_ipc_entities(task, paths, pa)
     if not entities:
@@ -646,7 +764,18 @@ def _calendar_features(ts: pd.Timestamp, prefix: str) -> dict[str, float]:
     """Deterministic sin/cos calendar features and elapsed days."""
     hour = float(ts.hour) + float(ts.minute) / 60 + float(ts.second) / 3600
     dow, doy = float(ts.day_of_week), float(ts.day_of_year) - 1.0
-    days = (ts - pd.Timestamp(0)) / pd.Timedelta(days=1)
+    py_ts = datetime.datetime(
+        ts.year,
+        ts.month,
+        ts.day,
+        ts.hour,
+        ts.minute,
+        ts.second,
+        ts.microsecond,
+    )
+    days = (py_ts - _EPOCH).total_seconds() / 86400.0 + float(
+        ts.nanosecond
+    ) / 86_400_000_000_000.0
     return {
         f"{prefix}_hour_sin": math.sin(2.0 * math.pi * hour / 24.0),
         f"{prefix}_hour_cos": math.cos(2.0 * math.pi * hour / 24.0),
