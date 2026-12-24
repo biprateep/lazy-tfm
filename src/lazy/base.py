@@ -397,10 +397,9 @@ class BaseDensityRegressor(
 
         Raises:
             ImportError: If the backend's package is not installed.
-            ValueError: If a column is neither numeric nor categorical, a
-                categorical column has no value, ``categorical_features``
-                names a column that ``X`` does not have, ``task`` is not a
-                task, or a label is missing.
+            ValueError: If a column is neither numeric nor categorical,
+                ``categorical_features`` names a column that ``X`` does not
+                have, ``task`` is not a task, or a label is missing.
             TypeError: If ``categorical_features`` is of no accepted form.
             NotImplementedError: If the target is classes and the model
                 does not classify.
