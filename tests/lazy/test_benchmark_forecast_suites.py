@@ -134,6 +134,7 @@ class _WideFakeEncoder(_base.BaseEncoder):
 def test_stats_and_noise_never_truncated_while_networks_reduce(
     suite_mods: Any,
 ) -> None:
+    pytest.importorskip("torch")
     bench, _ = suite_mods
     X_tr = pd.Series([np.arange(10, dtype=float) for _ in range(20)])
     X_te = pd.Series([np.arange(10, dtype=float) for _ in range(5)])
@@ -199,6 +200,8 @@ def test_stats_and_noise_never_truncated_while_networks_reduce(
 def test_smoke_resume_keep_last_row_and_summarize(
     suite_mods: Any, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("torch")
     bench, summary_mod = suite_mods
     csv_path = tmp_path / "smoke.csv"
     bench.main(["--smoke", "--out", str(csv_path), "--seeds", "0"])
@@ -438,6 +441,7 @@ def test_decision_rule_reaches_all_four_branches(suite_mods: Any) -> None:
 def test_common_setup_records_full_40_hex_commit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    pytest.importorskip("torch")
     monkeypatch.syspath_prepend(str(BENCHMARKS))
     common: Any = importlib.import_module("_common")
     commit = common.setup(root=ROOT)["commit"]
