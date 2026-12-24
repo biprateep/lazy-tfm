@@ -16,11 +16,13 @@ import sklearn
 from sklearn import base as sklearn_base
 from sklearn import compose
 from sklearn import exceptions
+from sklearn import model_selection
 from sklearn import preprocessing
 import standins
 import tiny_classifiers
 
 import lazy
+from lazy import _granularity
 from lazy import _inputs
 from lazy import _stages
 from lazy import encoders
@@ -2761,3 +2763,1181 @@ def test_classifier_adaptive_reducer_smoke_on_tiny_tabicl(
         "validation_log_loss",
     ]
     assert np.isfinite(piped[0].history_["validation_log_loss"]).all()
+
+
+def test_resample_queries_trace_oracle(model, data, monkeypatch):
+    X, y = _as_images(data[0].iloc[:60]), data[1][:60]
+    passes = _recorded_passes(monkeypatch)
+    drawn = []
+    orig_episode = encoders._adaptive._episode
+
+    def recorded(*args, **kwargs):
+        pair = orig_episode(*args, **kwargs)
+        drawn.append(pair)
+        return pair
+
+    monkeypatch.setattr(encoders._adaptive, "_episode", recorded)
+    reducer = encoders.AdaptiveReducer(
+        n_steps=20,
+        patience=None,
+        support_size=24,
+        query_size=8,
+        resample_queries=True,
+        random_state=2,
+    )
+    _pipeline(model, **reducer.get_params()).fit(X, y)
+    parts = reducer.split(len(y), np.random.default_rng(2))
+    support_pool = np.setdiff1d(np.arange(len(y)), np.concatenate(parts[1:]))
+    fixed_queries = parts[1]
+    held_out = np.concatenate(parts[2:])
+    held_set = set(held_out.tolist())
+    assert len(drawn) == 21
+    all_sup: set[int] = set()
+    all_q: set[int] = set()
+    for sup_t, q_t in drawn:
+        s_set, q_set = set(sup_t.tolist()), set(q_t.tolist())
+        assert not (s_set & q_set)
+        assert not ((s_set | q_set) & held_set)
+        all_sup.update(s_set)
+        all_q.update(q_set)
+    assert all_q & set(support_pool.tolist())
+    assert all_q & set(fixed_queries.tolist())
+    assert len(all_sup & all_q) >= 10
+    checking = [p for p in passes if not p[0]]
+    assert len({c for _, c, _ in checking}) == 1
+    assert all(
+        tuple(np.round(y[parts[0]], 12)) == c and n == len(held_out)
+        for _, c, n in checking
+    )
+    drawn.clear()
+    _pipeline(
+        model,
+        n_steps=8,
+        patience=None,
+        support_size=24,
+        query_size=8,
+        resample_queries=False,
+        random_state=2,
+    ).fit(X, y)
+    sup_fixed = set().union(*(set(s.tolist()) for s, _ in drawn))
+    q_fixed = set().union(*(set(q.tolist()) for _, q in drawn))
+    assert not (sup_fixed & q_fixed)
+
+
+def test_resample_queries_respects_groups_and_chronology(
+    model, data, monkeypatch
+):
+    X, y = _as_images(data[0].iloc[:60]), data[1][:60]
+    groups = np.repeat(np.arange(12), 5)
+    drawn = []
+    orig_episode = encoders._adaptive._episode
+
+    def recorded(*args, **kwargs):
+        pair = orig_episode(*args, **kwargs)
+        drawn.append(pair)
+        return pair
+
+    monkeypatch.setattr(encoders._adaptive, "_episode", recorded)
+    red_g = encoders.AdaptiveReducer(
+        n_steps=12,
+        patience=None,
+        support_size=20,
+        query_size=10,
+        resample_queries=True,
+        random_state=4,
+    )
+    _pipeline(model, **red_g.get_params()).fit(X, y, tabularizer__groups=groups)
+    parts_g, _, _ = red_g.resolve_split(
+        X, y, np.random.default_rng(4), groups=groups
+    )
+    held_g = set(groups[np.concatenate(parts_g[2:])].tolist())
+    sup_groups: set[int] = set()
+    q_groups: set[int] = set()
+    for sup_t, q_t in drawn:
+        sg = set(groups[sup_t].tolist())
+        qg = set(groups[q_t].tolist())
+        assert not (sg & qg)
+        assert not ((sg | qg) & held_g)
+        sup_groups.update(sg)
+        q_groups.update(qg)
+    assert sup_groups & q_groups
+    assert len({tuple(q.tolist()) for _, q in drawn}) > 1
+
+    drawn.clear()
+    tscv = model_selection.TimeSeriesSplit(n_splits=3)
+    red_c = encoders.AdaptiveReducer(
+        n_steps=12,
+        patience=None,
+        support_size=20,
+        query_size=8,
+        resample_queries=True,
+        random_state=5,
+    )
+    pipe_c = _pipeline(model, **red_c.get_params())
+    pipe_c[0].set_params(validation=tscv)
+    pipe_c.fit(X, y)
+    parts_c, _, _ = red_c.resolve_split(
+        X, y, np.random.default_rng(5), validation=tscv
+    )
+    held_min = int(np.concatenate(parts_c[2:]).min())
+    sup_rows: set[int] = set()
+    q_rows: set[int] = set()
+    for sup_t, q_t in drawn:
+        assert int(sup_t.max()) < int(q_t.min()) < held_min
+        sup_rows.update(sup_t.tolist())
+        q_rows.update(q_t.tolist())
+    assert sup_rows & q_rows
+
+    drawn.clear()
+    pipe_cg = _pipeline(model, **red_c.get_params())
+    pipe_cg[0].set_params(validation=tscv)
+    pipe_cg.fit(X, y, tabularizer__groups=groups)
+    cg_cuts: set[int] = set()
+    for sup_t, q_t in drawn:
+        assert int(sup_t.max()) < int(q_t.min())
+        assert not (set(groups[sup_t].tolist()) & set(groups[q_t].tolist()))
+        cg_cuts.add(int(q_t.min()))
+    assert len(cg_cuts) > 1
+
+
+def test_resample_queries_grouped_preserves_classes_and_varies_cuts():
+    rng = np.random.default_rng(11)
+    # 12 groups of unequal sizes with 3 classes (class 2 present in 2 groups).
+    sizes = [12, 8, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2]
+    groups = np.concatenate(
+        [np.full(sz, gi, dtype=np.intp) for gi, sz in enumerate(sizes)]
+    )
+    n = len(groups)
+    y_cls = np.zeros(n, dtype=np.intp)
+    y_cls[groups % 2 == 1] = 1
+    y_cls[groups == 2] = 2
+    y_cls[groups == 7] = 2
+    pool = np.arange(n, dtype=np.intp)
+    expected_classes = {0, 1, 2}
+
+    idx = _adaptive._build_group_index(pool, groups, y_cls, chronological=False)
+    query_sets: set[tuple[int, ...]] = set()
+    for _ in range(500):
+        sup_t, q_t = _adaptive._episode_fresh(
+            pool,
+            30,
+            12,
+            rng,
+            None,
+            stratify=y_cls,
+            groups=groups,
+            _group_index=idx,
+        )
+        assert not (set(groups[sup_t].tolist()) & set(groups[q_t].tolist()))
+        assert set(y_cls[sup_t].tolist()) == expected_classes
+        query_sets.add(tuple(q_t.tolist()))
+    assert len(query_sets) > 20
+
+    # Chronological + groups with 3 classes must pick multiple boundary cuts.
+    groups_c = np.repeat(np.arange(10), 6)
+    y_c = np.tile(np.array([0, 1, 2]), 20)
+    pool_c = np.arange(len(groups_c), dtype=np.intp)
+    idx_c = _adaptive._build_group_index(
+        pool_c, groups_c, y_c, chronological=True
+    )
+    cuts: set[int] = set()
+    for _ in range(60):
+        sup_t, q_t = _adaptive._episode_fresh(
+            pool_c,
+            18,
+            12,
+            rng,
+            None,
+            stratify=y_c,
+            groups=groups_c,
+            chronological=True,
+            _group_index=idx_c,
+        )
+        assert int(sup_t.max()) < int(q_t.min())
+        assert not (set(groups_c[sup_t].tolist()) & set(groups_c[q_t].tolist()))
+        assert set(y_c[sup_t].tolist()) == expected_classes
+        cuts.add(int(q_t.min()))
+    assert len(cuts) >= 4
+
+    # Single group per class makes leaving every class in support impossible.
+    y_one = np.repeat(np.array([0, 1, 2]), 4)
+    g_one = y_one.copy()
+    pool_one = np.arange(len(y_one), dtype=np.intp)
+    with pytest.raises(ValueError, match="covering every class"):
+        _adaptive._episode_fresh(
+            pool_one, 6, 4, rng, None, stratify=y_one, groups=g_one
+        )
+    with pytest.raises(ValueError, match="cannot chronologically draw"):
+        _adaptive._episode_fresh(
+            pool_one,
+            6,
+            4,
+            rng,
+            None,
+            stratify=y_one,
+            groups=g_one,
+            chronological=True,
+        )
+
+
+def test_resample_queries_classification_context_compat_and_pickle(
+    model, data, monkeypatch
+):
+    X, y = _as_images(data[0].iloc[:60]), data[1][:60]
+    y_cls = (y > np.median(y)).astype(int)
+    drawn = []
+    orig_episode = encoders._adaptive._episode
+
+    def recorded(*args, **kwargs):
+        pair = orig_episode(*args, **kwargs)
+        drawn.append(pair)
+        return pair
+
+    monkeypatch.setattr(encoders._adaptive, "_episode", recorded)
+    clf_pipe = _pipeline(
+        standins.SoftKNNStandIn(
+            n_estimators=2, task="classification", progress=False
+        ),
+        n_steps=6,
+        patience=None,
+        support_size=20,
+        query_size=8,
+        resample_queries=True,
+        random_state=3,
+    ).fit(X, y_cls)
+    assert len(drawn) == 7
+    for sup_t, q_t in drawn:
+        assert not (set(sup_t.tolist()) & set(q_t.tolist()))
+        assert set(y_cls[sup_t].tolist()) == {0, 1}
+    assert clf_pipe[0].get_params()["reducer"].resample_queries is True
+
+    p_def = _pipeline(model, n_steps=2, random_state=7).fit(X, y)
+    p_off = _pipeline(
+        model, n_steps=2, resample_queries=False, random_state=7
+    ).fit(X, y)
+    pd.testing.assert_frame_equal(p_def[0].transform(X), p_off[0].transform(X))
+
+    seen_reads = []
+    orig_fit = type(model).fit
+
+    def spy_fit(self, X_fit, y_fit, *args, **kwargs):
+        seen_reads.append(np.asarray(y_fit))
+        return orig_fit(self, X_fit, y_fit, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_adaptive, "improves", lambda losses, floor: True)
+        mp.setattr(type(model), "fit", spy_fit)
+        red = encoders.AdaptiveReducer(
+            n_steps=2,
+            learning_rate=1e-2,
+            resample_queries=True,
+            random_state=5,
+        )
+        fitted = _pipeline(model, **red.get_params()).fit(X, y)
+    assert fitted[0].kept_ == "network"
+    np.testing.assert_array_equal(fitted[0].context_rows_, np.arange(len(y)))
+    support = red.split(len(y), np.random.default_rng(5))[0]
+    np.testing.assert_array_equal(seen_reads[1], y[support])
+    np.testing.assert_array_equal(seen_reads[2], y)
+
+    with pytest.raises(TypeError, match="resample_queries must be a bool"):
+        encoders.AdaptiveReducer(resample_queries="yes").check()  # type: ignore[arg-type]
+    assert sklearn_base.clone(red).get_params()["resample_queries"] is True
+    red.set_params(resample_queries=False)
+    assert red.resample_queries is False
+    state = dict(red.__getstate__())
+    state.pop("resample_queries", None)
+    old = encoders.AdaptiveReducer.__new__(encoders.AdaptiveReducer)
+    old.__setstate__(state)
+    assert old.resample_queries is False
+
+
+def _pipeline_with_table(model, table, *, n_columns=3, **reducer):
+    """Pipeline with a 6-channel curve and explicit table handling."""
+    tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=n_columns,
+        reducer=encoders.AdaptiveReducer(**reducer) if reducer else "pca",
+        table=table,
+        statistics=False,
+    )
+    return lazy.make_pipeline(tab, sklearn_base.clone(model))
+
+
+def _fitting_rows(n_rows, random_state=0):
+    """Rows outside validation queries for default AdaptiveReducer split."""
+    _, _, choosing, deciding = encoders.AdaptiveReducer(
+        random_state=random_state
+    ).split(n_rows, np.random.default_rng(random_state))
+    return np.setdiff1d(np.arange(n_rows), np.concatenate([choosing, deciding]))
+
+
+def test_network_options_validation_and_default_identity(model, data):
+    X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
+    for bad in (0, -1, 1.5, "4"):
+        with pytest.raises((TypeError, ValueError)):
+            encoders.AdaptiveReducer(input_components=bad).check()  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="input_components"):
+        encoders.AdaptiveReducer(input_components=True).check()  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="read_passed_table must be a bool"):
+        encoders.AdaptiveReducer(read_passed_table=1).check()  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="residual must be a bool"):
+        encoders.AdaptiveReducer(residual="yes").check()  # type: ignore[arg-type]
+    mod = torch.nn.Linear(8, 3).double()
+    for kwargs in (
+        {"input_components": 2},
+        {"read_passed_table": True},
+        {"residual": True},
+    ):
+        with pytest.raises(ValueError, match="network='mlp'"):
+            encoders.AdaptiveReducer(network=mod, **kwargs).check()
+    p_def = _pipeline(model, n_steps=2, random_state=7).fit(X, y)
+    p_exp = _pipeline(
+        model,
+        n_steps=2,
+        random_state=7,
+        input_components=None,
+        read_passed_table=False,
+        residual=False,
+    ).fit(X, y)
+    pd.testing.assert_frame_equal(
+        p_def[0].transform(X_test), p_exp[0].transform(X_test)
+    )
+
+
+@pytest.mark.parametrize("architecture", _adaptive.ARCHITECTURES)
+@pytest.mark.parametrize("input_components", [None, 3])
+@pytest.mark.parametrize(
+    ("table", "read_passed_table"),
+    [
+        ("reduce", False),
+        ("keep", False),
+        ("keep", True),
+        ("corr", False),
+    ],
+)
+def test_residual_step_zero_matches_default_in_float64(
+    model,
+    data,
+    beaten,
+    architecture,
+    input_components,
+    table,
+    read_passed_table,
+):
+    X, y, X_test = (
+        _as_images(data[0]).copy(),
+        data[1],
+        _as_images(data[2]).copy(),
+    )
+    X.iloc[3, X.columns.get_loc("curve")] = None
+    X_test.iloc[1, X_test.columns.get_loc("curve")] = None
+    _, _, choosing, deciding = encoders.AdaptiveReducer(random_state=0).split(
+        len(y), np.random.default_rng(0)
+    )
+    fitting = np.setdiff1d(
+        np.arange(len(y)), np.concatenate([choosing, deciding])
+    )
+    num_col = X.columns.get_loc("number")
+    X.iloc[fitting[2], num_col] = np.nan
+    X.iloc[choosing[0], num_col] = np.nan
+    X_test.iloc[2, X_test.columns.get_loc("number")] = np.nan
+    tab_def = _pipeline_with_table(model, table)[0].fit(
+        X.iloc[fitting], y[fitting]
+    )
+    pipe_res = _pipeline_with_table(
+        model,
+        table,
+        architecture=architecture,
+        input_components=input_components,
+        read_passed_table=read_passed_table,
+        residual=True,
+        n_steps=0,
+        random_state=0,
+    ).fit(X, y)
+    tab_res = pipe_res[0]
+    assert tab_res.kept_ == "network" and tab_res.best_step_ == 0
+    for frame, miss_row in ((X, fitting[2]), (X_test, 2)):
+        got_df = tab_res.transform(frame)
+        exp_df = tab_def.transform(frame)
+        if table == "corr":
+            assert "remainder__number" in exp_df.columns
+            assert np.isnan(exp_df["remainder__number"].iloc[miss_row])
+            assert np.isnan(got_df.iloc[miss_row, -1])
+        got = got_df.to_numpy(dtype=np.float64)
+        exp = exp_df.to_numpy(dtype=np.float64)
+        assert got.shape == exp.shape
+        np.testing.assert_array_equal(np.isnan(got), np.isnan(exp))
+        ok = ~np.isnan(exp)
+        np.testing.assert_allclose(got[ok], exp[ok], rtol=0.0, atol=1e-10)
+
+
+def test_residual_corr_missing_table_cells_fill_and_pickle(
+    model, data, monkeypatch
+):
+    X, y, X_test = (
+        _as_images(data[0]).copy(),
+        data[1],
+        _as_images(data[2]).copy(),
+    )
+    fitting = _fitting_rows(len(y), random_state=0)
+    _, _, choosing, _ = encoders.AdaptiveReducer(random_state=0).split(
+        len(y), np.random.default_rng(0)
+    )
+    miss_fit = int(fitting[2])
+    miss_val = int(choosing[0])
+    num_col = X.columns.get_loc("number")
+    X.iloc[miss_fit, num_col] = np.nan
+    X.iloc[miss_val, num_col] = np.nan
+    X_test.iloc[2, X_test.columns.get_loc("number")] = np.nan
+    monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: True)
+    diff_mod = encoders._adaptive.differentiable
+
+    # reads_missing=False (fill=0.0): training sees finite 0.0, transform NaN.
+    seen_zero = []
+    orig_density = diff_mod.density
+
+    def record_zero(backend, label, query, context, y_context, **kwargs):
+        seen_zero.append((query.detach().numpy(), context.detach().numpy()))
+        return orig_density(backend, label, query, context, y_context, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(diff_mod, "reads_missing", lambda est: False)
+        mp.setattr(diff_mod, "density", record_zero)
+        pipe_zero = _pipeline_with_table(
+            model,
+            "corr",
+            residual=True,
+            n_steps=2,
+            learning_rate=1e-2,
+            random_state=0,
+        ).fit(X, y)
+    assert pipe_zero[0].kept_ == "network"
+    assert seen_zero and all(
+        np.isfinite(q).all() and np.isfinite(c).all() for q, c in seen_zero
+    )
+    out_zero = pipe_zero[0].transform(X_test)
+    assert np.isnan(out_zero.iloc[2, -1])
+
+    # reads_missing=True (fill=NaN): training carries NaN and pickle matches.
+    seen_nan = []
+
+    def record_nan(backend, label, query, context, y_context, **kwargs):
+        seen_nan.append((query.detach().numpy(), context.detach().numpy()))
+        return orig_density(backend, label, query, context, y_context, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(diff_mod, "reads_missing", lambda est: True)
+        mp.setattr(diff_mod, "density", record_nan)
+        pipe_nan = _pipeline_with_table(
+            model,
+            "corr",
+            residual=True,
+            n_steps=2,
+            learning_rate=1e-2,
+            random_state=0,
+        ).fit(X, y)
+    assert pipe_nan[0].kept_ == "network"
+    assert any(np.isnan(q[:, -1]).any() for q, _ in seen_nan)
+    expected = pipe_nan[0].transform(X_test)
+    assert np.isnan(expected.iloc[2, -1])
+    restored = pickle.loads(pickle.dumps(pipe_nan[0]))
+    pd.testing.assert_frame_equal(restored.transform(X_test), expected)
+
+
+def test_residual_trains_handles_categorical_corr_and_failed_refit(
+    model, data, monkeypatch
+):
+    X, y = _as_images(data[0]), data[1]
+    monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: True)
+    pipe = _pipeline(
+        model,
+        architecture="separate",
+        input_components=3,
+        residual=True,
+        n_steps=5,
+        learning_rate=1e-2,
+        random_state=0,
+    ).fit(X, y)
+    tab = pipe[0]
+    assert tab.kept_ == "network"
+    assert np.isfinite(tab.history_["train_nll"]).all()
+    assert any(
+        np.any(w != 0.0)
+        for name, w in tab.network_.items()
+        if name.startswith("output")
+    )
+    # Refit failure (< 2 present items in fitting) warns and keeps default.
+    X_sparse = X.copy()
+    fitting = _fitting_rows(len(y), random_state=0)
+    X_sparse.iloc[fitting[1:], X_sparse.columns.get_loc("curve")] = None
+    with pytest.warns(lazy.LazyWarning, match="cannot be fitted again"):
+        failed = _pipeline(model, residual=True, n_steps=2, random_state=0).fit(
+            X_sparse, y
+        )
+    assert failed[0].kept_ == "default"
+    assert np.isnan(failed[0].default_loss_)
+
+
+@pytest.mark.parametrize("architecture", ["separate", "joint"])
+@pytest.mark.parametrize("with_numeric", [False, True])
+def test_residual_categorical_corr_with_missing_item_step_0(
+    model, data, beaten, architecture, with_numeric
+):
+    X_base, y_raw = _as_images(data[0]), data[1]
+    y = y_raw.copy()
+    X = X_base.copy()
+    cat_vals = np.where(y > np.median(y), "a", "b")
+    X["cat"] = pd.Categorical(cat_vals)
+    y = y + np.where(cat_vals == "a", 2.0, -2.0)
+    if with_numeric:
+        num = 0.8 * y + np.linspace(-0.5, 0.5, len(y))
+        num[1] = np.nan
+        X["num"] = num
+    # Missing item row: item NaNs stay NaN while cat output stays finite.
+    X.iloc[0, X.columns.get_loc("curve")] = None
+
+    fitting = _fitting_rows(len(y), random_state=0)
+    default_tab = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=4,
+        table="corr",
+        statistics=False,
+        random_state=0,
+    ).fit(X.iloc[fitting], y[fitting])
+    default_df = default_tab.transform(X)
+    assert "remainder__cat" in default_df.columns
+    if with_numeric:
+        assert "remainder__num" in default_df.columns
+    cat_col_idx = int(default_df.columns.get_loc("remainder__cat"))
+    other_cols = [i for i in range(default_df.shape[1]) if i != cat_col_idx]
+    default_other = default_df.iloc[:, other_cols].to_numpy(dtype=np.float64)
+    assert default_tab._map.table_passes
+
+    plain = _pipeline_with_table(
+        model,
+        "corr",
+        n_columns=4,
+        architecture=architecture,
+        residual=False,
+        n_steps=0,
+        random_state=0,
+    ).fit(X, y)
+    assert plain[0].kept_ == "network"
+    plain_out = plain[0].transform(X).to_numpy(dtype=np.float64)
+
+    res = _pipeline_with_table(
+        model,
+        "corr",
+        n_columns=4,
+        architecture=architecture,
+        residual=True,
+        n_steps=0,
+        random_state=0,
+    ).fit(X, y)
+    assert res[0].kept_ == "network"
+    res_out = res[0].transform(X).to_numpy(dtype=np.float64)
+
+    # Every non-categorical column equals the fitting-only default (NaNs kept).
+    np.testing.assert_allclose(
+        res_out[:, other_cols],
+        default_other,
+        atol=1e-10,
+        rtol=0.0,
+        equal_nan=True,
+    )
+    if with_numeric:
+        num_col_idx = int(default_df.columns.get_loc("remainder__num"))
+        assert np.isnan(res_out[1, num_col_idx])
+    # Item columns on the missing row stay NaN for separate architecture.
+    if architecture == "separate":
+        item_cols = [
+            i
+            for i, origin in enumerate(res[0].origins_)
+            if origin != ("table", None)
+        ]
+        assert np.isnan(res_out[0, item_cols]).all()
+    # Categorical output comes from the network alone (matches residual=False).
+    np.testing.assert_allclose(
+        res_out[:, cat_col_idx],
+        plain_out[:, cat_col_idx],
+        atol=1e-12,
+        rtol=0.0,
+    )
+    assert np.all(np.isfinite(res_out[:, cat_col_idx]))
+    assert np.std(res_out[:, cat_col_idx]) > 0.0
+
+    # Also trains cleanly for 2 steps.
+    trained = _pipeline_with_table(
+        model,
+        "corr",
+        n_columns=4,
+        architecture=architecture,
+        residual=True,
+        n_steps=2,
+        learning_rate=1e-2,
+        random_state=0,
+    ).fit(X, y)
+    assert np.isfinite(trained[0].history_["train_nll"]).all()
+
+
+@pytest.mark.parametrize("architecture", _adaptive.ARCHITECTURES)
+def test_input_components_shrinks_weights_masks_missing_and_isolates_val(
+    model, data, beaten, architecture
+):
+    X, y, X_test = (
+        _as_images(data[0]).copy(),
+        data[1],
+        _as_images(data[2]).copy(),
+    )
+    X_test.iloc[0, X_test.columns.get_loc("curve")] = None
+    pipe = _pipeline(
+        model,
+        architecture=architecture,
+        input_components=3,
+        hidden=16,
+        n_steps=3,
+        block_dropout=0.3,
+        random_state=0,
+    ).fit(X, y)
+    tab = pipe[0]
+    net = tab._map
+    assert net.input_projection is not None
+    mean_0, basis_0 = net.input_projection[0]
+    assert basis_0.shape == (3, 6)
+    assert net.input_projection[1] is None  # Table stays unprojected.
+    if architecture in ("separate", "shared"):
+        assert tab.network_["hidden0_weight"].shape == (16, 3)
+    elif architecture == "joint":
+        # 3 PCs + 1 table + 1 mask.
+        assert tab.network_["hidden_weight"].shape == (16, 5)
+    else:
+        assert tab.network_["output_weight"].shape == (3, 5)
+
+    # Validation rows must not affect fitting-only input PCA or step-0 weights.
+    _, _, choosing, deciding = encoders.AdaptiveReducer(random_state=0).split(
+        len(y), np.random.default_rng(0)
+    )
+    val_rows = np.concatenate([choosing, deciding])
+    X_pert = X.copy()
+    for pos in val_rows:
+        X_pert.iloc[pos, X_pert.columns.get_loc("curve")] = np.full(
+            (1, 1, 6), 100.0
+        )
+    p0 = _pipeline(
+        model,
+        architecture=architecture,
+        input_components=3,
+        n_steps=0,
+        random_state=0,
+    ).fit(X, y)[0]
+    p1 = _pipeline(
+        model,
+        architecture=architecture,
+        input_components=3,
+        n_steps=0,
+        random_state=0,
+    ).fit(X_pert, y)[0]
+    np.testing.assert_allclose(
+        p0._map.input_projection[0][0], p1._map.input_projection[0][0]
+    )
+    np.testing.assert_allclose(
+        p0._map.input_projection[0][1], p1._map.input_projection[0][1]
+    )
+    for name in p0.network_:
+        np.testing.assert_allclose(p0.network_[name], p1.network_[name])
+
+    # Missing item maps to exact 0.0 after projection (not -mean @ basis.T).
+    joined_miss = np.zeros((2, 7), dtype=np.float64)
+    absent_miss = np.array([[True], [False]])
+    proj = net._project_inputs(joined_miss, absent_miss)
+    np.testing.assert_array_equal(proj[0, :3], 0.0)
+    np.testing.assert_allclose(proj[1, :3], -mean_0 @ basis_0.T)
+
+    # Gradients flow through _forward_leaves back to raw item leaf.
+    leaves, through, _ = tab._leaves(X_test.iloc[1:4], X, True, "tabularizer")
+    tensors = [
+        torch.tensor(leaf.queries, dtype=torch.float64, requires_grad=True)
+        for leaf in leaves
+    ]
+    out = tab._forward_leaves(tensors, through)
+    out.sum().backward()
+    assert tensors[0].grad is not None
+    assert float(tensors[0].grad.abs().sum()) > 0.0
+
+
+@pytest.mark.parametrize("architecture", _adaptive.ARCHITECTURES)
+def test_read_passed_table_conditions_network_and_passes_raw_table(
+    model, data, beaten, architecture
+):
+    X, y, X_test = (
+        _as_images(data[0]).copy(),
+        data[1],
+        _as_images(data[2]).copy(),
+    )
+    p_on = _pipeline_with_table(
+        model,
+        "keep",
+        architecture=architecture,
+        read_passed_table=True,
+        n_steps=2,
+        learning_rate=1e-2,
+        random_state=0,
+    ).fit(X, y)
+    p_off = _pipeline_with_table(
+        model,
+        "keep",
+        architecture=architecture,
+        read_passed_table=False,
+        n_steps=2,
+        learning_rate=1e-2,
+        random_state=0,
+    ).fit(X, y)
+    tab_on, tab_off = p_on[0], p_off[0]
+    assert tab_on.mixes_columns is True
+    assert tab_on.methods_["table", None] == ("pass", 1)
+    out_on = tab_on.transform(X_test)
+    np.testing.assert_array_equal(
+        out_on["remainder__number"].to_numpy(), X_test["number"].to_numpy()
+    )
+
+    X_shift = X_test.copy()
+    X_shift["number"] = X_shift["number"] + 10.0
+    out_on_shift = tab_on.transform(X_shift)
+    out_off = tab_off.transform(X_test)
+    out_off_shift = tab_off.transform(X_shift)
+    item_cols_on = [c for c in out_on.columns if c != "remainder__number"]
+    item_cols_off = [c for c in out_off.columns if c != "remainder__number"]
+    assert (
+        np.max(
+            np.abs(
+                out_on[item_cols_on].to_numpy()
+                - out_on_shift[item_cols_on].to_numpy()
+            )
+        )
+        > 1e-4
+    )
+    np.testing.assert_array_equal(
+        out_off[item_cols_off].to_numpy(),
+        out_off_shift[item_cols_off].to_numpy(),
+    )
+
+    # Gradients flow from network item outputs to passing table leaf.
+    leaves, through, _ = tab_on._leaves(X_test.iloc[:4], X, True, "tabularizer")
+    tensors = [
+        torch.tensor(leaf.queries, dtype=torch.float64, requires_grad=True)
+        for leaf in leaves
+    ]
+    out = tab_on._forward_leaves(tensors, through)
+    out[:, :-1].sum().backward()
+    assert tensors[-1].grad is not None
+    assert float(tensors[-1].grad.abs().sum()) > 0.0
+
+    # Granularity reports item outputs as reading the passing table too.
+    described = _granularity._through_tabularizer(
+        tab_on, None, list(out_on.columns)
+    )
+    for col in described[:-1]:
+        assert "number" in col.reads
+
+    # Edge cases: table="keep" with remainder="drop" and table="reduce".
+    tab_drop = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=3,
+        reducer=encoders.AdaptiveReducer(
+            architecture=architecture,
+            read_passed_table=True,
+            n_steps=1,
+            random_state=0,
+        ),
+        table="keep",
+        remainder="drop",
+        statistics=False,
+    )
+    fitted_drop = lazy.make_pipeline(tab_drop, sklearn_base.clone(model)).fit(
+        X, y
+    )
+    assert fitted_drop[0].transform(X_test).shape == (len(X_test), 3)
+    fitted_red = _pipeline_with_table(
+        model,
+        "reduce",
+        architecture=architecture,
+        read_passed_table=True,
+        n_steps=1,
+        random_state=0,
+    ).fit(X, y)
+    assert fitted_red[0].transform(X_test).shape == (len(X_test), 3)
+
+
+def test_network_and_reducer_pickle_backward_compat(model, data, beaten):
+    X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
+    red = encoders.AdaptiveReducer(n_steps=2, random_state=0)
+    r_state = dict(red.__getstate__())
+    for key in _adaptive.NETWORK_SETTINGS:
+        r_state.pop(key, None)
+    old_red = encoders.AdaptiveReducer.__new__(encoders.AdaptiveReducer)
+    old_red.__setstate__(r_state)
+    assert old_red.input_components is None
+    assert old_red.read_passed_table is False
+    assert old_red.residual is False
+
+    fitted = _pipeline(model, n_steps=2, random_state=0).fit(X, y)
+    tab = fitted[0]
+    expected = tab.transform(X_test)
+    net_state = dict(tab._map.__dict__)
+    for key in (
+        "raw_starts",
+        "input_projection",
+        "reads_passed_table",
+        "base_weight",
+        "base_bias",
+        "base_blocks",
+        "base_raw_cols",
+    ):
+        net_state.pop(key, None)
+    old_net = tabularizer._Network.__new__(tabularizer._Network)
+    old_net.__setstate__(net_state)
+    restored = pickle.loads(pickle.dumps(tab))
+    restored._map = old_net
+    pd.testing.assert_frame_equal(restored.transform(X_test), expected)
+
+
+def test_schedule_and_objective_validation_defaults_and_pickle(model, data):
+    X, y, X_test = _as_images(data[0]), data[1], _as_images(data[2])
+    with pytest.raises(ValueError, match="lr_schedule must be one of"):
+        encoders.AdaptiveReducer(lr_schedule="exp").check()
+    for bad in (-1, 1.5, "2"):
+        with pytest.raises((TypeError, ValueError)):
+            encoders.AdaptiveReducer(warmup_steps=bad).check()  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="warmup_steps"):
+        encoders.AdaptiveReducer(warmup_steps=True).check()  # type: ignore[arg-type]
+    for bad in (-0.1, 1.1, "0.5"):
+        with pytest.raises((TypeError, ValueError)):
+            encoders.AdaptiveReducer(min_lr_ratio=bad).check()  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="min_lr_ratio"):
+        encoders.AdaptiveReducer(min_lr_ratio=True).check()  # type: ignore[arg-type]
+    for bad in (-1e-3, float("inf"), float("nan"), "0.1"):
+        with pytest.raises((TypeError, ValueError)):
+            encoders.AdaptiveReducer(min_delta=bad).check()  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="min_delta"):
+        encoders.AdaptiveReducer(min_delta=False).check()  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="validation_objective must be None"):
+        encoders.AdaptiveReducer(validation_objective="mae").check()
+
+    reg = sklearn_base.clone(model).fit(np.zeros((10, 2)), np.arange(10.0))
+    cls_nom = standins.SoftKNNStandIn(
+        n_estimators=2, task="classification", progress=False
+    ).fit(np.zeros((10, 2)), np.array(["a", "b"] * 5))
+    with pytest.raises(ValueError, match="validation_objective='log_loss'"):
+        encoders.AdaptiveReducer(
+            validation_objective="log_loss"
+        ).validation_objective_for(reg)
+    with pytest.raises(ValueError, match="validation_objective='nll'"):
+        encoders.AdaptiveReducer(
+            validation_objective="nll"
+        ).validation_objective_for(cls_nom)
+    with pytest.raises(ValueError, match="validation_objective='rps'"):
+        encoders.AdaptiveReducer(
+            validation_objective="rps"
+        ).validation_objective_for(cls_nom)
+
+    p_def = _pipeline(model, n_steps=2, random_state=7).fit(X, y)
+    p_exp = _pipeline(
+        model,
+        n_steps=2,
+        random_state=7,
+        lr_schedule="constant",
+        warmup_steps=0,
+        min_lr_ratio=0.0,
+        min_delta=0.0,
+        validation_objective=None,
+    ).fit(X, y)
+    pd.testing.assert_frame_equal(
+        p_def[0].transform(X_test), p_exp[0].transform(X_test)
+    )
+
+    red = encoders.AdaptiveReducer(n_steps=2, random_state=0)
+    state = dict(red.__getstate__())
+    for key in _adaptive.SCHEDULE_SETTINGS:
+        state.pop(key, None)
+    old = encoders.AdaptiveReducer.__new__(encoders.AdaptiveReducer)
+    old.__setstate__(state)
+    for key, val in _adaptive.SCHEDULE_SETTINGS.items():
+        assert getattr(old, key) == val
+
+
+def test_lr_schedule_closed_form_and_optimizer_rates(model, data, monkeypatch):
+    # Closed-form checks for _lr_factor across edge cases.
+    assert _adaptive._lr_factor(0, 0, "cosine", 3, 0.1) == 1.0
+    assert _adaptive._lr_factor(0, 1, "cosine", 0, 0.1) == 1.0
+    assert _adaptive._lr_factor(0, 1, "linear", 0, 0.1) == 1.0
+    assert _adaptive._lr_factor(0, 4, "constant", 0, 0.2) == 1.0
+    # Warm-up >= n_steps ramps strictly linearly to 1.0.
+    for step in range(4):
+        np.testing.assert_allclose(
+            _adaptive._lr_factor(step, 4, "cosine", 10, 0.1),
+            (step + 1) / 4,
+            atol=1e-15,
+        )
+    # Cosine and linear with warm-up match closed forms exactly.
+    for step in range(8):
+        if step < 3:
+            exp_cos = (step + 1) / 3
+            exp_lin = (step + 1) / 3
+        else:
+            prog = (step - 3) / 5
+            exp_cos = 0.1 + 0.5 * 0.9 * (1.0 + np.cos(np.pi * prog))
+            exp_lin = 0.1 + 0.9 * (1.0 - prog)
+        np.testing.assert_allclose(
+            _adaptive._lr_factor(step, 8, "cosine", 3, 0.1), exp_cos, atol=1e-15
+        )
+        np.testing.assert_allclose(
+            _adaptive._lr_factor(step, 8, "linear", 3, 0.1), exp_lin, atol=1e-15
+        )
+
+    X, y = _as_images(data[0].iloc[:60]), data[1][:60]
+    monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: True)
+    seen_lrs: list[float] = []
+    orig_step = torch.optim.AdamW.step
+
+    def spy_step(self, closure=None):
+        seen_lrs.append(float(self.param_groups[0]["lr"]))
+        return orig_step(self, closure)
+
+    monkeypatch.setattr(torch.optim.AdamW, "step", spy_step)
+    lr = 2e-2
+    _pipeline(
+        model,
+        n_steps=8,
+        learning_rate=lr,
+        lr_schedule="cosine",
+        warmup_steps=3,
+        min_lr_ratio=0.1,
+        patience=None,
+        random_state=0,
+    ).fit(X, y)
+    assert len(seen_lrs) == 8
+    expected_cos = [
+        lr * _adaptive._lr_factor(s, 8, "cosine", 3, 0.1) for s in range(8)
+    ]
+    np.testing.assert_allclose(seen_lrs, expected_cos, rtol=0.0, atol=1e-15)
+
+    seen_lrs.clear()
+    _pipeline(
+        model,
+        n_steps=6,
+        learning_rate=lr,
+        lr_schedule="linear",
+        warmup_steps=2,
+        min_lr_ratio=0.2,
+        patience=None,
+        random_state=0,
+    ).fit(X, y)
+    assert len(seen_lrs) == 6
+    expected_lin = [
+        lr * _adaptive._lr_factor(s, 6, "linear", 2, 0.2) for s in range(6)
+    ]
+    np.testing.assert_allclose(seen_lrs, expected_lin, rtol=0.0, atol=1e-15)
+
+    # Custom torch.nn.Module also supports lr_schedule + warmup_steps.
+    seen_lrs.clear()
+    mod = torch.nn.Linear(8, 3).double()
+    tab_mod = lazy.Tabularizer(
+        {"curve": lazy.image.Pixels(size=1, n_channels=6)},
+        n_columns=3,
+        reducer=encoders.AdaptiveReducer(
+            network=mod,
+            n_steps=4,
+            learning_rate=lr,
+            lr_schedule="cosine",
+            warmup_steps=2,
+            min_lr_ratio=0.1,
+            weight_decay=1e-2,
+            patience=None,
+            random_state=0,
+        ),
+        table="reduce",
+        statistics=False,
+    )
+    lazy.make_pipeline(tab_mod, sklearn_base.clone(model)).fit(X, y)
+    assert len(seen_lrs) == 4
+    np.testing.assert_allclose(
+        seen_lrs,
+        [lr * _adaptive._lr_factor(s, 4, "cosine", 2, 0.1) for s in range(4)],
+        rtol=0.0,
+        atol=1e-15,
+    )
+
+
+def test_min_delta_and_warmup_control_early_stopping(model, data, monkeypatch):
+    X, y = _as_images(data[0].iloc[:60]), data[1][:60]
+    diff_mod = encoders._adaptive.differentiable
+    orig_density = diff_mod.density
+
+    class _FakeValDensity:
+        def __init__(self, val):
+            self._val = val
+
+        def log_prob(self, targets):
+            return torch.full((len(targets),), -self._val, dtype=torch.float64)
+
+    def _run(seq, **kwargs):
+        idx = [0]
+
+        def fake_density(backend, label, query, context, y_context, **kw):
+            if not torch.is_grad_enabled():
+                v = seq[min(idx[0], len(seq) - 1)]
+                idx[0] += 1
+                return _FakeValDensity(v)
+            return orig_density(backend, label, query, context, y_context, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(diff_mod, "density", fake_density)
+            mp.setattr(_adaptive, "improves", lambda losses, floor: True)
+            pipe = _pipeline(model, **kwargs).fit(X, y)
+        return pipe[0]
+
+    slow = [1.0 - 0.001 * k for k in range(10)]
+    t_zero = _run(
+        slow,
+        n_steps=6,
+        validate_first=0,
+        validate_every=1,
+        patience=2,
+        min_delta=0.0,
+    )
+    assert len(t_zero.history_) == 7 and t_zero.best_step_ == 6
+
+    t_delta = _run(
+        slow,
+        n_steps=6,
+        validate_first=0,
+        validate_every=1,
+        patience=2,
+        min_delta=0.01,
+    )
+    assert len(t_delta.history_) == 3 and t_delta.best_step_ == 2
+
+    # Cumulative drop crosses 1.0 - 0.01 at step 2, resetting patience.
+    cum = [1.000, 0.994, 0.988, 0.987, 0.986, 0.985, 0.984]
+    t_cum = _run(
+        cum,
+        n_steps=6,
+        validate_first=0,
+        validate_every=1,
+        patience=2,
+        min_delta=0.01,
+    )
+    assert len(t_cum.history_) == 5 and t_cum.best_step_ == 4
+
+    # Early stopping waits until max(validate_first, warmup_steps).
+    rising = [1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7]
+    t_warm = _run(
+        rising,
+        n_steps=7,
+        validate_first=0,
+        validate_every=1,
+        warmup_steps=5,
+        patience=2,
+    )
+    assert len(t_warm.history_) == 6 and t_warm.best_step_ == 0
+
+
+def test_decoupled_validation_objective_and_out_of_bucket(
+    model, data, monkeypatch
+):
+    X, y = _as_images(data[0]), data[1]
+    monkeypatch.setattr(_adaptive, "improves", lambda losses, floor: True)
+    for train_obj, val_obj in (("nll", "crps"), ("crps", "nll")):
+        reducer = encoders.AdaptiveReducer(
+            objective=train_obj,
+            validation_objective=val_obj,
+            n_steps=3,
+            learning_rate=1e-2,
+            random_state=3,
+        )
+        fitted = _pipeline(model, **reducer.get_params()).fit(X, y)
+        tab = fitted[0]
+        assert list(tab.history_.columns) == [
+            f"train_{train_obj}",
+            f"validation_{val_obj}",
+        ]
+        support, queries, _, deciding = reducer.split(
+            len(y), np.random.default_rng(reducer.random_state)
+        )
+        _, _, choosing, _ = reducer.split(
+            len(y), np.random.default_rng(reducer.random_state)
+        )
+        fitting = np.setdiff1d(np.arange(len(y)), [*choosing, *deciding])
+        apart = _pipeline(model)[0].fit(X.iloc[fitting], y[fitting])
+        columns = apart.transform(X)
+        reads = _adaptive.default_context(
+            support, queries, len(y), reducer.random_state
+        )
+        grid = (
+            sklearn_base.clone(model)
+            .fit(columns.iloc[support], y[support])
+            .grid
+        )
+        oracle = _predicted_loss(
+            model, columns, y, reads, deciding, val_obj, grid
+        )
+        np.testing.assert_allclose(tab.default_loss_, oracle, rtol=1e-10)
+
+    # Out-of-bucket validation target: val NLL is inf, val CRPS stays finite.
+    y_oob = y.copy()
+    _, _, choosing, _ = encoders.AdaptiveReducer(random_state=3).split(
+        len(y), np.random.default_rng(3)
+    )
+    y_oob[choosing[0]] = 1e4
+    p_nll = _pipeline(
+        model,
+        objective="nll",
+        validation_objective="nll",
+        n_steps=3,
+        learning_rate=1e-2,
+        random_state=3,
+    ).fit(X, y_oob)
+    assert not np.isfinite(p_nll[0].history_["validation_nll"]).any()
+    p_crps = _pipeline(
+        model,
+        objective="nll",
+        validation_objective="crps",
+        n_steps=3,
+        learning_rate=1e-2,
+        random_state=3,
+    ).fit(X, y_oob)
+    assert p_crps[0].kept_ == "network"
+    assert np.isfinite(p_crps[0].history_["validation_crps"]).all()
+
+    # Quantile backend fake trains cleanly under both CRPS and NLL.
+    tabicl_model = fakes.install("tabicl", monkeypatch, from_views=True)(
+        n_estimators=2, device="cpu", progress=False
+    )
+    for obj in ("crps", "nll"):
+        p_q = _pipeline(
+            tabicl_model,
+            objective=obj,
+            n_steps=2,
+            learning_rate=1e-2,
+            random_state=0,
+        ).fit(X, y)
+        assert np.isfinite(p_q[0].history_[f"train_{obj}"]).all()
+
+    # Classification decoupled objective: log_loss training, brier validation.
+    y_cls = (y > np.median(y)).astype(int)
+    clf_pipe = _pipeline(
+        standins.SoftKNNStandIn(
+            n_estimators=2, task="classification", progress=False
+        ),
+        objective="log_loss",
+        validation_objective="brier",
+        n_steps=2,
+        learning_rate=1e-2,
+        random_state=0,
+    ).fit(X[:80], y_cls[:80])
+    assert list(clf_pipe[0].history_.columns) == [
+        "train_log_loss",
+        "validation_brier",
+    ]
+    assert np.isfinite(clf_pipe[0].history_["validation_brier"]).all()

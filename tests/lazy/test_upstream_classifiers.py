@@ -66,12 +66,13 @@ def tabicl_network(monkeypatch, tmp_path):
     return tiny_classifiers.install_tabicl(monkeypatch, tmp_path)
 
 
-def _upstream_tabicl(model, path):
+def _upstream_tabicl(model, path, *, kv_cache=False):
     """Upstream's classifier at lazy's settings, on its own copy of ``path``.
 
     Args:
         model: A fitted ``TabICLQuantile`` of one regressor.
         path: The checkpoint.
+        kv_cache: Whether upstream keeps a context KV cache.
 
     Returns:
         An unfitted ``tabicl.TabICLClassifier``.
@@ -81,8 +82,8 @@ def _upstream_tabicl(model, path):
         **{
             **model.regressor_.get_params(),
             "model_path": str(path),
-            # Upstream's uncached path, against lazy's cache or not.
-            "kv_cache": False,
+            # Match the route under test (uncached by default).
+            "kv_cache": kv_cache,
         }
     )
 
@@ -433,7 +434,7 @@ def test_tabicl_classifies_as_upstream_on_the_pinned_weights(n_classes):
     pytest.importorskip("tabicl")
     X, labels = _classes(300, n_classes)
     model = lazy.TabICLQuantile(
-        n_estimators=4, device="cpu", progress=False
+        n_estimators=4, kv_cache=False, device="cpu", progress=False
     ).fit(X[:260], labels[:260])
     path = _hub.get_checkpoint("tabicl", "v2:classifier").download()
     upstream = _upstream_tabicl(model, path)
@@ -445,6 +446,25 @@ def test_tabicl_classifies_as_upstream_on_the_pinned_weights(n_classes):
         atol=FLOAT32_ATOL,
     )
     assert model.checkpoint_.name == "tabicl-classifier-v2-20260212.ckpt"
+
+
+@pytest.mark.checkpoint
+def test_tabicl_cached_classifies_as_upstream_on_the_pinned_weights():
+    pytest.importorskip("tabicl")
+    X, labels = _classes(300, 4)
+    model = lazy.TabICLQuantile(
+        n_estimators=4, kv_cache=True, device="cpu", progress=False
+    ).fit(X[:260], labels[:260])
+    assert model.provenance_["kv_cache"] is True
+    path = _hub.get_checkpoint("tabicl", "v2:classifier").download()
+    upstream = _upstream_tabicl(model, path, kv_cache=True)
+    upstream.fit(X[:260], np.searchsorted(model.classes_, labels[:260]))
+    np.testing.assert_allclose(
+        model.predict_proba(X[260:]),
+        upstream.predict_proba(X[260:]),
+        rtol=0,
+        atol=FLOAT32_ATOL,
+    )
 
 
 @pytest.mark.checkpoint
@@ -1120,7 +1140,7 @@ def kumo_network(monkeypatch, tmp_path):
     return tiny_classifiers.install_kumo(monkeypatch, tmp_path)
 
 
-def _upstream_kumo_probs(model, X_query):
+def _upstream_kumo_probs(model, X_query, *, kv_cache=False):
     """Upstream ``KumoTabular`` classification probabilities for group 0."""
     torch = pytest.importorskip("torch")
     handle = model.handles_[0]
@@ -1130,15 +1150,31 @@ def _upstream_kumo_probs(model, X_query):
         X_query, group, model.transformers_[0], model.clippers_[0]
     )
     x_ctx, y_ctx = model._context(handle)
-    out = network(
-        x_context=x_ctx,
-        y_context=y_ctx,
-        x_query=model._features(prepared, handle.categorical),
-        recipe=None if model.class_shuffle else handle.recipe,
-        num_estimators=handle.n_members,
-        estimator_batch_size=kumo._PINNED_RECIPE["estimator_batch_size"],
-        generator=model._generator(handle),
-    )
+    x_query = model._features(prepared, handle.categorical)
+    recipe = None if model.class_shuffle else handle.recipe
+    if kv_cache:
+        with kumo._lending(network):
+            network.fit(
+                x=x_ctx,
+                y=y_ctx,
+                recipe=recipe,
+                num_estimators=handle.n_members,
+                estimator_batch_size=kumo._PINNED_RECIPE[
+                    "estimator_batch_size"
+                ],
+                generator=model._generator(handle),
+            )
+            out = network.predict(x_query)
+    else:
+        out = network(
+            x_context=x_ctx,
+            y_context=y_ctx,
+            x_query=x_query,
+            recipe=recipe,
+            num_estimators=handle.n_members,
+            estimator_batch_size=kumo._PINNED_RECIPE["estimator_batch_size"],
+            generator=model._generator(handle),
+        )
     scores = out.numerical.cpu().double()
     if not model.class_shuffle:
         scores = torch.softmax(scores, dim=-1)
@@ -1475,7 +1511,7 @@ def test_kumo_checkpoint_predicts_as_upstreams_network(n_classes):
     ).fit(X[:60], labels[:60])
     np.testing.assert_allclose(
         model.predict_proba(X[60:]),
-        _upstream_kumo_probs(model, X[60:]),
+        _upstream_kumo_probs(model, X[60:], kv_cache=True),
         rtol=0,
         atol=FLOAT32_ATOL,
     )
@@ -1506,6 +1542,8 @@ def test_limix_checkpoint_cached_matches_uncached_and_upstream_forward():
         rtol=0,
         atol=FLOAT32_ATOL,
     )
+    # Upstream's forward pass has no KV cache; check lazy's streamed KV cache
+    # against lazy's uncached pass, allowing float32 attention rounding.
     np.testing.assert_allclose(
         cached.predict_proba(X[30:]),
         uncached.predict_proba(X[30:]),

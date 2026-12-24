@@ -30,8 +30,9 @@ model = lazy.LazyModel("limix", bag_size=20_000, n_estimators=32)
 Kumo Tabular is the newest of the models. On the four small regression
 benchmarks of {doc}`../tutorials/choosing_a_model`, its large size (the
 default, `version="v1-large"`) had the lowest CRPS on `concrete` and `kin8nm`
-(1.171 vs. 1.204 for TabPFN-3.5 on `concrete`) and tied with its small size
-for the lowest on `yacht`, with a GPU time close to that of TabPFN-3.5. Since
+(1.182 vs. 1.184 for TabPFN-3.5 on `concrete`), while its small size had the
+lowest on `yacht` (0.167, vs. 0.171 for the large size), running in a few
+seconds per dataset on a GPU. Since
 these numbers come from a single split of a few hundred rows, and we have not
 tested Kumo Tabular on contexts as large as those of our own
 photometric-redshift experiments, we recommend it beside TabPFN-3.5 and not in

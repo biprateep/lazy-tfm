@@ -26,8 +26,9 @@ StableAI LimiX".
 ## Classification
 
 `LazyModel("limix")` classifies using the same `LimiX-2.ckpt` weights as regression
-through LimiX-2's 10-class head (`task_type="Classification"`). Targets with
-more than 10 classes raise `ValueError` before any weights load. Matches upstream
+through LimiX-2's 10-class head (`task_type="Classification"`). Under the default
+`class_extension="auto"`, targets with more than 10 classes raise `ValueError`
+before any weights load; pass `class_extension="ecoc"` to extend past 10 classes. Matches upstream
 `LimiXPredictor`'s context-fitted `MinMaxScaler` on finite feature columns and
 balanced class permutations (`class_shuffle=True` by default, or identity order
 when `False`), while reusing lazy's 8-member preprocessing block

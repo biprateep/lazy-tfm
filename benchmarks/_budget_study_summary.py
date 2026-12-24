@@ -264,27 +264,14 @@ def read_results_csv(csv_path: pathlib.Path) -> pd.DataFrame:
             ``n_train``/``n_test`` disagree within a
             ``(stage, dataset, fold, context_size)`` slot.
     """
-    frame = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
-    missing = [col for col in REQUIRED_COLUMNS if col not in frame.columns]
-    if missing:
-        raise ValueError(f"{csv_path} is missing columns: {missing}")
-
-    frame = frame.copy()
-    for col in _FLOAT_COLUMNS:
-        if col not in frame.columns:
-            continue
-        frame[col] = pd.to_numeric(
-            frame[col].replace("", np.nan), errors="raise"
-        )
-
-    for col in ("fold", "context_size", "seed"):
-        frame[col] = pd.to_numeric(frame[col], errors="raise").astype(int)
-
-    for col in ("stage", "dataset", "arm", "backend", "version", "error"):
-        frame[col] = frame[col].astype(str)
-
-    validate_frame(frame, source=str(csv_path))
-    return frame
+    return _common.read_study_csv(
+        csv_path,
+        required_columns=REQUIRED_COLUMNS,
+        key_columns=KEY_COLUMNS,
+        float_columns=_FLOAT_COLUMNS,
+        int_columns=("fold", "context_size", "seed"),
+        str_columns=("stage", "dataset", "arm", "backend", "version", "error"),
+    )
 
 
 def validate_frame(frame: pd.DataFrame, *, source: str = "results") -> None:
@@ -295,31 +282,12 @@ def validate_frame(frame: pd.DataFrame, *, source: str = "results") -> None:
             inconsistent ``n_train``/``n_test`` inside any
             ``(stage, dataset, fold, context_size)`` slot.
     """
-    missing = [col for col in REQUIRED_COLUMNS if col not in frame.columns]
-    if missing:
-        raise ValueError(f"{source} is missing columns: {missing}")
-    if frame.empty:
-        return
-
-    dupes = frame.duplicated(subset=list(KEY_COLUMNS), keep=False)
-    if bool(dupes.any()):
-        sample = frame.loc[dupes, list(KEY_COLUMNS)].iloc[0].to_dict()
-        raise ValueError(f"{source} has duplicate key row: {sample}")
-
-    slot_cols = ["stage", "dataset", "fold", "context_size"]
-    for slot_key, group in frame.groupby(slot_cols, sort=True):
-        valid_tr = group["n_train"].dropna().astype(int).unique()
-        valid_te = group["n_test"].dropna().astype(int).unique()
-        if valid_tr.size > 1:
-            raise ValueError(
-                f"{source} has inconsistent n_train"
-                f" {sorted(valid_tr.tolist())} for slot {slot_key}"
-            )
-        if valid_te.size > 1:
-            raise ValueError(
-                f"{source} has inconsistent n_test {sorted(valid_te.tolist())}"
-                f" for slot {slot_key}"
-            )
+    _common.validate_study_frame(
+        frame,
+        required_columns=REQUIRED_COLUMNS,
+        key_columns=KEY_COLUMNS,
+        source=source,
+    )
 
 
 def _load_manifest_runs(
@@ -336,74 +304,14 @@ def _check_stage_manifest_consistent(
     stage: str,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Filters manifest runs for ``stage`` and checks consistency."""
-    issues: list[str] = []
-    stage_runs = [dict(run) for run in runs if run.get("stage") == stage]
-    if not stage_runs:
-        issues.append(f"manifest has no run entry for stage {stage!r}")
-        return [], issues
-
-    ref = stage_runs[0]
-    ref_commit = str(ref.get("commit", ""))
-    ref_dirty = bool(ref.get("dirty", False))
-    ref_settings = _common._canonical_settings(  # noqa: SLF001 - shared.
-        ref.get("comparison_settings", {})
-    )
-    for run in stage_runs[1:]:
-        cur_settings = _common._canonical_settings(  # noqa: SLF001 - shared.
-            run.get("comparison_settings", {})
-        )
-        diffs = _common._diff_run_keys(  # noqa: SLF001 - shared helper.
-            ref_commit,
-            ref_dirty,
-            ref_settings,
-            str(run.get("commit", "")),
-            bool(run.get("dirty", False)),
-            cur_settings,
-        )
-        if diffs:
-            issues.append(
-                f"stage {stage!r} manifest mixes runs differing in "
-                + ", ".join(diffs)
-            )
-    return stage_runs, issues
+    return _common.check_stage_manifest_consistent(runs, stage)
 
 
 def _expected_models_from_manifest(
     settings: Mapping[str, Any],
 ) -> list[tuple[str, str]]:
     """Extracts expected ``(backend, version)`` pairs from manifest."""
-    models = settings.get("models", [])
-    found: list[tuple[str, str]] = []
-    for entry in models:
-        if isinstance(entry, Mapping):
-            backend = str(entry.get("backend", ""))
-            version = str(entry.get("version", ""))
-        else:
-            backend, _, version = str(entry).partition(":")
-        pair = (backend, version)
-        if backend and pair not in found:
-            found.append(pair)
-    return found
-
-
-def _row_ok(row: Mapping[str, Any], *, require_gpu: bool) -> tuple[bool, str]:
-    """Checks whether a CSV row holds usable finite positive measurements."""
-    err = str(row.get("error", "")).strip()
-    if err:
-        return False, f"error={err!r}"
-    crps = float(row.get("crps", math.nan))
-    if not (math.isfinite(crps) and crps > 0.0):
-        return False, f"non-positive/non-finite crps={crps}"
-    fit_s = float(row.get("fit_seconds", math.nan))
-    score_s = float(row.get("score_seconds", math.nan))
-    total_s = fit_s + score_s
-    if not (math.isfinite(total_s) and total_s > 0.0):
-        return False, f"non-positive/non-finite time={total_s}"
-    if require_gpu:
-        gpu = float(row.get("peak_gpu_mib", math.nan))
-        if not (math.isfinite(gpu) and gpu > 0.0):
-            return False, f"missing/non-positive peak_gpu_mib={gpu}"
-    return True, ""
+    return _common.expected_models_from_manifest(settings)
 
 
 def _check_completeness(
@@ -416,105 +324,18 @@ def _check_completeness(
     require_gpu: bool,
 ) -> list[str]:
     """Verifies every expected slot exists and holds valid measurements."""
-    issues: list[str] = []
-    if not stage_runs:
-        return [f"missing manifest run for stage {stage!r}"]
-
-    settings = stage_runs[0].get("comparison_settings", {})
-    models = _expected_models_from_manifest(settings)
-    if not models:
-        issues.append(f"stage {stage!r} manifest lists no expected models")
-        return issues
-    present_backends = {backend for backend, _ in models}
-    missing_backends = [
-        b for b in REQUIRED_BACKENDS if b not in present_backends
-    ]
-    if missing_backends:
-        issues.append(
-            f"stage {stage!r} manifest omits required backend(s): "
-            f"{missing_backends}"
-        )
-    folds = [int(f) for f in settings.get("folds", [])]
-    if not folds:
-        issues.append(f"stage {stage!r} manifest lists no expected folds")
-        return issues
-    missing_folds = [f for f in REQUIRED_FOLDS if f not in folds]
-    if missing_folds:
-        issues.append(
-            f"stage {stage!r} manifest omits required fold(s): {missing_folds}"
-        )
-    context_sizes = [int(s) for s in settings.get("context_sizes", [])]
-    if not context_sizes:
-        issues.append(
-            f"stage {stage!r} manifest lists no expected context_sizes"
-        )
-        return issues
-    missing_ctx = [c for c in REQUIRED_CONTEXT_SIZES if c not in context_sizes]
-    if missing_ctx:
-        issues.append(
-            f"stage {stage!r} manifest omits required context size(s): "
-            f"{missing_ctx}"
-        )
-    seed = int(settings.get("seed", DEFAULT_SEED))
-
-    covered_tables: set[str] = set()
-    for run in stage_runs:
-        for table in run.get("expected_tables", []):
-            covered_tables.add(str(table))
-    missing_manifest_tables = [
-        table for table in protocol_tables if table not in covered_tables
-    ]
-    if missing_manifest_tables:
-        issues.append(
-            f"stage {stage!r} manifest expected_tables omits "
-            f"{len(missing_manifest_tables)} protocol table(s): "
-            f"{missing_manifest_tables[:5]}"
-        )
-
-    row_index: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for rec in stage_df.to_dict(orient="records"):
-        key = (
-            str(rec["dataset"]),
-            str(rec["backend"]),
-            str(rec["version"]),
-            int(rec["context_size"]),
-            int(rec["fold"]),
-            str(rec["arm"]),
-            int(rec["seed"]),
-        )
-        row_index[key] = rec
-
-    missing_slots: list[str] = []
-    bad_slots: list[str] = []
-    for table in protocol_tables:
-        for backend, version in models:
-            for ctx in context_sizes:
-                for fold in folds:
-                    for arm in expected_arms:
-                        key = (table, backend, version, ctx, fold, arm, seed)
-                        rec = row_index.get(key)
-                        slot = (
-                            f"{table}/{backend}:{version}/ctx={ctx}"
-                            f"/fold={fold}/{arm}"
-                        )
-                        if rec is None:
-                            missing_slots.append(slot)
-                            continue
-                        ok, reason = _row_ok(rec, require_gpu=require_gpu)
-                        if not ok:
-                            bad_slots.append(f"{slot} ({reason})")
-
-    if missing_slots:
-        issues.append(
-            f"missing {len(missing_slots)} expected slot(s) in {stage}: "
-            f"e.g. {', '.join(missing_slots[:5])}"
-        )
-    if bad_slots:
-        issues.append(
-            f"invalid/failed {len(bad_slots)} expected slot(s) in {stage}: "
-            f"e.g. {', '.join(bad_slots[:5])}"
-        )
-    return issues
+    return _common.check_protocol_slots(
+        stage_df,
+        stage,
+        stage_runs,
+        protocol_tables=protocol_tables,
+        expected_arms=expected_arms,
+        required_backends=REQUIRED_BACKENDS,
+        required_folds=REQUIRED_FOLDS,
+        required_context_sizes=REQUIRED_CONTEXT_SIZES,
+        require_gpu=require_gpu,
+        check_refits=False,
+    )
 
 
 def _compute_widths(stage_df: pd.DataFrame) -> dict[str, WidthSummary]:
@@ -571,161 +392,25 @@ def _compute_paired_stats(
         np.isfinite(valid["crps"].to_numpy(dtype=np.float64))
         & (valid["crps"].to_numpy(dtype=np.float64) > 0.0)
     ]
-    join_cols = [
-        "dataset",
-        "backend",
-        "version",
-        "context_size",
-        "fold",
-        "seed",
-    ]
-    base_df = valid.loc[valid["arm"] == baseline].copy()
-    cand_df = valid.loc[valid["arm"] == candidate].copy()
-    if base_df.empty or cand_df.empty:
-        return None
-
-    merged = pd.merge(
-        cand_df[
-            [
-                *join_cols,
-                "crps",
-                "fit_seconds",
-                "score_seconds",
-                "peak_gpu_mib",
-            ]
-        ],
-        base_df[
-            [
-                *join_cols,
-                "crps",
-                "fit_seconds",
-                "score_seconds",
-                "peak_gpu_mib",
-            ]
-        ],
-        on=join_cols,
-        suffixes=("_cand", "_base"),
-        how="inner",
-    )
-    if merged.empty:
-        return None
-
-    merged["log_ratio"] = np.log(
-        merged["crps_cand"].to_numpy(dtype=np.float64)
-        / merged["crps_base"].to_numpy(dtype=np.float64)
-    )
-    merged["time_cand"] = merged["fit_seconds_cand"].to_numpy(
-        dtype=np.float64
-    ) + merged["score_seconds_cand"].to_numpy(dtype=np.float64)
-    merged["time_base"] = merged["fit_seconds_base"].to_numpy(
-        dtype=np.float64
-    ) + merged["score_seconds_base"].to_numpy(dtype=np.float64)
-
-    # Hierarchical average: folds -> context_sizes -> backends -> tables.
-    by_tbs = (
-        merged.groupby(
-            ["dataset", "backend", "version", "context_size"], sort=True
-        )["log_ratio"]
-        .mean()
-        .reset_index()
-    )
-    by_tb = (
-        by_tbs.groupby(["dataset", "backend", "version"], sort=True)[
-            "log_ratio"
-        ]
-        .mean()
-        .reset_index()
-    )
-    by_table = by_tb.groupby("dataset", sort=True)["log_ratio"].mean()
-    table_vals = by_table.to_numpy(dtype=np.float64)
-    mean_log = float(np.mean(table_vals))
-    geom_ratio = float(math.exp(mean_log))
-    ci_lo, ci_hi = _common.paired_bootstrap_ci(
-        table_vals, n_boot=BOOTSTRAP_DRAWS, seed=BOOTSTRAP_SEED
-    )
-
-    per_ctx_table = (
-        by_tbs.groupby(["dataset", "context_size"], sort=True)["log_ratio"]
-        .mean()
-        .reset_index()
-    )
-    per_ctx_means = per_ctx_table.groupby("context_size", sort=True)[
-        "log_ratio"
-    ].mean()
-    per_context_geom: dict[int, float] = {}
-    for ctx, val in per_ctx_means.items():
-        per_context_geom[int(ctx)] = float(math.exp(float(val)))
-
-    per_table_geom: dict[str, float] = {}
-    worse_tables: list[str] = []
-    for table, val in by_table.items():
-        ratio = float(math.exp(float(val)))
-        per_table_geom[str(table)] = ratio
-        if ratio > CONFIRM_TABLE_WORSE_RATIO:
-            worse_tables.append(str(table))
-
-    time_cand = merged["time_cand"].to_numpy(dtype=np.float64)
-    time_base = merged["time_base"].to_numpy(dtype=np.float64)
-    finite_time = (
-        np.isfinite(time_cand)
-        & np.isfinite(time_base)
-        & (time_cand > 0.0)
-        & (time_base > 0.0)
-    )
-    if bool(finite_time.any()):
-        time_ratio = float(
-            np.median(time_cand[finite_time])
-            / np.median(time_base[finite_time])
-        )
-        med_paired_time = float(
-            np.median(time_cand[finite_time] / time_base[finite_time])
-        )
-    else:
-        time_ratio = float("nan")
-        med_paired_time = float("nan")
-
-    gpu_cand = merged["peak_gpu_mib_cand"].to_numpy(dtype=np.float64)
-    gpu_base = merged["peak_gpu_mib_base"].to_numpy(dtype=np.float64)
-    finite_gpu = (
-        np.isfinite(gpu_cand)
-        & np.isfinite(gpu_base)
-        & (gpu_cand > 0.0)
-        & (gpu_base > 0.0)
-    )
-    if bool(finite_gpu.any()):
-        gpu_ratio = float(
-            np.max(gpu_cand[finite_gpu]) / np.max(gpu_base[finite_gpu])
-        )
-        med_paired_gpu = float(
-            np.median(gpu_cand[finite_gpu] / gpu_base[finite_gpu])
-        )
-    else:
-        gpu_ratio = float("nan")
-        med_paired_gpu = float("nan")
-
-    return CandidateStats(
-        candidate=candidate,
-        n_tables=int(len(by_table)),
-        mean_log_ratio=mean_log,
-        geom_ratio=geom_ratio,
-        pct_change=(geom_ratio - 1.0) * 100.0,
-        ci_log_low=ci_lo,
-        ci_log_high=ci_hi,
-        ci_geom_low=(
-            float(math.exp(ci_lo)) if math.isfinite(ci_lo) else math.nan
+    metrics = _common.paired_log_ratio_metrics(
+        valid,
+        candidate,
+        baseline,
+        slot_cols=(
+            "dataset",
+            "backend",
+            "version",
+            "context_size",
+            "fold",
+            "seed",
         ),
-        ci_geom_high=(
-            float(math.exp(ci_hi)) if math.isfinite(ci_hi) else math.nan
-        ),
-        per_context_geom_ratios=per_context_geom,
-        per_table_geom_ratios=per_table_geom,
-        n_tables_worse_2pct=len(worse_tables),
-        worse_tables_2pct=tuple(sorted(worse_tables)),
-        time_ratio=time_ratio,
-        median_paired_time_ratio=med_paired_time,
-        gpu_mem_ratio=gpu_ratio,
-        median_paired_gpu_mem_ratio=med_paired_gpu,
+        worse_ratio=CONFIRM_TABLE_WORSE_RATIO,
+        n_boot=BOOTSTRAP_DRAWS,
+        seed=BOOTSTRAP_SEED,
     )
+    if metrics is None:
+        return None
+    return CandidateStats(candidate=candidate, **metrics)
 
 
 def summarize_selection(

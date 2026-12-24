@@ -37,7 +37,9 @@ build (see {doc}`../installation`).
 `LazyModel("tabfm")` classifies directly through upstream's `TabFMClassifier`
 head on the same `classification` checkpoint already pinned for regression, so no
 second checkpoint downloads (`v1.0` and `v1.1`). Both versions natively classify
-up to 10 classes (targets with more raise `ValueError` before any weights load).
+up to 10 classes (under the default `class_extension="auto"`, targets with more
+raise `ValueError` before any weights load; pass `class_extension="ecoc"` to
+extend past 10 classes).
 Members share upstream's `class_shift=True` cyclic shifts (`class_shuffle=False`
 turns them off), average logits across members, and divide by
 `softmax_temperature` (0.9 by default) before the softmax. With `kv_cache=True`
