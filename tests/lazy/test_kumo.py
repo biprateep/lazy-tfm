@@ -1247,7 +1247,10 @@ def test_kumo_with_a_constant_context_gives_the_quantiles_of_a_whole_pass(
         *args, lambda density: density.locs, constant=True
     )
     torch.testing.assert_close(cached[0], whole[0], rtol=0, atol=1e-5 * y.std())
-    torch.testing.assert_close(cached[1], whole[1], rtol=1e-4, atol=1e-5)
+    # The two passes may round differently, by processor. Moving the queries by
+    # one float32 rounding step (6e-8) moves this gradient by up to 3.9e-4 of
+    # its value (#1010), so the limit is 2.5 times that.
+    torch.testing.assert_close(cached[1], whole[1], rtol=1e-3, atol=1e-5)
     fakes.assert_no_gradient_in_gaps(cached[1], X[100:])
 
 
