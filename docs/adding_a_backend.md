@@ -489,6 +489,7 @@ class MyModelHistogram(_ensemble.ContextEnsembleEstimator):
         task: str = "auto",
         class_shuffle: bool = True,
         class_prior: Any = "context",
+        class_extension: str = "auto",
     ):
         self.version = version
         self.n_estimators = n_estimators
@@ -510,6 +511,7 @@ class MyModelHistogram(_ensemble.ContextEnsembleEstimator):
         self.task = task
         self.class_shuffle = class_shuffle
         self.class_prior = class_prior
+        self.class_extension = class_extension
 
     def _fit_group(
         self,

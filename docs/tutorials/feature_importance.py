@@ -363,9 +363,9 @@ pd.concat([top, neighbours], axis=1).round(2)
 # model's grid for regression), or on request the CDE loss, the NLL
 # and the predicted mean, of each row to the features, so it shows which
 # features drive the uncertainty of a prediction as well as its value.
-# Permutation importance keeps the fitted model and needs no context. Shapley
-# values by refit, the default when a context is given, remove a feature the
-# same way on every backend.
+# Permutation importance keeps the fitted model and needs no context. Leave one
+# covariate out (`"loco"`, the default when a context is given) and Shapley
+# values by refit (`"shapley"`) remove a feature the same way on every backend.
 # Integrated gradients needs no refit and gives a cheap per-row attribution,
 # through the model's differentiable forward pass, which most backends'
 # default recipes have, and reaches back through each step of a pipeline that

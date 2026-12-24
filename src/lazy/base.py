@@ -171,9 +171,13 @@ class BaseDensityRegressor(
             reaches the model as the codes 0 to n_categories - 1 of its
             categories, with NaN for a missing value or a category that
             ``fit`` did not see. A column of pandas' ordered ``category``
-            type that is not marked reaches it as the same codes, read as
-            numbers in the order of its categories. Integer or boolean
-            columns stay numeric unless marked.
+            type that is not marked reaches it as codes ``0`` to ``k - 1``
+            for its ``k`` levels seen in ``fit``; declared levels absent
+            from ``fit`` reach it as ``-1`` below the lowest known level or
+            ``k`` above the highest, while interior declared levels and
+            undeclared values become ``NaN`` (with a
+            :class:`~lazy.LazyWarning`). Integer or boolean columns stay
+            numeric unless marked.
         is_categorical_: Which columns are categorical, a boolean array of
             shape (``n_features_in_``,).
         categories_: Each column's categories, in the order of its codes,
@@ -1018,8 +1022,9 @@ class BaseDensityRegressor(
         for a regression model, ``crps``, ``nll``, ``cde_loss``, central
         intervals (``coverage_<level>``, ``width_<level>``), and PIT values
         are computed directly on the native distribution (with ``metrics=None``,
-        rows with a point mass at the true value report ``NaN`` for ``nll``
-        and ``cde_loss`` with one ``LazyWarning``). Pass an explicit ``y_grid``
+        rows with a point mass at the true value report ``NaN`` for ``nll``,
+        and rows with a point mass anywhere report ``NaN`` for ``cde_loss``,
+        with one ``LazyWarning``). Pass an explicit ``y_grid``
         (such as ``model.grid_``) to score on a grid. When ``y_grid`` is
         ``None`` and ``method`` is ``"median"`` (the regression default) or
         ``"mean"``, point estimates come from the same native forecasts;

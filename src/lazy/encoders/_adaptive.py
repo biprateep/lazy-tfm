@@ -118,10 +118,11 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
     The context is split once into support rows, training queries and
     validation queries, apart. Each step of Adam lowers the mean loss of the
     training queries under the model given the support rows, both mapped by
-    the network: the negative log-likelihood (NLL), or the CRPS for a model
-    that predicts quantiles (``objective``). The step with the lowest
-    validation loss, on half of the validation queries, is the network's
-    best, step 0 included.
+    the network: for regression, the negative log-likelihood (NLL), or the
+    CRPS for a model that predicts quantiles; for classification, the log
+    loss, or the Brier score or ranked probability score (RPS) via
+    ``objective``. The step with the lowest validation loss, on half of the
+    validation queries, is the network's best, step 0 included.
 
     The ``"mlp"`` network competes with the Tabularizer's default
     reduction: each source cut by its own method, as ``reducer="pca"``
@@ -221,15 +222,17 @@ class AdaptiveReducer(sklearn_base.BaseEstimator):
             ``validate_first`` at the earliest, a positive integer, or
             ``None`` to run every step. By default, a training whose
             validation loss never falls below step 0's stops at step 20.
-        objective: The loss of the queries, a mean over them: ``"nll"``,
-            the negative log-likelihood, in nats; ``"crps"``, the
-            continuous ranked probability score of the density on the
-            model's grid, in the target's units, as
-            :func:`lazy.metrics.crps` gives it; or ``"auto"``, the CRPS for
-            a model that predicts quantiles and the NLL otherwise. A
-            quantile model's density is 0 beyond its tails, so a query
-            there has an infinite NLL and would stop the step's update;
-            its CRPS is finite everywhere.
+        objective: The loss of the queries, a mean over them. For
+            regression: ``"nll"``, the negative log-likelihood, in nats;
+            ``"crps"``, the continuous ranked probability score of the density
+            on the model's grid, in the target's units, as
+            :func:`lazy.metrics.crps` gives it; or ``"auto"``, the CRPS for a
+            model that predicts quantiles and the NLL otherwise. A quantile
+            model's density is 0 beyond its tails, so a query there has an
+            infinite NLL and would stop the step's update; its CRPS is finite
+            everywhere. For classification: ``"log_loss"``, ``"brier"``,
+            ``"rps"`` (ordered classes only), or ``"auto"`` (which selects
+            ``"log_loss"``).
         validation_fraction: The share of the context's rows held out as
             validation queries, in (0, 1). For ``"mlp"``, half of them
             choose the best step and the other half decide whether it
