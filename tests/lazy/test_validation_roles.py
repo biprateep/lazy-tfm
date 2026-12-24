@@ -1300,6 +1300,254 @@ def test_group_shortage_errors_name_counts_and_opt_out() -> None:
     assert "set_fit_request(groups=False)" in red_msg
 
 
+class _CountingPreStep(
+    sklearn_base.TransformerMixin, sklearn_base.BaseEstimator
+):
+    """Returns a fresh DataFrame copy and counts fit_transform/transform."""
+
+    def __init__(self) -> None:
+        self.fit_transform_calls = 0
+        self.transform_calls = 0
+
+    def fit(self, X: pd.DataFrame, y: Any = None) -> _CountingPreStep:
+        del y
+        self.fitted_ = True
+        return self
+
+    def fit_transform(self, X: pd.DataFrame, y: Any = None) -> pd.DataFrame:
+        self.fit_transform_calls += 1
+        self.fitted_ = True
+        out = X.copy()
+        out["x1"] = out["x1"] * 2.0
+        return out
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        self.transform_calls += 1
+        out = X.copy()
+        out["x1"] = out["x1"] * 2.0
+        return out
+
+
+@pytest.mark.parametrize("routing", [False, True])
+@pytest.mark.parametrize("validation_kind", ["gkf", "int", "iterator"])
+def test_prestep_preserves_groups_and_validation_without_retransform(
+    monkeypatch: pytest.MonkeyPatch, routing: bool, validation_kind: str
+) -> None:
+    """Pre-step output is reused verbatim by _fit_through for groups and val."""
+    fakes.install("tabpfn", monkeypatch)
+    X, y, _ = _make_dataset(n_rows=80, seed=20)
+    groups = np.arange(len(y)) % 8
+    trace = _install_role_tracer(monkeypatch, _row_id_lookup(X))
+
+    if validation_kind == "gkf":
+        val_spec: Any = model_selection.GroupKFold(n_splits=2)
+    elif validation_kind == "int":
+        val_spec = 2
+    else:
+        val_spec = iter(
+            list(model_selection.GroupKFold(n_splits=2).split(X, y, groups))
+        )
+
+    pre = _CountingPreStep()
+    inner_pipe = _make_pipeline(
+        n_steps=1, validate_first=1, hidden=8, validation=val_spec
+    )
+    pipe = lazy.make_pipeline(pre, *(step for _, step in inner_pipe.steps))
+    if routing:
+        with sklearn.config_context(enable_metadata_routing=True):
+            pipe.fit(X, y, groups=groups)
+    else:
+        pipe.fit(X, y, tabularizer__groups=groups)
+
+    assert pipe[0].fit_transform_calls == 1
+    assert pipe[0].transform_calls == 0
+    assert len(trace.split_parts) == 1
+    part_groups = [
+        frozenset(int(groups[i]) for i in part) for part in trace.split_parts[0]
+    ]
+    for i in range(4):
+        assert part_groups[i]
+        for j in range(i + 1, 4):
+            assert (part_groups[i] & part_groups[j]) == set()
+    prov = pipe[1].split_provenance_
+    assert prov is not None
+    assert prov.grouped is True
+
+    # Without a pre-step, training directly on the pre-step output matches
+    # history and transformed columns bit-for-bit (when validation is reusable).
+    if validation_kind != "iterator":
+        X_pre = _CountingPreStep().fit_transform(X, y)
+        direct = _make_pipeline(
+            n_steps=1, validate_first=1, hidden=8, validation=val_spec
+        )
+        if routing:
+            with sklearn.config_context(enable_metadata_routing=True):
+                direct.fit(X_pre, y, groups=groups)
+        else:
+            direct.fit(X_pre, y, tabularizer__groups=groups)
+        pd.testing.assert_frame_equal(pipe[1].history_, direct[0].history_)
+        pd.testing.assert_frame_equal(
+            pipe[1].transform(X_pre), direct[0].transform(X_pre)
+        )
+
+
+def test_prestep_inside_grouped_grid_search_preserves_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GridSearchCV with a pre-step keeps groups and never re-transforms."""
+    fakes.install("tabpfn", monkeypatch)
+    X, y, _ = _make_dataset(n_rows=120, seed=21)
+    groups = np.arange(len(y)) % 12
+    trace = _install_role_tracer(monkeypatch, _row_id_lookup(X))
+
+    pre = _CountingPreStep()
+    inner_pipe = _make_pipeline(
+        n_steps=1,
+        validate_first=1,
+        hidden=8,
+        validation=model_selection.GroupKFold(n_splits=2),
+    )
+    pipe = lazy.make_pipeline(pre, *(step for _, step in inner_pipe.steps))
+    inner = model_selection.GroupKFold(n_splits=2)
+    with sklearn.config_context(enable_metadata_routing=True):
+        search = model_selection.GridSearchCV(
+            pipe,
+            param_grid={"tabularizer__reducer__hidden": [6, 8]},
+            cv=inner,
+            scoring=metrics.density_scorer("auto"),
+            refit=True,
+        )
+        search.fit(X, y, groups=groups)
+
+    assert search.best_estimator_[0].fit_transform_calls == 1
+    assert search.best_estimator_[0].transform_calls == 0
+    assert len(trace.split_parts) == 2 * inner.n_splits + 1
+    for parts in trace.split_parts:
+        part_groups = [
+            frozenset(int(groups[i]) for i in part) for part in parts
+        ]
+        for i in range(4):
+            assert part_groups[i]
+            for j in range(i + 1, 4):
+                assert (part_groups[i] & part_groups[j]) == set()
+    prov = search.best_estimator_[1].split_provenance_
+    assert prov is not None
+    assert prov.grouped is True
+    assert prov.splitter_name == "GroupKFold"
+
+
+def test_resolve_split_clears_chronological_when_groups_interleave() -> None:
+    """Chronological provenance reflects realized ordering across all parts."""
+    n_rows = 40
+    X = np.zeros((n_rows, 2), dtype=np.float64)
+    y = np.arange(n_rows, dtype=np.float64)
+    ts = model_selection.TimeSeriesSplit(n_splits=2)
+    reducer = encoders.AdaptiveReducer(random_state=0)
+
+    # Interleaved groups aligned with TimeSeriesSplit(n_splits=2) cuts
+    # (fold 0: 0..13 | 14..26, fold 1: 0..26 | 27..39).
+    interleaved = np.array(
+        [
+            i % 4 if i < 14 else 4 + (i % 4) if i < 27 else 8 + (i % 4)
+            for i in range(n_rows)
+        ]
+    )
+    (s_i, q_i, c_i, d_i), _, prov_i = reducer.resolve_split(
+        X, y, np.random.default_rng(0), groups=interleaved, validation=ts
+    )
+    assert prov_i.grouped is True
+    assert prov_i.chronological is False
+    assert int(s_i.max()) >= int(q_i.min()) or int(c_i.max()) >= int(d_i.min())
+
+    # Contiguous chronological groups aligned with TimeSeriesSplit(n_splits=2).
+    contiguous = np.array(
+        [0] * 7 + [1] * 7 + [2] * 7 + [3] * 6 + [4] * 6 + [5] * 7
+    )
+    (s_c, q_c, c_c, d_c), _, prov_c = reducer.resolve_split(
+        X, y, np.random.default_rng(0), groups=contiguous, validation=ts
+    )
+    assert prov_c.grouped is True
+    assert int(s_c.max()) < int(q_c.min())
+    assert int(q_c.max()) < int(c_c.min())
+    assert int(c_c.max()) < int(d_c.min())
+    assert prov_c.chronological is True
+
+    # Custom module (empty deciding) handles both interleaved and ordered cases.
+    mod_reducer = encoders.AdaptiveReducer(
+        network=torch.nn.Linear(2, 2), random_state=0
+    )
+    _, _, prov_mi = mod_reducer.resolve_split(
+        X, y, np.random.default_rng(0), groups=interleaved, validation=ts
+    )
+    assert prov_mi.chronological is False
+    (s_mc, q_mc, c_mc, d_mc), _, prov_mc = mod_reducer.resolve_split(
+        X, y, np.random.default_rng(0), groups=contiguous, validation=ts
+    )
+    assert d_mc.size == 0
+    assert int(s_mc.max()) < int(q_mc.min())
+    assert int(q_mc.max()) < int(c_mc.min())
+    assert prov_mc.chronological is True
+
+
+@pytest.mark.parametrize("with_pre_step", [False, True])
+@pytest.mark.parametrize("routing", [False, True])
+def test_pipeline_memory_cache_hit_preserves_groups(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    with_pre_step: bool,
+    routing: bool,
+) -> None:
+    """A joblib cache hit drops _context yet keeps groups via params_for."""
+    fakes.install("tabpfn", monkeypatch)
+    X, y, _ = _make_dataset(n_rows=60, seed=31)
+    groups = np.arange(len(y)) % 10
+    trace = _install_role_tracer(monkeypatch, _row_id_lookup(X))
+
+    inner_pipe = _make_pipeline(n_steps=1, validate_first=1, hidden=8)
+    steps = (
+        [("pre", _CountingPreStep()), *inner_pipe.steps]
+        if with_pre_step
+        else list(inner_pipe.steps)
+    )
+    pipe = lazy.LazyPipeline(steps, memory=str(tmp_path))
+    tab_name = "tabularizer"
+    fit_kwargs = (
+        {"groups": groups} if routing else {f"{tab_name}__groups": groups}
+    )
+
+    provenances = []
+    # Run 3 fits: with a pre-step, joblib hits the pre-step cache on run 2
+    # (re-fitting the Tabularizer on the unpickled frame) and hits the
+    # Tabularizer cache without _context on run 3.
+    for _ in range(3):
+        with sklearn.config_context(enable_metadata_routing=routing):
+            pipe.fit(X, y, **fit_kwargs)
+        prov = pipe[tab_name].split_provenance_
+        assert prov is not None
+        assert prov.grouped is True
+        provenances.append(prov)
+
+    assert len(trace.split_parts) == 3
+    for parts in trace.split_parts:
+        part_groups = [
+            frozenset(int(groups[i]) for i in part) for part in parts
+        ]
+        for i in range(4):
+            assert part_groups[i]
+            for j in range(i + 1, 4):
+                assert (part_groups[i] & part_groups[j]) == set()
+    assert trace.split_parts[1] == trace.split_parts[0]
+    assert trace.split_parts[2] == trace.split_parts[0]
+    for prov in provenances[1:]:
+        assert prov.kind == provenances[0].kind
+        assert prov.n_rows == provenances[0].n_rows
+        assert prov.n_splits == provenances[0].n_splits
+        assert prov.splitter_name == provenances[0].splitter_name
+        assert prov.grouped == provenances[0].grouped
+        assert prov.chronological == provenances[0].chronological
+        assert prov.random_state == provenances[0].random_state
+
+
 @pytest.mark.parametrize("cv_kind", ["kfold", "timeseries"])
 def test_ensemble_adaptive_pipeline_role_isolation(
     monkeypatch: pytest.MonkeyPatch, cv_kind: str

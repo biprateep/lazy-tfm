@@ -69,13 +69,16 @@ The document is strict RFC 8259 JSON carrying `schema_version: 1`,
 `lazy_version`, and `sklearn_version`, with canonical public class paths
 (private `_` modules are neither written nor accepted).
 {func}`~lazy.from_config` resolves classes exclusively from a static allowlist
-of public `lazy` and `scikit-learn` estimators. Non-finite floats (`NaN`,
+of public `lazy` and `scikit-learn` estimators and public
+`scikit-learn.model_selection` cross-validation splitters. Non-finite floats (`NaN`,
 `inf`, `-inf`), including inside floating-point NumPy arrays, are encoded with
 tagged objects so estimators such as `SimpleImputer()` and `GridSearchCV`
 export cleanly while `allow_nan=False` holds; `Grid` edges must remain finite.
 Constructor settings such as `y_grid` and `class_prior` are exported verbatim,
 while fitted attributes, context rows, weights, RNG objects, and
-`joblib.Memory` instances are never written. In a `scikit-learn` step, a
+`joblib.Memory` instances are never written. Separate `(X_val, y_val)`
+validation data passed via `validation=` is refused with `ValueError`, whereas
+a pair of integer index arrays still exports. In a `scikit-learn` step, a
 function (such as the `score_func` of `SelectKBest`) and a kernel object (such
 as a Gaussian-process kernel) are refused. Local `cache` and `memory` paths are
 refused unless you pass `include_paths=True`. Fitted state and training context
@@ -90,7 +93,7 @@ Use a trusted `pickle` or `joblib` file to restore a fitted pipeline, and
 | --- | --- | --- |
 | What is stored | Parameters, fitted attributes (`provenance_`, `classes_`, `weights_`, adapters, schema, bags), and the context rows. | Unfitted constructor settings, `schema_version`, `lazy_version`, and `sklearn_version` only. |
 | Privacy of context rows | Carries the training rows that each member saw, so treat the file with the same access and privacy rules as the training data. | Carries no context rows, fitted weights, or RNG state; user-supplied settings such as `y_grid` and `class_prior` are exported. |
-| Trust boundary | Arbitrary code execution on load; open only files from a source you trust. | Strict RFC 8259 JSON resolved exclusively against a static allowlist of public `lazy` and `scikit-learn` estimators. |
+| Trust boundary | Arbitrary code execution on load; open only files from a source you trust. | Strict RFC 8259 JSON resolved exclusively against a static allowlist of public `lazy` and `scikit-learn` estimators and `scikit-learn` cross-validation splitters. |
 | Offline weights | Does not embed network weights. With `HF_HUB_OFFLINE=1`, reloads reuse pinned `repo@revision` checkpoints warmed via `lazy download <key>`, raising `FileNotFoundError` naming the repository, revision, and download command if missing. | No weights are read until the rebuilt estimator is fitted and predicts. |
 
 ## Across versions

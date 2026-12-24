@@ -2834,3 +2834,78 @@ def test_slice_fit_params_handles_supported_and_unsupported_values():
     for bad in (np.array(1.0), {"a": 1}, [1, 2], _Unindexable()):
         with pytest.raises(ValueError, match="step__bad"):
             pipeline_mod._slice_fit_params("step", {"bad": bad}, rows, n_total)
+
+
+def test_adaptive_pipeline_rejects_non_differentiable_estimator_before_fit(
+    monkeypatch,
+):
+    pytest.importorskip("torch")
+    fakes.install("tabpfn", monkeypatch)
+    fakes.install("limix", monkeypatch)
+    X, y, _ = _adaptive_fit_params_data()
+
+    fit_calls = 0
+    orig_fit = lazy.LazyModel.fit
+
+    def counting_fit(self, X_in, y_in, *args, **kwargs):
+        nonlocal fit_calls
+        fit_calls += 1
+        return orig_fit(self, X_in, y_in, *args, **kwargs)
+
+    monkeypatch.setattr(lazy.LazyModel, "fit", counting_fit)
+
+    pipe = lazy.make_pipeline(
+        _adaptive_mlp_tabularizer(random_state=0, n_steps=1),
+        lazy.LazyEnsembleModel(["tabpfn", "limix"], device="cpu"),
+    )
+    with pytest.raises(
+        ValueError,
+        match="differentiable; LazyEnsembleModel has none",
+    ):
+        pipe.fit(X, y)
+    assert fit_calls == 0
+
+
+@pytest.mark.parametrize("with_prestep", [False, True])
+def test_adaptive_pipeline_skips_initial_model_fit_for_non_model_params(
+    monkeypatch, with_prestep
+):
+    pytest.importorskip("torch")
+    fakes.install("tabpfn", monkeypatch)
+    X, y, _ = _adaptive_fit_params_data()
+    groups = np.arange(len(y)) % 6
+
+    fit_calls = 0
+    orig_fit = lazy.LazyModel.fit
+
+    def counting_fit(self, X_in, y_in, *args, **kwargs):
+        nonlocal fit_calls
+        fit_calls += 1
+        return orig_fit(self, X_in, y_in, *args, **kwargs)
+
+    monkeypatch.setattr(lazy.LazyModel, "fit", counting_fit)
+
+    def make_pipe():
+        steps = [
+            _adaptive_mlp_tabularizer(random_state=0, n_steps=1),
+            _tabpfn_regressor("regression"),
+        ]
+        if with_prestep:
+            steps.insert(
+                0, preprocessing.FunctionTransformer(lambda df: df.copy())
+            )
+        return lazy.make_pipeline(*steps)
+
+    fit_calls = 0
+    make_pipe().fit(X, y)
+    baseline_calls = fit_calls
+    assert baseline_calls == 3
+
+    fit_calls = 0
+    make_pipe().fit(X, y, tabularizer__groups=groups)
+    assert fit_calls == baseline_calls
+
+    fit_calls = 0
+    with sklearn.config_context(enable_metadata_routing=True):
+        make_pipe().fit(X, y, groups=groups)
+    assert fit_calls == baseline_calls

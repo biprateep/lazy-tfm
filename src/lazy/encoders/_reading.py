@@ -201,7 +201,7 @@ class Reading(tabularizer.Tabularizer):
         y: Any,
         later: Sequence[tuple[str, Any]],
         model: tuple[str, Any],
-        params_for: Callable[[str, _typing.IntArray], dict[str, Any]],
+        params_for: Callable[[str | None, _typing.IntArray], dict[str, Any]],
     ) -> pd.DataFrame:
         """Trains as the Tabularizer does, unless it reads no column.
 

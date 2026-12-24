@@ -1532,3 +1532,108 @@ finally:
     np.testing.assert_array_equal(fresh["weights"], expected_weights)
     np.testing.assert_array_equal(fresh["pred"], expected_pred)
     np.testing.assert_array_equal(fresh["proba"], expected_proba)
+
+
+@pytest.mark.parametrize(
+    "val_pair",
+    [
+        (
+            np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
+            np.array([0.1, 0.2, 0.3]),
+        ),
+        (
+            [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]],
+            [0.1, 0.2, 0.3],
+        ),
+        (
+            [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]],
+            ["a", "b", "a"],
+        ),
+        (
+            np.array([["x", "y"], ["z", "w"]]),
+            np.array(["a", "b"]),
+        ),
+        (
+            pd.DataFrame({"a": [1.0, 2.0], "b": [3.0, 4.0]}),
+            pd.Series([0.5, 1.5]),
+        ),
+        (
+            pd.DataFrame({"a": [1.0, 2.0], "b": [3.0, 4.0]}),
+            np.array([0.5, 1.5]),
+        ),
+    ],
+    ids=[
+        "ndarray_pair",
+        "list_numeric_pair",
+        "list_str_pair",
+        "str_ndarray_pair",
+        "dataframe_series_pair",
+        "dataframe_ndarray_pair",
+    ],
+)
+def test_to_config_refuses_separate_validation_data(val_pair):
+    ens = lazy.LazyEnsembleModel(
+        [
+            lazy.LazyModel("tabpfn", device="cpu"),
+            lazy.LazyModel("tabicl", device="cpu"),
+        ],
+        weights="auto",
+        validation=val_pair,
+    )
+    tab = lazy.Tabularizer(validation=val_pair)
+    pipe = lazy.make_pipeline(tab, lazy.LazyModel("tabpfn", device="cpu"))
+
+    for est, path_fragment in (
+        (ens, "estimator.params.validation"),
+        (tab, "estimator.params.validation"),
+        (pipe, "validation"),
+    ):
+        with pytest.raises(ValueError, match=path_fragment):
+            lazy.to_config(est)
+
+
+def test_to_config_refuses_separate_validation_on_fitted_ensemble(monkeypatch):
+    fakes.install("tabpfn", monkeypatch)
+    rng = np.random.default_rng(7)
+    X_tr = rng.normal(size=(30, 3))
+    y_tr = X_tr[:, 0] + 0.1 * rng.normal(size=30)
+    X_val = rng.normal(size=(10, 3))
+    y_val = X_val[:, 0] + 0.01
+    s = {**fakes.settings("tabpfn"), "device": "cpu", "progress": False}
+    ens = lazy.LazyEnsembleModel(
+        [lazy.LazyModel("tabpfn", **s), lazy.LazyModel("tabpfn", **s)],
+        weights="auto",
+        validation=(X_val, y_val),
+    ).fit(X_tr, y_tr)
+    with pytest.raises(ValueError, match=r"estimator\.params\.validation"):
+        lazy.to_config(ens)
+
+
+def test_to_config_still_exports_validation_index_pairs():
+    idx_ndarray = (np.array([0, 1, 2]), np.array([3, 4]))
+    idx_list = ([0, 1, 2], [3, 4])
+    fold_pairs = [
+        (np.array([0, 1]), np.array([2, 3])),
+        (np.array([2, 3]), np.array([0, 1])),
+    ]
+
+    for val in (idx_ndarray, idx_list, fold_pairs):
+        ens = lazy.LazyEnsembleModel(
+            [
+                lazy.LazyModel("tabpfn", device="cpu"),
+                lazy.LazyModel("tabicl", device="cpu"),
+            ],
+            weights="auto",
+            validation=val,
+        )
+        cfg = lazy.to_config(ens)
+        raw = json.dumps(cfg, allow_nan=False)
+        rebuilt = lazy.from_config(json.loads(raw))
+        assert len(rebuilt.validation) == 2
+        if isinstance(val, tuple):
+            np.testing.assert_array_equal(rebuilt.validation[0], val[0])
+            np.testing.assert_array_equal(rebuilt.validation[1], val[1])
+        else:
+            for (rt, rv), (et, ev) in zip(rebuilt.validation, val, strict=True):
+                np.testing.assert_array_equal(rt, et)
+                np.testing.assert_array_equal(rv, ev)
