@@ -338,10 +338,16 @@ def use_style(
             ``paper.mplstyle``.
         journal: The journal whose geometry :func:`figsize` uses from now
             on: a key of :data:`JOURNALS` or a :class:`Journal`.
-        palette: Property cycle, as for ``colors`` in :func:`set_palette`;
-            None leaves the style sheet's cycle in place.
-        cmap: Default colormap, as in :func:`set_palette`; None leaves the
-            style sheet's colormap in place.
+        palette: Property cycle, as for ``colors`` in :func:`set_palette`.
+            When both ``palette`` and ``cmap`` are ``None``, matplotlib's
+            default cycle and colormap (:data:`DEFAULT_PALETTE`) are set,
+            whatever the style sheet says; when only ``cmap`` is given,
+            ``palette=None`` leaves the style sheet's cycle in place.
+        cmap: Default colormap, as in :func:`set_palette`. When both
+            ``palette`` and ``cmap`` are ``None``, matplotlib's default cycle
+            and colormap (:data:`DEFAULT_PALETTE`) are set, whatever the style
+            sheet says; when only ``palette`` is given, ``cmap=None`` leaves
+            the style sheet's colormap in place.
 
     Returns:
         The :class:`Journal` now active.
