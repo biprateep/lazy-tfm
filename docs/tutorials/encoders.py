@@ -277,7 +277,8 @@ exp = interp.explain(
     random_state=SEED,
 )
 importance = exp.importance()
-print(importance.head(10).round(4).to_string())
+top_importance = importance.sort_values("crps", ascending=False).head(10)
+print(top_importance.round(4).to_string())
 
 # %% [markdown]
 # Reading the column plot: positive bars on minus CRPS mean removing that
